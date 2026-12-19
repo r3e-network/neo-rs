@@ -3,8 +3,8 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use neo_admin::{ConfigValidator, JsonValue};
 use neo_protocol::ProtocolSettings;
+use neo_rpc_server::admin::{ConfigValidator, JsonValue};
 
 use crate::config::NodeConfig;
 

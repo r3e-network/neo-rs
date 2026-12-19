@@ -151,22 +151,21 @@ fn storage_prefetch_rejects_unknown_fields() {
     assert!(msg.contains("unknown"), "unexpected error message: {msg}");
 }
 
-/// The bundled templates must keep parsing and must not switch prefetch on.
+/// The canonical example config and built-in profiles must keep prefetch disabled.
 #[test]
 fn bundled_configs_keep_prefetch_disabled() {
-    for (name, contents) in [
-        ("mainnet", include_str!("../../../../neo_mainnet_node.toml")),
-        ("testnet", include_str!("../../../../neo_testnet_node.toml")),
-        (
-            "production",
-            include_str!("../../../../neo_production_node.toml"),
-        ),
-    ] {
-        let cfg: NodeConfig = toml::from_str(contents)
-            .unwrap_or_else(|err| panic!("{name} config should parse: {err}"));
+    let cfg: NodeConfig = toml::from_str(include_str!("../../../../config/config.example.toml"))
+        .expect("config/config.example.toml should parse");
+    assert!(
+        !cfg.storage_prefetch().enabled,
+        "config.example.toml must ship with prefetch disabled"
+    );
+    for name in ["mainnet", "testnet"] {
+        let cfg = NodeConfig::built_in_profile(name)
+            .unwrap_or_else(|err| panic!("{name} profile should build: {err}"));
         assert!(
             !cfg.storage_prefetch().enabled,
-            "{name} template must ship with prefetch disabled"
+            "{name} profile must ship with prefetch disabled"
         );
     }
 }
@@ -389,48 +388,6 @@ fn deployment_image_shares_the_root_build() {
         builder_stage(&read_workspace_file("deployment/mainnet/Dockerfile")),
         "builder stages drifted apart"
     );
-}
-
-#[test]
-fn docker_profile_only_changes_container_settings() {
-    let parse = |name: &str| {
-        let mut flat = std::collections::BTreeMap::new();
-        flatten_toml(
-            &read_workspace_file(name)
-                .parse::<toml::Value>()
-                .unwrap_or_else(|err| panic!("{name}: {err}")),
-            "",
-            &mut flat,
-        );
-        flat
-    };
-    let production = parse("deployment/mainnet/config/mainnet-production.toml");
-    let docker = parse("deployment/mainnet/config/mainnet-docker.toml");
-
-    let mut changed: Vec<String> = production
-        .keys()
-        .chain(docker.keys())
-        .filter(|key| production.get(*key) != docker.get(*key))
-        .cloned()
-        .collect();
-    changed.sort();
-    changed.dedup();
-
-    assert_eq!(
-        changed,
-        [
-            "logging.console_output",
-            "logging.file_enabled",
-            "logging.file_path",
-            "logging.max_file_size",
-            "logging.max_files",
-            "rpc.bind_address",
-            "telemetry.metrics.bind_address",
-        ],
-        "mainnet-docker.toml must stay a copy of mainnet-production.toml"
-    );
-    assert_eq!(docker["rpc.bind_address"], "\"0.0.0.0\"");
-    assert_eq!(docker["telemetry.metrics.bind_address"], "\"0.0.0.0\"");
 }
 
 #[test]

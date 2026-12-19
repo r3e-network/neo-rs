@@ -11,12 +11,6 @@ members = [
     # Storage traits and abstractions
     "neo-storage",
 
-    # Binary codec (BinaryReader/Writer, Serializable, var-int)
-    "neo-codec",
-
-    # JSON (matches C# Neo.Json)
-    "neo-json",
-
     # === Core Layer ===
     # NeoVM runtime (execution engine, stack items, jump tables)
     "neo-vm",
@@ -24,59 +18,27 @@ members = [
     # Protocol settings and signing data
     "neo-protocol",
 
-    # Native contracts
-    "neo-native-contracts",
+    # Unified execution engine (smart contracts + native contracts + ledger)
+    "neo-execution",
 
     # === Application Layer ===
-    # Generic async actor runtime
-    "neo-actors",
-    # Ledger persistence and block/transaction validation
-    "neo-ledger",
-    # Smart contract application engine, manifests, and storage
-    "neo-smart-contract",
     # P2P networking actors and wire protocol (Phase 1 S1 extraction)
     "neo-p2p",
-    # Transaction memory pool and preverification router (Phase 1 S2 extraction)
-    "neo-mempool",
-    # State-root computation, persistence, and verification (Phase 1 S3 extraction)
-    "neo-state-service",
     # Header chain, state proofs and signing without a node (browser core)
     "neo-light-client",
     # WebAssembly light client for the browser, over neo-light-client
     "neo-web",
-    # RPC client + shared error vocabulary (Phase 2 S5 extraction, Services)
-    "neo-rpc-client",
-    # RPC server + application logs + token tracker (Phase 2 S5 extraction, Services)
+    # RPC server, client, application logs, and token tracker (Phase 2 S5 consolidated)
     "neo-rpc-server",
-    # RPC facade shim freezing historical neo_rpc::* paths (Services)
-    "neo-rpc",
-    # Actor runtime and system adapters
+    # System runtime, state-root service, oracle service, and NeoFS client
     "neo-system",
-    # Wallet primitives (BIP-32 / BIP-39) and signing service
+    # Wallet primitives, HSM, TEE, and mTLS remote signer service
     "neo-wallets",
-    # Oracle service for external data
-    "neo-oracle",
-    # NeoFS storage network client (neofs URI, RFC 6979 signing, object API)
-    "neo-fs",
 
     # dBFT 2.0 consensus engine
     "neo-consensus",
-    # Canonical TEE sealing, attestation, wallet and fair-ordering implementation
-    "neo-tee",
-    # Hardware Security Module signing (Ledger / PKCS#11), Phase 3 S6b
-    "neo-hsm",
-    # Dedicated mTLS remote signer reference service
-    "neo-signer-server",
-    # Capability-limited diagnostics and detached probe protocol
-    "neo-ai-agent",
-    "neo-probe",
-
-    # Node daemon (standalone RPC server)
+    # Node daemon, detached probe worker, and online state validator
     "neo-node",
-    # Independent fail-closed neo-cli / neo-go state validator and RPC gateway
-    "neo-validator",
-    # Web-based admin console for the node daemon (dashboard, config, keys, signers)
-    "neo-admin",
 
     # === Integration Tests ===
     "tests",
@@ -166,39 +128,20 @@ unused_dependencies = "allow"
 neo-primitives = { path = "neo-primitives", version = "0.26.0" }
 neo-cryptography = { path = "neo-cryptography", version = "0.26.0" }
 neo-storage = { path = "neo-storage", version = "0.26.0" }
-neo-codec = { path = "neo-codec", version = "0.26.0" }
-neo-json = { path = "neo-json", version = "0.26.0" }
 
 # Core layer
 neo-vm = { path = "neo-vm", version = "0.26.0" }
 neo-protocol = { path = "neo-protocol", version = "0.26.0" }
-neo-rpc = { path = "neo-rpc", version = "0.26.0" }
-neo-native-contracts = { path = "neo-native-contracts", version = "0.26.0" }
-
-# Generic actor runtime extracted from neo-core (task 189). It has no neo-*
-# dependency, so it carries the workspace version like the core layer above.
-neo-actors = { path = "neo-actors", version = "0.26.0" }
+neo-execution = { path = "neo-execution", version = "0.26.0" }
 
 # Application layer crates (task 89).
-neo-ledger = { path = "neo-ledger", version = "0.26.0" }
-neo-smart-contract = { path = "neo-smart-contract", version = "0.26.0" }
 neo-p2p = { path = "neo-p2p", version = "0.26.0" }
-neo-mempool = { path = "neo-mempool", version = "0.26.0" }
-neo-state-service = { path = "neo-state-service", version = "0.26.0" }
 neo-system = { path = "neo-system", version = "0.26.0" }
 neo-wallets = { path = "neo-wallets", version = "0.26.0", default-features = false }
-neo-oracle = { path = "neo-oracle", version = "0.26.0" }
-neo-fs = { path = "neo-fs", version = "0.26.0" }
 neo-consensus = { path = "neo-consensus", version = "0.26.0" }
-neo-tee = { path = "neo-tee", version = "0.26.0" }
-neo-hsm = { path = "neo-hsm", version = "0.26.0" }
-neo-ai-agent = { path = "neo-ai-agent", version = "0.26.0" }
-neo-probe = { path = "neo-probe", version = "0.26.0" }
-neo-admin = { path = "neo-admin", version = "0.26.0" }
 neo-light-client = { path = "neo-light-client", version = "0.26.0" }
-neo-rpc-client = { path = "neo-rpc-client", version = "0.26.0" }
 neo-rpc-server = { path = "neo-rpc-server", version = "0.26.0" }
-neo-validator = { path = "neo-validator", version = "0.26.0" }
+neo-node = { path = "neo-node", version = "0.26.0" }
 
 # Application layer
 # neo-cli removed: functionality merged into neo-node
@@ -220,8 +163,7 @@ futures = "0.3"
 
 # Serialization
 serde = { version = "1.0", features = ["derive"] }
-serde_json = { version = "1.0.157", features = ["preserve_order", "float_roundtrip"] }
-bincode = "1.3"
+serde_json = { version = "1.0.157", features = ["preserve_order", "float_roundtrip", "unbounded_depth"] }
 toml = "0.8"
 # Comment-preserving profile edits (admin console + node wallet/signer actions).
 toml_edit = "0.22"
@@ -242,7 +184,6 @@ clap = { version = "=4.5.53", features = ["derive", "env", "unicode"] }
 
 # === Cryptography ===
 # Elliptic curve cryptography
-secp256k1 = { version = "0.28", features = ["recovery", "global-context"] }
 # Key generation hands the crate its 32 seed bytes itself (rand 0.8 below),
 # so its optional `rand_core` feature is not needed.
 ed25519-dalek = "3"
@@ -290,7 +231,6 @@ governor = { version = "0.10.4", default-features = false, features = ["std", "d
 memchr = "2.8"
 
 # === Storage ===
-rocksdb = { version = "0.21", default-features = false, features = ["snappy", "lz4", "zlib"] }
 libmdbx = "0.9.0"
 mdbx-sys = "14.4.0"
 memmap2 = "0.9"
@@ -304,17 +244,15 @@ hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio", "service"] }
 http-body = "1"
 http-body-util = "0.1"
-# The `Service` trait the listeners call the warp routes through.
+# The `Service` trait the listeners call the HTTP routes through.
 tower-service = "0.3"
+tower-http = { version = "0.6", default-features = false, features = ["compression-gzip"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "blocking", "stream", "gzip"] }
 # SSDP device-description parsing (neo-p2p `upnp`): replies come from the LAN.
 quick-xml = "0.42"
-# warp builds the routes of the admin console, the health endpoint and the RPC
-# server. Its own server (`server` feature: `warp::serve`, HTTP/1 + HTTP/2, no
-# request-head deadline, no connection cap) is not used: each listener owns an
-# accept loop over hyper. Consumers opt in per use: `websocket` for `warp::ws`
-# and `test` (a dev-dependency) for `warp::test`.
-warp = "0.4"
+# axum builds the HTTP routes of the RPC server, admin console, and health endpoint;
+# each listener owns a hardened HTTP/1-only accept loop over hyper.
+axum = { version = "0.8", default-features = false, features = ["json"] }
 # Local interface discovery (neo-p2p, neo-system).
 if-addrs = "0.10"
 # TLS termination (neo-rpc-server, neo-signer-server). The `ring` provider is
@@ -342,7 +280,6 @@ uuid = { version = "=1.18.1", features = ["v4", "serde"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "oldtime", "serde"] }
 url = { version = "2.5.9", features = ["serde"] }
 parking_lot = "0.12"
-lazy_static = "1.4"
 percent-encoding = "2.3"
 # === Development and testing ===
 tempfile = "=3.23.0"
@@ -389,12 +326,6 @@ lto = false
 
 # Native C/C++ heavyweights dominate unoptimized build times; compile them
 # optimized inside the dev profile (package names as resolved in Cargo.lock).
-[profile.dev.package.librocksdb-sys]
-opt-level = 3
-
-[profile.dev.package.rocksdb]
-opt-level = 3
-
 [profile.dev.package.mdbx-sys]
 opt-level = 3
 

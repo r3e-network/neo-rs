@@ -81,7 +81,7 @@ fn audit_resume_requires_the_exact_store_watermark() {
         .expect("hash");
     let root = UInt256::parse("0x58a5157b7e99eeabf631291f1747ec8eb12ab89461cda888492b17a301de81e8")
         .expect("root");
-    let checkpoint = neo_validator::state::VerifiedPoint {
+    let checkpoint = neo_node::validator::state::VerifiedPoint {
         height: 7,
         block_hash: hash,
         state_root: root,
@@ -241,7 +241,7 @@ fn offline_package_reader_matches_neo_cli_layout_and_resume_offsets() {
     assert!(source.read_one().is_err());
 
     let mut source = OfflineBlockSource::open(package.path()).expect("reopen package");
-    let checkpoint = neo_validator::state::VerifiedPoint {
+    let checkpoint = neo_node::validator::state::VerifiedPoint {
         height: 0,
         block_hash: decode_block(&raw, 0).expect("genesis").hash(),
         state_root: UInt256::zero(),

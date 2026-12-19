@@ -239,7 +239,7 @@ fn process_batch(
 }
 pub(super) fn validate_audit_resume_mode(
     file: &mut File,
-    checkpoint: Option<&neo_validator::state::VerifiedPoint>,
+    checkpoint: Option<&neo_node::validator::state::VerifiedPoint>,
     verify_receipts: bool,
     new_audit_at_checkpoint: bool,
 ) -> Result<()> {

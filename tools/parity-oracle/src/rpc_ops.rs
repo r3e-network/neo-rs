@@ -2,18 +2,18 @@
 //! against an in-memory `NeoSystem` populated identically to C# `RpcOps`.
 
 use crate::{DEFAULT_TIMESTAMP_MS, build_settings};
-use neo_codec::{MemoryReader, Serializable};
 use neo_cryptography::MerkleTree;
-use neo_native_contracts::native::NativeHelpers;
+use neo_execution::native::NativeHelpers;
 use neo_primitives::UInt256;
+use neo_primitives::codec::{MemoryReader, Serializable};
 use neo_protocol::ProtocolSettings;
-use neo_protocol::execution::Block as ExecutionBlock;
+use neo_protocol::payloads::Block as ExecutionBlock;
 use neo_protocol::payloads::{Block, Header, Transaction, Witness};
 use neo_rpc_server::{
     RpcServer, RpcServerBlockchain, RpcServerConfig, RpcServerNode, RpcServerSmartContract,
     RpcServerState, RpcServerUtilities, RpcServerWallet,
 };
-use neo_state_service::{StateServiceSettings, UnhandledExceptionPolicy};
+use neo_system::state_service::{StateServiceSettings, UnhandledExceptionPolicy};
 use neo_system::{ExecutionMode, NeoSystem};
 use neo_vm::OpCode;
 use serde_json::{Value, json};
@@ -73,7 +73,7 @@ pub(crate) fn build_blocks_from_req(
                 transactions: txs,
             };
             prev_hash = payload_block.hash();
-            let exec_block = ExecutionBlock::from(&payload_block);
+            let exec_block = payload_block.clone();
             built_blocks.push((payload_block, exec_block));
             block_index += 1;
         }
@@ -94,7 +94,7 @@ pub(crate) fn handle_rpc_batch(req: &Value, rt: &Runtime) -> Value {
 
     let _guard = rt.enter();
     let state_settings = StateServiceSettings {
-        full_state: true,
+        full_state: false,
         path: String::new(),
         network: settings.network,
         auto_verify: false,

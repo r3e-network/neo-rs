@@ -1,13 +1,12 @@
 //! Replays downloaded RPC blocks through the canonical neo-rs execution pipeline.
 
 use anyhow::{Context, Result, bail};
-use neo_json::JToken;
+use neo_node::validator::executor::{BlockExecutor, NeoExecutor};
 use neo_primitives::{BlockLike, UInt256};
 use neo_protocol::ProtocolSettings;
-use neo_rpc_client::models::RpcBlock;
+use neo_rpc_server::client::models::RpcBlock;
 use neo_storage::persistence::providers::memory_store_provider::MemoryStoreProvider;
 use neo_storage::persistence::store_provider::StoreProvider;
-use neo_validator::executor::{BlockExecutor, NeoExecutor};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -217,10 +216,8 @@ fn process_blocks(file: &BlocksFile, executor: &NeoExecutor) -> Result<StateRoot
 fn parse_rpc_block(
     value: &serde_json::Value,
     settings: &ProtocolSettings,
-) -> Result<neo_ledger::Block> {
-    let text = serde_json::to_string(value)?;
-    let token = JToken::parse(&text, 128).context("invalid RPC block JSON")?;
-    let object = token
+) -> Result<neo_execution::ledger::Block> {
+    let object = value
         .as_object()
         .context("RPC block data must be a JSON object")?;
     Ok(RpcBlock::from_json(object, settings)

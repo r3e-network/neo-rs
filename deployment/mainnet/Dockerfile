@@ -40,40 +40,22 @@ COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY neo-primitives/ neo-primitives/
 COPY neo-cryptography/ neo-cryptography/
 COPY neo-storage/ neo-storage/
-COPY neo-codec/ neo-codec/
-COPY neo-json/ neo-json/
 COPY neo-vm/ neo-vm/
 COPY neo-protocol/ neo-protocol/
-COPY neo-native-contracts/ neo-native-contracts/
-COPY neo-actors/ neo-actors/
-COPY neo-ledger/ neo-ledger/
-COPY neo-smart-contract/ neo-smart-contract/
+COPY neo-execution/ neo-execution/
 COPY neo-p2p/ neo-p2p/
-COPY neo-mempool/ neo-mempool/
-COPY neo-state-service/ neo-state-service/
 COPY neo-light-client/ neo-light-client/
 COPY neo-web/ neo-web/
-COPY neo-rpc-client/ neo-rpc-client/
 COPY neo-rpc-server/ neo-rpc-server/
-COPY neo-rpc/ neo-rpc/
 COPY neo-system/ neo-system/
 COPY neo-wallets/ neo-wallets/
-COPY neo-oracle/ neo-oracle/
-COPY neo-fs/ neo-fs/
 COPY neo-consensus/ neo-consensus/
-COPY neo-tee/ neo-tee/
-COPY neo-hsm/ neo-hsm/
-COPY neo-signer-server/ neo-signer-server/
-COPY neo-ai-agent/ neo-ai-agent/
-COPY neo-probe/ neo-probe/
 COPY neo-node/ neo-node/
-COPY neo-validator/ neo-validator/
-COPY neo-admin/ neo-admin/
 COPY tests/ tests/
 COPY benches-package/ benches-package/
 COPY tools/ tools/
 COPY scripts/ scripts/
-COPY neo_mainnet_node.toml neo_testnet_node.toml neo_production_node.toml ./
+COPY config/config.example.toml ./config/config.example.toml
 
 # Build the node daemon. The container's default storage backend is RocksDB,
 # so the image MUST be built with the `full` feature set — without it the node
@@ -108,13 +90,13 @@ RUN mkdir -p /opt/neo-node/bin /opt/neo-node/config /opt/neo-node/data/mainnet \
 # Copy binary from builder
 COPY --from=builder /app/target/release/neo-node /opt/neo-node/bin/neo-node
 
-# Copy configuration
-COPY deployment/mainnet/config/mainnet-production.toml /opt/neo-node/config/
+# Copy canonical example configuration (override via --config or built-in --network mainnet)
+COPY config/config.example.toml /opt/neo-node/config/config.example.toml
 
 # Set permissions
 RUN chmod 755 /opt/neo-node/bin/neo-node && \
-    chmod 600 /opt/neo-node/config/mainnet-production.toml && \
-    chown neo:neo /opt/neo-node/bin/neo-node /opt/neo-node/config/mainnet-production.toml
+    chmod 644 /opt/neo-node/config/config.example.toml && \
+    chown neo:neo /opt/neo-node/bin/neo-node /opt/neo-node/config/config.example.toml
 
 # Switch to neo user
 USER neo
@@ -132,4 +114,4 @@ HEALTHCHECK --interval=30s --timeout=10s --start-period=60s --retries=3 \
 
 # Start neo-node
 ENTRYPOINT ["/opt/neo-node/bin/neo-node"]
-CMD ["--config", "/opt/neo-node/config/mainnet-production.toml", "--health-port", "8080"]
+CMD ["--network", "mainnet", "--storage", "/opt/neo-node/data/mainnet", "--health-port", "8080"]

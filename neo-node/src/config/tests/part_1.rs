@@ -163,74 +163,37 @@ fn writes_rpc_config_with_restricted_permissions() {
     remove_env_var("NEO_PLUGINS_DIR");
 }
 
-/// Every profile shipped in the repository must load, and must either pass
-/// startup validation or fail it only for the credential placeholder it
-/// deliberately ships: the node rejects unknown keys, so one stale table makes a
-/// documented deployment path (`deployment/mainnet/scripts/install.sh` uses
-/// `mainnet-production.toml`) unusable.
+/// The canonical shipped example configuration and built-in zero-config
+/// network profiles must load and pass startup validation with no errors.
 #[test]
 fn shipped_profiles_load_and_validate() {
     let root = workspace_root();
+    let example = root.join("config/config.example.toml");
+    let cfg = NodeConfig::load(&example)
+        .unwrap_or_else(|err| panic!("config/config.example.toml must load: {err:#}"));
+    crate::startup::validate_node_config(
+        &cfg,
+        cfg.storage_path().as_deref(),
+        cfg.storage_backend(),
+        &cfg.protocol_settings(),
+        false,
+    )
+    .unwrap_or_else(|err| panic!("config/config.example.toml must validate: {err:#}"));
 
-    let mut profiles = Vec::new();
-    for dir in ["config", "deployment/mainnet/config"] {
-        let mut found: Vec<std::path::PathBuf> = fs::read_dir(root.join(dir))
-            .unwrap_or_else(|err| panic!("read {dir}: {err}"))
-            .map(|entry| entry.expect("directory entry").path())
-            .filter(|path| path.extension().is_some_and(|ext| ext == "toml"))
-            .collect();
-        found.sort();
-        assert!(!found.is_empty(), "no profiles found in {dir}");
-        profiles.extend(found);
-    }
-    profiles.extend(
-        [
-            "neo_mainnet_node.toml",
-            "neo_production_node.toml",
-            "neo_testnet_node.toml",
-        ]
-        .map(|name| root.join(name)),
-    );
-    assert!(
-        profiles.len() >= 15,
-        "only {} profiles found",
-        profiles.len()
-    );
-
-    // Deployment templates that deliberately ship the credential placeholder.
-    // They must load and fail validation with exactly that one problem, so the
-    // node never starts an authenticated RPC server under a known login.
-    let credential_templates = [
-        "deployment/mainnet/config/mainnet-production.toml",
-        "deployment/mainnet/config/mainnet-docker.toml",
-        "neo_mainnet_node.toml",
-        "neo_production_node.toml",
-    ];
-
-    for path in &profiles {
-        let name = path
-            .strip_prefix(&root)
-            .unwrap_or(path)
-            .to_string_lossy()
-            .replace('\\', "/");
-        let cfg = NodeConfig::load(path).unwrap_or_else(|err| panic!("{name} must load: {err:#}"));
-        let validated = crate::startup::validate_node_config(
-            &cfg,
-            cfg.storage_path().as_deref(),
-            cfg.storage_backend(),
-            &cfg.protocol_settings(),
+    for network in ["mainnet", "testnet"] {
+        let profile = NodeConfig::built_in_profile(network)
+            .unwrap_or_else(|err| panic!("built-in profile {network} must build: {err:#}"));
+        crate::startup::validate_node_config(
+            &profile,
+            profile.storage_path().as_deref(),
+            profile.storage_backend(),
+            &profile.protocol_settings(),
             false,
-        );
-        if credential_templates.contains(&name.as_str()) {
-            let err =
-                validated.expect_err(&format!("{name} ships CHANGE_ME and must not validate"));
-            assert!(
-                format!("{err:#}").contains("placeholder CHANGE_ME"),
-                "{name}: unexpected error: {err:#}"
-            );
-            continue;
-        }
-        validated.unwrap_or_else(|err| panic!("{name} must validate: {err:#}"));
+        )
+        .unwrap_or_else(|err| panic!("built-in profile {network} must validate: {err:#}"));
+        assert_eq!(profile.rpc.bind_address.as_deref(), Some("127.0.0.1"));
+        assert_eq!(profile.rpc.max_gas_invoke, Some(50.0));
+        assert!(!profile.storage_prefetch().enabled);
     }
 }
 
@@ -389,7 +352,7 @@ fn rpc_fractional_gas_settings_preserve_datoshi_precision() {
         .pointer("/PluginConfiguration/Servers/0")
         .expect("server object present")
         .clone();
-    let server: neo_rpc::server::RpcServerConfig =
+    let server: neo_rpc_server::RpcServerConfig =
         serde_json::from_value(server_val).expect("deserialize RpcServerConfig");
     assert_eq!(server.max_gas_invoke, 150_000_000);
     assert_eq!(server.max_fee, 5_000_000);
@@ -451,23 +414,26 @@ fn rpc_rate_limits_reach_the_server_config() {
 }
 
 #[test]
-fn bundled_mainnet_config_parses() {
-    let cfg: NodeConfig = toml::from_str(include_str!("../../../../neo_mainnet_node.toml"))
-        .expect("mainnet config should parse");
-    assert_eq!(cfg.network.network_type.as_deref(), Some("MainNet"));
+fn built_in_mainnet_and_testnet_profiles_match_network_defaults() {
+    let main = NodeConfig::built_in_profile("mainnet").expect("mainnet profile");
+    assert_eq!(main.network.network_type.as_deref(), Some("MainNet"));
+    assert_eq!(main.protocol_settings().max_transactions_per_block, 200);
+    let test = NodeConfig::built_in_profile("testnet").expect("testnet profile");
+    assert_eq!(test.network.network_type.as_deref(), Some("TestNet"));
+    assert_eq!(test.protocol_settings().max_transactions_per_block, 5_000);
 }
 
 #[test]
-fn bundled_testnet_config_parses() {
-    let cfg: NodeConfig = toml::from_str(include_str!("../../../../neo_testnet_node.toml"))
-        .expect("testnet config should parse");
-    assert_eq!(cfg.network.network_type.as_deref(), Some("TestNet"));
-}
-
-#[test]
-fn bundled_production_config_parses() {
-    toml::from_str::<NodeConfig>(include_str!("../../../../neo_production_node.toml"))
-        .expect("production template should parse");
+fn example_config_parses() {
+    let cfg: NodeConfig = toml::from_str(include_str!("../../../../config/config.example.toml"))
+        .expect("config/config.example.toml should parse");
+    assert_eq!(cfg.storage.backend.as_deref(), Some("mdbx"));
+    assert_eq!(cfg.execution.mode, "auto");
+    assert_eq!(cfg.rpc.max_gas_invoke, Some(50.0));
+    assert_eq!(
+        cfg.state_service.as_ref().and_then(|s| s.full_state),
+        Some(false)
+    );
 }
 
 // --- [storage.prefetch] ---------------------------------------------------

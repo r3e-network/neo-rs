@@ -25,10 +25,6 @@ concurrency:
 env:
   CARGO_INCREMENTAL: 0
   CARGO_TERM_COLOR: always
-  # RocksDB 8.1 (librocksdb-sys 0.11) uses uint64_t without including
-  # <cstdint>, which the libstdc++ 15 of the ubuntu-26.04 runners no longer
-  # pulls in transitively.
-  CXXFLAGS: -include cstdint
 
 jobs:
   drill:
@@ -45,7 +41,7 @@ jobs:
       - name: Cache APT packages
         uses: awalsh128/cache-apt-pkgs-action@latest
         with:
-          packages: build-essential clang cmake libbz2-dev libclang-dev liblz4-dev librocksdb-dev
+          packages: build-essential clang cmake libbz2-dev libclang-dev liblz4-dev
             libsnappy-dev libssl-dev libzstd-dev pkg-config zlib1g-dev
           version: 1.0
       - uses: dtolnay/rust-toolchain@master
@@ -61,7 +57,7 @@ jobs:
           bash -n scripts/restore-backup.sh
           bash -n deployment/mainnet/scripts/backup.sh
       - name: Storage checkpoint tests
-        run: cargo test -p neo-storage --features rocksdb --lib checkpoint
+        run: cargo test -p neo-storage --features mdbx --lib checkpoint
       - name: In-process backup and restore drill
         run: cargo test -p neo-node --features full backup
       - name: Build the node
@@ -78,7 +74,7 @@ jobs:
           network_magic = 0x3554334E
 
           [storage]
-          backend = "rocksdb"
+          backend = "mdbx"
           data_dir = "./drill/live"
           read_only = false
           cache_size = 256

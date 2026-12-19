@@ -4,7 +4,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::Arc;
 
-use neo_admin::{
+use neo_rpc_server::admin::{
     AccountInfo, JsonSource, JsonValue, KeySecurity, KeysReport, KeysSource, LogEntry, LogsReport,
     LogsSource, PrincipalInfo, SignerProviderInfo, SignersReport, TeeReport, WalletInfo,
 };
@@ -84,8 +84,7 @@ pub(super) fn keys_source(
     Arc::new(move || {
         let wallet = provider.as_ref().and_then(|provider| provider.get_wallet());
         let wallet = wallet.map(|wallet| {
-            let accounts = wallet.get_accounts();
-            let account_count = accounts.len();
+            let (accounts, account_count) = wallet.get_accounts_bounded(ACCOUNT_LISTING_CAP);
             WalletInfo {
                 kind: kind.clone(),
                 name: wallet.name().to_string(),
@@ -93,7 +92,6 @@ pub(super) fn keys_source(
                 account_count,
                 accounts: accounts
                     .into_iter()
-                    .take(ACCOUNT_LISTING_CAP)
                     .map(|account| AccountInfo {
                         address: account.address(),
                         label: account.label().map(str::to_string),
@@ -253,6 +251,7 @@ fn provider_kind_label(kind: SignerProviderKind) -> &'static str {
     match kind {
         SignerProviderKind::Nep6 => "local-nep6",
         SignerProviderKind::Hsm => "local-hsm",
+        SignerProviderKind::Tpm2Cng => "local-tpm2-cng",
         SignerProviderKind::HostSealedTee => "local-host-sealed-tee",
         SignerProviderKind::HardwareTee => "local-hardware-tee",
         SignerProviderKind::Remote => "mtls-remote",
@@ -490,7 +489,14 @@ pub(super) fn ai_agent_source(profile: &Path, runtime: Arc<AiAgentRuntime>) -> J
 pub(super) fn read_audit_tail(path: &str) -> JsonValue {
     let Some((lines, truncated)) = read_bounded_tail(path, AUDIT_TAIL_BYTES, AUDIT_TAIL_ENTRIES)
     else {
-        return json!({ "path": path, "entries": [], "truncated": false });
+        return json!({
+            "path": path,
+            "entries": [],
+            "truncated": false,
+            "chain_valid": JsonValue::Null,
+            "verified_events": JsonValue::Null,
+            "chain_error": JsonValue::Null,
+        });
     };
     let entries: Vec<JsonValue> = lines
         .iter()
@@ -499,10 +505,40 @@ pub(super) fn read_audit_tail(path: &str) -> JsonValue {
                 .unwrap_or_else(|_| json!({ "raw": line.trim() }))
         })
         .collect();
+    let (chain_valid, verified_events, chain_error) = if truncated {
+        (JsonValue::Null, JsonValue::Null, JsonValue::Null)
+    } else {
+        let mut parsed = Vec::with_capacity(lines.len());
+        let mut parse_err = None;
+        for (idx, line) in lines.iter().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            match serde_json::from_str::<neo_node::probe::ai_agent::AuditEvent>(trimmed) {
+                Ok(ev) => parsed.push(ev),
+                Err(err) => {
+                    parse_err = Some(format!("invalid audit event at entry {}: {err}", idx + 1));
+                    break;
+                }
+            }
+        }
+        if let Some(err) = parse_err {
+            (json!(false), JsonValue::Null, json!(err))
+        } else {
+            match neo_node::probe::ai_agent::verify_audit_chain(&parsed) {
+                Ok(()) => (json!(true), json!(parsed.len()), JsonValue::Null),
+                Err(err) => (json!(false), JsonValue::Null, json!(err.to_string())),
+            }
+        }
+    };
     json!({
         "path": path,
         "entries": entries,
         "truncated": truncated,
+        "chain_valid": chain_valid,
+        "verified_events": verified_events,
+        "chain_error": chain_error,
     })
 }
 

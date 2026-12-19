@@ -1,7 +1,11 @@
 //! Main node startup orchestration.
 
+use super::anchor_store::restore_anchors_into_system;
 use super::ban_list_store::restore_ban_list;
-use super::cli::{apply_cli_overrides, apply_import_memtable_default};
+use super::cli::{
+    apply_cli_overrides, apply_import_memtable_default, apply_rpc_secret_files,
+    detect_plaintext_cli_secret_flags,
+};
 use super::config::{
     build_feature_summary, build_state_service_settings, check_storage_access,
     check_storage_genesis, check_storage_network, select_store_provider_with_profile,
@@ -14,7 +18,8 @@ use super::reference_roots::configure_live_reference_roots;
 use super::services::maybe_enable_tee_runtime;
 use super::services::{
     apply_mempool_policy, build_channels_config, maybe_enable_application_logs,
-    maybe_enable_oracle_service, maybe_enable_tokens_tracker, start_rpc_server_if_enabled,
+    maybe_enable_cold_segment_height_tracker, maybe_enable_oracle_service,
+    maybe_enable_tokens_tracker, start_rpc_server_if_enabled,
     validate_contract_management_integrity,
 };
 use super::signal::parse_live_stop_height;
@@ -25,10 +30,10 @@ use crate::cli::NodeCli;
 use crate::config::NodeConfig;
 use anyhow::{Context, Result, bail};
 use neo_protocol::ProtocolSettings;
-use neo_rpc::application_logs::ApplicationLogsService;
-use neo_state_service::StateServiceSettings;
+use neo_rpc_server::application_logs::ApplicationLogsService;
 use neo_storage::persistence::StoreProvider;
 use neo_storage::persistence::storage::StorageConfig;
+use neo_system::state_service::StateServiceSettings;
 use neo_system::{ExecutionMode, NeoSystem};
 use std::sync::Arc;
 
@@ -65,6 +70,55 @@ async fn shut_down(system: Arc<NeoSystem>, tail: &'static str) -> Result<()> {
 }
 
 pub(crate) async fn run(cli: NodeCli) -> Result<()> {
+    // Offline cryptographic audit-chain verification (`neo-node verify-audit <PATH>`).
+    if let Some(audit_path) = cli.verify_audit.as_deref() {
+        let count = verify_audit_log_file(audit_path)?;
+        println!(
+            "OK: verified {count} audit event(s) in {}",
+            audit_path.display()
+        );
+        return Ok(());
+    }
+
+    // Offline wallet metadata & bounded account inspection (`neo-node wallet info`).
+    if let Some(wallet_path) = cli.wallet_info_path.as_deref() {
+        let settings = match cli.network.as_deref() {
+            Some("testnet") | Some("test") => ProtocolSettings::testnet(),
+            _ => ProtocolSettings::mainnet(),
+        };
+        let password = resolve_offline_wallet_password(cli.wallet_password_file.as_deref())?;
+        let summary = inspect_wallet_offline(wallet_path, password.as_str(), Arc::new(settings))?;
+        println!("{summary}");
+        return Ok(());
+    }
+
+    // Launch read-only MCP stdio bridge (`neo-node mcp --rpc <URL>`).
+    if let Some(rpc_url) = cli.mcp_rpc.as_deref() {
+        return crate::mcp_stdio::run_mcp_stdio(rpc_url).await;
+    }
+
+    // Launch zero-config terminal dashboard (`neo-node tui`).
+    if let Some(rpc_url) = cli.tui_rpc.as_deref() {
+        return crate::tui::run_tui(rpc_url, cli.tui_interval_ms, cli.tui_once).await;
+    }
+
+    // Launch zero-config local in-memory Anvil-style dev sandbox directly.
+    if let Some(rpc_port) = cli.dev_rpc_port {
+        let _log = crate::logging::init_tracing(
+            &crate::config::LoggingSection::default(),
+            None,
+            cli.daemon,
+        )?;
+        return crate::fork_sandbox::run_dev_server(
+            &cli.dev_bind,
+            rpc_port,
+            &cli.dev_network,
+            cli.fork_rpc.as_deref(),
+            cli.fork_block,
+        )
+        .await;
+    }
+
     // Handle migration if requested
     if cli.migrate_from.is_some() {
         return migration::run_migration(&cli).await;
@@ -73,14 +127,28 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
     let live_stop_height =
         parse_live_stop_height(std::env::var("NEO_LIVE_STOP_HEIGHT").ok().as_deref())
             .map_err(anyhow::Error::msg)?;
-    let mut node_config = NodeConfig::load(&cli.config)?;
+    let mut node_config = match (cli.network.as_deref(), cli.config.as_deref()) {
+        (Some(network), _) => NodeConfig::built_in_profile(network)?,
+        (None, Some(path)) => NodeConfig::load(path)?,
+        (None, None) => NodeConfig::built_in_profile("mainnet")?,
+    };
     apply_cli_overrides(&cli, &mut node_config);
+    apply_rpc_secret_files(&cli, &mut node_config)?;
 
     let logging_handles = crate::logging::init_tracing(
         &node_config.logging,
         node_config.telemetry.as_ref(),
         cli.daemon,
     )?;
+    let raw_args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    let deprecated_secret_replacements = detect_plaintext_cli_secret_flags(&raw_args);
+    if !deprecated_secret_replacements.is_empty() {
+        tracing::warn!(
+            target: "neo",
+            replacements = %deprecated_secret_replacements.join(", "),
+            "plaintext secret passed on command line is visible in process listings; prefer file flags or systemd LoadCredential"
+        );
+    }
     if cli.rpc_hardened
         && node_config
             .rpc
@@ -99,8 +167,7 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
     // when it starts.
     let _betterstack_status = logging_handles.betterstack;
 
-    // The RocksDB options are fixed once the store opens, so the import memtable
-    // default has to be in place before `storage_config` is built.
+    // Legacy import memtable hook (no-op under MDBX + StaticFiles).
     if let Some(memtable_mb) = apply_import_memtable_default(&cli, &mut node_config) {
         info!(
             target: "neo",
@@ -185,6 +252,13 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
         info!(target: "neo", path, "rpc server configuration emitted");
     }
 
+    if let Some(mode) = cli.execution_mode.as_deref() {
+        node_config.execution.mode = mode.to_string();
+    }
+    if cli.execution_serial {
+        node_config.execution.parallel_enabled = false;
+    }
+
     let system = initialize_neo_system(
         &node_config,
         &protocol_settings,
@@ -192,6 +266,55 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
         storage_path.clone(),
         state_service_settings.clone(),
     )?;
+
+    if let Some(handlers) = system.state_commit_handlers()
+        && !handlers.is_full_state()
+        && let Some(storage_dir) = storage_path.as_deref()
+    {
+        let history_dir = std::path::Path::new(storage_dir).join("history");
+        match neo_system::state_service::FlatHistoryStore::open(
+            &history_dir,
+            neo_system::state_service::StaticFileConfig::default(),
+            read_only_storage,
+        ) {
+            Ok(history) => {
+                handlers.set_flat_history(Some(Arc::new(history)));
+                info!(
+                    target: "neo",
+                    path = %history_dir.display(),
+                    read_only = read_only_storage,
+                    "flat history reverse-changeset store attached for PathTrie proofs"
+                );
+            }
+            Err(err) => {
+                warn!(
+                    target: "neo",
+                    path = %history_dir.display(),
+                    error = %err,
+                    "failed to open flat history store; historical proofs limited to RAM undo ring"
+                );
+            }
+        }
+    }
+
+    if cli.state_root_async
+        && !cli.state_root_sync
+        && let Some(settings) = state_service_settings.as_ref()
+    {
+        let async_cfg = neo_system::state_service::AsyncStateRootConfig {
+            full_state: settings.full_state,
+            ..Default::default()
+        };
+        system
+            .enable_async_state_root_pipeline(async_cfg)
+            .map_err(|e| anyhow::anyhow!(e.to_string()))
+            .context("failed to start async Stage-B MPT state-root pipeline")?;
+        info!(
+            target: "neo",
+            full_state = settings.full_state,
+            "async Stage-B MPT state-root pipeline enabled"
+        );
+    }
 
     // Every startup service task joins this registry so the node shuts them
     // down cooperatively; it has to exist before the first service starts.
@@ -223,6 +346,52 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
         maybe_enable_tokens_tracker(&node_config, &protocol_settings, &system)
             .context("failed to initialise TokensTracker")?;
 
+    maybe_enable_cold_segment_height_tracker(&system)
+        .context("failed to initialise cold segment height tracker")?;
+    let hardfork_sentinel = Arc::new(crate::hardfork_sentinel::HardforkSentinel::from_settings(
+        &protocol_settings,
+    ));
+    let _ = hardfork_sentinel.observe_height(system.context().ledger().current_height());
+    system
+        .register_committed_handler(hardfork_sentinel)
+        .map_err(|e| anyhow::anyhow!(e.to_string()))
+        .context("failed to register hardfork sentinel")?;
+
+    if !cli.exex_wasm_plugins.is_empty() {
+        #[cfg(feature = "exex-wasm")]
+        {
+            let mut mgr = neo_system::exex_wasm::WasmExExManager::new();
+            let cfg = neo_system::exex_wasm::WasmExExConfig::default();
+            for path in &cli.exex_wasm_plugins {
+                let host = neo_system::exex_wasm::WasmExExHost::from_file(path, cfg).with_context(
+                    || format!("failed to load WASM ExEx plugin '{}'", path.display()),
+                )?;
+                let name = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("wasm-exex")
+                    .to_string();
+                mgr.register(name, host);
+            }
+            let count = mgr.len();
+            system
+                .register_committed_handler(Arc::new(mgr))
+                .map_err(|e| anyhow::anyhow!(e.to_string()))
+                .context("failed to register WASM ExEx plugin manager")?;
+            info!(
+                target: "neo",
+                plugins = count,
+                "sandboxed WASM ExEx plugins registered"
+            );
+        }
+        #[cfg(not(feature = "exex-wasm"))]
+        {
+            anyhow::bail!(
+                "--exex-wasm-plugin requires rebuilding neo-node with `--features exex-wasm`"
+            );
+        }
+    }
+
     system
         .persist_genesis_if_absent()
         .map_err(|e| anyhow::anyhow!(e.to_string()))
@@ -230,6 +399,10 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
     if let Some(logs) = application_logs_service.as_ref() {
         logs.flush();
     }
+    let _ = crate::watermark_reconcile::log_startup_watermarks(
+        &system,
+        application_logs_service.as_deref(),
+    );
 
     if handle_post_genesis_maintenance(
         &cli,
@@ -241,6 +414,13 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
     {
         return Ok(());
     }
+
+    let rss_budget_bytes = crate::memory_guard::parse_rss_budget_bytes(
+        std::env::var(crate::memory_guard::RSS_BUDGET_MIB_ENV)
+            .ok()
+            .as_deref(),
+    );
+    crate::memory_guard::spawn_memory_pressure_monitor(&background_tasks, rss_budget_bytes);
 
     run_pre_p2p_bootstrap_syncs(
         &system,
@@ -255,11 +435,40 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
     let oracle_service = maybe_enable_oracle_service(&node_config, &protocol_settings, &system)
         .context("failed to initialise OracleService")?;
 
+    if let Some(path) = storage_path.as_deref()
+        && !backend_name
+            .as_deref()
+            .is_some_and(|b| b.eq_ignore_ascii_case("memory"))
+    {
+        let escrow_path = std::path::Path::new(path).join("deferred_relay.jsonl");
+        let deferred =
+            crate::deferred_relay::DeferredRelayService::open(&escrow_path, Arc::clone(&system))
+                .map_err(|e| anyhow::anyhow!(e.to_string()))
+                .context("failed to open DeferredRelay escrow journal")?;
+        system
+            .add_service::<crate::deferred_relay::DeferredRelayService, _>(Arc::clone(&deferred))
+            .map_err(|e| anyhow::anyhow!(e.to_string()))
+            .context("failed to register DeferredRelay service")?;
+        system
+            .register_committed_handler(Arc::clone(&deferred)
+                as Arc<dyn neo_system::i_event_handlers::CommittedHandler + Send + Sync>)
+            .map_err(|e| anyhow::anyhow!(e.to_string()))
+            .context("failed to register DeferredRelay committed handler")?;
+        info!(
+            target: "neo",
+            path = %escrow_path.display(),
+            escrowed = deferred.len(),
+            "DeferredRelay escrow service initialized"
+        );
+    }
+
     // After every bootstrap above: the snapshot is verified against the chain
     // the node starts with, and before the network can fill the pool.
     restore_mempool(&node_config, &system);
-    // Before the network can connect: a banned address stays banned.
+    // Before the network can connect: a banned address stays banned and prior
+    // subnet-diverse anchor peers seed outbound dials before public DNS seeds.
     restore_ban_list(&node_config, &system);
+    restore_anchors_into_system(&node_config, &system);
 
     let channels_config = build_channels_config(&node_config);
     system
@@ -268,6 +477,7 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
         .context("failed to start P2P subsystem")?;
 
     let rpc_server = start_rpc_server_if_enabled(
+        &background_tasks,
         &node_config,
         system.clone(),
         protocol_settings.network,
@@ -294,6 +504,17 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
 
     let health_state = Arc::new(RwLock::new(crate::health::HealthState::default()));
     start_health_endpoint_if_enabled(&background_tasks, &cli, &node_config, health_state.clone());
+    if let Some(raw_bind) = cli.state_sync_sidecar_bind.as_deref() {
+        let bind_addr: std::net::SocketAddr = raw_bind.parse().with_context(|| {
+            format!("invalid --state-sync-sidecar-bind address '{raw_bind}' (expected IP:PORT)")
+        })?;
+        crate::state_sync_sidecar::spawn_sidecar_server(
+            bind_addr,
+            system.store(),
+            &background_tasks,
+        )
+        .await?;
+    }
     spawn_metrics_pump(
         &background_tasks,
         system.clone(),
@@ -343,6 +564,8 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
         );
     }
 
+    super::signal::notify_systemd("READY=1");
+    super::signal::spawn_systemd_watchdog(&background_tasks);
     info!(target: "neo", "node running, press Ctrl+C to stop");
 
     wait_and_shutdown(ShutdownContext {
@@ -358,6 +581,27 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
         tee_runtime: tee_runtime.as_ref(),
     })
     .await
+}
+
+#[cfg(any(feature = "full", feature = "mdbx"))]
+fn open_read_only_store(path: &str) -> Result<Arc<dyn neo_storage::persistence::store::Store>> {
+    let cfg = StorageConfig {
+        path: path.into(),
+        read_only: true,
+        ..Default::default()
+    };
+    #[cfg(feature = "mdbx")]
+    {
+        let p = neo_storage::persistence::providers::mdbx::MdbxStoreProvider::new(
+            neo_storage::persistence::providers::mdbx::MdbxConfig::from_storage_config(cfg),
+        );
+        p.get_store("").map_err(anyhow::Error::msg)
+    }
+    #[cfg(not(feature = "mdbx"))]
+    {
+        let _ = cfg;
+        anyhow::bail!("persistent store at '{path}' requires a build with the 'mdbx' feature")
+    }
 }
 
 fn handle_early_cli_checks(
@@ -383,22 +627,420 @@ fn handle_early_cli_checks(
         return Ok(true);
     }
 
+    if let Some(raw_id) = &cli.decode_id {
+        let parsed = crate::input_format::parse_identifier(
+            raw_id,
+            ProtocolSettings::default().address_version,
+        )
+        .map_err(anyhow::Error::msg)?;
+        println!("big_endian_hex:      {}", parsed.to_big_endian_hex());
+        println!("little_endian_b64:   {}", parsed.to_little_endian_base64());
+        return Ok(true);
+    }
+
+    if let Some(role_name) = &cli.init_config {
+        let role = crate::init_config::InitRole::parse(role_name)?;
+        if let Some(out_path) = &cli.init_output {
+            crate::init_config::write_role_config(role, out_path)?;
+            println!(
+                "Wrote {role_name} node configuration to {}.",
+                out_path.display()
+            );
+        } else {
+            print!("{}", crate::init_config::render_role_config(role));
+        }
+        return Ok(true);
+    }
+
+    if cli.doctor {
+        let backend = backend_name.unwrap_or("memory");
+        let checks =
+            crate::doctor::run_local_diagnostics(storage_path.map(std::path::Path::new), backend);
+        print!("{}", crate::doctor::format_doctor_report(&checks));
+        if checks
+            .iter()
+            .any(|c| c.severity == crate::doctor::CheckSeverity::Fail)
+        {
+            anyhow::bail!("one or more doctor checks failed");
+        }
+        return Ok(true);
+    }
+
+    if let (Some(src), Some(dst)) = (&cli.migrate_engine_from, &cli.migrate_engine_to) {
+        anyhow::bail!(
+            "legacy RocksDB engine migration ({} -> {}) has been retired; MDBX + StaticFiles is the sole persistent storage backend",
+            src.display(),
+            dst.display()
+        );
+    }
+
+    #[cfg_attr(not(any(feature = "full", feature = "mdbx")), allow(unused_variables))]
+    if let Some(out_path) = &cli.dump_storage {
+        #[cfg(not(any(feature = "full", feature = "mdbx")))]
+        anyhow::bail!("--dump-storage requires a build with 'full' or 'mdbx' storage support");
+        #[cfg(any(feature = "full", feature = "mdbx"))]
+        {
+            let Some(path) = storage_path else {
+                anyhow::bail!(
+                    "--dump-storage requires a storage path (--storage or [storage.path])"
+                );
+            };
+            let format = crate::storage_dumper::DumpFormat::parse(&cli.dump_format)?;
+            let store = open_read_only_store(path)?;
+            let report = crate::storage_dumper::dump_storage(
+                store.as_ref(),
+                out_path,
+                crate::storage_dumper::DumpOptions {
+                    format: Some(format),
+                    contract_id: cli.dump_contract,
+                    limit: None,
+                },
+            )?;
+            println!(
+                "Dumped {} storage entries ({} raw bytes) to {}.",
+                report.entries_written,
+                report.raw_bytes,
+                out_path.display()
+            );
+            return Ok(true);
+        }
+    }
+
+    #[cfg_attr(not(any(feature = "full", feature = "mdbx")), allow(unused_variables))]
+    if let (Some(out_dir), Some(root_index), Some(root_raw)) = (
+        &cli.snapshot_export_dir,
+        cli.snapshot_root_index,
+        &cli.snapshot_root_hash,
+    ) {
+        #[cfg(not(any(feature = "full", feature = "mdbx")))]
+        anyhow::bail!("snapshot-export requires a build with 'full' or 'mdbx' storage support");
+        #[cfg(any(feature = "full", feature = "mdbx"))]
+        {
+            let Some(path) = storage_path else {
+                anyhow::bail!(
+                    "snapshot-export requires a storage path (--storage or [storage.path])"
+                );
+            };
+            let root_hash: neo_primitives::UInt256 = root_raw
+                .trim()
+                .parse()
+                .map_err(|_| anyhow::anyhow!("invalid --root hash '{root_raw}'"))?;
+            let store = open_read_only_store(path)?;
+            let (manifest, digest) = crate::snapshot_bundle::export_snapshot_bundle(
+                &store,
+                out_dir,
+                cli.snapshot_network_magic,
+                root_index,
+                root_hash,
+                cli.snap_sync_chunk_size,
+            )?;
+            println!(
+                "Exported snapshot bundle at height {root_index} ({} entries, {} chunk(s), digest={digest}) to {}.",
+                manifest.total_entries,
+                manifest.chunks.len(),
+                out_dir.display(),
+            );
+            return Ok(true);
+        }
+    }
+
+    #[cfg_attr(not(any(feature = "full", feature = "mdbx")), allow(unused_variables))]
+    if let (Some(in_dir), Some(root_index), Some(root_raw)) = (
+        &cli.snapshot_import_dir,
+        cli.snapshot_root_index,
+        &cli.snapshot_root_hash,
+    ) {
+        #[cfg(not(any(feature = "full", feature = "mdbx")))]
+        anyhow::bail!("snapshot-import requires a build with 'full' or 'mdbx' storage support");
+        #[cfg(any(feature = "full", feature = "mdbx"))]
+        {
+            if read_only_storage {
+                anyhow::bail!(
+                    "snapshot-import requires writable storage (remove --storage-read-only)"
+                );
+            }
+            let Some(path) = storage_path else {
+                anyhow::bail!(
+                    "snapshot-import requires a storage path (--storage or [storage.path])"
+                );
+            };
+            let trusted_root: neo_primitives::UInt256 = root_raw
+                .trim()
+                .parse()
+                .map_err(|_| anyhow::anyhow!("invalid --root hash '{root_raw}'"))?;
+            let backend = backend_name.unwrap_or("mdbx");
+            let storage_cfg = neo_storage::persistence::storage::StorageConfig {
+                path: std::path::PathBuf::from(path),
+                read_only: false,
+                ..Default::default()
+            };
+            let provider = select_store_provider_with_profile(Some(backend), storage_cfg, true)?
+                .with_context(|| {
+                    format!("snapshot-import requires a persistent backend (got '{backend}')")
+                })?;
+            let store = provider
+                .get_store(path)
+                .map_err(|e| anyhow::anyhow!(e.to_string()))
+                .with_context(|| format!("failed to open store '{path}' for snapshot-import"))?;
+            let stats = crate::snapshot_bundle::import_snapshot_bundle(
+                &store,
+                in_dir,
+                cli.snapshot_network_magic,
+                root_index,
+                trusted_root,
+            )?;
+            store
+                .try_flush_durable()
+                .map_err(|e| anyhow::anyhow!(e.to_string()))
+                .context("failed to durably flush store after snapshot-import")?;
+            println!(
+                "Imported snapshot bundle at height {root_index} ({} entries, {} chunk(s), digest={}).",
+                stats.entries_applied, stats.chunks_applied, stats.manifest_digest,
+            );
+            return Ok(true);
+        }
+    }
+
+    #[cfg_attr(
+        not(all(feature = "neofs-sync", any(feature = "full", feature = "mdbx"))),
+        allow(unused_variables)
+    )]
+    if let (Some(container_id), Some(root_index), Some(root_raw)) = (
+        &cli.neofs_snap_container,
+        cli.snapshot_root_index,
+        &cli.snapshot_root_hash,
+    ) {
+        #[cfg(not(all(feature = "neofs-sync", any(feature = "full", feature = "mdbx"))))]
+        anyhow::bail!(
+            "neofs-snap-sync requires a build with 'neofs-sync' and ('full' or 'mdbx') features"
+        );
+        #[cfg(all(feature = "neofs-sync", any(feature = "full", feature = "mdbx")))]
+        {
+            if read_only_storage {
+                anyhow::bail!(
+                    "neofs-snap-sync requires writable storage (remove --storage-read-only)"
+                );
+            }
+            let Some(path) = storage_path else {
+                anyhow::bail!(
+                    "neofs-snap-sync requires a storage path (--storage or [storage.path])"
+                );
+            };
+            let trusted_root: neo_primitives::UInt256 = root_raw
+                .trim()
+                .parse()
+                .map_err(|_| anyhow::anyhow!("invalid --root hash '{root_raw}'"))?;
+            let backend = backend_name.unwrap_or("mdbx");
+            let storage_cfg = neo_storage::persistence::storage::StorageConfig {
+                path: std::path::PathBuf::from(path),
+                read_only: false,
+                ..Default::default()
+            };
+            let provider = select_store_provider_with_profile(Some(backend), storage_cfg, true)?
+                .with_context(|| {
+                    format!("neofs-snap-sync requires a persistent backend (got '{backend}')")
+                })?;
+            let store = provider
+                .get_store(path)
+                .map_err(|e| anyhow::anyhow!(e.to_string()))
+                .with_context(|| format!("failed to open store '{path}' for neofs-snap-sync"))?;
+            let section = crate::config::NeoFsSyncSection {
+                enabled: true,
+                addresses: cli.neofs_snap_addresses.clone(),
+                container_id: container_id.clone(),
+                workers: cli.neofs_snap_workers,
+                ..Default::default()
+            };
+            let network = cli.snapshot_network_magic;
+            let (entries, chunks, digest) =
+                neo_rpc_server::block_on_send(crate::neofs_sync::run_neofs_state_snapshot_sync(
+                    &store,
+                    &section,
+                    network,
+                    root_index,
+                    trusted_root,
+                ))
+                .map_err(|e| anyhow::anyhow!("neofs-snap-sync runtime failed: {e}"))??;
+            println!(
+                "NeoFS snap-synced height {root_index} ({entries} entries, {chunks} chunk(s), digest={digest})."
+            );
+            return Ok(true);
+        }
+    }
+
+    #[cfg_attr(not(any(feature = "full", feature = "mdbx")), allow(unused_variables))]
+    if let (Some(peer_raw), Some(root_raw)) = (&cli.snap_sync_peer, &cli.snap_sync_root) {
+        #[cfg(not(any(feature = "full", feature = "mdbx")))]
+        anyhow::bail!("snap-sync requires a build with 'full' or 'mdbx' storage support");
+        #[cfg(any(feature = "full", feature = "mdbx"))]
+        {
+            if read_only_storage {
+                anyhow::bail!("snap-sync requires writable storage (remove --storage-read-only)");
+            }
+            let Some(path) = storage_path else {
+                anyhow::bail!("snap-sync requires a storage path (--storage or [storage.path])");
+            };
+            let peer_addr: std::net::SocketAddr = peer_raw.parse().with_context(|| {
+                format!("invalid --peer address '{peer_raw}' (expected IP:PORT)")
+            })?;
+            let trusted_root: neo_primitives::UInt256 = root_raw
+                .trim()
+                .parse()
+                .map_err(|_| anyhow::anyhow!("invalid --root hash '{root_raw}'"))?;
+            let backend = backend_name.unwrap_or("mdbx");
+            let storage_cfg = neo_storage::persistence::storage::StorageConfig {
+                path: std::path::PathBuf::from(path),
+                read_only: false,
+                ..Default::default()
+            };
+            let provider = select_store_provider_with_profile(Some(backend), storage_cfg, true)?
+                .with_context(|| {
+                    format!("snap-sync requires a persistent backend (got '{backend}')")
+                })?;
+            let store = provider
+                .get_store(path)
+                .map_err(|e| anyhow::anyhow!(e.to_string()))
+                .with_context(|| format!("failed to open store '{path}' for snap-sync"))?;
+            let stats = crate::state_sync_sidecar::sync_from_peer(
+                peer_addr,
+                &store,
+                trusted_root,
+                cli.snap_sync_chunk_size,
+                crate::state_sync_sidecar::DEFAULT_MAX_SNAP_CHUNKS,
+                crate::state_sync_sidecar::SIDECAR_IO_TIMEOUT,
+            )?;
+            store
+                .try_flush_durable()
+                .map_err(|e| anyhow::anyhow!(e.to_string()))
+                .context("failed to durably flush store after snap-sync")?;
+            println!(
+                "Snap-synced {} entries across {} authenticated chunk(s) at root {}.",
+                stats.entries_applied, stats.chunks_applied, trusted_root,
+            );
+            return Ok(true);
+        }
+    }
+
+    if cli.rebuild_mpt {
+        #[cfg(not(any(feature = "full", feature = "mdbx")))]
+        anyhow::bail!("rebuild-mpt requires a build with 'full' or 'mdbx' storage support");
+        #[cfg(any(feature = "full", feature = "mdbx"))]
+        {
+            if read_only_storage {
+                anyhow::bail!("rebuild-mpt requires writable storage (remove --storage-read-only)");
+            }
+            let Some(path) = storage_path else {
+                anyhow::bail!("rebuild-mpt requires a storage path (--storage or [storage.path])");
+            };
+            let backend = backend_name.unwrap_or("mdbx");
+            let storage_cfg = neo_storage::persistence::storage::StorageConfig {
+                path: std::path::PathBuf::from(path),
+                read_only: false,
+                ..Default::default()
+            };
+            let provider = select_store_provider_with_profile(Some(backend), storage_cfg, true)?
+                .with_context(|| {
+                    format!("rebuild-mpt requires a persistent backend (got '{backend}')")
+                })?;
+            let store = provider
+                .get_store(path)
+                .map_err(|e| anyhow::anyhow!(e.to_string()))
+                .with_context(|| format!("failed to open store '{path}' for rebuild-mpt"))?;
+            let (root, stats) =
+                rebuild_mpt_for_store(&store, cli.rebuild_mpt_height, cli.rebuild_mpt_full_state)?;
+            store
+                .try_flush_durable()
+                .map_err(|e| anyhow::anyhow!(e.to_string()))
+                .context("failed to durably flush store after rebuild-mpt")?;
+            println!(
+                "Rebuilt {} MPT at height {}: root={} leaves={} nodes={}",
+                if cli.rebuild_mpt_full_state {
+                    "full-state"
+                } else {
+                    "pruned-path"
+                },
+                root.index,
+                root.root_hash,
+                stats.leaf_count,
+                stats.nodes_written,
+            );
+            return Ok(true);
+        }
+    }
+
+    if let Some(keep_from_height) = cli.prune_history_keep_from {
+        #[cfg(not(feature = "mdbx"))]
+        {
+            let _ = keep_from_height;
+            anyhow::bail!("prune-history requires a build with the 'mdbx' feature");
+        }
+        #[cfg(feature = "mdbx")]
+        {
+            if read_only_storage {
+                anyhow::bail!(
+                    "prune-history requires writable storage (remove --storage-read-only)"
+                );
+            }
+            let Some(path) = storage_path else {
+                anyhow::bail!(
+                    "prune-history requires a storage path (--storage or [storage.path])"
+                );
+            };
+            let (removed, reclaimed, hist_removed, hist_reclaimed) =
+                prune_storage_history(path, keep_from_height)?;
+            println!(
+                "Pruned {removed} sealed cold segment(s) ({reclaimed} bytes) and {hist_removed} flat-history segment(s) ({hist_reclaimed} bytes) strictly below height {keep_from_height}."
+            );
+            return Ok(true);
+        }
+    }
+
+    #[cfg_attr(not(any(feature = "full", feature = "mdbx")), allow(unused_variables))]
+    if let (Some(out_path), Some(range_str)) = (&cli.export_acc, &cli.export_range) {
+        #[cfg(not(any(feature = "full", feature = "mdbx")))]
+        anyhow::bail!("--export-acc requires a build with 'full' or 'mdbx' storage support");
+        #[cfg(any(feature = "full", feature = "mdbx"))]
+        {
+            let Some(path) = storage_path else {
+                anyhow::bail!("--export-acc requires a storage path (--storage or [storage.path])");
+            };
+            let (start_s, end_s) = range_str.split_once("..=").ok_or_else(|| {
+                anyhow::anyhow!("invalid --export-range '{range_str}'; expected START..=END")
+            })?;
+            let start: u32 = start_s.trim().parse().context("invalid start height")?;
+            let end: u32 = end_s.trim().parse().context("invalid end height")?;
+            let store = open_read_only_store(path)?;
+            let report = crate::export_acc::export_acc_range(store.as_ref(), start, end, out_path)?;
+            println!(
+                "Exported {} blocks ({}..={}) ({} bytes) to {}.",
+                report.block_count,
+                report.start_height,
+                end,
+                report.bytes_written,
+                out_path.display()
+            );
+            return Ok(true);
+        }
+    }
+
     // The report opens the store read-only and starts no node. Nothing below
     // may run first: a start writes to a store (network markers, the genesis
     // block, repairs) before anything is read, and a report must change nothing.
     if cli.db_stat {
-        #[cfg(not(feature = "full"))]
-        anyhow::bail!("--db-stat needs a build with the RocksDB provider ('full' feature)");
+        #[cfg(not(any(feature = "full", feature = "mdbx")))]
+        anyhow::bail!(
+            "--db-stat needs a build with a persistent store provider ('full' or 'mdbx' feature)"
+        );
 
-        #[cfg(feature = "full")]
+        #[cfg(any(feature = "full", feature = "mdbx"))]
         {
             let backend = backend_name.unwrap_or("memory");
             let Some(path) = storage_path else {
                 anyhow::bail!("--db-stat requires a storage path (--storage or [storage.path])");
             };
-            if !backend.eq_ignore_ascii_case("rocksdb") {
+            if backend.eq_ignore_ascii_case("memory") {
                 anyhow::bail!(
-                    "--db-stat requires the rocksdb storage backend (configured '{backend}')"
+                    "--db-stat requires a persistent storage backend (mdbx; configured '{backend}')"
                 );
             }
             let report = crate::store_stat::measure_read_only(path).map_err(anyhow::Error::msg)?;
@@ -446,8 +1088,8 @@ fn resolve_bootstrap_sync_modes(
         (cli.fast_sync || node_config.fast_sync.enabled) && cli.import_acc.is_none();
     if fast_sync_requested {
         let backend = backend_name.unwrap_or("memory");
-        if !backend.eq_ignore_ascii_case("rocksdb") {
-            bail!("fast sync requires the rocksdb storage backend (configured '{backend}')");
+        if backend.eq_ignore_ascii_case("memory") {
+            bail!("fast sync requires a persistent storage backend (mdbx; configured '{backend}')");
         }
         if storage_path.is_none() {
             bail!("fast sync requires a storage path (--storage or [storage.path])");
@@ -461,8 +1103,10 @@ fn resolve_bootstrap_sync_modes(
         (cli.neofs_sync || node_config.neofs_sync.enabled) && cli.import_acc.is_none();
     if neofs_sync_requested {
         let backend = backend_name.unwrap_or("memory");
-        if !backend.eq_ignore_ascii_case("rocksdb") {
-            bail!("NeoFS sync requires the rocksdb storage backend (configured '{backend}')");
+        if backend.eq_ignore_ascii_case("memory") {
+            bail!(
+                "NeoFS sync requires a persistent storage backend (mdbx; configured '{backend}')"
+            );
         }
         if storage_path.is_none() {
             bail!("NeoFS sync requires a storage path (--storage or [storage.path])");
@@ -500,6 +1144,12 @@ fn prepare_storage_provider(
                 .with_context(|| format!("failed to create storage directory {path}"))?;
         }
         check_storage_network(path, protocol_settings.network, read_only_storage)?;
+        let backend_label = backend_name.unwrap_or("unknown");
+        crate::schema_version::check_or_write_schema_metadata(
+            std::path::Path::new(path),
+            backend_label,
+            read_only_storage,
+        )?;
     }
     if store_provider.is_some() && storage_path.is_none() {
         let backend = backend_name.unwrap_or("unknown");
@@ -560,9 +1210,9 @@ fn initialize_neo_system(
     // Observation-only profiling: it feeds the MPT and native hook telemetry
     // families and never changes an execution or consensus result.
     system.set_execution_profiling(node_config.execution.profiling);
-    // Speculative parallel execution only reorders the work; the commit order and
-    // every result stay identical to the serial loop. Off unless configured.
-    system.set_parallel_execution(node_config.execution.parallel_enabled);
+    // Unified DAG-partitioned Block-STM scheduler: commit order and every
+    // result stay bit-identical to the canonical serial loop. Off unless configured.
+    system.set_block_stm_execution(node_config.execution.parallel_enabled);
     info!(
         target: "neo",
         execution_mode = execution_mode.as_str(),
@@ -575,9 +1225,94 @@ fn initialize_neo_system(
 
     validate_contract_management_integrity(&system)
         .context("contract management storage integrity check failed")?;
+    check_onchain_hardfork_sentinel(&system)?;
 
     apply_mempool_policy(node_config, &system);
     Ok(system)
+}
+
+fn decode_signed_le_u32(bytes: &[u8]) -> Option<u32> {
+    if bytes.is_empty() {
+        return Some(0);
+    }
+    // Neo signed little-endian integers: negative if MSB of last byte is set.
+    if bytes.last().is_some_and(|b| b & 0x80 != 0) {
+        return None;
+    }
+    // Trim redundant positive sign-extension zero bytes.
+    let mut end = bytes.len();
+    while end > 0 && bytes[end - 1] == 0 {
+        end -= 1;
+    }
+    if end > 4 {
+        return None;
+    }
+    let mut buf = [0u8; 4];
+    buf[..end].copy_from_slice(&bytes[..end]);
+    Some(u32::from_le_bytes(buf))
+}
+
+fn check_onchain_hardfork_sentinel(system: &NeoSystem) -> Result<()> {
+    use neo_execution::PolicyContract;
+    use neo_protocol::HardforkManager;
+    use neo_storage::persistence::SeekDirection;
+    use neo_storage::types::StorageKey;
+
+    let supported = HardforkManager::all()
+        .iter()
+        .map(|hf| hf.raw_name().to_string());
+    let mut sentinel = crate::sentinel::HardforkSentinel::new(supported);
+    let prefix = StorageKey::create(PolicyContract::ID, PolicyContract::PREFIX_HARDFORK);
+    let store = system.store();
+    for (key, item) in store.find(Some(&prefix), SeekDirection::Forward) {
+        let suffix = key.suffix();
+        if suffix.first().copied() != Some(PolicyContract::PREFIX_HARDFORK) || suffix.len() < 2 {
+            continue;
+        }
+        let name = String::from_utf8_lossy(&suffix[1..]).into_owned();
+        if let Some(height) = decode_signed_le_u32(item.value_bytes().as_ref()) {
+            sentinel.observe_scheduled(name, height);
+        }
+    }
+    match sentinel.evaluate(system.current_block_index()) {
+        crate::sentinel::SentinelStatus::Clear => Ok(()),
+        crate::sentinel::SentinelStatus::UpcomingSupported {
+            name,
+            activation_height,
+            blocks_remaining,
+        } => {
+            info!(
+                target: "neo",
+                hardfork = %name,
+                activation_height,
+                blocks_remaining,
+                "upcoming supported hardfork scheduled on-chain"
+            );
+            Ok(())
+        }
+        crate::sentinel::SentinelStatus::UnsupportedCountdown {
+            name,
+            activation_height,
+            blocks_remaining,
+        } => {
+            warn!(
+                target: "neo",
+                hardfork = %name,
+                activation_height,
+                blocks_remaining,
+                "UNSUPPORTED hardfork scheduled on-chain; upgrade node binary before activation"
+            );
+            Ok(())
+        }
+        crate::sentinel::SentinelStatus::UnsupportedReachedPause {
+            name,
+            activation_height,
+        } => {
+            bail!(
+                "refusing to run past unsupported on-chain hardfork '{name}' (activation height {activation_height})"
+            );
+        }
+    }
 }
 
 async fn handle_post_genesis_maintenance(
@@ -701,4 +1436,381 @@ async fn run_pre_p2p_bootstrap_syncs(
     }
 
     Ok(())
+}
+
+/// Verifies the SHA-256 hash chain of a bounded JSONL audit log file.
+#[cfg(any(feature = "full", feature = "mdbx", test))]
+fn rebuild_mpt_for_store(
+    store: &Arc<dyn neo_storage::persistence::Store>,
+    explicit_height: Option<u32>,
+    full_state: bool,
+) -> Result<(
+    neo_system::state_service::StateRoot,
+    neo_cryptography::mpt_trie::BottomUpBuildStats,
+)> {
+    let tip_height = match explicit_height {
+        Some(h) => h,
+        None => {
+            let cache = neo_storage::persistence::StoreCache::new_from_snapshot(store.snapshot());
+            neo_execution::LedgerContract::new()
+                .current_index(cache.data_cache())
+                .map_err(|e| anyhow::anyhow!(e.to_string()))
+                .context("failed to read LedgerContract current index for rebuild-mpt")?
+        }
+    };
+    neo_system::state_service::snap_sync::rebuild_mpt_from_plain_state(
+        store, tip_height, full_state,
+    )
+    .map_err(|e| anyhow::anyhow!(e.to_string()))
+    .with_context(|| format!("failed to rebuild MPT at height {tip_height}"))
+}
+
+fn verify_audit_log_file(path: &std::path::Path) -> Result<usize> {
+    const MAX_AUDIT_FILE_BYTES: u64 = 64 * 1024 * 1024;
+    let meta = std::fs::metadata(path)
+        .with_context(|| format!("cannot read audit log metadata at {}", path.display()))?;
+    if meta.len() > MAX_AUDIT_FILE_BYTES {
+        bail!(
+            "audit log '{}' exceeds {} bytes safety cap",
+            path.display(),
+            MAX_AUDIT_FILE_BYTES
+        );
+    }
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("cannot read audit log at {}", path.display()))?;
+    let mut events = Vec::new();
+    for (idx, line) in text.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let event: neo_node::probe::ai_agent::AuditEvent = serde_json::from_str(trimmed)
+            .with_context(|| {
+                format!(
+                    "invalid JSON audit event at line {} in {}",
+                    idx + 1,
+                    path.display()
+                )
+            })?;
+        events.push(event);
+    }
+    neo_node::probe::ai_agent::verify_audit_chain(&events)
+        .map_err(|e| anyhow::anyhow!("audit hash-chain verification failed: {e}"))?;
+    Ok(events.len())
+}
+
+const WALLET_INFO_ACCOUNT_LIMIT: usize = 50;
+
+fn resolve_offline_wallet_password(
+    password_file: Option<&std::path::Path>,
+) -> Result<zeroize::Zeroizing<String>> {
+    if let Some(path) = password_file {
+        return super::services::read_labeled_secret_file(path, "wallet password file")
+            .map(zeroize::Zeroizing::new);
+    }
+    if let Some(cred_dir) = std::env::var_os("CREDENTIALS_DIRECTORY") {
+        let cred_path = std::path::PathBuf::from(cred_dir).join("neo_wallet_password");
+        if cred_path.is_file() {
+            return super::services::read_labeled_secret_file(&cred_path, "wallet password file")
+                .map(zeroize::Zeroizing::new);
+        }
+    }
+    if let Ok(pw) = std::env::var("NEO_WALLET_PASSWORD")
+        && !pw.is_empty()
+    {
+        return Ok(zeroize::Zeroizing::new(pw));
+    }
+    bail!(
+        "wallet password required (--password-file, $CREDENTIALS_DIRECTORY/neo_wallet_password, or NEO_WALLET_PASSWORD)"
+    )
+}
+
+fn inspect_wallet_offline(
+    wallet_path: &std::path::Path,
+    password: &str,
+    settings: Arc<ProtocolSettings>,
+) -> Result<String> {
+    if !wallet_path.exists() {
+        bail!("wallet file not found: {}", wallet_path.display());
+    }
+    let backend = if wallet_path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("db3"))
+    {
+        "sqlite-db3"
+    } else {
+        "nep6-json"
+    };
+    let wallet = super::services::open_wallet_by_extension(wallet_path, password, settings)?;
+    let (accounts, total) = wallet.get_accounts_bounded(WALLET_INFO_ACCOUNT_LIMIT);
+    let mut out = format!(
+        "Wallet: {}\nBackend: {backend}\nPath: {}\nVersion: {}\nAccounts: {total}\n",
+        wallet.name(),
+        wallet_path.display(),
+        wallet.version(),
+    );
+    for account in &accounts {
+        let label = account.label().unwrap_or("-");
+        out.push_str(&format!(
+            "  - {}  default={}  locked={}  has_key={}  label={label}\n",
+            account.address(),
+            account.is_default(),
+            account.is_locked(),
+            account.has_key(),
+        ));
+    }
+    if total > accounts.len() {
+        out.push_str(&format!(
+            "  ... ({} more account(s) omitted; showing first {})\n",
+            total - accounts.len(),
+            accounts.len()
+        ));
+    }
+    Ok(out)
+}
+
+#[cfg(feature = "mdbx")]
+pub(crate) fn prune_storage_history(
+    path: &str,
+    keep_from_height: u32,
+) -> Result<(usize, u64, usize, u64)> {
+    prune_storage_history_with_static_cfg(
+        path,
+        keep_from_height,
+        neo_system::state_service::StaticFileConfig::default(),
+    )
+}
+
+#[cfg(feature = "mdbx")]
+fn prune_storage_history_with_static_cfg(
+    path: &str,
+    keep_from_height: u32,
+    static_cfg: neo_system::state_service::StaticFileConfig,
+) -> Result<(usize, u64, usize, u64)> {
+    let storage_cfg = neo_storage::persistence::storage::StorageConfig {
+        path: std::path::PathBuf::from(path),
+        read_only: false,
+        ..Default::default()
+    };
+    let mdbx_cfg =
+        neo_storage::persistence::providers::mdbx::MdbxConfig::from_storage_config(storage_cfg)
+            .with_tiering(
+                neo_storage::persistence::providers::mdbx::TieringPolicy::ColdLedgerOnly {
+                    cold_ledger_min_bytes: 512,
+                },
+            );
+    let store = neo_storage::persistence::providers::mdbx::MdbxStore::open(&mdbx_cfg)
+        .map_err(|e| anyhow::anyhow!(e.to_string()))
+        .with_context(|| format!("failed to open MDBX store '{path}' for prune-history"))?;
+    let (removed, reclaimed) = store
+        .prune_cold_ledger_segments_before_height(keep_from_height)
+        .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+    let history_dir = std::path::Path::new(path).join("history");
+    let (hist_removed, hist_reclaimed) = if history_dir.exists() {
+        let history =
+            neo_system::state_service::FlatHistoryStore::open(&history_dir, static_cfg, false)
+                .map_err(|e| anyhow::anyhow!(e.to_string()))
+                .with_context(|| {
+                    format!(
+                        "failed to open flat history store '{}' for prune-history",
+                        history_dir.display()
+                    )
+                })?;
+        history
+            .prune_before_height(keep_from_height)
+            .map_err(|e| anyhow::anyhow!(e.to_string()))?
+    } else {
+        (0, 0)
+    };
+    Ok((removed, reclaimed, hist_removed, hist_reclaimed))
+}
+
+#[cfg(test)]
+mod sentinel_decode_tests {
+    use super::{decode_signed_le_u32, inspect_wallet_offline, verify_audit_log_file};
+
+    #[cfg(feature = "sqlite-wallet")]
+    #[test]
+    fn inspect_wallet_offline_reports_metadata_without_secrets() {
+        use neo_wallets::Wallet as _;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("inspect.db3");
+        let db_str = db_path.to_str().expect("utf8");
+        let settings = std::sync::Arc::new(neo_protocol::ProtocolSettings::testnet());
+        let created = neo_wallets::SqliteWallet::create(
+            db_str,
+            "hunter2-pw",
+            std::sync::Arc::clone(&settings),
+            neo_wallets::ScryptParameters { n: 2, r: 1, p: 1 },
+        )
+        .expect("create");
+        let addr = created
+            .create_account(&[0x42u8; 32])
+            .expect("acc")
+            .address();
+        drop(created);
+
+        let report = inspect_wallet_offline(&db_path, "hunter2-pw", settings).expect("inspect");
+        assert!(report.contains("Backend: sqlite-db3"));
+        assert!(report.contains("Accounts: 1"));
+        assert!(report.contains(&addr));
+        assert!(!report.contains("hunter2-pw"));
+        assert!(
+            inspect_wallet_offline(
+                &dir.path().join("missing.db3"),
+                "hunter2-pw",
+                std::sync::Arc::new(neo_protocol::ProtocolSettings::testnet()),
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn verify_audit_log_file_accepts_valid_chain_and_rejects_tamper() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("audit.jsonl");
+        let log = neo_node::probe::ai_agent::FileAuditLog::open(&path).expect("open audit log");
+        let _ = log; // Empty/new file has zero events and passes hash-chain check.
+        assert_eq!(verify_audit_log_file(&path).expect("verify empty"), 0);
+
+        std::fs::write(&path, "{\"schema_version\":99}\n").expect("tamper");
+        assert!(verify_audit_log_file(&path).is_err());
+    }
+
+    #[test]
+    fn rebuild_mpt_for_store_builds_path_and_full_state_roots() {
+        let make_store = || {
+            let store: std::sync::Arc<dyn neo_storage::persistence::Store> = std::sync::Arc::new(
+                neo_storage::persistence::providers::memory_store::MemoryStore::new(),
+            );
+            let mut cache =
+                neo_storage::persistence::StoreCache::new_from_store(store.clone(), false);
+            let key = neo_storage::StorageKey::create(1, 0x01);
+            cache
+                .data_cache()
+                .try_add(key, neo_storage::StorageItem::from_bytes(b"hello".to_vec()))
+                .expect("stage entry");
+            cache.try_commit().expect("commit");
+            store
+        };
+
+        let pruned_store = make_store();
+        let (root_pruned, stats_pruned) =
+            super::rebuild_mpt_for_store(&pruned_store, Some(7), false).expect("rebuild pruned");
+        assert_eq!(root_pruned.index, 7);
+        assert_eq!(stats_pruned.leaf_count, 1);
+        assert!(stats_pruned.nodes_written >= 1);
+
+        let full_store = make_store();
+        let (root_full, stats_full) =
+            super::rebuild_mpt_for_store(&full_store, Some(7), true).expect("rebuild full");
+        assert_eq!(root_full.index, 7);
+        assert_eq!(root_full.root_hash, root_pruned.root_hash);
+        assert_eq!(stats_full.leaf_count, 1);
+    }
+
+    #[cfg(feature = "mdbx")]
+    #[test]
+    fn prune_storage_history_reclaims_cold_and_flat_history_segments() {
+        use neo_storage::persistence::WriteStore;
+        use neo_storage::persistence::providers::mdbx::{MdbxConfig, MdbxStore, TieringPolicy};
+        use neo_storage::persistence::storage::StorageConfig;
+        use neo_system::state_service::{FlatHistoryRecord, FlatHistoryStore, StaticFileConfig};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path_str = dir.path().to_str().expect("utf8 path");
+        let static_cfg = StaticFileConfig {
+            segment_max_bytes: 200,
+            verify_checksums_on_read: true,
+        };
+
+        // 1. Seed a ColdLedgerOnly MDBX store with sealed cold ledger segments.
+        let mut mdbx_cfg = MdbxConfig::from_storage_config(StorageConfig {
+            path: dir.path().to_path_buf(),
+            read_only: false,
+            ..Default::default()
+        });
+        mdbx_cfg.tiering = TieringPolicy::ColdLedgerOnly {
+            cold_ledger_min_bytes: 64,
+        };
+        mdbx_cfg.static_file = static_cfg;
+        {
+            let mut store = MdbxStore::open(&mdbx_cfg).expect("open mdbx");
+            // LedgerContract id = -4 (LE bytes), Prefix_Block = 0x05, 32-byte hash (37 bytes total).
+            let id_le = (-4i32).to_le_bytes();
+            let ledger_prefix = [id_le[0], id_le[1], id_le[2], id_le[3], 0x05];
+            for h in 0..8u32 {
+                let mut key = ledger_prefix.to_vec();
+                key.extend_from_slice(&[h as u8; 32]);
+                let val = vec![h as u8; 160];
+                store.put_sync(key, val).expect("put cold block");
+                let (_, seg_id) = store.cold_segment_watermark();
+                store
+                    .record_cold_segment_max_height(seg_id, h)
+                    .expect("record cold seg height");
+            }
+            let (_, final_seg) = store.cold_segment_watermark();
+            assert!(
+                final_seg >= 2,
+                "expected multiple cold segments, got {final_seg}"
+            );
+        }
+
+        // 2. Seed <storage>/history FlatHistoryStore with sealed segments.
+        let history_dir = dir.path().join("history");
+        {
+            let history =
+                FlatHistoryStore::open(&history_dir, static_cfg, false).expect("open history");
+            for h in 0..8u32 {
+                let rec = FlatHistoryRecord {
+                    height: h,
+                    prev_root: [h as u8; 32],
+                    new_root: [(h + 1) as u8; 32],
+                    reverse_changes: vec![(vec![0x10, h as u8], Some(vec![h as u8; 64]))],
+                };
+                history.append_block(&rec, true).expect("append history");
+            }
+        }
+
+        // 3. Prune strictly below height 5 via the real startup helper.
+        let (cold_removed, cold_reclaimed, hist_removed, hist_reclaimed) =
+            super::prune_storage_history_with_static_cfg(path_str, 5, static_cfg)
+                .expect("prune_storage_history");
+        assert!(cold_removed > 0, "expected cold ledger segment(s) pruned");
+        assert!(cold_reclaimed > 0);
+        assert!(hist_removed > 0, "expected flat-history segment(s) pruned");
+        assert!(hist_reclaimed > 0);
+
+        // 4. Verify pruned height 0 is gone while newer history 5..=7 stays readable.
+        let reopened_history =
+            FlatHistoryStore::open(&history_dir, static_cfg, true).expect("reopen history ro");
+        assert!(reopened_history.read_block(0).expect("read h0").is_none());
+        for h in 5..=7u32 {
+            let rec = reopened_history
+                .read_block(h)
+                .expect("read kept")
+                .expect("record present");
+            assert_eq!(rec.height, h);
+        }
+    }
+
+    #[test]
+    fn decodes_neo_signed_le_u32_boundaries() {
+        assert_eq!(decode_signed_le_u32(&[]), Some(0));
+        assert_eq!(decode_signed_le_u32(&[0]), Some(0));
+        assert_eq!(decode_signed_le_u32(&[127]), Some(127));
+        assert_eq!(decode_signed_le_u32(&[0x80, 0x00]), Some(128));
+        assert_eq!(
+            decode_signed_le_u32(&15_990_000u32.to_le_bytes()),
+            Some(15_990_000)
+        );
+        assert_eq!(
+            decode_signed_le_u32(&[0xFF, 0xFF, 0xFF, 0xFF, 0x00]),
+            Some(u32::MAX)
+        );
+        assert_eq!(decode_signed_le_u32(&[0xFF]), None);
+        assert_eq!(decode_signed_le_u32(&[0x00, 0x00, 0x00, 0x00, 0x01]), None);
+    }
 }

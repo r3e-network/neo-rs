@@ -9,8 +9,8 @@
 
 use neo_primitives::{UInt160, UInt256, WitnessScope};
 use neo_protocol::builders::TransactionBuilder;
-use neo_protocol::execution::{Block, BlockHeader};
 use neo_protocol::payloads::transaction::Transaction;
+use neo_protocol::payloads::{Block, Header, Witness};
 use std::time::{Duration, Instant};
 use tokio::task::JoinSet;
 use tracing::info;
@@ -73,7 +73,7 @@ fn create_test_transaction(index: u64) -> Transaction {
 
 /// Create a block with specified number of transactions
 fn create_test_block(index: u32, tx_count: usize) -> Block {
-    let header = BlockHeader::new(
+    let header = Header::from_parts(
         0,
         UInt256::zero(),
         UInt256::zero(),
@@ -82,7 +82,8 @@ fn create_test_block(index: u32, tx_count: usize) -> Block {
         index,
         0,
         UInt160::zero(),
-        vec![],
+        Witness::empty(),
+        None,
     );
 
     let mut transactions = Vec::with_capacity(tx_count);
@@ -90,7 +91,7 @@ fn create_test_block(index: u32, tx_count: usize) -> Block {
         transactions.push(create_test_transaction((index as u64) * 1000 + i as u64));
     }
 
-    Block::new(header, transactions)
+    Block::from_parts(header, transactions)
 }
 
 /// Test 1: Maximum throughput - find sustainable load ceiling

@@ -1,9 +1,9 @@
 # MainNet deployment stack: the node, Prometheus and Grafana.
 #
 #   cp .env.example .env          # then set GRAFANA_ADMIN_PASSWORD
-#   cp config/mainnet-docker.toml config/mainnet.local.toml
-#   # edit config/mainnet.local.toml: rpc.rpc_user / rpc.rpc_pass (the node refuses
-#   # the CHANGE_ME placeholder), then point the bind mount below at it
+#   cp ../../config/config.example.toml config/mainnet.local.toml
+#   # edit config/mainnet.local.toml: rpc.bind_address / rpc.rpc_user / rpc.rpc_pass
+#   # (the node refuses the CHANGE_ME placeholder), then mount it via --config
 #   docker compose up -d --build
 #
 # Published on 127.0.0.1 only: RPC 10332, node metrics 9090, Prometheus 9091,
@@ -20,7 +20,7 @@ services:
     # The image default runs mainnet-production.toml, whose RPC and metrics
     # listeners stay on loopback. The container profile binds them on 0.0.0.0
     # so the published ports and Prometheus can reach them.
-    command: ["--config", "/opt/neo-node/config/mainnet-docker.toml", "--health-port", "8080"]
+    command: ["--network", "mainnet", "--storage", "/opt/neo-node/data/mainnet", "--rpc-bind", "0.0.0.0", "--health-port", "8080"]
 
     ports:
       - "10333:10333"                # P2P
@@ -29,7 +29,6 @@ services:
 
     volumes:
       - neo-data:/opt/neo-node/data
-      - ./config/mainnet-docker.toml:/opt/neo-node/config/mainnet-docker.toml:ro
 
     environment:
       - RUST_LOG=info

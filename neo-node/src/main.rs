@@ -3,6 +3,7 @@
 //! `neo-node` is a long-running daemon: it runs the Neo N3 protocol, syncs the chain over P2P,
 //! and (optionally) exposes a JSON-RPC server for external clients.
 
+#![cfg_attr(not(test), deny(unsafe_code))]
 #![warn(missing_docs)]
 // The binary test harness replaces `main`, so the production-only call graph is
 // intentionally unreachable there. Integration tests exercise that graph.
@@ -15,18 +16,22 @@ mod ai_agent_host;
 mod admin;
 // Better Stack log forwarding (feeds a second tracing fmt layer).
 mod betterstack;
-// Consistent storage backups (RocksDB checkpoints of every open store).
+// Consistent storage backups (MDBX + StaticFiles checkpoints of every open store).
 mod backup;
 mod cli;
 mod config;
 mod consensus;
+mod deferred_relay;
+mod doctor;
+mod export_acc;
 // NGD data-package fast sync (automatic bootstrap before P2P start).
 mod fast_sync;
+mod flight_recorder;
+mod fork_sandbox;
+mod hardfork_sentinel;
 mod health;
 #[cfg(feature = "hsm")]
 mod hsm_integration;
-#[cfg(feature = "hsm")]
-mod hsm_wallet;
 #[cfg(feature = "full")]
 mod import_acc;
 // Empty-block write-back planning is pure arithmetic, so it is compiled and
@@ -37,7 +42,20 @@ mod import_batching;
 // reads these observation-only helpers.
 #[cfg_attr(not(feature = "full"), allow(dead_code))]
 mod import_telemetry;
+mod init_config;
+mod input_format;
+mod mcp_stdio;
+mod memory_guard;
 mod migration;
+mod schema_version;
+mod sentinel;
+mod shadow_canary;
+#[cfg(any(feature = "full", feature = "mdbx", test))]
+mod snapshot_bundle;
+mod state_sync_sidecar;
+mod storage_dumper;
+mod tui;
+mod watermark_reconcile;
 // NeoFS archive block sync (see neofs_sync.rs); the network code needs the
 // optional `neofs-sync` feature, the config section always exists.
 #[cfg(feature = "neofs-sync")]
@@ -57,7 +75,7 @@ mod import_acc {
         _storage_path: Option<&str>,
     ) -> Result<ImportSummary> {
         bail!(
-            "ACC import requires neo-node full feature support because it verifies RocksDB checkpoints: {}",
+            "ACC import requires neo-node full feature support: {}",
             path.display()
         )
     }
@@ -74,20 +92,15 @@ mod import_acc {
 mod logging;
 mod metrics;
 // mod pkcs11;
-mod probe_containment;
-mod probe_controller;
 mod rpc_consensus;
-mod services;
 mod signing_provider;
 mod startup;
 // Store sizes per table: for the admin console, and for `--db-stat`, which
-// reads the store through the RocksDB provider.
+// reads the store through the MDBX provider.
 #[cfg(any(feature = "admin", feature = "full"))]
 mod store_stat;
 #[cfg(feature = "tee")]
 mod tee_integration;
-#[cfg(feature = "tee")]
-mod tee_wallet;
 #[cfg(test)]
 mod test_support;
 mod wallet_provider;
@@ -101,7 +114,8 @@ use tracing::info;
 static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 fn main() -> Result<()> {
-    let cli = NodeCli::parse();
+    let mut cli = NodeCli::parse();
+    cli.normalize_subcommand();
     maybe_enable_import_batch_profile(&cli);
 
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -120,18 +134,17 @@ fn maybe_enable_import_batch_profile(cli: &NodeCli) {
     if cli.import_acc.is_none() {
         return;
     }
-    if neo_primitives::env::is_set("NEO_ROCKSDB_BATCH_PROFILE") {
-        return;
+    if !neo_primitives::env::is_set("NEO_MDBX_SYNC_PROFILE") {
+        set_env_var("NEO_MDBX_SYNC_PROFILE", "catch_up");
+        info!(
+            target: "neo",
+            profile = "catch_up",
+            "auto-selected MDBX catch_up sync profile for --import-acc (set NEO_MDBX_SYNC_PROFILE to override)"
+        );
     }
-
-    set_env_var("NEO_ROCKSDB_BATCH_PROFILE", "high_throughput");
-    info!(
-        target: "neo",
-        profile = "high_throughput",
-        "auto-selected RocksDB high-throughput batch profile for --import-acc (set NEO_ROCKSDB_BATCH_PROFILE to override)"
-    );
 }
 
+#[allow(unsafe_code)]
 fn set_env_var<K: AsRef<std::ffi::OsStr>, V: AsRef<std::ffi::OsStr>>(key: K, value: V) {
     // SAFETY: This runs during process startup before the Tokio runtime and
     // worker threads are created, and only sets neo-node's own default profile.

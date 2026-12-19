@@ -1,7 +1,7 @@
 use super::*;
 
-use neo_native_contracts::PREFIX_ACCOUNT;
-use neo_native_contracts::native::{GasToken, NativeContract};
+use neo_execution::PREFIX_ACCOUNT;
+use neo_execution::native::{GasToken, NativeContract};
 
 /// A key of the ledger's table `prefix`.
 fn ledger_key(prefix: u8, tail: u8) -> Vec<u8> {
@@ -100,6 +100,8 @@ fn report_shares_are_relative_to_the_store() {
             name: "Data".to_string(),
             path: "Data".to_string(),
             disk_bytes: None,
+            mdbx_bytes: Some(2048),
+            static_bytes: Some(4096),
             entries: 3,
             bytes: 3000,
             tables: vec![
@@ -122,6 +124,10 @@ fn report_shares_are_relative_to_the_store() {
     let text = format_report(&report);
     assert!(
         text.contains("Data (Data): an unknown size on disk, 3 entries"),
+        "{text}"
+    );
+    assert!(
+        text.contains("tiers: mdbx=2.0 KiB, static=4.0 KiB"),
         "{text}"
     );
     assert!(text.contains("LedgerContract.Blocks"), "{text}");

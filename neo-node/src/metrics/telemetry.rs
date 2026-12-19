@@ -13,6 +13,11 @@ pub(crate) struct Telemetry {
     timeout_count: AtomicU64,
     storage_free_bytes: AtomicU64,
     storage_total_bytes: AtomicU64,
+    state_enabled: std::sync::atomic::AtomicBool,
+    state_local_root_index: AtomicU64,
+    state_validated_root_index: AtomicU64,
+    deferred_relay_enabled: std::sync::atomic::AtomicBool,
+    deferred_relay_pending: AtomicU64,
 }
 
 impl Telemetry {
@@ -29,6 +34,11 @@ impl Telemetry {
             timeout_count: AtomicU64::new(0),
             storage_free_bytes: AtomicU64::new(0),
             storage_total_bytes: AtomicU64::new(0),
+            state_enabled: std::sync::atomic::AtomicBool::new(false),
+            state_local_root_index: AtomicU64::new(0),
+            state_validated_root_index: AtomicU64::new(0),
+            deferred_relay_enabled: std::sync::atomic::AtomicBool::new(false),
+            deferred_relay_pending: AtomicU64::new(0),
         }
     }
 
@@ -57,6 +67,34 @@ impl Telemetry {
             .store(total_bytes, Ordering::Relaxed);
     }
 
+    pub(crate) fn update_state_and_deferred(
+        &self,
+        local_root_index: Option<u64>,
+        validated_root_index: Option<u64>,
+        deferred_pending: Option<u64>,
+    ) {
+        match (local_root_index, validated_root_index) {
+            (Some(local), Some(validated)) => {
+                self.state_local_root_index.store(local, Ordering::Relaxed);
+                self.state_validated_root_index
+                    .store(validated, Ordering::Relaxed);
+                self.state_enabled.store(true, Ordering::Release);
+            }
+            _ => {
+                self.state_enabled.store(false, Ordering::Release);
+            }
+        }
+        match deferred_pending {
+            Some(count) => {
+                self.deferred_relay_pending.store(count, Ordering::Relaxed);
+                self.deferred_relay_enabled.store(true, Ordering::Release);
+            }
+            None => {
+                self.deferred_relay_enabled.store(false, Ordering::Release);
+            }
+        }
+    }
+
     pub(crate) fn export_prometheus(&self) -> String {
         let block = self.block_height.load(Ordering::Relaxed);
         let header = self.header_height.load(Ordering::Relaxed);
@@ -68,7 +106,7 @@ impl Telemetry {
         let free = self.storage_free_bytes.load(Ordering::Relaxed);
         let total = self.storage_total_bytes.load(Ordering::Relaxed);
 
-        format!(
+        let mut text = format!(
             r#"# HELP neo_node_info Node information
 # TYPE neo_node_info gauge
 neo_node_info{{name="{}",version="{}"}} 1
@@ -120,6 +158,51 @@ neo_storage_total_bytes {}
             timeouts,
             free,
             total
-        )
+        );
+        if self.state_enabled.load(Ordering::Acquire) {
+            let local = self.state_local_root_index.load(Ordering::Relaxed);
+            let validated = self.state_validated_root_index.load(Ordering::Relaxed);
+            let lag = local.saturating_sub(validated);
+            text.push_str(&format!(
+                "\n# HELP neo_state_local_root_index Local StateService root index\n\
+# TYPE neo_state_local_root_index gauge\n\
+neo_state_local_root_index {local}\n\
+\n# HELP neo_state_validated_root_index Quorum-validated StateService root index\n\
+# TYPE neo_state_validated_root_index gauge\n\
+neo_state_validated_root_index {validated}\n\
+\n# HELP neo_state_lag Lag between local and quorum-validated StateService root indices\n\
+# TYPE neo_state_lag gauge\n\
+neo_state_lag {lag}\n"
+            ));
+        }
+        if self.deferred_relay_enabled.load(Ordering::Acquire) {
+            let pending = self.deferred_relay_pending.load(Ordering::Relaxed);
+            text.push_str(&format!(
+                "\n# HELP neo_deferred_relay_pending Escrowed future-dated transactions awaiting maturity\n\
+# TYPE neo_deferred_relay_pending gauge\n\
+neo_deferred_relay_pending {pending}\n"
+            ));
+        }
+        text
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exports_state_lag_and_deferred_relay_only_when_enabled() {
+        let tel = Telemetry::new("neo-node", "0.26.0");
+        let base = tel.export_prometheus();
+        assert!(!base.contains("neo_state_lag"));
+        assert!(!base.contains("neo_deferred_relay_pending"));
+
+        tel.update_state_and_deferred(Some(120), Some(115), Some(4));
+        let full = tel.export_prometheus();
+        assert!(full.contains("neo_state_local_root_index 120"));
+        assert!(full.contains("neo_state_validated_root_index 115"));
+        assert!(full.contains("neo_state_lag 5"));
+        assert!(full.contains("neo_deferred_relay_pending 4"));
     }
 }

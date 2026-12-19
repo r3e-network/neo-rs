@@ -3,11 +3,11 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use neo_admin::{
-    DynamicStatus, NodeSnapshot, NodeSnapshotStore, PeerInfo, PeerTable, PeerTableStore,
-};
 use neo_primitives::time_provider::unix_secs;
 use neo_protocol::ProtocolSettings;
+use neo_rpc_server::admin::{
+    DynamicStatus, NodeSnapshot, NodeSnapshotStore, PeerInfo, PeerTable, PeerTableStore,
+};
 use neo_system::NeoSystem;
 use tokio_util::sync::CancellationToken;
 
@@ -55,6 +55,10 @@ pub(super) fn initial_snapshot(
         consensus_enabled: facts.consensus_enabled,
         oracle_enabled: facts.oracle_enabled,
         state_service_enabled: facts.state_service_enabled,
+        state_local_root_index: None,
+        state_validated_root_index: None,
+        state_lag: None,
+        deferred_relay_count: None,
         privacy_enabled: facts.tee_runtime_active
             && node_config.privacy.as_ref().is_some_and(|p| p.enabled),
         tee_enabled: facts.tee_runtime_active,
@@ -149,6 +153,19 @@ async fn status_pump_loop(
         }
         tick = tick.wrapping_add(1);
 
+        let (state_local_root_index, state_validated_root_index) = system
+            .state_store_typed()
+            .ok()
+            .flatten()
+            .map_or((None, None), |s| {
+                (s.local_root_index_opt(), s.validated_root_index_opt())
+            });
+        let deferred_relay_count = system
+            .get_service::<crate::deferred_relay::DeferredRelayService>()
+            .ok()
+            .flatten()
+            .map(|svc| svc.len() as u64);
+
         store
             .update_dynamic(DynamicStatus {
                 block_height,
@@ -159,6 +176,9 @@ async fn status_pump_loop(
                 is_syncing,
                 fast_sync,
                 peer_lag,
+                state_local_root_index,
+                state_validated_root_index,
+                deferred_relay_count,
                 disk_free_gb: disk.0,
                 disk_total_gb: disk.1,
             })

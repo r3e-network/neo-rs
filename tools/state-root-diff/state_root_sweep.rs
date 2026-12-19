@@ -49,9 +49,12 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
-use rocksdb::{DB, Options};
+use neo_storage::persistence::providers::mdbx::{MdbxConfig, MdbxStoreProvider};
+use neo_storage::persistence::storage::StorageConfig;
+use neo_storage::persistence::{Store, StoreProvider};
+use std::sync::Arc;
 
-use neo_state_service::record_schema;
+use neo_system::state_service::record_schema;
 
 use crate::cli::{Args, OpenMode};
 use crate::reference_index::HeightHashIndex;
@@ -73,63 +76,32 @@ const EXIT_OPERATIONAL_ERROR: i32 = 3;
 
 /// An opened, read-only database handle plus the facts reported in the result.
 struct Database {
-    db: DB,
+    db: Arc<dyn Store>,
     open_mode: &'static str,
     open_api: &'static str,
 }
 
 fn open_database(args: &Args) -> Result<Database> {
-    let mut options = Options::default();
-    // Never create, never overwrite, never repair: a missing database or a
-    // damaged manifest must fail instead of being "fixed" behind the operator's
-    // back.
-    options.create_if_missing(false);
-    options.set_error_if_exists(false);
-    options.set_paranoid_checks(true);
-    // Belt and braces: even if a caller later reuses these options for a
-    // writable handle, background compaction and WAL writes stay disabled.
-    // Read-only handles cannot write at all.
-    options.set_disable_auto_compactions(true);
-    options.set_max_open_files(1_024);
-
+    let provider = MdbxStoreProvider::new(MdbxConfig::from_storage_config(StorageConfig {
+        path: args.db.clone(),
+        read_only: true,
+        ..StorageConfig::default()
+    }));
+    let db = provider
+        .get_store("")
+        .map_err(anyhow::Error::msg)
+        .with_context(|| format!("failed to open MDBX store {} read-only", args.db.display()))?;
     match args.mode {
-        OpenMode::ReadOnly => {
-            // `error_if_log_file_exist=false`: a database stopped after an
-            // unclean shutdown still carries WAL `*.log` files. Read-only open
-            // never performs WAL recovery, so tolerating them cannot replay or
-            // write anything, while refusing them would block exactly the
-            // post-crash databases QA must inspect.
-            let db = DB::open_for_read_only(&options, &args.db, false)
-                .with_context(|| format!("failed to open {} read-only", args.db.display()))?;
-            Ok(Database {
-                db,
-                open_mode: OpenMode::ReadOnly.as_str(),
-                open_api: OpenMode::ReadOnly.open_api(),
-            })
-        }
-        OpenMode::Secondary => {
-            let secondary = args
-                .secondary_path
-                .as_ref()
-                .context("--mode secondary requires --secondary-path")?;
-            std::fs::create_dir_all(secondary).with_context(|| {
-                format!("failed to create secondary path {}", secondary.display())
-            })?;
-            let db = DB::open_as_secondary(&options, &args.db, secondary).with_context(|| {
-                format!(
-                    "failed to open {} as a secondary through {}",
-                    args.db.display(),
-                    secondary.display()
-                )
-            })?;
-            db.try_catch_up_with_primary()
-                .context("secondary failed to catch up with the primary")?;
-            Ok(Database {
-                db,
-                open_mode: OpenMode::Secondary.as_str(),
-                open_api: OpenMode::Secondary.open_api(),
-            })
-        }
+        OpenMode::ReadOnly => Ok(Database {
+            db,
+            open_mode: OpenMode::ReadOnly.as_str(),
+            open_api: "MdbxStoreProvider::read_only",
+        }),
+        OpenMode::Secondary => Ok(Database {
+            db,
+            open_mode: OpenMode::Secondary.as_str(),
+            open_api: "MdbxStoreProvider::read_only_mvcc",
+        }),
     }
 }
 

@@ -164,7 +164,7 @@ Editing goes through a deliberately narrow pipeline:
 | GET | `/api/monitoring` | token | Telemetry report: `[telemetry.metrics]` configuration plus Better Stack forwarder configuration and live status counters |
 | GET | `/api/ai-agent` | token | Diagnostics worker status snapshot, `[diagnostics]` configuration (incl. model provider metadata — never the credential), and a bounded audit-trail tail |
 | GET | `/api/backup` | token | Storage backup job: `state` (`idle`, `running`, `done`, `failed`), target, stores, block heights, elapsed time, error |
-| POST | `/api/backup/start` | token | Copy every open store with a RocksDB checkpoint into `target` (see [Storage backup](#storage-backup)) |
+| POST | `/api/backup/start` | token | Copy every open MDBX store into `target` (see [Storage backup](#storage-backup)) |
 | GET | `/api/storage` | token | Store sizes: per store the size on disk, entries, key and value bytes, and its tables with entries, bytes and share (see [Store sizes](#store-sizes)) |
 | POST | `/api/storage/measure` | token | Measure every open store; answers the running job |
 | POST | `/api/peers/setban` | token | Ban or unban one IP address (see [Peer bans](#peer-bans)) |
@@ -202,8 +202,8 @@ can do the same by hand, as Bitcoin Core's `setban` and `listbanned`:
 node has open into a new directory while the node keeps running, and answers
 with the running job:
 
-- Each store is copied by RocksDB itself (`Checkpoint`), so it is one point in
-time. The node's database files are never read at file level while they change.
+- Each store is copied through MDBX's own consistent snapshot copy API, so it is one point in
+  time. The node's database files are never read at file level while they change.
 - The target is resolved to an absolute path, must not exist yet, and must not
   lie inside or around an open store (400 otherwise). A second job is refused
   while one is running.
@@ -213,24 +213,22 @@ time. The node's database files are never read at file level while they change.
 - The directory holds one subdirectory per store and a `BACKUP_MANIFEST`
   (format, network, block height and hash at the start, store names and source
   paths, `primary_store`). The job state lives in memory and is lost on restart.
-  On a node without a RocksDB store the job ends as `failed` (`RocksDB
-  provider has no open store to checkpoint`).
+  On a node without an MDBX store the job ends as `failed`.
 - The Overview tab pre-fills the target with `<storage path>-backup-<UTC
   timestamp>`, a sibling of the storage directory.
 
 The copy keeps the node online but does not verify itself. Restore is offline
 by design: stop the node and run `scripts/restore-backup.sh <backup>`.
-`scripts/backup-rocksdb.sh` wraps the two endpoints for cron jobs, and
 `neo-node --backup-dir <directory>` writes the same layout with the node
 stopped. `docs/OPERATIONS.md` has the runbook.
 
 ## Store sizes
 
-RocksDB keeps a store in one column family, so a table is neither a file nor
-a column that could be asked for its size. What tells tables apart is the
-leading key bytes. A measurement therefore streams every live entry of every
-open store once and sums the key and value lengths per group of leading key
-bytes (as `reth db stat`):
+The MDBX store keeps entries in one B+Tree data table keyed by contract id and
+storage prefix (with immutable cold ledger payloads offloaded to `StaticFiles`
+segments). What tells logical tables apart is the leading key bytes. A
+measurement therefore streams every live entry of every open store once and sums
+the key and value lengths per group of leading key bytes (as `reth db stat`):
 
 - `POST /api/storage/measure` starts a measurement and answers the running
   job; poll `GET /api/storage` until `state` is `done` or `failed`. The
@@ -243,9 +241,8 @@ bytes (as `reth db stat`):
   and the node's working set stays cached. The node keeps writing meanwhile,
   so the figures are a close estimate and not one point in time.
 - The size on disk and the summed key and value bytes are two views of one
-  store, and either can be the larger: RocksDB adds index, filter and log
-  files, and its compression makes the entries smaller on disk (a synced
-  testnet store: 166 MiB on disk, 178 MiB of entries).
+  store, and either can be the larger: MDBX adds B+Tree page overhead and free
+  pages alongside `StaticFiles` cold segment files.
 - Tables are named after what keyed them. In the chain store the ledger's
   four tables are `LedgerContract.Blocks`, `LedgerContract.Block hashes`,
   `LedgerContract.Transactions` and `LedgerContract.Current block`, any other
@@ -257,16 +254,14 @@ bytes (as `reth db stat`):
   by contract id (such as `ApplicationLogs`).
 - The Overview tab lists the twelve largest tables per store and has a
   "measure now" button. The report lives in memory and is lost on restart.
-  A node without a RocksDB store answers `failed`.
+  A node without an MDBX store answers `failed`.
 - `neo-node --db-stat` prints the chain store's report in the same layout and
   exits (`docs/OPERATIONS.md`). It starts no node: the store is opened
   read-only, so the report changes nothing, whatever the profile says about
   the network. It covers the chain store only, and needs a build with the
-  RocksDB provider (`full` feature). A store that a running node holds can be
-  read this way too, though the figures are then taken while the node writes
-  and a compaction during the scan can make it fail, in which case the command
-  reports the error and prints no table; for a running node, the
-  console's measurement is the better tool.
+  `mdbx` / `full` feature. A store that a running node holds can be
+  read this way too; for a running node, the console's measurement is the
+  better tool.
 
 ## Operator actions
 

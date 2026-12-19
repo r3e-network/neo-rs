@@ -2,14 +2,13 @@
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use neo_codec::{MemoryReader, Serializable};
 use neo_cryptography::Hex;
-use neo_json::JToken;
-use neo_ledger::verify_transaction_state_independent;
+use neo_execution::ledger::verify_transaction_state_independent;
+use neo_primitives::codec::{MemoryReader, Serializable};
 use neo_primitives::{Verifiable, VerifyResult};
 use neo_protocol::ProtocolSettings;
 use neo_protocol::payloads::{Block, Transaction};
-use neo_rpc_client::models::{RpcBlock, RpcTransaction};
+use neo_rpc_server::client::models::{RpcBlock, RpcTransaction};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -247,10 +246,8 @@ fn validate_block_structure(block: &Block) -> ValidationResult {
     }
 }
 
-fn parse_rpc_json(value: &Value) -> Result<neo_json::JObject, String> {
-    let text = serde_json::to_string(value).map_err(|error| error.to_string())?;
-    JToken::parse(&text, 128)
-        .map_err(|error| error.to_string())?
+fn parse_rpc_json(value: &Value) -> Result<serde_json::Map<String, Value>, String> {
+    value
         .as_object()
         .cloned()
         .ok_or_else(|| "RPC payload must be a JSON object".to_owned())
@@ -287,15 +284,15 @@ fn decode_binary(encoded: &str, label: &str) -> Result<Vec<u8>, ValidationResult
 #[cfg(test)]
 mod tests {
     use super::*;
-    use neo_codec::SerializableExtensions;
     use neo_cryptography::Hex;
     use neo_primitives::WitnessScope;
+    use neo_primitives::codec::SerializableExtensions;
     use neo_protocol::payloads::Signer;
     use neo_protocol::witness::Witness;
     use neo_vm::OpCode;
 
     fn valid_block() -> Block {
-        neo_ledger::create_genesis_block(&ProtocolSettings::mainnet())
+        neo_execution::ledger::create_genesis_block(&ProtocolSettings::mainnet())
     }
 
     fn valid_transaction() -> Transaction {
@@ -341,26 +338,26 @@ mod tests {
     fn rpc_json_block_and_transaction_take_the_real_validation_paths() {
         let settings = ProtocolSettings::mainnet();
         let validator = RustValidator::new(settings.clone());
-        let block = RpcBlock {
-            block: valid_block(),
-            confirmations: 1,
-            next_block_hash: None,
-        }
-        .to_json(&settings)
-        .to_string();
-        let block_json = serde_json::from_str(&block).expect("block JSON");
+        let block_json = Value::Object(
+            RpcBlock {
+                block: valid_block(),
+                confirmations: 1,
+                next_block_hash: None,
+            }
+            .to_json(&settings),
+        );
         assert!(validator.validate_block_json(&block_json).valid);
 
-        let transaction = RpcTransaction {
-            transaction: valid_transaction(),
-            block_hash: None,
-            confirmations: None,
-            block_time: None,
-            vm_state: None,
-        }
-        .to_json(&settings)
-        .to_string();
-        let transaction_json = serde_json::from_str(&transaction).expect("transaction JSON");
+        let transaction_json = Value::Object(
+            RpcTransaction {
+                transaction: valid_transaction(),
+                block_hash: None,
+                confirmations: None,
+                block_time: None,
+                vm_state: None,
+            }
+            .to_json(&settings),
+        );
         assert!(validator.validate_transaction_json(&transaction_json).valid);
     }
 

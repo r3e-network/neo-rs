@@ -7,12 +7,12 @@ use anyhow::{Context, Result, bail};
 use neo_p2p::p2p::ChannelsConfig;
 use neo_primitives::constants::{MAINNET_MAGIC, TESTNET_MAGIC};
 use neo_protocol::ProtocolSettings;
-use neo_rpc::application_logs::ApplicationLogsSettings;
-use neo_rpc::tokens_tracker::TokensTrackerSettings;
-use neo_state_service::StateServiceSettings;
+use neo_rpc_server::application_logs::ApplicationLogsSettings;
+use neo_rpc_server::tokens_tracker::TokensTrackerSettings;
 use neo_storage::persistence::data_cache::PrefetchConfig;
 use neo_storage::persistence::storage::{CompressionAlgorithm, StorageConfig};
 use neo_system::oracle_service::OracleServiceSettings;
+use neo_system::state_service::StateServiceSettings;
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -38,6 +38,84 @@ impl NodeConfig {
             .with_context(|| format!("unable to read configuration at {}", path.display()))?;
         let config = toml::from_str(&contents)
             .with_context(|| format!("invalid node configuration in {}", path.display()))?;
+        Ok(config)
+    }
+
+    /// Returns a built-in zero-config golden profile (`mainnet` or `testnet`).
+    ///
+    /// Allows `neo-node` / `neo-node run --network mainnet` (or `testnet`) to start
+    /// without requiring any external TOML file on disk.
+    pub(crate) fn built_in_profile(network: &str) -> Result<Self> {
+        let mut config = Self::default();
+        match network.trim().to_ascii_lowercase().as_str() {
+            "mainnet" | "main" => {
+                let settings = ProtocolSettings::mainnet();
+                config.network.network_type = Some("MainNet".to_string());
+                config.network.network_magic = Some(MAINNET_MAGIC);
+                config.storage.path = Some("./data/mainnet".to_string());
+                config.blockchain.block_time = Some(15_000);
+                config.blockchain.max_transactions_per_block = Some(200);
+                config.p2p.listen_port = Some(10_333);
+                config.p2p.max_connections = Some(100);
+                config.p2p.min_desired_connections = Some(10);
+                config.p2p.enable_compression = Some(true);
+                config.p2p.broadcast_history_limit = Some(100_000);
+                config.p2p.seed_nodes = settings.seed_list;
+                config.rpc.enabled = true;
+                config.rpc.bind_address = Some("127.0.0.1".to_string());
+                config.rpc.port = Some(10_332);
+                config.rpc.cors_enabled = Some(false);
+                config.rpc.max_gas_invoke = Some(50.0);
+                config.rpc.max_iterator_result_items = Some(100);
+                config.rpc.disabled_methods = vec!["openwallet".to_string()];
+                config.state_service = Some(StateServiceSection {
+                    enabled: true,
+                    full_state: Some(false),
+                    ..StateServiceSection::default()
+                });
+                config.mempool = Some(MempoolSection {
+                    max_transactions: Some(50_000),
+                    ..MempoolSection::default()
+                });
+            }
+            "testnet" | "test" => {
+                let settings = ProtocolSettings::testnet();
+                config.network.network_type = Some("TestNet".to_string());
+                config.network.network_magic = Some(TESTNET_MAGIC);
+                config.storage.path = Some("./data/testnet".to_string());
+                config.blockchain.block_time = Some(15_000);
+                config.blockchain.max_transactions_per_block = Some(5_000);
+                config.p2p.listen_port = Some(20_333);
+                config.p2p.max_connections = Some(64);
+                config.p2p.min_desired_connections = Some(16);
+                config.p2p.max_connections_per_address = Some(3);
+                config.p2p.enable_compression = Some(true);
+                config.p2p.broadcast_history_limit = Some(50_000);
+                config.p2p.seed_nodes = settings.seed_list;
+                config.rpc.enabled = true;
+                config.rpc.bind_address = Some("127.0.0.1".to_string());
+                config.rpc.port = Some(20_332);
+                config.rpc.cors_enabled = Some(true);
+                config.rpc.max_gas_invoke = Some(50.0);
+                config.rpc.max_iterator_result_items = Some(100);
+                config.state_service = Some(StateServiceSection {
+                    enabled: true,
+                    full_state: Some(false),
+                    ..StateServiceSection::default()
+                });
+                config.mempool = Some(MempoolSection {
+                    max_transactions: Some(50_000),
+                    ..MempoolSection::default()
+                });
+            }
+            other => {
+                bail!("unsupported --network profile '{other}' (expected 'mainnet' or 'testnet')")
+            }
+        }
+        #[cfg(feature = "mdbx")]
+        {
+            config.storage.backend = Some("mdbx".to_string());
+        }
         Ok(config)
     }
 
@@ -104,7 +182,15 @@ impl NodeConfig {
         let mut config = ChannelsConfig::default();
 
         if let Some(port) = self.p2p.listen_port {
-            config.tcp = Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port));
+            let bind_ip = self
+                .p2p
+                .listen_address
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .and_then(|s| s.parse::<IpAddr>().ok())
+                .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+            config.tcp = Some(SocketAddr::new(bind_ip, port));
         }
 
         if let Some(enable) = self.p2p.enable_compression {

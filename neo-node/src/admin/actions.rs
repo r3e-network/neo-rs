@@ -5,12 +5,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use neo_admin::config_api::{ConfigChange, apply_config_changes, persist_document};
-use neo_admin::{AdminActions, BanInfo, ConfigValidator, JsonValue};
 use neo_cryptography::Hex;
+use neo_execution::helper::Helper as ContractHelper;
 use neo_p2p::p2p::{BanEntry, DEFAULT_BAN_DURATION};
 use neo_protocol::ProtocolSettings;
-use neo_smart_contract::helper::Helper as ContractHelper;
+use neo_rpc_server::admin::config_api::{ConfigChange, apply_config_changes, persist_document};
+use neo_rpc_server::admin::{AdminActions, BanInfo, ConfigValidator, JsonValue};
 use neo_system::NeoSystem;
 use neo_wallets::signing::ALGORITHM_ECDSA_P256_SHA256;
 use neo_wallets::{KeyPair, Nep6Wallet, Wallet as _};
@@ -62,7 +62,10 @@ pub(super) fn admin_actions(
     ban_list_path: Option<PathBuf>,
 ) -> AdminActions {
     let settings = Arc::new(protocol_settings.clone());
-    let profile = cli.config.clone();
+    let profile = cli
+        .config
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("neo-node.toml"));
     let attach_validator = validator;
     let rotate_validator = attach_validator.clone();
     let signer_validator = rotate_validator.clone();

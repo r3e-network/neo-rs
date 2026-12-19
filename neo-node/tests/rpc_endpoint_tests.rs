@@ -3,7 +3,7 @@
 use anyhow::Result;
 use neo_p2p::p2p::ChannelsConfig;
 use neo_protocol::ProtocolSettings;
-use neo_rpc::server::{RpcServer, RpcServerConfig, RpcServerSettings};
+use neo_rpc_server::{RpcServer, RpcServerConfig, RpcServerSettings};
 use neo_system::NeoSystem;
 use std::net::{IpAddr, Ipv4Addr};
 use tokio::time::Duration;

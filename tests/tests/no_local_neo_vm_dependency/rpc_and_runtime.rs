@@ -119,10 +119,10 @@ fn local_vm_test_tree_does_not_keep_unwired_or_empty_modules() {
 fn rpc_final_state_models_use_neo_vm_rs_vmstate_directly() {
     let workspace = workspace_root();
     for relative in [
-        "neo-rpc-client/src/models/rpc_invoke_result.rs",
-        "neo-rpc-client/src/models/rpc_application_log.rs",
-        "neo-rpc-client/src/models/rpc_transaction.rs",
-        "neo-rpc-client/src/models/vm_state_utils.rs",
+        "neo-rpc-server/src/client/models/rpc_invoke_result.rs",
+        "neo-rpc-server/src/client/models/rpc_application_log.rs",
+        "neo-rpc-server/src/client/models/rpc_transaction.rs",
+        "neo-rpc-server/src/client/models/vm_state_utils.rs",
     ] {
         let source = fs::read_to_string(workspace.join(relative)).unwrap();
         assert!(
@@ -135,7 +135,7 @@ fn rpc_final_state_models_use_neo_vm_rs_vmstate_directly() {
         );
     }
 
-    let helper = read_source(workspace.join("neo-rpc-client/src/models/vm_state_utils.rs"));
+    let helper = read_source(workspace.join("neo-rpc-server/src/client/models/vm_state_utils.rs"));
     assert!(
         helper.contains("pub(super) fn vm_state_to_string(state: VmState)"),
         "RPC VM-state formatting should accept neo_vm::VmState directly"
@@ -217,10 +217,10 @@ fn rpc_server_blockchain_tests_seed_native_state_through_stack_value() {
 fn rpc_client_stack_models_use_neo_vm_rs_stackvalue_directly() {
     let workspace = workspace_root();
     for relative in [
-        "neo-rpc-client/src/utility.rs",
-        "neo-rpc-client/src/utility/stack.rs",
-        "neo-rpc-client/src/models/rpc_invoke_result.rs",
-        "neo-rpc-client/src/models/rpc_application_log.rs",
+        "neo-rpc-server/src/client/utility.rs",
+        "neo-rpc-server/src/client/utility/stack.rs",
+        "neo-rpc-server/src/client/models/rpc_invoke_result.rs",
+        "neo-rpc-server/src/client/models/rpc_application_log.rs",
     ] {
         let source = fs::read_to_string(workspace.join(relative)).unwrap();
         assert!(
@@ -236,7 +236,7 @@ fn rpc_client_stack_models_use_neo_vm_rs_stackvalue_directly() {
         );
     }
 
-    let stack = read_source(workspace.join("neo-rpc-client/src/utility/stack.rs"));
+    let stack = read_source(workspace.join("neo-rpc-server/src/client/utility/stack.rs"));
     assert!(
         stack.contains("StackValue::BigInteger(integer.to_signed_bytes_le())"),
         "RPC stack integer parsing should preserve non-i64 integer strings with \
@@ -325,7 +325,7 @@ fn rpc_server_imports_host_runtime_directly_from_neo_vm() {
 #[test]
 fn rpc_error_type_does_not_expose_local_vm_error() {
     let workspace = workspace_root();
-    let rpc_error = read_source(workspace.join("neo-rpc-client/src/error.rs"));
+    let rpc_error = read_source(workspace.join("neo-rpc-server/src/client/error.rs"));
 
     assert!(
         !rpc_error.contains("neo_core::neo_vm::VmError"),
@@ -382,7 +382,7 @@ fn rpc_server_invoke_arguments_push_neo_vm_rs_stackvalue_directly() {
 #[test]
 fn oracle_response_tx_rules_are_owned_by_neo_oracle() {
     let workspace = workspace_root();
-    let owner = read_source(workspace.join("neo-oracle/src/response_tx.rs"));
+    let owner = read_source(workspace.join("neo-system/src/state_service/oracle/response_tx.rs"));
     let host = read_source(workspace.join("neo-system/src/oracle_service/adapters.rs"));
 
     for required in [
@@ -404,7 +404,7 @@ fn oracle_response_tx_rules_are_owned_by_neo_oracle() {
 
     assert!(
         host.contains("impl ResponseTxHost for CoreResponseTxBuilder")
-            && host.contains("neo_oracle::create_response_tx("),
+            && host.contains("crate::state_service::oracle::create_response_tx("),
         "the host oracle adapter should delegate response-transaction construction to neo-oracle"
     );
     for duplicated in [
@@ -445,9 +445,9 @@ fn single_signature_invocation_layout_is_parsed_once() {
     );
 
     for relative in [
-        "neo-ledger/src/validation/transaction_witness.rs",
+        "neo-execution/src/ledger/validation/transaction_witness.rs",
         "neo-consensus/src/service/helpers/signatures.rs",
-        "neo-smart-contract/src/witness_verification.rs",
+        "neo-execution/src/witness_verification.rs",
     ] {
         let source = production_source(&read_source(workspace.join(relative)));
         assert!(
@@ -522,7 +522,7 @@ fn p2p_context_exposes_narrow_chain_queries_only() {
         for forbidden in [
             "LedgerContract",
             "store_cache()",
-            "neo_native_contracts",
+            "neo_execution::native",
             "neo_storage",
         ] {
             assert!(
@@ -547,10 +547,8 @@ fn p2p_context_exposes_narrow_chain_queries_only() {
     }
 
     let manifest = read_source(workspace.join("neo-p2p/Cargo.toml"));
-    for dropped in ["neo-storage", "neo-native-contracts"] {
-        assert!(
-            !manifest.contains(dropped),
-            "neo-p2p must not depend on {dropped} once chain reads are port-narrowed"
-        );
-    }
+    assert!(
+        !manifest.contains("neo-storage"),
+        "neo-p2p must not depend on neo-storage once chain reads are port-narrowed"
+    );
 }

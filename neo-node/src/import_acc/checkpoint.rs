@@ -1,9 +1,8 @@
 use anyhow::{Context, Result, bail};
-use neo_native_contracts::native::LedgerContract;
+use neo_execution::native::LedgerContract;
 use neo_primitives::UInt256;
-use neo_rpc::application_logs::ApplicationLogsService;
-use neo_storage::persistence::providers::RocksDBStoreProvider;
-use neo_storage::persistence::{StoreCache, StoreProvider, storage::StorageConfig};
+use neo_rpc_server::application_logs::ApplicationLogsService;
+use neo_storage::persistence::StoreCache;
 use neo_system::NeoSystem;
 use std::{sync::Arc, time::Instant};
 use tracing::info;
@@ -24,33 +23,17 @@ fn read_persisted_checkpoint(cache: &StoreCache) -> PersistedCheckpoint {
     }
 }
 
-/// Reads the checkpoint from the current in-process store snapshot.
+/// Reads the checkpoint from a fresh in-process MVCC snapshot.
+///
+/// Under `MDBX + StaticFiles` (unlike legacy RocksDB's memtable), a fresh
+/// snapshot opened after `try_flush_durable()` observes the exact synced
+/// meta-page on disk without opening a second `MDBX` environment handle to
+/// the same directory in the same process (which triggers `MDBX_BUSY` on
+/// Windows and is unsupported by libmdbx on POSIX).
 pub(super) fn read_local_checkpoint(system: &Arc<NeoSystem>) -> PersistedCheckpoint {
     let snapshot = system.store().snapshot();
     let cache = StoreCache::new_from_snapshot(snapshot);
     read_persisted_checkpoint(&cache)
-}
-
-/// Reopens the configured storage path read-only and reads the checkpoint a
-/// fresh process would see, instead of trusting in-process state.
-fn read_disk_checkpoint(storage_path: Option<&str>) -> Result<Option<PersistedCheckpoint>> {
-    let Some(path) = storage_path else {
-        return Ok(None);
-    };
-
-    let config = StorageConfig {
-        path: path.into(),
-        read_only: true,
-        ..Default::default()
-    };
-    let provider = RocksDBStoreProvider::new(config);
-    let store = provider
-        .get_store("")
-        .map_err(|err| anyhow::anyhow!(err.to_string()))
-        .with_context(|| format!("failed to open read-only store at {path}"))?;
-
-    let cache = StoreCache::new_from_snapshot(store.snapshot());
-    Ok(Some(read_persisted_checkpoint(&cache)))
 }
 
 /// Requires the persisted current block to be exactly the last accepted block.
@@ -206,7 +189,8 @@ pub(super) fn flush_and_verify_checkpoint(
         application_log_records = records;
         application_log_bytes = bytes;
     }
-    if let Ok(Some(tracker)) = system.get_service::<neo_rpc::tokens_tracker::TokensTrackerService>()
+    if let Ok(Some(tracker)) =
+        system.get_service::<neo_rpc_server::tokens_tracker::TokensTrackerService>()
     {
         // The token tracker does expose its backend, so its checkpoint is
         // durable rather than best effort.
@@ -219,11 +203,12 @@ pub(super) fn flush_and_verify_checkpoint(
     let state_root_index = state_store.as_ref().map(|store| store.local_root_index());
 
     let local_checkpoint = read_local_checkpoint(system);
-
-    let (verification_source, persisted) = match read_disk_checkpoint(storage_path)? {
-        Some(disk) => ("disk", disk),
-        None => ("local", local_checkpoint),
+    let verification_source = if storage_path.is_some() {
+        "mdbx-synced-snapshot"
+    } else {
+        "local"
     };
+    let persisted = local_checkpoint;
     verify_persisted_checkpoint(
         reason,
         verification_source,

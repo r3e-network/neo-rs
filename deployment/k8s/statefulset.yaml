@@ -1,0 +1,96 @@
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: neo-node
+  labels:
+    app.kubernetes.io/name: neo-node
+spec:
+  serviceName: neo-node
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: neo-node
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: neo-node
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9090"
+        prometheus.io/path: "/metrics"
+    spec:
+      terminationGracePeriodSeconds: 60
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+      containers:
+        - name: neo-node
+          image: ghcr.io/r3e-network/neo-rs:latest
+          args:
+            - "run"
+            - "--config"
+            - "/etc/neo/config.toml"
+            - "--storage"
+            - "/data"
+            - "--health-port"
+            - "9090"
+          ports:
+            - name: p2p
+              containerPort: 10333
+            - name: rpc
+              containerPort: 10332
+            - name: health
+              containerPort: 9090
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          livenessProbe:
+            httpGet:
+              path: /live
+              port: health
+            initialDelaySeconds: 15
+            periodSeconds: 15
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: health
+            initialDelaySeconds: 15
+            periodSeconds: 15
+          resources:
+            requests:
+              cpu: "4"
+              memory: "8Gi"
+            limits:
+              memory: "16Gi"
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: config
+              mountPath: /etc/neo
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+            - name: dshm
+              mountPath: /dev/shm
+      volumes:
+        - name: config
+          configMap:
+            name: neo-node-config
+        - name: tmp
+          emptyDir: {}
+        - name: dshm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 512Mi
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 200Gi

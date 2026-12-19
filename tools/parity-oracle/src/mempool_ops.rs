@@ -2,14 +2,13 @@
 
 use crate::rpc_ops::build_blocks_from_req;
 use crate::{DEFAULT_TIMESTAMP_MS, build_settings};
-use neo_codec::{MemoryReader, Serializable};
-use neo_cryptography::MerkleTree;
-use neo_mempool::{
+use neo_consensus::mempool::{
     AdmissionChainPort, ChainQuery, ChainQueryError, ChainQueryResult, admit_transaction,
 };
-use neo_native_contracts::{LedgerContract, NativeHelpers};
+use neo_cryptography::MerkleTree;
+use neo_execution::{LedgerContract, NativeHelpers};
+use neo_primitives::codec::{MemoryReader, Serializable};
 use neo_primitives::{UInt160, UInt256, VerifyResult};
-use neo_protocol::execution::Block as ExecutionBlock;
 use neo_protocol::payloads::{Block, Header, Transaction, Witness};
 use neo_storage::persistence::{PersistenceDataCache, StoreCache};
 use neo_system::{ExecutionMode, NeoSystem};
@@ -195,7 +194,7 @@ pub(crate) fn handle_mempool_sim(req: &Value, rt: &Runtime) -> Value {
                         header,
                         transactions: txs,
                     };
-                    let exec_block = ExecutionBlock::from(&block);
+                    let exec_block = block.clone();
                     if let Err(e) =
                         system.persist_block_with_execution_mode(exec_block, ExecutionMode::Auto)
                     {

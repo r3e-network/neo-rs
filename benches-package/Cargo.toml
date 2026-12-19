@@ -5,24 +5,16 @@ edition = "2024"
 license = "MIT"
 
 [features]
-# Must forward to neo-storage: the RocksDB provider (and the `rocksdb` crate
-# itself) only exist when neo-storage's own `rocksdb` feature is active.
-rocksdb = ["neo-storage/rocksdb"]
 mdbx = ["neo-storage/mdbx"]
 
 [dependencies]
 criterion = { workspace = true, features = ["html_reports"] }
-neo-smart-contract = { workspace = true }
+neo-execution = { workspace = true }
 neo-cryptography = { workspace = true }
-neo-codec = { workspace = true }
-neo-native-contracts = { workspace = true }
 neo-primitives = { workspace = true }
 neo-protocol = { workspace = true }
-# `rocksdb` is forwarded from this package's `rocksdb` feature to
-# `neo-storage/rocksdb`; the crate itself stays a plain dependency because
-# every other benchmark uses the in-memory store.
 neo-storage = { workspace = true }
-neo-mempool = { workspace = true }
+neo-consensus = { workspace = true }
 neo-system = { workspace = true }
 neo-vm = { workspace = true }
 neo-wallets = { workspace = true }
@@ -76,16 +68,10 @@ path = "benches/mempool_preverify.rs"
 harness = false
 
 [[bench]]
-name = "rocksdb_persistence"
-path = "benches/rocksdb_persistence.rs"
+name = "mdbx_persistence"
+path = "benches/mdbx_persistence.rs"
 harness = false
-required-features = ["rocksdb"]
-
-[[bench]]
-name = "storage_comparison"
-path = "benches/storage_comparison.rs"
-harness = false
-required-features = ["rocksdb", "mdbx"]
+required-features = ["mdbx"]
 
 [lints]
 workspace = true

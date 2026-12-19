@@ -1,6 +1,6 @@
 # Neo Node
 
-AI-driven Neo N3 blockchain full node with built-in RPC server.
+AI-first Neo N3 blockchain full node with built-in RPC server.
 
 ## Overview
 

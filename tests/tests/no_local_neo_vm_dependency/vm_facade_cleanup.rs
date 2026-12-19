@@ -303,9 +303,7 @@ fn neo_rpc_uses_neo_vm_rs_opcode_directly() {
 
     // Phase 2 S5: the RPC surface lives in two extracted crates; scan both.
     let mut offenders = Vec::new();
-    for dir in ["neo-rpc-client/src", "neo-rpc-server/src"] {
-        collect_rs_files(&workspace.join(dir), &mut offenders);
-    }
+    collect_rs_files(&workspace.join("neo-rpc-server/src"), &mut offenders);
     offenders.retain(|path| {
         fs::read_to_string(path)
             .is_ok_and(|source| source.contains("neo_core::neo_vm::op_code::OpCode"))
@@ -365,15 +363,15 @@ fn workspace_tests_and_benches_do_not_import_local_vm_runtime() {
 fn manifest_modules_use_vm_runtime_stack_items() {
     let workspace = workspace_root();
     for relative in [
-        "neo-smart-contract/src/manifest/contract_abi.rs",
-        "neo-smart-contract/src/manifest/contract_event_descriptor.rs",
-        "neo-smart-contract/src/manifest/contract_group.rs",
-        "neo-smart-contract/src/manifest/contract_manifest.rs",
-        "neo-smart-contract/src/manifest/contract_method_descriptor.rs",
-        "neo-smart-contract/src/manifest/contract_parameter_definition.rs",
-        "neo-smart-contract/src/manifest/contract_permission.rs",
-        "neo-smart-contract/src/manifest/contract_permission_descriptor.rs",
-        "neo-smart-contract/src/manifest/wild_card_container.rs",
+        "neo-execution/src/manifest/contract_abi.rs",
+        "neo-execution/src/manifest/contract_event_descriptor.rs",
+        "neo-execution/src/manifest/contract_group.rs",
+        "neo-execution/src/manifest/contract_manifest.rs",
+        "neo-execution/src/manifest/contract_method_descriptor.rs",
+        "neo-execution/src/manifest/contract_parameter_definition.rs",
+        "neo-execution/src/manifest/contract_permission.rs",
+        "neo-execution/src/manifest/contract_permission_descriptor.rs",
+        "neo-execution/src/manifest/wild_card_container.rs",
     ] {
         let source = fs::read_to_string(workspace.join(relative)).unwrap();
         assert!(
@@ -387,12 +385,12 @@ fn manifest_modules_use_vm_runtime_stack_items() {
 fn native_event_and_data_modules_use_vm_runtime_stack_items() {
     let workspace = workspace_root();
     for relative in [
-        "neo-smart-contract/src/contract_state.rs",
-        "neo-native-contracts/src/native/oracle_contract/events.rs",
-        "neo-native-contracts/src/native/token_management/events.rs",
-        "neo-native-contracts/src/native/token_management/stack_value.rs",
-        "neo-native-contracts/src/native/token_management/state.rs",
-        "neo-native-contracts/src/native/trimmed_block.rs",
+        "neo-execution/src/contract_state.rs",
+        "neo-execution/src/native/oracle_contract/events.rs",
+        "neo-execution/src/native/token_management/events.rs",
+        "neo-execution/src/native/token_management/stack_value.rs",
+        "neo-execution/src/native/token_management/state.rs",
+        "neo-execution/src/native/trimmed_block.rs",
     ] {
         let source = fs::read_to_string(workspace.join(relative)).unwrap();
         assert!(
@@ -406,21 +404,21 @@ fn native_event_and_data_modules_use_vm_runtime_stack_items() {
 fn native_contract_modules_use_vm_runtime_stack_items() {
     let workspace = workspace_root();
     for relative in [
-        "neo-native-contracts/src/native/contract_management/mod.rs",
-        "neo-native-contracts/src/native/contract_management/tests.rs",
-        "neo-native-contracts/src/native/fungible_token.rs",
-        "neo-native-contracts/src/native/gas_token/mod.rs",
-        "neo-native-contracts/src/native/interoperable_list.rs",
-        "neo-native-contracts/src/native/ledger_contract/native_impl.rs",
-        "neo-native-contracts/src/native/neo_token/mod.rs",
-        "neo-native-contracts/src/native/notary/mod.rs",
-        "neo-native-contracts/src/native/oracle_contract/response.rs",
-        "neo-native-contracts/src/native/oracle_contract/storage.rs",
-        "neo-native-contracts/src/native/policy_contract/mod.rs",
-        "neo-native-contracts/src/native/policy_contract/tests.rs",
-        "neo-native-contracts/src/native/role_management/mod.rs",
-        "neo-native-contracts/src/native/std_lib/helpers.rs",
-        "neo-native-contracts/src/native/std_lib/strings.rs",
+        "neo-execution/src/native/contract_management/mod.rs",
+        "neo-execution/src/native/contract_management/tests.rs",
+        "neo-execution/src/native/fungible_token.rs",
+        "neo-execution/src/native/gas_token/mod.rs",
+        "neo-execution/src/native/interoperable_list.rs",
+        "neo-execution/src/native/ledger_contract/native_impl.rs",
+        "neo-execution/src/native/neo_token/mod.rs",
+        "neo-execution/src/native/notary/mod.rs",
+        "neo-execution/src/native/oracle_contract/response.rs",
+        "neo-execution/src/native/oracle_contract/storage.rs",
+        "neo-execution/src/native/policy_contract/mod.rs",
+        "neo-execution/src/native/policy_contract/tests.rs",
+        "neo-execution/src/native/role_management/mod.rs",
+        "neo-execution/src/native/std_lib/helpers.rs",
+        "neo-execution/src/native/std_lib/strings.rs",
     ] {
         let source = fs::read_to_string(workspace.join(relative)).unwrap();
         assert!(
@@ -462,11 +460,16 @@ fn fuzz_manifest_and_source_use_direct_vm_authority() {
     assert!(manifest.contains("neo-vm = { path = \"../neo-vm\""));
     assert!(manifest.contains("path = \"fuzz_targets/fuzz_script_parse.rs\""));
     assert!(target.contains("use neo_vm::validate_script;") && !target.contains("neo_core::"));
-    let probe = read_source(workspace.join("neo-probe/Cargo.toml"));
+    let probe = read_source(workspace.join("neo-node/Cargo.toml"));
+    let probe_code: String = probe
+        .lines()
+        .filter(|line| !line.trim_start().starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n");
     assert!(
-        probe.contains("neo-vm = { workspace = true }")
-            && probe.contains("neo-smart-contract = { workspace = true }")
-            && !probe.contains("neo-core")
+        probe_code.contains("neo-vm = { workspace = true }")
+            && probe_code.contains("neo-execution = { workspace = true }")
+            && !probe_code.contains("neo-core")
     );
 }
 
@@ -474,9 +477,9 @@ fn fuzz_manifest_and_source_use_direct_vm_authority() {
 fn primitive_interop_validation_uses_stackvalue_directly() {
     let workspace = workspace_root();
     for relative in [
-        "neo-smart-contract/src/validator_attribute.rs",
-        "neo-smart-contract/src/max_length_attribute.rs",
-        "neo-smart-contract/src/interop_parameter_descriptor.rs",
+        "neo-execution/src/validator_attribute.rs",
+        "neo-execution/src/max_length_attribute.rs",
+        "neo-execution/src/interop_parameter_descriptor.rs",
     ] {
         let source = fs::read_to_string(workspace.join(relative)).unwrap();
         assert!(
@@ -490,17 +493,16 @@ fn primitive_interop_validation_uses_stackvalue_directly() {
         );
     }
 
-    let max_length = read_source(workspace.join("neo-smart-contract/src/max_length_attribute.rs"));
+    let max_length = read_source(workspace.join("neo-execution/src/max_length_attribute.rs"));
     assert!(
         max_length.contains("to_byte_string_bytes()"),
         "MaxLengthAttribute should use neo-vm-rs byte-string conversion rules for \
          primitive integer and boolean lengths"
     );
 
-    let interop = fs::read_to_string(
-        workspace.join("neo-smart-contract/src/interop_parameter_descriptor.rs"),
-    )
-    .unwrap();
+    let interop =
+        fs::read_to_string(workspace.join("neo-execution/src/interop_parameter_descriptor.rs"))
+            .unwrap();
     assert!(
         interop.contains("ConvertedValue::StackValue")
             && !interop.contains("ConvertedValue::StackItem"),

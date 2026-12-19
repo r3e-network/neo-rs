@@ -499,7 +499,7 @@ fn nanos_to_seconds(nanos: u64) -> f64 {
 
 /// Gathers Prometheus metrics
 pub(crate) fn gather_prometheus() -> Vec<u8> {
-    neo_rpc::server::RpcServer::ensure_prometheus_metrics_registered();
+    neo_rpc_server::RpcServer::ensure_prometheus_metrics_registered();
     let mut text = telemetry().export_prometheus();
     text.push_str(&acceleration_snapshot().export_prometheus());
     let families = prometheus::gather();

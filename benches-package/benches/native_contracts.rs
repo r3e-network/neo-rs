@@ -6,11 +6,11 @@
 //! caught.
 
 use criterion::{Criterion, black_box};
-use neo_native_contracts::native::composition::{default_native_services, standard_registry};
+use neo_execution::application_engine::{ApplicationEngine, TEST_MODE_GAS};
+use neo_execution::native::composition::{default_native_services, standard_registry};
 use neo_primitives::CallFlags;
 use neo_primitives::TriggerType;
 use neo_protocol::ProtocolSettings;
-use neo_smart_contract::application_engine::{ApplicationEngine, TEST_MODE_GAS};
 use neo_storage::persistence::PersistenceDataCache;
 use neo_vm::InteropService;
 use std::sync::Arc;

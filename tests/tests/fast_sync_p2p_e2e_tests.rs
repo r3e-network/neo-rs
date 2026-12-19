@@ -6,10 +6,11 @@
 //! 3. P2P inventory message exchange, block payloads, and Merkle root determinism
 //! 4. Cross-node ledger snapshot consistency after fast-sync completion
 
-use neo_codec::{BinaryWriter, MemoryReader, Serializable};
+use neo_primitives::codec::{BinaryWriter, MemoryReader, Serializable};
 use neo_primitives::{InventoryType, UInt160, UInt256, WitnessScope};
 use neo_protocol::ProtocolSettings;
-use neo_protocol::execution::{ApplicationExecuted, Block as ExecBlock};
+use neo_protocol::execution::ApplicationExecuted;
+use neo_protocol::payloads::Block as ExecBlock;
 use neo_protocol::payloads::Signer;
 use neo_protocol::payloads::block::Block as PayloadBlock;
 use neo_protocol::payloads::header::Header;
@@ -73,13 +74,13 @@ fn create_child_block(
     let mut header = Header::new();
     header.set_index(index);
     header.set_prev_hash(prev_hash);
-    header.set_next_consensus(prev_block.header.next_consensus);
-    header.set_timestamp(prev_block.header.timestamp + timestamp_delta);
+    header.set_next_consensus(*prev_block.header.next_consensus());
+    header.set_timestamp(prev_block.header.timestamp() + timestamp_delta);
     header.witness = Witness::new();
     payload_block.header = header;
     payload_block.transactions = transactions;
     payload_block.rebuild_merkle_root();
-    ExecBlock::from(&payload_block)
+    payload_block
 }
 
 #[tokio::test(flavor = "multi_thread")]

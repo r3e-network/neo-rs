@@ -4,11 +4,10 @@ mod common;
 
 use common::{bench_chain_state, bench_runtime, empty_block};
 use criterion::{BatchSize, Criterion, black_box};
-use neo_mempool::{MemoryPool, TransactionRouter};
-use neo_native_contracts::native::NativeHelpers;
-use neo_native_contracts::{GasToken, NativeContract};
+use neo_consensus::mempool::{MemoryPool, TransactionRouter};
+use neo_execution::native::NativeHelpers;
+use neo_execution::{GasToken, NativeContract};
 use neo_primitives::{CallFlags, VerifyResult, WitnessScope};
-use neo_protocol::execution::Block as ExecutionBlock;
 use neo_protocol::get_sign_data_vec;
 use neo_protocol::payloads::{Signer, Transaction};
 use neo_protocol::protocol_settings::ProtocolSettings;
@@ -43,7 +42,7 @@ fn signed_transaction(settings: &ProtocolSettings, nonce: u32) -> Transaction {
     transaction
 }
 
-fn assert_all_succeed(results: &[neo_mempool::PreverifyCompleted]) {
+fn assert_all_succeed(results: &[neo_consensus::mempool::PreverifyCompleted]) {
     assert_eq!(results.len(), 64);
     assert!(
         results
@@ -172,7 +171,7 @@ fn bench_mempool_reverify(c: &mut Criterion) {
     setup_block.rebuild_merkle_root();
     let next_prev = setup_block.hash();
     system
-        .persist_block(ExecutionBlock::from(&setup_block))
+        .persist_block(setup_block)
         .expect("seed 16 mempool senders");
 
     let store_cache = system.store_cache();

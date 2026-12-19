@@ -17,89 +17,75 @@ description = "AI-driven Neo N3 blockchain full node"
 name = "neo-node"
 path = "src/main.rs"
 
+[[bin]]
+name = "neo-probe"
+path = "src/bin/neo_probe.rs"
+
+[[bin]]
+name = "neo-validator"
+path = "src/bin/neo_validator.rs"
+
 [features]
 # Web-based admin console (dashboard, config editing, key/signer posture).
 # Opt-in at runtime via --admin-port; compiling it in by default keeps the
 # console one flag away for operators and under default CI gates.
 default = ["admin"]
-full = ["neo-storage/rocksdb", "mdbx", "neofs-sync"]
+full = ["mdbx", "neofs-sync", "sqlite-wallet"]
 mdbx = ["neo-storage/mdbx"]
-admin = ["dep:neo-admin"]
+sqlite-wallet = ["neo-wallets/sqlite"]
+jit = ["neo-vm/jit", "neo-execution/jit"]
+exex-wasm = ["neo-system/exex-wasm"]
+tss = ["neo-wallets/tss"]
+admin = ["neo-rpc-server/admin"]
 # NeoFS archive block sync (`--neofs-sync` / `[neofs_sync]`): the ported
 # neo-go helper's gRPC client (object SEARCH/GET + container GET). tonic
 # and prost are optional dependencies of neo-fs, so this mirrors the
 # oracle's `neofs-grpc` gate by activating `neo-fs/grpc`.
-neofs-sync = ["dep:neo-fs", "neo-fs/grpc"]
+neofs-sync = ["neo-system/neofs-grpc"]
 # Profiling support: metrics are always available; `profiling-full` adds the
 # tracing layers below.
 profiling = []
 profiling-full = ["profiling", "tracing-timing", "tracing-flame"]
 # Enable TEE (Trusted Execution Environment) support
-tee = ["neo-tee/integration"]
+tee = ["neo-wallets/tee"]
 # Enable TEE with SGX hardware
-tee-sgx = ["tee", "neo-tee/tee-sgx"]
+tee-sgx = ["tee", "neo-wallets/tee-sgx"]
 # Enable HSM (Hardware Security Module) support
-hsm = ["dep:neo-hsm", "neo-hsm/hsm"]
+hsm = ["neo-wallets/hsm"]
 # Enable HSM with Ledger hardware wallet
-hsm-ledger = ["hsm", "neo-hsm/hsm-ledger"]
+hsm-ledger = ["hsm", "neo-wallets/hsm-ledger"]
 # Enable HSM with PKCS#11 interface
-hsm-pkcs11 = ["hsm", "neo-hsm/hsm-pkcs11"]
+hsm-pkcs11 = ["hsm", "neo-wallets/hsm-pkcs11"]
+# Enable native Windows CNG TPM 2.0 / Microsoft Pluton P-256 provider
+windows-tpm = ["neo-wallets/windows-tpm"]
 
 [dependencies]
-# Task 206: consensus binds directly to neo-actors instead of the neo-core
-# `runtime` compatibility re-export (same types, TypeId-preserving).
-neo-actors = { workspace = true }
 neo-consensus = { workspace = true }
 # Task 177: bind directly to neo-smart-contract instead of neo-core::smart_contract re-exports.
-neo-smart-contract = { workspace = true }
+neo-execution = { workspace = true }
 neo-cryptography = { workspace = true }
 neo-vm = { workspace = true }
 # Task 156: bind directly to the canonical foundation crates instead of the
 # neo-core compatibility re-exports (pure `pub use` paths only).
-neo-primitives = { workspace = true }
+neo-primitives = { workspace = true, features = ["zstd", "time", "random"] }
 neo-protocol = { workspace = true }
-neo-codec = { workspace = true }
 neo-storage = { workspace = true }
-neo-rpc = { workspace = true, features = ["server"] }
+neo-rpc-server = { workspace = true }
 # System runtime (task 157): consumers bind to neo-system, not neo-core::neo_system.
 # The neo-system crate re-exports the identical canonical types (TypeId-preserving).
 # Task 208: enable the state root verification service moved from neo-core.
 neo-system = { workspace = true, features = ["state-verifier"] }
 # Phase 1 S1: P2P surface bound directly from the extracted crate.
 neo-p2p = { workspace = true }
-# Phase 1 S2: mempool surface bound directly from the extracted crate.
-neo-mempool = { workspace = true }
 # Phase 1 S3: state-service surface bound directly from the extracted crate.
-neo-state-service = { workspace = true }
 # Wallet primitives (task D4): consumers bind to neo-wallets directly.
 # Phase 9 (F14): the assembly registers `MtlsRemoteSignerTransport` /
 # `RemoteSignerProvider`, so it activates the wallet's `remote` feature
 # explicitly instead of relying on that crate's default.
-neo-wallets = { workspace = true, features = ["remote"] }
-neo-ledger = { workspace = true }
-neo-native-contracts = { workspace = true }
-neo-ai-agent = { workspace = true }
-neo-probe = { workspace = true }
+neo-wallets = { workspace = true, features = ["remote", "tee"] }
 
 # TEMPORARILY DISABLED: neo-plugins being refactored
 # neo-plugins = { path = "../neo-plugins" }
-
-# Canonical TEE implementation (Phase 3 S6c: now a required dep because
-# `PrivacySection` sank into neo-tee::config and NodeConfig references it
-# unconditionally; the runtime/wallet modules stay behind the tee feature).
-neo-tee = { workspace = true }
-
-# Web-based admin console (default feature `admin`).
-neo-admin = { workspace = true, optional = true }
-
-# Phase 3 S6b: HSM runtime/wallet sank into neo-hsm (optional, hsm feature).
-# The former direct rpassword/hidapi/cryptoki deps moved with it; byteorder
-# was vestigial (zero usage) and dropped.
-neo-hsm = { workspace = true, optional = true }
-
-# NeoFS archive block sync (optional, `neofs-sync` feature): the ported
-# neo-go NeoFS helpers' client for the archive container bootstrap.
-neo-fs = { workspace = true, optional = true }
 
 # Oracle dependencies
 percent-encoding = { workspace = true }
@@ -130,21 +116,20 @@ prometheus = { workspace = true }
 parking_lot = { workspace = true }
 
 # Storage migration.
-# Phase 9 (F14): no direct `rocksdb` edge. This crate never names the crate
-# itself — the RocksDB backend is reached through
-# `neo-storage::persistence::providers` behind the `full` feature
-# (`neo-storage/rocksdb`), which owns the optional dependency.
+# Storage backends are reached exclusively through `neo-storage/mdbx` (`MDBX + StaticFiles`).
 # bolt = "0.5"  # Optional: for neo-go BoltDB support
 
 # Async runtime
 tokio = { workspace = true, features = ["process", "signal"] }
 tokio-util = { workspace = true, features = ["rt"] }
-# Health routes: warp builds them, the crate's own accept loop (`health`)
-# serves them over HTTP/1 with a request-head deadline and a connection cap,
-# which `warp::serve` has neither of.
-warp = { workspace = true }
+# Health and dev-sandbox routes: axum builds the Router, the crate's own accept
+# loop (`health`) serves it over HTTP/1 with a request-head deadline and cap.
+axum = { workspace = true }
+bytes = { workspace = true }
 hyper = { workspace = true }
 hyper-util = { workspace = true }
+http-body = { workspace = true }
+http-body-util = { workspace = true }
 
 # Logging
 tracing.workspace = true
@@ -162,7 +147,6 @@ url = { workspace = true }
 num_cpus = { workspace = true }
 mimalloc = { version = "0.1", default-features = false }
 dashmap = { workspace = true }
-bincode = { workspace = true }
 
 # Tracing layers of `profiling-full`
 tracing-timing = { workspace = true, optional = true }
@@ -173,6 +157,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_System_JobObjects",
+    "Win32_System_ProcessStatus",
     "Win32_System_Threading",
 ] }
 
@@ -181,11 +166,10 @@ windows-sys = { version = "0.61", features = [
 # sealing key. This must stay a dev-dependency so the feature never reaches a
 # non-test build (resolver 2 does not unify dev-dependency features into
 # normal builds).
-neo-tee = { workspace = true, features = ["tee-sgx-sim"] }
-# `warp::test` drives the health routes in-process.
-warp = { workspace = true, features = ["test"] }
+neo-wallets = { workspace = true, features = ["remote", "tee", "tee-sgx-sim"] }
 tempfile.workspace = true
 num-bigint = { workspace = true }
+sha2 = { workspace = true }
 toml.workspace = true
 
 [lints]

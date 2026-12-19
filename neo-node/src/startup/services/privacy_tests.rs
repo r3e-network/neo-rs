@@ -26,7 +26,7 @@ fn expect_startup_err(
 fn node_server(system: &Arc<NeoSystem>) -> RpcServer {
     let mut server = RpcServer::new(
         Arc::clone(system),
-        neo_rpc::server::RpcServerConfig::default(),
+        neo_rpc_server::RpcServerConfig::default(),
     );
     server.register_handlers(RpcServerNode::register_handlers());
     server

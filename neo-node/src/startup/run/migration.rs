@@ -11,7 +11,11 @@ use crate::config::NodeConfig;
 pub(super) async fn run_migration(cli: &NodeCli) -> Result<()> {
     use crate::migration::{MigrationConfig, NodeImplementation, detect_implementation, migrate};
 
-    let mut node_config = NodeConfig::load(&cli.config).unwrap_or_default();
+    let mut node_config = match cli.config.as_deref() {
+        Some(path) => NodeConfig::load(path).unwrap_or_default(),
+        None => NodeConfig::built_in_profile(cli.network.as_deref().unwrap_or("mainnet"))
+            .unwrap_or_default(),
+    };
     apply_cli_overrides(cli, &mut node_config);
     let _logging_handles = crate::logging::init_tracing(
         &node_config.logging,

@@ -6,11 +6,11 @@
 //! rpc-free. The `pub use` re-exports freeze every historical
 //! `crate::tee_integration::*` path used by startup/consensus.
 
-use neo_tee::attestation::AttestationService;
-use neo_tee::mempool::{ContentCipher, KeyEncapsulation, MempoolCiphertext};
+use neo_wallets::tee::attestation::AttestationService;
+use neo_wallets::tee::mempool::{ContentCipher, KeyEncapsulation, MempoolCiphertext};
 use std::sync::Arc;
 
-pub(crate) use neo_tee::runtime::{
+pub(crate) use neo_wallets::tee::runtime::{
     PrivacyEncryption, TeeRuntime, active_runtime, clear_active_runtime, register_active_runtime,
 };
 
@@ -33,11 +33,11 @@ pub(crate) fn privacy_submitter(runtime: &TeeRuntime) -> Option<Arc<PrivacySubmi
     Some(Arc::new(PrivacySubmitter { kem, attestation }))
 }
 
-impl neo_rpc::server::EncryptedTransactionSubmitter for PrivacySubmitter {
+impl neo_rpc_server::EncryptedTransactionSubmitter for PrivacySubmitter {
     fn open_encrypted(
         &self,
         tx_hash: &neo_primitives::UInt256,
-        ciphertext: &neo_rpc::server::MempoolCiphertext,
+        ciphertext: &neo_rpc_server::MempoolCiphertext,
     ) -> Result<Arc<neo_protocol::payloads::transaction::Transaction>, String> {
         // The RPC layer hands over the raw wire bytes (base64-decoded
         // envelope). Decode them into the TEE ciphertext envelope before
@@ -71,9 +71,9 @@ mod tests {
     use neo_primitives::UInt256;
     use neo_protocol::ProtocolSettings;
     use neo_protocol::payloads::transaction::Transaction;
-    use neo_rpc::server::EncryptedTransactionSubmitter;
-    use neo_tee::attestation::AttestationReport;
+    use neo_rpc_server::EncryptedTransactionSubmitter;
     use neo_wallets::KeyPair;
+    use neo_wallets::tee::attestation::AttestationReport;
 
     fn build_privacy_test_transaction(keypair: &KeyPair) -> Transaction {
         use neo_primitives::WitnessScope;
@@ -155,7 +155,7 @@ mod tests {
             ContentCipher::seal(&tx.to_bytes(), &tx.hash().as_bytes(), kem).expect("seal");
         // Wrap the encoded envelope into the RPC wire-format handle exactly as
         // the RPC endpoint would after base64 decoding.
-        let wire_ciphertext = neo_rpc::server::MempoolCiphertext::from_wire_bytes(
+        let wire_ciphertext = neo_rpc_server::MempoolCiphertext::from_wire_bytes(
             ciphertext.encode().expect("encode envelope"),
         );
 

@@ -1,83 +1,78 @@
 use super::*;
 
-use super::actor::ConsensusActorMessage;
-
-use neo_actors::ActorRef;
-use neo_consensus::ConsensusSigner;
+use neo_consensus::{ConsensusMessageType, ConsensusSigner};
+use neo_cryptography::Crypto;
 use neo_p2p::p2p::{
     MessageCommand, MessageHandlerSubscription,
     events::{MessageReceivedHandler, NetworkMessageRef},
-    register_message_received_handler,
 };
 use neo_primitives::UInt160;
+use neo_wallets::signing::{DoubleSignGuard, WatermarkSlot};
 use parking_lot::Mutex;
 use std::any::Any;
-use std::sync::atomic::{AtomicU64, Ordering};
+use tokio_util::sync::CancellationToken;
 use tracing::warn;
+
+struct RunningConsensus {
+    cancel: CancellationToken,
+    task: JoinHandle<()>,
+}
 
 pub(crate) struct DbftConsensusController {
     system: Arc<neo_system::NeoSystem>,
     settings: DbftSettings,
-    actor: Mutex<Option<ActorRef>>,
-    actor_generation: AtomicU64,
-    _message_subscription: MessageHandlerSubscription,
+    running: Mutex<Option<RunningConsensus>>,
+    _message_subscription: Option<MessageHandlerSubscription>,
 }
 
 impl DbftConsensusController {
     pub(crate) fn new(system: Arc<neo_system::NeoSystem>, settings: DbftSettings) -> Self {
         let filter = Arc::new(DbftMessageFilter::new(settings.max_block_system_fee));
-        let subscription = register_message_received_handler(filter);
+        let subscription = system
+            .context()
+            .local_node_service()
+            .ok()
+            .flatten()
+            .map(|local_node| local_node.register_message_received_handler(filter));
+        if subscription.is_none() {
+            warn!(target: "neo", "LocalNode service unavailable; dBFT message filter not installed");
+        }
         install_mempool_filter(&system, settings.max_block_system_fee);
         Self {
             system,
             settings,
-            actor: Mutex::new(None),
-            actor_generation: AtomicU64::new(0),
+            running: Mutex::new(None),
             _message_subscription: subscription,
         }
     }
 
     pub(crate) fn start_with_wallet(&self, wallet: Arc<dyn Wallet>) -> bool {
-        let mut guard = self.actor.lock();
+        let mut guard = self.running.lock();
         if guard.is_some() {
             return false;
         }
 
-        let props =
-            ConsensusActor::props(self.system.clone(), self.settings.clone(), wallet.clone());
-        let actor_name = format!(
-            "dbft-consensus-{}",
-            self.actor_generation.fetch_add(1, Ordering::Relaxed)
-        );
-        match self.system.actor_system().actor_of(props, actor_name) {
-            Ok(actor) => {
-                if !self.settings.auto_start {
-                    let _ = actor.tell(ConsensusActorMessage::ManualStart);
-                }
-                *guard = Some(actor);
-                true
-            }
-            Err(err) => {
-                warn!(target: "neo", %err, "failed to start dBFT consensus actor");
-                false
-            }
-        }
+        let actor = ConsensusActor::new(self.system.clone(), self.settings.clone(), wallet);
+        let cancel = CancellationToken::new();
+        let manual_start = !self.settings.auto_start;
+        let task = tokio::spawn(actor.run(cancel.child_token(), manual_start));
+        *guard = Some(RunningConsensus { cancel, task });
+        true
     }
 
     pub(crate) fn stop(&self) -> bool {
-        let mut guard = self.actor.lock();
-        if let Some(actor) = guard.take() {
-            if let Err(err) = self.system.actor_system().stop(&actor) {
-                warn!(target: "neo", %err, "failed to stop dBFT consensus actor");
-                return false;
-            }
+        let mut guard = self.running.lock();
+        if let Some(running) = guard.take() {
+            running.cancel.cancel();
+            running.task.abort();
             return true;
         }
+        warn!(target: "neo", "dBFT consensus loop was not running during stop");
         false
     }
 
     pub(crate) fn is_running(&self) -> bool {
-        self.actor.lock().is_some()
+        self.running.lock().is_some()
     }
 }
 
@@ -150,11 +145,52 @@ fn install_mempool_filter(system: &Arc<neo_system::NeoSystem>, max_block_system_
 
 pub(super) struct WalletConsensusSigner {
     wallet: Arc<dyn Wallet>,
+    watermark: Option<(u32, Arc<DoubleSignGuard>)>,
 }
 
 impl WalletConsensusSigner {
+    #[cfg(test)]
     pub(super) fn new(wallet: Arc<dyn Wallet>) -> Self {
-        Self { wallet }
+        Self {
+            wallet,
+            watermark: None,
+        }
+    }
+
+    pub(super) fn with_watermark(
+        wallet: Arc<dyn Wallet>,
+        network_id: u32,
+        guard: Arc<DoubleSignGuard>,
+    ) -> Self {
+        Self {
+            wallet,
+            watermark: Some((network_id, guard)),
+        }
+    }
+
+    fn watermark_slot(
+        network_id: u32,
+        context: &neo_consensus::ConsensusSignContext,
+    ) -> Option<WatermarkSlot> {
+        // Protect every equivocation-sensitive dBFT 2.0 slot. `RecoveryMessage`
+        // and `RecoveryRequest` legitimately accumulate newer votes or retry
+        // timestamps at the same `(height, view)`, and `ChangeView` may carry
+        // retry timestamps; locking those would risk false liveness halts.
+        let phase = match context.message_type {
+            ConsensusMessageType::PrepareRequest => "prepare_request",
+            ConsensusMessageType::PrepareResponse => "prepare_response",
+            ConsensusMessageType::Commit if context.commit_block_hash => "commit_block",
+            ConsensusMessageType::Commit => "commit_envelope",
+            ConsensusMessageType::ChangeView
+            | ConsensusMessageType::RecoveryRequest
+            | ConsensusMessageType::RecoveryMessage => return None,
+        };
+        Some(WatermarkSlot::consensus(
+            network_id,
+            context.block_index,
+            context.view_number,
+            phase,
+        ))
     }
 }
 
@@ -169,7 +205,7 @@ impl ConsensusSigner for WalletConsensusSigner {
         &self,
         data: &[u8],
         script_hash: &UInt160,
-        _context: &neo_consensus::ConsensusSignContext,
+        context: &neo_consensus::ConsensusSignContext,
     ) -> neo_consensus::ConsensusResult<Vec<u8>> {
         let account = self.wallet.get_account(script_hash).ok_or_else(|| {
             neo_consensus::ConsensusError::state_error(format!(
@@ -185,6 +221,16 @@ impl ConsensusSigner for WalletConsensusSigner {
             return Err(neo_consensus::ConsensusError::state_error(format!(
                 "Consensus validator account {script_hash} has no signing key"
             )));
+        }
+        if let Some((network_id, ref guard)) = self.watermark
+            && let Some(slot) = Self::watermark_slot(network_id, context)
+        {
+            let digest = Crypto::sha256(data);
+            guard.check_and_record(slot, digest).map_err(|err| {
+                neo_consensus::ConsensusError::state_error(format!(
+                    "dBFT double-sign protection refused signing for {script_hash}: {err}"
+                ))
+            })?;
         }
         self.wallet.sign(data, script_hash).map_err(|error| {
             neo_consensus::ConsensusError::state_error(format!(

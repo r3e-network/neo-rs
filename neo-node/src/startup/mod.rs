@@ -4,6 +4,7 @@
 //! storage selection, service initialization, signal handling, and graceful
 //! shutdown.
 
+pub(crate) mod anchor_store;
 pub(crate) mod ban_list_store;
 pub(crate) mod cli;
 mod config;
@@ -25,6 +26,7 @@ pub(crate) use config::validate_node_config;
 pub(crate) use config::validate_node_config_with_wallet;
 #[cfg(feature = "admin")]
 pub(crate) use run::cli_supplies_wallet;
+pub(crate) use signal::parse_watchdog_interval;
 pub(crate) use tasks::BackgroundTasks;
 
 // The storage backup (outside this module) carries the storage marker files

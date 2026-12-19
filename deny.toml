@@ -16,7 +16,6 @@ yanked = "warn"
 # below are "unmaintained" notices with no fixed release; each names what
 # pulls the crate.
 ignore = [
-    { id = "RUSTSEC-2025-0141", reason = "bincode unmaintained; migration tracked with serialization cleanup" },
     { id = "RUSTSEC-2026-0542", reason = "humantime unmaintained, no fixed release; only pulled by env_logger for CLI/test logging" },
     { id = "RUSTSEC-2025-0134", reason = "rustls-pemfile unmaintained (upstream archived, no safe upgrade); feature-gated path of the rustls 0.23 stack" },
     { id = "RUSTSEC-2024-0449", reason = "unsafe-libyaml unmaintained, no fixed release; pulled by the deprecated serde_yaml for local YAML files" },

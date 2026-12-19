@@ -1,12 +1,11 @@
 //! Consistent storage backups taken from the running node.
 //!
-//! A backup is a directory that holds one RocksDB checkpoint per store the node
-//! has open, plus a [`BACKUP_MANIFEST`] naming the stores and the block range
-//! the copy was taken in. RocksDB produces each copy itself while the node keeps
-//! running, so every store is a single point in time. Copying the open
-//! directories at file level is not: it races compaction and WAL rotation, and
-//! the result can be a database that fails to open or has lost its newest
-//! blocks. `scripts/restore-backup.sh` puts a backup directory back in place.
+//! A backup is a directory that holds one consistent snapshot copy per store
+//! the node has open, plus a [`BACKUP_MANIFEST`] naming the stores and the
+//! block range the copy was taken in. MDBX produces each copy atomically while
+//! the node keeps running, so every store is a single point in time. Copying
+//! the open directories at file level is not safe. `scripts/restore-backup.sh`
+//! puts a backup directory back in place.
 
 use std::{
     fs,
@@ -40,9 +39,10 @@ const MANIFEST_FORMAT: &str = "neo-rs-backup/1";
 /// Plain files that sit next to the primary store's database files. RocksDB
 /// does not know them, so a checkpoint alone would drop them and the restored
 /// node would no longer be able to tell which network the data belongs to.
-const STORE_SIDE_FILES: [&str; 2] = [
+const STORE_SIDE_FILES: [&str; 3] = [
     crate::startup::NETWORK_METADATA_FILE,
     crate::startup::VERSION_METADATA_FILE,
+    crate::schema_version::SCHEMA_METADATA_FILE,
 ];
 
 /// Outcome of one finished backup.
@@ -662,7 +662,7 @@ mod drill {
             path: path.to_path_buf(),
             ..Default::default()
         };
-        let provider = select_store_provider(Some("rocksdb"), config).expect("rocksdb provider");
+        let provider = select_store_provider(Some("mdbx"), config).expect("mdbx provider");
         NeoSystem::new(
             settings.clone(),
             provider.map(Arc::from),
@@ -780,5 +780,64 @@ mod drill {
             "a write made after the backup is not in the copy"
         );
         restored_system.shutdown().await.expect("shutdown");
+    }
+
+    #[cfg(feature = "mdbx")]
+    #[tokio::test]
+    async fn mdbx_backup_restores_into_a_node_that_boots_on_it() {
+        let tmp = TempDir::new().expect("tempdir");
+        let settings = ProtocolSettings::default();
+        let live = tmp.path().join("live_mdbx");
+        fs::create_dir(&live).expect("live mdbx directory");
+        check_storage_network(&path_text(&live), settings.network, false)
+            .expect("write storage markers");
+
+        let open_mdbx_node = |path: &Path| {
+            let config = StorageConfig {
+                path: path.to_path_buf(),
+                ..Default::default()
+            };
+            let provider = select_store_provider(Some("mdbx"), config).expect("mdbx provider");
+            NeoSystem::new(
+                settings.clone(),
+                provider.map(Arc::from),
+                Some(path_text(path)),
+            )
+            .expect("open mdbx node")
+        };
+
+        let system = open_mdbx_node(&live);
+        let genesis = system.block_hash_at(0).expect("genesis hash");
+
+        // Live measurement uses the open StoreProvider (MDBX forbids opening
+        // the same environment twice in one process).
+        let live_stat =
+            crate::store_stat::measure(&system, Some(&path_text(&live))).expect("live mdbx stat");
+        assert_eq!(live_stat.stores.len(), 1);
+        assert!(live_stat.stores[0].entries > 0);
+
+        let target = tmp.path().join("backup_mdbx");
+        let report = create_backup(&system, Some(&path_text(&live)), &target).expect("mdbx backup");
+        assert_eq!(report.stores.len(), 1);
+        assert_eq!(report.block_height_at_start, 0);
+
+        let chain_copy = report.stores[0].checkpoint_path.clone();
+        // Verify offline read-only `--db-stat` auto-detects the hybrid MDBX checkpoint.
+        let offline_stat =
+            crate::store_stat::measure_read_only(&path_text(&chain_copy)).expect("offline db-stat");
+        assert_eq!(offline_stat.stores.len(), 1);
+        assert_eq!(offline_stat.stores[0].entries, live_stat.stores[0].entries);
+
+        system.shutdown().await.expect("shutdown live mdbx");
+
+        let restored = tmp.path().join("restored_mdbx");
+        copy_tree(&chain_copy, &restored);
+        check_storage_network(&path_text(&restored), settings.network, true)
+            .expect("restored mdbx markers validate");
+
+        let restored_system = open_mdbx_node(&restored);
+        assert_eq!(restored_system.current_block_index(), 0);
+        assert_eq!(restored_system.block_hash_at(0), Some(genesis));
+        restored_system.shutdown().await.expect("shutdown restored");
     }
 }

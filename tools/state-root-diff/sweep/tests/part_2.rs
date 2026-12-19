@@ -5,8 +5,8 @@ use super::*;
 use crate::{Args, EXIT_OK, EXIT_USAGE, EXIT_VERIFICATION_FAILED, OpenMode, run, run_cli};
 use clap::Parser;
 use neo_primitives::UInt256;
-use neo_state_service::StateRoot;
-use neo_state_service::record_schema;
+use neo_system::state_service::StateRoot;
+use neo_system::state_service::record_schema;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 

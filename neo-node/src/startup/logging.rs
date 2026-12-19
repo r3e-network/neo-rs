@@ -301,6 +301,26 @@ pub(crate) fn spawn_metrics_pump(
                 mempool_unverified,
                 peer_count as usize,
             );
+            let (state_local_root_index, state_validated_root_index) = metrics_system
+                .state_store_typed()
+                .ok()
+                .flatten()
+                .map_or((None, None), |s| {
+                    (
+                        s.local_root_index_opt().map(u64::from),
+                        s.validated_root_index_opt().map(u64::from),
+                    )
+                });
+            let deferred_relay_pending = metrics_system
+                .get_service::<crate::deferred_relay::DeferredRelayService>()
+                .ok()
+                .flatten()
+                .map(|svc| svc.len() as u64);
+            crate::metrics::update_state_and_deferred_metrics(
+                state_local_root_index,
+                state_validated_root_index,
+                deferred_relay_pending,
+            );
 
             {
                 let mut state = pump_health_state.write().await;

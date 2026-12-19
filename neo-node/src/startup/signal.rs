@@ -1,5 +1,6 @@
 //! Signal handling for graceful shutdown.
 
+use crate::startup::tasks::BackgroundTasks;
 use neo_system::NeoSystem;
 use std::sync::Arc;
 use std::time::Duration;
@@ -7,6 +8,81 @@ use tokio::signal;
 #[cfg(unix)]
 use tokio::signal::unix::SignalKind;
 use tracing::{error, info};
+
+/// Parses systemd `WATCHDOG_USEC` / `WATCHDOG_PID` into a keepalive ping interval
+/// (half of the configured watchdog deadline, matching `sd_watchdog_enabled`).
+pub(crate) fn parse_watchdog_interval(
+    watchdog_usec: Option<&str>,
+    watchdog_pid: Option<&str>,
+    current_pid: u32,
+) -> Option<Duration> {
+    if let Some(pid_str) = watchdog_pid.map(str::trim).filter(|s| !s.is_empty())
+        && pid_str.parse::<u32>().ok() != Some(current_pid)
+    {
+        return None;
+    }
+    let usec = watchdog_usec?.trim().parse::<u64>().ok()?;
+    if usec < 2 {
+        return None;
+    }
+    Some(Duration::from_micros(usec / 2))
+}
+
+/// Sends a best-effort notification datagram (e.g., `READY=1`, `WATCHDOG=1`,
+/// `STOPPING=1`) to systemd's `$NOTIFY_SOCKET` on Unix. No-op elsewhere or when
+/// `$NOTIFY_SOCKET` is unset.
+#[cfg(unix)]
+pub(crate) fn notify_systemd(state: &str) {
+    use std::os::unix::net::UnixDatagram;
+    let Ok(socket_path) = std::env::var("NOTIFY_SOCKET") else {
+        return;
+    };
+    if socket_path.is_empty() {
+        return;
+    }
+    let Ok(sock) = UnixDatagram::unbound() else {
+        return;
+    };
+    #[cfg(target_os = "linux")]
+    let target = if let Some(abstract_name) = socket_path.strip_prefix('@') {
+        use std::os::linux::net::SocketAddrExt;
+        std::os::unix::net::SocketAddr::from_abstract_name(abstract_name.as_bytes()).ok()
+    } else {
+        std::os::unix::net::SocketAddr::from_pathname(&socket_path).ok()
+    };
+    #[cfg(not(target_os = "linux"))]
+    let target = std::os::unix::net::SocketAddr::from_pathname(&socket_path).ok();
+    if let Some(addr) = target {
+        let _ = sock.send_to_addr(state.as_bytes(), &addr);
+    }
+}
+
+#[cfg(not(unix))]
+pub(crate) fn notify_systemd(_state: &str) {}
+
+/// Spawns a cooperative systemd watchdog keepalive task when `WATCHDOG_USEC`
+/// is active for this process.
+pub(crate) fn spawn_systemd_watchdog(background_tasks: &BackgroundTasks) {
+    let usec = std::env::var("WATCHDOG_USEC").ok();
+    let pid = std::env::var("WATCHDOG_PID").ok();
+    let Some(interval) =
+        parse_watchdog_interval(usec.as_deref(), pid.as_deref(), std::process::id())
+    else {
+        return;
+    };
+    let cancel = background_tasks.cancellation_token();
+    background_tasks.spawn("systemd-watchdog", async move {
+        let mut ticker = tokio::time::interval(interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                _ = ticker.tick() => notify_systemd("WATCHDOG=1"),
+            }
+        }
+    });
+    info!(target: "neo", ?interval, "systemd watchdog keepalive enabled");
+}
 
 /// Optional deterministic stopping point for bounded live-sync audits.
 /// Parsing is kept separate from environment access so the accepted values can
@@ -63,7 +139,27 @@ pub(crate) async fn wait_for_shutdown_signal() {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_live_stop_height;
+    use super::{parse_live_stop_height, parse_watchdog_interval};
+    use std::time::Duration;
+
+    #[test]
+    fn watchdog_interval_validates_pid_and_halves_deadline() {
+        assert_eq!(parse_watchdog_interval(None, None, 42), None);
+        assert_eq!(parse_watchdog_interval(Some("0"), None, 42), None);
+        assert_eq!(parse_watchdog_interval(Some("1"), None, 42), None);
+        assert_eq!(
+            parse_watchdog_interval(Some("30000000"), None, 42),
+            Some(Duration::from_secs(15))
+        );
+        assert_eq!(
+            parse_watchdog_interval(Some("10000000"), Some("42"), 42),
+            Some(Duration::from_secs(5))
+        );
+        assert_eq!(
+            parse_watchdog_interval(Some("10000000"), Some("99"), 42),
+            None
+        );
+    }
 
     #[test]
     fn live_stop_height_is_optional_and_strictly_parsed() {

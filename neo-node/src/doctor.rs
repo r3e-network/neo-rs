@@ -1,0 +1,713 @@
+//! `neo-node doctor` environment and storage health diagnostics.
+//!
+//! Performs fast, zero-mutation checks with `rustc`-style actionable remediation
+//! hints covering storage layout (`RocksDB` vs `MDBX + StaticFiles`), system
+//! clock sanity (critical for dBFT consensus), and Linux kernel `vm.max_map_count`.
+
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Severity of one diagnostic check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CheckSeverity {
+    /// Passed with healthy parameters.
+    Ok,
+    /// Non-fatal issue with a recommended fix.
+    Warn,
+    /// Blocking issue likely to prevent reliable operation or consensus.
+    Fail,
+}
+
+/// Result of one `doctor` diagnostic probe.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DoctorCheck {
+    /// Short check name.
+    pub(crate) name: &'static str,
+    /// Severity classification.
+    pub(crate) severity: CheckSeverity,
+    /// Observed value/summary.
+    pub(crate) detail: String,
+    /// Actionable remediation hint when `severity != Ok`.
+    pub(crate) hint: Option<String>,
+}
+
+/// Runs local zero-mutation diagnostic checks for the given storage path and backend.
+#[must_use]
+pub(crate) fn run_local_diagnostics(
+    storage_path: Option<&Path>,
+    backend: &str,
+) -> Vec<DoctorCheck> {
+    let mut checks = Vec::new();
+
+    // 1) System clock sanity (dBFT consensus requires accurate wall-clock sync).
+    match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(d) if d.as_secs() >= 1_700_000_000 => checks.push(DoctorCheck {
+            name: "system_clock",
+            severity: CheckSeverity::Ok,
+            detail: format!("unix epoch {}s", d.as_secs()),
+            hint: None,
+        }),
+        _ => checks.push(DoctorCheck {
+            name: "system_clock",
+            severity: CheckSeverity::Fail,
+            detail: "system clock appears unset or skewed into the past".to_string(),
+            hint: Some(
+                "enable NTP / chrony / Windows Time synchronization before joining dBFT consensus"
+                    .to_string(),
+            ),
+        }),
+    }
+
+    // 2) Storage backend & layout check.
+    if let Some(path) = storage_path {
+        let exists = path.exists();
+        let has_mdbx = path.join("mdbx.dat").exists();
+        if exists {
+            let detected = if has_mdbx { "mdbx" } else { "rocksdb/other" };
+            let mismatch = (backend.eq_ignore_ascii_case("rocksdb") && has_mdbx)
+                || ((backend.eq_ignore_ascii_case("mdbx")
+                    || backend.eq_ignore_ascii_case("hybrid"))
+                    && !has_mdbx
+                    && path.join("CURRENT").exists());
+            if mismatch {
+                checks.push(DoctorCheck {
+                    name: "storage_layout",
+                    severity: CheckSeverity::Fail,
+                    detail: format!(
+                        "configured backend '{backend}' does not match detected layout '{detected}' at {}",
+                        path.display()
+                    ),
+                    hint: Some("pass the matching --backend flag or migrate cleanly with `migrate-engine`".to_string()),
+                });
+            } else {
+                checks.push(DoctorCheck {
+                    name: "storage_layout",
+                    severity: CheckSeverity::Ok,
+                    detail: format!("path={} detected={detected}", path.display()),
+                    hint: None,
+                });
+            }
+            let schema_path = path.join("neo_schema.json");
+            if schema_path.exists() {
+                let raw = std::fs::metadata(&schema_path)
+                    .ok()
+                    .filter(|m| m.len() <= 64 * 1024)
+                    .and_then(|_| std::fs::read_to_string(&schema_path).ok())
+                    .unwrap_or_default();
+                let parsed: Option<serde_json::Value> = serde_json::from_str(&raw).ok();
+                let schema_ver = parsed
+                    .as_ref()
+                    .and_then(|v| v.get("schema_version"))
+                    .and_then(serde_json::Value::as_u64);
+                let schema_backend = parsed
+                    .as_ref()
+                    .and_then(|v| v.get("backend"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("unknown");
+                checks.push(DoctorCheck {
+                    name: "schema_metadata",
+                    severity: if schema_ver
+                        == Some(u64::from(crate::schema_version::STORAGE_SCHEMA_VERSION))
+                    {
+                        CheckSeverity::Ok
+                    } else {
+                        CheckSeverity::Warn
+                    },
+                    detail: format!("version={schema_ver:?} backend={schema_backend}"),
+                    hint: (schema_ver
+                        != Some(u64::from(crate::schema_version::STORAGE_SCHEMA_VERSION)))
+                    .then(|| {
+                        "check neo-node release notes for storage schema compatibility".to_string()
+                    }),
+                });
+            }
+            let anchors_path = path.join("anchors.jsonl");
+            if anchors_path.exists() {
+                let anchors = crate::startup::anchor_store::restore_anchor_peers(&anchors_path);
+                checks.push(DoctorCheck {
+                    name: "anchor_peers",
+                    severity: CheckSeverity::Ok,
+                    detail: format!(
+                        "persisted={} path={}",
+                        anchors.len(),
+                        anchors_path.display()
+                    ),
+                    hint: None,
+                });
+            }
+            let deferred_path = path.join("deferred_relay.jsonl");
+            if deferred_path.exists() {
+                let bytes = std::fs::metadata(&deferred_path).map_or(0, |m| m.len());
+                checks.push(DoctorCheck {
+                    name: "deferred_relay",
+                    severity: CheckSeverity::Ok,
+                    detail: format!("journal_bytes={bytes} path={}", deferred_path.display()),
+                    hint: None,
+                });
+            }
+            let oracle_journal = path.join("oracle_pending.jsonl");
+            if oracle_journal.exists() {
+                let bytes = std::fs::metadata(&oracle_journal).map_or(0, |m| m.len());
+                checks.push(DoctorCheck {
+                    name: "oracle_pending_journal",
+                    severity: CheckSeverity::Ok,
+                    detail: format!("journal_bytes={bytes} path={}", oracle_journal.display()),
+                    hint: None,
+                });
+            }
+            let floor_path = path.join("static").join("seg_floor.meta");
+            if floor_path.exists() {
+                let floor = std::fs::read(&floor_path)
+                    .ok()
+                    .and_then(|b| <[u8; 4]>::try_from(b.as_slice()).ok())
+                    .map(u32::from_le_bytes);
+                checks.push(DoctorCheck {
+                    name: "static_pruned_floor",
+                    severity: if floor.is_some() {
+                        CheckSeverity::Ok
+                    } else {
+                        CheckSeverity::Warn
+                    },
+                    detail: match floor {
+                        Some(f) => format!("pruned_floor={f} path={}", floor_path.display()),
+                        None => format!("unreadable/corrupt marker at {}", floor_path.display()),
+                    },
+                    hint: floor.is_none().then(|| {
+                        "inspect static/seg_floor.meta (expected 4-byte little-endian u32)"
+                            .to_string()
+                    }),
+                });
+            }
+            let heights_path = path.join("static").join("seg_heights.meta");
+            if heights_path.exists() {
+                let len = std::fs::metadata(&heights_path).map_or(0, |m| m.len());
+                let valid = len.is_multiple_of(8);
+                checks.push(DoctorCheck {
+                    name: "static_segment_heights",
+                    severity: if valid {
+                        CheckSeverity::Ok
+                    } else {
+                        CheckSeverity::Warn
+                    },
+                    detail: if valid {
+                        format!(
+                            "indexed_segments={} path={}",
+                            len / 8,
+                            heights_path.display()
+                        )
+                    } else {
+                        format!(
+                            "corrupt size {len} (expected multiple of 8) at {}",
+                            heights_path.display()
+                        )
+                    },
+                    hint: (!valid).then(|| {
+                        "inspect static/seg_heights.meta (expected repeated 8-byte [segment_id, max_height] u32 LE pairs)"
+                            .to_string()
+                    }),
+                });
+            }
+            if let Ok(entries) = std::fs::read_dir(path) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name();
+                    let name_str = name.to_string_lossy();
+                    if name_str.starts_with("consensus-watermark-") && name_str.ends_with(".jsonl")
+                    {
+                        let bytes = entry.metadata().map_or(0, |m| m.len());
+                        checks.push(DoctorCheck {
+                            name: "consensus_watermark",
+                            severity: CheckSeverity::Ok,
+                            detail: format!("journal_bytes={bytes} file={name_str}"),
+                            hint: None,
+                        });
+                    }
+                }
+            }
+            if let Some(free_bytes) = probe_storage_free_bytes(path) {
+                checks.push(check_storage_free_bytes(free_bytes));
+            }
+        } else {
+            checks.push(DoctorCheck {
+                name: "storage_layout",
+                severity: CheckSeverity::Warn,
+                detail: format!(
+                    "storage path {} does not exist yet (will initialize on start)",
+                    path.display()
+                ),
+                hint: Some(
+                    "ensure parent directory is writable with sufficient NVMe free space"
+                        .to_string(),
+                ),
+            });
+        }
+    } else {
+        checks.push(DoctorCheck {
+            name: "storage_layout",
+            severity: CheckSeverity::Warn,
+            detail: "running with ephemeral in-memory storage".to_string(),
+            hint: Some("pass --storage <PATH> --backend mdbx for persistent operation".to_string()),
+        });
+    }
+
+    // 3) Linux vm.max_map_count advisory for MDBX mmap stability.
+    #[cfg(target_os = "linux")]
+    if let Ok(raw) = std::fs::read_to_string("/proc/sys/vm/max_map_count")
+        && let Ok(val) = raw.trim().parse::<u64>()
+    {
+        if val < 262_144 {
+            checks.push(DoctorCheck {
+                name: "vm_max_map_count",
+                severity: CheckSeverity::Warn,
+                detail: format!("vm.max_map_count={val} (< 262144)"),
+                hint: Some(
+                    "run `sudo sysctl -w vm.max_map_count=262144` for large MDBX maps".to_string(),
+                ),
+            });
+        } else {
+            checks.push(DoctorCheck {
+                name: "vm_max_map_count",
+                severity: CheckSeverity::Ok,
+                detail: format!("vm.max_map_count={val}"),
+                hint: None,
+            });
+        }
+    }
+
+    // 3b) Linux /dev/shm free-space advisory (containers commonly default to 64 MiB).
+    #[cfg(target_os = "linux")]
+    if let Some(free_bytes) = probe_dev_shm_free_bytes(Path::new("/dev/shm")) {
+        checks.push(check_dev_shm_free_bytes(free_bytes));
+    }
+
+    // 3c) Linux RLIMIT_NOFILE advisory (RocksDB/MDBX + P2P sockets need >= 4096 fds).
+    #[cfg(target_os = "linux")]
+    if let Ok(limits) = std::fs::read_to_string("/proc/self/limits")
+        && let Some(soft_limit) = parse_nofile_soft_limit(&limits)
+    {
+        checks.push(check_nofile_soft_limit(soft_limit));
+    }
+
+    // 4) Process RSS memory budget probe (honors NEO_RSS_BUDGET_MIB).
+    let rss_budget = crate::memory_guard::parse_rss_budget_bytes(
+        std::env::var(crate::memory_guard::RSS_BUDGET_MIB_ENV)
+            .ok()
+            .as_deref(),
+    );
+    let mem_guard = crate::memory_guard::MemoryBudgetGuard::new(rss_budget);
+    let budget_label = if rss_budget == 0 {
+        "disabled".to_string()
+    } else {
+        format!("{} MiB", rss_budget / (1024 * 1024))
+    };
+    let rss_detail = match mem_guard.sample_rss_bytes() {
+        Some(bytes) => format!(
+            "rss={} MiB budget={budget_label} pressure={:?} suggested_prefetch={}",
+            bytes / (1024 * 1024),
+            mem_guard.pressure_level(),
+            mem_guard.recommended_prefetch_window(64)
+        ),
+        None => format!(
+            "rss=unavailable budget={budget_label} pressure={:?} suggested_prefetch={}",
+            mem_guard.pressure_level(),
+            mem_guard.recommended_prefetch_window(64)
+        ),
+    };
+    checks.push(DoctorCheck {
+        name: "memory_budget",
+        severity: match mem_guard.pressure_level() {
+            crate::memory_guard::MemoryPressureLevel::Normal => CheckSeverity::Ok,
+            crate::memory_guard::MemoryPressureLevel::Elevated => CheckSeverity::Warn,
+            crate::memory_guard::MemoryPressureLevel::Critical => CheckSeverity::Fail,
+        },
+        detail: rss_detail,
+        hint: None,
+    });
+
+    // 5) Heterogeneous C#/Rust Shadow Canary circuit-breaker status.
+    match std::env::var(crate::shadow_canary::SHADOW_CANARY_ENV) {
+        Ok(url) if !url.trim().is_empty() => checks.push(DoctorCheck {
+            name: "shadow_canary",
+            severity: CheckSeverity::Ok,
+            detail: format!("armed ({})", url.trim()),
+            hint: None,
+        }),
+        _ => checks.push(DoctorCheck {
+            name: "shadow_canary",
+            severity: CheckSeverity::Warn,
+            detail: "not configured (optional for non-validator nodes)".to_string(),
+            hint: Some(
+                "for consensus validators, set NEO_SHADOW_CANARY_RPC to an independent C# v3.11.3 shadow node"
+                    .to_string(),
+            ),
+        }),
+    }
+
+    // 6) systemd sd_notify / Watchdog configuration sanity.
+    checks.push(check_systemd_watchdog_env(
+        std::env::var("NOTIFY_SOCKET").ok().as_deref(),
+        std::env::var("WATCHDOG_USEC").ok().as_deref(),
+        std::env::var("WATCHDOG_PID").ok().as_deref(),
+        std::process::id(),
+    ));
+
+    checks
+}
+
+/// Minimum recommended open-file soft limit (`ulimit -n`).
+#[cfg(any(target_os = "linux", test))]
+pub(crate) const MIN_RECOMMENDED_NOFILE: u64 = 4_096;
+
+/// Parses the soft `Max open files` value from Linux `/proc/self/limits` text.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn parse_nofile_soft_limit(proc_limits: &str) -> Option<u64> {
+    for line in proc_limits.lines() {
+        if let Some(rest) = line.strip_prefix("Max open files") {
+            let soft = rest.split_whitespace().next()?;
+            return if soft.eq_ignore_ascii_case("unlimited") {
+                Some(u64::MAX)
+            } else {
+                soft.parse::<u64>().ok()
+            };
+        }
+    }
+    None
+}
+
+/// Evaluates whether the process `RLIMIT_NOFILE` soft limit is sufficient.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn check_nofile_soft_limit(soft_limit: u64) -> DoctorCheck {
+    if soft_limit < MIN_RECOMMENDED_NOFILE {
+        DoctorCheck {
+            name: "nofile_limit",
+            severity: CheckSeverity::Warn,
+            detail: format!("soft_limit={soft_limit} (< {MIN_RECOMMENDED_NOFILE})"),
+            hint: Some(
+                "raise `ulimit -n 65536` (or systemd `LimitNOFILE=65536`) to avoid fd exhaustion under peer/RPC load"
+                    .to_string(),
+            ),
+        }
+    } else {
+        let label = if soft_limit == u64::MAX {
+            "unlimited".to_string()
+        } else {
+            soft_limit.to_string()
+        };
+        DoctorCheck {
+            name: "nofile_limit",
+            severity: CheckSeverity::Ok,
+            detail: format!("soft_limit={label}"),
+            hint: None,
+        }
+    }
+}
+
+/// Minimum free disk space before warning (10 GiB).
+pub(crate) const WARN_STORAGE_FREE_BYTES: u64 = 10 * 1024 * 1024 * 1024;
+/// Minimum free disk space before failing pre-flight checks (1 GiB).
+pub(crate) const FAIL_STORAGE_FREE_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// Evaluates free disk bytes on the volume backing `--storage`.
+pub(crate) fn check_storage_free_bytes(free_bytes: u64) -> DoctorCheck {
+    let free_gib = free_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+    if free_bytes < FAIL_STORAGE_FREE_BYTES {
+        DoctorCheck {
+            name: "storage_disk_space",
+            severity: CheckSeverity::Fail,
+            detail: format!("free={free_gib:.2} GiB (< 1 GiB)"),
+            hint: Some(
+                "free disk space immediately or run `neo-node prune-history` to avoid database corruption"
+                    .to_string(),
+            ),
+        }
+    } else if free_bytes < WARN_STORAGE_FREE_BYTES {
+        DoctorCheck {
+            name: "storage_disk_space",
+            severity: CheckSeverity::Warn,
+            detail: format!("free={free_gib:.2} GiB (< 10 GiB)"),
+            hint: Some(
+                "expand storage volume or configure `NEO_MDBX_TIERING=cold_ledger_only` + `NEO_PRUNE_KEEP_BLOCKS`"
+                    .to_string(),
+            ),
+        }
+    } else {
+        DoctorCheck {
+            name: "storage_disk_space",
+            severity: CheckSeverity::Ok,
+            detail: format!("free={free_gib:.2} GiB"),
+            hint: None,
+        }
+    }
+}
+
+fn probe_storage_free_bytes(path: &Path) -> Option<u64> {
+    use sysinfo::{DiskExt, System, SystemExt};
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut system = System::new();
+    system.refresh_disks_list();
+    let disk = system
+        .disks()
+        .iter()
+        .filter(|disk| canonical.starts_with(disk.mount_point()))
+        .max_by_key(|disk| disk.mount_point().as_os_str().len())?;
+    Some(disk.available_space())
+}
+
+/// Minimum recommended `/dev/shm` free capacity (256 MiB) for large Linux deployments.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) const MIN_DEV_SHM_FREE_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Evaluates `/dev/shm` free bytes against [`MIN_DEV_SHM_FREE_BYTES`].
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn check_dev_shm_free_bytes(free_bytes: u64) -> DoctorCheck {
+    let free_mib = free_bytes / (1024 * 1024);
+    if free_bytes < MIN_DEV_SHM_FREE_BYTES {
+        DoctorCheck {
+            name: "dev_shm_space",
+            severity: CheckSeverity::Warn,
+            detail: format!("free={free_mib} MiB (< 256 MiB)"),
+            hint: Some(
+                "increase `/dev/shm` (e.g. Docker `--shm-size=512m` or tmpfs mount) for stable IPC and shared-memory headroom"
+                    .to_string(),
+            ),
+        }
+    } else {
+        DoctorCheck {
+            name: "dev_shm_space",
+            severity: CheckSeverity::Ok,
+            detail: format!("free={free_mib} MiB"),
+            hint: None,
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn probe_dev_shm_free_bytes(path: &Path) -> Option<u64> {
+    let output = std::process::Command::new("df")
+        .args(["-B1", "--output=avail"])
+        .arg(path)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    text.lines().nth(1)?.trim().parse::<u64>().ok()
+}
+
+/// Validates systemd `NOTIFY_SOCKET` / `WATCHDOG_USEC` / `WATCHDOG_PID` environment
+/// wiring without mutating process env vars.
+pub(crate) fn check_systemd_watchdog_env(
+    notify_socket: Option<&str>,
+    watchdog_usec: Option<&str>,
+    watchdog_pid: Option<&str>,
+    current_pid: u32,
+) -> DoctorCheck {
+    let socket = notify_socket.map(str::trim).filter(|s| !s.is_empty());
+    let usec = watchdog_usec.map(str::trim).filter(|s| !s.is_empty());
+    match (socket, usec) {
+        (None, None) => DoctorCheck {
+            name: "systemd_watchdog",
+            severity: CheckSeverity::Ok,
+            detail: "inactive (not running under systemd Type=notify)".to_string(),
+            hint: None,
+        },
+        (None, Some(raw_usec)) => DoctorCheck {
+            name: "systemd_watchdog",
+            severity: CheckSeverity::Warn,
+            detail: format!("WATCHDOG_USEC={raw_usec} set without NOTIFY_SOCKET"),
+            hint: Some(
+                "set `Type=notify` and `NotifyAccess=main` in the systemd unit so WATCHDOG=1 pings can be delivered"
+                    .to_string(),
+            ),
+        },
+        (Some(sock), None) => DoctorCheck {
+            name: "systemd_watchdog",
+            severity: CheckSeverity::Ok,
+            detail: format!("NOTIFY_SOCKET={sock} (watchdog disabled)"),
+            hint: None,
+        },
+        (Some(sock), Some(raw_usec)) => match crate::startup::parse_watchdog_interval(
+            Some(raw_usec),
+            watchdog_pid,
+            current_pid,
+        ) {
+            Some(interval) => DoctorCheck {
+                name: "systemd_watchdog",
+                severity: CheckSeverity::Ok,
+                detail: format!("NOTIFY_SOCKET={sock} keepalive_interval={interval:?}"),
+                hint: None,
+            },
+            None => DoctorCheck {
+                name: "systemd_watchdog",
+                severity: CheckSeverity::Warn,
+                detail: format!(
+                    "NOTIFY_SOCKET={sock} with inactive/invalid WATCHDOG_USEC={raw_usec} or mismatched WATCHDOG_PID"
+                ),
+                hint: Some(
+                    "ensure WatchdogSec>=1s and WATCHDOG_PID matches the neo-node process PID"
+                        .to_string(),
+                ),
+            },
+        },
+    }
+}
+
+/// Formats diagnostic checks into a readable multi-line report.
+#[must_use]
+pub(crate) fn format_doctor_report(checks: &[DoctorCheck]) -> String {
+    let mut out = String::new();
+    for check in checks {
+        let tag = match check.severity {
+            CheckSeverity::Ok => "[OK]",
+            CheckSeverity::Warn => "[WARN]",
+            CheckSeverity::Fail => "[FAIL]",
+        };
+        out.push_str(&format!("{tag:6} {}: {}\n", check.name, check.detail));
+        if let Some(ref hint) = check.hint {
+            out.push_str(&format!("       help: {hint}\n"));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn doctor_detects_rocksdb_vs_mdbx_layout_mismatch_and_formats_report() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("mdbx.dat"), b"dummy").expect("mdbx.dat");
+        crate::schema_version::check_or_write_schema_metadata(dir.path(), "mdbx", false)
+            .expect("schema metadata");
+        crate::startup::anchor_store::persist_anchor_peers(
+            &dir.path().join("anchors.jsonl"),
+            &["198.51.100.7:10333".parse().unwrap()],
+            1_700_000_000,
+        );
+        std::fs::write(dir.path().join("deferred_relay.jsonl"), b"").expect("deferred");
+        std::fs::create_dir(dir.path().join("static")).expect("static dir");
+        std::fs::write(
+            dir.path().join("static").join("seg_floor.meta"),
+            5u32.to_le_bytes(),
+        )
+        .expect("seg floor");
+        std::fs::write(
+            dir.path().join("static").join("seg_heights.meta"),
+            [0u8; 16],
+        )
+        .expect("seg heights");
+        let checks = run_local_diagnostics(Some(dir.path()), "rocksdb");
+        assert!(
+            checks
+                .iter()
+                .any(|c| c.name == "storage_layout" && c.severity == CheckSeverity::Fail)
+        );
+        assert!(
+            checks
+                .iter()
+                .any(|c| c.name == "schema_metadata" && c.severity == CheckSeverity::Ok)
+        );
+        assert!(
+            checks
+                .iter()
+                .any(|c| c.name == "anchor_peers" && c.detail.contains("persisted=1"))
+        );
+        assert!(
+            checks
+                .iter()
+                .any(|c| c.name == "deferred_relay" && c.severity == CheckSeverity::Ok)
+        );
+        assert!(checks.iter().any(|c| {
+            c.name == "static_pruned_floor"
+                && c.severity == CheckSeverity::Ok
+                && c.detail.contains("pruned_floor=5")
+        }));
+        assert!(checks.iter().any(|c| {
+            c.name == "static_segment_heights"
+                && c.severity == CheckSeverity::Ok
+                && c.detail.contains("indexed_segments=2")
+        }));
+        let formatted = format_doctor_report(&checks);
+        assert!(formatted.contains("[FAIL]"));
+        assert!(formatted.contains("help:"));
+    }
+
+    #[test]
+    fn doctor_validates_systemd_watchdog_env_combinations() {
+        assert_eq!(
+            check_systemd_watchdog_env(None, None, None, 42).severity,
+            CheckSeverity::Ok
+        );
+        assert_eq!(
+            check_systemd_watchdog_env(None, Some("30000000"), None, 42).severity,
+            CheckSeverity::Warn
+        );
+        let active = check_systemd_watchdog_env(
+            Some("/run/systemd/notify"),
+            Some("30000000"),
+            Some("42"),
+            42,
+        );
+        assert_eq!(active.severity, CheckSeverity::Ok);
+        assert!(active.detail.contains("15s"));
+        assert_eq!(
+            check_systemd_watchdog_env(
+                Some("/run/systemd/notify"),
+                Some("30000000"),
+                Some("99"),
+                42,
+            )
+            .severity,
+            CheckSeverity::Warn
+        );
+    }
+
+    #[test]
+    fn doctor_checks_dev_shm_free_bytes_threshold() {
+        assert_eq!(
+            check_dev_shm_free_bytes(64 * 1024 * 1024).severity,
+            CheckSeverity::Warn
+        );
+        assert_eq!(
+            check_dev_shm_free_bytes(512 * 1024 * 1024).severity,
+            CheckSeverity::Ok
+        );
+    }
+
+    #[test]
+    fn doctor_checks_storage_free_bytes_thresholds() {
+        assert_eq!(
+            check_storage_free_bytes(512 * 1024 * 1024).severity,
+            CheckSeverity::Fail
+        );
+        assert_eq!(
+            check_storage_free_bytes(4 * 1024 * 1024 * 1024).severity,
+            CheckSeverity::Warn
+        );
+        assert_eq!(
+            check_storage_free_bytes(64 * 1024 * 1024 * 1024).severity,
+            CheckSeverity::Ok
+        );
+    }
+
+    #[test]
+    fn doctor_parses_and_checks_nofile_soft_limit() {
+        let sample = "\
+Limit                     Soft Limit           Hard Limit           Units
+Max cpu time              unlimited            unlimited            seconds
+Max open files            1024                 1048576              files
+";
+        let soft = parse_nofile_soft_limit(sample).expect("parse nofile");
+        assert_eq!(soft, 1024);
+        assert_eq!(check_nofile_soft_limit(soft).severity, CheckSeverity::Warn);
+        assert_eq!(check_nofile_soft_limit(65_536).severity, CheckSeverity::Ok);
+        let unlimited =
+            "Max open files            unlimited            unlimited            files\n";
+        assert_eq!(parse_nofile_soft_limit(unlimited), Some(u64::MAX));
+        assert_eq!(
+            check_nofile_soft_limit(u64::MAX).severity,
+            CheckSeverity::Ok
+        );
+    }
+}

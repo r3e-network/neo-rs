@@ -1,4 +1,10 @@
 # Verified subset on Coq 8.18.0 (Ubuntu 24.04).
-# Legacy files are inventoried separately by ci/check_coq.py --all.
+# Uncompiled/assumption-bearing drafts live in coqlib_drafts/.
 -Q coqlib CoqLib
+coqlib/example_proof.v
+coqlib/gas_price_refinement.v
+coqlib/mpt_cache_cleanup_refinement.v
 coqlib/rw_set_minimal.v
+coqlib/uint_refinement.v
+coqlib/varint_roundtrip_refinement.v
+coqlib/wire_format_refinement.v

@@ -4,7 +4,7 @@ use crate::import_batching::{BlockMeta, DrainTrigger, validate_empty_run};
 use crate::import_telemetry::LogsDeltas;
 use anyhow::{Context, Result, bail};
 use neo_primitives::UInt256;
-use neo_rpc::application_logs::{
+use neo_rpc_server::application_logs::{
     ApplicationLogsService, ImportSessionOutcome, PersistenceUnitOutcome,
 };
 use neo_system::NeoSystem;

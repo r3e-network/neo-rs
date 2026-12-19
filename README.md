@@ -14,9 +14,9 @@ AI-driven Neo N3 blockchain full node and CLI tools, written in Rust.
 
 ## v0.26.0 Performance & Quality Showcase
 
-### Generational Performance (`v0.25.0` → `v0.26.0`)
+### Generational Performance (`v0.25.0` → `v0.26.0` Historical Baseline)
 
-Criterion release medians (`lto = "fat"`, `codegen-units = 1`) measured head-to-head on the same Windows x86_64 workstation across core block persistence, NEP-17 execution, and MPT state-root workloads:
+Criterion release medians (`lto = "fat"`, `codegen-units = 1`) measured head-to-head on the same Windows x86_64 workstation across core block persistence, NEP-17 execution, and MPT state-root workloads (prior to the `v0.27` `MDBX + StaticFiles` migration that removed RocksDB):
 
 | Workload (`neo-benches`) | `v0.25.0` (Prev Gen) | `v0.26.0` (Current) | Latency Delta | Speedup |
 | :--- | ---: | ---: | ---: | ---: |
@@ -36,7 +36,7 @@ Criterion release medians (`lto = "fat"`, `codegen-units = 1`) measured head-to-
 | MPT 1,000-Entry Sorted Batch (`mpt_batch_1000`) | `1.0347 ms` | **`922.60 µs`** | `-10.83%` | **`1.12x`** |
 | MPT 1,000-Entry Build (`mpt_build_1000`) | `1.8483 ms` | **`1.72 ms`** | `-7.12%` | **`1.08x`** |
 
-#### Production Storage & VM Burst Throughput (`v0.26.0`)
+#### Production Storage & VM Burst Throughput (`v0.26.0` Historical Baseline)
 
 | Subsystem Benchmark | `v0.26.0` Median | Effective Throughput |
 | :--- | ---: | ---: |
@@ -77,10 +77,8 @@ Criterion release medians (`lto = "fat"`, `codegen-units = 1`) measured head-to-
 git clone https://github.com/r3e-network/neo-rs.git
 cd neo-rs
 
-# Build all components. `--features full` enables the RocksDB production
-# storage provider; the shipped *.toml configs select RocksDB by default, so
-# a plain `cargo build --release` produces a binary that cannot start with
-# those configs.
+# Build all components. `--features full` enables the production MDBX +
+# StaticFiles storage engine, NeoFS sync, and SQLite wallet support.
 cargo build --release --features full
 ```
 
@@ -269,7 +267,7 @@ full-feature build is gated by the `node-full` CI job.
 ## Prerequisites
 
 - Rust 1.100.0 (pinned by `rust-toolchain.toml`; rustup selects it inside the repository)
-- A C++ build toolchain: the `rocksdb` crate compiles RocksDB from source and links it statically, so no system `librocksdb` is needed (the built binary has no `librocksdb` dependency). On Ubuntu/Debian: `sudo apt-get install build-essential clang cmake`; on Windows use the MSVC toolchain with Visual Studio Build Tools.
+- Standard C toolchain (MSVC Build Tools on Windows, `build-essential` on Debian/Ubuntu) for compiling `libmdbx` via `mdbx-sys`. No RocksDB / C++ `librocksdb` build is required.
 
 ## Build
 
@@ -280,7 +278,7 @@ cargo build
 Release build for production:
 
 ```bash
-# `full` is required for the RocksDB storage backend the shipped configs use
+# `full` enables the production MDBX + StaticFiles storage engine
 cargo build --release --features full
 ```
 
@@ -300,8 +298,8 @@ cargo run -p neo-node --release --features full -- --config neo_mainnet_node.tom
 
 Common overrides:
 
-- `--storage <path>`: custom RocksDB path
-- `--backend <memory|rocksdb>`: storage backend
+- `--storage <path>`: custom MDBX + StaticFiles directory path
+- `--backend <memory|mdbx>`: storage backend
 - `--network-magic <u32>` / `--listen-port <u16>`: network parameters
 
 Use `cargo run -p neo-node -- --help` for the full daemon flag list.
@@ -357,7 +355,7 @@ Environment overrides:
 - `/metrics` in Prometheus text format is served on the same listener; the same listener is opened by `[telemetry.metrics] enabled = true` in the profile (default port 9090, loopback).
 - A ready-made Prometheus/Alertmanager/Grafana stack lives in `monitoring/` (see [Monitoring](docs/MONITORING.md)).
 - `NEO_ADMIN_PORT` starts the web admin console ([docs/admin-console.md](docs/admin-console.md)), `NEO_ADMIN_TOKEN` sets its bearer token (at least 16 characters).
-- `NEO_BACKUP_DIR` writes a consistent storage backup (RocksDB checkpoint of every open store) into that new directory and exits.
+- `NEO_BACKUP_DIR` writes a consistent storage backup (MDBX + StaticFiles snapshot of every open store) into that new directory and exits.
 
 Hardened RPC preset:
 
@@ -387,10 +385,10 @@ docker run -d --name neo-node \
 Key environment knobs:
 
 - `NEO_NETWORK`: `testnet` (default) or `mainnet` to pick the bundled TOML config.
-- `NEO_STORAGE`: RocksDB path inside the container (defaults to `/data/testnet` or `/data/mainnet` based on `NEO_NETWORK`).
+- `NEO_STORAGE`: MDBX + StaticFiles path inside the container (defaults to `/data/testnet` or `/data/mainnet` based on `NEO_NETWORK`).
 - `NEO_CONFIG`: custom config path if you bind-mount your own TOML.
 - `NEO_PLUGINS_DIR`: where plugin configs (e.g., RpcServer.json) are written; defaults to `/data/Plugins`.
-- `NEO_BACKEND`: storage backend passed to `--backend` (default `rocksdb` in Docker/compose).
+- `NEO_BACKEND`: storage backend passed to `--backend` (default `mdbx` in Docker/compose).
 - `NEO_RPC_PORT`: override the RPC port (passed to the node as `--rpc-port`).
 - `NEO_LISTEN_PORT`: override the P2P listen port without editing the TOML.
 - `NEO_HEALTH_PORT` / `NEO_HEALTH_BIND`: port and bind address of the health and metrics listener (8080 and 127.0.0.1 by default). A caller that passes its own `--health-*` flag keeps full control.
@@ -490,10 +488,10 @@ Logs and data directories default to `Logs/` and `data/` in the repository root;
 
 ## Production notes
 
-- Build with `--release` (or the `production` profile). RocksDB is linked statically; the host only needs a C++ toolchain at build time and `libssl3`, `libsnappy`, `liblz4`, `libzstd`, `zlib` and `libbz2` at run time (see the runtime stage of `Dockerfile`).
+- Build with `--release` (or the `production` profile). `MDBX` (`libmdbx`) is compiled directly into the binary with zero external RocksDB runtime library dependency.
 - Data directories carry `network.meta` and `version.meta` markers (written on first boot); the node refuses a directory that is marked for another network.
 - Read-only storage mode is available for offline checks (`NEO_STORAGE_READONLY=1` + `--check-storage/--check-all`); the node will refuse to start in read-only mode.
-- Point `--storage` and `--config` to durable volumes; back up RocksDB data regularly.
+- Point `--storage` and `--config` to durable volumes; back up storage data regularly.
 - RPC security: CORS is disabled by default in the production TOML; expose RPC through a reverse proxy with TLS/auth and rate limits if publishing it beyond localhost.
 - Ensure the log directory exists and is writable for the configured path (default `/data/Logs` in the production TOML).
 - Keep plugin configs on persistent storage; set `NEO_PLUGINS_DIR` when running from a read-only prefix (containers, packages).
@@ -502,7 +500,7 @@ Logs and data directories default to `Logs/` and `data/` in the repository root;
 - Keep peers and network magic consistent with your target network; verify via the TOML files.
 - For a systemd-based setup, see `docs/DEPLOYMENT.md` for a sample unit and checklist.
 - For day-to-day operations (health checks, backups, upgrades), see `docs/OPERATIONS.md`.
-- Backups: `make backup-rocksdb` (or `scripts/backup-rocksdb.sh --target <new dir>`) asks a running node for a RocksDB checkpoint of every open store through its admin console; `make db-backup` writes the same layout with the node stopped (`neo-node --backup-dir <new dir>`). Never `tar` or copy the open data directory. Restore with `make db-restore` or `scripts/restore-backup.sh <backup_dir>`, and keep backups off the data volume.
+- Backups: `make db-backup` writes a consistent storage backup with the node stopped (`neo-node --backup-dir <new dir>`), and the admin console (`POST /api/backup/start`) triggers an online backup of every open MDBX store. Never `tar` or copy the open data directory. Restore with `make db-restore` or `scripts/restore-backup.sh <backup_dir>`, and keep backups off the data volume.
 - Store sizes: `neo-node --db-stat` opens the chain store read-only (no node is started, nothing is written), prints how much every table holds (entries, bytes and share per table) and exits; a running node measures every open store on demand through its admin console ("measure now" on the Overview tab, report at `GET /api/storage`). The measurement reads every entry once, so on a running node measure in a quiet moment.
 - Monitoring: see `docs/MONITORING.md` for suggested signals and alerts.
 - Releases: `docs/RELEASE.md` covers tagging and the GHCR publish workflow.

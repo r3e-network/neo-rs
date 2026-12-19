@@ -12,8 +12,6 @@ description = "Integration tests for neo-rs workspace layer boundaries and end-t
 [dependencies]
 # Layer 0 - Foundation
 neo-primitives = { workspace = true }
-neo-codec = { workspace = true }
-neo-json = { workspace = true }
 neo-storage = { workspace = true }
 
 # Layer 1 - Crypto
@@ -21,11 +19,10 @@ neo-cryptography = { workspace = true }
 
 # Layer 2 - Protocol
 neo-protocol = { workspace = true }
-neo-smart-contract = { workspace = true }
-neo-native-contracts = { workspace = true }
+neo-execution = { workspace = true }
 
 # Layer 4 - Services
-neo-rpc = { workspace = true }
+neo-rpc-server = { workspace = true }
 neo-vm = { workspace = true }
 neo-system = { workspace = true }
 neo-consensus = { workspace = true }

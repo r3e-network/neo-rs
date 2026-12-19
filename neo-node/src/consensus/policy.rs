@@ -1,9 +1,9 @@
 use super::*;
 
-use neo_codec::Serializable;
 use neo_consensus::{ProposalLimits, ProposalPolicy};
-use neo_native_contracts::native::LedgerContract;
-use neo_native_contracts::native::ledger_contract::HashOrIndex;
+use neo_execution::native::LedgerContract;
+use neo_execution::native::ledger_contract::HashOrIndex;
+use neo_primitives::codec::Serializable;
 use neo_protocol::payloads::{Header, TransactionAttribute, Witness};
 use neo_vm::{OpCode, ScriptBuilder};
 use tracing::warn;
@@ -15,7 +15,7 @@ pub(super) fn fetch_block_timestamp(system: &neo_system::NeoSystem, index: u32) 
         .get_block(&store_cache, HashOrIndex::Index(index))
         .ok()
         .flatten()
-        .map(|block| block.header.timestamp)
+        .map(|block| block.header.timestamp())
 }
 
 pub(super) fn extract_signature(witness: &Witness) -> Option<Vec<u8>> {

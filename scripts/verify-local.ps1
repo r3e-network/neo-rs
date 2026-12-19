@@ -123,11 +123,11 @@ $featureSets = @(
     'neo-node --all-targets --no-default-features --features full'
     'neo-node --all-targets --no-default-features --features full,tee-sgx,hsm-ledger,hsm-pkcs11'
     'neo-rpc-client --all-targets --no-default-features'
-    'neo-rpc --all-targets --no-default-features --features server'
-    'neo-rpc --all-targets --no-default-features --features jsonrpsee-server'
+    'neo-rpc-server --all-targets --no-default-features'
+    'neo-rpc-server --all-targets --no-default-features --features jsonrpsee-server'
     'neo-system --all-targets --no-default-features --features state-verifier'
     'neo-system --all-targets --no-default-features --features full'
-    'neo-storage --all-targets --no-default-features --features rocksdb'
+    'neo-storage --all-targets --no-default-features --features mdbx'
     'neo-oracle --all-targets --no-default-features --features neofs-grpc'
 )
 
@@ -193,7 +193,7 @@ $checks = [ordered]@{
         Cargo test --locked -p neo-node --features full --no-fail-fast
     }
     backup = {
-        Cargo test -p neo-storage --features rocksdb --lib checkpoint
+        Cargo test -p neo-storage --features mdbx --lib checkpoint
         Cargo test -p neo-node --features full backup
     }
     miri = {

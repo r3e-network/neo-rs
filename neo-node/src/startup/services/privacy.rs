@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use neo_rpc::server::RpcServer;
+use neo_rpc_server::RpcServer;
 use std::sync::Arc;
 use tracing::info;
 
@@ -25,7 +25,7 @@ pub(crate) fn install_privacy_rpc_endpoint(
         "privacy mode is enabled but the encrypted submission submitter could not be built",
     )?;
     server.set_privacy_submitter(Some(submitter));
-    server.register_handlers(neo_rpc::server::RpcServerPrivacy::register_handlers());
+    server.register_handlers(neo_rpc_server::RpcServerPrivacy::register_handlers());
     info!(
         target: "neo::rpc",
         "privacy mode: sendrawtransactionencrypted endpoint registered"

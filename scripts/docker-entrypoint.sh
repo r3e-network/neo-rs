@@ -29,17 +29,15 @@ detect_rpc_port() {
 
 shopt -s nocasematch
 if [[ -z "${CONFIG_OVERRIDE}" ]]; then
+  CONFIG=""
   case "${NETWORK}" in
     mainnet|main)
-      CONFIG="/etc/neo/neo_mainnet_node.toml"
       RPC_PORT_DEFAULT=10332
       ;;
     testnet|test)
-      CONFIG="/etc/neo/neo_testnet_node.toml"
       RPC_PORT_DEFAULT=20332
       ;;
     *)
-      CONFIG="/etc/neo/neo_production_node.toml"
       RPC_PORT_DEFAULT=20332
       ;;
   esac
@@ -65,7 +63,7 @@ if [[ -z "${STORAGE}" ]]; then
   shopt -u nocasematch
 fi
 
-if [[ ! -f "${CONFIG}" ]]; then
+if [[ -n "${CONFIG}" && ! -f "${CONFIG}" ]]; then
   echo "Config file not found at ${CONFIG}; set NEO_CONFIG to a valid path." >&2
   exit 1
 fi
@@ -86,7 +84,7 @@ fi
 rm -f "${PLUGINS_DIR}/.write_test" || true
 
 RPC_PORT="${NEO_RPC_PORT:-}"
-if [[ -z "${RPC_PORT}" ]]; then
+if [[ -z "${RPC_PORT}" && -n "${CONFIG}" ]]; then
   RPC_PORT="$(detect_rpc_port "${CONFIG}")"
 fi
 if [[ -z "${RPC_PORT}" ]]; then
@@ -102,11 +100,16 @@ echo "${RPC_PORT}" > /tmp/neo_rpc_port || true
 HEALTH_PORT="${NEO_HEALTH_PORT:-8080}"
 HEALTH_BIND="${NEO_HEALTH_BIND:-127.0.0.1}"
 
-ARGS=(--config "${CONFIG}" --storage "${STORAGE}" --health-bind "${HEALTH_BIND}" --health-port "${HEALTH_PORT}")
+if [[ -n "${CONFIG}" ]]; then
+  BASE_ARGS=(--config "${CONFIG}")
+else
+  BASE_ARGS=(--network "${NETWORK}")
+fi
+ARGS=("${BASE_ARGS[@]}" --storage "${STORAGE}" --health-bind "${HEALTH_BIND}" --health-port "${HEALTH_PORT}")
 
 # A caller that passes its own health flags keeps full control of the listener.
 case " $* " in
-  *" --health-"*) ARGS=(--config "${CONFIG}" --storage "${STORAGE}") ;;
+  *" --health-"*) ARGS=("${BASE_ARGS[@]}" --storage "${STORAGE}") ;;
 esac
 
 if [[ -n "${BACKEND}" ]]; then
@@ -116,6 +119,6 @@ if [[ -n "${LISTEN_PORT}" ]]; then
   ARGS+=(--listen-port "${LISTEN_PORT}")
 fi
 
-echo "neo-node starting with config=${CONFIG}, storage=${STORAGE}, backend=${BACKEND:-<default>}, listen_port=${LISTEN_PORT:-<config>}, plugins_dir=${PLUGINS_DIR}, rpc_port=${RPC_PORT}, health_port=${HEALTH_PORT}, health_bind=${HEALTH_BIND}"
+echo "neo-node starting with network=${NETWORK}, config=${CONFIG:-<built-in>}, storage=${STORAGE}, backend=${BACKEND:-<default>}, listen_port=${LISTEN_PORT:-<config>}, plugins_dir=${PLUGINS_DIR}, rpc_port=${RPC_PORT}, health_port=${HEALTH_PORT}, health_bind=${HEALTH_BIND}"
 
 exec neo-node "${ARGS[@]}" "$@"

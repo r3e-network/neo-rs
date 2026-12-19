@@ -39,12 +39,12 @@ fn test_metadata_tool_identity_cannot_be_reused_as_a_production_exemption() {
 
 #[test]
 fn test_metadata_dependency_path_and_package_name_must_agree() {
-    let dep = fixture_dependency("neo-codec", "neo-primitives");
+    let dep = fixture_dependency("neo-cryptography", "neo-primitives");
     let mut vm = fixture_package("neo-vm", "neo-vm");
     vm["dependencies"] = serde_json::json!([dep]);
     let metadata = fixture_metadata(vec![
         vm,
-        fixture_package("neo-codec", "neo-codec"),
+        fixture_package("neo-cryptography", "neo-cryptography"),
         fixture_package("neo-primitives", "neo-primitives"),
     ]);
     assert!(
@@ -52,14 +52,14 @@ fn test_metadata_dependency_path_and_package_name_must_agree() {
             .unwrap_err()
             .contains("identity/path mismatch")
     );
-    let mut missing_path = fixture_dependency("neo-codec", "neo-codec");
+    let mut missing_path = fixture_dependency("neo-cryptography", "neo-cryptography");
     missing_path["path"] = Value::Null;
     let mut vm = fixture_package("neo-vm", "neo-vm");
     vm["dependencies"] = serde_json::json!([missing_path]);
     assert!(
         WorkspaceGraph::from_metadata(&fixture_metadata(vec![
             vm,
-            fixture_package("neo-codec", "neo-codec")
+            fixture_package("neo-cryptography", "neo-cryptography")
         ]))
         .is_err()
     );
@@ -83,7 +83,7 @@ fn test_metadata_registry_dependencies_may_omit_path_but_local_paths_cannot() {
 
 #[test]
 fn test_metadata_invalid_or_incomplete_declarations_fail_closed() {
-    let base = fixture_dependency("neo-codec", "neo-codec");
+    let base = fixture_dependency("neo-cryptography", "neo-cryptography");
     for field in ["name", "rename", "kind", "optional", "target", "source"] {
         let mut dep = base.clone();
         dep.as_object_mut().unwrap().remove(field);
@@ -92,7 +92,7 @@ fn test_metadata_invalid_or_incomplete_declarations_fail_closed() {
         assert!(
             WorkspaceGraph::from_metadata(&fixture_metadata(vec![
                 package,
-                fixture_package("neo-codec", "neo-codec")
+                fixture_package("neo-cryptography", "neo-cryptography")
             ]))
             .is_err(),
             "Missing field accepted: {field}"
@@ -123,27 +123,27 @@ fn test_metadata_member_ids_are_authoritative_and_missing_ids_fail() {
 
 #[test]
 fn test_metadata_duplicate_id_name_or_manifest_fails_closed() {
-    let package = fixture_package("neo-codec", "io");
+    let package = fixture_package("neo-cryptography", "io");
     assert!(
         WorkspaceGraph::from_metadata(&fixture_metadata(vec![package.clone(), package])).is_err()
     );
-    let mut second = fixture_package("neo-json", "io");
-    let first = fixture_package("neo-codec", "io");
+    let mut second = fixture_package("neo-storage", "io");
+    let first = fixture_package("neo-cryptography", "io");
     assert!(
         WorkspaceGraph::from_metadata(&fixture_metadata(vec![first.clone(), second.clone()]))
             .is_err()
     );
-    second["manifest_path"] = serde_json::json!(fixture_root().join("json/Cargo.toml"));
-    second["name"] = serde_json::json!("neo-codec");
+    second["manifest_path"] = serde_json::json!(fixture_root().join("storage/Cargo.toml"));
+    second["name"] = serde_json::json!("neo-cryptography");
     assert!(WorkspaceGraph::from_metadata(&fixture_metadata(vec![first, second])).is_err());
 }
 
 #[test]
 fn test_illegal_same_layer_edge_is_not_granted_by_layer_order() {
     let graph = fixture_pair(
-        "neo-json",
         "neo-primitives",
-        fixture_dependency("neo-primitives", "neo-primitives"),
+        "neo-cryptography",
+        fixture_dependency("neo-cryptography", "neo-cryptography"),
     );
     assert!(
         graph
@@ -153,50 +153,50 @@ fn test_illegal_same_layer_edge_is_not_granted_by_layer_order() {
     );
     let allowed = fixture_pair(
         "neo-cryptography",
-        "neo-codec",
-        fixture_dependency("neo-codec", "neo-codec"),
+        "neo-primitives",
+        fixture_dependency("neo-primitives", "neo-primitives"),
     );
     allowed.validate_edges(ALLOWED_EDGES).unwrap();
 }
 
 #[test]
 fn test_same_layer_cycle_fails_even_when_individual_edges_are_permitted() {
-    let mut io = fixture_package("neo-codec", "neo-codec");
+    let mut primitives = fixture_package("neo-primitives", "neo-primitives");
     let mut crypto = fixture_package("neo-cryptography", "neo-cryptography");
-    io["dependencies"] =
+    primitives["dependencies"] =
         serde_json::json!([fixture_dependency("neo-cryptography", "neo-cryptography")]);
-    let mut hidden = fixture_dependency("neo-codec", "neo-codec");
-    hidden["rename"] = serde_json::json!("hidden_io");
+    let mut hidden = fixture_dependency("neo-primitives", "neo-primitives");
+    hidden["rename"] = serde_json::json!("hidden_primitives");
     hidden["kind"] = serde_json::json!("build");
     hidden["optional"] = serde_json::json!(true);
     hidden["target"] = serde_json::json!("cfg(any())");
     crypto["dependencies"] = serde_json::json!([hidden]);
-    let graph = WorkspaceGraph::from_metadata(&fixture_metadata(vec![io, crypto])).unwrap();
+    let graph = WorkspaceGraph::from_metadata(&fixture_metadata(vec![primitives, crypto])).unwrap();
     let error = graph
         .validate_edges(&[
-            ("neo-codec", "neo-cryptography"),
-            ("neo-cryptography", "neo-codec"),
+            ("neo-primitives", "neo-cryptography"),
+            ("neo-cryptography", "neo-primitives"),
         ])
         .unwrap_err();
     assert!(error.contains("Circular dependency"));
-    assert!(error.contains("neo-codec") && error.contains("neo-cryptography"));
+    assert!(error.contains("neo-primitives") && error.contains("neo-cryptography"));
 }
 
 #[test]
-fn test_native_to_smart_contract_is_one_way_and_other_reverse_edges_fail() {
+fn test_execution_and_other_reverse_edges_fail() {
     let graph = fixture_pair(
-        "neo-native-contracts",
-        "neo-smart-contract",
-        fixture_dependency("neo-smart-contract", "neo-smart-contract"),
+        "neo-execution",
+        "neo-vm",
+        fixture_dependency("neo-vm", "neo-vm"),
     );
     graph.validate_edges(ALLOWED_EDGES).unwrap();
     for (from, to) in [
-        ("neo-smart-contract", "neo-native-contracts"),
-        ("neo-ledger", "neo-mempool"),
+        ("neo-vm", "neo-execution"),
+        ("neo-execution", "neo-consensus"),
         ("neo-protocol", "neo-wallets"),
         ("neo-wallets", "neo-system"),
         ("neo-wallets", "neo-consensus"),
-        ("neo-smart-contract", "neo-oracle"),
+        ("neo-execution", "neo-system"),
     ] {
         let graph = fixture_pair(from, to, fixture_dependency(to, to));
         assert!(
@@ -279,7 +279,7 @@ fn test_primitives_types_usable() {
 
 #[test]
 fn test_io_serialization_with_primitives() {
-    use neo_codec::{BinaryWriter, MemoryReader, Serializable};
+    use neo_primitives::codec::{BinaryWriter, MemoryReader, Serializable};
     use neo_primitives::{UInt160, UInt256};
 
     // Test UInt160 serialization roundtrip
@@ -339,13 +339,12 @@ fn test_storage_key_builder() {
 
 #[test]
 fn test_json_object_creation() {
-    use neo_json::{JObject, JToken};
+    use serde_json::{Map, Value};
 
-    // Test JObject creation and property access
-    let mut obj = JObject::new();
-    obj.insert("key".to_string(), JToken::String("value".to_string()));
-    obj.insert("number".to_string(), JToken::Number(42.0));
+    let mut obj = Map::new();
+    obj.insert("key".to_string(), Value::String("value".to_string()));
+    obj.insert("number".to_string(), Value::from(42));
 
-    assert!(obj.contains_property("key"));
-    assert!(obj.contains_property("number"));
+    assert!(obj.contains_key("key"));
+    assert!(obj.contains_key("number"));
 }

@@ -1,28 +1,28 @@
 #![allow(dead_code, unused_imports)]
 
 use super::*;
-use neo_ai_agent::{
+use neo_cryptography::Hex;
+use neo_execution::native::AccountState;
+use neo_execution::native::NativeContract;
+use neo_execution::native::fungible_token::PREFIX_ACCOUNT;
+use neo_execution::native::gas_token::GasToken;
+use neo_node::probe::ai_agent::{
     ActionEvidence, AuditError, AuditEvent, AuthorizerMetadata, ModelProviderSection, ProbeAction,
     ProbeBudget, ProbeBuild, ProbeContext, ProbeJob, ProbeOutcome, ProbeOutcomeStatus,
     ProbeResultValidator, ProbeTransaction, ProviderKind, RunId, RuntimeLimits,
     TrustedLocalDiagnosticsIdentity,
 };
-use neo_codec::BinaryWriter;
-use neo_cryptography::Hex;
-use neo_native_contracts::native::AccountState;
-use neo_native_contracts::native::NativeContract;
-use neo_native_contracts::native::fungible_token::PREFIX_ACCOUNT;
-use neo_native_contracts::native::gas_token::GasToken;
 use neo_primitives::VerifyResult;
+use neo_primitives::codec::BinaryWriter;
 use neo_primitives::{UInt160, WitnessScope};
 use neo_protocol::ProtocolSettings;
 use neo_protocol::get_sign_data_vec;
 use neo_protocol::payloads::Signer;
 use neo_protocol::payloads::{Block, Header, Transaction};
 use neo_protocol::witness::Witness;
-use neo_state_service::StateServiceSettings;
 use neo_storage::persistence::{PersistenceDataCache, ReadOnlyStoreGeneric};
 use neo_storage::{StorageItem, StorageKey};
+use neo_system::state_service::StateServiceSettings;
 use neo_system::{TransactionExecutionExceptionCategory, TransactionExecutionStage};
 use neo_vm::BinarySerializer;
 use neo_vm::{ExecutionEngineLimits, OpCode, VmState};
@@ -121,7 +121,7 @@ pub(super) fn state_service_settings() -> StateServiceSettings {
         network: ProtocolSettings::default().network,
         auto_verify: false,
         max_find_result_items: 100,
-        exception_policy: neo_state_service::UnhandledExceptionPolicy::StopPlugin,
+        exception_policy: neo_system::state_service::UnhandledExceptionPolicy::StopPlugin,
     }
 }
 
@@ -203,7 +203,7 @@ pub(super) fn persist_faulting_block(
     let (mut block, transaction_hash) = faulting_block(system);
     let block_hash = block.try_hash().expect("block hash");
     let executed = system
-        .persist_block_with_receipts((&block).into())
+        .persist_block_with_receipts(block.clone())
         .expect("persist faulting block");
     let transaction_result = executed
         .into_iter()
@@ -489,7 +489,7 @@ pub(super) fn successful_probe_controller_result(
             .expect("probe operation completed");
     }
     let replay = ProbeOutcome {
-        schema_version: neo_ai_agent::PROBE_SCHEMA_VERSION,
+        schema_version: neo_node::probe::ai_agent::PROBE_SCHEMA_VERSION,
         operation_id: operation_id.clone(),
         run_id: run_id.clone(),
         action: ProbeAction::TransactionPreflight,

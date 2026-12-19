@@ -9,11 +9,10 @@ mod common;
 
 use common::{bench_chain_state, bench_runtime, empty_block};
 use criterion::{Criterion, black_box};
-use neo_native_contracts::native::NativeHelpers;
-use neo_native_contracts::{GasToken, NativeContract};
+use neo_execution::native::NativeHelpers;
+use neo_execution::{GasToken, NativeContract};
 use neo_primitives::{CallFlags, UInt160, WitnessScope};
 use neo_protocol::ProtocolSettings;
-use neo_protocol::execution::Block as ExecutionBlock;
 use neo_protocol::payloads::Signer;
 use neo_protocol::payloads::transaction::Transaction;
 use neo_protocol::witness::Witness;
@@ -46,7 +45,7 @@ fn bench_persist_empty_block(c: &mut Criterion) {
             let block = empty_block(height, prev_hash, timestamp);
             prev_hash = block.hash();
             // `NeoSystem::persist_block` consumes the execution representation.
-            let block = ExecutionBlock::from(&block);
+            let block = block;
             system.persist_block(block).expect("persist block");
             black_box(());
         });
@@ -71,7 +70,7 @@ fn bench_persist_one_ret_transaction(c: &mut Criterion) {
             block.rebuild_merkle_root();
             prev_hash = block.hash();
             // `NeoSystem::persist_block` consumes the execution representation.
-            let block = ExecutionBlock::from(&block);
+            let block = block;
             system.persist_block(block).expect("persist block");
             black_box(());
         });
@@ -98,7 +97,7 @@ fn bench_persist_ten_ret_transactions(c: &mut Criterion) {
             block.rebuild_merkle_root();
             prev_hash = block.hash();
             // `NeoSystem::persist_block` consumes the execution representation.
-            let block = ExecutionBlock::from(&block);
+            let block = block;
             system.persist_block(block).expect("persist block");
             black_box(());
         });
@@ -121,9 +120,7 @@ fn bench_persist_consecutive_empty_blocks(c: &mut Criterion) {
                 timestamp = timestamp.saturating_add(15_000);
                 let block = empty_block(height, prev_hash, timestamp);
                 prev_hash = block.hash();
-                system
-                    .persist_block(ExecutionBlock::from(&block))
-                    .expect("persist empty block");
+                system.persist_block(block).expect("persist empty block");
             }
             black_box(());
         });
@@ -199,7 +196,7 @@ fn bench_block_32_transfers(c: &mut Criterion) {
         setup.rebuild_merkle_root();
         prev_hash = setup.hash();
         system
-            .persist_block_with_execution_mode(ExecutionBlock::from(&setup), mode)
+            .persist_block_with_execution_mode(setup, mode)
             .expect("seed 32 senders");
 
         let mut nonce = 100u32;
@@ -219,7 +216,7 @@ fn bench_block_32_transfers(c: &mut Criterion) {
                 block.rebuild_merkle_root();
                 prev_hash = block.hash();
                 system
-                    .persist_block_with_execution_mode(ExecutionBlock::from(&block), mode)
+                    .persist_block_with_execution_mode(block, mode)
                     .expect("persist 32 transfers");
                 black_box(());
             });
@@ -246,13 +243,211 @@ fn bench_persist_ten_ret_transactions_auto(c: &mut Criterion) {
                 .collect();
             block.rebuild_merkle_root();
             prev_hash = block.hash();
-            let block = ExecutionBlock::from(&block);
+            let block = block;
             system
                 .persist_block_with_execution_mode(block, ExecutionMode::Auto)
                 .expect("persist block");
             black_box(());
         });
     });
+}
+
+fn bench_block_32_mixed_transfers_and_vm(c: &mut Criterion) {
+    let gas_hash = GasToken::new().hash();
+    let mut vm_script_builder = ScriptBuilder::new();
+    vm_script_builder
+        .emit_push_int(7)
+        .emit_push_int(11)
+        .emit_opcode(OpCode::ADD)
+        .emit_opcode(OpCode::DROP)
+        .emit_opcode(OpCode::RET);
+    let vm_script = vm_script_builder.to_array();
+
+    for (label, parallel, block_stm, mode) in [
+        ("canonical_serial", false, false, ExecutionMode::Canonical),
+        ("auto_serial", false, false, ExecutionMode::Auto),
+        ("auto_parallel", true, false, ExecutionMode::Auto),
+        ("auto_block_stm", false, true, ExecutionMode::Auto),
+    ] {
+        let runtime = bench_runtime();
+        let _guard = runtime.enter();
+
+        let settings = ProtocolSettings::testnet();
+        let bft = NativeHelpers::get_bft_address(&settings.standby_validators());
+        let system = NeoSystem::new(settings, None, None).expect("neo system");
+        system.set_parallel_execution(parallel);
+        system.set_block_stm_execution(block_stm);
+        let (mut height, mut prev_hash, mut timestamp) = bench_chain_state(&system);
+
+        let senders: Vec<UInt160> = (0u8..32)
+            .map(|i| UInt160::from_bytes(&[i.wrapping_add(10); 20]).unwrap())
+            .collect();
+        let recipients: Vec<UInt160> = (0u8..32)
+            .map(|i| UInt160::from_bytes(&[i.wrapping_add(100); 20]).unwrap())
+            .collect();
+
+        height = height.saturating_add(1);
+        timestamp = timestamp.saturating_add(15_000);
+        let mut setup = empty_block(height, prev_hash, timestamp);
+        setup.transactions = senders
+            .iter()
+            .enumerate()
+            .map(|(i, s)| transfer_tx(i as u32 + 1, gas_hash, bft, *s, 100_000_000_000_000))
+            .collect();
+        setup.rebuild_merkle_root();
+        prev_hash = setup.hash();
+        system
+            .persist_block_with_execution_mode(setup, mode)
+            .expect("seed 32 senders");
+
+        let mut nonce = 100u32;
+        c.bench_function(&format!("persist_block_32_mixed/{label}"), |b| {
+            b.iter(|| {
+                height = height.saturating_add(1);
+                timestamp = timestamp.saturating_add(15_000);
+                let mut block = empty_block(height, prev_hash, timestamp);
+                block.transactions = senders
+                    .iter()
+                    .zip(&recipients)
+                    .enumerate()
+                    .map(|(idx, (from, to))| {
+                        nonce = nonce.wrapping_add(1);
+                        if idx == 15 || idx == 31 {
+                            let mut tx = Transaction::new();
+                            tx.set_nonce(nonce);
+                            tx.set_system_fee(10_000_000);
+                            tx.set_network_fee(0);
+                            tx.set_valid_until_block(height.saturating_add(1_000));
+                            tx.set_signers(vec![Signer::new(*from, WitnessScope::CALLED_BY_ENTRY)]);
+                            tx.set_witnesses(vec![Witness::new()]);
+                            tx.set_script(vm_script.clone());
+                            tx
+                        } else {
+                            transfer_tx(nonce, gas_hash, *from, *to, 1)
+                        }
+                    })
+                    .collect();
+                block.rebuild_merkle_root();
+                prev_hash = block.hash();
+                system
+                    .persist_block_with_execution_mode(block, mode)
+                    .expect("persist 32 mixed txs");
+                black_box(());
+            });
+        });
+    }
+}
+
+fn bench_block_128_mixed_with_chains(c: &mut Criterion) {
+    let gas_hash = GasToken::new().hash();
+    let mut vm_script_builder = ScriptBuilder::new();
+    for _ in 0..8 {
+        vm_script_builder
+            .emit_push_int(7)
+            .emit_push_int(11)
+            .emit_opcode(OpCode::ADD)
+            .emit_opcode(OpCode::DROP);
+    }
+    vm_script_builder.emit_opcode(OpCode::RET);
+    let vm_script = vm_script_builder.to_array();
+
+    for (label, parallel, block_stm, mode) in [
+        ("canonical_serial", false, false, ExecutionMode::Canonical),
+        ("auto_serial", false, false, ExecutionMode::Auto),
+        ("auto_parallel", true, false, ExecutionMode::Auto),
+        ("auto_block_stm", false, true, ExecutionMode::Auto),
+    ] {
+        let runtime = bench_runtime();
+        let _guard = runtime.enter();
+
+        let settings = ProtocolSettings::testnet();
+        let bft = NativeHelpers::get_bft_address(&settings.standby_validators());
+        let system = NeoSystem::new(settings, None, None).expect("neo system");
+        system.set_parallel_execution(parallel);
+        system.set_block_stm_execution(block_stm);
+        let (mut height, mut prev_hash, mut timestamp) = bench_chain_state(&system);
+
+        let accounts: Vec<UInt160> = (0u8..128)
+            .map(|i| {
+                let mut raw = [0u8; 20];
+                raw[0] = 0x5A;
+                raw[1] = i;
+                raw[19] = i.wrapping_mul(31);
+                UInt160::from_bytes(&raw).unwrap()
+            })
+            .collect();
+
+        height = height.saturating_add(1);
+        timestamp = timestamp.saturating_add(15_000);
+        let mut setup = empty_block(height, prev_hash, timestamp);
+        setup.transactions = accounts
+            .iter()
+            .enumerate()
+            .map(|(i, s)| transfer_tx(i as u32 + 1, gas_hash, bft, *s, 20_000_000_000_000))
+            .collect();
+        setup.rebuild_merkle_root();
+        prev_hash = setup.hash();
+        system
+            .persist_block_with_execution_mode(setup, mode)
+            .expect("seed 128 accounts");
+
+        let mut nonce = 500u32;
+        c.bench_function(&format!("persist_block_128_mixed_chains/{label}"), |b| {
+            b.iter(|| {
+                height = height.saturating_add(1);
+                timestamp = timestamp.saturating_add(15_000);
+                let mut block = empty_block(height, prev_hash, timestamp);
+                // 4 chains of 8 dependent transfers (32) + 88 disjoint transfers + 8 VM scripts = 128 txs.
+                let mut txs = Vec::with_capacity(128);
+                for chain in 0..4usize {
+                    let base = chain * 8;
+                    for step in 0..8usize {
+                        nonce = nonce.wrapping_add(1);
+                        let from = accounts[base + step];
+                        let to = accounts[base + ((step + 1) % 8)];
+                        txs.push(transfer_tx(nonce, gas_hash, from, to, 1));
+                    }
+                }
+                for i in 32..120usize {
+                    nonce = nonce.wrapping_add(1);
+                    let from = accounts[i];
+                    let to = accounts[(i + 1) % 128];
+                    if i >= 112 {
+                        let mut tx = Transaction::new();
+                        tx.set_nonce(nonce);
+                        tx.set_system_fee(10_000_000);
+                        tx.set_network_fee(0);
+                        tx.set_valid_until_block(height.saturating_add(1_000));
+                        tx.set_signers(vec![Signer::new(from, WitnessScope::CALLED_BY_ENTRY)]);
+                        tx.set_witnesses(vec![Witness::new()]);
+                        tx.set_script(vm_script.clone());
+                        txs.push(tx);
+                    } else {
+                        txs.push(transfer_tx(nonce, gas_hash, from, to, 1));
+                    }
+                }
+                for &signer in accounts.iter().take(128).skip(120) {
+                    nonce = nonce.wrapping_add(1);
+                    let mut tx = Transaction::new();
+                    tx.set_nonce(nonce);
+                    tx.set_system_fee(10_000_000);
+                    tx.set_network_fee(0);
+                    tx.set_valid_until_block(height.saturating_add(1_000));
+                    tx.set_signers(vec![Signer::new(signer, WitnessScope::CALLED_BY_ENTRY)]);
+                    tx.set_witnesses(vec![Witness::new()]);
+                    tx.set_script(vm_script.clone());
+                    txs.push(tx);
+                }
+                block.transactions = txs;
+                block.rebuild_merkle_root();
+                prev_hash = block.hash();
+                system
+                    .persist_block_with_execution_mode(block, mode)
+                    .expect("persist 128 mixed chains");
+                black_box(());
+            });
+        });
+    }
 }
 
 fn main() {
@@ -263,5 +458,7 @@ fn main() {
     bench_persist_ten_ret_transactions(&mut criterion);
     bench_persist_ten_ret_transactions_auto(&mut criterion);
     bench_block_32_transfers(&mut criterion);
+    bench_block_32_mixed_transfers_and_vm(&mut criterion);
+    bench_block_128_mixed_with_chains(&mut criterion);
     criterion.final_summary();
 }

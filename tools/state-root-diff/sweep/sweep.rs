@@ -15,8 +15,10 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use neo_primitives::UInt256;
-use neo_state_service::record_schema;
-use rocksdb::{DB, Direction, IteratorMode, ReadOptions};
+use neo_storage::persistence::{ReadOnlyStore, SeekDirection, Store, StoreCache};
+use neo_storage::types::StorageKey;
+use neo_system::state_service::record_schema;
+use std::sync::Arc;
 
 use super::reference_index::{HASH_LEN, HeightHashIndex};
 
@@ -124,7 +126,7 @@ impl SweepOutcome {
 /// `observe` is called once per accounted height so callers can print windowed
 /// and cumulative rates without the sweep owning a clock.
 pub(crate) fn sweep(
-    db: &DB,
+    db: &Arc<dyn Store>,
     index: &mut HeightHashIndex,
     config: &SweepConfig,
     mut observe: impl FnMut(Observation),
@@ -134,102 +136,115 @@ pub(crate) fn sweep(
     let mut lower = prefix.clone();
     lower.extend_from_slice(&config.start.to_be_bytes());
 
-    let mut read_options = ReadOptions::default();
-    // Bound the iterator below so a 13.1M-height range does not walk the
-    // namespace from height 0, and use total order seek so no prefix extractor
-    // can truncate the scan. No upper bound: the loop stops at `end` and on the
-    // first key outside the prefix, so the scan can never leak into another
-    // namespace.
-    read_options.set_iterate_lower_bound(lower.clone());
-    read_options.set_total_order_seek(true);
-    read_options.set_verify_checksums(true);
-    read_options.fill_cache(false);
-    read_options.set_readahead_size(4 << 20);
-
-    let iterator = db.iterator_opt(
-        IteratorMode::From(lower.as_slice(), Direction::Forward),
-        read_options,
-    );
-
+    let prefix_key = StorageKey::from_bytes(&prefix);
+    let cache = StoreCache::new_from_snapshot(db.snapshot());
     let mut outcome = SweepOutcome::default();
     let mut expected_next = u64::from(config.start);
     let mut stopped_early = false;
+    let mut reached_end = false;
+    let mut cursor: Option<StorageKey> = config.start.checked_sub(1).map(|prev| {
+        let mut key = prefix.clone();
+        key.extend_from_slice(&prev.to_be_bytes());
+        StorageKey::from_bytes(&key)
+    });
 
-    for entry in iterator {
-        let (key, value) = entry.context("failed to read a local state-root record")?;
-        if !key.starts_with(&prefix) {
+    loop {
+        let rows = cache.seek_limited(
+            Some(&prefix_key),
+            cursor.as_ref(),
+            SeekDirection::Forward,
+            4_096,
+        );
+        if rows.is_empty() {
             break;
         }
-        if key.len() != prefix.len() + 4 {
-            outcome.decode_errors += 1;
-            continue;
-        }
-        let mut raw_height = [0u8; 4];
-        raw_height.copy_from_slice(&key[prefix.len()..]);
-        let height = u32::from_be_bytes(raw_height);
-        if height > config.end {
-            break;
-        }
-        let height64 = u64::from(height);
-        if height64 > expected_next {
-            account_gap(
-                index,
-                &mut outcome,
-                expected_next,
-                height64,
-                &mut observe,
-                config,
-            )?;
-        }
+        let batch_len = rows.len();
+        for (sk, item) in rows {
+            let key = sk.to_array();
+            let value = item.value();
+            if !key.starts_with(&prefix) {
+                reached_end = true;
+                break;
+            }
+            cursor = Some(sk.clone());
+            if key.len() != prefix.len() + 4 {
+                outcome.decode_errors += 1;
+                continue;
+            }
+            let mut raw_height = [0u8; 4];
+            raw_height.copy_from_slice(&key[prefix.len()..]);
+            let height = u32::from_be_bytes(raw_height);
+            if height < config.start {
+                continue;
+            }
+            if height > config.end {
+                reached_end = true;
+                break;
+            }
+            let height64 = u64::from(height);
+            if height64 > expected_next {
+                account_gap(
+                    index,
+                    &mut outcome,
+                    expected_next,
+                    height64,
+                    &mut observe,
+                    config,
+                )?;
+            }
 
-        outcome.first_local_height.get_or_insert(height);
-        outcome.last_local_height = Some(height);
+            outcome.first_local_height.get_or_insert(height);
+            outcome.last_local_height = Some(height);
 
-        // Decode with the canonical live-service decoder: a record this tool
-        // cannot decode is a decode failure, never a silent hash comparison.
-        match record_schema::decode_state_root_record(height, &value) {
-            None => outcome.decode_errors += 1,
-            Some(root) => {
-                let local = root.root_hash.to_array();
-                match index
-                    .get(height)
-                    .with_context(|| format!("failed to look up reference height {height}"))?
-                {
-                    None => {
-                        outcome.missing_reference += 1;
-                        outcome.first_missing_reference.get_or_insert(height);
-                    }
-                    Some(reference) => {
-                        outcome.compared += 1;
-                        if reference == local {
-                            outcome.matches += 1;
-                        } else {
-                            outcome.mismatches += 1;
-                            outcome.first_mismatch.get_or_insert(Mismatch {
-                                height,
-                                local,
-                                reference,
-                            });
-                            if config.stop_on_first_mismatch {
-                                stopped_early = true;
+            // Decode with the canonical live-service decoder: a record this tool
+            // cannot decode is a decode failure, never a silent hash comparison.
+            match record_schema::decode_state_root_record(height, value) {
+                None => outcome.decode_errors += 1,
+                Some(root) => {
+                    let local = root.root_hash.to_array();
+                    match index
+                        .get(height)
+                        .with_context(|| format!("failed to look up reference height {height}"))?
+                    {
+                        None => {
+                            outcome.missing_reference += 1;
+                            outcome.first_missing_reference.get_or_insert(height);
+                        }
+                        Some(reference) => {
+                            outcome.compared += 1;
+                            if reference == local {
+                                outcome.matches += 1;
+                            } else {
+                                outcome.mismatches += 1;
+                                outcome.first_mismatch.get_or_insert(Mismatch {
+                                    height,
+                                    local,
+                                    reference,
+                                });
+                                if config.stop_on_first_mismatch {
+                                    stopped_early = true;
+                                }
                             }
                         }
                     }
                 }
             }
-        }
 
-        expected_next = height64 + 1;
-        observe(Observation {
-            height,
-            processed: expected_next - u64::from(config.start),
-            matches: outcome.matches,
-            mismatches: outcome.mismatches,
-            missing_local: outcome.missing_local,
-            missing_reference: outcome.missing_reference,
-            decode_errors: outcome.decode_errors,
-        });
-        if stopped_early {
+            expected_next = height64 + 1;
+            observe(Observation {
+                height,
+                processed: expected_next - u64::from(config.start),
+                matches: outcome.matches,
+                mismatches: outcome.mismatches,
+                missing_local: outcome.missing_local,
+                missing_reference: outcome.missing_reference,
+                decode_errors: outcome.decode_errors,
+            });
+            if stopped_early {
+                break;
+            }
+        }
+        if stopped_early || reached_end || batch_len < 4_096 {
             break;
         }
     }
@@ -308,15 +323,16 @@ fn account_gap(
 }
 
 /// Reads the durable local/validated cursors from an opened database.
-pub(crate) fn read_cursors(db: &DB) -> Result<(Option<u32>, Option<u32>)> {
+pub(crate) fn read_cursors(db: &Arc<dyn Store>) -> Result<(Option<u32>, Option<u32>)> {
     let local = read_cursor(db, &record_schema::local_root_cursor_key().to_array())?;
     let validated = read_cursor(db, &record_schema::validated_root_cursor_key().to_array())?;
     Ok((local, validated))
 }
 
-fn read_cursor(db: &DB, key: &[u8]) -> Result<Option<u32>> {
-    let Some(value) = db.get(key).context("failed to read a state-root cursor")? else {
+fn read_cursor(db: &Arc<dyn Store>, key: &[u8]) -> Result<Option<u32>> {
+    let sk = StorageKey::from_bytes(key);
+    let Some(item) = db.try_get(&sk) else {
         return Ok(None);
     };
-    Ok(record_schema::decode_cursor(&value))
+    Ok(record_schema::decode_cursor(item.value()))
 }

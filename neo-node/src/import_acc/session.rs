@@ -12,7 +12,7 @@ use crate::import_telemetry::{
     nanos_to_millis,
 };
 use anyhow::{Context, Result, bail};
-use neo_rpc::application_logs::ApplicationLogsService;
+use neo_rpc_server::application_logs::ApplicationLogsService;
 use neo_system::{NeoSystem, PERSISTENCE_STAGE_NESTING};
 use std::{
     fs::File,
@@ -558,7 +558,7 @@ fn import_acc_file_inner(
             logs.flush();
         }
         if let Ok(Some(tracker)) =
-            system.get_service::<neo_rpc::tokens_tracker::TokensTrackerService>()
+            system.get_service::<neo_rpc_server::tokens_tracker::TokensTrackerService>()
         {
             tracker.flush();
         }

@@ -76,12 +76,16 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::Router;
+use axum::extract::State;
+use axum::http::{StatusCode, header};
+use axum::response::{IntoResponse, Json};
+use axum::routing::get;
 use hyper::server::conn::http1;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::service::TowerToHyperService;
 use tokio::sync::{RwLock, Semaphore, watch};
 use tokio::task::JoinSet;
-use warp::Filter;
 
 /// Resource limits of the health listener.
 #[derive(Debug, Clone, Copy)]
@@ -139,18 +143,25 @@ where
     Ok(())
 }
 
-/// Serves `routes` on HTTP/1 connections until `shutdown` resolves, then on
+/// Serves `router` using [`Limits::DEFAULT`] until `shutdown` resolves.
+pub(crate) async fn serve_http1_default<F>(
+    listener: tokio::net::TcpListener,
+    router: Router,
+    shutdown: F,
+) where
+    F: Future<Output = ()> + Send + 'static,
+{
+    serve_http1(listener, router, shutdown, Limits::DEFAULT).await;
+}
+
+/// Serves `router` on HTTP/1 connections until `shutdown` resolves, then on
 /// each connection still open until the request it is serving is answered.
 ///
 /// HTTP/2 is not compiled in: a client that sends its preface is refused by
 /// the HTTP/1 parser.
 async fn serve_http1<F>(
     listener: tokio::net::TcpListener,
-    routes: impl Filter<Extract = impl warp::reply::Reply, Error = warp::Rejection>
-    + Clone
-    + Send
-    + Sync
-    + 'static,
+    router: Router,
     shutdown: F,
     limits: Limits,
 ) where
@@ -185,8 +196,8 @@ async fn serve_http1<F>(
             );
             continue;
         };
-        // warp routes are a tower service; hyper takes its own trait.
-        let service = TowerToHyperService::new(warp::service(routes.clone()));
+        // axum Router is a tower service; hyper takes its own trait.
+        let service = TowerToHyperService::new(router.clone());
         let mut closed = closed.clone();
         open.spawn(async move {
             let _slot = slot;
@@ -218,78 +229,73 @@ async fn serve_http1<F>(
     .await;
 }
 
+#[derive(Clone)]
+struct HealthRouteCtx {
+    state: Arc<RwLock<HealthState>>,
+    max_header_lag: u32,
+    rpc_enabled: bool,
+}
+
+async fn health_handler(State(ctx): State<HealthRouteCtx>) -> impl IntoResponse {
+    let state = ctx.state.read().await;
+    let lag = state.header_height.saturating_sub(state.current_height);
+    let healthy = lag <= ctx.max_header_lag;
+
+    let status = if healthy {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+
+    // Heights and flags only: no filesystem paths or other host
+    // details on an unauthenticated endpoint.
+    let response = serde_json::json!({
+        "healthy": healthy,
+        "current_height": state.current_height,
+        "header_height": state.header_height,
+        "lag": lag,
+        "max_lag": (ctx.max_header_lag != u32::MAX).then_some(ctx.max_header_lag),
+        "rpc_enabled": ctx.rpc_enabled,
+    });
+    (status, Json(response))
+}
+
+async fn metrics_handler() -> impl IntoResponse {
+    (
+        [(
+            header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        crate::metrics::gather_prometheus(),
+    )
+}
+
+async fn live_handler() -> Json<serde_json::Value> {
+    Json(serde_json::json!({ "live": true }))
+}
+
 /// Health (`/health`, `/healthz`, `/ready`, `/readyz`), metrics (`/metrics`)
 /// and liveness (`/live`) routes, GET only.
 fn routes(
     health_state: Arc<RwLock<HealthState>>,
     max_header_lag: u32,
     rpc_enabled: bool,
-) -> impl Filter<Extract = impl warp::reply::Reply, Error = warp::Rejection> + Clone {
-    let health_state_filter = warp::any().map(move || health_state.clone());
-    let max_lag_filter = warp::any().map(move || max_header_lag);
-    let rpc_filter = warp::any().map(move || rpc_enabled);
-
+) -> Router {
+    let ctx = HealthRouteCtx {
+        state: health_state,
+        max_header_lag,
+        rpc_enabled,
+    };
     // `/ready` and `/readyz` are the spellings Kubernetes, Docker and most
     // load balancers document; all four return the same readiness document.
-    let health_route = warp::get()
-        .and(
-            warp::path::param::<String>()
-                .and(warp::path::end())
-                .map(|name: String| {
-                    matches!(name.as_str(), "health" | "healthz" | "ready" | "readyz")
-                }),
-        )
-        .and(health_state_filter)
-        .and(max_lag_filter)
-        .and(rpc_filter)
-        .and_then(
-            |known: bool, state: Arc<RwLock<HealthState>>, max_lag: u32, rpc: bool| async move {
-                if !known {
-                    return Err(warp::reject::not_found());
-                }
-                let state = state.read().await;
-                let lag = state.header_height.saturating_sub(state.current_height);
-                let healthy = lag <= max_lag;
-
-                let status = if healthy {
-                    warp::http::StatusCode::OK
-                } else {
-                    warp::http::StatusCode::SERVICE_UNAVAILABLE
-                };
-
-                // Heights and flags only: no filesystem paths or other host
-                // details on an unauthenticated endpoint.
-                let response = serde_json::json!({
-                    "healthy": healthy,
-                    "current_height": state.current_height,
-                    "header_height": state.header_height,
-                    "lag": lag,
-                    "max_lag": (max_lag != u32::MAX).then_some(max_lag),
-                    "rpc_enabled": rpc,
-                });
-
-                Ok::<_, warp::Rejection>(warp::reply::with_status(
-                    warp::reply::json(&response),
-                    status,
-                ))
-            },
-        );
-
-    let metrics_route = warp::get().and(warp::path!("metrics")).map(|| {
-        warp::reply::with_header(
-            crate::metrics::gather_prometheus(),
-            "content-type",
-            "text/plain; version=0.0.4; charset=utf-8",
-        )
-    });
-
-    // Liveness. `/healthz` is readiness, so a restart probe that uses it would
-    // recycle a node for the whole time it is still synchronising.
-    let live_route = warp::get()
-        .and(warp::path!("live"))
-        .map(|| warp::reply::json(&serde_json::json!({ "live": true })));
-
-    health_route.or(metrics_route).or(live_route)
+    Router::new()
+        .route("/health", get(health_handler))
+        .route("/healthz", get(health_handler))
+        .route("/ready", get(health_handler))
+        .route("/readyz", get(health_handler))
+        .route("/metrics", get(metrics_handler))
+        .route("/live", get(live_handler))
+        .with_state(ctx)
 }
 
 #[cfg(test)]
@@ -533,6 +539,28 @@ mod tests {
         assert!(resolve_bind("", 9090).is_err());
     }
 
+    async fn send_router_request(
+        router: &Router,
+        method: &str,
+        path: &str,
+    ) -> (StatusCode, axum::http::HeaderMap, Vec<u8>) {
+        let svc = router.clone();
+        let req = axum::http::Request::builder()
+            .method(method)
+            .uri(path)
+            .body(axum::body::Body::empty())
+            .expect("request");
+        let resp = hyper::service::Service::call(&TowerToHyperService::new(svc), req)
+            .await
+            .expect("service response");
+        let status = resp.status();
+        let headers = resp.headers().clone();
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .expect("body");
+        (status, headers, bytes.to_vec())
+    }
+
     #[tokio::test]
     async fn health_routes_report_heights_but_no_host_paths() {
         let health_state = Arc::new(RwLock::new(HealthState {
@@ -543,9 +571,9 @@ mod tests {
         let filter = routes(health_state.clone(), 20, true);
 
         for path in ["/health", "/healthz"] {
-            let response = warp::test::request().path(path).reply(&filter).await;
-            assert_eq!(response.status(), 200, "{path}");
-            let body: serde_json::Value = serde_json::from_slice(response.body()).expect("json");
+            let (status, _, bytes) = send_router_request(&filter, "GET", path).await;
+            assert_eq!(status, 200, "{path}");
+            let body: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
             assert_eq!(body["healthy"], true, "{path}");
             assert_eq!(body["current_height"], 1_000);
             assert_eq!(body["lag"], 10);
@@ -555,51 +583,44 @@ mod tests {
                 body.get("storage").is_none(),
                 "{path} leaks the storage path"
             );
-            let text = String::from_utf8_lossy(response.body()).to_ascii_lowercase();
+            let text = String::from_utf8_lossy(&bytes).to_ascii_lowercase();
             assert!(!text.contains('\\') && !text.contains("/data"), "{path}");
         }
 
         // Lag beyond the ceiling flips the status code, not the payload shape.
         let lagging = routes(health_state.clone(), 5, true);
-        let response = warp::test::request().path("/health").reply(&lagging).await;
-        assert_eq!(response.status().as_u16(), 503);
+        let (status, _, _) = send_router_request(&lagging, "GET", "/health").await;
+        assert_eq!(status.as_u16(), 503);
 
         // The readiness aliases that orchestrators document answer the same way.
         for path in ["/healthz", "/ready", "/readyz"] {
-            let response = warp::test::request().path(path).reply(&lagging).await;
-            assert_eq!(response.status().as_u16(), 503, "{path}");
-            let body = String::from_utf8_lossy(response.body());
+            let (status, _, bytes) = send_router_request(&lagging, "GET", path).await;
+            assert_eq!(status.as_u16(), 503, "{path}");
+            let body = String::from_utf8_lossy(&bytes);
             assert!(body.contains("\"healthy\":false"), "{path}: {body}");
         }
 
         // Liveness does not depend on the sync state: a lagging node is up.
-        for routes in [&filter, &lagging] {
-            let response = warp::test::request().path("/live").reply(routes).await;
-            assert_eq!(response.status(), 200);
-            assert!(String::from_utf8_lossy(response.body()).contains("\"live\":true"));
+        for router in [&filter, &lagging] {
+            let (status, _, bytes) = send_router_request(router, "GET", "/live").await;
+            assert_eq!(status, 200);
+            assert!(String::from_utf8_lossy(&bytes).contains("\"live\":true"));
         }
 
-        let metrics = warp::test::request().path("/metrics").reply(&filter).await;
-        assert_eq!(metrics.status(), 200);
+        let (status, headers, bytes) = send_router_request(&filter, "GET", "/metrics").await;
+        assert_eq!(status, 200);
         assert!(
-            metrics.headers().get("content-type").is_some(),
+            headers.get("content-type").is_some(),
             "metrics are served as text"
         );
-        assert!(!metrics.body().is_empty() || crate::metrics::gather_prometheus().is_empty());
+        assert!(!bytes.is_empty() || crate::metrics::gather_prometheus().is_empty());
 
         // Read-only endpoints: other methods and non-matching paths are refused.
-        // `path!` is an exact match, so sub-paths never fall through to a route.
-        let post = warp::test::request()
-            .method("POST")
-            .path("/health")
-            .reply(&filter)
-            .await;
-        assert_eq!(post.status().as_u16(), 405);
-        let unknown = warp::test::request()
-            .path("/health/../etc/passwd")
-            .reply(&filter)
-            .await;
-        assert_ne!(unknown.status().as_u16(), 200);
+        let (post_status, _, _) = send_router_request(&filter, "POST", "/health").await;
+        assert_eq!(post_status.as_u16(), 405);
+        let (unknown_status, _, _) =
+            send_router_request(&filter, "GET", "/health/../etc/passwd").await;
+        assert_ne!(unknown_status.as_u16(), 200);
     }
 
     #[tokio::test]

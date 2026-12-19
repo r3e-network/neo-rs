@@ -3,12 +3,12 @@
 use crate::config::NodeConfig;
 use anyhow::{Context, Result};
 use neo_p2p::p2p::ChannelsConfig;
-use neo_rpc::application_logs::ApplicationLogsService;
-use neo_rpc::server::{
+use neo_rpc_server::application_logs::ApplicationLogsService;
+use neo_rpc_server::tokens_tracker::TokensTrackerService;
+use neo_rpc_server::{
     RpcServer, RpcServerApplicationLogs, RpcServerBlockchain, RpcServerNode, RpcServerOracle,
     RpcServerSettings, RpcServerSmartContract, RpcServerState, RpcServerUtilities, RpcServerWallet,
 };
-use neo_rpc::tokens_tracker::TokensTrackerService;
 use neo_system::NeoSystem;
 use neo_system::oracle_service::OracleService;
 use parking_lot::RwLock as ParkingRwLock;
@@ -26,9 +26,11 @@ mod startup_validation_tests;
 #[cfg(feature = "tee")]
 mod tee;
 mod wallet;
+mod webhook;
 
 pub(crate) use features::{
-    maybe_enable_application_logs, maybe_enable_dbft_consensus, maybe_enable_oracle_service,
+    maybe_enable_application_logs, maybe_enable_cold_segment_height_tracker,
+    maybe_enable_dbft_consensus, maybe_enable_oracle_service,
     maybe_enable_state_service_verification, maybe_enable_tokens_tracker,
     validate_contract_management_integrity,
 };
@@ -36,7 +38,10 @@ pub(crate) use features::{
 pub(crate) use privacy::install_privacy_rpc_endpoint;
 #[cfg(feature = "tee")]
 pub(crate) use tee::{maybe_enable_tee_runtime, maybe_enable_tee_wallet};
-pub(crate) use wallet::{maybe_enable_hsm_wallet, maybe_open_wallet, setup_wallet_provider};
+pub(crate) use wallet::{
+    maybe_enable_hsm_wallet, maybe_open_wallet, open_wallet_by_extension, read_labeled_secret_file,
+    setup_wallet_provider,
+};
 
 pub(crate) fn build_channels_config(node_config: &NodeConfig) -> ChannelsConfig {
     node_config.channels_config()
@@ -62,6 +67,7 @@ pub(crate) fn apply_mempool_policy(node_config: &NodeConfig, system: &Arc<NeoSys
 }
 
 pub(crate) async fn start_rpc_server_if_enabled(
+    background_tasks: &crate::startup::tasks::BackgroundTasks,
     node_config: &NodeConfig,
     system: Arc<NeoSystem>,
     network: u32,
@@ -97,8 +103,20 @@ pub(crate) async fn start_rpc_server_if_enabled(
         .map_err(|e| anyhow::anyhow!(e.to_string()))?
         .is_some();
     let has_state_service = system.state_store().ok().flatten().is_some();
+    let has_deferred_relay = system
+        .get_service::<crate::deferred_relay::DeferredRelayService>()
+        .ok()
+        .flatten()
+        .is_some();
 
+    let event_system = Arc::clone(&system);
     let mut server = RpcServer::new(system, settings);
+    webhook::start_ws_and_webhooks_if_enabled(
+        background_tasks,
+        &event_system,
+        &mut server,
+        network,
+    )?;
     server.register_handlers(RpcServerNode::register_handlers());
     server.register_handlers(RpcServerBlockchain::register_handlers());
     server.register_handlers(RpcServerUtilities::register_handlers());
@@ -111,10 +129,14 @@ pub(crate) async fn start_rpc_server_if_enabled(
         server.register_handlers(RpcServerState::register_handlers());
     }
     if has_tokens_tracker {
-        server.register_handlers(neo_rpc::server::RpcServerTokensTracker::register_handlers());
+        server.register_handlers(neo_rpc_server::RpcServerTokensTracker::register_handlers());
     }
     if has_oracle_service {
         server.register_handlers(RpcServerOracle::register_handlers());
+    }
+    if has_deferred_relay {
+        server
+            .register_handlers(crate::deferred_relay::RpcServerDeferredRelay::register_handlers());
     }
 
     // Privacy mode (strictly opt-in): register the encrypted submission
@@ -126,7 +148,7 @@ pub(crate) async fn start_rpc_server_if_enabled(
         crate::tee_integration::active_runtime().as_ref(),
     )?;
 
-    let tls_config = neo_rpc::server::build_tls_config_from_settings(server.settings())
+    let tls_config = neo_rpc_server::build_tls_config_from_settings(server.settings())
         .await
         .map_err(|err| anyhow::anyhow!("RPC TLS configuration error: {err}"))?;
 
@@ -135,7 +157,7 @@ pub(crate) async fn start_rpc_server_if_enabled(
         .write()
         .start_rpc_server(Arc::downgrade(&handle), tls_config)
         .map_err(|err| anyhow::anyhow!("failed to start RPC server: {err}"))?;
-    neo_rpc::server::register_server(network, Arc::clone(&handle));
+    neo_rpc_server::register_server(network, Arc::clone(&handle));
 
     Ok(Some(handle))
 }
@@ -143,13 +165,13 @@ pub(crate) async fn start_rpc_server_if_enabled(
 pub(super) fn resolve_server_config_for_startup(
     network: u32,
     explicit_path: Option<&str>,
-) -> Result<neo_rpc::server::RpcServerConfig> {
+) -> Result<neo_rpc_server::RpcServerConfig> {
     let settings = RpcServerSettings::current().server_for_network(network);
     match (settings, explicit_path) {
         (Some(server), _) => Ok(server),
         (None, Some(path)) => anyhow::bail!(
             "RPC configuration file '{path}' does not define a server entry for network {network}"
         ),
-        (None, None) => Ok(neo_rpc::server::RpcServerConfig::default()),
+        (None, None) => Ok(neo_rpc_server::RpcServerConfig::default()),
     }
 }

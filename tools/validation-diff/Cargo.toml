@@ -8,10 +8,8 @@ rust-version.workspace = true
 [dependencies]
 neo-protocol.workspace = true
 neo-primitives.workspace = true
-neo-codec.workspace = true
-neo-json.workspace = true
-neo-ledger.workspace = true
-neo-rpc-client.workspace = true
+neo-execution.workspace = true
+neo-rpc-server.workspace = true
 neo-vm.workspace = true
 base64.workspace = true
 neo-cryptography.workspace = true

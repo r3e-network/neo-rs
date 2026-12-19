@@ -15,7 +15,7 @@ fn open_node(settings: &ProtocolSettings, path: &Path) -> Arc<NeoSystem> {
         path: path.to_path_buf(),
         ..Default::default()
     };
-    let provider = select_store_provider(Some("rocksdb"), config).expect("rocksdb provider");
+    let provider = select_store_provider(Some("mdbx"), config).expect("mdbx provider");
     NeoSystem::new(
         settings.clone(),
         provider.map(Arc::from),

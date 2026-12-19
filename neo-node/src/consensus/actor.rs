@@ -4,25 +4,17 @@ use super::controller::WalletConsensusSigner;
 use super::policy::fetch_block_timestamp;
 use super::recovery::{accept_recovery_context, open_recovery_store, resolve_recovery_path};
 
-use neo_actors::{Actor, ActorContext, ActorResult, Props};
 use neo_consensus::{
     ChangeViewReason, ConsensusContext, ConsensusEvent, ConsensusMessageType, ConsensusPayload,
     RecoveryResumeAction, recovery_resume_action, should_request_recovery_on_start,
 };
-use neo_ledger::PersistCompleted;
 use neo_p2p::p2p::local_node::RelayInventory;
 use neo_primitives::time_provider::TimeProvider;
 use neo_protocol::payloads::Block;
 use std::time::Duration;
-use tokio::sync::mpsc;
+use tokio::sync::{broadcast, mpsc};
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
-
-#[derive(Debug, Clone)]
-pub(super) enum ConsensusActorMessage {
-    ServiceEvent(ConsensusEvent),
-    TimerTick,
-    ManualStart,
-}
 impl ConsensusActor {
     pub(super) fn new(
         system: Arc<neo_system::NeoSystem>,
@@ -31,14 +23,53 @@ impl ConsensusActor {
     ) -> Self {
         let recovery_path = resolve_recovery_path(&settings.recovery_logs);
         let recovery_store = open_recovery_store(&system, &settings);
+        let base_dir = recovery_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        let flight_dir = base_dir.join("flight-recorder");
+        let watermark_path = base_dir.join(format!(
+            "consensus-watermark-{:08x}.jsonl",
+            system.settings().network
+        ));
+        let watermark_guard = std::fs::create_dir_all(base_dir)
+            .map_err(|err| format!("create watermark dir '{}': {err}", base_dir.display()))
+            .and_then(|()| {
+                neo_wallets::signing::DoubleSignGuard::open(&watermark_path)
+                    .map(Arc::new)
+                    .map_err(|err| format!("open '{}': {err}", watermark_path.display()))
+            });
+        if let Err(ref err) = watermark_guard {
+            tracing::error!(
+                target: "neo::consensus",
+                error = %err,
+                "failed to open durable dBFT double-sign watermark ledger; consensus signing will fail closed"
+            );
+        }
+        let shadow_canary = crate::shadow_canary::ShadowCanaryGuard::from_env()
+            .map(|opt| opt.map(Arc::new))
+            .map_err(|err| err.to_string());
+        if let Err(ref err) = shadow_canary {
+            tracing::error!(
+                target: "neo::consensus",
+                error = %err,
+                "failed to initialize shadow canary guard; dBFT broadcasts will fail closed"
+            );
+        }
+        let flight_recorder = crate::flight_recorder::FlightRecorder::new(
+            crate::flight_recorder::DEFAULT_FLIGHT_RECORDER_CAPACITY,
+            30_000,
+            crate::flight_recorder::DEFAULT_SLOW_BLOCK_THRESHOLD_MS,
+            flight_dir,
+        );
         Self {
             system,
             settings,
             wallet,
             service: None,
-            event_task: None,
-            timer: None,
+            event_rx: None,
             proposal_transactions: HashMap::new(),
+            candidate_template: None,
             pending_block: None,
             missing_transactions: None,
             proposal_rejected: false,
@@ -52,39 +83,15 @@ impl ConsensusActor {
             recovery_path,
             recovery_store,
             recovery_requested: false,
+            watermark_guard,
+            shadow_canary,
+            flight_recorder,
         }
-    }
-
-    pub(super) fn props(
-        system: Arc<neo_system::NeoSystem>,
-        settings: DbftSettings,
-        wallet: Arc<dyn Wallet>,
-    ) -> Props {
-        Props::new(move || Self::new(system.clone(), settings.clone(), wallet.clone()))
     }
 
     pub(super) fn current_time_ms() -> u64 {
         let millis = TimeProvider::current().utc_now_timestamp_millis();
         if millis < 0 { 0 } else { millis as u64 }
-    }
-
-    fn start_timer(&mut self, ctx: &ActorContext) {
-        // Fixed 1-second interval matching C# `new System.Timers.Timer(1000)`.
-        // The previous `block_ms / 5` (3s on MainNet) delayed timeout detection
-        // and view-change initiation, hurting consensus liveness.
-        let interval = Duration::from_secs(1);
-        self.timer = Some(ctx.schedule_repeatedly(
-            interval,
-            interval,
-            &ctx.self_ref(),
-            ConsensusActorMessage::TimerTick,
-        ));
-    }
-
-    fn stop_timer(&mut self) {
-        if let Some(timer) = self.timer.take() {
-            timer.cancel();
-        }
     }
 
     pub(super) fn reset_round_state(&mut self) {
@@ -99,6 +106,25 @@ impl ConsensusActor {
             return;
         };
         if view != self.current_view {
+            if view > 0 {
+                let height = self.current_block_index.unwrap_or(0);
+                if let Some(dump_path) = self.flight_recorder.record(
+                    crate::flight_recorder::FlightEvent::ConsensusViewChange {
+                        timestamp_ms: Self::current_time_ms(),
+                        height,
+                        new_view: view,
+                        reason: "view_transition".to_string(),
+                    },
+                ) {
+                    warn!(
+                        target: "neo::consensus",
+                        height,
+                        new_view = view,
+                        path = %dump_path.display(),
+                        "dBFT view change recorded to flight-recorder snapshot"
+                    );
+                }
+            }
             self.current_view = view;
             self.reset_round_state();
         }
@@ -156,31 +182,13 @@ impl ConsensusActor {
     fn install_service(
         &mut self,
         service: ConsensusService,
-        mut event_rx: mpsc::Receiver<ConsensusEvent>,
-        ctx: &ActorContext,
+        event_rx: mpsc::Receiver<ConsensusEvent>,
     ) {
-        if let Some(handle) = self.event_task.take() {
-            handle.abort();
-        }
-
-        let actor_ref = ctx.self_ref();
-        let handle = tokio::spawn(async move {
-            while let Some(event) = event_rx.recv().await {
-                let _ = actor_ref.tell(ConsensusActorMessage::ServiceEvent(event));
-            }
-        });
-
-        self.event_task = Some(handle);
+        self.event_rx = Some(event_rx);
         self.service = Some(service);
     }
 
-    fn start_round(
-        &mut self,
-        block_index: u32,
-        prev_hash: UInt256,
-        prev_timestamp: u64,
-        ctx: &ActorContext,
-    ) {
+    fn start_round(&mut self, block_index: u32, prev_hash: UInt256, prev_timestamp: u64) {
         self.reset_round_state();
         self.current_block_index = Some(block_index);
         self.current_view = 0;
@@ -192,7 +200,25 @@ impl ConsensusActor {
         let validator_infos = Self::build_validator_infos(&validators);
         let my_index = self.find_signing_key(&validators);
         let network = self.system.settings().network;
-        let signer = Arc::new(WalletConsensusSigner::new(self.wallet.clone()));
+        let guard = match self.watermark_guard.as_ref() {
+            Ok(guard) => Arc::clone(guard),
+            Err(err) => {
+                tracing::error!(
+                    target: "neo::consensus",
+                    error = %err,
+                    block_index,
+                    "refusing to start dBFT round without a healthy double-sign watermark ledger"
+                );
+                self.service = None;
+                self.event_rx = None;
+                return;
+            }
+        };
+        let signer = Arc::new(WalletConsensusSigner::with_watermark(
+            self.wallet.clone(),
+            network,
+            guard,
+        ));
 
         self.validators = validators;
         self.validator_infos.clone_from(&validator_infos);
@@ -204,9 +230,7 @@ impl ConsensusActor {
                 "dBFT wallet has no signable validator account; consensus disabled"
             );
             self.service = None;
-            if let Some(handle) = self.event_task.take() {
-                handle.abort();
-            }
+            self.event_rx = None;
             return;
         };
         let expected_block_time = self.system.time_per_block().as_millis() as u64;
@@ -256,7 +280,7 @@ impl ConsensusActor {
             if let Err(err) = service.resume(now, prev_hash, 0) {
                 warn!(target: "neo", %err, "failed to resume consensus from recovery log");
             }
-            self.install_service(service, event_rx, ctx);
+            self.install_service(service, event_rx);
             self.sync_view_from_service();
             match resume_action {
                 RecoveryResumeAction::AnnounceEmptyProposal => {
@@ -299,22 +323,17 @@ impl ConsensusActor {
         }
         service.set_prev_timestamp(prev_timestamp);
         service.set_next_consensus(next_consensus);
-        self.install_service(service, event_rx, ctx);
+        self.install_service(service, event_rx);
     }
 
-    fn start_from_chain(&mut self, ctx: &ActorContext) {
+    fn start_from_chain(&mut self) {
         let current_height = self.system.current_block_index();
         let prev_hash = self
             .system
             .block_hash_at(current_height)
             .unwrap_or_default();
         let prev_timestamp = fetch_block_timestamp(&self.system, current_height).unwrap_or(0);
-        self.start_round(
-            current_height.saturating_add(1),
-            prev_hash,
-            prev_timestamp,
-            ctx,
-        );
+        self.start_round(current_height.saturating_add(1), prev_hash, prev_timestamp);
         self.request_recovery_on_start();
     }
 
@@ -338,9 +357,18 @@ impl ConsensusActor {
         }
     }
 
-    fn on_persist_completed(&mut self, block: Block, ctx: &ActorContext) {
+    fn on_persist_completed(&mut self, block: Block) {
         let next_index = block.index().saturating_add(1);
         let hash = block.hash();
+        let _ = self
+            .flight_recorder
+            .record(crate::flight_recorder::FlightEvent::BlockPersist {
+                timestamp_ms: Self::current_time_ms(),
+                height: block.index(),
+                tx_count: block.transactions.len(),
+                duration_us: 0,
+                conflicts: 0,
+            });
         debug!(
             target: "neo::consensus",
             block_index = block.index(),
@@ -352,7 +380,8 @@ impl ConsensusActor {
         // timestamp. Using local wall-clock time here rejects honest proposals
         // that were built before this node finished persisting the parent.
         let prev_timestamp = block.header.timestamp();
-        self.start_round(next_index, hash, prev_timestamp, ctx);
+        self.candidate_template = None;
+        self.start_round(next_index, hash, prev_timestamp);
     }
 
     fn on_timer_tick(&mut self) {
@@ -376,6 +405,7 @@ impl ConsensusActor {
             warn!(target: "neo", %err, ?reason, "failed to process consensus timer");
         }
         self.sync_view_from_service();
+        self.prewarm_candidate_template();
         self.export_consensus_snapshot("timer");
     }
 
@@ -455,6 +485,39 @@ impl ConsensusActor {
         if !self.authorize_consensus_payload(&payload) {
             return;
         }
+        if matches!(
+            payload.message_type,
+            ConsensusMessageType::PrepareRequest | ConsensusMessageType::Commit
+        ) {
+            match self.shadow_canary.as_ref() {
+                Err(err) => {
+                    tracing::error!(
+                        target: "neo::consensus",
+                        error = %err,
+                        block_index = payload.block_index,
+                        "shadow canary guard unavailable; withholding dBFT broadcast"
+                    );
+                    return;
+                }
+                Ok(Some(canary)) => {
+                    if payload.block_index > 0
+                        && let Some(prev_hash) = self.current_prev_hash
+                        && let Err(err) = canary
+                            .verify_block_hash(payload.block_index - 1, &prev_hash)
+                            .await
+                    {
+                        tracing::error!(
+                            target: "neo::consensus",
+                            error = %err,
+                            block_index = payload.block_index,
+                            "shadow canary check failed; withholding dBFT broadcast"
+                        );
+                        return;
+                    }
+                }
+                Ok(None) => {}
+            }
+        }
 
         let Some(extensible) = self.build_extensible_payload(&payload) else {
             return;
@@ -487,61 +550,50 @@ impl ConsensusActor {
     }
 }
 
-#[async_trait::async_trait]
-impl Actor for ConsensusActor {
-    async fn pre_start(&mut self, ctx: &mut ActorContext) -> ActorResult {
-        let stream = self.system.event_stream();
-        stream.subscribe::<PersistCompleted>(ctx.self_ref());
-        stream.subscribe::<neo_p2p::p2p::ports::RelayOutcome>(ctx.self_ref());
-        self.start_timer(ctx);
-        if self.settings.auto_start {
-            self.start_from_chain(ctx);
+impl ConsensusActor {
+    /// Runs the dBFT consensus event loop until cancelled.
+    pub(super) async fn run(mut self, cancel: CancellationToken, manual_start: bool) {
+        let mut persist_rx = self.system.event_bus().subscribe_persist_completed();
+        let mut relay_rx = self.system.event_bus().subscribe_relay_outcome();
+        let mut timer = tokio::time::interval_at(
+            tokio::time::Instant::now() + Duration::from_secs(1),
+            Duration::from_secs(1),
+        );
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        if self.settings.auto_start || manual_start {
+            self.start_from_chain();
         }
-        Ok(())
-    }
 
-    async fn post_stop(&mut self, ctx: &mut ActorContext) -> ActorResult {
-        self.stop_timer();
-        self.system.event_stream().unsubscribe_all(&ctx.self_ref());
-        if let Some(handle) = self.event_task.take() {
-            handle.abort();
-        }
-        Ok(())
-    }
-
-    async fn handle(
-        &mut self,
-        envelope: Box<dyn std::any::Any + Send>,
-        _ctx: &mut ActorContext,
-    ) -> ActorResult {
-        let envelope = match envelope.downcast::<PersistCompleted>() {
-            Ok(message) => {
-                self.on_persist_completed(message.block.to_payload_block(), _ctx);
-                return Ok(());
-            }
-            Err(envelope) => envelope,
-        };
-
-        let envelope = match envelope.downcast::<neo_p2p::p2p::ports::RelayOutcome>() {
-            Ok(message) => {
-                self.on_relay_result(*message);
-                return Ok(());
-            }
-            Err(envelope) => envelope,
-        };
-
-        if let Ok(message) = envelope.downcast::<ConsensusActorMessage>() {
-            match *message {
-                ConsensusActorMessage::ServiceEvent(event) => self.on_service_event(event).await,
-                ConsensusActorMessage::TimerTick => self.on_timer_tick(),
-                ConsensusActorMessage::ManualStart => {
-                    if self.service.is_none() {
-                        self.start_from_chain(_ctx);
+        loop {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => break,
+                evt = async {
+                    match self.event_rx.as_mut() {
+                        Some(rx) => rx.recv().await,
+                        None => std::future::pending().await,
                     }
-                }
+                } => match evt {
+                    Some(event) => self.on_service_event(event).await,
+                    None => self.event_rx = None,
+                },
+                res = persist_rx.recv() => match res {
+                    Ok(message) => self.on_persist_completed((*message.block).clone()),
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        warn!(target: "neo::consensus", skipped, "consensus persist_completed receiver lagged");
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                },
+                res = relay_rx.recv() => match res {
+                    Ok(outcome) => self.on_relay_result(outcome),
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        warn!(target: "neo::consensus", skipped, "consensus relay_outcome receiver lagged");
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                },
+                _ = timer.tick() => self.on_timer_tick(),
             }
         }
-
-        Ok(())
     }
 }

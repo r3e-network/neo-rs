@@ -9,16 +9,16 @@ use crate::import_batching::ImportDrainPolicy;
 use crate::import_telemetry::{
     FastPathDeltas, ImportCounters, ParallelDeltas, PersistenceProfileDeltas,
 };
-use neo_codec::Serializable;
+use neo_execution::Contract;
 use neo_primitives::UInt160;
 use neo_primitives::UInt256;
+use neo_primitives::codec::Serializable;
 use neo_primitives::constants::GENESIS_TIMESTAMP_MS;
 use neo_protocol::payloads::Header;
 use neo_protocol::payloads::block::Block;
 use neo_protocol::witness::Witness;
-use neo_rpc::application_logs::{ApplicationLogsService, PersistenceUnitOutcome};
-use neo_smart_contract::Contract;
-use neo_storage::persistence::providers::RocksDBStoreProvider;
+use neo_rpc_server::application_logs::{ApplicationLogsService, PersistenceUnitOutcome};
+use neo_storage::persistence::providers::mdbx::{MdbxConfig, MdbxStoreProvider};
 use neo_storage::persistence::read_only_store::{ReadOnlyStore, ReadOnlyStoreGeneric};
 use neo_storage::persistence::store::OnNewSnapshotDelegate;
 use neo_storage::persistence::write_store::WriteStore;
@@ -310,11 +310,13 @@ impl TestNode {
             .expect("ASCII application logs path")
             .to_string();
 
-        let provider: Arc<dyn StoreProvider> = Arc::new(RocksDBStoreProvider::new(StorageConfig {
-            path: chain_dir,
-            read_only: false,
-            ..Default::default()
-        }));
+        let provider: Arc<dyn StoreProvider> = Arc::new(MdbxStoreProvider::new(
+            MdbxConfig::from_storage_config(StorageConfig {
+                path: chain_dir,
+                read_only: false,
+                ..Default::default()
+            }),
+        ));
         // The state service keeps its trie and root index in the same store
         // the importer writes, so the differential storage comparison below
         // covers the state roots as well.
@@ -333,7 +335,7 @@ impl TestNode {
             Some(state_settings),
         )
         .map_err(|err| anyhow::anyhow!(err.to_string()))
-        .expect("rocksdb-backed neo system");
+        .expect("mdbx-backed neo system");
 
         let raw_logs_store = system
             .store_provider()
@@ -342,7 +344,7 @@ impl TestNode {
             .expect("application logs store");
         let logs_store = decorate(raw_logs_store);
         let logs = Arc::new(ApplicationLogsService::new(
-            neo_rpc::application_logs::ApplicationLogsSettings {
+            neo_rpc_server::application_logs::ApplicationLogsSettings {
                 enabled: true,
                 network: settings.network,
                 path: logs_path,
@@ -509,7 +511,7 @@ fn write_archive(path: &Path, first_index: u32, blocks: &[Block]) {
     acc.write_all(&(blocks.len() as u32).to_le_bytes())
         .expect("ACC count");
     for block in blocks {
-        let mut writer = neo_codec::BinaryWriter::new();
+        let mut writer = neo_primitives::codec::BinaryWriter::new();
         block.serialize(&mut writer).expect("serialize block");
         let payload = writer.into_bytes();
         acc.write_all(&(payload.len() as u32).to_le_bytes())
@@ -553,7 +555,7 @@ fn attach_logs_service(system: &Arc<NeoSystem>) -> AttachedLogs {
         Arc::new(Mutex::new(Vec::new())),
     ));
     let logs = Arc::new(ApplicationLogsService::new(
-        neo_rpc::application_logs::ApplicationLogsSettings {
+        neo_rpc_server::application_logs::ApplicationLogsSettings {
             enabled: true,
             network: system.settings().network,
             ..Default::default()
@@ -571,7 +573,7 @@ fn attach_logs_service(system: &Arc<NeoSystem>) -> AttachedLogs {
 /// committing and committed callbacks do, including the boundary the
 /// watermark is taken from.
 fn stage_block(logs: &ApplicationLogsService, system: &Arc<NeoSystem>, block: &Block) {
-    let execution = neo_protocol::execution::Block::from(block);
+    let execution = block.clone();
     let snapshot = neo_storage::persistence::PersistenceDataCache::new(false);
     logs.blockchain_committing_handler(system.as_ref(), &execution, &snapshot, &[]);
     logs.blockchain_committed_handler(system.as_ref(), &execution);

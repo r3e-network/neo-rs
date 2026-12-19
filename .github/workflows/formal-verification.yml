@@ -128,21 +128,46 @@ jobs:
           if-no-files-found: error
 
   # ------------------------------------------------------------------
-  # Final required gate: both verification jobs must have succeeded.
+  # REQUIRED gate 3: Kani bit-exact bounded model checking on Neo N3
+  # varint codec and Huyao / TemporaryStorage arithmetic invariants.
+  # ------------------------------------------------------------------
+  kani-arithmetic:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust and Kani
+        run: |
+          set -euo pipefail
+          cargo install --locked kani-verifier --version 0.68.0
+          cargo kani setup
+
+      - name: Verify arithmetic and codec harnesses
+        run: |
+          set -euo pipefail
+          cp formal/kani/neo_arithmetic_proofs.rs /tmp/neo_arithmetic_proofs.rs
+          cd /tmp
+          kani neo_arithmetic_proofs.rs
+
+  # ------------------------------------------------------------------
+  # Final required gate: all verification jobs must have succeeded.
   # ------------------------------------------------------------------
   verification-gate:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
-    needs: [coq-full, tlc-bounded]
+    needs: [coq-full, tlc-bounded, kani-arithmetic]
     if: always()
     steps:
-      - name: Assert both verification jobs passed
+      - name: Assert all verification jobs passed
         run: |
           set -euo pipefail
-          echo "coq-full result:    ${{ needs.coq-full.result }}"
-          echo "tlc-bounded result: ${{ needs.tlc-bounded.result }}"
+          echo "coq-full result:        ${{ needs.coq-full.result }}"
+          echo "tlc-bounded result:     ${{ needs.tlc-bounded.result }}"
+          echo "kani-arithmetic result: ${{ needs.kani-arithmetic.result }}"
           if [ "${{ needs.coq-full.result }}" != "success" ] \
-            || [ "${{ needs.tlc-bounded.result }}" != "success" ]; then
+            || [ "${{ needs.tlc-bounded.result }}" != "success" ] \
+            || [ "${{ needs.kani-arithmetic.result }}" != "success" ]; then
             echo "Formal verification gate failed: every job must succeed" >&2
             exit 1
           fi

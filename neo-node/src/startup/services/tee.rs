@@ -3,7 +3,7 @@ use crate::config::NodeConfig;
 use crate::wallet_provider::NodeWalletProvider;
 use anyhow::{Context, Result, bail};
 use neo_protocol::ProtocolSettings;
-use neo_rpc::server::RpcServer;
+use neo_rpc_server::RpcServer;
 use neo_system::NeoSystem;
 use neo_wallets::Wallet as CoreWallet;
 use parking_lot::RwLock as ParkingRwLock;
@@ -224,7 +224,7 @@ fn install_tee_mempool_bridge(
         ) {
             let duplicate = matches!(
                 &err,
-                neo_tee::TeeError::Other(message) if message.contains("already in pool")
+                neo_wallets::tee::TeeError::Other(message) if message.contains("already in pool")
             );
             if !duplicate {
                 warn!(
@@ -284,7 +284,7 @@ pub(crate) fn maybe_enable_tee_wallet(
     }
 
     let wallet_path = resolve_tee_wallet_path(cli, node_config);
-    let wallet = crate::tee_wallet::TeeWalletAdapter::from_runtime(
+    let wallet = neo_wallets::tee::wallet_adapter::TeeWalletAdapter::from_runtime(
         Arc::clone(runtime),
         Arc::new(system.settings().clone()),
         &wallet_path,
@@ -311,7 +311,10 @@ pub(crate) fn maybe_enable_tee_wallet(
 #[cfg(feature = "tee")]
 fn resolve_tee_wallet_path(cli: &NodeCli, node_config: &NodeConfig) -> PathBuf {
     if let Some(path) = cli.wallet.clone() {
-        if cli.wallet_password.is_some() || node_config.unlock_wallet.password.is_some() {
+        if cli.wallet_password.is_some()
+            || cli.wallet_password_file.is_some()
+            || node_config.unlock_wallet.password.is_some()
+        {
             warn!(
                 target: "neo::tee",
                 "wallet password settings are ignored for TEE wallets"

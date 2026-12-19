@@ -68,3 +68,12 @@ pub(crate) fn update_timeout_metrics(_peer_count: usize, timeout_count: usize) {
 pub(crate) fn update_storage_metrics(free_bytes: u64, total_bytes: u64) {
     telemetry().update_storage(free_bytes, total_bytes);
 }
+
+/// Updates StateService root lag and DeferredRelay escrow gauges when enabled.
+pub(crate) fn update_state_and_deferred_metrics(
+    local_root_index: Option<u64>,
+    validated_root_index: Option<u64>,
+    deferred_pending: Option<u64>,
+) {
+    telemetry().update_state_and_deferred(local_root_index, validated_root_index, deferred_pending);
+}

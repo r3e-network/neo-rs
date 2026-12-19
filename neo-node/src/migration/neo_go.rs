@@ -23,7 +23,7 @@ pub(crate) async fn migrate(config: &MigrationConfig) -> Result<MigrationResult>
     let (blocks_migrated, state_entries, starting_height) = if config.migrate_storage {
         let db_path = detect_bolt_db(&config.source_dir)?;
         info!("Found BoltDB at: {}", db_path.display());
-        convert_bolt_to_rocksdb(&db_path, &config.target_dir, &protocol_settings).await?
+        convert_bolt_to_mdbx(&db_path, &config.target_dir, &protocol_settings).await?
     } else {
         info!("Skipping storage detection and migration (config-only mode)");
         (0, 0, 0)
@@ -139,7 +139,7 @@ fn detect_bolt_db(source_dir: &Path) -> Result<std::path::PathBuf> {
 }
 
 /// Rejects BoltDB conversion until its bucket and key mapping is fully verified.
-async fn convert_bolt_to_rocksdb(
+async fn convert_bolt_to_mdbx(
     bolt_path: &Path,
     target_dir: &Path,
     _protocol_settings: &ProtocolSettings,
@@ -206,7 +206,7 @@ ProtocolConfiguration:
         std::fs::write(&source, b"not an empty source").unwrap();
         let target = temp.path().join("target");
 
-        let error = convert_bolt_to_rocksdb(&source, &target, &ProtocolSettings::default())
+        let error = convert_bolt_to_mdbx(&source, &target, &ProtocolSettings::default())
             .await
             .unwrap_err();
         assert!(error.to_string().contains("not supported"));

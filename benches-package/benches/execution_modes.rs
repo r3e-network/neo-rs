@@ -1,11 +1,10 @@
 //! Canonical, direct-native, and dual-execution persistence benchmarks.
 
 use criterion::{Criterion, black_box};
-use neo_native_contracts::native::NativeHelpers;
-use neo_native_contracts::{GasToken, NativeContract};
+use neo_execution::native::NativeHelpers;
+use neo_execution::{GasToken, NativeContract};
 use neo_primitives::{CallFlags, UInt160, UInt256, WitnessScope};
 use neo_protocol::ProtocolSettings;
-use neo_protocol::execution::Block as ExecutionBlock;
 use neo_protocol::payloads::{Block, Signer, Transaction};
 use neo_protocol::witness::Witness;
 use neo_system::{ExecutionMode, NeoSystem};
@@ -94,10 +93,7 @@ fn bench_transfer_modes(c: &mut Criterion) {
                 let block = transfer_block(height, previous_hash, contract, sender, recipient);
                 previous_hash = block.hash();
                 let executions = system
-                    .persist_block_with_receipts_and_execution_mode(
-                        ExecutionBlock::from(&block),
-                        mode,
-                    )
+                    .persist_block_with_receipts_and_execution_mode(block, mode)
                     .expect("persist transfer");
                 assert_eq!(executions[1].vm_state, VmState::HALT);
                 black_box(executions);
@@ -150,10 +146,7 @@ fn bench_ten_transfer_modes(c: &mut Criterion) {
                 block.rebuild_merkle_root();
                 previous_hash = block.hash();
                 let executions = system
-                    .persist_block_with_receipts_and_execution_mode(
-                        ExecutionBlock::from(&block),
-                        mode,
-                    )
+                    .persist_block_with_receipts_and_execution_mode(block, mode)
                     .expect("persist transfers");
                 assert_eq!(executions.len(), 12);
                 assert!(

@@ -5,14 +5,14 @@ use crate::config::{
 use crate::consensus::{DbftConsensusController, ensure_wallet_can_validate};
 use crate::wallet_provider::NodeWalletProvider;
 use anyhow::{Context, Result, bail};
-use neo_native_contracts::native::ContractManagement;
+use neo_execution::native::ContractManagement;
 use neo_protocol::ProtocolSettings;
-use neo_rpc::application_logs::ApplicationLogsService;
-use neo_rpc::tokens_tracker::{TokensTracker, TokensTrackerService};
-use neo_state_service::StateServiceSettings;
+use neo_rpc_server::application_logs::ApplicationLogsService;
+use neo_rpc_server::tokens_tracker::{TokensTracker, TokensTrackerService};
 use neo_storage::persistence::Store;
 use neo_system::i_event_handlers::{CommittedHandler, CommittingHandler, WalletChangedHandler};
 use neo_system::oracle_service::OracleService;
+use neo_system::state_service::StateServiceSettings;
 use neo_system::{NeoSystem, StateServiceVerification};
 use neo_wallets::WalletProvider;
 use neo_wallets::signing::TrustedSignerClient;
@@ -55,12 +55,20 @@ pub(crate) fn maybe_enable_state_service_verification(
     }
     let signer = signer.context("state root verification requires the unified signer service")?;
 
+    let waiter_system = Arc::clone(system);
+    let verifier = StateServiceVerification::new(system.store(), system.settings().clone(), signer)
+        .with_root_waiter(Arc::new(move |height| {
+            waiter_system
+                .wait_until_state_root_height(height, std::time::Duration::from_secs(30))
+                .map(|_| ())
+                .map_err(|e| neo_system::state_service::StateVerificationError {
+                    message: e.to_string(),
+                })
+        }));
     system
-        .register_wallet_changed_handler(Arc::new(StateServiceVerification::new(
-            system.store(),
-            system.settings().clone(),
-            signer,
-        )) as Arc<dyn WalletChangedHandler + Send + Sync>)
+        .register_wallet_changed_handler(
+            Arc::new(verifier) as Arc<dyn WalletChangedHandler + Send + Sync>
+        )
         .map_err(|e| anyhow::anyhow!(e.to_string()))
         .context("failed to register state verification handler")?;
 
@@ -305,6 +313,23 @@ pub(crate) fn maybe_enable_oracle_service(
             .map_err(|e| anyhow::anyhow!(e.to_string()))?,
     );
     service.set_self_ref();
+    if let Some(storage_dir) = node_config.storage_path() {
+        let journal_path = std::path::Path::new(&storage_dir).join("oracle_pending.jsonl");
+        match service.enable_pending_journal(&journal_path) {
+            Ok(recovered) => info!(
+                target: "neo",
+                path = %journal_path.display(),
+                recovered,
+                "Oracle pending-request journal enabled"
+            ),
+            Err(err) => warn!(
+                target: "neo",
+                path = %journal_path.display(),
+                error = %err,
+                "failed to enable Oracle pending-request journal"
+            ),
+        }
+    }
 
     add_service::<OracleService, _>(system, Arc::clone(&service), "OracleService")?;
 
@@ -316,4 +341,220 @@ pub(crate) fn maybe_enable_oracle_service(
     );
 
     Ok(Some(service))
+}
+
+struct ColdSegmentHeightTracker {
+    store: Arc<dyn Store>,
+    last_active_segment: std::sync::atomic::AtomicU32,
+    auto_prune_keep_blocks: Option<u32>,
+}
+
+impl ColdSegmentHeightTracker {
+    fn new(
+        store: Arc<dyn Store>,
+        initial_active_segment: u32,
+        auto_prune_keep_blocks: Option<u32>,
+    ) -> Self {
+        Self {
+            store,
+            last_active_segment: std::sync::atomic::AtomicU32::new(initial_active_segment),
+            auto_prune_keep_blocks,
+        }
+    }
+}
+
+fn parse_auto_prune_keep_blocks(raw: Option<&str>) -> Option<u32> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match trimmed.parse::<u32>() {
+        Ok(0) => None,
+        Ok(blocks) => Some(blocks),
+        Err(err) => {
+            warn!(
+                target: "neo",
+                value = trimmed,
+                error = %err,
+                "invalid NEO_PRUNE_KEEP_BLOCKS; automatic online pruning disabled"
+            );
+            None
+        }
+    }
+}
+
+impl CommittedHandler for ColdSegmentHeightTracker {
+    fn needs_runtime_block_cache_on_commit(&self) -> bool {
+        false
+    }
+
+    fn blockchain_committed_handler(
+        &self,
+        _system: &dyn Any,
+        block: &neo_protocol::payloads::Block,
+    ) {
+        let Some((_, active_segment)) = self.store.cold_segment_watermark() else {
+            return;
+        };
+        let prev = self
+            .last_active_segment
+            .load(std::sync::atomic::Ordering::Acquire);
+        if active_segment > prev {
+            let height = block.index();
+            for seg in prev..active_segment {
+                if let Err(err) = self.store.record_cold_segment_max_height(seg, height) {
+                    warn!(
+                        target: "neo",
+                        segment_id = seg,
+                        height,
+                        error = %err,
+                        "failed to record cold static segment max block height"
+                    );
+                    return;
+                }
+            }
+            self.last_active_segment
+                .store(active_segment, std::sync::atomic::Ordering::Release);
+            if let Some(keep_blocks) = self.auto_prune_keep_blocks
+                && height > keep_blocks
+            {
+                let keep_from = height - keep_blocks;
+                match self
+                    .store
+                    .prune_cold_ledger_segments_before_height(keep_from)
+                {
+                    Ok((0, _)) => {}
+                    Ok((removed, reclaimed)) => info!(
+                        target: "neo",
+                        removed,
+                        reclaimed_bytes = reclaimed,
+                        keep_from_height = keep_from,
+                        "online ColdLedgerOnly history pruning reclaimed sealed segments"
+                    ),
+                    Err(err) => warn!(
+                        target: "neo",
+                        keep_from_height = keep_from,
+                        error = %err,
+                        "online ColdLedgerOnly history pruning skipped"
+                    ),
+                }
+            }
+        }
+    }
+}
+
+/// Registers the zero-overhead rollover tracker that records inclusive maximum
+/// block heights into `static/seg_heights.meta` for `MDBX + StaticFileStore` nodes
+/// and optionally triggers online sliding-window pruning when `NEO_PRUNE_KEEP_BLOCKS` is set.
+pub(crate) fn maybe_enable_cold_segment_height_tracker(system: &Arc<NeoSystem>) -> Result<()> {
+    let store = system.store();
+    let Some((_, active_segment)) = store.cold_segment_watermark() else {
+        return Ok(());
+    };
+    let auto_prune_keep_blocks =
+        parse_auto_prune_keep_blocks(std::env::var("NEO_PRUNE_KEEP_BLOCKS").ok().as_deref());
+    if let Some(keep_blocks) = auto_prune_keep_blocks {
+        info!(
+            target: "neo",
+            keep_blocks,
+            "automatic online ColdLedgerOnly segment pruning armed"
+        );
+    }
+    let tracker = Arc::new(ColdSegmentHeightTracker::new(
+        store,
+        active_segment,
+        auto_prune_keep_blocks,
+    ));
+    system
+        .register_committed_handler(tracker as Arc<dyn CommittedHandler + Send + Sync>)
+        .map_err(|e| anyhow::anyhow!(e.to_string()))
+        .context("failed to register cold segment height tracker")?;
+    Ok(())
+}
+
+#[cfg(all(test, feature = "mdbx"))]
+mod cold_segment_tracker_tests {
+    use super::*;
+    use neo_storage::persistence::providers::mdbx::{MdbxConfig, MdbxStore, TieringPolicy};
+    use neo_storage::persistence::storage::StorageConfig;
+
+    #[test]
+    fn cold_segment_tracker_records_rollover_into_real_mdbx_store() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg = MdbxConfig::from_storage_config(StorageConfig {
+            path: dir.path().to_path_buf(),
+            ..Default::default()
+        })
+        .with_tiering(TieringPolicy::ColdLedgerOnly {
+            cold_ledger_min_bytes: 64,
+        });
+        let store = Arc::new(MdbxStore::open(&cfg).expect("open mdbx"));
+
+        // Pretend we started on segment 0, then trigger commit check at height 42.
+        let tracker = ColdSegmentHeightTracker::new(Arc::clone(&store) as Arc<dyn Store>, 0, None);
+        let mut block = neo_protocol::payloads::Block::new();
+        block.header.set_index(42);
+        tracker.blockchain_committed_handler(&(), &block);
+        assert_eq!(store.cold_segment_watermark(), (0, 0));
+        assert!(!dir.path().join("static").join("seg_heights.meta").exists());
+
+        // Trigger rollover manually via a real small-segment store with auto-prune enabled.
+        drop(tracker);
+        drop(store);
+
+        assert_eq!(parse_auto_prune_keep_blocks(None), None);
+        assert_eq!(parse_auto_prune_keep_blocks(Some("0")), None);
+        assert_eq!(parse_auto_prune_keep_blocks(Some("bad")), None);
+        assert_eq!(parse_auto_prune_keep_blocks(Some("200")), Some(200));
+
+        let dir2 = tempfile::tempdir().expect("tempdir2");
+        let mut cfg2 = MdbxConfig::from_storage_config(StorageConfig {
+            path: dir2.path().to_path_buf(),
+            ..Default::default()
+        })
+        .with_tiering(TieringPolicy::ColdLedgerOnly {
+            cold_ledger_min_bytes: 32,
+        });
+        cfg2.static_file.segment_max_bytes = 128;
+        let store2 = Arc::new(MdbxStore::open(&cfg2).expect("open small-seg mdbx"));
+        let tracker2 =
+            ColdSegmentHeightTracker::new(Arc::clone(&store2) as Arc<dyn Store>, 0, Some(50));
+
+        use neo_storage::types::StorageKey;
+        let mut ledger_key = [0u8; 37];
+        ledger_key[..4].copy_from_slice(&(-4i32).to_le_bytes());
+        ledger_key[4] = 0x05;
+        let sk1 = StorageKey::new(-4, ledger_key[4..].to_vec());
+        let mut suffix2 = ledger_key[4..].to_vec();
+        suffix2[1] = 1;
+        let sk2 = StorageKey::new(-4, suffix2);
+        let big = vec![0x77u8; 100];
+        let mut entries = [(&sk1, Some(big.as_slice())), (&sk2, Some(big.as_slice()))];
+        store2
+            .commit_tracked_entries(&mut entries, None)
+            .expect("supports direct commit")
+            .expect("commit ok");
+        assert!(store2.cold_segment_watermark().1 >= 1);
+        // Rollover at height 99 with keep_blocks=50 -> keep_from=49 leaves seg 0 (max 99) intact.
+        block.header.set_index(99);
+        tracker2.blockchain_committed_handler(&(), &block);
+        assert!(dir2.path().join("static").join("seg_heights.meta").exists());
+        assert_eq!(store2.cold_segment_watermark().0, 0);
+
+        // Second rollover at height 200 with keep_blocks=50 -> keep_from=150 prunes seg 0 (max 99)!
+        let mut suffix3 = ledger_key[4..].to_vec();
+        suffix3[1] = 2;
+        let sk3 = StorageKey::new(-4, suffix3);
+        let mut entries2 = [(&sk3, Some(big.as_slice()))];
+        store2
+            .commit_tracked_entries(&mut entries2, None)
+            .expect("supports direct commit")
+            .expect("commit ok");
+        block.header.set_index(200);
+        tracker2.blockchain_committed_handler(&(), &block);
+        assert!(
+            store2.cold_segment_watermark().0 >= 1,
+            "auto-prune must reclaim seg 0 once tip - keep_blocks exceeds its recorded max height"
+        );
+    }
 }

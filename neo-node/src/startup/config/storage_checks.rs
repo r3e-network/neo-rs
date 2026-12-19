@@ -3,15 +3,13 @@ use neo_protocol::ProtocolSettings;
 use std::path::Path;
 use tracing::{info, warn};
 
-#[cfg(any(feature = "full", feature = "mdbx"))]
-use neo_native_contracts::ledger_contract::LedgerContract;
-#[cfg(feature = "full")]
-use neo_storage::persistence::providers::RocksDBStoreProvider;
+#[cfg(feature = "mdbx")]
+use neo_execution::ledger_contract::LedgerContract;
 #[cfg(feature = "mdbx")]
 use neo_storage::persistence::providers::{MdbxConfig, MdbxStoreProvider};
-#[cfg(any(feature = "full", feature = "mdbx"))]
+#[cfg(feature = "mdbx")]
 use neo_storage::persistence::storage::StorageConfig;
-#[cfg(any(feature = "full", feature = "mdbx"))]
+#[cfg(feature = "mdbx")]
 use neo_storage::persistence::{Store, StoreCache, StoreProvider};
 
 /// Storage version identifier used for compatibility checking.
@@ -89,27 +87,6 @@ pub(crate) fn check_storage_access(
     // not an accepted backend (see `select_store_provider`).
     if let Some(backend_name) = backend {
         match backend_name.to_ascii_lowercase().as_str() {
-            "rocksdb" => {
-                // Check for lock files
-                let lock_file = path.join("LOCK");
-                if lock_file.exists() {
-                    warn!(
-                        "Database lock file exists at {}. If no other process is using it, \
-                         the previous session may have crashed. Remove the lock file manually \
-                         or let the database recover automatically.",
-                        lock_file.display()
-                    );
-                }
-
-                // Check for corruption indicators
-                let current_file = path.join("CURRENT");
-                if current_file.exists()
-                    && let Ok(content) = std::fs::read_to_string(&current_file)
-                    && content.trim().is_empty()
-                {
-                    warn!("CURRENT file is empty, database may be corrupted");
-                }
-            }
             "mdbx" | "hybrid" | "tiered-mdbx" => {
                 let lock_file = path.join("mdbx.lck");
                 if lock_file.exists() {
@@ -232,29 +209,12 @@ pub(crate) fn check_storage_genesis(path: &str, settings: &ProtocolSettings) -> 
         {
             return Ok(());
         }
-    } else if path.join("CURRENT").exists() {
-        #[cfg(feature = "full")]
-        {
-            let config = StorageConfig {
-                path: path.to_path_buf(),
-                read_only: true,
-                ..Default::default()
-            };
-            let Ok(store) = RocksDBStoreProvider::new(config).get_store("") else {
-                return Ok(());
-            };
-            store
-        }
-        #[cfg(not(feature = "full"))]
-        {
-            return Ok(());
-        }
     } else {
         return Ok(());
     };
 
     let cache = StoreCache::new_from_snapshot(store.snapshot());
-    let genesis = neo_ledger::create_genesis_block(settings).hash();
+    let genesis = neo_execution::ledger::create_genesis_block(settings).hash();
     let Some(first) = LedgerContract::new()
         .get_block_hash_by_index(&cache, 0)
         .unwrap_or(None)

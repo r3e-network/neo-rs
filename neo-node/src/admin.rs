@@ -2,15 +2,17 @@
 //!
 //! The console itself is node-agnostic (`neo-admin`); this module is the
 //! embedder that injects the live node: a one-second status pump feeding
-//! [`neo_admin::NodeSnapshotStore`], the TOML profile with the node's own
+//! [`neo_rpc_server::admin::NodeSnapshotStore`], the TOML profile with the node's own
 //! loader as write validator, the wallet provider as read-only key source,
 //! and the signer/TEE posture resolved at startup.
 
 use std::net::IpAddr;
 use std::sync::Arc;
 
-use neo_admin::{AdminServerConfig, AdminSources, ConfigSource, NodeSnapshotStore, PeerTableStore};
 use neo_protocol::ProtocolSettings;
+use neo_rpc_server::admin::{
+    AdminServerConfig, AdminSources, ConfigSource, NodeSnapshotStore, PeerTableStore,
+};
 use neo_system::NeoSystem;
 use tracing::{error, info};
 use zeroize::Zeroizing;
@@ -206,10 +208,14 @@ pub(crate) fn start_admin_console_if_enabled(
         crate::startup::cli_supplies_wallet(cli),
     );
 
+    let config_path = cli
+        .config
+        .clone()
+        .unwrap_or_else(|| std::path::PathBuf::from("neo-node.toml"));
     let sources = AdminSources {
         snapshot: snapshot_store,
         config: ConfigSource {
-            path: cli.config.clone(),
+            path: config_path.clone(),
             validator: Some(validator.clone()),
         },
         keys: reports::keys_source(wallet_provider, &facts),
@@ -221,13 +227,13 @@ pub(crate) fn start_admin_console_if_enabled(
             String::from_utf8_lossy(&crate::metrics::gather_prometheus()).into_owned()
         })),
         roles: Some(reports::roles_source(
-            &cli.config,
+            &config_path,
             protocol_settings.network,
             facts,
         )),
-        monitoring: Some(reports::monitoring_source(&cli.config, betterstack_status)),
+        monitoring: Some(reports::monitoring_source(&config_path, betterstack_status)),
         ai_agent: Some(reports::ai_agent_source(
-            &cli.config,
+            &config_path,
             ai_agent_runtime.clone(),
         )),
         backup: Some({
@@ -252,10 +258,11 @@ pub(crate) fn start_admin_console_if_enabled(
 
     let shutdown = tasks.cancellation_token();
     tasks.spawn("admin console", async move {
-        if let Err(err) = neo_admin::api::serve_admin(server_config, sources, async move {
-            shutdown.cancelled().await;
-        })
-        .await
+        if let Err(err) =
+            neo_rpc_server::admin::api::serve_admin(server_config, sources, async move {
+                shutdown.cancelled().await;
+            })
+            .await
         {
             error!(target: "neo::admin", error = %err, "admin console failed");
         }

@@ -2,7 +2,14 @@
 
 use crate::cli::NodeCli;
 use crate::config::NodeConfig;
+use crate::startup::services::read_labeled_secret_file;
+use anyhow::Result;
+use std::ffi::OsString;
+use std::path::PathBuf;
 use zeroize::Zeroizing;
+
+const SYSTEMD_RPC_PASS_CREDENTIAL: &str = "neo_rpc_pass";
+const SYSTEMD_RPC_TLS_PASS_CREDENTIAL: &str = "neo_rpc_tls_cert_password";
 
 /// RPC methods that `--rpc-hardened` adds to `rpc.disabled_methods`.
 ///
@@ -30,37 +37,13 @@ const HARDENED_DISABLED_METHODS: &[&str] = &[
     "startconsensus",
 ];
 
-/// Memtable (RocksDB `write_buffer_size`) auto-selected for a package import, in MiB.
-///
-/// The general default is a large memtable so that a long-running node flushes
-/// rarely. A bulk import is the opposite case: hash-keyed state rows land at
-/// random positions in the memtable's skip list, so every insert pays a cache
-/// miss per list level and the cost grows with the memtable size, and each
-/// checkpoint stalls on flushing whatever is accumulated. On a 240K-block
-/// package a 16 MiB memtable cut the wall time by about 12% against the general
-/// default (4-8 MiB were marginally faster still, at the price of two to three
-/// times the flush and compaction traffic).
-const IMPORT_MEMTABLE_MB: u64 = 16;
-
-/// Switches to the import memtable size when the node is about to import an NGD
-/// package (`--import-acc`, or the `--fast-sync` bootstrap, which imports one).
-///
-/// Only RocksDB has a memtable, and an operator value in `[storage]
-/// write_buffer_size` is always kept. Returns the applied size in MiB.
+/// Legacy memtable auto-tuning hook retained as a no-op now that
+/// `MDBX + StaticFiles` is the sole persistent storage backend.
 pub(crate) fn apply_import_memtable_default(
-    cli: &NodeCli,
-    node_config: &mut NodeConfig,
+    _cli: &NodeCli,
+    _node_config: &mut NodeConfig,
 ) -> Option<u64> {
-    let on_rocksdb = node_config
-        .storage_backend()
-        .is_some_and(|backend| backend.eq_ignore_ascii_case("rocksdb"));
-    let imports_package =
-        cli.import_acc.is_some() || cli.fast_sync || node_config.fast_sync.enabled;
-    if !on_rocksdb || !imports_package || node_config.storage.write_buffer_size.is_some() {
-        return None;
-    }
-    node_config.storage.write_buffer_size = Some(IMPORT_MEMTABLE_MB);
-    Some(IMPORT_MEMTABLE_MB)
+    None
 }
 
 pub(crate) fn apply_cli_overrides(cli: &NodeCli, node_config: &mut NodeConfig) {
@@ -159,12 +142,86 @@ pub(crate) fn apply_cli_overrides(cli: &NodeCli, node_config: &mut NodeConfig) {
     }
 }
 
+fn resolve_secret_from_file_or_cred(
+    explicit_file: Option<&std::path::Path>,
+    has_inline: bool,
+    cred_dir: Option<&std::ffi::OsStr>,
+    cred_name: &str,
+    label: &str,
+) -> Result<Option<String>> {
+    if let Some(path) = explicit_file {
+        return read_labeled_secret_file(path, label).map(Some);
+    }
+    if has_inline {
+        return Ok(None);
+    }
+    if let Some(dir) = cred_dir {
+        let candidate = PathBuf::from(dir).join(cred_name);
+        if candidate.is_file() {
+            return read_labeled_secret_file(&candidate, label).map(Some);
+        }
+    }
+    Ok(None)
+}
+
+/// Loads RPC basic-auth and TLS certificate passwords from `--*-file` flags
+/// or systemd `$CREDENTIALS_DIRECTORY` without exposing secrets in process argv.
+pub(crate) fn apply_rpc_secret_files(cli: &NodeCli, node_config: &mut NodeConfig) -> Result<()> {
+    let cred_dir = std::env::var_os("CREDENTIALS_DIRECTORY");
+    if let Some(pass) = resolve_secret_from_file_or_cred(
+        cli.rpc_pass_file.as_deref(),
+        cli.rpc_pass.is_some(),
+        cred_dir.as_deref(),
+        SYSTEMD_RPC_PASS_CREDENTIAL,
+        "RPC password file",
+    )? {
+        node_config.rpc.rpc_pass = Some(Zeroizing::new(pass));
+        node_config.rpc.auth_enabled = true;
+    }
+    if let Some(tls_pass) = resolve_secret_from_file_or_cred(
+        cli.rpc_tls_cert_password_file.as_deref(),
+        cli.rpc_tls_cert_password.is_some(),
+        cred_dir.as_deref(),
+        SYSTEMD_RPC_TLS_PASS_CREDENTIAL,
+        "RPC TLS certificate password file",
+    )? {
+        node_config.rpc.tls_cert_password = Some(Zeroizing::new(tls_pass));
+    }
+    Ok(())
+}
+
+/// Returns deprecated plaintext secret flags present literally in `args`
+/// (ignoring values supplied safely via environment variables or credential files).
+pub(crate) fn detect_plaintext_cli_secret_flags(args: &[OsString]) -> Vec<&'static str> {
+    const FLAGS: [(&str, &str); 3] = [
+        ("--rpc-pass", "--rpc-pass-file"),
+        ("--rpc-tls-cert-password", "--rpc-tls-cert-password-file"),
+        ("--wallet-password", "--wallet-password-file"),
+    ];
+    let mut found = Vec::new();
+    for arg in args {
+        let Some(text) = arg.to_str() else {
+            continue;
+        };
+        for (flag, replacement) in FLAGS {
+            let matches_exact = text == flag;
+            let matches_eq = text
+                .strip_prefix(flag)
+                .is_some_and(|rest| rest.starts_with('='));
+            if (matches_exact || matches_eq) && !found.contains(&replacement) {
+                found.push(replacement);
+            }
+        }
+    }
+    found
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::rpc_consensus::RpcServerConsensus;
     use clap::Parser;
-    use neo_rpc::server::{
+    use neo_rpc_server::{
         RpcServerApplicationLogs, RpcServerBlockchain, RpcServerNode, RpcServerOracle,
         RpcServerPrivacy, RpcServerSmartContract, RpcServerState, RpcServerTokensTracker,
         RpcServerUtilities, RpcServerWallet,
@@ -249,62 +306,62 @@ mod tests {
         }
     }
 
-    fn rocksdb_config() -> NodeConfig {
+    #[test]
+    fn rpc_secret_files_and_plaintext_argv_detector_work() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let rpc_pass_path = dir.path().join("neo_rpc_pass");
+        let tls_pass_path = dir.path().join("neo_rpc_tls_cert_password");
+        std::fs::write(&rpc_pass_path, "rpc-file-secret\n").expect("write rpc pass");
+        std::fs::write(&tls_pass_path, "tls-file-secret\n").expect("write tls pass");
+
+        let cli = NodeCli::parse_from([
+            "neo-node",
+            "--rpc-pass-file",
+            rpc_pass_path.to_str().unwrap(),
+            "--rpc-tls-cert-password-file",
+            tls_pass_path.to_str().unwrap(),
+        ]);
+        let mut cfg = NodeConfig::default();
+        apply_rpc_secret_files(&cli, &mut cfg).expect("load secret files");
+        assert!(cfg.rpc.auth_enabled);
+        assert_eq!(
+            cfg.rpc.rpc_pass.as_deref().map(String::as_str),
+            Some("rpc-file-secret")
+        );
+        assert_eq!(
+            cfg.rpc.tls_cert_password.as_deref().map(String::as_str),
+            Some("tls-file-secret")
+        );
+
+        let cred_loaded = resolve_secret_from_file_or_cred(
+            None,
+            false,
+            Some(dir.path().as_os_str()),
+            SYSTEMD_RPC_PASS_CREDENTIAL,
+            "RPC password file",
+        )
+        .expect("cred dir lookup");
+        assert_eq!(cred_loaded.as_deref(), Some("rpc-file-secret"));
+
+        let args = vec![
+            OsString::from("neo-node"),
+            OsString::from("--rpc-pass=leaked"),
+            OsString::from("--wallet-password"),
+            OsString::from("also-leaked"),
+            OsString::from("--wallet-password-file"),
+            OsString::from("/safe/path"),
+        ];
+        assert_eq!(
+            detect_plaintext_cli_secret_flags(&args),
+            vec!["--rpc-pass-file", "--wallet-password-file"]
+        );
+    }
+
+    #[test]
+    fn import_memtable_default_is_a_noop_on_mdbx_only_builds() {
         let mut node_config = NodeConfig::default();
-        node_config.storage.backend = Some("RocksDB".to_string());
-        node_config
-    }
-
-    #[test]
-    fn import_acc_selects_the_import_memtable_size() {
+        node_config.storage.backend = Some("mdbx".to_string());
         let cli = NodeCli::parse_from(["neo-node", "--import-acc", "chain.acc"]);
-        let mut node_config = rocksdb_config();
-
-        assert_eq!(
-            apply_import_memtable_default(&cli, &mut node_config),
-            Some(16)
-        );
-        assert_eq!(
-            node_config.storage_config().write_buffer_size,
-            Some(16 * 1024 * 1024)
-        );
-    }
-
-    #[test]
-    fn fast_sync_selects_the_import_memtable_size() {
-        let cli = NodeCli::parse_from(["neo-node", "--fast-sync"]);
-        let mut from_flag = rocksdb_config();
-        let cli_without_flag = NodeCli::parse_from(["neo-node"]);
-        let mut from_config = rocksdb_config();
-        from_config.fast_sync.enabled = true;
-
-        assert_eq!(
-            apply_import_memtable_default(&cli, &mut from_flag),
-            Some(16)
-        );
-        assert_eq!(
-            apply_import_memtable_default(&cli_without_flag, &mut from_config),
-            Some(16)
-        );
-    }
-
-    #[test]
-    fn import_memtable_default_leaves_other_setups_alone() {
-        // No import.
-        let mut node_config = rocksdb_config();
-        let cli = NodeCli::parse_from(["neo-node"]);
-        assert_eq!(apply_import_memtable_default(&cli, &mut node_config), None);
-        assert_eq!(node_config.storage.write_buffer_size, None);
-
-        // An operator value wins over the import default.
-        let mut node_config = rocksdb_config();
-        node_config.storage.write_buffer_size = Some(96);
-        let cli = NodeCli::parse_from(["neo-node", "--import-acc", "chain.acc"]);
-        assert_eq!(apply_import_memtable_default(&cli, &mut node_config), None);
-        assert_eq!(node_config.storage.write_buffer_size, Some(96));
-
-        // Only RocksDB has a memtable.
-        let mut node_config = NodeConfig::default();
         assert_eq!(apply_import_memtable_default(&cli, &mut node_config), None);
         assert_eq!(node_config.storage.write_buffer_size, None);
     }

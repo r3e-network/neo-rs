@@ -2,11 +2,11 @@
 
 use super::{decode_block_object, index_objects, validate_config};
 use crate::config::NeoFsSyncSection;
-use neo_codec::{BinaryWriter, Serializable};
-use neo_fs::grpc::{NeoFsObject, SearchResultItem};
-use neo_fs::{ContainerId, ObjectId};
+use neo_primitives::codec::{BinaryWriter, Serializable};
 use neo_primitives::{UInt160, UInt256};
 use neo_protocol::payloads::block::Block;
+use neo_system::state_service::oracle::neofs_client::grpc::{NeoFsObject, SearchResultItem};
+use neo_system::state_service::oracle::neofs_client::{ContainerId, ObjectId};
 
 /// The SDK container vector (shared with the crate's identifier tests).
 const CONTAINER_ID: &str = "C3swfg8MiMJ9bXbeFG6dWJTCoHp9hAEZkHezvbSwK1Cc";
@@ -196,9 +196,9 @@ fn container_ids_round_trip_through_the_section() {
 
 #[test]
 fn index_objects_deduplicates_repeated_block_heights() {
-    let id1 = ObjectId::from_bytes([1u8; 32]);
-    let id2 = ObjectId::from_bytes([2u8; 32]);
-    let id3 = ObjectId::from_bytes([3u8; 32]);
+    let id1 = ObjectId::from_raw(&[1u8; 32]).expect("id1");
+    let id2 = ObjectId::from_raw(&[2u8; 32]).expect("id2");
+    let id3 = ObjectId::from_raw(&[3u8; 32]).expect("id3");
     let page = vec![
         SearchResultItem {
             id: id2,
@@ -217,4 +217,89 @@ fn index_objects_deduplicates_repeated_block_heights() {
     assert_eq!(targets.len(), 2);
     assert_eq!(targets[0].0, 5);
     assert_eq!(targets[1].0, 6);
+}
+
+#[test]
+fn snapshot_chunk_indexer_orders_and_rejects_gaps_or_duplicates() {
+    let id0 = ObjectId::from_raw(&[10u8; 32]).expect("id0");
+    let id1 = ObjectId::from_raw(&[11u8; 32]).expect("id1");
+    let id_dup = ObjectId::from_raw(&[12u8; 32]).expect("id_dup");
+    let ordered = super::index_snapshot_chunk_objects(
+        vec![
+            SearchResultItem {
+                id: id1,
+                attributes: vec!["1".to_string()],
+            },
+            SearchResultItem {
+                id: id0,
+                attributes: vec!["0".to_string()],
+            },
+        ],
+        2,
+    )
+    .expect("ordered chunks");
+    assert_eq!(ordered[0].0, 0);
+    assert_eq!(ordered[1].0, 1);
+
+    assert!(
+        super::index_snapshot_chunk_objects(
+            vec![SearchResultItem {
+                id: id0,
+                attributes: vec!["0".to_string()],
+            }],
+            2,
+        )
+        .is_err()
+    );
+    assert!(
+        super::index_snapshot_chunk_objects(
+            vec![
+                SearchResultItem {
+                    id: id0,
+                    attributes: vec!["0".to_string()],
+                },
+                SearchResultItem {
+                    id: id_dup,
+                    attributes: vec!["0".to_string()],
+                },
+            ],
+            1,
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn decode_and_validate_manifest_object_checks_root_anchor() {
+    use neo_system::state_service::snapshot_manifest::{
+        SNAPSHOT_MANIFEST_VERSION, StateSnapshotChunkRef, StateSnapshotManifest,
+    };
+
+    let root = UInt256::from_bytes(&[0x42; 32]).expect("root");
+    let manifest = StateSnapshotManifest {
+        version: SNAPSHOT_MANIFEST_VERSION,
+        network_magic: 860_833_102,
+        root_index: 9,
+        root_hash: root,
+        total_entries: 0,
+        chunks: vec![StateSnapshotChunkRef {
+            chunk_index: 0,
+            origin: Vec::new(),
+            last_key: None,
+            entry_count: 0,
+            byte_len: 10,
+            sha256: [0u8; 32],
+            is_complete_tail: true,
+        }],
+    };
+    let obj = NeoFsObject {
+        object_id: None,
+        signature: None,
+        header: None,
+        payload: serde_json::to_vec(&manifest).expect("json"),
+    };
+    let parsed = super::decode_and_validate_manifest_object(&obj, 860_833_102, 9, root)
+        .expect("valid manifest object");
+    assert_eq!(parsed.root_index, 9);
+    assert!(super::decode_and_validate_manifest_object(&obj, 860_833_102, 10, root).is_err());
 }

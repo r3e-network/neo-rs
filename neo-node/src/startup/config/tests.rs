@@ -163,28 +163,6 @@ fn memory_delegation_target_constructs_real_store() {
     assert_store_roundtrip(store);
 }
 
-#[cfg(feature = "full")]
-#[test]
-fn rocksdb_backend_constructs_real_persistent_provider() {
-    let dir = tempfile::tempdir().expect("temp dir");
-    let config = test_storage_config(dir.path().to_path_buf());
-    // The provider records a weak handle of every store it opens for the
-    // checkpoint backups. It is dropped before the round-trip, because the
-    // write needs the store as the sole reference, weak ones included.
-    let store = {
-        let provider = select_store_provider(Some("rocksdb"), config)
-            .expect("rocksdb backend must select with the full feature")
-            .expect("rocksdb backend must construct a concrete provider");
-        assert_eq!(provider.name(), "RocksDBStore");
-        provider
-            .get_store(dir.path().to_str().expect("utf-8 temp path"))
-            .expect("rocksdb store construction must succeed")
-    };
-    assert_store_roundtrip(store);
-    // The store is dropped before the temp dir (reverse declaration order),
-    // which is required on Windows to release the database files.
-}
-
 #[cfg(feature = "mdbx")]
 #[test]
 fn mdbx_and_hybrid_backends_construct_real_persistent_provider() {
@@ -204,27 +182,25 @@ fn mdbx_and_hybrid_backends_construct_real_persistent_provider() {
     }
 }
 
-#[cfg(feature = "full")]
+#[cfg(feature = "mdbx")]
 #[tokio::test(flavor = "multi_thread")]
-async fn rocksdb_system_persists_and_rehydrates_genesis_across_restart() {
-    use neo_native_contracts::ledger_contract::LedgerContract;
+async fn mdbx_system_persists_and_rehydrates_genesis_across_restart() {
+    use neo_execution::ledger_contract::LedgerContract;
     use neo_storage::persistence::StoreCache;
 
     let dir = tempfile::tempdir().expect("temp dir");
     let path = dir.path().to_str().expect("utf-8 temp path").to_string();
     let expected_genesis_hash = {
-        let provider = select_store_provider(
-            Some("rocksdb"),
-            test_storage_config(dir.path().to_path_buf()),
-        )
-        .expect("select RocksDB")
-        .expect("concrete RocksDB provider");
+        let provider =
+            select_store_provider(Some("mdbx"), test_storage_config(dir.path().to_path_buf()))
+                .expect("select MDBX")
+                .expect("concrete MDBX provider");
         let system = NeoSystem::new(
             ProtocolSettings::default(),
             Some(std::sync::Arc::from(provider)),
             Some(path.clone()),
         )
-        .expect("create system with RocksDB");
+        .expect("create system with MDBX");
         let hash = system.genesis_block().hash();
         assert_eq!(system.current_block_index(), 0);
         let system_weak = std::sync::Arc::downgrade(&system);
@@ -233,51 +209,45 @@ async fn rocksdb_system_persists_and_rehydrates_genesis_across_restart() {
         system.shutdown().await.expect("shut down first system");
         assert_eq!(system_weak.strong_count(), 0, "system must be released");
         assert_eq!(context_weak.strong_count(), 0, "context must be released");
-        assert_eq!(store_weak.strong_count(), 0, "RocksDB must be released");
+        assert_eq!(store_weak.strong_count(), 0, "MDBX must be released");
         hash
     };
 
-    // Inspect the reopened database before constructing another system so
-    // this assertion cannot be satisfied by a hidden in-memory substitute.
     {
-        let provider = select_store_provider(
-            Some("rocksdb"),
-            test_storage_config(dir.path().to_path_buf()),
-        )
-        .expect("reselect RocksDB")
-        .expect("concrete RocksDB provider");
-        let store = provider.get_store(&path).expect("reopen RocksDB directly");
+        let provider =
+            select_store_provider(Some("mdbx"), test_storage_config(dir.path().to_path_buf()))
+                .expect("reselect MDBX")
+                .expect("concrete MDBX provider");
+        let store = provider.get_store(&path).expect("reopen MDBX directly");
         let cache = StoreCache::new_from_snapshot(store.snapshot());
         assert!(LedgerContract::new().contains_block(&cache, &expected_genesis_hash));
     }
 
-    let provider = select_store_provider(
-        Some("rocksdb"),
-        test_storage_config(dir.path().to_path_buf()),
-    )
-    .expect("reselect RocksDB for system")
-    .expect("concrete RocksDB provider");
+    let provider =
+        select_store_provider(Some("mdbx"), test_storage_config(dir.path().to_path_buf()))
+            .expect("reselect MDBX for system")
+            .expect("concrete MDBX provider");
     let system = NeoSystem::new(
         ProtocolSettings::default(),
         Some(std::sync::Arc::from(provider)),
         Some(path),
     )
-    .expect("reopen system with persisted RocksDB state");
+    .expect("reopen system with persisted MDBX state");
     assert_eq!(system.block_hash_at(0), Some(expected_genesis_hash));
     assert_eq!(system.current_block_index(), 0);
     system.shutdown().await.expect("shut down reopened system");
 }
 
-#[cfg(feature = "full")]
+#[cfg(feature = "mdbx")]
 #[test]
 fn storage_genesis_check_refuses_the_chain_of_another_network() {
-    use neo_native_contracts::ledger_contract::LedgerContract;
+    use neo_execution::ledger_contract::LedgerContract;
 
     let dir = tempfile::tempdir().expect("temp dir");
     let path = dir.path().to_str().expect("utf-8 temp path").to_string();
     let other_network = ProtocolSettings::testnet();
     let settings = ProtocolSettings::mainnet();
-    let foreign = neo_ledger::create_genesis_block(&other_network).hash();
+    let foreign = neo_execution::ledger::create_genesis_block(&other_network).hash();
 
     // Neither a directory that does not exist nor an empty one holds a
     // chain that could disagree, and nothing is created for either.
@@ -290,18 +260,15 @@ fn storage_genesis_check_refuses_the_chain_of_another_network() {
     );
 
     // A store holding block 0 of another network, without a marker file.
-    let store = select_store_provider(
-        Some("rocksdb"),
-        test_storage_config(dir.path().to_path_buf()),
-    )
-    .expect("select RocksDB")
-    .expect("concrete RocksDB provider")
-    .get_store(&path)
-    .expect("open RocksDB store");
+    let store = select_store_provider(Some("mdbx"), test_storage_config(dir.path().to_path_buf()))
+        .expect("select MDBX")
+        .expect("concrete MDBX provider")
+        .get_store(&path)
+        .expect("open MDBX store");
     {
         let key = StorageKey::create_with_uint32(
             LedgerContract::ID,
-            neo_native_contracts::ledger_contract::PREFIX_BLOCK_HASH,
+            neo_execution::ledger_contract::PREFIX_BLOCK_HASH,
             0,
         );
         let mut snapshot = store.snapshot();
@@ -349,22 +316,18 @@ fn storage_genesis_check_refuses_the_chain_of_another_network() {
     );
 }
 
-#[cfg(not(feature = "full"))]
 #[test]
-fn rocksdb_backend_fails_closed_without_full_feature() {
-    // A silent Ok would reintroduce the production bug this function
-    // exists to fix: a node configured for persistent storage quietly
-    // running on an ephemeral store.
+fn rocksdb_backend_fails_closed_as_retired() {
     let Err(err) = select_store_provider(
         Some("rocksdb"),
         test_storage_config(PathBuf::from("./data")),
     ) else {
-        panic!("rocksdb without the full feature must fail closed")
+        panic!("retired rocksdb backend must fail closed")
     };
     let message = format!("{err:#}");
     assert!(
-        message.contains("full"),
-        "error must explain the missing feature: {message}"
+        message.contains("retired") && message.contains("mdbx"),
+        "error must explain retirement and point to mdbx: {message}"
     );
     assert!(
         message.contains("memory"),
@@ -402,7 +365,7 @@ fn unknown_backend_fails_closed() {
         "error must name the unknown backend: {message}"
     );
     assert!(
-        message.contains("memory") && message.contains("rocksdb"),
+        message.contains("memory") && message.contains("mdbx"),
         "error must list the supported backends: {message}"
     );
 }
@@ -419,14 +382,15 @@ fn select_store_provider_accepts_case_insensitive_backend_names() {
     assert!(memory_upper.is_none());
 }
 
-#[cfg(feature = "full")]
+#[cfg(feature = "mdbx")]
 #[tokio::test(flavor = "multi_thread")]
-async fn mdbx_and_rocksdb_produce_identical_mpt_state_roots_and_survive_reopen() {
+async fn mdbx_single_and_batch_mpt_state_roots_survive_reopen() {
     use neo_primitives::{UInt160, UInt256};
-    use neo_protocol::execution::Block as ExecutionBlock;
     use neo_protocol::payloads::block::Block;
-    use neo_state_service::record_schema::{decode_state_root_record, state_root_record_key};
     use neo_storage::persistence::{ReadOnlyStoreGeneric, StoreCache};
+    use neo_system::state_service::record_schema::{
+        decode_state_root_record, state_root_record_key,
+    };
     use neo_system::state_service::{StateServiceSettings, UnhandledExceptionPolicy};
     use std::sync::Arc;
 
@@ -440,19 +404,9 @@ async fn mdbx_and_rocksdb_produce_identical_mpt_state_roots_and_survive_reopen()
         exception_policy: UnhandledExceptionPolicy::StopPlugin,
     };
 
-    let rocks_dir = tempfile::tempdir().expect("rocks dir");
     let mdbx_dir = tempfile::tempdir().expect("mdbx dir");
-    let rocks_path = rocks_dir.path().to_str().expect("utf8").to_string();
     let mdbx_path = mdbx_dir.path().to_str().expect("utf8").to_string();
 
-    let rocks_provider: Arc<dyn neo_storage::persistence::StoreProvider> = Arc::from(
-        select_store_provider(
-            Some("rocksdb"),
-            test_storage_config(rocks_dir.path().to_path_buf()),
-        )
-        .expect("rocksdb select")
-        .expect("rocksdb provider"),
-    );
     let mdbx_provider: Arc<dyn neo_storage::persistence::StoreProvider> = Arc::from(
         select_store_provider(
             Some("mdbx"),
@@ -462,13 +416,6 @@ async fn mdbx_and_rocksdb_produce_identical_mpt_state_roots_and_survive_reopen()
         .expect("mdbx provider"),
     );
 
-    let rocks_sys = NeoSystem::new_with_state_service(
-        settings.clone(),
-        Some(rocks_provider),
-        Some(rocks_path.clone()),
-        Some(state_settings.clone()),
-    )
-    .expect("rocksdb neo system");
     let mdbx_sys = NeoSystem::new_with_state_service(
         settings.clone(),
         Some(mdbx_provider),
@@ -477,8 +424,7 @@ async fn mdbx_and_rocksdb_produce_identical_mpt_state_roots_and_survive_reopen()
     )
     .expect("mdbx neo system");
 
-    let mut prev_hash = rocks_sys.genesis_block().hash();
-    assert_eq!(prev_hash, mdbx_sys.genesis_block().hash());
+    let mut prev_hash = mdbx_sys.genesis_block().hash();
     let mut timestamp = 1_700_000_000_000u64;
 
     let build_empty = |height: u32, prev: UInt256, ts: u64| {
@@ -491,16 +437,11 @@ async fn mdbx_and_rocksdb_produce_identical_mpt_state_roots_and_survive_reopen()
         block
     };
 
-    // Persist 16 single blocks, then 16 batch blocks (heights 1..=32).
     for h in 1..=16u32 {
         timestamp += 15_000;
         let block = build_empty(h, prev_hash, timestamp);
         prev_hash = block.hash();
-        let exec = ExecutionBlock::from(&block);
-        rocks_sys
-            .persist_block(exec.clone())
-            .expect("rocks persist single");
-        mdbx_sys.persist_block(exec).expect("mdbx persist single");
+        mdbx_sys.persist_block(block).expect("mdbx persist single");
     }
 
     let mut batch = Vec::with_capacity(16);
@@ -508,14 +449,9 @@ async fn mdbx_and_rocksdb_produce_identical_mpt_state_roots_and_survive_reopen()
         timestamp += 15_000;
         let block = build_empty(h, prev_hash, timestamp);
         prev_hash = block.hash();
-        batch.push(ExecutionBlock::from(&block));
+        batch.push(block);
     }
-    rocks_sys
-        .persist_block_batch(batch.clone())
-        .expect("rocks batch");
     mdbx_sys.persist_block_batch(batch).expect("mdbx batch");
-
-    assert_eq!(rocks_sys.current_block_index(), 32);
     assert_eq!(mdbx_sys.current_block_index(), 32);
 
     let read_root = |sys: &Arc<NeoSystem>, index: u32| -> UInt256 {
@@ -527,23 +463,9 @@ async fn mdbx_and_rocksdb_produce_identical_mpt_state_roots_and_survive_reopen()
             .root_hash
     };
 
-    let mut expected_roots = Vec::with_capacity(33);
-    for h in 0..=32u32 {
-        assert_eq!(
-            rocks_sys.block_hash_at(h),
-            mdbx_sys.block_hash_at(h),
-            "block hash mismatch at height {h}"
-        );
-        let r_root = read_root(&rocks_sys, h);
-        let m_root = read_root(&mdbx_sys, h);
-        assert_eq!(r_root, m_root, "MPT StateRoot mismatch at height {h}");
-        expected_roots.push(m_root);
-    }
-
-    rocks_sys.shutdown().await.expect("rocks shutdown");
+    let expected_roots: Vec<UInt256> = (0..=32u32).map(|h| read_root(&mdbx_sys, h)).collect();
     mdbx_sys.shutdown().await.expect("mdbx shutdown");
 
-    // Reopen MDBX system from disk and confirm height, block hashes, and StateRoots match.
     let reopened_provider: Arc<dyn neo_storage::persistence::StoreProvider> = Arc::from(
         select_store_provider(
             Some("mdbx"),

@@ -4,11 +4,9 @@ set -euo pipefail
 # Consistent storage backup of a running neo-node.
 #
 # Asks the node's admin console (POST /api/backup/start) to copy every store it
-# has open with a RocksDB checkpoint, then waits for the copy to end. RocksDB
-# takes each copy itself while the node keeps running, so it is one point in
-# time per store. Archiving the open database directories at file level is not:
-# it races compaction and WAL rotation and can leave a store that fails to open
-# or has lost its newest blocks.
+# has open with an MDBX consistent snapshot copy, then waits for the copy to end.
+# Each copy is taken atomically while the node keeps running, so it is one point in
+# time per store. Archiving the open database directories at file level is not safe.
 #
 # The node must run with --admin-port and --admin-token (docs/admin-console.md).
 # For a node that is stopped use `neo-node --backup-dir <dir>`; it writes the

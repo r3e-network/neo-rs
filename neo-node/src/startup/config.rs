@@ -20,17 +20,15 @@ use validation::{logging_discards_everything, logging_warnings, storage_size_war
 
 use anyhow::Result;
 use neo_protocol::ProtocolSettings;
-use neo_state_service::StateServiceSettings;
 use neo_storage::persistence::StoreProvider;
 use neo_storage::persistence::storage::StorageConfig;
+use neo_system::state_service::StateServiceSettings;
 use tracing::{info, warn};
 
-#[cfg(feature = "full")]
-use neo_storage::persistence::providers::RocksDBStoreProvider;
-#[cfg(feature = "full")]
-use neo_storage::persistence::providers::rocksdb::BatchCommitConfig;
 #[cfg(feature = "mdbx")]
-use neo_storage::persistence::providers::{MdbxConfig, MdbxStoreProvider, MdbxSyncProfile};
+use neo_storage::persistence::providers::{
+    MdbxConfig, MdbxStoreProvider, MdbxSyncProfile, TieringPolicy,
+};
 
 /// Returns a human-readable build/feature summary string.
 pub(crate) fn build_feature_summary() -> String {
@@ -107,7 +105,7 @@ pub(crate) fn build_state_service_settings(
 /// | Backend   | Availability                    | Behavior |
 /// |-----------|---------------------------------|----------|
 /// | `memory`  | always                          | Returns `Ok(None)`, the documented delegation signal: `NeoSystem` construction falls back to its built-in default provider, which is the real `MemoryStoreProvider` registered in the `StoreFactory`. A memory store is ephemeral and needs no data path. |
-/// | `rocksdb` | requires the `full` feature     | Constructs a real `RocksDBStoreProvider` from the supplied [`StorageConfig`] (including the RocksDB write-batch profile selected via `NEO_ROCKSDB_BATCH_PROFILE`). |
+/// | `rocksdb` | removed (clean-slate v1.0) | Fails closed; migrate offline or sync directly on `mdbx`. |
 /// | `mdbx` / `hybrid` / `tiered-mdbx` | requires `mdbx` or `full` | Constructs a hybrid tiered [`MdbxStoreProvider`] (`MDBX` hot state + `StaticFileStore` cold segments, sync profile via `NEO_MDBX_SYNC_PROFILE`). |
 /// | `leveldb` | never                           | No LevelDB `StoreProvider` implementation exists in neo-storage, so the option fails closed instead of silently degrading to a memory store. |
 ///
@@ -129,7 +127,7 @@ pub(crate) fn select_store_provider_with_profile(
     prefer_high_throughput: bool,
 ) -> Result<Option<Box<dyn StoreProvider>>> {
     let backend_name = backend.unwrap_or("memory");
-    #[cfg(not(any(feature = "full", feature = "mdbx")))]
+    #[cfg(not(feature = "mdbx"))]
     let _ = (&storage_config, prefer_high_throughput);
 
     match backend_name.to_ascii_lowercase().as_str() {
@@ -140,37 +138,27 @@ pub(crate) fn select_store_provider_with_profile(
             // `StoreFactory` registers by default.
             Ok(None)
         }
-        #[cfg(feature = "full")]
-        "rocksdb" => {
-            let (batch_config, batch_profile) = rocksdb_batch_profile(prefer_high_throughput);
-            info!(
-                path = %storage_config.path.display(),
-                batch_profile,
-                "Selected RocksDB storage backend; constructing real provider"
-            );
-            let provider =
-                RocksDBStoreProvider::new(storage_config).with_batch_config(batch_config);
-            Ok(Some(Box::new(provider)))
-        }
-        #[cfg(not(feature = "full"))]
         "rocksdb" => {
             anyhow::bail!(
-                "storage backend 'rocksdb' is unavailable: this binary was built without the \
-                 'full' feature, so the neo-storage RocksDB provider is not compiled in. \
-                 Rebuild with `--features full` or select the 'memory' backend; refusing to \
-                 silently fall back to an ephemeral memory store"
+                "storage backend 'rocksdb' has been retired in favor of the hybrid \
+                 MDBX + StaticFileStore backend (`mdbx`). Select 'mdbx' or 'memory'; \
+                 refusing to silently fall back to an ephemeral memory store"
             );
         }
         #[cfg(feature = "mdbx")]
         "mdbx" | "hybrid" | "tiered-mdbx" => {
             let (sync_profile, profile_name) = mdbx_sync_profile(prefer_high_throughput);
+            let (tiering, tiering_name) = mdbx_tiering_policy();
             info!(
                 path = %storage_config.path.display(),
                 sync_profile = profile_name,
+                tiering = tiering_name,
                 "Selected hybrid MDBX + StaticFileStore storage backend; constructing real provider"
             );
             let provider = MdbxStoreProvider::new(
-                MdbxConfig::from_storage_config(storage_config).with_sync_profile(sync_profile),
+                MdbxConfig::from_storage_config(storage_config)
+                    .with_sync_profile(sync_profile)
+                    .with_tiering(tiering),
             );
             Ok(Some(Box::new(provider)))
         }
@@ -185,13 +173,12 @@ pub(crate) fn select_store_provider_with_profile(
         "leveldb" => {
             anyhow::bail!(
                 "storage backend 'leveldb' is not supported: neo-storage ships no LevelDB \
-                 StoreProvider implementation. Supported backends: memory, rocksdb (full), \
-                 mdbx/hybrid (mdbx or full)"
+                 StoreProvider implementation. Supported backends: memory, mdbx/hybrid (mdbx or full)"
             );
         }
         other => {
             anyhow::bail!(
-                "unknown storage backend: '{other}'. Supported backends: memory, rocksdb (full), \
+                "unknown storage backend: '{other}'. Supported backends: memory, \
                  mdbx/hybrid (mdbx or full)"
             );
         }
@@ -218,32 +205,57 @@ fn mdbx_sync_profile(prefer_high_throughput: bool) -> (MdbxSyncProfile, &'static
     }
 }
 
-/// Resolves the RocksDB write-batch commit profile from the
-/// `NEO_ROCKSDB_BATCH_PROFILE` environment variable, returning the profile
-/// and its human-readable name for logging.
-///
-/// Recognized values: `balanced`, `durable` (default when unset), and
-/// `high_throughput` (also accepted as `high-throughput`, as used by the
-/// operations scripts). Unknown values log a warning and fall back to the
-/// durable profile rather than guessing at commit semantics.
-#[cfg(feature = "full")]
-fn rocksdb_batch_profile(prefer_high_throughput: bool) -> (BatchCommitConfig, &'static str) {
-    match std::env::var("NEO_ROCKSDB_BATCH_PROFILE").as_deref() {
-        Ok("balanced") => (BatchCommitConfig::balanced(), "balanced"),
-        Ok("high_throughput" | "high-throughput") => {
-            (BatchCommitConfig::high_throughput(), "high_throughput")
+#[cfg(feature = "mdbx")]
+fn mdbx_tiering_policy() -> (TieringPolicy, &'static str) {
+    parse_mdbx_tiering_policy(std::env::var("NEO_MDBX_TIERING").ok().as_deref())
+}
+
+#[cfg(feature = "mdbx")]
+fn parse_mdbx_tiering_policy(raw: Option<&str>) -> (TieringPolicy, &'static str) {
+    match raw.map(str::trim) {
+        None | Some("" | "hybrid" | "default") => (TieringPolicy::default(), "hybrid"),
+        Some("cold_ledger_only" | "cold-ledger-only" | "prunable") => (
+            TieringPolicy::ColdLedgerOnly {
+                cold_ledger_min_bytes: 512,
+            },
+            "cold_ledger_only",
+        ),
+        Some("inline_only" | "inline-only" | "inline") => {
+            (TieringPolicy::InlineOnly, "inline_only")
         }
-        Ok("durable") => (BatchCommitConfig::durable(), "durable"),
-        Err(_) if prefer_high_throughput => {
-            (BatchCommitConfig::high_throughput(), "high_throughput")
-        }
-        Err(_) => (BatchCommitConfig::durable(), "durable"),
-        Ok(other) => {
+        Some(other) => {
             warn!(
                 value = other,
-                "unknown NEO_ROCKSDB_BATCH_PROFILE; falling back to the 'durable' profile"
+                "unknown NEO_MDBX_TIERING; falling back to the 'hybrid' policy"
             );
-            (BatchCommitConfig::durable(), "durable")
+            (TieringPolicy::default(), "hybrid")
         }
+    }
+}
+
+#[cfg(all(test, feature = "mdbx"))]
+mod mdbx_tiering_tests {
+    use super::*;
+
+    #[test]
+    fn parses_mdbx_tiering_policy_variants_with_safe_fallback() {
+        assert_eq!(parse_mdbx_tiering_policy(None).1, "hybrid");
+        assert_eq!(
+            parse_mdbx_tiering_policy(Some("cold-ledger-only")),
+            (
+                TieringPolicy::ColdLedgerOnly {
+                    cold_ledger_min_bytes: 512
+                },
+                "cold_ledger_only"
+            )
+        );
+        assert_eq!(
+            parse_mdbx_tiering_policy(Some("inline_only")),
+            (TieringPolicy::InlineOnly, "inline_only")
+        );
+        assert_eq!(
+            parse_mdbx_tiering_policy(Some("unexpected")),
+            (TieringPolicy::default(), "hybrid")
+        );
     }
 }

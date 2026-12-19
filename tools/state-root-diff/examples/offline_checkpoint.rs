@@ -1,12 +1,12 @@
-//! Example inspecting local state-root metadata from an offline RocksDB checkpoint.
+//! Example inspecting local state-root metadata from an offline MDBX checkpoint.
 
 use anyhow::{Context, Result};
-use neo_native_contracts::ledger_contract::{HashOrIndex, LedgerContract};
-use neo_state_service::commit_handlers::read_state_root_record;
-use neo_storage::persistence::providers::rocksdb::RocksDBStoreProvider;
+use neo_execution::ledger_contract::{HashOrIndex, LedgerContract};
+use neo_storage::persistence::providers::mdbx::{MdbxConfig, MdbxStoreProvider};
 use neo_storage::persistence::storage::StorageConfig;
 use neo_storage::persistence::store_cache::StoreCache;
 use neo_storage::persistence::store_provider::StoreProvider;
+use neo_system::state_service::commit_handlers::read_state_root_record;
 use std::path::PathBuf;
 
 fn main() -> Result<()> {
@@ -15,10 +15,11 @@ fn main() -> Result<()> {
             .nth(1)
             .expect("usage: offline_checkpoint <store-path>"),
     );
-    let provider = RocksDBStoreProvider::new(StorageConfig {
+    let provider = MdbxStoreProvider::new(MdbxConfig::from_storage_config(StorageConfig {
         path: path.clone(),
+        read_only: true,
         ..StorageConfig::default()
-    });
+    }));
     let store = provider.get_store("")?;
     let cache = StoreCache::new(store);
     let ledger = LedgerContract::new();

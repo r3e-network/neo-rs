@@ -10,12 +10,12 @@
 
 use std::{fs, path::Path, time::Instant};
 
-use neo_native_contracts::native::ledger_contract::{
+use neo_execution::native::ledger_contract::{
     LedgerContract, PREFIX_BLOCK, PREFIX_BLOCK_HASH, PREFIX_CURRENT_BLOCK, PREFIX_TRANSACTION,
 };
-use neo_state_service::record_schema;
 #[cfg(any(feature = "admin", all(test, feature = "full")))]
 use neo_system::NeoSystem;
+use neo_system::state_service::record_schema;
 use serde::{Deserialize, Serialize};
 
 // The console-triggered job below exists only in builds that embed the
@@ -35,11 +35,11 @@ use std::time::Duration;
 #[cfg(feature = "admin")]
 use tracing::{error, info};
 
-#[cfg(feature = "full")]
+#[cfg(feature = "mdbx")]
 use neo_storage::persistence::StoreProvider;
-#[cfg(feature = "full")]
-use neo_storage::persistence::providers::RocksDBStoreProvider;
-#[cfg(feature = "full")]
+#[cfg(feature = "mdbx")]
+use neo_storage::persistence::providers::{MdbxConfig, MdbxStoreProvider};
+#[cfg(feature = "mdbx")]
 use neo_storage::persistence::storage::StorageConfig;
 use neo_storage::persistence::store::StoreKeySpaceReport;
 
@@ -71,6 +71,12 @@ pub(crate) struct StoreReport {
     /// same as `bytes`: RocksDB adds index, filter and log files, and its
     /// compression makes the entries smaller on disk, so either can be larger.
     pub disk_bytes: Option<u64>,
+    /// Size of the hot `mdbx.dat` file when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mdbx_bytes: Option<u64>,
+    /// Size of the cold `static/` segment directory when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub static_bytes: Option<u64>,
     /// Live entries.
     pub entries: u64,
     /// Sum of all key and value lengths, in bytes.
@@ -140,7 +146,7 @@ pub(crate) fn measure(
 /// A read-only open takes no lock, so a store that a running node holds can be
 /// read this way as well. The report is then taken while the node keeps
 /// writing, and a compaction during the scan can make it fail.
-#[cfg(feature = "full")]
+#[cfg(feature = "mdbx")]
 pub(crate) fn measure_read_only(path: &str) -> Result<StoreSizesReport, String> {
     let started = Instant::now();
     let config = StorageConfig {
@@ -148,9 +154,9 @@ pub(crate) fn measure_read_only(path: &str) -> Result<StoreSizesReport, String> 
         read_only: true,
         ..Default::default()
     };
-    let store = RocksDBStoreProvider::new(config)
+    let store = MdbxStoreProvider::new(MdbxConfig::from_storage_config(config))
         .get_store("")
-        .map_err(|err| format!("cannot open the store at {path} read-only: {err}"))?;
+        .map_err(|err| format!("cannot open the MDBX store at {path} read-only: {err}"))?;
     let sizes = store
         .key_space_sizes(TABLE_PREFIX_LEN)
         .map_err(|err| err.to_string())?;
@@ -174,10 +180,20 @@ fn store_report(
     holds_the_chain: bool,
     natives: &[(i32, String)],
 ) -> StoreReport {
+    let mdbx_path = source_path.join("mdbx.dat");
+    let mdbx_bytes = fs::metadata(&mdbx_path).ok().map(|m| m.len());
+    let static_dir = source_path.join("static");
+    let static_bytes = if static_dir.is_dir() {
+        directory_bytes(&static_dir)
+    } else {
+        None
+    };
     StoreReport {
         name: store_name(source_path),
         path: source_path.to_string_lossy().into_owned(),
         disk_bytes: directory_bytes(source_path),
+        mdbx_bytes,
+        static_bytes,
         entries: sizes.entries,
         bytes: sizes.bytes,
         tables: sizes
@@ -195,7 +211,7 @@ fn store_report(
 
 /// Id and name of every native contract, as the chain labels their state.
 fn native_contract_names() -> Vec<(i32, String)> {
-    neo_native_contracts::native::composition::standard_registry()
+    neo_execution::native::composition::standard_registry()
         .contracts()
         .map(|contract| (contract.id(), contract.name().to_string()))
         .collect()
@@ -290,7 +306,7 @@ fn directory_bytes(path: &Path) -> Option<u64> {
 }
 
 /// Renders a report for the terminal, as `neo-node --db-stat` prints it.
-#[cfg(any(feature = "full", test))]
+#[cfg(any(feature = "mdbx", test))]
 pub(crate) fn format_report(report: &StoreSizesReport) -> String {
     let mut out = String::new();
     for store in &report.stores {
@@ -305,6 +321,15 @@ pub(crate) fn format_report(report: &StoreSizesReport) -> String {
             store.entries,
             format_bytes(store.bytes)
         ));
+        if store.mdbx_bytes.is_some() || store.static_bytes.is_some() {
+            let hot = store
+                .mdbx_bytes
+                .map_or_else(|| "n/a".to_string(), format_bytes);
+            let cold = store
+                .static_bytes
+                .map_or_else(|| "n/a".to_string(), format_bytes);
+            out.push_str(&format!("  tiers: mdbx={hot}, static={cold}\n"));
+        }
         out.push_str("  TABLE                               ENTRIES          BYTES  SHARE\n");
         for table in &store.tables {
             let share = if store.bytes == 0 {
@@ -326,7 +351,7 @@ pub(crate) fn format_report(report: &StoreSizesReport) -> String {
 }
 
 /// A byte count in binary units.
-#[cfg(any(feature = "full", test))]
+#[cfg(any(feature = "mdbx", test))]
 pub(crate) fn format_bytes(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
     let mut value = bytes as f64;

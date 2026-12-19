@@ -5,18 +5,18 @@ use crate::wallet_provider::NodeWalletProvider;
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use neo_cryptography::Hex;
+use neo_execution::helper::Helper as ContractHelper;
 use neo_primitives::UInt160;
 #[cfg(test)]
 use neo_primitives::time_provider::unix_millis;
-use neo_smart_contract::helper::Helper as ContractHelper;
 use neo_wallets::signing::{
     ALGORITHM_ECDSA_P256_SHA256, AuthenticatedContext, AuthorizedSignRequest, DefaultSignerService,
-    DurableSigningStore, KeyInfo, KeyRef, MtlsRemoteSignerTransport, PolicyLimits,
+    DoubleSignGuard, DurableSigningStore, KeyInfo, KeyRef, MtlsRemoteSignerTransport, PolicyLimits,
     ProviderCapabilities, ProviderOutcomeProvenance, ProviderSignature, RemoteSignerProvider,
     RemoteSignerTransport, SIGNING_SCHEMA_VERSION, SecurityLevel, SignError, SignErrorCode,
     SignPayload, SignPurpose, SignResult, SignerProvider, SignerProviderRegistry, SignerService,
     SigningKeyBinding, SigningKeyResolver, SigningPolicy, SigningStore, TrustedSignerClient,
-    validate_remote_provider_config,
+    WatermarkSlot, validate_remote_provider_config,
 };
 use neo_wallets::{Wallet, WalletProvider};
 use std::collections::{BTreeMap, BTreeSet};
@@ -121,6 +121,146 @@ struct WalletSignerProvider {
     wallet: Arc<dyn Wallet>,
     capabilities: ProviderCapabilities,
     keys: BTreeMap<KeyRef, (UInt160, Vec<u8>)>,
+}
+
+/// Enforces `ShadowCanaryGuard` (before consuming a slot) and durable
+/// `DoubleSignGuard` identically across both local and remote signer backends.
+async fn enforce_signing_guards(
+    request: &AuthorizedSignRequest,
+    shadow_canary: Option<&Arc<crate::shadow_canary::ShadowCanaryGuard>>,
+    watermark: Option<&Arc<DoubleSignGuard>>,
+) -> SignResult<()> {
+    if let Some(canary) = shadow_canary
+        && *request.purpose() == SignPurpose::StateRoot
+    {
+        let fields = &request.protocol_context().fields;
+        let idx_str = fields
+            .get("root_index")
+            .or_else(|| fields.get("block_index"))
+            .ok_or_else(|| {
+                SignError::new(
+                    SignErrorCode::InvalidRequest,
+                    "shadow canary requires root_index in StateRoot signing context",
+                )
+            })?;
+        let root_str = fields
+            .get("root_hash")
+            .or_else(|| fields.get("roothash"))
+            .ok_or_else(|| {
+                SignError::new(
+                    SignErrorCode::InvalidRequest,
+                    "shadow canary requires root_hash in StateRoot signing context",
+                )
+            })?;
+        let idx = idx_str.parse::<u32>().map_err(|_| {
+            SignError::new(
+                SignErrorCode::InvalidRequest,
+                format!("invalid shadow canary root_index '{idx_str}'"),
+            )
+        })?;
+        let root = neo_primitives::UInt256::from_str(root_str.trim()).map_err(|_| {
+            SignError::new(
+                SignErrorCode::InvalidRequest,
+                format!("invalid shadow canary root_hash '{root_str}'"),
+            )
+        })?;
+        canary
+            .verify_state_root(idx, &root)
+            .await
+            .map_err(|err| SignError::new(SignErrorCode::PolicyDenied, err.to_string()))?;
+    }
+    if let (Some(guard), Some(slot)) = (watermark, watermark_slot_for_request(request)) {
+        guard
+            .check_and_record(slot, *request.signed_digest())
+            .map_err(|err| SignError::new(SignErrorCode::PolicyDenied, err.to_string()))?;
+    }
+    Ok(())
+}
+
+/// Wrapper guaranteeing every local and remote [`SignerProvider`] passes
+/// shadow-canary verification and durable double-sign watermark enforcement
+/// before any signing request reaches the backend.
+struct GuardedSignerProvider<P> {
+    inner: P,
+    watermark: Option<Arc<DoubleSignGuard>>,
+    shadow_canary: Option<Arc<crate::shadow_canary::ShadowCanaryGuard>>,
+}
+
+impl<P> GuardedSignerProvider<P> {
+    fn new(
+        inner: P,
+        watermark: Option<Arc<DoubleSignGuard>>,
+        shadow_canary: Option<Arc<crate::shadow_canary::ShadowCanaryGuard>>,
+    ) -> Self {
+        Self {
+            inner,
+            watermark,
+            shadow_canary,
+        }
+    }
+}
+
+#[async_trait]
+impl<P: SignerProvider> SignerProvider for GuardedSignerProvider<P> {
+    fn capabilities(&self) -> ProviderCapabilities {
+        self.inner.capabilities()
+    }
+
+    async fn key_info(&self, key_ref: &KeyRef) -> SignResult<KeyInfo> {
+        self.inner.key_info(key_ref).await
+    }
+
+    async fn sign_authorized(
+        &self,
+        request: &AuthorizedSignRequest,
+    ) -> SignResult<ProviderSignature> {
+        enforce_signing_guards(
+            request,
+            self.shadow_canary.as_ref(),
+            self.watermark.as_ref(),
+        )
+        .await?;
+        self.inner.sign_authorized(request).await
+    }
+
+    async fn query_authorized(
+        &self,
+        request: &AuthorizedSignRequest,
+    ) -> SignResult<neo_wallets::signing::ProviderOperationStatus> {
+        self.inner.query_authorized(request).await
+    }
+}
+
+fn watermark_slot_for_request(request: &AuthorizedSignRequest) -> Option<WatermarkSlot> {
+    let fields = &request.protocol_context().fields;
+    match request.purpose() {
+        SignPurpose::StateRoot => {
+            let root_index = fields
+                .get("root_index")
+                .or_else(|| fields.get("block_index"))
+                .and_then(|v| v.parse::<u32>().ok())?;
+            Some(WatermarkSlot::state_root(request.network(), root_index))
+        }
+        SignPurpose::Consensus => {
+            let block_height = fields
+                .get("block_height")
+                .or_else(|| fields.get("block_index"))
+                .or_else(|| fields.get("height"))
+                .and_then(|v| v.parse::<u32>().ok())?;
+            let view_number = fields
+                .get("view_number")
+                .or_else(|| fields.get("view"))
+                .and_then(|v| v.parse::<u8>().ok())?;
+            let phase = fields.get("phase").or_else(|| fields.get("message_type"))?;
+            Some(WatermarkSlot::consensus(
+                request.network(),
+                block_height,
+                view_number,
+                phase,
+            ))
+        }
+        _ => None,
+    }
 }
 
 impl WalletSignerProvider {
@@ -252,6 +392,118 @@ impl SignerProvider for WalletSignerProvider {
     }
 }
 
+#[cfg(all(windows, feature = "windows-tpm"))]
+struct WindowsCngTpmSignerProvider {
+    tpm: neo_wallets::signing::WindowsCngTpmProvider,
+    capabilities: ProviderCapabilities,
+    keys: BTreeMap<KeyRef, Vec<u8>>,
+}
+
+#[cfg(all(windows, feature = "windows-tpm"))]
+impl WindowsCngTpmSignerProvider {
+    fn new(provider: &crate::config::SignerProviderSection) -> Result<Self> {
+        if provider.security_level != Some(SecurityLevel::Hsm) {
+            bail!(
+                "signer provider '{}' (tpm2_cng) must declare security_level = 'hsm' (never software or hardware_tee)",
+                provider.id
+            );
+        }
+        let mut keys = BTreeMap::new();
+        for key in &provider.keys {
+            let (_account, public_key) = parse_provider_key(provider, key)?;
+            keys.insert(
+                KeyRef::new(&provider.id, &key.key_id, key.version),
+                public_key,
+            );
+        }
+        Ok(Self {
+            tpm: neo_wallets::signing::WindowsCngTpmProvider::new(),
+            keys,
+            capabilities: ProviderCapabilities {
+                provider: provider.id.clone(),
+                purposes: provider.purposes.iter().cloned().collect(),
+                canonical_encodings: provider.canonical_encodings.iter().cloned().collect(),
+                algorithms: provider.algorithms.iter().cloned().collect(),
+                security_level: SecurityLevel::Hsm,
+                outcome_provenance: ProviderOutcomeProvenance::DeterministicLocal,
+            },
+        })
+    }
+
+    fn verify_key_binding(&self, key_ref: &KeyRef) -> SignResult<Vec<u8>> {
+        use neo_wallets::signing::HardwareKeyProvider;
+        let expected = self.keys.get(key_ref).cloned().ok_or_else(|| {
+            SignError::new(
+                SignErrorCode::KeyNotFound,
+                "signer key id and version are not configured for the TPM2 CNG provider",
+            )
+        })?;
+        let actual = self.tpm.public_key_compressed(&key_ref.key_id)?;
+        if actual.as_slice() != expected.as_slice() {
+            return Err(SignError::new(
+                SignErrorCode::VerificationFailed,
+                "Windows CNG TPM key public key does not match configured KeyRef binding",
+            ));
+        }
+        Ok(expected)
+    }
+}
+
+#[cfg(all(windows, feature = "windows-tpm"))]
+#[async_trait]
+impl SignerProvider for WindowsCngTpmSignerProvider {
+    fn capabilities(&self) -> ProviderCapabilities {
+        self.capabilities.clone()
+    }
+
+    async fn key_info(&self, key_ref: &KeyRef) -> SignResult<KeyInfo> {
+        let public_key = self.verify_key_binding(key_ref)?;
+        Ok(KeyInfo {
+            schema_version: SIGNING_SCHEMA_VERSION,
+            key_ref: key_ref.clone(),
+            algorithm: ALGORITHM_ECDSA_P256_SHA256.to_string(),
+            public_key,
+            security_level: SecurityLevel::Hsm,
+            enabled: true,
+            attributes: BTreeMap::from([("backend".to_string(), "windows-cng-tpm2".to_string())]),
+        })
+    }
+
+    async fn sign_authorized(
+        &self,
+        request: &AuthorizedSignRequest,
+    ) -> SignResult<ProviderSignature> {
+        use neo_wallets::signing::HardwareKeyProvider;
+        let bytes = match request.payload() {
+            SignPayload::Canonical { encoding, bytes } if encoding == NEO_SIGN_DATA_ENCODING => {
+                bytes
+            }
+            SignPayload::Canonical { .. } => {
+                return Err(SignError::new(
+                    SignErrorCode::CapabilityUnavailable,
+                    "TPM2 CNG provider rejected an unsupported canonical encoding",
+                ));
+            }
+            SignPayload::Digest { .. } => {
+                return Err(SignError::new(
+                    SignErrorCode::CapabilityUnavailable,
+                    "TPM2 CNG provider does not accept pre-hashed payloads",
+                ));
+            }
+        };
+        let _ = self.verify_key_binding(request.key_ref())?;
+        let digest = neo_cryptography::Crypto::sha256(bytes);
+        let signature = self
+            .tpm
+            .sign_prehash(&request.key_ref().key_id, &digest)?
+            .to_vec();
+        Ok(ProviderSignature {
+            algorithm: ALGORITHM_ECDSA_P256_SHA256.to_string(),
+            signature,
+        })
+    }
+}
+
 /// Decodes one configured provider key — the account hash and the compressed
 /// public key — with the shared context messages on either failure.
 fn parse_provider_key(
@@ -356,11 +608,17 @@ pub(crate) fn validate_service_config(config: &SignerServiceSection) -> Result<(
 fn local_wallet_provider(
     wallet: Option<&Arc<dyn Wallet>>,
     provider: &crate::config::SignerProviderSection,
+    watermark: Option<&Arc<DoubleSignGuard>>,
+    shadow_canary: Option<&Arc<crate::shadow_canary::ShadowCanaryGuard>>,
 ) -> Result<Arc<dyn SignerProvider>> {
-    Ok(Arc::new(WalletSignerProvider::new(
-        Arc::clone(wallet.context("local wallet is missing")?),
-        provider,
-    )?))
+    Ok(Arc::new(GuardedSignerProvider::new(
+        WalletSignerProvider::new(
+            Arc::clone(wallet.context("local wallet is missing")?),
+            provider,
+        )?,
+        watermark.cloned(),
+        shadow_canary.cloned(),
+    )))
 }
 
 /// Admits a `hardware_tee` provider only against the enclave wallet of a
@@ -424,7 +682,9 @@ pub(crate) fn initialize_signer_service(
     let has_local = enabled.iter().any(|provider| {
         !matches!(
             provider.kind,
-            SignerProviderKind::Remote | SignerProviderKind::RemoteTee
+            SignerProviderKind::Remote
+                | SignerProviderKind::RemoteTee
+                | SignerProviderKind::Tpm2Cng
         )
     });
     let wallet = if has_local {
@@ -449,6 +709,16 @@ pub(crate) fn initialize_signer_service(
         bail!("signer service wallet has no unlocked signable accounts");
     }
 
+    // Always enforce durable double-sign watermark locking and shadow canary
+    // cross-checking for BOTH local and remote signer backends.
+    let wm_path = format!("{}.watermark.jsonl", config.state_path);
+    let watermark_guard = Some(Arc::new(
+        DoubleSignGuard::open(std::path::Path::new(&wm_path)).with_context(|| {
+            format!("failed to open double-sign watermark ledger at '{wm_path}'")
+        })?,
+    ));
+    let shadow_canary = crate::shadow_canary::ShadowCanaryGuard::from_env()?.map(Arc::new);
+
     let mut registry = SignerProviderRegistry::new();
     for provider in &enabled {
         let registered: Arc<dyn SignerProvider> = match provider.kind {
@@ -462,16 +732,37 @@ pub(crate) fn initialize_signer_service(
                         )
                     })?,
                 );
-                Arc::new(RemoteSignerProvider::new(
-                    provider,
-                    &config.policy_version,
-                    transport,
-                    None,
-                )?)
+                Arc::new(GuardedSignerProvider::new(
+                    RemoteSignerProvider::new(provider, &config.policy_version, transport, None)?,
+                    watermark_guard.clone(),
+                    shadow_canary.clone(),
+                ))
+            }
+            SignerProviderKind::Tpm2Cng => {
+                #[cfg(all(windows, feature = "windows-tpm"))]
+                {
+                    Arc::new(GuardedSignerProvider::new(
+                        WindowsCngTpmSignerProvider::new(provider)?,
+                        watermark_guard.clone(),
+                        shadow_canary.clone(),
+                    ))
+                }
+                #[cfg(not(all(windows, feature = "windows-tpm")))]
+                {
+                    bail!(
+                        "signer provider '{}' requests 'tpm2_cng', which requires Windows with feature `windows-tpm` (refusing software fallback)",
+                        provider.id
+                    );
+                }
             }
             SignerProviderKind::HardwareTee => {
                 // Admitted against the attested enclave wallet above.
-                local_wallet_provider(wallet.as_ref(), provider)?
+                local_wallet_provider(
+                    wallet.as_ref(),
+                    provider,
+                    watermark_guard.as_ref(),
+                    shadow_canary.as_ref(),
+                )?
             }
             _ => {
                 let active_backend = active_backend
@@ -488,7 +779,12 @@ pub(crate) fn initialize_signer_service(
                         active_backend.security_level
                     );
                 }
-                local_wallet_provider(wallet.as_ref(), provider)?
+                local_wallet_provider(
+                    wallet.as_ref(),
+                    provider,
+                    watermark_guard.as_ref(),
+                    shadow_canary.as_ref(),
+                )?
             }
         };
         registry

@@ -5,8 +5,7 @@ use super::common::*;
 fn contract_group_projects_through_neo_vm_rs_stack_value() {
     let workspace = workspace_root();
     let contract_group =
-        fs::read_to_string(workspace.join("neo-smart-contract/src/manifest/contract_group.rs"))
-            .unwrap();
+        fs::read_to_string(workspace.join("neo-execution/src/manifest/contract_group.rs")).unwrap();
 
     assert!(
         contract_group.contains("use neo_vm::StackValue;"),
@@ -51,8 +50,7 @@ fn contract_group_projects_through_neo_vm_rs_stack_value() {
 #[test]
 fn contract_abi_projects_through_neo_vm_rs_stack_value() {
     let workspace = workspace_root();
-    let contract_abi =
-        read_source(workspace.join("neo-smart-contract/src/manifest/contract_abi.rs"));
+    let contract_abi = read_source(workspace.join("neo-execution/src/manifest/contract_abi.rs"));
 
     assert!(
         contract_abi.contains("use neo_vm::StackValue;"),
@@ -91,9 +89,9 @@ fn contract_abi_projects_through_neo_vm_rs_stack_value() {
 fn contract_manifest_and_state_project_through_neo_vm_rs_stack_value() {
     let workspace = workspace_root();
     let manifest =
-        fs::read_to_string(workspace.join("neo-smart-contract/src/manifest/contract_manifest.rs"))
+        fs::read_to_string(workspace.join("neo-execution/src/manifest/contract_manifest.rs"))
             .unwrap();
-    let contract_state = read_source(workspace.join("neo-smart-contract/src/contract_state.rs"));
+    let contract_state = read_source(workspace.join("neo-execution/src/contract_state.rs"));
 
     assert!(
         manifest.contains("use neo_vm::StackValue;"),
@@ -165,10 +163,9 @@ fn contract_manifest_and_state_project_through_neo_vm_rs_stack_value() {
 #[test]
 fn contract_management_persisted_contract_state_uses_neo_vm_rs_stack_value() {
     let workspace = workspace_root();
-    let source = fs::read_to_string(
-        workspace.join("neo-native-contracts/src/native/contract_management/mod.rs"),
-    )
-    .unwrap();
+    let source =
+        fs::read_to_string(workspace.join("neo-execution/src/native/contract_management/mod.rs"))
+            .unwrap();
     let storage_write_section = source
         .split("pub(super) fn serialize_contract_state")
         .nth(1)
@@ -213,7 +210,7 @@ fn contract_management_persisted_contract_state_uses_neo_vm_rs_stack_value() {
 fn contract_management_manifest_validation_uses_neo_vm_rs_stack_value() {
     let workspace = workspace_root();
     let source = fs::read_to_string(
-        workspace.join("neo-native-contracts/src/native/contract_management/validation.rs"),
+        workspace.join("neo-execution/src/native/contract_management/validation.rs"),
     )
     .unwrap();
     let validation_section = source
@@ -242,7 +239,7 @@ fn native_pure_data_states_project_through_neo_vm_rs_stack_value() {
     let workspace = workspace_root();
 
     let transaction_state =
-        fs::read_to_string(workspace.join("neo-native-contracts/src/native/transaction_state.rs"))
+        fs::read_to_string(workspace.join("neo-execution/src/native/transaction_state.rs"))
             .unwrap();
     assert!(
         transaction_state.contains("use neo_vm::StackValue;")
@@ -282,12 +279,10 @@ fn native_pure_data_states_project_through_neo_vm_rs_stack_value() {
         );
     }
 
-    let oracle_request =
-        read_source(workspace.join("neo-native-contracts/src/native/oracle_request.rs"));
-    let oracle_storage = fs::read_to_string(
-        workspace.join("neo-native-contracts/src/native/oracle_contract/storage.rs"),
-    )
-    .unwrap();
+    let oracle_request = read_source(workspace.join("neo-execution/src/native/oracle_request.rs"));
+    let oracle_storage =
+        fs::read_to_string(workspace.join("neo-execution/src/native/oracle_contract/storage.rs"))
+            .unwrap();
     assert!(
         oracle_request.contains("use neo_vm::StackValue;"),
         "OracleRequest should import neo_vm::StackValue directly for native data projection"
@@ -348,8 +343,7 @@ fn native_pure_data_states_project_through_neo_vm_rs_stack_value() {
          StackItem array"
     );
 
-    let trimmed_block =
-        read_source(workspace.join("neo-native-contracts/src/native/trimmed_block.rs"));
+    let trimmed_block = read_source(workspace.join("neo-execution/src/native/trimmed_block.rs"));
     assert!(
         trimmed_block.contains("use neo_vm::StackValue;"),
         "TrimmedBlock should import neo_vm::StackValue directly for native data projection"
@@ -374,8 +368,7 @@ fn native_pure_data_states_project_through_neo_vm_rs_stack_value() {
         );
     }
 
-    let deposit_section =
-        read_source(workspace.join("neo-native-contracts/src/native/notary/deposit.rs"));
+    let deposit_section = read_source(workspace.join("neo-execution/src/native/notary/deposit.rs"));
     assert!(
         deposit_section.contains("use neo_vm::StackValue;"),
         "Notary Deposit should import neo_vm::StackValue directly for native data projection"
@@ -395,8 +388,7 @@ fn native_pure_data_states_project_through_neo_vm_rs_stack_value() {
     );
 
     let hash_index_state =
-        fs::read_to_string(workspace.join("neo-native-contracts/src/native/hash_index_state.rs"))
-            .unwrap();
+        fs::read_to_string(workspace.join("neo-execution/src/native/hash_index_state.rs")).unwrap();
     assert!(
         hash_index_state.contains("use neo_vm::StackValue;"),
         "HashIndexState should import neo_vm::StackValue directly for native data projection"
@@ -414,9 +406,8 @@ fn native_pure_data_states_project_through_neo_vm_rs_stack_value() {
         "HashIndexState is pure ledger data and should not keep local StackItem adapters"
     );
 
-    let account_state =
-        read_source(workspace.join("neo-native-contracts/src/native/account_state.rs"));
-    let gas_token = read_source(workspace.join("neo-native-contracts/src/native/gas_token/mod.rs"));
+    let account_state = read_source(workspace.join("neo-execution/src/native/account_state.rs"));
+    let gas_token = read_source(workspace.join("neo-execution/src/native/gas_token/mod.rs"));
     assert!(
         account_state.contains("use neo_vm::StackValue;"),
         "native AccountState should import neo_vm::StackValue directly for native data \
@@ -449,10 +440,9 @@ fn native_pure_data_states_project_through_neo_vm_rs_stack_value() {
         "GAS account state writes should serialize direct StackValue projections"
     );
 
-    let policy_contract = fs::read_to_string(
-        workspace.join("neo-native-contracts/src/native/policy_contract/mod.rs"),
-    )
-    .unwrap();
+    let policy_contract =
+        fs::read_to_string(workspace.join("neo-execution/src/native/policy_contract/mod.rs"))
+            .unwrap();
     let policy_whitelist_section = policy_contract
         .split("/// Whitelisted fee contract info.")
         .nth(1)
@@ -499,18 +489,15 @@ fn native_pure_data_states_project_through_neo_vm_rs_stack_value() {
 #[test]
 fn policy_whitelist_storage_uses_neo_vm_rs_stack_value() {
     let workspace = workspace_root();
-    let policy_contract = fs::read_to_string(
-        workspace.join("neo-native-contracts/src/native/policy_contract/mod.rs"),
-    )
-    .unwrap();
-    let setters = fs::read_to_string(
-        workspace.join("neo-native-contracts/src/native/policy_contract/setters.rs"),
-    )
-    .unwrap();
-    let snapshot = fs::read_to_string(
-        workspace.join("neo-native-contracts/src/native/policy_contract/snapshot.rs"),
-    )
-    .unwrap();
+    let policy_contract =
+        fs::read_to_string(workspace.join("neo-execution/src/native/policy_contract/mod.rs"))
+            .unwrap();
+    let setters =
+        fs::read_to_string(workspace.join("neo-execution/src/native/policy_contract/setters.rs"))
+            .unwrap();
+    let snapshot =
+        fs::read_to_string(workspace.join("neo-execution/src/native/policy_contract/snapshot.rs"))
+            .unwrap();
     let set_section = setters
         .split("pub(super) fn set_whitelist_fee_contract")
         .nth(1)
@@ -564,16 +551,14 @@ fn policy_whitelist_storage_uses_neo_vm_rs_stack_value() {
 #[test]
 fn neo_token_states_project_through_neo_vm_rs_stack_value() {
     let workspace = workspace_root();
-    let types = read_source(workspace.join("neo-native-contracts/src/native/neo_token/types.rs"));
-    let native_impl = fs::read_to_string(
-        workspace.join("neo-native-contracts/src/native/neo_token/native_impl.rs"),
-    )
-    .unwrap();
-    let governance = fs::read_to_string(
-        workspace.join("neo-native-contracts/src/native/neo_token/governance.rs"),
-    )
-    .unwrap();
-    let nep17 = read_source(workspace.join("neo-native-contracts/src/native/neo_token/nep17.rs"));
+    let types = read_source(workspace.join("neo-execution/src/native/neo_token/types.rs"));
+    let native_impl =
+        fs::read_to_string(workspace.join("neo-execution/src/native/neo_token/native_impl.rs"))
+            .unwrap();
+    let governance =
+        fs::read_to_string(workspace.join("neo-execution/src/native/neo_token/governance.rs"))
+            .unwrap();
+    let nep17 = read_source(workspace.join("neo-execution/src/native/neo_token/nep17.rs"));
     let native_account_projection = native_impl
         .split("impl NativeContract for NeoToken")
         .next()
@@ -646,10 +631,9 @@ fn neo_token_states_project_through_neo_vm_rs_stack_value() {
 #[test]
 fn neo_token_committee_payloads_use_neo_vm_rs_stack_value() {
     let workspace = workspace_root();
-    let committee =
-        read_source(workspace.join("neo-native-contracts/src/native/neo_token/committee.rs"));
+    let committee = read_source(workspace.join("neo-execution/src/native/neo_token/committee.rs"));
     let governance =
-        read_source(workspace.join("neo-native-contracts/src/native/neo_token/governance.rs"));
+        read_source(workspace.join("neo-execution/src/native/neo_token/governance.rs"));
 
     assert!(
         committee.contains("BinarySerializer::deserialize_stack_value(&bytes)")
@@ -712,15 +696,13 @@ fn neo_token_committee_payloads_use_neo_vm_rs_stack_value() {
 #[test]
 fn token_management_states_project_through_neo_vm_rs_stack_value() {
     let workspace = workspace_root();
-    let source =
-        read_source(workspace.join("neo-native-contracts/src/native/token_management/state.rs"));
+    let source = read_source(workspace.join("neo-execution/src/native/token_management/state.rs"));
     // Wave 11 moved the shared balance-only AccountState (also persisted by
     // GasToken) next to the native contracts; its projections count together
     // with the TokenManagement-local ones.
-    let account_state =
-        read_source(workspace.join("neo-native-contracts/src/native/account_state.rs"));
+    let account_state = read_source(workspace.join("neo-execution/src/native/account_state.rs"));
     let storage =
-        read_source(workspace.join("neo-native-contracts/src/native/token_management/storage.rs"));
+        read_source(workspace.join("neo-execution/src/native/token_management/storage.rs"));
     let state_section = source.as_str();
 
     assert!(
@@ -791,10 +773,9 @@ fn token_management_states_project_through_neo_vm_rs_stack_value() {
 #[test]
 fn role_management_designated_nodes_storage_uses_neo_vm_rs_stack_value() {
     let workspace = workspace_root();
-    let source = fs::read_to_string(
-        workspace.join("neo-native-contracts/src/native/role_management/storage.rs"),
-    )
-    .unwrap();
+    let source =
+        fs::read_to_string(workspace.join("neo-execution/src/native/role_management/storage.rs"))
+            .unwrap();
     let serialization_section = source
         .split("/// Serializes public keys to bytes")
         .nth(1)

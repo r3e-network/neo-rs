@@ -23,10 +23,6 @@ concurrency:
 env:
   CARGO_INCREMENTAL: 0
   CARGO_TERM_COLOR: always
-  # RocksDB 8.1 (librocksdb-sys 0.11) uses uint64_t without including
-  # <cstdint>, which the libstdc++ 15 of the ubuntu-26.04 runners no longer
-  # pulls in transitively.
-  CXXFLAGS: -include cstdint
 jobs:
   fmt:
     name: Format
@@ -48,7 +44,7 @@ jobs:
     - name: Cache APT packages
       uses: awalsh128/cache-apt-pkgs-action@latest
       with:
-        packages: build-essential clang cmake libbz2-dev libclang-dev liblz4-dev librocksdb-dev
+        packages: build-essential clang cmake libbz2-dev libclang-dev liblz4-dev
           libsnappy-dev libssl-dev libzstd-dev pkg-config zlib1g-dev
         version: 1.0
     - uses: dtolnay/rust-toolchain@master
@@ -92,7 +88,7 @@ jobs:
     - name: Cache APT packages
       uses: awalsh128/cache-apt-pkgs-action@latest
       with:
-        packages: build-essential clang cmake libbz2-dev libclang-dev liblz4-dev librocksdb-dev
+        packages: build-essential clang cmake libbz2-dev libclang-dev liblz4-dev
           libsnappy-dev libssl-dev libzstd-dev pkg-config zlib1g-dev
         version: 1.0
     - uses: dtolnay/rust-toolchain@master
@@ -128,7 +124,7 @@ jobs:
     - name: Cache APT packages
       uses: awalsh128/cache-apt-pkgs-action@latest
       with:
-        packages: build-essential clang cmake libbz2-dev libclang-dev liblz4-dev librocksdb-dev
+        packages: build-essential clang cmake libbz2-dev libclang-dev liblz4-dev
           libsnappy-dev libssl-dev libzstd-dev pkg-config zlib1g-dev
         version: 1.0
     - uses: dtolnay/rust-toolchain@stable

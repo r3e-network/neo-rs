@@ -7,18 +7,13 @@ rust-version.workspace = true
 
 [dependencies]
 hex.workspace = true
-neo-codec.workspace = true
 neo-consensus.workspace = true
 neo-cryptography.workspace = true
-neo-ledger.workspace = true
-neo-mempool.workspace = true
-neo-native-contracts.workspace = true
+neo-execution.workspace = true
 neo-p2p.workspace = true
 neo-primitives.workspace = true
 neo-protocol.workspace = true
 neo-rpc-server.workspace = true
-neo-smart-contract.workspace = true
-neo-state-service.workspace = true
 neo-storage.workspace = true
 neo-system.workspace = true
 neo-vm.workspace = true

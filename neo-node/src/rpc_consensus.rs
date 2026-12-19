@@ -1,7 +1,7 @@
 //! RPC handlers for consensus control.
 
 use crate::consensus::DbftConsensusController;
-use neo_rpc::server::{RpcException, RpcHandler, RpcMethodDescriptor, RpcServer, ServerRpcError};
+use neo_rpc_server::{RpcException, RpcHandler, RpcMethodDescriptor, RpcServer, ServerRpcError};
 use serde_json::Value;
 use std::sync::Arc;
 

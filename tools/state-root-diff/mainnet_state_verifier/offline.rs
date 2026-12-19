@@ -82,7 +82,7 @@ impl OfflineBlockSource {
 
     pub(super) fn resume(
         &mut self,
-        checkpoint: &neo_validator::state::VerifiedPoint,
+        checkpoint: &neo_node::validator::state::VerifiedPoint,
         record: &AuditRecord,
     ) -> Result<()> {
         let block_offset = record
@@ -138,9 +138,9 @@ pub(super) fn read_last_audit_record(file: &mut File) -> Result<AuditRecord> {
 fn read_direct_point(
     cache: &neo_storage::persistence::store_cache::StoreCache,
     height: u32,
-) -> Result<neo_validator::state::VerifiedPoint> {
-    use neo_native_contracts::ledger_contract::{HashOrIndex, LedgerContract};
-    use neo_state_service::commit_handlers::read_state_root_record;
+) -> Result<neo_node::validator::state::VerifiedPoint> {
+    use neo_execution::ledger_contract::{HashOrIndex, LedgerContract};
+    use neo_system::state_service::commit_handlers::read_state_root_record;
 
     let block = LedgerContract::new()
         .get_block(cache, HashOrIndex::Index(height))?
@@ -151,7 +151,7 @@ fn read_direct_point(
     let state_root = read_state_root_record(cache, height)
         .map_err(anyhow::Error::msg)?
         .with_context(|| format!("persisted state root {height} is missing"))?;
-    Ok(neo_validator::state::VerifiedPoint {
+    Ok(neo_node::validator::state::VerifiedPoint {
         height,
         block_hash: block.hash(),
         state_root: state_root.root_hash,
@@ -162,18 +162,19 @@ fn open_direct_checkpoint(
     data_path: &Path,
 ) -> Result<(
     neo_storage::persistence::store_cache::StoreCache,
-    neo_validator::state::VerifiedPoint,
+    neo_node::validator::state::VerifiedPoint,
 )> {
-    use neo_native_contracts::ledger_contract::LedgerContract;
-    use neo_storage::persistence::providers::rocksdb::RocksDBStoreProvider;
+    use neo_execution::ledger_contract::LedgerContract;
+    use neo_storage::persistence::providers::mdbx::{MdbxConfig, MdbxStoreProvider};
     use neo_storage::persistence::storage::StorageConfig;
     use neo_storage::persistence::store_cache::StoreCache;
     use neo_storage::persistence::store_provider::StoreProvider;
 
-    let provider = RocksDBStoreProvider::new(StorageConfig {
+    let provider = MdbxStoreProvider::new(MdbxConfig::from_storage_config(StorageConfig {
         path: data_path.to_path_buf(),
+        read_only: true,
         ..StorageConfig::default()
-    });
+    }));
     let store = provider.get_store("")?;
     let cache = StoreCache::new(store);
     let height = LedgerContract::new().current_index(&cache)?;

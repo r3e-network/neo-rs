@@ -2,28 +2,28 @@
 
 use super::super::*;
 use super::*;
-use neo_ai_agent::{
+use neo_cryptography::Hex;
+use neo_execution::native::AccountState;
+use neo_execution::native::NativeContract;
+use neo_execution::native::fungible_token::PREFIX_ACCOUNT;
+use neo_execution::native::gas_token::GasToken;
+use neo_node::probe::ai_agent::{
     ActionEvidence, AuditError, AuditEvent, AuthorizerMetadata, ModelProviderSection, ProbeAction,
     ProbeBudget, ProbeBuild, ProbeContext, ProbeJob, ProbeOutcome, ProbeOutcomeStatus,
     ProbeResultValidator, ProbeTransaction, ProviderKind, RunId, RuntimeLimits,
     TrustedLocalDiagnosticsIdentity,
 };
-use neo_codec::BinaryWriter;
-use neo_cryptography::Hex;
-use neo_native_contracts::native::AccountState;
-use neo_native_contracts::native::NativeContract;
-use neo_native_contracts::native::fungible_token::PREFIX_ACCOUNT;
-use neo_native_contracts::native::gas_token::GasToken;
 use neo_primitives::VerifyResult;
+use neo_primitives::codec::BinaryWriter;
 use neo_primitives::{UInt160, WitnessScope};
 use neo_protocol::ProtocolSettings;
 use neo_protocol::get_sign_data_vec;
 use neo_protocol::payloads::Signer;
 use neo_protocol::payloads::{Block, Header, Transaction};
 use neo_protocol::witness::Witness;
-use neo_state_service::StateServiceSettings;
 use neo_storage::persistence::{PersistenceDataCache, ReadOnlyStoreGeneric};
 use neo_storage::{StorageItem, StorageKey};
+use neo_system::state_service::StateServiceSettings;
 use neo_system::{TransactionExecutionExceptionCategory, TransactionExecutionStage};
 use neo_vm::BinarySerializer;
 use neo_vm::{ExecutionEngineLimits, OpCode, VmState};

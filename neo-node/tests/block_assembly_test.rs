@@ -88,9 +88,9 @@ async fn test_complete_block_assembly_workflow() {
 
 // Helper function to simulate block assembly
 async fn assemble_test_block(block_data: BlockData) -> anyhow::Result<Block> {
+    use neo_execution::helper::Helper;
     use neo_protocol::payloads::{Block, Header};
     use neo_protocol::witness::Witness;
-    use neo_smart_contract::helper::Helper;
     use neo_vm::OpCode;
 
     // Build invocation script

@@ -6,16 +6,16 @@ use super::policy::{
 };
 use super::recovery::apply_proposal_verdict;
 
-use neo_codec::Serializable;
 use neo_consensus::{
     BlockLimitVerdict, ChangeViewReason, CommitEgressGuard, ConsensusPayload,
     ProposalCandidateSource, ProposalTransactionCheck, ProposalTransactionVerdict, RejectionCause,
     TransactionSummary, TransactionSummarySource, VerificationOutcome,
 };
 use neo_cryptography::MerkleTree;
-use neo_ledger::{TransactionVerificationContext, verify_transaction};
-use neo_native_contracts::LedgerContract;
+use neo_execution::LedgerContract;
+use neo_execution::ledger::{TransactionVerificationContext, verify_transaction};
 use neo_p2p::p2p::payloads::InvPayload;
+use neo_primitives::codec::Serializable;
 use neo_primitives::{InventoryType, VerifyResult};
 use neo_protocol::payloads::extensible::Extensible as ExtensiblePayload;
 use neo_protocol::payloads::{Block, Header, Witness};
@@ -86,7 +86,7 @@ impl MempoolCandidateSource {
     #[cfg(feature = "tee")]
     pub(super) fn tee_ordered_candidates(
         runtime: &crate::tee_integration::TeeRuntime,
-        pool: &std::sync::Arc<Mutex<neo_mempool::MemoryPool>>,
+        pool: &std::sync::Arc<Mutex<neo_consensus::mempool::MemoryPool>>,
         limit: usize,
     ) -> Vec<Arc<Transaction>> {
         let tee_hashes = runtime
@@ -200,12 +200,102 @@ impl ConsensusActor {
         Some(extensible)
     }
 
+    fn is_tee_privacy_active() -> bool {
+        #[cfg(feature = "tee")]
+        {
+            crate::tee_integration::active_runtime().is_some_and(|r| r.privacy_enabled())
+        }
+        #[cfg(not(feature = "tee"))]
+        {
+            false
+        }
+    }
+
+    pub(super) fn select_or_reuse_candidate_template(
+        &mut self,
+        max_count: usize,
+        rejected: &HashSet<UInt256>,
+    ) -> (Vec<UInt256>, HashMap<UInt256, Transaction>) {
+        let block_index = self.current_block_index;
+        let verified_revision = self.system.mempool().lock().verified_revision();
+        let cacheable = !Self::is_tee_privacy_active();
+
+        if cacheable
+            && let Some(idx) = block_index
+            && let Some(template) = self.candidate_template.as_ref()
+            && template.matches(idx, verified_revision, max_count, rejected)
+        {
+            return (template.hashes.clone(), template.transactions.clone());
+        }
+
+        let policy = build_proposal_policy(&self.system, &self.settings, &self.validators);
+        let mut source = MempoolCandidateSource::new(self.system.clone());
+        // Skip transactions already rejected by >F validators; re-proposing
+        // them only burns views (C# InvalidTransactions).
+        let selection = policy.select_from(&mut source, max_count, rejected);
+        if selection.skipped_rejected > 0 {
+            debug!(
+                target: "neo::consensus",
+                skipped_rejected = selection.skipped_rejected,
+                "proposal selection skipped validator-rejected transactions"
+            );
+        }
+
+        let hashes = selection.hashes();
+        let transactions: HashMap<UInt256, Transaction> = hashes
+            .iter()
+            .filter_map(|hash| source.transaction(hash).map(|tx| (*hash, (*tx).clone())))
+            .collect();
+
+        if cacheable && let Some(idx) = block_index {
+            self.candidate_template = Some(CandidateBlockTemplate {
+                block_index: idx,
+                verified_revision,
+                max_count,
+                rejected_hashes: rejected.clone(),
+                hashes: hashes.clone(),
+                transactions: transactions.clone(),
+            });
+        }
+        (hashes, transactions)
+    }
+
+    pub(super) fn prewarm_candidate_template(&mut self) {
+        if Self::is_tee_privacy_active() {
+            return;
+        }
+        let Some((block_index, max_count, rejected)) = self.service.as_ref().and_then(|service| {
+            let ctx = service.context();
+            if !ctx.is_primary()
+                || ctx.prepare_request_received
+                || ctx.proposed_block_hash.is_some()
+                || !ctx.commits.is_empty()
+            {
+                return None;
+            }
+            let block_index = self.current_block_index?;
+            let max_count = self.system.settings().max_transactions_per_block as usize;
+            let rejected: HashSet<UInt256> = ctx.rejected_hashes_above_f().into_iter().collect();
+            Some((block_index, max_count, rejected))
+        }) else {
+            return;
+        };
+        let verified_revision = self.system.mempool().lock().verified_revision();
+        if self
+            .candidate_template
+            .as_ref()
+            .is_some_and(|tpl| tpl.matches(block_index, verified_revision, max_count, &rejected))
+        {
+            return;
+        }
+        let _ = self.select_or_reuse_candidate_template(max_count, &rejected);
+    }
+
     pub(super) fn propose_transactions(&mut self, max_count: usize) {
         if self.service.is_none() {
             return;
         }
 
-        let policy = build_proposal_policy(&self.system, &self.settings, &self.validators);
         let rejected: HashSet<UInt256> = self
             .service
             .as_ref()
@@ -218,27 +308,9 @@ impl ConsensusActor {
             })
             .unwrap_or_default();
 
-        let mut source = MempoolCandidateSource::new(self.system.clone());
-        // Skip transactions already rejected by >F validators; re-proposing
-        // them only burns views (C# InvalidTransactions).
-        let selection = policy.select_from(&mut source, max_count, &rejected);
-        if selection.skipped_rejected > 0 {
-            debug!(
-                target: "neo::consensus",
-                skipped_rejected = selection.skipped_rejected,
-                "proposal selection skipped validator-rejected transactions"
-            );
-        }
+        let (hashes, transactions) = self.select_or_reuse_candidate_template(max_count, &rejected);
+        self.proposal_transactions = transactions;
 
-        // Convert Arc<Transaction> to Transaction for proposal; the policy kept
-        // only summaries, so the concrete transactions are looked up by hash.
-        self.proposal_transactions = selection
-            .hashes()
-            .into_iter()
-            .filter_map(|hash| source.transaction(&hash).map(|tx| (hash, (*tx).clone())))
-            .collect();
-
-        let hashes = selection.hashes();
         if let Some(service) = self.service.as_mut()
             && let Err(err) = service.on_transactions_received(hashes)
         {
@@ -410,7 +482,7 @@ impl ConsensusActor {
             .fold(0i64, |acc, tx| acc.saturating_add(tx.system_fee()));
         let total_tx_size = transactions
             .values()
-            .map(neo_codec::Serializable::size)
+            .map(neo_primitives::codec::Serializable::size)
             .sum::<usize>();
         if let BlockLimitVerdict::Reject { reason } =
             policy.evaluate_block(transactions.len(), total_tx_size, total_system_fee)
@@ -549,14 +621,14 @@ impl ConsensusActor {
         };
         block.rebuild_merkle_root();
 
-        if let Err(err) =
-            self.system
-                .blockchain_actor()
-                .tell(neo_ledger::BlockchainCommand::InventoryBlock {
-                    block: Arc::new(neo_protocol::execution::Block::from(&block)),
-                    relay: true,
-                })
-        {
+        if let Err(err) = self.system.blockchain_handle().try_send(
+            neo_execution::ledger::BlockchainCommand::InventoryBlock {
+                block: Arc::new(block),
+                relay: true,
+                sender_id: None,
+                reply: None,
+            },
+        ) {
             warn!(target: "neo", %err, "failed to submit consensus block");
             return;
         }

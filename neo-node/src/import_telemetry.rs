@@ -3,7 +3,7 @@
 //! Everything here is arithmetic over counters the runtime already maintains,
 //! so nothing in this module can change execution, commit ordering, or
 //! consensus state. The module is compiled for every `neo-node` feature set
-//! because both the RocksDB-backed importer and the stub importer expose the
+//! because both the MDBX-backed importer and the stub importer expose the
 //! same `ImportSummary` surface.
 //!
 //! Two kinds of values live here:
@@ -141,7 +141,7 @@ pub(crate) struct LogsDeltas {
 
 /// Outcome of one offline `.acc` import run.
 ///
-/// Defined here, next to the telemetry it carries, so that the RocksDB-backed
+/// Defined here, next to the telemetry it carries, so that the MDBX-backed
 /// importer and the stub importer return the same type.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ImportSummary {

@@ -44,6 +44,72 @@ async fn consensus_signs_with_the_exact_wallet_validator_key() {
 }
 
 #[test]
+fn wallet_consensus_signer_watermark_blocks_equivocation_and_survives_restart() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let wm_path = dir.path().join("consensus-watermark.jsonl");
+    let settings = Arc::new(ProtocolSettings::testnet());
+    let network = settings.network;
+    let wallet = Arc::new(Nep6Wallet::create(
+        Some("wm-consensus-test".to_string()),
+        None,
+        settings,
+    ));
+    let key_pair = KeyPair::from_private_key(&[0x55; 32]).expect("key");
+    let account = key_pair.get_script_hash();
+    wallet.create_account(&[0x55; 32]).expect("create account");
+    let wallet_trait: Arc<dyn Wallet> = wallet;
+
+    let guard = Arc::new(neo_wallets::signing::DoubleSignGuard::open(&wm_path).expect("open"));
+    let signer = WalletConsensusSigner::with_watermark(Arc::clone(&wallet_trait), network, guard);
+
+    let commit_block_ctx = neo_consensus::ConsensusSignContext {
+        block_index: 100,
+        view_number: 1,
+        message_type: ConsensusMessageType::Commit,
+        proposal_digest: Some(UInt256::from([0xaa; 32])),
+        commit_block_hash: true,
+    };
+    let commit_env_ctx = neo_consensus::ConsensusSignContext {
+        commit_block_hash: false,
+        ..commit_block_ctx
+    };
+    let recovery_ctx = neo_consensus::ConsensusSignContext {
+        message_type: ConsensusMessageType::RecoveryMessage,
+        commit_block_hash: false,
+        ..commit_block_ctx
+    };
+
+    let sig1 = signer
+        .sign(b"block-hash-A", &account, &commit_block_ctx)
+        .expect("first commit block sign");
+    let sig2 = signer
+        .sign(b"block-hash-A", &account, &commit_block_ctx)
+        .expect("idempotent replay");
+    assert_eq!(sig1.len(), 64);
+    assert_eq!(sig2.len(), 64);
+
+    assert!(
+        signer
+            .sign(b"commit-env-A", &account, &commit_env_ctx)
+            .is_ok()
+    );
+    assert!(signer.sign(b"recovery-v1", &account, &recovery_ctx).is_ok());
+    assert!(
+        signer
+            .sign(b"recovery-v2-more-votes", &account, &recovery_ctx)
+            .is_ok()
+    );
+
+    drop(signer);
+    let reopened = Arc::new(neo_wallets::signing::DoubleSignGuard::open(&wm_path).expect("reopen"));
+    let signer2 = WalletConsensusSigner::with_watermark(wallet_trait, network, reopened);
+    let err = signer2
+        .sign(b"block-hash-CONFLICT", &account, &commit_block_ctx)
+        .expect_err("equivocating commit block must fail closed");
+    assert!(err.to_string().contains("double-sign refused"));
+}
+
+#[test]
 fn consensus_rejects_an_account_missing_from_the_active_wallet() {
     let settings = Arc::new(ProtocolSettings::default());
     let wallet = Arc::new(Nep6Wallet::create(
@@ -121,7 +187,7 @@ async fn tee_ordered_candidates_fail_closed_against_local_view() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn load_validators_and_compute_next_consensus_respect_committee_boundary() {
-    use neo_native_contracts::native::helpers::NativeHelpers;
+    use neo_execution::native::helpers::NativeHelpers;
 
     let settings = ProtocolSettings::testnet();
     let system = neo_system::NeoSystem::new(settings.clone(), None, None).expect("neo system");
@@ -148,7 +214,7 @@ async fn load_validators_and_compute_next_consensus_respect_committee_boundary()
 
 #[tokio::test(flavor = "multi_thread")]
 async fn verification_context_rejects_duplicate_oracle_response_transaction() {
-    use neo_ledger::TransactionVerificationContext;
+    use neo_execution::ledger::TransactionVerificationContext;
     use neo_protocol::payloads::{
         OracleResponse, OracleResponseCode, Signer, TransactionAttribute, WitnessScope,
     };
@@ -225,7 +291,7 @@ async fn consensus_extensible_screen_and_prev_timestamp_ordering() {
         .map(|(idx, pk)| neo_consensus::ValidatorInfo {
             index: idx as u8,
             public_key: pk.clone(),
-            script_hash: neo_smart_contract::Contract::create_signature_contract(pk.clone())
+            script_hash: neo_execution::Contract::create_signature_contract(pk.clone())
                 .script_hash(),
         })
         .collect();
@@ -474,7 +540,7 @@ async fn rejected_proposal_fires_change_view_once_with_block_rejected_by_policy_
         ConsensusSignContext, ConsensusSigner, ProposalTransactionCheck,
         ProposalTransactionVerdict, RejectionCause, evaluate_proposal_transaction,
     };
-    use neo_native_contracts::native::NativeHelpers;
+    use neo_execution::native::NativeHelpers;
     use neo_primitives::{UInt160, UnhandledExceptionPolicy};
     use tokio::sync::mpsc;
 
@@ -824,4 +890,24 @@ async fn stale_view_changed_and_request_transactions_events_do_not_corrupt_activ
     actor
         .on_service_event(ConsensusEvent::BroadcastMessage(cv_for_view1))
         .await;
+}
+
+#[test]
+fn candidate_block_template_invalidates_on_height_revision_cap_and_rejected() {
+    let h1 = UInt256::from([0x11; 32]);
+    let h2 = UInt256::from([0x22; 32]);
+    let rejected = HashSet::from([h1]);
+    let tpl = CandidateBlockTemplate {
+        block_index: 100,
+        verified_revision: 7,
+        max_count: 50,
+        rejected_hashes: rejected.clone(),
+        hashes: vec![h2],
+        transactions: HashMap::new(),
+    };
+    assert!(tpl.matches(100, 7, 50, &rejected));
+    assert!(!tpl.matches(101, 7, 50, &rejected));
+    assert!(!tpl.matches(100, 8, 50, &rejected));
+    assert!(!tpl.matches(100, 7, 51, &rejected));
+    assert!(!tpl.matches(100, 7, 50, &HashSet::new()));
 }

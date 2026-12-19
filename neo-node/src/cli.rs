@@ -1,7 +1,421 @@
 //! Command-line interface definitions for neo-node.
 
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use std::path::PathBuf;
+
+/// Optional modern subcommand interface (all legacy top-level flags remain supported).
+#[derive(Subcommand, Debug, Clone)]
+pub(crate) enum NodeCommand {
+    /// Run the Neo N3 node daemon (default when no subcommand is given).
+    Run {
+        /// Optional built-in profile (`mainnet` or `testnet`) for zero-config startup.
+        #[arg(long, value_name = "NETWORK")]
+        network: Option<String>,
+    },
+    /// Generate a minimal role-tailored TOML config override.
+    Init {
+        /// Node profile role (`full`, `rpc`, `validator`, `archive`, or `dev`).
+        #[arg(long, default_value = "full", value_name = "ROLE")]
+        role: String,
+        /// Optional destination path (prints to stdout when omitted).
+        #[arg(long, value_name = "PATH")]
+        output: Option<PathBuf>,
+    },
+    /// Run read-only local health diagnostics (clock, storage layout, mmap limits).
+    Doctor,
+    /// Decode a Neo N3 identifier (`N...`, `0x` hex, or LE Base64).
+    DecodeId {
+        /// Identifier value to decode.
+        id: String,
+    },
+    /// Export blocks in inclusive height range `START..=END` to a `.acc` file.
+    ExportAcc {
+        /// Output `.acc` file path.
+        #[arg(long, value_name = "PATH")]
+        output: PathBuf,
+        /// Inclusive height range `START..=END` (e.g. `0..=1000`).
+        #[arg(long, value_name = "START..=END")]
+        range: String,
+    },
+    /// Stream live contract storage entries to JSONL or CSV.
+    DumpStorage {
+        /// Output file path.
+        #[arg(long, value_name = "PATH")]
+        output: PathBuf,
+        /// Output format (`jsonl` or `csv`).
+        #[arg(long, default_value = "jsonl", value_name = "FORMAT")]
+        format: String,
+        /// Optional contract ID filter (e.g. `-6` for GasToken).
+        #[arg(long, allow_hyphen_values = true, value_name = "ID")]
+        contract: Option<i32>,
+    },
+    /// Retired legacy migration flag (always fails closed; MDBX + StaticFiles is the sole backend).
+    MigrateEngine {
+        /// Retired source directory argument.
+        #[arg(long, value_name = "SRC_DIR")]
+        from: PathBuf,
+        /// Destination MDBX directory.
+        #[arg(long, value_name = "DST_DIR")]
+        to: PathBuf,
+    },
+    /// Start a local in-memory Anvil-style Neo N3 developer sandbox with dev JSON-RPC.
+    Dev {
+        /// JSON-RPC port for the local sandbox (loopback only by default).
+        #[arg(long, default_value_t = 40332, value_name = "PORT")]
+        rpc_port: u16,
+        /// Bind IP address for the sandbox JSON-RPC listener.
+        #[arg(long, default_value = "127.0.0.1", value_name = "ADDR")]
+        bind: String,
+        /// Protocol preset (`testnet` or `mainnet`).
+        #[arg(long, default_value = "testnet", value_name = "NETWORK")]
+        network: String,
+    },
+    /// Fork a live Neo N3 network lazily over JSON-RPC with local Anvil-style dev RPC.
+    Fork {
+        /// Upstream Neo N3 JSON-RPC URL to lazily hydrate storage from.
+        #[arg(long, value_name = "URL")]
+        rpc: String,
+        /// Optional block height label to pin fork metadata against.
+        #[arg(long, value_name = "HEIGHT")]
+        block: Option<u32>,
+        /// JSON-RPC port for the local fork sandbox (loopback only by default).
+        #[arg(long, default_value_t = 40332, value_name = "PORT")]
+        rpc_port: u16,
+        /// Bind IP address for the local fork sandbox listener.
+        #[arg(long, default_value = "127.0.0.1", value_name = "ADDR")]
+        bind: String,
+        /// Protocol preset (`mainnet` or `testnet`).
+        #[arg(long, default_value = "mainnet", value_name = "NETWORK")]
+        network: String,
+    },
+    /// Attach a lightweight terminal status dashboard to a running node's JSON-RPC endpoint.
+    Tui {
+        /// Node JSON-RPC URL.
+        #[arg(long, default_value = "http://127.0.0.1:10332", value_name = "URL")]
+        rpc: String,
+        /// Refresh interval in milliseconds (minimum 200ms).
+        #[arg(long, default_value_t = 1000, value_name = "MS")]
+        interval_ms: u64,
+        /// Print a single frame and exit cleanly (useful for scripts/SSH checks).
+        #[arg(long)]
+        once: bool,
+    },
+    /// Attach the terminal dashboard to a running node's JSON-RPC endpoint (alias for `tui`).
+    Attach {
+        /// Node JSON-RPC URL.
+        #[arg(long, default_value = "http://127.0.0.1:10332", value_name = "URL")]
+        rpc: String,
+        /// Refresh interval in milliseconds (minimum 200ms).
+        #[arg(long, default_value_t = 1000, value_name = "MS")]
+        interval_ms: u64,
+        /// Print a single frame and exit cleanly (useful for scripts/SSH checks).
+        #[arg(long)]
+        once: bool,
+    },
+    /// Run a read-only Model Context Protocol (MCP) JSON-RPC 2.0 server over `stdio`.
+    Mcp {
+        /// Node JSON-RPC URL backing live read-only status queries.
+        #[arg(long, default_value = "http://127.0.0.1:10332", value_name = "URL")]
+        rpc: String,
+    },
+    /// Database maintenance and offline inspection commands.
+    Db {
+        #[command(subcommand)]
+        action: DbCommand,
+    },
+    /// State snapshot export, import, and zero-trust sync commands.
+    Snapshot {
+        #[command(subcommand)]
+        action: SnapshotCommand,
+    },
+    /// Offline wallet inspection commands (NEP-6 `.json` and SQLite `.db3`).
+    Wallet {
+        #[command(subcommand)]
+        action: WalletCommand,
+    },
+    /// Verify the SHA-256 hash chain integrity of a JSONL AI/admin audit log.
+    VerifyAudit {
+        /// Path to the JSONL audit log file.
+        path: PathBuf,
+    },
+    /// Rebuild the MPT state trie from live plain contract storage (Staged Sync Stage 5).
+    RebuildMpt {
+        /// Persistent storage directory containing contract plain state.
+        #[arg(long, value_name = "DIR")]
+        storage: PathBuf,
+        /// Storage backend (`mdbx` or `memory`).
+        #[arg(long, default_value = "mdbx", value_name = "BACKEND")]
+        backend: String,
+        /// Explicit target block height (defaults to persisted `LedgerContract` current index).
+        #[arg(long, value_name = "HEIGHT")]
+        height: Option<u32>,
+        /// Build a full historical hash-addressed trie (`0xf0`) instead of pruned path trie (`0xf1`).
+        #[arg(long)]
+        full_state: bool,
+    },
+    /// Stream and verify contract state from a neo-rs `Extension0` state-sync sidecar peer.
+    SnapSync {
+        /// Remote sidecar TCP address (`HOST:PORT`).
+        #[arg(long, value_name = "ADDR")]
+        peer: String,
+        /// Trusted committee-signed StateRoot hash (`0x...` hex).
+        #[arg(long, value_name = "ROOT_HASH")]
+        root: String,
+        /// Destination persistent storage directory.
+        #[arg(long, value_name = "DIR")]
+        storage: PathBuf,
+        /// Storage backend (`mdbx` or `memory`).
+        #[arg(long, default_value = "mdbx", value_name = "BACKEND")]
+        backend: String,
+        /// Entries requested per authenticated range-proof chunk.
+        #[arg(long, default_value_t = 4096, value_name = "COUNT")]
+        chunk_size: u32,
+    },
+    /// Safely prune sealed ColdLedgerOnly static history segments strictly below `keep_from_height`.
+    PruneHistory {
+        /// Persistent MDBX storage directory initialized with `NEO_MDBX_TIERING=cold_ledger_only`.
+        #[arg(long, value_name = "DIR")]
+        storage: PathBuf,
+        /// Retain all historical segments whose indexed max block height is >= this value.
+        #[arg(long, value_name = "HEIGHT")]
+        keep_from_height: u32,
+    },
+    /// Export an archive MPT snapshot bundle (`manifest.json` + checksummed range chunks).
+    SnapshotExport {
+        /// Source archive persistent storage directory (opened read-only).
+        #[arg(long, value_name = "DIR")]
+        storage: PathBuf,
+        /// Output directory receiving `manifest.json` and `chunk_NNNNNN.bin`.
+        #[arg(long, value_name = "DIR")]
+        out: PathBuf,
+        /// Neo N3 network magic number recorded in the manifest (default: MainNet `860833102`).
+        #[arg(long, default_value_t = 860_833_102, value_name = "MAGIC")]
+        network_magic: u32,
+        /// Block height of the archive `StateRoot` to export.
+        #[arg(long, value_name = "HEIGHT")]
+        root_index: u32,
+        /// Archive `StateRoot` hash (`0x...` hex).
+        #[arg(long, value_name = "ROOT_HASH")]
+        root: String,
+        /// Entries packed into each chunk frame.
+        #[arg(long, default_value_t = 4096, value_name = "COUNT")]
+        chunk_size: u32,
+    },
+    /// Verify and import an offline/NeoFS snapshot bundle against a trusted `(root_index, root)`.
+    SnapshotImport {
+        /// Directory containing `manifest.json` and `chunk_NNNNNN.bin`.
+        #[arg(long, value_name = "DIR")]
+        input: PathBuf,
+        /// Destination persistent storage directory.
+        #[arg(long, value_name = "DIR")]
+        storage: PathBuf,
+        /// Storage backend (`mdbx` or `memory`).
+        #[arg(long, default_value = "mdbx", value_name = "BACKEND")]
+        backend: String,
+        /// Expected Neo N3 network magic number (default: MainNet `860833102`).
+        #[arg(long, default_value_t = 860_833_102, value_name = "MAGIC")]
+        network_magic: u32,
+        /// Trusted committee-signed `StateRoot` block height.
+        #[arg(long, value_name = "HEIGHT")]
+        root_index: u32,
+        /// Trusted committee-signed `StateRoot` hash (`0x...` hex).
+        #[arg(long, value_name = "ROOT_HASH")]
+        root: String,
+    },
+    /// Download and verify a zero-trust state snapshot bundle directly from a NeoFS container.
+    NeofsSnapSync {
+        /// NeoFS container ID (Base58) holding `manifest.json` and `SnapshotChunk` objects.
+        #[arg(long, value_name = "CONTAINER_ID")]
+        container: String,
+        /// One or more NeoFS storage node gRPC endpoints (`grpc://HOST:PORT`).
+        #[arg(long, required = true, value_name = "ENDPOINT")]
+        address: Vec<String>,
+        /// Destination persistent storage directory.
+        #[arg(long, value_name = "DIR")]
+        storage: PathBuf,
+        /// Storage backend (`mdbx` or `memory`).
+        #[arg(long, default_value = "mdbx", value_name = "BACKEND")]
+        backend: String,
+        /// Expected Neo N3 network magic number (default: MainNet `860833102`).
+        #[arg(long, default_value_t = 860_833_102, value_name = "MAGIC")]
+        network_magic: u32,
+        /// Trusted committee-signed `StateRoot` block height.
+        #[arg(long, value_name = "HEIGHT")]
+        root_index: u32,
+        /// Trusted committee-signed `StateRoot` hash (`0x...` hex).
+        #[arg(long, value_name = "ROOT_HASH")]
+        root: String,
+        /// Concurrent NeoFS chunk download workers.
+        #[arg(long, default_value_t = 8, value_name = "COUNT")]
+        workers: usize,
+    },
+}
+
+/// Grouped database maintenance subcommands (`neo-node db <ACTION>`).
+#[derive(Subcommand, Debug, Clone)]
+pub(crate) enum DbCommand {
+    /// Export blocks in inclusive height range `START..=END` to a `.acc` file.
+    ExportAcc {
+        /// Output `.acc` file path.
+        #[arg(long, value_name = "PATH")]
+        output: PathBuf,
+        /// Inclusive height range `START..=END` (e.g. `0..=1000`).
+        #[arg(long, value_name = "START..=END")]
+        range: String,
+    },
+    /// Stream live contract storage entries to JSONL or CSV.
+    DumpStorage {
+        /// Output file path.
+        #[arg(long, value_name = "PATH")]
+        output: PathBuf,
+        /// Output format (`jsonl` or `csv`).
+        #[arg(long, default_value = "jsonl", value_name = "FORMAT")]
+        format: String,
+        /// Optional contract ID filter (e.g. `-6` for GasToken).
+        #[arg(long, allow_hyphen_values = true, value_name = "ID")]
+        contract: Option<i32>,
+    },
+    /// Retired legacy migration flag (always fails closed; MDBX + StaticFiles is the sole backend).
+    MigrateEngine {
+        /// Retired source directory argument.
+        #[arg(long, value_name = "SRC_DIR")]
+        from: PathBuf,
+        /// Destination MDBX directory.
+        #[arg(long, value_name = "DST_DIR")]
+        to: PathBuf,
+    },
+    /// Rebuild the MPT state trie from live plain contract storage (Staged Sync Stage 5).
+    RebuildMpt {
+        /// Persistent storage directory containing contract plain state.
+        #[arg(long, value_name = "DIR")]
+        storage: PathBuf,
+        /// Storage backend (`mdbx` or `memory`).
+        #[arg(long, default_value = "mdbx", value_name = "BACKEND")]
+        backend: String,
+        /// Explicit target block height (defaults to persisted `LedgerContract` current index).
+        #[arg(long, value_name = "HEIGHT")]
+        height: Option<u32>,
+        /// Build a full historical hash-addressed trie (`0xf0`) instead of pruned path trie (`0xf1`).
+        #[arg(long)]
+        full_state: bool,
+    },
+    /// Safely prune sealed ColdLedgerOnly static history segments strictly below `keep_from_height`.
+    PruneHistory {
+        /// Persistent MDBX storage directory initialized with `NEO_MDBX_TIERING=cold_ledger_only`.
+        #[arg(long, value_name = "DIR")]
+        storage: PathBuf,
+        /// Retain all historical segments whose indexed max block height is >= this value.
+        #[arg(long, value_name = "HEIGHT")]
+        keep_from_height: u32,
+    },
+}
+
+/// Grouped state snapshot subcommands (`neo-node snapshot <ACTION>`).
+#[derive(Subcommand, Debug, Clone)]
+pub(crate) enum SnapshotCommand {
+    /// Export an archive MPT snapshot bundle (`manifest.json` + checksummed range chunks).
+    Export {
+        /// Source archive persistent storage directory (opened read-only).
+        #[arg(long, value_name = "DIR")]
+        storage: PathBuf,
+        /// Output directory receiving `manifest.json` and `chunk_NNNNNN.bin`.
+        #[arg(long, value_name = "DIR")]
+        out: PathBuf,
+        /// Neo N3 network magic number recorded in the manifest (default: MainNet `860833102`).
+        #[arg(long, default_value_t = 860_833_102, value_name = "MAGIC")]
+        network_magic: u32,
+        /// Block height of the archive `StateRoot` to export.
+        #[arg(long, value_name = "HEIGHT")]
+        root_index: u32,
+        /// Archive `StateRoot` hash (`0x...` hex).
+        #[arg(long, value_name = "ROOT_HASH")]
+        root: String,
+        /// Entries packed into each chunk frame.
+        #[arg(long, default_value_t = 4096, value_name = "COUNT")]
+        chunk_size: u32,
+    },
+    /// Verify and import an offline/NeoFS snapshot bundle against a trusted `(root_index, root)`.
+    Import {
+        /// Directory containing `manifest.json` and `chunk_NNNNNN.bin`.
+        #[arg(long, value_name = "DIR")]
+        input: PathBuf,
+        /// Destination persistent storage directory.
+        #[arg(long, value_name = "DIR")]
+        storage: PathBuf,
+        /// Storage backend (`mdbx` or `memory`).
+        #[arg(long, default_value = "mdbx", value_name = "BACKEND")]
+        backend: String,
+        /// Expected Neo N3 network magic number (default: MainNet `860833102`).
+        #[arg(long, default_value_t = 860_833_102, value_name = "MAGIC")]
+        network_magic: u32,
+        /// Trusted committee-signed `StateRoot` block height.
+        #[arg(long, value_name = "HEIGHT")]
+        root_index: u32,
+        /// Trusted committee-signed `StateRoot` hash (`0x...` hex).
+        #[arg(long, value_name = "ROOT_HASH")]
+        root: String,
+    },
+    /// Stream and verify contract state from a neo-rs `Extension0` state-sync sidecar peer.
+    SnapSync {
+        /// Remote sidecar TCP address (`HOST:PORT`).
+        #[arg(long, value_name = "ADDR")]
+        peer: String,
+        /// Trusted committee-signed StateRoot hash (`0x...` hex).
+        #[arg(long, value_name = "ROOT_HASH")]
+        root: String,
+        /// Destination persistent storage directory.
+        #[arg(long, value_name = "DIR")]
+        storage: PathBuf,
+        /// Storage backend (`mdbx` or `memory`).
+        #[arg(long, default_value = "mdbx", value_name = "BACKEND")]
+        backend: String,
+        /// Entries requested per authenticated range-proof chunk.
+        #[arg(long, default_value_t = 4096, value_name = "COUNT")]
+        chunk_size: u32,
+    },
+    /// Download and verify a zero-trust state snapshot bundle directly from a NeoFS container.
+    NeofsSync {
+        /// NeoFS container ID (Base58) holding `manifest.json` and `SnapshotChunk` objects.
+        #[arg(long, value_name = "CONTAINER_ID")]
+        container: String,
+        /// One or more NeoFS storage node gRPC endpoints (`grpc://HOST:PORT`).
+        #[arg(long, required = true, value_name = "ENDPOINT")]
+        address: Vec<String>,
+        /// Destination persistent storage directory.
+        #[arg(long, value_name = "DIR")]
+        storage: PathBuf,
+        /// Storage backend (`mdbx` or `memory`).
+        #[arg(long, default_value = "mdbx", value_name = "BACKEND")]
+        backend: String,
+        /// Expected Neo N3 network magic number (default: MainNet `860833102`).
+        #[arg(long, default_value_t = 860_833_102, value_name = "MAGIC")]
+        network_magic: u32,
+        /// Trusted committee-signed `StateRoot` block height.
+        #[arg(long, value_name = "HEIGHT")]
+        root_index: u32,
+        /// Trusted committee-signed `StateRoot` hash (`0x...` hex).
+        #[arg(long, value_name = "ROOT_HASH")]
+        root: String,
+        /// Concurrent NeoFS chunk download workers.
+        #[arg(long, default_value_t = 8, value_name = "COUNT")]
+        workers: usize,
+    },
+}
+
+/// Grouped wallet inspection subcommands (`neo-node wallet <ACTION>`).
+#[derive(Subcommand, Debug, Clone)]
+pub(crate) enum WalletCommand {
+    /// Inspect wallet metadata and account list offline (never prints private keys or secrets).
+    Info {
+        /// Path to the wallet file (`.json` NEP-6 or `.db3` SQLiteWallet).
+        #[arg(long, value_name = "PATH")]
+        path: PathBuf,
+        /// Optional path to a file containing the wallet password. When omitted, checks
+        /// `$CREDENTIALS_DIRECTORY/neo_wallet_password` and then `NEO_WALLET_PASSWORD`.
+        #[arg(long, value_name = "PATH")]
+        password_file: Option<PathBuf>,
+    },
+}
 
 #[derive(Parser, Debug)]
 #[command(
@@ -10,15 +424,20 @@ use std::path::PathBuf;
     version
 )]
 pub(crate) struct NodeCli {
-    /// Path to the TOML configuration file.
-    #[arg(
-        long,
-        short = 'c',
-        default_value = "neo_mainnet_node.toml",
-        env = "NEO_CONFIG",
-        value_name = "PATH"
-    )]
-    pub config: PathBuf,
+    /// Optional subcommand; when omitted, legacy top-level flags run directly.
+    #[command(subcommand)]
+    pub command: Option<NodeCommand>,
+
+    /// Optional path to a TOML configuration override file.
+    ///
+    /// When omitted, the node boots directly from the built-in golden profile
+    /// selected by `--network` (defaulting to `mainnet`).
+    #[arg(long, short = 'c', env = "NEO_CONFIG", value_name = "PATH")]
+    pub config: Option<PathBuf>,
+
+    /// Built-in zero-config network profile (`mainnet` or `testnet`).
+    #[arg(long, value_name = "NETWORK", env = "NEO_NETWORK")]
+    pub network: Option<String>,
 
     /// Overrides the configured storage path.
     #[arg(
@@ -29,7 +448,7 @@ pub(crate) struct NodeCli {
     )]
     pub storage: Option<PathBuf>,
 
-    /// Overrides the storage backend (memory, rocksdb, mdbx, hybrid).
+    /// Overrides the storage backend (`memory`, `mdbx`, `hybrid`).
     #[arg(
         long,
         value_name = "BACKEND",
@@ -212,6 +631,12 @@ pub(crate) struct NodeCli {
     )]
     pub rpc_pass: Option<String>,
 
+    /// Path to a file containing the RPC basic auth password (preferred over
+    /// passing secrets on the command line). When unset, systemd
+    /// `$CREDENTIALS_DIRECTORY/neo_rpc_pass` is checked automatically.
+    #[arg(long, value_name = "PATH", help_heading = "RPC Server")]
+    pub rpc_pass_file: Option<PathBuf>,
+
     /// Override RPC TLS certificate path.
     #[arg(
         long,
@@ -230,6 +655,12 @@ pub(crate) struct NodeCli {
         help_heading = "RPC Server"
     )]
     pub rpc_tls_cert_password: Option<String>,
+
+    /// Path to a file containing the RPC TLS certificate password (preferred
+    /// over passing secrets on the command line). When unset, systemd
+    /// `$CREDENTIALS_DIRECTORY/neo_rpc_tls_cert_password` is checked automatically.
+    #[arg(long, value_name = "PATH", help_heading = "RPC Server")]
+    pub rpc_tls_cert_password_file: Option<PathBuf>,
 
     /// Override logging path.
     #[arg(
@@ -382,9 +813,9 @@ pub(crate) struct NodeCli {
 
     /// Copy every open store into a consistent backup directory, then exit.
     ///
-    /// Each store is flushed and checkpointed by RocksDB itself, so the copy
-    /// is a point in time rather than a file-level snapshot of a live store.
-    /// The directory must not exist. Requires a RocksDB storage backend.
+    /// Each store is flushed and checkpointed by its provider (`MDBX`).
+    /// MDBX + StaticFiles), so the copy is a point in time rather than a
+    /// raw file copy of a live store. The directory must not exist.
     /// `scripts/restore-backup.sh` puts it back in place.
     #[arg(
         long,
@@ -402,7 +833,8 @@ pub(crate) struct NodeCli {
     /// whole store: seconds on a small node, minutes on a large one.
     ///
     /// No node is started: the store is opened read-only, so the report changes
-    /// nothing. It covers the chain store only and needs the RocksDB backend.
+    /// nothing. It covers the chain store only and supports MDBX / hybrid.
+    /// hybrid backends.
     /// A store that a running node holds can be read this way too, though the
     /// figures are then taken while the node writes; the admin console reports
     /// every open store of a running node.
@@ -413,6 +845,109 @@ pub(crate) struct NodeCli {
         help_heading = "Sync & Maintenance"
     )]
     pub db_stat: bool,
+
+    /// Run read-only local health diagnostics (clock, storage layout, mmap limits), then exit.
+    #[arg(
+        long,
+        conflicts_with = "import_acc",
+        help_heading = "Sync & Maintenance"
+    )]
+    pub doctor: bool,
+
+    /// Generate a minimal role-tailored TOML config override (`full`, `rpc`, `validator`, `archive`, `dev`), then exit.
+    #[arg(
+        long,
+        value_name = "ROLE",
+        conflicts_with = "import_acc",
+        help_heading = "Sync & Maintenance"
+    )]
+    pub init_config: Option<String>,
+
+    /// Destination path for `--init-config` (prints to stdout when omitted).
+    #[arg(
+        long,
+        value_name = "PATH",
+        requires = "init_config",
+        help_heading = "Sync & Maintenance"
+    )]
+    pub init_output: Option<PathBuf>,
+
+    /// Decode a Neo N3 identifier (`N...` address, `0x` hex, or LE Base64) and print all canonical forms, then exit.
+    #[arg(
+        long,
+        value_name = "ID",
+        conflicts_with = "import_acc",
+        help_heading = "Sync & Maintenance"
+    )]
+    pub decode_id: Option<String>,
+
+    /// Export blocks in inclusive height range `--export-range START..=END` to a Neo `.acc` file, then exit.
+    #[arg(
+        long,
+        value_name = "PATH",
+        requires = "export_range",
+        conflicts_with = "import_acc",
+        help_heading = "Sync & Maintenance"
+    )]
+    pub export_acc: Option<PathBuf>,
+
+    /// Inclusive block height range `START..=END` (e.g. `0..=1000`) for `--export-acc`.
+    #[arg(
+        long,
+        value_name = "START..=END",
+        requires = "export_acc",
+        help_heading = "Sync & Maintenance"
+    )]
+    pub export_range: Option<String>,
+
+    /// Retired legacy migration source directory flag (always fails closed).
+    #[arg(
+        long,
+        value_name = "SRC_DIR",
+        requires = "migrate_engine_to",
+        conflicts_with = "import_acc",
+        help_heading = "Sync & Maintenance"
+    )]
+    pub migrate_engine_from: Option<PathBuf>,
+
+    /// Target MDBX + StaticFiles directory for offline streaming migration (must not exist).
+    #[arg(
+        long,
+        value_name = "DST_DIR",
+        requires = "migrate_engine_from",
+        conflicts_with = "import_acc",
+        help_heading = "Sync & Maintenance"
+    )]
+    pub migrate_engine_to: Option<PathBuf>,
+
+    /// Stream live contract storage entries to a JSONL or CSV file (`StorageDumper`), then exit.
+    #[arg(
+        long,
+        value_name = "PATH",
+        conflicts_with = "import_acc",
+        help_heading = "Sync & Maintenance"
+    )]
+    pub dump_storage: Option<PathBuf>,
+
+    /// Output format (`jsonl` or `csv`) for `--dump-storage`.
+    #[arg(
+        long,
+        value_name = "FORMAT",
+        default_value = "jsonl",
+        requires = "dump_storage",
+        help_heading = "Sync & Maintenance"
+    )]
+    pub dump_format: String,
+
+    /// Optional contract ID filter for `--dump-storage` (e.g. `-6` for GasToken).
+    #[arg(
+        long,
+        value_name = "ID",
+        allow_hyphen_values = true,
+        requires = "dump_storage",
+        help_heading = "Sync & Maintenance"
+    )]
+    pub dump_contract: Option<i32>,
 
     /// Bootstrap the chain from an NGD data package before networking.
     ///
@@ -491,6 +1026,31 @@ pub(crate) struct NodeCli {
     #[arg(long, env = "NEO_STATE_ROOT_FULL_STATE", help_heading = "State Root")]
     pub state_root_full_state: bool,
 
+    /// Offload MPT state-root computation onto the bounded async Stage-B worker thread.
+    ///
+    /// Default is `false` (classic synchronous commit, serving as the `--state-root-sync`
+    /// kill-switch). When enabled, Stage A journals each changeset under `0xf5` for crash
+    /// recovery and `StateValidator` / shutdown insert a completion barrier.
+    #[arg(long, env = "NEO_STATE_ROOT_ASYNC", help_heading = "State Root")]
+    pub state_root_async: bool,
+
+    /// Kill-switch forcing synchronous MPT state-root commits even if `NEO_STATE_ROOT_ASYNC` is set.
+    #[arg(long, conflicts_with = "state_root_async", help_heading = "State Root")]
+    pub state_root_sync: bool,
+
+    /// Overrides `[execution].mode` (`auto`, `canonical`, or `verify`).
+    #[arg(
+        long,
+        value_name = "MODE",
+        env = "NEO_EXECUTION_MODE",
+        help_heading = "Execution"
+    )]
+    pub execution_mode: Option<String>,
+
+    /// Kill-switch disabling speculative/Block-STM parallel execution even if enabled in config.
+    #[arg(long, help_heading = "Execution")]
+    pub execution_serial: bool,
+
     /// Path to NEP-6 wallet file for validator mode.
     #[arg(
         long,
@@ -509,6 +1069,12 @@ pub(crate) struct NodeCli {
         help_heading = "Security & Signers"
     )]
     pub wallet_password: Option<String>,
+
+    /// Path to a file containing the NEP-6 wallet password (preferred over
+    /// passing secrets on the command line). When unset, systemd
+    /// `$CREDENTIALS_DIRECTORY/neo_wallet_password` is checked automatically.
+    #[arg(long, value_name = "PATH", help_heading = "Security & Signers")]
+    pub wallet_password_file: Option<PathBuf>,
 
     /// Migrate from neo-cli or neo-go data directory.
     ///
@@ -540,6 +1106,405 @@ pub(crate) struct NodeCli {
     /// Skip storage migration, only import configuration.
     #[arg(long, requires = "migrate_from", help_heading = "Migration")]
     pub migrate_config_only: bool,
+
+    /// Internal flag populated by `neo-node dev` to launch the in-memory sandbox.
+    #[arg(long, hide = true)]
+    pub dev_rpc_port: Option<u16>,
+
+    /// Bind address used by `neo-node dev`.
+    #[arg(long, hide = true, default_value = "127.0.0.1")]
+    pub dev_bind: String,
+
+    /// Network preset (`testnet` or `mainnet`) used by `neo-node dev`.
+    #[arg(long, hide = true, default_value = "testnet")]
+    pub dev_network: String,
+
+    /// Optional upstream RPC URL populated by `neo-node fork`.
+    #[arg(long, hide = true)]
+    pub fork_rpc: Option<String>,
+
+    /// Optional pinned block height populated by `neo-node fork`.
+    #[arg(long, hide = true)]
+    pub fork_block: Option<u32>,
+
+    /// Internal target RPC URL populated by `neo-node tui`.
+    #[arg(long, hide = true)]
+    pub tui_rpc: Option<String>,
+
+    /// Refresh interval (ms) used by `neo-node tui`.
+    #[arg(long, hide = true, default_value_t = 1000)]
+    pub tui_interval_ms: u64,
+
+    /// Emit one dashboard frame and exit (`neo-node tui --once`).
+    #[arg(long, hide = true)]
+    pub tui_once: bool,
+
+    /// Internal audit log path populated by `neo-node verify-audit`.
+    #[arg(long, hide = true)]
+    pub verify_audit: Option<PathBuf>,
+
+    /// Internal wallet path populated by `neo-node wallet info`.
+    #[arg(long, hide = true)]
+    pub wallet_info_path: Option<PathBuf>,
+
+    /// Internal flag populated by `neo-node rebuild-mpt`.
+    #[arg(long, hide = true)]
+    pub rebuild_mpt: bool,
+
+    /// Internal target height populated by `neo-node rebuild-mpt --height`.
+    #[arg(long, hide = true)]
+    pub rebuild_mpt_height: Option<u32>,
+
+    /// Internal flag populated by `neo-node rebuild-mpt --full-state`.
+    #[arg(long, hide = true)]
+    pub rebuild_mpt_full_state: bool,
+
+    /// Sandboxed WASM/WAT ExEx plugin path(s) notified on every committed block (requires `--features exex-wasm`).
+    #[arg(
+        long = "exex-wasm-plugin",
+        value_name = "PATH",
+        help_heading = "Extensions"
+    )]
+    pub exex_wasm_plugins: Vec<PathBuf>,
+
+    /// Optional TCP bind address for serving `Extension0` state-sync sidecar range proofs.
+    #[arg(
+        long,
+        value_name = "ADDR",
+        env = "NEO_STATE_SYNC_SIDECAR_BIND",
+        help_heading = "State Root"
+    )]
+    pub state_sync_sidecar_bind: Option<String>,
+
+    /// Internal peer address populated by `neo-node snap-sync --peer`.
+    #[arg(long, hide = true)]
+    pub snap_sync_peer: Option<String>,
+
+    /// Internal trusted root populated by `neo-node snap-sync --root`.
+    #[arg(long, hide = true)]
+    pub snap_sync_root: Option<String>,
+
+    /// Internal chunk size populated by `neo-node snap-sync --chunk-size`.
+    #[arg(long, hide = true, default_value_t = 4096)]
+    pub snap_sync_chunk_size: u32,
+
+    /// Internal retention floor populated by `neo-node prune-history --keep-from-height`.
+    #[arg(long, hide = true)]
+    pub prune_history_keep_from: Option<u32>,
+
+    /// Internal snapshot bundle export directory populated by `snapshot-export`.
+    #[arg(long, hide = true)]
+    pub snapshot_export_dir: Option<PathBuf>,
+
+    /// Internal snapshot bundle import directory populated by `snapshot-import`.
+    #[arg(long, hide = true)]
+    pub snapshot_import_dir: Option<PathBuf>,
+
+    /// Internal snapshot bundle network magic.
+    #[arg(long, hide = true, default_value_t = 860_833_102)]
+    pub snapshot_network_magic: u32,
+
+    /// Internal snapshot bundle root block index.
+    #[arg(long, hide = true)]
+    pub snapshot_root_index: Option<u32>,
+
+    /// Internal snapshot bundle root hash.
+    #[arg(long, hide = true)]
+    pub snapshot_root_hash: Option<String>,
+
+    /// Internal NeoFS snapshot container ID.
+    #[arg(long, hide = true)]
+    pub neofs_snap_container: Option<String>,
+
+    /// Internal NeoFS storage node endpoints for `neofs-snap-sync`.
+    #[arg(long, hide = true)]
+    pub neofs_snap_addresses: Vec<String>,
+
+    /// Internal worker count for `neofs-snap-sync`.
+    #[arg(long, hide = true, default_value_t = 8)]
+    pub neofs_snap_workers: usize,
+
+    /// Internal RPC endpoint populated by `neo-node mcp --rpc`.
+    #[arg(long, hide = true)]
+    pub mcp_rpc: Option<String>,
+}
+
+impl NodeCli {
+    /// Maps optional [`NodeCommand`] subcommands onto the flat CLI fields so
+    /// subcommands and legacy top-level flags share one exact execution path.
+    pub(crate) fn normalize_subcommand(&mut self) {
+        let Some(command) = self.command.take() else {
+            return;
+        };
+        match command {
+            NodeCommand::Run { network } => {
+                if network.is_some() {
+                    self.network = network;
+                }
+            }
+            NodeCommand::Init { role, output } => {
+                self.init_config = Some(role);
+                self.init_output = output;
+            }
+            NodeCommand::Doctor => self.doctor = true,
+            NodeCommand::DecodeId { id } => self.decode_id = Some(id),
+            NodeCommand::ExportAcc { output, range } => {
+                self.export_acc = Some(output);
+                self.export_range = Some(range);
+            }
+            NodeCommand::DumpStorage {
+                output,
+                format,
+                contract,
+            } => {
+                self.dump_storage = Some(output);
+                self.dump_format = format;
+                self.dump_contract = contract;
+            }
+            NodeCommand::MigrateEngine { from, to } => {
+                self.migrate_engine_from = Some(from);
+                self.migrate_engine_to = Some(to);
+            }
+            NodeCommand::Dev {
+                rpc_port,
+                bind,
+                network,
+            } => {
+                self.dev_rpc_port = Some(rpc_port);
+                self.dev_bind = bind;
+                self.dev_network = network;
+            }
+            NodeCommand::Fork {
+                rpc,
+                block,
+                rpc_port,
+                bind,
+                network,
+            } => {
+                self.fork_rpc = Some(rpc);
+                self.fork_block = block;
+                self.dev_rpc_port = Some(rpc_port);
+                self.dev_bind = bind;
+                self.dev_network = network;
+            }
+            NodeCommand::Tui {
+                rpc,
+                interval_ms,
+                once,
+            }
+            | NodeCommand::Attach {
+                rpc,
+                interval_ms,
+                once,
+            } => {
+                self.tui_rpc = Some(rpc);
+                self.tui_interval_ms = interval_ms;
+                self.tui_once = once;
+            }
+            NodeCommand::Mcp { rpc } => {
+                self.mcp_rpc = Some(rpc);
+            }
+            NodeCommand::Db { action } => match action {
+                DbCommand::ExportAcc { output, range } => {
+                    self.export_acc = Some(output);
+                    self.export_range = Some(range);
+                }
+                DbCommand::DumpStorage {
+                    output,
+                    format,
+                    contract,
+                } => {
+                    self.dump_storage = Some(output);
+                    self.dump_format = format;
+                    self.dump_contract = contract;
+                }
+                DbCommand::MigrateEngine { from, to } => {
+                    self.migrate_engine_from = Some(from);
+                    self.migrate_engine_to = Some(to);
+                }
+                DbCommand::RebuildMpt {
+                    storage,
+                    backend,
+                    height,
+                    full_state,
+                } => {
+                    self.rebuild_mpt = true;
+                    self.storage = Some(storage);
+                    self.backend = Some(backend);
+                    self.rebuild_mpt_height = height;
+                    self.rebuild_mpt_full_state = full_state;
+                }
+                DbCommand::PruneHistory {
+                    storage,
+                    keep_from_height,
+                } => {
+                    self.storage = Some(storage);
+                    self.backend = Some("mdbx".to_string());
+                    self.prune_history_keep_from = Some(keep_from_height);
+                }
+            },
+            NodeCommand::Snapshot { action } => match action {
+                SnapshotCommand::Export {
+                    storage,
+                    out,
+                    network_magic,
+                    root_index,
+                    root,
+                    chunk_size,
+                } => {
+                    self.storage = Some(storage);
+                    self.snapshot_export_dir = Some(out);
+                    self.snapshot_network_magic = network_magic;
+                    self.snapshot_root_index = Some(root_index);
+                    self.snapshot_root_hash = Some(root);
+                    self.snap_sync_chunk_size = chunk_size;
+                }
+                SnapshotCommand::Import {
+                    input,
+                    storage,
+                    backend,
+                    network_magic,
+                    root_index,
+                    root,
+                } => {
+                    self.snapshot_import_dir = Some(input);
+                    self.storage = Some(storage);
+                    self.backend = Some(backend);
+                    self.snapshot_network_magic = network_magic;
+                    self.snapshot_root_index = Some(root_index);
+                    self.snapshot_root_hash = Some(root);
+                }
+                SnapshotCommand::SnapSync {
+                    peer,
+                    root,
+                    storage,
+                    backend,
+                    chunk_size,
+                } => {
+                    self.snap_sync_peer = Some(peer);
+                    self.snap_sync_root = Some(root);
+                    self.storage = Some(storage);
+                    self.backend = Some(backend);
+                    self.snap_sync_chunk_size = chunk_size;
+                }
+                SnapshotCommand::NeofsSync {
+                    container,
+                    address,
+                    storage,
+                    backend,
+                    network_magic,
+                    root_index,
+                    root,
+                    workers,
+                } => {
+                    self.neofs_snap_container = Some(container);
+                    self.neofs_snap_addresses = address;
+                    self.storage = Some(storage);
+                    self.backend = Some(backend);
+                    self.snapshot_network_magic = network_magic;
+                    self.snapshot_root_index = Some(root_index);
+                    self.snapshot_root_hash = Some(root);
+                    self.neofs_snap_workers = workers;
+                }
+            },
+            NodeCommand::VerifyAudit { path } => {
+                self.verify_audit = Some(path);
+            }
+            NodeCommand::Wallet { action } => match action {
+                WalletCommand::Info {
+                    path,
+                    password_file,
+                } => {
+                    self.wallet_info_path = Some(path);
+                    if password_file.is_some() {
+                        self.wallet_password_file = password_file;
+                    }
+                }
+            },
+            NodeCommand::RebuildMpt {
+                storage,
+                backend,
+                height,
+                full_state,
+            } => {
+                self.rebuild_mpt = true;
+                self.storage = Some(storage);
+                self.backend = Some(backend);
+                self.rebuild_mpt_height = height;
+                self.rebuild_mpt_full_state = full_state;
+            }
+            NodeCommand::SnapSync {
+                peer,
+                root,
+                storage,
+                backend,
+                chunk_size,
+            } => {
+                self.snap_sync_peer = Some(peer);
+                self.snap_sync_root = Some(root);
+                self.storage = Some(storage);
+                self.backend = Some(backend);
+                self.snap_sync_chunk_size = chunk_size;
+            }
+            NodeCommand::PruneHistory {
+                storage,
+                keep_from_height,
+            } => {
+                self.storage = Some(storage);
+                self.backend = Some("mdbx".to_string());
+                self.prune_history_keep_from = Some(keep_from_height);
+            }
+            NodeCommand::SnapshotExport {
+                storage,
+                out,
+                network_magic,
+                root_index,
+                root,
+                chunk_size,
+            } => {
+                self.storage = Some(storage);
+                self.snapshot_export_dir = Some(out);
+                self.snapshot_network_magic = network_magic;
+                self.snapshot_root_index = Some(root_index);
+                self.snapshot_root_hash = Some(root);
+                self.snap_sync_chunk_size = chunk_size;
+            }
+            NodeCommand::SnapshotImport {
+                input,
+                storage,
+                backend,
+                network_magic,
+                root_index,
+                root,
+            } => {
+                self.snapshot_import_dir = Some(input);
+                self.storage = Some(storage);
+                self.backend = Some(backend);
+                self.snapshot_network_magic = network_magic;
+                self.snapshot_root_index = Some(root_index);
+                self.snapshot_root_hash = Some(root);
+            }
+            NodeCommand::NeofsSnapSync {
+                container,
+                address,
+                storage,
+                backend,
+                network_magic,
+                root_index,
+                root,
+                workers,
+            } => {
+                self.neofs_snap_container = Some(container);
+                self.neofs_snap_addresses = address;
+                self.storage = Some(storage);
+                self.backend = Some(backend);
+                self.snapshot_network_magic = network_magic;
+                self.snapshot_root_index = Some(root_index);
+                self.snapshot_root_hash = Some(root);
+                self.neofs_snap_workers = workers;
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -651,5 +1616,407 @@ mod tests {
             std::env::remove_var(variable);
         }
         empty.unwrap_or_else(|err| panic!("an empty environment value must be ignored: {err}"));
+    }
+
+    #[test]
+    fn subcommands_normalize_into_legacy_cli_fields() {
+        let mut cli = NodeCli::parse_from(["neo-node", "init", "--role", "rpc"]);
+        cli.normalize_subcommand();
+        assert_eq!(cli.init_config.as_deref(), Some("rpc"));
+
+        let mut doc = NodeCli::parse_from(["neo-node", "doctor"]);
+        doc.normalize_subcommand();
+        assert!(doc.doctor);
+
+        let mut dec = NodeCli::parse_from(["neo-node", "decode-id", "0x00"]);
+        dec.normalize_subcommand();
+        assert_eq!(dec.decode_id.as_deref(), Some("0x00"));
+
+        let mut dev = NodeCli::parse_from(["neo-node", "dev", "--rpc-port", "40339"]);
+        dev.normalize_subcommand();
+        assert_eq!(dev.dev_rpc_port, Some(40339));
+        assert_eq!(dev.dev_bind, "127.0.0.1");
+        assert_eq!(dev.dev_network, "testnet");
+
+        let mut fork = NodeCli::parse_from([
+            "neo-node",
+            "fork",
+            "--rpc",
+            "https://mainnet1.neo.coz.io:443",
+            "--block",
+            "5000000",
+        ]);
+        fork.normalize_subcommand();
+        assert_eq!(
+            fork.fork_rpc.as_deref(),
+            Some("https://mainnet1.neo.coz.io:443")
+        );
+        assert_eq!(fork.fork_block, Some(5_000_000));
+        assert_eq!(fork.dev_network, "mainnet");
+
+        let mut audit = NodeCli::parse_from(["neo-node", "verify-audit", "audit.jsonl"]);
+        audit.normalize_subcommand();
+        assert_eq!(audit.verify_audit, Some(PathBuf::from("audit.jsonl")));
+
+        let mut tui = NodeCli::parse_from([
+            "neo-node",
+            "tui",
+            "--rpc",
+            "http://127.0.0.1:20332",
+            "--once",
+        ]);
+        tui.normalize_subcommand();
+        assert_eq!(tui.tui_rpc.as_deref(), Some("http://127.0.0.1:20332"));
+        assert!(tui.tui_once);
+
+        let mut run_net = NodeCli::parse_from(["neo-node", "run", "--network", "mainnet"]);
+        run_net.normalize_subcommand();
+        assert_eq!(run_net.network.as_deref(), Some("mainnet"));
+
+        let mut rebuild = NodeCli::parse_from([
+            "neo-node",
+            "rebuild-mpt",
+            "--storage",
+            "./chain",
+            "--backend",
+            "mdbx",
+            "--height",
+            "42",
+            "--full-state",
+        ]);
+        rebuild.normalize_subcommand();
+        assert!(rebuild.rebuild_mpt);
+        assert_eq!(rebuild.storage, Some(PathBuf::from("./chain")));
+        assert_eq!(rebuild.backend.as_deref(), Some("mdbx"));
+        assert_eq!(rebuild.rebuild_mpt_height, Some(42));
+        assert!(rebuild.rebuild_mpt_full_state);
+
+        let mut snap = NodeCli::parse_from([
+            "neo-node",
+            "snap-sync",
+            "--peer",
+            "127.0.0.1:20339",
+            "--root",
+            "0x1111111111111111111111111111111111111111111111111111111111111111",
+            "--storage",
+            "./snap",
+            "--chunk-size",
+            "1024",
+        ]);
+        snap.normalize_subcommand();
+        assert_eq!(snap.snap_sync_peer.as_deref(), Some("127.0.0.1:20339"));
+        assert_eq!(snap.storage, Some(PathBuf::from("./snap")));
+        assert_eq!(snap.snap_sync_chunk_size, 1024);
+
+        let mut exp = NodeCli::parse_from([
+            "neo-node",
+            "snapshot-export",
+            "--storage",
+            "./archive",
+            "--out",
+            "./bundle",
+            "--root-index",
+            "42",
+            "--root",
+            "0x1111111111111111111111111111111111111111111111111111111111111111",
+            "--chunk-size",
+            "2048",
+        ]);
+        exp.normalize_subcommand();
+        assert_eq!(exp.snapshot_export_dir, Some(PathBuf::from("./bundle")));
+        assert_eq!(exp.snapshot_root_index, Some(42));
+        assert_eq!(exp.snap_sync_chunk_size, 2048);
+
+        let mut imp = NodeCli::parse_from([
+            "neo-node",
+            "snapshot-import",
+            "--input",
+            "./bundle",
+            "--storage",
+            "./fresh",
+            "--network-magic",
+            "894710606",
+            "--root-index",
+            "42",
+            "--root",
+            "0x1111111111111111111111111111111111111111111111111111111111111111",
+        ]);
+        imp.normalize_subcommand();
+        assert_eq!(imp.snapshot_import_dir, Some(PathBuf::from("./bundle")));
+        assert_eq!(imp.snapshot_network_magic, 894_710_606);
+        assert_eq!(imp.snapshot_root_index, Some(42));
+
+        let ks = NodeCli::parse_from([
+            "neo-node",
+            "--state-root-sync",
+            "--execution-mode",
+            "canonical",
+            "--execution-serial",
+        ]);
+        assert!(ks.state_root_sync);
+        assert!(!ks.state_root_async);
+        assert_eq!(ks.execution_mode.as_deref(), Some("canonical"));
+        assert!(ks.execution_serial);
+
+        let mut neofs = NodeCli::parse_from([
+            "neo-node",
+            "neofs-snap-sync",
+            "--container",
+            "C3swfg8MiMJ9bXbeFG6dWJTCoHp9hAEZkHezvbSwK1Cc",
+            "--address",
+            "grpc://node1.frostfs.info:8080",
+            "--storage",
+            "./neofs-snap",
+            "--root-index",
+            "100",
+            "--root",
+            "0x1111111111111111111111111111111111111111111111111111111111111111",
+            "--workers",
+            "4",
+        ]);
+        neofs.normalize_subcommand();
+        assert_eq!(
+            neofs.neofs_snap_container.as_deref(),
+            Some("C3swfg8MiMJ9bXbeFG6dWJTCoHp9hAEZkHezvbSwK1Cc")
+        );
+        assert_eq!(
+            neofs.neofs_snap_addresses,
+            vec!["grpc://node1.frostfs.info:8080"]
+        );
+        assert_eq!(neofs.neofs_snap_workers, 4);
+
+        let main_cfg = crate::config::NodeConfig::built_in_profile("mainnet").expect("mainnet");
+        assert_eq!(main_cfg.protocol_settings().max_transactions_per_block, 200);
+        assert_eq!(main_cfg.p2p.listen_port, Some(10_333));
+        assert_eq!(main_cfg.rpc.port, Some(10_332));
+        assert!(!main_cfg.p2p.seed_nodes.is_empty());
+        #[cfg(feature = "mdbx")]
+        assert_eq!(main_cfg.storage_backend(), Some("mdbx"));
+        let test_cfg = crate::config::NodeConfig::built_in_profile("testnet").expect("testnet");
+        assert_eq!(
+            test_cfg.protocol_settings().max_transactions_per_block,
+            5_000
+        );
+        assert_eq!(test_cfg.p2p.listen_port, Some(20_333));
+        assert_eq!(test_cfg.rpc.port, Some(20_332));
+        assert!(!test_cfg.p2p.seed_nodes.is_empty());
+        #[cfg(feature = "mdbx")]
+        assert_eq!(test_cfg.storage_backend(), Some("mdbx"));
+        assert!(crate::config::NodeConfig::built_in_profile("unknown").is_err());
+    }
+
+    #[test]
+    fn grouped_attach_db_and_snapshot_subcommands_normalize() {
+        let mut attach = NodeCli::parse_from([
+            "neo-node",
+            "attach",
+            "--rpc",
+            "http://127.0.0.1:20332",
+            "--interval-ms",
+            "500",
+            "--once",
+        ]);
+        attach.normalize_subcommand();
+        assert_eq!(attach.tui_rpc.as_deref(), Some("http://127.0.0.1:20332"));
+        assert_eq!(attach.tui_interval_ms, 500);
+        assert!(attach.tui_once);
+
+        let mut db_export = NodeCli::parse_from([
+            "neo-node",
+            "db",
+            "export-acc",
+            "--output",
+            "chain.acc",
+            "--range",
+            "0..=100",
+        ]);
+        db_export.normalize_subcommand();
+        assert_eq!(db_export.export_acc, Some(PathBuf::from("chain.acc")));
+        assert_eq!(db_export.export_range.as_deref(), Some("0..=100"));
+
+        let mut db_dump = NodeCli::parse_from([
+            "neo-node",
+            "db",
+            "dump-storage",
+            "--output",
+            "dump.csv",
+            "--format",
+            "csv",
+            "--contract",
+            "-6",
+        ]);
+        db_dump.normalize_subcommand();
+        assert_eq!(db_dump.dump_storage, Some(PathBuf::from("dump.csv")));
+        assert_eq!(db_dump.dump_format, "csv");
+        assert_eq!(db_dump.dump_contract, Some(-6));
+
+        let mut db_migrate = NodeCli::parse_from([
+            "neo-node",
+            "db",
+            "migrate-engine",
+            "--from",
+            "./rocks",
+            "--to",
+            "./mdbx",
+        ]);
+        db_migrate.normalize_subcommand();
+        assert_eq!(
+            db_migrate.migrate_engine_from,
+            Some(PathBuf::from("./rocks"))
+        );
+        assert_eq!(db_migrate.migrate_engine_to, Some(PathBuf::from("./mdbx")));
+
+        let mut db_rebuild = NodeCli::parse_from([
+            "neo-node",
+            "db",
+            "rebuild-mpt",
+            "--storage",
+            "./chain",
+            "--height",
+            "77",
+            "--full-state",
+        ]);
+        db_rebuild.normalize_subcommand();
+        assert!(db_rebuild.rebuild_mpt);
+        assert_eq!(db_rebuild.storage, Some(PathBuf::from("./chain")));
+        assert_eq!(db_rebuild.backend.as_deref(), Some("mdbx"));
+        assert_eq!(db_rebuild.rebuild_mpt_height, Some(77));
+        assert!(db_rebuild.rebuild_mpt_full_state);
+
+        let mut db_prune = NodeCli::parse_from([
+            "neo-node",
+            "db",
+            "prune-history",
+            "--storage",
+            "./chain",
+            "--keep-from-height",
+            "1000",
+        ]);
+        db_prune.normalize_subcommand();
+        assert_eq!(db_prune.storage, Some(PathBuf::from("./chain")));
+        assert_eq!(db_prune.backend.as_deref(), Some("mdbx"));
+        assert_eq!(db_prune.prune_history_keep_from, Some(1000));
+
+        let mut snap_export = NodeCli::parse_from([
+            "neo-node",
+            "snapshot",
+            "export",
+            "--storage",
+            "./archive",
+            "--out",
+            "./bundle",
+            "--root-index",
+            "42",
+            "--root",
+            "0x1111111111111111111111111111111111111111111111111111111111111111",
+            "--chunk-size",
+            "2048",
+        ]);
+        snap_export.normalize_subcommand();
+        assert_eq!(
+            snap_export.snapshot_export_dir,
+            Some(PathBuf::from("./bundle"))
+        );
+        assert_eq!(snap_export.snapshot_root_index, Some(42));
+        assert_eq!(snap_export.snap_sync_chunk_size, 2048);
+
+        let mut snap_import = NodeCli::parse_from([
+            "neo-node",
+            "snapshot",
+            "import",
+            "--input",
+            "./bundle",
+            "--storage",
+            "./fresh",
+            "--network-magic",
+            "894710606",
+            "--root-index",
+            "42",
+            "--root",
+            "0x1111111111111111111111111111111111111111111111111111111111111111",
+        ]);
+        snap_import.normalize_subcommand();
+        assert_eq!(
+            snap_import.snapshot_import_dir,
+            Some(PathBuf::from("./bundle"))
+        );
+        assert_eq!(snap_import.snapshot_network_magic, 894_710_606);
+        assert_eq!(snap_import.snapshot_root_index, Some(42));
+
+        let mut snap_sync = NodeCli::parse_from([
+            "neo-node",
+            "snapshot",
+            "snap-sync",
+            "--peer",
+            "127.0.0.1:20339",
+            "--root",
+            "0x1111111111111111111111111111111111111111111111111111111111111111",
+            "--storage",
+            "./snap",
+            "--chunk-size",
+            "1024",
+        ]);
+        snap_sync.normalize_subcommand();
+        assert_eq!(snap_sync.snap_sync_peer.as_deref(), Some("127.0.0.1:20339"));
+        assert_eq!(snap_sync.snap_sync_chunk_size, 1024);
+
+        let mut snap_neofs = NodeCli::parse_from([
+            "neo-node",
+            "snapshot",
+            "neofs-sync",
+            "--container",
+            "C3swfg8MiMJ9bXbeFG6dWJTCoHp9hAEZkHezvbSwK1Cc",
+            "--address",
+            "grpc://node1.frostfs.info:8080",
+            "--storage",
+            "./neofs-snap",
+            "--root-index",
+            "100",
+            "--root",
+            "0x1111111111111111111111111111111111111111111111111111111111111111",
+            "--workers",
+            "4",
+        ]);
+        snap_neofs.normalize_subcommand();
+        assert_eq!(
+            snap_neofs.neofs_snap_container.as_deref(),
+            Some("C3swfg8MiMJ9bXbeFG6dWJTCoHp9hAEZkHezvbSwK1Cc")
+        );
+        assert_eq!(snap_neofs.neofs_snap_workers, 4);
+
+        let mut wallet_info = NodeCli::parse_from([
+            "neo-node",
+            "wallet",
+            "info",
+            "--path",
+            "./node.db3",
+            "--password-file",
+            "./pw.txt",
+        ]);
+        wallet_info.normalize_subcommand();
+        assert_eq!(
+            wallet_info.wallet_info_path,
+            Some(PathBuf::from("./node.db3"))
+        );
+        assert_eq!(
+            wallet_info.wallet_password_file,
+            Some(PathBuf::from("./pw.txt"))
+        );
+    }
+
+    #[test]
+    fn parses_repeatable_exex_wasm_plugin_flags() {
+        let cli = NodeCli::parse_from([
+            "neo-node",
+            "--exex-wasm-plugin",
+            "a.wasm",
+            "--exex-wasm-plugin",
+            "b.wat",
+            "run",
+        ]);
+        assert_eq!(
+            cli.exex_wasm_plugins,
+            vec![PathBuf::from("a.wasm"), PathBuf::from("b.wat")]
+        );
     }
 }

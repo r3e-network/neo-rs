@@ -21,8 +21,8 @@
 //! 4. repeats until the archive has no object above the local tip, then
 //!    continues into normal P2P start for the tail sync.
 //!
-//! Like the NGD package fast sync, this requires the rocksdb backend and a
-//! storage path. Archive containers are public, so the (mandatory) NeoFS
+//! Like the NGD package fast sync, this requires a persistent backend (`mdbx` / `hybrid`).
+//! mdbx, or hybrid) and a storage path. Archive containers are public, so the (mandatory) NeoFS
 //! request signatures are produced with a fresh ephemeral key: the signer
 //! identity is unconstrained for public containers and nothing secret is
 //! persisted. The network code requires the `neofs-sync` build feature.
@@ -34,11 +34,25 @@ use std::time::Instant;
 use anyhow::{Context, Result, anyhow, bail};
 use futures::StreamExt;
 use futures::stream;
-use neo_codec::{MemoryReader, Serializable};
-use neo_fs::grpc::{NeoFsClient, NeoFsObject, SearchResultItem, get_from_pool, number_ge_filter};
-use neo_fs::{ContainerId, NeoFsError, NeoFsSigner, ObjectAddress, Pool};
+#[cfg(any(test, feature = "full", feature = "mdbx"))]
+use neo_primitives::UInt256;
+use neo_primitives::codec::{MemoryReader, Serializable};
 use neo_protocol::payloads::block::Block;
+#[cfg(any(feature = "full", feature = "mdbx"))]
+use neo_storage::persistence::Store;
 use neo_system::NeoSystem;
+#[cfg(any(feature = "full", feature = "mdbx"))]
+use neo_system::state_service::oracle::neofs_client::grpc::string_eq_filter;
+use neo_system::state_service::oracle::neofs_client::grpc::{
+    NeoFsClient, NeoFsObject, SearchResultItem, get_from_pool, number_ge_filter,
+};
+use neo_system::state_service::oracle::neofs_client::{
+    ContainerId, NeoFsError, NeoFsSigner, ObjectAddress, Pool,
+};
+#[cfg(any(test, feature = "full", feature = "mdbx"))]
+use neo_system::state_service::snapshot_manifest::StateSnapshotManifest;
+#[cfg(any(feature = "full", feature = "mdbx"))]
+use neo_system::state_service::snapshot_manifest::verify_and_apply_manifest_chunk;
 use tracing::{info, warn};
 
 use crate::config::NeoFsSyncSection;
@@ -155,8 +169,10 @@ pub(crate) async fn run_neofs_block_sync(
             }
         })
         .await?;
-        let targets: Vec<(u32, neo_fs::ObjectId)> =
-            index_objects(page, start_height, settings.stop_at);
+        let targets: Vec<(
+            u32,
+            neo_system::state_service::oracle::neofs_client::ObjectId,
+        )> = index_objects(page, start_height, settings.stop_at);
         if targets.is_empty() {
             // The archive has nothing above the local tip: bootstrap done.
             break;
@@ -221,8 +237,14 @@ fn index_objects(
     page: Vec<SearchResultItem>,
     start_height: u32,
     stop_at: u32,
-) -> Vec<(u32, neo_fs::ObjectId)> {
-    let mut targets: Vec<(u32, neo_fs::ObjectId)> = page
+) -> Vec<(
+    u32,
+    neo_system::state_service::oracle::neofs_client::ObjectId,
+)> {
+    let mut targets: Vec<(
+        u32,
+        neo_system::state_service::oracle::neofs_client::ObjectId,
+    )> = page
         .into_iter()
         .filter_map(|item| {
             let index: u32 = item.attributes.first()?.parse().ok()?;
@@ -325,6 +347,251 @@ where
         "neofs sync: {what} failed after {REQUEST_ATTEMPTS} attempts: {}",
         last_error.expect("recorded on every failed attempt")
     );
+}
+
+/// Object attribute carrying the decimal `root_index` for a snapshot manifest object.
+#[cfg(any(test, feature = "full", feature = "mdbx"))]
+pub(crate) const SNAPSHOT_MANIFEST_ATTR: &str = "SnapshotManifest";
+/// Object attribute carrying the decimal `chunk_index` for a snapshot chunk object.
+#[cfg(any(test, feature = "full", feature = "mdbx"))]
+pub(crate) const SNAPSHOT_CHUNK_ATTR: &str = "SnapshotChunk";
+/// Object attribute identifying the snapshot manifest filename.
+#[cfg(any(test, feature = "full", feature = "mdbx"))]
+pub(crate) const SNAPSHOT_MANIFEST_FILENAME: &str = "manifest.json";
+/// Hard cap on downloaded `manifest.json` payload size from NeoFS (16 MiB).
+#[cfg(any(test, feature = "full", feature = "mdbx"))]
+const MAX_SNAPSHOT_MANIFEST_BYTES: usize = 16 * 1024 * 1024;
+
+/// Decodes and validates a [`StateSnapshotManifest`] downloaded from NeoFS against
+/// `(expected_network, trusted_root_index, trusted_root_hash)`.
+#[cfg(any(test, feature = "full", feature = "mdbx"))]
+pub(crate) fn decode_and_validate_manifest_object(
+    object: &NeoFsObject,
+    expected_network: u32,
+    trusted_root_index: u32,
+    trusted_root_hash: UInt256,
+) -> Result<StateSnapshotManifest> {
+    if object.payload.len() > MAX_SNAPSHOT_MANIFEST_BYTES {
+        bail!(
+            "neofs snap-sync: manifest payload exceeds {MAX_SNAPSHOT_MANIFEST_BYTES} bytes (got {})",
+            object.payload.len()
+        );
+    }
+    let manifest: StateSnapshotManifest = serde_json::from_slice(&object.payload)
+        .context("neofs snap-sync: manifest object is not valid JSON")?;
+    manifest
+        .validate(expected_network, trusted_root_index, trusted_root_hash)
+        .map_err(|e| anyhow!(e.to_string()))?;
+    Ok(manifest)
+}
+
+/// Filters and orders NeoFS search rows for `SnapshotChunk` objects belonging to
+/// `[0, expected_chunk_count)`, rejecting duplicates and missing indices.
+#[cfg(any(test, feature = "full", feature = "mdbx"))]
+pub(crate) fn index_snapshot_chunk_objects(
+    page: Vec<SearchResultItem>,
+    expected_chunk_count: usize,
+) -> Result<
+    Vec<(
+        u32,
+        neo_system::state_service::oracle::neofs_client::ObjectId,
+    )>,
+> {
+    let mut by_index = std::collections::BTreeMap::new();
+    for item in page {
+        let Some(raw_idx) = item.attributes.first() else {
+            continue;
+        };
+        let Ok(idx) = raw_idx.parse::<u32>() else {
+            continue;
+        };
+        if (idx as usize) >= expected_chunk_count {
+            continue;
+        }
+        if by_index.insert(idx, item.id).is_some() {
+            bail!("neofs snap-sync: duplicate chunk object indexed for chunk {idx}");
+        }
+    }
+    let mut ordered = Vec::with_capacity(expected_chunk_count);
+    for idx in 0..expected_chunk_count {
+        let key = u32::try_from(idx).context("neofs snap-sync: chunk index overflow")?;
+        let Some(object_id) = by_index.remove(&key) else {
+            bail!("neofs snap-sync: container missing snapshot chunk {key}");
+        };
+        ordered.push((key, object_id));
+    }
+    Ok(ordered)
+}
+
+/// Downloads a zero-trust state snapshot bundle from a NeoFS container anchored
+/// to a committee-signed `(trusted_root_index, trusted_root_hash)` and commits
+/// every verified range chunk into `store` (zero P2P protocol modifications).
+#[cfg(any(feature = "full", feature = "mdbx"))]
+pub(crate) async fn run_neofs_state_snapshot_sync(
+    store: &Arc<dyn Store>,
+    settings: &NeoFsSyncSection,
+    network: u32,
+    trusted_root_index: u32,
+    trusted_root_hash: UInt256,
+) -> Result<(u64, usize, UInt256)> {
+    let container = validate_config(settings)?;
+    let pool = Pool::new(settings.addresses.clone())
+        .context("neofs snap-sync: failed to build the storage node pool")?;
+    let signer = NeoFsSigner::new(&neo_primitives::random::random_array::<32>())
+        .context("neofs snap-sync: failed to derive the ephemeral request signer")?;
+
+    let definition = pool_attempt(&pool, "container get", |client| {
+        let signer = &signer;
+        let container = &container;
+        async move {
+            let mut client = client;
+            client.container_get(signer, container).await
+        }
+    })
+    .await?;
+    match definition.attribute(MAGIC_ATTRIBUTE) {
+        Some(value) if value == network.to_string() => {}
+        Some(value) => {
+            bail!("neofs snap-sync: container magic mismatch: expected {network}, got {value}")
+        }
+        None => {
+            bail!("neofs snap-sync: container does not carry the '{MAGIC_ATTRIBUTE}' attribute")
+        }
+    }
+
+    let manifest_filters = vec![
+        string_eq_filter(SNAPSHOT_MANIFEST_ATTR, &trusted_root_index.to_string()),
+        string_eq_filter("FileName", SNAPSHOT_MANIFEST_FILENAME),
+    ];
+    let (manifest_rows, _) = pool_attempt(&pool, "manifest search", |client| {
+        let signer = &signer;
+        let container = &container;
+        let filters = &manifest_filters;
+        async move {
+            let mut client = client;
+            client
+                .search_page(signer, container, filters.clone(), vec![], 16, "")
+                .await
+        }
+    })
+    .await?;
+    let manifest_id = manifest_rows
+        .into_iter()
+        .next()
+        .context("neofs snap-sync: no manifest object found for requested root index")?
+        .id;
+    let manifest_obj = get_from_pool(
+        &pool,
+        &signer,
+        &ObjectAddress {
+            container,
+            object: manifest_id,
+        },
+    )
+    .await
+    .context("neofs snap-sync: failed to download manifest object")?;
+    let manifest = Arc::new(decode_and_validate_manifest_object(
+        &manifest_obj,
+        network,
+        trusted_root_index,
+        trusted_root_hash,
+    )?);
+
+    let chunk_count = manifest.chunks.len();
+    let chunk_filters = vec![
+        string_eq_filter(SNAPSHOT_MANIFEST_ATTR, &trusted_root_index.to_string()),
+        number_ge_filter(SNAPSHOT_CHUNK_ATTR, "0"),
+    ];
+    let chunk_attrs = vec![SNAPSHOT_CHUNK_ATTR.to_string()];
+    let mut all_rows = Vec::with_capacity(chunk_count);
+    let mut cursor = String::new();
+    let page_size = settings.search_page_size.max(1);
+    loop {
+        let (page, next_cursor) = pool_attempt(&pool, "chunk search", |client| {
+            let signer = &signer;
+            let container = &container;
+            let filters = &chunk_filters;
+            let attrs = &chunk_attrs;
+            let cur = cursor.clone();
+            async move {
+                let mut client = client;
+                client
+                    .search_page(
+                        signer,
+                        container,
+                        filters.clone(),
+                        attrs.clone(),
+                        page_size,
+                        &cur,
+                    )
+                    .await
+            }
+        })
+        .await?;
+        let page_empty = page.is_empty();
+        all_rows.extend(page);
+        if page_empty
+            || next_cursor.is_empty()
+            || next_cursor == cursor
+            || all_rows.len() > chunk_count.saturating_mul(2)
+        {
+            break;
+        }
+        cursor = next_cursor;
+    }
+    let targets = index_snapshot_chunk_objects(all_rows, chunk_count)?;
+    let workers = settings.workers.clamp(1, 64);
+    let mut fetched = stream::iter(targets.into_iter().map(|(idx, object)| {
+        let address = ObjectAddress { container, object };
+        let pool = &pool;
+        let signer = &signer;
+        async move { (idx, get_from_pool(pool, signer, &address).await) }
+    }))
+    .buffered(workers);
+
+    let mut applied_entries: u64 = 0;
+    while let Some((idx, res)) = fetched.next().await {
+        let obj = res
+            .with_context(|| format!("neofs snap-sync: failed to download snapshot chunk {idx}"))?;
+        let store_for_apply = Arc::clone(store);
+        let manifest_for_apply = Arc::clone(&manifest);
+        let is_last = idx as usize + 1 == chunk_count;
+        let applied = tokio::task::spawn_blocking(move || -> Result<u64> {
+            let next = verify_and_apply_manifest_chunk(
+                &store_for_apply,
+                &manifest_for_apply,
+                idx,
+                &obj.payload,
+            )
+            .map_err(|e| anyhow!(e.to_string()))
+            .with_context(|| format!("neofs snap-sync: chunk {idx} failed verification"))?;
+            if is_last != next.is_none() {
+                bail!("neofs snap-sync: chunk {idx} tail indicator disagrees with manifest");
+            }
+            Ok(u64::from(
+                manifest_for_apply.chunks[idx as usize].entry_count,
+            ))
+        })
+        .await
+        .context("neofs snap-sync: chunk apply task panicked")??;
+        applied_entries += applied;
+    }
+
+    store
+        .try_flush_durable()
+        .map_err(|e| anyhow!(e.to_string()))
+        .context("neofs snap-sync: failed to flush store durably")?;
+    let digest = manifest.digest();
+    info!(
+        target: "neo::neofs_sync",
+        root_index = trusted_root_index,
+        root_hash = %trusted_root_hash,
+        entries = applied_entries,
+        chunks = chunk_count,
+        manifest_digest = %digest,
+        "neofs snap-sync: state snapshot import complete"
+    );
+    Ok((applied_entries, chunk_count, digest))
 }
 
 #[cfg(test)]

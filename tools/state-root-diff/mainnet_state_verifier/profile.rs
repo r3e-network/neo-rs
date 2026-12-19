@@ -227,8 +227,8 @@ pub(super) struct MptNodeCacheProfile {
     warm_root_estimated_bytes: usize,
 }
 
-impl From<neo_state_service::StateRootNodeCacheStats> for MptNodeCacheProfile {
-    fn from(stats: neo_state_service::StateRootNodeCacheStats) -> Self {
+impl From<neo_system::state_service::StateRootNodeCacheStats> for MptNodeCacheProfile {
+    fn from(stats: neo_system::state_service::StateRootNodeCacheStats) -> Self {
         Self {
             enabled: stats.enabled,
             capacity: stats.capacity,

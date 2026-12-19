@@ -58,7 +58,7 @@ fn workspace_members() -> Vec<String> {
             members.push(member.replace('\\', "/"));
         }
     }
-    assert!(members.len() >= 25, "parsed {} members", members.len());
+    assert!(members.len() >= 12, "parsed {} members", members.len());
     members
 }
 
@@ -93,29 +93,6 @@ fn builder_stage(dockerfile: &str) -> Vec<&str> {
         .skip(start)
         .take(end + 1 - start)
         .collect()
-}
-
-/// Every leaf of a TOML document as `table.key = value` entries.
-fn flatten_toml(
-    value: &toml::Value,
-    prefix: &str,
-    out: &mut std::collections::BTreeMap<String, String>,
-) {
-    match value {
-        toml::Value::Table(table) => {
-            for (key, child) in table {
-                let path = if prefix.is_empty() {
-                    key.clone()
-                } else {
-                    format!("{prefix}.{key}")
-                };
-                flatten_toml(child, &path, out);
-            }
-        }
-        leaf => {
-            out.insert(prefix.to_string(), leaf.to_string());
-        }
-    }
 }
 
 mod part_1;

@@ -2,10 +2,10 @@
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
-use neo_codec::{MemoryReader, Serializable};
+use neo_execution::application_engine::Nep17Parser;
 use neo_primitives::UInt160;
+use neo_primitives::codec::{MemoryReader, Serializable};
 use neo_protocol::payloads::Block;
-use neo_smart_contract::application_engine::Nep17Parser;
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;

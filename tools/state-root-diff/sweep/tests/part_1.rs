@@ -5,8 +5,8 @@ use super::*;
 use crate::{Args, EXIT_OK, EXIT_USAGE, EXIT_VERIFICATION_FAILED, OpenMode, run, run_cli};
 use clap::Parser;
 use neo_primitives::UInt256;
-use neo_state_service::StateRoot;
-use neo_state_service::record_schema;
+use neo_system::state_service::StateRoot;
+use neo_system::state_service::record_schema;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -47,7 +47,7 @@ fn exact_match_range_passes() {
         json["db"]["open_api"]
             .as_str()
             .expect("open api string")
-            .contains("open_for_read_only")
+            .contains("read_only")
     );
     assert_eq!(json["local_cursor"]["local_root_index"], 4);
     assert_eq!(json["local_cursor"]["key_hex"], "00000080f2");

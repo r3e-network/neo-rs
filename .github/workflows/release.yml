@@ -51,9 +51,9 @@ jobs:
         push: true
         tags: ${{ steps.prep.outputs.tags }}
         platforms: linux/amd64
-        # The image is a cold fat-LTO build of the whole workspace plus the
-        # RocksDB C++ toolchain. Without layer caching it overran the previous
-        # 15-minute budget and the release silently never published.
+        # The image is a cold fat-LTO build of the whole workspace. Without
+        # layer caching it overran the previous 15-minute budget and the
+        # release silently never published.
         cache-from: type=gha,scope=neo-rs-release
         cache-to: type=gha,mode=max,scope=neo-rs-release
         # SLSA build provenance and an SBOM are attached to the image as

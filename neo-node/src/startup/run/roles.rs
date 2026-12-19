@@ -1,5 +1,6 @@
 //! Signer backend setup, service role wiring, and graceful node shutdown orchestration.
 
+use super::super::anchor_store::persist_anchors_from_system;
 use super::super::ban_list_store::persist_ban_list;
 use super::super::mempool_store::persist_mempool;
 #[cfg(feature = "tee")]
@@ -20,13 +21,13 @@ use crate::signing_provider::{
 use crate::wallet_provider::NodeWalletProvider;
 use anyhow::{Context, Result};
 use neo_protocol::ProtocolSettings;
-use neo_rpc::application_logs::ApplicationLogsService;
-use neo_rpc::server::{RpcServer, RpcSignerRuntime};
-use neo_rpc::tokens_tracker::TokensTrackerService;
-use neo_state_service::StateServiceSettings;
+use neo_rpc_server::application_logs::ApplicationLogsService;
+use neo_rpc_server::tokens_tracker::TokensTrackerService;
+use neo_rpc_server::{RpcServer, RpcSignerRuntime};
 use neo_system::NeoSystem;
 use neo_system::i_event_handlers::{CommittingHandler, WalletChangedHandler};
 use neo_system::oracle_service::OracleService;
+use neo_system::state_service::StateServiceSettings;
 use neo_wallets::WalletProvider;
 use neo_wallets::signing::SecurityLevel;
 use parking_lot::RwLock as ParkingRwLock;
@@ -281,6 +282,8 @@ pub(super) async fn wait_and_shutdown(ctx: ShutdownContext<'_>) -> Result<()> {
         wait_for_shutdown_signal().await;
     }
 
+    super::super::signal::notify_systemd("STOPPING=1");
+
     if !ctx
         .background_tasks
         .shutdown(DEFAULT_BACKGROUND_TASK_SHUTDOWN)
@@ -313,6 +316,7 @@ pub(super) async fn wait_and_shutdown(ctx: ShutdownContext<'_>) -> Result<()> {
     // While the system still owns the pool and nothing can add to it.
     persist_mempool(ctx.node_config, &ctx.system);
     persist_ban_list(ctx.node_config, &ctx.system);
+    persist_anchors_from_system(ctx.node_config, &ctx.system).await;
 
     #[cfg(feature = "tee")]
     if let Some(runtime) = ctx.tee_runtime {
@@ -328,6 +332,9 @@ pub(super) async fn wait_and_shutdown(ctx: ShutdownContext<'_>) -> Result<()> {
 
     let store = ctx.system.store();
     let state_store = ctx.system.state_store().ok().flatten();
+    let system_for_tip = Arc::clone(&ctx.system);
+    // `NeoSystem::shutdown` drains the async Stage-B MPT pipeline after all
+    // actors have stopped, eliminating the race where a block commits mid-drain.
     let shutdown_result =
         tokio::time::timeout(std::time::Duration::from_secs(60), ctx.system.shutdown()).await;
 
@@ -340,6 +347,25 @@ pub(super) async fn wait_and_shutdown(ctx: ShutdownContext<'_>) -> Result<()> {
     // high-throughput batch profile.
     if let Some(state_store) = state_store {
         state_store.flush();
+        let final_ledger_tip = system_for_tip.current_block_index();
+        match state_store.local_root_index_opt() {
+            Some(local_root_index) if local_root_index >= final_ledger_tip => {
+                info!(
+                    target: "neo",
+                    local_root_index,
+                    ledger_tip = final_ledger_tip,
+                    "state root watermark check complete"
+                );
+            }
+            local_root_index => {
+                warn!(
+                    target: "neo",
+                    ?local_root_index,
+                    ledger_tip = final_ledger_tip,
+                    "state root watermark trails ledger tip at shutdown; background pipeline will replay on next boot"
+                );
+            }
+        }
     }
     if let Some(logs) = ctx.application_logs_service {
         logs.flush();

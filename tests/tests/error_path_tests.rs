@@ -10,8 +10,8 @@
 //! - State inconsistency detection
 
 use neo_cryptography::{Crypto, ECCurve, ECPoint};
+use neo_execution::error::CoreError;
 use neo_primitives::{UInt160, UInt256};
-use neo_smart_contract::error::CoreError;
 
 // ============================================================================
 // Error Creation and Classification Tests

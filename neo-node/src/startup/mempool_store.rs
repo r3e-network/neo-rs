@@ -8,9 +8,9 @@
 //! verification work only, which the pool's capacity bounds.
 
 use crate::config::NodeConfig;
-use neo_codec::{BinaryWriter, Serializable};
+use neo_consensus::mempool::MemoryPool;
 use neo_cryptography::Hex;
-use neo_mempool::MemoryPool;
+use neo_primitives::codec::{BinaryWriter, Serializable};
 use neo_protocol::payloads::transaction::Transaction;
 use neo_system::NeoSystem;
 use std::io::Read;

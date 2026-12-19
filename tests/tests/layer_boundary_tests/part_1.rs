@@ -10,12 +10,11 @@ use std::sync::OnceLock;
 
 #[test]
 fn test_layer_0_has_no_neo_dependencies() {
-    for name in ["neo-primitives", "neo-json"] {
-        assert!(
-            workspace_graph().dependencies(name).is_empty(),
-            "Strict foundation {name} has internal dependencies"
-        );
-    }
+    let name = "neo-primitives";
+    assert!(
+        workspace_graph().dependencies(name).is_empty(),
+        "Strict foundation {name} has internal dependencies"
+    );
 }
 
 #[test]
@@ -26,8 +25,8 @@ fn test_storage_only_depends_on_primitives_and_neutral_io() {
         .collect();
     assert_eq!(
         dependencies,
-        BTreeSet::from(["neo-primitives", "neo-codec"]),
-        "neo-storage must keep exactly the reviewed primitive and neutral codec edges"
+        BTreeSet::from(["neo-primitives"]),
+        "neo-storage must keep exactly the reviewed primitive edge"
     );
 }
 
@@ -35,12 +34,12 @@ fn test_storage_only_depends_on_primitives_and_neutral_io() {
 fn test_storage_to_io_is_an_exact_one_way_neutral_edge() {
     let graph = fixture_pair(
         "neo-storage",
-        "neo-codec",
-        fixture_dependency("neo-codec", "neo-codec"),
+        "neo-primitives",
+        fixture_dependency("neo-primitives", "neo-primitives"),
     );
     graph.validate_edges(ALLOWED_EDGES).unwrap();
     for (from, to) in [
-        ("neo-codec", "neo-storage"),
+        ("neo-primitives", "neo-storage"),
         ("neo-storage", "neo-cryptography"),
         ("neo-storage", "neo-vm"),
     ] {
@@ -50,50 +49,38 @@ fn test_storage_to_io_is_an_exact_one_way_neutral_edge() {
 }
 
 #[test]
-fn test_rocksdb_features_are_opt_in_at_the_storage_owner() {
+fn test_rocksdb_is_removed_and_mdbx_is_opt_in_at_the_storage_owner() {
     assert_eq!(
         manifest_assignment("neo-storage/Cargo.toml", "[features]", "default"),
         "[]"
     );
     assert_eq!(
-        manifest_assignment("neo-storage/Cargo.toml", "[features]", "rocksdb"),
-        "[\"dep:rocksdb\"]"
+        manifest_assignment("neo-storage/Cargo.toml", "[features]", "static-file"),
+        "[\"dep:memmap2\"]"
+    );
+    assert_eq!(
+        manifest_assignment("neo-storage/Cargo.toml", "[features]", "mdbx"),
+        "[\"dep:libmdbx\", \"dep:mdbx-sys\", \"static-file\"]"
     );
     assert_eq!(
         manifest_assignment("tests/Cargo.toml", "[features]", "default"),
         "[]"
     );
     assert_eq!(
-        manifest_assignment("neo-storage/Cargo.toml", "[dependencies]", "rocksdb"),
-        "{ workspace = true, optional = true }"
-    );
-    assert_eq!(
         manifest_assignment("neo-node/Cargo.toml", "[features]", "full"),
-        "[\"neo-storage/rocksdb\", \"mdbx\", \"neofs-sync\"]"
-    );
-    assert_eq!(
-        manifest_assignment("neo-validator/Cargo.toml", "[features]", "rocksdb"),
-        "[\"neo-storage/rocksdb\"]"
-    );
-    assert_eq!(
-        manifest_assignment("neo-storage/Cargo.toml", "[dependencies]", "neo-codec"),
-        "{ workspace = true }"
+        "[\"mdbx\", \"neofs-sync\", \"sqlite-wallet\"]"
     );
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let relative = "neo-storage/src/persistence/providers/mod.rs";
     let source = std::fs::read_to_string(root.join(relative)).unwrap();
-    let compact: String = source
-        .lines()
-        .filter(|line| !line.trim_start().starts_with("//"))
-        .flat_map(|line| line.chars().filter(|c| !c.is_whitespace()))
-        .collect();
     assert!(
-        compact.contains("#[cfg(feature=\"rocksdb\")]pubmodrocksdb;"),
-        "{relative}: provider module must be opt-in"
+        !source.contains("rocksdb") && !source.contains("RocksDBStoreProvider"),
+        "{relative}: RocksDB must stay permanently removed"
     );
+    let workspace_toml = std::fs::read_to_string(root.join("Cargo.toml")).unwrap();
     assert!(
-        compact.contains("#[cfg(feature=\"rocksdb\")]pubuserocksdb::RocksDBStoreProvider;"),
-        "{relative}: provider export must be opt-in"
+        !workspace_toml.contains("rocksdb ="),
+        "Cargo.toml: rocksdb dependency must stay removed"
     );
 }
 
@@ -116,57 +103,71 @@ fn test_optional_transports_and_extensions_are_feature_gated() {
         "{ workspace = true, features = [\"rustls-tls\"], optional = true }"
     );
     assert_eq!(
-        manifest_assignment("neo-tee/Cargo.toml", "[features]", "default"),
-        "[\"integration\"]"
+        manifest_assignment("neo-wallets/Cargo.toml", "[features]", "hsm"),
+        "[\"dep:futures\", \"dep:rpassword\"]"
     );
     assert_eq!(
-        manifest_assignment("neo-tee/Cargo.toml", "[features]", "integration"),
-        "[\"dep:neo-wallets\", \"dep:neo-protocol\", \"dep:neo-smart-contract\"]"
+        manifest_assignment("neo-wallets/Cargo.toml", "[features]", "tee"),
+        "[\"dep:sha2\", \"dep:hkdf\", \"dep:aes-gcm\", \"dep:libloading\"]"
     );
-    for dependency in ["neo-wallets", "neo-protocol", "neo-smart-contract"] {
-        assert_eq!(
-            manifest_assignment("neo-tee/Cargo.toml", "[dependencies]", dependency),
-            "{ workspace = true, optional = true }",
-            "neo-tee must not require {dependency} outside the integration feature"
+    for dependency in [
+        "rpassword",
+        "hidapi",
+        "cryptoki",
+        "hkdf",
+        "aes-gcm",
+        "libloading",
+        "sgx-isa",
+        "tonic",
+        "prost",
+    ] {
+        assert!(
+            manifest_assignment("neo-wallets/Cargo.toml", "[dependencies]", dependency)
+                .contains("optional = true"),
+            "neo-wallets must keep {dependency} optional"
         );
     }
     assert_eq!(
-        manifest_assignment("neo-native-contracts/Cargo.toml", "[features]", "default"),
-        "[]"
+        manifest_assignment("neo-execution/Cargo.toml", "[features]", "default"),
+        "[\"ledger\"]"
     );
     assert_eq!(
-        manifest_assignment(
-            "neo-native-contracts/Cargo.toml",
-            "[features]",
-            "experimental"
-        ),
+        manifest_assignment("neo-execution/Cargo.toml", "[features]", "experimental"),
         "[]"
     );
     // F14 neo-node: the RocksDB backend is owned by neo-storage, so the assembly
     // must not resurrect a direct edge on the crate itself.
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let node = std::fs::read_to_string(root.join("neo-node/Cargo.toml")).unwrap();
-    assert!(
-        !node.contains("rocksdb ="),
-        "neo-node/Cargo.toml: RocksDB is reached through neo-storage/rocksdb, not a direct dependency"
-    );
+    let mut section = "";
+    for line in node.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') {
+            section = trimmed;
+            continue;
+        }
+        if section.contains("dependencies") {
+            assert!(
+                !trimmed.starts_with("rocksdb =") && !trimmed.starts_with("rocksdb."),
+                "neo-node/Cargo.toml ({section}): RocksDB is reached through neo-storage/rocksdb, not a direct dependency"
+            );
+        }
+    }
 }
 
 #[test]
-fn test_neo_codec_only_depends_on_primitives() {
-    for dep in workspace_graph().dependencies("neo-codec") {
-        assert_eq!(
-            dep, "neo-primitives",
-            "neo-codec has an unauthorized dependency"
-        );
-    }
+fn test_neo_primitives_has_no_neo_dependencies() {
+    assert!(
+        workspace_graph().dependencies("neo-primitives").is_empty(),
+        "neo-primitives must have no neo-* dependencies"
+    );
 }
 
 #[test]
 fn test_crypto_only_depends_on_layer_0() {
     for dep in workspace_graph().dependencies("neo-cryptography") {
-        assert!(
-            ["neo-primitives", "neo-codec"].contains(&dep),
+        assert_eq!(
+            dep, "neo-primitives",
             "neo-cryptography has an unauthorized dependency: {dep}"
         );
     }
@@ -186,17 +187,17 @@ fn test_no_circular_dependencies() {
 
 #[test]
 fn test_metadata_alias_uses_package_identity_not_dependency_key() {
-    let mut dep = fixture_dependency("neo-codec", "nested/renamed-io-directory");
-    dep["rename"] = serde_json::json!("neo_codec");
+    let mut dep = fixture_dependency("neo-primitives", "nested/renamed-primitives-directory");
+    dep["rename"] = serde_json::json!("neo_prim");
     let mut vm = fixture_package("neo-vm", "execution/runtime");
     vm["dependencies"] = serde_json::json!([dep]);
     let graph = WorkspaceGraph::from_metadata(&fixture_metadata(vec![
         vm,
-        fixture_package("neo-codec", "nested/renamed-io-directory"),
+        fixture_package("neo-primitives", "nested/renamed-primitives-directory"),
     ]))
     .unwrap();
-    assert_eq!(graph.dependencies("neo-vm"), ["neo-codec"]);
-    assert_eq!(graph.edges[0].alias, "neo_codec");
+    assert_eq!(graph.dependencies("neo-vm"), ["neo-primitives"]);
+    assert_eq!(graph.edges[0].alias, "neo_prim");
     graph.validate_edges(ALLOWED_EDGES).unwrap();
     let mut illegal = fixture_dependency("neo-node", "neo-node");
     illegal["rename"] = serde_json::json!("innocent_alias");
@@ -301,7 +302,7 @@ fn test_metadata_nested_members_and_signer_server_are_classified() {
         tool,
         fixture_package("state-root-diff", "tools/state-root-diff"),
         fixture_package("neo-primitives", "primitives"),
-        fixture_package("neo-signer-server", "apps/signer"),
+        fixture_package("neo-node", "apps/node"),
     ]))
     .unwrap();
     assert_eq!(graph.members.len(), 4);
@@ -310,7 +311,7 @@ fn test_metadata_nested_members_and_signer_server_are_classified() {
         MemberKind::Tool
     );
     assert_eq!(
-        graph.members["opaque-package-id:neo-signer-server"].kind,
+        graph.members["opaque-package-id:neo-node"].kind,
         MemberKind::Production(Layer::Assembly)
     );
     assert_eq!(graph.dependencies("validation-diff"), ["neo-primitives"]);

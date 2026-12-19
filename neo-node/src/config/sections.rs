@@ -4,15 +4,15 @@
 
 // Phase 3 S6d2: diagnostics config sank into neo-ai-agent; re-exported here
 // for NodeConfig and the historical crate::config paths.
-pub(crate) use neo_ai_agent::DiagnosticsSection;
+pub(crate) use neo_node::probe::ai_agent::DiagnosticsSection;
 #[cfg(test)]
-pub(crate) use neo_ai_agent::ModelProviderSection;
+pub(crate) use neo_node::probe::ai_agent::ModelProviderSection;
 use neo_primitives::UnhandledExceptionPolicy;
 // Phase 3 S6c: PrivacySection sank into neo-tee::config; re-exported here
 // (used intra-file by NodeConfig and re-exported via `pub use sections::*`) so
 // the historical `crate::config::PrivacySection` path stays valid.
-pub(crate) use neo_tee::config::PrivacySection;
 use neo_wallets::signing::SignerServiceSection;
+pub(crate) use neo_wallets::tee::config::PrivacySection;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
@@ -69,6 +69,9 @@ pub(crate) struct NetworkSection {
 pub(crate) struct P2PSection {
     #[serde(alias = "Port", alias = "port")]
     pub listen_port: Option<u16>,
+    /// Optional bind IP address (IPv4 or IPv6, e.g. `"0.0.0.0"` or `"::"`).
+    #[serde(alias = "BindAddress", alias = "listen_address")]
+    pub listen_address: Option<String>,
     #[serde(alias = "MinDesiredConnections")]
     pub min_desired_connections: Option<usize>,
     #[serde(alias = "MaxConnections")]

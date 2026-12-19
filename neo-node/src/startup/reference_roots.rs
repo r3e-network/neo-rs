@@ -196,8 +196,8 @@ fn fetch_reference_root_batch_with_client(
                             .json(&request)
                             .send()
                             .and_then(reqwest::blocking::Response::error_for_status)
-                            .and_then(reqwest::blocking::Response::json::<Value>)
                             .map_err(|error| error.to_string())
+                            .and_then(read_bounded_json)
                             .and_then(|payload| {
                                 parse_reference_root_batch(payload, start_height, available_count)
                             })
@@ -269,8 +269,8 @@ fn fetch_available_reference_root_count(
         .json(&request)
         .send()
         .and_then(reqwest::blocking::Response::error_for_status)
-        .and_then(reqwest::blocking::Response::json::<Value>)
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| error.to_string())
+        .and_then(read_bounded_json)?;
     parse_available_reference_root_count(payload, start_height, count)
 }
 
@@ -331,10 +331,38 @@ fn parse_reference_root_batch(payload: Value, start_height: u32, count: u32) -> 
     Ok(roots)
 }
 
+/// Maximum response body accepted from reference state-root RPC endpoints (4 MiB).
+const MAX_REFERENCE_RPC_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+
+fn read_bounded_json(response: reqwest::blocking::Response) -> Result<Value, String> {
+    use std::io::Read;
+
+    if let Some(len) = response.content_length()
+        && len > MAX_REFERENCE_RPC_RESPONSE_BYTES as u64
+    {
+        return Err(format!(
+            "reference RPC response content-length {len} exceeds {MAX_REFERENCE_RPC_RESPONSE_BYTES} bytes"
+        ));
+    }
+    let mut raw = Vec::new();
+    response
+        .take(MAX_REFERENCE_RPC_RESPONSE_BYTES as u64 + 1)
+        .read_to_end(&mut raw)
+        .map_err(|error| format!("failed reading reference RPC response: {error}"))?;
+    if raw.len() > MAX_REFERENCE_RPC_RESPONSE_BYTES {
+        return Err(format!(
+            "reference RPC response exceeds {MAX_REFERENCE_RPC_RESPONSE_BYTES} bytes"
+        ));
+    }
+    serde_json::from_slice(&raw)
+        .map_err(|error| format!("invalid JSON from reference RPC endpoint: {error}"))
+}
+
 fn build_reference_root_client() -> Result<reqwest::blocking::Client, String> {
     reqwest::blocking::Client::builder()
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|error| format!("failed to construct RPC client: {error}"))
 }
@@ -383,8 +411,8 @@ fn fetch_reference_root_with_client(
                 .json(&request)
                 .send()
                 .and_then(reqwest::blocking::Response::error_for_status)
-                .and_then(reqwest::blocking::Response::json::<Value>)
                 .map_err(|error| error.to_string())
+                .and_then(read_bounded_json)
                 .and_then(|payload| parse_reference_root(payload, height));
             match result {
                 Ok(root) => {
@@ -580,6 +608,33 @@ mod tests {
             Ok(root)
         );
         server.join().expect("test RPC server");
+    }
+
+    #[test]
+    fn reference_root_rejects_oversized_response_body() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind oversized server");
+        let address = listener.local_addr().expect("local addr");
+        let server = thread::spawn(move || {
+            for _ in 0..REFERENCE_ROOT_ATTEMPTS {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let mut req = [0_u8; 2048];
+                let _ = stream.read(&mut req);
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    MAX_REFERENCE_RPC_RESPONSE_BYTES + 16
+                );
+                let _ = stream.write_all(header.as_bytes());
+            }
+        });
+
+        let client = build_reference_root_client().expect("client");
+        let err = fetch_reference_root_with_client(&client, &[format!("http://{address}")], 1)
+            .expect_err("oversized body must fail");
+        assert!(err.contains("exceeds"), "unexpected err: {err}");
+        server.join().expect("join server");
     }
 
     #[test]

@@ -13,8 +13,8 @@ CLI_BIN = neo-node
 WEB_TARGET = wasm32-unknown-unknown
 WEB_WASM = target/$(WEB_TARGET)/release/neo_web.wasm
 WEB_OUT = target/web
-MAINNET_CONFIG ?= neo_mainnet_node.toml
-TESTNET_CONFIG ?= neo_production_node.toml
+MAINNET_CONFIG ?=
+TESTNET_CONFIG ?=
 CONFIG ?= $(MAINNET_CONFIG)
 BACKUP_DIR ?= backups
 ADMIN_URL ?= http://127.0.0.1:$(if $(NEO_ADMIN_PORT),$(NEO_ADMIN_PORT),8080)
@@ -240,9 +240,9 @@ check-all:
 
 .PHONY: preflight
 preflight:
-	@echo "$(GREEN)Running preflight checks for bundled configs...$(NC)"
-	$(CARGO) run -p neo-node -- --config neo_mainnet_node.toml --check-all
-	$(CARGO) run -p neo-node -- --config neo_testnet_node.toml --check-all
+	@echo "$(GREEN)Running preflight checks for built-in network profiles...$(NC)"
+	$(CARGO) run -p neo-node -- --network mainnet --check-all
+	$(CARGO) run -p neo-node -- --network testnet --check-all
 
 # Database targets
 .PHONY: db-clean
@@ -278,11 +278,11 @@ db-restore:
 	fi
 
 # Consistent backup of a running node: scripts/backup-rocksdb.sh asks the
-# admin console for a RocksDB checkpoint of every open store. The node must run
+# admin console for a consistent snapshot of every open MDBX store. The node must run
 # with --admin-port and --admin-token; pass the token in NEO_ADMIN_TOKEN.
 #
-# Both backup targets write the same layout (one RocksDB checkpoint per store
-# and a BACKUP_MANIFEST); db-backup needs `full` for the RocksDB backend, and
+# Both backup targets write the same layout (one snapshot directory per store
+# and a BACKUP_MANIFEST); db-backup needs `full`/`mdbx`, and
 # db-restore puts either back in place.
 .PHONY: backup-rocksdb
 backup-rocksdb:

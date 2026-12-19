@@ -1,0 +1,88 @@
+# neo-rs canonical minimal configuration example (config.example.toml)
+#
+# Built-in profiles allow zero-config startup without any TOML file:
+#   neo-node run --network mainnet
+#   neo-node run --network testnet
+#   neo-node dev                               # local Anvil-style sandbox
+#
+# Copy this file only when overriding defaults, or generate a role-tailored
+# override via: neo-node init --role <full|rpc|validator|archive|dev>
+
+[storage]
+# Recommended engine: "mdbx" (MDBX + StaticFiles). Fallback kill-switch: "rocksdb" or --backend rocksdb.
+backend = "mdbx"
+path = "./data/mainnet"
+read_only = false
+
+# Optional environment variables for MDBX tiering & online pruning:
+#   NEO_MDBX_TIERING=hybrid             # default: offloads large values & ledger history to StaticFiles
+#   NEO_MDBX_TIERING=cold_ledger_only   # keeps all mutable contract state inline in MDBX (enables pruning)
+#   NEO_MDBX_TIERING=inline_only        # stores everything inside MDBX
+#   NEO_PRUNE_KEEP_BLOCKS=2102400       # opt-in online cold-ledger pruning (requires cold_ledger_only)
+
+[execution]
+# "auto" (hybrid fast-path + canonical fallback), "canonical" (VM only), or "verify" (dual-execute).
+# Runtime kill-switches: --execution-mode canonical  /  --execution-serial
+mode = "auto"
+parallel_enabled = false
+profiling = false
+
+[p2p]
+listen_port = 10333
+listen_address = "0.0.0.0"
+max_connections = 100
+min_desired_connections = 10
+enable_compression = true
+# Validators behind sentry nodes must keep UPnP disabled:
+# enable_upnp = false
+
+[state_service]
+enabled = true
+# false = pruned PathTrie (0xf1) + bounded in-memory Undo Ring for recent proofs
+# true  = archive HashTrie (0xf0) retaining full historical state proofs
+full_state = false
+
+# Optional async Stage-B MPT pipeline (default off = synchronous commit):
+#   NEO_STATE_ROOT_ASYNC=1   (kill-switch: --state-root-sync)
+# Optional process RSS budget (MiB) driving both pressure alerts and P2P prefetch throttling:
+#   NEO_RSS_BUDGET_MIB=3584             # recommended on 4 vCPU / 8 GB RAM edge nodes (0 disables alerts)
+# Optional Extension0 state-sync sidecar listener for neo-rs snap-sync peers:
+#   NEO_STATE_SYNC_SIDECAR_BIND=0.0.0.0:10339
+
+[rpc]
+enabled = true
+bind_address = "127.0.0.1"
+port = 10332
+max_requests_per_second = 100
+rate_limit_burst = 200
+max_gas_invoke = 50 # units: GAS (50 = 50 GAS)
+max_iterator_results = 100
+disabled_methods = ["openwallet", "closewallet", "sendfrom", "sendtoaddress", "sendmany"]
+
+# Optional credentials via systemd LoadCredential or file paths (never CLI plaintext flags):
+#   --rpc-pass-file /run/credentials/neo-node.service/neo_rpc_pass
+
+# Built-in endpoints served on the RPC listener:
+#   POST /              Neo N3 JSON-RPC 2.0 (+ experimental_debugtrace*, experimental_agentsimulatetransaction)
+#   GET  /api/v1/*      Read-only RESTful gateway (height, version, stateheight, mempool, peers, committee, validators, contracts/{hash}, blocks/{id}, transactions/{hash}, applicationlog/{hash})
+#   GET  /ws            WebSocket event stream (opt-in via NEO_WS_ENABLED=1)
+#   POST /mcp           Read-only MCP JSON-RPC 2.0 gateway (taint-isolated untrusted_onchain_data)
+#   GET  /openapi.json  OpenAPI v3.1 schema
+#   GET  /llms.txt      LLM/agent capability descriptor
+
+[consensus]
+enabled = false
+auto_start = false
+
+[telemetry.metrics]
+enabled = false
+bind_address = "127.0.0.1"
+port = 9090
+
+# Optional AI diagnostics runtime (inert unless enabled).
+[diagnostics]
+enabled = false
+kill_switch = false
+observe_only = true
+audit_enabled = true
+audit_path = "data/diagnostics-audit.jsonl"

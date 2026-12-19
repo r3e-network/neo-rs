@@ -1,12 +1,11 @@
 //! dBFT consensus wiring for neo-node.
 
 use crate::config::DbftSettings;
-use neo_actors::ScheduleHandle;
 use neo_consensus::{BlockData, ConsensusService, ValidatorInfo};
-use neo_native_contracts::native::{NeoToken, helpers::NativeHelpers};
+use neo_execution::contract::Contract;
+use neo_execution::native::{NeoToken, helpers::NativeHelpers};
 use neo_primitives::UInt256;
 use neo_protocol::payloads::Transaction;
-use neo_smart_contract::contract::Contract;
 use neo_storage::persistence::Store;
 use neo_wallets::Wallet;
 use std::collections::{HashMap, HashSet};
@@ -92,15 +91,42 @@ pub(crate) fn ensure_wallet_can_validate(
     Ok(())
 }
 
+/// Cached proposal candidate selection invalidated on block height, verified
+/// mempool revision, selection cap, or validator-rejected set changes.
+#[derive(Debug, Clone)]
+struct CandidateBlockTemplate {
+    block_index: u32,
+    verified_revision: u64,
+    max_count: usize,
+    rejected_hashes: HashSet<UInt256>,
+    hashes: Vec<UInt256>,
+    transactions: HashMap<UInt256, Transaction>,
+}
+
+impl CandidateBlockTemplate {
+    fn matches(
+        &self,
+        block_index: u32,
+        verified_revision: u64,
+        max_count: usize,
+        rejected_hashes: &HashSet<UInt256>,
+    ) -> bool {
+        self.block_index == block_index
+            && self.verified_revision == verified_revision
+            && self.max_count == max_count
+            && &self.rejected_hashes == rejected_hashes
+    }
+}
+
 /// Wallet-changed handler that starts/stops the consensus actor.
 struct ConsensusActor {
     system: Arc<neo_system::NeoSystem>,
     settings: DbftSettings,
     wallet: Arc<dyn Wallet>,
     service: Option<ConsensusService>,
-    event_task: Option<JoinHandle<()>>,
-    timer: Option<ScheduleHandle>,
+    event_rx: Option<tokio::sync::mpsc::Receiver<neo_consensus::ConsensusEvent>>,
     proposal_transactions: HashMap<UInt256, Transaction>,
+    candidate_template: Option<CandidateBlockTemplate>,
     pending_block: Option<BlockData>,
     missing_transactions: Option<HashSet<UInt256>>,
     proposal_rejected: bool,
@@ -114,4 +140,7 @@ struct ConsensusActor {
     recovery_path: PathBuf,
     recovery_store: Option<Arc<dyn Store>>,
     recovery_requested: bool,
+    watermark_guard: Result<Arc<neo_wallets::signing::DoubleSignGuard>, String>,
+    shadow_canary: Result<Option<Arc<crate::shadow_canary::ShadowCanaryGuard>>, String>,
+    flight_recorder: crate::flight_recorder::FlightRecorder,
 }

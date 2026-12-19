@@ -35,7 +35,9 @@ import parity_reentrancy
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
 CSHARP_DLL = HERE / "csharp-oracle" / "bin" / "Release" / "net10.0" / "csharp-oracle.dll"
-RUST_EXE = ROOT / "target" / "debug" / ("neo-parity-oracle.exe" if os.name == "nt" else "neo-parity-oracle")
+RUST_EXE_DEBUG = ROOT / "target" / "debug" / ("neo-parity-oracle.exe" if os.name == "nt" else "neo-parity-oracle")
+RUST_EXE_RELEASE = ROOT / "target" / "release" / ("neo-parity-oracle.exe" if os.name == "nt" else "neo-parity-oracle")
+RUST_EXE = RUST_EXE_DEBUG
 REPORT_PATH = HERE / "last_report.json"
 
 ALL_HARDFORKS = [
@@ -2096,17 +2098,29 @@ def main() -> int:
     )
     parser.add_argument("--fuzz-count", type=int, default=500)
     parser.add_argument("--seed", type=int, default=20261216)
+    parser.add_argument(
+        "--release",
+        action="store_true",
+        help="Use target/release/neo-parity-oracle instead of target/debug.",
+    )
     args = parser.parse_args()
 
+    rust_exe = RUST_EXE_RELEASE if args.release else RUST_EXE_DEBUG
+    other_exe = RUST_EXE_DEBUG if args.release else RUST_EXE_RELEASE
     if not CSHARP_DLL.exists():
         print(f"Missing C# oracle DLL: {CSHARP_DLL}", file=sys.stderr)
         return 2
-    if not RUST_EXE.exists():
-        print(f"Missing Rust oracle binary: {RUST_EXE}", file=sys.stderr)
+    if not rust_exe.exists():
+        print(f"Missing Rust oracle binary: {rust_exe}", file=sys.stderr)
         return 2
+    if other_exe.exists() and other_exe.stat().st_mtime > rust_exe.stat().st_mtime:
+        print(
+            f"Warning: {other_exe} is newer than selected {rust_exe}; pass --release or rebuild debug.",
+            file=sys.stderr,
+        )
 
     cs = Worker(["dotnet", str(CSHARP_DLL)], "csharp-oracle")
-    rs = Worker([str(RUST_EXE)], "neo-parity-oracle")
+    rs = Worker([str(rust_exe)], "neo-parity-oracle")
     _orig_cs_call = cs.call
 
     def _logged_cs_call(payload: dict[str, Any]) -> dict[str, Any]:

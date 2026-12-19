@@ -1,9 +1,9 @@
 use std::net::IpAddr;
 use std::sync::Arc;
 
-use neo_admin::{ConfigValidator, JsonValue};
 use neo_p2p::p2p::DEFAULT_BAN_DURATION;
 use neo_protocol::ProtocolSettings;
+use neo_rpc_server::admin::{ConfigValidator, JsonValue};
 use neo_system::NeoSystem;
 use serde_json::json;
 
@@ -299,6 +299,19 @@ fn read_audit_tail_parses_jsonl_and_caps_entries() {
     assert_eq!(entries.len(), AUDIT_TAIL_ENTRIES);
     assert_eq!(entries[0]["seq"], 20);
     assert_eq!(entries[0]["kind"], "worker_event");
+    assert!(tail["chain_valid"].is_null());
+
+    // Untruncated valid audit file reports chain_valid=true; tampered reports false.
+    let valid_path = dir.path().join("valid-audit.jsonl");
+    let _ = neo_node::probe::ai_agent::FileAuditLog::open(&valid_path).expect("open valid");
+    let valid = read_audit_tail(&valid_path.to_string_lossy());
+    assert_eq!(valid["chain_valid"], true);
+    assert_eq!(valid["verified_events"], 0);
+
+    std::fs::write(&valid_path, "{\"schema_version\":99}\n").expect("tamper");
+    let tampered = read_audit_tail(&valid_path.to_string_lossy());
+    assert_eq!(tampered["chain_valid"], false);
+    assert!(tampered["chain_error"].is_string());
 }
 
 #[test]

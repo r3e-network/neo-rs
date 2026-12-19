@@ -1,0 +1,818 @@
+{
+  "elapsed_seconds": 23.4,
+  "seed": 20261219,
+  "fuzz_count": 3000,
+  "counts": {
+    "total": 7212,
+    "all_match": 6308,
+    "rs_only_diff": 0,
+    "go_only_diff": 904,
+    "both_diff": 0,
+    "go_harness_err": 0
+  },
+  "rs_diff": [],
+  "go_diff_sample": [
+    {
+      "suite": "native-surface",
+      "name": "hardfork=pre_aspidochelone",
+      "diff": "$.storage: len 37 != 34",
+      "req_op": "native_surface",
+      "hardfork": "pre_aspidochelone",
+      "script_hex": ""
+    },
+    {
+      "suite": "native-surface",
+      "name": "hardfork=aspidochelone",
+      "diff": "$.storage: len 37 != 34",
+      "req_op": "native_surface",
+      "hardfork": "aspidochelone",
+      "script_hex": ""
+    },
+    {
+      "suite": "native-surface",
+      "name": "hardfork=basilisk",
+      "diff": "$.storage: len 37 != 34",
+      "req_op": "native_surface",
+      "hardfork": "basilisk",
+      "script_hex": ""
+    },
+    {
+      "suite": "native-surface",
+      "name": "hardfork=cockatrice",
+      "diff": "$.storage: len 37 != 34",
+      "req_op": "native_surface",
+      "hardfork": "cockatrice",
+      "script_hex": ""
+    },
+    {
+      "suite": "native-surface",
+      "name": "hardfork=domovoi",
+      "diff": "$.storage: len 37 != 34",
+      "req_op": "native_surface",
+      "hardfork": "domovoi",
+      "script_hex": ""
+    },
+    {
+      "suite": "native-surface",
+      "name": "hardfork=echidna",
+      "diff": "$.storage: len 44 != 41",
+      "req_op": "native_surface",
+      "hardfork": "echidna",
+      "script_hex": ""
+    },
+    {
+      "suite": "native-surface",
+      "name": "hardfork=faun",
+      "diff": "$.storage: len 46 != 43",
+      "req_op": "native_surface",
+      "hardfork": "faun",
+      "script_hex": ""
+    },
+    {
+      "suite": "native-surface",
+      "name": "hardfork=gorgon",
+      "diff": "$.storage: len 46 != 43",
+      "req_op": "native_surface",
+      "hardfork": "gorgon",
+      "script_hex": ""
+    },
+    {
+      "suite": "native-surface",
+      "name": "hardfork=huyao",
+      "diff": "$.storage: len 57 != 54",
+      "req_op": "native_surface",
+      "hardfork": "huyao",
+      "script_hex": ""
+    },
+    {
+      "suite": "native-surface",
+      "name": "hardfork=iara",
+      "diff": "$.storage: len 61 != 54",
+      "req_op": "native_surface",
+      "hardfork": "iara",
+      "script_hex": ""
+    },
+    {
+      "suite": "exec_script",
+      "name": "case_186",
+      "diff": "$.fault: type str != NoneType ('<FAULT>' vs None)",
+      "req_op": "exec_script",
+      "hardfork": "gorgon",
+      "script_hex": "12884a100fd040"
+    },
+    {
+      "suite": "exec_script",
+      "name": "case_188",
+      "diff": "$.result_stack[0].v: '54686520696e646578206f6620564d4172726179206973206f7574206f662072616e67652c20302f5b302c2030292e' != '5468652076616c75652030206973206f7574206f662072616e67652e'",
+      "req_op": "exec_script",
+      "hardfork": "gorgon",
+      "script_hex": "3b0800c210ce3d034040"
+    },
+    {
+      "suite": "exec_script",
+      "name": "case_190",
+      "diff": "$.result_stack[0].v: '54686520696e646578206f6620427566666572206973206f7574206f662072616e67652c202d312f5b302c2032292e' != '5468652076616c7565202d31206973206f7574206f662072616e67652e'",
+      "req_op": "exec_script",
+      "hardfork": "gorgon",
+      "script_hex": "3b090012880fce3d034040"
+    },
+    {
+      "suite": "exec_script",
+      "name": "case_194",
+      "diff": "$.result_stack[0].v: '54686520696e646578206f6620564d4172726179206973206f7574206f662072616e67652c20302f5b302c2030292e' != '5468652076616c75652030206973206f7574206f662072616e67652e'",
+      "req_op": "exec_script",
+      "hardfork": "huyao",
+      "script_hex": "3b0800c210ce3d034040"
+    },
+    {
+      "suite": "exec_script",
+      "name": "case_196",
+      "diff": "$.result_stack[0].v: '54686520696e646578206f6620427566666572206973206f7574206f662072616e67652c202d312f5b302c2032292e' != '5468652076616c7565202d31206973206f7574206f662072616e67652e'",
+      "req_op": "exec_script",
+      "hardfork": "huyao",
+      "script_hex": "3b090012880fce3d034040"
+    },
+    {
+      "suite": "exec_script",
+      "name": "case_495",
+      "diff": "$.result_stack[0].v[3]: keys differ only_cs=[] only_rs=['v']",
+      "req_op": "exec_script",
+      "hardfork": "huyao",
+      "script_hex": "4195da3a8141dbfea87441f9b4e2384139536e3c4184271143412d51083041acf1188b0c0668692d6c6f6741cfe7479617c040"
+    },
+    {
+      "suite": "exec_script",
+      "name": "case_526",
+      "diff": "$.fault: type NoneType != str (None vs '<FAULT>')",
+      "req_op": "exec_script",
+      "hardfork": "pre_aspidochelone",
+      "script_hex": "0c0e2f2a632a2f5b312c2f2f780a325d11c01f0c0f6a736f6e446573657269616c697a650c14c0ef39cee0e4e925c6c2a06a79e1440dd86fceac41627d5b5240"
+    },
+    {
+      "suite": "exec_script",
+      "name": "case_536",
+      "diff": "$.fault: type NoneType != str (None vs '<FAULT>')",
+      "req_op": "exec_script",
+      "hardfork": "basilisk",
+      "script_hex": "0c0e2f2a632a2f5b312c2f2f780a325d11c01f0c0f6a736f6e446573657269616c697a650c14c0ef39cee0e4e925c6c2a06a79e1440dd86fceac41627d5b5240"
+    },
+    {
+      "suite": "exec_script",
+      "name": "case_546",
+      "diff": "$.fault: type NoneType != str (None vs '<FAULT>')",
+      "req_op": "exec_script",
+      "hardfork": "gorgon",
+      "script_hex": "0c0e2f2a632a2f5b312c2f2f780a325d11c01f0c0f6a736f6e446573657269616c697a650c14c0ef39cee0e4e925c6c2a06a79e1440dd86fceac41627d5b5240"
+    },
+    {
+      "suite": "exec_script",
+      "name": "case_547",
+      "diff": "$.fault: type str != NoneType ('<FAULT>' vs None)",
+      "req_op": "exec_script",
+      "hardfork": "gorgon",
+      "script_hex": "0c03fbfffe11c01f0c0f62617365363455726c456e636f64650c14c0ef39cee0e4e925c6c2a06a79e1440dd86fceac41627d5b5240"
+    },
+    {
+      "suite": "exec_script",
+      "name": "case_556",
+      "diff": "$.fault: type NoneType != str (None vs '<FAULT>')",
+      "req_op": "exec_script",
+      "hardfork": "huyao",
+      "script_hex": "0c0e2f2a632a2f5b312c2f2f780a325d11c01f0c0f6a736f6e446573657269616c697a650c14c0ef39cee0e4e925c6c2a06a79e1440dd86fceac41627d5b5240"
+    },
+    {
+      "suite": "exec_script",
+      "name": "case_557",
+      "diff": "$.fault: type str != NoneType ('<FAULT>' vs None)",
+      "req_op": "exec_script",
+      "hardfork": "huyao",
+      "script_hex": "0c03fbfffe11c01f0c0f62617365363455726c456e636f64650c14c0ef39cee0e4e925c6c2a06a79e1440dd86fceac41627d5b5240"
+    },
+    {
+      "suite": "exec_script",
+      "name": "case_564",
+      "diff": "$.fault: type str != NoneType ('<FAULT>' vs None)",
+      "req_op": "exec_script",
+      "hardfork": "cockatrice",
+      "script_hex": "0c60c00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "suite": "exec_script",
+      "name": "case_568",
+      "diff": "$.fault: type str != NoneType ('<FAULT>' vs None)",
+      "req_op": "exec_script",
+      "hardfork": "echidna",
+      "script_hex": "0c60c00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "suite": "exec_script",
+      "name": "case_572",
+      "diff": "$.fault: type str != NoneType ('<FAULT>' vs None)",
+      "req_op": "exec_script",
+      "hardfork": "gorgon",
+      "script_hex": "0c60c00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "suite": "exec_script",
+      "name": "case_576",
+      "diff": "$.fault: type str != NoneType ('<FAULT>' vs None)",
+      "req_op": "exec_script",
+      "hardfork": "huyao",
+      "script_hex": "0c60c00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "suite": "exec_script",
+      "name": "case_595",
+      "diff": "$.fault: type NoneType != str (None vs '<FAULT>')",
+      "req_op": "exec_script",
+      "hardfork": "huyao",
+      "script_hex": "10c01f0c067665726966790c14c13a56c98353a7ea6a324d9a835d1b5bf226631541627d5b5240"
+    },
+    {
+      "suite": "exec_script",
+      "name": "case_605",
+      "diff": "$.result_stack[0]: keys differ only_cs=['v'] only_rs=[]",
+      "req_op": "exec_script",
+      "hardfork": "iara",
+      "script_hex": "0c044961726111c01f0c1b67657448617264666f726b41637469766174696f6e4865696768740c147bc681c0a1f71d543457b68bba8d5f9fdd4e5ecc41627d5b5240"
+    },
+    {
+      "suite": "exec_script",
+      "name": "case_612",
+      "diff": "$.fault: type NoneType != str (None vs '<FAULT>')",
+      "req_op": "exec_script",
+      "hardfork": "iara",
+      "script_hex": "10c01f0c067665726966790c14c13a56c98353a7ea6a324d9a835d1b5bf226631541627d5b5240"
+    },
+    {
+      "suite": "exec_script",
+      "name": "case_634",
+      "diff": "$.fee_consumed: 31658387 != 393919936",
+      "req_op": "exec_script",
+      "hardfork": "huyao",
+      "script_hex": "5703000c30c0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000011c01f0c13626c733132333831446573657269616c697a650c141b"
+    },
+    {
+      "suite": "exec_script",
+      "name": "case_651",
+      "diff": "$.fee_consumed: 100592 != 1083632",
+      "req_op": "exec_script",
+      "hardfork": "huyao",
+      "script_hex": "0b110c14111111111111111111111111111111111111111113c01f0c0e6f6e4e455031375061796d656e740c14f563ea40bc283d4d0e05c48ea305b3f2a07340ef41627d5b5240"
+    },
+    {
+      "suite": "exec_script",
+      "name": "case_676",
+      "diff": "$.result_stack[0].v: 'efbfbdefbfbdefbfbd' != 'fbfffe'",
+      "req_op": "exec_script",
+      "hardfork": "huyao",
+      "script_hex": "0c042d5f5f2d11c01f0c0f62617365363455726c4465636f64650c14c0ef39cee0e4e925c6c2a06a79e1440dd86fceac41627d5b5240"
+    },
+    {
+      "suite": "exec_script",
+      "name": "case_682",
+      "diff": "$.fault: type str != NoneType ('<FAULT>' vs None)",
+      "req_op": "exec_script",
+      "hardfork": "huyao",
+      "script_hex": "5702000c30c0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000011c01f0c13626c733132333831446573657269616c697a650c141b"
+    },
+    {
+      "suite": "exec_script",
+      "name": "case_684",
+      "diff": "$.fault: type str != NoneType ('<FAULT>' vs None)",
+      "req_op": "exec_script",
+      "hardfork": "huyao",
+      "script_hex": "5702000c30c0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000011c01f0c13626c733132333831446573657269616c697a650c141b"
+    },
+    {
+      "suite": "exec_script",
+      "name": "case_686",
+      "diff": "$.fault: type str != NoneType ('<FAULT>' vs None)",
+      "req_op": "exec_script",
+      "hardfork": "huyao",
+      "script_hex": "5702000c30c0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000011c01f0c13626c733132333831446573657269616c697a650c141b"
+    },
+    {
+      "suite": "exec_script",
+      "name": "case_1268",
+      "diff": "$.result_stack[0].v: '54686520696e646578206f6620564d4172726179206973206f7574206f662072616e67652c20302f5b302c2030292e' != '5468652076616c75652030206973206f7574206f662072616e67652e'",
+      "req_op": "exec_script",
+      "hardfork": "pre_aspidochelone",
+      "script_hex": "3b0800c210ce3d034040"
+    },
+    {
+      "suite": "exec_script",
+      "name": "case_1269",
+      "diff": "$.result_stack[0].v: '54686520696e646578206f6620564d4172726179206973206f7574206f662072616e67652c20302f5b302c2030292e' != '5468652076616c75652030206973206f7574206f662072616e67652e'",
+      "req_op": "exec_script",
+      "hardfork": "aspidochelone",
+      "script_hex": "3b0800c210ce3d034040"
+    },
+    {
+      "suite": "exec_script",
+      "name": "case_1270",
+      "diff": "$.result_stack[0].v: '54686520696e646578206f6620564d4172726179206973206f7574206f662072616e67652c20302f5b302c2030292e' != '5468652076616c75652030206973206f7574206f662072616e67652e'",
+      "req_op": "exec_script",
+      "hardfork": "basilisk",
+      "script_hex": "3b0800c210ce3d034040"
+    },
+    {
+      "suite": "exec_script",
+      "name": "case_1271",
+      "diff": "$.result_stack[0].v: '54686520696e646578206f6620564d4172726179206973206f7574206f662072616e67652c20302f5b302c2030292e' != '5468652076616c75652030206973206f7574206f662072616e67652e'",
+      "req_op": "exec_script",
+      "hardfork": "cockatrice",
+      "script_hex": "3b0800c210ce3d034040"
+    },
+    {
+      "suite": "exec_script",
+      "name": "case_1272",
+      "diff": "$.result_stack[0].v: '54686520696e646578206f6620564d4172726179206973206f7574206f662072616e67652c20302f5b302c2030292e' != '5468652076616c75652030206973206f7574206f662072616e67652e'",
+      "req_op": "exec_script",
+      "hardfork": "domovoi",
+      "script_hex": "3b0800c210ce3d034040"
+    },
+    {
+      "suite": "exec_script",
+      "name": "case_1273",
+      "diff": "$.result_stack[0].v: '54686520696e646578206f6620564d4172726179206973206f7574206f662072616e67652c20302f5b302c2030292e' != '5468652076616c75652030206973206f7574206f662072616e67652e'",
+      "req_op": "exec_script",
+      "hardfork": "echidna",
+      "script_hex": "3b0800c210ce3d034040"
+    },
+    {
+      "suite": "exec_script",
+      "name": "case_1274",
+      "diff": "$.result_stack[0].v: '54686520696e646578206f6620564d4172726179206973206f7574206f662072616e67652c20302f5b302c2030292e' != '5468652076616c75652030206973206f7574206f662072616e67652e'",
+      "req_op": "exec_script",
+      "hardfork": "faun",
+      "script_hex": "3b0800c210ce3d034040"
+    },
+    {
+      "suite": "exec_script",
+      "name": "case_1275",
+      "diff": "$.result_stack[0].v: '54686520696e646578206f6620564d4172726179206973206f7574206f662072616e67652c20302f5b302c2030292e' != '5468652076616c75652030206973206f7574206f662072616e67652e'",
+      "req_op": "exec_script",
+      "hardfork": "huyao",
+      "script_hex": "3b0800c210ce3d034040"
+    },
+    {
+      "suite": "exec_script",
+      "name": "case_1276",
+      "diff": "$.result_stack[0].v: '54686520696e646578206f6620564d4172726179206973206f7574206f662072616e67652c20302f5b302c2030292e' != '5468652076616c75652030206973206f7574206f662072616e67652e'",
+      "req_op": "exec_script",
+      "hardfork": "iara",
+      "script_hex": "3b0800c210ce3d034040"
+    },
+    {
+      "suite": "exec_script",
+      "name": "case_1286",
+      "diff": "$.result_stack[0].v: '54686520696e646578206f6620427566666572206973206f7574206f662072616e67652c202d312f5b302c2032292e' != '5468652076616c7565202d31206973206f7574206f662072616e67652e'",
+      "req_op": "exec_script",
+      "hardfork": "pre_aspidochelone",
+      "script_hex": "3b090012880fce3d034040"
+    },
+    {
+      "suite": "exec_script",
+      "name": "case_1287",
+      "diff": "$.result_stack[0].v: '54686520696e646578206f6620427566666572206973206f7574206f662072616e67652c202d312f5b302c2032292e' != '5468652076616c7565202d31206973206f7574206f662072616e67652e'",
+      "req_op": "exec_script",
+      "hardfork": "aspidochelone",
+      "script_hex": "3b090012880fce3d034040"
+    },
+    {
+      "suite": "exec_script",
+      "name": "case_1288",
+      "diff": "$.result_stack[0].v: '54686520696e646578206f6620427566666572206973206f7574206f662072616e67652c202d312f5b302c2032292e' != '5468652076616c7565202d31206973206f7574206f662072616e67652e'",
+      "req_op": "exec_script",
+      "hardfork": "basilisk",
+      "script_hex": "3b090012880fce3d034040"
+    },
+    {
+      "suite": "exec_script",
+      "name": "case_1289",
+      "diff": "$.result_stack[0].v: '54686520696e646578206f6620427566666572206973206f7574206f662072616e67652c202d312f5b302c2032292e' != '5468652076616c7565202d31206973206f7574206f662072616e67652e'",
+      "req_op": "exec_script",
+      "hardfork": "cockatrice",
+      "script_hex": "3b090012880fce3d034040"
+    },
+    {
+      "suite": "exec_script",
+      "name": "case_1290",
+      "diff": "$.result_stack[0].v: '54686520696e646578206f6620427566666572206973206f7574206f662072616e67652c202d312f5b302c2032292e' != '5468652076616c7565202d31206973206f7574206f662072616e67652e'",
+      "req_op": "exec_script",
+      "hardfork": "domovoi",
+      "script_hex": "3b090012880fce3d034040"
+    },
+    {
+      "suite": "exec_script",
+      "name": "case_1291",
+      "diff": "$.result_stack[0].v: '54686520696e646578206f6620427566666572206973206f7574206f662072616e67652c202d312f5b302c2032292e' != '5468652076616c7565202d31206973206f7574206f662072616e67652e'",
+      "req_op": "exec_script",
+      "hardfork": "echidna",
+      "script_hex": "3b090012880fce3d034040"
+    },
+    {
+      "suite": "exec_script",
+      "name": "case_1292",
+      "diff": "$.result_stack[0].v: '54686520696e646578206f6620427566666572206973206f7574206f662072616e67652c202d312f5b302c2032292e' != '5468652076616c7565202d31206973206f7574206f662072616e67652e'",
+      "req_op": "exec_script",
+      "hardfork": "faun",
+      "script_hex": "3b090012880fce3d034040"
+    },
+    {
+      "suite": "exec_script",
+      "name": "case_1293",
+      "diff": "$.result_stack[0].v: '54686520696e646578206f6620427566666572206973206f7574206f662072616e67652c202d312f5b302c2032292e' != '5468652076616c7565202d31206973206f7574206f662072616e67652e'",
+      "req_op": "exec_script",
+      "hardfork": "huyao",
+      "script_hex": "3b090012880fce3d034040"
+    },
+    {
+      "suite": "exec_script",
+      "name": "case_1294",
+      "diff": "$.result_stack[0].v: '54686520696e646578206f6620427566666572206973206f7574206f662072616e67652c202d312f5b302c2032292e' != '5468652076616c7565202d31206973206f7574206f662072616e67652e'",
+      "req_op": "exec_script",
+      "hardfork": "iara",
+      "script_hex": "3b090012880fce3d034040"
+    },
+    {
+      "suite": "exec_script",
+      "name": "case_3833",
+      "diff": "$.result_stack[0].v[3]: keys differ only_cs=[] only_rs=['v']",
+      "req_op": "exec_script",
+      "hardfork": "pre_aspidochelone",
+      "script_hex": "4195da3a8141dbfea87441f9b4e2384139536e3c4184271143412d51083041acf1188b0c0668692d6c6f6741cfe7479617c040"
+    },
+    {
+      "suite": "exec_script",
+      "name": "case_3834",
+      "diff": "$.result_stack[0].v[3]: keys differ only_cs=[] only_rs=['v']",
+      "req_op": "exec_script",
+      "hardfork": "aspidochelone",
+      "script_hex": "4195da3a8141dbfea87441f9b4e2384139536e3c4184271143412d51083041acf1188b0c0668692d6c6f6741cfe7479617c040"
+    },
+    {
+      "suite": "exec_script",
+      "name": "case_3835",
+      "diff": "$.result_stack[0].v[3]: keys differ only_cs=[] only_rs=['v']",
+      "req_op": "exec_script",
+      "hardfork": "basilisk",
+      "script_hex": "4195da3a8141dbfea87441f9b4e2384139536e3c4184271143412d51083041acf1188b0c0668692d6c6f6741cfe7479617c040"
+    },
+    {
+      "suite": "exec_script",
+      "name": "case_3836",
+      "diff": "$.result_stack[0].v[3]: keys differ only_cs=[] only_rs=['v']",
+      "req_op": "exec_script",
+      "hardfork": "cockatrice",
+      "script_hex": "4195da3a8141dbfea87441f9b4e2384139536e3c4184271143412d51083041acf1188b0c0668692d6c6f6741cfe7479617c040"
+    },
+    {
+      "suite": "exec_script",
+      "name": "case_3837",
+      "diff": "$.result_stack[0].v[3]: keys differ only_cs=[] only_rs=['v']",
+      "req_op": "exec_script",
+      "hardfork": "domovoi",
+      "script_hex": "4195da3a8141dbfea87441f9b4e2384139536e3c4184271143412d51083041acf1188b0c0668692d6c6f6741cfe7479617c040"
+    },
+    {
+      "suite": "exec_script",
+      "name": "case_3838",
+      "diff": "$.result_stack[0].v[3]: keys differ only_cs=[] only_rs=['v']",
+      "req_op": "exec_script",
+      "hardfork": "echidna",
+      "script_hex": "4195da3a8141dbfea87441f9b4e2384139536e3c4184271143412d51083041acf1188b0c0668692d6c6f6741cfe7479617c040"
+    },
+    {
+      "suite": "exec_script",
+      "name": "case_3839",
+      "diff": "$.result_stack[0].v[3]: keys differ only_cs=[] only_rs=['v']",
+      "req_op": "exec_script",
+      "hardfork": "faun",
+      "script_hex": "4195da3a8141dbfea87441f9b4e2384139536e3c4184271143412d51083041acf1188b0c0668692d6c6f6741cfe7479617c040"
+    },
+    {
+      "suite": "exec_script",
+      "name": "case_3840",
+      "diff": "$.result_stack[0].v[3]: keys differ only_cs=[] only_rs=['v']",
+      "req_op": "exec_script",
+      "hardfork": "gorgon",
+      "script_hex": "4195da3a8141dbfea87441f9b4e2384139536e3c4184271143412d51083041acf1188b0c0668692d6c6f6741cfe7479617c040"
+    },
+    {
+      "suite": "exec_script",
+      "name": "case_3841",
+      "diff": "$.result_stack[0].v[3]: keys differ only_cs=[] only_rs=['v']",
+      "req_op": "exec_script",
+      "hardfork": "iara",
+      "script_hex": "4195da3a8141dbfea87441f9b4e2384139536e3c4184271143412d51083041acf1188b0c0668692d6c6f6741cfe7479617c040"
+    },
+    {
+      "suite": "exec_script",
+      "name": "case_4076",
+      "diff": "$.fault: type NoneType != str (None vs '<FAULT>')",
+      "req_op": "exec_script",
+      "hardfork": "aspidochelone",
+      "script_hex": "0c0e2f2a632a2f5b312c2f2f780a325d11c01f0c0f6a736f6e446573657269616c697a650c14c0ef39cee0e4e925c6c2a06a79e1440dd86fceac41627d5b5240"
+    },
+    {
+      "suite": "exec_script",
+      "name": "case_4077",
+      "diff": "$.fault: type NoneType != str (None vs '<FAULT>')",
+      "req_op": "exec_script",
+      "hardfork": "basilisk",
+      "script_hex": "0c0e2f2a632a2f5b312c2f2f780a325d11c01f0c0f6a736f6e446573657269616c697a650c14c0ef39cee0e4e925c6c2a06a79e1440dd86fceac41627d5b5240"
+    },
+    {
+      "suite": "exec_script",
+      "name": "case_4078",
+      "diff": "$.fault: type NoneType != str (None vs '<FAULT>')",
+      "req_op": "exec_script",
+      "hardfork": "cockatrice",
+      "script_hex": "0c0e2f2a632a2f5b312c2f2f780a325d11c01f0c0f6a736f6e446573657269616c697a650c14c0ef39cee0e4e925c6c2a06a79e1440dd86fceac41627d5b5240"
+    },
+    {
+      "suite": "exec_script",
+      "name": "case_4079",
+      "diff": "$.fault: type NoneType != str (None vs '<FAULT>')",
+      "req_op": "exec_script",
+      "hardfork": "domovoi",
+      "script_hex": "0c0e2f2a632a2f5b312c2f2f780a325d11c01f0c0f6a736f6e446573657269616c697a650c14c0ef39cee0e4e925c6c2a06a79e1440dd86fceac41627d5b5240"
+    },
+    {
+      "suite": "exec_script",
+      "name": "case_4080",
+      "diff": "$.fault: type NoneType != str (None vs '<FAULT>')",
+      "req_op": "exec_script",
+      "hardfork": "echidna",
+      "script_hex": "0c0e2f2a632a2f5b312c2f2f780a325d11c01f0c0f6a736f6e446573657269616c697a650c14c0ef39cee0e4e925c6c2a06a79e1440dd86fceac41627d5b5240"
+    },
+    {
+      "suite": "exec_script",
+      "name": "case_4081",
+      "diff": "$.fault: type NoneType != str (None vs '<FAULT>')",
+      "req_op": "exec_script",
+      "hardfork": "faun",
+      "script_hex": "0c0e2f2a632a2f5b312c2f2f780a325d11c01f0c0f6a736f6e446573657269616c697a650c14c0ef39cee0e4e925c6c2a06a79e1440dd86fceac41627d5b5240"
+    },
+    {
+      "suite": "exec_script",
+      "name": "case_4082",
+      "diff": "$.fault: type NoneType != str (None vs '<FAULT>')",
+      "req_op": "exec_script",
+      "hardfork": "gorgon",
+      "script_hex": "0c0e2f2a632a2f5b312c2f2f780a325d11c01f0c0f6a736f6e446573657269616c697a650c14c0ef39cee0e4e925c6c2a06a79e1440dd86fceac41627d5b5240"
+    },
+    {
+      "suite": "exec_script",
+      "name": "case_4083",
+      "diff": "$.fault: type NoneType != str (None vs '<FAULT>')",
+      "req_op": "exec_script",
+      "hardfork": "huyao",
+      "script_hex": "0c0e2f2a632a2f5b312c2f2f780a325d11c01f0c0f6a736f6e446573657269616c697a650c14c0ef39cee0e4e925c6c2a06a79e1440dd86fceac41627d5b5240"
+    },
+    {
+      "suite": "exec_script",
+      "name": "case_4084",
+      "diff": "$.fault: type NoneType != str (None vs '<FAULT>')",
+      "req_op": "exec_script",
+      "hardfork": "iara",
+      "script_hex": "0c0e2f2a632a2f5b312c2f2f780a325d11c01f0c0f6a736f6e446573657269616c697a650c14c0ef39cee0e4e925c6c2a06a79e1440dd86fceac41627d5b5240"
+    },
+    {
+      "suite": "exec_script",
+      "name": "case_4089",
+      "diff": "$.fault: type str != NoneType ('<FAULT>' vs None)",
+      "req_op": "exec_script",
+      "hardfork": "echidna",
+      "script_hex": "0c03fbfffe11c01f0c0f62617365363455726c456e636f64650c14c0ef39cee0e4e925c6c2a06a79e1440dd86fceac41627d5b5240"
+    },
+    {
+      "suite": "exec_script",
+      "name": "case_4090",
+      "diff": "$.fault: type str != NoneType ('<FAULT>' vs None)",
+      "req_op": "exec_script",
+      "hardfork": "faun",
+      "script_hex": "0c03fbfffe11c01f0c0f62617365363455726c456e636f64650c14c0ef39cee0e4e925c6c2a06a79e1440dd86fceac41627d5b5240"
+    },
+    {
+      "suite": "exec_script",
+      "name": "case_4091",
+      "diff": "$.fault: type str != NoneType ('<FAULT>' vs None)",
+      "req_op": "exec_script",
+      "hardfork": "gorgon",
+      "script_hex": "0c03fbfffe11c01f0c0f62617365363455726c456e636f64650c14c0ef39cee0e4e925c6c2a06a79e1440dd86fceac41627d5b5240"
+    },
+    {
+      "suite": "exec_script",
+      "name": "case_4092",
+      "diff": "$.fault: type str != NoneType ('<FAULT>' vs None)",
+      "req_op": "exec_script",
+      "hardfork": "huyao",
+      "script_hex": "0c03fbfffe11c01f0c0f62617365363455726c456e636f64650c14c0ef39cee0e4e925c6c2a06a79e1440dd86fceac41627d5b5240"
+    },
+    {
+      "suite": "exec_script",
+      "name": "case_4093",
+      "diff": "$.fault: type str != NoneType ('<FAULT>' vs None)",
+      "req_op": "exec_script",
+      "hardfork": "iara",
+      "script_hex": "0c03fbfffe11c01f0c0f62617365363455726c456e636f64650c14c0ef39cee0e4e925c6c2a06a79e1440dd86fceac41627d5b5240"
+    },
+    {
+      "suite": "exec_script",
+      "name": "case_4148",
+      "diff": "$.fault: type str != NoneType ('<FAULT>' vs None)",
+      "req_op": "exec_script",
+      "hardfork": "pre_aspidochelone",
+      "script_hex": "0c60c00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "suite": "exec_script",
+      "name": "case_4149",
+      "diff": "$.fault: type str != NoneType ('<FAULT>' vs None)",
+      "req_op": "exec_script",
+      "hardfork": "aspidochelone",
+      "script_hex": "0c60c00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "suite": "exec_script",
+      "name": "case_4150",
+      "diff": "$.fault: type str != NoneType ('<FAULT>' vs None)",
+      "req_op": "exec_script",
+      "hardfork": "basilisk",
+      "script_hex": "0c60c00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "suite": "exec_script",
+      "name": "case_4151",
+      "diff": "$.fault: type str != NoneType ('<FAULT>' vs None)",
+      "req_op": "exec_script",
+      "hardfork": "domovoi",
+      "script_hex": "0c60c00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "suite": "exec_script",
+      "name": "case_4152",
+      "diff": "$.fault: type str != NoneType ('<FAULT>' vs None)",
+      "req_op": "exec_script",
+      "hardfork": "echidna",
+      "script_hex": "0c60c00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "suite": "exec_script",
+      "name": "case_4153",
+      "diff": "$.fault: type str != NoneType ('<FAULT>' vs None)",
+      "req_op": "exec_script",
+      "hardfork": "faun",
+      "script_hex": "0c60c00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "suite": "exec_script",
+      "name": "case_4154",
+      "diff": "$.fault: type str != NoneType ('<FAULT>' vs None)",
+      "req_op": "exec_script",
+      "hardfork": "gorgon",
+      "script_hex": "0c60c00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "suite": "exec_script",
+      "name": "case_4155",
+      "diff": "$.fault: type str != NoneType ('<FAULT>' vs None)",
+      "req_op": "exec_script",
+      "hardfork": "huyao",
+      "script_hex": "0c60c00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "suite": "exec_script",
+      "name": "case_4228",
+      "diff": "$.result_stack[0]: keys differ only_cs=['v'] only_rs=[]",
+      "req_op": "exec_script",
+      "hardfork": "iara",
+      "script_hex": "0c044961726111c01f0c1b67657448617264666f726b41637469766174696f6e4865696768740c147bc681c0a1f71d543457b68bba8d5f9fdd4e5ecc41627d5b5240"
+    },
+    {
+      "suite": "exec_script",
+      "name": "case_4289",
+      "diff": "$.fault: type NoneType != str (None vs '<FAULT>')",
+      "req_op": "exec_script",
+      "hardfork": "faun",
+      "script_hex": "10c01f0c067665726966790c14c13a56c98353a7ea6a324d9a835d1b5bf226631541627d5b5240"
+    },
+    {
+      "suite": "exec_script",
+      "name": "case_4290",
+      "diff": "$.fault: type NoneType != str (None vs '<FAULT>')",
+      "req_op": "exec_script",
+      "hardfork": "gorgon",
+      "script_hex": "10c01f0c067665726966790c14c13a56c98353a7ea6a324d9a835d1b5bf226631541627d5b5240"
+    },
+    {
+      "suite": "exec_script",
+      "name": "case_4291",
+      "diff": "$.fault: type NoneType != str (None vs '<FAULT>')",
+      "req_op": "exec_script",
+      "hardfork": "iara",
+      "script_hex": "10c01f0c067665726966790c14c13a56c98353a7ea6a324d9a835d1b5bf226631541627d5b5240"
+    },
+    {
+      "suite": "exec_script",
+      "name": "case_4373",
+      "diff": "$.fee_consumed: 33549840 != 400534470",
+      "req_op": "exec_script",
+      "hardfork": "pre_aspidochelone",
+      "script_hex": "5703000c30c0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000011c01f0c13626c733132333831446573657269616c697a650c141b"
+    },
+    {
+      "suite": "exec_script",
+      "name": "case_4374",
+      "diff": "$.fee_consumed: 33549840 != 400534470",
+      "req_op": "exec_script",
+      "hardfork": "aspidochelone",
+      "script_hex": "5703000c30c0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000011c01f0c13626c733132333831446573657269616c697a650c141b"
+    },
+    {
+      "suite": "exec_script",
+      "name": "case_4375",
+      "diff": "$.fee_consumed: 33549840 != 400534470",
+      "req_op": "exec_script",
+      "hardfork": "basilisk",
+      "script_hex": "5703000c30c0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000011c01f0c13626c733132333831446573657269616c697a650c141b"
+    },
+    {
+      "suite": "exec_script",
+      "name": "case_4376",
+      "diff": "$.fee_consumed: 33549840 != 400534470",
+      "req_op": "exec_script",
+      "hardfork": "cockatrice",
+      "script_hex": "5703000c30c0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000011c01f0c13626c733132333831446573657269616c697a650c141b"
+    },
+    {
+      "suite": "exec_script",
+      "name": "case_4377",
+      "diff": "$.fee_consumed: 33549840 != 400534470",
+      "req_op": "exec_script",
+      "hardfork": "domovoi",
+      "script_hex": "5703000c30c0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000011c01f0c13626c733132333831446573657269616c697a650c141b"
+    },
+    {
+      "suite": "exec_script",
+      "name": "case_4378",
+      "diff": "$.fee_consumed: 33549840 != 400534470",
+      "req_op": "exec_script",
+      "hardfork": "echidna",
+      "script_hex": "5703000c30c0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000011c01f0c13626c733132333831446573657269616c697a650c141b"
+    },
+    {
+      "suite": "exec_script",
+      "name": "case_4379",
+      "diff": "$.fee_consumed: 33549840 != 400534470",
+      "req_op": "exec_script",
+      "hardfork": "faun",
+      "script_hex": "5703000c30c0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000011c01f0c13626c733132333831446573657269616c697a650c141b"
+    },
+    {
+      "suite": "exec_script",
+      "name": "case_4380",
+      "diff": "$.fee_consumed: 33549840 != 400534470",
+      "req_op": "exec_script",
+      "hardfork": "gorgon",
+      "script_hex": "5703000c30c0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000011c01f0c13626c733132333831446573657269616c697a650c141b"
+    },
+    {
+      "suite": "exec_script",
+      "name": "case_4522",
+      "diff": "$.fee_consumed: 1045350 != 2028390",
+      "req_op": "exec_script",
+      "hardfork": "echidna",
+      "script_hex": "0b110c14111111111111111111111111111111111111111113c01f0c0e6f6e4e455031375061796d656e740c14f563ea40bc283d4d0e05c48ea305b3f2a07340ef41627d5b5240"
+    },
+    {
+      "suite": "exec_script",
+      "name": "case_4523",
+      "diff": "$.fee_consumed: 1045350 != 2028390",
+      "req_op": "exec_script",
+      "hardfork": "faun",
+      "script_hex": "0b110c14111111111111111111111111111111111111111113c01f0c0e6f6e4e455031375061796d656e740c14f563ea40bc283d4d0e05c48ea305b3f2a07340ef41627d5b5240"
+    },
+    {
+      "suite": "exec_script",
+      "name": "case_4524",
+      "diff": "$.fee_consumed: 1045350 != 2028390",
+      "req_op": "exec_script",
+      "hardfork": "gorgon",
+      "script_hex": "0b110c14111111111111111111111111111111111111111113c01f0c0e6f6e4e455031375061796d656e740c14f563ea40bc283d4d0e05c48ea305b3f2a07340ef41627d5b5240"
+    },
+    {
+      "suite": "exec_script",
+      "name": "case_4525",
+      "diff": "$.fee_consumed: 100592 != 1083632",
+      "req_op": "exec_script",
+      "hardfork": "iara",
+      "script_hex": "0b110c14111111111111111111111111111111111111111113c01f0c0e6f6e4e455031375061796d656e740c14f563ea40bc283d4d0e05c48ea305b3f2a07340ef41627d5b5240"
+    }
+  ],
+  "both_diff_sample": [],
+  "go_harness_error_sample": []
+}

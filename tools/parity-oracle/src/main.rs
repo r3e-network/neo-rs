@@ -7,34 +7,32 @@ use codec_ops::{handle_dbft_decode, handle_p2p_decode};
 use mempool_ops::handle_mempool_sim;
 use rpc_ops::{build_blocks_from_req, handle_rpc_batch};
 
-use neo_codec::{MemoryReader, Serializable, SerializableExtensions};
 use neo_cryptography::mpt_trie::{MemorySnapshot, Trie};
 use neo_cryptography::{ECCurve, ECPoint, MerkleTree};
-use neo_ledger::validation::{
+use neo_execution::ContractState;
+use neo_execution::application_engine::ApplicationEngine;
+use neo_execution::genesis::create_genesis_block;
+use neo_execution::ledger::validation::{
     LedgerWitnessHashResolver, TransactionVerificationContext, verify_header,
     verify_transaction_state_dependent, verify_transaction_state_independent,
 };
-use neo_native_contracts::genesis::create_genesis_block;
-use neo_native_contracts::native::composition::standard_native_services;
-use neo_native_contracts::native::{NativeContract, NativeHelpers};
-use neo_native_contracts::{
-    ContractManagement, GasToken, LedgerContract, NeoToken, PolicyContract,
-};
+use neo_execution::manifest::ContractManifest;
+use neo_execution::native::composition::standard_native_services;
+use neo_execution::native::{NativeContract, NativeHelpers};
+use neo_execution::{ContractManagement, GasToken, LedgerContract, NeoToken, PolicyContract};
+use neo_primitives::codec::{MemoryReader, Serializable, SerializableExtensions};
 use neo_primitives::trigger_type::TriggerType;
 use neo_primitives::{CallFlags, UInt160, UInt256, Verifiable, VerifyResult, WitnessScope};
-use neo_protocol::execution::Block as ExecutionBlock;
+use neo_protocol::payloads::Block as ExecutionBlock;
 use neo_protocol::payloads::{Block, Header, Signer, Transaction, Witness, WitnessRule};
 use neo_protocol::{Hardfork, ProtocolSettings};
-use neo_smart_contract::ContractState;
-use neo_smart_contract::application_engine::ApplicationEngine;
-use neo_smart_contract::manifest::ContractManifest;
-use neo_state_service::record_schema::namespace_id as state_root_namespace_id;
-use neo_state_service::{StateServiceSettings, UnhandledExceptionPolicy};
 use neo_storage::persistence::providers::MemoryStore;
 use neo_storage::persistence::{
     PersistenceDataCache, ReadOnlyStoreGeneric, Store, StoreCache, TrackState,
 };
 use neo_storage::{SeekDirection, StorageItem, StorageKey};
+use neo_system::state_service::record_schema::namespace_id as state_root_namespace_id;
+use neo_system::state_service::{StateServiceSettings, UnhandledExceptionPolicy};
 use neo_system::{ExecutionMode, NeoSystem};
 use neo_vm::{BinarySerializer, ExecutionEngineLimits, Interoperable, OpCode, StackItem, VmState};
 use num_bigint::BigInt;
@@ -1307,7 +1305,7 @@ fn handle_verify_header(req: &Value) -> Value {
             header: prev_header,
             transactions: Vec::new(),
         };
-        let prev_exec = ExecutionBlock::from(&prev_block);
+        let prev_exec = prev_block.clone();
         let prev_hash = prev_exec.hash();
         let prev_index = prev_exec.index();
         let mut prev_store = StoreCache::new_from_store(Arc::clone(&store), false);
@@ -1344,7 +1342,7 @@ fn handle_exec_blocks(req: &Value, rt: &Runtime) -> Value {
 
     let _guard = rt.enter();
     let state_settings = StateServiceSettings {
-        full_state: true,
+        full_state: false,
         path: String::new(),
         network: settings.network,
         auto_verify: false,

@@ -20,9 +20,9 @@ fn script_builder_uses_authoritative_vm_errors_without_a_core_adapter() {
 fn contract_management_uses_direct_script_validation_for_nef_abi_checks() {
     let workspace = workspace_root();
     for relative in [
-        "neo-native-contracts/src/native/contract_management/deploy.rs",
-        "neo-native-contracts/src/native/contract_management/update.rs",
-        "neo-native-contracts/src/native/contract_management/validation.rs",
+        "neo-execution/src/native/contract_management/deploy.rs",
+        "neo-execution/src/native/contract_management/update.rs",
+        "neo-execution/src/native/contract_management/validation.rs",
     ] {
         let source = fs::read_to_string(workspace.join(relative)).unwrap();
         assert!(

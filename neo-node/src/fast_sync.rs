@@ -13,7 +13,7 @@
 //!    (a corrupt file is deleted and the download restarts);
 //! 4. extracts the `.acc` payload and imports it through the regular
 //!    accelerated importer (fast-sync execution mode, empty-block batching,
-//!    high-throughput RocksDB batch profile);
+//!    high-throughput MDBX batch profile);
 //! 5. deletes the package files again unless `[fast_sync] keep_package` is
 //!    set, then continues into normal P2P start for the tail sync.
 //!

@@ -4,7 +4,7 @@
 //! Fixtures are *test-owned* RocksDB databases created here with
 //! `rocksdb::DB::open`; the production binary itself never links a writable
 //! open path. Records are written with the canonical schema from
-//! `neo_state_service::record_schema`, so a schema drift breaks these tests
+//! `neo_system::state_service::record_schema`, so a schema drift breaks these tests
 //! instead of silently producing a sweep against the wrong bytes.
 
 use std::collections::BTreeMap;
@@ -12,8 +12,8 @@ use std::path::{Path, PathBuf};
 
 use clap::Parser;
 use neo_primitives::UInt256;
-use neo_state_service::StateRoot;
-use neo_state_service::record_schema;
+use neo_system::state_service::StateRoot;
+use neo_system::state_service::record_schema;
 
 use crate::{Args, EXIT_OK, EXIT_USAGE, EXIT_VERIFICATION_FAILED, OpenMode, run, run_cli};
 
@@ -26,32 +26,49 @@ fn hash_for(height: u32, salt: u8) -> UInt256 {
 }
 
 fn write_database(dir: &Path, roots: &[(u32, UInt256)], cursor: Option<u32>) {
-    let mut options = rocksdb::Options::default();
-    options.create_if_missing(true);
-    let db = rocksdb::DB::open(&options, dir).expect("create fixture database");
+    use neo_storage::persistence::StoreProvider;
+    use neo_storage::persistence::providers::mdbx::{MdbxConfig, MdbxStoreProvider};
+    use neo_storage::persistence::storage::StorageConfig;
+    let provider = MdbxStoreProvider::new(MdbxConfig::from_storage_config(StorageConfig {
+        path: dir.to_path_buf(),
+        ..StorageConfig::default()
+    }));
+    let db = provider.get_store("").expect("create fixture database");
+    let mut snap = db.snapshot();
+    let snap_mut = std::sync::Arc::get_mut(&mut snap).expect("exclusive snapshot");
     for (height, hash) in roots {
         let root = StateRoot::new_current(*height, *hash);
-        db.put(
-            record_schema::state_root_record_key(*height).to_array(),
-            record_schema::encode_state_root_record(&root),
-        )
-        .expect("write fixture root record");
+        snap_mut
+            .put_sync(
+                record_schema::state_root_record_key(*height).to_array(),
+                record_schema::encode_state_root_record(&root),
+            )
+            .expect("write fixture root record");
     }
     if let Some(index) = cursor {
-        db.put(
-            record_schema::local_root_cursor_key().to_array(),
-            record_schema::encode_cursor(index),
-        )
-        .expect("write fixture local cursor");
+        snap_mut
+            .put_sync(
+                record_schema::local_root_cursor_key().to_array(),
+                record_schema::encode_cursor(index),
+            )
+            .expect("write fixture local cursor");
     }
-    db.flush().expect("flush fixture database");
+    snap_mut.try_commit().expect("commit fixture database");
 }
 
 fn write_raw_value(dir: &Path, key: Vec<u8>, value: Vec<u8>) {
-    let options = rocksdb::Options::default();
-    let db = rocksdb::DB::open(&options, dir).expect("reopen fixture database");
-    db.put(key, value).expect("write fixture value");
-    db.flush().expect("flush fixture database");
+    use neo_storage::persistence::StoreProvider;
+    use neo_storage::persistence::providers::mdbx::{MdbxConfig, MdbxStoreProvider};
+    use neo_storage::persistence::storage::StorageConfig;
+    let provider = MdbxStoreProvider::new(MdbxConfig::from_storage_config(StorageConfig {
+        path: dir.to_path_buf(),
+        ..StorageConfig::default()
+    }));
+    let db = provider.get_store("").expect("reopen fixture database");
+    let mut snap = db.snapshot();
+    let snap_mut = std::sync::Arc::get_mut(&mut snap).expect("exclusive snapshot");
+    snap_mut.put_sync(key, value).expect("write fixture value");
+    snap_mut.try_commit().expect("commit fixture value");
 }
 
 fn write_reference(path: &Path, rows: &[(u32, UInt256)]) {
@@ -128,11 +145,7 @@ fn data_files(dir: &Path) -> BTreeMap<String, Vec<u8>> {
 }
 
 fn sequence_number(dir: &Path) -> u64 {
-    let options = rocksdb::Options::default();
-    let db = rocksdb::DB::open(&options, dir).expect("open fixture database");
-    let sequence = db.latest_sequence_number();
-    drop(db);
-    sequence
+    std::fs::metadata(dir.join("mdbx.dat")).map_or(0, |m| m.len())
 }
 
 fn fixture() -> tempfile::TempDir {

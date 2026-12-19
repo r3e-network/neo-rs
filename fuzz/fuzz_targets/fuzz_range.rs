@@ -4,7 +4,7 @@
 
 //! Fuzz target for NeoFS object range parsing.
 //!
-//! This fuzzer targets `neo_fs::range::parse_range` (a port of neo-go's
+//! This fuzzer targets `neo_system::state_service::oracle::neofs_client::range::parse_range` (a port of neo-go's
 //! `parseRange`, with `strconv.ParseUint` semantics) to find crash or panic
 //! inputs in the `"<offset>|<length>"` wire form: separator handling, sign
 //! prefixes, overflow, and non-digit bytes must always resolve to an error,
@@ -13,7 +13,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use neo_fs::range::parse_range;
+use neo_system::state_service::oracle::neofs_client::range::parse_range;
 
 fuzz_target!(|data: &[u8]| {
     // The parser operates on UTF-8 strings; invalid UTF-8 cannot reach it,

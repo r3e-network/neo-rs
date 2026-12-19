@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, bail};
-use neo_rpc::application_logs::DEFAULT_ACCEPTED_BYTE_CAP;
+use neo_rpc_server::application_logs::DEFAULT_ACCEPTED_BYTE_CAP;
 use std::{
     fs::File,
     io::{Read, Seek, SeekFrom},

@@ -3,15 +3,15 @@
 use anyhow::{Context, Result, bail};
 use base64::{Engine as _, engine::general_purpose};
 use clap::{Parser, ValueEnum};
-use neo_codec::{MemoryReader, Serializable};
+use neo_node::validator::executor::{BlockExecutor, NeoExecutor};
+use neo_node::validator::upstream::{
+    ExecutionReceipt, parse_execution, parse_hash, strict_u32, validate_protocol_identity,
+};
 use neo_primitives::UInt256;
+use neo_primitives::codec::{MemoryReader, Serializable};
 use neo_protocol::ProtocolSettings;
 use neo_protocol::payloads::Block;
 use neo_system::ExecutionMode;
-use neo_validator::executor::{BlockExecutor, NeoExecutor};
-use neo_validator::upstream::{
-    ExecutionReceipt, parse_execution, parse_hash, strict_u32, validate_protocol_identity,
-};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -473,7 +473,7 @@ fn parse_batch_response(
 
 fn validate_audit_resume(
     file: &mut File,
-    checkpoint: Option<&neo_validator::state::VerifiedPoint>,
+    checkpoint: Option<&neo_node::validator::state::VerifiedPoint>,
     verify_receipts: bool,
 ) -> Result<()> {
     let length = file.metadata()?.len();
