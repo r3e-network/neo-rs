@@ -1092,3 +1092,43 @@ fn mdbx_checkpoint_runs_lock_free_alongside_concurrent_writes() {
     assert!(err.is_err(), "rollback below active pin must fail");
     drop(pin);
 }
+
+#[test]
+fn mdbx_open_shared_uses_self_weak_and_durable_tracked_commit_clears_dirty_flag() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = MdbxStore::open_shared(&test_config(dir.path())).expect("open_shared");
+    assert!(store.has_self_weak_for_test());
+
+    // Switch to FastSync so a tracked commit marks `dirty_since_sync = true`.
+    store.enable_fast_sync_mode();
+    let key = StorageKey::new(1, vec![0x42]);
+    let val = vec![0xAA; 8];
+    let mut entries = [(&key, Some(val.as_slice()))];
+    store
+        .commit_tracked_entries(&mut entries, None)
+        .expect("direct commit")
+        .expect("commit ok");
+    assert!(store.dirty_since_sync_for_test());
+
+    // Disable fast sync and verify a subsequent tracked commit under Durable clears the flag.
+    store.disable_fast_sync_mode();
+    store.enable_fast_sync_mode();
+    let val2 = vec![0xBB; 8];
+    let mut entries2 = [(&key, Some(val2.as_slice()))];
+    store
+        .commit_tracked_entries(&mut entries2, None)
+        .expect("direct commit 2")
+        .expect("commit ok 2");
+    assert!(store.dirty_since_sync_for_test());
+
+    // Force durable via `apply_sorted_mutations` through unified commit pipeline.
+    let key_bytes = key.to_array();
+    let mutations = [(key_bytes.as_slice(), Some(val2.as_slice()))];
+    store
+        .apply_sorted_mutations(&mutations, true, None)
+        .expect("durable override commit");
+    assert!(!store.dirty_since_sync_for_test());
+
+    let snap = store.snapshot();
+    assert_eq!(snap.try_get(&key_bytes), Some(val2));
+}

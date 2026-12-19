@@ -15,6 +15,8 @@
 /// Process RSS memory-pressure controller for adaptive P2P prefetch throttling.
 pub mod memory_pressure;
 pub mod p2p;
+/// Shared SSRF validation primitives for outbound HTTP/HTTPS clients.
+pub mod ssrf;
 /// UPnP Internet Gateway Device (IGD) port-mapping helpers.
 #[cfg(feature = "upnp")]
 pub mod upnp;

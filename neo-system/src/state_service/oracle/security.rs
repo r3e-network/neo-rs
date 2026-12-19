@@ -1,6 +1,49 @@
-//! SSRF protection and URL validation for Oracle service.
+//! SSRF protection and URL validation for Oracle service and shared outbound HTTP clients.
 
+pub use neo_p2p::ssrf::{
+    SsrfBlockedError, is_blocked_ipv4_mapped_literal, is_blocked_sensitive_port, is_internal_ip,
+    is_localhost_name, is_octal_ipv4_notation, is_ssrf_blocked_error,
+};
 use std::net::IpAddr;
+
+/// Shared `reqwest` DNS resolver that resolves every host once, validates ALL
+/// returned addresses against [`is_internal_ip`], and returns only those
+/// validated addresses so DNS rebinding or multi-record fallback cannot bypass
+/// SSRF policy.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SsrfGuardDnsResolver;
+
+impl reqwest::dns::Resolve for SsrfGuardDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            if is_localhost_name(&host) {
+                return Err(Box::new(SsrfBlockedError(format!(
+                    "target host '{host}' is blocked by SSRF policy"
+                ))) as Box<dyn std::error::Error + Send + Sync>);
+            }
+            let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+                .await
+                .map_err(|err| Box::new(err) as Box<dyn std::error::Error + Send + Sync>)?
+                .collect();
+            if addrs.is_empty() {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::AddrNotAvailable,
+                    "DNS lookup returned no addresses",
+                )) as Box<dyn std::error::Error + Send + Sync>);
+            }
+            for addr in &addrs {
+                if is_internal_ip(addr.ip()) {
+                    return Err(Box::new(SsrfBlockedError(format!(
+                        "target '{host}' resolved to disallowed IP {}",
+                        addr.ip()
+                    ))) as Box<dyn std::error::Error + Send + Sync>);
+                }
+            }
+            Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
 
 /// Outcome of resolving and validating a remote URL host against the SSRF policy.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -18,9 +61,7 @@ pub enum ValidatedHostAddresses {
 ///
 /// EVERY resolved address is checked — inspecting only the first record
 /// lets multi-address responses or DNS rebinds slip an internal target
-/// through. Callers must pin the connection to the returned addresses (via
-/// reqwest `resolve_to_addrs`) so the checked addresses and the address actually
-/// connected to cannot diverge.
+/// through.
 pub async fn validated_external_addresses(
     uri: &url::Url,
 ) -> Result<ValidatedHostAddresses, std::io::Error> {
@@ -31,13 +72,10 @@ pub async fn validated_external_addresses(
         ));
     };
 
-    // Check for common localhost names
     if is_localhost_name(host) {
         return Ok(ValidatedHostAddresses::Blocked);
     }
 
-    // Raw IP address (strip IPv6 brackets from `url::Url::host_str()`):
-    // no DNS step to race with; enforce the internal filter directly.
     let literal_host = host.trim_start_matches('[').trim_end_matches(']');
     if let Ok(ip) = literal_host.parse::<IpAddr>() {
         return Ok(if is_internal_ip(ip) {
@@ -65,135 +103,62 @@ pub async fn validated_external_addresses(
     Ok(ValidatedHostAddresses::Resolved(addrs))
 }
 
-/// Check if a hostname is a localhost variant.
-pub fn is_localhost_name(host: &str) -> bool {
-    let host_lower = host.trim_end_matches('.').to_ascii_lowercase();
-    matches!(
-        host_lower.as_str(),
-        "localhost"
-            | "localhost.localdomain"
-            | "ip6-localhost"
-            | "ip6-loopback"
-            | "*.local"
-            | "*.internal"
-    ) || host_lower.ends_with(".local")
-        || host_lower.ends_with(".internal")
-}
-
-/// Check if an IP address is internal/private.
-pub fn is_internal_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(ip) => {
-            if ip.is_loopback() || ip.is_broadcast() || ip.is_unspecified() {
-                return true;
-            }
-            let octets = ip.octets();
-            match octets[0] {
-                0 => true,                                     // 0.0.0.0/8 (current network)
-                10 => true,                                    // 10.0.0.0/8 (private)
-                100 if (64..128).contains(&octets[1]) => true, // 100.64.0.0/10 (CGNAT)
-                127 => true,                                   // 127.0.0.0/8 (loopback)
-                169 if octets[1] == 254 => true,               // 169.254.0.0/16 (link-local)
-                172 if (16..32).contains(&octets[1]) => true,  // 172.16.0.0/12 (private)
-                192 => match octets[1] {
-                    0 if octets[2] == 0 || octets[2] == 2 => true, // 192.0.0.0/24, 192.0.2.0/24 (test)
-                    88 if octets[2] == 99 => true,                 // 192.88.99.0/24 (6to4 relay)
-                    168 => true,                                   // 192.168.0.0/16 (private)
-                    _ => false,
-                },
-                198 if octets[1] == 18 || octets[1] == 19 => true, // 198.18.0.0/15 (benchmark)
-                198 if octets[1] == 51 && octets[2] == 100 => true, // 198.51.100.0/24 (TEST-NET-2)
-                203 if octets[1] == 0 && octets[2] == 113 => true, // 203.0.113.0/24 (test)
-                224..=239 => true,                                 // 224.0.0.0/4 (multicast)
-                240..=255 => true,                                 // 240.0.0.0/4 (reserved)
-                _ => false,
-            }
-        }
-        IpAddr::V6(ip) => {
-            let segments = ip.segments();
-            if ip.is_loopback()
-                || ip.is_unspecified()
-                || ip.is_multicast()
-                || ((segments[0] & 0xfe00) == 0xfc00) // fc00::/7 (unique local)
-                || ((segments[0] & 0xffc0) == 0xfe80) // fe80::/10 (link-local)
-                || ((segments[0] & 0xffc0) == 0xfec0) // fec0::/10 (site-local)
-                || (segments[0] == 0x0064 && segments[1] == 0xff9b && segments[2..6] == [0; 4]) // 64:ff9b::/96 (NAT64)
-                || (segments[0..6] == [0; 6])
-            // ::/96 (deprecated IPv4-compatible, loopback, unspecified)
-            {
-                return true;
-            }
-            // Handle 6to4 prefix (2002::/16) embedding an IPv4 address (bytes 2..6).
-            if segments[0] == 0x2002 {
-                let embedded = std::net::Ipv4Addr::new(
-                    (segments[1] >> 8) as u8,
-                    segments[1] as u8,
-                    (segments[2] >> 8) as u8,
-                    segments[2] as u8,
-                );
-                return is_internal_ip(IpAddr::V4(embedded));
-            }
-            // Check for IPv4-mapped addresses
-            if let Some(ipv4) = ip.to_ipv4_mapped() {
-                return is_internal_ip(IpAddr::V4(ipv4));
-            }
-            false
-        }
+/// Checks whether a parsed URL targets a blocked localhost name or internal IP literal.
+pub fn validate_url_host_literal(uri: &url::Url) -> Result<(), SsrfBlockedError> {
+    let Some(host) = uri.host() else {
+        return Err(SsrfBlockedError("URL has no host".to_string()));
+    };
+    match host {
+        url::Host::Ipv4(v4) if is_internal_ip(IpAddr::V4(v4)) => Err(SsrfBlockedError(format!(
+            "target IP '{v4}' is blocked by SSRF policy"
+        ))),
+        url::Host::Ipv6(v6) if is_internal_ip(IpAddr::V6(v6)) => Err(SsrfBlockedError(format!(
+            "target IP '{v6}' is blocked by SSRF policy"
+        ))),
+        url::Host::Domain(domain) if is_localhost_name(domain) => Err(SsrfBlockedError(format!(
+            "target host '{domain}' is blocked by SSRF policy"
+        ))),
+        _ => Ok(()),
     }
 }
 
 /// Validates a URL for SSRF protection.
-/// Returns Ok(()) if the URL is safe, Err with reason otherwise.
+/// Returns `Ok(())` if the URL is safe, `Err` with reason otherwise.
 pub fn validate_url_for_ssrf(url: &str) -> Result<(), String> {
     let parsed = url::Url::parse(url).map_err(|e| format!("Invalid URL: {e}"))?;
 
-    // Validate scheme
     let scheme = parsed.scheme();
     if !matches!(scheme, "http" | "https") {
         return Err(format!("Unsupported scheme: {scheme}"));
     }
 
-    // Check for credentials in URL (potential security risk)
     if parsed.username() != "" || parsed.password().is_some() {
         return Err("URLs with credentials are not allowed".to_string());
     }
 
-    // Check for non-standard ports
-    if let Some(port) = parsed.port() {
-        // Note: port is u16, so max is 65535 - only check for 0
-        if port == 0 {
-            return Err("Invalid port number".to_string());
-        }
-        // Block common internal service ports
-        if matches!(
-            port,
-            22 | 23 | 25 | 53 | 110 | 143 | 993 | 995 | 3306 | 5432 | 6379 | 27017 | 9200 | 9300
-        ) {
-            return Err("Port not allowed for security reasons".to_string());
-        }
+    if let Some(port) = parsed.port()
+        && is_blocked_sensitive_port(port)
+    {
+        return Err(if port == 0 {
+            "Invalid port number".to_string()
+        } else {
+            "Port not allowed for security reasons".to_string()
+        });
     }
 
-    // Check host for common SSRF bypasses
     if let Some(host) = parsed.host_str() {
-        // Block IPv4-mapped IPv6 addresses
-        if host.starts_with("[::ffff:") || host.starts_with("[0:0:0:0:0:ffff:") {
+        if is_blocked_ipv4_mapped_literal(host) {
             return Err("IPv4-mapped IPv6 addresses are not allowed".to_string());
         }
-
-        // Block URL-encoded hosts
         if host.contains('%') {
             return Err("URL-encoded hosts are not allowed".to_string());
         }
-
-        // Block hosts that look like IP addresses with leading zeros (octal bypass)
-        if host.split('.').any(|part| {
-            part.len() > 1 && part.starts_with('0') && part.chars().all(|c| c.is_ascii_digit())
-        }) {
+        if is_octal_ipv4_notation(host) {
             return Err("IP addresses with octal notation are not allowed".to_string());
         }
     }
 
-    Ok(())
+    validate_url_host_literal(&parsed).map_err(|err| err.0)
 }
 
 #[cfg(test)]
@@ -209,31 +174,6 @@ mod tests {
         assert!(is_internal_ip("0.0.0.0".parse().unwrap()));
         assert!(!is_internal_ip("8.8.8.8".parse().unwrap()));
         assert!(!is_internal_ip("1.1.1.1".parse().unwrap()));
-    }
-
-    #[test]
-    fn test_is_internal_ip_v6() {
-        assert!(is_internal_ip("::1".parse().unwrap()));
-        assert!(is_internal_ip("::".parse().unwrap()));
-        assert!(is_internal_ip("fc00::1".parse().unwrap()));
-        assert!(is_internal_ip("fe80::1".parse().unwrap()));
-        assert!(is_internal_ip("fec0::1".parse().unwrap()));
-        assert!(is_internal_ip("2002:7f00:0001::".parse().unwrap()));
-        assert!(is_internal_ip("2002:0a00:0001::".parse().unwrap()));
-        assert!(!is_internal_ip("2002:0808:0808::".parse().unwrap()));
-        assert!(is_internal_ip("64:ff9b::127.0.0.1".parse().unwrap()));
-        assert!(is_internal_ip("::127.0.0.1".parse().unwrap()));
-        assert!(!is_internal_ip("2001:4860:4860::8888".parse().unwrap()));
-    }
-
-    #[test]
-    fn test_is_internal_ip_cgnat_and_benchmark_and_test_net_2() {
-        assert!(is_internal_ip("100.64.0.1".parse().unwrap()));
-        assert!(is_internal_ip("100.127.255.254".parse().unwrap()));
-        assert!(is_internal_ip("198.18.0.1".parse().unwrap()));
-        assert!(is_internal_ip("198.19.255.254".parse().unwrap()));
-        assert!(is_internal_ip("198.51.100.42".parse().unwrap()));
-        assert!(!is_internal_ip("198.60.0.1".parse().unwrap()));
     }
 
     #[tokio::test]
@@ -252,20 +192,13 @@ mod tests {
     }
 
     #[test]
-    fn test_is_localhost_name() {
-        assert!(is_localhost_name("localhost"));
-        assert!(is_localhost_name("localhost."));
-        assert!(is_localhost_name("LOCALHOST"));
-        assert!(is_localhost_name("localhost.localdomain"));
-        assert!(is_localhost_name("myhost.local."));
-        assert!(!is_localhost_name("example.com"));
-    }
-
-    #[test]
     fn test_validate_url_for_ssrf() {
         assert!(validate_url_for_ssrf("https://example.com").is_ok());
         assert!(validate_url_for_ssrf("http://example.com/path").is_ok());
         assert!(validate_url_for_ssrf("ftp://example.com").is_err());
         assert!(validate_url_for_ssrf("https://user:pass@example.com").is_err());
+        assert!(validate_url_for_ssrf("https://169.254.169.254/latest").is_err());
+        assert!(validate_url_for_ssrf("https://2852039166/latest").is_err());
+        assert!(validate_url_for_ssrf("https://localhost./").is_err());
     }
 }

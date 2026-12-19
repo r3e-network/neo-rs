@@ -39,35 +39,11 @@ pub struct WebhookEnvelope {
     pub data: serde_json::Value,
 }
 
-/// Returns `true` when `ip` targets a loopback, private, link-local (including
-/// cloud metadata `169.254.169.254`), CGNAT, multicast, broadcast, or
-/// unspecified address that outbound webhooks must block by default.
+/// Returns `true` when `ip` targets a disallowed internal/private address
+/// according to the shared [`neo_p2p::ssrf::is_internal_ip`] policy.
 #[must_use]
 pub fn is_disallowed_webhook_ip(ip: std::net::IpAddr) -> bool {
-    match ip {
-        std::net::IpAddr::V4(v4) => {
-            let o = v4.octets();
-            v4.is_loopback()
-                || v4.is_private()
-                || v4.is_link_local()
-                || v4.is_multicast()
-                || v4.is_broadcast()
-                || v4.is_unspecified()
-                || o[0] == 0
-                || (o[0] == 100 && (64..=127).contains(&o[1]))
-        }
-        std::net::IpAddr::V6(v6) => {
-            if let Some(mapped) = v6.to_ipv4_mapped() {
-                return is_disallowed_webhook_ip(std::net::IpAddr::V4(mapped));
-            }
-            let seg0 = v6.segments()[0];
-            v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                || (seg0 & 0xfe00) == 0xfc00
-                || (seg0 & 0xffc0) == 0xfe80
-        }
-    }
+    neo_p2p::ssrf::is_internal_ip(ip)
 }
 
 /// Validates that a webhook destination URL uses `http://` or `https://` with a
@@ -115,11 +91,7 @@ pub fn validate_webhook_url_with_policy(raw_url: &str, allow_private: bool) -> R
                 if lower.is_empty() {
                     return Err("webhook URL must include a non-empty host".to_string());
                 }
-                if lower == "localhost"
-                    || lower.ends_with(".localhost")
-                    || lower.ends_with(".internal")
-                    || lower == "metadata.google.internal"
-                {
+                if neo_p2p::ssrf::is_localhost_name(domain) {
                     return Err(format!(
                         "webhook URL host '{domain}' is blocked by SSRF policy (set allow_private to override)"
                     ));

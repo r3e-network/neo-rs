@@ -151,16 +151,6 @@ pub(super) fn import_flush_interval_from_env() -> u64 {
     positive_env_u64("NEO_IMPORT_FLUSH_INTERVAL", 10_000)
 }
 
-/// Returns whether a one-time full-range compaction must run before importing.
-///
-/// Resuming an import on a database written by a build that suppressed
-/// background compaction leaves a large level-0 backlog behind. Draining it
-/// once up front is much cheaper than paying the read amplification on every
-/// subsequent block, so it is available as an explicit opt-in maintenance step.
-pub(super) fn import_compact_on_start_from_env() -> bool {
-    crate::env::flag("NEO_IMPORT_COMPACT_ON_START", false)
-}
-
 /// Returns whether persistence-stage profiling was requested for this import.
 ///
 /// Stage timings are opt-in because every sampled stage reads two clocks around

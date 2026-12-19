@@ -196,26 +196,6 @@ fn import_acc_file_inner(
         system.context().enable_fast_sync_mode();
     }
 
-    // Optional one-time maintenance: drain a level-0 backlog inherited from a
-    // previous run before switching the store to WAL-less writes.
-    if import_compact_on_start_from_env() {
-        let level_files_before = system.store().level_file_counts();
-        let compact_started_at = Instant::now();
-        info!(
-            target: "neo",
-            level_files = ?level_files_before,
-            "starting pre-import full-range compaction"
-        );
-        system.store().compact_all();
-        info!(
-            target: "neo",
-            level_files_before = ?level_files_before,
-            level_files_after = ?system.store().level_file_counts(),
-            elapsed_ms = compact_started_at.elapsed().as_millis(),
-            "pre-import full-range compaction completed"
-        );
-    }
-
     system.store().enable_fast_sync_mode();
 
     info!(

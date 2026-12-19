@@ -4,25 +4,34 @@
 //! content-type checking, and response size limits.
 
 use crate::state_service::oracle::security::{
-    ValidatedHostAddresses, validated_external_addresses,
+    SsrfGuardDnsResolver, is_ssrf_blocked_error, validate_url_for_ssrf,
 };
 use crate::state_service::oracle::settings::OracleServiceSettings;
 use futures::StreamExt;
 use neo_primitives::OracleResponseCode;
+use std::sync::{Arc, OnceLock};
 
-/// HTTPS client wrapper for oracle requests.
+/// HTTPS client wrapper for oracle requests, reusing pooled `reqwest::Client`
+/// instances across requests and redirects while enforcing DNS-level SSRF checks.
 #[derive(Debug, Clone)]
 pub struct OracleHttpsProtocol {
+    /// Production client with [`SsrfGuardDnsResolver`] baked in.
     client: reqwest::Client,
+    /// Lazily initialized client used only when `allow_private_host == true`.
+    private_client: Arc<OnceLock<reqwest::Client>>,
 }
 
 impl OracleHttpsProtocol {
     /// Fallibly creates a new HTTPS protocol handler.
     pub fn try_new() -> Result<Self, String> {
         let client = Self::base_client_builder()
+            .dns_resolver(Arc::new(SsrfGuardDnsResolver))
             .build()
             .map_err(|err| format!("failed to build oracle http client: {err}"))?;
-        Ok(Self { client })
+        Ok(Self {
+            client,
+            private_client: Arc::new(OnceLock::new()),
+        })
     }
 
     /// Creates a new HTTPS protocol handler.
@@ -30,8 +39,7 @@ impl OracleHttpsProtocol {
         Self::try_new().expect("failed to build oracle http client")
     }
 
-    /// Base builder for oracle HTTP clients. Pinned-address variants
-    /// must share this configuration.
+    /// Base builder for oracle HTTP clients.
     pub fn base_client_builder() -> reqwest::ClientBuilder {
         let version = env!("CARGO_PKG_VERSION");
         reqwest::Client::builder()
@@ -42,9 +50,19 @@ impl OracleHttpsProtocol {
             .user_agent(format!("NeoOracleService/{version}"))
     }
 
-    /// Returns a reference to the underlying HTTP client.
+    /// Returns a reference to the underlying SSRF-guarded HTTP client.
     pub fn client(&self) -> &reqwest::Client {
         &self.client
+    }
+
+    fn private_client(&self) -> Result<&reqwest::Client, String> {
+        if let Some(client) = self.private_client.get() {
+            return Ok(client);
+        }
+        let built = Self::base_client_builder()
+            .build()
+            .map_err(|err| format!("failed to build private oracle http client: {err}"))?;
+        Ok(self.private_client.get_or_init(|| built))
     }
 
     /// Processes an HTTPS URL and returns the response code and body.
@@ -57,11 +75,9 @@ impl OracleHttpsProtocol {
             return (OracleResponseCode::ProtocolNotSupported, String::new());
         }
 
-        // Check URL against whitelist/blacklist and SSRF policy
+        // Check URL against whitelist/blacklist and SSRF policy (including literal IPs).
         if !settings.is_url_allowed(uri.as_str())
-            || (!settings.allow_private_host
-                && crate::state_service::oracle::security::validate_url_for_ssrf(uri.as_str())
-                    .is_err())
+            || (!settings.allow_private_host && validate_url_for_ssrf(uri.as_str()).is_err())
         {
             tracing::warn!(
                 target: "neo::oracle",
@@ -71,56 +87,21 @@ impl OracleHttpsProtocol {
             return (OracleResponseCode::Forbidden, String::new());
         }
 
+        let client = if settings.allow_private_host {
+            match self.private_client() {
+                Ok(client) => client,
+                Err(err) => {
+                    tracing::warn!(target: "neo::oracle", error = %err);
+                    return (OracleResponseCode::Error, String::new());
+                }
+            }
+        } else {
+            self.client()
+        };
+
         let exchange = async {
             let mut redirects = settings.max_redirects;
             loop {
-                // Resolve once per hop, validate EVERY address, and pin the
-                // connection to those addresses so the address that was checked
-                // and the address actually connected to cannot diverge (DNS
-                // rebind or multi-address fallback).
-                let pinned_client = if settings.allow_private_host {
-                    None
-                } else {
-                    match validated_external_addresses(&uri).await {
-                        Ok(ValidatedHostAddresses::Literal) => None,
-                        Ok(ValidatedHostAddresses::Resolved(addrs)) => {
-                            let host = uri.host_str().unwrap_or_default().to_string();
-                            let builder =
-                                Self::base_client_builder().resolve_to_addrs(host.as_str(), &addrs);
-                            Some(match builder.build() {
-                                Ok(client) => client,
-                                Err(e) => {
-                                    tracing::warn!(
-                                        target: "neo::oracle",
-                                        url = %uri,
-                                        error = %e,
-                                        "Failed to build address-pinned HTTP client"
-                                    );
-                                    return (OracleResponseCode::Error, String::new());
-                                }
-                            })
-                        }
-                        Ok(ValidatedHostAddresses::Blocked) => {
-                            tracing::warn!(
-                                target: "neo::oracle",
-                                url = %uri,
-                                "Blocked request to internal host"
-                            );
-                            return (OracleResponseCode::Forbidden, String::new());
-                        }
-                        Err(e) => {
-                            tracing::warn!(
-                                target: "neo::oracle",
-                                url = %uri,
-                                error = %e,
-                                "DNS lookup failed"
-                            );
-                            return (OracleResponseCode::Timeout, String::new());
-                        }
-                    }
-                };
-                let client = pinned_client.as_ref().unwrap_or_else(|| self.client());
-
                 let request = client
                     .get(uri.clone())
                     .timeout(settings.https_timeout)
@@ -132,6 +113,15 @@ impl OracleHttpsProtocol {
                 let response: reqwest::Response = match request.send().await {
                     Ok(response) => response,
                     Err(e) => {
+                        if is_ssrf_blocked_error(&e) {
+                            tracing::warn!(
+                                target: "neo::oracle",
+                                url = %uri,
+                                error = %e,
+                                "Blocked request to internal host via DNS SSRF guard"
+                            );
+                            return (OracleResponseCode::Forbidden, String::new());
+                        }
                         tracing::warn!(
                             target: "neo::oracle",
                             url = %uri,

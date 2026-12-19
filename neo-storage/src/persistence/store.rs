@@ -170,20 +170,6 @@ pub trait Store: ReadOnlyStore + WriteStore<Vec<u8>, Vec<u8>> + Send + Sync + An
     /// Flushes pending writes to durable storage when supported.
     fn flush(&self) {}
 
-    /// Runs a blocking full-range compaction when the backend supports it.
-    ///
-    /// This is an operational maintenance hook, not part of the write path: it
-    /// merges accumulated sorted tables so later reads stop paying an unbounded
-    /// file fan-out. Backends without a compaction concept keep the no-op
-    /// default, and callers must treat it as best effort.
-    fn compact_all(&self) {}
-
-    /// Returns per-level table file counts, lowest level first, when the
-    /// backend exposes them. Used to observe whether compaction keeps up.
-    fn level_file_counts(&self) -> Vec<(u32, u64)> {
-        Vec::new()
-    }
-
     /// Forces all writes already accepted by the backend to durable storage.
     /// Unlike legacy `flush`, failures are returned so callers can fail closed.
     fn try_flush_durable(&self) -> crate::error::StorageResult<()> {

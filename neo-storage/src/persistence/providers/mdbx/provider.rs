@@ -99,7 +99,7 @@ impl MdbxStoreProvider {
             },
             ..self.config.clone()
         };
-        let store = Arc::new(MdbxStore::open(&store_config)?);
+        let store = MdbxStore::open_shared(&store_config)?;
         opened.push((source, Arc::downgrade(&store)));
         Ok(store)
     }

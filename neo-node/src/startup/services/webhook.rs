@@ -239,33 +239,6 @@ fn parse_webhook_config_from(
     }))
 }
 
-struct SsrfGuardDnsResolver;
-
-impl reqwest::dns::Resolve for SsrfGuardDnsResolver {
-    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
-        let host = name.as_str().to_string();
-        Box::pin(async move {
-            let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
-                .await
-                .map_err(|err| Box::new(err) as Box<dyn std::error::Error + Send + Sync>)?
-                .collect();
-            for addr in &addrs {
-                if neo_rpc_server::webhook::is_disallowed_webhook_ip(addr.ip()) {
-                    let err = std::io::Error::new(
-                        std::io::ErrorKind::PermissionDenied,
-                        format!(
-                            "webhook target '{host}' resolved to disallowed IP {}",
-                            addr.ip()
-                        ),
-                    );
-                    return Err(Box::new(err) as Box<dyn std::error::Error + Send + Sync>);
-                }
-            }
-            Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
-        })
-    }
-}
-
 /// Builds a `reqwest`-backed HTTP POST transport that disables redirects to
 /// prevent leaking HMAC-signed headers to unexpected origins.
 pub(crate) fn build_reqwest_webhook_transport(client: reqwest::Client) -> WebhookTransport {
@@ -332,7 +305,9 @@ pub(crate) fn start_ws_and_webhooks_if_enabled(
             .redirect(reqwest::redirect::Policy::none())
             .timeout(config.request_timeout);
         if !allow_private {
-            client_builder = client_builder.dns_resolver(Arc::new(SsrfGuardDnsResolver));
+            client_builder = client_builder.dns_resolver(Arc::new(
+                neo_system::state_service::oracle::SsrfGuardDnsResolver,
+            ));
         }
         let client = client_builder
             .build()

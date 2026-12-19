@@ -32,7 +32,7 @@ use std::borrow::Cow;
 use std::ffi::{c_int, c_void};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, Weak};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// Runtime statistics describing hot/cold tier distribution for [`MdbxStore`].
@@ -94,6 +94,7 @@ pub struct MdbxStore {
     read_only: bool,
     inline_entries_written: Arc<AtomicU64>,
     cold_entries_written: Arc<AtomicU64>,
+    self_weak: OnceLock<Weak<Self>>,
 }
 
 impl std::fmt::Debug for MdbxStore {
@@ -114,6 +115,18 @@ impl std::fmt::Debug for MdbxStore {
 impl MdbxStore {
     /// Opens or creates an [`MdbxStore`] using `config`.
     pub fn open(config: &MdbxConfig) -> StorageResult<Self> {
+        Self::open_inner(config)
+    }
+
+    /// Opens or creates a reference-counted [`MdbxStore`] whose `snapshot()`
+    /// calls upgrade `self_weak` directly without heap-allocating a handle copy.
+    pub fn open_shared(config: &MdbxConfig) -> StorageResult<Arc<Self>> {
+        let arc = Arc::new(Self::open_inner(config)?);
+        let _ = arc.self_weak.set(Arc::downgrade(&arc));
+        Ok(arc)
+    }
+
+    fn open_inner(config: &MdbxConfig) -> StorageResult<Self> {
         let read_only = config.storage.read_only;
         if !read_only {
             fs::create_dir_all(&config.storage.path).map_err(|err| {
@@ -186,6 +199,7 @@ impl MdbxStore {
             read_only,
             inline_entries_written: Arc::new(AtomicU64::new(0)),
             cold_entries_written: Arc::new(AtomicU64::new(0)),
+            self_weak: OnceLock::new(),
         })
     }
 
@@ -256,9 +270,14 @@ impl MdbxStore {
         loop {
             match db.begin_ro_txn() {
                 Ok(txn) => return Ok(txn),
-                Err(libmdbx::Error::ReadersFull) if attempts < 100 => {
+                Err(libmdbx::Error::ReadersFull) if attempts < 500 => {
                     attempts += 1;
-                    std::thread::sleep(std::time::Duration::from_millis(2));
+                    let delay_ms = match attempts {
+                        1..=50 => 1,
+                        51..=200 => 2,
+                        _ => 5,
+                    };
+                    std::thread::sleep(std::time::Duration::from_millis(delay_ms));
                 }
                 Err(err) => return Err(err),
             }
@@ -333,12 +352,24 @@ impl MdbxStore {
         }
 
         let mut scratch = self.write_lock.lock();
-        self.apply_sorted_mutations_locked(&mut scratch, mutations, force_durable, profiler)
+        let CommitScratch {
+            cold_indices,
+            val_buf,
+            ..
+        } = &mut *scratch;
+        self.commit_sorted_mutations_locked(
+            cold_indices,
+            val_buf,
+            mutations,
+            force_durable,
+            profiler,
+        )
     }
 
-    fn apply_sorted_mutations_locked(
+    fn commit_sorted_mutations_locked(
         &self,
-        scratch: &mut CommitScratch,
+        cold_indices: &mut Vec<usize>,
+        val_buf: &mut Vec<u8>,
         mutations: &[(&[u8], Option<&[u8]>)],
         force_durable: bool,
         profiler: Option<&dyn StoreCommitProfiler>,
@@ -349,14 +380,14 @@ impl MdbxStore {
         let prev_static_head = self.static_files.current_head();
         let (cold_refs, new_static_head, inline_count) = {
             let _stage = StoreCommitTimer::new(profiler, StoreCommitStage::WriteBatchBuild);
-            scratch.cold_indices.clear();
+            cold_indices.clear();
             let mut cold_payloads: Vec<&[u8]> = Vec::new();
             let mut inline_total = 0u64;
 
             for (idx, (key, value)) in mutations.iter().enumerate() {
                 if let Some(val) = value {
                     if self.tiering.should_offload(key, val) {
-                        scratch.cold_indices.push(idx);
+                        cold_indices.push(idx);
                         cold_payloads.push(val);
                     } else {
                         inline_total += 1;
@@ -386,9 +417,9 @@ impl MdbxStore {
                 txn_raw,
                 self.tables,
                 mutations,
-                &scratch.cold_indices,
+                cold_indices,
                 &cold_refs,
-                &mut scratch.val_buf,
+                val_buf,
             )?;
 
             if let Some(head) = new_static_head {
@@ -423,7 +454,7 @@ impl MdbxStore {
                 .sync(true)
                 .map_err(|err| Self::map_mdbx_err("sync durable override", err))?;
         }
-        if durable_commit || active_profile == MdbxSyncProfile::Durable {
+        if durable_commit {
             self.dirty_since_sync.store(false, Ordering::Release);
         } else {
             self.dirty_since_sync.store(true, Ordering::Release);
@@ -431,9 +462,9 @@ impl MdbxStore {
 
         let _stage = StoreCommitTimer::new(profiler, StoreCommitStage::CacheInvalidation);
         self.state_generation.fetch_add(1, Ordering::AcqRel);
-        if !scratch.cold_indices.is_empty() {
+        if !cold_indices.is_empty() {
             self.cold_entries_written
-                .fetch_add(scratch.cold_indices.len() as u64, Ordering::Relaxed);
+                .fetch_add(cold_indices.len() as u64, Ordering::Relaxed);
         }
         if inline_count > 0 {
             self.inline_entries_written
@@ -550,95 +581,7 @@ impl MdbxStore {
         // can never retain stale pointers across calls.
         spans.clear();
 
-        let active_profile = *self.active_sync_profile.lock();
-        let durable_commit = active_profile == MdbxSyncProfile::Durable;
-
-        let prev_static_head = self.static_files.current_head();
-        let (cold_refs, new_static_head, inline_count) = {
-            let _stage = StoreCommitTimer::new(profiler, StoreCommitStage::WriteBatchBuild);
-            cold_indices.clear();
-            let mut cold_payloads: Vec<&[u8]> = Vec::new();
-            let mut inline_total = 0u64;
-
-            for (idx, (key, value)) in mutations.iter().enumerate() {
-                if let Some(val) = value {
-                    if self.tiering.should_offload(key, val) {
-                        cold_indices.push(idx);
-                        cold_payloads.push(val);
-                    } else {
-                        inline_total += 1;
-                    }
-                }
-            }
-
-            if cold_payloads.is_empty() {
-                (Vec::new(), None, inline_total)
-            } else {
-                let (refs, head) = self
-                    .static_files
-                    .append_batch(&cold_payloads, durable_commit)?;
-                (refs, Some(head), inline_total)
-            }
-        };
-
-        let db_write_result: StorageResult<()> = (|| {
-            let _stage = StoreCommitTimer::new(profiler, StoreCommitStage::DatabaseWrite);
-            let txn = self
-                .db
-                .begin_rw_txn()
-                .map_err(|err| Self::map_mdbx_err("begin_rw_txn", err))?;
-            let txn_raw = txn.txn().0;
-
-            write_mutations_to_tables(
-                txn_raw,
-                self.tables,
-                &mutations,
-                cold_indices,
-                &cold_refs,
-                val_buf,
-            )?;
-
-            if let Some(head) = new_static_head {
-                put_raw_with_dbi(
-                    txn_raw,
-                    self.tables.meta,
-                    META_KEY_STATIC_HEAD,
-                    &head.encode(),
-                )?;
-            }
-
-            txn.commit()
-                .map_err(|err| StorageError::commit_failed(format!("MDBX commit failed: {err}")))?;
-
-            if !durable_commit {
-                self.dirty_since_sync.store(true, Ordering::Release);
-            }
-            Ok(())
-        })();
-        if let Err(err) = db_write_result {
-            if new_static_head.is_some() {
-                let _ = self
-                    .static_files
-                    .rollback_uncommitted_tail(prev_static_head);
-            }
-            return Err(err);
-        }
-        if new_static_head.is_some() {
-            self.static_files.commit_sealed_segments();
-        }
-
-        let _stage = StoreCommitTimer::new(profiler, StoreCommitStage::CacheInvalidation);
-        self.state_generation.fetch_add(1, Ordering::AcqRel);
-        if !cold_indices.is_empty() {
-            self.cold_entries_written
-                .fetch_add(cold_indices.len() as u64, Ordering::Relaxed);
-        }
-        if inline_count > 0 {
-            self.inline_entries_written
-                .fetch_add(inline_count, Ordering::Relaxed);
-        }
-
-        Ok(())
+        self.commit_sorted_mutations_locked(cold_indices, val_buf, &mutations, false, profiler)
     }
 }
 
@@ -815,7 +758,11 @@ impl Store for MdbxStore {
     fn snapshot(&self) -> Arc<dyn StoreSnapshot> {
         let tx = Self::begin_ro_txn_resilient(&self.db)
             .expect("failed to begin MDBX read-only transaction for snapshot");
-        let store_arc = Arc::new(self.clone_shared_handle());
+        let store_arc = self
+            .self_weak
+            .get()
+            .and_then(Weak::upgrade)
+            .unwrap_or_else(|| Arc::new(self.clone_shared_handle()));
         let snapshot = Arc::new(MdbxSnapshot::new(
             Arc::clone(&self.db),
             self.tables,
@@ -914,9 +861,7 @@ impl Store for MdbxStore {
             // alongside concurrent writers.
             let (txn, committed_head, _pin) = {
                 let _guard = self.write_lock.lock();
-                let txn = self
-                    .db
-                    .begin_ro_txn()
+                let txn = Self::begin_ro_txn_resilient(&self.db)
                     .map_err(|err| Self::map_mdbx_err("checkpoint begin_ro_txn", err))?;
                 let committed_head = read_static_head(&txn)?;
                 let pin = self.static_files.pin_committed_head(committed_head);
@@ -940,9 +885,7 @@ impl Store for MdbxStore {
     }
 
     fn key_space_sizes(&self, prefix_len: usize) -> StorageResult<StoreKeySpaceReport> {
-        let txn = self
-            .db
-            .begin_ro_txn()
+        let txn = Self::begin_ro_txn_resilient(&self.db)
             .map_err(|err| Self::map_mdbx_err("key_space_sizes begin_ro_txn", err))?;
 
         let mut report = StoreKeySpaceReport::default();
@@ -1051,6 +994,10 @@ impl Store for MdbxStore {
 
 impl MdbxStore {
     fn clone_shared_handle(&self) -> Self {
+        let self_weak = OnceLock::new();
+        if let Some(existing) = self.self_weak.get() {
+            let _ = self_weak.set(existing.clone());
+        }
         Self {
             path: self.path.clone(),
             db: Arc::clone(&self.db),
@@ -1067,6 +1014,7 @@ impl MdbxStore {
             read_only: self.read_only,
             inline_entries_written: Arc::clone(&self.inline_entries_written),
             cold_entries_written: Arc::clone(&self.cold_entries_written),
+            self_weak,
         }
     }
     /// Returns whether this MDBX store was opened in read-only mode.
@@ -1079,6 +1027,16 @@ impl MdbxStore {
     #[cfg(test)]
     pub(super) fn static_files_for_test(&self) -> &StaticFileStore {
         &self.static_files
+    }
+
+    #[cfg(test)]
+    pub(super) fn dirty_since_sync_for_test(&self) -> bool {
+        self.dirty_since_sync.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_self_weak_for_test(&self) -> bool {
+        self.self_weak.get().and_then(Weak::upgrade).is_some()
     }
 }
 

@@ -1,0 +1,213 @@
+//! Shared SSRF validation primitives for outbound HTTP/HTTPS clients
+//! (Oracle HTTPS fetches and HMAC webhooks).
+
+use std::error::Error;
+use std::fmt;
+use std::net::{IpAddr, Ipv4Addr};
+
+/// Typed error emitted when an outbound host or DNS answer violates SSRF policy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SsrfBlockedError(pub String);
+
+impl fmt::Display for SsrfBlockedError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl Error for SsrfBlockedError {}
+
+/// Walks an error's `.source()` chain and returns `true` if any layer is an
+/// [`SsrfBlockedError`].
+#[must_use]
+pub fn is_ssrf_blocked_error(mut err: &(dyn Error + 'static)) -> bool {
+    loop {
+        if err.is::<SsrfBlockedError>() {
+            return true;
+        }
+        match err.source() {
+            Some(next) => err = next,
+            None => return false,
+        }
+    }
+}
+
+/// Returns `true` if `host` is a loopback, link-local, or cloud-metadata hostname.
+#[must_use]
+pub fn is_localhost_name(host: &str) -> bool {
+    let host_lower = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    matches!(
+        host_lower.as_str(),
+        "localhost"
+            | "localhost.localdomain"
+            | "ip6-localhost"
+            | "ip6-loopback"
+            | "metadata.google.internal"
+            | "*.local"
+            | "*.internal"
+    ) || host_lower.ends_with(".localhost")
+        || host_lower.ends_with(".local")
+        || host_lower.ends_with(".internal")
+}
+
+/// Returns `true` if `ip` belongs to any private, loopback, link-local (incl.
+/// cloud metadata `169.254.169.254`), CGNAT, multicast, broadcast, unspecified,
+/// reserved, NAT64, 6to4-embedding-internal, or IPv4-mapped-internal range.
+#[must_use]
+pub fn is_internal_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => {
+            if ip.is_loopback() || ip.is_broadcast() || ip.is_unspecified() {
+                return true;
+            }
+            let octets = ip.octets();
+            match octets[0] {
+                0 => true,                                     // 0.0.0.0/8 (current network)
+                10 => true,                                    // 10.0.0.0/8 (private)
+                100 if (64..128).contains(&octets[1]) => true, // 100.64.0.0/10 (CGNAT)
+                127 => true,                                   // 127.0.0.0/8 (loopback)
+                169 if octets[1] == 254 => true,               // 169.254.0.0/16 (link-local)
+                172 if (16..32).contains(&octets[1]) => true,  // 172.16.0.0/12 (private)
+                192 => match octets[1] {
+                    0 if octets[2] == 0 || octets[2] == 2 => true, // 192.0.0.0/24, 192.0.2.0/24 (test)
+                    88 if octets[2] == 99 => true,                 // 192.88.99.0/24 (6to4 relay)
+                    168 => true,                                   // 192.168.0.0/16 (private)
+                    _ => false,
+                },
+                198 if octets[1] == 18 || octets[1] == 19 => true, // 198.18.0.0/15 (benchmark)
+                198 if octets[1] == 51 && octets[2] == 100 => true, // 198.51.100.0/24 (TEST-NET-2)
+                203 if octets[1] == 0 && octets[2] == 113 => true, // 203.0.113.0/24 (test)
+                224..=239 => true,                                 // 224.0.0.0/4 (multicast)
+                240..=255 => true,                                 // 240.0.0.0/4 (reserved)
+                _ => false,
+            }
+        }
+        IpAddr::V6(ip) => {
+            let segments = ip.segments();
+            if ip.is_loopback()
+                || ip.is_unspecified()
+                || ip.is_multicast()
+                || ((segments[0] & 0xfe00) == 0xfc00) // fc00::/7 (unique local)
+                || ((segments[0] & 0xffc0) == 0xfe80) // fe80::/10 (link-local)
+                || ((segments[0] & 0xffc0) == 0xfec0) // fec0::/10 (site-local)
+                || (segments[0] == 0x0064 && segments[1] == 0xff9b && segments[2..6] == [0; 4]) // 64:ff9b::/96 (NAT64)
+                || (segments[0..6] == [0; 6])
+            // ::/96 (deprecated IPv4-compatible, loopback, unspecified)
+            {
+                return true;
+            }
+            // Handle 6to4 prefix (2002::/16) embedding an IPv4 address (bytes 2..6).
+            if segments[0] == 0x2002 {
+                let embedded = Ipv4Addr::new(
+                    (segments[1] >> 8) as u8,
+                    segments[1] as u8,
+                    (segments[2] >> 8) as u8,
+                    segments[2] as u8,
+                );
+                return is_internal_ip(IpAddr::V4(embedded));
+            }
+            if let Some(ipv4) = ip.to_ipv4_mapped() {
+                return is_internal_ip(IpAddr::V4(ipv4));
+            }
+            false
+        }
+    }
+}
+
+/// Returns `true` for port `0` and common internal infrastructure service ports.
+#[must_use]
+pub const fn is_blocked_sensitive_port(port: u16) -> bool {
+    matches!(
+        port,
+        0 | 22 | 23 | 25 | 53 | 110 | 143 | 993 | 995 | 3306 | 5432 | 6379 | 27017 | 9200 | 9300
+    )
+}
+
+/// Returns `true` when `host` uses IPv4-mapped IPv6 literal syntax.
+#[must_use]
+pub fn is_blocked_ipv4_mapped_literal(host: &str) -> bool {
+    let lower = host.to_ascii_lowercase();
+    lower.starts_with("[::ffff:") || lower.starts_with("[0:0:0:0:0:ffff:")
+}
+
+/// Returns `true` when any dot-separated label uses leading-zero octal digits.
+#[must_use]
+pub fn is_octal_ipv4_notation(host: &str) -> bool {
+    host.split('.')
+        .any(|part| part.len() > 1 && part.starts_with('0') && part.chars().all(|c| c.is_ascii_digit()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn internal_ip_covers_ipv4_ipv6_cgnat_nat64_6to4_and_mapped() {
+        for blocked in [
+            "0.0.0.0",
+            "10.0.0.1",
+            "100.64.0.1",
+            "100.127.255.254",
+            "127.0.0.1",
+            "169.254.169.254",
+            "172.16.0.1",
+            "192.168.1.1",
+            "198.18.0.1",
+            "198.51.100.42",
+            "203.0.113.1",
+            "::1",
+            "::",
+            "fc00::1",
+            "fe80::1",
+            "fec0::1",
+            "64:ff9b::127.0.0.1",
+            "::127.0.0.1",
+            "::ffff:169.254.169.254",
+            "2002:7f00:0001::",
+            "2002:0a00:0001::",
+        ] {
+            let ip: IpAddr = blocked.parse().unwrap();
+            assert!(is_internal_ip(ip), "expected blocked: {blocked}");
+        }
+        for allowed in [
+            "1.1.1.1",
+            "8.8.8.8",
+            "198.60.0.1",
+            "2001:4860:4860::8888",
+            "2002:0808:0808::",
+        ] {
+            let ip: IpAddr = allowed.parse().unwrap();
+            assert!(!is_internal_ip(ip), "expected allowed: {allowed}");
+        }
+    }
+
+    #[test]
+    fn localhost_names_and_error_chain_detection() {
+        assert!(is_localhost_name("localhost"));
+        assert!(is_localhost_name("LOCALHOST."));
+        assert!(is_localhost_name("foo.localhost"));
+        assert!(is_localhost_name("metadata.google.internal."));
+        assert!(is_localhost_name("svc.local."));
+        assert!(!is_localhost_name("example.com"));
+
+        #[derive(Debug)]
+        struct Wrapper(SsrfBlockedError);
+        impl fmt::Display for Wrapper {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "wrap: {}", self.0)
+            }
+        }
+        impl Error for Wrapper {
+            fn source(&self) -> Option<&(dyn Error + 'static)> {
+                Some(&self.0)
+            }
+        }
+        let wrapped = Wrapper(SsrfBlockedError("blocked".to_string()));
+        assert!(is_ssrf_blocked_error(&wrapped));
+        assert!(!is_ssrf_blocked_error(&std::io::Error::other("timeout")));
+    }
+}

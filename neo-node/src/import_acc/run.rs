@@ -236,13 +236,6 @@ impl<'a> ImportRun<'a> {
             .ok()
             .flatten()
             .is_some();
-        // Level-0 file count is the cheapest signal that background compaction
-        // is keeping up with the import write rate.
-        let level_files = self.system.store().level_file_counts();
-        let l0_files = level_files
-            .iter()
-            .find_map(|(level, count)| (*level == 0).then_some(*count))
-            .unwrap_or(0);
         self.progress_emissions += 1;
         let decoded_height = self.decoded_height();
         // `rate_blocks_per_sec` keeps its historical meaning (lifetime average
@@ -277,8 +270,6 @@ impl<'a> ImportRun<'a> {
             empty_batch_cap = self.policy.empty_batch_cap,
             drain_trigger = self.last_drain.map(DrainTrigger::as_str),
             progress_emissions = self.progress_emissions,
-            l0_files,
-            level_files = ?level_files,
             "acc import progress"
         );
         self.progress_window_started_at = Instant::now();
