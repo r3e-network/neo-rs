@@ -334,6 +334,7 @@ impl TransactionAuthorizer {
     /// Returns [`TransactionAuthorizationError::InvalidTransaction`] for a
     /// malformed transaction and
     /// [`TransactionAuthorizationError::FeeLimitExceeded`] above the ceiling.
+    #[cfg(feature = "tx-builder")]
     pub fn validate_structure(&self) -> Result<(), TransactionAuthorizationError> {
         self.validate_fees()?;
         if self.tx.script().is_empty() {

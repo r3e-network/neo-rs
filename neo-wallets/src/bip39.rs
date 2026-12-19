@@ -4,6 +4,7 @@ use ::bip39::{Language, Mnemonic};
 use std::env;
 use zeroize::Zeroizing;
 
+#[cfg(feature = "bip39-all-languages")]
 const PARSE_LANGUAGES: [Language; 10] = [
     Language::English,
     Language::TraditionalChinese,
@@ -16,6 +17,9 @@ const PARSE_LANGUAGES: [Language; 10] = [
     Language::Spanish,
     Language::Czech,
 ];
+
+#[cfg(not(feature = "bip39-all-languages"))]
+const PARSE_LANGUAGES: [Language; 1] = [Language::English];
 
 /// Generates a BIP-39 mnemonic from entropy using the current locale (falls back to English).
 ///
@@ -96,15 +100,24 @@ fn resolve_language(language: &str) -> Language {
 
 fn language_from_code(language: &str) -> Option<Language> {
     match language {
-        "cs" => Some(Language::Czech),
         "en" => Some(Language::English),
+        #[cfg(feature = "bip39-all-languages")]
+        "cs" => Some(Language::Czech),
+        #[cfg(feature = "bip39-all-languages")]
         "es" => Some(Language::Spanish),
+        #[cfg(feature = "bip39-all-languages")]
         "fr" => Some(Language::French),
+        #[cfg(feature = "bip39-all-languages")]
         "it" => Some(Language::Italian),
+        #[cfg(feature = "bip39-all-languages")]
         "ja" => Some(Language::Japanese),
+        #[cfg(feature = "bip39-all-languages")]
         "ko" => Some(Language::Korean),
+        #[cfg(feature = "bip39-all-languages")]
         "pt" => Some(Language::Portuguese),
+        #[cfg(feature = "bip39-all-languages")]
         "zh" | "zh-hans" | "zh-cn" | "zh-sg" => Some(Language::SimplifiedChinese),
+        #[cfg(feature = "bip39-all-languages")]
         "zh-hant" | "zh-tw" | "zh-hk" | "zh-mo" => Some(Language::TraditionalChinese),
         _ => None,
     }

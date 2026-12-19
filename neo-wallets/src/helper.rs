@@ -21,7 +21,9 @@ mod transfer_script;
 pub use base58::Base58CheckDecode;
 #[cfg(feature = "tx-builder")]
 pub use network_fee::AccountScriptResolver;
-pub use transfer_script::{build_transfer_script, emit_transfer};
+#[cfg(feature = "tx-builder")]
+pub use transfer_script::emit_transfer;
+pub use transfer_script::{build_transfer_script, emit_transfer_bytes};
 
 use crate::key_pair::KeyPair;
 use base58::map_address_error;

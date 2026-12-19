@@ -4,8 +4,8 @@
 //! TEE wallet adapters).
 
 use crate::{WalletError, WalletResult};
+use neo_protocol::contract_scripts::OP_PUSHDATA1;
 use neo_protocol::witness::Witness;
-use neo_vm::ScriptBuilder;
 
 /// Builds the invocation script pushing a 64-byte signature (PUSHDATA1).
 pub fn signature_invocation(signature: &[u8]) -> WalletResult<Vec<u8>> {
@@ -15,9 +15,11 @@ pub fn signature_invocation(signature: &[u8]) -> WalletResult<Vec<u8>> {
         ));
     }
 
-    let mut builder = ScriptBuilder::new();
-    builder.emit_push(signature);
-    Ok(builder.to_array())
+    let mut script = Vec::with_capacity(66);
+    script.push(OP_PUSHDATA1);
+    script.push(64);
+    script.extend_from_slice(signature);
+    Ok(script)
 }
 
 /// Builds a single-signature witness from a 64-byte signature and its verification script.

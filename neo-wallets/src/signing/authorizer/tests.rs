@@ -210,6 +210,7 @@ async fn fee_estimate_and_funding_rules_use_the_chain_port() {
     };
     assert_eq!(authorizer.estimate_network_fee(&chain).await, Ok(100));
     assert!(authorizer.tx().witnesses().is_empty());
+    #[cfg(feature = "tx-builder")]
     authorizer.validate_structure().expect("structure");
     authorizer
         .ensure_valid_until_window(&chain)
@@ -226,6 +227,7 @@ async fn fee_estimate_and_funding_rules_use_the_chain_port() {
     ));
 
     authorizer.set_network_fee(1_001);
+    #[cfg(feature = "tx-builder")]
     assert!(matches!(
         authorizer.validate_structure(),
         Err(TransactionAuthorizationError::FeeLimitExceeded { .. })

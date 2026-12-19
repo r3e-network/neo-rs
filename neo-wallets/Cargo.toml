@@ -28,13 +28,18 @@ name = "signer_e2e_mtls"
 required-features = ["signer-server", "tee-sgx-sim"]
 
 [features]
-default = ["remote"]
+default = ["remote", "bip39-all-languages"]
+# Include all 10 BIP-39 mnemonic wordlists (English is always compiled).
+# Lightweight consumers (`neo-light-client` / `neo-web`) pass `default-features = false`
+# to avoid bundling 9 non-English wordlists into WASM.
+bip39-all-languages = ["bip39/all-languages"]
 # Outbound HTTP/TLS remote-signer transport (`signing::remote_client`).
 # Disabling default features (`--no-default-features`) keeps the wallet core
 # usable without linking a TLS stack (used by neo-light-client / neo-web).
 remote = ["dep:reqwest"]
-# Snapshot-backed transaction construction & network-fee pricing (`helper::{network_fee,transfer}`).
-tx-builder = ["dep:neo-storage", "dep:neo-execution"]
+# Snapshot-backed transaction construction, network-fee pricing, and strict
+# script validation (`helper::{network_fee,transfer}`, `TransactionAuthorizer::validate_structure`).
+tx-builder = ["dep:neo-storage", "dep:neo-execution", "dep:neo-vm"]
 # Official Neo C# v3.11.3 SQLiteWallet (.db3) compatibility (non-wasm targets).
 sqlite = ["dep:rusqlite", "dep:cbc"]
 # Hardware Security Module signing (Ledger / PKCS#11), merged from neo-hsm.
@@ -51,12 +56,14 @@ tee-sgx-sim = ["tee"]
 signer-server = [
     "tee",
     "dep:bytes",
+    "dep:clap",
     "dep:hyper",
     "dep:hyper-util",
     "dep:http-body-util",
     "dep:rustls",
     "dep:rustls-pemfile",
     "dep:tokio-rustls",
+    "dep:tracing-subscriber",
     "dep:uuid",
 ]
 # Official Neo C# v3.11.3 SignClient gRPC compatibility (servicepb/signpb).
@@ -71,7 +78,7 @@ windows-tpm = ["dep:windows-sys", "dep:p256"]
 neo-primitives = { workspace = true, features = ["time", "random"] }
 neo-protocol = { workspace = true }
 neo-cryptography = { workspace = true, default-features = false }
-neo-vm = { workspace = true }
+neo-vm = { workspace = true, optional = true }
 neo-storage = { workspace = true, optional = true }
 neo-execution = { workspace = true, default-features = false, optional = true }
 
@@ -97,8 +104,8 @@ zeroize = { workspace = true }
 # Utilities
 parking_lot = { workspace = true }
 tracing = { workspace = true }
-tracing-subscriber = { workspace = true }
-clap = { workspace = true }
+tracing-subscriber = { workspace = true, optional = true }
+clap = { workspace = true, optional = true }
 
 # NEP-2 crypto (scrypt KDF + AES-256)
 aes = "0.8"
@@ -151,6 +158,7 @@ protoc-bin-vendored = { workspace = true }
 
 [dev-dependencies]
 chrono = { workspace = true }
+neo-vm = { workspace = true }
 hyper = { workspace = true }
 hyper-util = { workspace = true }
 http-body-util = { workspace = true }

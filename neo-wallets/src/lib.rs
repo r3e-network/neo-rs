@@ -72,8 +72,8 @@ pub use account::{Contract, StandardWalletAccount, UnlockState, WalletAccount, W
 pub use bip32::{ExtendedKey, KeyPath};
 pub use external_key::{AccountIndex, ExternalKeyAccount, SigningBackend};
 #[cfg(feature = "tx-builder")]
-pub use helper::AccountScriptResolver;
-pub use helper::{Base58CheckDecode, Helper, build_transfer_script, emit_transfer};
+pub use helper::{AccountScriptResolver, emit_transfer};
+pub use helper::{Base58CheckDecode, Helper, build_transfer_script, emit_transfer_bytes};
 pub use key_pair::KeyPair;
 pub use memlock::LockedSecret;
 pub use multisig::{ContractSignatureContext, MultiSigWitnessBuilder, SignatureAddOutcome};

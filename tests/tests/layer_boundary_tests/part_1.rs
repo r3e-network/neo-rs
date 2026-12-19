@@ -92,7 +92,7 @@ fn test_rocksdb_is_removed_and_mdbx_is_opt_in_at_the_storage_owner() {
 fn test_optional_transports_and_extensions_are_feature_gated() {
     assert_eq!(
         manifest_assignment("neo-wallets/Cargo.toml", "[features]", "default"),
-        "[\"remote\"]"
+        "[\"remote\", \"bip39-all-languages\"]"
     );
     assert_eq!(
         manifest_assignment("neo-wallets/Cargo.toml", "[features]", "remote"),
