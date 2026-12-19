@@ -435,12 +435,12 @@ pub struct ApplicationEngine {
     suppress_unobserved_notifications: bool,
     /// Serialized ContractManagement.getContract results for this transaction.
     /// Bytes are immutable, so repeated calls never share mutable VM arrays.
-    contract_query_results: HashMap<UInt160, Option<Vec<u8>>>,
+    contract_query_results: rustc_hash::FxHashMap<UInt160, Option<Vec<u8>>>,
     /// Faun native-fee decisions for this transaction, including negative results.
     /// The outer key avoids allocating a method string on every cache hit.
-    native_fee_whitelist: HashMap<(UInt160, u32), HashMap<String, Option<i64>>>,
+    native_fee_whitelist: rustc_hash::FxHashMap<(UInt160, u32), HashMap<String, Option<i64>>>,
     /// Per-transaction blocked-account decisions populated once policy state mutates.
-    native_blocked_accounts: HashMap<UInt160, bool>,
+    native_blocked_accounts: rustc_hash::FxHashMap<UInt160, bool>,
     /// Once contract or policy state changes, this engine must not publish
     /// speculative contract metadata or fee decisions into the block-wide cache.
     native_fee_cache_dirty: bool,
@@ -452,9 +452,10 @@ pub struct ApplicationEngine {
     /// calls from the same caller context share one `Arc<Script>` while nested
     /// calls receive distinct `Arc<Script>` wrappers (matching C# `ClonedCache`
     /// + `IInteroperable.Clone()`). Post-`HF_Huyao`, scope `0` is shared.
-    parsed_contract_scripts: HashMap<(UInt160, u64), (std::sync::Weak<ContractState>, Arc<Script>)>,
-    storage_iterators: HashMap<u32, StorageIterator>,
-    iterator_tokens: HashMap<u32, std::sync::Weak<()>>,
+    parsed_contract_scripts:
+        rustc_hash::FxHashMap<(UInt160, u64), (std::sync::Weak<ContractState>, Arc<Script>)>,
+    storage_iterators: rustc_hash::FxHashMap<u32, StorageIterator>,
+    iterator_tokens: rustc_hash::FxHashMap<u32, std::sync::Weak<()>>,
     next_iterator_id: u32,
     current_script_hash: Option<UInt160>,
     calling_script_hash: Option<UInt160>,
@@ -464,7 +465,7 @@ pub struct ApplicationEngine {
     /// `refresh_context_tracking` when no execution context exists.
     native_calling_override: Option<UInt160>,
     entry_script_hash: Option<UInt160>,
-    invocation_counter: HashMap<UInt160, u32>,
+    invocation_counter: rustc_hash::FxHashMap<UInt160, u32>,
     pending_native_calls: Vec<PendingNativeCall>,
     /// Native call completions deferred until all queued callbacks return to `native_frame_depth`.
     pending_native_completions: Vec<PendingNativeCompletion>,
@@ -487,7 +488,7 @@ pub struct ApplicationEngine {
     /// common `PUSHNULL` data parameter of NEP-17 transfers.
     native_any_null_mask: u32,
     native_stack_item_override: Option<contract::NativeStackItemOverride>,
-    states: HashMap<TypeId, Box<dyn Any + Send + Sync>>,
+    states: rustc_hash::FxHashMap<TypeId, Box<dyn Any + Send + Sync>>,
     event_observer: Option<Arc<dyn EngineEventObserver>>,
     profiler: Option<Arc<dyn ApplicationEngineProfiler>>,
     /// Opt-in read/write set recording for speculative parallel execution.
