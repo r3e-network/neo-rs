@@ -19,7 +19,7 @@
 //! attestation report (base64), including the enclave measurements, so the
 //! client can verify which enclave code decrypted its transaction.
 
-use crate::rpc_exception::RpcException;
+use crate::rpc_error::RpcError;
 use crate::rpc_helpers::{
     expect_base64_param_with_decode_message, expect_hash_param, internal_error, invalid_params,
 };
@@ -109,7 +109,7 @@ impl RpcServerPrivacy {
     fn send_raw_transaction_encrypted(
         server: &RpcServer,
         params: &[Value],
-    ) -> Result<Value, RpcException> {
+    ) -> Result<Value, RpcError> {
         const METHOD: &str = "sendrawtransactionencrypted";
 
         let submitter = server.privacy_submitter().ok_or_else(|| {

@@ -19,7 +19,7 @@ pub(super) fn token_as_string(token: Value, context: &str) -> Result<String, Cli
         Value::String(value) => Ok(value),
         Value::Number(value) => Ok(value.to_string()),
         Value::Bool(value) => Ok(value.to_string()),
-        _ => Err(ClientRpcError::new(
+        _ => Err(ClientRpcError::with_code(
             -32603,
             format!("{context}: expected string token"),
         )),
@@ -29,7 +29,7 @@ pub(super) fn token_as_string(token: Value, context: &str) -> Result<String, Cli
 pub(super) fn token_as_number(token: Value, context: &str) -> Result<f64, ClientRpcError> {
     match token {
         Value::Number(value) => value.as_f64().ok_or_else(|| {
-            ClientRpcError::new(-32603, format!("{context}: expected numeric token"))
+            ClientRpcError::with_code(-32603, format!("{context}: expected numeric token"))
         }),
         Value::String(value) => {
             let trimmed = value.trim();
@@ -39,7 +39,7 @@ pub(super) fn token_as_number(token: Value, context: &str) -> Result<f64, Client
             Ok(trimmed.parse::<f64>().unwrap_or(f64::NAN))
         }
         Value::Bool(value) => Ok(if value { 1.0 } else { 0.0 }),
-        _ => Err(ClientRpcError::new(
+        _ => Err(ClientRpcError::with_code(
             -32603,
             format!("{context}: expected numeric token"),
         )),
@@ -52,7 +52,7 @@ pub(super) fn token_as_object(
 ) -> Result<Map<String, Value>, ClientRpcError> {
     match token {
         Value::Object(obj) => Ok(obj),
-        _ => Err(ClientRpcError::new(
+        _ => Err(ClientRpcError::with_code(
             -32603,
             format!("{context}: expected object token"),
         )),
@@ -69,7 +69,7 @@ pub(super) fn parse_object_field<T>(
     let obj = token_as_object(token, context)?;
     let field_token = obj
         .get(field)
-        .ok_or_else(|| ClientRpcError::new(-32603, missing_error))?;
+        .ok_or_else(|| ClientRpcError::with_code(-32603, missing_error))?;
     parse_field(field_token)
 }
 
@@ -80,7 +80,7 @@ pub(super) fn token_as_boolean(token: Value, context: &str) -> Result<bool, Clie
         Value::Number(value) => Ok(value.as_f64().is_some_and(|v| v != 0.0)),
         Value::String(value) => Ok(!value.is_empty()),
         Value::Array(_) | Value::Object(_) => Ok(true),
-        _ => Err(ClientRpcError::new(
+        _ => Err(ClientRpcError::with_code(
             -32603,
             format!("{context}: expected boolean token"),
         )),
@@ -96,11 +96,11 @@ pub(super) fn parse_i64_number_or_string_token(
         Value::Number(value) => value
             .as_i64()
             .or_else(|| value.as_f64().map(|v| v as i64))
-            .ok_or_else(|| ClientRpcError::new(-32603, invalid_type_error)),
+            .ok_or_else(|| ClientRpcError::with_code(-32603, invalid_type_error)),
         Value::String(value) => value.parse::<i64>().map_err(|_| {
-            ClientRpcError::new(-32603, format!("Invalid {value_name} value: {value}"))
+            ClientRpcError::with_code(-32603, format!("Invalid {value_name} value: {value}"))
         }),
-        _ => Err(ClientRpcError::new(-32603, invalid_type_error)),
+        _ => Err(ClientRpcError::with_code(-32603, invalid_type_error)),
     }
 }
 
@@ -125,9 +125,9 @@ pub(super) fn parse_uint256_string_token(
     let hash = token
         .as_str()
         .map(str::to_owned)
-        .ok_or_else(|| ClientRpcError::new(-32603, missing_or_type_error))?;
+        .ok_or_else(|| ClientRpcError::with_code(-32603, missing_or_type_error))?;
     UInt256::parse(&hash)
-        .map_err(|err| ClientRpcError::new(-32603, format!("{invalid_hash_prefix}: {err}")))
+        .map_err(|err| ClientRpcError::with_code(-32603, format!("{invalid_hash_prefix}: {err}")))
 }
 
 pub(super) fn parse_uint256_object_field(
@@ -157,18 +157,18 @@ pub(super) fn parse_object_array_result<T>(
 ) -> Result<Vec<T>, ClientRpcError> {
     let array = result
         .as_array()
-        .ok_or_else(|| ClientRpcError::new(-32603, non_array_error))?;
+        .ok_or_else(|| ClientRpcError::with_code(-32603, non_array_error))?;
 
     array
         .iter()
         .map(|token| {
             if token.is_null() {
-                return Err(ClientRpcError::new(-32603, null_entry_error));
+                return Err(ClientRpcError::with_code(-32603, null_entry_error));
             }
             let obj = token
                 .as_object()
-                .ok_or_else(|| ClientRpcError::new(-32603, non_object_error))?;
-            parse_object(obj).map_err(|err| ClientRpcError::new(-32603, err))
+                .ok_or_else(|| ClientRpcError::with_code(-32603, non_object_error))?;
+            parse_object(obj).map_err(|err| ClientRpcError::with_code(-32603, err))
         })
         .collect()
 }

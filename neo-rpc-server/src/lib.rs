@@ -25,10 +25,8 @@ pub mod openapi;
 mod parameter_converter;
 mod routes;
 mod rpc_error;
-mod rpc_exception;
 mod rpc_handler_macros;
 pub mod rpc_helpers;
-mod rpc_method_attribute;
 mod rpc_registry;
 mod rpc_relay;
 mod rpc_server;
@@ -56,11 +54,11 @@ pub mod ws;
 // Public exports
 pub use crate::client::runtime_bridge::{BlockOnError, block_on_send};
 pub use rpc_error::RpcError as ServerRpcError;
-pub use rpc_exception::RpcException;
 pub(crate) use rpc_handler_macros::rpc_handlers;
-pub use rpc_method_attribute::RpcMethodDescriptor;
 pub use rpc_registry::{SERVERS, get_server, register_server, remove_server};
-pub use rpc_server::{RpcCallback, RpcHandler, RpcRawCallback, RpcServer, RpcSignerRuntime};
+pub use rpc_server::{
+    RpcCallback, RpcHandler, RpcMethodDescriptor, RpcRawCallback, RpcServer, RpcSignerRuntime,
+};
 pub use rpc_server_application_logs::RpcServerApplicationLogs;
 pub use rpc_server_blockchain::RpcServerBlockchain;
 pub use rpc_server_node::RpcServerNode;

@@ -1,29 +1,24 @@
-//! LogEventArgs - matches C# Neo.SmartContract.LogEventArgs exactly
+//! LogEventArgs - matches C# Neo.SmartContract.LogEventArgs exactly.
 
-#[cfg(not(feature = "std"))]
-use crate::alloc_prelude::*;
-use crate::{UInt160, Verifiable};
-#[cfg(not(feature = "std"))]
-use alloc::sync::Arc;
-use core::fmt;
-#[cfg(feature = "std")]
+use neo_primitives::{UInt160, Verifiable};
+use std::fmt;
 use std::sync::Arc;
 
-/// The EventArgs of ApplicationEngine.Log (matches C# LogEventArgs)
+/// The EventArgs of `ApplicationEngine.Log` (matches C# `LogEventArgs`).
 #[derive(Clone)]
 pub struct LogEventArgs {
-    /// The container that containing the executed script
+    /// The container that contains the executed script.
     pub script_container: Option<Arc<dyn Verifiable>>,
 
-    /// The script hash of the contract that sends the log
+    /// The script hash of the contract that emits the log.
     pub script_hash: UInt160,
 
-    /// The message of the log
+    /// The message of the log.
     pub message: String,
 }
 
 impl LogEventArgs {
-    /// Initializes a new instance
+    /// Initializes a new instance.
     pub fn new(container: Arc<dyn Verifiable>, script_hash: UInt160, message: String) -> Self {
         Self::new_with_optional_container(Some(container), script_hash, message)
     }

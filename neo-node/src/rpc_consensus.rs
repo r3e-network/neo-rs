@@ -1,7 +1,7 @@
 //! RPC handlers for consensus control.
 
 use crate::consensus::DbftConsensusController;
-use neo_rpc_server::{RpcException, RpcHandler, RpcMethodDescriptor, RpcServer, ServerRpcError};
+use neo_rpc_server::{RpcHandler, RpcMethodDescriptor, RpcServer, ServerRpcError};
 use serde_json::Value;
 use std::sync::Arc;
 
@@ -14,35 +14,29 @@ impl RpcServerConsensus {
 
     fn handler(
         name: &'static str,
-        func: fn(&RpcServer, &[Value]) -> Result<Value, RpcException>,
+        func: fn(&RpcServer, &[Value]) -> Result<Value, ServerRpcError>,
     ) -> RpcHandler {
         RpcHandler::new(RpcMethodDescriptor::new_protected(name), Arc::new(func))
     }
 
-    fn start_consensus(server: &RpcServer, params: &[Value]) -> Result<Value, RpcException> {
+    fn start_consensus(server: &RpcServer, params: &[Value]) -> Result<Value, ServerRpcError> {
         if !params.is_empty() {
-            return Err(RpcException::from(
-                ServerRpcError::invalid_params().with_data("startconsensus expects no parameters"),
-            ));
+            return Err(ServerRpcError::invalid_params().with_data("startconsensus expects no parameters"));
         }
 
         let controller = server
             .system()
             .get_service::<DbftConsensusController>()
             .map_err(|error| {
-                RpcException::from(
-                    ServerRpcError::internal_server_error().with_data(error.to_string()),
-                )
+                ServerRpcError::internal_server_error().with_data(error.to_string())
             })?
             .ok_or_else(|| {
-                RpcException::from(
-                    ServerRpcError::invalid_params().with_data("Consensus not enabled"),
-                )
+                ServerRpcError::invalid_params().with_data("Consensus not enabled")
             })?;
 
         let wallet = server
             .wallet()
-            .ok_or_else(|| RpcException::from(ServerRpcError::no_opened_wallet()))?;
+            .ok_or_else(ServerRpcError::no_opened_wallet)?;
 
         if controller.is_running() {
             return Ok(Value::Bool(true));

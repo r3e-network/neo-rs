@@ -14,7 +14,6 @@ use neo_primitives::TriggerType;
 use neo_primitives::UInt160;
 use neo_primitives::Verifiable;
 use neo_primitives::codec::{Serializable, SerializableExtensions as SerializableExt};
-use neo_primitives::log_level::LogLevel;
 use neo_protocol::ProtocolSettings;
 use neo_protocol::payloads::Block;
 use neo_protocol::payloads::Transaction;
@@ -28,7 +27,6 @@ use neo_vm::StackItem;
 use neo_vm::VmState;
 use num_bigint::BigInt;
 use std::sync::Arc;
-use tracing::{debug, error, info, warn};
 
 /// Transfer record extracted from a `Transfer` notification.
 #[derive(Debug, Clone, PartialEq)]
@@ -549,18 +547,6 @@ impl TrackerBase {
             let _ = self.put(received_prefix, &key, &value);
         }
         *transfer_index += 1;
-    }
-
-    /// Logs a message with the tracker name.
-    pub fn log(track: &str, message: &str, level: LogLevel) {
-        match level {
-            LogLevel::Debug => debug!(target: "neo::tokens_tracker", track, message),
-            LogLevel::Info => info!(target: "neo::tokens_tracker", track, message),
-            LogLevel::Warning => warn!(target: "neo::tokens_tracker", track, message),
-            LogLevel::Error | LogLevel::Fatal => {
-                error!(target: "neo::tokens_tracker", track, message);
-            }
-        }
     }
 }
 

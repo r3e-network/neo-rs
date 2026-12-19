@@ -448,14 +448,14 @@ fn invoke_rpc_raw_callback(
 fn invoke_rpc_fn<T>(
     server_arc: &Arc<RwLock<RpcServer>>,
     method: &str,
-    call: impl FnOnce() -> Result<T, crate::rpc_exception::RpcException>,
+    call: impl FnOnce() -> Result<T, crate::rpc_error::RpcError>,
 ) -> Result<T, RpcError> {
     let policy = RpcServerSettings::current().exception_policy();
     let call_result = panic::catch_unwind(AssertUnwindSafe(call));
 
     match call_result {
         Ok(Ok(result)) => Ok(result),
-        Ok(Err(err)) => Err(RpcError::from(err)),
+        Ok(Err(err)) => Err(err),
         Err(payload) => {
             error!(
                 target: "neo::rpc",

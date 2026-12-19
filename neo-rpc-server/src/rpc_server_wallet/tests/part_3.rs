@@ -47,7 +47,7 @@ fn send_to_address_requires_wallet() {
     ];
 
     let err = (handler.callback())(&server, &params).expect_err("no wallet");
-    let rpc_error: RpcError = err.into();
+    let rpc_error: RpcError = err;
     assert_eq!(rpc_error.code(), RpcError::no_opened_wallet().code());
 }
 
@@ -77,7 +77,7 @@ async fn send_to_address_rejects_invalid_asset_id() {
     ];
 
     let err = (handler.callback())(&server, &params).expect_err("invalid asset");
-    let rpc_error: RpcError = err.into();
+    let rpc_error: RpcError = err;
     assert_eq!(rpc_error.code(), RpcError::invalid_params().code());
 
     let result = (close_handler.callback())(&server, &[]).expect("close wallet");
@@ -111,7 +111,7 @@ async fn send_to_address_rejects_invalid_to_address() {
     ];
 
     let err = (handler.callback())(&server, &params).expect_err("invalid address");
-    let rpc_error: RpcError = err.into();
+    let rpc_error: RpcError = err;
     assert_eq!(rpc_error.code(), RpcError::invalid_params().code());
 
     let result = (close_handler.callback())(&server, &[]).expect("close wallet");
@@ -145,7 +145,7 @@ async fn send_to_address_rejects_non_positive_amount() {
             Value::String(amount.to_string()),
         ];
         let err = (handler.callback())(&server, &params).expect_err("invalid amount");
-        let rpc_error: RpcError = err.into();
+        let rpc_error: RpcError = err;
         assert_eq!(rpc_error.code(), RpcError::invalid_params().code());
     }
 
@@ -203,7 +203,7 @@ fn send_many_requires_wallet() {
     let params = [Value::String(address), outputs];
 
     let err = (handler.callback())(&server, &params).expect_err("no wallet");
-    let rpc_error: RpcError = err.into();
+    let rpc_error: RpcError = err;
     assert_eq!(rpc_error.code(), RpcError::no_opened_wallet().code());
 }
 
@@ -236,7 +236,7 @@ async fn send_many_rejects_invalid_from() {
     let params = [Value::String("NotAnAddress".to_string()), outputs];
 
     let err = (handler.callback())(&server, &params).expect_err("invalid from");
-    let rpc_error: RpcError = err.into();
+    let rpc_error: RpcError = err;
     assert_eq!(rpc_error.code(), RpcError::invalid_params().code());
 
     let result = (close_handler.callback())(&server, &[]).expect("close wallet");
@@ -264,7 +264,7 @@ async fn send_many_rejects_empty_outputs() {
 
     let params = [Value::String(address), Value::Array(vec![])];
     let err = (handler.callback())(&server, &params).expect_err("empty outputs");
-    let rpc_error: RpcError = err.into();
+    let rpc_error: RpcError = err;
     assert_eq!(rpc_error.code(), RpcError::invalid_params().code());
     assert!(
         rpc_error
@@ -303,7 +303,7 @@ async fn send_many_rejects_invalid_outputs_type() {
         Value::String("not-an-array".to_string()),
     ];
     let err = (handler.callback())(&server, &params).expect_err("invalid outputs");
-    let rpc_error: RpcError = err.into();
+    let rpc_error: RpcError = err;
     assert_eq!(rpc_error.code(), RpcError::invalid_params().code());
     assert!(
         rpc_error
@@ -347,7 +347,7 @@ async fn send_many_rejects_non_positive_amount() {
         }]);
         let params = [Value::String(address.clone()), outputs];
         let err = (handler.callback())(&server, &params).expect_err("invalid amount");
-        let rpc_error: RpcError = err.into();
+        let rpc_error: RpcError = err;
         assert_eq!(rpc_error.code(), RpcError::invalid_params().code());
         assert!(
             rpc_error
@@ -468,7 +468,7 @@ fn calculate_network_fee_requires_payload() {
     let handler = find_handler(&handlers, "calculatenetworkfee");
 
     let err = (handler.callback())(&server, &[]).expect_err("missing payload");
-    let rpc_error: RpcError = err.into();
+    let rpc_error: RpcError = err;
     assert_eq!(rpc_error.code(), RpcError::invalid_params().code());
 }
 
@@ -516,7 +516,7 @@ fn calculate_network_fee_rejects_invalid_payload() {
     let params = [Value::String("invalid_base64".to_string())];
 
     let err = (handler.callback())(&server, &params).expect_err("invalid payload");
-    let rpc_error: RpcError = err.into();
+    let rpc_error: RpcError = err;
     assert_eq!(rpc_error.code(), RpcError::invalid_params().code());
 }
 
@@ -529,7 +529,7 @@ fn calculate_network_fee_rejects_invalid_transaction_bytes() {
     let payload = Base64::encode([0x01u8, 0x02, 0x03]);
     let params = [Value::String(payload)];
     let err = (handler.callback())(&server, &params).expect_err("invalid tx bytes");
-    let rpc_error: RpcError = err.into();
+    let rpc_error: RpcError = err;
     assert_eq!(rpc_error.code(), RpcError::invalid_params().code());
 }
 
@@ -699,7 +699,7 @@ async fn wallet_transfers_reject_fractional_decimal_amounts() {
     )
     .expect_err("sendfrom fractional amount");
     assert_eq!(
-        RpcError::from(err).code(),
+        err.code(),
         RpcError::invalid_params().code()
     );
 
@@ -713,7 +713,7 @@ async fn wallet_transfers_reject_fractional_decimal_amounts() {
     )
     .expect_err("sendtoaddress fractional amount");
     assert_eq!(
-        RpcError::from(err).code(),
+        err.code(),
         RpcError::invalid_params().code()
     );
 
@@ -726,7 +726,7 @@ async fn wallet_transfers_reject_fractional_decimal_amounts() {
     )
     .expect_err("sendmany fractional amount");
     assert_eq!(
-        RpcError::from(err).code(),
+        err.code(),
         RpcError::invalid_params().code()
     );
 

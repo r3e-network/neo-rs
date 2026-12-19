@@ -5,7 +5,7 @@ use std::str::FromStr;
 use uuid::Uuid;
 
 use super::model::{Address, BlockHashOrIndex, ContractNameOrHashOrId, SignersAndWitnesses};
-use super::rpc_exception::RpcException;
+use super::rpc_error::RpcError;
 use super::rpc_helpers::{decode_trimmed_base64_text, invalid_params};
 
 mod signers;
@@ -29,7 +29,7 @@ impl ConversionContext {
 
 /// Trait implemented by types that can be constructed from a JSON-RPC value.
 pub(crate) trait RpcConvertible: Sized {
-    fn from_token(token: &Value, ctx: &ConversionContext) -> Result<Self, RpcException>;
+    fn from_token(token: &Value, ctx: &ConversionContext) -> Result<Self, RpcError>;
 }
 
 pub(crate) struct ParameterConverter;
@@ -38,19 +38,19 @@ impl ParameterConverter {
     pub(crate) fn convert<T: RpcConvertible>(
         token: &Value,
         ctx: &ConversionContext,
-    ) -> Result<T, RpcException> {
+    ) -> Result<T, RpcError> {
         T::from_token(token, ctx)
     }
 }
 
 impl RpcConvertible for String {
-    fn from_token(token: &Value, _ctx: &ConversionContext) -> Result<Self, RpcException> {
+    fn from_token(token: &Value, _ctx: &ConversionContext) -> Result<Self, RpcError> {
         expect_string(token, "Expected string value")
     }
 }
 
 impl RpcConvertible for bool {
-    fn from_token(token: &Value, _ctx: &ConversionContext) -> Result<Self, RpcException> {
+    fn from_token(token: &Value, _ctx: &ConversionContext) -> Result<Self, RpcError> {
         Ok(value_as_boolean(token))
     }
 }
@@ -59,7 +59,7 @@ macro_rules! impl_numeric_convertible {
     ($($ty:ty),+) => {
         $(
             impl RpcConvertible for $ty {
-                fn from_token(token: &Value, _ctx: &ConversionContext) -> Result<Self, RpcException> {
+                fn from_token(token: &Value, _ctx: &ConversionContext) -> Result<Self, RpcError> {
                     let value = numeric_from_token(token)?;
                     if value.is_nan() || value.is_infinite() {
                         return Err(invalid_params(format!(
@@ -99,21 +99,21 @@ macro_rules! impl_numeric_convertible {
 impl_numeric_convertible!(i8, u8, i16, u16, i32, u32, i64, u64, f64);
 
 impl RpcConvertible for Vec<u8> {
-    fn from_token(token: &Value, _ctx: &ConversionContext) -> Result<Self, RpcException> {
+    fn from_token(token: &Value, _ctx: &ConversionContext) -> Result<Self, RpcError> {
         let text = expect_string(token, "Expected Base64 string")?;
         decode_trimmed_base64_text(&text, "Invalid Base64-encoded bytes")
     }
 }
 
 impl RpcConvertible for Address {
-    fn from_token(token: &Value, ctx: &ConversionContext) -> Result<Self, RpcException> {
+    fn from_token(token: &Value, ctx: &ConversionContext) -> Result<Self, RpcError> {
         let text = expect_string(token, "Expected address string")?;
         parse_address(&text, ctx.address_version)
     }
 }
 
 impl RpcConvertible for Vec<Address> {
-    fn from_token(token: &Value, ctx: &ConversionContext) -> Result<Self, RpcException> {
+    fn from_token(token: &Value, ctx: &ConversionContext) -> Result<Self, RpcError> {
         let array = expect_array(token)?;
         let mut result = Self::with_capacity(array.len());
         for (index, item) in array.iter().enumerate() {
@@ -129,7 +129,7 @@ impl RpcConvertible for Vec<Address> {
 }
 
 impl RpcConvertible for BlockHashOrIndex {
-    fn from_token(token: &Value, _ctx: &ConversionContext) -> Result<Self, RpcException> {
+    fn from_token(token: &Value, _ctx: &ConversionContext) -> Result<Self, RpcError> {
         number_or_text(
             token,
             "block hash or index",
@@ -142,7 +142,7 @@ impl RpcConvertible for BlockHashOrIndex {
 }
 
 impl RpcConvertible for ContractNameOrHashOrId {
-    fn from_token(token: &Value, _ctx: &ConversionContext) -> Result<Self, RpcException> {
+    fn from_token(token: &Value, _ctx: &ConversionContext) -> Result<Self, RpcError> {
         number_or_text(
             token,
             "contract identifier",
@@ -155,20 +155,20 @@ impl RpcConvertible for ContractNameOrHashOrId {
 }
 
 impl RpcConvertible for Uuid {
-    fn from_token(token: &Value, _ctx: &ConversionContext) -> Result<Self, RpcException> {
+    fn from_token(token: &Value, _ctx: &ConversionContext) -> Result<Self, RpcError> {
         let text = expect_string(token, "Expected UUID string")?;
         Self::from_str(text.trim()).map_err(|_| invalid_params(format!("Invalid UUID: {text}")))
     }
 }
 
 impl RpcConvertible for SignersAndWitnesses {
-    fn from_token(token: &Value, ctx: &ConversionContext) -> Result<Self, RpcException> {
+    fn from_token(token: &Value, ctx: &ConversionContext) -> Result<Self, RpcError> {
         signers::parse_signers_and_witnesses(token, ctx)
     }
 }
 
 impl RpcConvertible for Vec<ContractParameter> {
-    fn from_token(token: &Value, _ctx: &ConversionContext) -> Result<Self, RpcException> {
+    fn from_token(token: &Value, _ctx: &ConversionContext) -> Result<Self, RpcError> {
         let array = expect_array(token)?;
         let mut parameters = Self::with_capacity(array.len());
         for (index, item) in array.iter().enumerate() {
@@ -197,7 +197,7 @@ fn number_or_text<T>(
     max: f64,
     from_number: impl Fn(f64) -> T,
     from_text: fn(&str) -> Option<T>,
-) -> Result<T, RpcException> {
+) -> Result<T, RpcError> {
     let invalid = || {
         invalid_params(format!(
             "Invalid {what}: {}",
@@ -225,13 +225,13 @@ fn number_or_text<T>(
     }
 }
 
-pub(super) fn parse_address(text: &str, address_version: u8) -> Result<Address, RpcException> {
+pub(super) fn parse_address(text: &str, address_version: u8) -> Result<Address, RpcError> {
     UInt160::parse_hash_or_address(text, address_version)
         .map(|hash| Address::new(hash, address_version))
         .ok_or_else(|| invalid_params(format!("Invalid address: {text}")))
 }
 
-pub(super) fn parse_uint160(text: &str) -> Result<UInt160, RpcException> {
+pub(super) fn parse_uint160(text: &str) -> Result<UInt160, RpcError> {
     UInt160::parse(text).map_err(|_| invalid_params(format!("Invalid UInt160 value: {text}")))
 }
 
@@ -255,14 +255,14 @@ fn value_to_string_display(value: &Value) -> String {
     }
 }
 
-pub(super) fn expect_array(token: &Value) -> Result<&[Value], RpcException> {
+pub(super) fn expect_array(token: &Value) -> Result<&[Value], RpcError> {
     token
         .as_array()
         .map(Vec::as_slice)
         .ok_or_else(|| invalid_params("Expected JSON array"))
 }
 
-pub(super) fn expect_object(token: &Value) -> Result<&Map<String, Value>, RpcException> {
+pub(super) fn expect_object(token: &Value) -> Result<&Map<String, Value>, RpcError> {
     token
         .as_object()
         .ok_or_else(|| invalid_params("Expected JSON object"))
@@ -271,14 +271,14 @@ pub(super) fn expect_object(token: &Value) -> Result<&Map<String, Value>, RpcExc
 pub(super) fn expect_string(
     token: &Value,
     context: impl Into<String>,
-) -> Result<String, RpcException> {
+) -> Result<String, RpcError> {
     token
         .as_str()
         .map(str::to_string)
         .ok_or_else(|| invalid_params(context.into()))
 }
 
-pub(super) fn numeric_from_token(token: &Value) -> Result<f64, RpcException> {
+pub(super) fn numeric_from_token(token: &Value) -> Result<f64, RpcError> {
     match token {
         Value::String(value) => {
             let trimmed = value.trim();

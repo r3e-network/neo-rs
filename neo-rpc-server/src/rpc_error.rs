@@ -4,28 +4,27 @@
 // following idiomatic Rust patterns. It provides strongly-typed error instances
 // that can be serialised to JSON responses for the RPC subsystem.
 
-use neo_primitives::RpcException;
 use serde_json::{Map, Value};
 use std::fmt;
 
 /// Represents a JSON-RPC error returned by the RPC server (matches the C#
 /// `RpcError` class semantics).
 ///
-/// The `code`/`message`/`data` triple is owned by the shared
-/// [`RpcException`] envelope so the empty-data trimming rule lives in exactly
-/// one place. This type only adds the server-side constructors, Neo JSON
-/// rendering and the server-specific `Display` layout.
+/// Owns the `code`/`message`/`data` triple directly, trimming empty or
+/// whitespace-only `data` payloads in [`RpcError::from_parts`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RpcError {
-    envelope: RpcException,
+    code: i32,
+    message: String,
+    data: Option<String>,
 }
 
 impl std::error::Error for RpcError {}
 
 impl fmt::Display for RpcError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} ({})", self.envelope.message(), self.envelope.code())?;
-        if let Some(data) = self.envelope.data() {
+        write!(f, "{} ({})", self.message, self.code)?;
+        if let Some(data) = self.data.as_deref() {
             write!(f, " - {data}")?;
         }
         Ok(())
@@ -60,69 +59,73 @@ macro_rules! rpc_error_constructors {
 impl RpcError {
     /// Creates a new `RpcError` instance.
     pub fn new(code: i32, message: impl Into<String>, data: Option<String>) -> Self {
+        Self::from_parts(code, message, data)
+    }
+
+    /// Creates a new `RpcError` without an additional data payload.
+    pub fn with_code(code: i32, message: impl Into<String>) -> Self {
         Self {
-            envelope: RpcException::from_parts(code, message, data),
+            code,
+            message: message.into(),
+            data: None,
         }
     }
 
-    /// Wraps an existing shared envelope without copying its parts.
-    #[must_use]
-    pub const fn from_envelope(envelope: RpcException) -> Self {
-        Self { envelope }
-    }
-
-    /// Returns the shared envelope backing this error.
-    #[must_use]
-    pub const fn envelope(&self) -> &RpcException {
-        &self.envelope
-    }
-
-    /// Consumes the error, returning the shared envelope.
-    #[must_use]
-    pub fn into_envelope(self) -> RpcException {
-        self.envelope
+    /// Creates a new `RpcError` from explicit parts, trimming empty data payloads.
+    pub fn from_parts(code: i32, message: impl Into<String>, data: Option<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            data: data.and_then(|value| {
+                let trimmed = value.trim().to_string();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed)
+                }
+            }),
+        }
     }
 
     /// Returns the JSON-RPC error code.
     #[must_use]
     pub const fn code(&self) -> i32 {
-        self.envelope.code()
+        self.code
     }
 
     /// Returns the human readable error message.
     #[must_use]
     pub fn message(&self) -> &str {
-        self.envelope.message()
+        &self.message
     }
 
     /// Returns any additional error data when available.
     #[must_use]
     pub fn data(&self) -> Option<&str> {
-        self.envelope.data()
+        self.data.as_deref()
     }
 
     /// Creates a copy of the error carrying an additional data payload.
     pub fn with_data(&self, data: impl Into<String>) -> Self {
-        Self::new(
-            self.envelope.code(),
-            self.envelope.message().to_string(),
-            Some(data.into()),
-        )
+        Self::from_parts(self.code, self.message.clone(), Some(data.into()))
     }
 
     /// Returns the formatted error message used for exceptions/logging.
     #[must_use]
     pub fn error_message(&self) -> String {
-        self.envelope.to_string()
+        match self.data.as_deref() {
+            Some(data) => format!("{} - {data}", self.message),
+            None => self.message.clone(),
+        }
     }
 
     /// Serialises the error into a JSON object (matches C# `ToJson`).
     #[must_use]
     pub fn to_json(&self) -> Value {
         let mut obj = Map::new();
-        obj.insert("code".to_string(), Value::from(self.envelope.code()));
+        obj.insert("code".to_string(), Value::from(self.code));
         obj.insert("message".to_string(), Value::String(self.error_message()));
-        if let Some(data) = self.envelope.data() {
+        if let Some(data) = self.data.as_deref() {
             obj.insert("data".to_string(), Value::String(data.to_string()));
         }
         Value::Object(obj)
@@ -378,5 +381,17 @@ mod tests {
             let key = error.to_string();
             assert!(seen.insert(key));
         }
+    }
+
+    #[test]
+    fn rpc_error_from_parts_trims_whitespace_data() {
+        assert_eq!(
+            RpcError::from_parts(-32700, "Parse error", Some("  \n  ".to_string())).data(),
+            None
+        );
+        assert_eq!(
+            RpcError::from_parts(-32700, "Parse error", Some("  detail  ".to_string())).data(),
+            Some("detail")
+        );
     }
 }

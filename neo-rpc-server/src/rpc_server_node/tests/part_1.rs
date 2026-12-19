@@ -276,7 +276,7 @@ async fn send_raw_transaction_rejects_null_input() {
 
     let params = [Value::Null];
     let err = (handler.callback())(&server, &params).expect_err("null input");
-    let rpc_error: RpcError = err.into();
+    let rpc_error: RpcError = err;
     assert_eq!(rpc_error.code(), RpcError::invalid_params().code());
 }
 
@@ -289,7 +289,7 @@ async fn send_raw_transaction_rejects_empty_input() {
 
     let params = [Value::String(String::new())];
     let err = (handler.callback())(&server, &params).expect_err("empty input");
-    let rpc_error: RpcError = err.into();
+    let rpc_error: RpcError = err;
     assert_eq!(rpc_error.code(), RpcError::invalid_params().code());
 }
 
@@ -302,7 +302,7 @@ async fn send_raw_transaction_rejects_invalid_base64() {
 
     let params = [Value::String("not_base64".to_string())];
     let err = (handler.callback())(&server, &params).expect_err("invalid base64");
-    let rpc_error: RpcError = err.into();
+    let rpc_error: RpcError = err;
     assert_eq!(rpc_error.code(), RpcError::invalid_params().code());
 }
 
@@ -316,7 +316,7 @@ async fn send_raw_transaction_rejects_invalid_transaction_bytes() {
     let payload = Base64::encode([0u8; 4]);
     let params = [Value::String(payload)];
     let err = (handler.callback())(&server, &params).expect_err("invalid tx bytes");
-    let rpc_error: RpcError = err.into();
+    let rpc_error: RpcError = err;
     assert_eq!(rpc_error.code(), RpcError::invalid_params().code());
     assert!(
         rpc_error
@@ -394,7 +394,7 @@ async fn send_raw_transaction_rejects_notary_sponsored_transaction_without_depos
     let params = [Value::String(payload)];
     let err = tokio::task::block_in_place(|| (handler.callback())(&server, &params))
         .expect_err("missing Notary deposit");
-    let rpc_error: RpcError = err.into();
+    let rpc_error: RpcError = err;
     assert_eq!(rpc_error.code(), RpcError::insufficient_funds().code());
 }
 
@@ -413,7 +413,7 @@ async fn send_raw_transaction_reports_insufficient_funds() {
 
     let err = tokio::task::block_in_place(|| (handler.callback())(&server, &params))
         .expect_err("insufficient funds");
-    let rpc_error: RpcError = err.into();
+    let rpc_error: RpcError = err;
     assert_eq!(rpc_error.code(), RpcError::insufficient_funds().code());
 }
 
@@ -449,7 +449,7 @@ async fn send_raw_transaction_reports_invalid_signature() {
     let params = [Value::String(payload)];
     let err = tokio::task::block_in_place(|| (handler.callback())(&server, &params))
         .expect_err("invalid signature");
-    let rpc_error: RpcError = err.into();
+    let rpc_error: RpcError = err;
     assert_eq!(rpc_error.code(), RpcError::invalid_signature().code());
 }
 
@@ -481,7 +481,7 @@ async fn send_raw_transaction_reports_invalid_size() {
     let params = [Value::String(payload)];
     let err = tokio::task::block_in_place(|| (handler.callback())(&server, &params))
         .expect_err("invalid size");
-    let rpc_error: RpcError = err.into();
+    let rpc_error: RpcError = err;
     assert_eq!(rpc_error.code(), RpcError::invalid_size().code());
 }
 
@@ -508,7 +508,7 @@ async fn send_raw_transaction_reports_invalid_script() {
     let params = [Value::String(payload)];
     let err = tokio::task::block_in_place(|| (handler.callback())(&server, &params))
         .expect_err("invalid script");
-    let rpc_error: RpcError = err.into();
+    let rpc_error: RpcError = err;
     assert_eq!(rpc_error.code(), RpcError::invalid_script().code());
 }
 
@@ -546,7 +546,7 @@ async fn send_raw_transaction_reports_invalid_attribute() {
     let params = [Value::String(payload)];
     let err = tokio::task::block_in_place(|| (handler.callback())(&server, &params))
         .expect_err("invalid attribute");
-    let rpc_error: RpcError = err.into();
+    let rpc_error: RpcError = err;
     assert_eq!(rpc_error.code(), RpcError::invalid_attribute().code());
 }
 
@@ -573,7 +573,7 @@ async fn send_raw_transaction_reports_expired_transaction() {
     let params = [Value::String(payload)];
     let err = tokio::task::block_in_place(|| (handler.callback())(&server, &params))
         .expect_err("expired transaction");
-    let rpc_error: RpcError = err.into();
+    let rpc_error: RpcError = err;
     assert_eq!(rpc_error.code(), RpcError::expired_transaction().code());
 }
 
@@ -607,7 +607,7 @@ async fn send_raw_transaction_reports_policy_failed() {
     let params = [Value::String(payload)];
     let err = tokio::task::block_in_place(|| (handler.callback())(&server, &params))
         .expect_err("policy failed");
-    let rpc_error: RpcError = err.into();
+    let rpc_error: RpcError = err;
     assert_eq!(rpc_error.code(), RpcError::policy_failed().code());
 }
 
@@ -641,7 +641,7 @@ async fn send_raw_transaction_reports_already_in_pool() {
     let params = [Value::String(payload)];
     let err = tokio::task::block_in_place(|| (handler.callback())(&server, &params))
         .expect_err("already in pool");
-    let rpc_error: RpcError = err.into();
+    let rpc_error: RpcError = err;
     assert_eq!(rpc_error.code(), RpcError::already_in_pool().code());
 }
 
@@ -662,7 +662,7 @@ async fn send_raw_transaction_reports_already_exists() {
     let params = [Value::String(payload)];
     let err = tokio::task::block_in_place(|| (handler.callback())(&server, &params))
         .expect_err("already exists");
-    let rpc_error: RpcError = err.into();
+    let rpc_error: RpcError = err;
     assert_eq!(rpc_error.code(), RpcError::already_exists().code());
     assert_eq!(rpc_error.message(), RpcError::already_exists().message());
     assert_eq!(rpc_error.data(), Some("AlreadyExists"));
@@ -677,7 +677,7 @@ async fn submit_block_rejects_invalid_base64() {
 
     let params = [Value::String("not_base64".to_string())];
     let err = (handler.callback())(&server, &params).expect_err("invalid base64");
-    let rpc_error: RpcError = err.into();
+    let rpc_error: RpcError = err;
     assert_eq!(rpc_error.code(), RpcError::invalid_params().code());
 }
 
@@ -691,7 +691,7 @@ async fn submit_block_rejects_invalid_block_bytes() {
     let payload = Base64::encode([0u8; 4]);
     let params = [Value::String(payload)];
     let err = (handler.callback())(&server, &params).expect_err("invalid block bytes");
-    let rpc_error: RpcError = err.into();
+    let rpc_error: RpcError = err;
     assert_eq!(rpc_error.code(), RpcError::invalid_params().code());
     assert!(
         rpc_error

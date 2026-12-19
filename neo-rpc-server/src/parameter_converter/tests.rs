@@ -12,7 +12,7 @@ fn ctx() -> ConversionContext {
     ConversionContext::new(ProtocolSettings::default().address_version)
 }
 
-fn assert_invalid_params(err: RpcException) {
+fn assert_invalid_params(err: RpcError) {
     assert_eq!(err.code(), RpcError::invalid_params().code());
 }
 

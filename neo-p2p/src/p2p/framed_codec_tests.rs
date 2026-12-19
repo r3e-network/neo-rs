@@ -3,7 +3,7 @@ use futures::{SinkExt, StreamExt};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_util::codec::{FramedRead, FramedWrite};
 
-async fn read_one_framed_frame(chunks: &[&[u8]]) -> Result<Bytes, NetworkError> {
+async fn read_one_framed_frame(chunks: &[&[u8]]) -> Result<Bytes, P2PError> {
     let (reader, mut writer) = tokio::io::duplex(64);
     let chunks = chunks
         .iter()
@@ -65,7 +65,7 @@ fn rejects_oversized_payload() {
 
     let result = codec.decode(&mut input);
 
-    assert!(matches!(result, Err(NetworkError::InvalidMessage(_))));
+    assert!(matches!(result, Err(P2PError::InvalidMessage { .. })));
 }
 
 #[test]
@@ -155,7 +155,7 @@ async fn framed_read_rejects_oversized_payload() {
     let mut framed = FramedRead::new(reader, NeoMessageCodec::new(1));
     let result = framed.next().await.expect("framed reader yields error");
 
-    assert!(matches!(result, Err(NetworkError::InvalidMessage(_))));
+    assert!(matches!(result, Err(P2PError::InvalidMessage { .. })));
 }
 
 #[tokio::test]
@@ -212,7 +212,7 @@ fn default_codec_uses_message_payload_limit() {
 
     let mut at_limit = BytesMut::from(frame_header(PAYLOAD_MAX_SIZE as u64).as_slice());
     let original = at_limit.clone();
-    let result: NetworkResult<Option<Bytes>> = codec.decode(&mut at_limit);
+    let result: P2PResult<Option<Bytes>> = codec.decode(&mut at_limit);
     assert!(
         result
             .expect("maximum payload header is accepted")
@@ -224,7 +224,7 @@ fn default_codec_uses_message_payload_limit() {
     let original = oversized.clone();
     assert!(matches!(
         codec.decode(&mut oversized),
-        Err(NetworkError::InvalidMessage(_))
+        Err(P2PError::InvalidMessage { .. })
     ));
     assert_eq!(oversized, original);
 }
@@ -287,7 +287,7 @@ fn rejects_u64_maximum_payload_without_consuming_input() {
     let original = input.clone();
     assert!(matches!(
         NeoMessageCodec::default().decode(&mut input),
-        Err(NetworkError::InvalidMessage(_))
+        Err(P2PError::InvalidMessage { .. })
     ));
     assert_eq!(input, original);
 }
@@ -297,7 +297,7 @@ fn rejects_frame_length_overflow_with_custom_limit() {
     let mut input = BytesMut::from(frame_header(usize::MAX as u64).as_slice());
     let original = input.clone();
     assert!(
-        matches!(NeoMessageCodec::new(usize::MAX).decode(&mut input), Err(NetworkError::InvalidMessage(ref message)) if message == "Frame length overflow")
+        matches!(NeoMessageCodec::new(usize::MAX).decode(&mut input), Err(P2PError::InvalidMessage { ref message }) if message == "Frame length overflow")
     );
     assert_eq!(input, original);
 }
@@ -320,7 +320,7 @@ async fn framed_read_rejects_truncated_header_var_int_and_payload_at_eof() {
 
         let mut framed = FramedRead::new(reader, NeoMessageCodec::default());
         let result = framed.next().await.expect("truncated frame yields error");
-        assert!(matches!(result, Err(NetworkError::ConnectionError(_))));
+        assert!(matches!(result, Err(P2PError::Io { .. })));
     }
 }
 
@@ -334,7 +334,7 @@ fn rejects_oversized_ping_before_buffering_payload() {
     let mut input = BytesMut::from(raw.as_slice());
 
     let result = codec.decode(&mut input);
-    assert!(matches!(result, Err(NetworkError::InvalidMessage(_))));
+    assert!(matches!(result, Err(P2PError::InvalidMessage { .. })));
 }
 
 #[test]
@@ -348,5 +348,5 @@ fn rejects_oversized_transaction_before_buffering_payload() {
     let mut input = BytesMut::from(raw.as_slice());
 
     let result = codec.decode(&mut input);
-    assert!(matches!(result, Err(NetworkError::InvalidMessage(_))));
+    assert!(matches!(result, Err(P2PError::InvalidMessage { .. })));
 }

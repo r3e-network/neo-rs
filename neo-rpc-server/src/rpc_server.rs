@@ -2,7 +2,7 @@ mod handler;
 mod sessions;
 mod signer_runtime;
 
-pub use handler::{RpcCallback, RpcHandler, RpcRawCallback};
+pub use handler::{RpcCallback, RpcHandler, RpcMethodDescriptor, RpcRawCallback};
 pub(crate) use handler::{protected_rpc_handler, rpc_handler};
 pub use signer_runtime::RpcSignerRuntime;
 
@@ -703,7 +703,7 @@ impl RpcServer {
 
         match handler.callback()(self, params) {
             Ok(result) => super::routes::success_response(id, result),
-            Err(err) => super::routes::error_response(id, RpcError::from(err)),
+            Err(err) => super::routes::error_response(id, err),
         }
     }
 

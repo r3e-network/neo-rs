@@ -189,27 +189,6 @@ impl From<neo_primitives::codec::IoError> for P2PError {
     }
 }
 
-impl From<neo_primitives::NetworkError> for P2PError {
-    fn from(error: neo_primitives::NetworkError) -> Self {
-        match error {
-            neo_primitives::NetworkError::ProtocolViolation { peer, violation } => {
-                Self::ProtocolViolation { peer, violation }
-            }
-            neo_primitives::NetworkError::InvalidMessage(msg) => {
-                Self::InvalidMessage { message: msg }
-            }
-            neo_primitives::NetworkError::ConnectionError(msg) => Self::ConnectionError(msg),
-            neo_primitives::NetworkError::Timeout => Self::Timeout {
-                operation: "network operation".to_string(),
-            },
-            neo_primitives::NetworkError::Other(msg) => Self::Other { message: msg },
-            _ => Self::Other {
-                message: "unknown network error".to_string(),
-            },
-        }
-    }
-}
-
 impl From<crate::p2p::protocol_message::P2PMessageError> for P2PError {
     fn from(error: crate::p2p::protocol_message::P2PMessageError) -> Self {
         match error {

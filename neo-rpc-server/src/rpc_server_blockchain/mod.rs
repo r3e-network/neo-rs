@@ -5,7 +5,6 @@ use crate::model::block_hash_or_index::BlockHashOrIndex as RpcBlockHashOrIndex;
 use crate::model::contract_name_or_hash_or_id::ContractNameOrHashOrId;
 use crate::model::parse_identifier;
 use crate::rpc_error::RpcError;
-use crate::rpc_exception::RpcException;
 use crate::rpc_helpers::{
     decode_base64_text, expect_hex_hash_param, expect_u32_param, internal_error, invalid_params,
     serialize_to_base64,
@@ -82,24 +81,24 @@ impl RpcServerBlockchain {
         handlers
     }
 
-    fn best_block_hash_val(server: &RpcServer) -> Result<UInt256, RpcException> {
+    fn best_block_hash_val(server: &RpcServer) -> Result<UInt256, RpcError> {
         let store = server.system().store_cache();
         let ledger = LedgerContract::new();
         ledger.current_hash(&store).map_err(internal_error)
     }
 
-    fn get_best_block_hash(server: &RpcServer, _params: &[Value]) -> Result<Value, RpcException> {
+    fn get_best_block_hash(server: &RpcServer, _params: &[Value]) -> Result<Value, RpcError> {
         Ok(Value::String(Self::best_block_hash_val(server)?.to_string()))
     }
 
     fn get_best_block_hash_raw(
         server: &RpcServer,
         _params: &[Value],
-    ) -> Result<Vec<u8>, RpcException> {
+    ) -> Result<Vec<u8>, RpcError> {
         Ok(json_display_string(&Self::best_block_hash_val(server)?))
     }
 
-    fn block_count_val(server: &RpcServer) -> Result<u32, RpcException> {
+    fn block_count_val(server: &RpcServer) -> Result<u32, RpcError> {
         let store = server.system().store_cache();
         let ledger = LedgerContract::new();
         Ok(ledger
@@ -108,18 +107,18 @@ impl RpcServerBlockchain {
             .saturating_add(1))
     }
 
-    fn get_block_count(server: &RpcServer, _params: &[Value]) -> Result<Value, RpcException> {
+    fn get_block_count(server: &RpcServer, _params: &[Value]) -> Result<Value, RpcError> {
         Ok(json!(Self::block_count_val(server)?))
     }
 
     fn get_block_count_raw(
         server: &RpcServer,
         _params: &[Value],
-    ) -> Result<Vec<u8>, RpcException> {
+    ) -> Result<Vec<u8>, RpcError> {
         Ok(json_u32(Self::block_count_val(server)?))
     }
 
-    fn block_header_count_val(server: &RpcServer) -> Result<u32, RpcException> {
+    fn block_header_count_val(server: &RpcServer) -> Result<u32, RpcError> {
         let system = server.system();
         let header_cache = system.context().header_cache();
         let cache_height = header_cache.last().map(|header| header.index());
@@ -136,33 +135,33 @@ impl RpcServerBlockchain {
     fn get_block_header_count(
         server: &RpcServer,
         _params: &[Value],
-    ) -> Result<Value, RpcException> {
+    ) -> Result<Value, RpcError> {
         Ok(json!(Self::block_header_count_val(server)?))
     }
 
     fn get_block_header_count_raw(
         server: &RpcServer,
         _params: &[Value],
-    ) -> Result<Vec<u8>, RpcException> {
+    ) -> Result<Vec<u8>, RpcError> {
         Ok(json_u32(Self::block_header_count_val(server)?))
     }
 
-    fn block_hash_val(server: &RpcServer, params: &[Value]) -> Result<UInt256, RpcException> {
+    fn block_hash_val(server: &RpcServer, params: &[Value]) -> Result<UInt256, RpcError> {
         let height = expect_u32_param(params, 0, "getblockhash")?;
         let store = server.system().store_cache();
         let ledger = LedgerContract::new();
         let current = ledger.current_index(&store).map_err(internal_error)?;
         if height > current {
-            return Err(RpcException::from(RpcError::unknown_height()));
+            return Err(RpcError::unknown_height());
         }
 
         ledger
             .get_block_hash_by_index(&store, height)
             .map_err(internal_error)?
-            .ok_or_else(|| RpcException::from(RpcError::unknown_block()))
+            .ok_or_else(RpcError::unknown_block)
     }
 
-    fn get_block_hash(server: &RpcServer, params: &[Value]) -> Result<Value, RpcException> {
+    fn get_block_hash(server: &RpcServer, params: &[Value]) -> Result<Value, RpcError> {
         Ok(Value::String(
             Self::block_hash_val(server, params)?.to_string(),
         ))
@@ -171,11 +170,11 @@ impl RpcServerBlockchain {
     fn get_block_hash_raw(
         server: &RpcServer,
         params: &[Value],
-    ) -> Result<Vec<u8>, RpcException> {
+    ) -> Result<Vec<u8>, RpcError> {
         Ok(json_display_string(&Self::block_hash_val(server, params)?))
     }
 
-    fn get_block(server: &RpcServer, params: &[Value]) -> Result<Value, RpcException> {
+    fn get_block(server: &RpcServer, params: &[Value]) -> Result<Value, RpcError> {
         let _span = tracing::info_span!("rpc_get_block").entered();
         let identifier = Self::parse_block_identifier(params, "getblock")?;
         let verbose = Self::parse_verbose(params.get(1))?;
@@ -198,7 +197,7 @@ impl RpcServerBlockchain {
         Ok(Value::String(serialize_to_base64(&block)?))
     }
 
-    fn get_block_raw(server: &RpcServer, params: &[Value]) -> Result<Vec<u8>, RpcException> {
+    fn get_block_raw(server: &RpcServer, params: &[Value]) -> Result<Vec<u8>, RpcError> {
         let _span = tracing::info_span!("rpc_get_block").entered();
         let identifier = Self::parse_block_identifier(params, "getblock")?;
         let verbose = Self::parse_verbose(params.get(1))?;
@@ -236,7 +235,7 @@ impl RpcServerBlockchain {
         serde_json::to_vec(&payload).map_err(internal_error)
     }
 
-    fn get_block_header(server: &RpcServer, params: &[Value]) -> Result<Value, RpcException> {
+    fn get_block_header(server: &RpcServer, params: &[Value]) -> Result<Value, RpcError> {
         let identifier = Self::parse_block_identifier(params, "getblockheader")?;
         let verbose = Self::parse_verbose(params.get(1))?;
         let store = server.system().store_cache();
@@ -261,7 +260,7 @@ impl RpcServerBlockchain {
     fn get_block_header_raw(
         server: &RpcServer,
         params: &[Value],
-    ) -> Result<Vec<u8>, RpcException> {
+    ) -> Result<Vec<u8>, RpcError> {
         let identifier = Self::parse_block_identifier(params, "getblockheader")?;
         let verbose = Self::parse_verbose(params.get(1))?;
         let store = server.system().store_cache();
@@ -288,19 +287,19 @@ impl RpcServerBlockchain {
         serde_json::to_vec(&payload).map_err(internal_error)
     }
 
-    fn block_sys_fee_val(server: &RpcServer, params: &[Value]) -> Result<i64, RpcException> {
+    fn block_sys_fee_val(server: &RpcServer, params: &[Value]) -> Result<i64, RpcError> {
         let height = expect_u32_param(params, 0, "getblocksysfee")?;
         let store = server.system().store_cache();
         let ledger = LedgerContract::new();
         let current = ledger.current_index(&store).map_err(internal_error)?;
         if height > current {
-            return Err(RpcException::from(RpcError::unknown_height()));
+            return Err(RpcError::unknown_height());
         }
 
         let block = ledger
             .get_block(&store, HashOrIndex::Index(height))
             .map_err(internal_error)?
-            .ok_or_else(|| RpcException::from(RpcError::unknown_block()))?;
+            .ok_or_else(RpcError::unknown_block)?;
 
         Ok(block
             .transactions
@@ -309,7 +308,7 @@ impl RpcServerBlockchain {
             .sum())
     }
 
-    fn get_block_sys_fee(server: &RpcServer, params: &[Value]) -> Result<Value, RpcException> {
+    fn get_block_sys_fee(server: &RpcServer, params: &[Value]) -> Result<Value, RpcError> {
         Ok(Value::String(
             Self::block_sys_fee_val(server, params)?.to_string(),
         ))
@@ -318,11 +317,11 @@ impl RpcServerBlockchain {
     fn get_block_sys_fee_raw(
         server: &RpcServer,
         params: &[Value],
-    ) -> Result<Vec<u8>, RpcException> {
+    ) -> Result<Vec<u8>, RpcError> {
         Ok(json_quoted_i64(Self::block_sys_fee_val(server, params)?))
     }
 
-    fn get_raw_mem_pool(server: &RpcServer, params: &[Value]) -> Result<Value, RpcException> {
+    fn get_raw_mem_pool(server: &RpcServer, params: &[Value]) -> Result<Value, RpcError> {
         let include_unverified = match params.first() {
             None => false,
             Some(Value::Bool(value)) => *value,
@@ -370,7 +369,7 @@ impl RpcServerBlockchain {
     fn get_raw_transaction_raw(
         server: &RpcServer,
         params: &[Value],
-    ) -> Result<Vec<u8>, RpcException> {
+    ) -> Result<Vec<u8>, RpcError> {
         let verbose = Self::parse_verbose(params.get(1))?;
         if !verbose {
             let _span = tracing::info_span!("rpc_get_raw_transaction").entered();
@@ -385,7 +384,7 @@ impl RpcServerBlockchain {
             let state = ledger
                 .get_transaction_state(&store, &hash)
                 .map_err(internal_error)?
-                .ok_or_else(|| RpcException::from(RpcError::unknown_transaction()))?;
+                .ok_or_else(RpcError::unknown_transaction)?;
             return Ok(json_base64_string(&serialize_to_base64(
                 state.transaction(),
             )?));
@@ -393,7 +392,7 @@ impl RpcServerBlockchain {
         serde_json::to_vec(&Self::get_raw_transaction(server, params)?).map_err(internal_error)
     }
 
-    fn get_raw_transaction(server: &RpcServer, params: &[Value]) -> Result<Value, RpcException> {
+    fn get_raw_transaction(server: &RpcServer, params: &[Value]) -> Result<Value, RpcError> {
         let _span = tracing::info_span!("rpc_get_raw_transaction").entered();
         let hash = expect_hex_hash_param(params, 0, "getrawtransaction")?;
         let verbose = Self::parse_verbose(params.get(1))?;
@@ -416,7 +415,7 @@ impl RpcServerBlockchain {
         let transaction = tx_from_pool
             .map(|arc| (*arc).clone())
             .or_else(|| state.as_ref().map(|s| s.transaction().clone()));
-        let tx = transaction.ok_or_else(|| RpcException::from(RpcError::unknown_transaction()))?;
+        let tx = transaction.ok_or_else(RpcError::unknown_transaction)?;
 
         if !verbose {
             return Ok(Value::String(serialize_to_base64(&tx)?));
@@ -450,15 +449,15 @@ impl RpcServerBlockchain {
         Ok(json)
     }
 
-    fn get_contract_state(server: &RpcServer, params: &[Value]) -> Result<Value, RpcException> {
+    fn get_contract_state(server: &RpcServer, params: &[Value]) -> Result<Value, RpcError> {
         let identifier = Self::parse_contract_identifier(params, "getcontractstate")?;
         let store = server.system().store_cache();
         let contract = Self::load_contract_state(&store, &identifier)?
-            .ok_or_else(|| RpcException::from(RpcError::unknown_contract()))?;
+            .ok_or_else(RpcError::unknown_contract)?;
         Ok(contract_state_to_json(&contract))
     }
 
-    fn get_storage(server: &RpcServer, params: &[Value]) -> Result<Value, RpcException> {
+    fn get_storage(server: &RpcServer, params: &[Value]) -> Result<Value, RpcError> {
         let identifier = Self::parse_contract_identifier(params, "getstorage")?;
         let key = params
             .get(1)
@@ -471,11 +470,11 @@ impl RpcServerBlockchain {
         let storage_key = StorageKey::new(contract_id, key_bytes);
         let value = store
             .get(&storage_key)
-            .ok_or_else(|| RpcException::from(RpcError::unknown_storage_item()))?;
+            .ok_or_else(RpcError::unknown_storage_item)?;
         Ok(Value::String(Base64::encode(&*value.value_bytes())))
     }
 
-    fn find_storage(server: &RpcServer, params: &[Value]) -> Result<Value, RpcException> {
+    fn find_storage(server: &RpcServer, params: &[Value]) -> Result<Value, RpcError> {
         let identifier = Self::parse_contract_identifier(params, "findstorage")?;
         let prefix = params
             .get(1)
@@ -531,7 +530,7 @@ impl RpcServerBlockchain {
         }))
     }
 
-    fn get_native_contracts(server: &RpcServer, _params: &[Value]) -> Result<Value, RpcException> {
+    fn get_native_contracts(server: &RpcServer, _params: &[Value]) -> Result<Value, RpcError> {
         let system = server.system();
         let store = system.store_cache();
 
@@ -557,7 +556,7 @@ impl RpcServerBlockchain {
     fn get_next_block_validators(
         server: &RpcServer,
         _params: &[Value],
-    ) -> Result<Value, RpcException> {
+    ) -> Result<Value, RpcError> {
         let system = server.system();
         let settings = system.settings();
         let store = system.store_cache();
@@ -586,14 +585,14 @@ impl RpcServerBlockchain {
         Ok(Value::Array(result))
     }
 
-    fn get_candidates(server: &RpcServer, _params: &[Value]) -> Result<Value, RpcException> {
+    fn get_candidates(server: &RpcServer, _params: &[Value]) -> Result<Value, RpcError> {
         let system = server.system();
         let settings = system.settings();
         let store = system.store_cache();
         let snapshot = store.data_cache().clone();
         let neo = neo_execution::native::neo_token::NeoToken::new();
         let candidates = neo.get_candidates_snapshot(&snapshot).map_err(|_| {
-            RpcException::from(RpcError::internal_server_error().with_data("Can't get candidates."))
+            RpcError::internal_server_error().with_data("Can't get candidates.")
         })?;
         let validators = neo
             .get_next_block_validators_snapshot(
@@ -602,9 +601,7 @@ impl RpcServerBlockchain {
                 settings,
             )
             .map_err(|_| {
-                RpcException::from(
-                    RpcError::internal_server_error().with_data("Can't get next block validators."),
-                )
+                RpcError::internal_server_error().with_data("Can't get next block validators.")
             })?;
         let result: Vec<Value> = candidates
             .iter()
@@ -620,36 +617,34 @@ impl RpcServerBlockchain {
         Ok(Value::Array(result))
     }
 
-    fn transaction_height_val(server: &RpcServer, params: &[Value]) -> Result<u32, RpcException> {
+    fn transaction_height_val(server: &RpcServer, params: &[Value]) -> Result<u32, RpcError> {
         let hash = expect_hex_hash_param(params, 0, "gettransactionheight")?;
         let store = server.system().store_cache();
         let ledger = LedgerContract::new();
         let state = ledger
             .get_transaction_state(&store, &hash)
             .map_err(internal_error)?
-            .ok_or_else(|| RpcException::from(RpcError::unknown_transaction()))?;
+            .ok_or_else(RpcError::unknown_transaction)?;
         Ok(state.block_index())
     }
 
-    fn get_transaction_height(server: &RpcServer, params: &[Value]) -> Result<Value, RpcException> {
+    fn get_transaction_height(server: &RpcServer, params: &[Value]) -> Result<Value, RpcError> {
         Ok(json!(Self::transaction_height_val(server, params)?))
     }
 
     fn get_transaction_height_raw(
         server: &RpcServer,
         params: &[Value],
-    ) -> Result<Vec<u8>, RpcException> {
+    ) -> Result<Vec<u8>, RpcError> {
         Ok(json_u32(Self::transaction_height_val(server, params)?))
     }
 
-    fn get_committee(server: &RpcServer, _params: &[Value]) -> Result<Value, RpcException> {
+    fn get_committee(server: &RpcServer, _params: &[Value]) -> Result<Value, RpcError> {
         let store = server.system().store_cache();
         let snapshot = store.data_cache();
         let neo = neo_execution::native::neo_token::NeoToken::new();
         let mut committee = neo.committee_from_snapshot(snapshot).ok_or_else(|| {
-            RpcException::from(
-                RpcError::internal_server_error().with_data("committee not available"),
-            )
+            RpcError::internal_server_error().with_data("committee not available")
         })?;
         // C# `NeoToken.GetCommittee(snapshot)` returns members sorted ascending by ECPoint.
         committee.sort();
@@ -663,7 +658,7 @@ impl RpcServerBlockchain {
     fn parse_block_identifier(
         params: &[Value],
         method: &str,
-    ) -> Result<RpcBlockHashOrIndex, RpcException> {
+    ) -> Result<RpcBlockHashOrIndex, RpcError> {
         parse_identifier(
             params,
             method,
@@ -678,7 +673,7 @@ impl RpcServerBlockchain {
         )
     }
 
-    fn parse_verbose(arg: Option<&Value>) -> Result<bool, RpcException> {
+    fn parse_verbose(arg: Option<&Value>) -> Result<bool, RpcError> {
         match arg {
             None | Some(Value::Null) => Ok(false),
             Some(Value::Bool(value)) => Ok(*value),
@@ -696,26 +691,26 @@ impl RpcServerBlockchain {
         ledger: &LedgerContract,
         store: &neo_storage::persistence::StoreCache,
         identifier: &RpcBlockHashOrIndex,
-    ) -> Result<Header, RpcException> {
+    ) -> Result<Header, RpcError> {
         let hash = match identifier {
             RpcBlockHashOrIndex::Hash(hash) => *hash,
             RpcBlockHashOrIndex::Index(index) => ledger
                 .get_block_hash_by_index(store, *index)
                 .map_err(internal_error)?
-                .ok_or_else(|| RpcException::from(RpcError::unknown_block()))?,
+                .ok_or_else(RpcError::unknown_block)?,
         };
         ledger
             .get_trimmed_block(store, &hash)
             .map_err(internal_error)?
             .map(|trimmed| trimmed.header)
-            .ok_or_else(|| RpcException::from(RpcError::unknown_block()))
+            .ok_or_else(RpcError::unknown_block)
     }
 
     fn fetch_payload_block(
         ledger: &LedgerContract,
         store: &neo_storage::persistence::StoreCache,
         identifier: &RpcBlockHashOrIndex,
-    ) -> Result<Block, RpcException> {
+    ) -> Result<Block, RpcError> {
         let selector = match identifier {
             RpcBlockHashOrIndex::Index(index) => HashOrIndex::Index(*index),
             RpcBlockHashOrIndex::Hash(hash) => HashOrIndex::Hash(*hash),
@@ -724,7 +719,7 @@ impl RpcServerBlockchain {
         let ledger_block = ledger
             .get_block(store, selector)
             .map_err(internal_error)?
-            .ok_or_else(|| RpcException::from(RpcError::unknown_block()))?;
+            .ok_or_else(RpcError::unknown_block)?;
         Ok(ledger_block)
     }
 
@@ -806,7 +801,7 @@ impl RpcServerBlockchain {
     fn parse_contract_identifier(
         params: &[Value],
         method: &str,
-    ) -> Result<ContractNameOrHashOrId, RpcException> {
+    ) -> Result<ContractNameOrHashOrId, RpcError> {
         parse_identifier(
             params,
             method,
@@ -824,7 +819,7 @@ impl RpcServerBlockchain {
     fn load_contract_state(
         store: &neo_storage::persistence::StoreCache,
         identifier: &ContractNameOrHashOrId,
-    ) -> Result<Option<ContractState>, RpcException> {
+    ) -> Result<Option<ContractState>, RpcError> {
         match identifier {
             ContractNameOrHashOrId::Id(id) => {
                 ContractManagement::get_contract_by_id_from_store_cache(store, *id)
@@ -842,7 +837,7 @@ impl RpcServerBlockchain {
         }
     }
 
-    fn contract_name_to_hash(name: &str) -> Result<UInt160, RpcException> {
+    fn contract_name_to_hash(name: &str) -> Result<UInt160, RpcError> {
         let registry = neo_execution::native::composition::standard_registry();
         if let Some(contract) = registry.get_by_name(name) {
             return Ok(contract.hash());
@@ -854,12 +849,12 @@ impl RpcServerBlockchain {
     fn resolve_contract_id(
         store: &neo_storage::persistence::StoreCache,
         identifier: &ContractNameOrHashOrId,
-    ) -> Result<i32, RpcException> {
+    ) -> Result<i32, RpcError> {
         if let ContractNameOrHashOrId::Id(id) = identifier {
             Ok(*id)
         } else {
             let contract = Self::load_contract_state(store, identifier)?
-                .ok_or_else(|| RpcException::from(RpcError::unknown_contract()))?;
+                .ok_or_else(RpcError::unknown_contract)?;
             Ok(contract.id)
         }
     }

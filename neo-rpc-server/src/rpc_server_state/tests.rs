@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use super::{RpcError, RpcException, RpcServer, RpcServerState};
+use super::{RpcError, RpcServer, RpcServerState};
 use crate::test_support::test_system;
 
 /// Id recorded for the deployed test contract.
@@ -120,7 +120,7 @@ fn seed_state(system: &Arc<NeoSystem>) -> UInt256 {
     root
 }
 
-fn expect_code(result: Result<Value, RpcException>, expected: RpcError) {
+fn expect_code(result: Result<Value, RpcError>, expected: RpcError) {
     let error = result.expect_err("request must fail");
     assert_eq!(error.code(), expected.code(), "{error}");
 }

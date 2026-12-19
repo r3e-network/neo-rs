@@ -386,7 +386,7 @@ impl ParsedContractContext {
         contract: &neo_execution::Contract,
         pubkey_compressed: &[u8],
         signature: Vec<u8>,
-    ) -> Result<bool, RpcException> {
+    ) -> Result<bool, RpcError> {
         if let Some((_m, points)) = ContractHelper::parse_multi_sig_contract(&contract.script) {
             if !points.iter().any(|p| p.as_slice() == pubkey_compressed) {
                 return Ok(false);

@@ -12,7 +12,7 @@ use neo_wallets::signing::{PasskeyApproval, SessionPolicy, VaultDecision, VaultR
 use serde_json::{Value, json};
 
 use super::RpcServerWallet;
-use crate::rpc_exception::RpcException;
+use crate::rpc_error::RpcError;
 use crate::rpc_helpers::{expect_string_param, invalid_params};
 use crate::rpc_server::RpcServer;
 
@@ -28,7 +28,7 @@ fn current_unix_ms() -> i64 {
         .unwrap_or(0)
 }
 
-fn parse_fixed_hex<const N: usize>(raw: &str, label: &str) -> Result<[u8; N], RpcException> {
+fn parse_fixed_hex<const N: usize>(raw: &str, label: &str) -> Result<[u8; N], RpcError> {
     let trimmed = raw.trim();
     let stripped = trimmed
         .strip_prefix("0x")
@@ -41,7 +41,7 @@ fn parse_fixed_hex<const N: usize>(raw: &str, label: &str) -> Result<[u8; N], Rp
         .map_err(|_| invalid_params(format!("{label} must be exactly {N} bytes")))
 }
 
-fn parse_u64_field(obj: &serde_json::Map<String, Value>, key: &str) -> Result<u64, RpcException> {
+fn parse_u64_field(obj: &serde_json::Map<String, Value>, key: &str) -> Result<u64, RpcError> {
     let value = obj
         .get(key)
         .ok_or_else(|| invalid_params(format!("missing required field '{key}'")))?;
@@ -59,7 +59,7 @@ fn parse_u64_field(obj: &serde_json::Map<String, Value>, key: &str) -> Result<u6
     )))
 }
 
-fn parse_i64_field(obj: &serde_json::Map<String, Value>, key: &str) -> Result<i64, RpcException> {
+fn parse_i64_field(obj: &serde_json::Map<String, Value>, key: &str) -> Result<i64, RpcError> {
     let value = obj
         .get(key)
         .ok_or_else(|| invalid_params(format!("missing required field '{key}'")))?;
@@ -77,7 +77,7 @@ fn parse_i64_field(obj: &serde_json::Map<String, Value>, key: &str) -> Result<i6
     )))
 }
 
-fn parse_session_id(raw: &str) -> Result<String, RpcException> {
+fn parse_session_id(raw: &str) -> Result<String, RpcError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > MAX_SESSION_ID_LEN {
         return Err(invalid_params(format!(
@@ -92,7 +92,7 @@ impl RpcServerWallet {
     pub(super) fn agent_policy_register(
         server: &RpcServer,
         params: &[Value],
-    ) -> Result<Value, RpcException> {
+    ) -> Result<Value, RpcError> {
         let obj = params
             .first()
             .and_then(Value::as_object)
@@ -177,7 +177,7 @@ impl RpcServerWallet {
     pub(super) fn agent_policy_revoke(
         server: &RpcServer,
         params: &[Value],
-    ) -> Result<Value, RpcException> {
+    ) -> Result<Value, RpcError> {
         let session_id = parse_session_id(&expect_string_param(
             params,
             0,
@@ -194,7 +194,7 @@ impl RpcServerWallet {
     pub(super) fn agent_policy_evaluate(
         server: &RpcServer,
         params: &[Value],
-    ) -> Result<Value, RpcException> {
+    ) -> Result<Value, RpcError> {
         let obj = params.first().and_then(Value::as_object).ok_or_else(|| {
             invalid_params("expected evaluation request object as first parameter")
         })?;
@@ -281,7 +281,7 @@ impl RpcServerWallet {
     pub(super) fn agent_policy_audit(
         server: &RpcServer,
         params: &[Value],
-    ) -> Result<Value, RpcException> {
+    ) -> Result<Value, RpcError> {
         let offset = params.first().and_then(Value::as_u64).unwrap_or(0) as usize;
         let limit = params
             .get(1)

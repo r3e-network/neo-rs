@@ -1,8 +1,8 @@
+use super::error::{P2PError, P2PResult};
 use super::message::PAYLOAD_MAX_SIZE;
 use super::{MessageCommand, MessageFlags};
 use bytes::{BufMut, Bytes, BytesMut};
 use neo_primitives::codec::var_int::{encoded_len, read_var_int_prefix, write_var_int};
-use neo_primitives::{NetworkError, NetworkResult};
 use neo_protocol::payloads::transaction::MAX_TRANSACTION_SIZE;
 use tokio_util::codec::{Decoder, Encoder};
 
@@ -30,7 +30,7 @@ impl NeoMessageCodec {
         &mut self,
         src: &mut BytesMut,
         effective_max: usize,
-    ) -> NetworkResult<Option<Bytes>> {
+    ) -> P2PResult<Option<Bytes>> {
         if src.len() < FRAME_HEADER_LEN + 1 {
             return Ok(None);
         }
@@ -42,20 +42,20 @@ impl NeoMessageCodec {
 
         let command_limit = command_wire_max_payload(src[1], src[0], effective_max);
         if payload_length > command_limit as u64 {
-            return Err(NetworkError::InvalidMessage(format!(
+            return Err(P2PError::invalid_message(format!(
                 "Payload length {payload_length} exceeds maximum {command_limit}"
             )));
         }
 
         let payload_length = usize::try_from(payload_length).map_err(|_| {
-            NetworkError::InvalidMessage(format!(
+            P2PError::invalid_message(format!(
                 "Payload length {payload_length} exceeds maximum {command_limit}"
             ))
         })?;
         let frame_len = FRAME_HEADER_LEN
             .checked_add(varint_len)
             .and_then(|len| len.checked_add(payload_length))
-            .ok_or_else(|| NetworkError::InvalidMessage("Frame length overflow".to_string()))?;
+            .ok_or_else(|| P2PError::invalid_message("Frame length overflow".to_string()))?;
 
         if src.len() < frame_len {
             return Ok(None);
@@ -143,17 +143,17 @@ impl Default for NeoMessageCodec {
 
 impl Decoder for NeoMessageCodec {
     type Item = Bytes;
-    type Error = NetworkError;
+    type Error = P2PError;
 
-    fn decode(&mut self, src: &mut BytesMut) -> NetworkResult<Option<Self::Item>> {
+    fn decode(&mut self, src: &mut BytesMut) -> P2PResult<Option<Self::Item>> {
         self.decode_with_max_payload(src, self.max_payload_size)
     }
 }
 
 impl Encoder<&[u8]> for NeoMessageCodec {
-    type Error = NetworkError;
+    type Error = P2PError;
 
-    fn encode(&mut self, item: &[u8], dst: &mut BytesMut) -> NetworkResult<()> {
+    fn encode(&mut self, item: &[u8], dst: &mut BytesMut) -> P2PResult<()> {
         dst.reserve(item.len());
         dst.put_slice(item);
         Ok(())

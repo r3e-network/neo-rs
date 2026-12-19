@@ -50,7 +50,7 @@ pub(super) fn test_passphrase() -> &'static str {
 /// envelope: the generic JSON-RPC message plus a correlation reference, and no
 /// trace of the underlying `leaked_detail` in anything the client can read.
 pub(super) fn assert_sanitized_internal_error(
-    error: &crate::rpc_exception::RpcException,
+    error: &crate::rpc_error::RpcError,
     leaked_detail: &str,
 ) {
     assert_eq!(error.code(), RpcError::internal_server_error().code());

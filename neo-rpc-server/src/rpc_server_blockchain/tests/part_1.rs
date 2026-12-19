@@ -381,7 +381,7 @@ async fn get_block_rejects_null_identifier() {
 
     let params = [Value::Null];
     let err = (handler.callback())(&server, &params).expect_err("null params");
-    let rpc_error: RpcError = err.into();
+    let rpc_error: RpcError = err;
     assert_eq!(rpc_error.code(), RpcError::invalid_params().code());
 }
 
@@ -431,7 +431,7 @@ async fn get_block_header_rejects_null_identifier() {
 
     let params = [Value::Null];
     let err = (handler.callback())(&server, &params).expect_err("null params");
-    let rpc_error: RpcError = err.into();
+    let rpc_error: RpcError = err;
     assert_eq!(rpc_error.code(), RpcError::invalid_params().code());
 }
 
@@ -524,7 +524,7 @@ async fn get_contract_state_rejects_unknown_contract() {
             .to_string(),
     )];
     let err = (handler.callback())(&server, &params).expect_err("unknown contract");
-    let rpc_error: RpcError = err.into();
+    let rpc_error: RpcError = err;
     assert_eq!(rpc_error.code(), RpcError::unknown_contract().code());
 }
 
@@ -537,12 +537,12 @@ async fn get_contract_state_rejects_invalid_identifier() {
 
     let params = [Value::String("0xInvalidHashString".to_string())];
     let err = (handler.callback())(&server, &params).expect_err("invalid hash");
-    let rpc_error: RpcError = err.into();
+    let rpc_error: RpcError = err;
     assert_eq!(rpc_error.code(), RpcError::invalid_params().code());
 
     let params = [Value::String("InvalidContractName".to_string())];
     let err = (handler.callback())(&server, &params).expect_err("invalid name");
-    let rpc_error: RpcError = err.into();
+    let rpc_error: RpcError = err;
     assert_eq!(rpc_error.code(), RpcError::invalid_params().code());
 }
 
@@ -555,7 +555,7 @@ async fn get_contract_state_rejects_null_identifier() {
 
     let params = [Value::Null];
     let err = (handler.callback())(&server, &params).expect_err("null params");
-    let rpc_error: RpcError = err.into();
+    let rpc_error: RpcError = err;
     assert_eq!(rpc_error.code(), RpcError::invalid_params().code());
 }
 
@@ -661,7 +661,7 @@ async fn get_raw_transaction_rejects_unknown_hash() {
 
     let params = [Value::String(UInt256::from([0x99u8; 32]).to_string())];
     let err = (handler.callback())(&server, &params).expect_err("unknown tx");
-    let rpc_error: RpcError = err.into();
+    let rpc_error: RpcError = err;
     assert_eq!(rpc_error.code(), RpcError::unknown_transaction().code());
 }
 
@@ -674,7 +674,7 @@ async fn get_raw_transaction_rejects_null_identifier() {
 
     let params = [Value::Null];
     let err = (handler.callback())(&server, &params).expect_err("null params");
-    let rpc_error: RpcError = err.into();
+    let rpc_error: RpcError = err;
     assert_eq!(rpc_error.code(), RpcError::invalid_params().code());
 }
 
@@ -783,7 +783,7 @@ async fn get_storage_rejects_unknown_contract_or_key() {
         Value::String(Base64::encode([0x01u8])),
     ];
     let err = (handler.callback())(&server, &params).expect_err("unknown contract");
-    let rpc_error: RpcError = err.into();
+    let rpc_error: RpcError = err;
     assert_eq!(rpc_error.code(), RpcError::unknown_contract().code());
 
     let hash = UInt160::from_bytes(&[0x12u8; 20]).expect("hash");
@@ -796,6 +796,6 @@ async fn get_storage_rejects_unknown_contract_or_key() {
         Value::String(Base64::encode([0x01u8])),
     ];
     let err = (handler.callback())(&server, &params).expect_err("unknown storage item");
-    let rpc_error: RpcError = err.into();
+    let rpc_error: RpcError = err;
     assert_eq!(rpc_error.code(), RpcError::unknown_storage_item().code());
 }

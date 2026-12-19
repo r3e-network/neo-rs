@@ -3,7 +3,7 @@ use super::cors::verify_basic_auth;
 use super::handlers::process_body;
 use super::*;
 use crate::middleware::{RateLimitCheckResult, RateLimitTier};
-use crate::rpc_method_attribute::RpcMethodDescriptor;
+use crate::rpc_server::RpcMethodDescriptor;
 use crate::rpc_server::RpcHandler;
 use crate::rpc_server_blockchain::RpcServerBlockchain;
 use crate::rpc_server_node::RpcServerNode;

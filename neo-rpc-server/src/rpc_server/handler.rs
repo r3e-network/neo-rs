@@ -1,16 +1,50 @@
 use super::RpcServer;
-use crate::rpc_exception::RpcException;
-use crate::rpc_method_attribute::RpcMethodDescriptor;
+use crate::rpc_error::RpcError;
+use serde::Deserialize;
 use serde_json::Value;
 use std::sync::Arc;
 
+/// Descriptor for registered JSON-RPC methods with authentication metadata.
+#[derive(Debug, Clone, Deserialize)]
+pub struct RpcMethodDescriptor {
+    /// The name of the RPC method.
+    pub name: String,
+    /// Whether this method requires authenticated RPC credentials.
+    #[serde(default)]
+    pub requires_auth: bool,
+}
+
+impl RpcMethodDescriptor {
+    /// Creates a new RPC method descriptor.
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            requires_auth: false,
+        }
+    }
+
+    /// Creates a new RPC method descriptor marked as protected.
+    pub fn new_protected(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            requires_auth: true,
+        }
+    }
+
+    /// Returns whether this method requires authentication.
+    #[must_use]
+    pub const fn requires_auth(&self) -> bool {
+        self.requires_auth
+    }
+}
+
 /// Handler callback type for registered JSON-RPC methods.
 pub type RpcCallback =
-    dyn Fn(&RpcServer, &[Value]) -> Result<Value, RpcException> + Send + Sync + 'static;
+    dyn Fn(&RpcServer, &[Value]) -> Result<Value, RpcError> + Send + Sync + 'static;
 
 /// Zero-DOM handler callback returning pre-serialized JSON result bytes.
 pub type RpcRawCallback =
-    dyn Fn(&RpcServer, &[Value]) -> Result<Vec<u8>, RpcException> + Send + Sync + 'static;
+    dyn Fn(&RpcServer, &[Value]) -> Result<Vec<u8>, RpcError> + Send + Sync + 'static;
 
 /// A single registered JSON-RPC method: its descriptor plus the callback that
 /// serves it.
@@ -75,14 +109,14 @@ impl RpcHandler {
 
 pub(crate) fn rpc_handler(
     name: &'static str,
-    func: fn(&RpcServer, &[Value]) -> Result<Value, RpcException>,
+    func: fn(&RpcServer, &[Value]) -> Result<Value, RpcError>,
 ) -> RpcHandler {
     RpcHandler::new(RpcMethodDescriptor::new(name), Arc::new(func))
 }
 
 pub(crate) fn protected_rpc_handler(
     name: &'static str,
-    func: fn(&RpcServer, &[Value]) -> Result<Value, RpcException>,
+    func: fn(&RpcServer, &[Value]) -> Result<Value, RpcError>,
 ) -> RpcHandler {
     RpcHandler::new(RpcMethodDescriptor::new_protected(name), Arc::new(func))
 }

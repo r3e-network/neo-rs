@@ -589,18 +589,6 @@ impl std::fmt::Display for P2PMessageError {
 
 impl std::error::Error for P2PMessageError {}
 
-// Conversion to NetworkError for compatibility with neo-system
-impl From<P2PMessageError> for neo_primitives::NetworkError {
-    fn from(error: P2PMessageError) -> Self {
-        match error {
-            P2PMessageError::InvalidMessage(msg) => {
-                neo_primitives::NetworkError::InvalidMessage(msg)
-            }
-            P2PMessageError::Io(msg) => neo_primitives::NetworkError::ConnectionError(msg),
-        }
-    }
-}
-
 /// Result alias for protocol message operations.
 pub type P2PResult<T> = Result<T, P2PMessageError>;
 

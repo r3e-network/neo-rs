@@ -156,8 +156,6 @@ impl NeoSystem {
     /// Gracefully shuts down the actor hierarchy and drains any pending async Stage-B MPT work.
     pub async fn shutdown(self: Arc<Self>) -> CoreResult<()> {
         broadcast_plugin_event(&PluginEvent::NodeStopping);
-        // Drop the global logging hook to avoid leaking callbacks across system lifetimes.
-        ExtensionsUtility::set_logging(None);
         timeouts::log_stats();
         self.tx_router.abort();
         self.shutdown_token.cancel();
@@ -203,16 +201,6 @@ impl NeoSystem {
         super::super::system_context::clear_system_context(&context);
         result
     }
-}
-
-pub(super) fn configure_logging_hook(context: &Arc<NeoSystemContext>) {
-    let logging_context = Arc::downgrade(context);
-    ExtensionsUtility::set_logging(Some(Box::new(move |source, level, message| {
-        if let Some(ctx) = logging_context.upgrade() {
-            let local_level: LogLevel = level;
-            ctx.notify_logging_handlers(&source, local_level, &message);
-        }
-    })));
 }
 
 pub(super) fn register_builtin_services(

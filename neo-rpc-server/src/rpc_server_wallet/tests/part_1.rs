@@ -513,7 +513,7 @@ async fn wallet_fee_limit_is_rejected_during_pre_sign_preparation() {
     let wallet = server.wallet().expect("wallet");
     let err = RpcServerWallet::prepare_transaction(&server, &wallet, tx, snapshot.data_cache())
         .expect_err("fee above MaxFee must fail before authorization");
-    let rpc_error: RpcError = err.into();
+    let rpc_error: RpcError = err;
     assert_eq!(rpc_error.code(), RpcError::wallet_fee_limit().code());
 
     (close_handler.callback())(&server, &[]).expect("close wallet");
@@ -600,7 +600,7 @@ async fn open_wallet_rejects_invalid_password() {
         Value::String("wrong".to_string()),
     ];
     let err = (open_handler.callback())(&server, &params).expect_err("invalid password");
-    let rpc_error: RpcError = err.into();
+    let rpc_error: RpcError = err;
     assert_eq!(rpc_error.code(), RpcError::wallet_not_supported().code());
     assert_eq!(rpc_error.data(), Some("Invalid password."));
 
@@ -620,7 +620,7 @@ async fn open_wallet_rejects_missing_file() {
         Value::String("password".to_string()),
     ];
     let err = (open_handler.callback())(&server, &params).expect_err("missing wallet");
-    let rpc_error: RpcError = err.into();
+    let rpc_error: RpcError = err;
     assert_eq!(rpc_error.code(), RpcError::wallet_not_found().code());
 }
 
@@ -639,7 +639,7 @@ async fn open_wallet_rejects_invalid_wallet_format() {
         Value::String("password".to_string()),
     ];
     let err = (open_handler.callback())(&server, &params).expect_err("invalid wallet");
-    let rpc_error: RpcError = err.into();
+    let rpc_error: RpcError = err;
     assert_eq!(rpc_error.code(), RpcError::wallet_not_supported().code());
 
     fs::remove_file(path).ok();
@@ -731,7 +731,7 @@ async fn get_wallet_balance_rejects_invalid_asset_id() {
 
     let params = [Value::String("NotAValidAssetID".to_string())];
     let err = (balance_handler.callback())(&server, &params).expect_err("invalid asset id");
-    let rpc_error: RpcError = err.into();
+    let rpc_error: RpcError = err;
     assert_eq!(rpc_error.code(), RpcError::invalid_params().code());
 
     // Missing/faulting asset contracts should degrade to "0" instead of failing the RPC call.

@@ -7,7 +7,7 @@ use super::nep17_balance_key::Nep17BalanceKey;
 use super::nep17_transfer_key::Nep17TransferKey;
 use neo_execution::ledger::ApplicationExecuted;
 use neo_primitives::UInt160;
-use neo_primitives::log_level::LogLevel;
+use tracing::warn;
 use neo_storage::persistence::PersistenceDataCache;
 use neo_system::NeoSystem;
 use num_traits::Zero;
@@ -93,10 +93,10 @@ impl Nep17Tracker {
             return;
         };
         let neo_vm::StackItem::Integer(balance) = balance_item else {
-            TrackerBase::log(
-                self.track_name(),
-                "balanceOf returned non-integer",
-                LogLevel::Warning,
+            warn!(
+                target: "neo::tokens_tracker",
+                track = self.track_name(),
+                "balanceOf returned non-integer"
             );
             return;
         };

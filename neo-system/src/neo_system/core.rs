@@ -87,7 +87,6 @@ use neo_execution::ledger::{HeaderCache, LedgerContext};
 use neo_execution::ledger_contract::LedgerContract;
 use neo_primitives::UInt256;
 use neo_primitives::codec::HashSetCache;
-use neo_primitives::{ExtensionsUtility, LogLevel};
 use neo_protocol::hardfork::Hardfork;
 pub(super) use neo_protocol::protocol_settings::ProtocolSettings;
 use neo_storage::persistence::data_cache::{DataCacheConfig, PrefetchConfig};
@@ -681,7 +680,6 @@ impl NeoSystem {
         };
 
         super::system_context::attach_system_context(context.clone());
-        configure_logging_hook(&context);
 
         attach_mempool_callbacks(
             &context,
@@ -786,7 +784,7 @@ impl NeoSystem {
 
 mod services;
 use services::{
-    attach_system_to_actors, configure_logging_hook, register_builtin_services,
+    attach_system_to_actors, register_builtin_services,
     register_builtin_services_without_state, spawn_core_tasks,
 };
 

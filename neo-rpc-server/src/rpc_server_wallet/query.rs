@@ -4,7 +4,7 @@ impl RpcServerWallet {
     pub(super) fn get_wallet_balance(
         server: &RpcServer,
         params: &[Value],
-    ) -> Result<Value, RpcException> {
+    ) -> Result<Value, RpcError> {
         let asset = parse_uint160(params, 0, "getwalletbalance")?;
         let wallet = Self::require_wallet(server)?;
         if asset == NeoToken::new().hash() {
@@ -34,7 +34,7 @@ impl RpcServerWallet {
         server: &RpcServer,
         wallet: &Arc<dyn CoreWallet>,
         balance_of: impl Fn(&StoreCache, &UInt160) -> Result<BigInt, String>,
-    ) -> Result<Value, RpcException> {
+    ) -> Result<Value, RpcError> {
         let store = server.system().store_cache();
         let mut total = BigInt::zero();
         for account in wallet.get_accounts() {
@@ -51,7 +51,7 @@ impl RpcServerWallet {
     pub(super) fn get_wallet_unclaimed_gas(
         server: &RpcServer,
         _params: &[Value],
-    ) -> Result<Value, RpcException> {
+    ) -> Result<Value, RpcError> {
         let wallet = Self::require_wallet(server)?;
         let store = server.system().store_cache();
         let ledger = LedgerContract::new();
@@ -73,7 +73,7 @@ impl RpcServerWallet {
     pub(super) fn list_address(
         server: &RpcServer,
         _params: &[Value],
-    ) -> Result<Value, RpcException> {
+    ) -> Result<Value, RpcError> {
         let wallet = Self::require_wallet(server)?;
         let entries = wallet
             .get_accounts()
@@ -105,7 +105,7 @@ impl RpcServerWallet {
         server: &RpcServer,
         wallet: &Arc<dyn CoreWallet>,
         asset: &UInt160,
-    ) -> Result<BigInt, RpcException> {
+    ) -> Result<BigInt, RpcError> {
         let accounts: Vec<UInt160> = wallet
             .get_accounts()
             .into_iter()
@@ -147,7 +147,7 @@ impl RpcServerWallet {
     fn build_balance_script(
         asset: &UInt160,
         accounts: &[UInt160],
-    ) -> Result<Vec<u8>, RpcException> {
+    ) -> Result<Vec<u8>, RpcError> {
         let mut builder = ScriptBuilder::new();
         builder.emit_push_int(0);
         for account in accounts {
@@ -171,7 +171,7 @@ impl RpcServerWallet {
         method: &str,
         args: &[&[u8]],
         flags: CallFlags,
-    ) -> Result<(), RpcException> {
+    ) -> Result<(), RpcError> {
         if args.is_empty() {
             builder.emit_opcode(OpCode::NEWARRAY0);
         } else {

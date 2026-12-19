@@ -336,11 +336,10 @@ macro_rules! protocol_message_flags {
             #[must_use]
             pub fn $from_byte(byte: u8) -> Self {
                 if byte & !Self::COMPRESSED.bits() != 0 {
-                    $crate::__log_warn(
-                        $warn_target,
-                        &$crate::__format!(
-                            "message flags include unknown bits (0x{byte:02x}); preserving raw value"
-                        ),
+                    tracing::warn!(
+                        target: $warn_target,
+                        byte,
+                        "message flags include unknown bits; preserving raw value"
                     );
                 }
                 Self::from_bits_retain(byte)

@@ -130,7 +130,8 @@ pub use native_services::{
     NativeStateReader, WitnessHashResolver,
 };
 use neo_primitives::Verifiable;
-use neo_primitives::{CallFlags, ContractParameterType, FindOptions, LogEventArgs, TriggerType};
+use crate::log_event_args::LogEventArgs;
+use neo_primitives::{CallFlags, ContractParameterType, FindOptions, TriggerType};
 use neo_primitives::{UInt160, UInt256};
 use neo_protocol::ProtocolSettings;
 use neo_protocol::transaction::Transaction;

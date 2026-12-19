@@ -3,7 +3,7 @@ impl RpcServerWallet {
     pub(super) fn close_wallet(
         server: &RpcServer,
         _params: &[Value],
-    ) -> Result<Value, RpcException> {
+    ) -> Result<Value, RpcError> {
         server.set_wallet(None);
         Ok(Value::Bool(true))
     }
@@ -11,17 +11,15 @@ impl RpcServerWallet {
     pub(super) fn dump_priv_key(
         server: &RpcServer,
         params: &[Value],
-    ) -> Result<Value, RpcException> {
+    ) -> Result<Value, RpcError> {
         let address = expect_string_param(params, 0, "dumpprivkey")?;
         let script_hash = Self::parse_script_hash(server, &address)?;
         let wallet = Self::require_wallet(server)?;
         let account = wallet.get_account(&script_hash).ok_or_else(|| {
-            RpcException::from(RpcError::unknown_account().with_data(script_hash.to_string()))
+            RpcError::unknown_account().with_data(script_hash.to_string())
         })?;
         if !account.has_key() {
-            return Err(RpcException::from(
-                RpcError::unknown_account().with_data(format!("{script_hash} is watch-only")),
-            ));
+            return Err(RpcError::unknown_account().with_data(format!("{script_hash} is watch-only")),);
         }
         let wif = account
             .export_wif()
@@ -32,7 +30,7 @@ impl RpcServerWallet {
     pub(super) fn get_new_address(
         server: &RpcServer,
         _params: &[Value],
-    ) -> Result<Value, RpcException> {
+    ) -> Result<Value, RpcError> {
         let wallet = Self::require_wallet(server)?;
         let key_pair = KeyPair::generate().map_err(|err| internal_error(err.to_string()))?;
         let wallet_clone = Arc::clone(&wallet);
@@ -48,7 +46,7 @@ impl RpcServerWallet {
     pub(super) fn import_priv_key(
         server: &RpcServer,
         params: &[Value],
-    ) -> Result<Value, RpcException> {
+    ) -> Result<Value, RpcError> {
         let privkey = expect_string_param(params, 0, "importprivkey")?;
         KeyPair::from_wif(&privkey).map_err(|err| invalid_params(format!("invalid WIF: {err}")))?;
         let wallet = Self::require_wallet(server)?;
@@ -60,7 +58,7 @@ impl RpcServerWallet {
         Ok(Self::account_to_json(&account))
     }
 
-    pub(super) fn open_wallet(server: &RpcServer, params: &[Value]) -> Result<Value, RpcException> {
+    pub(super) fn open_wallet(server: &RpcServer, params: &[Value]) -> Result<Value, RpcError> {
         let path = expect_string_param(params, 0, "openwallet")?;
         let password = expect_string_param(params, 1, "openwallet")?;
         // A08: jail wallet paths; use a single not-found error to avoid path/oracle leaks.
@@ -70,22 +68,20 @@ impl RpcServerWallet {
         let wallet = Nep6Wallet::open(
             resolved
                 .to_str()
-                .ok_or_else(|| RpcException::from(RpcError::wallet_not_found()))?,
+                .ok_or_else(RpcError::wallet_not_found)?,
             &password,
             settings,
         );
         let wallet = match wallet {
             Ok(wallet) => wallet,
             Err(WalletError::InvalidPassword) => {
-                return Err(RpcException::from(
-                    RpcError::wallet_not_supported().with_data("Invalid password."),
-                ));
+                return Err(RpcError::wallet_not_supported().with_data("Invalid password."),);
             }
             Err(WalletError::WalletFileNotFound(_)) => {
-                return Err(RpcException::from(RpcError::wallet_not_found()));
+                return Err(RpcError::wallet_not_found());
             }
             Err(WalletError::Io(ref err)) if err.kind() == ErrorKind::NotFound => {
-                return Err(RpcException::from(RpcError::wallet_not_found()));
+                return Err(RpcError::wallet_not_found());
             }
             Err(err) => {
                 // R-10: never echo backend wallet errors (they embed paths and
@@ -99,8 +95,8 @@ impl RpcServerWallet {
     }
 
     /// Resolves `openwallet` paths under `WalletDirectory` (or CWD when empty).
-    fn resolve_jailed_wallet_path(server: &RpcServer, path: &str) -> Result<PathBuf, RpcException> {
-        let not_found = || RpcException::from(RpcError::wallet_not_found());
+    fn resolve_jailed_wallet_path(server: &RpcServer, path: &str) -> Result<PathBuf, RpcError> {
+        let not_found = || RpcError::wallet_not_found();
         let requested = Path::new(path);
         if requested
             .components()
@@ -134,7 +130,7 @@ impl RpcServerWallet {
         Ok(canonical)
     }
 
-    fn save_wallet(wallet: &Arc<dyn CoreWallet>) -> Result<(), RpcException> {
+    fn save_wallet(wallet: &Arc<dyn CoreWallet>) -> Result<(), RpcError> {
         let wallet_clone = Arc::clone(wallet);
         Self::await_wallet_future(async move { wallet_clone.save() })
     }

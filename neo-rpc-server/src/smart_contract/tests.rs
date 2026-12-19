@@ -41,7 +41,7 @@ pub(super) fn make_server(config: RpcServerConfig) -> crate::rpc_server::RpcServ
     crate::rpc_server::RpcServer::new(test_system(), config)
 }
 
-pub(super) fn assert_invalid_params_data(err: &crate::rpc_exception::RpcException, data: &str) {
+pub(super) fn assert_invalid_params_data(err: &crate::rpc_error::RpcError, data: &str) {
     assert_eq!(err.code(), -32602);
     assert_eq!(err.message(), "Invalid params");
     assert_eq!(err.data(), Some(data));

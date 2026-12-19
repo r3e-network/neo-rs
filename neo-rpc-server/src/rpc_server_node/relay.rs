@@ -1,5 +1,4 @@
 use crate::rpc_error::RpcError;
-use crate::rpc_exception::RpcException;
 use crate::rpc_helpers::{internal_error, invalid_params};
 use crate::rpc_relay;
 use crate::rpc_server::RpcServer;
@@ -27,7 +26,7 @@ struct ParsedContextItem {
     has_null_param: bool,
 }
 
-fn context_err(detail: impl std::fmt::Display) -> RpcException {
+fn context_err(detail: impl std::fmt::Display) -> RpcError {
     invalid_params(format!("Invalid signature context: {detail}"))
 }
 
@@ -50,7 +49,7 @@ fn is_valid_parameter_type(ty: &str) -> bool {
     )
 }
 
-fn parse_context_item(value: &Value) -> Result<ParsedContextItem, RpcException> {
+fn parse_context_item(value: &Value) -> Result<ParsedContextItem, RpcError> {
     let obj = value
         .as_object()
         .ok_or_else(|| context_err("context item must be a JSON object"))?;
@@ -120,7 +119,7 @@ fn parse_context_item(value: &Value) -> Result<ParsedContextItem, RpcException> 
 fn parse_context_object(
     obj: &Map<String, Value>,
     expected_network: u32,
-) -> Result<Transaction, RpcException> {
+) -> Result<Transaction, RpcError> {
     let type_name = obj
         .get("type")
         .and_then(Value::as_str)
@@ -217,7 +216,7 @@ fn parse_context_object(
     Ok(tx)
 }
 
-pub(super) fn relay(server: &RpcServer, params: &[Value]) -> Result<Value, RpcException> {
+pub(super) fn relay(server: &RpcServer, params: &[Value]) -> Result<Value, RpcError> {
     let Some(Value::Object(obj)) = params.first() else {
         return Err(invalid_params("You must input JSON object to relay."));
     };
@@ -225,8 +224,7 @@ pub(super) fn relay(server: &RpcServer, params: &[Value]) -> Result<Value, RpcEx
     let transaction = parse_context_object(obj, server.system().settings().network)?;
     if transaction.size() > MAX_TRANSACTION_SIZE {
         return Err(RpcError::invalid_size()
-            .with_data("Transaction size exceeds the maximum allowed.")
-            .into());
+            .with_data("Transaction size exceeds the maximum allowed."));
     }
 
     let relay_result = rpc_relay::with_relay_responder(server, move |reply| {

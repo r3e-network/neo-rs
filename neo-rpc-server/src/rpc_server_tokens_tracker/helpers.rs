@@ -1,5 +1,4 @@
 use crate::rpc_error::RpcError;
-use crate::rpc_exception::RpcException;
 use crate::rpc_helpers::{internal_error, invalid_params};
 use crate::tokens_tracker::trackers::tracker_base::TokenTransferKeyView;
 use crate::tokens_tracker::trackers::tracker_base::TrackerBase;
@@ -28,12 +27,12 @@ use super::RpcServer;
 
 pub(super) fn tracker_service(
     server: &RpcServer,
-) -> Result<Arc<TokensTrackerService>, RpcException> {
+) -> Result<Arc<TokensTrackerService>, RpcError> {
     server
         .system()
         .get_service::<TokensTrackerService>()
         .map_err(|err| internal_error(err.to_string()))?
-        .ok_or_else(|| RpcException::from(RpcError::method_not_found()))
+        .ok_or_else(RpcError::method_not_found)
 }
 
 pub(super) fn parse_address_param(
@@ -41,7 +40,7 @@ pub(super) fn parse_address_param(
     index: usize,
     method: &str,
     address_version: u8,
-) -> Result<UInt160, RpcException> {
+) -> Result<UInt160, RpcError> {
     let text = params
         .get(index)
         .and_then(|value| value.as_str())
@@ -55,7 +54,7 @@ pub(super) fn parse_address_param(
     }
 }
 
-pub(super) fn parse_optional_u64_field(value: Option<&Value>) -> Result<Option<u64>, RpcException> {
+pub(super) fn parse_optional_u64_field(value: Option<&Value>) -> Result<Option<u64>, RpcError> {
     let Some(value) = value else {
         return Ok(None);
     };
@@ -78,7 +77,7 @@ pub(super) fn parse_token_id_param(
     params: &[Value],
     index: usize,
     method: &str,
-) -> Result<Vec<u8>, RpcException> {
+) -> Result<Vec<u8>, RpcError> {
     let text = params
         .get(index)
         .and_then(|value| value.as_str())
@@ -98,7 +97,7 @@ fn transfer_list<K>(
     address_version: u8,
     max_results: usize,
     token_id: impl Fn(&K) -> Option<String>,
-) -> Result<Value, RpcException>
+) -> Result<Value, RpcError>
 where
     K: Serializable + AsRef<TokenTransferKey>,
 {
@@ -183,7 +182,7 @@ pub(super) fn collect_nep11_transfers(
     end: u64,
     address_version: u8,
     max_results: usize,
-) -> Result<Value, RpcException> {
+) -> Result<Value, RpcError> {
     transfer_list::<Nep11TransferKey>(
         store,
         prefix,
@@ -205,7 +204,7 @@ pub(super) fn collect_nep17_transfers(
     end: u64,
     address_version: u8,
     max_results: usize,
-) -> Result<Value, RpcException> {
+) -> Result<Value, RpcError> {
     transfer_list::<Nep17TransferKey>(
         store,
         prefix,
@@ -236,7 +235,7 @@ pub(super) struct TokenStandard {
         u64,
         u8,
         usize,
-    ) -> Result<Value, RpcException>,
+    ) -> Result<Value, RpcError>,
 }
 
 pub(super) const NEP_11: TokenStandard = TokenStandard {
@@ -296,7 +295,7 @@ fn asset_head(
     settings: &neo_protocol::ProtocolSettings,
     asset: &UInt160,
     remaining_vm_gas: &mut i64,
-) -> Result<Option<Map<String, Value>>, RpcException> {
+) -> Result<Option<Map<String, Value>>, RpcError> {
     if *remaining_vm_gas <= 0 {
         return Ok(None);
     }
@@ -325,10 +324,10 @@ pub(super) fn asset_balances<K: BalanceKey>(
     server: &RpcServer,
     params: &[Value],
     standard: TokenStandard,
-) -> Result<(UInt160, Vec<AssetBalances>), RpcException> {
+) -> Result<(UInt160, Vec<AssetBalances>), RpcError> {
     let service = tracker_service(server)?;
     if !(standard.enabled)(service.settings()) {
-        return Err(RpcException::from(RpcError::method_not_found()));
+        return Err(RpcError::method_not_found());
     }
 
     let address_version = server.system().settings().address_version;
@@ -446,7 +445,7 @@ pub(super) fn emit_contract_call(
     builder: &mut ScriptBuilder,
     contract: &UInt160,
     method: &str,
-) -> Result<(), RpcException> {
+) -> Result<(), RpcError> {
     builder.emit_opcode(OpCode::PUSH0);
     builder.emit_opcode(OpCode::NEWARRAY);
     crate::rpc_helpers::emit_contract_invocation(builder, contract, method, CallFlags::ALL)
@@ -459,7 +458,7 @@ pub(super) fn emit_contract_call_with_arg(
     method: &str,
     call_flags: CallFlags,
     arg: &[u8],
-) -> Result<(), RpcException> {
+) -> Result<(), RpcError> {
     builder.emit_push_byte_array(arg);
     builder.emit_push_int(1);
     builder.emit_opcode(OpCode::PACK);

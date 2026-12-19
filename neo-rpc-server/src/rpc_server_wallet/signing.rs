@@ -11,7 +11,7 @@ impl RpcServerWallet {
         wallet: &Arc<dyn CoreWallet>,
         tx: Transaction,
         snapshot_arc: Arc<PersistenceDataCache>,
-    ) -> Result<Value, RpcException> {
+    ) -> Result<Value, RpcError> {
         Self::sign_and_relay_with_observers(server, wallet, tx, snapshot_arc, || {}, || {})
     }
 
@@ -22,7 +22,7 @@ impl RpcServerWallet {
         snapshot_arc: Arc<PersistenceDataCache>,
         after_authorize: impl FnOnce(),
         before_relay: impl FnOnce(),
-    ) -> Result<Value, RpcException> {
+    ) -> Result<Value, RpcError> {
         let prepared = Self::prepare_transaction(server, wallet, tx, snapshot_arc.as_ref())?;
         let tx = match Self::authorize_transaction(server, wallet, prepared)? {
             WalletAuthorization::Signed(tx) => tx,
@@ -53,7 +53,7 @@ impl RpcServerWallet {
         wallet: &Arc<dyn CoreWallet>,
         mut tx: Transaction,
         snapshot: &PersistenceDataCache,
-    ) -> Result<PreparedTransaction, RpcException> {
+    ) -> Result<PreparedTransaction, RpcError> {
         let projected_size = Self::projected_signed_size(&tx, wallet);
         if projected_size > 1024 {
             let fee_per_byte = PolicyContract::new()
@@ -117,7 +117,7 @@ impl RpcServerWallet {
     fn validate_with_chain(
         authorizer: &TransactionAuthorizer,
         snapshot: &PersistenceDataCache,
-    ) -> Result<(), RpcException> {
+    ) -> Result<(), RpcError> {
         authorizer
             .validate_structure()
             .map_err(Self::authorization_failure)?;
@@ -131,7 +131,7 @@ impl RpcServerWallet {
 
     /// Rejects a transaction whose signers or witness scopes do not survive a
     /// wire round-trip.
-    fn validate_wire_format(tx: &Transaction) -> Result<(), RpcException> {
+    fn validate_wire_format(tx: &Transaction) -> Result<(), RpcError> {
         let mut validation_tx = tx.clone();
         validation_tx.set_witnesses(vec![Witness::new(); tx.signers().len()]);
         let bytes = validation_tx
@@ -142,13 +142,13 @@ impl RpcServerWallet {
         Ok(())
     }
     /// Maps an authorization failure onto the RPC error vocabulary.
-    fn authorization_failure(error: TransactionAuthorizationError) -> RpcException {
+    fn authorization_failure(error: TransactionAuthorizationError) -> RpcError {
         match error {
             TransactionAuthorizationError::FeeLimitExceeded { .. } => {
-                RpcException::from(RpcError::wallet_fee_limit())
+                RpcError::wallet_fee_limit()
             }
             TransactionAuthorizationError::InsufficientFunds { .. } => {
-                RpcException::from(RpcError::insufficient_funds_wallet())
+                RpcError::insufficient_funds_wallet()
             }
             TransactionAuthorizationError::ChainUnavailable(message) => internal_error(message),
             other => invalid_params(other.to_string()),
@@ -159,7 +159,7 @@ impl RpcServerWallet {
         server: &RpcServer,
         tx: &Transaction,
         snapshot: &PersistenceDataCache,
-    ) -> Result<(), RpcException> {
+    ) -> Result<(), RpcError> {
         let authorizer = Self::authorizer_for(server, tx.clone(), snapshot);
         Self::validate_with_chain(&authorizer, snapshot)
     }
@@ -197,7 +197,7 @@ impl RpcServerWallet {
         server: &RpcServer,
         wallet: &Arc<dyn CoreWallet>,
         prepared: PreparedTransaction,
-    ) -> Result<WalletAuthorization, RpcException> {
+    ) -> Result<WalletAuthorization, RpcError> {
         let network = server.system().settings().network;
         let mut prepared = prepared;
         let signer_accounts: Vec<UInt160> = prepared
@@ -328,7 +328,7 @@ impl RpcServerWallet {
         tx: &Transaction,
         signer_account: UInt160,
         canonical_data: &[u8],
-    ) -> Result<Vec<u8>, RpcException> {
+    ) -> Result<Vec<u8>, RpcError> {
         let signature = if let Some(runtime) = server.signer_runtime() {
             Self::sign_transaction_with_service(
                 server,
@@ -368,7 +368,7 @@ impl RpcServerWallet {
         tx: &Transaction,
         signer_account: UInt160,
         canonical_data: Vec<u8>,
-    ) -> Result<Vec<u8>, RpcException> {
+    ) -> Result<Vec<u8>, RpcError> {
         let network = server.system().settings().network;
         let tx_hash = tx.hash().to_string();
         let account = signer_account.to_string();
@@ -413,7 +413,7 @@ impl RpcServerWallet {
 
     fn await_signer_future(
         future: impl Future<Output = SignResult<SignResponse>> + Send + 'static,
-    ) -> Result<SignResponse, RpcException> {
+    ) -> Result<SignResponse, RpcError> {
         block_on_rpc(async move {
             future.await.map_err(|error| {
                 internal_error(format!(
@@ -424,7 +424,7 @@ impl RpcServerWallet {
         })
     }
 }
-pub(super) fn signature_contract_pubkey(script: &[u8]) -> Result<Vec<u8>, RpcException> {
+pub(super) fn signature_contract_pubkey(script: &[u8]) -> Result<Vec<u8>, RpcError> {
     if !ContractHelper::is_signature_contract(script) {
         return Err(invalid_params("Unsupported contract script for signing"));
     }

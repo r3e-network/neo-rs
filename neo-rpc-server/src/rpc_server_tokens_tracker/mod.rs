@@ -1,5 +1,4 @@
 use crate::rpc_error::RpcError;
-use crate::rpc_exception::RpcException;
 use crate::rpc_helpers::internal_error;
 use crate::rpc_server::{RpcHandler, RpcServer};
 use crate::tokens_tracker::trackers::tracker_base::TrackerBase;
@@ -41,7 +40,7 @@ impl RpcServerTokensTracker {
         ]
     }
 
-    fn get_nep11_balances(server: &RpcServer, params: &[Value]) -> Result<Value, RpcException> {
+    fn get_nep11_balances(server: &RpcServer, params: &[Value]) -> Result<Value, RpcError> {
         let (script_hash, assets) = asset_balances::<Nep11BalanceKey>(server, params, NEP_11)?;
         let address_version = server.system().settings().address_version;
 
@@ -63,11 +62,11 @@ impl RpcServerTokensTracker {
         }))
     }
 
-    fn get_nep11_transfers(server: &RpcServer, params: &[Value]) -> Result<Value, RpcException> {
+    fn get_nep11_transfers(server: &RpcServer, params: &[Value]) -> Result<Value, RpcError> {
         get_transfers(server, params, NEP_11)
     }
 
-    fn get_nep17_balances(server: &RpcServer, params: &[Value]) -> Result<Value, RpcException> {
+    fn get_nep17_balances(server: &RpcServer, params: &[Value]) -> Result<Value, RpcError> {
         let (script_hash, assets) = asset_balances::<Nep17BalanceKey>(server, params, NEP_17)?;
         let address_version = server.system().settings().address_version;
 
@@ -88,14 +87,14 @@ impl RpcServerTokensTracker {
         }))
     }
 
-    fn get_nep17_transfers(server: &RpcServer, params: &[Value]) -> Result<Value, RpcException> {
+    fn get_nep17_transfers(server: &RpcServer, params: &[Value]) -> Result<Value, RpcError> {
         get_transfers(server, params, NEP_17)
     }
 
-    fn get_nep11_properties(server: &RpcServer, params: &[Value]) -> Result<Value, RpcException> {
+    fn get_nep11_properties(server: &RpcServer, params: &[Value]) -> Result<Value, RpcError> {
         let service = tracker_service(server)?;
         if !service.settings().enabled_nep11() {
-            return Err(RpcException::from(RpcError::method_not_found()));
+            return Err(RpcError::method_not_found());
         }
 
         let address_version = server.system().settings().address_version;
@@ -183,10 +182,10 @@ fn get_transfers(
     server: &RpcServer,
     params: &[Value],
     standard: TokenStandard,
-) -> Result<Value, RpcException> {
+) -> Result<Value, RpcError> {
     let service = tracker_service(server)?;
     if !(standard.enabled)(service.settings()) || !service.settings().track_history {
-        return Err(RpcException::from(RpcError::method_not_found()));
+        return Err(RpcError::method_not_found());
     }
 
     let address_version = server.system().settings().address_version;
@@ -205,7 +204,7 @@ fn get_transfers(
         .filter(|&ts| ts != 0)
         .unwrap_or(now_ms);
     if end < start {
-        return Err(RpcException::from(RpcError::invalid_params()));
+        return Err(RpcError::invalid_params());
     }
 
     let (_, sent_prefix, received_prefix) = (standard.prefixes)();

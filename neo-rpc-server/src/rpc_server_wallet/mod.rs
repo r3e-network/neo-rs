@@ -39,7 +39,6 @@ use std::sync::Arc;
 use zeroize::Zeroizing;
 
 use crate::rpc_error::RpcError;
-use crate::rpc_exception::RpcException;
 use crate::rpc_helpers::{
     block_on_rpc, expect_base64_param_with_decode_message, expect_string_param, internal_error,
     invalid_params, parse_uint160, parse_uint256, redacted_internal,
@@ -107,7 +106,7 @@ impl RpcServerWallet {
         handlers
     }
 
-    fn parse_script_hash(server: &RpcServer, value: &str) -> Result<UInt160, RpcException> {
+    fn parse_script_hash(server: &RpcServer, value: &str) -> Result<UInt160, RpcError> {
         if let Ok(hash) = UInt160::from_str(value) {
             return Ok(hash);
         }
@@ -115,7 +114,7 @@ impl RpcServerWallet {
         WalletHelper::to_script_hash(value, version).map_err(invalid_params)
     }
 
-    fn parse_signers(server: &RpcServer, value: &Value) -> Result<Vec<Signer>, RpcException> {
+    fn parse_signers(server: &RpcServer, value: &Value) -> Result<Vec<Signer>, RpcError> {
         let array = value
             .as_array()
             .ok_or_else(|| invalid_params("signers must be an array"))?;
@@ -134,7 +133,7 @@ impl RpcServerWallet {
         server: &RpcServer,
         params: &[Value],
         index: usize,
-    ) -> Result<Option<Vec<Signer>>, RpcException> {
+    ) -> Result<Option<Vec<Signer>>, RpcError> {
         params
             .get(index)
             .map(|value| Self::parse_signers(server, value))
@@ -142,7 +141,7 @@ impl RpcServerWallet {
     }
     fn await_wallet_future<T: Send + 'static>(
         future: impl Future<Output = WalletResult<T>> + Send + 'static,
-    ) -> Result<T, RpcException> {
+    ) -> Result<T, RpcError> {
         block_on_rpc(async move { future.await.map_err(Self::wallet_failure) })
     }
 
@@ -151,7 +150,7 @@ impl RpcServerWallet {
     /// R-10: `WalletError` display strings embed filesystem paths and account
     /// material, so the detail is logged under a correlation identifier and the
     /// client only receives a generic message plus that identifier.
-    fn wallet_internal_failure(detail: impl ToString) -> RpcException {
+    fn wallet_internal_failure(detail: impl ToString) -> RpcError {
         redacted_internal!(
             "neo::rpc::wallet",
             RpcError::wallet_not_supported(),
@@ -160,28 +159,28 @@ impl RpcServerWallet {
         )
     }
 
-    fn wallet_failure(err: WalletError) -> RpcException {
+    fn wallet_failure(err: WalletError) -> RpcError {
         match err {
             WalletError::InvalidPassword => {
-                RpcException::from(RpcError::wallet_not_supported().with_data("Invalid password."))
+                RpcError::wallet_not_supported().with_data("Invalid password.")
             }
             WalletError::WalletFileNotFound(path) => {
-                RpcException::from(RpcError::wallet_not_found().with_data(path))
+                RpcError::wallet_not_found().with_data(path)
             }
             WalletError::AccountNotFound(hash) => {
-                RpcException::from(RpcError::unknown_account().with_data(format!("{hash}")))
+                RpcError::unknown_account().with_data(format!("{hash}"))
             }
             WalletError::InsufficientFunds => {
-                RpcException::from(RpcError::insufficient_funds_wallet())
+                RpcError::insufficient_funds_wallet()
             }
             WalletError::Io(err) => internal_error(err.to_string()),
             other => Self::wallet_internal_failure(other),
         }
     }
-    fn require_wallet(server: &RpcServer) -> Result<Arc<dyn CoreWallet>, RpcException> {
+    fn require_wallet(server: &RpcServer) -> Result<Arc<dyn CoreWallet>, RpcError> {
         server
             .wallet()
-            .ok_or_else(|| RpcException::from(RpcError::no_opened_wallet()))
+            .ok_or_else(RpcError::no_opened_wallet)
     }
 
     /// Drives an authorizer chain-port future to completion.

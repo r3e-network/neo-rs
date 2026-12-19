@@ -13,7 +13,7 @@ use uuid::Uuid;
 use crate::diagnostic::DiagnosticInvocation;
 use crate::model::signers_and_witnesses::SignersAndWitnesses;
 use crate::parameter_converter::{ConversionContext, ParameterConverter};
-use crate::rpc_exception::RpcException;
+use crate::rpc_error::RpcError;
 pub(super) use crate::rpc_helpers::{
     expect_string_param, expect_u32_param, internal_error, invalid_params,
 };
@@ -24,7 +24,7 @@ const INVALID_OPERATION_CODE: i32 = -2146233079;
 
 pub(super) fn parse_contract_parameters(
     arg: Option<&Value>,
-) -> Result<Vec<ContractParameter>, RpcException> {
+) -> Result<Vec<ContractParameter>, RpcError> {
     match arg {
         None | Some(Value::Null) => Ok(Vec::new()),
         Some(Value::Array(values)) => values
@@ -35,7 +35,7 @@ pub(super) fn parse_contract_parameters(
     }
 }
 
-pub(super) fn final_rpc_vm_state_string(state: VmState) -> Result<String, RpcException> {
+pub(super) fn final_rpc_vm_state_string(state: VmState) -> Result<String, RpcError> {
     // Final RPC results must project through the shared neo-vm state
     // semantics — local BREAK/NONE debug states are never exposed.
     state
@@ -47,7 +47,7 @@ pub(super) fn final_rpc_vm_state_string(state: VmState) -> Result<String, RpcExc
 pub(super) fn parse_signers_and_witnesses(
     server: &RpcServer,
     value: Option<&Value>,
-) -> Result<(Option<Vec<Signer>>, Option<Vec<Witness>>), RpcException> {
+) -> Result<(Option<Vec<Signer>>, Option<Vec<Witness>>), RpcError> {
     let Some(token_value) = value else {
         return Ok((None, None));
     };
@@ -73,7 +73,7 @@ pub(super) fn build_dynamic_call_script(
     script_hash: UInt160,
     operation: &str,
     parameters: &[ContractParameter],
-) -> Result<Vec<u8>, RpcException> {
+) -> Result<Vec<u8>, RpcError> {
     let args = parameters
         .iter()
         .map(contract_parameter_to_stack_value)
@@ -105,7 +105,7 @@ pub(super) fn build_dynamic_call_script(
 
 pub(crate) fn contract_parameter_to_stack_value(
     parameter: &ContractParameter,
-) -> Result<StackValue, RpcException> {
+) -> Result<StackValue, RpcError> {
     match &parameter.value {
         ContractParameterValue::Any
         | ContractParameterValue::Void
@@ -173,7 +173,7 @@ pub(super) fn stack_item_to_json(
     item: &StackItem,
     session: Option<&mut Session>,
     remaining_budget: &mut usize,
-) -> Result<Value, RpcException> {
+) -> Result<Value, RpcError> {
     let mut mode = session.map(IteratorRenderMode::Session);
     stack_item_to_json_with_mode(item, &mut mode, None, remaining_budget, 0)
 }
@@ -185,7 +185,7 @@ pub(super) fn stack_item_to_json_with_mode(
     max_size: Option<usize>,
     remaining_budget: &mut usize,
     inline_depth: usize,
-) -> Result<Value, RpcException> {
+) -> Result<Value, RpcError> {
     if *remaining_budget == 0 {
         return Err(stack_item_error(
             "response size budget exhausted while materialising invoke result",
@@ -229,7 +229,7 @@ pub(super) fn stack_item_to_json_limited(
     session: Option<&mut Session>,
     max_size: usize,
     remaining_budget: &mut usize,
-) -> Result<Value, RpcException> {
+) -> Result<Value, RpcError> {
     let mut mode = session.map(IteratorRenderMode::Session);
     stack_item_to_json_with_mode(item, &mut mode, Some(max_size), remaining_budget, 0)
 }
@@ -241,7 +241,7 @@ fn enrich_interop_interfaces(
     max_size: Option<usize>,
     remaining_budget: &mut usize,
     inline_depth: usize,
-) -> Result<(), RpcException> {
+) -> Result<(), RpcError> {
     let mut work: Vec<(StackItem, &mut Value)> = vec![(root_item.clone(), root_value)];
     while let Some((cur_item, cur_val)) = work.pop() {
         match (cur_item, cur_val) {
@@ -358,7 +358,7 @@ pub(super) fn json_value_size(value: &Value) -> usize {
     total
 }
 
-fn charge_budget_bytes(size: usize, remaining_budget: &mut usize) -> Result<(), RpcException> {
+fn charge_budget_bytes(size: usize, remaining_budget: &mut usize) -> Result<(), RpcError> {
     if size > *remaining_budget {
         *remaining_budget = 0;
         return Err(stack_item_error(
@@ -372,12 +372,12 @@ fn charge_budget_bytes(size: usize, remaining_budget: &mut usize) -> Result<(), 
 pub(super) fn charge_response_budget(
     value: &Value,
     remaining_budget: &mut usize,
-) -> Result<(), RpcException> {
+) -> Result<(), RpcError> {
     charge_budget_bytes(json_value_size(value), remaining_budget)
 }
 
-fn stack_item_error(message: impl Into<String>) -> RpcException {
-    RpcException::new(INVALID_OPERATION_CODE, message.into())
+fn stack_item_error(message: impl Into<String>) -> RpcError {
+    RpcError::with_code(INVALID_OPERATION_CODE, message.into())
 }
 
 /// Serializes a notification the way every node does: `state` is the JSON of
@@ -388,7 +388,7 @@ pub(super) fn notification_to_json(
     notification: &NotifyEventArgs,
     session: Option<&mut Session>,
     remaining_budget: &mut usize,
-) -> Result<Value, RpcException> {
+) -> Result<Value, RpcError> {
     let mut mode = session.map(IteratorRenderMode::Session);
     notification_to_json_with_mode(notification, &mut mode, remaining_budget)
 }
@@ -397,7 +397,7 @@ pub(super) fn notification_to_json_with_mode(
     notification: &NotifyEventArgs,
     mode: &mut Option<IteratorRenderMode<'_>>,
     remaining_budget: &mut usize,
-) -> Result<Value, RpcException> {
+) -> Result<Value, RpcError> {
     let mut state = Vec::new();
     for entry in &notification.state {
         state.push(stack_item_to_json_with_mode(
@@ -433,7 +433,7 @@ pub(super) struct DiagnosticStorageEntry {
 pub(super) fn snapshot_diagnostic_storage_changes_budgeted(
     engine: &ApplicationEngine,
     remaining_budget: &mut usize,
-) -> Result<Vec<DiagnosticStorageEntry>, RpcException> {
+) -> Result<Vec<DiagnosticStorageEntry>, RpcError> {
     let tracked = engine.snapshot_cache().tracked_items();
     let mut entries = Vec::with_capacity(tracked.len().min(1024));
     for (key, trackable) in tracked {
@@ -530,7 +530,7 @@ pub(super) fn expect_uuid_param(
     params: &[Value],
     index: usize,
     method: &str,
-) -> Result<Uuid, RpcException> {
+) -> Result<Uuid, RpcError> {
     let text = expect_string_param(params, index, method)?;
     Uuid::parse_str(text.trim())
         .map_err(|_| invalid_params(format!("{method} expects GUID parameter {}", index + 1)))

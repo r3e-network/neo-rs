@@ -7,7 +7,8 @@
 //! `neo-execution::ledger` so `neo-protocol` stays free of any `neo-vm`
 //! dependency.
 
-use neo_primitives::{LogEventArgs, TriggerType};
+use crate::log_event_args::LogEventArgs;
+use neo_primitives::TriggerType;
 use neo_protocol::payloads::Transaction;
 use neo_vm::{NotifyEventArgs, StackItem, VmState};
 use std::sync::Arc;

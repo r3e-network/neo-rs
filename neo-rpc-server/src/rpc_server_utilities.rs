@@ -2,7 +2,7 @@ use serde_json::{Value, json};
 
 use neo_wallets::Helper as WalletHelper;
 
-use super::rpc_exception::RpcException;
+use super::rpc_error::RpcError;
 use super::rpc_helpers::invalid_params;
 use super::rpc_server::{RpcHandler, RpcServer};
 use crate::application_logs::ApplicationLogsService;
@@ -21,14 +21,14 @@ impl RpcServerUtilities {
         ]
     }
 
-    fn list_plugins_handler(server: &RpcServer, _params: &[Value]) -> Result<Value, RpcException> {
+    fn list_plugins_handler(server: &RpcServer, _params: &[Value]) -> Result<Value, RpcError> {
         Ok(server.list_plugins())
     }
 
     fn validate_address_handler(
         server: &RpcServer,
         params: &[Value],
-    ) -> Result<Value, RpcException> {
+    ) -> Result<Value, RpcError> {
         let address = params
             .first()
             .and_then(|v| v.as_str())
@@ -241,7 +241,7 @@ mod tests {
         let handler = find_handler(&handlers, "validateaddress");
 
         let err = (handler.callback())(&server, &[]).expect_err("missing param");
-        let rpc_error: RpcError = err.into();
+        let rpc_error: RpcError = err;
         assert_eq!(rpc_error.code(), RpcError::invalid_params().code());
     }
 }

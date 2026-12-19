@@ -14,7 +14,6 @@ use neo_protocol::witness::Witness;
 use serde_json::{Value, json};
 
 use crate::rpc_error::RpcError;
-use crate::rpc_exception::RpcException;
 use crate::rpc_server::RpcServer;
 use neo_vm::OpCode;
 
@@ -26,7 +25,7 @@ use super::helpers::{
 pub(super) fn invoke_contract_verify(
     server: &RpcServer,
     params: &[Value],
-) -> Result<Value, RpcException> {
+) -> Result<Value, RpcError> {
     let script_hash = super::helpers::expect_string_param(params, 0, "invokecontractverify")?;
     let script_hash = UInt160::from_str(&script_hash)
         .map_err(|err| invalid_params(format!("invalid script hash: {err}")))?;
@@ -44,7 +43,7 @@ pub(super) fn invoke_contract_verify(
             &script_hash,
         )
         .map_err(|err| internal_error(err.to_string()))?
-        .ok_or_else(|| RpcException::from(RpcError::unknown_contract()))?;
+        .ok_or_else(RpcError::unknown_contract)?;
 
     let verify_method = contract
         .manifest
@@ -52,17 +51,15 @@ pub(super) fn invoke_contract_verify(
         .get_method_ref("verify", parameters.len())
         .cloned()
         .ok_or_else(|| {
-            RpcException::from(RpcError::invalid_contract_verification().with_data(format!(
+            RpcError::invalid_contract_verification().with_data(format!(
                 "The smart contract {} haven't got verify method.",
                 contract.hash
-            )))
+            ))
         })?;
 
     if verify_method.return_type != ContractParameterType::Boolean {
-        return Err(RpcException::from(
-            RpcError::invalid_contract_verification()
-                .with_data("The verify method doesn't return boolean value."),
-        ));
+        return Err(RpcError::invalid_contract_verification()
+                .with_data("The verify method doesn't return boolean value."),);
     }
 
     let signers = signers
@@ -149,7 +146,7 @@ pub(super) fn invoke_contract_verify(
 
 fn build_verification_invocation_script(
     parameters: &[neo_execution::ContractParameter],
-) -> Result<Vec<u8>, RpcException> {
+) -> Result<Vec<u8>, RpcError> {
     let mut builder = neo_vm::ScriptBuilder::new();
     for parameter in parameters.iter().rev() {
         let item = super::helpers::contract_parameter_to_stack_value(parameter)?;

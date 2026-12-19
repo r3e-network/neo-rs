@@ -29,7 +29,7 @@ pub use crate::network::p2p::services::PeerManagerService;
 pub use crate::state_service::services::StateStoreService;
 
 // Re-export event args types from their actual locations
-pub use neo_primitives::LogEventArgs;
+pub use neo_execution::LogEventArgs;
 pub use neo_vm::NotifyEventArgs;
 
 /// System context trait providing access to core runtime services.

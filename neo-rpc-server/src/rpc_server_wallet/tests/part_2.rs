@@ -105,7 +105,7 @@ async fn import_priv_key_rejects_invalid_wif() {
 
     let params = [Value::String("ThisIsAnInvalidWIFString".to_string())];
     let err = (import_handler.callback())(&server, &params).expect_err("invalid wif");
-    let rpc_error: RpcError = err.into();
+    let rpc_error: RpcError = err;
     assert_eq!(rpc_error.code(), RpcError::invalid_params().code());
 
     let result = (close_handler.callback())(&server, &[]).expect("close wallet");
@@ -192,7 +192,7 @@ async fn dump_priv_key_rejects_unknown_account() {
     );
     let params = [Value::String(other_address)];
     let err = (dump_handler.callback())(&server, &params).expect_err("unknown account");
-    let rpc_error: RpcError = err.into();
+    let rpc_error: RpcError = err;
     assert_eq!(rpc_error.code(), RpcError::unknown_account().code());
     let other_hash = other_key.get_script_hash().to_string();
     assert_eq!(rpc_error.data(), Some(other_hash.as_str()));
@@ -223,7 +223,7 @@ async fn dump_priv_key_rejects_invalid_address_format() {
 
     let params = [Value::String("NotAValidAddress".to_string())];
     let err = (dump_handler.callback())(&server, &params).expect_err("invalid address");
-    let rpc_error: RpcError = err.into();
+    let rpc_error: RpcError = err;
     assert_eq!(rpc_error.code(), RpcError::invalid_params().code());
 
     let result = (close_handler.callback())(&server, &[]).expect("close wallet");
@@ -246,7 +246,7 @@ fn cancel_transaction_requires_wallet() {
     ];
 
     let err = (handler.callback())(&server, &params).expect_err("no wallet");
-    let rpc_error: RpcError = err.into();
+    let rpc_error: RpcError = err;
     assert_eq!(rpc_error.code(), RpcError::no_opened_wallet().code());
 }
 
@@ -271,7 +271,7 @@ async fn cancel_transaction_rejects_invalid_txid() {
         Value::Array(vec![Value::String(address)]),
     ];
     let err = (handler.callback())(&server, &params).expect_err("invalid txid");
-    let rpc_error: RpcError = err.into();
+    let rpc_error: RpcError = err;
     assert_eq!(rpc_error.code(), RpcError::invalid_params().code());
 
     let result = (close_handler.callback())(&server, &[]).expect("close wallet");
@@ -301,7 +301,7 @@ async fn cancel_transaction_rejects_empty_signers() {
         Value::Array(Vec::new()),
     ];
     let err = (handler.callback())(&server, &params).expect_err("empty signers");
-    let rpc_error: RpcError = err.into();
+    let rpc_error: RpcError = err;
     assert_eq!(rpc_error.code(), RpcError::bad_request().code());
 
     let result = (close_handler.callback())(&server, &[]).expect("close wallet");
@@ -389,7 +389,7 @@ async fn cancel_transaction_rejects_invalid_signer_entry() {
         json!([{"account": "not-an-address"}]),
     ];
     let err = (handler.callback())(&server, &params).expect_err("invalid signer entry");
-    let rpc_error: RpcError = err.into();
+    let rpc_error: RpcError = err;
     assert_eq!(rpc_error.code(), RpcError::invalid_params().code());
 
     let result = (close_handler.callback())(&server, &[]).expect("close wallet");
@@ -430,7 +430,7 @@ async fn cancel_transaction_rejects_confirmed_transaction() {
         Value::Array(vec![Value::String(address)]),
     ];
     let err = (handler.callback())(&server, &params).expect_err("confirmed tx");
-    let rpc_error: RpcError = err.into();
+    let rpc_error: RpcError = err;
     assert_eq!(rpc_error.code(), RpcError::already_exists().code());
 
     let result = (close_handler.callback())(&server, &[]).expect("close wallet");
@@ -471,7 +471,7 @@ async fn cancel_transaction_rejects_invalid_extra_fee() {
         Value::String("0".to_string()),
     ];
     let err = (handler.callback())(&server, &params).expect_err("invalid extra fee");
-    let rpc_error: RpcError = err.into();
+    let rpc_error: RpcError = err;
     assert_eq!(rpc_error.code(), RpcError::invalid_params().code());
 
     let result = (close_handler.callback())(&server, &[]).expect("close wallet");
@@ -511,7 +511,7 @@ async fn cancel_transaction_rejects_wallet_fee_limit() {
         Value::String("100".to_string()),
     ];
     let err = (handler.callback())(&server, &params).expect_err("wallet fee limit");
-    let rpc_error: RpcError = err.into();
+    let rpc_error: RpcError = err;
     assert_eq!(rpc_error.code(), RpcError::wallet_fee_limit().code());
     assert!(rpc_error.data().is_some());
 
@@ -669,7 +669,7 @@ fn wallet_methods_require_open_wallet() {
     for (name, params) in cases {
         let handler = find_handler(&handlers, name);
         let err = (handler.callback())(&server, &params).expect_err("no wallet");
-        let rpc_error: RpcError = err.into();
+        let rpc_error: RpcError = err;
         assert_eq!(
             rpc_error.code(),
             RpcError::no_opened_wallet().code(),
@@ -694,7 +694,7 @@ fn send_from_requires_wallet() {
     ];
 
     let err = (send_handler.callback())(&server, &params).expect_err("no wallet");
-    let rpc_error: RpcError = err.into();
+    let rpc_error: RpcError = err;
     assert_eq!(rpc_error.code(), RpcError::no_opened_wallet().code());
 }
 
@@ -787,7 +787,7 @@ async fn send_from_returns_invalid_request_without_funds() {
         Value::String("1".to_string()),
     ];
     let err = (send_handler.callback())(&server, &params).expect_err("insufficient funds");
-    let rpc_error: RpcError = err.into();
+    let rpc_error: RpcError = err;
     assert_eq!(rpc_error.code(), RpcError::invalid_request().code());
 
     let result = (close_handler.callback())(&server, &[]).expect("close wallet");

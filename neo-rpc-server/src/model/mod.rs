@@ -7,7 +7,7 @@ pub mod contract_name_or_hash_or_id;
 /// Bundled signers and witnesses parameter representation.
 pub mod signers_and_witnesses;
 
-use crate::rpc_exception::RpcException;
+use crate::rpc_error::RpcError;
 use crate::rpc_helpers::invalid_params;
 pub use address::Address;
 pub use block_hash_or_index::BlockHashOrIndex;
@@ -26,7 +26,7 @@ pub(crate) fn parse_identifier<T>(
     id: &str,
     from_id: fn(i64) -> Option<T>,
     from_text: fn(&str) -> Option<T>,
-) -> Result<T, RpcException> {
+) -> Result<T, RpcError> {
     let token = params
         .first()
         .ok_or_else(|| invalid_params(format!("{method} requires at least one parameter")))?;

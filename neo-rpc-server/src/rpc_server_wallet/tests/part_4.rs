@@ -140,7 +140,7 @@ async fn cancel_transaction_returns_insufficient_funds_for_empty_and_post_bump_b
         Value::Array(vec![Value::String(address.clone())]),
     ];
     let err = (handler.callback())(&server, &params).expect_err("insufficient funds");
-    let rpc_error: RpcError = err.into();
+    let rpc_error: RpcError = err;
     assert_eq!(rpc_error.code(), RpcError::insufficient_funds().code());
 
     // 2. Wallet has enough GAS for base cancel tx (200_000_000 datoshi = 2 GAS),
@@ -160,7 +160,7 @@ async fn cancel_transaction_returns_insufficient_funds_for_empty_and_post_bump_b
         Value::String("10".to_string()),
     ];
     let err = (handler.callback())(&server, &params).expect_err("post-bump insufficient funds");
-    let rpc_error: RpcError = err.into();
+    let rpc_error: RpcError = err;
     assert_eq!(rpc_error.code(), RpcError::insufficient_funds().code());
 
     let result = (close_handler.callback())(&server, &[]).expect("close wallet");
@@ -262,8 +262,7 @@ async fn signmsg_and_verifymsg_roundtrip_and_edge_cases() {
         &server,
         &[json!("msg"), json!("aa"), json!("02"), json!("")],
     )
-    .expect_err("empty salt")
-    .into();
+    .expect_err("empty salt");
     assert_eq!(err.code(), RpcError::invalid_params().code());
 
     (close_handler.callback())(&server, &[]).expect("close wallet");
@@ -375,8 +374,7 @@ async fn sign_rpc_completes_single_and_multisig_context_for_relay() {
     let mut wrong_net = initial_context.clone();
     wrong_net["network"] = json!(settings.network.wrapping_add(1));
     let net_err: RpcError = (sign_handler.callback())(&server, &[wrong_net])
-        .expect_err("network mismatch")
-        .into();
+        .expect_err("network mismatch");
     assert_eq!(net_err.code(), RpcError::invalid_params().code());
 
     // 2. Wallet 1 signs (1 of 2 signatures collected; parameters remain unset).
@@ -397,8 +395,7 @@ async fn sign_rpc_completes_single_and_multisig_context_for_relay() {
 
     // 4. Signing again after completion (or with unrelated wallet kp3) returns BadRequest (-32700 / BadRequest).
     let repeat_err: RpcError = (sign_handler.callback())(&server, std::slice::from_ref(&after_w2))
-        .expect_err("no new signature")
-        .into();
+        .expect_err("no new signature");
     assert_eq!(repeat_err.code(), RpcError::bad_request().code());
 
     // 5. Completed context relays through `relay` endpoint.

@@ -1,7 +1,6 @@
 use serde_json::Value;
 
 use crate::rpc_error::RpcError;
-use crate::rpc_exception::RpcException;
 use crate::rpc_server::RpcServer;
 
 use super::helpers::{
@@ -12,9 +11,9 @@ use super::helpers::{
 pub(super) fn traverse_iterator(
     server: &RpcServer,
     params: &[Value],
-) -> Result<Value, RpcException> {
+) -> Result<Value, RpcError> {
     if !server.session_enabled() {
-        return Err(RpcException::from(RpcError::sessions_disabled()));
+        return Err(RpcError::sessions_disabled());
     }
     let session_id = expect_uuid_param(params, 0, "traverseiterator")?;
     let iterator_id = expect_uuid_param(params, 1, "traverseiterator")?;
@@ -52,12 +51,12 @@ pub(super) fn traverse_iterator(
                     Ok(Value::Array(values))
                 }
                 Err(message) if message == "Unknown iterator" => {
-                    Err(RpcException::from(RpcError::unknown_iterator()))
+                    Err(RpcError::unknown_iterator())
                 }
                 Err(message) => Err(internal_error(message)),
             }
         })
-        .ok_or_else(|| RpcException::from(RpcError::unknown_session()))??;
+        .ok_or_else(RpcError::unknown_session)??;
 
     Ok(result)
 }
@@ -65,9 +64,9 @@ pub(super) fn traverse_iterator(
 pub(super) fn terminate_session(
     server: &RpcServer,
     params: &[Value],
-) -> Result<Value, RpcException> {
+) -> Result<Value, RpcError> {
     if !server.session_enabled() {
-        return Err(RpcException::from(RpcError::sessions_disabled()));
+        return Err(RpcError::sessions_disabled());
     }
     let session_id = expect_uuid_param(params, 0, "terminatesession")?;
     server.purge_expired_sessions();

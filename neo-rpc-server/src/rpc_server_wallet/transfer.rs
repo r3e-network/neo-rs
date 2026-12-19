@@ -6,7 +6,7 @@ impl RpcServerWallet {
     pub(super) fn calculate_network_fee(
         server: &RpcServer,
         params: &[Value],
-    ) -> Result<Value, RpcException> {
+    ) -> Result<Value, RpcError> {
         let raw = expect_base64_param_with_decode_message(
             params,
             0,
@@ -30,7 +30,7 @@ impl RpcServerWallet {
         Ok(json!({ "networkfee": fee.to_string() }))
     }
 
-    pub(super) fn send_from(server: &RpcServer, params: &[Value]) -> Result<Value, RpcException> {
+    pub(super) fn send_from(server: &RpcServer, params: &[Value]) -> Result<Value, RpcError> {
         let _ = Self::require_wallet(server)?;
         let asset = parse_uint160(params, 0, "sendfrom")?;
         let from_hash =
@@ -53,7 +53,7 @@ impl RpcServerWallet {
     pub(super) fn send_to_address(
         server: &RpcServer,
         params: &[Value],
-    ) -> Result<Value, RpcException> {
+    ) -> Result<Value, RpcError> {
         let _ = Self::require_wallet(server)?;
         let asset = parse_uint160(params, 0, "sendtoaddress")?;
         let to_hash =
@@ -71,7 +71,7 @@ impl RpcServerWallet {
         .map_err(Self::invalid_operation_transfer_error)
     }
 
-    pub(super) fn send_many(server: &RpcServer, params: &[Value]) -> Result<Value, RpcException> {
+    pub(super) fn send_many(server: &RpcServer, params: &[Value]) -> Result<Value, RpcError> {
         let wallet = Self::require_wallet(server)?;
         if params.is_empty() {
             return Err(invalid_params("sendmany requires at least one argument"));
@@ -114,7 +114,7 @@ impl RpcServerWallet {
     pub(super) fn cancel_transaction(
         server: &RpcServer,
         params: &[Value],
-    ) -> Result<Value, RpcException> {
+    ) -> Result<Value, RpcError> {
         let txid = parse_uint256(params, 0, "canceltransaction")?;
         let signers_value = params
             .get(1)
@@ -123,9 +123,7 @@ impl RpcServerWallet {
             .as_array()
             .ok_or_else(|| invalid_params("canceltransaction signers must be an array"))?;
         if signers_array.is_empty() {
-            return Err(RpcException::from(
-                RpcError::bad_request().with_data("No signer."),
-            ));
+            return Err(RpcError::bad_request().with_data("No signer."),);
         }
 
         let mut signers = Vec::with_capacity(signers_array.len());
@@ -146,10 +144,8 @@ impl RpcServerWallet {
             .map_err(|err| internal_error(err.to_string()))?
             .is_some()
         {
-            return Err(RpcException::from(
-                RpcError::already_exists()
-                    .with_data("This tx is already confirmed, can't be cancelled."),
-            ));
+            return Err(RpcError::already_exists()
+                    .with_data("This tx is already confirmed, can't be cancelled."),);
         }
 
         let conflict_attr = TransactionAttribute::Conflicts(Conflicts::new(txid));
@@ -166,7 +162,7 @@ impl RpcServerWallet {
             None,
             server.settings().max_gas_invoke,
         )
-        .map_err(|_| RpcException::from(RpcError::insufficient_funds()))?;
+        .map_err(|_| RpcError::insufficient_funds())?;
 
         if let Some(conflict_tx) = server.system().mempool().lock().try_get(&txid) {
             let bumped = tx
@@ -193,7 +189,7 @@ impl RpcServerWallet {
         Self::sign_and_relay(server, &wallet, tx, snapshot_arc).map_err(|err| {
             Self::map_insufficient_funds(
                 err,
-                |_| RpcException::from(RpcError::insufficient_funds()),
+                |_| RpcError::insufficient_funds(),
             )
         })
     }
@@ -203,7 +199,7 @@ impl RpcServerWallet {
         descriptor_cache: &impl Fn(&UInt160) -> Result<AssetDescriptor, String>,
         index: usize,
         entry: &Value,
-    ) -> Result<TransferOutput, RpcException> {
+    ) -> Result<TransferOutput, RpcError> {
         let obj = entry
             .as_object()
             .ok_or_else(|| invalid_params(format!("Invalid 'to' parameter at {index}.")))?;
@@ -239,29 +235,27 @@ impl RpcServerWallet {
         })
     }
 
-    fn send_from_transfer_error(err: RpcException) -> RpcException {
+    fn send_from_transfer_error(err: RpcError) -> RpcError {
         Self::map_insufficient_funds(err, |_| {
-            RpcException::from(
-                RpcError::invalid_request().with_data("Can not process this request."),
-            )
+            RpcError::invalid_request().with_data("Can not process this request.")
         })
     }
 
-    fn invalid_operation_transfer_error(err: RpcException) -> RpcException {
+    fn invalid_operation_transfer_error(err: RpcError) -> RpcError {
         Self::map_insufficient_funds(err, |rpc_error| {
-            RpcException::new(INVALID_OPERATION_HRESULT, rpc_error.error_message())
+            RpcError::with_code(INVALID_OPERATION_HRESULT, rpc_error.error_message())
         })
     }
 
     fn map_insufficient_funds(
-        err: RpcException,
-        map_insufficient: impl FnOnce(RpcError) -> RpcException,
-    ) -> RpcException {
-        let rpc_error: RpcError = err.into();
+        err: RpcError,
+        map_insufficient: impl FnOnce(RpcError) -> RpcError,
+    ) -> RpcError {
+        let rpc_error: RpcError = err;
         if rpc_error.code() == RpcError::insufficient_funds_wallet().code() {
             map_insufficient(rpc_error)
         } else {
-            RpcException::from(rpc_error)
+            rpc_error
         }
     }
 
@@ -272,7 +266,7 @@ impl RpcServerWallet {
         to: UInt160,
         amount: String,
         signers: Option<&[Signer]>,
-    ) -> Result<Value, RpcException> {
+    ) -> Result<Value, RpcError> {
         let wallet = Self::require_wallet(server)?;
         let store = server.system().store_cache();
         let settings = Arc::new(server.system().settings().clone());
@@ -302,7 +296,7 @@ impl RpcServerWallet {
         outputs: &[TransferOutput],
         from: Option<UInt160>,
         signers: Option<&[Signer]>,
-    ) -> Result<Value, RpcException> {
+    ) -> Result<Value, RpcError> {
         let store = server.system().store_cache();
         let snapshot_arc = Arc::new(store.data_cache().clone());
         let tx = Helper::make_transfer_transaction(

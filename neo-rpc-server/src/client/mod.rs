@@ -39,7 +39,7 @@ mod transaction_manager_factory;
 mod utility;
 mod wallet_api;
 
-pub use client_error::{ClientRpcError, RpcException};
+pub use client_error::ClientRpcError;
 pub use contract_client::ContractClient;
 pub use error::{RpcError, RpcResult};
 pub use error_code::RpcErrorCode;

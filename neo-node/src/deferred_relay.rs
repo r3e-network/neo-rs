@@ -19,7 +19,7 @@ use neo_primitives::contains_transaction_type::ContainsTransactionType;
 use neo_primitives::durable_fs::{JsonlJournal, OpenError};
 use neo_protocol::payloads::Block as ExecutionBlock;
 use neo_protocol::payloads::{Transaction, TransactionAttribute};
-use neo_rpc_server::{RpcException, RpcHandler, RpcMethodDescriptor, RpcServer, ServerRpcError};
+use neo_rpc_server::{RpcHandler, RpcMethodDescriptor, RpcServer, ServerRpcError};
 use neo_system::NeoSystem;
 use neo_system::i_event_handlers::CommittedHandler;
 use parking_lot::Mutex;
@@ -457,64 +457,50 @@ impl RpcServerDeferredRelay {
         ]
     }
 
-    fn service(server: &RpcServer) -> Result<Arc<DeferredRelayService>, RpcException> {
+    fn service(server: &RpcServer) -> Result<Arc<DeferredRelayService>, ServerRpcError> {
         server
             .system()
             .get_service::<DeferredRelayService>()
             .map_err(|e| {
-                RpcException::from(ServerRpcError::internal_server_error().with_data(e.to_string()))
+                ServerRpcError::internal_server_error().with_data(e.to_string())
             })?
             .ok_or_else(|| {
-                RpcException::from(
-                    ServerRpcError::invalid_params().with_data("DeferredRelay service not enabled"),
-                )
+                ServerRpcError::invalid_params().with_data("DeferredRelay service not enabled")
             })
     }
 
-    fn get_count(server: &RpcServer, _params: &[Value]) -> Result<Value, RpcException> {
+    fn get_count(server: &RpcServer, _params: &[Value]) -> Result<Value, ServerRpcError> {
         let svc = Self::service(server)?;
         Ok(json!(svc.len()))
     }
 
-    fn send_deferred(server: &RpcServer, params: &[Value]) -> Result<Value, RpcException> {
+    fn send_deferred(server: &RpcServer, params: &[Value]) -> Result<Value, ServerRpcError> {
         let svc = Self::service(server)?;
         let Some(raw_b64) = params.first().and_then(Value::as_str) else {
-            return Err(RpcException::from(
-                ServerRpcError::invalid_params()
-                    .with_data("senddeferredtransaction expects base64 transaction string"),
-            ));
+            return Err(ServerRpcError::invalid_params()
+                    .with_data("senddeferredtransaction expects base64 transaction string"));
         };
         if raw_b64.len() > neo_protocol::payloads::transaction::MAX_TRANSACTION_SIZE * 2 {
-            return Err(RpcException::from(
-                ServerRpcError::invalid_size()
-                    .with_data("deferred transaction payload exceeds maximum allowed size"),
-            ));
+            return Err(ServerRpcError::invalid_size()
+                    .with_data("deferred transaction payload exceeds maximum allowed size"));
         }
         let bytes = Base64::decode(raw_b64).map_err(|e| {
-            RpcException::from(
-                ServerRpcError::invalid_params().with_data(format!("invalid base64: {e}")),
-            )
+            ServerRpcError::invalid_params().with_data(format!("invalid base64: {e}"))
         })?;
         if bytes.len() > neo_protocol::payloads::transaction::MAX_TRANSACTION_SIZE {
-            return Err(RpcException::from(
-                ServerRpcError::invalid_size()
-                    .with_data("deferred transaction exceeds maximum allowed size"),
-            ));
+            return Err(ServerRpcError::invalid_size()
+                    .with_data("deferred transaction exceeds maximum allowed size"));
         }
         let mut reader = MemoryReader::new(&bytes);
         let tx = <Transaction as Serializable>::deserialize(&mut reader).map_err(|e| {
-            RpcException::from(
-                ServerRpcError::invalid_params().with_data(format!("invalid transaction: {e}")),
-            )
+            ServerRpcError::invalid_params().with_data(format!("invalid transaction: {e}"))
         })?;
         if reader.position() != bytes.len() {
-            return Err(RpcException::from(
-                ServerRpcError::invalid_params()
-                    .with_data("trailing bytes in deferred transaction payload"),
-            ));
+            return Err(ServerRpcError::invalid_params()
+                    .with_data("trailing bytes in deferred transaction payload"));
         }
         let added = svc.escrow(&tx).map_err(|e| {
-            RpcException::from(ServerRpcError::invalid_params().with_data(e.to_string()))
+            ServerRpcError::invalid_params().with_data(e.to_string())
         })?;
         Ok(json!({ "hash": tx.hash().to_string(), "added": added }))
     }

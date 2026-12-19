@@ -61,7 +61,7 @@ fn is_valid_parameter_type(ty: &str) -> bool {
     )
 }
 
-fn build_message_payload(salt_hex_lower: &str, message: &str) -> Result<Vec<u8>, RpcException> {
+fn build_message_payload(salt_hex_lower: &str, message: &str) -> Result<Vec<u8>, RpcError> {
     let mut param_bytes = Vec::with_capacity(salt_hex_lower.len() + message.len());
     param_bytes.extend_from_slice(salt_hex_lower.as_bytes());
     param_bytes.extend_from_slice(message.as_bytes());
@@ -90,7 +90,7 @@ fn message_sign_data(payload: &[u8], network: u32, avoid_signature_replay: bool)
     sign_data
 }
 
-fn parse_message_arg(params: &[Value]) -> Result<&str, RpcException> {
+fn parse_message_arg(params: &[Value]) -> Result<&str, RpcError> {
     match params.first() {
         None | Some(Value::Null) => Err(invalid_params("Null message")),
         Some(Value::String(s)) => Ok(s.as_str()),
@@ -98,7 +98,7 @@ fn parse_message_arg(params: &[Value]) -> Result<&str, RpcException> {
     }
 }
 
-fn parse_avoid_replay_arg(params: &[Value], index: usize) -> Result<bool, RpcException> {
+fn parse_avoid_replay_arg(params: &[Value], index: usize) -> Result<bool, RpcError> {
     match params.get(index) {
         None | Some(Value::Null) => Ok(false),
         Some(Value::Bool(b)) => Ok(*b),
@@ -111,7 +111,7 @@ fn parse_avoid_replay_arg(params: &[Value], index: usize) -> Result<bool, RpcExc
 impl RpcServerWallet {
     /// Signs a pending `ContractParametersContext` JSON object with unlocked keys in the wallet
     /// (mirrors C# `RpcServer.Wallet.cs` `[RpcMethod] Sign`).
-    pub(super) fn sign(server: &RpcServer, params: &[Value]) -> Result<Value, RpcException> {
+    pub(super) fn sign(server: &RpcServer, params: &[Value]) -> Result<Value, RpcError> {
         let wallet = Self::require_wallet(server)?;
         let Some(Value::Object(context_obj)) = params.first() else {
             return Err(invalid_params(
@@ -194,9 +194,7 @@ impl RpcServerWallet {
         }
 
         if !any_signed {
-            return Err(RpcException::from(
-                RpcError::bad_request().with_data("Non-existent private key in wallet."),
-            ));
+            return Err(RpcError::bad_request().with_data("Non-existent private key in wallet."),);
         }
 
         Ok(context.to_json())
@@ -204,7 +202,7 @@ impl RpcServerWallet {
 
     /// Signs a salted message payload with all unlocked non-multisig accounts in the open wallet
     /// (mirrors C# `RpcServer.Wallet.cs` `SignMsg`).
-    pub(super) fn sign_msg(server: &RpcServer, params: &[Value]) -> Result<Value, RpcException> {
+    pub(super) fn sign_msg(server: &RpcServer, params: &[Value]) -> Result<Value, RpcError> {
         let wallet = Self::require_wallet(server)?;
         let message = parse_message_arg(params)?;
         let avoid_signature_replay = parse_avoid_replay_arg(params, 1)?;
@@ -258,7 +256,7 @@ impl RpcServerWallet {
     }
 
     /// Verifies a message signature created by `signmsg` (mirrors C# `RpcServer.Wallet.cs` `VerifyMsg`).
-    pub(super) fn verify_msg(server: &RpcServer, params: &[Value]) -> Result<Value, RpcException> {
+    pub(super) fn verify_msg(server: &RpcServer, params: &[Value]) -> Result<Value, RpcError> {
         let message = parse_message_arg(params)?;
         let signature_hex = params
             .get(1)

@@ -1,7 +1,6 @@
 //! Node-related RPC handlers (port of `RpcServer.Node.cs`).
 
 use crate::rpc_error::RpcError;
-use crate::rpc_exception::RpcException;
 use crate::rpc_helpers::{
     block_on_rpc, expect_base64_param_with_decode_message, internal_error, invalid_params,
 };
@@ -39,11 +38,11 @@ impl RpcServerNode {
         ]
     }
 
-    fn get_connection_count(server: &RpcServer, _params: &[Value]) -> Result<Value, RpcException> {
+    fn get_connection_count(server: &RpcServer, _params: &[Value]) -> Result<Value, RpcError> {
         Self::with_local_node(server, |node| json!(node.connected_peers_count()))
     }
 
-    fn get_peers(server: &RpcServer, _params: &[Value]) -> Result<Value, RpcException> {
+    fn get_peers(server: &RpcServer, _params: &[Value]) -> Result<Value, RpcError> {
         let unconnected_endpoints = block_on_rpc(async {
             server
                 .system()
@@ -93,7 +92,7 @@ impl RpcServerNode {
         })
     }
 
-    fn get_version(server: &RpcServer, _params: &[Value]) -> Result<Value, RpcException> {
+    fn get_version(server: &RpcServer, _params: &[Value]) -> Result<Value, RpcError> {
         Self::with_local_node(server, |node| {
             let system = server.system();
             let protocol = system.settings();
@@ -184,7 +183,7 @@ impl RpcServerNode {
         })
     }
 
-    fn send_raw_transaction(server: &RpcServer, params: &[Value]) -> Result<Value, RpcException> {
+    fn send_raw_transaction(server: &RpcServer, params: &[Value]) -> Result<Value, RpcError> {
         // Privacy mode (strictly opt-in) keeps the plaintext endpoint available
         // for compatibility with wallets that cannot encrypt, but warns so
         // operators notice that this submission bypasses content encryption.
@@ -206,8 +205,7 @@ impl RpcServerNode {
         // payloads with the -509 invalid-size error.
         if raw.len() > MAX_TRANSACTION_SIZE {
             return Err(RpcError::invalid_size()
-                .with_data("Transaction size exceeds the maximum allowed.")
-                .into());
+                .with_data("Transaction size exceeds the maximum allowed."));
         }
         let transaction = Transaction::from_bytes(&raw)
             .map_err(|err| invalid_params(format!("Invalid transaction: {err}")))?;
@@ -221,7 +219,7 @@ impl RpcServerNode {
         rpc_relay::map_relay_result(relay_result)
     }
 
-    fn submit_block(server: &RpcServer, params: &[Value]) -> Result<Value, RpcException> {
+    fn submit_block(server: &RpcServer, params: &[Value]) -> Result<Value, RpcError> {
         let raw = expect_base64_param_with_decode_message(
             params,
             0,
@@ -230,8 +228,7 @@ impl RpcServerNode {
         )?;
         if raw.len() > PAYLOAD_MAX_SIZE {
             return Err(RpcError::invalid_size()
-                .with_data("Block payload size exceeds the maximum allowed.")
-                .into());
+                .with_data("Block payload size exceeds the maximum allowed."));
         }
         let mut reader = MemoryReader::new(&raw);
         let block = <Block as Serializable>::deserialize(&mut reader)
@@ -254,7 +251,7 @@ impl RpcServerNode {
         rpc_relay::map_relay_result(relay_result)
     }
 
-    fn with_local_node<F>(server: &RpcServer, func: F) -> Result<Value, RpcException>
+    fn with_local_node<F>(server: &RpcServer, func: F) -> Result<Value, RpcError>
     where
         F: FnOnce(&Arc<LocalNode>) -> Value,
     {
@@ -262,7 +259,7 @@ impl RpcServerNode {
         Ok(func(&local))
     }
 
-    fn fetch_local_node(server: &RpcServer) -> Result<Arc<LocalNode>, RpcException> {
+    fn fetch_local_node(server: &RpcServer) -> Result<Arc<LocalNode>, RpcError> {
         let system = server.system();
         if let Some(local) = system
             .context()

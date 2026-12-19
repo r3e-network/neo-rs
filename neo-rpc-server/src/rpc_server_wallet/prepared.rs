@@ -245,7 +245,7 @@ impl PreparedTransaction {
         self.authorizer.tx()
     }
 
-    pub(super) fn complete(mut self, witnesses: Vec<Witness>) -> Result<Transaction, RpcException> {
+    pub(super) fn complete(mut self, witnesses: Vec<Witness>) -> Result<Transaction, RpcError> {
         self.authorizer.install_witnesses(witnesses);
         let current_unsigned_data = self
             .authorizer

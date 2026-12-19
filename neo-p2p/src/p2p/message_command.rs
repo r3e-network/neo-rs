@@ -1,6 +1,6 @@
 //! Message command identifiers (mirrors `Neo.Network.P2P.MessageCommand`).
 
-use neo_primitives::NetworkError;
+use crate::p2p::error::P2PError;
 use std::net::SocketAddr;
 
 /// Outbound write class for one message.
@@ -38,8 +38,8 @@ neo_primitives::p2p_message_command! {
     /// Neo message command (single-byte discriminator).
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
     pub MessageCommand {
-        error = NetworkError;
-        parse_error = |other| NetworkError::ProtocolViolation {
+        error = P2PError;
+        parse_error = |other| P2PError::ProtocolViolation {
                 peer: SocketAddr::from(([0, 0, 0, 0], 0)),
                 violation: format!("Unknown message command: {other}"),
             };

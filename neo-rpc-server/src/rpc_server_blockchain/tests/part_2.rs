@@ -44,7 +44,7 @@ async fn get_storage_rejects_null_params() {
 
     let params = [Value::Null, Value::String(Base64::encode([0x01u8]))];
     let err = (handler.callback())(&server, &params).expect_err("null contract");
-    let rpc_error: RpcError = err.into();
+    let rpc_error: RpcError = err;
     assert_eq!(rpc_error.code(), RpcError::invalid_params().code());
 
     let params = [
@@ -56,7 +56,7 @@ async fn get_storage_rejects_null_params() {
         Value::Null,
     ];
     let err = (handler.callback())(&server, &params).expect_err("null key");
-    let rpc_error: RpcError = err.into();
+    let rpc_error: RpcError = err;
     assert_eq!(rpc_error.code(), RpcError::invalid_params().code());
 }
 
@@ -292,7 +292,7 @@ async fn find_storage_rejects_invalid_and_non_prefix_start() {
     )
     .expect_err("non-prefix start");
     assert_eq!(
-        RpcError::from(err).code(),
+        err.code(),
         RpcError::invalid_params().code()
     );
 
@@ -307,7 +307,7 @@ async fn find_storage_rejects_invalid_and_non_prefix_start() {
     )
     .expect_err("numeric start");
     assert_eq!(
-        RpcError::from(err).code(),
+        err.code(),
         RpcError::invalid_params().code()
     );
 
@@ -322,7 +322,7 @@ async fn find_storage_rejects_invalid_and_non_prefix_start() {
     )
     .expect_err("bad base64 start");
     assert_eq!(
-        RpcError::from(err).code(),
+        err.code(),
         RpcError::invalid_params().code()
     );
 }
@@ -340,7 +340,7 @@ async fn find_storage_rejects_null_params() {
         Value::Null,
     ];
     let err = (handler.callback())(&server, &params).expect_err("null contract");
-    let rpc_error: RpcError = err.into();
+    let rpc_error: RpcError = err;
     assert_eq!(rpc_error.code(), RpcError::invalid_params().code());
 
     let params = [
@@ -352,7 +352,7 @@ async fn find_storage_rejects_null_params() {
         Value::Null,
     ];
     let err = (handler.callback())(&server, &params).expect_err("null prefix");
-    let rpc_error: RpcError = err.into();
+    let rpc_error: RpcError = err;
     assert_eq!(rpc_error.code(), RpcError::invalid_params().code());
 }
 
@@ -404,7 +404,7 @@ async fn get_transaction_height_rejects_mempool_transaction() {
 
     let params = [Value::String(tx.hash().to_string())];
     let err = (handler.callback())(&server, &params).expect_err("mempool tx");
-    let rpc_error: RpcError = err.into();
+    let rpc_error: RpcError = err;
     assert_eq!(rpc_error.code(), RpcError::unknown_transaction().code());
 }
 
@@ -417,7 +417,7 @@ async fn get_transaction_height_rejects_unknown_transaction() {
 
     let params = [Value::String(UInt256::from([0x44u8; 32]).to_string())];
     let err = (handler.callback())(&server, &params).expect_err("unknown tx");
-    let rpc_error: RpcError = err.into();
+    let rpc_error: RpcError = err;
     assert_eq!(rpc_error.code(), RpcError::unknown_transaction().code());
 }
 
@@ -430,7 +430,7 @@ async fn get_transaction_height_rejects_null_identifier() {
 
     let params = [Value::Null];
     let err = (handler.callback())(&server, &params).expect_err("null params");
-    let rpc_error: RpcError = err.into();
+    let rpc_error: RpcError = err;
     assert_eq!(rpc_error.code(), RpcError::invalid_params().code());
 }
 
@@ -632,7 +632,7 @@ async fn get_candidates_reports_internal_error_on_invalid_state() {
     store_candidate_state_raw(&mut store, &candidate, bytes);
 
     let err = (handler.callback())(&server, &[]).expect_err("invalid state");
-    let rpc_error: RpcError = err.into();
+    let rpc_error: RpcError = err;
     assert_eq!(rpc_error.code(), RpcError::internal_server_error().code());
     assert_eq!(rpc_error.data(), Some("Can't get candidates."));
 }
@@ -752,12 +752,12 @@ async fn get_block_reports_unknown_block() {
 
     let params = [Value::Number(999u64.into())];
     let err = (handler.callback())(&server, &params).expect_err("unknown index");
-    let rpc_error: RpcError = err.into();
+    let rpc_error: RpcError = err;
     assert_eq!(rpc_error.code(), RpcError::unknown_block().code());
 
     let params = [Value::String(UInt256::from([0x55u8; 32]).to_string())];
     let err = (handler.callback())(&server, &params).expect_err("unknown hash");
-    let rpc_error: RpcError = err.into();
+    let rpc_error: RpcError = err;
     assert_eq!(rpc_error.code(), RpcError::unknown_block().code());
 }
 
@@ -778,7 +778,7 @@ async fn get_block_hash_rejects_unknown_height() {
 
     let params = [Value::Number(2u64.into())];
     let err = (handler.callback())(&server, &params).expect_err("unknown height");
-    let rpc_error: RpcError = err.into();
+    let rpc_error: RpcError = err;
     assert_eq!(rpc_error.code(), RpcError::unknown_height().code());
 }
 

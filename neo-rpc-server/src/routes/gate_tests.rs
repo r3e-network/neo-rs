@@ -4,7 +4,7 @@
 use super::gate::{BodyReadError, BufferedBody};
 use super::*;
 use crate::client_identity;
-use crate::rpc_method_attribute::RpcMethodDescriptor;
+use crate::rpc_server::RpcMethodDescriptor;
 use crate::rpc_server::RpcHandler;
 use crate::test_support::test_system;
 use bytes::Bytes;

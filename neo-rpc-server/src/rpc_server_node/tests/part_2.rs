@@ -126,7 +126,7 @@ async fn submit_block_reports_already_exists() {
     let params = [Value::String(payload)];
     let err = tokio::task::block_in_place(|| (handler.callback())(&server, &params))
         .expect_err("already exists");
-    let rpc_error: RpcError = err.into();
+    let rpc_error: RpcError = err;
     assert_eq!(rpc_error.code(), RpcError::already_exists().code());
 }
 
@@ -165,7 +165,7 @@ async fn submit_block_reports_invalid_block() {
     let params = [Value::String(payload)];
     let err = tokio::task::block_in_place(|| (handler.callback())(&server, &params))
         .expect_err("invalid block");
-    let rpc_error: RpcError = err.into();
+    let rpc_error: RpcError = err;
     assert_eq!(rpc_error.code(), RpcError::verification_failed().code());
 }
 
@@ -204,7 +204,7 @@ async fn submit_block_reports_invalid_prev_hash() {
     let params = [Value::String(payload)];
     let err = tokio::task::block_in_place(|| (handler.callback())(&server, &params))
         .expect_err("invalid prev hash");
-    let rpc_error: RpcError = err.into();
+    let rpc_error: RpcError = err;
     assert_eq!(rpc_error.code(), RpcError::verification_failed().code());
 }
 
@@ -243,7 +243,7 @@ async fn submit_block_reports_invalid_index() {
     let params = [Value::String(payload)];
     let err = tokio::task::block_in_place(|| (handler.callback())(&server, &params))
         .expect_err("invalid index");
-    let rpc_error: RpcError = err.into();
+    let rpc_error: RpcError = err;
     assert_eq!(rpc_error.code(), RpcError::verification_failed().code());
 }
 
@@ -256,7 +256,7 @@ async fn submit_block_rejects_null_input() {
 
     let params = [Value::Null];
     let err = (handler.callback())(&server, &params).expect_err("null input");
-    let rpc_error: RpcError = err.into();
+    let rpc_error: RpcError = err;
     assert_eq!(rpc_error.code(), RpcError::invalid_params().code());
 }
 
@@ -269,7 +269,7 @@ async fn submit_block_rejects_empty_input() {
 
     let params = [Value::String(String::new())];
     let err = (handler.callback())(&server, &params).expect_err("empty input");
-    let rpc_error: RpcError = err.into();
+    let rpc_error: RpcError = err;
     assert_eq!(rpc_error.code(), RpcError::invalid_params().code());
 }
 

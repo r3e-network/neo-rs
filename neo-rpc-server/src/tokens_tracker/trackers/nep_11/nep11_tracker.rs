@@ -8,7 +8,7 @@ use super::nep11_transfer_key::Nep11TransferKey;
 use neo_execution::ledger::ApplicationExecuted;
 use neo_execution::native::contract_management::ContractManagement;
 use neo_primitives::UInt160;
-use neo_primitives::log_level::LogLevel;
+use tracing::warn;
 use neo_storage::persistence::PersistenceDataCache;
 use neo_system::NeoSystem;
 use neo_vm::VmState as VMState;
@@ -90,10 +90,10 @@ impl Nep11Tracker {
             Entry::Occupied(entry) => *entry.get(),
             Entry::Vacant(entry) => {
                 let Some(divisible) = Self::is_divisible(&record.asset, snapshot) else {
-                    TrackerBase::log(
-                        self.track_name(),
-                        "Contract does not expose balanceOf for NEP-11",
-                        LogLevel::Warning,
+                    warn!(
+                        target: "neo::tokens_tracker",
+                        track = self.track_name(),
+                        "Contract does not expose balanceOf for NEP-11"
                     );
                     return;
                 };
@@ -154,20 +154,20 @@ impl Nep11Tracker {
             NEP11_BALANCE_OF_GAS,
             &contract_calls,
         ) else {
-            TrackerBase::log(
-                self.track_name(),
-                "Divisible NEP-11 balanceOf fault",
-                LogLevel::Warning,
+            warn!(
+                target: "neo::tokens_tracker",
+                track = self.track_name(),
+                "Divisible NEP-11 balanceOf fault"
             );
             return;
         };
 
         let expected = calls.len();
         if engine.state().contains(VMState::FAULT) || engine.result_stack().len() != expected {
-            TrackerBase::log(
-                self.track_name(),
-                "Divisible NEP-11 balanceOf returned unexpected stack size",
-                LogLevel::Warning,
+            warn!(
+                target: "neo::tokens_tracker",
+                track = self.track_name(),
+                "Divisible NEP-11 balanceOf returned unexpected stack size"
             );
             return;
         }

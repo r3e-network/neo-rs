@@ -85,21 +85,6 @@ macro_rules! uint_type {
                 Self::from_bytes(value)
             }
 
-            #[deprecated(since = "0.7.1", note = "Use try_from_span() or from_bytes() instead")]
-            /// Fallible parse that logs and returns zero on failure (deprecated).
-            pub fn from_span(value: &[u8]) -> Self {
-                match Self::from_bytes(value) {
-                    Ok(result) => result,
-                    Err(e) => {
-                        $crate::__log_error(&$crate::__format!(
-                            "Invalid {} input: {e}",
-                            stringify!($name)
-                        ));
-                        Self::zero()
-                    }
-                }
-            }
-
             #[inline]
             #[must_use]
             /// Returns the fixed-size little-endian byte array of this uint.

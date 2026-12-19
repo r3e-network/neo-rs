@@ -19,7 +19,6 @@ use neo_system::oracle_service::{OracleService, OracleServiceError};
 use serde_json::{Value, json};
 
 use super::rpc_error::RpcError;
-use super::rpc_exception::RpcException;
 use super::rpc_helpers::{expect_base64_param, internal_error, invalid_params};
 use super::rpc_server::{RpcHandler, RpcServer};
 
@@ -55,7 +54,7 @@ impl RpcServerOracle {
     /// - Empty JSON object `{}` once the signature is recorded (matches C# `OracleService.SubmitOracleResponse`)
     ///
     /// Reference: C# Neo.Plugins.OracleService RpcServer.SubmitOracleResponse
-    fn submit_oracle_response(server: &RpcServer, params: &[Value]) -> Result<Value, RpcException> {
+    fn submit_oracle_response(server: &RpcServer, params: &[Value]) -> Result<Value, RpcError> {
         const METHOD: &str = "submitoracleresponse";
         const PARAM_COUNT: usize = 4;
 
@@ -67,10 +66,8 @@ impl RpcServerOracle {
             .get_service::<OracleService>()
             .map_err(internal_error)?
             .ok_or_else(|| {
-                RpcException::from(
-                    RpcError::oracle_disabled()
-                        .with_data("Oracle service is not enabled on this node"),
-                )
+                RpcError::oracle_disabled()
+                    .with_data("Oracle service is not enabled on this node")
             })?;
 
         if params.len() < PARAM_COUNT {
@@ -95,7 +92,7 @@ impl RpcServerOracle {
         // signature verification) before aggregating and relaying anything.
         service
             .submit_oracle_response(oracle_pub, request_id, tx_sign, msg_sign)
-            .map_err(|err| RpcException::from(rpc_error_for_service_error(err)))?;
+            .map_err(rpc_error_for_service_error)?;
 
         Ok(json!({}))
     }
@@ -180,7 +177,7 @@ mod tests {
 
         let err = (handler.callback())(&server, &submission_params())
             .expect_err("must reject without oracle service");
-        let rpc_error: RpcError = err.into();
+        let rpc_error: RpcError = err;
         assert_eq!(rpc_error.code(), RpcError::oracle_disabled().code());
         assert!(
             rpc_error.data().unwrap_or_default().contains("not enabled"),
@@ -201,7 +198,7 @@ mod tests {
 
         let err = (handler.callback())(&server, &submission_params())
             .expect_err("unstarted oracle service must reject submissions");
-        let rpc_error: RpcError = err.into();
+        let rpc_error: RpcError = err;
         assert_eq!(rpc_error.code(), RpcError::oracle_disabled().code());
         // The message is produced by the engine gate, proving the submission
         // reached the oracle service instead of a local shortcut.
@@ -219,7 +216,7 @@ mod tests {
         let handler = find_handler(&handlers, "submitoracleresponse");
 
         let err = (handler.callback())(&server, &[]).expect_err("missing params");
-        let rpc_error: RpcError = err.into();
+        let rpc_error: RpcError = err;
         assert_eq!(rpc_error.code(), RpcError::invalid_params().code());
     }
 
@@ -233,7 +230,7 @@ mod tests {
         // 32 arbitrary bytes are not a valid secp256r1/r1 point.
         params[0] = Value::String(Base64::encode([0x21u8; 32]));
         let err = (handler.callback())(&server, &params).expect_err("invalid public key");
-        let rpc_error: RpcError = err.into();
+        let rpc_error: RpcError = err;
         assert_eq!(rpc_error.code(), RpcError::invalid_params().code());
         assert!(
             rpc_error.data().unwrap_or_default().contains("public key"),
@@ -251,7 +248,7 @@ mod tests {
         let mut params = submission_params();
         params[3] = Value::String("invalid!!!base64".to_string());
         let err = (handler.callback())(&server, &params).expect_err("invalid base64");
-        let rpc_error: RpcError = err.into();
+        let rpc_error: RpcError = err;
         assert_eq!(rpc_error.code(), RpcError::invalid_params().code());
     }
 
@@ -264,7 +261,7 @@ mod tests {
         let mut params = submission_params();
         params[1] = Value::String("not-a-number".to_string());
         let err = (handler.callback())(&server, &params).expect_err("invalid request id");
-        let rpc_error: RpcError = err.into();
+        let rpc_error: RpcError = err;
         assert_eq!(rpc_error.code(), RpcError::invalid_params().code());
     }
 
@@ -291,7 +288,7 @@ mod tests {
         let err = (handler.callback())(&server, &params)
             .expect_err("reaches service gate (unstarted oracle service)");
         assert_eq!(
-            RpcError::from(err).code(),
+            err.code(),
             RpcError::oracle_disabled().code()
         );
 
@@ -304,7 +301,7 @@ mod tests {
         params[0] = Value::String(Base64::encode(secp256k1_gen));
         let err = (handler.callback())(&server, &params).expect_err("secp256k1 key");
         assert_eq!(
-            RpcError::from(err).code(),
+            err.code(),
             RpcError::invalid_params().code()
         );
     }

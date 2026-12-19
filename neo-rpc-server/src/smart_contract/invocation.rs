@@ -24,7 +24,7 @@ use neo_protocol::witness::Witness;
 use serde_json::{Map, Value, json};
 
 use crate::diagnostic::Diagnostic;
-use crate::rpc_exception::RpcException;
+use crate::rpc_error::RpcError;
 use crate::rpc_server::RpcServer;
 use crate::session::Session;
 use neo_vm::StackItem;
@@ -37,7 +37,7 @@ use super::helpers::{
     snapshot_diagnostic_storage_changes_budgeted, stack_item_to_json_with_mode,
 };
 
-fn parse_use_diagnostic(arg: Option<&Value>) -> Result<bool, RpcException> {
+fn parse_use_diagnostic(arg: Option<&Value>) -> Result<bool, RpcError> {
     match arg {
         None | Some(Value::Null) => Ok(false),
         Some(Value::Bool(value)) => Ok(*value),
@@ -56,7 +56,7 @@ fn parse_use_diagnostic(arg: Option<&Value>) -> Result<bool, RpcException> {
 /// The optional `signers`/`witnesses` are used solely to give the simulated
 /// engine a `Runtime.CheckWitness` context; nothing is signed, and the result
 /// carries no transaction or signature context.
-pub(super) fn invoke_function(server: &RpcServer, params: &[Value]) -> Result<Value, RpcException> {
+pub(super) fn invoke_function(server: &RpcServer, params: &[Value]) -> Result<Value, RpcError> {
     let _span = tracing::info_span!("rpc_invoke_function").entered();
 
     let script_hash = expect_string_param(params, 0, "invokefunction")?;
@@ -83,7 +83,7 @@ pub(super) fn invoke_function(server: &RpcServer, params: &[Value]) -> Result<Va
 ///
 /// See [`invoke_function`]: the optional signers/witnesses only shape the
 /// simulated witness context and never produce a signature.
-pub(super) fn invoke_script(server: &RpcServer, params: &[Value]) -> Result<Value, RpcException> {
+pub(super) fn invoke_script(server: &RpcServer, params: &[Value]) -> Result<Value, RpcError> {
     let _span = tracing::info_span!("rpc_invoke_script").entered();
 
     let script = expect_base64_param_with_decode_message(
@@ -109,7 +109,7 @@ pub(crate) fn trace_script_with_diagnostic(
     script: Vec<u8>,
     signers: Option<Vec<Signer>>,
     witnesses: Option<Vec<Witness>>,
-) -> Result<Value, RpcException> {
+) -> Result<Value, RpcError> {
     let diagnostic = Diagnostic::new();
     let invoked = execute_script_with_diagnostic(
         server,
@@ -127,7 +127,7 @@ pub(crate) fn trace_transaction_replay_with_diagnostic(
     server: &RpcServer,
     tx: neo_protocol::payloads::transaction::Transaction,
     persisting_block: Option<neo_protocol::payloads::block::Block>,
-) -> Result<Value, RpcException> {
+) -> Result<Value, RpcError> {
     let diagnostic = Diagnostic::new();
     let session = Session::new_for_transaction_replay(
         server.system(),
@@ -173,7 +173,7 @@ fn build_trace_envelope(invoked: Value, diagnostic: &Diagnostic) -> Value {
 pub(super) fn debug_trace_script(
     server: &RpcServer,
     params: &[Value],
-) -> Result<Value, RpcException> {
+) -> Result<Value, RpcError> {
     let _span = tracing::info_span!("rpc_debug_trace_script").entered();
 
     let script = expect_base64_param_with_decode_message(
@@ -191,7 +191,7 @@ pub(super) fn debug_trace_script(
 pub(super) fn agent_simulate_transaction(
     server: &RpcServer,
     params: &[Value],
-) -> Result<Value, RpcException> {
+) -> Result<Value, RpcError> {
     let _span = tracing::info_span!("rpc_agent_simulate_transaction").entered();
     let script = expect_base64_param_with_decode_message(
         params,
@@ -279,7 +279,7 @@ fn execute_script(
     signers: Option<Vec<Signer>>,
     witnesses: Option<Vec<Witness>>,
     use_diagnostic: bool,
-) -> Result<Value, RpcException> {
+) -> Result<Value, RpcError> {
     let diagnostic = use_diagnostic.then(Diagnostic::new);
     execute_script_with_diagnostic(server, script, signers, witnesses, diagnostic)
 }
@@ -290,7 +290,7 @@ fn execute_script_with_diagnostic(
     signers: Option<Vec<Signer>>,
     witnesses: Option<Vec<Witness>>,
     diagnostic: Option<Diagnostic>,
-) -> Result<Value, RpcException> {
+) -> Result<Value, RpcError> {
     let session = Session::new(
         server.system(),
         script,
@@ -303,7 +303,7 @@ fn execute_script_with_diagnostic(
     render_session_result(server, session)
 }
 
-fn render_session_result(server: &RpcServer, mut session: Session) -> Result<Value, RpcException> {
+fn render_session_result(server: &RpcServer, mut session: Session) -> Result<Value, RpcError> {
 
     let max_stack_size = Some(server.settings().max_stack_size);
     let (
@@ -432,14 +432,14 @@ fn render_session_result(server: &RpcServer, mut session: Session) -> Result<Val
     if server.session_enabled() && session.has_iterators() {
         session.clear_diagnostic();
         server.purge_expired_sessions();
-        let session_id = server.store_session(session).map_err(RpcException::from)?;
+        let session_id = server.store_session(session)?;
         result.insert("session".to_string(), Value::String(session_id.to_string()));
     }
 
     Ok(Value::Object(result))
 }
 
-fn parse_max_fee_datoshi(options: Option<&Value>) -> Result<Option<i64>, RpcException> {
+fn parse_max_fee_datoshi(options: Option<&Value>) -> Result<Option<i64>, RpcError> {
     let Some(raw) = options.and_then(|v| v.get("maxFeeDatoshi")) else {
         return Ok(None);
     };

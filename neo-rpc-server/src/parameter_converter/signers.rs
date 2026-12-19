@@ -8,7 +8,7 @@ use neo_protocol::witness::Witness;
 use serde_json::{Map, Value};
 
 use super::super::model::SignersAndWitnesses;
-use super::super::rpc_exception::RpcException;
+use super::super::rpc_error::RpcError;
 use super::super::rpc_helpers::{decode_trimmed_base64_text, invalid_params};
 use super::{
     ConversionContext, expect_array, expect_object, expect_string, parse_address, parse_uint160,
@@ -17,7 +17,7 @@ use super::{
 pub(super) fn parse_signers_and_witnesses(
     token: &Value,
     ctx: &ConversionContext,
-) -> Result<SignersAndWitnesses, RpcException> {
+) -> Result<SignersAndWitnesses, RpcError> {
     let array = expect_array(token)?;
     if array.len() > MAX_TRANSACTION_ATTRIBUTES {
         return Err(invalid_params("Max allowed signers exceeded"));
@@ -64,7 +64,7 @@ pub(super) fn parse_signers_and_witnesses(
     Ok(SignersAndWitnesses::new(signers, witnesses))
 }
 
-fn parse_signer(token: &Value, ctx: &ConversionContext) -> Result<Signer, RpcException> {
+fn parse_signer(token: &Value, ctx: &ConversionContext) -> Result<Signer, RpcError> {
     let obj = expect_object(token)?;
 
     let account_token = obj
@@ -135,7 +135,7 @@ fn parse_signer(token: &Value, ctx: &ConversionContext) -> Result<Signer, RpcExc
         }
         signer.rules = array
             .iter()
-            .map(|item| -> Result<WitnessRule, RpcException> {
+            .map(|item| -> Result<WitnessRule, RpcError> {
                 if item.is_null() {
                     return Err(invalid_params("Null witness rule"));
                 }
@@ -152,7 +152,7 @@ fn parse_signer(token: &Value, ctx: &ConversionContext) -> Result<Signer, RpcExc
 
 fn normalize_witness_condition_groups(
     condition: &mut WitnessCondition,
-) -> Result<(), RpcException> {
+) -> Result<(), RpcError> {
     let mut stack = vec![condition];
     while let Some(current) = stack.pop() {
         match current {
@@ -188,7 +188,7 @@ fn parse_witness_script(
     decode_err: &str,
     limit: usize,
     limit_err: &str,
-) -> Result<Vec<u8>, RpcException> {
+) -> Result<Vec<u8>, RpcError> {
     obj.get(key)
         .map(|t| {
             let text = expect_string(t, type_err)?;
@@ -202,7 +202,7 @@ fn parse_witness_script(
         .map(Option::unwrap_or_default)
 }
 
-fn parse_witness(token: &Value) -> Result<Witness, RpcException> {
+fn parse_witness(token: &Value) -> Result<Witness, RpcError> {
     let obj = expect_object(token)?;
     let invocation = parse_witness_script(
         obj,
@@ -223,7 +223,7 @@ fn parse_witness(token: &Value) -> Result<Witness, RpcException> {
     Ok(Witness::new_with_scripts(invocation, verification))
 }
 
-fn parse_witness_scope_token(token: &Value) -> Result<WitnessScope, RpcException> {
+fn parse_witness_scope_token(token: &Value) -> Result<WitnessScope, RpcError> {
     match token {
         Value::String(text) => parse_witness_scope(text),
         Value::Number(num) => {
@@ -244,7 +244,7 @@ fn parse_witness_scope_token(token: &Value) -> Result<WitnessScope, RpcException
     }
 }
 
-pub(super) fn parse_witness_scope(text: &str) -> Result<WitnessScope, RpcException> {
+pub(super) fn parse_witness_scope(text: &str) -> Result<WitnessScope, RpcError> {
     let cleaned = text.replace(' ', "");
     if cleaned.is_empty() {
         return Ok(WitnessScope::NONE);

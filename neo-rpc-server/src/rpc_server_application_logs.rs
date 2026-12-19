@@ -2,7 +2,6 @@
 
 use crate::application_logs::ApplicationLogsService;
 use crate::rpc_error::RpcError;
-use crate::rpc_exception::RpcException;
 use crate::rpc_helpers::{expect_hex_hash_param, internal_error, invalid_params};
 use crate::rpc_server::{RpcHandler, RpcServer};
 use neo_execution::native::ledger_contract::{HashOrIndex, LedgerContract};
@@ -31,7 +30,7 @@ impl RpcServerApplicationLogs {
         ]
     }
 
-    fn parse_trace_format(params: &[Value]) -> Result<bool, RpcException> {
+    fn parse_trace_format(params: &[Value]) -> Result<bool, RpcError> {
         match params.get(1) {
             None | Some(Value::Null) => Ok(false),
             Some(Value::String(s))
@@ -50,7 +49,7 @@ impl RpcServerApplicationLogs {
         }
     }
 
-    fn parse_trace_options(params: &[Value]) -> Result<TraceOptions, RpcException> {
+    fn parse_trace_options(params: &[Value]) -> Result<TraceOptions, RpcError> {
         let neodbg = Self::parse_trace_format(params)?;
         let (replay, strict_historical) = match params.get(2) {
             None | Some(Value::Null) => (false, false),
@@ -91,7 +90,7 @@ impl RpcServerApplicationLogs {
     fn debug_trace_transaction(
         server: &RpcServer,
         params: &[Value],
-    ) -> Result<Value, RpcException> {
+    ) -> Result<Value, RpcError> {
         let hash = expect_hex_hash_param(params, 0, "experimental_debugtracetransaction")?;
         let opts = Self::parse_trace_options(params)?;
         if opts.replay {
@@ -160,9 +159,7 @@ impl RpcServerApplicationLogs {
             .get_service::<ApplicationLogsService>()
             .map_err(|e| internal_error(e.to_string()))?
             .ok_or_else(|| {
-                RpcException::from(
-                    RpcError::method_not_found().with_data("ApplicationLogs service not available"),
-                )
+                RpcError::method_not_found().with_data("ApplicationLogs service not available")
             })?;
         let log = service
             .get_transaction_log(&hash)
@@ -170,7 +167,7 @@ impl RpcServerApplicationLogs {
         Ok(Self::build_log_trace_payload_with_format(log, opts.neodbg))
     }
 
-    fn debug_trace_block(server: &RpcServer, params: &[Value]) -> Result<Value, RpcException> {
+    fn debug_trace_block(server: &RpcServer, params: &[Value]) -> Result<Value, RpcError> {
         let hash = expect_hex_hash_param(params, 0, "experimental_debugtraceblock")?;
         let opts = Self::parse_trace_options(params)?;
         if opts.replay {
@@ -223,9 +220,7 @@ impl RpcServerApplicationLogs {
             .get_service::<ApplicationLogsService>()
             .map_err(|e| internal_error(e.to_string()))?
             .ok_or_else(|| {
-                RpcException::from(
-                    RpcError::method_not_found().with_data("ApplicationLogs service not available"),
-                )
+                RpcError::method_not_found().with_data("ApplicationLogs service not available")
             })?;
         let log = service
             .get_block_log(&hash)
@@ -295,7 +290,7 @@ impl RpcServerApplicationLogs {
         })
     }
 
-    fn get_application_log(server: &RpcServer, params: &[Value]) -> Result<Value, RpcException> {
+    fn get_application_log(server: &RpcServer, params: &[Value]) -> Result<Value, RpcError> {
         let hash = expect_hex_hash_param(params, 0, "getapplicationlog")?;
         let trigger_filter = match params.get(1) {
             None | Some(Value::Null) => None,
@@ -317,9 +312,7 @@ impl RpcServerApplicationLogs {
             .get_service::<ApplicationLogsService>()
             .map_err(|e| internal_error(e.to_string()))?
             .ok_or_else(|| {
-                RpcException::from(
-                    RpcError::method_not_found().with_data("ApplicationLogs service not available"),
-                )
+                RpcError::method_not_found().with_data("ApplicationLogs service not available")
             })?;
 
         let mut raw = service

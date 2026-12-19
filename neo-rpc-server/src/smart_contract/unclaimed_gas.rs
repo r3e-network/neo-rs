@@ -6,7 +6,7 @@ use neo_primitives::UInt160;
 use neo_wallets::helper::Helper as WalletHelper;
 use serde_json::{Value, json};
 
-use crate::rpc_exception::RpcException;
+use crate::rpc_error::RpcError;
 use crate::rpc_server::RpcServer;
 
 use super::helpers::{expect_string_param, internal_error, invalid_params};
@@ -14,7 +14,7 @@ use super::helpers::{expect_string_param, internal_error, invalid_params};
 pub(super) fn get_unclaimed_gas(
     server: &RpcServer,
     params: &[Value],
-) -> Result<Value, RpcException> {
+) -> Result<Value, RpcError> {
     let address_text = expect_string_param(params, 0, "getunclaimedgas")?;
     let version = server.system().settings().address_version;
     let script_hash = if let Ok(hash) = UInt160::from_str(&address_text) {

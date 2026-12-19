@@ -651,7 +651,7 @@ async fn get_nep17_balances_requires_enabled_tracker() {
 
     let params = [Value::String(UInt160::zero().to_address())];
     let err = (handler.callback())(&server, &params).expect_err("method not found");
-    let rpc_error: RpcError = err.into();
+    let rpc_error: RpcError = err;
     assert_eq!(rpc_error.code(), RpcError::method_not_found().code());
 }
 

@@ -13,13 +13,12 @@ use std::str::FromStr;
 use crate::client::runtime_bridge::block_on_send;
 
 use crate::rpc_error::RpcError;
-use crate::rpc_exception::RpcException;
 use neo_cryptography::Base64;
 
-/// Creates an RpcException for invalid parameters.
+/// Creates an RpcError for invalid parameters.
 #[inline]
-pub fn invalid_params(message: impl Into<String>) -> RpcException {
-    RpcException::from(RpcError::invalid_params().with_data(message.into()))
+pub fn invalid_params(message: impl Into<String>) -> RpcError {
+    RpcError::invalid_params().with_data(message.into())
 }
 
 /// Number of hex characters in a correlation identifier handed back to clients.
@@ -34,7 +33,7 @@ pub fn new_correlation_id() -> String {
     id
 }
 
-/// Creates an RpcException for internal server errors.
+/// Creates an RpcError for internal server errors.
 ///
 /// The caller-supplied detail is written to the server log under a freshly
 /// generated correlation identifier and is *never* echoed back to the client:
@@ -43,7 +42,7 @@ pub fn new_correlation_id() -> String {
 /// receive a generic message plus the identifier so operators can locate the
 /// matching log record.
 #[inline]
-pub fn internal_error(message: impl ToString) -> RpcException {
+pub fn internal_error(message: impl ToString) -> RpcError {
     redacted_internal!(
         "neo::rpc",
         RpcError::internal_server_error(),
@@ -68,9 +67,7 @@ macro_rules! redacted_internal {
             detail = %$detail.to_string(),
             concat!($label, " detail withheld from client")
         );
-        $crate::rpc_exception::RpcException::from(
-            $error.with_data(format!(concat!($label, ". Reference: {}"), correlation_id)),
-        )
+        $error.with_data(format!(concat!($label, ". Reference: {}"), correlation_id))
     }};
 }
 pub(crate) use redacted_internal;
@@ -81,10 +78,10 @@ pub(crate) use redacted_internal;
 /// keeps the mapping its caller gives it.
 pub(crate) fn block_on_rpc<T, E>(
     fut: impl Future<Output = Result<T, E>> + Send,
-) -> Result<T, RpcException>
+) -> Result<T, RpcError>
 where
     T: Send,
-    E: Into<RpcException> + Send,
+    E: Into<RpcError> + Send,
 {
     block_on_send(fut)
         .map_err(|error| internal_error(error.to_string()))?
@@ -93,7 +90,7 @@ where
 
 /// Serializes a Neo wire-compatible payload and encodes it with standard Base64.
 #[inline]
-pub fn serialize_to_base64<T>(value: &T) -> Result<String, RpcException>
+pub fn serialize_to_base64<T>(value: &T) -> Result<String, RpcError>
 where
     T: Serializable,
 {
@@ -128,7 +125,7 @@ pub fn expect_string_param(
     params: &[Value],
     index: usize,
     method: &str,
-) -> Result<String, RpcException> {
+) -> Result<String, RpcError> {
     params
         .get(index)
         .and_then(|v| v.as_str())
@@ -142,7 +139,7 @@ pub fn expect_base64_param(
     params: &[Value],
     index: usize,
     method: &str,
-) -> Result<Vec<u8>, RpcException> {
+) -> Result<Vec<u8>, RpcError> {
     let text = params.get(index).and_then(Value::as_str).ok_or_else(|| {
         invalid_params(format!("{method} expects base64 parameter {}", index + 1))
     })?;
@@ -156,7 +153,7 @@ pub fn expect_base64_param_with_decode_message(
     index: usize,
     method: &str,
     decode_error: impl Into<String>,
-) -> Result<Vec<u8>, RpcException> {
+) -> Result<Vec<u8>, RpcError> {
     let text = expect_string_param(params, index, method)?;
     decode_trimmed_base64_text(&text, decode_error)
 }
@@ -168,7 +165,7 @@ pub fn expect_base64_param_with_message(
     params: &[Value],
     index: usize,
     message: impl Into<String>,
-) -> Result<Vec<u8>, RpcException> {
+) -> Result<Vec<u8>, RpcError> {
     let message = message.into();
     let text = params
         .get(index)
@@ -182,7 +179,7 @@ pub fn expect_base64_param_with_message(
 pub fn decode_base64_text(
     text: &str,
     error_message: impl Into<String>,
-) -> Result<Vec<u8>, RpcException> {
+) -> Result<Vec<u8>, RpcError> {
     Base64::try_decode(text).map_err(|_| invalid_params(error_message.into()))
 }
 
@@ -191,13 +188,13 @@ pub fn decode_base64_text(
 pub fn decode_trimmed_base64_text(
     text: &str,
     error_message: impl Into<String>,
-) -> Result<Vec<u8>, RpcException> {
+) -> Result<Vec<u8>, RpcError> {
     decode_base64_text(text.trim(), error_message)
 }
 
 /// Extracts a u32 parameter from JSON-RPC params.
 #[inline]
-pub fn expect_u32_param(params: &[Value], index: usize, method: &str) -> Result<u32, RpcException> {
+pub fn expect_u32_param(params: &[Value], index: usize, method: &str) -> Result<u32, RpcError> {
     let value = params.get(index).ok_or_else(|| {
         invalid_params(format!("{method} expects integer parameter {}", index + 1))
     })?;
@@ -209,7 +206,7 @@ pub fn expect_u32_param(params: &[Value], index: usize, method: &str) -> Result<
 
 /// Extracts a u64 parameter from JSON-RPC params.
 #[inline]
-pub fn expect_u64_param(params: &[Value], index: usize, method: &str) -> Result<u64, RpcException> {
+pub fn expect_u64_param(params: &[Value], index: usize, method: &str) -> Result<u64, RpcError> {
     let value = params.get(index).ok_or_else(|| {
         invalid_params(format!("{method} expects integer parameter {}", index + 1))
     })?;
@@ -224,7 +221,7 @@ pub fn parse_uint160(
     params: &[Value],
     index: usize,
     method: &str,
-) -> Result<UInt160, RpcException> {
+) -> Result<UInt160, RpcError> {
     let text = expect_string_param(params, index, method)?;
     UInt160::from_str(&text)
         .map_err(|err| invalid_params(format!("invalid UInt160 '{text}': {err}")))
@@ -236,7 +233,7 @@ pub fn parse_uint256(
     params: &[Value],
     index: usize,
     method: &str,
-) -> Result<UInt256, RpcException> {
+) -> Result<UInt256, RpcError> {
     let text = expect_string_param(params, index, method)?;
     UInt256::from_str(&text)
         .map_err(|err| invalid_params(format!("invalid UInt256 '{text}': {err}")))
@@ -249,7 +246,7 @@ pub fn expect_hex_hash_param(
     params: &[Value],
     index: usize,
     method: &str,
-) -> Result<UInt256, RpcException> {
+) -> Result<UInt256, RpcError> {
     let text = expect_string_param(params, index, method)?;
     UInt256::from_str(&text).map_err(|err| invalid_params(format!("invalid hash '{text}': {err}")))
 }
@@ -260,7 +257,7 @@ pub fn expect_hash_param(
     params: &[Value],
     index: usize,
     method: &str,
-) -> Result<UInt256, RpcException> {
+) -> Result<UInt256, RpcError> {
     let text = expect_string_param(params, index, method)?;
     // Try hex first, then base64
     UInt256::from_str(&text)
@@ -280,7 +277,7 @@ pub fn expect_hash_param(
 
 /// Parses an optional boolean parameter (defaults to false).
 #[inline]
-pub fn parse_verbose(param: Option<&Value>) -> Result<bool, RpcException> {
+pub fn parse_verbose(param: Option<&Value>) -> Result<bool, RpcError> {
     match param {
         None | Some(Value::Null) => Ok(false),
         Some(Value::Bool(b)) => Ok(*b),

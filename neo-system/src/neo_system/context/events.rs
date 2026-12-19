@@ -6,9 +6,9 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::thread;
 
+use neo_execution::LogEventArgs;
 use neo_execution::application_engine::ApplicationEngine;
 use neo_execution::error::{CoreError, CoreResult};
-use neo_primitives::{LogEventArgs, LogLevel};
 use neo_vm::NotifyEventArgs;
 use neo_wallets::{Wallet, WalletProvider};
 
@@ -99,9 +99,6 @@ impl NeoSystemContext {
 
     /// Application-log notification; intentionally a no-op on this context.
     pub fn notify_application_log(&self, _engine: &ApplicationEngine, _args: &LogEventArgs) {}
-
-    /// Logging notification; intentionally a no-op on this context.
-    pub fn notify_logging_handlers(&self, _source: &str, _level: LogLevel, _message: &str) {}
 
     /// Notify-event notification; intentionally a no-op on this context.
     pub fn notify_application_notify(&self, _engine: &ApplicationEngine, _args: &NotifyEventArgs) {}

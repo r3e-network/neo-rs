@@ -47,7 +47,7 @@ mod tests;
 
 fn serialize_to_base64<T: Serializable>(value: &T) -> Result<String, ClientRpcError> {
     serialization::serializable_to_base64(value)
-        .map_err(|err| ClientRpcError::new(-32603, format!("serialization failed: {err}")))
+        .map_err(|err| ClientRpcError::with_code(-32603, format!("serialization failed: {err}")))
 }
 
 impl RpcClient {
@@ -120,23 +120,23 @@ impl RpcClient {
     /// Matches C# `AsRpcResponse`
     fn as_rpc_response(content: &str, throw_on_error: bool) -> Result<RpcResponse, ClientRpcError> {
         let json = neo_primitives::codec::json::parse_strict_str(content, MAX_JSON_NESTING)
-            .map_err(|e| ClientRpcError::new(-32700, format!("Parse error: {e}")))?;
+            .map_err(|e| ClientRpcError::with_code(-32700, format!("Parse error: {e}")))?;
         let Value::Object(response_obj) = json else {
-            return Err(ClientRpcError::new(
+            return Err(ClientRpcError::with_code(
                 -32700,
                 "Invalid response format".to_string(),
             ));
         };
 
         let mut response = RpcResponse::from_json(&response_obj)
-            .map_err(|e| ClientRpcError::new(-32700, format!("Invalid response: {e}")))?;
+            .map_err(|e| ClientRpcError::with_code(-32700, format!("Invalid response: {e}")))?;
 
         response.raw_response = Some(content.to_string());
 
         if let Some(ref error) = response.error
             && throw_on_error
         {
-            return Err(ClientRpcError::new(error.code, error.message.clone()));
+            return Err(ClientRpcError::with_code(error.code, error.message.clone()));
         }
 
         Ok(response)
@@ -150,7 +150,7 @@ impl RpcClient {
         throw_on_error: bool,
     ) -> Result<RpcResponse, ClientRpcError> {
         crate::client::runtime_bridge::block_on_send(self.send_async(request, throw_on_error))
-            .map_err(|error| ClientRpcError::new(-32603, error.to_string()))?
+            .map_err(|error| ClientRpcError::with_code(-32603, error.to_string()))?
     }
 
     /// Sends an asynchronous RPC request
@@ -165,7 +165,7 @@ impl RpcClient {
 
         let result: Result<RpcResponse, ClientRpcError> = async {
             let request_json = serde_json::to_string(&Value::Object(request.to_json()))
-                .map_err(|e| ClientRpcError::new(-32603, e.to_string()))?;
+                .map_err(|e| ClientRpcError::with_code(-32603, e.to_string()))?;
 
             let response = self
                 .http_client
@@ -174,7 +174,7 @@ impl RpcClient {
                 .body(request_json)
                 .send()
                 .await
-                .map_err(|e| ClientRpcError::new(-32603, format!("HTTP error: {e}")))?;
+                .map_err(|e| ClientRpcError::with_code(-32603, format!("HTTP error: {e}")))?;
 
             let content =
                 Self::read_bounded_response_text(response, Self::MAX_RPC_RESPONSE_BYTES).await?;
@@ -214,7 +214,7 @@ impl RpcClient {
         let response = self.send(request, true)?;
         response
             .result
-            .ok_or_else(|| ClientRpcError::new(-32603, "No result returned".to_string()))
+            .ok_or_else(|| ClientRpcError::with_code(-32603, "No result returned".to_string()))
     }
 
     /// Sends an async RPC request and returns the result
@@ -228,7 +228,7 @@ impl RpcClient {
         let response = self.send_async(request, true).await?;
         response
             .result
-            .ok_or_else(|| ClientRpcError::new(-32603, "No result returned".to_string()))
+            .ok_or_else(|| ClientRpcError::with_code(-32603, "No result returned".to_string()))
     }
 
     /// Gets the RPC method name from a function name
@@ -304,7 +304,7 @@ impl RpcClient {
 
         let result = self.rpc_send_async("invokescript", parameters).await?;
         let obj = token_as_object(result, "invokescript")?;
-        RpcInvokeResult::from_json(&obj).map_err(|err| ClientRpcError::new(-32603, err))
+        RpcInvokeResult::from_json(&obj).map_err(|err| ClientRpcError::with_code(-32603, err))
     }
 
     /// Invokes a function on a contract.
@@ -325,7 +325,7 @@ impl RpcClient {
             )
             .await?;
         let obj = token_as_object(result, "invokefunction")?;
-        RpcInvokeResult::from_json(&obj).map_err(|err| ClientRpcError::new(-32603, err))
+        RpcInvokeResult::from_json(&obj).map_err(|err| ClientRpcError::with_code(-32603, err))
     }
 
     /// Gets a block by hash or index (verbose).
@@ -395,15 +395,15 @@ impl RpcClient {
             .await?;
         match result {
             Value::String(value) => BigInt::from_str(&value)
-                .map_err(|_| ClientRpcError::new(-32603, format!("Invalid sysfee value: {value}"))),
+                .map_err(|_| ClientRpcError::with_code(-32603, format!("Invalid sysfee value: {value}"))),
             Value::Number(value) => value
                 .as_i64()
                 .or_else(|| value.as_f64().map(|v| v as i64))
                 .map(BigInt::from)
                 .ok_or_else(|| {
-                    ClientRpcError::new(-32603, "getblocksysfee returned invalid token")
+                    ClientRpcError::with_code(-32603, "getblocksysfee returned invalid token")
                 }),
-            _ => Err(ClientRpcError::new(
+            _ => Err(ClientRpcError::with_code(
                 -32603,
                 "getblocksysfee returned invalid token",
             )),
@@ -418,7 +418,7 @@ impl RpcClient {
         let result = self.get_block(hash_or_index).await?;
         let obj = token_as_object(result, "getblock")?;
         super::super::models::RpcBlock::from_json(&obj, &self.protocol_settings)
-            .map_err(|err| ClientRpcError::new(-32603, err))
+            .map_err(|err| ClientRpcError::with_code(-32603, err))
     }
 
     /// Gets a block header by hash or index (verbose).
@@ -446,7 +446,7 @@ impl RpcClient {
         let result = self.get_block_header(hash_or_index).await?;
         let obj = token_as_object(result, "getblockheader")?;
         super::super::models::RpcBlockHeader::from_json(&obj, &self.protocol_settings)
-            .map_err(|err| ClientRpcError::new(-32603, err))
+            .map_err(|err| ClientRpcError::with_code(-32603, err))
     }
 
     /// Obtains the number of connections for the node.
@@ -461,7 +461,7 @@ impl RpcClient {
     pub async fn get_peers(&self) -> Result<RpcPeers, ClientRpcError> {
         let result = self.rpc_send_async("getpeers", vec![]).await?;
         let obj = token_as_object(result, "getpeers")?;
-        RpcPeers::from_json(&obj).map_err(|err| ClientRpcError::new(-32603, err))
+        RpcPeers::from_json(&obj).map_err(|err| ClientRpcError::with_code(-32603, err))
     }
 
     /// Returns the node version details.
@@ -469,7 +469,7 @@ impl RpcClient {
     pub async fn get_version(&self) -> Result<RpcVersion, ClientRpcError> {
         let result = self.rpc_send_async("getversion", vec![]).await?;
         let obj = token_as_object(result, "getversion")?;
-        RpcVersion::from_json(&obj).map_err(|err| ClientRpcError::new(-32603, err))
+        RpcVersion::from_json(&obj).map_err(|err| ClientRpcError::with_code(-32603, err))
     }
 
     /// Returns the current committee members.
@@ -478,11 +478,11 @@ impl RpcClient {
         let result = self.rpc_send_async("getcommittee", vec![]).await?;
         let array = result
             .as_array()
-            .ok_or_else(|| ClientRpcError::new(-32603, "getcommittee returned non-array"))?;
+            .ok_or_else(|| ClientRpcError::with_code(-32603, "getcommittee returned non-array"))?;
         let mut members = Vec::with_capacity(array.len());
         for token in array.iter() {
             if token.is_null() {
-                return Err(ClientRpcError::new(
+                return Err(ClientRpcError::with_code(
                     -32603,
                     "getcommittee returned null entry",
                 ));
@@ -490,7 +490,7 @@ impl RpcClient {
             let key = token
                 .as_str()
                 .map(str::to_owned)
-                .ok_or_else(|| ClientRpcError::new(-32603, "getcommittee returned non-string"))?;
+                .ok_or_else(|| ClientRpcError::with_code(-32603, "getcommittee returned non-string"))?;
             members.push(key);
         }
         Ok(members)

@@ -34,7 +34,7 @@ use neo_execution::ledger::{
     HeaderCache, LedgerContext, PersistCompleted, PersistFailed, RelayReply,
 };
 use neo_execution::ledger_contract::LedgerContract;
-use neo_primitives::LogEventArgs;
+use neo_execution::LogEventArgs;
 use neo_primitives::codec::HashSetCache;
 use neo_primitives::contains_transaction_type::ContainsTransactionType;
 use neo_primitives::{UInt160, UInt256};

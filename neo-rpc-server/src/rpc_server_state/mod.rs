@@ -22,7 +22,6 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use super::rpc_error::RpcError;
-use super::rpc_exception::RpcException;
 use super::rpc_helpers::{decode_trimmed_base64_text, internal_error, invalid_params};
 use super::rpc_server::{RpcHandler, RpcServer};
 
@@ -78,7 +77,7 @@ impl RpcServerState {
     /// Returns a base64 MPT proof for one storage key at one state root.
     ///
     /// Parameters: root hash (`UInt256`), script hash (`UInt160`), key (base64).
-    pub fn get_proof(server: &RpcServer, params: &[Value]) -> Result<Value, RpcException> {
+    pub fn get_proof(server: &RpcServer, params: &[Value]) -> Result<Value, RpcError> {
         Self::ensure_state_service(server)?;
         if params.len() != 3 {
             return Err(invalid_params(
@@ -112,7 +111,7 @@ impl RpcServerState {
     ///
     /// Parameters: root hash (`UInt256`), proof (base64). Needs no store: the
     /// proof carries every node it relies on.
-    pub fn verify_proof(_server: &RpcServer, params: &[Value]) -> Result<Value, RpcException> {
+    pub fn verify_proof(_server: &RpcServer, params: &[Value]) -> Result<Value, RpcError> {
         if params.len() != 2 {
             return Err(invalid_params("verifyproof expects root hash and proof"));
         }
@@ -125,7 +124,7 @@ impl RpcServerState {
     /// Returns one storage value at one state root as base64, without a proof.
     ///
     /// Parameters: root hash (`UInt256`), script hash (`UInt160`), key (base64).
-    pub fn get_state(server: &RpcServer, params: &[Value]) -> Result<Value, RpcException> {
+    pub fn get_state(server: &RpcServer, params: &[Value]) -> Result<Value, RpcError> {
         Self::ensure_state_service(server)?;
         if params.len() != 3 {
             return Err(invalid_params(
@@ -160,7 +159,7 @@ impl RpcServerState {
     /// Parameters: root hash (`UInt256`), script hash (`UInt160`), prefix (base64),
     /// optional `from` key (base64, default empty), optional `count` (integer,
     /// default [`MAX_FIND_STATES_RESULTS`]).
-    pub fn find_states(server: &RpcServer, params: &[Value]) -> Result<Value, RpcException> {
+    pub fn find_states(server: &RpcServer, params: &[Value]) -> Result<Value, RpcError> {
         Self::ensure_state_service(server)?;
         if !(3..=5).contains(&params.len()) {
             return Err(invalid_params(
@@ -244,7 +243,7 @@ impl RpcServerState {
     pub fn get_storage_with_proof(
         server: &RpcServer,
         params: &[Value],
-    ) -> Result<Value, RpcException> {
+    ) -> Result<Value, RpcError> {
         let state_store = Self::ensure_state_service(server)?;
         if !(2..=3).contains(&params.len()) {
             return Err(invalid_params(
@@ -264,7 +263,7 @@ impl RpcServerState {
         let target_index = requested_index
             .or_else(|| state_store.validated_root_index_opt())
             .or_else(|| state_store.local_root_index_opt())
-            .ok_or_else(|| RpcException::from(RpcError::unknown_state_root()))?;
+            .ok_or_else(RpcError::unknown_state_root)?;
         let cache = server.system().store_cache();
         let (state_root, validated) =
             match read_validated_state_root_record(&cache, target_index).map_err(internal_error)? {
@@ -272,7 +271,7 @@ impl RpcServerState {
                 None => (
                     read_state_root_record(&cache, target_index)
                         .map_err(internal_error)?
-                        .ok_or_else(|| RpcException::from(RpcError::unknown_state_root()))?,
+                        .ok_or_else(RpcError::unknown_state_root)?,
                     false,
                 ),
             };
@@ -310,7 +309,7 @@ impl RpcServerState {
 
     /// Reads the string at `index`, reporting it with the C# StateService
     /// message when it is missing or not a string.
-    fn param_text(params: &[Value], index: usize, label: &str) -> Result<String, RpcException> {
+    fn param_text(params: &[Value], index: usize, label: &str) -> Result<String, RpcError> {
         let value = params.get(index).unwrap_or(&Value::Null);
         match value.as_str() {
             Some(text) => Ok(text.to_string()),
@@ -318,38 +317,38 @@ impl RpcServerState {
         }
     }
 
-    fn parse_root_hash(params: &[Value], index: usize) -> Result<UInt256, RpcException> {
+    fn parse_root_hash(params: &[Value], index: usize) -> Result<UInt256, RpcError> {
         let text = Self::param_text(params, index, "Invalid root hash")?;
         UInt256::from_str(text.trim())
             .map_err(|_| invalid_params(format!("Invalid root hash: {text}")))
     }
 
-    fn parse_script_hash(params: &[Value], index: usize) -> Result<UInt160, RpcException> {
+    fn parse_script_hash(params: &[Value], index: usize) -> Result<UInt160, RpcError> {
         let text = Self::param_text(params, index, "Invalid script hash")?;
         UInt160::from_str(text.trim())
             .map_err(|_| invalid_params(format!("Invalid script hash: {text}")))
     }
 
-    fn parse_base64(params: &[Value], index: usize, label: &str) -> Result<Vec<u8>, RpcException> {
+    fn parse_base64(params: &[Value], index: usize, label: &str) -> Result<Vec<u8>, RpcError> {
         let text = Self::param_text(params, index, label)?;
         decode_trimmed_base64_text(&text, format!("{label}: {text}"))
     }
 
     /// Maps a proof failure to the StateService RPC error with the same meaning.
-    fn proof_error(error: StateProofError) -> RpcException {
-        let rpc_error = match error {
+    fn proof_error(error: StateProofError) -> RpcError {
+        
+        match error {
             StateProofError::UnknownStateRoot => RpcError::unknown_state_root(),
             StateProofError::UnknownContract => RpcError::unknown_contract(),
             StateProofError::UnknownStorageItem => RpcError::unknown_storage_item(),
             StateProofError::InvalidKey => {
-                return invalid_params("Invalid key");
+                invalid_params("Invalid key")
             }
             StateProofError::MalformedProof => RpcError::invalid_proof(),
             StateProofError::InvalidProof => RpcError::invalid_proof(),
-            StateProofError::Storage(detail) => return internal_error(detail),
-            _ => return internal_error("unknown state proof error"),
-        };
-        RpcException::from(rpc_error)
+            StateProofError::Storage(detail) => internal_error(detail),
+            _ => internal_error("unknown state proof error"),
+        }
     }
 
     /// Returns the state root at one block height, as `getstateroot`.
@@ -357,7 +356,7 @@ impl RpcServerState {
     /// The root the validators signed when the node has accepted one for that
     /// height (what light clients check), otherwise the root this node computed,
     /// without a witness.
-    pub fn get_state_root(server: &RpcServer, params: &[Value]) -> Result<Value, RpcException> {
+    pub fn get_state_root(server: &RpcServer, params: &[Value]) -> Result<Value, RpcError> {
         Self::ensure_state_service(server)?;
         if params.len() != 1 {
             return Err(invalid_params("getstateroot expects exactly one index"));
@@ -374,12 +373,12 @@ impl RpcServerState {
                 Some(root) => Some(root),
                 None => read_state_root_record(&cache, index).map_err(internal_error)?,
             }
-            .ok_or_else(|| RpcException::from(RpcError::unknown_state_root()))?;
+            .ok_or_else(RpcError::unknown_state_root)?;
         Ok(Self::state_root_to_json(&state_root))
     }
 
     /// Returns independent local and quorum-validated state-root heights.
-    pub fn get_state_height(server: &RpcServer, params: &[Value]) -> Result<Value, RpcException> {
+    pub fn get_state_height(server: &RpcServer, params: &[Value]) -> Result<Value, RpcError> {
         if !params.is_empty() {
             return Err(invalid_params("getstateheight expects no parameters"));
         }
@@ -392,15 +391,13 @@ impl RpcServerState {
 
     fn ensure_state_service(
         server: &RpcServer,
-    ) -> Result<Arc<dyn neo_system::state_service::StateStoreService>, RpcException> {
+    ) -> Result<Arc<dyn neo_system::state_service::StateStoreService>, RpcError> {
         server
             .system()
             .state_store_typed()
             .map_err(internal_error)?
             .ok_or_else(|| {
-                RpcException::from(
-                    RpcError::method_not_found().with_data("State service not available"),
-                )
+                RpcError::method_not_found().with_data("State service not available")
             })
     }
 

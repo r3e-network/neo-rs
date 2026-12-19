@@ -5,8 +5,8 @@
 //! - Efficient serialization path with minimal intermediate allocations
 //! - Reusable buffer support for high-throughput scenarios
 
+use crate::p2p::error::P2PError;
 use crate::{MessageCommand, MessageFlags};
-use neo_primitives::NetworkError;
 use neo_primitives::codec::{BinaryWriter, IoError, IoResult, MemoryReader, Serializable};
 use serde::{Deserialize, Serialize};
 use std::sync::OnceLock;
@@ -118,7 +118,7 @@ impl<'de> Deserialize<'de> for Message {
     }
 }
 
-type Result<T> = std::result::Result<T, NetworkError>;
+type Result<T> = std::result::Result<T, P2PError>;
 
 impl Message {
     /// Creates a new message with optional compression.
@@ -144,7 +144,7 @@ impl Message {
         let payload_bytes = if let Some(payload) = payload {
             let mut writer = BinaryWriter::with_capacity(estimated_capacity);
             payload.serialize(&mut writer).map_err(|e| {
-                NetworkError::InvalidMessage(format!("Failed to serialize payload: {e}"))
+                P2PError::invalid_message(format!("Failed to serialize payload: {e}"))
             })?;
             writer.into_bytes()
         } else {
@@ -161,7 +161,7 @@ impl Message {
         enable_compression: bool,
     ) -> Result<Self> {
         if payload_bytes.len() > PAYLOAD_MAX_SIZE {
-            return Err(NetworkError::InvalidMessage(format!(
+            return Err(P2PError::invalid_message(format!(
                 "Payload exceeds maximum size ({} > {PAYLOAD_MAX_SIZE})",
                 payload_bytes.len()
             )));
@@ -201,7 +201,7 @@ impl Message {
         enable_compression: bool,
     ) -> Result<Vec<u8>> {
         if payload_bytes.len() > PAYLOAD_MAX_SIZE {
-            return Err(NetworkError::InvalidMessage(format!(
+            return Err(P2PError::invalid_message(format!(
                 "Payload exceeds maximum size ({} > {PAYLOAD_MAX_SIZE})",
                 payload_bytes.len()
             )));
@@ -397,11 +397,11 @@ impl Message {
 
         if flags.is_compressed() {
             neo_primitives::codec::decompress_lz4(wire_payload, max_length).map_err(|err| {
-                NetworkError::InvalidMessage(format!("Failed to decompress payload: {err}"))
+                P2PError::invalid_message(format!("Failed to decompress payload: {err}"))
             })
         } else {
             if wire_payload.len() > max_length {
-                return Err(NetworkError::InvalidMessage(format!(
+                return Err(P2PError::invalid_message(format!(
                     "The {command:?} payload size exceeds the maximum of {max_length} bytes."
                 )));
             }
@@ -423,7 +423,7 @@ impl Message {
     /// Attempts to deserialize the payload into a strongly typed representation.
     pub fn to_protocol_message(&self) -> Result<super::super::ProtocolMessage> {
         super::super::ProtocolMessage::from_bytes(self.command, &self.payload_raw)
-            .map_err(|e| NetworkError::InvalidMessage(e.to_string()))
+            .map_err(|e| P2PError::invalid_message(e.to_string()))
     }
 }
 
