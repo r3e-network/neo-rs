@@ -74,5 +74,10 @@ path = "benches/mdbx_persistence.rs"
 harness = false
 required-features = ["mdbx"]
 
+[[bench]]
+name = "gas_linearity"
+path = "benches/gas_linearity.rs"
+harness = false
+
 [lints]
 workspace = true
