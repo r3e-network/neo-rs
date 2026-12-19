@@ -123,7 +123,7 @@ impl TreeWalk<StackItem, StackValue, Compound> for IntoRuntimeValue {
                 Some(value) => StackValue::Integer(value),
                 None => StackValue::BigInteger(value.to_signed_bytes_le()),
             }),
-            StackItem::ByteString(bytes) => Step::Leaf(StackValue::ByteString(bytes)),
+            StackItem::ByteString(bytes) => Step::Leaf(StackValue::ByteString(bytes.into_vec())),
             StackItem::Buffer(buffer) => Step::Leaf(StackValue::Buffer(buffer.data())),
             StackItem::Pointer(pointer) => {
                 let position = i64::try_from(pointer.position()).map_err(|_| {

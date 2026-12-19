@@ -272,7 +272,7 @@ pub(super) fn has_key(engine: &mut ExecutionEngine, _instruction: &Instruction) 
                 res? < bytes.len()
             } else {
                 super::byte_sequence_has_key(
-                    crate::StackValue::ByteString(bytes.clone()),
+                    crate::StackValue::ByteString(bytes.to_vec()),
                     &key,
                     pre_gorgon,
                     max_item_size,
@@ -524,7 +524,7 @@ pub(crate) fn pick_item_with_host(
                 let index = key.as_integer()?;
                 match index.to_usize() {
                     Some(idx) if idx < bytes.len() => {
-                        pick_byte_sequence_item(crate::StackValue::ByteString(bytes.clone()), idx)?
+                        pick_byte_sequence_item(crate::StackValue::ByteString(bytes.to_vec()), idx)?
                     }
                     _ => {
                         super::ensure_pre_gorgon_int32_index(engine, &index)?;

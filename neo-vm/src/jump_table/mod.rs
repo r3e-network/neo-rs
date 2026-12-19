@@ -53,7 +53,7 @@ pub(crate) fn value_from_stack_item(item: StackItem) -> VmResult<StackValue> {
             Some(v) => StackValue::Integer(v),
             None => StackValue::BigInteger(value.to_signed_bytes_le()),
         }),
-        StackItem::ByteString(bytes) => Ok(StackValue::ByteString(bytes)),
+        StackItem::ByteString(bytes) => Ok(StackValue::ByteString(bytes.into_vec())),
         _ => Err(VmError::invalid_type_simple(
             "Expected primitive numeric operand",
         )),
@@ -70,7 +70,7 @@ pub(crate) fn span_value_from_stack_item(item: StackItem) -> VmResult<StackValue
             Some(v) => StackValue::Integer(v),
             None => StackValue::BigInteger(value.to_signed_bytes_le()),
         }),
-        StackItem::ByteString(bytes) => Ok(StackValue::ByteString(bytes)),
+        StackItem::ByteString(bytes) => Ok(StackValue::ByteString(bytes.into_vec())),
         StackItem::Buffer(buffer) => Ok(StackValue::Buffer(buffer.data())),
         _ => Err(VmError::invalid_type_simple(
             "Expected GetSpan-compatible operand",

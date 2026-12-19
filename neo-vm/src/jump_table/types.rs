@@ -266,7 +266,7 @@ mod tests {
     fn convert_real_conversion_and_empty_stack_errors_are_unchanged() {
         let result = converted(StackItem::from_i64(42), StackItemType::ByteString)
             .expect("integer conversion");
-        assert_eq!(result, StackItem::ByteString(vec![42]));
+        assert_eq!(result, StackItem::from_byte_string([42u8]));
 
         let mut engine = engine_with_stack(Vec::new());
         assert!(convert(&mut engine, &conversion(StackItemType::Boolean)).is_err());

@@ -304,7 +304,7 @@ impl PolicyContract {
             &account,
             &token,
             "balanceOf",
-            vec![StackItem::ByteString(account.to_bytes().clone())],
+            vec![StackItem::from_byte_string(account.to_bytes())],
         )?;
 
         let balance = balance_item
@@ -319,12 +319,9 @@ impl PolicyContract {
                 &token,
                 "transfer",
                 vec![
-                    StackItem::ByteString(account.to_bytes().clone()),
-                    StackItem::ByteString(
-                        crate::native::TreasuryContract::new()
-                            .hash()
-                            .to_bytes()
-                            .clone(),
+                    StackItem::from_byte_string(account.to_bytes()),
+                    StackItem::from_byte_string(
+                        crate::native::TreasuryContract::new().hash().to_bytes(),
                     ),
                     StackItem::from_int(balance.clone()),
                     StackItem::Null,
@@ -346,7 +343,7 @@ impl PolicyContract {
                 .send_notification(
                     self.hash,
                     "RecoveredFund".to_string(),
-                    vec![StackItem::ByteString(account.to_bytes().clone())],
+                    vec![StackItem::from_byte_string(account.to_bytes())],
                 )
                 .native_err()?;
 

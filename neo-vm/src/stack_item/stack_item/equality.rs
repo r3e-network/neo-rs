@@ -56,7 +56,7 @@ impl StackItem {
         other: &Self,
         budget: &mut LimitBudget,
     ) -> VmResult<bool> {
-        fn compare_byte_strings(a: &[u8], b: &[u8], remaining: &mut i64) -> VmResult<bool> {
+        fn compare_byte_strings(a: &VmBytes, b: &VmBytes, remaining: &mut i64) -> VmResult<bool> {
             if *remaining == 0 || (a.len() as i64) > *remaining {
                 return Err(VmError::invalid_operation_msg(format!(
                     "The operand exceeds the maximum comparable size, {}/{}",
@@ -73,7 +73,7 @@ impl StackItem {
             }
             let compared = a.len().max(b.len()).max(1) as i64;
             *remaining -= compared;
-            Ok(a == b)
+            Ok(a.content_eq(b))
         }
 
         // Fast path: avoid heap allocations for all non-Struct pairs.

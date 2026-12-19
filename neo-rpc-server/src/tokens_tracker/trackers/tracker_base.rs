@@ -426,7 +426,7 @@ impl TrackerBase {
 
         let token_id = if state_items.len() == 4 {
             match &state_items[3] {
-                StackItem::ByteString(bytes) if bytes.len() <= 64 => Some(bytes.clone()),
+                StackItem::ByteString(bytes) if bytes.len() <= 64 => Some(bytes.to_vec()),
                 _ => return None,
             }
         } else {

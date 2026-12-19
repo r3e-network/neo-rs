@@ -605,7 +605,7 @@ impl ExecutionEngine {
                         }
                         push_scalar(
                             items,
-                            StackItem::from_byte_string(script_bytes[ip + 2..ip + step].to_vec()),
+                            StackItem::from_byte_string(&script_bytes[ip + 2..ip + step]),
                             &mut ref_count,
                             &mut ip,
                             step,
@@ -624,7 +624,7 @@ impl ExecutionEngine {
                         }
                         push_scalar(
                             items,
-                            StackItem::from_byte_string(script_bytes[ip + 3..ip + step].to_vec()),
+                            StackItem::from_byte_string(&script_bytes[ip + 3..ip + step]),
                             &mut ref_count,
                             &mut ip,
                             step,

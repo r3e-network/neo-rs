@@ -16,6 +16,8 @@ pub mod pointer;
 pub mod stack_item;
 /// Struct stack item type.
 pub mod struct_item;
+/// Compact immutable VM byte string.
+pub mod vm_bytes;
 /// VM integer stack item.
 pub mod vm_integer;
 
@@ -26,6 +28,7 @@ pub use pointer::Pointer;
 pub use stack_item::InteropInterface;
 pub use stack_item::StackItem;
 pub use struct_item::Struct;
+pub use vm_bytes::{VM_BYTES_INLINE_CAP, VmBytes};
 pub use vm_integer::VmInteger;
 
 /// Backward-compatibility extension trait. All operations historically provided

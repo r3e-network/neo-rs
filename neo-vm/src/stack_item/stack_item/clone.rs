@@ -54,7 +54,7 @@ impl StackItem {
                         Some(known.clone())
                     } else {
                         let copy = if set_read_only {
-                            StackItem::ByteString(buffer.data())
+                            StackItem::ByteString(buffer.data().into())
                         } else {
                             StackItem::Buffer(BufferItem::new(buffer.data()))
                         };

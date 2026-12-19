@@ -19,6 +19,7 @@ use num_bigint::BigInt;
 use std::fmt;
 use std::sync::Arc;
 
+use super::vm_bytes::VmBytes;
 use super::vm_integer::VmInteger;
 
 #[cfg(test)]
@@ -79,7 +80,7 @@ pub enum StackItem {
     Integer(VmInteger),
 
     /// Represents an immutable byte string.
-    ByteString(Vec<u8>),
+    ByteString(VmBytes),
 
     /// Represents a mutable byte buffer.
     Buffer(BufferItem),
@@ -151,7 +152,7 @@ impl StackItem {
 
     /// Creates a byte string stack item.
     #[inline]
-    pub fn from_byte_string<T: Into<Vec<u8>>>(value: T) -> Self {
+    pub fn from_byte_string<T: Into<VmBytes>>(value: T) -> Self {
         Self::ByteString(value.into())
     }
 
@@ -377,7 +378,7 @@ impl StackItem {
                 Some(value) => StackValue::Integer(value),
                 None => StackValue::BigInteger(i.to_bigint().to_signed_bytes_le()),
             },
-            Self::ByteString(b) => StackValue::ByteString(b.clone()),
+            Self::ByteString(b) => StackValue::ByteString(b.to_vec()),
             Self::Buffer(buf) => StackValue::Buffer(buf.data()),
             _ => return Err(VmError::invalid_type_simple("Cannot convert to ByteArray")),
         };
@@ -398,7 +399,7 @@ impl StackItem {
                 Some(value) => StackValue::Integer(value),
                 None => StackValue::BigInteger(i.into_bigint().to_signed_bytes_le()),
             },
-            Self::ByteString(b) => StackValue::ByteString(b),
+            Self::ByteString(b) => StackValue::ByteString(b.into_vec()),
             Self::Buffer(buf) => StackValue::Buffer(buf.data()),
             _ => return Err(VmError::invalid_type_simple("Cannot convert to ByteArray")),
         };

@@ -395,7 +395,7 @@ fn into_notification_state_counted(
                 if let StackItem::Buffer(_) = item {
                     let owned = std::mem::replace(item, StackItem::Null);
                     if let StackItem::Buffer(buffer) = owned {
-                        *item = StackItem::ByteString(buffer.data());
+                        *item = StackItem::from_byte_string(buffer.data());
                     }
                 }
             }
@@ -445,7 +445,7 @@ fn clone_stack_item_as_immutable(
             StackItem::Integer(value) => Some(StackItem::Integer(value.clone())),
             StackItem::ByteString(bytes) => Some(StackItem::ByteString(bytes.clone())),
             // C# Buffer.DeepCopy(asImmutable: true) stores a ByteString copy.
-            StackItem::Buffer(buffer) => Some(StackItem::ByteString(buffer.data())),
+            StackItem::Buffer(buffer) => Some(StackItem::from_byte_string(buffer.data())),
             StackItem::Pointer(pointer) => Some(StackItem::Pointer(pointer.clone())),
             StackItem::InteropInterface(iface) => Some(StackItem::InteropInterface(iface.clone())),
             _ => None,

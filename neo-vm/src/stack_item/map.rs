@@ -10,6 +10,7 @@ use crate::error::{VmError, VmResult};
 use crate::next_stack_item_id;
 use crate::reference_counter::{StackReferenceRelease, SubItems};
 use crate::stack_item::StackItem;
+use crate::stack_item::vm_bytes::VmBytes;
 use crate::stack_item::vm_integer::VmInteger;
 use num_traits::ToPrimitive;
 use parking_lot::Mutex;
@@ -25,7 +26,7 @@ enum PrimitiveMapKey {
     IntSmall(i64),
     IntMedium([u64; 2]),
     IntBig(Vec<u8>),
-    ByteString(Vec<u8>),
+    ByteString(VmBytes),
 }
 
 impl PrimitiveMapKey {

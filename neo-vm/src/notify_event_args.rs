@@ -115,7 +115,7 @@ impl Interoperable for NotifyEventArgs {
         // Matches C# `NotifyEventArgs.ToStackItem()`: returns `[ScriptHash, EventName, State]`.
         Ok(StackItem::from_array(vec![
             StackItem::from_byte_string(self.script_hash.to_bytes()),
-            StackItem::from_byte_string(self.event_name.clone().into_bytes()),
+            StackItem::from_byte_string(self.event_name.as_bytes()),
             self.shared_state_array(),
         ]))
     }

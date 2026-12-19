@@ -184,7 +184,7 @@ fn setitem_stores_into_arrays_structs_maps_and_buffers_below_huyao() {
     assert_eq!(state, VmState::HALT);
     let top = top.expect("buffer slot value");
     assert!(
-        top == StackItem::from_int(7) || top == StackItem::ByteString(vec![7]),
+        top == StackItem::from_int(7) || top == StackItem::from_byte_string([7u8]),
         "buffer slot must read back as 7, got {top:?}"
     );
 }

@@ -3,9 +3,9 @@ use super::*;
 #[test]
 fn as_bool_bytestring_no_clone() {
     // PERF REGRESSION: Verify ByteString as_bool doesn't allocate StackValue
-    let bs_truthy = StackItem::ByteString(vec![0x01, 0x02]);
-    let bs_falsy = StackItem::ByteString(vec![0x00, 0x00]);
-    let bs_empty = StackItem::ByteString(vec![]);
+    let bs_truthy = StackItem::from_byte_string([0x01u8, 0x02]);
+    let bs_falsy = StackItem::from_byte_string([0x00u8, 0x00]);
+    let bs_empty = StackItem::from_byte_string([]);
 
     // Protocol correctness: truthiness logic matches C# Neo VM
     assert!(
@@ -19,9 +19,9 @@ fn as_bool_bytestring_no_clone() {
     assert!(!bs_empty.as_bool().unwrap(), "empty bytes should be false");
 
     // Edge case: single non-zero byte
-    assert!(StackItem::ByteString(vec![0x01]).as_bool().unwrap());
+    assert!(StackItem::from_byte_string([0x01u8]).as_bool().unwrap());
     // Edge case: single zero byte
-    assert!(!StackItem::ByteString(vec![0x00]).as_bool().unwrap());
+    assert!(!StackItem::from_byte_string([0x00u8]).as_bool().unwrap());
 }
 
 #[test]
@@ -43,7 +43,7 @@ fn as_bool_integer_fast_path() {
 fn into_bytes_moves_bytestring() {
     // PERF REGRESSION: into_bytes should move Vec without clone for ByteString
     let original_data = vec![0x01, 0x02, 0x03, 0x04];
-    let bs = StackItem::ByteString(original_data.clone());
+    let bs = StackItem::from_byte_string(original_data.as_slice());
 
     let bytes = bs.into_bytes().unwrap();
     assert_eq!(bytes, original_data, "bytes should match");
@@ -113,7 +113,7 @@ fn convert_to_same_type_returns_clone() {
     let converted = int_item.convert_to(StackItemType::Integer).unwrap();
     assert_eq!(converted.as_int().unwrap(), BigInt::from(42));
 
-    let bs = StackItem::ByteString(vec![0x01, 0x02]);
+    let bs = StackItem::from_byte_string([0x01u8, 0x02]);
     let converted = bs.convert_to(StackItemType::ByteString).unwrap();
     assert_eq!(converted.as_bytes().unwrap(), vec![0x01, 0x02]);
 }
@@ -133,7 +133,7 @@ fn convert_to_direct_without_stackvalue() {
     assert_eq!(bs.as_bytes().unwrap(), vec![0x2A]);
 
     // ByteString to Buffer
-    let bs = StackItem::ByteString(vec![0x01, 0x02]);
+    let bs = StackItem::from_byte_string([0x01u8, 0x02]);
     let buf = bs.convert_to(StackItemType::Buffer).unwrap();
     assert!(matches!(buf, StackItem::Buffer(_)));
     assert_eq!(buf.as_bytes().unwrap(), vec![0x01, 0x02]);
@@ -152,15 +152,15 @@ fn protocol_correctness_boolean_conversion() {
     assert!(!StackItem::Null.as_bool().unwrap());
 
     // Empty bytestring is false
-    assert!(!StackItem::ByteString(vec![]).as_bool().unwrap());
+    assert!(!StackItem::from_byte_string([]).as_bool().unwrap());
 
     // All-zero bytestring is false
-    assert!(!StackItem::ByteString(vec![0x00]).as_bool().unwrap());
-    assert!(!StackItem::ByteString(vec![0x00, 0x00]).as_bool().unwrap());
+    assert!(!StackItem::from_byte_string([0x00u8]).as_bool().unwrap());
+    assert!(!StackItem::from_byte_string([0x00u8, 0x00]).as_bool().unwrap());
 
     // Any non-zero byte makes it true
-    assert!(StackItem::ByteString(vec![0x00, 0x01]).as_bool().unwrap());
-    assert!(StackItem::ByteString(vec![0x01, 0x00]).as_bool().unwrap());
+    assert!(StackItem::from_byte_string([0x00u8, 0x01]).as_bool().unwrap());
+    assert!(StackItem::from_byte_string([0x01u8, 0x00]).as_bool().unwrap());
 
     // Compound types are always true (even empty)
     assert!(

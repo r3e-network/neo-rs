@@ -142,7 +142,7 @@ fn push_data(engine: &mut ExecutionEngine, instruction: &Instruction) -> VmResul
         .limits()
         .assert_max_item_size(data.len())
         .map_err(VmError::invalid_operand_msg)?;
-    require_context(engine)?.push(StackItem::from_byte_string(data.to_vec()))
+    require_context(engine)?.push(StackItem::from_byte_string(data))
 }
 
 // Small integer push operations - all use the same pattern

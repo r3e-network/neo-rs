@@ -218,20 +218,20 @@ fn get_transfer_record_enforces_nep11_token_id_64_byte_bound() {
     let from = UInt160::from([0x34; 20]);
     let to = UInt160::from([0x56; 20]);
     let valid_items = vec![
-        StackItem::ByteString(from.to_bytes()),
-        StackItem::ByteString(to.to_bytes()),
+        StackItem::from_byte_string(from.to_bytes()),
+        StackItem::from_byte_string(to.to_bytes()),
         StackItem::from_int(1),
-        StackItem::ByteString(vec![0xAB; 64]),
+        StackItem::from_byte_string(vec![0xAB; 64]),
     ];
     let valid = TrackerBase::get_transfer_record(&asset, &valid_items)
         .expect("64-byte NEP-11 tokenId must be accepted");
     assert_eq!(valid.token_id, Some(vec![0xAB; 64]));
 
     let oversized_items = vec![
-        StackItem::ByteString(from.to_bytes()),
-        StackItem::ByteString(to.to_bytes()),
+        StackItem::from_byte_string(from.to_bytes()),
+        StackItem::from_byte_string(to.to_bytes()),
         StackItem::from_int(1),
-        StackItem::ByteString(vec![0xAB; 65]),
+        StackItem::from_byte_string(vec![0xAB; 65]),
     ];
     assert!(
         TrackerBase::get_transfer_record(&asset, &oversized_items).is_none(),
@@ -239,8 +239,8 @@ fn get_transfer_record_enforces_nep11_token_id_64_byte_bound() {
     );
 
     let non_bytes_items = vec![
-        StackItem::ByteString(from.to_bytes()),
-        StackItem::ByteString(to.to_bytes()),
+        StackItem::from_byte_string(from.to_bytes()),
+        StackItem::from_byte_string(to.to_bytes()),
         StackItem::from_int(1),
         StackItem::from_int(7),
     ];

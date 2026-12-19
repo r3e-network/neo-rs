@@ -238,7 +238,8 @@ impl CryptoLib {
                         }
                     };
                     Ok(StackItem::from_interface(Bls12381Interop::new(
-                        kind, bytes,
+                        kind,
+                        bytes.into_vec(),
                     )?))
                 })())
             }

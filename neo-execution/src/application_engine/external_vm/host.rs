@@ -253,7 +253,7 @@ impl ExternalVmHost<'_> {
                             Some(value) => VmStackValue::Integer(value),
                             None => VmStackValue::BigInteger(value.to_signed_bytes_le()),
                         }),
-                        StackItem::ByteString(bytes) => built.push(VmStackValue::ByteString(bytes)),
+                        StackItem::ByteString(bytes) => built.push(VmStackValue::ByteString(bytes.into_vec())),
                         StackItem::Buffer(buffer) => {
                             built.push(VmStackValue::Buffer(buffer.data()))
                         }

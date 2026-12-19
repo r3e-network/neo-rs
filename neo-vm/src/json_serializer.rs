@@ -141,7 +141,7 @@ impl JsonSerializer {
                             let StackItem::ByteString(key_bytes) = k else {
                                 return Err("Map key must be a byte string".to_string());
                             };
-                            let key_str = String::from_utf8(key_bytes)
+                            let key_str = String::from_utf8(key_bytes.into_vec())
                                 .map_err(|_| "Invalid UTF-8 in map key".to_string())?;
                             encoded_entries.push((key_str, v));
                         }
@@ -403,7 +403,7 @@ impl JsonSerializer {
                         return Err("Map key must be a byte string".to_string());
                     };
                     *pending_key = Some(
-                        String::from_utf8(key_bytes)
+                        String::from_utf8(key_bytes.into_vec())
                             .map_err(|_| "Invalid UTF-8 in map key".to_string())?,
                     );
                     Ok(Some(value))

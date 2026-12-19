@@ -349,7 +349,7 @@ impl PolicyContract {
                 self.hash,
                 Self::HARDFORK_ACTIVATION_SCHEDULED_EVENT_NAME.to_string(),
                 vec![
-                    StackItem::ByteString(name.into_bytes()),
+                    StackItem::from_byte_string(name),
                     StackItem::from_int(i64::from(activation_height)),
                 ],
             )

@@ -106,7 +106,7 @@ async fn get_committee_returns_sorted_ecpoints_from_unsorted_cache() {
         .enumerate()
         .map(|(i, pt)| {
             StackItem::from_struct(vec![
-                StackItem::ByteString(pt.to_bytes()),
+                StackItem::from_byte_string(pt.to_bytes()),
                 StackItem::from_int(1_000 - i as i64),
             ])
         })
