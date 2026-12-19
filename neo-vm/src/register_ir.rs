@@ -26,6 +26,9 @@ pub(crate) static ZERO_GAS_TABLE: [u64; 256] = [0; 256];
 /// Maximum virtual registers allocated for a single lowered program.
 pub const MAX_VIRTUAL_REGS: usize = 256;
 
+/// Maximum local slots initialized by a leading `INITSLOT` instruction.
+pub const MAX_INIT_LOCALS: usize = 16;
+
 /// Default maximum original NeoVM instructions executed before falling back to
 /// the canonical interpreter (protects loops against unbounded execution).
 pub const DEFAULT_MAX_IR_STEPS: u64 = 100_000;
@@ -413,8 +416,13 @@ pub struct RegisterIrProgram {
     pub neovm_instruction_count: u64,
     /// Whether any branch or loop instruction was lowered.
     pub has_branches: bool,
-    /// Minimum local slots required if any `LoadLocal`/`StoreLocal` was lowered.
+    /// Minimum local slots required if any `LoadLocal`/`StoreLocal` was lowered
+    /// without a leading `INITSLOT`.
     pub min_locals: usize,
+    /// Local slots allocated and zero-initialized by a leading `INITSLOT`
+    /// (`0` when no leading `INITSLOT` is present; mutually exclusive with
+    /// `min_locals`).
+    pub init_locals: usize,
     /// Minimum arg slots required if any `LoadArg`/`StoreArg` was lowered.
     pub min_args: usize,
 }
@@ -580,6 +588,50 @@ fn stack_effect(op: OpCode) -> Option<StackEffect> {
     Some(e)
 }
 
+fn local_slot_op(op: OpCode, operand: &[u8]) -> Option<(usize, bool)> {
+    match op {
+        OpCode::LDLOC0
+        | OpCode::LDLOC1
+        | OpCode::LDLOC2
+        | OpCode::LDLOC3
+        | OpCode::LDLOC4
+        | OpCode::LDLOC5
+        | OpCode::LDLOC6 => Some((usize::from(op.byte() - OpCode::LDLOC0.byte()), false)),
+        OpCode::LDLOC => Some((usize::from(*operand.first()?), false)),
+        OpCode::STLOC0
+        | OpCode::STLOC1
+        | OpCode::STLOC2
+        | OpCode::STLOC3
+        | OpCode::STLOC4
+        | OpCode::STLOC5
+        | OpCode::STLOC6 => Some((usize::from(op.byte() - OpCode::STLOC0.byte()), true)),
+        OpCode::STLOC => Some((usize::from(*operand.first()?), true)),
+        _ => None,
+    }
+}
+
+fn is_arg_slot_op(op: OpCode) -> bool {
+    matches!(
+        op,
+        OpCode::LDARG0
+            | OpCode::LDARG1
+            | OpCode::LDARG2
+            | OpCode::LDARG3
+            | OpCode::LDARG4
+            | OpCode::LDARG5
+            | OpCode::LDARG6
+            | OpCode::LDARG
+            | OpCode::STARG0
+            | OpCode::STARG1
+            | OpCode::STARG2
+            | OpCode::STARG3
+            | OpCode::STARG4
+            | OpCode::STARG5
+            | OpCode::STARG6
+            | OpCode::STARG
+    )
+}
+
 fn branch_info(op: OpCode, insn: &Instruction, ip: usize) -> Option<(BranchKind, isize)> {
     let (kind, offset) = match op {
         OpCode::JMP => (BranchKind::Unconditional, isize::from(insn.token_i8())),
@@ -612,13 +664,30 @@ impl RegisterIrProgram {
         }
 
         // Phase 1: parse instructions and build ip -> index map.
+        // Allow a single leading `INITSLOT [locals, 0]` (`1 <= locals <= MAX_INIT_LOCALS`)
+        // to support method bodies; reject `INITSLOT` anywhere else.
         let mut insns = Vec::new();
         let mut ip_to_idx = HashMap::new();
         let mut ip = 0usize;
+        let mut init_locals = 0usize;
         while ip < bytes.len() {
             let insn = Instruction::parse(bytes, ip).ok()?;
             let len = insn.size();
-            let _ = stack_effect(insn.opcode())?;
+            let op = insn.opcode();
+            if ip == 0 && op == OpCode::INITSLOT {
+                let operand = insn.operand();
+                if operand.len() != 2 {
+                    return None;
+                }
+                let local_count = usize::from(operand[0]);
+                let arg_count = usize::from(operand[1]);
+                if local_count == 0 || local_count > MAX_INIT_LOCALS || arg_count != 0 {
+                    return None;
+                }
+                init_locals = local_count;
+            } else {
+                let _ = stack_effect(op)?;
+            }
             ip_to_idx.insert(ip, insns.len());
             insns.push(ParsedInsn { ip, insn });
             ip = ip.checked_add(len)?;
@@ -626,12 +695,12 @@ impl RegisterIrProgram {
         let eof_idx = insns.len();
 
         // Phase 2: forward worklist verifying uniform stack depth at every
-        // reachable instruction, merge point, and exit (`RET` or EOF).
+        // reachable instruction, merge point, and exit (`RET` or EOF), plus
+        // definite initialization of every `INITSLOT`-allocated local before
+        // any read (since NeoVM initializes locals to `Null`).
         let mut entry_depth: Vec<Option<usize>> = vec![None; insns.len()];
+        let mut entry_init_mask: Vec<Option<u16>> = vec![None; insns.len()];
         let mut queue = VecDeque::new();
-        entry_depth[0] = Some(0);
-        queue.push_back(0usize);
-
         let mut exit_depth: Option<usize> = None;
         let mut max_depth = 0usize;
         let mut uses_scratch = false;
@@ -646,10 +715,29 @@ impl RegisterIrProgram {
             }
         };
 
+        if init_locals > 0 {
+            if eof_idx == 1 {
+                if !record_exit(0) {
+                    return None;
+                }
+            } else {
+                entry_depth[1] = Some(0);
+                entry_init_mask[1] = Some(0);
+                queue.push_back(1usize);
+            }
+        } else {
+            entry_depth[0] = Some(0);
+            entry_init_mask[0] = Some(0);
+            queue.push_back(0usize);
+        }
+
         while let Some(idx) = queue.pop_front() {
             let d_in = entry_depth[idx]?;
+            let mask_in = entry_init_mask[idx]?;
             let item = &insns[idx];
             let op = item.insn.opcode();
+            // Reject any branch targeting the leading `INITSLOT` as well as any
+            // unsupported opcode.
             let eff = stack_effect(op)?;
             if d_in < eff.pops {
                 return None;
@@ -658,6 +746,23 @@ impl RegisterIrProgram {
             max_depth = max_depth.max(d_in).max(d_out);
             if eff.needs_scratch {
                 uses_scratch = true;
+            }
+
+            let mut mask_out = mask_in;
+            if init_locals > 0 {
+                if is_arg_slot_op(op) {
+                    return None;
+                }
+                if let Some((slot, is_store)) = local_slot_op(op, item.insn.operand()) {
+                    if slot >= init_locals {
+                        return None;
+                    }
+                    if is_store {
+                        mask_out |= 1u16 << slot;
+                    } else if (mask_in & (1u16 << slot)) == 0 {
+                        return None;
+                    }
+                }
             }
 
             if op == OpCode::RET {
@@ -676,13 +781,20 @@ impl RegisterIrProgram {
                     }
                 } else {
                     let target_idx = *ip_to_idx.get(&target_ip)?;
-                    match entry_depth[target_idx] {
-                        None => {
+                    match (entry_depth[target_idx], entry_init_mask[target_idx]) {
+                        (None, _) => {
                             entry_depth[target_idx] = Some(d_out);
+                            entry_init_mask[target_idx] = Some(mask_out);
                             queue.push_back(target_idx);
                         }
-                        Some(prev) if prev == d_out => {}
-                        Some(_) => return None,
+                        (Some(prev_d), Some(prev_m)) if prev_d == d_out => {
+                            let next_m = prev_m & mask_out;
+                            if next_m != prev_m {
+                                entry_init_mask[target_idx] = Some(next_m);
+                                queue.push_back(target_idx);
+                            }
+                        }
+                        _ => return None,
                     }
                 }
                 if matches!(kind, BranchKind::Unconditional) {
@@ -696,13 +808,20 @@ impl RegisterIrProgram {
                     return None;
                 }
             } else {
-                match entry_depth[next_idx] {
-                    None => {
+                match (entry_depth[next_idx], entry_init_mask[next_idx]) {
+                    (None, _) => {
                         entry_depth[next_idx] = Some(d_out);
+                        entry_init_mask[next_idx] = Some(mask_out);
                         queue.push_back(next_idx);
                     }
-                    Some(prev) if prev == d_out => {}
-                    Some(_) => return None,
+                    (Some(prev_d), Some(prev_m)) if prev_d == d_out => {
+                        let next_m = prev_m & mask_out;
+                        if next_m != prev_m {
+                            entry_init_mask[next_idx] = Some(next_m);
+                            queue.push_back(next_idx);
+                        }
+                    }
+                    _ => return None,
                 }
             }
         }
@@ -723,6 +842,15 @@ impl RegisterIrProgram {
         let mut min_locals = 0usize;
         let mut min_args = 0usize;
         let mut reachable_count = 0u64;
+
+        if init_locals > 0 {
+            insn_entry_op[0] = Some(0);
+            reachable_count = 1;
+            ops.push(RegOp::Step {
+                count: 1,
+                opcode: OpCode::INITSLOT.byte(),
+            });
+        }
 
         for (idx, item) in insns.iter().enumerate() {
             let Some(d_in) = entry_depth[idx] else {
@@ -865,7 +993,9 @@ impl RegisterIrProgram {
                 | OpCode::LDLOC5
                 | OpCode::LDLOC6 => {
                     let slot = op.byte() - OpCode::LDLOC0.byte();
-                    min_locals = min_locals.max(usize::from(slot) + 1);
+                    if init_locals == 0 {
+                        min_locals = min_locals.max(usize::from(slot) + 1);
+                    }
                     ops.push(RegOp::LoadLocal {
                         dst: d_in as Reg,
                         slot,
@@ -873,7 +1003,9 @@ impl RegisterIrProgram {
                 }
                 OpCode::LDLOC => {
                     let slot = *operand.first()?;
-                    min_locals = min_locals.max(usize::from(slot) + 1);
+                    if init_locals == 0 {
+                        min_locals = min_locals.max(usize::from(slot) + 1);
+                    }
                     ops.push(RegOp::LoadLocal {
                         dst: d_in as Reg,
                         slot,
@@ -887,7 +1019,9 @@ impl RegisterIrProgram {
                 | OpCode::STLOC5
                 | OpCode::STLOC6 => {
                     let slot = op.byte() - OpCode::STLOC0.byte();
-                    min_locals = min_locals.max(usize::from(slot) + 1);
+                    if init_locals == 0 {
+                        min_locals = min_locals.max(usize::from(slot) + 1);
+                    }
                     ops.push(RegOp::StoreLocal {
                         slot,
                         src: (d_in - 1) as Reg,
@@ -895,7 +1029,9 @@ impl RegisterIrProgram {
                 }
                 OpCode::STLOC => {
                     let slot = *operand.first()?;
-                    min_locals = min_locals.max(usize::from(slot) + 1);
+                    if init_locals == 0 {
+                        min_locals = min_locals.max(usize::from(slot) + 1);
+                    }
                     ops.push(RegOp::StoreLocal {
                         slot,
                         src: (d_in - 1) as Reg,
@@ -1094,6 +1230,7 @@ impl RegisterIrProgram {
             neovm_instruction_count: reachable_count,
             has_branches,
             min_locals,
+            init_locals,
             min_args,
         })
     }
@@ -1148,9 +1285,19 @@ impl RegisterIrProgram {
         opcode_femto: &[u64; 256],
         gas_budget: u64,
     ) -> Option<(RegisterIrResult, u64)> {
-        if locals.len() < self.min_locals || args.len() < self.min_args {
+        if self.init_locals > MAX_INIT_LOCALS
+            || (self.init_locals > 0 && self.min_locals > 0)
+            || locals.len() < self.min_locals
+            || args.len() < self.min_args
+        {
             return None;
         }
+        let mut init_locals_buf = [RegVal::Int(0); MAX_INIT_LOCALS];
+        let locals: &mut [RegVal] = if self.init_locals > 0 {
+            &mut init_locals_buf[..self.init_locals]
+        } else {
+            locals
+        };
         let mut regs = [RegVal::Int(0); MAX_VIRTUAL_REGS];
         debug_assert!(self.reg_count <= MAX_VIRTUAL_REGS);
 
@@ -1183,8 +1330,12 @@ impl RegisterIrProgram {
                 RegOp::LoadConstInt { dst, value } => regs[dst as usize] = RegVal::Int(value),
                 RegOp::LoadConstBool { dst, value } => regs[dst as usize] = RegVal::Bool(value),
                 RegOp::Move { dst, src } => regs[dst as usize] = regs[src as usize],
-                RegOp::LoadLocal { dst, slot } => regs[dst as usize] = locals[slot as usize],
-                RegOp::StoreLocal { slot, src } => locals[slot as usize] = regs[src as usize],
+                RegOp::LoadLocal { dst, slot } => {
+                    regs[dst as usize] = *locals.get(slot as usize)?
+                }
+                RegOp::StoreLocal { slot, src } => {
+                    *locals.get_mut(slot as usize)? = regs[src as usize];
+                }
                 RegOp::LoadArg { dst, slot } => regs[dst as usize] = args[slot as usize],
                 RegOp::StoreArg { slot, src } => args[slot as usize] = regs[src as usize],
                 RegOp::Add { dst, a, b } => {

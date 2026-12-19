@@ -74,9 +74,7 @@ impl ExecutionEngine {
         // re-lowering NeoVM bytecode to RegisterIR.
         let warm_compiled = self.jit_compiler.as_ref().and_then(|jit| jit.get(&key));
         let (out_stack, insn_count, spent_gas) = if let Some(compiled) = warm_compiled {
-            if !compiled
-                .matches_entry_limits(step_budget, self.limits.max_stack_size as usize)
-            {
+            if !compiled.matches_entry_limits(step_budget, self.limits.max_stack_size as usize) {
                 return false;
             }
             let (opcode_femto, gas_budget) = match host.as_deref_mut() {
@@ -114,7 +112,7 @@ impl ExecutionEngine {
             if ir.min_locals != 0
                 || ir.min_args != 0
                 || (!ir.has_branches && ir.neovm_instruction_count > step_budget)
-                || ir.reg_count > self.limits.max_stack_size as usize
+                || ir.init_locals.saturating_add(ir.reg_count) > self.limits.max_stack_size as usize
             {
                 return false;
             }

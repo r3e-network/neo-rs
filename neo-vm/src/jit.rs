@@ -22,8 +22,8 @@
 
 use crate::interop_service::FAST_GAS_SLOW_OPCODE;
 use crate::register_ir::{
-    DEFAULT_MAX_IR_STEPS, MAX_VIRTUAL_REGS, RegOp, RegVal, RegisterIrProgram, RegisterIrResult,
-    ZERO_GAS_TABLE,
+    DEFAULT_MAX_IR_STEPS, MAX_INIT_LOCALS, MAX_VIRTUAL_REGS, RegOp, RegVal, RegisterIrProgram,
+    RegisterIrResult, ZERO_GAS_TABLE,
 };
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{AbiParam, InstBuilder, MemFlagsData, types};
@@ -117,6 +117,7 @@ pub struct CompiledRegProgram {
     _owner: Arc<JitModuleOwner>,
     entry: JitEntryFn,
     min_locals: usize,
+    init_locals: usize,
     min_args: usize,
     output_len: usize,
     neovm_instruction_count: u64,
@@ -130,6 +131,7 @@ impl std::fmt::Debug for CompiledRegProgram {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CompiledRegProgram")
             .field("min_locals", &self.min_locals)
+            .field("init_locals", &self.init_locals)
             .field("min_args", &self.min_args)
             .field("output_len", &self.output_len)
             .field("neovm_instruction_count", &self.neovm_instruction_count)
@@ -139,15 +141,16 @@ impl std::fmt::Debug for CompiledRegProgram {
 }
 
 impl CompiledRegProgram {
-    /// Returns `true` when this compiled entry block has zero locals/args and
-    /// fits within `max_instructions` and `max_stack_size`.
+    /// Returns `true` when this compiled entry block has zero caller-supplied
+    /// locals/args and fits within `max_instructions` and `max_stack_size`
+    /// (accounting for any `INITSLOT`-allocated locals).
     #[inline]
     #[must_use]
     pub const fn matches_entry_limits(&self, max_instructions: u64, max_stack_size: usize) -> bool {
         self.min_locals == 0
             && self.min_args == 0
             && (self.has_branches || self.neovm_instruction_count <= max_instructions)
-            && self.reg_count <= max_stack_size
+            && self.init_locals.saturating_add(self.reg_count) <= max_stack_size
     }
 
     /// Returns `true` when every NeoVM opcode executed by this block has a
@@ -360,11 +363,21 @@ fn validate_ir_for_jit(ir: &RegisterIrProgram) -> Result<(), JitError> {
         }
         Ok(())
     };
+    if ir.init_locals > MAX_INIT_LOCALS || (ir.init_locals > 0 && ir.min_locals > 0) {
+        return Err(JitError::Backend(format!(
+            "invalid local configuration (init_locals={}, min_locals={})",
+            ir.init_locals, ir.min_locals
+        )));
+    }
+    let local_slots = if ir.init_locals > 0 {
+        ir.init_locals
+    } else {
+        ir.min_locals
+    };
     let check_local = |slot: u8| -> Result<(), JitError> {
-        if usize::from(slot) >= ir.min_locals {
+        if usize::from(slot) >= local_slots {
             return Err(JitError::Backend(format!(
-                "local slot {slot} out of range (min_locals={})",
-                ir.min_locals
+                "local slot {slot} out of range (local_slots={local_slots})"
             )));
         }
         Ok(())
@@ -588,23 +601,35 @@ pub fn compile_register_ir(ir: &RegisterIrProgram) -> Result<CompiledRegProgram,
             tag_vars.push(tv);
         }
 
-        // Local/arg stores inside straight-line IR keep local shadow variables
-        // so we never mutate caller buffers on a fallback.
-        let mut local_val_vars = Vec::with_capacity(ir.min_locals);
-        let mut local_tag_vars = Vec::with_capacity(ir.min_locals);
-        for slot in 0..ir.min_locals {
+        // Local/arg stores inside straight-line or branching IR keep local shadow
+        // variables so we never mutate caller buffers on a fallback. Leading
+        // `INITSLOT` locals are initialized directly to zero (definite
+        // initialization is statically guaranteed by `RegisterIrProgram::lower`).
+        let local_slots = if ir.init_locals > 0 {
+            ir.init_locals
+        } else {
+            ir.min_locals
+        };
+        let mut local_val_vars = Vec::with_capacity(local_slots);
+        let mut local_tag_vars = Vec::with_capacity(local_slots);
+        for slot in 0..local_slots {
             let lv = fb.declare_var(types::I64);
             let lt = fb.declare_var(types::I8);
-            let off_v = (slot * 8) as i32;
-            let off_t = slot as i32;
-            let v = fb
-                .ins()
-                .load(types::I64, MemFlagsData::new(), locals_vals, off_v);
-            let t = fb
-                .ins()
-                .load(types::I8, MemFlagsData::new(), locals_tags, off_t);
-            fb.def_var(lv, v);
-            fb.def_var(lt, t);
+            if ir.init_locals > 0 {
+                fb.def_var(lv, zero_i64);
+                fb.def_var(lt, zero_i8);
+            } else {
+                let off_v = (slot * 8) as i32;
+                let off_t = slot as i32;
+                let v = fb
+                    .ins()
+                    .load(types::I64, MemFlagsData::new(), locals_vals, off_v);
+                let t = fb
+                    .ins()
+                    .load(types::I8, MemFlagsData::new(), locals_tags, off_t);
+                fb.def_var(lv, v);
+                fb.def_var(lt, t);
+            }
             local_val_vars.push(lv);
             local_tag_vars.push(lt);
         }
@@ -1035,6 +1060,7 @@ pub fn compile_register_ir(ir: &RegisterIrProgram) -> Result<CompiledRegProgram,
         }),
         entry,
         min_locals: ir.min_locals,
+        init_locals: ir.init_locals,
         min_args: ir.min_args,
         output_len: ir.live_stack.len(),
         neovm_instruction_count: ir.neovm_instruction_count,
@@ -1764,8 +1790,17 @@ mod tests {
             neovm_instruction_count: 1,
             has_branches: false,
             min_locals: 0,
+            init_locals: 0,
             min_args: 0,
         };
+
+        let mut bad_init_and_min = base();
+        bad_init_and_min.init_locals = 1;
+        bad_init_and_min.min_locals = 1;
+        assert!(matches!(
+            compile_register_ir(&bad_init_and_min),
+            Err(JitError::Backend(_))
+        ));
 
         let mut bad_reg = base();
         bad_reg.ops = vec![RegOp::LoadConstInt { dst: 1, value: 1 }, RegOp::Ret];
@@ -1852,5 +1887,133 @@ mod tests {
                 .execute_into_with_budget_and_gas(&[], &[], 10, &table, u64::MAX, &mut out)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn jit_supports_leading_initslot_loops_and_rejects_uninitialized_or_invalid_forms() {
+        // Sum 1..=10 using leading `INITSLOT 2, 0` (slot 0 = sum, slot 1 = i).
+        // Offsets: 0: INITSLOT(3), 3: PUSH0(1), 4: STLOC0(1), 5: PUSH10(1), 6: STLOC1(1),
+        // 7: LDLOC1(1), 8: JMPIFNOT(2)->19, 10: LDLOC0(1), 11: LDLOC1(1), 12: ADD(1),
+        // 13: STLOC0(1), 14: LDLOC1(1), 15: DEC(1), 16: STLOC1(1), 17: JMP(2)->7,
+        // 19: LDLOC0(1), 20: RET(1).
+        let bytes = vec![
+            OpCode::INITSLOT.byte(),
+            2,
+            0,
+            OpCode::PUSH0.byte(),
+            OpCode::STLOC0.byte(),
+            OpCode::PUSH10.byte(),
+            OpCode::STLOC1.byte(),
+            OpCode::LDLOC1.byte(),
+            OpCode::JMPIFNOT.byte(),
+            11, // ip=8 -> ip=19 (LDLOC0)
+            OpCode::LDLOC0.byte(),
+            OpCode::LDLOC1.byte(),
+            OpCode::ADD.byte(),
+            OpCode::STLOC0.byte(),
+            OpCode::LDLOC1.byte(),
+            OpCode::DEC.byte(),
+            OpCode::STLOC1.byte(),
+            OpCode::JMP.byte(),
+            (-10i8) as u8, // ip=17 -> ip=7 (LDLOC1)
+            OpCode::LDLOC0.byte(),
+            OpCode::RET.byte(),
+        ];
+        let script = Script::new(bytes, false).expect("script");
+        let ir = RegisterIrProgram::lower(&script).expect("INITSLOT loop lowers");
+        assert_eq!(ir.init_locals, 2);
+        assert_eq!(ir.min_locals, 0);
+        assert!(ir.has_branches);
+
+        let ir_res = ir.execute(&mut [], &mut []).expect("ir exec");
+        let compiled = compile_register_ir(&ir).expect("jit compile");
+        let jit_res = compiled.execute(&mut [], &mut []).expect("jit exec");
+        assert_eq!(jit_res, ir_res);
+        assert_eq!(jit_res.stack, vec![RegVal::Int(55)]);
+
+        let mut engine = ExecutionEngine::new(None);
+        engine.load_script(script.clone(), -1, 0).expect("load");
+        assert_eq!(engine.execute(), VMState::HALT);
+        assert_eq!(
+            jit_res.neovm_instruction_count,
+            engine.instructions_executed
+        );
+        assert_eq!(
+            engine
+                .result_stack()
+                .peek(0)
+                .unwrap()
+                .as_int()
+                .unwrap()
+                .to_i128()
+                .unwrap(),
+            55
+        );
+
+        // `matches_entry_limits` counts `init_locals + reg_count` against `max_stack_size`.
+        let needed = ir.init_locals + ir.reg_count;
+        assert!(compiled.matches_entry_limits(100, needed));
+        assert!(!compiled.matches_entry_limits(100, needed - 1));
+
+        // Reading a local that is only initialized on one branch must reject (`None`).
+        let uninit_branch = Script::new(
+            vec![
+                OpCode::INITSLOT.byte(),
+                1,
+                0,
+                OpCode::PUSHT.byte(),
+                OpCode::JMPIFNOT.byte(),
+                4, // ip=4 -> ip=8 (LDLOC0)
+                OpCode::PUSH1.byte(),
+                OpCode::STLOC0.byte(),
+                OpCode::LDLOC0.byte(),
+                OpCode::RET.byte(),
+            ],
+            false,
+        )
+        .unwrap();
+        assert!(RegisterIrProgram::lower(&uninit_branch).is_none());
+
+        // `INITSLOT` with `args > 0`, `locals == 0`, mid-script `INITSLOT`, or
+        // back-edge jumping to `INITSLOT` at ip=0 must all reject (`None`).
+        let with_args = Script::new(
+            vec![OpCode::INITSLOT.byte(), 1, 1, OpCode::RET.byte()],
+            false,
+        )
+        .unwrap();
+        assert!(RegisterIrProgram::lower(&with_args).is_none());
+
+        let zero_zero = Script::new(
+            vec![OpCode::INITSLOT.byte(), 0, 0, OpCode::RET.byte()],
+            false,
+        )
+        .unwrap();
+        assert!(RegisterIrProgram::lower(&zero_zero).is_none());
+
+        let mid_script = Script::new(
+            vec![
+                OpCode::PUSH0.byte(),
+                OpCode::INITSLOT.byte(),
+                1,
+                0,
+                OpCode::RET.byte(),
+            ],
+            false,
+        )
+        .unwrap();
+        assert!(RegisterIrProgram::lower(&mid_script).is_none());
+
+        let jump_to_init = Script::new(
+            vec![
+                OpCode::INITSLOT.byte(),
+                1,
+                0,
+                OpCode::JMP.byte(),
+                (-3i8) as u8,
+            ],
+            false,
+        )
+        .unwrap();
+        assert!(RegisterIrProgram::lower(&jump_to_init).is_none());
     }
 }

@@ -2963,6 +2963,7 @@ dependencies = [
  "num-traits",
  "parking_lot",
  "proptest",
+ "rustc-hash",
  "serde",
  "serde_json",
  "sha2 0.10.9",

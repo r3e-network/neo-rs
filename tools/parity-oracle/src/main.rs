@@ -577,12 +577,17 @@ fn handle_exec_script(req: &Value) -> Value {
         && ir.min_locals == 0
         && ir.min_args == 0
         && ir.all_opcodes_fast_priced(opcode_femto)
-        && ir.reg_count <= ExecutionEngineLimits::default().max_stack_size as usize
+        && ir.init_locals.saturating_add(ir.reg_count)
+            <= ExecutionEngineLimits::default().max_stack_size as usize
     {
         let step_budget = ExecutionEngineLimits::default().max_instructions;
         let expected_femto = engine.fee_consumed_femto();
         let expected_stack: Vec<Value> = if vm_state == VmState::HALT {
-            engine.result_stack().iter().map(encode_stack_item).collect()
+            engine
+                .result_stack()
+                .iter()
+                .map(encode_stack_item)
+                .collect()
         } else {
             Vec::new()
         };
@@ -1500,7 +1505,11 @@ pub(crate) fn open_oracle_system(
         }
         other => return Err(format!("unknown storage_backend: {other}")),
     };
-    if req.get("block_stm").and_then(Value::as_bool).unwrap_or(false) {
+    if req
+        .get("block_stm")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
         system.set_block_stm_execution(true);
     }
     Ok((system, tempdir))
