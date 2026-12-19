@@ -36,10 +36,6 @@
 //! crate root, adds the `neo-ledger` / `neo-p2p` manifest dependencies, and hooks
 //! the adapters into the participant registry and the P2P session port bundle.
 
-pub mod dispatch_adapter;
-pub mod network_guard;
 pub mod participant_bridge;
 
-pub use dispatch_adapter::{ChannelInboundDispatch, InboundFrameDelivered, InboundMessageDispatch};
-pub use network_guard::{NetworkGuard, NetworkMismatch};
 pub use participant_bridge::HandlerParticipantBridge;

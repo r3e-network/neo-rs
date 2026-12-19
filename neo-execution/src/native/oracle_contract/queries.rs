@@ -11,7 +11,7 @@ use super::{OracleContract, PREFIX_REQUEST, PendingRequest};
 use crate::error::CoreResult as Result;
 use crate::native::oracle_request::OracleRequest;
 use neo_storage::StorageKey;
-use neo_storage::persistence::{PersistenceDataCache, seek_direction::SeekDirection};
+use neo_storage::persistence::{PersistenceDataCache, SeekDirection};
 use num_bigint::BigInt;
 
 impl OracleContract {

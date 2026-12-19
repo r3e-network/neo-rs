@@ -4,7 +4,7 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use neo_cryptography::ECPoint;
 use neo_cryptography::mpt_trie::{MptResult, MptStoreSnapshot, StateProof, Trie};
-use neo_execution::binary_serializer::BinarySerializer;
+use neo_vm::binary_serializer::BinarySerializer;
 use neo_execution::helper::Helper;
 use neo_light_client::{ChainError, HeaderChain, StateError, state};
 use neo_primitives::{UInt160, UInt256};

@@ -1,8 +1,9 @@
 use super::{
     commit_profile::StoreCommitProfiler, read_only_store::ReadOnlyStoreGeneric,
-    seek_direction::SeekDirection, store::Store, write_store::WriteStore,
+    store::Store, write_store::WriteStore,
 };
 use crate::error::StorageError;
+use crate::types::SeekDirection;
 use std::sync::Arc;
 
 /// Result type for snapshot commit operations.

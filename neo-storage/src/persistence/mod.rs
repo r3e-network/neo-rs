@@ -12,8 +12,6 @@ pub mod providers;
 pub mod read_cache;
 /// Read-only storage traits.
 pub mod read_only_store;
-/// Storage seek direction enum.
-pub mod seek_direction;
 pub mod serialization;
 pub mod storage;
 /// Core `Store` trait and cache telemetry types.
@@ -47,7 +45,7 @@ pub use read_cache::{
     ReadCacheStatsSnapshot, StorageReadCache,
 };
 pub use read_only_store::{ReadOnlyStore, ReadOnlyStoreGeneric};
-pub use seek_direction::SeekDirection;
+pub use crate::types::SeekDirection;
 pub use store::{
     CacheUsageStats, Store, StoreAccelerationStats, StoreCacheStats, StoreKeySpace,
     StoreKeySpaceReport,

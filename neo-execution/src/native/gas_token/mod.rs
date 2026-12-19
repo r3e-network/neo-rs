@@ -17,7 +17,7 @@ use super::security_fixes::{
     PermissionValidator, ReentrancyGuardType, SafeArithmetic, SecurityContext, StateValidator,
 };
 use crate::application_engine::ApplicationEngine;
-use crate::binary_serializer::BinarySerializer;
+use neo_vm::binary_serializer::BinarySerializer;
 use crate::error::{CoreError, CoreResult};
 use crate::helper::Helper;
 use crate::native::helpers::{encode_bigint, serialize_stack_value_native};

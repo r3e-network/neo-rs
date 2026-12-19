@@ -176,9 +176,6 @@ const ALLOWED_EDGES: &[(&str, &str)] = &[
     // (HashSetCache/RelayCache) exposed by the neutral codec crate.
     // Task W3-C2: `oracle_service` composes neo_state_service::oracle.
     ("neo-system", "neo-p2p"),
-    // Phase 1 S2: the mempool shim (`pub use neo_mempool as mempool`) binds the
-    // extracted pool; same-layer service edge, same pattern as neo-p2p.
-    ("neo-system", "neo-consensus"),
     // Phase 1 S3: the state-service shim (`pub use neo_state_service as
     // state_service`) binds the extracted service; same-layer service edge,
     // same pattern as neo-p2p/neo-mempool.

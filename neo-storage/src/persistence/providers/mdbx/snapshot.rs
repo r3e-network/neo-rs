@@ -15,11 +15,11 @@ use crate::persistence::{
     data_cache::trackable::FastStorageHashBuilder,
     providers::static_file::StaticFileStore,
     read_only_store::ReadOnlyStoreGeneric,
-    seek_direction::SeekDirection,
     store::Store,
     store_snapshot::{SnapshotCommitResult, StoreSnapshot},
     write_store::WriteStore,
 };
+use crate::types::SeekDirection;
 use hashbrown::HashMap as FastHashMap;
 use libmdbx::{Database, NoWriteMap, RO, Transaction};
 use parking_lot::Mutex;

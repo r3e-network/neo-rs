@@ -443,7 +443,7 @@ impl PolicyContract {
             snapshot
                 .find(
                     Some(&prefix),
-                    neo_storage::persistence::seek_direction::SeekDirection::Forward,
+                    neo_storage::types::SeekDirection::Forward,
                 )
                 .map(|(key, item)| (key, item.value_bytes().to_vec()))
                 .collect()

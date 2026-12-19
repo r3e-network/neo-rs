@@ -403,7 +403,7 @@ impl ApplicationLogsService {
         prefixes: &[u8],
         rewrite: impl Fn(&mut Value) -> bool,
     ) -> Result<u64, String> {
-        use neo_storage::persistence::seek_direction::SeekDirection;
+        use neo_storage::types::SeekDirection;
 
         let mut matched = Vec::new();
         {

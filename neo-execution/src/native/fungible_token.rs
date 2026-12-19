@@ -20,7 +20,7 @@ use super::NativeContract;
 use super::method_macros::neo_native_methods;
 use super::native_contract::NativeMethod;
 use crate::application_engine::ApplicationEngine;
-use crate::binary_serializer::BinarySerializer;
+use neo_vm::binary_serializer::BinarySerializer;
 use crate::error::CoreError as Error;
 use crate::error::CoreResult as Result;
 use crate::native::helpers::{decode_bigint, encode_bigint, stack_item_from_payload};

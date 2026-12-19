@@ -16,7 +16,7 @@ use super::{
     DEFAULT_PRICE, MAX_PENDING_PER_URL, OracleContract, PREFIX_ID_LIST, PREFIX_PRICE,
     PREFIX_REQUEST, PREFIX_REQUEST_ID, PendingRequest,
 };
-use crate::binary_serializer::BinarySerializer;
+use neo_vm::binary_serializer::BinarySerializer;
 use crate::error::{CoreError as Error, CoreResult as Result};
 use crate::native::oracle_request::{OracleRequest, OracleRequestStackProjection};
 use neo_cryptography::Crypto;

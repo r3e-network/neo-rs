@@ -16,7 +16,7 @@ use neo_storage::error::StorageResult;
 use neo_storage::persistence::StoreCache;
 use neo_storage::persistence::providers::MemoryStore;
 use neo_storage::persistence::read_only_store::{ReadOnlyStore, ReadOnlyStoreGeneric};
-use neo_storage::persistence::seek_direction::SeekDirection;
+use neo_storage::types::SeekDirection;
 use neo_storage::persistence::store::{OnNewSnapshotDelegate, Store};
 use neo_storage::persistence::store_provider::StoreProvider;
 use neo_storage::persistence::store_snapshot::{SnapshotCommitResult, StoreSnapshot};

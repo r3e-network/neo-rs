@@ -13,7 +13,7 @@ use crate::persistence::read_cache::{
     ReadCache, ReadCacheStatsSnapshot, raw_storage_key_namespace_bit,
 };
 use crate::persistence::read_only_store::{ReadOnlyStore, ReadOnlyStoreGeneric};
-use crate::persistence::seek_direction::SeekDirection;
+use crate::types::SeekDirection;
 use crate::persistence::store::Store;
 use crate::persistence::store_snapshot::StoreSnapshot;
 use crate::types::{StorageItem, StorageKey, TrackState};

@@ -2,12 +2,11 @@ use super::*;
 use crate::persistence::{
     providers::MemoryStore,
     read_only_store::{ReadOnlyStore, ReadOnlyStoreGeneric},
-    seek_direction::SeekDirection,
     storage::StorageConfig,
     store::Store,
     store_provider::StoreProvider,
 };
-use crate::types::{StorageItem, StorageKey};
+use crate::types::{SeekDirection, StorageItem, StorageKey};
 use std::fs;
 use std::sync::Arc;
 use std::thread;

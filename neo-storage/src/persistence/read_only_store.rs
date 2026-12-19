@@ -1,4 +1,4 @@
-use super::seek_direction::SeekDirection;
+use crate::types::SeekDirection;
 use crate::types::{StorageItem, StorageKey};
 
 /// This interface provides methods to read from the database.

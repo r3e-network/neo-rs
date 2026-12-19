@@ -12,7 +12,7 @@
 
 use super::OracleContract;
 use crate::application_engine::ApplicationEngine;
-use crate::binary_serializer::BinarySerializer;
+use neo_vm::binary_serializer::BinarySerializer;
 use crate::error::{CoreError as Error, CoreResult as Result};
 use neo_protocol::payloads::{
     oracle_response::OracleResponse as TxOracleResponse,

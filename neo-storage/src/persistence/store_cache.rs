@@ -7,12 +7,11 @@ use super::{
         PrefetchMetricsSnapshot, cache::StoreBacking,
     },
     read_only_store::{ReadOnlyStore, ReadOnlyStoreGeneric},
-    seek_direction::SeekDirection,
     store::Store,
     store_snapshot::StoreSnapshot,
 };
 use crate::error::StorageResult;
-use crate::types::{StorageItem, StorageKey, TrackState};
+use crate::types::{SeekDirection, StorageItem, StorageKey, TrackState};
 use std::sync::Arc;
 use tracing::warn;
 

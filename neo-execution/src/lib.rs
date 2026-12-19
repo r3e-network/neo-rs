@@ -41,7 +41,6 @@ pub mod witness_verification;
 // `application_engine::contract` module.
 pub use application_engine::contract as application_engine_contract;
 pub use application_engine::storage_context;
-pub use neo_vm::binary_serializer;
 
 // Additional re-exports for common types
 pub use application_engine::ApplicationEngine;

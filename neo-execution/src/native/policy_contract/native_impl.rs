@@ -217,7 +217,7 @@ impl NativeContract for PolicyContract {
             let all_keys: Vec<StorageKey> = snapshot_ref
                 .find(
                     Some(&prefix_key),
-                    neo_storage::persistence::seek_direction::SeekDirection::Forward,
+                    neo_storage::types::SeekDirection::Forward,
                 )
                 .map(|(key, _)| key)
                 .collect();

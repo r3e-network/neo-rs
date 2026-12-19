@@ -2,12 +2,11 @@ use super::memory_snapshot::MemorySnapshot;
 use crate::impl_default_via_new;
 use crate::persistence::{
     read_only_store::{ReadOnlyStore, ReadOnlyStoreGeneric},
-    seek_direction::SeekDirection,
     store::{OnNewSnapshotDelegate, SnapshotHandlers, Store},
     store_snapshot::StoreSnapshot,
     write_store::WriteStore,
 };
-use crate::types::{StorageItem, storage_key::StorageKey};
+use crate::types::{SeekDirection, StorageItem, storage_key::StorageKey};
 use parking_lot::RwLock;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, VecDeque};

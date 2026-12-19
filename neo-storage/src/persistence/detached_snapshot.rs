@@ -1,7 +1,7 @@
 use super::data_cache::{
     DataCacheConfig, DataCacheResult, PersistenceDataCache, PrefetchConfig, StoreFindFn, StoreGetFn,
 };
-use super::seek_direction::SeekDirection;
+use crate::types::SeekDirection;
 use crate::types::{StorageItem, StorageKey};
 use std::collections::BTreeMap;
 use std::sync::Arc;

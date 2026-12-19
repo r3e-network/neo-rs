@@ -6,7 +6,7 @@
 //! (b) an enabled scan can never read, admit or retain more than the configured
 //! ceilings.
 
-use crate::persistence::seek_direction::SeekDirection;
+use crate::types::SeekDirection;
 use crate::types::StorageKey;
 use serde::Deserialize;
 use std::collections::VecDeque;

@@ -7,7 +7,7 @@
 
 use anyhow::{Context, Result, bail};
 use neo_cryptography::Hex;
-use neo_storage::persistence::seek_direction::SeekDirection;
+use neo_storage::types::SeekDirection;
 use neo_storage::persistence::store::Store;
 use std::fs::File;
 use std::io::{BufWriter, Write};

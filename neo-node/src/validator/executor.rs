@@ -350,7 +350,7 @@ impl NeoExecutor {
             .store_cache()
             .find(
                 None,
-                neo_storage::persistence::seek_direction::SeekDirection::Forward,
+                neo_storage::types::SeekDirection::Forward,
             )
             .filter(|(key, _)| (-100..0).contains(&key.id) && key.id != -4)
             .map(|(key, item)| (key.id, key.key().to_vec(), item.value_bytes().into_owned()))

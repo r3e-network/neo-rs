@@ -1,6 +1,6 @@
 use super::*;
 use crate::application_engine::ApplicationEngine;
-use crate::binary_serializer::BinarySerializer;
+use neo_vm::binary_serializer::BinarySerializer;
 use crate::native::NativeContract;
 use crate::native::helpers::encode_bigint;
 use neo_primitives::TriggerType;

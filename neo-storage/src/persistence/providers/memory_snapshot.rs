@@ -1,8 +1,9 @@
 use super::memory_store::{MemoryStore, MemoryStoreState, bounded_reverse_range, prefix_bounds};
 use crate::persistence::{
-    read_only_store::ReadOnlyStoreGeneric, seek_direction::SeekDirection, store::Store,
+    read_only_store::ReadOnlyStoreGeneric, store::Store,
     store_snapshot::StoreSnapshot, write_store::WriteStore,
 };
+use crate::types::SeekDirection;
 use parking_lot::RwLock;
 use std::cmp::Ordering;
 use std::collections::BTreeMap;

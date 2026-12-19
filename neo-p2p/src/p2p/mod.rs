@@ -27,7 +27,6 @@ pub mod payloads;
 
 // Protocol support modules
 pub mod channels_config;
-pub mod contains_transaction_type;
 pub mod context;
 pub mod error;
 pub mod events;
@@ -38,11 +37,9 @@ pub mod framed_codec;
 pub mod inventory_type;
 pub mod message_command;
 pub mod message_flags;
-pub mod node_capability_type;
 pub mod protocol_message;
 pub mod services;
 pub mod timeouts;
-pub mod verify_result;
 
 // Peer management
 pub mod peer_policy;
@@ -58,8 +55,9 @@ pub mod sessions;
 // ============================================================================
 
 pub use neo_primitives::{
-    InvalidWitnessScopeError, OracleResponseCode, TransactionAttributeType,
-    TransactionRemovalReason, WitnessConditionType, WitnessRuleAction, WitnessScope,
+    ContainsTransactionType, InvalidWitnessScopeError, NodeCapabilityType, OracleResponseCode,
+    TransactionAttributeType, TransactionRemovalReason, VerifyResult, WitnessConditionType,
+    WitnessRuleAction, WitnessScope,
 };
 
 // ============================================================================
@@ -68,7 +66,6 @@ pub use neo_primitives::{
 
 // Core types
 pub use channels_config::ChannelsConfig;
-pub use contains_transaction_type::ContainsTransactionType;
 pub use context::P2PContext;
 pub use error::{HashComputationError, P2PError, P2PResult};
 pub use events::{MessageReceivedHandler, NetworkMessageRef};
@@ -78,9 +75,7 @@ pub use inventory_type::InventoryType;
 pub use message::{Message, PAYLOAD_MAX_SIZE};
 pub use message_command::{MessageCommand, OutboundClass};
 pub use message_flags::MessageFlags;
-pub use node_capability_type::NodeCapabilityType;
 pub use protocol_message::{MessageHeader, NetworkMessage, ProtocolMessage};
-pub use verify_result::VerifyResult;
 
 // Connection
 pub use connection::{PeerConnection, PeerReader, PeerWriter};

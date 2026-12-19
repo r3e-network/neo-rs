@@ -174,7 +174,7 @@ impl PolicyContract {
         let prefix = StorageKey::create(Self::ID, Self::PREFIX_BLOCKED_ACCOUNT);
         for (key, _) in snapshot.find(
             Some(&prefix),
-            neo_storage::persistence::seek_direction::SeekDirection::Forward,
+            neo_storage::types::SeekDirection::Forward,
         ) {
             if key.id != Self::ID {
                 continue;
@@ -312,7 +312,7 @@ impl PolicyContract {
         snapshot
             .find(
                 Some(&prefix),
-                neo_storage::persistence::seek_direction::SeekDirection::Forward,
+                neo_storage::types::SeekDirection::Forward,
             )
             .next()
             .is_some()
