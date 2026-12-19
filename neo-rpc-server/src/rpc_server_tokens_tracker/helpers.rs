@@ -19,8 +19,8 @@ use neo_vm::VmState as VMState;
 use neo_wallets::helper::Helper as WalletHelper;
 use num_traits::ToPrimitive;
 use serde_json::{Map, Value, json};
-use std::collections::HashMap;
-use std::collections::hash_map::Entry;
+use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 use std::sync::Arc;
 
 use super::RpcServer;
@@ -119,7 +119,11 @@ where
             .0
             .timestamp_ms()
             .cmp(&left.0.timestamp_ms())
-            .then_with(|| left_index.cmp(right_index))
+            // `find_range` scans backward (descending raw key order), while C#
+            // scans forward and applies a stable `OrderByDescending(TimestampMS)`.
+            // Reversing the scan index tie-break restores exact ascending key order
+            // for transfers sharing a block timestamp.
+            .then_with(|| right_index.cmp(left_index))
     });
 
     Ok(Value::Array(
@@ -352,7 +356,7 @@ pub(super) fn asset_balances<K: BalanceKey>(
     let snapshot = Arc::new(store_cache.data_cache().clone());
     let system = server.system();
     let settings = system.settings();
-    let mut assets: HashMap<UInt160, AssetBalances> = HashMap::new();
+    let mut assets: BTreeMap<Vec<u8>, AssetBalances> = BTreeMap::new();
     // Cap aggregate VM GAS spent across distinct asset metadata invocations in one RPC call
     // so spamming 1,000 malicious 50-GAS tokens cannot amplify into 50,000 GAS of execution.
     let mut remaining_vm_gas: i64 = TEST_MODE_GAS.saturating_mul(10);
@@ -371,7 +375,7 @@ pub(super) fn asset_balances<K: BalanceKey>(
             entry.insert("tokenid".to_string(), Value::String(token_id));
         }
 
-        match assets.entry(key.asset()) {
+        match assets.entry(key.asset().to_bytes()) {
             Entry::Occupied(row) => row.into_mut(),
             Entry::Vacant(row) => {
                 let Some(head) =

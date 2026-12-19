@@ -10,6 +10,7 @@ use neo_primitives::UInt160;
 use tracing::warn;
 use neo_storage::persistence::PersistenceDataCache;
 use neo_system::NeoSystem;
+use neo_vm::VmState;
 use num_traits::Zero;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -89,7 +90,16 @@ impl Nep17Tracker {
             return;
         };
 
-        let Ok(balance_item) = engine.peek(0) else {
+        if engine.state().contains(VmState::FAULT) || engine.result_stack().is_empty() {
+            warn!(
+                target: "neo::tokens_tracker",
+                track = self.track_name(),
+                "balanceOf faulted or returned empty stack"
+            );
+            return;
+        }
+
+        let Ok(balance_item) = engine.result_stack().peek(0) else {
             return;
         };
         let neo_vm::StackItem::Integer(balance) = balance_item else {
@@ -100,7 +110,7 @@ impl Nep17Tracker {
             );
             return;
         };
-        let balance = balance.into_bigint();
+        let balance = balance.to_bigint();
 
         if balance.is_zero() {
             let _ = self.base.delete(NEP17_BALANCE_PREFIX, &key);
