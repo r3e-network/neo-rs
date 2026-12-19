@@ -132,3 +132,38 @@ async fn get_committee_returns_sorted_ecpoints_from_unsorted_cache() {
         .collect();
     assert_eq!(result, Value::Array(expected_hex));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn zero_dom_raw_callbacks_match_dom_json_byte_for_byte() {
+    let system = test_system();
+    let server = RpcServer::new(system, RpcServerConfig::default());
+    let handlers = RpcServerBlockchain::register_handlers();
+    let cases: &[(&str, Vec<Value>)] = &[
+        ("getbestblockhash", vec![]),
+        ("getblockcount", vec![]),
+        ("getblockheadercount", vec![]),
+        ("getblockhash", vec![json!(0)]),
+        ("getblocksysfee", vec![json!(0)]),
+        ("getblockheader", vec![json!(0), json!(false)]),
+        ("getblockheader", vec![json!(0), json!(true)]),
+        ("getblock", vec![json!(0), json!(false)]),
+        ("getblock", vec![json!(0), json!(true)]),
+    ];
+
+    for (name, params) in cases {
+        let handler = find_handler(&handlers, name);
+        let dom = (handler.callback())(&server, params)
+            .unwrap_or_else(|e| panic!("{name} DOM failed: {e:?}"));
+        let expected = serde_json::to_vec(&dom).expect("serialize dom");
+        let raw_cb = handler
+            .raw_callback()
+            .unwrap_or_else(|| panic!("{name} missing raw_callback"));
+        let actual = (raw_cb)(&server, params)
+            .unwrap_or_else(|e| panic!("{name} raw failed: {e:?}"));
+        assert_eq!(
+            String::from_utf8(actual).expect("utf8 raw"),
+            String::from_utf8(expected).expect("utf8 dom"),
+            "raw_callback mismatch for {name} params={params:?}"
+        );
+    }
+}

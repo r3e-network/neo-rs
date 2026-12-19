@@ -1,7 +1,8 @@
 use super::cors::{BasicAuth, apply_cors, verify_basic_auth};
 use super::{
-    MAX_PARAMS_DEPTH, RequestOutcome, RpcFilters, RpcQueryParams, build_http_response,
-    error_response, exceeds_max_depth, success_response,
+    MAX_PARAMS_DEPTH, RequestOutcome, RpcFilters, RpcQueryParams, RpcResponseBody,
+    build_http_response_body, error_response, exceeds_max_depth, success_raw_response,
+    success_response,
 };
 use crate::rpc_error::RpcError;
 use crate::rpc_server::{RPC_ERR_TOTAL, RPC_REQ_TOTAL, RpcHandler, RpcServer};
@@ -35,7 +36,7 @@ pub(super) async fn handle_post_request(
     let client_key = crate::client_identity::current_client_key();
     let (response, unauthorized) = tokio::task::spawn_blocking(move || {
         let _client_key_guard = crate::client_identity::enter_blocking_client_key(client_key);
-        process_body(
+        process_body_raw(
             &blocking_filters,
             blocking_auth.as_deref(),
             body.as_ref(),
@@ -46,13 +47,16 @@ pub(super) async fn handle_post_request(
     .unwrap_or_else(|err| {
         error!(target: "neo::rpc", error = %err, "RPC POST worker task failed");
         (
-            Some(error_response(None, RpcError::internal_server_error())),
+            Some(RpcResponseBody::Value(error_response(
+                None,
+                RpcError::internal_server_error(),
+            ))),
             false,
         )
     });
 
     let challenge = unauthorized && should_challenge(&filters, auth_header.as_deref());
-    let mut http_response = build_http_response(response, unauthorized, challenge);
+    let mut http_response = build_http_response_body(response, unauthorized, challenge);
     apply_cors(&mut http_response, filters.cors.as_ref(), origin.as_ref());
     http_response
 }
@@ -82,7 +86,7 @@ pub(super) async fn handle_get_request(
     // A11: charge only inside process_object (method tier). Pre-charging doubled GET cost.
     // Oversized / unparsable queries still pay Standard so they cannot bypass the limiter.
     let (response, unauthorized) = if raw_query.len() as u64 > max_query_len {
-        rejected_request(&filters, Some(client_ip), RpcError::bad_request())
+        rejected_request_raw(&filters, Some(client_ip), RpcError::bad_request())
     } else {
         let blocking_filters = filters.clone();
         let blocking_auth = auth_header.clone();
@@ -91,7 +95,7 @@ pub(super) async fn handle_get_request(
             let _client_key_guard = crate::client_identity::enter_blocking_client_key(client_key);
             match query_to_request_value(&raw_query) {
                 Some(value) if exceeds_max_depth(&value, MAX_PARAMS_DEPTH) => {
-                    rejected_request(&blocking_filters, Some(client_ip), RpcError::bad_request())
+                    rejected_request_raw(&blocking_filters, Some(client_ip), RpcError::bad_request())
                 }
                 Some(Value::Object(obj)) => {
                     let outcome = process_object(
@@ -102,7 +106,7 @@ pub(super) async fn handle_get_request(
                     );
                     (outcome.response, outcome.unauthorized)
                 }
-                Some(_) | None => rejected_request(
+                Some(_) | None => rejected_request_raw(
                     &blocking_filters,
                     Some(client_ip),
                     RpcError::invalid_request(),
@@ -113,14 +117,17 @@ pub(super) async fn handle_get_request(
         .unwrap_or_else(|err| {
             error!(target: "neo::rpc", error = %err, "RPC GET worker task failed");
             (
-                Some(error_response(None, RpcError::internal_server_error())),
+                Some(RpcResponseBody::Value(error_response(
+                    None,
+                    RpcError::internal_server_error(),
+                ))),
                 false,
             )
         })
     };
 
     let challenge = unauthorized && should_challenge(&filters, auth_header.as_deref());
-    let mut http_response = build_http_response(response, unauthorized, challenge);
+    let mut http_response = build_http_response_body(response, unauthorized, challenge);
     apply_cors(&mut http_response, filters.cors.as_ref(), origin.as_ref());
     http_response
 }
@@ -147,30 +154,41 @@ fn charge_standard_rate_limit(
 /// tier limiter is charged once, so an unparsable or over-limit request, or a
 /// batch no entry of which is handed to `process_object`, cannot bypass rate
 /// limiting. `error` is the answer unless that charge is refused.
-fn rejected_request(
+fn rejected_request_raw(
     filters: &RpcFilters,
     client_ip: Option<IpAddr>,
     error: RpcError,
-) -> (Option<Value>, bool) {
+) -> (Option<RpcResponseBody>, bool) {
     if let Some(outcome) = charge_standard_rate_limit(filters, client_ip) {
         (outcome.response, outcome.unauthorized)
     } else {
-        (Some(error_response(None, error)), false)
+        (Some(RpcResponseBody::Value(error_response(None, error))), false)
     }
 }
 
+#[cfg(test)]
 pub(super) fn process_body(
     filters: &RpcFilters,
     auth_header: Option<&str>,
     body: &[u8],
     client_ip: Option<IpAddr>,
 ) -> (Option<Value>, bool) {
+    let (resp, unauth) = process_body_raw(filters, auth_header, body, client_ip);
+    (resp.map(RpcResponseBody::into_value), unauth)
+}
+
+pub(super) fn process_body_raw(
+    filters: &RpcFilters,
+    auth_header: Option<&str>,
+    body: &[u8],
+    client_ip: Option<IpAddr>,
+) -> (Option<RpcResponseBody>, bool) {
     let parsed: Value = match serde_json::from_slice(body) {
         Ok(value) => value,
-        Err(_) => return rejected_request(filters, client_ip, RpcError::bad_request()),
+        Err(_) => return rejected_request_raw(filters, client_ip, RpcError::bad_request()),
     };
     if exceeds_max_depth(&parsed, MAX_PARAMS_DEPTH) {
-        return rejected_request(filters, client_ip, RpcError::bad_request());
+        return rejected_request_raw(filters, client_ip, RpcError::bad_request());
     }
 
     match parsed {
@@ -179,7 +197,7 @@ pub(super) fn process_body(
             let outcome = process_object(obj, filters, auth_header, client_ip);
             (outcome.response, outcome.unauthorized)
         }
-        _ => rejected_request(filters, client_ip, RpcError::invalid_request()),
+        _ => rejected_request_raw(filters, client_ip, RpcError::invalid_request()),
     }
 }
 
@@ -188,14 +206,14 @@ fn process_array(
     filters: &RpcFilters,
     auth_header: Option<&str>,
     client_ip: Option<IpAddr>,
-) -> (Option<Value>, bool) {
+) -> (Option<RpcResponseBody>, bool) {
     // Refused whole, so each is charged once at the Standard tier.
     if entries.is_empty() {
-        return rejected_request(filters, client_ip, RpcError::invalid_request());
+        return rejected_request_raw(filters, client_ip, RpcError::invalid_request());
     }
 
     if entries.len() > filters.max_batch_size {
-        return rejected_request(
+        return rejected_request_raw(
             filters,
             client_ip,
             RpcError::new(
@@ -210,14 +228,16 @@ fn process_array(
         );
     }
 
-    let mut responses = Vec::new();
+    let mut responses: Vec<RpcResponseBody> = Vec::with_capacity(entries.len());
     let mut unauthorized = false;
+    let mut has_raw = false;
     for entry in entries {
         match entry {
             Value::Object(obj) => {
                 let outcome = process_object(obj, filters, auth_header, client_ip);
                 unauthorized |= outcome.unauthorized;
                 if let Some(response) = outcome.response {
+                    has_raw |= matches!(response, RpcResponseBody::Raw(_));
                     responses.push(response);
                 }
             }
@@ -229,15 +249,36 @@ fn process_array(
                     RequestOutcome::error(error_response(None, RpcError::invalid_request()), false)
                 });
                 unauthorized |= outcome.unauthorized;
-                responses.extend(outcome.response);
+                if let Some(response) = outcome.response {
+                    has_raw |= matches!(response, RpcResponseBody::Raw(_));
+                    responses.push(response);
+                }
             }
         }
     }
 
     if responses.is_empty() {
         (None, unauthorized)
+    } else if has_raw {
+        let mut out = Vec::with_capacity(responses.len() * 64 + 2);
+        out.push(b'[');
+        for (i, entry) in responses.iter().enumerate() {
+            if i > 0 {
+                out.push(b',');
+            }
+            entry.write_into(&mut out);
+        }
+        out.push(b']');
+        (Some(RpcResponseBody::Raw(out)), unauthorized)
     } else {
-        (Some(Value::Array(responses)), unauthorized)
+        let values = responses
+            .into_iter()
+            .filter_map(|r| match r {
+                RpcResponseBody::Value(v) => Some(v),
+                RpcResponseBody::Raw(_) => None,
+            })
+            .collect();
+        (Some(RpcResponseBody::Value(Value::Array(values))), unauthorized)
     }
 }
 
@@ -263,11 +304,8 @@ fn process_request(
     client_ip: Option<IpAddr>,
 ) -> RequestOutcome {
     RPC_REQ_TOTAL.inc();
-    let id = obj.get("id").cloned();
-    let method_value = obj.remove("method");
-    let Some(method) =
-        method_value.and_then(|value| value.as_str().map(std::string::ToString::to_string))
-    else {
+    let id = obj.remove("id");
+    let Some(Value::String(method)) = obj.remove("method") else {
         RPC_ERR_TOTAL.inc();
         if let Some(outcome) = charge_standard_rate_limit(filters, client_ip) {
             return outcome;
@@ -329,6 +367,19 @@ fn process_request(
         return RequestOutcome::error(error_response(id, RpcError::access_denied()), true);
     }
 
+    if let Some(raw_callback) = handler.raw_callback() {
+        return match invoke_rpc_raw_callback(&server_arc, raw_callback, &method, params.as_slice())
+        {
+            Ok(raw_json) => {
+                RequestOutcome::response_body(success_raw_response(id.as_ref(), &raw_json))
+            }
+            Err(err) => {
+                RPC_ERR_TOTAL.inc();
+                RequestOutcome::error(error_response(id, err), false)
+            }
+        };
+    }
+
     match invoke_rpc_handler(&server_arc, handler, &method, params.as_slice()) {
         Ok(result) => RequestOutcome::response(success_response(id, result)),
         Err(err) => {
@@ -375,12 +426,32 @@ pub(crate) fn invoke_rpc_handler(
     method: &str,
     params: &[Value],
 ) -> Result<Value, RpcError> {
-    let policy = RpcServerSettings::current().exception_policy();
     let callback = handler.callback();
-    let call_result = panic::catch_unwind(AssertUnwindSafe(|| {
+    invoke_rpc_fn(server_arc, method, || {
         let server_guard = server_arc.read();
         (callback)(&server_guard, params)
-    }));
+    })
+}
+
+fn invoke_rpc_raw_callback(
+    server_arc: &Arc<RwLock<RpcServer>>,
+    callback: Arc<crate::rpc_server::RpcRawCallback>,
+    method: &str,
+    params: &[Value],
+) -> Result<Vec<u8>, RpcError> {
+    invoke_rpc_fn(server_arc, method, || {
+        let server_guard = server_arc.read();
+        (callback)(&server_guard, params)
+    })
+}
+
+fn invoke_rpc_fn<T>(
+    server_arc: &Arc<RwLock<RpcServer>>,
+    method: &str,
+    call: impl FnOnce() -> Result<T, crate::rpc_exception::RpcException>,
+) -> Result<T, RpcError> {
+    let policy = RpcServerSettings::current().exception_policy();
+    let call_result = panic::catch_unwind(AssertUnwindSafe(call));
 
     match call_result {
         Ok(Ok(result)) => Ok(result),

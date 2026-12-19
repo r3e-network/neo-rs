@@ -8,11 +8,16 @@ use std::sync::Arc;
 pub type RpcCallback =
     dyn Fn(&RpcServer, &[Value]) -> Result<Value, RpcException> + Send + Sync + 'static;
 
+/// Zero-DOM handler callback returning pre-serialized JSON result bytes.
+pub type RpcRawCallback =
+    dyn Fn(&RpcServer, &[Value]) -> Result<Vec<u8>, RpcException> + Send + Sync + 'static;
+
 /// A single registered JSON-RPC method: its descriptor plus the callback that
 /// serves it.
 pub struct RpcHandler {
     descriptor: RpcMethodDescriptor,
     callback: Arc<RpcCallback>,
+    raw_callback: Option<Arc<RpcRawCallback>>,
 }
 
 impl std::fmt::Debug for RpcHandler {
@@ -29,7 +34,15 @@ impl RpcHandler {
         Self {
             descriptor,
             callback,
+            raw_callback: None,
         }
+    }
+
+    /// Attaches an optional zero-DOM serializer returning JSON result bytes directly.
+    #[must_use]
+    pub fn with_raw_callback(mut self, raw_callback: Arc<RpcRawCallback>) -> Self {
+        self.raw_callback = Some(raw_callback);
+        self
     }
 
     /// Returns the method metadata descriptor.
@@ -42,6 +55,12 @@ impl RpcHandler {
     #[must_use]
     pub fn callback(&self) -> Arc<RpcCallback> {
         Arc::clone(&self.callback)
+    }
+
+    /// Returns the optional zero-DOM raw JSON callback, if attached.
+    #[must_use]
+    pub fn raw_callback(&self) -> Option<Arc<RpcRawCallback>> {
+        self.raw_callback.as_ref().map(Arc::clone)
     }
 
     /// Finds the handler registered for `method`, matching ASCII

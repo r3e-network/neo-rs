@@ -2,7 +2,7 @@ mod handler;
 mod sessions;
 mod signer_runtime;
 
-pub use handler::{RpcCallback, RpcHandler};
+pub use handler::{RpcCallback, RpcHandler, RpcRawCallback};
 pub(crate) use handler::{protected_rpc_handler, rpc_handler};
 pub use signer_runtime::RpcSignerRuntime;
 

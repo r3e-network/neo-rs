@@ -634,13 +634,72 @@ pub(crate) fn error_response(id: Option<Value>, error: RpcError) -> Value {
     Value::Object(response)
 }
 
+/// Pre-serialized or DOM JSON-RPC response body.
+pub(super) enum RpcResponseBody {
+    Value(Value),
+    Raw(Vec<u8>),
+}
+
+impl RpcResponseBody {
+    pub(super) fn into_json_bytes(self) -> Vec<u8> {
+        match self {
+            Self::Raw(bytes) => bytes,
+            Self::Value(value) => serde_json::to_vec(&value).unwrap_or_else(|_| b"{}".to_vec()),
+        }
+    }
+
+    pub(super) fn write_into(&self, out: &mut Vec<u8>) {
+        match self {
+            Self::Raw(bytes) => out.extend_from_slice(bytes),
+            Self::Value(value) => {
+                if serde_json::to_writer(&mut *out, value).is_err() {
+                    out.extend_from_slice(b"{}");
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn into_value(self) -> Value {
+        match self {
+            Self::Value(value) => value,
+            Self::Raw(bytes) => serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        }
+    }
+}
+
+pub(crate) fn success_raw_response(id: Option<&Value>, result_json: &[u8]) -> RpcResponseBody {
+    let mut out = Vec::with_capacity(result_json.len().saturating_add(48));
+    out.extend_from_slice(br#"{"jsonrpc":"2.0","result":"#);
+    out.extend_from_slice(result_json);
+    out.extend_from_slice(br#","id":"#);
+    match id {
+        Some(id_val) => {
+            if serde_json::to_writer(&mut out, id_val).is_err() {
+                out.extend_from_slice(b"null");
+            }
+        }
+        None => out.extend_from_slice(b"null"),
+    }
+    out.push(b'}');
+    RpcResponseBody::Raw(out)
+}
+
 pub(super) fn build_http_response(
     body: Option<Value>,
     unauthorized: bool,
     challenge: bool,
 ) -> HttpResponse {
+    build_http_response_body(body.map(RpcResponseBody::Value), unauthorized, challenge)
+}
+
+pub(super) fn build_http_response_body(
+    body: Option<RpcResponseBody>,
+    unauthorized: bool,
+    challenge: bool,
+) -> HttpResponse {
     let (mut response, _has_body) = if let Some(body) = body {
-        let json = serde_json::to_vec(&body).unwrap_or_else(|_| b"{}".to_vec());
+        let json = body.into_json_bytes();
         let mut response = HttpResponse::new(json.into());
         response
             .headers_mut()
@@ -667,7 +726,7 @@ pub(super) fn build_http_response(
 }
 
 pub(super) struct RequestOutcome {
-    pub(super) response: Option<Value>,
+    pub(super) response: Option<RpcResponseBody>,
     pub(super) unauthorized: bool,
 }
 
@@ -745,16 +804,23 @@ pub(crate) fn params_exceed_max_depth(params: &str, batched: bool) -> bool {
 }
 
 impl RequestOutcome {
+    pub(super) const fn response_body(body: RpcResponseBody) -> Self {
+        Self {
+            response: Some(body),
+            unauthorized: false,
+        }
+    }
+
     pub(super) const fn response(value: Value) -> Self {
         Self {
-            response: Some(value),
+            response: Some(RpcResponseBody::Value(value)),
             unauthorized: false,
         }
     }
 
     pub(super) const fn error(value: Value, unauthorized: bool) -> Self {
         Self {
-            response: Some(value),
+            response: Some(RpcResponseBody::Value(value)),
             unauthorized,
         }
     }
