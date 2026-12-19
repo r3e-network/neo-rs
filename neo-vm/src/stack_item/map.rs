@@ -54,6 +54,7 @@ impl PrimitiveMapKey {
 #[derive(Debug, Clone)]
 pub struct Map {
     inner: Arc<Mutex<MapInner>>,
+    id: usize,
 }
 
 #[derive(Debug)]
@@ -63,8 +64,6 @@ pub(crate) struct MapInner {
     /// Optional O(1) hash side-index over `items` activated once size exceeds
     /// `MAP_INDEX_THRESHOLD`, keeping insertion order intact.
     key_index: Option<HashMap<PrimitiveMapKey, usize>>,
-    /// Unique identifier mirroring reference equality semantics.
-    id: usize,
     /// Number of stack references held on this map (C# `CompoundType.StackReferences`).
     ///
     /// Signed like the C# `int`: VALUES decrements it directly, and a negative
@@ -174,7 +173,6 @@ impl Map {
         let mut inner = MapInner {
             items: items.into(),
             key_index: None,
-            id: next_stack_item_id(),
             stack_references: 0,
             is_read_only: false,
             tracked_engine_id: 0,
@@ -182,6 +180,7 @@ impl Map {
         inner.maybe_build_index();
         Self {
             inner: Arc::new(Mutex::new(inner)),
+            id: next_stack_item_id(),
         }
     }
 
@@ -244,9 +243,10 @@ impl Map {
     }
 
     /// Returns the unique identifier for this map (used for reference equality).
+    #[inline]
     #[must_use]
-    pub fn id(&self) -> usize {
-        self.inner.lock().id
+    pub const fn id(&self) -> usize {
+        self.id
     }
 
     /// Returns whether the map is marked as read-only.
@@ -403,7 +403,7 @@ impl Map {
         let inner = self.inner.lock();
         (
             inner.items.clone(),
-            inner.id,
+            self.id,
             inner.stack_references,
             inner.is_read_only,
         )

@@ -25,8 +25,6 @@ pub(crate) struct CompoundInner {
     /// directly (UNPACK, VALUES), and a negative value still reads as
     /// stack-referenced.
     pub(crate) stack_references: isize,
-    /// Unique identifier to mimic reference equality semantics.
-    pub(crate) id: usize,
     /// Indicates whether the value is read-only.
     pub(crate) is_read_only: bool,
     /// Diagnostic reported when the value is mutated after being frozen.
@@ -47,7 +45,6 @@ impl CompoundInner {
         Self {
             items,
             stack_references: 0,
-            id: next_stack_item_id(),
             is_read_only: false,
             read_only_msg,
             empty_msg,
@@ -179,14 +176,9 @@ impl CompoundInner {
     }
 
     /// One-lock snapshot of the fields the `Debug` renderer prints, as
-    /// `(items, id, stack_references, is_read_only)`.
-    pub(crate) fn debug_snapshot(&self) -> (Vec<StackItem>, usize, isize, bool) {
-        (
-            self.items.clone(),
-            self.id,
-            self.stack_references,
-            self.is_read_only,
-        )
+    /// `(items, stack_references, is_read_only)`.
+    pub(crate) fn debug_snapshot(&self) -> (Vec<StackItem>, isize, bool) {
+        (self.items.clone(), self.stack_references, self.is_read_only)
     }
 }
 
@@ -266,6 +258,7 @@ impl Drop for CompoundInner {
 #[derive(Debug, Clone)]
 pub(crate) struct Compound {
     inner: Arc<Mutex<CompoundInner>>,
+    id: usize,
 }
 
 impl Compound {
@@ -273,12 +266,14 @@ impl Compound {
     pub(crate) fn new(items: Vec<StackItem>, read_only: &'static str, empty: &'static str) -> Self {
         Self {
             inner: Arc::new(Mutex::new(CompoundInner::new(items, read_only, empty))),
+            id: next_stack_item_id(),
         }
     }
 
     /// Returns the unique identifier for this value (used for reference equality).
-    pub(crate) fn id(&self) -> usize {
-        self.inner.lock().id
+    #[inline]
+    pub(crate) const fn id(&self) -> usize {
+        self.id
     }
 
     /// Returns the number of stack references held on this value.
@@ -410,7 +405,8 @@ impl Compound {
     /// One-lock snapshot of the fields the `Debug` renderer prints, as
     /// `(items, id, stack_references, is_read_only)`.
     pub(crate) fn debug_snapshot(&self) -> (Vec<StackItem>, usize, isize, bool) {
-        self.inner.lock().debug_snapshot()
+        let (items, stack_references, is_read_only) = self.inner.lock().debug_snapshot();
+        (items, self.id, stack_references, is_read_only)
     }
 
     /// Returns a weak handle to the shared compound interior for cycle-breaking
@@ -527,8 +523,9 @@ macro_rules! compound_wrapper {
                 $doc_kind,
                 " (used for reference equality)."
             )]
+            #[inline]
             #[must_use]
-            pub fn id(&self) -> usize {
+            pub const fn id(&self) -> usize {
                 self.state.id()
             }
 

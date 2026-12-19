@@ -15,12 +15,12 @@ use std::sync::Arc;
 #[derive(Debug, Clone)]
 pub struct Buffer {
     inner: Arc<Mutex<BufferInner>>,
+    id: usize,
 }
 
 #[derive(Debug)]
 struct BufferInner {
     data: Vec<u8>,
-    id: usize,
 }
 
 impl PartialEq for Buffer {
@@ -37,17 +37,16 @@ impl Buffer {
     #[must_use]
     pub fn new(data: Vec<u8>) -> Self {
         Self {
-            inner: Arc::new(Mutex::new(BufferInner {
-                data,
-                id: next_stack_item_id(),
-            })),
+            inner: Arc::new(Mutex::new(BufferInner { data })),
+            id: next_stack_item_id(),
         }
     }
 
     /// Returns the identity assigned to this buffer.
+    #[inline]
     #[must_use]
-    pub fn id(&self) -> usize {
-        self.inner.lock().id
+    pub const fn id(&self) -> usize {
+        self.id
     }
 
     /// Gets the buffer data.
