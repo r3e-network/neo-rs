@@ -143,7 +143,6 @@ async fn zero_dom_raw_callbacks_match_dom_json_byte_for_byte() {
         ("getblockcount", vec![]),
         ("getblockheadercount", vec![]),
         ("getblockhash", vec![json!(0)]),
-        ("getblocksysfee", vec![json!(0)]),
         ("getblockheader", vec![json!(0), json!(false)]),
         ("getblockheader", vec![json!(0), json!(true)]),
         ("getblock", vec![json!(0), json!(false)]),

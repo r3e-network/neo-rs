@@ -518,8 +518,7 @@ pub(crate) fn resolve_rpc_handler(
     };
 
     let Some(handler) = lookup_rpc_handler(&server_arc, &method_key) else {
-        return Err(RpcError::method_not_found()
-            .with_data(format!("The method '{method}' doesn't exists.")));
+        return Err(RpcError::method_not_found().with_data(method.to_string()));
     };
 
     Ok((server_arc, handler))

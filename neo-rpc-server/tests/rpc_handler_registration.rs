@@ -19,7 +19,6 @@ fn blockchain_handler_registration_preserves_order_and_public_metadata() {
             "getblockhash",
             "getblock",
             "getblockheader",
-            "getblocksysfee",
             "getrawmempool",
             "getrawtransaction",
             "getcontractstate",

@@ -245,12 +245,15 @@ def suite_codec(api: dict[str, Any], cs: Any, rs: Any, hashes: dict[str, bytes],
         accepted = bool(res.get("ok")) and bool(res.get("verify"))
         if not accepted:
             return {"accepted": False}
-        view = {k: res[k] for k in ("type", "block_index", "validator_index", "view_number", "canonical_hex")} | {"accepted": True}
+        view = {k: res[k] for k in ("type", "block_index", "validator_index", "view_number")} | {"accepted": True}
         if view["type"] == 0x41:
             # RecoveryMessage entries live in dictionaries: C# re-serializes them in
-            # wire insertion order, neo-rs sorted by validator index. Both producers
-            # emit sorted order; only re-encoding an unsorted received message differs.
-            view["canonical_hex"] = bytes(sorted(bytes.fromhex(view["canonical_hex"]))).hex()
+            # wire insertion order, neo-rs sorted by validator index. Compare the
+            # exact decoded structured fields (each map sorted by validator_index)
+            # rather than sorting raw bytes.
+            view["recovery"] = res.get("recovery")
+        else:
+            view["canonical_hex"] = res["canonical_hex"]
         return view
 
     def compare_dbft(name: str, req: dict[str, Any]) -> None:
@@ -273,24 +276,39 @@ def suite_codec(api: dict[str, Any], cs: Any, rs: Any, hashes: dict[str, bytes],
     compressible = {CMD[c] for c in ("block", "extensible", "transaction", "headers", "addr", "merkleblock", "filterload", "filteradd")}
 
     def rust_stricter_category(msg: bytes, c: dict[str, Any], r: dict[str, Any]) -> str | None:
-        """Frames C# v3.11.3 decodes but neo-rs rejects, by exact trigger condition.
+        """Exact pinned frame-level DoS hardening where C# v3.11.3 accepts malformed wire frames.
 
-        C# never emits these frames, and C# relays re-created messages
-        (`Message.Create(cmd, payload)`), so they cannot originate from or
-        propagate through honest C# nodes. Anything else stays a failure.
+        Verified against `Neo/Network/P2P/Message.cs`:
+        1. `empty_payload_null_object`: `DecompressPayload()` returns early on 0-length payloads
+           leaving `Payload = null` even for commands that require a payload.
+        2. `payload_on_payloadless_command`: `CreateSerializable` ignores non-empty bytes on
+           `Verack`/`GetAddr`/`Mempool`/`FilterClear`.
+        3. `compression_on_non_compressible_command`: `Message.Create` only compresses the 8
+           `ShallICompress` commands, but `DecompressPayload` forgets to enforce that allowlist.
+        4. `trailing_bytes_inside_payload`: `AsSerializable` does not check full consumption;
+           only allowed when C#'s re-serialized payload is strictly shorter than the wire payload
+           (for uncompressed frames) or the frame is compressed.
+        Anything outside these exact structural conditions fails the suite.
         """
         if not (c.get("ok") and not r.get("ok")):
             return None
+        if len(msg) < 3:
+            return None
         flags, cmd, plen = msg[0], msg[1], frame_payload_len(msg)
+        if plen is None:
+            return None
         err = str(r.get("error"))
-        if plen == 0 and cmd not in payloadless and c.get("payload_hex") == "":
-            return "empty_payload_null_object"  # C# skips decoding when the wire payload is empty
-        if cmd in payloadless and plen and "does not carry a payload" in err:
-            return "payload_on_payloadless_command"  # C# ignores the bytes (no payload type)
-        if flags & 1 and cmd not in compressible and "non-compressible" in err:
-            return "compression_on_non_compressible_command"  # C# decompresses any command
-        if "trailing bytes present after payload deserialization" in err:
-            return "trailing_bytes_inside_payload"  # C# AsSerializable does not require full consumption
+        c_payload_hex = c.get("payload_hex") or ""
+        c_payload_len = len(c_payload_hex) // 2
+        if plen == 0 and cmd not in payloadless and c_payload_len == 0 and err == "io error: format error":
+            return "empty_payload_null_object"
+        if cmd in payloadless and plen > 0 and c_payload_len == 0 and "does not carry a payload" in err:
+            return "payload_on_payloadless_command"
+        if (flags & 1) != 0 and cmd not in compressible and "compression flag set for non-compressible command" in err:
+            return "compression_on_non_compressible_command"
+        if err == "invalid message: trailing bytes present after payload deserialization":
+            if (flags & 1) != 0 or c_payload_len < plen:
+                return "trailing_bytes_inside_payload"
         return None
 
     stricter: dict[str, int] = {}

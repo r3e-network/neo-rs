@@ -621,7 +621,7 @@ internal static class Program
         try
         {
             var msg = Neo.Plugins.DBFTPlugin.Messages.ConsensusMessage.DeserializeFrom(bytes);
-            return new JsonObject
+            var obj = new JsonObject
             {
                 ["ok"] = true,
                 ["type"] = (int)(byte)msg.Type,
@@ -631,6 +631,53 @@ internal static class Program
                 ["verify"] = msg.Verify(settings),
                 ["canonical_hex"] = Convert.ToHexString(msg.ToArray()).ToLowerInvariant(),
             };
+            if (msg is Neo.Plugins.DBFTPlugin.Messages.RecoveryMessage rec)
+            {
+                var cvs = new JsonArray();
+                foreach (var c in rec.ChangeViewMessages.Values.OrderBy(x => x.ValidatorIndex))
+                {
+                    cvs.Add(new JsonObject
+                    {
+                        ["validator_index"] = (int)c.ValidatorIndex,
+                        ["original_view_number"] = (int)c.OriginalViewNumber,
+                        ["timestamp"] = c.Timestamp,
+                        ["invocation_script_hex"] = ToHex(c.InvocationScript.Span),
+                    });
+                }
+                var preps = new JsonArray();
+                foreach (var p in rec.PreparationMessages.Values.OrderBy(x => x.ValidatorIndex))
+                {
+                    preps.Add(new JsonObject
+                    {
+                        ["validator_index"] = (int)p.ValidatorIndex,
+                        ["invocation_script_hex"] = ToHex(p.InvocationScript.Span),
+                    });
+                }
+                var commits = new JsonArray();
+                foreach (var cm in rec.CommitMessages.Values.OrderBy(x => x.ValidatorIndex))
+                {
+                    commits.Add(new JsonObject
+                    {
+                        ["view_number"] = (int)cm.ViewNumber,
+                        ["validator_index"] = (int)cm.ValidatorIndex,
+                        ["signature_hex"] = ToHex(cm.Signature.Span),
+                        ["invocation_script_hex"] = ToHex(cm.InvocationScript.Span),
+                    });
+                }
+                obj["recovery"] = new JsonObject
+                {
+                    ["change_view_messages"] = cvs,
+                    ["prepare_request_hex"] = rec.PrepareRequestMessage is null
+                        ? null
+                        : ToHex(rec.PrepareRequestMessage.ToArray()),
+                    ["preparation_hash_hex"] = rec.PreparationHash is null
+                        ? null
+                        : ToHex(rec.PreparationHash.ToArray()),
+                    ["preparation_messages"] = preps,
+                    ["commit_messages"] = commits,
+                };
+            }
+            return obj;
         }
         catch (Exception ex)
         {

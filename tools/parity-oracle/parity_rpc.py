@@ -95,13 +95,13 @@ def _normalize_rpc_response(resp: Any, normalize_error_text: bool = False) -> An
                         item["id"] = "<ITERATOR_UUID>"
     err = out.get("error")
     if isinstance(err, dict) and normalize_error_text:
-        # C# ProcessParamsMethod throws ArgumentException (HResult -2147024809) before RpcException,
-        # and DynamicInvoke unwraps RpcException while stripping `data`. Normalize wording when
-        # comparing invalid-param errors that do not carry a domain code (-101..-109).
-        if err.get("code") == -2147024809:
+        # Narrow normalization: only C# reflection ArgumentException (-2147024809 -> -32602)
+        # and generic JSON-RPC invalid-params (-32602) wording. All Neo domain error codes
+        # (-100..-600), -32601, and their `data` payloads are compared strictly.
+        if err.get("code") in (-2147024809, -32602):
             err["code"] = -32602
-        err["message"] = "<ERR_MSG>"
-        err.pop("data", None)
+            err["message"] = "<INVALID_PARAMS_MSG>"
+            err.pop("data", None)
     return out
 
 
@@ -304,7 +304,7 @@ def suite_rpc(
         .to_bytes()
     )
 
-    # (case_name, method, params, mode: "exact" | "err_norm" | "rust_legacy_sysfee")
+    # (case_name, method, params, mode: "exact" | "err_norm")
     rpc_cases: list[tuple[str, str, list[Any], str]] = [
         # --- Utilities ---
         ("validateaddress_valid", "validateaddress", [acct1_addr], "exact"),
@@ -433,12 +433,12 @@ def suite_rpc(
         ("getunclaimedgas_bft", "getunclaimedgas", [bft_addr], "exact"),
         ("getunclaimedgas_acct1", "getunclaimedgas", [acct1_addr], "exact"),
         # --- Domain & JSON-RPC errors ---
-        ("error_unknown_method", "nosuchmethod", [], "err_norm"),
+        ("error_unknown_method", "nosuchmethod", [], "exact"),
         ("error_invalid_base64", "invokescript", ["%%%not-base64%%%"], "err_norm"),
         ("error_missing_param", "getblock", [], "err_norm"),
         ("error_bad_hash160_param", "invokefunction", [gas_hash, "balanceOf", [{"type": "Hash160", "value": acct1_addr}]], "err_norm"),
-        # --- Legacy method check (removed in C# v3.11.3) ---
-        ("getblocksysfee_legacy_compat", "getblocksysfee", [1], "rust_legacy_sysfee"),
+        # --- Removed in C# v3.11.3: both must return -32601 ---
+        ("getblocksysfee_removed_v3113", "getblocksysfee", [1], "exact"),
     ]
 
     iter_call_idx = len(rpc_cases)
@@ -472,19 +472,6 @@ def suite_rpc(
     for idx, (cname, method, params, mode) in enumerate(rpc_cases):
         raw_c = cs_resps[idx] if idx < len(cs_resps) else None
         raw_r = rs_resps[idx] if idx < len(rs_resps) else None
-        if mode == "rust_legacy_sysfee":
-            # Verify documented legacy compat contract: C# v3.11.3 returns -32601, Rust returns cumulative fee.
-            c_code = raw_c.get("error", {}).get("code") if isinstance(raw_c, dict) else None
-            r_res = raw_r.get("result") if isinstance(raw_r, dict) else None
-            if c_code != -32601 or not isinstance(r_res, str):
-                failures.append({
-                    "suite": "rpc",
-                    "name": cname,
-                    "diff": f"unexpected legacy sysfee behavior: c_code={c_code} r_res={r_res}",
-                    "csharp": raw_c,
-                    "rust": raw_r,
-                })
-            continue
         c_val = _normalize_rpc_response(raw_c, normalize_error_text=(mode == "err_norm"))
         r_val = _normalize_rpc_response(raw_r, normalize_error_text=(mode == "err_norm"))
         diff = api["first_diff"](c_val, r_val)

@@ -717,8 +717,7 @@ impl RpcServer {
         let Some(handler) = handler else {
             return super::routes::error_response(
                 id,
-                RpcError::method_not_found()
-                    .with_data(format!("The method '{method}' doesn't exists.")),
+                RpcError::method_not_found().with_data(method.to_string()),
             );
         };
 

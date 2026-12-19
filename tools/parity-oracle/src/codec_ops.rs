@@ -112,8 +112,8 @@ pub(crate) fn handle_dbft_decode(req: &Value) -> Value {
         payload.validator_index,
     );
     let validators_usize = usize::try_from(validators).unwrap_or(usize::MAX);
-    // (body canonical bytes, message-specific Verify result) — mirrors the
-    // `ConsensusService` handlers: decode, then the C# `Verify` equivalents.
+    // (body canonical bytes, message-specific Verify result, optional structured recovery)
+    let mut recovery_json: Option<Value> = None;
     let body: Result<(Vec<u8>, bool), String> = match payload.message_type {
         ConsensusMessageType::ChangeView => {
             ChangeViewMessage::deserialize(&payload.data, bi, vn, vi)
@@ -153,6 +153,61 @@ pub(crate) fn handle_dbft_decode(req: &Value) -> Value {
                 .map_err(|e| e.to_string())
                 .and_then(|m| {
                     m.validate().map_err(|e| e.to_string())?;
+                    let mut cvs: Vec<_> = m.change_view_messages.iter().collect();
+                    cvs.sort_by_key(|c| c.validator_index);
+                    let cvs_json: Vec<Value> = cvs
+                        .into_iter()
+                        .map(|c| {
+                            json!({
+                                "validator_index": c.validator_index,
+                                "original_view_number": c.original_view_number,
+                                "timestamp": c.timestamp,
+                                "invocation_script_hex": hex::encode(&c.invocation_script),
+                            })
+                        })
+                        .collect();
+                    let prep_req_hex = m.prepare_request_message.as_ref().map(|req| {
+                        let req_body = req.serialize();
+                        let mut full = Vec::with_capacity(7 + req_body.len());
+                        full.push(ConsensusMessageType::PrepareRequest.to_byte());
+                        full.extend_from_slice(&req.block_index.to_le_bytes());
+                        full.push(req.validator_index);
+                        full.push(req.view_number);
+                        full.extend_from_slice(&req_body);
+                        hex::encode(full)
+                    });
+                    let prep_hash_hex = m.preparation_hash.map(|h| hex::encode(h.as_bytes()));
+                    let mut preps: Vec<_> = m.preparation_messages.iter().collect();
+                    preps.sort_by_key(|p| p.validator_index);
+                    let preps_json: Vec<Value> = preps
+                        .into_iter()
+                        .map(|p| {
+                            json!({
+                                "validator_index": p.validator_index,
+                                "invocation_script_hex": hex::encode(&p.invocation_script),
+                            })
+                        })
+                        .collect();
+                    let mut commits: Vec<_> = m.commit_messages.iter().collect();
+                    commits.sort_by_key(|c| c.validator_index);
+                    let commits_json: Vec<Value> = commits
+                        .into_iter()
+                        .map(|c| {
+                            json!({
+                                "view_number": c.view_number,
+                                "validator_index": c.validator_index,
+                                "signature_hex": hex::encode(&c.signature),
+                                "invocation_script_hex": hex::encode(&c.invocation_script),
+                            })
+                        })
+                        .collect();
+                    recovery_json = Some(json!({
+                        "change_view_messages": cvs_json,
+                        "prepare_request_hex": prep_req_hex,
+                        "preparation_hash_hex": prep_hash_hex,
+                        "preparation_messages": preps_json,
+                        "commit_messages": commits_json,
+                    }));
                     Ok((m.serialize(), m.verify_against(validators_usize, max_tx)))
                 })
         }
@@ -166,7 +221,7 @@ pub(crate) fn handle_dbft_decode(req: &Value) -> Value {
             canonical.push(vi);
             canonical.push(vn);
             canonical.extend_from_slice(&body);
-            json!({
+            let mut out = json!({
                 "ok": true,
                 "type": payload.message_type.to_byte(),
                 "block_index": bi,
@@ -174,7 +229,11 @@ pub(crate) fn handle_dbft_decode(req: &Value) -> Value {
                 "view_number": vn,
                 "verify": accepted,
                 "canonical_hex": hex::encode(canonical),
-            })
+            });
+            if let Some(rec) = recovery_json {
+                out["recovery"] = rec;
+            }
+            out
         }
         Err(e) => json!({ "ok": false, "error": e }),
     }

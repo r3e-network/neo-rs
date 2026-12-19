@@ -176,50 +176,6 @@ async fn get_block_header_count_defaults_to_one() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn get_block_sys_fee_sums_transaction_fees() {
-    let system = test_system();
-    let server = RpcServer::new(system.clone(), RpcServerConfig::default());
-    let handlers = RpcServerBlockchain::register_handlers();
-    let handler = find_handler(&handlers, "getblocksysfee");
-
-    let mut tx1 = make_transaction(1);
-    tx1.set_system_fee(100_000_000);
-    let mut tx2 = make_transaction(2);
-    tx2.set_system_fee(200_000_000);
-    let block = make_ledger_block(&system.context().store_cache(), 100, vec![tx1, tx2]);
-    let mut store = system.context().store_snapshot_cache();
-    store_block(&mut store, &block);
-
-    let params = [Value::Number(100u32.into())];
-    let result = (handler.callback())(&server, &params).expect("get block sys fee");
-    assert_eq!(result.as_str().expect("sys fee"), "300000000");
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn get_block_sys_fee_rejects_invalid_param() {
-    let system = test_system();
-    let server = RpcServer::new(system, RpcServerConfig::default());
-    let handlers = RpcServerBlockchain::register_handlers();
-    let handler = find_handler(&handlers, "getblocksysfee");
-
-    let params = [Value::String("not-a-number".to_string())];
-    let err = (handler.callback())(&server, &params).expect_err("invalid params");
-    assert_eq!(err.code(), RpcError::invalid_params().code());
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn get_block_sys_fee_reports_unknown_height() {
-    let system = test_system();
-    let server = RpcServer::new(system, RpcServerConfig::default());
-    let handlers = RpcServerBlockchain::register_handlers();
-    let handler = find_handler(&handlers, "getblocksysfee");
-
-    let params = [Value::Number(1u32.into())];
-    let err = (handler.callback())(&server, &params).expect_err("unknown height");
-    assert_eq!(err.code(), RpcError::unknown_height().code());
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn get_block_hash_reports_hash_for_height() {
     let system = test_system();
     let server = RpcServer::new(system.clone(), RpcServerConfig::default());

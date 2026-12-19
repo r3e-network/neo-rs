@@ -44,7 +44,6 @@ impl RpcServerBlockchain {
             "getblockhash" => Self::get_block_hash,
             "getblock" => Self::get_block,
             "getblockheader" => Self::get_block_header,
-            "getblocksysfee" => Self::get_block_sys_fee,
             "getrawmempool" => Self::get_raw_mem_pool,
             "getrawtransaction" => Self::get_raw_transaction,
             "getcontractstate" => Self::get_contract_state,
@@ -65,7 +64,6 @@ impl RpcServerBlockchain {
                     "getblockhash" => Some(Arc::new(Self::get_block_hash_raw)),
                     "getblock" => Some(Arc::new(Self::get_block_raw)),
                     "getblockheader" => Some(Arc::new(Self::get_block_header_raw)),
-                    "getblocksysfee" => Some(Arc::new(Self::get_block_sys_fee_raw)),
                     "getrawtransaction" => Some(Arc::new(Self::get_raw_transaction_raw)),
                     "gettransactionheight" => Some(Arc::new(Self::get_transaction_height_raw)),
                     _ => None,
@@ -285,40 +283,6 @@ impl RpcServerBlockchain {
             next_hash.as_ref(),
         );
         serde_json::to_vec(&payload).map_err(internal_error)
-    }
-
-    fn block_sys_fee_val(server: &RpcServer, params: &[Value]) -> Result<i64, RpcError> {
-        let height = expect_u32_param(params, 0, "getblocksysfee")?;
-        let store = server.system().store_cache();
-        let ledger = LedgerContract::new();
-        let current = ledger.current_index(&store).map_err(internal_error)?;
-        if height > current {
-            return Err(RpcError::unknown_height());
-        }
-
-        let block = ledger
-            .get_block(&store, HashOrIndex::Index(height))
-            .map_err(internal_error)?
-            .ok_or_else(RpcError::unknown_block)?;
-
-        Ok(block
-            .transactions
-            .iter()
-            .map(neo_protocol::payloads::Transaction::system_fee)
-            .sum())
-    }
-
-    fn get_block_sys_fee(server: &RpcServer, params: &[Value]) -> Result<Value, RpcError> {
-        Ok(Value::String(
-            Self::block_sys_fee_val(server, params)?.to_string(),
-        ))
-    }
-
-    fn get_block_sys_fee_raw(
-        server: &RpcServer,
-        params: &[Value],
-    ) -> Result<Vec<u8>, RpcError> {
-        Ok(json_quoted_i64(Self::block_sys_fee_val(server, params)?))
     }
 
     fn get_raw_mem_pool(server: &RpcServer, params: &[Value]) -> Result<Value, RpcError> {
@@ -932,13 +896,6 @@ struct RpcBlockFields<'a> {
 fn json_u32(value: u32) -> Vec<u8> {
     let mut out = Vec::with_capacity(12);
     let _ = write!(&mut out, "{value}");
-    out
-}
-
-#[inline]
-fn json_quoted_i64(value: i64) -> Vec<u8> {
-    let mut out = Vec::with_capacity(24);
-    let _ = write!(&mut out, "\"{value}\"");
     out
 }
 
