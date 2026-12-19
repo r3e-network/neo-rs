@@ -53,7 +53,7 @@ impl OracleHttpsProtocol {
         settings: &OracleServiceSettings,
         mut uri: url::Url,
     ) -> (OracleResponseCode, String) {
-        if !matches!(uri.scheme(), "http" | "https") {
+        if uri.scheme() != "https" && !(settings.allow_private_host && uri.scheme() == "http") {
             return (OracleResponseCode::ProtocolNotSupported, String::new());
         }
 
@@ -597,5 +597,20 @@ mod tests {
         assert!(!super::is_allowed_redirect_scheme("https", "http", false));
         assert!(super::is_allowed_redirect_scheme("https", "https", false));
         assert!(super::is_allowed_redirect_scheme("http", "http", true));
+    }
+
+    #[tokio::test]
+    async fn process_rejects_plaintext_http_by_default_for_csharp_parity() {
+        use super::{OracleHttpsProtocol, OracleResponseCode, OracleServiceSettings};
+
+        let settings = OracleServiceSettings::default();
+        assert!(!settings.allow_private_host);
+
+        for raw in ["http://example.com/data.json", "http://127.0.0.1:8080/x"] {
+            let url = url::Url::parse(raw).expect("valid url");
+            let (code, body) = OracleHttpsProtocol::new().process(&settings, url).await;
+            assert_eq!(code, OracleResponseCode::ProtocolNotSupported, "url={raw}");
+            assert!(body.is_empty());
+        }
     }
 }

@@ -142,6 +142,7 @@ mod tests {
 
         let config = ChannelsConfig {
             max_connections: 2,
+            min_desired_connections: 0,
             max_connections_per_address: 1,
             ..Default::default()
         };

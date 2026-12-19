@@ -23,7 +23,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use xxhash_rust::xxh3::xxh3_64;
 
 pub mod flat_history;
@@ -179,7 +179,39 @@ pub struct StaticFileStore {
     active_segment_cache: RwLock<(u32, Vec<u8>)>,
     /// Durable map of `segment_id -> inclusive max block height` used by height-gated pruning.
     segment_max_heights: RwLock<BTreeMap<u32, u32>>,
+    /// Blocks segment pruning while one or more checkpoints are copying cold segments.
+    /// Checkpoints hold a read guard (concurrent checkpoints allowed); pruning uses `try_write`.
+    prune_gate: RwLock<()>,
+    /// Active checkpoint head pins preventing rollback below an in-flight checkpoint's head.
+    pinned_heads: Mutex<Vec<(u64, StaticFileHead)>>,
+    next_pin_id: AtomicU64,
     writer: Mutex<ActiveSegmentState>,
+}
+
+/// RAII guard pinning a committed [`StaticFileHead`] for the lifetime of an
+/// online checkpoint so neither pruning nor rollback can invalidate segments
+/// referenced by the checkpoint's MDBX snapshot.
+pub struct StaticFileCheckpointPin<'a> {
+    store: &'a StaticFileStore,
+    pin_id: u64,
+    _prune_guard: parking_lot::RwLockReadGuard<'a, ()>,
+}
+
+impl std::fmt::Debug for StaticFileCheckpointPin<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StaticFileCheckpointPin")
+            .field("pin_id", &self.pin_id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for StaticFileCheckpointPin<'_> {
+    fn drop(&mut self) {
+        self.store
+            .pinned_heads
+            .lock()
+            .retain(|(id, _)| *id != self.pin_id);
+    }
 }
 
 impl std::fmt::Debug for StaticFileStore {
@@ -335,6 +367,9 @@ impl StaticFileStore {
             read_files: RwLock::new(read_files),
             active_segment_cache: RwLock::new((committed_head.segment_id, active_cache_bytes)),
             segment_max_heights: RwLock::new(segment_max_heights),
+            prune_gate: RwLock::new(()),
+            pinned_heads: Mutex::new(Vec::new()),
+            next_pin_id: AtomicU64::new(1),
             writer: Mutex::new(ActiveSegmentState {
                 segment_id: committed_head.segment_id,
                 offset: committed_head.offset,
@@ -601,6 +636,18 @@ impl StaticFileStore {
         if writer.segment_id == prev_head.segment_id && writer.offset == prev_head.offset {
             return Ok(());
         }
+        if let Some((_, pinned)) = self
+            .pinned_heads
+            .lock()
+            .iter()
+            .min_by_key(|(_, h)| (h.segment_id, h.offset))
+            && (prev_head.segment_id, prev_head.offset) < (pinned.segment_id, pinned.offset)
+        {
+            return Err(StorageError::invalid_operation(format!(
+                "cannot rollback static files to ({}, {}) below pinned checkpoint head ({}, {})",
+                prev_head.segment_id, prev_head.offset, pinned.segment_id, pinned.offset
+            )));
+        }
 
         // Release active write handle and all uncommitted read handles BEFORE
         // `recover_segments` truncates or deletes files (required on Windows).
@@ -831,6 +878,21 @@ impl StaticFileStore {
         Ok(())
     }
 
+    /// Pins `committed_head` for an online checkpoint, pausing segment pruning
+    /// and rejecting rollbacks below `committed_head` while allowing concurrent
+    /// appends past `committed_head`.
+    #[must_use]
+    pub fn pin_committed_head(&self, committed_head: StaticFileHead) -> StaticFileCheckpointPin<'_> {
+        let prune_guard = self.prune_gate.read();
+        let pin_id = self.next_pin_id.fetch_add(1, Ordering::Relaxed);
+        self.pinned_heads.lock().push((pin_id, committed_head));
+        StaticFileCheckpointPin {
+            store: self,
+            pin_id,
+            _prune_guard: prune_guard,
+        }
+    }
+
     /// Creates a consistent copy of cold segments up to `committed_head` inside `target_dir`.
     pub fn checkpoint(
         &self,
@@ -1010,6 +1072,9 @@ impl StaticFileStore {
                 "cannot prune segments on a read-only StaticFileStore",
             ));
         }
+        let Some(_prune_guard) = self.prune_gate.try_write() else {
+            return Ok((0, 0));
+        };
         let mut writer = self.writer.lock();
         let current_floor = self.pruned_floor.load(Ordering::Acquire);
         let pending_min = writer.pending_sealed_segments.iter().copied().min();

@@ -553,6 +553,7 @@ pub(crate) fn build_ws_route(
     bridge: std::sync::Arc<super::ws::WsEventBridge>,
     subscription_mgr: std::sync::Arc<super::ws::SubscriptionManager>,
     auth: Arc<Option<BasicAuth>>,
+    ws_limiter: super::rpc_transport::WsConnectionLimiter,
 ) -> Router {
     Router::new().route(
         "/ws",
@@ -560,6 +561,7 @@ pub(crate) fn build_ws_route(
             let bridge = Arc::clone(&bridge);
             let subscription_mgr = Arc::clone(&subscription_mgr);
             let auth = Arc::clone(&auth);
+            let ws_limiter = ws_limiter.clone();
             async move {
                 let (mut parts, _body) = req.into_parts();
                 let authorization = parts
@@ -583,18 +585,35 @@ pub(crate) fn build_ws_route(
                     Ok(ws) => ws,
                     Err(rejection) => return rejection.into_response(),
                 };
+                let remote_ip = parts
+                    .extensions
+                    .get::<SocketAddr>()
+                    .map_or(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), SocketAddr::ip);
+                let Some(ws_guard) = ws_limiter.try_acquire(remote_ip) else {
+                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                };
+                // Free the HTTP short-request connection slot once we have a
+                // dedicated WebSocket permit so idle WS clients cannot starve HTTP RPC.
+                if let Some(permit) = parts
+                    .extensions
+                    .get::<super::rpc_transport::ConnectionPermit>()
+                {
+                    permit.release();
+                }
                 let event_rx = bridge.subscribe();
                 let replay_bridge = Arc::clone(&bridge);
                 let mgr = subscription_mgr.clone();
                 ws.max_frame_size(64 * 1024)
                     .max_message_size(64 * 1024)
-                    .on_upgrade(move |socket| {
+                    .on_upgrade(move |socket| async move {
+                        let _ws_guard = ws_guard;
                         super::ws::ws_handler_with_replay(
                             socket,
                             event_rx,
                             mgr,
                             Some(replay_bridge),
                         )
+                        .await;
                     })
                     .into_response()
             }

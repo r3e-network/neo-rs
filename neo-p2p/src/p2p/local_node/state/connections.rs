@@ -59,6 +59,11 @@ impl LocalNode {
         // Read the registered counts first so the pending lock is never held
         // while acquiring the peers locks (keeps a single lock order).
         let established_total = self.connected_peers_count();
+        let established_inbound = self
+            .read_remote_nodes()
+            .values()
+            .filter(|entry| entry.inbound)
+            .count();
         let established_for_ip = self
             .peers_by_ip
             .read()
@@ -67,9 +72,13 @@ impl LocalNode {
 
         let mut pending = self.pending_inbound.write();
 
-        if config.max_connections > 0 && established_total + pending.len() >= config.max_connections
-        {
-            return Err("connection limit reached");
+        if config.max_connections > 0 {
+            if established_total + pending.len() >= config.max_connections {
+                return Err("connection limit reached");
+            }
+            if established_inbound + pending.len() >= config.max_inbound_connections() {
+                return Err("inbound connection limit reached");
+            }
         }
 
         if config.max_connections_per_address > 0 {
@@ -223,6 +232,16 @@ impl LocalNode {
             let current = self.occupied_connection_slots();
             if current >= config.max_connections {
                 return Err("connection limit reached");
+            }
+            let established_inbound = self
+                .read_remote_nodes()
+                .values()
+                .filter(|entry| entry.inbound)
+                .count();
+            if established_inbound + self.pending_inbound_count()
+                >= config.max_inbound_connections()
+            {
+                return Err("inbound connection limit reached");
             }
         }
 

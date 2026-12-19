@@ -17,6 +17,7 @@ pub(super) struct RemoteActorEntry {
     pub(super) peer: PeerRef,
     pub(super) snapshot: RemoteNodeSnapshot,
     pub(super) version: VersionPayload,
+    pub(super) inbound: bool,
 }
 
 /// Represents the local node in the P2P network (mirrors C# Neo.Network.P2P.LocalNode).
@@ -553,6 +554,18 @@ impl LocalNode {
         snapshot: RemoteNodeSnapshot,
         version: VersionPayload,
     ) {
+        self.register_remote_node_with_direction(peer, snapshot, version, false);
+    }
+
+    /// Registers a remote node session with explicit connection direction so
+    /// inbound slot reservations cannot starve outbound connections.
+    pub fn register_remote_node_with_direction(
+        &self,
+        peer: PeerRef,
+        snapshot: RemoteNodeSnapshot,
+        version: VersionPayload,
+        inbound: bool,
+    ) {
         let peer_id = peer.id();
 
         {
@@ -576,6 +589,7 @@ impl LocalNode {
                 peer,
                 snapshot,
                 version,
+                inbound,
             },
         );
     }

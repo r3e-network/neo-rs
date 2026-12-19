@@ -73,9 +73,30 @@ impl WsResponse {
 /// * `subscription_mgr` - Shared subscription manager
 const WS_PING_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
 const WS_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
+const WS_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 const WS_MAX_LIFETIME: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
 const WS_RATE_LIMIT_RPS: f64 = 60.0;
 const WS_RATE_LIMIT_BURST: f64 = 120.0;
+const MAX_WS_REPLAY_EVENTS: usize = 1_024;
+
+async fn send_ws_with_timeout(
+    tx: &mut futures::stream::SplitSink<WebSocket, Message>,
+    msg: Message,
+    write_timeout: std::time::Duration,
+    context: &str,
+) -> bool {
+    match tokio::time::timeout(write_timeout, tx.send(msg)).await {
+        Ok(Ok(())) => true,
+        Ok(Err(e)) => {
+            warn!("Failed to send {context}: {e}");
+            false
+        }
+        Err(_) => {
+            warn!("Timed out sending {context} after {write_timeout:?}; disconnecting slow client");
+            false
+        }
+    }
+}
 
 /// Handle a WebSocket connection without reconnect replay history.
 pub async fn ws_handler(
@@ -83,16 +104,35 @@ pub async fn ws_handler(
     event_rx: broadcast::Receiver<WsEvent>,
     subscription_mgr: Arc<SubscriptionManager>,
 ) {
-    ws_handler_with_replay(ws, event_rx, subscription_mgr, None).await;
+    ws_handler_with_replay_timeout(ws, event_rx, subscription_mgr, None, WS_WRITE_TIMEOUT).await;
 }
 
 /// Handle a WebSocket connection with optional `from_block` reconnect replay
 /// backed by [`super::bridge::WsEventBridge`].
 pub async fn ws_handler_with_replay(
     ws: WebSocket,
+    event_rx: broadcast::Receiver<WsEvent>,
+    subscription_mgr: Arc<SubscriptionManager>,
+    replay_bridge: Option<Arc<super::bridge::WsEventBridge>>,
+) {
+    ws_handler_with_replay_timeout(
+        ws,
+        event_rx,
+        subscription_mgr,
+        replay_bridge,
+        WS_WRITE_TIMEOUT,
+    )
+    .await;
+}
+
+/// Handle a WebSocket connection with optional `from_block` reconnect replay
+/// and an explicit per-frame write timeout to evict slow consumers.
+pub async fn ws_handler_with_replay_timeout(
+    ws: WebSocket,
     mut event_rx: broadcast::Receiver<WsEvent>,
     subscription_mgr: Arc<SubscriptionManager>,
     replay_bridge: Option<Arc<super::bridge::WsEventBridge>>,
+    write_timeout: std::time::Duration,
 ) {
     let (mut tx, mut rx) = ws.split();
     let mut subscription: Option<ConnectionSubscription> = None;
@@ -114,12 +154,11 @@ pub async fn ws_handler_with_replay(
         tokio::select! {
             _ = tokio::time::sleep_until(timeout_deadline) => {
                 debug!("WebSocket connection closed due to idle or max lifetime");
-                let _ = tx.send(Message::Close(None)).await;
+                let _ = send_ws_with_timeout(&mut tx, Message::Close(None), write_timeout, "WebSocket close").await;
                 break;
             }
             _ = ping_interval.tick() => {
-                if let Err(e) = tx.send(Message::Ping(Bytes::new())).await {
-                    warn!("Failed to send WebSocket ping: {e}");
+                if !send_ws_with_timeout(&mut tx, Message::Ping(Bytes::new()), write_timeout, "WebSocket ping").await {
                     break;
                 }
             }
@@ -137,8 +176,14 @@ pub async fn ws_handler_with_replay(
                         last_refill = now;
                         if tokens < 1.0 {
                             let response = WsResponse::error(None, -32029, "WebSocket rate limit exceeded");
-                            if let Err(e) = tx.send(Message::Text(response.to_json().into())).await {
-                                warn!("Failed to send WebSocket rate-limit error: {e}");
+                            if !send_ws_with_timeout(
+                                &mut tx,
+                                Message::Text(response.to_json().into()),
+                                write_timeout,
+                                "WebSocket rate-limit error",
+                            )
+                            .await
+                            {
                                 break;
                             }
                             continue;
@@ -149,8 +194,14 @@ pub async fn ws_handler_with_replay(
                             Ok(req) => {
                                 let (response, replay_from_block) =
                                     handle_request(&req, &subscription_mgr, &mut subscription);
-                                if let Err(e) = tx.send(Message::Text(response.to_json().into())).await {
-                                    warn!("Failed to send WebSocket response: {e}");
+                                if !send_ws_with_timeout(
+                                    &mut tx,
+                                    Message::Text(response.to_json().into()),
+                                    write_timeout,
+                                    "WebSocket response",
+                                )
+                                .await
+                                {
                                     break;
                                 }
                                 if let (Some(from_block), Some(bridge), Some(sub)) = (
@@ -158,16 +209,17 @@ pub async fn ws_handler_with_replay(
                                     replay_bridge.as_ref(),
                                     subscription.as_ref(),
                                 ) {
-                                    for ws_event in bridge.events_since_block(from_block) {
+                                    for ws_event in bridge.events_since_block_capped(from_block, MAX_WS_REPLAY_EVENTS) {
                                         if sub.is_subscribed(ws_event.event_type()) {
                                             let notification = WsNotification::from_event(&ws_event);
-                                            if let Err(e) = tx
-                                                .send(Message::Text(notification.to_json().into()))
-                                                .await
+                                            if !send_ws_with_timeout(
+                                                &mut tx,
+                                                Message::Text(notification.to_json().into()),
+                                                write_timeout,
+                                                "replayed WebSocket notification",
+                                            )
+                                            .await
                                             {
-                                                warn!(
-                                                    "Failed to send replayed WebSocket notification: {e}"
-                                                );
                                                 break 'session;
                                             }
                                         }
@@ -176,8 +228,14 @@ pub async fn ws_handler_with_replay(
                             }
                             Err(e) => {
                                 let response = WsResponse::error(None, -32700, &format!("Parse error: {e}"));
-                                if let Err(e) = tx.send(Message::Text(response.to_json().into())).await {
-                                    warn!("Failed to send WebSocket error: {e}");
+                                if !send_ws_with_timeout(
+                                    &mut tx,
+                                    Message::Text(response.to_json().into()),
+                                    write_timeout,
+                                    "WebSocket error",
+                                )
+                                .await
+                                {
                                     break;
                                 }
                             }
@@ -189,8 +247,14 @@ pub async fn ws_handler_with_replay(
                     }
                     Some(Ok(Message::Ping(payload))) => {
                         last_activity = tokio::time::Instant::now();
-                        if let Err(e) = tx.send(Message::Pong(payload)).await {
-                            warn!("Failed to send pong: {e}");
+                        if !send_ws_with_timeout(
+                            &mut tx,
+                            Message::Pong(payload),
+                            write_timeout,
+                            "WebSocket pong",
+                        )
+                        .await
+                        {
                             break;
                         }
                     }
@@ -213,8 +277,14 @@ pub async fn ws_handler_with_replay(
                         if let Some(subscription) = &subscription
                             && subscription.is_subscribed(ws_event.event_type()) {
                                 let notification = WsNotification::from_event(&ws_event);
-                                if let Err(e) = tx.send(Message::Text(notification.to_json().into())).await {
-                                    warn!("Failed to send event notification: {e}");
+                                if !send_ws_with_timeout(
+                                    &mut tx,
+                                    Message::Text(notification.to_json().into()),
+                                    write_timeout,
+                                    "event notification",
+                                )
+                                .await
+                                {
                                     break;
                                 }
                             }
@@ -644,5 +714,108 @@ mod tests {
                 .expect("subscription remains active")
                 .is_subscribed(WsEventType::BlockAdded)
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn slow_consumer_disconnects_on_ws_write_timeout() {
+        use axum::Router;
+        use axum::extract::WebSocketUpgrade;
+        use axum::routing::get;
+        use neo_primitives::UInt160;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, TcpStream};
+
+        let (tx, _) = broadcast::channel::<WsEvent>(512);
+        let mgr = Arc::new(SubscriptionManager::new());
+        let done = Arc::new(AtomicBool::new(false));
+        let done_notify = Arc::new(tokio::sync::Notify::new());
+
+        let tx_route = tx.clone();
+        let mgr_route = Arc::clone(&mgr);
+        let done_route = Arc::clone(&done);
+        let notify_route = Arc::clone(&done_notify);
+        let app = Router::new().route(
+            "/ws",
+            get(move |ws: WebSocketUpgrade| {
+                let rx = tx_route.subscribe();
+                let mgr = Arc::clone(&mgr_route);
+                let done = Arc::clone(&done_route);
+                let notify = Arc::clone(&notify_route);
+                async move {
+                    ws.on_upgrade(move |socket| async move {
+                        ws_handler_with_replay_timeout(
+                            socket,
+                            rx,
+                            mgr,
+                            None,
+                            Duration::from_millis(80),
+                        )
+                        .await;
+                        done.store(true, Ordering::Release);
+                        notify.notify_waiters();
+                    })
+                }
+            }),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        let server = tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await {
+                let svc = hyper_util::service::TowerToHyperService::new(app);
+                let io = hyper_util::rt::TokioIo::new(stream);
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(io, svc)
+                    .with_upgrades()
+                    .await;
+            }
+        });
+
+        let mut client = TcpStream::connect(addr).await.expect("connect");
+        let _ = socket2::SockRef::from(&client).set_recv_buffer_size(4096);
+        client
+            .write_all(
+                b"GET /ws HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\n\
+                  Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+                  Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+            )
+            .await
+            .expect("upgrade");
+        let mut head = [0u8; 256];
+        let n = client.read(&mut head).await.expect("read 101");
+        assert!(String::from_utf8_lossy(&head[..n]).starts_with("HTTP/1.1 101 "));
+
+        // Send a masked subscribe text frame for notifications, then STOP reading.
+        let body = br#"{"jsonrpc":"2.0","id":1,"method":"subscribe","params":["notification"]}"#;
+        let mask = [0x11u8, 0x22, 0x33, 0x44];
+        let mut frame = Vec::with_capacity(6 + body.len());
+        frame.push(0x81);
+        frame.push(0x80 | body.len() as u8);
+        frame.extend_from_slice(&mask);
+        for (i, b) in body.iter().enumerate() {
+            frame.push(b ^ mask[i % 4]);
+        }
+        client.write_all(&frame).await.expect("send subscribe");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let big_payload = serde_json::Value::String("x".repeat(32 * 1024));
+        let contract = UInt160::zero();
+        for _ in 0..512 {
+            if done.load(Ordering::Acquire) {
+                break;
+            }
+            let _ = tx.send(WsEvent::notification(&contract, "Spam", big_payload.clone()));
+            tokio::task::yield_now().await;
+        }
+
+        tokio::time::timeout(Duration::from_secs(5), done_notify.notified())
+            .await
+            .expect("slow WS consumer must be disconnected on write timeout");
+        assert!(done.load(Ordering::Acquire));
+
+        drop(client);
+        server.abort();
     }
 }

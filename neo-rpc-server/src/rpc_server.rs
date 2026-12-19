@@ -40,7 +40,8 @@ use super::rpc_server_privacy::EncryptedTransactionSubmitter;
 use super::rpc_server_settings::RpcServerConfig;
 use super::session::Session;
 use crate::rpc_transport::{
-    PlainConnection, RpcConnection, TlsConnection, bind_listener, log_join_error, spawn_accept_loop,
+    DEFAULT_MAX_WS_CONNECTIONS, DEFAULT_MAX_WS_CONNECTIONS_PER_IP, PlainConnection, RpcConnection,
+    TlsConnection, WsConnectionLimiter, bind_listener, log_join_error, spawn_accept_loop,
 };
 use axum::Router;
 use tower_http::compression::CompressionLayer;
@@ -120,11 +121,13 @@ where
                 },
             };
             let remote_addr = connection.remote_addr();
+            let permit_handle = connection.permit_handle();
             let gate = Arc::clone(&gate);
             let routes = routes.clone();
             let mut closed = closed.clone();
             open.spawn(async move {
-                let service = service_fn(move |request: hyper::Request<Incoming>| {
+                let service = service_fn(move |mut request: hyper::Request<Incoming>| {
+                    request.extensions_mut().insert(permit_handle.clone());
                     Arc::clone(&gate).serve_scoped(remote_addr, request, routes.clone())
                 });
                 // Slow-loris bound: the request head must arrive within the
@@ -394,7 +397,16 @@ impl RpcServer {
         if let (Some(bridge), Some(subscription_mgr)) = (&self.ws_bridge, &self.ws_subscription_mgr)
         {
             info!("WebSocket subscriptions enabled at /ws");
-            let ws_route = build_ws_route(Arc::clone(bridge), Arc::clone(subscription_mgr), auth);
+            let ws_limiter = WsConnectionLimiter::new(
+                DEFAULT_MAX_WS_CONNECTIONS,
+                DEFAULT_MAX_WS_CONNECTIONS_PER_IP,
+            );
+            let ws_route = build_ws_route(
+                Arc::clone(bridge),
+                Arc::clone(subscription_mgr),
+                auth,
+                ws_limiter,
+            );
             base_routes.merge(ws_route)
         } else {
             base_routes

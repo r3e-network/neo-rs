@@ -132,7 +132,7 @@ impl LocalNodeActor {
                 if allowed {
                     let registered =
                         self.peer
-                            .register_connection(peer.clone(), &snapshot, is_trusted);
+                            .register_connection(peer.clone(), &snapshot, is_trusted, inbound);
                     if !registered {
                         debug!(
                             target: "neo",
@@ -145,8 +145,12 @@ impl LocalNodeActor {
                         let _ = reply.send(false);
                         return Ok(());
                     }
-                    self.state
-                        .register_remote_node(peer, snapshot.clone(), version.clone());
+                    self.state.register_remote_node_with_direction(
+                        peer,
+                        snapshot.clone(),
+                        version.clone(),
+                        inbound,
+                    );
                     self.state.add_peer(
                         snapshot.remote_address,
                         Some(snapshot.listen_tcp_port),

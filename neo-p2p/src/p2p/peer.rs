@@ -43,6 +43,8 @@ pub struct ConnectedPeer {
     pub remote_endpoint: SocketAddr,
     /// Whether the peer bypasses connection limits (seed/trusted).
     pub is_trusted: bool,
+    /// Whether the connection was initiated by the remote peer.
+    pub is_inbound: bool,
     /// When the connection was established.
     pub established_at: Instant,
 }
@@ -53,6 +55,7 @@ pub struct PeerState {
     listener_tcp_port: u16,
     connected_peers: HashMap<PeerId, ConnectedPeer>,
     connected_addresses: HashMap<IpAddr, usize>,
+    inbound_peers_count: usize,
     unconnected_peers: HashSet<SocketAddr>,
     connecting_peers: HashSet<SocketAddr>,
     trusted_ip_addresses: HashSet<IpAddr>,
@@ -86,6 +89,7 @@ impl PeerState {
             listener_tcp_port: initial_port,
             connected_peers: HashMap::new(),
             connected_addresses: HashMap::new(),
+            inbound_peers_count: 0,
             unconnected_peers: HashSet::new(),
             connecting_peers: HashSet::new(),
             trusted_ip_addresses: HashSet::new(),
@@ -182,7 +186,10 @@ impl PeerState {
             return false;
         }
 
-        if !is_trusted && self.connected_peers.len() >= self.config.max_connections {
+        if !is_trusted
+            && self.config.max_connections > 0
+            && self.connected_peers.len() >= self.config.max_connections
+        {
             return false;
         }
 
@@ -191,7 +198,10 @@ impl PeerState {
             .get(&endpoint.ip())
             .copied()
             .unwrap_or_default();
-        if !is_trusted && count >= self.config.max_connections_per_address {
+        if !is_trusted
+            && self.config.max_connections_per_address > 0
+            && count >= self.config.max_connections_per_address
+        {
             return false;
         }
 
@@ -241,6 +251,7 @@ impl PeerState {
         peer: PeerRef,
         snapshot: &RemoteNodeSnapshot,
         is_trusted: bool,
+        inbound: bool,
     ) -> bool {
         let remote_endpoint = normalize_endpoint(snapshot.remote_address);
 
@@ -256,10 +267,39 @@ impl PeerState {
 
         self.connecting_peers.remove(&remote_endpoint);
 
-        if !is_trusted && self.connected_peers.len() >= self.config.max_connections {
+        if !is_trusted && self.config.max_connections > 0 {
+            if self.connected_peers.len() >= self.config.max_connections {
+                warn!(
+                    target: "neo", endpoint = %remote_endpoint,
+                    "connection limit reached while registering peer"
+                );
+                return false;
+            }
+            if inbound && self.inbound_peers_count >= self.config.max_inbound_connections() {
+                warn!(
+                    target: "neo",
+                    endpoint = %remote_endpoint,
+                    inbound = self.inbound_peers_count,
+                    max_inbound = self.config.max_inbound_connections(),
+                    "inbound connection limit reached; reserving slots for outbound peers"
+                );
+                return false;
+            }
+        }
+
+        let ip_count = self
+            .connected_addresses
+            .get(&remote_endpoint.ip())
+            .copied()
+            .unwrap_or_default();
+        if !is_trusted
+            && self.config.max_connections_per_address > 0
+            && ip_count >= self.config.max_connections_per_address
+        {
             warn!(
-                target: "neo", endpoint = %remote_endpoint,
-                "connection limit reached while registering peer"
+                target: "neo",
+                endpoint = %remote_endpoint,
+                "connection limit per address reached while registering peer"
             );
             return false;
         }
@@ -319,9 +359,13 @@ impl PeerState {
                 endpoint: advertised_endpoint,
                 remote_endpoint,
                 is_trusted,
+                is_inbound: inbound,
                 established_at: Instant::now(),
             },
         );
+        if inbound {
+            self.inbound_peers_count += 1;
+        }
         true
     }
 
@@ -329,6 +373,9 @@ impl PeerState {
     /// endpoints if it was tracked.
     pub fn unregister_connection(&mut self, peer_id: PeerId) -> Option<(SocketAddr, SocketAddr)> {
         if let Some(peer) = self.connected_peers.remove(&peer_id) {
+            if peer.is_inbound {
+                self.inbound_peers_count = self.inbound_peers_count.saturating_sub(1);
+            }
             let ip = peer.remote_endpoint.ip();
             if let Some(count) = self.connected_addresses.get_mut(&ip) {
                 if *count > 1 {
@@ -340,6 +387,11 @@ impl PeerState {
             return Some((peer.endpoint, peer.remote_endpoint));
         }
         None
+    }
+
+    /// Number of active inbound connections.
+    pub fn inbound_count(&self) -> usize {
+        self.inbound_peers_count
     }
 
     /// Number of active connections.
@@ -720,5 +772,93 @@ mod upnp_tests {
         no_listener.listener_tcp_port = 0;
         no_listener.local_addresses = ["127.0.0.1".parse().unwrap()].into_iter().collect();
         assert_eq!(no_listener.claim_upnp_setup(), None);
+    }
+
+    #[test]
+    fn register_connection_enforces_per_address_cap_for_inbound_multi_port() {
+        let mut peer_state = PeerState::new(10333);
+        peer_state.config.max_connections = 10;
+        peer_state.config.min_desired_connections = 2;
+        peer_state.config.max_connections_per_address = 1;
+        peer_state.config.max_connections_per_subnet = 10;
+
+        let make_peer = |id: u64, addr: &str, listen_port: u16| {
+            let (tx, _rx) = tokio::sync::mpsc::channel(1);
+            let (rtx, _rrx) = tokio::sync::mpsc::channel(1);
+            let pref = PeerRef::new(PeerId(id), tx, rtx);
+            let remote_address: SocketAddr = addr.parse().unwrap();
+            let snap = RemoteNodeSnapshot {
+                remote_address,
+                remote_port: remote_address.port(),
+                listen_tcp_port: listen_port,
+                last_block_index: 0,
+                version: 0,
+                services: 0,
+                timestamp: 0,
+            };
+            (pref, snap)
+        };
+
+        let (p1, s1) = make_peer(1, "203.0.113.10:40001", 0);
+        let (p2, s2) = make_peer(2, "203.0.113.10:40002", 0);
+        let (p3, s3) = make_peer(3, "203.0.113.10:40003", 0);
+
+        assert!(peer_state.register_connection(p1, &s1, false, true));
+        assert!(
+            !peer_state.register_connection(p2, &s2, false, true),
+            "second inbound connection from same IP on different port must be rejected"
+        );
+        assert!(peer_state.register_connection(p3, &s3, true, true));
+    }
+
+    #[test]
+    fn outbound_connection_succeeds_when_inbound_slots_are_full() {
+        let mut peer_state = PeerState::new(10333);
+        peer_state.config.max_connections = 4;
+        peer_state.config.min_desired_connections = 2;
+        peer_state.config.max_connections_per_address = 3;
+        peer_state.config.max_connections_per_subnet = 10;
+
+        let make_peer = |id: u64, addr: &str| {
+            let (tx, _rx) = tokio::sync::mpsc::channel(1);
+            let (rtx, _rrx) = tokio::sync::mpsc::channel(1);
+            let pref = PeerRef::new(PeerId(id), tx, rtx);
+            let remote_address: SocketAddr = addr.parse().unwrap();
+            let snap = RemoteNodeSnapshot {
+                remote_address,
+                remote_port: remote_address.port(),
+                listen_tcp_port: 10333,
+                last_block_index: 0,
+                version: 0,
+                services: 0,
+                timestamp: 0,
+            };
+            (pref, snap)
+        };
+
+        let (in1, s1) = make_peer(1, "198.51.100.1:10333");
+        let (in2, s2) = make_peer(2, "198.51.100.2:10333");
+        let (in3, s3) = make_peer(3, "198.51.100.3:10333");
+        let (out1, so1) = make_peer(4, "203.0.113.1:10333");
+        let (out2, so2) = make_peer(5, "203.0.113.2:10333");
+
+        assert_eq!(peer_state.config.max_inbound_connections(), 2);
+        assert!(peer_state.register_connection(in1, &s1, false, true));
+        assert!(peer_state.register_connection(in2, &s2, false, true));
+        assert_eq!(peer_state.inbound_count(), 2);
+        assert!(
+            !peer_state.register_connection(in3, &s3, false, true),
+            "3rd inbound must be rejected to preserve outbound reserve"
+        );
+
+        assert!(
+            peer_state.register_connection(out1, &so1, false, false),
+            "reserved outbound slot 1 must succeed"
+        );
+        assert!(
+            peer_state.register_connection(out2, &so2, false, false),
+            "reserved outbound slot 2 must succeed"
+        );
+        assert_eq!(peer_state.connected_count(), 4);
     }
 }

@@ -989,3 +989,106 @@ fn mdbx_ledger_hash_idx_append_handles_backfill_overwrite_and_delete() {
     }
     assert_eq!(store.try_get(&hash_key(12)), None);
 }
+
+#[test]
+fn mdbx_checkpoint_runs_lock_free_alongside_concurrent_writes() {
+    use crate::persistence::providers::mdbx::MdbxStore;
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::thread;
+
+    let src_dir = tempfile::tempdir().expect("src_dir");
+    let ckpt_dir = tempfile::tempdir().expect("ckpt_dir");
+    let ckpt_path = ckpt_dir.path().join("snapshot");
+
+    let mut cfg = test_config(src_dir.path());
+    cfg.static_file.segment_max_bytes = 256;
+    cfg.tiering = TieringPolicy::ColdLedgerOnly {
+        cold_ledger_min_bytes: 32,
+    };
+    let store = Arc::new(MdbxStore::open(&cfg).expect("open src"));
+
+    // Seed initial committed cold Ledger block entries (`[-4, 0x05, 32-byte hash]`).
+    let block_key = |h: u32| {
+        let mut suffix = Vec::with_capacity(33);
+        suffix.push(0x05);
+        suffix.extend_from_slice(&h.to_be_bytes());
+        suffix.resize(33, 0);
+        StorageKey::new(-4, suffix).to_array()
+    };
+    for h in 0u32..8 {
+        let mut snap = store.snapshot();
+        let s = Arc::get_mut(&mut snap).expect("exclusive");
+        s.put(block_key(h), vec![h as u8; 128]).expect("seed cold");
+        s.try_commit().expect("commit seed");
+    }
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let committed_max = Arc::new(AtomicU32::new(7));
+    let writer_store = Arc::clone(&store);
+    let writer_stop = Arc::clone(&stop);
+    let writer_max = Arc::clone(&committed_max);
+
+    let writer = thread::spawn(move || {
+        let mut h = 8u32;
+        while !writer_stop.load(Ordering::Acquire) || h < 20 {
+            let mut snap = writer_store.snapshot();
+            let s = Arc::get_mut(&mut snap).expect("exclusive");
+            s.put(block_key(h), vec![(h & 0xFF) as u8; 128])
+                .expect("write cold");
+            s.try_commit().expect("commit concurrent");
+            writer_max.store(h, Ordering::Release);
+            h += 1;
+            if h >= 200 {
+                break;
+            }
+        }
+    });
+
+    // Wait briefly so writer is actively advancing across segments while checkpoint runs.
+    thread::sleep(std::time::Duration::from_millis(5));
+    store.checkpoint(&ckpt_path).expect("checkpoint succeeds");
+    // Attempt pruning concurrently/after checkpoint; must never break restored snapshot.
+    stop.store(true, Ordering::Release);
+    writer.join().expect("writer finished");
+    assert!(committed_max.load(Ordering::Acquire) >= 19);
+    assert!(
+        ckpt_path.join("static").join("seg_000000.dat").exists(),
+        "checkpoint must copy cold static segment files"
+    );
+
+    // Open restored checkpoint and verify every present block has its exact cold payload.
+    let mut restored_cfg = test_config(&ckpt_path);
+    restored_cfg.static_file.segment_max_bytes = 256;
+    restored_cfg.tiering = TieringPolicy::ColdLedgerOnly {
+        cold_ledger_min_bytes: 32,
+    };
+    let restored = MdbxStore::open(&restored_cfg).expect("open restored checkpoint");
+    let snap = restored.snapshot();
+    let mut highest_seen = 0u32;
+    for h in 0u32..200 {
+        if let Some(val) = snap.try_get(&block_key(h)) {
+            assert_eq!(val, vec![(h & 0xFF) as u8; 128], "corrupt cold value at {h}");
+            assert_eq!(h, highest_seen, "gap in checkpointed blocks at {h}");
+            highest_seen = h + 1;
+        } else {
+            break;
+        }
+    }
+    assert!(highest_seen >= 8, "checkpoint lost seeded blocks");
+
+    // Verify rollback below an active checkpoint pin is rejected.
+    let pin = store.static_files_for_test().pin_committed_head(
+        crate::persistence::providers::static_file::StaticFileHead {
+            segment_id: 1,
+            offset: 0,
+        },
+    );
+    let err = store.static_files_for_test().rollback_uncommitted_tail(
+        crate::persistence::providers::static_file::StaticFileHead {
+            segment_id: 0,
+            offset: 0,
+        },
+    );
+    assert!(err.is_err(), "rollback below active pin must fail");
+    drop(pin);
+}

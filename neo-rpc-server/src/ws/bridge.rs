@@ -70,12 +70,27 @@ impl WsEventBridge {
     /// Returns buffered events recorded at or after `from_block` in emission order.
     #[must_use]
     pub fn events_since_block(&self, from_block: u32) -> Vec<WsEvent> {
-        self.replay
-            .lock()
+        self.events_since_block_capped(from_block, usize::MAX)
+    }
+
+    /// Returns at most `max_events` most recent buffered events recorded at or
+    /// after `from_block`, preserving emission order.
+    #[must_use]
+    pub fn events_since_block_capped(&self, from_block: u32, max_events: usize) -> Vec<WsEvent> {
+        if max_events == 0 {
+            return Vec::new();
+        }
+        let ring = self.replay.lock();
+        let mut matched: Vec<WsEvent> = ring
             .entries
             .iter()
             .filter_map(|(h, ev)| (*h >= Some(from_block)).then_some(ev.clone()))
-            .collect()
+            .collect();
+        if matched.len() > max_events {
+            let drain_count = matched.len() - max_events;
+            matched.drain(0..drain_count);
+        }
+        matched
     }
 
     /// Returns the number of events currently retained in the replay ring buffer.

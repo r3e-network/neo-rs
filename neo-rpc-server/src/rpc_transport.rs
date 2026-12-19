@@ -1,6 +1,8 @@
+use parking_lot::Mutex;
 use socket2::{SockRef, TcpKeepalive};
+use std::collections::HashMap;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -11,6 +13,88 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
 use tracing::{debug, error, warn};
 
+/// Default cap on concurrent upgraded WebSocket sessions (separate from HTTP RPC).
+pub(crate) const DEFAULT_MAX_WS_CONNECTIONS: usize = 128;
+
+/// Default cap on concurrent upgraded WebSocket sessions from a single client IP.
+pub(crate) const DEFAULT_MAX_WS_CONNECTIONS_PER_IP: usize = 8;
+
+/// Cloneable handle to an accepted HTTP connection's admission permit so a
+/// WebSocket upgrade can release the short-request HTTP slot once it acquires
+/// a dedicated WebSocket slot.
+#[derive(Clone)]
+pub(crate) struct ConnectionPermit(Arc<Mutex<Option<OwnedSemaphorePermit>>>);
+
+impl ConnectionPermit {
+    fn new(permit: OwnedSemaphorePermit) -> Self {
+        Self(Arc::new(Mutex::new(Some(permit))))
+    }
+
+    pub(crate) fn release(&self) {
+        drop(self.0.lock().take());
+    }
+}
+
+/// Dedicated concurrency limiter for upgraded WebSocket connections, enforcing
+/// both a global cap and a per-IP cap independent of the HTTP RPC semaphore.
+#[derive(Clone)]
+pub(crate) struct WsConnectionLimiter {
+    global: Arc<Semaphore>,
+    per_ip: Arc<Mutex<HashMap<IpAddr, usize>>>,
+    max_per_ip: usize,
+}
+
+impl WsConnectionLimiter {
+    pub(crate) fn new(max_total: usize, max_per_ip: usize) -> Self {
+        Self {
+            global: Arc::new(Semaphore::new(max_total.max(1))),
+            per_ip: Arc::new(Mutex::new(HashMap::new())),
+            max_per_ip,
+        }
+    }
+
+    pub(crate) fn try_acquire(&self, ip: IpAddr) -> Option<WsConnectionGuard> {
+        let permit = self.global.clone().try_acquire_owned().ok()?;
+        let mut counts = self.per_ip.lock();
+        let entry = counts.entry(ip).or_insert(0);
+        if self.max_per_ip > 0 && *entry >= self.max_per_ip {
+            if *entry == 0 {
+                counts.remove(&ip);
+            }
+            drop(counts);
+            drop(permit);
+            return None;
+        }
+        *entry += 1;
+        drop(counts);
+        Some(WsConnectionGuard {
+            ip,
+            per_ip: Arc::clone(&self.per_ip),
+            _permit: permit,
+        })
+    }
+}
+
+/// RAII guard holding one global and one per-IP WebSocket slot.
+pub(crate) struct WsConnectionGuard {
+    ip: IpAddr,
+    per_ip: Arc<Mutex<HashMap<IpAddr, usize>>>,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl Drop for WsConnectionGuard {
+    fn drop(&mut self) {
+        let mut counts = self.per_ip.lock();
+        if let Some(count) = counts.get_mut(&self.ip) {
+            if *count > 1 {
+                *count -= 1;
+            } else {
+                counts.remove(&self.ip);
+            }
+        }
+    }
+}
+
 /// How long the accept loop waits after an accept error before retrying.
 const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(250);
 
@@ -19,13 +103,17 @@ const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(250);
 pub(crate) trait RpcConnection: AsyncRead + AsyncWrite + Unpin + Send + 'static {
     /// Peer address the request gate binds a request to.
     fn remote_addr(&self) -> SocketAddr;
+
+    /// Returns a handle allowing protocol upgrades (e.g. `/ws`) to release the
+    /// HTTP admission slot once transitioned to a dedicated limiter.
+    fn permit_handle(&self) -> ConnectionPermit;
 }
 
 /// [`RpcConnection`] over a stream of type `S`.
 pub(crate) struct Connection<S> {
     stream: S,
     remote_addr: SocketAddr,
-    _permit: OwnedSemaphorePermit,
+    permit: ConnectionPermit,
 }
 
 impl<S> Connection<S> {
@@ -33,7 +121,7 @@ impl<S> Connection<S> {
         Self {
             stream,
             remote_addr,
-            _permit: permit,
+            permit: ConnectionPermit::new(permit),
         }
     }
 }
@@ -41,6 +129,10 @@ impl<S> Connection<S> {
 impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> RpcConnection for Connection<S> {
     fn remote_addr(&self) -> SocketAddr {
         self.remote_addr
+    }
+
+    fn permit_handle(&self) -> ConnectionPermit {
+        self.permit.clone()
     }
 }
 
@@ -186,5 +278,37 @@ pub(crate) fn log_join_error(error: tokio::task::JoinError) {
                 error!(target: "neo", error = %join_err, "rpc server task failed");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    #[test]
+    fn ws_limiter_enforces_global_and_per_ip_caps_and_permit_releases_http_slot() {
+        let http_sem = Arc::new(Semaphore::new(1));
+        let permit = http_sem.clone().try_acquire_owned().expect("http permit");
+        let handle = ConnectionPermit::new(permit);
+        assert!(http_sem.clone().try_acquire_owned().is_err());
+        handle.release();
+        assert!(http_sem.clone().try_acquire_owned().is_ok());
+
+        let limiter = WsConnectionLimiter::new(3, 2);
+        let ip_a = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1));
+        let ip_b = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2));
+        let ip_c = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 3));
+
+        let g1 = limiter.try_acquire(ip_a).expect("slot 1 for ip_a");
+        let _g2 = limiter.try_acquire(ip_a).expect("slot 2 for ip_a");
+        assert!(limiter.try_acquire(ip_a).is_none(), "per-IP cap reached");
+        let _g3 = limiter.try_acquire(ip_b).expect("slot 3 for ip_b");
+        assert!(limiter.try_acquire(ip_c).is_none(), "global cap reached");
+
+        drop(g1);
+        let _g4 = limiter
+            .try_acquire(ip_a)
+            .expect("slot freed after drop");
     }
 }

@@ -72,6 +72,18 @@ impl ChannelsConfig {
             ..Self::default()
         }
     }
+
+    /// Maximum number of untrusted inbound connections permitted after
+    /// reserving outbound slots so inbound flooding cannot starve outbound
+    /// dialing. Returns `usize::MAX` when `max_connections == 0` (unlimited).
+    #[must_use]
+    pub fn max_inbound_connections(&self) -> usize {
+        if self.max_connections == 0 {
+            return usize::MAX;
+        }
+        let outbound_reserve = self.min_desired_connections.min(self.max_connections / 2);
+        self.max_connections.saturating_sub(outbound_reserve)
+    }
 }
 
 impl Default for ChannelsConfig {

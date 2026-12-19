@@ -899,7 +899,6 @@ impl Store for MdbxStore {
                 target.display()
             )));
         }
-        let _guard = self.write_lock.lock();
 
         fs::create_dir_all(target).map_err(|err| {
             StorageError::io(format!(
@@ -909,16 +908,27 @@ impl Store for MdbxStore {
         })?;
 
         let result: StorageResult<()> = (|| {
-            let committed_head = {
+            // Briefly hold `write_lock` only to anchor a consistent `(txn, committed_head)`
+            // snapshot and pin the static-file segments before releasing `write_lock`.
+            // Both `mdbx_txn_copy2pathname` and `static_files.checkpoint` then run lock-free
+            // alongside concurrent writers.
+            let (txn, committed_head, _pin) = {
+                let _guard = self.write_lock.lock();
                 let txn = self
                     .db
                     .begin_ro_txn()
                     .map_err(|err| Self::map_mdbx_err("checkpoint begin_ro_txn", err))?;
-                read_static_head(&txn)?
+                let committed_head = read_static_head(&txn)?;
+                let pin = self.static_files.pin_committed_head(committed_head);
+                (txn, committed_head, pin)
             };
 
             let mdbx_dest = target.join("mdbx.dat");
-            copy_mdbx_env(self.db.ptr().0, &mdbx_dest)?;
+            copy_mdbx_txn(txn.txn().0, &mdbx_dest)?;
+            // Release the MVCC reader slot as soon as the hot DB copy finishes so
+            // page recycling resumes while cold static segments are still copying.
+            drop(txn);
+
             self.static_files
                 .checkpoint(&target.join("static"), committed_head)?;
             Ok(())
@@ -1064,6 +1074,11 @@ impl MdbxStore {
     #[must_use]
     pub(super) const fn is_read_only(&self) -> bool {
         self.read_only
+    }
+
+    #[cfg(test)]
+    pub(super) fn static_files_for_test(&self) -> &StaticFileStore {
+        &self.static_files
     }
 }
 
@@ -1292,7 +1307,7 @@ fn read_static_head<K: libmdbx::TransactionKind>(
         .ok_or_else(|| StorageError::serialization("corrupt static_head metadata entry in MDBX"))
 }
 
-fn copy_mdbx_env(env: *mut mdbx_sys::MDBX_env, dest_file: &Path) -> StorageResult<()> {
+fn copy_mdbx_txn(txn: *mut mdbx_sys::MDBX_txn, dest_file: &Path) -> StorageResult<()> {
     let flags = mdbx_sys::MDBX_CP_COMPACT as mdbx_sys::MDBX_copy_flags_t;
     #[cfg(windows)]
     let rc: c_int = {
@@ -1304,20 +1319,20 @@ fn copy_mdbx_env(env: *mut mdbx_sys::MDBX_env, dest_file: &Path) -> StorageResul
             ));
         }
         wide.push(0);
-        // SAFETY: `env` is a live `MDBX_env` and `wide` is NUL-terminated UTF-16 valid for the call.
-        unsafe { mdbx_sys::mdbx_env_copyW(env, wide.as_ptr(), flags) }
+        // SAFETY: `txn` is a live read-only `MDBX_txn` and `wide` is NUL-terminated UTF-16 valid for the call.
+        unsafe { mdbx_sys::mdbx_txn_copy2pathnameW(txn, wide.as_ptr(), flags) }
     };
     #[cfg(unix)]
     let rc: c_int = {
         use std::{ffi::CString, os::unix::ffi::OsStrExt};
         let c_path = CString::new(dest_file.as_os_str().as_bytes())
             .map_err(|_| StorageError::invalid_operation("checkpoint path contains NUL byte"))?;
-        // SAFETY: `env` is a live `MDBX_env` and `c_path` is a valid NUL-terminated C string.
-        unsafe { mdbx_sys::mdbx_env_copy(env, c_path.as_ptr(), flags) }
+        // SAFETY: `txn` is a live read-only `MDBX_txn` and `c_path` is a valid NUL-terminated C string.
+        unsafe { mdbx_sys::mdbx_txn_copy2pathname(txn, c_path.as_ptr(), flags) }
     };
     if rc != 0 {
         return Err(StorageError::io(format!(
-            "mdbx_env_copy to {} failed with rc={rc}",
+            "mdbx_txn_copy2pathname to {} failed with rc={rc}",
             dest_file.display()
         )));
     }
