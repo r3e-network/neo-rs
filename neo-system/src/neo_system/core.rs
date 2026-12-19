@@ -58,7 +58,6 @@ enum LedgerHydration {
     CheckpointTip,
 }
 
-use std::any::Any;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -69,14 +68,12 @@ use super::context::{NeoSystemContext, RECENT_REJECTS_CAPACITY};
 use super::event_bus::SystemEventBus;
 use super::helpers::{hydration_error, initialise_plugins, to_core_error};
 use super::mempool::attach_mempool_callbacks;
-use super::registry::ServiceRegistry;
 use super::relay::{RELAY_CACHE_CAPACITY, RelayExtensibleCache};
-use super::system::STATE_STORE_SERVICE;
 
 use crate::blockchain::{Blockchain, BlockchainCommand, BlockchainHandle};
 use crate::events::{PluginEvent, broadcast_plugin_event};
 use crate::mempool::MemoryPool;
-use crate::network::p2p::{
+use neo_p2p::p2p::{
     LocalNode, LocalNodeActor, LocalNodeHandle, TaskManager, TaskManagerHandle, timeouts,
 };
 use crate::services::StateStoreService as StateStore;
@@ -110,11 +107,9 @@ static TEST_SYSTEM_MUTEX: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()))
 ///
 /// To prevent deadlocks, locks must be acquired in the following order:
 ///
-/// 1. `context.service_registry.services_by_name` (RwLock)
-/// 2. `context.service_registry.typed_services` (RwLock)
-/// 3. `context.service_registry.services` (RwLock)
-/// 4. `context.service_added_handlers` (RwLock)
-/// 5. `self_ref` (Mutex)
+/// 1. `context.extensions` (RwLock)
+/// 2. `context.named_extensions` (RwLock)
+/// 3. `self_ref` (Mutex)
 ///
 /// For `NeoSystemContext`:
 /// 1. `system` (RwLock)
@@ -519,7 +514,6 @@ impl NeoSystem {
         let settings_arc = Arc::new(settings.clone());
         let genesis_block = Arc::new(neo_execution::ledger::create_genesis_block(&settings));
 
-        let service_registry = Arc::new(ServiceRegistry::new());
         let wallet_changed_handlers = Arc::new(RwLock::new(Vec::new()));
 
         let state_service_enabled = state_service_settings.is_some();
@@ -608,24 +602,6 @@ impl NeoSystem {
             None
         };
 
-        if let Some(ref state_store_service) = state_store {
-            register_builtin_services(
-                &service_registry,
-                &local_node_state,
-                &ledger,
-                &memory_pool,
-                state_store_service,
-            )?;
-        } else {
-            // Register services without state store
-            register_builtin_services_without_state(
-                &service_registry,
-                &local_node_state,
-                &ledger,
-                &memory_pool,
-            )?;
-        }
-
         let (blockchain, blockchain_ctx, local_node, task_manager, tx_router, core_tasks) =
             spawn_core_tasks(
                 &shutdown_token,
@@ -639,7 +615,8 @@ impl NeoSystem {
             local_node: local_node.clone(),
             task_manager: task_manager.clone(),
             tx_router: tx_router.clone(),
-            service_registry: service_registry.clone(),
+            extensions: RwLock::new(std::collections::HashMap::new()),
+            named_extensions: RwLock::new(std::collections::HashMap::new()),
             wallet_changed_handlers: wallet_changed_handlers.clone(),
             current_wallet: Arc::new(RwLock::new(None)),
             store_provider: store_provider.clone(),
@@ -783,10 +760,7 @@ impl NeoSystem {
 }
 
 mod services;
-use services::{
-    attach_system_to_actors, register_builtin_services,
-    register_builtin_services_without_state, spawn_core_tasks,
-};
+use services::{attach_system_to_actors, spawn_core_tasks};
 
 #[cfg(test)]
 mod tests;

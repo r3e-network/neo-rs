@@ -25,7 +25,7 @@
 
 use crate::events::PluginEvent;
 use crate::neo_system::NeoSystemContext;
-use crate::network::p2p::{
+use neo_p2p::p2p::{
     local_node::RelayInventory,
     payloads::{InventoryType, extensible_payload::ExtensiblePayload, transaction::Transaction},
 };
@@ -85,7 +85,7 @@ impl InventoryCacheKey {
 // here.
 const _: () = assert!(
     neo_execution::ledger::DEFAULT_BLOCK_CACHE_BUDGET_BYTES
-        >= MAX_UNVERIFIED_CACHE_BYTES + 2 * crate::network::p2p::PAYLOAD_MAX_SIZE
+        >= MAX_UNVERIFIED_CACHE_BYTES + 2 * neo_p2p::p2p::PAYLOAD_MAX_SIZE
 );
 
 /// Rust analogue of `Neo.Ledger.Blockchain` running on a typed Tokio loop.

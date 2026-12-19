@@ -11,7 +11,7 @@
 
 use super::{BlockchainCommand, Import, ImportError, ImportResult};
 use crate::NeoSystem;
-use crate::network::p2p::payloads::{
+use neo_p2p::p2p::payloads::{
     block::Block as PayloadBlock, header::Header, transaction::Transaction,
 };
 use neo_execution::LedgerContract;

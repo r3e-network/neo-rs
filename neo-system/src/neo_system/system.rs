@@ -2,10 +2,6 @@
 //!
 //! This module contains the fundamental types for the Neo node system:
 //! - `ReadinessStatus` - Snapshot of node liveness/sync state
-//! - Service name constants
-
-/// Named service keys registered into the NeoSystem service registry.
-pub const STATE_STORE_SERVICE: &str = "StateStore";
 
 /// Snapshot of basic liveness/sync state for readiness checks.
 ///

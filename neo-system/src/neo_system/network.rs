@@ -8,8 +8,8 @@ use std::sync::Arc;
 
 use super::NeoSystem;
 use super::helpers::to_core_error;
-use crate::network::p2p::local_node::RelayInventory;
-use crate::network::p2p::{ChannelsConfig, LocalNode, RemoteNodeSnapshot};
+use neo_p2p::p2p::local_node::RelayInventory;
+use neo_p2p::p2p::{ChannelsConfig, LocalNode, RemoteNodeSnapshot};
 use neo_execution::error::CoreResult;
 
 impl NeoSystem {

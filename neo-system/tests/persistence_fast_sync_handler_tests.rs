@@ -11,15 +11,15 @@ use neo_protocol::protocol_settings::ProtocolSettings;
 use neo_protocol::witness::Witness;
 use neo_storage::persistence::PersistenceDataCache;
 use neo_system::events::handlers::CoreResult;
-use neo_system::i_event_handlers::{CommittedHandler, CommittingHandler};
+use neo_system::events::handlers::{CommittedHandler, CommittingHandler};
 use neo_system::neo_system::{
     NeoSystem, TRANSACTION_EXECUTION_OBSERVATION_RULE_VERSION,
     TRANSACTION_EXECUTION_OBSERVATION_SCHEMA_VERSION, TransactionExecutionExceptionCategory,
     TransactionExecutionObservation, TransactionExecutionStage,
 };
-use neo_system::network::p2p::payloads::block::Block as PayloadBlock;
-use neo_system::network::p2p::payloads::header::Header;
-use neo_system::network::p2p::payloads::transaction::Transaction;
+use neo_p2p::p2p::payloads::block::Block as PayloadBlock;
+use neo_p2p::p2p::payloads::header::Header;
+use neo_p2p::p2p::payloads::transaction::Transaction;
 use neo_vm::{OpCode, VmState};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};

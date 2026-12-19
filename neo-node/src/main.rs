@@ -159,7 +159,7 @@ mod tests {
     use clap::Parser;
     use neo_protocol::ProtocolSettings;
     use neo_system::NeoSystem;
-    use neo_system::i_event_handlers::WalletChangedHandler;
+    use neo_system::events::handlers::WalletChangedHandler;
     use neo_wallets::{Wallet as CoreWallet, WalletProvider};
     use std::any::Any;
     use std::sync::Arc;
@@ -173,11 +173,7 @@ mod tests {
     }
 
     impl WalletChangedHandler for WalletChangeProbe {
-        fn wallet_provider_wallet_changed_handler(
-            &self,
-            _sender: &dyn Any,
-            _wallet: Option<Arc<dyn CoreWallet>>,
-        ) {
+        fn wallet_provider_wallet_changed_handler(&self, _wallet: Option<Arc<dyn CoreWallet>>) {
             self.changes.fetch_add(1, Ordering::SeqCst);
         }
     }

@@ -14,24 +14,27 @@ use neo_protocol::protocol_settings::ProtocolSettings;
 use super::NeoSystemContext;
 use crate::mempool::MemoryPool;
 use crate::neo_system::relay::RelayExtensibleEntry;
-use crate::network::p2p::payloads::{
+use neo_p2p::p2p::payloads::{
     extensible_payload::ExtensiblePayload, header::Header, transaction::Transaction,
 };
 
 const MAX_LEDGER_QUERY_COUNT: usize = 65_536;
 
 impl NeoSystemContext {
-    /// Retrieves the first registered service assignable to `T`.
+    /// Retrieves the registered higher-layer extension service of type `T`.
     pub fn get_service<T>(&self) -> CoreResult<Option<Arc<T>>>
     where
         T: Any + Send + Sync + 'static,
     {
-        self.service_registry.get_service::<T>()
+        let guard = self.extensions.read();
+        Ok(guard
+            .get(&std::any::TypeId::of::<T>())
+            .and_then(|service| Arc::downcast::<T>(Arc::clone(service)).ok()))
     }
 
-    /// Returns `true` if a named service is registered.
+    /// Returns `true` if a named extension service is registered.
     pub fn has_named_service(&self, name: &str) -> bool {
-        self.service_registry.has_named_service(name)
+        self.named_extensions.read().contains_key(name)
     }
 
     /// Returns the current best block index known to the system. This will be wired

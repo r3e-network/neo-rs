@@ -10,9 +10,9 @@ use tracing::debug;
 
 use super::context::NeoSystemContext;
 use crate::blockchain::BlockchainHandle;
-use crate::network::p2p::LocalNodeHandle;
-use crate::network::p2p::local_node::RelayInventory;
-use crate::network::p2p::payloads::transaction::Transaction;
+use neo_p2p::p2p::LocalNodeHandle;
+use neo_p2p::p2p::local_node::RelayInventory;
+use neo_p2p::p2p::payloads::transaction::Transaction;
 
 /// Attaches callbacks to the mempool to surface events and relay transactions.
 pub(crate) fn attach_mempool_callbacks(

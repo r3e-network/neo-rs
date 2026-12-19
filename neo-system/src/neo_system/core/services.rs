@@ -203,47 +203,6 @@ impl NeoSystem {
     }
 }
 
-pub(super) fn register_builtin_services(
-    service_registry: &Arc<ServiceRegistry>,
-    local_node_state: &Arc<LocalNode>,
-    ledger: &Arc<LedgerContext>,
-    memory_pool: &Arc<Mutex<MemoryPool>>,
-    state_store: &Arc<dyn StateStoreService>,
-) -> CoreResult<()> {
-    // Note: Cannot use Arc::clone() here because we need to coerce concrete Arc<T> to Arc<dyn Any>
-    let local_node_any: Arc<dyn Any + Send + Sync> = local_node_state.clone();
-    service_registry.register(local_node_any, Some("LocalNode".to_string()))?;
-
-    let ledger_any: Arc<dyn Any + Send + Sync> = ledger.clone();
-    service_registry.register(ledger_any, Some("Ledger".to_string()))?;
-
-    let mem_pool_any: Arc<dyn Any + Send + Sync> = memory_pool.clone();
-    service_registry.register(mem_pool_any, Some("MemoryPool".to_string()))?;
-
-    // Register state_store as its concrete type via Any
-    // Since state_store is Arc<dyn StateStoreService>, we need to box it
-    let state_store_boxed: Arc<dyn Any + Send + Sync> = Arc::new(state_store.clone());
-    service_registry.register(state_store_boxed, Some(STATE_STORE_SERVICE.to_string()))?;
-    Ok(())
-}
-
-pub(super) fn register_builtin_services_without_state(
-    service_registry: &Arc<ServiceRegistry>,
-    local_node_state: &Arc<LocalNode>,
-    ledger: &Arc<LedgerContext>,
-    memory_pool: &Arc<Mutex<MemoryPool>>,
-) -> CoreResult<()> {
-    let local_node_any: Arc<dyn Any + Send + Sync> = local_node_state.clone();
-    service_registry.register(local_node_any, Some("LocalNode".to_string()))?;
-
-    let ledger_any: Arc<dyn Any + Send + Sync> = ledger.clone();
-    service_registry.register(ledger_any, Some("Ledger".to_string()))?;
-
-    let mem_pool_any: Arc<dyn Any + Send + Sync> = memory_pool.clone();
-    service_registry.register(mem_pool_any, Some("MemoryPool".to_string()))?;
-    Ok(())
-}
-
 pub(super) fn spawn_core_tasks(
     shutdown: &CancellationToken,
     ledger: Arc<LedgerContext>,

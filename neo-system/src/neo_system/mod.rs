@@ -11,7 +11,6 @@
 //!
 //! The codebase has been refactored into focused modules:
 //! - `core` - NeoSystem and NeoSystemContext implementations
-//! - `registry` - `ServiceRegistry` for typed service discovery
 //! - `actors` - Internal actor implementations
 //! - `helpers` - Utility functions and internal types
 //! - `relay` - Relay cache types
@@ -35,7 +34,6 @@ pub(crate) mod mempool;
 pub(crate) mod network;
 pub(crate) mod parallel_execution;
 pub(crate) mod persistence;
-pub mod registry;
 pub(crate) mod relay;
 pub(crate) mod services;
 pub(crate) mod storage;
@@ -65,8 +63,7 @@ pub use persistence::{
     EmptyBlockProfileSnapshot, ExecutionProfileSnapshot, ExecutionStats, FastPathStatsSnapshot,
     PERSISTENCE_STAGE_NESTING, ParallelExecutionSnapshot,
 };
-pub use registry::ServiceRegistry;
-pub use system::{ReadinessSource, ReadinessStatus, STATE_STORE_SERVICE};
+pub use system::{ReadinessSource, ReadinessStatus};
 
 // Re-export ProtocolSettings for convenience
 pub use neo_protocol::protocol_settings::ProtocolSettings;

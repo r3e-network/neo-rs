@@ -14,7 +14,7 @@ use neo_wallets::{Wallet, WalletProvider};
 
 use super::{NeoSystemContext, TransactionExecutionObservation, TransactionExecutionSink};
 use crate::events::{PluginEvent, broadcast_plugin_event};
-use crate::i_event_handlers::{CommittedHandler, CommittingHandler, WalletChangedHandler};
+use crate::events::handlers::{CommittedHandler, CommittingHandler, WalletChangedHandler};
 
 impl NeoSystemContext {
     /// Broadcasts a plugin lifecycle event to all registered listeners.
@@ -93,7 +93,7 @@ impl NeoSystemContext {
         let handler_clone = handler.clone();
         self.wallet_changed_handlers.write().push(handler);
         let current = self.current_wallet.read().clone();
-        handler_clone.wallet_provider_wallet_changed_handler(self, current);
+        handler_clone.wallet_provider_wallet_changed_handler(current);
         Ok(())
     }
 
@@ -105,11 +105,11 @@ impl NeoSystemContext {
 
     /// Updates the active wallet, replays it to registered handlers, and
     /// broadcasts a `WalletChanged` plugin event.
-    pub fn notify_wallet_changed(&self, sender: &dyn Any, wallet: Option<Arc<dyn Wallet>>) {
+    pub fn notify_wallet_changed(&self, _sender: &dyn Any, wallet: Option<Arc<dyn Wallet>>) {
         (*self.current_wallet.write()).clone_from(&wallet);
         let handlers = { self.wallet_changed_handlers.read().clone() };
         for handler in handlers {
-            handler.wallet_provider_wallet_changed_handler(sender, wallet.clone());
+            handler.wallet_provider_wallet_changed_handler(wallet.clone());
         }
         let wallet_name = wallet
             .as_ref()

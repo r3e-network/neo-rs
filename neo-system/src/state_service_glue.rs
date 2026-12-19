@@ -166,11 +166,7 @@ impl CommittedHandler for StateServiceCommitHandlers {
 impl crate::events::handlers::WalletChangedHandler
     for crate::state_service::state_verification::StateServiceVerification
 {
-    fn wallet_provider_wallet_changed_handler(
-        &self,
-        _sender: &dyn std::any::Any,
-        wallet: Option<Arc<dyn neo_wallets::Wallet>>,
-    ) {
+    fn wallet_provider_wallet_changed_handler(&self, wallet: Option<Arc<dyn neo_wallets::Wallet>>) {
         self.on_wallet_changed(wallet);
     }
 }

@@ -27,10 +27,6 @@ pub mod events;
 pub mod exex_wasm;
 /// Transaction memory pool, quarantine, and preverification router.
 pub mod mempool;
-// Phase 1 S1: the P2P actor layer lives in the dedicated `neo-p2p` crate.
-// The re-export freezes every historical `crate::network::*` / `neo_system::network::*`
-// path (TypeId identity preserved: single definition, re-exported).
-pub use neo_p2p as network;
 pub mod oracle_service;
 pub mod services;
 // Phase 1 S3: the state-root service lives in the dedicated `neo-state-service`
@@ -43,14 +39,6 @@ pub mod state_service;
 mod state_service_glue;
 
 pub mod neo_system;
-
-/// Event handler interfaces (consolidated in [`events::handlers`]).
-///
-/// Matches C# `Neo.IEventHandlers`. Kept at the historical module path from
-/// `neo-core` so moved code and consumers keep resolving.
-pub mod i_event_handlers {
-    pub use crate::events::handlers::{CommittedHandler, CommittingHandler, WalletChangedHandler};
-}
 
 // Task 208: state root verification service moved from
 // neo-core::state_service::verification; gated behind `state-verifier` so only
@@ -71,7 +59,7 @@ pub use neo_system::{
     BlockStmTransactionLoop, DagPartition, EmptyBlockProfileSnapshot, ExecutionMode,
     ExecutionProfileSnapshot, ExecutionStats, FastPathStatsSnapshot, MvMemory, NeoSystem,
     NeoSystemBuilder, NeoSystemContext, PERSISTENCE_STAGE_NESTING, ParallelExecutionSnapshot,
-    ReadinessSource, ReadinessStatus, STATE_STORE_SERVICE, ServiceRegistry,
+    ReadinessSource, ReadinessStatus,
     TRANSACTION_EXECUTION_OBSERVATION_RULE_VERSION,
     TRANSACTION_EXECUTION_OBSERVATION_SCHEMA_VERSION, TransactionExecutionExceptionCategory,
     TransactionExecutionObservation, TransactionExecutionSink, TransactionExecutionStage,

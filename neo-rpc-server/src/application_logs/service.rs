@@ -10,7 +10,7 @@ use neo_storage::persistence::{
     PersistenceDataCache, Store, StoreSnapshot, commit_snapshot, with_exclusive_snapshot,
 };
 use neo_system::NeoSystem;
-use neo_system::i_event_handlers::{CommittedHandler, CommittingHandler};
+use neo_system::events::handlers::{CommittedHandler, CommittingHandler};
 use neo_vm::NotifyEventArgs;
 use neo_vm::VmState as VMState;
 use parking_lot::Mutex;

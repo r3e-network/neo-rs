@@ -23,6 +23,7 @@ neo-execution = { workspace = true }
 
 # Layer 4 - Services
 neo-rpc-server = { workspace = true }
+neo-p2p = { workspace = true }
 neo-vm = { workspace = true }
 neo-system = { workspace = true }
 neo-consensus = { workspace = true }

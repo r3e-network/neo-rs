@@ -3,7 +3,7 @@
 //! This module provides types for caching and managing extensible payloads
 //! during network relay operations.
 
-use crate::network::p2p::payloads::extensible_payload::ExtensiblePayload;
+use neo_p2p::p2p::payloads::extensible_payload::ExtensiblePayload;
 use neo_execution::error::CoreResult;
 use neo_primitives::UInt256;
 use neo_primitives::codec::{InventoryHash, RelayCache};

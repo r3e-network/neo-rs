@@ -9,7 +9,7 @@
 use neo_primitives::Hardfork;
 use neo_protocol::ProtocolSettings;
 use neo_protocol::payloads::Block;
-use neo_system::i_event_handlers::CommittedHandler;
+use neo_system::events::handlers::CommittedHandler;
 use parking_lot::Mutex;
 use std::any::Any;
 use std::collections::BTreeMap;

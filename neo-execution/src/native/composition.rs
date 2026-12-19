@@ -259,11 +259,4 @@ mod tests {
         assert_eq!(services.policy_hash, PolicyContract::new().hash());
         assert_ne!(services.policy_hash, UInt160::zero());
     }
-
-    #[test]
-    fn minimal_composition_is_distinguishable_from_production() {
-        let services = crate::minimal_native_services_from_registry(standard_registry());
-        assert_eq!(services.policy_hash, UInt160::zero());
-        assert_ne!(services.policy_hash, default_native_services().policy_hash);
-    }
 }

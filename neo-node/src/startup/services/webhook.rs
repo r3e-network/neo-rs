@@ -24,7 +24,7 @@ use neo_rpc_server::webhook::{
 use neo_rpc_server::{RpcServer, WsEventBridge, stack_item_to_ws_json};
 use neo_storage::persistence::PersistenceDataCache;
 use neo_system::NeoSystem;
-use neo_system::i_event_handlers::{CommittedHandler, CommittingHandler};
+use neo_system::events::handlers::{CommittedHandler, CommittingHandler};
 use parking_lot::Mutex;
 use std::any::Any;
 use std::collections::HashMap;

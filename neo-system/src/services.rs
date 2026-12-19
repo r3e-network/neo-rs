@@ -21,7 +21,7 @@ use std::sync::Arc;
 pub use crate::mempool::services::MempoolService;
 
 // Re-export network services
-pub use crate::network::p2p::services::PeerManagerService;
+pub use neo_p2p::p2p::services::PeerManagerService;
 
 // Phase 1 S3: the state-store port lives with its state-service vocabulary;
 // re-exported here so historical `crate::services::StateStoreService` paths

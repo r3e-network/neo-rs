@@ -76,12 +76,8 @@ impl DbftConsensusController {
     }
 }
 
-impl neo_system::i_event_handlers::WalletChangedHandler for DbftConsensusController {
-    fn wallet_provider_wallet_changed_handler(
-        &self,
-        _sender: &dyn std::any::Any,
-        wallet: Option<Arc<dyn Wallet>>,
-    ) {
+impl neo_system::events::handlers::WalletChangedHandler for DbftConsensusController {
+    fn wallet_provider_wallet_changed_handler(&self, wallet: Option<Arc<dyn Wallet>>) {
         if !self.settings.auto_start {
             return;
         }

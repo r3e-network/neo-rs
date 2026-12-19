@@ -28,7 +28,7 @@ use neo_storage::persistence::{
     SeekDirection, Store, StoreProvider, StoreSnapshot, storage::StorageConfig,
 };
 use neo_storage::{StorageError, StorageItem, StorageKey, StorageResult};
-use neo_system::i_event_handlers::{CommittedHandler, CommittingHandler};
+use neo_system::events::handlers::{CommittedHandler, CommittingHandler};
 use neo_vm::OpCode;
 use neo_wallets::KeyPair;
 use std::fs::File;

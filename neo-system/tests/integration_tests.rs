@@ -16,9 +16,9 @@ use neo_system::neo_system::SystemEventBus;
 // Imports for tests moved to neo-node (Phase 2 refactoring):
 // use neo_protocol::protocol_settings::ProtocolSettings;
 // use neo_vm::VmState as VMState;
-// use neo_system::network::p2p::payloads::{Block, Header, Transaction};
-// use neo_system::network::p2p::local_node::BroadcastEvent;
-// use neo_system::network::p2p::RelayInventory;
+// use neo_p2p::p2p::payloads::{Block, Header, Transaction};
+// use neo_p2p::p2p::local_node::BroadcastEvent;
+// use neo_p2p::p2p::RelayInventory;
 // use neo_execution::native::LedgerContract;
 // use neo_execution::TriggerType;
 // use crate::state_service::StateRoot;

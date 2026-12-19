@@ -441,7 +441,7 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
             .context("failed to register DeferredRelay service")?;
         system
             .register_committed_handler(Arc::clone(&deferred)
-                as Arc<dyn neo_system::i_event_handlers::CommittedHandler + Send + Sync>)
+                as Arc<dyn neo_system::events::handlers::CommittedHandler + Send + Sync>)
             .map_err(|e| anyhow::anyhow!(e.to_string()))
             .context("failed to register DeferredRelay committed handler")?;
         info!(

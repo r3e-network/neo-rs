@@ -849,8 +849,8 @@ impl NeoSystem {
         context: &Arc<NeoSystemContext>,
         transaction: StoreTransaction,
         block: Block,
-        committing: &[Arc<dyn crate::i_event_handlers::CommittingHandler + Send + Sync>],
-        committed: &[Arc<dyn crate::i_event_handlers::CommittedHandler + Send + Sync>],
+        committing: &[Arc<dyn crate::events::handlers::CommittingHandler + Send + Sync>],
+        committed: &[Arc<dyn crate::events::handlers::CommittedHandler + Send + Sync>],
         fast_sync: bool,
         update_runtime_cache: bool,
     ) -> Result<(), String> {

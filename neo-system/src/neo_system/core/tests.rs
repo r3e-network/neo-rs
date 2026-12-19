@@ -1,6 +1,6 @@
 use super::*;
-use crate::i_event_handlers::{CommittingHandler, WalletChangedHandler};
-use crate::network::p2p::ChannelsConfig;
+use crate::events::handlers::{CommittingHandler, WalletChangedHandler};
+use neo_p2p::p2p::ChannelsConfig;
 use neo_execution::contract::Contract;
 use neo_execution::ledger_contract::LedgerContract;
 use neo_primitives::{UInt160, UInt256};
@@ -84,33 +84,6 @@ async fn neo_system_persists_genesis_through_the_supplied_provider() {
     assert_eq!(system.current_block_index(), 0);
 
     system.shutdown().await.expect("shutdown succeeds");
-}
-
-#[derive(Debug)]
-struct DummyService;
-
-#[test]
-fn typed_service_registry_registers_and_fetches_by_type() {
-    let registry = ServiceRegistry::new();
-    let service = Arc::new(DummyService);
-
-    registry
-        .register_typed(service.clone())
-        .expect("typed registration");
-
-    let fetched = registry
-        .get_typed::<DummyService>()
-        .expect("lookup should succeed")
-        .expect("service should be present");
-
-    assert!(Arc::ptr_eq(&service, &fetched));
-
-    // Typed lookup should also surface through the get_service helper.
-    let fetched_via_get = registry
-        .get_service::<DummyService>()
-        .expect("fallback lookup")
-        .expect("service should be present");
-    assert!(Arc::ptr_eq(&service, &fetched_via_get));
 }
 
 #[test]
@@ -224,11 +197,7 @@ impl EventProbe {
 }
 
 impl WalletChangedHandler for EventProbe {
-    fn wallet_provider_wallet_changed_handler(
-        &self,
-        _sender: &dyn Any,
-        _wallet: Option<Arc<dyn Wallet>>,
-    ) {
+    fn wallet_provider_wallet_changed_handler(&self, _wallet: Option<Arc<dyn Wallet>>) {
         let _ = _wallet;
         self.wallet_changes.fetch_add(1, Ordering::Relaxed);
     }

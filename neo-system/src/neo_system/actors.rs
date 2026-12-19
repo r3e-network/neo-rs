@@ -15,7 +15,7 @@ use tracing::warn;
 
 use crate::blockchain::{BlockchainCommand, BlockchainHandle};
 use crate::mempool::TransactionRouter as MempoolTransactionRouter;
-use crate::network::p2p::payloads::transaction::Transaction;
+use neo_p2p::p2p::payloads::transaction::Transaction;
 use neo_protocol::protocol_settings::ProtocolSettings;
 
 const TX_ROUTER_MAILBOX_CAPACITY: usize = 65_536;

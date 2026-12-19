@@ -9,10 +9,10 @@ use super::super::{
 use super::*;
 use crate::NeoSystem;
 use crate::events::handlers::CoreResult;
-use crate::i_event_handlers::CommittingHandler;
-use crate::network::p2p::get_sign_data_vec;
-use crate::network::p2p::payloads::extensible_payload::ExtensiblePayload;
-use crate::network::p2p::payloads::{
+use crate::events::handlers::CommittingHandler;
+use neo_p2p::p2p::get_sign_data_vec;
+use neo_p2p::p2p::payloads::extensible_payload::ExtensiblePayload;
+use neo_p2p::p2p::payloads::{
     InventoryType, block::Block as PayloadBlock, header::Header, transaction::Transaction,
 };
 use crate::state_service::StateServiceSettings;
@@ -339,7 +339,7 @@ async fn mempool_inventory_lists_only_verified_hashes() {
 #[tokio::test(flavor = "multi_thread")]
 async fn reverify_does_not_schedule_idle_when_header_backlog_exists() {
     use crate::blockchain::{BlockchainCommand, Reverify};
-    use crate::network::p2p::payloads::header::Header;
+    use neo_p2p::p2p::payloads::header::Header;
 
     let settings = ProtocolSettings::mainnet();
     let system = NeoSystem::new(settings.clone(), None, None).expect("NeoSystem::new");

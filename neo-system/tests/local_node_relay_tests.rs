@@ -1,10 +1,10 @@
-//! Integration tests for [`LocalNode`](neo_system::network::p2p::LocalNode) inventory and payload relay.
+//! Integration tests for [`LocalNode`](neo_p2p::p2p::LocalNode) inventory and payload relay.
 
 use neo_protocol::protocol_settings::ProtocolSettings;
-use neo_system::network::MessageCommand;
-use neo_system::network::p2p::capabilities::NodeCapability;
-use neo_system::network::p2p::payloads::{VersionPayload, extensible_payload::ExtensiblePayload};
-use neo_system::network::p2p::{
+use neo_p2p::MessageCommand;
+use neo_p2p::p2p::capabilities::NodeCapability;
+use neo_p2p::p2p::payloads::{VersionPayload, extensible_payload::ExtensiblePayload};
+use neo_p2p::p2p::{
     ChannelsConfig, LocalNode, LocalNodeActor, LocalNodeCommand, LocalNodeHandle, PeerCommand,
     PeerRef, RelayInventory, RemoteNodeCommand, RemoteNodeSnapshot, allocate_peer_id,
 };

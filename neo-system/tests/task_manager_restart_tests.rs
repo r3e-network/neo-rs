@@ -1,10 +1,10 @@
-//! Integration tests for [`TaskManager`](neo_system::network::p2p::TaskManager) restart behavior.
+//! Integration tests for [`TaskManager`](neo_p2p::p2p::TaskManager) restart behavior.
 
 use neo_primitives::UInt256;
 use neo_system::neo_system::NeoSystem;
-use neo_system::network::p2p::messages::ProtocolMessage;
-use neo_system::network::p2p::payloads::{InvPayload, InventoryType, VersionPayload};
-use neo_system::network::p2p::{
+use neo_p2p::p2p::messages::ProtocolMessage;
+use neo_p2p::p2p::payloads::{InvPayload, InventoryType, VersionPayload};
+use neo_p2p::p2p::{
     MessageCommand, PeerRef, RemoteNodeCommand, TaskManager, allocate_peer_id,
 };
 use std::sync::{
@@ -164,7 +164,7 @@ async fn register_peer_requests_headers_with_default_count_sentinel() {
         neo_protocol::protocol_settings::ProtocolSettings::default().network,
         77,
         "/peer".to_string(),
-        vec![neo_system::network::p2p::capabilities::NodeCapability::FullNode { start_height: 5 }],
+        vec![neo_p2p::p2p::capabilities::NodeCapability::FullNode { start_height: 5 }],
     );
     task_manager
         .register_peer(peer, version)

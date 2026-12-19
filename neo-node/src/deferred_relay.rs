@@ -21,7 +21,7 @@ use neo_protocol::payloads::Block as ExecutionBlock;
 use neo_protocol::payloads::{Transaction, TransactionAttribute};
 use neo_rpc_server::{RpcHandler, RpcMethodDescriptor, RpcServer, ServerRpcError};
 use neo_system::NeoSystem;
-use neo_system::i_event_handlers::CommittedHandler;
+use neo_system::events::handlers::CommittedHandler;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};

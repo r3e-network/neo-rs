@@ -162,12 +162,8 @@ impl crate::events::handlers::CommittingHandler for OracleService {
     }
 }
 
-impl crate::i_event_handlers::WalletChangedHandler for OracleService {
-    fn wallet_provider_wallet_changed_handler(
-        &self,
-        _sender: &dyn std::any::Any,
-        wallet: Option<Arc<dyn Wallet>>,
-    ) {
+impl crate::events::handlers::WalletChangedHandler for OracleService {
+    fn wallet_provider_wallet_changed_handler(&self, wallet: Option<Arc<dyn Wallet>>) {
         self.inner
             .handle_wallet_changed(wallet.map(|wallet| Arc::new(CoreOracleWallet::new(wallet))));
     }

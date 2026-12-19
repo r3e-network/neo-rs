@@ -9,10 +9,10 @@ use super::super::{
 use super::*;
 use crate::NeoSystem;
 use crate::events::handlers::CoreResult;
-use crate::i_event_handlers::CommittingHandler;
-use crate::network::p2p::get_sign_data_vec;
-use crate::network::p2p::payloads::extensible_payload::ExtensiblePayload;
-use crate::network::p2p::payloads::{
+use crate::events::handlers::CommittingHandler;
+use neo_p2p::p2p::get_sign_data_vec;
+use neo_p2p::p2p::payloads::extensible_payload::ExtensiblePayload;
+use neo_p2p::p2p::payloads::{
     InventoryType, block::Block as PayloadBlock, header::Header, transaction::Transaction,
 };
 use crate::state_service::StateServiceSettings;

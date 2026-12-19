@@ -81,9 +81,5 @@ pub trait CommittingHandler {
 /// Triggered when a new wallet is assigned to the node.
 pub trait WalletChangedHandler {
     /// Called when the node's active wallet changes.
-    fn wallet_provider_wallet_changed_handler(
-        &self,
-        sender: &dyn Any,
-        wallet: Option<Arc<dyn Wallet>>,
-    );
+    fn wallet_provider_wallet_changed_handler(&self, wallet: Option<Arc<dyn Wallet>>);
 }

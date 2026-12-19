@@ -12,7 +12,7 @@ use neo_primitives::panic_message;
 use neo_protocol::payloads::Block;
 use neo_storage::persistence::{PersistenceDataCache, Store};
 use neo_system::NeoSystem;
-use neo_system::i_event_handlers::{CommittedHandler, CommittingHandler};
+use neo_system::events::handlers::{CommittedHandler, CommittingHandler};
 use parking_lot::RwLock;
 use std::any::Any;
 use std::panic::{self, AssertUnwindSafe};

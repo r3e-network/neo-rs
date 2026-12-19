@@ -181,7 +181,7 @@ impl Blockchain {
             });
         }
 
-        let outcome = crate::network::p2p::ports::RelayOutcome {
+        let outcome = neo_p2p::p2p::ports::RelayOutcome {
             inventory_type,
             hash,
             block_index,

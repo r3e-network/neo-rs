@@ -5,7 +5,7 @@
 
 use super::*;
 use crate::NeoSystem;
-use crate::network::p2p::payloads::{block::Block as PayloadBlock, transaction::Transaction};
+use neo_p2p::p2p::payloads::{block::Block as PayloadBlock, transaction::Transaction};
 use neo_execution::ledger::{
     BlockCacheBudget, BlockCacheReservation, MAX_UNVERIFIED_CACHE_BYTES, MAX_UNVERIFIED_CACHE_SIZE,
     MAX_UNVERIFIED_CANDIDATES_PER_HEIGHT, RetainedBlock, execution_block_cache_cost,

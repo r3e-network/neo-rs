@@ -9,7 +9,7 @@ use std::sync::Arc;
 use super::NeoSystem;
 use super::context::{NeoSystemContext, TransactionExecutionSink};
 use crate::events::{PluginEvent, broadcast_plugin_event};
-use crate::i_event_handlers::{CommittedHandler, CommittingHandler, WalletChangedHandler};
+use crate::events::handlers::{CommittedHandler, CommittingHandler, WalletChangedHandler};
 use neo_execution::error::CoreResult;
 
 impl NeoSystem {
@@ -75,13 +75,16 @@ impl NeoSystem {
     where
         T: Any + Send + Sync + 'static,
     {
-        // Note: Cannot use Arc::clone() here because we need to coerce Arc<T> to Arc<dyn Any>
-        let service_any: Arc<dyn Any + Send + Sync> = service.clone();
-
-        // leverage the registry stored on the context for consistency
-        self.context()
-            .service_registry
-            .register(Arc::clone(&service_any), name.clone())?;
+        let service_any: Arc<dyn Any + Send + Sync> = service;
+        let ctx = self.context();
+        ctx.extensions
+            .write()
+            .insert(std::any::TypeId::of::<T>(), Arc::clone(&service_any));
+        if let Some(ref name_ref) = name {
+            ctx.named_extensions
+                .write()
+                .insert(name_ref.clone(), Arc::clone(&service_any));
+        }
 
         self.notify_service_added(service_any, name);
         Ok(())

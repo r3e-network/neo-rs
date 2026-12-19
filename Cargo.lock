@@ -2927,6 +2927,7 @@ dependencies = [
  "neo-consensus",
  "neo-cryptography",
  "neo-execution",
+ "neo-p2p",
  "neo-primitives",
  "neo-protocol",
  "neo-rpc-server",

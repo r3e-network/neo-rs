@@ -6,7 +6,8 @@
 //! logic in `core.rs`.
 
 use parking_lot::{Mutex, RwLock};
-use std::any::Any;
+use std::any::{Any, TypeId};
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
@@ -15,13 +16,12 @@ use tracing::trace;
 
 use super::actors::TransactionRouterHandle;
 use super::event_bus::SystemEventBus;
-use super::registry::ServiceRegistry;
 use super::relay::RelayExtensibleCache;
 use super::system::{ReadinessSource, ReadinessStatus};
 use crate::blockchain::BlockchainHandle;
-use crate::i_event_handlers::{CommittedHandler, CommittingHandler, WalletChangedHandler};
+use crate::events::handlers::{CommittedHandler, CommittingHandler, WalletChangedHandler};
 use crate::mempool::MemoryPool;
-use crate::network::p2p::{
+use neo_p2p::p2p::{
     LocalNode, LocalNodeHandle, P2PContext, TaskManagerHandle,
     payloads::{extensible_payload::ExtensiblePayload, header::Header, transaction::Transaction},
 };
@@ -69,8 +69,10 @@ pub struct NeoSystemContext {
     pub task_manager: TaskManagerHandle,
     /// Handle to the transaction router worker.
     pub tx_router: TransactionRouterHandle,
-    /// Global service registry mirrored from the C# implementation.
-    pub(crate) service_registry: Arc<ServiceRegistry>,
+    /// Optional higher-layer extension services indexed by concrete `TypeId`.
+    pub(crate) extensions: RwLock<HashMap<TypeId, Arc<dyn Any + Send + Sync>>>,
+    /// Optional higher-layer extension services indexed by explicit name.
+    pub(crate) named_extensions: RwLock<HashMap<String, Arc<dyn Any + Send + Sync>>>,
     /// Registered callbacks for wallet changes.
     pub wallet_changed_handlers: Arc<RwLock<Vec<Arc<dyn WalletChangedHandler + Send + Sync>>>>,
     /// Currently active wallet, if any.
@@ -115,7 +117,7 @@ impl fmt::Debug for NeoSystemContext {
             .field("local_node", &self.local_node)
             .field("task_manager", &self.task_manager)
             .field("tx_router", &self.tx_router)
-            .field("services", &"ServiceRegistry")
+            .field("services", &self.extensions.try_read().map(|m| m.len()))
             .field("store_provider", &"StoreProvider")
             .field("store", &"Store")
             .field("ledger_height", &self.ledger.current_height())
@@ -141,17 +143,6 @@ impl ReadinessSource for NeoSystemContext {
 }
 
 impl NeoSystemContext {
-    /// Retrieves a service by name using a typed handle backed by the registry.
-    fn typed_service<T>(&self, name: &str) -> CoreResult<Option<Arc<T>>>
-    where
-        T: Any + Send + Sync + 'static,
-    {
-        if let Some(service) = self.service_registry.get_typed::<T>()? {
-            return Ok(Some(service));
-        }
-        self.service_registry.get_named_service::<T>(name)
-    }
-
     /// Opens a typed read/write cache directly over the store's latest state.
     pub fn store_cache(&self) -> StoreCache {
         let use_hot_key_cache = !self.store.is_in_memory() || self.store_prefetch.enabled;
@@ -206,7 +197,13 @@ impl NeoSystemContext {
     where
         T: Any + Send + Sync + 'static,
     {
-        self.typed_service::<T>(&self.rpc_service_name())
+        if let Some(service) = self.get_service::<T>()? {
+            return Ok(Some(service));
+        }
+        let guard = self.named_extensions.read();
+        Ok(guard
+            .get(&self.rpc_service_name())
+            .and_then(|service| Arc::downcast::<T>(Arc::clone(service)).ok()))
     }
 
     /// Shared access to the ledger context.
@@ -231,22 +228,16 @@ impl NeoSystemContext {
 
     /// Access the shared ledger context service if present.
     pub fn ledger_service(&self) -> CoreResult<Option<Arc<LedgerContext>>> {
-        if let Some(service) = self.typed_service::<LedgerContext>("Ledger")? {
-            return Ok(Some(service));
-        }
         Ok(Some(self.ledger.clone()))
     }
 
     /// Typed ledger view - returns the shared `LedgerContext` when present.
     pub fn ledger_typed(&self) -> CoreResult<Option<Arc<LedgerContext>>> {
-        self.ledger_service()
+        Ok(Some(self.ledger.clone()))
     }
 
     /// Access the shared memory pool service if present.
     pub fn mempool_service(&self) -> CoreResult<Option<Arc<Mutex<MemoryPool>>>> {
-        if let Some(service) = self.typed_service::<Mutex<MemoryPool>>("MemoryPool")? {
-            return Ok(Some(service));
-        }
         Ok(Some(self.memory_pool.clone()))
     }
 
@@ -262,9 +253,6 @@ impl NeoSystemContext {
 
     /// Access the registered local node state service if present.
     pub fn local_node_service(&self) -> CoreResult<Option<Arc<LocalNode>>> {
-        if let Some(service) = self.typed_service::<LocalNode>("LocalNode")? {
-            return Ok(Some(service));
-        }
         Ok(Some(self.local_node_state.clone()))
     }
 
