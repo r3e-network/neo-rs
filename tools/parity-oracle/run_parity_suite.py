@@ -31,6 +31,7 @@ import parity_contracts
 import parity_governance
 import parity_oracle_crypto
 import parity_reentrancy
+import parity_stm
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
@@ -2069,6 +2070,26 @@ def suite_fuzz(
     return fuzz_count
 
 
+class _InjectingWorker:
+    """Wraps a Rust oracle worker to inject request fields and optionally tally/strip metadata flags."""
+
+    def __init__(self, inner: Worker, extra: dict[str, Any], counters: dict[str, int] | None = None) -> None:
+        self._inner = inner
+        self._extra = extra
+        self._counters = counters
+
+    def call(self, payload: dict[str, Any]) -> dict[str, Any]:
+        merged = dict(payload)
+        merged.update(self._extra)
+        resp = self._inner.call(merged)
+        if self._counters is not None and isinstance(resp, dict):
+            resp = dict(resp)
+            for k in ("ir_executed", "jit_executed"):
+                if resp.pop(k, False):
+                    self._counters[k] = self._counters.get(k, 0) + 1
+        return resp
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Neo C# v3.11.3 vs neo-rs differential parity suite")
     parser.add_argument(
@@ -2083,16 +2104,22 @@ def main() -> int:
             "manifest-codec",
             "block-persist",
             "system-blocks",
+            "system-blocks-mdbx",
             "header-tx-attrs",
             "hardfork-matrix",
             "codec",
             "rpc",
+            "rpc-mdbx",
             "state-rpc",
+            "state-rpc-mdbx",
             "mempool",
             "contract-lifecycle",
             "governance",
             "oracle-crypto-stdlib",
             "deep-reentrancy-iterators",
+            "deep-reentrancy-iterators-mdbx",
+            "jit-verify",
+            "stm-conflict-fuzz",
             "fuzz",
         ],
     )
@@ -2189,6 +2216,13 @@ def main() -> int:
             failed = len(failures) - before
             summary["system-blocks"] = (total - failed, failed)
 
+        if args.suite in ("all", "system-blocks-mdbx"):
+            before = len(failures)
+            rs_mdbx = _InjectingWorker(rs, {"storage_backend": "mdbx"})
+            total = parity_extended.suite_system_blocks(_extended_api(), cs, rs_mdbx, hashes, failures)
+            failed = len(failures) - before
+            summary["system-blocks-mdbx"] = (total - failed, failed)
+
         if args.suite in ("all", "header-tx-attrs"):
             before = len(failures)
             total = parity_extended.suite_header_tx_attrs(_extended_api(), cs, rs, hashes, failures)
@@ -2208,11 +2242,25 @@ def main() -> int:
             failed = len(failures) - before
             summary["rpc"] = (total - failed, failed)
 
+        if args.suite in ("all", "rpc-mdbx"):
+            before = len(failures)
+            rs_mdbx = _InjectingWorker(rs, {"storage_backend": "mdbx"})
+            total = parity_rpc.suite_rpc(_extended_api(), cs, rs_mdbx, hashes, failures)
+            failed = len(failures) - before
+            summary["rpc-mdbx"] = (total - failed, failed)
+
         if args.suite in ("all", "state-rpc"):
             before = len(failures)
             total = parity_state.suite_state_rpc(_extended_api(), cs, rs, hashes, failures)
             failed = len(failures) - before
             summary["state-rpc"] = (total - failed, failed)
+
+        if args.suite in ("all", "state-rpc-mdbx"):
+            before = len(failures)
+            rs_mdbx = _InjectingWorker(rs, {"storage_backend": "mdbx"})
+            total = parity_state.suite_state_rpc(_extended_api(), cs, rs_mdbx, hashes, failures)
+            failed = len(failures) - before
+            summary["state-rpc-mdbx"] = (total - failed, failed)
 
         if args.suite in ("all", "mempool"):
             before = len(failures)
@@ -2244,6 +2292,33 @@ def main() -> int:
             failed = len(failures) - before
             summary["deep-reentrancy-iterators"] = (total - failed, failed)
 
+        if args.suite in ("all", "deep-reentrancy-iterators-mdbx"):
+            before = len(failures)
+            rs_mdbx = _InjectingWorker(rs, {"storage_backend": "mdbx"})
+            total = parity_reentrancy.suite_deep_reentrancy_iterators(_extended_api(), cs, rs_mdbx, hashes, failures)
+            failed = len(failures) - before
+            summary["deep-reentrancy-iterators-mdbx"] = (total - failed, failed)
+
+        if args.suite in ("all", "jit-verify"):
+            before = len(failures)
+            jit_counters: dict[str, int] = {"ir_executed": 0, "jit_executed": 0}
+            rs_jit = _InjectingWorker(rs, {"exec_mode": "jit_verify"}, counters=jit_counters)
+            t_op = suite_opcodes(cs, rs_jit, failures)
+            t_hfm = suite_hardfork_matrix(cs, rs_jit, hashes, failures)
+            t_fz = suite_fuzz(cs, rs_jit, hashes, min(args.fuzz_count, 500), args.seed, failures)
+            total = t_op + t_hfm + t_fz
+            failed = len(failures) - before
+            summary["jit-verify"] = (total - failed, failed)
+            _EXTENDED_API_STATE["jit_counters"] = jit_counters
+
+        if args.suite in ("all", "stm-conflict-fuzz"):
+            before = len(failures)
+            t_mem = parity_stm.suite_stm_conflict_fuzz(_extended_api(), cs, rs, hashes, failures, random.Random(args.seed), "memory")
+            t_mdbx = parity_stm.suite_stm_conflict_fuzz(_extended_api(), cs, rs, hashes, failures, random.Random(args.seed), "mdbx")
+            total = t_mem + t_mdbx
+            failed = len(failures) - before
+            summary["stm-conflict-fuzz"] = (total - failed, failed)
+
         if args.suite in ("all", "fuzz"):
             before = len(failures)
             total = suite_fuzz(cs, rs, hashes, args.fuzz_count, args.seed, failures)
@@ -2266,6 +2341,7 @@ def main() -> int:
         "summary": {k: {"passed": v[0], "failed": v[1]} for k, v in summary.items()},
         "coverage_errors": coverage_errors,
         "codec_rust_stricter": _EXTENDED_API_STATE.get("codec_rust_stricter", {}),
+        "jit_counters": _EXTENDED_API_STATE.get("jit_counters", {}),
         "total_failures": len(failures),
         "failures": failures,
     }
@@ -2287,6 +2363,8 @@ def main() -> int:
         print("  COVERAGE GATE    (C# dynamic, HALTed engines) opcodes=196/196  syscalls=43/43  natives=127/127")
     if _EXTENDED_API_STATE.get("codec_rust_stricter"):
         print("  CODEC rust-stricter (C# accepts, neo-rs rejects; never emitted/relayed by C#):", _EXTENDED_API_STATE["codec_rust_stricter"])
+    if _EXTENDED_API_STATE.get("jit_counters"):
+        print("  JIT 4-WAY VERIFY (real executed counts):", _EXTENDED_API_STATE["jit_counters"])
     if failures:
         print(f"\nFirst 5 divergences (full report in {REPORT_PATH}):")
         for item in failures[:5]:

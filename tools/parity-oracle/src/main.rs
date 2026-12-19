@@ -27,8 +27,10 @@ use neo_protocol::payloads::Block as ExecutionBlock;
 use neo_protocol::payloads::{Block, Header, Signer, Transaction, Witness, WitnessRule};
 use neo_protocol::{Hardfork, ProtocolSettings};
 use neo_storage::persistence::providers::MemoryStore;
+use neo_storage::persistence::providers::mdbx::{MdbxConfig, MdbxStoreProvider, TieringPolicy};
+use neo_storage::persistence::storage::StorageConfig;
 use neo_storage::persistence::{
-    PersistenceDataCache, ReadOnlyStoreGeneric, Store, StoreCache, TrackState,
+    PersistenceDataCache, ReadOnlyStoreGeneric, Store, StoreCache, StoreProvider, TrackState,
 };
 use neo_storage::{SeekDirection, StorageItem, StorageKey};
 use neo_system::state_service::record_schema::namespace_id as state_root_namespace_id;
@@ -495,6 +497,33 @@ fn handle_exec_script(req: &Value) -> Value {
         None
     };
 
+    let exec_mode = req
+        .get("exec_mode")
+        .and_then(Value::as_str)
+        .unwrap_or("auto");
+    let use_noop_diag = exec_mode == "interpreter";
+    let verify_jit = exec_mode == "jit_verify";
+    let diagnostic: Option<Box<dyn neo_execution::diagnostic::Diagnostic>> =
+        if use_noop_diag || verify_jit {
+            struct NoopDiagnostic;
+            impl std::fmt::Debug for NoopDiagnostic {
+                fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("NoopDiagnostic")
+                }
+            }
+            impl neo_execution::diagnostic::Diagnostic for NoopDiagnostic {
+                fn initialized(&mut self, _engine: &mut ApplicationEngine) {}
+                fn disposed(&mut self) {}
+                fn context_loaded(&mut self, _context: &neo_vm::ExecutionContext) {}
+                fn context_unloaded(&mut self, _context: &neo_vm::ExecutionContext) {}
+                fn pre_execute_instruction(&mut self, _instruction: &neo_vm::Instruction) {}
+                fn post_execute_instruction(&mut self, _instruction: &neo_vm::Instruction) {}
+            }
+            Some(Box::new(NoopDiagnostic))
+        } else {
+            None
+        };
+
     let block = build_persisting_block(&settings, genesis.hash(), block_index, timestamp);
     let exec_cache = Arc::new(base_cache.clone_cache_from_arc());
     let mut engine = match ApplicationEngine::new(
@@ -504,15 +533,21 @@ fn handle_exec_script(req: &Value) -> Value {
         Some(block),
         settings,
         gas_limit,
-        None,
+        diagnostic,
         standard_native_services(Arc::new(LedgerWitnessHashResolver)),
     ) {
         Ok(e) => e,
         Err(e) => return json!({ "harness_error": format!("ApplicationEngine::new: {e}") }),
     };
 
+    let ir_snapshot = if verify_jit {
+        engine.fast_gas_snapshot()
+    } else {
+        None
+    };
+
     let load_err = engine
-        .load_script_with_state(script_bytes, -1, 0, |state| {
+        .load_script_with_state(script_bytes.clone(), -1, 0, |state| {
             state.call_flags = CallFlags::ALL;
         })
         .err();
@@ -522,6 +557,87 @@ fn handle_exec_script(req: &Value) -> Value {
     } else {
         engine.execute_allow_fault()
     };
+
+    let mut ir_executed = false;
+    let mut jit_executed = false;
+    if verify_jit
+        && let Some((opcode_femto, gas_budget)) = ir_snapshot
+        && let Ok(parsed_script) = neo_vm::Script::new(script_bytes, false)
+        && let Some(ir) = neo_vm::register_ir::RegisterIrProgram::lower(&parsed_script)
+        && ir.min_locals == 0
+        && ir.min_args == 0
+        && ir.all_opcodes_fast_priced(opcode_femto)
+        && ir.reg_count <= ExecutionEngineLimits::default().max_stack_size as usize
+    {
+        let step_budget = ExecutionEngineLimits::default().max_instructions;
+        let expected_femto = engine.fee_consumed_femto();
+        let expected_stack: Vec<Value> = if vm_state == VmState::HALT {
+            engine.result_stack().iter().map(encode_stack_item).collect()
+        } else {
+            Vec::new()
+        };
+        if let Some((ir_res, ir_femto)) =
+            ir.execute_with_budget_and_gas(&mut [], &mut [], step_budget, opcode_femto, gas_budget)
+        {
+            ir_executed = true;
+            let actual_stack: Vec<Value> = ir_res
+                .stack
+                .iter()
+                .map(|v| match *v {
+                    neo_vm::register_ir::RegVal::Int(n) => {
+                        encode_stack_item(&StackItem::from_int(n))
+                    }
+                    neo_vm::register_ir::RegVal::Bool(b) => {
+                        encode_stack_item(&StackItem::from_bool(b))
+                    }
+                })
+                .collect();
+            if vm_state != VmState::HALT
+                || i128::from(ir_femto) != expected_femto
+                || actual_stack != expected_stack
+            {
+                return json!({
+                    "harness_error": format!(
+                        "RegisterIR divergence vs interpreter: state={vm_state:?} ir_femto={ir_femto} interp_femto={expected_femto} ir_stack={actual_stack:?} interp_stack={expected_stack:?}"
+                    )
+                });
+            }
+        }
+        if let Ok(compiled) = neo_vm::jit::compile_register_ir(&ir) {
+            let mut jit_out = Vec::with_capacity(ir.live_stack.len());
+            if let Some((_steps, jit_femto)) = compiled.execute_into_with_budget_and_gas(
+                &[],
+                &[],
+                step_budget,
+                opcode_femto,
+                gas_budget,
+                &mut jit_out,
+            ) {
+                jit_executed = true;
+                let actual_stack: Vec<Value> = jit_out
+                    .iter()
+                    .map(|v| match *v {
+                        neo_vm::register_ir::RegVal::Int(n) => {
+                            encode_stack_item(&StackItem::from_int(n))
+                        }
+                        neo_vm::register_ir::RegVal::Bool(b) => {
+                            encode_stack_item(&StackItem::from_bool(b))
+                        }
+                    })
+                    .collect();
+                if vm_state != VmState::HALT
+                    || i128::from(jit_femto) != expected_femto
+                    || actual_stack != expected_stack
+                {
+                    return json!({
+                        "harness_error": format!(
+                            "Cranelift JIT divergence vs interpreter: state={vm_state:?} jit_femto={jit_femto} interp_femto={expected_femto} jit_stack={actual_stack:?} interp_stack={expected_stack:?}"
+                        )
+                    });
+                }
+            }
+        }
+    }
 
     let state_str = match vm_state {
         VmState::HALT => "HALT",
@@ -579,7 +695,7 @@ fn handle_exec_script(req: &Value) -> Value {
         })
         .collect();
 
-    json!({
+    let mut resp = json!({
         "vm_state": state_str,
         "fee_consumed": engine.fee_consumed(),
         "gas_left": engine.gas_left(),
@@ -591,7 +707,12 @@ fn handle_exec_script(req: &Value) -> Value {
         "result_stack": stack_json,
         "notifications": notif_json,
         "storage_diff": diff_json,
-    })
+    });
+    if verify_jit {
+        resp["ir_executed"] = json!(ir_executed);
+        resp["jit_executed"] = json!(jit_executed);
+    }
+    resp
 }
 
 fn handle_parse_manifest(req: &Value) -> Value {
@@ -1329,6 +1450,52 @@ fn handle_verify_header(req: &Value) -> Value {
     })
 }
 
+pub(crate) fn open_oracle_system(
+    req: &Value,
+    settings: ProtocolSettings,
+    state_settings: Option<StateServiceSettings>,
+) -> Result<(Arc<NeoSystem>, Option<tempfile::TempDir>), String> {
+    let backend = req
+        .get("storage_backend")
+        .and_then(Value::as_str)
+        .unwrap_or("memory");
+    let (system, tempdir) = match backend {
+        "memory" => (
+            NeoSystem::new_with_state_service(settings, None, None, state_settings)
+                .map_err(|e| format!("NeoSystem::new: {e}"))?,
+            None,
+        ),
+        "mdbx" => {
+            let dir = tempfile::tempdir().map_err(|e| format!("mdbx tempdir: {e}"))?;
+            let db_path = dir.path().join("chain");
+            let db_path_str = db_path.to_string_lossy().into_owned();
+            // Low thresholds force both inline MDBX entries and cold StaticFileStore segments.
+            let cfg = MdbxConfig::from_storage_config(StorageConfig {
+                path: db_path,
+                ..StorageConfig::default()
+            })
+            .with_tiering(TieringPolicy::HybridDefault {
+                inline_threshold_bytes: 32,
+                cold_ledger_min_bytes: 32,
+            });
+            let provider: Arc<dyn StoreProvider> = Arc::new(MdbxStoreProvider::new(cfg));
+            let system = NeoSystem::new_with_state_service(
+                settings,
+                Some(provider),
+                Some(db_path_str),
+                state_settings,
+            )
+            .map_err(|e| format!("NeoSystem::new (mdbx): {e}"))?;
+            (system, Some(dir))
+        }
+        other => return Err(format!("unknown storage_backend: {other}")),
+    };
+    if req.get("block_stm").and_then(Value::as_bool).unwrap_or(false) {
+        system.set_block_stm_execution(true);
+    }
+    Ok((system, tempdir))
+}
+
 fn handle_exec_blocks(req: &Value, rt: &Runtime) -> Value {
     let hardfork = req
         .get("hardfork")
@@ -1349,12 +1516,10 @@ fn handle_exec_blocks(req: &Value, rt: &Runtime) -> Value {
         max_find_result_items: 100,
         exception_policy: UnhandledExceptionPolicy::StopPlugin,
     };
-    let system =
-        match NeoSystem::new_with_state_service(settings.clone(), None, None, Some(state_settings))
-        {
-            Ok(s) => s,
-            Err(e) => return json!({ "harness_error": format!("NeoSystem::new: {e}") }),
-        };
+    let (system, _tempdir) = match open_oracle_system(req, settings.clone(), Some(state_settings)) {
+        Ok(s) => s,
+        Err(e) => return json!({ "harness_error": e }),
+    };
 
     let Some(handlers) = system.state_commit_handlers() else {
         return json!({ "harness_error": "missing StateServiceCommitHandlers" });

@@ -9,17 +9,18 @@ rust-version.workspace = true
 hex.workspace = true
 neo-consensus.workspace = true
 neo-cryptography.workspace = true
-neo-execution.workspace = true
+neo-execution = { workspace = true, features = ["jit"] }
 neo-p2p.workspace = true
 neo-primitives.workspace = true
 neo-protocol.workspace = true
 neo-rpc-server.workspace = true
-neo-storage.workspace = true
+neo-storage = { workspace = true, features = ["mdbx"] }
 neo-system.workspace = true
-neo-vm.workspace = true
+neo-vm = { workspace = true, features = ["jit"] }
 neo-wallets = { workspace = true, features = ["tx-builder"] }
 num-bigint.workspace = true
 serde_json.workspace = true
+tempfile.workspace = true
 tokio.workspace = true
 
 [lints]

@@ -175,6 +175,23 @@ impl ApplicationEngine {
         self.fast_gas_cache = Some((key, leaked));
         Some(leaked)
     }
+
+    /// Returns the static femtoGAS table and remaining femtoGAS budget for
+    /// parity/diagnostic harnesses driving `RegisterIrProgram` or Cranelift JIT directly.
+    #[inline]
+    pub fn fast_gas_snapshot(&mut self) -> Option<(&'static [u64; 256], u64)> {
+        let table = self.fast_opcode_femto_table()?;
+        let remaining = self.fee_amount.saturating_sub(self.fee_consumed).max(0);
+        let budget = u64::try_from(remaining).unwrap_or(u64::MAX);
+        Some((table, budget))
+    }
+
+    /// Returns exact raw femtoGAS consumed so far (`1e-11` GAS units).
+    #[inline]
+    #[must_use]
+    pub const fn fee_consumed_femto(&self) -> i128 {
+        self.fee_consumed
+    }
 }
 
 #[cfg(test)]

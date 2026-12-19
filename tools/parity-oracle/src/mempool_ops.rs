@@ -1,7 +1,7 @@
 //! Mempool behavioral, conflict, eviction, and ordering differential handler.
 
 use crate::rpc_ops::build_blocks_from_req;
-use crate::{DEFAULT_TIMESTAMP_MS, build_settings};
+use crate::{DEFAULT_TIMESTAMP_MS, build_settings, open_oracle_system};
 use neo_system::mempool::{
     AdmissionChainPort, ChainQuery, ChainQueryError, ChainQueryResult, admit_transaction,
 };
@@ -11,7 +11,7 @@ use neo_primitives::codec::{MemoryReader, Serializable};
 use neo_primitives::{UInt160, UInt256, VerifyResult};
 use neo_protocol::payloads::{Block, Header, Transaction, Witness};
 use neo_storage::persistence::{PersistenceDataCache, StoreCache};
-use neo_system::{ExecutionMode, NeoSystem};
+use neo_system::ExecutionMode;
 use neo_vm::OpCode;
 use serde_json::{Value, json};
 use tokio::runtime::Runtime;
@@ -91,9 +91,9 @@ pub(crate) fn handle_mempool_sim(req: &Value, rt: &Runtime) -> Value {
     }
 
     let _guard = rt.enter();
-    let system = match NeoSystem::new(settings.clone(), None, None) {
+    let (system, _tempdir) = match open_oracle_system(req, settings.clone(), None) {
         Ok(s) => s,
-        Err(e) => return json!({ "harness_error": format!("NeoSystem::new: {e}") }),
+        Err(e) => return json!({ "harness_error": e }),
     };
 
     let genesis_hash = system.genesis_block().hash();

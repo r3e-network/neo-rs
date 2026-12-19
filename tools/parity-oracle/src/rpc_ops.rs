@@ -1,7 +1,7 @@
 //! JSON-RPC differential handler calling `neo-rpc-server` production handlers
 //! against an in-memory `NeoSystem` populated identically to C# `RpcOps`.
 
-use crate::{DEFAULT_TIMESTAMP_MS, build_settings};
+use crate::{DEFAULT_TIMESTAMP_MS, build_settings, open_oracle_system};
 use neo_cryptography::MerkleTree;
 use neo_execution::native::NativeHelpers;
 use neo_primitives::UInt256;
@@ -14,7 +14,7 @@ use neo_rpc_server::{
     RpcServerState, RpcServerUtilities, RpcServerWallet,
 };
 use neo_system::state_service::{StateServiceSettings, UnhandledExceptionPolicy};
-use neo_system::{ExecutionMode, NeoSystem};
+use neo_system::ExecutionMode;
 use neo_vm::OpCode;
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -101,12 +101,10 @@ pub(crate) fn handle_rpc_batch(req: &Value, rt: &Runtime) -> Value {
         max_find_result_items: 100,
         exception_policy: UnhandledExceptionPolicy::StopPlugin,
     };
-    let system =
-        match NeoSystem::new_with_state_service(settings.clone(), None, None, Some(state_settings))
-        {
-            Ok(s) => s,
-            Err(e) => return json!({ "harness_error": format!("NeoSystem::new: {e}") }),
-        };
+    let (system, _tempdir) = match open_oracle_system(req, settings.clone(), Some(state_settings)) {
+        Ok(s) => s,
+        Err(e) => return json!({ "harness_error": e }),
+    };
 
     let genesis_hash = system.genesis_block().hash();
     let mut per_block_json = vec![json!({
