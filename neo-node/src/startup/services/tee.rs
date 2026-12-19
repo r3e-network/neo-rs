@@ -284,8 +284,8 @@ pub(crate) fn maybe_enable_tee_wallet(
     }
 
     let wallet_path = resolve_tee_wallet_path(cli, node_config);
-    let wallet = neo_wallets::tee::wallet_adapter::TeeWalletAdapter::from_runtime(
-        Arc::clone(runtime),
+    let wallet = neo_wallets::tee::wallet_adapter::TeeWalletAdapter::from_wallet_provider(
+        &runtime.wallet_provider,
         Arc::new(system.settings().clone()),
         &wallet_path,
     )

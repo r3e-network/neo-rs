@@ -63,18 +63,12 @@
 //! ```
 
 pub mod attestation;
-pub mod config;
 pub mod enclave;
 /// Attestation-bound ephemeral ECDH-P256 epoch key release (`EpochKeyGrant`).
 pub mod epoch_grant;
 pub mod error;
 pub(crate) mod fs_acl;
-pub mod mempool;
 pub mod providers;
-// Phase 3 S6c: node tee_integration runtime + tee_wallet adapter sank here,
-// gated behind the `integration` feature (default on since Phase 9, F14) along
-// with the wallet/protocol/contract edges those modules alone need.
-pub mod runtime;
 #[cfg(feature = "tee-sgx")]
 pub(crate) mod sgx;
 #[cfg(feature = "tee-sgx")]
@@ -85,7 +79,6 @@ pub mod wallet_adapter;
 pub use attestation::{AttestationReport, AttestationService};
 pub use enclave::{EnclaveConfig, TeeEnclave};
 pub use error::{EnclaveInitError, TeeError, TeeResult};
-pub use mempool::{FairOrderingPolicy, TeeMempool};
 pub use providers::{
     AmdSevSnpProvider, ArmCcaProvider, AwsNitroProvider, AzureConfidentialProvider, ChainVerifier,
     CloudPlatform, GcpConfidentialProvider, IntelSgxProvider, IntelTdxProvider, SecurityTier,

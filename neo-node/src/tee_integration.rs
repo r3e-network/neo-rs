@@ -7,10 +7,10 @@
 //! `crate::tee_integration::*` path used by startup/consensus.
 
 use neo_wallets::tee::attestation::AttestationService;
-use neo_wallets::tee::mempool::{ContentCipher, KeyEncapsulation, MempoolCiphertext};
+use crate::tee::mempool::{ContentCipher, KeyEncapsulation, MempoolCiphertext};
 use std::sync::Arc;
 
-pub(crate) use neo_wallets::tee::runtime::{
+pub(crate) use crate::tee::runtime::{
     PrivacyEncryption, TeeRuntime, active_runtime, clear_active_runtime, register_active_runtime,
 };
 

@@ -12,7 +12,7 @@ use neo_primitives::UnhandledExceptionPolicy;
 // (used intra-file by NodeConfig and re-exported via `pub use sections::*`) so
 // the historical `crate::config::PrivacySection` path stays valid.
 use neo_wallets::signing::SignerServiceSection;
-pub(crate) use neo_wallets::tee::config::PrivacySection;
+pub(crate) use crate::tee::config::PrivacySection;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 

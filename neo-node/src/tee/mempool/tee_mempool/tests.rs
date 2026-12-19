@@ -1,5 +1,5 @@
 use super::*;
-use crate::tee::enclave::EnclaveConfig;
+use neo_wallets::tee::enclave::EnclaveConfig;
 use tempfile::tempdir;
 
 fn setup_mempool() -> (tempfile::TempDir, TeeMempool) {
@@ -519,8 +519,8 @@ fn test_tee_sealed_floor_rollback_rejected() {
 
     // Roll the external floor witness back below the sealed-blob
     // counters: the blobs are no longer covered by floor history.
-    let floor_path = crate::tee::enclave::rollback_floor::floor_path(temp.path());
-    crate::tee::enclave::rollback_floor::store(&floor_path, 0).unwrap();
+    let floor_path = neo_wallets::tee::enclave::rollback_floor::floor_path(temp.path());
+    neo_wallets::tee::enclave::rollback_floor::store(&floor_path, 0).unwrap();
 
     // Reset both entries to Encrypted so the decrypt stage runs again
     // against the rolled-back floor (simulates a restart + replay).

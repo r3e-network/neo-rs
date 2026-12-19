@@ -47,7 +47,7 @@ neofs-sync = ["neo-system/neofs-grpc"]
 profiling = []
 profiling-full = ["profiling", "tracing-timing", "tracing-flame"]
 # Enable TEE (Trusted Execution Environment) support
-tee = ["neo-wallets/tee"]
+tee = ["neo-wallets/tee", "dep:aes-gcm"]
 # Enable TEE with SGX hardware
 tee-sgx = ["tee", "neo-wallets/tee-sgx"]
 # Enable HSM (Hardware Security Module) support
@@ -144,6 +144,9 @@ url = { workspace = true }
 num_cpus = { workspace = true }
 mimalloc = { version = "0.1", default-features = false }
 dashmap = { workspace = true }
+
+# Optional AEAD cipher backing the node's TEE encrypted mempool (`tee` feature).
+aes-gcm = { version = "0.10", optional = true }
 
 # Tracing layers of `profiling-full`
 tracing-timing = { workspace = true, optional = true }

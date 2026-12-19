@@ -57,11 +57,10 @@
 //! the enclave boundary. Phase A deliberately covers only the
 //! "encrypted intake -> TEE decrypt -> ordered hash table" link.
 
-use crate::tee::enclave::{
-    KeyDerivationParams, SealedData, TeeEnclave, derive_key_hkdf, rollback_floor,
-    seal_data_with_context, unseal_data,
-};
-use crate::tee::error::{TeeError, TeeResult};
+use neo_wallets::tee::enclave::{KeyDerivationParams, SealedData, TeeEnclave, derive_key_hkdf};
+#[cfg(test)]
+use neo_wallets::tee::enclave::rollback_floor;
+use neo_wallets::tee::error::{TeeError, TeeResult};
 use aes_gcm::{
     Aes256Gcm, Nonce,
     aead::{Aead, KeyInit, Payload},
@@ -293,19 +292,9 @@ impl KeyEncapsulation {
                 // rollback floor is raised to cover it (mirrors
                 // `SealedKey::seal`), so a later rollback of the floor/counter
                 // state fails closed at decapsulation time.
-                let counter = enclave.increment_counter()?;
-                let sealing_key = enclave.sealing_key()?;
                 let aad = sealed_kem_aad(tx_hash);
-                let sealed = seal_data_with_context(
-                    data_key,
-                    &sealing_key,
-                    &aad,
-                    counter,
-                    SEALED_KEM_CONTEXT,
-                )?;
-
-                enclave.raise_rollback_floor(counter)?;
-
+                let sealed =
+                    enclave.seal_with_rollback_floor(data_key, &aad, SEALED_KEM_CONTEXT)?;
                 sealed.to_bytes()
             }
         }
@@ -342,32 +331,19 @@ impl KeyEncapsulation {
                 }
 
                 let sealed = SealedData::from_bytes(material)?;
-                if sealed.context.as_deref() != Some(SEALED_KEM_CONTEXT) {
-                    return Err(TeeError::UnsealingFailed(
-                        "sealed KEM context mismatch".to_string(),
-                    ));
-                }
-                if sealed.aad != sealed_kem_aad(tx_hash) {
-                    return Err(TeeError::UnsealingFailed(
-                        "sealed KEM AAD does not match transaction hash".to_string(),
-                    ));
-                }
-
                 // Rollback-floor acceptance, shared with `SealedKey::unseal`:
-                // the blob counter must be covered by the external floor
-                // witness, and the floor must not be ahead of the live
-                // enclave counter. Any inconsistency fails closed.
-                rollback_floor::enforce_blob_counter(
-                    enclave,
-                    sealed.counter,
+                // context, AAD, and the external floor witness are all verified
+                // inside `TeeEnclave::unseal_with_rollback_floor`. Any
+                // inconsistency fails closed.
+                let expected_aad = sealed_kem_aad(tx_hash);
+                let data_key = enclave.unseal_with_rollback_floor(
+                    &sealed,
+                    SEALED_KEM_CONTEXT,
+                    &expected_aad,
                     "sealed KEM blob",
                     "",
                     "decapsulate",
                 )?;
-
-                let sealing_key = enclave.sealing_key()?;
-                let data_key =
-                    Zeroizing::new(unseal_data(&sealed, &sealing_key, Some(sealed.counter))?);
                 if data_key.len() != DATA_KEY_LEN {
                     return Err(TeeError::UnsealingFailed(
                         "sealed KEM unwrapped a data key of unexpected length".to_string(),

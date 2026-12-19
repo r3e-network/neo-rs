@@ -18,18 +18,20 @@
 //! path. Phase A covers the "encrypted intake -> TEE decrypt -> ordered hash
 //! table" link only.
 
+#[cfg(test)]
 mod batcher;
 mod crypto;
 mod fair_ordering;
 mod tee_mempool;
 
+#[cfg(test)]
 pub use batcher::{ContractBatchScheduler, ExecBatch, SchedulingMetrics};
+#[cfg(test)]
 pub use crypto::{
-    CIPHERTEXT_VERSION, CommitteeEpochKey, ContentCipher, KeyEncapsulation, MODE_COMMITTEE_KEY,
-    MODE_TEE_SEALED_KEY, MempoolCiphertext, TEE_SEALED_EPOCH_ID,
+    CIPHERTEXT_VERSION, MODE_COMMITTEE_KEY, MODE_TEE_SEALED_KEY, TEE_SEALED_EPOCH_ID,
 };
+pub use crypto::{CommitteeEpochKey, ContentCipher, KeyEncapsulation, MempoolCiphertext};
 pub use fair_ordering::FairOrderingPolicy;
-pub use tee_mempool::{
-    ContentEncryptionConfig, ContentState, EncryptionMode, ResolveSummary, TeeMempool,
-    TeeMempoolConfig,
-};
+#[cfg(test)]
+pub use tee_mempool::{ContentState, ResolveSummary};
+pub use tee_mempool::{ContentEncryptionConfig, EncryptionMode, TeeMempool, TeeMempoolConfig};

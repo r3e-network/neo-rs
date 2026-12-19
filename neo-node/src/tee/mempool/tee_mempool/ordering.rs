@@ -139,18 +139,13 @@ impl TeeMempool {
         counter: u64,
         policy_hash: &[u8; 32],
     ) -> TeeResult<(Vec<u8>, Vec<u8>)> {
-        let sealing_key = self.enclave.sealing_key()?;
-        let private_key = derive_secp256r1_key_from_sealing_key(&sealing_key)?;
-        let public_key = Secp256r1Crypto::derive_public_key(&private_key)
-            .map_err(|e| TeeError::Other(format!("Failed to derive proof public key: {e}")))?;
-
         let mut message = Vec::with_capacity(32 + 8 + 32);
         message.extend_from_slice(merkle_root);
         message.extend_from_slice(&counter.to_le_bytes());
         message.extend_from_slice(policy_hash);
 
-        let signature = Secp256r1Crypto::sign_prehash(&Crypto::sha256(&message), &private_key)
-            .map_err(|e| TeeError::Other(format!("Failed to sign proof: {e}")))?;
-        Ok((public_key, signature.to_vec()))
+        let digest = Crypto::sha256(&message);
+        self.enclave
+            .sign_domain_secp256r1(b"neo-tee-ordering-proof-key-v1", &digest)
     }
 }

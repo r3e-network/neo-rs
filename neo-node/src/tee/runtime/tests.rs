@@ -6,7 +6,7 @@ use tempfile::tempdir;
 fn software_backend_never_reports_hardware_attested_even_in_release_config() {
     let temp = tempdir().unwrap();
     let cfg = EnclaveConfig {
-        backend: crate::tee::TeeBackend::Software,
+        backend: neo_wallets::tee::TeeBackend::Software,
         sealed_data_path: temp.path().to_path_buf(),
         debug_mode: false,
         heap_size_mb: 64,
@@ -48,7 +48,7 @@ fn test_tee_runtime_creation() {
             Err(err) => {
                 std::assert_matches!(
                     err,
-                    crate::tee::TeeError::EnclaveInitError { .. },
+                    neo_wallets::tee::TeeError::EnclaveInitError { .. },
                     "unexpected error: {err}"
                 );
             }
@@ -79,7 +79,7 @@ fn test_tee_runtime_startup_self_checks() {
             Err(err) => {
                 std::assert_matches!(
                     err,
-                    crate::tee::TeeError::EnclaveInitError { .. },
+                    neo_wallets::tee::TeeError::EnclaveInitError { .. },
                     "unexpected error: {err}"
                 );
             }
@@ -321,8 +321,8 @@ fn privacy_mode_rejected_entry_fails_closed_out_of_candidates() {
     // Simulate a partial rollback of the floor witness: tx1 burned counter
     // 1 and tx2 counter 2, so a floor of 1 still covers tx1 while tx2 is no
     // longer covered and must fail closed at decapsulation time.
-    let floor = crate::tee::enclave::rollback_floor::floor_path(temp.path());
-    crate::tee::enclave::rollback_floor::store(&floor, 1).expect("floor store");
+    let floor = neo_wallets::tee::enclave::rollback_floor::floor_path(temp.path());
+    neo_wallets::tee::enclave::rollback_floor::store(&floor, 1).expect("floor store");
 
     let summary = runtime.mempool.resolve_pending();
     assert_eq!(summary.resolved, 1);

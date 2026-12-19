@@ -1,8 +1,7 @@
 //! TEE-backed wallet implementation for RPC and local signing.
 
 use crate::external_key::{AccountIndex, ExternalKeyAccount, SigningBackend};
-use crate::tee::runtime::TeeRuntime;
-use crate::tee::{SealedKey, TeeError, TeeWallet as EnclaveWallet};
+use crate::tee::{SealedKey, TeeError, TeeWallet as EnclaveWallet, TeeWalletProvider};
 use crate::{KeyPair, Version, Wallet, WalletAccount, WalletError, WalletResult};
 use neo_protocol::contract_scripts::Contract;
 use neo_primitives::UInt160;
@@ -24,13 +23,13 @@ pub struct TeeWalletAdapter {
 }
 
 impl TeeWalletAdapter {
-    /// Opens or initializes an enclave wallet bound to `runtime` and wraps it as a node wallet.
-    pub fn from_runtime(
-        runtime: Arc<TeeRuntime>,
+    /// Opens or initializes an enclave wallet bound to `wallet_provider` and wraps it as a node wallet.
+    pub fn from_wallet_provider(
+        wallet_provider: &TeeWalletProvider,
         settings: Arc<ProtocolSettings>,
         wallet_path: &Path,
     ) -> WalletResult<Self> {
-        let wallet = Arc::new(open_or_create_wallet(&runtime, wallet_path)?);
+        let wallet = Arc::new(open_or_create_wallet(wallet_provider, wallet_path)?);
 
         if wallet.list_keys().is_empty() {
             wallet
@@ -320,7 +319,10 @@ fn key_account(
     )
 }
 
-fn open_or_create_wallet(runtime: &TeeRuntime, wallet_path: &Path) -> WalletResult<EnclaveWallet> {
+fn open_or_create_wallet(
+    wallet_provider: &TeeWalletProvider,
+    wallet_path: &Path,
+) -> WalletResult<EnclaveWallet> {
     if wallet_path.exists() {
         if wallet_path.is_file() {
             return Err(WalletError::Other(format!(
@@ -328,9 +330,8 @@ fn open_or_create_wallet(runtime: &TeeRuntime, wallet_path: &Path) -> WalletResu
                 wallet_path.display()
             )));
         }
-        if crate::tee::TeeWalletProvider::is_tee_wallet(wallet_path) {
-            return runtime
-                .wallet_provider
+        if TeeWalletProvider::is_tee_wallet(wallet_path) {
+            return wallet_provider
                 .open_wallet(wallet_path)
                 .map_err(map_tee_error);
         }
@@ -351,8 +352,7 @@ fn open_or_create_wallet(runtime: &TeeRuntime, wallet_path: &Path) -> WalletResu
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or("tee-wallet");
-    runtime
-        .wallet_provider
+    wallet_provider
         .create_wallet(name, wallet_path)
         .map_err(map_tee_error)
 }
@@ -390,14 +390,20 @@ mod tests {
     #[test]
     fn tee_wallet_signs_and_builds_witness() {
         let temp = tempdir().expect("temp dir");
-        let runtime = Arc::new(
-            TeeRuntime::new(temp.path().join("tee-runtime"), "batched", 1000).expect("tee runtime"),
-        );
+        let enclave = Arc::new(crate::tee::TeeEnclave::new(crate::tee::EnclaveConfig {
+            backend: crate::tee::TeeBackend::Software,
+            simulation: false,
+            debug_mode: false,
+            sealed_data_path: temp.path().join("tee-runtime"),
+            ..Default::default()
+        }));
+        enclave.initialize().expect("init enclave");
+        let wallet_provider = TeeWalletProvider::new(enclave).expect("wallet provider");
 
         let settings = Arc::new(ProtocolSettings::default());
         let wallet_path = temp.path().join("wallet");
-        let wallet = TeeWalletAdapter::from_runtime(
-            Arc::clone(&runtime),
+        let wallet = TeeWalletAdapter::from_wallet_provider(
+            &wallet_provider,
             Arc::clone(&settings),
             &wallet_path,
         )
@@ -419,8 +425,7 @@ mod tests {
             "the same deterministic key must sign the exact preimage"
         );
 
-        let tee_wallet = runtime
-            .wallet_provider
+        let tee_wallet = wallet_provider
             .open_wallet(&wallet_path)
             .expect("open tee wallet");
         let key = tee_wallet.default_account().expect("default tee key");
@@ -464,13 +469,20 @@ mod tests {
     #[test]
     fn create_account_with_contract_rejects_mismatch_before_modifying_wallet() {
         let temp = tempdir().expect("temp dir");
-        let runtime = Arc::new(
-            TeeRuntime::new(temp.path().join("tee-runtime"), "batched", 1000).expect("tee runtime"),
-        );
+        let enclave = Arc::new(crate::tee::TeeEnclave::new(crate::tee::EnclaveConfig {
+            backend: crate::tee::TeeBackend::Software,
+            simulation: false,
+            debug_mode: false,
+            sealed_data_path: temp.path().join("tee-runtime"),
+            ..Default::default()
+        }));
+        enclave.initialize().expect("init enclave");
+        let wallet_provider = TeeWalletProvider::new(enclave).expect("wallet provider");
         let settings = Arc::new(ProtocolSettings::default());
         let wallet_path = temp.path().join("wallet");
-        let wallet = TeeWalletAdapter::from_runtime(runtime, settings, &wallet_path)
-            .expect("tee wallet adapter");
+        let wallet =
+            TeeWalletAdapter::from_wallet_provider(&wallet_provider, settings, &wallet_path)
+                .expect("tee wallet adapter");
 
         let before = wallet.get_accounts().len();
         let key_pair = KeyPair::generate().expect("key pair");

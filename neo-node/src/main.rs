@@ -99,6 +99,7 @@ mod startup;
 // reads the store through the MDBX provider.
 #[cfg(any(feature = "admin", feature = "full", feature = "mdbx"))]
 mod store_stat;
+mod tee;
 #[cfg(feature = "tee")]
 mod tee_integration;
 #[cfg(test)]

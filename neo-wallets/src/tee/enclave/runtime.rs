@@ -481,6 +481,90 @@ impl TeeEnclave {
         super::rollback_floor::raise_to_cover(self.config.sealed_data_path.as_path(), counter)
     }
 
+    /// Increment the monotonic counter, seal `plaintext` with `aad` and `context`,
+    /// and advance the external rollback floor witness so a subsequent rollback
+    /// fails closed on unseal.
+    pub fn seal_with_rollback_floor(
+        &self,
+        plaintext: &[u8],
+        aad: &[u8],
+        context: &str,
+    ) -> TeeResult<super::SealedData> {
+        let counter = self.increment_counter()?;
+        let sealing_key = self.sealing_key()?;
+        let sealed = super::seal_data_with_context(plaintext, &sealing_key, aad, counter, context)?;
+        self.raise_rollback_floor(counter)?;
+        Ok(sealed)
+    }
+
+    /// Verify `expected_context`, `expected_aad`, and the external rollback floor
+    /// witness before unsealing `sealed` with the enclave sealing key.
+    pub fn unseal_with_rollback_floor(
+        &self,
+        sealed: &super::SealedData,
+        expected_context: &str,
+        expected_aad: &[u8],
+        blob_kind: &str,
+        missing_detail: &str,
+        verb: &str,
+    ) -> TeeResult<zeroize::Zeroizing<Vec<u8>>> {
+        if sealed.context.as_deref() != Some(expected_context) {
+            return Err(TeeError::UnsealingFailed(format!(
+                "{blob_kind} context mismatch"
+            )));
+        }
+        if sealed.aad != expected_aad {
+            return Err(TeeError::UnsealingFailed(format!(
+                "{blob_kind} AAD does not match expected value"
+            )));
+        }
+        super::rollback_floor::enforce_blob_counter(
+            self,
+            sealed.counter,
+            blob_kind,
+            missing_detail,
+            verb,
+        )?;
+        let sealing_key = self.sealing_key()?;
+        Ok(zeroize::Zeroizing::new(super::unseal_data(
+            sealed,
+            &sealing_key,
+            Some(sealed.counter),
+        )?))
+    }
+
+    /// Sign a 32-byte `digest` using a deterministic secp256r1 key derived from
+    /// the enclave sealing key and `domain`, without exposing either key outside
+    /// the enclave wrapper.
+    pub fn sign_domain_secp256r1(
+        &self,
+        domain: &[u8],
+        digest: &[u8; 32],
+    ) -> TeeResult<(Vec<u8>, Vec<u8>)> {
+        use neo_cryptography::{Secp256r1Crypto, Sha256Hasher};
+        let sealing_key = self.sealing_key()?;
+        let mut derived = None;
+        for counter in 0u8..=u8::MAX {
+            let mut hasher = Sha256Hasher::new();
+            hasher.update(domain);
+            hasher.update(sealing_key.as_ref());
+            hasher.update([counter]);
+            let candidate = zeroize::Zeroizing::new(hasher.finalize());
+            if let Ok(public_key) = Secp256r1Crypto::derive_public_key(&candidate) {
+                derived = Some((candidate, public_key));
+                break;
+            }
+        }
+        let (private_key, public_key) = derived.ok_or_else(|| {
+            TeeError::KeyDerivationFailed(
+                "sealing key produced no valid secp256r1 key pair after 256 attempts".to_string(),
+            )
+        })?;
+        let signature = Secp256r1Crypto::sign_prehash(digest, &private_key)
+            .map_err(|e| TeeError::Other(format!("Failed to sign proof: {e}")))?;
+        Ok((public_key, signature.to_vec()))
+    }
+
     /// Increment and return the monotonic counter
     pub fn increment_counter(&self) -> TeeResult<u64> {
         if !self.is_ready() {
