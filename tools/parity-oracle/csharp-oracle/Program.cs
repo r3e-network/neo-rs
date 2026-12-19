@@ -102,6 +102,8 @@ internal static class Program
             "rpc_batch" => RpcOps.HandleRpcBatch(req),
             "state_rpc_batch" => StateOps.HandleStateRpcBatch(req),
             "mempool_sim" => MempoolOps.HandleMempoolSim(req),
+            "oracle_filter" => OracleOps.HandleOracleFilter(req),
+            "oracle_policy" => OracleOps.HandleOraclePolicy(req),
             _ => new JsonObject { ["harness_error"] = $"unknown op: {op}" },
         };
     }

@@ -30,6 +30,7 @@ import parity_mempool
 import parity_contracts
 import parity_governance
 import parity_oracle_crypto
+import parity_oracle_filter
 import parity_reentrancy
 import parity_stm
 
@@ -2116,6 +2117,7 @@ def main() -> int:
             "contract-lifecycle",
             "governance",
             "oracle-crypto-stdlib",
+            "oracle-filter",
             "deep-reentrancy-iterators",
             "deep-reentrancy-iterators-mdbx",
             "jit-verify",
@@ -2285,6 +2287,12 @@ def main() -> int:
             total = parity_oracle_crypto.suite_oracle_crypto_stdlib(_extended_api(), cs, rs, hashes, failures)
             failed = len(failures) - before
             summary["oracle-crypto-stdlib"] = (total - failed, failed)
+
+        if args.suite in ("all", "oracle-filter"):
+            before = len(failures)
+            total = parity_oracle_filter.suite_oracle_filter(_extended_api(), cs, rs, failures)
+            failed = len(failures) - before
+            summary["oracle-filter"] = (total - failed, failed)
 
         if args.suite in ("all", "deep-reentrancy-iterators"):
             before = len(failures)

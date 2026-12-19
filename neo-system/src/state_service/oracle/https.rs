@@ -310,7 +310,8 @@ impl Default for OracleHttpsProtocol {
     }
 }
 
-fn is_allowed_redirect_scheme(
+/// Returns whether redirecting from `current_scheme` to `next_scheme` is allowed.
+pub fn is_allowed_redirect_scheme(
     current_scheme: &str,
     next_scheme: &str,
     allow_private_host: bool,
@@ -321,14 +322,19 @@ fn is_allowed_redirect_scheme(
     current_scheme != "https" && allow_private_host && next_scheme == "http"
 }
 
-fn parse_content_type_charset(content_type: &str) -> Option<String> {
+/// Parses the lowercased `charset` parameter from an HTTP `Content-Type` header.
+///
+/// Intentionally preserves surrounding quotes to match C# `v3.11.3`
+/// `OracleHttpsProtocol.GetEncoding`, which passes `MediaTypeHeaderValue.CharSet`
+/// directly to `Encoding.GetEncoding(...)` (so `charset="UTF-8"` throws and maps
+/// to `OracleResponseCode.Error`).
+pub fn parse_content_type_charset(content_type: &str) -> Option<String> {
     content_type.split(';').skip(1).find_map(|param| {
         let (name, value) = param.split_once('=')?;
         if !name.trim().eq_ignore_ascii_case("charset") {
             return None;
         }
-        let cleaned = value.trim().trim_matches('"').trim();
-        Some(cleaned.to_ascii_lowercase())
+        Some(value.trim().to_ascii_lowercase())
     })
 }
 
@@ -337,18 +343,23 @@ mod tests {
     use super::parse_content_type_charset;
 
     #[test]
-    fn content_type_charset_parses_case_insensitively_and_strips_quotes() {
+    fn content_type_charset_matches_csharp_media_type_header_behavior() {
         assert_eq!(
             parse_content_type_charset("application/json; charset=utf-8").as_deref(),
             Some("utf-8")
         );
         assert_eq!(
-            parse_content_type_charset("application/json; CHARSET=\"UTF-8\"").as_deref(),
+            parse_content_type_charset("application/json; CHARSET=UTF-8").as_deref(),
             Some("utf-8")
+        );
+        // C# MediaTypeHeaderValue.CharSet keeps quotes, causing Encoding.GetEncoding to fail.
+        assert_eq!(
+            parse_content_type_charset("application/json; CHARSET=\"UTF-8\"").as_deref(),
+            Some("\"utf-8\"")
         );
         assert_eq!(
             parse_content_type_charset("text/plain; Charset = \"latin1\"").as_deref(),
-            Some("latin1")
+            Some("\"latin1\"")
         );
         assert_eq!(parse_content_type_charset("application/json"), None);
     }

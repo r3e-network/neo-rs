@@ -25,6 +25,10 @@
     <Compile Include="$(NeoNodeSrc)\plugins\DBFTPlugin\**\*.cs" Exclude="$(NeoNodeSrc)\plugins\DBFTPlugin\obj\**;$(NeoNodeSrc)\plugins\DBFTPlugin\bin\**" LinkBase="DBFTPlugin" />
     <Compile Include="$(NeoNodeSrc)\plugins\PluginHelper\**\*.cs" Exclude="$(NeoNodeSrc)\plugins\PluginHelper\obj\**;$(NeoNodeSrc)\plugins\PluginHelper\bin\**" LinkBase="PluginHelper" />
     <Compile Include="$(NeoNodeSrc)\plugins\RpcServer\**\*.cs" Exclude="$(NeoNodeSrc)\plugins\RpcServer\obj\**;$(NeoNodeSrc)\plugins\RpcServer\bin\**" LinkBase="RpcServer" />
+    <Compile Include="$(NeoNodeSrc)\plugins\OracleService\Helper.cs" LinkBase="OracleService" />
+    <Compile Include="$(NeoNodeSrc)\plugins\OracleService\OracleSettings.cs" LinkBase="OracleService" />
+    <Compile Include="$(NeoNodeSrc)\plugins\OracleService\Protocols\IOracleProtocol.cs" LinkBase="OracleService" />
+    <Compile Include="$(NeoNodeSrc)\plugins\OracleService\Protocols\OracleHttpsProtocol.cs" LinkBase="OracleService" />
   </ItemGroup>
 
 </Project>
