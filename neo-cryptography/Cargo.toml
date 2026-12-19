@@ -32,7 +32,6 @@ num-traits = { workspace = true }
 
 # Elliptic curve cryptography
 p256 = { workspace = true }
-ring = { workspace = true }
 k256 = { workspace = true }
 curve25519-dalek = { workspace = true }
 ed25519-dalek = { workspace = true }
@@ -59,6 +58,10 @@ lru = { workspace = true }
 # Parallel processing
 rayon = { workspace = true, optional = true }
 smallvec = { workspace = true }
+
+# `ring` accelerates SHA-256/512 on native targets; wasm32 uses pure-Rust `sha2`.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+ring = { workspace = true }
 
 # `wasm32-unknown-unknown` has no entropy source of its own; the light-client
 # build receives random bytes from the host page through `register_custom_getrandom!`.

@@ -146,12 +146,24 @@ impl Secp256r1Crypto {
             ));
         }
 
-        let key = ring::signature::UnparsedPublicKey::new(
-            &ring::signature::ECDSA_P256_SHA256_FIXED,
-            uncompressed_public_key,
-        );
-        let result = key.verify(message, signature.as_slice()).is_ok();
-        Ok(result)
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let key = ring::signature::UnparsedPublicKey::new(
+                &ring::signature::ECDSA_P256_SHA256_FIXED,
+                uncompressed_public_key,
+            );
+            let result = key.verify(message, signature.as_slice()).is_ok();
+            Ok(result)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let verifying_key = VerifyingKey::from_sec1_bytes(uncompressed_public_key)
+                .map_err(|e| CryptoError::invalid_key(format!("Invalid public key: {e}")))?;
+            let sig = Signature::try_from(signature.as_slice())
+                .map_err(|e| CryptoError::invalid_signature(format!("Invalid signature: {e}")))?;
+            let digest = crate::Crypto::sha256(message);
+            Ok(verifying_key.verify_prehash(&digest, &sig).is_ok())
+        }
     }
 
     /// Verifies a secp256r1 signature over a 32-byte message prehash.
