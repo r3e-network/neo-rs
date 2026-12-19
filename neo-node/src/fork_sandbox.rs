@@ -33,6 +33,12 @@ use std::sync::mpsc;
 const MAX_FORK_RPC_RESPONSE_BYTES: usize = 1024 * 1024;
 /// Maximum cached `(contract, keyBase64)` entries retained by [`RemoteForkSource`].
 const MAX_FORK_STORAGE_CACHE_ENTRIES: usize = 16_384;
+/// Maximum cached `(contract, prefixBase64)` `findstates` scans retained by [`RemoteForkSource`].
+const MAX_FORK_FIND_CACHE_ENTRIES: usize = 512;
+/// Maximum paginated `findstates` RPC calls performed for a single prefix scan.
+const MAX_FORK_FIND_PAGES: usize = 16;
+/// Maximum total entries returned from a single upstream `findstates` prefix scan.
+const MAX_FORK_FIND_RESULTS: usize = 4_096;
 /// Maximum decoded key size accepted by `anvil_setStorageAt` / `anvil_getStorageAt` (64 KiB).
 const MAX_SANDBOX_KEY_BYTES: usize = 64 * 1024;
 /// Maximum decoded value size accepted by `anvil_setStorageAt` (1 MiB).
@@ -88,6 +94,8 @@ struct RemoteForkState {
     contract_ids: BTreeMap<i32, String>,
     storage_cache: BTreeMap<(String, String), Option<String>>,
     cache_order: VecDeque<(String, String)>,
+    find_cache: BTreeMap<(String, String), Vec<(Vec<u8>, Vec<u8>)>>,
+    find_cache_order: VecDeque<(String, String)>,
 }
 
 impl RemoteForkState {
@@ -106,6 +114,23 @@ impl RemoteForkState {
         }
         self.cache_order.push_back(key.clone());
         self.storage_cache.insert(key, value);
+    }
+
+    fn insert_find_cached(&mut self, key: (String, String), entries: Vec<(Vec<u8>, Vec<u8>)>) {
+        if let Some(existing) = self.find_cache.get_mut(&key) {
+            *existing = entries;
+            return;
+        }
+        while self.find_cache.len() >= MAX_FORK_FIND_CACHE_ENTRIES {
+            if let Some(evicted) = self.find_cache_order.pop_front() {
+                self.find_cache.remove(&evicted);
+            } else {
+                self.find_cache.clear();
+                break;
+            }
+        }
+        self.find_cache_order.push_back(key.clone());
+        self.find_cache.insert(key, entries);
     }
 }
 
@@ -172,6 +197,24 @@ impl RemoteForkSource {
                 });
             })
             .context("failed to spawn fork RPC worker thread")?;
+        // Pre-seed stateful chain-level native contracts (NeoToken, GasToken, PolicyContract,
+        // RoleManagement, OracleContract, Notary, TreasuryContract) because native lookups never
+        // pass through `ContractManagement` prefix-`0x08` lazy hydration.
+        // Keep `ContractManagement` (handled solely for prefix `0x08` in `fetch_missing_raw`),
+        // `LedgerContract` (local sandbox chain height/blocks), and `TemporaryStorage` local-only.
+        let mut contract_ids = BTreeMap::new();
+        for contract in neo_execution::native::composition::standard_registry().contracts() {
+            let id = contract.id();
+            if matches!(
+                id,
+                neo_execution::native::contract_management::ContractManagement::ID
+                    | LedgerContract::ID
+                    | neo_execution::native::temporary_storage::TemporaryStorage::ID
+            ) {
+                continue;
+            }
+            contract_ids.insert(id, contract.hash().to_string());
+        }
         Ok(Self {
             rpc_url,
             pinned_block,
@@ -179,9 +222,11 @@ impl RemoteForkSource {
             worker: Mutex::new(Some(worker)),
             state: Mutex::new(RemoteForkState {
                 pinned_state_root: None,
-                contract_ids: BTreeMap::new(),
+                contract_ids,
                 storage_cache: BTreeMap::new(),
                 cache_order: VecDeque::new(),
+                find_cache: BTreeMap::new(),
+                find_cache_order: VecDeque::new(),
             }),
         })
     }
@@ -291,6 +336,50 @@ impl RemoteForkSource {
     }
 
     fn fetch_contract_state_sync(&self, contract_hash_hex: &str) -> Result<Option<(i32, Vec<u8>)>> {
+        if let Some(root_hash) = self.ensure_pinned_state_root()? {
+            use std::str::FromStr;
+            let requested_hash = UInt160::from_str(contract_hash_hex)
+                .map_err(|e| anyhow::anyhow!("invalid contract hash '{contract_hash_hex}': {e}"))?;
+            let cm_hash =
+                neo_execution::native::contract_management::ContractManagement::contract_hash()
+                    .to_string();
+            let cm_key =
+                neo_execution::native::contract_management::ContractManagement::contract_storage_key(
+                    &requested_hash,
+                );
+            let cm_key_b64 = neo_cryptography::Base64::encode(&cm_key);
+            let payload = self.call_blocking(
+                "getstate",
+                serde_json::json!([root_hash, cm_hash, cm_key_b64]),
+            )?;
+            if payload.get("error").is_some() {
+                return Ok(None);
+            }
+            let Some(val_b64) = payload.get("result").and_then(serde_json::Value::as_str) else {
+                return Ok(None);
+            };
+            let raw_bytes = neo_cryptography::Base64::decode(val_b64).map_err(|e| {
+                anyhow::anyhow!("invalid base64 contract state from pinned getstate: {e}")
+            })?;
+            let contract =
+                neo_execution::native::contract_management::ContractManagement::deserialize_contract_state(
+                    &raw_bytes,
+                )
+                .map_err(|e| anyhow::anyhow!("failed decoding pinned contract state: {e}"))?;
+            if contract.hash != requested_hash {
+                bail!(
+                    "pinned getstate contract hash mismatch: expected {requested_hash}, got {}",
+                    contract.hash
+                );
+            }
+            let encoded = contract
+                .serialize_binary_stack_value(&neo_vm::ExecutionEngineLimits::default())
+                .map_err(|e| anyhow::anyhow!("failed serializing hydrated contract state: {e}"))?;
+            let id = contract.id;
+            self.register_contract_id(id, contract.hash.to_string());
+            return Ok(Some((id, encoded)));
+        }
+
         let payload =
             self.call_blocking("getcontractstate", serde_json::json!([contract_hash_hex]))?;
         if payload.get("error").is_some() {
@@ -306,6 +395,136 @@ impl RemoteForkSource {
         let id = contract.id;
         self.register_contract_id(id, contract.hash.to_string());
         Ok(Some((id, encoded)))
+    }
+
+    fn resolve_root_hash_for_find(&self) -> Result<Option<String>> {
+        if let Some(root) = self.ensure_pinned_state_root()? {
+            return Ok(Some(root));
+        }
+        // Unpinned live fork: query the latest validated/local state root ephemerally
+        // without pinning `storage_cache` or `getstorage` calls to it.
+        let height_payload = match self.call_blocking("getstateheight", serde_json::json!([])) {
+            Ok(p) if p.get("error").is_none() => p,
+            _ => return Ok(None),
+        };
+        let Some(result) = height_payload.get("result") else {
+            return Ok(None);
+        };
+        let height = result
+            .get("validatedrootindex")
+            .and_then(serde_json::Value::as_u64)
+            .or_else(|| {
+                result
+                    .get("localrootindex")
+                    .and_then(serde_json::Value::as_u64)
+            });
+        let Some(height) = height.and_then(|h| u32::try_from(h).ok()) else {
+            return Ok(None);
+        };
+        let root_payload = self.call_blocking("getstateroot", serde_json::json!([height]))?;
+        if root_payload.get("error").is_some() {
+            return Ok(None);
+        }
+        Ok(root_payload
+            .get("result")
+            .and_then(|r| r.get("roothash"))
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string))
+    }
+
+    fn fetch_find_states_sync(
+        &self,
+        contract_hash: &str,
+        prefix: &[u8],
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        if contract_hash.len() > 128 {
+            bail!("contract identifier exceeds 128 bytes");
+        }
+        if prefix.len() > MAX_SANDBOX_KEY_BYTES {
+            bail!("storage prefix exceeds {MAX_SANDBOX_KEY_BYTES} bytes");
+        }
+        let prefix_b64 = neo_cryptography::Base64::encode(prefix);
+        let cache_key = (contract_hash.to_string(), prefix_b64.clone());
+        if self.pinned_block.is_some()
+            && let Some(cached) = self.state.lock().find_cache.get(&cache_key)
+        {
+            return Ok(cached.clone());
+        }
+        let Some(root_hash) = self.resolve_root_hash_for_find()? else {
+            return Ok(Vec::new());
+        };
+        let mut collected = Vec::new();
+        let mut start_b64 = String::new();
+        for _page in 0..MAX_FORK_FIND_PAGES {
+            let payload = self.call_blocking(
+                "findstates",
+                serde_json::json!([root_hash, contract_hash, prefix_b64, start_b64]),
+            )?;
+            if let Some(err) = payload.get("error") {
+                bail!("upstream findstates failed for {contract_hash}: {err}");
+            }
+            let Some(result) = payload.get("result").and_then(serde_json::Value::as_object) else {
+                bail!("upstream findstates missing 'result' object for {contract_hash}");
+            };
+            let truncated = result
+                .get("truncated")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            let mut last_key_b64: Option<String> = None;
+            let mut hit_cap = false;
+            if let Some(entries) = result.get("results").and_then(serde_json::Value::as_array) {
+                for entry in entries {
+                    let Some(obj) = entry.as_object() else {
+                        continue;
+                    };
+                    let (Some(k_b64), Some(v_b64)) = (
+                        obj.get("key").and_then(serde_json::Value::as_str),
+                        obj.get("value").and_then(serde_json::Value::as_str),
+                    ) else {
+                        continue;
+                    };
+                    let Ok(k_bytes) = neo_cryptography::Base64::decode(k_b64) else {
+                        continue;
+                    };
+                    let Ok(v_bytes) = neo_cryptography::Base64::decode(v_b64) else {
+                        continue;
+                    };
+                    last_key_b64 = Some(k_b64.to_string());
+                    collected.push((k_bytes, v_bytes));
+                    if collected.len() >= MAX_FORK_FIND_RESULTS {
+                        tracing::warn!(
+                            target: "neo::dev",
+                            contract = %contract_hash,
+                            limit = MAX_FORK_FIND_RESULTS,
+                            "remote fork findstates hit result safety cap"
+                        );
+                        hit_cap = true;
+                        break;
+                    }
+                }
+            }
+            if hit_cap || !truncated {
+                break;
+            }
+            match last_key_b64 {
+                Some(next) if next != start_b64 => start_b64 = next,
+                _ => {
+                    tracing::warn!(
+                        target: "neo::dev",
+                        contract = %contract_hash,
+                        "remote fork findstates stopped because pagination cursor did not advance"
+                    );
+                    break;
+                }
+            }
+        }
+        if self.pinned_block.is_some() {
+            self.state
+                .lock()
+                .insert_find_cached(cache_key, collected.clone());
+        }
+        Ok(collected)
     }
 
     fn fetch_storage_lazy_sync(&self, contract: &str, key_b64: &str) -> Result<Option<String>> {
@@ -489,6 +708,43 @@ impl RemoteLazyForkStore {
         }
         Some(bytes)
     }
+
+    fn fetch_remote_find_entries(&self, raw_prefix: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
+        if raw_prefix.len() < 4 {
+            return Vec::new();
+        }
+        let Some(remote) = self.remote.read().clone() else {
+            return Vec::new();
+        };
+        let Ok(id_bytes) = <[u8; 4]>::try_from(&raw_prefix[..4]) else {
+            return Vec::new();
+        };
+        let contract_id = i32::from_le_bytes(id_bytes);
+        let Some(contract_hash) = remote.contract_hash_for_id(contract_id) else {
+            return Vec::new();
+        };
+        let suffix_prefix = &raw_prefix[4..];
+        match remote.fetch_find_states_sync(&contract_hash, suffix_prefix) {
+            Ok(pairs) => pairs
+                .into_iter()
+                .map(|(k, v)| {
+                    let mut full_key = Vec::with_capacity(4 + k.len());
+                    full_key.extend_from_slice(&id_bytes);
+                    full_key.extend_from_slice(&k);
+                    (full_key, v)
+                })
+                .collect(),
+            Err(err) => {
+                tracing::warn!(
+                    target: "neo::dev",
+                    contract = %contract_hash,
+                    error = %err,
+                    "remote fork findstates failed"
+                );
+                Vec::new()
+            }
+        }
+    }
 }
 
 impl ReadOnlyStoreGeneric<StorageKey, StorageItem> for RemoteLazyForkStore {
@@ -505,7 +761,38 @@ impl ReadOnlyStoreGeneric<StorageKey, StorageItem> for RemoteLazyForkStore {
         key_prefix: Option<&StorageKey>,
         direction: SeekDirection,
     ) -> Box<dyn Iterator<Item = (StorageKey, StorageItem)> + '_> {
-        self.local.find(key_prefix, direction)
+        let Some(prefix) = key_prefix else {
+            return self.local.find(None, direction);
+        };
+        let raw_prefix = prefix.to_array();
+        let remote_entries = self.fetch_remote_find_entries(&raw_prefix);
+        if remote_entries.is_empty() {
+            return self.local.find(key_prefix, direction);
+        }
+        let mut merged = BTreeMap::new();
+        {
+            let tombs = self.tombstones.read();
+            for (k, v) in remote_entries {
+                if k.starts_with(&raw_prefix) && !tombs.contains(&k) {
+                    merged.insert(k, v);
+                }
+            }
+        }
+        for (k, v) in self.local.find(key_prefix, SeekDirection::Forward) {
+            merged.insert(k.to_array(), v.value_bytes().to_vec());
+        }
+        let items: Vec<(StorageKey, StorageItem)> = match direction {
+            SeekDirection::Forward => merged
+                .into_iter()
+                .map(|(k, v)| (StorageKey::from_bytes(&k), StorageItem::from_bytes(v)))
+                .collect(),
+            SeekDirection::Backward => merged
+                .into_iter()
+                .rev()
+                .map(|(k, v)| (StorageKey::from_bytes(&k), StorageItem::from_bytes(v)))
+                .collect(),
+        };
+        Box::new(items.into_iter())
     }
 }
 
@@ -587,7 +874,38 @@ impl ReadOnlyStoreGeneric<Vec<u8>, Vec<u8>> for RemoteLazyForkSnapshot {
         key_prefix: Option<&Vec<u8>>,
         direction: SeekDirection,
     ) -> Box<dyn Iterator<Item = (Vec<u8>, Vec<u8>)> + '_> {
-        self.inner.find(key_prefix, direction)
+        let Some(prefix) = key_prefix else {
+            return self.inner.find(None, direction);
+        };
+        let remote_entries = self.parent.fetch_remote_find_entries(prefix.as_slice());
+        if remote_entries.is_empty() {
+            return self.inner.find(key_prefix, direction);
+        }
+        let mut merged = BTreeMap::new();
+        {
+            let tombs = self.parent.tombstones.read();
+            let deleted = self.deleted_keys.read();
+            for (k, v) in remote_entries {
+                if k.starts_with(prefix.as_slice()) && !tombs.contains(&k) && !deleted.contains(&k)
+                {
+                    merged.insert(k, v);
+                }
+            }
+        }
+        for (k, v) in self.inner.find(key_prefix, SeekDirection::Forward) {
+            merged.insert(k, v);
+        }
+        {
+            let deleted = self.deleted_keys.read();
+            for key in deleted.iter() {
+                merged.remove(key);
+            }
+        }
+        let items: Vec<(Vec<u8>, Vec<u8>)> = match direction {
+            SeekDirection::Forward => merged.into_iter().collect(),
+            SeekDirection::Backward => merged.into_iter().rev().collect(),
+        };
+        Box::new(items.into_iter())
     }
 }
 
@@ -976,6 +1294,10 @@ impl ForkSandbox {
     }
 
     /// Directly writes or deletes (`None`) a raw storage slot for `contract_id`.
+    ///
+    /// Checks only `self.local` so local overrides and deletions never issue
+    /// unnecessary upstream RPC reads, and records tombstones even when deleting
+    /// a remote slot that has not yet been hydrated locally.
     pub(crate) fn set_storage_at(
         &self,
         contract_id: i32,
@@ -985,7 +1307,7 @@ impl ForkSandbox {
         let store = self.system.store();
         let mut cache = StoreCache::new_from_snapshot(store.snapshot());
         let key = neo_storage::StorageKey::new(contract_id, key_suffix);
-        let existed = cache.data_cache().try_get_uncached(&key).is_some();
+        let existed = self.local.try_get(&key).is_some();
         match value {
             Some(bytes) => {
                 let item = neo_storage::StorageItem::from_bytes(bytes);
@@ -998,17 +1320,23 @@ impl ForkSandbox {
                         .try_add(key, item)
                         .map_err(|e| anyhow::anyhow!(e.to_string()))?;
                 }
-            }
-            None if existed => {
                 cache
-                    .try_delete(key)
+                    .try_commit()
                     .map_err(|e| anyhow::anyhow!(e.to_string()))?;
             }
-            None => {}
+            None => {
+                if existed {
+                    cache
+                        .try_delete(key)
+                        .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+                    cache
+                        .try_commit()
+                        .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+                } else {
+                    self.tombstones.write().insert(key.to_array());
+                }
+            }
         }
-        cache
-            .try_commit()
-            .map_err(|e| anyhow::anyhow!(e.to_string()))?;
         Ok(())
     }
 
@@ -1925,69 +2253,113 @@ mod tests {
             .expect("get syscall");
         contract_script.emit_opcode(neo_vm::OpCode::RET);
         let contract_bytes = contract_script.to_array();
-        let contract_b64 = neo_cryptography::Base64::encode(&contract_bytes);
-        let contract_checksum =
-            neo_execution::contract_state::NefFile::new("neo-rs-test".to_string(), contract_bytes)
-                .checksum;
         let contract_hash = "0x2222222222222222222222222222222222222222".to_string();
         let contract_hash_parsed: UInt160 = contract_hash.parse().expect("hash");
 
-        let contract_json = serde_json::json!({
-            "id": 42,
-            "updatecounter": 0,
-            "hash": contract_hash,
-            "nef": {
-                "magic": 860_243_278u64,
-                "compiler": "neo-rs-test",
-                "source": "",
-                "tokens": [],
-                "script": contract_b64,
-                "checksum": contract_checksum
-            },
-            "manifest": {
-                "name": "RemoteVault",
-                "groups": [],
-                "features": {},
-                "supportedstandards": [],
-                "abi": {
-                    "methods": [{
-                        "name": "getVal",
-                        "parameters": [],
-                        "returntype": "ByteArray",
-                        "offset": 0,
-                        "safe": true
-                    }],
-                    "events": []
-                },
-                "permissions": [],
-                "trusts": [],
-                "extra": null
-            }
-        });
+        let contract_state = neo_execution::contract_state::ContractState::new(
+            42,
+            contract_hash_parsed,
+            neo_execution::contract_state::NefFile::new(
+                "neo-rs-test".to_string(),
+                contract_bytes,
+            ),
+            neo_execution::manifest::ContractManifest::from_json_object(
+                serde_json::json!({
+                    "name": "RemoteVault",
+                    "groups": [],
+                    "features": {},
+                    "supportedstandards": [],
+                    "abi": {
+                        "methods": [{
+                            "name": "getVal",
+                            "parameters": [],
+                            "returntype": "ByteArray",
+                            "offset": 0,
+                            "safe": true
+                        }],
+                        "events": []
+                    },
+                    "permissions": [],
+                    "trusts": [],
+                    "extra": null
+                })
+                .as_object()
+                .expect("manifest object"),
+            )
+            .expect("manifest"),
+        );
+        let contract_state_bytes = contract_state
+            .serialize_binary_stack_value(&neo_vm::ExecutionEngineLimits::default())
+            .expect("serialize contract state");
+        let contract_state_b64 = neo_cryptography::Base64::encode(&contract_state_bytes);
+        let cm_hash =
+            neo_execution::native::contract_management::ContractManagement::contract_hash()
+                .to_string();
+        let cm_key_b64 = neo_cryptography::Base64::encode(
+            neo_execution::native::contract_management::ContractManagement::contract_storage_key(
+                &contract_hash_parsed,
+            ),
+        );
+        let pinned_root =
+            "0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc".to_string();
+
+        let policy_hash =
+            neo_execution::native::NativeContract::hash(&neo_execution::PolicyContract::new())
+                .to_string();
+        let cm_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let slot_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let cm_hits_srv = Arc::clone(&cm_hits);
+        let slot_hits_srv = Arc::clone(&slot_hits);
+        let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind contract mock");
         let addr = listener.local_addr().expect("addr");
         let srv = tokio::spawn(async move {
-            for _ in 0..3 {
-                let (mut sock, _) = listener.accept().await.expect("accept");
+            loop {
+                let accepted = tokio::select! {
+                    res = listener.accept() => res.expect("accept"),
+                    _ = &mut stop_rx => break,
+                };
+                let (mut sock, _) = accepted;
                 let mut buf = [0u8; 4096];
                 let n = sock.read(&mut buf).await.expect("read");
                 let req_text = String::from_utf8_lossy(&buf[..n]);
                 let json_body = req_text.split("\r\n\r\n").nth(1).unwrap_or("");
                 let parsed: serde_json::Value = serde_json::from_str(json_body).expect("json");
                 let body = match parsed["method"].as_str().unwrap_or("") {
-                    "getcontractstate" => serde_json::json!({
-                        "jsonrpc": "2.0", "id": 1, "result": contract_json
+                    "getstateroot" => serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "result": { "roothash": pinned_root }
                     })
                     .to_string(),
-                    "getstateroot" => {
-                        r#"{"jsonrpc":"2.0","id":1,"result":{"roothash":"0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}}"#
+                    "getstate" => {
+                        let params = parsed["params"].as_array().expect("getstate params");
+                        assert_eq!(params[0].as_str(), Some(pinned_root.as_str()));
+                        if params[1].as_str() == Some(cm_hash.as_str()) {
+                            assert_eq!(params[2].as_str(), Some(cm_key_b64.as_str()));
+                            cm_hits_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": 1,
+                                "result": contract_state_b64
+                            })
                             .to_string()
+                        } else if params[1].as_str() == Some(contract_hash.as_str()) {
+                            slot_hits_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            r#"{"jsonrpc":"2.0","id":1,"result":"SEVMTE8="}"#.to_string()
+                        } else if params[1].as_str() == Some(policy_hash.as_str()) {
+                            // `ApplicationEngine` checks unset on-chain hardfork heights on `PolicyContract`.
+                            r#"{"jsonrpc":"2.0","id":1,"result":null}"#.to_string()
+                        } else {
+                            panic!("unexpected pinned getstate target: {params:?}");
+                        }
                     }
-                    "getstate" => r#"{"jsonrpc":"2.0","id":1,"result":"SEVMTE8="}"#.to_string(),
-                    other => panic!("unexpected upstream method: {other}"),
+                    other => panic!(
+                        "pinned fork must use getstate (not {other}) for contract & storage hydration"
+                    ),
                 };
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -2020,7 +2392,254 @@ mod tests {
             .expect("auto-hydrated contract call");
         assert_eq!(res["state"], "HALT", "res={res}");
         assert_eq!(res["stack"][0]["value"], "SEVMTE8=");
+        assert_eq!(cm_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(slot_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let _ = stop_tx.send(());
         srv.await.expect("join mock server");
+        sandbox.system().clone().shutdown().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn fork_sandbox_hydrates_native_contracts_and_merges_paginated_findstates() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let acct = UInt160::from_bytes(&[0x55; 20]).expect("acct");
+        let (gas_key, gas_val) = GasToken::encode_account_entry_i128(&acct, 777_000);
+        let gas_hash = neo_execution::native::NativeContract::hash(&GasToken::new()).to_string();
+        let gas_key_b64 = neo_cryptography::Base64::encode(&gas_key.to_array()[4..]);
+        let gas_val_b64 = neo_cryptography::Base64::encode(gas_val.value_bytes().as_ref());
+        let neo_hash = neo_execution::native::NativeContract::hash(&neo_execution::NeoToken::new())
+            .to_string();
+        let find_contract_id = 88i32;
+        let find_contract_hash = "0x4444444444444444444444444444444444444444".to_string();
+        let pinned_root =
+            "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd".to_string();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock");
+        let addr = listener.local_addr().expect("addr");
+        let find_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let find_hits_srv = Arc::clone(&find_hits);
+        let find_hash_srv = find_contract_hash.clone();
+        let gas_hash_srv = gas_hash.clone();
+        let gas_key_srv = gas_key_b64.clone();
+        let gas_val_srv = gas_val_b64.clone();
+        let root_srv = pinned_root.clone();
+        let srv = tokio::spawn(async move {
+            // Expect: 1x getstateroot, 1x getstate (GAS balance), 2x findstates (paginated).
+            for _ in 0..4 {
+                let (mut sock, _) = listener.accept().await.expect("accept");
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.expect("read");
+                let req_text = String::from_utf8_lossy(&buf[..n]);
+                let json_body = req_text.split("\r\n\r\n").nth(1).unwrap_or("");
+                let parsed: serde_json::Value = serde_json::from_str(json_body).expect("json");
+                let body = match parsed["method"].as_str().unwrap_or("") {
+                    "getstateroot" => serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "result": { "roothash": root_srv }
+                    })
+                    .to_string(),
+                    "getstate" => {
+                        let params = parsed["params"].as_array().expect("params");
+                        assert_eq!(params[0].as_str(), Some(root_srv.as_str()));
+                        assert_eq!(params[1].as_str(), Some(gas_hash_srv.as_str()));
+                        assert_eq!(params[2].as_str(), Some(gas_key_srv.as_str()));
+                        serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "result": gas_val_srv
+                        })
+                        .to_string()
+                    }
+                    "findstates" => {
+                        find_hits_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let params = parsed["params"].as_array().expect("params");
+                        assert_eq!(params[0].as_str(), Some(root_srv.as_str()));
+                        assert_eq!(params[1].as_str(), Some(find_hash_srv.as_str()));
+                        assert_eq!(params[2].as_str(), Some(neo_cryptography::Base64::encode([0x20u8])).as_deref());
+                        let start = params[3].as_str().unwrap_or("");
+                        if start.is_empty() {
+                            serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": 1,
+                                "result": {
+                                    "truncated": true,
+                                    "results": [
+                                        {
+                                            "key": neo_cryptography::Base64::encode(b"\x20a"),
+                                            "value": neo_cryptography::Base64::encode([1u8])
+                                        },
+                                        {
+                                            "key": neo_cryptography::Base64::encode(b"\x20c"),
+                                            "value": neo_cryptography::Base64::encode([3u8])
+                                        }
+                                    ]
+                                }
+                            })
+                            .to_string()
+                        } else {
+                            assert_eq!(
+                                start,
+                                neo_cryptography::Base64::encode(b"\x20c")
+                            );
+                            serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": 1,
+                                "result": {
+                                    "truncated": false,
+                                    "results": [
+                                        {
+                                            "key": neo_cryptography::Base64::encode(b"\x20e"),
+                                            "value": neo_cryptography::Base64::encode([5u8])
+                                        }
+                                    ]
+                                }
+                            })
+                            .to_string()
+                        }
+                    }
+                    other => panic!("unexpected upstream method: {other}"),
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(resp.as_bytes()).await.expect("write");
+            }
+        });
+
+        let mut sandbox = ForkSandbox::new_in_memory(ProtocolSettings::testnet()).expect("sandbox");
+        sandbox
+            .attach_remote_fork(format!("http://{addr}/"), Some(200))
+            .expect("attach");
+
+        // Verify stateful native contract IDs are pre-populated automatically while
+        // local-only contracts (`ContractManagement`, `LedgerContract`) stay excluded.
+        {
+            let remote = sandbox.remote.read().clone().expect("remote");
+            assert_eq!(
+                remote.contract_hash_for_id(neo_execution::NeoToken::ID),
+                Some(neo_hash)
+            );
+            assert_eq!(
+                remote.contract_hash_for_id(GasToken::ID),
+                Some(gas_hash)
+            );
+            assert_eq!(remote.contract_hash_for_id(LedgerContract::ID), None);
+            assert_eq!(
+                remote.contract_hash_for_id(
+                    neo_execution::native::contract_management::ContractManagement::ID
+                ),
+                None
+            );
+        }
+
+        // Reading GAS balance for a non-genesis account hydrates directly via `getstate`.
+        let store_for_gas = sandbox.system().store();
+        let gas_bal = tokio::task::spawn_blocking(move || {
+            let cache = StoreCache::new_from_snapshot(store_for_gas.snapshot());
+            GasToken::new().balance_of_i128_snapshot(cache.data_cache(), &acct)
+        })
+        .await
+        .expect("join gas lookup");
+        assert_eq!(gas_bal, Some(777_000));
+
+        // Seed local-only key (`b`), local override (`c`), and tombstone (`a`).
+        sandbox.register_remote_contract_id(find_contract_id, find_contract_hash);
+        sandbox
+            .dispatch_dev_rpc(
+                "anvil_setStorageAt",
+                &[
+                    serde_json::json!(find_contract_id),
+                    serde_json::json!(neo_cryptography::Base64::encode(b"\x20b")),
+                    serde_json::json!(neo_cryptography::Base64::encode([22u8])),
+                ],
+            )
+            .await
+            .expect("put b");
+        sandbox
+            .dispatch_dev_rpc(
+                "anvil_setStorageAt",
+                &[
+                    serde_json::json!(find_contract_id),
+                    serde_json::json!(neo_cryptography::Base64::encode(b"\x20c")),
+                    serde_json::json!(neo_cryptography::Base64::encode([99u8])),
+                ],
+            )
+            .await
+            .expect("override c");
+        sandbox
+            .dispatch_dev_rpc(
+                "anvil_setStorageAt",
+                &[
+                    serde_json::json!(find_contract_id),
+                    serde_json::json!(neo_cryptography::Base64::encode(b"\x20a")),
+                    serde_json::Value::Null,
+                ],
+            )
+            .await
+            .expect("tombstone a");
+
+        // `RemoteLazyForkStore::find` merges paginated remote + local - tombstones in both directions.
+        let store = sandbox.system().store();
+        let prefix = StorageKey::new(find_contract_id, vec![0x20]);
+        let (fwd, bwd) = tokio::task::spawn_blocking(move || {
+            let fwd: Vec<(Vec<u8>, Vec<u8>)> = store
+                .find(Some(&prefix), SeekDirection::Forward)
+                .map(|(k, v)| (k.to_array()[4..].to_vec(), v.value_bytes().to_vec()))
+                .collect();
+            let bwd: Vec<(Vec<u8>, Vec<u8>)> = store
+                .find(Some(&prefix), SeekDirection::Backward)
+                .map(|(k, v)| (k.to_array()[4..].to_vec(), v.value_bytes().to_vec()))
+                .collect();
+            (fwd, bwd)
+        })
+        .await
+        .expect("join store find");
+        let expected_fwd = vec![
+            (b"\x20b".to_vec(), vec![22]),
+            (b"\x20c".to_vec(), vec![99]),
+            (b"\x20e".to_vec(), vec![5]),
+        ];
+        assert_eq!(fwd, expected_fwd);
+        let expected_bwd: Vec<_> = expected_fwd.iter().cloned().rev().collect();
+        assert_eq!(bwd, expected_bwd);
+        srv.await.expect("join mock");
+        assert_eq!(find_hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        // `RemoteLazyForkSnapshot::find` honors uncommitted writes/deletes and hits the pinned find cache.
+        let raw_prefix = StorageKey::new(find_contract_id, vec![0x20]).to_array();
+        let raw_d = StorageKey::new(find_contract_id, b"\x20d".to_vec()).to_array();
+        let raw_e = StorageKey::new(find_contract_id, b"\x20e".to_vec()).to_array();
+        let mut snap = sandbox.system().store().snapshot();
+        {
+            let snap_mut = Arc::get_mut(&mut snap).expect("unique snap");
+            snap_mut.put(raw_d, vec![44]).expect("put d");
+            snap_mut.delete(raw_e).expect("delete e");
+        }
+        let snap_fwd: Vec<(Vec<u8>, Vec<u8>)> = snap
+            .find(Some(&raw_prefix), SeekDirection::Forward)
+            .map(|(k, v)| (k[4..].to_vec(), v))
+            .collect();
+        let snap_bwd: Vec<(Vec<u8>, Vec<u8>)> = snap
+            .find(Some(&raw_prefix), SeekDirection::Backward)
+            .map(|(k, v)| (k[4..].to_vec(), v))
+            .collect();
+        let expected_snap_fwd = vec![
+            (b"\x20b".to_vec(), vec![22]),
+            (b"\x20c".to_vec(), vec![99]),
+            (b"\x20d".to_vec(), vec![44]),
+        ];
+        assert_eq!(snap_fwd, expected_snap_fwd);
+        assert_eq!(
+            snap_bwd,
+            expected_snap_fwd.iter().cloned().rev().collect::<Vec<_>>()
+        );
+        assert_eq!(find_hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+
         sandbox.system().clone().shutdown().await.expect("shutdown");
     }
 
