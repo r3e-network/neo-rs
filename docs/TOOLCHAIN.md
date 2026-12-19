@@ -100,8 +100,7 @@ Explicitly **not** adopted:
 * `f32/f64::algebraic_*` (1.98). Results are non-deterministic by design, which
   is incompatible with consensus-critical code. No consensus path uses floats.
 * Replacing intentionally permanent `Box::leak` calls. The 1.99 guidance is
-  against leak-then-free round trips; `neo-rpc/src/server/jsonrpsee_adapter.rs`
-  leaks method names for the process lifetime and never frees them.
+  against leak-then-free round trips.
 
 ## Compiler-level performance
 

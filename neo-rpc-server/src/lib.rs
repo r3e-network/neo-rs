@@ -15,8 +15,6 @@ mod client_identity;
 /// Structured transaction/block trace and `.neodbg`-compatible export builder.
 pub mod debug_trace;
 mod diagnostic;
-#[cfg(feature = "jsonrpsee-server")]
-mod jsonrpsee_adapter;
 /// Read-only Model Context Protocol (MCP) JSON-RPC 2.0 handler.
 pub mod mcp;
 pub mod middleware;
@@ -27,7 +25,6 @@ pub mod openapi;
 mod parameter_converter;
 mod routes;
 mod rpc_error;
-mod rpc_error_factory;
 mod rpc_exception;
 mod rpc_handler_macros;
 pub mod rpc_helpers;
@@ -76,13 +73,6 @@ pub use rpc_server_utilities::RpcServerUtilities;
 pub use rpc_server_wallet::RpcServerWallet;
 pub use rpc_tls::build_tls_config_from_settings;
 pub use session::Session;
-
-#[cfg(feature = "jsonrpsee-server")]
-pub use jsonrpsee_adapter::{
-    JsonRpseeAdapterError, JsonRpseeBatchLimits, JsonRpseeContext, build_jsonrpsee_module,
-    build_jsonrpsee_module_with_disabled, build_jsonrpsee_module_with_external_auth,
-    jsonrpsee_server_config,
-};
 
 // Re-export smart contract handlers
 pub use smart_contract::RpcServerSmartContract;

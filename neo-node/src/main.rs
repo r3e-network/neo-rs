@@ -97,7 +97,7 @@ mod signing_provider;
 mod startup;
 // Store sizes per table: for the admin console, and for `--db-stat`, which
 // reads the store through the MDBX provider.
-#[cfg(any(feature = "admin", feature = "full"))]
+#[cfg(any(feature = "admin", feature = "full", feature = "mdbx"))]
 mod store_stat;
 #[cfg(feature = "tee")]
 mod tee_integration;

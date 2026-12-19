@@ -52,10 +52,8 @@ COPY tools/ tools/
 COPY scripts/ scripts/
 COPY config/config.example.toml ./config/config.example.toml
 
-# Build the node daemon. The container's default storage backend is RocksDB,
-# so the image MUST be built with the `full` feature set — without it the node
-# refuses to start with its own shipped configuration (R13).
-RUN cargo build --release --locked -p neo-node --features full
+# Build the node daemon with MDBX + full sync features and the opt-in admin console.
+RUN cargo build --release --locked -p neo-node --features full,admin
 
 # Runtime stage
 FROM debian:bookworm-slim

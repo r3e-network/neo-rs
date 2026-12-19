@@ -60,8 +60,6 @@ hyper-util = { workspace = true }
 http-body = { workspace = true }
 http-body-util = { workspace = true }
 tower-service = { workspace = true }
-# Updated to 0.26.0 to resolve indexmap version conflicts (tower dependency)
-jsonrpsee = { version = "0.26.0", optional = true, default-features = false, features = ["server"] }
 
 # TLS
 tokio-rustls = { workspace = true }
@@ -110,7 +108,6 @@ mockito = "1.0"
 
 [features]
 default = []
-jsonrpsee-server = ["dep:jsonrpsee"]
 admin = ["dep:toml", "dep:toml_edit", "dep:sha2", "dep:subtle", "dep:hex"]
 
 [lints]

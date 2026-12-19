@@ -11,7 +11,7 @@ use super::config::{
     check_storage_genesis, check_storage_network, select_store_provider_with_profile,
     validate_node_config_with_wallet,
 };
-use super::logging::{spawn_metrics_pump, start_health_endpoint_if_enabled};
+use super::health_metrics::{spawn_metrics_pump, start_health_endpoint_if_enabled};
 use super::mempool_store::restore_mempool;
 use super::reference_roots::configure_live_reference_roots;
 #[cfg(feature = "tee")]

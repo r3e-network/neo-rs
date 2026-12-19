@@ -197,12 +197,6 @@ fn error_code(response: &Value) -> Option<i64> {
 
 const ACCESS_DENIED: i64 = -600;
 
-/// `depth` arrays, one inside the other.
-#[cfg(feature = "jsonrpsee-server")]
-fn nested_arrays(depth: usize) -> String {
-    format!("{}{}", "[".repeat(depth), "]".repeat(depth))
-}
-
 mod part_1;
 mod part_2;
 

@@ -8,7 +8,7 @@ pub(crate) mod anchor_store;
 pub(crate) mod ban_list_store;
 pub(crate) mod cli;
 mod config;
-mod logging;
+mod health_metrics;
 mod mempool_store;
 mod reference_roots;
 mod run;

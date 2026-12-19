@@ -26,10 +26,10 @@ name = "neo-validator"
 path = "src/bin/neo_validator.rs"
 
 [features]
-# Web-based admin console (dashboard, config editing, key/signer posture).
-# Opt-in at runtime via --admin-port; compiling it in by default keeps the
-# console one flag away for operators and under default CI gates.
-default = ["admin"]
+# Persistent MDBX + StaticFiles storage is enabled by default so bare
+# `cargo build --release` produces a runnable full node. Optional surfaces
+# (`admin`, `neofs-sync`, `sqlite-wallet`, `jit`, `exex-wasm`) stay opt-in.
+default = ["mdbx"]
 full = ["mdbx", "neofs-sync", "sqlite-wallet"]
 mdbx = ["neo-storage/mdbx"]
 sqlite-wallet = ["neo-wallets/sqlite"]
@@ -94,9 +94,6 @@ percent-encoding = { workspace = true }
 # package ZIP extraction and MD5 verification.
 zip = { workspace = true }
 md-5 = { workspace = true }
-
-# Logging
-env_logger = "0.10"
 
 # Async channels
 futures = { workspace = true }

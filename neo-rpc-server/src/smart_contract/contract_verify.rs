@@ -14,7 +14,6 @@ use neo_protocol::witness::Witness;
 use serde_json::{Value, json};
 
 use crate::rpc_error::RpcError;
-use crate::rpc_error_factory;
 use crate::rpc_exception::RpcException;
 use crate::rpc_server::RpcServer;
 use neo_vm::OpCode;
@@ -53,16 +52,16 @@ pub(super) fn invoke_contract_verify(
         .get_method_ref("verify", parameters.len())
         .cloned()
         .ok_or_else(|| {
-            RpcException::from(rpc_error_factory::invalid_contract_verification_hash(
-                &contract.hash,
-            ))
+            RpcException::from(RpcError::invalid_contract_verification().with_data(format!(
+                "The smart contract {} haven't got verify method.",
+                contract.hash
+            )))
         })?;
 
     if verify_method.return_type != ContractParameterType::Boolean {
         return Err(RpcException::from(
-            rpc_error_factory::invalid_contract_verification(
-                "The verify method doesn't return boolean value.",
-            ),
+            RpcError::invalid_contract_verification()
+                .with_data("The verify method doesn't return boolean value."),
         ));
     }
 

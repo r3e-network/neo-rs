@@ -61,7 +61,7 @@ jobs:
       - name: In-process backup and restore drill
         run: cargo test -p neo-node --features full backup
       - name: Build the node
-        run: cargo build -p neo-node --features full
+        run: cargo build -p neo-node --features full,admin
       - name: Online backup, restore and reboot through the shipped scripts
         run: |
           set -euo pipefail

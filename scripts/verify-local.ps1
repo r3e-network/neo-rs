@@ -124,7 +124,6 @@ $featureSets = @(
     'neo-node --all-targets --no-default-features --features full,tee-sgx,hsm-ledger,hsm-pkcs11'
     'neo-rpc-client --all-targets --no-default-features'
     'neo-rpc-server --all-targets --no-default-features'
-    'neo-rpc-server --all-targets --no-default-features --features jsonrpsee-server'
     'neo-system --all-targets --no-default-features --features state-verifier'
     'neo-system --all-targets --no-default-features --features full'
     'neo-storage --all-targets --no-default-features --features mdbx'
