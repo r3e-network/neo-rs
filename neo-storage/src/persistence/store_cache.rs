@@ -10,10 +10,9 @@ use super::{
     seek_direction::SeekDirection,
     store::Store,
     store_snapshot::StoreSnapshot,
-    track_state::TrackState,
 };
 use crate::error::StorageResult;
-use crate::types::{StorageItem, StorageKey};
+use crate::types::{StorageItem, StorageKey, TrackState};
 use std::sync::Arc;
 use tracing::warn;
 

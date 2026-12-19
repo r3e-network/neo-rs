@@ -478,7 +478,6 @@ fn primitive_interop_validation_uses_stackvalue_directly() {
     let workspace = workspace_root();
     for relative in [
         "neo-execution/src/validator_attribute.rs",
-        "neo-execution/src/max_length_attribute.rs",
         "neo-execution/src/interop_parameter_descriptor.rs",
     ] {
         let source = fs::read_to_string(workspace.join(relative)).unwrap();
@@ -492,13 +491,6 @@ fn primitive_interop_validation_uses_stackvalue_directly() {
             "{relative} should not import local StackItem for primitive interop validation"
         );
     }
-
-    let max_length = read_source(workspace.join("neo-execution/src/max_length_attribute.rs"));
-    assert!(
-        max_length.contains("to_byte_string_bytes()"),
-        "MaxLengthAttribute should use neo-vm-rs byte-string conversion rules for \
-         primitive integer and boolean lengths"
-    );
 
     let interop =
         fs::read_to_string(workspace.join("neo-execution/src/interop_parameter_descriptor.rs"))

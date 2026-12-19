@@ -17,13 +17,11 @@ pub mod helper;
 pub mod interop_descriptor;
 pub mod interop_parameter_descriptor;
 pub mod iterators;
-pub mod key_builder;
 /// Ledger persistence and block/transaction validation (merged from `neo-ledger`, feature `ledger`).
 #[cfg(feature = "ledger")]
 #[forbid(unsafe_code)]
 pub mod ledger;
 pub mod manifest;
-pub mod max_length_attribute;
 pub mod method_token;
 /// Interop wrappers projecting Neo protocol types onto VM stack items.
 pub mod protocol_projection;
@@ -55,7 +53,6 @@ pub use error::{CoreError, CoreResult, ToNativeError};
 pub use execution_context_state::ExecutionContextState;
 pub use helper::Helper;
 pub use iterators::StorageIterator;
-pub use key_builder::KeyBuilder;
 pub use manifest::{
     ContractAbi, ContractEventDescriptor, ContractGroup, ContractManifest,
     ContractMethodDescriptor, ContractParameterDefinition, ContractPermission,

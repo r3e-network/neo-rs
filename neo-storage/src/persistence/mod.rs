@@ -25,8 +25,6 @@ pub mod store_factory;
 pub mod store_provider;
 /// Point-in-time writable store snapshot trait and commit helpers.
 pub mod store_snapshot;
-/// Cache entry tracking state enum.
-pub mod track_state;
 pub mod transaction;
 pub mod write_batch_buffer;
 /// Write-only storage trait.
@@ -58,6 +56,6 @@ pub use store_cache::StoreCache;
 pub use store_factory::StoreFactory;
 pub use store_provider::{StoreCheckpoint, StoreProvider, StoreSizes};
 pub use store_snapshot::{StoreSnapshot, commit_snapshot, with_exclusive_snapshot};
-pub use track_state::TrackState;
+pub use crate::types::TrackState;
 pub use transaction::StoreTransaction;
 pub use write_store::WriteStore;
