@@ -5,6 +5,7 @@
 
 use crate::Crypto;
 use neo_primitives::UInt256;
+#[cfg(feature = "parallel")]
 use rayon::prelude::*;
 
 /// A node in the Merkle tree.
@@ -112,21 +113,31 @@ impl MerkleTree {
         // Parallel threshold: rayon dispatch + join barriers cost tens of microseconds,
         // which dominates hashing below ~1024 leaves. Keep smaller levels purely serial
         // and in-place for minimal latency and zero thread-pool synchronization.
+        #[cfg(feature = "parallel")]
         const PARALLEL_THRESHOLD: usize = 1024;
 
         // First level reads directly from `hashes` into a half-sized buffer,
         // avoiding a full copy of the leaf slice.
         let first_next_len = hashes.len().div_ceil(2);
-        let mut current: Vec<UInt256> = if hashes.len() >= PARALLEL_THRESHOLD {
-            (0..first_next_len)
-                .into_par_iter()
-                .map(|i| {
-                    let left_idx = i * 2;
-                    let left = &hashes[left_idx];
-                    let right = hashes.get(left_idx + 1).unwrap_or(left);
-                    MerkleTree::hash_pair(left, right)
-                })
-                .collect()
+        #[cfg(feature = "parallel")]
+        let use_parallel_first = hashes.len() >= PARALLEL_THRESHOLD;
+        #[cfg(not(feature = "parallel"))]
+        let use_parallel_first = false;
+        let mut current: Vec<UInt256> = if use_parallel_first {
+            #[cfg(feature = "parallel")]
+            {
+                (0..first_next_len)
+                    .into_par_iter()
+                    .map(|i| {
+                        let left_idx = i * 2;
+                        let left = &hashes[left_idx];
+                        let right = hashes.get(left_idx + 1).unwrap_or(left);
+                        MerkleTree::hash_pair(left, right)
+                    })
+                    .collect()
+            }
+            #[cfg(not(feature = "parallel"))]
+            unreachable!()
         } else {
             let mut buf = Vec::with_capacity(first_next_len);
             for i in 0..first_next_len {
@@ -142,17 +153,24 @@ impl MerkleTree {
             let len = current.len();
             let next_len = len.div_ceil(2);
 
-            if len >= PARALLEL_THRESHOLD {
-                let next: Vec<UInt256> = (0..next_len)
-                    .into_par_iter()
-                    .map(|i| {
-                        let left_idx = i * 2;
-                        let left = &current[left_idx];
-                        let right = current.get(left_idx + 1).unwrap_or(left);
-                        MerkleTree::hash_pair(left, right)
-                    })
-                    .collect();
-                current = next;
+            #[cfg(feature = "parallel")]
+            let use_parallel_level = len >= PARALLEL_THRESHOLD;
+            #[cfg(not(feature = "parallel"))]
+            let use_parallel_level = false;
+            if use_parallel_level {
+                #[cfg(feature = "parallel")]
+                {
+                    let next: Vec<UInt256> = (0..next_len)
+                        .into_par_iter()
+                        .map(|i| {
+                            let left_idx = i * 2;
+                            let left = &current[left_idx];
+                            let right = current.get(left_idx + 1).unwrap_or(left);
+                            MerkleTree::hash_pair(left, right)
+                        })
+                        .collect();
+                    current = next;
+                }
             } else {
                 for out in 0..next_len {
                     let left = current[out * 2];

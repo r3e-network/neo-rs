@@ -30,9 +30,11 @@ use crate::Crypto;
 use neo_primitives::UInt256;
 use neo_primitives::codec::serializable::helper::get_var_size_bytes;
 use neo_primitives::codec::var_int::write_var_int;
+#[cfg(feature = "parallel")]
 use rayon::prelude::*;
 use smallvec::SmallVec;
 
+#[cfg(feature = "parallel")]
 const PARALLEL_BOTTOM_UP_MIN_ITEMS: usize = 256;
 
 /// Summary metrics produced by a bottom-up MPT build.
@@ -236,11 +238,14 @@ where
     let mut arena = Vec::new();
     let prepared = prepare_entries(entries, &mut arena)?;
     let mut encoded = MptEncodedNodes::with_capacity(prepared.len().saturating_mul(2));
+    #[cfg(feature = "parallel")]
     let budget = if prepared.len() >= PARALLEL_BOTTOM_UP_MIN_ITEMS {
         rayon::current_num_threads().saturating_mul(4).max(8)
     } else {
         0
     };
+    #[cfg(not(feature = "parallel"))]
+    let budget = 0;
     let root_hash = build_hash_node(&arena, &prepared, 0, budget, &mut encoded)?;
     dedup_encoded_nodes(&mut encoded);
     let nodes_written = encoded.len();
@@ -252,6 +257,7 @@ where
     })
 }
 
+#[cfg_attr(not(feature = "parallel"), allow(clippy::only_used_in_recursion))]
 fn build_hash_node(
     nibbles: &[u8],
     items: &[PreparedEntry<'_>],
@@ -317,39 +323,47 @@ fn build_hash_node(
         child_hashes[BRANCH_VALUE_INDEX] = Some(leaf_hash);
     }
 
-    if split_budget > 1 && items.len() >= PARALLEL_BOTTOM_UP_MIN_ITEMS && branch_count >= 2 {
-        let child_budget = if branch_count >= 4 {
-            0
-        } else {
-            (split_budget / branch_count).max(1)
-        };
-        let active = &ranges[..branch_count];
-        let results: Vec<MptResult<(usize, UInt256, MptEncodedNodes)>> = active
-            .par_iter()
-            .map(|&(slot, start, end)| {
-                let mut local = MptEncodedNodes::with_capacity((end - start).saturating_mul(2));
-                let h = build_hash_node(
-                    nibbles,
-                    &items[start..end],
-                    depth + 1,
-                    child_budget,
-                    &mut local,
-                )?;
-                Ok((slot, h, local))
-            })
-            .collect();
-        let mut total_bytes = 0usize;
-        let mut total_entries = 0usize;
-        for (_, _, local) in results.iter().flatten() {
-            total_bytes += local.total_value_bytes();
-            total_entries += local.len();
-        }
-        out.reserve(total_entries, total_bytes);
-        for res in results {
-            let (slot, h, local) = res?;
-            child_hashes[slot] = Some(h);
-            if !local.is_empty() {
-                out.append(&local);
+    #[cfg(feature = "parallel")]
+    let use_parallel_branch =
+        split_budget > 1 && items.len() >= PARALLEL_BOTTOM_UP_MIN_ITEMS && branch_count >= 2;
+    #[cfg(not(feature = "parallel"))]
+    let use_parallel_branch = false;
+    if use_parallel_branch {
+        #[cfg(feature = "parallel")]
+        {
+            let child_budget = if branch_count >= 4 {
+                0
+            } else {
+                (split_budget / branch_count).max(1)
+            };
+            let active = &ranges[..branch_count];
+            let results: Vec<MptResult<(usize, UInt256, MptEncodedNodes)>> = active
+                .par_iter()
+                .map(|&(slot, start, end)| {
+                    let mut local = MptEncodedNodes::with_capacity((end - start).saturating_mul(2));
+                    let h = build_hash_node(
+                        nibbles,
+                        &items[start..end],
+                        depth + 1,
+                        child_budget,
+                        &mut local,
+                    )?;
+                    Ok((slot, h, local))
+                })
+                .collect();
+            let mut total_bytes = 0usize;
+            let mut total_entries = 0usize;
+            for (_, _, local) in results.iter().flatten() {
+                total_bytes += local.total_value_bytes();
+                total_entries += local.len();
+            }
+            out.reserve(total_entries, total_bytes);
+            for res in results {
+                let (slot, h, local) = res?;
+                child_hashes[slot] = Some(h);
+                if !local.is_empty() {
+                    out.append(&local);
+                }
             }
         }
     } else {

@@ -21,7 +21,7 @@ default = []
 # builds for wasm32-unknown-unknown, so the browser build (neo-web) can link
 # this crate without pulling in the socket or storage backends of the node.
 neo-primitives = { workspace = true, default-features = false }
-neo-cryptography = { workspace = true }
+neo-cryptography = { workspace = true, default-features = false }
 neo-protocol = { workspace = true }
 neo-execution = { workspace = true, default-features = false }
 # Core wallet only: the remote-signer transport is not part of a light client.

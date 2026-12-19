@@ -442,26 +442,35 @@ where
 
         let decoded: Vec<(UInt256, Option<Node>)> = {
             let _timer = MptProfileTimer::new(profile, MptProfileStage::NodeDeserialize);
-            if cold_hashes.len() >= 16 {
-                use rayon::prelude::*;
-                cold_hashes
-                    .par_iter()
-                    .zip(raw_nodes.into_par_iter())
-                    .map(|(hash, bytes_opt)| match bytes_opt {
-                        Some(bytes) => {
-                            let mut reader = MemoryReader::new(&bytes);
-                            let node = Node::deserialize(&mut reader).map_err(MptError::from)?;
-                            if node.node_type == NodeType::HashNode {
-                                return Err(MptError::invalid(
-                                    "stored MPT node cannot be a hash node",
-                                ));
+            #[cfg(feature = "parallel")]
+            let use_parallel = cold_hashes.len() >= 16;
+            #[cfg(not(feature = "parallel"))]
+            let use_parallel = false;
+            if use_parallel {
+                #[cfg(feature = "parallel")]
+                {
+                    use rayon::prelude::*;
+                    cold_hashes
+                        .par_iter()
+                        .zip(raw_nodes.into_par_iter())
+                        .map(|(hash, bytes_opt)| match bytes_opt {
+                            Some(bytes) => {
+                                let mut reader = MemoryReader::new(&bytes);
+                                let node = Node::deserialize(&mut reader).map_err(MptError::from)?;
+                                if node.node_type == NodeType::HashNode {
+                                    return Err(MptError::invalid(
+                                        "stored MPT node cannot be a hash node",
+                                    ));
+                                }
+                                node.set_cached_hash(*hash);
+                                Ok((*hash, Some(node)))
                             }
-                            node.set_cached_hash(*hash);
-                            Ok((*hash, Some(node)))
-                        }
-                        None => Ok((*hash, None)),
-                    })
-                    .collect::<MptResult<Vec<_>>>()?
+                            None => Ok((*hash, None)),
+                        })
+                        .collect::<MptResult<Vec<_>>>()?
+                }
+                #[cfg(not(feature = "parallel"))]
+                unreachable!()
             } else {
                 cold_hashes
                     .iter()

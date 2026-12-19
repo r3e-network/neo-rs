@@ -42,7 +42,8 @@ pub mod batch_verifier;
 pub mod bip32;
 /// Bloom filter implementation for probabilistic set membership testing.
 pub mod bloom_filter;
-/// BLS12-381 signature helpers for Neo.
+/// BLS12-381 signature helpers for Neo (feature `bls`).
+#[cfg(feature = "bls")]
 pub mod bls12381;
 /// Compatibility re-exports for cryptographic utility types.
 pub mod crypto_utils;
@@ -70,6 +71,7 @@ pub mod simd;
 // Re-exports
 pub use bip32::{Bip32Crypto, hmac_sha256};
 pub use bloom_filter::BloomFilter;
+#[cfg(feature = "bls")]
 pub use bls12381::Bls12381Crypto;
 pub use ecc::{ECCurve, ECPoint};
 pub use encoding::{Base58, Base64, Hex};

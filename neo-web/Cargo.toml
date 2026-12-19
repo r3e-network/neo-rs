@@ -25,7 +25,7 @@ neo-light-client = { workspace = true }
 neo-primitives = { workspace = true, default-features = false }
 neo-protocol = { workspace = true }
 # Public keys of the state validators (`chain_open`).
-neo-cryptography = { workspace = true }
+neo-cryptography = { workspace = true, default-features = false }
 # Core wallet only, as in neo-light-client.
 neo-wallets = { workspace = true, default-features = false }
 

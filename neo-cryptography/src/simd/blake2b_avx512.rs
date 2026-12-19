@@ -11,6 +11,7 @@
 //! assert_eq!(digest.len(), 64);
 //! ```
 
+#[cfg(feature = "parallel")]
 use rayon::prelude::*;
 use std::sync::OnceLock;
 
@@ -37,6 +38,7 @@ pub enum CpuFeatures {
 }
 
 /// Minimum batch length before `batch_blake2b` fans out across Rayon threads.
+#[cfg(feature = "parallel")]
 const PARALLEL_BLAKE2B_BATCH_THRESHOLD: usize = 64;
 
 /// Detect available SIMD features at runtime
@@ -122,11 +124,11 @@ pub fn blake2b_simd(data: &[u8]) -> [u8; BLAKE2B_OUT_BYTES] {
 /// assert_eq!(hashes.len(), 3);
 /// ```
 pub fn batch_blake2b(inputs: &[&[u8]]) -> Vec<[u8; BLAKE2B_OUT_BYTES]> {
+    #[cfg(feature = "parallel")]
     if inputs.len() >= PARALLEL_BLAKE2B_BATCH_THRESHOLD {
-        inputs.par_iter().map(|data| blake2b_simd(data)).collect()
-    } else {
-        inputs.iter().map(|data| blake2b_simd(data)).collect()
+        return inputs.par_iter().map(|data| blake2b_simd(data)).collect();
     }
+    inputs.iter().map(|data| blake2b_simd(data)).collect()
 }
 
 /// Benchmark utility for measuring SIMD vs scalar performance

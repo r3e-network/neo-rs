@@ -1,6 +1,7 @@
 //! Divide-and-conquer sorted batch update for full-state MPT tries.
 
 use super::*;
+#[cfg(feature = "parallel")]
 use rayon::prelude::*;
 
 const PARALLEL_BATCH_MIN_ITEMS: usize = 64;
@@ -91,9 +92,15 @@ where
             )?;
         }
 
+        #[cfg(feature = "parallel")]
         let budget = if parallel {
             rayon::current_num_threads().saturating_mul(4).max(8)
         } else {
+            0
+        };
+        #[cfg(not(feature = "parallel"))]
+        let budget = {
+            let _ = parallel;
             0
         };
         let _ = Self::apply_batch_node(
@@ -501,6 +508,7 @@ where
                             consumed = end;
                             empty_tasks.push((nibble, sub));
                         }
+                        #[cfg(feature = "parallel")]
                         let built: Vec<MptResult<(usize, Option<Node>)>> = empty_tasks
                             .into_par_iter()
                             .map(|(nibble, sub)| {
@@ -518,6 +526,27 @@ where
                                 Ok((nibble, Some(child)))
                             })
                             .collect();
+                        #[cfg(not(feature = "parallel"))]
+                        let built: Vec<MptResult<(usize, Option<Node>)>> = {
+                            let _ = child_budget;
+                            empty_tasks
+                                .into_iter()
+                                .map(|(nibble, sub)| {
+                                    let puts = compact_puts_in_place(sub);
+                                    if puts.is_empty() {
+                                        return Ok((nibble, None));
+                                    }
+                                    let child = build_from_sorted_puts(
+                                        arena,
+                                        puts,
+                                        depth + 1,
+                                        false,
+                                        0,
+                                    )?;
+                                    Ok((nibble, Some(child)))
+                                })
+                                .collect()
+                        };
                         for res in built {
                             if let (nibble, Some(child)) = res? {
                                 node.set_child(nibble, child);
@@ -614,6 +643,7 @@ where
                             let child = std::mem::take(child_slot);
                             tasks.push((nibble, child, sub));
                         }
+                        #[cfg(feature = "parallel")]
                         let results: Vec<MptResult<(usize, Node, bool)>> = tasks
                             .into_par_iter()
                             .map(|(nibble, mut child, sub)| {
@@ -631,6 +661,27 @@ where
                                 Ok((nibble, child, mutated))
                             })
                             .collect();
+                        #[cfg(not(feature = "parallel"))]
+                        let results: Vec<MptResult<(usize, Node, bool)>> = {
+                            let _ = child_budget;
+                            tasks
+                                .into_iter()
+                                .map(|(nibble, mut child, sub)| {
+                                    let mutated = Self::apply_batch_node(
+                                        None,
+                                        full_state,
+                                        profile,
+                                        &mut child,
+                                        arena,
+                                        sub,
+                                        depth + 1,
+                                        false,
+                                        0,
+                                    )?;
+                                    Ok((nibble, child, mutated))
+                                })
+                                .collect()
+                        };
                         for res in results {
                             let (nibble, child, mutated) = res?;
                             if child.is_empty() {
@@ -833,6 +884,7 @@ fn populate_branch_with_puts(
             consumed = end;
             bucket_slices.push((nibble, sub));
         }
+        #[cfg(feature = "parallel")]
         let built: Vec<MptResult<(usize, Node)>> = bucket_slices
             .into_par_iter()
             .map(|(nibble, sub)| {
@@ -840,6 +892,17 @@ fn populate_branch_with_puts(
                 Ok((nibble, child))
             })
             .collect();
+        #[cfg(not(feature = "parallel"))]
+        let built: Vec<MptResult<(usize, Node)>> = {
+            let _ = child_budget;
+            bucket_slices
+                .into_iter()
+                .map(|(nibble, sub)| {
+                    let child = build_from_sorted_puts(arena, sub, depth + 1, false, 0)?;
+                    Ok((nibble, child))
+                })
+                .collect()
+        };
         for res in built {
             let (nibble, child) = res?;
             branch.set_child(nibble, child);

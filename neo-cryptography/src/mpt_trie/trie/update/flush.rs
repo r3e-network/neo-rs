@@ -4,6 +4,7 @@ use super::*;
 use crate::Crypto;
 use neo_primitives::codec::serializable::helper::get_var_size_bytes;
 use neo_primitives::codec::var_int::write_var_int;
+#[cfg(feature = "parallel")]
 use rayon::prelude::*;
 
 impl<S> Trie<S>
@@ -46,7 +47,10 @@ where
         profile: Option<&MptProfile>,
     ) -> MptResult<()> {
         let _timer = MptProfileTimer::new(profile, MptProfileStage::Hash);
+        #[cfg(feature = "parallel")]
         let budget = rayon::current_num_threads().saturating_mul(4).max(8);
+        #[cfg(not(feature = "parallel"))]
+        let budget = 0;
         Self::parallel_hash_subtrees_budget(node, budget, profile)
     }
 
@@ -90,6 +94,7 @@ where
                     && (non_leaf_dirty >= 2 || dirty_count >= 4)
                 {
                     let child_budget = (split_budget / dirty_count).max(1);
+                    #[cfg(feature = "parallel")]
                     children
                         .par_iter()
                         .flatten()
@@ -97,6 +102,15 @@ where
                         .try_for_each(|child| {
                             Self::parallel_hash_subtrees_budget(child, child_budget, profile)
                         })?;
+                    #[cfg(not(feature = "parallel"))]
+                    {
+                        let _ = child_budget;
+                        for child in children.iter().flatten() {
+                            if child.is_dirty() {
+                                Self::serial_hash_subtrees_depth(child, profile)?;
+                            }
+                        }
+                    }
                 } else if dirty_count > 0 {
                     for child in children.iter().flatten() {
                         if child.is_dirty() {
@@ -128,12 +142,18 @@ where
             return Ok(());
         }
         let _hash_timer = MptProfileTimer::new(profile, MptProfileStage::Hash);
+        #[cfg(feature = "parallel")]
         let split_budget = if parallel_hash
             && Self::count_dirty_nodes_up_to(root, PARALLEL_HASH_MIN_DIRTY_NODES)
                 >= PARALLEL_HASH_MIN_DIRTY_NODES
         {
             rayon::current_num_threads().saturating_mul(4).max(8)
         } else {
+            0
+        };
+        #[cfg(not(feature = "parallel"))]
+        let split_budget = {
+            let _ = parallel_hash;
             0
         };
         let _ = Self::flush_fast_node(root, split_budget, profile, out)?;
@@ -264,6 +284,7 @@ where
                     } else {
                         (split_budget / dirty_count).max(1)
                     };
+                    #[cfg(feature = "parallel")]
                     let worker_results: Vec<MptResult<(Option<UInt256>, MptEncodedNodes)>> =
                         children
                             .par_iter_mut()
@@ -292,6 +313,11 @@ where
                                 }
                             })
                             .collect();
+                    #[cfg(not(feature = "parallel"))]
+                    let worker_results: Vec<MptResult<(Option<UInt256>, MptEncodedNodes)>> = {
+                        let _ = child_budget;
+                        Vec::new()
+                    };
                     let mut total_bytes = 0usize;
                     let mut total_entries = 0usize;
                     for (_, local_out) in worker_results.iter().flatten() {

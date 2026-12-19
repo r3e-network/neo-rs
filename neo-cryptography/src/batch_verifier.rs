@@ -5,9 +5,12 @@
 
 use crate::error::CryptoResult;
 use crate::signature::Secp256r1Crypto;
+#[cfg(feature = "parallel")]
 use rayon::prelude::*;
+#[cfg(feature = "parallel")]
 use std::sync::atomic::{AtomicBool, Ordering};
 
+#[cfg(feature = "parallel")]
 const PARALLEL_VERIFY_THRESHOLD: usize = 4;
 
 /// Components needed for a single signature verification
@@ -92,6 +95,7 @@ impl BatchVerifier {
             return Ok(self.error.is_none());
         }
 
+        #[cfg(feature = "parallel")]
         let all_valid = if self.batch.len() >= PARALLEL_VERIFY_THRESHOLD {
             let failed = AtomicBool::new(false);
             self.batch.par_iter().for_each(|components| {
@@ -112,6 +116,29 @@ impl BatchVerifier {
             });
             !failed.load(Ordering::Relaxed)
         } else {
+            let mut valid = true;
+            for components in &self.batch {
+                match Secp256r1Crypto::verify_prehash(
+                    &components.message_digest,
+                    &components.signature,
+                    &components.public_key,
+                ) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        valid = false;
+                        break;
+                    }
+                    Err(e) => {
+                        valid = false;
+                        self.error = Some(format!("Verification error: {e:?}"));
+                        break;
+                    }
+                }
+            }
+            valid
+        };
+        #[cfg(not(feature = "parallel"))]
+        let all_valid = {
             let mut valid = true;
             for components in &self.batch {
                 match Secp256r1Crypto::verify_prehash(

@@ -37,6 +37,7 @@
 //! - Private keys are handled as `SecretKey` types with zeroization on drop
 //! - Signature verification is constant-time to prevent timing attacks
 
+#[cfg(feature = "bls")]
 pub use crate::bls12381::Bls12381Crypto;
 pub use crate::encoding::{Base58, Hex};
 pub use crate::hash::Crypto;

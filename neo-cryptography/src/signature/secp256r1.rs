@@ -189,11 +189,21 @@ impl Secp256r1Crypto {
                 .map(|(msg, sig, pk)| Self::verify(msg, sig, pk))
                 .collect();
         }
-        use rayon::prelude::*;
-        items
-            .par_iter()
-            .map(|(msg, sig, pk)| Self::verify(msg, sig, pk))
-            .collect()
+        #[cfg(not(feature = "parallel"))]
+        {
+            items
+                .iter()
+                .map(|(msg, sig, pk)| Self::verify(msg, sig, pk))
+                .collect()
+        }
+        #[cfg(feature = "parallel")]
+        {
+            use rayon::prelude::*;
+            items
+                .par_iter()
+                .map(|(msg, sig, pk)| Self::verify(msg, sig, pk))
+                .collect()
+        }
     }
 
     /// Returns `true` iff every `(message, signature, public_key)` tuple verifies
@@ -207,10 +217,19 @@ impl Secp256r1Crypto {
                 .iter()
                 .all(|(msg, sig, pk)| matches!(Self::verify(msg, sig, pk), Ok(true)));
         }
-        use rayon::prelude::*;
-        items
-            .par_iter()
-            .all(|(msg, sig, pk)| matches!(Self::verify(msg, sig, pk), Ok(true)))
+        #[cfg(not(feature = "parallel"))]
+        {
+            items
+                .iter()
+                .all(|(msg, sig, pk)| matches!(Self::verify(msg, sig, pk), Ok(true)))
+        }
+        #[cfg(feature = "parallel")]
+        {
+            use rayon::prelude::*;
+            items
+                .par_iter()
+                .all(|(msg, sig, pk)| matches!(Self::verify(msg, sig, pk), Ok(true)))
+        }
     }
 
     /// Verifies a batch of `(digest, signature, public_key)` tuples in parallel
@@ -225,11 +244,21 @@ impl Secp256r1Crypto {
                 .map(|(digest, sig, pk)| Self::verify_prehash(digest, sig, pk))
                 .collect();
         }
-        use rayon::prelude::*;
-        items
-            .par_iter()
-            .map(|(digest, sig, pk)| Self::verify_prehash(digest, sig, pk))
-            .collect()
+        #[cfg(not(feature = "parallel"))]
+        {
+            items
+                .iter()
+                .map(|(digest, sig, pk)| Self::verify_prehash(digest, sig, pk))
+                .collect()
+        }
+        #[cfg(feature = "parallel")]
+        {
+            use rayon::prelude::*;
+            items
+                .par_iter()
+                .map(|(digest, sig, pk)| Self::verify_prehash(digest, sig, pk))
+                .collect()
+        }
     }
 
     /// Returns `true` iff every `(digest, signature, public_key)` tuple verifies
@@ -243,10 +272,19 @@ impl Secp256r1Crypto {
                 matches!(Self::verify_prehash(digest, sig, pk), Ok(true))
             });
         }
-        use rayon::prelude::*;
-        items
-            .par_iter()
-            .all(|(digest, sig, pk)| matches!(Self::verify_prehash(digest, sig, pk), Ok(true)))
+        #[cfg(not(feature = "parallel"))]
+        {
+            items.iter().all(|(digest, sig, pk)| {
+                matches!(Self::verify_prehash(digest, sig, pk), Ok(true))
+            })
+        }
+        #[cfg(feature = "parallel")]
+        {
+            use rayon::prelude::*;
+            items
+                .par_iter()
+                .all(|(digest, sig, pk)| matches!(Self::verify_prehash(digest, sig, pk), Ok(true)))
+        }
     }
 
     /// Signs NeoFS data using P-256 over a SHA-512 prehash.
