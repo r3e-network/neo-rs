@@ -352,48 +352,20 @@ def suite_consensus_fsm(
     total += 1
 
     # 6. Primary equivocation (> f=2 conflicting PrepareResponses BEFORE PrepareRequest)
-    # Documented F05 Byzantine-primary hardening:
-    # - Steps 0..2 (pre-proposal conflicting responses) match C# verbatim.
-    # - On step 3 (PrepareRequest arrives proving > f conflicting votes), C# v3.11.3
-    #   ReconcilePreProposalPayloads silently purges and signs PrepareResponse, whereas
-    #   neo-rs F05 explicitly requests ChangeView(new_view=1, BlockRejectedByPolicy).
+    # Aligned with Neo C# v3.11.3 (`ReconcilePreProposalPayloads`) and NeoGo `dbft`:
+    # both purge mismatched pre-proposal PrepareResponses, emit a warning log in neo-rs,
+    # and sign `PrepareResponse` for the valid `PrepareRequest` without unilaterally
+    # emitting `ChangeView(BlockRejectedByPolicy)`.
     evil_hash = bytes([0xEE] * 32)
     ep0, _ = _make_prepare_response(api, privs[0], vers[0], accts[0], 1, 0, 0, evil_hash)
     ep3, _ = _make_prepare_response(api, privs[3], vers[3], accts[3], 1, 3, 0, evil_hash)
     ep4, _ = _make_prepare_response(api, privs[4], vers[4], accts[4], 1, 4, 0, evil_hash)
-    eq_req = {
-        "op": "consensus_fsm",
-        "hardfork": "huyao",
-        "my_index": my_idx,
-        "start_timestamp": start_ts,
-        "validator_privkeys_hex": priv_hexes,
-        "blocks": [],
-        "steps": [
-            {"action": "message", "payload_hex": ep0.hex()},
-            {"action": "message", "payload_hex": ep3.hex()},
-            {"action": "message", "payload_hex": ep4.hex()},
-            {"action": "message", "payload_hex": pr1.hex()},
-        ],
-    }
-    eq_c = cs.call(eq_req)
-    eq_r = rs.call(eq_req)
-    eq_diff = api["first_diff"](eq_c.get("steps", [])[:3], eq_r.get("steps", [])[:3])
-    c3 = eq_c.get("steps", [{}, {}, {}, {}])[3] if len(eq_c.get("steps", [])) == 4 else {}
-    r3 = eq_r.get("steps", [{}, {}, {}, {}])[3] if len(eq_r.get("steps", [])) == 4 else {}
-    if (
-        eq_diff is not None
-        or c3.get("view_changing") is not False
-        or c3.get("emitted_types") != ["PrepareResponse"]
-        or r3.get("view_changing") is not True
-        or r3.get("emitted_change_views") != [{"new_view_number": 1, "reason": "BlockRejectedByPolicy"}]
-    ):
-        failures.append({
-            "suite": "consensus-fsm",
-            "name": "primary_equivocation_purged_gt_f",
-            "diff": eq_diff or f"unexpected equivocation hardening response: c3={c3} r3={r3}",
-            "csharp": eq_c,
-            "rust": eq_r,
-        })
+    run_scenario("primary_equivocation_purged_gt_f", [
+        {"action": "message", "payload_hex": ep0.hex()},
+        {"action": "message", "payload_hex": ep3.hex()},
+        {"action": "message", "payload_hex": ep4.hex()},
+        {"action": "message", "payload_hex": pr1.hex()},
+    ])
     total += 1
 
     # 7. Committee rotation boundary across block 21 (21 empty blocks persisted -> start consensus for block 22)

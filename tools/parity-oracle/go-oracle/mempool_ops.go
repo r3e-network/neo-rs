@@ -7,6 +7,7 @@ import (
 	"github.com/nspcc-dev/neo-go/pkg/core"
 	"github.com/nspcc-dev/neo-go/pkg/core/block"
 	"github.com/nspcc-dev/neo-go/pkg/core/mempool"
+	"github.com/nspcc-dev/neo-go/pkg/core/storage"
 	"github.com/nspcc-dev/neo-go/pkg/core/transaction"
 	"github.com/nspcc-dev/neo-go/pkg/crypto/hash"
 	gio "github.com/nspcc-dev/neo-go/pkg/io"
@@ -25,6 +26,14 @@ func handleMempoolSim(req map[string]any) map[string]any {
 	}
 	cfg.SkipBlockVerification = true
 	cfg.MemPoolSize = maxTx
+	// Recreate chain with SkipBlockVerification=true so synthetic test blocks persist cleanly.
+	mem := storage.NewMemoryStore()
+	bc, err = core.NewBlockchain(mem, cfg, nopLogger)
+	if err != nil {
+		return map[string]any{"harness_error": err.Error()}
+	}
+	go bc.Run()
+	defer bc.Close()
 	pool := mempool.New(maxTx, false, nil)
 
 	// Persist optional initial blocks.

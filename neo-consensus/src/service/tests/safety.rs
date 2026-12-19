@@ -361,11 +361,11 @@ async fn forged_witness_rejection_does_not_poison_valid_witness_for_same_unsigne
     );
 }
 
-/// F05: receiving more than `f` validly signed PrepareResponses voting for a
-/// different preparation_hash proves primary equivocation and must immediately
-/// trigger a ChangeView without finalizing or signing a Commit.
+/// Conflicting pre-proposal PrepareResponses exceeding `f` are purged and logged,
+/// matching C# v3.11.3 (`ReconcilePreProposalPayloads`) and NeoGo `dbft` rather than
+/// unilaterally diverging into a premature `ChangeView`.
 #[tokio::test]
-async fn prepare_request_with_more_than_f_conflicting_responses_requests_change_view() {
+async fn prepare_request_with_more_than_f_conflicting_responses_reconciles_with_csharp() {
     use crate::messages::{PrepareRequestMessage, PrepareResponseMessage};
 
     let network = 0x4E454F;
@@ -408,35 +408,31 @@ async fn prepare_request_with_more_than_f_conflicting_responses_requests_change_
     sign_payload(&service, &mut req_payload, &keys[0]);
     service
         .process_message(req_payload)
-        .expect("equivocated prepare request should trigger change view");
+        .expect("prepare request should reconcile conflicting buffered responses");
 
+    // Both stale responses (validators 1 and 2) were purged; only node 3's own
+    // valid PrepareResponse for the accepted PrepareRequest remains.
+    assert_eq!(service.context().prepare_responses.len(), 1);
+    assert!(service.context().prepare_responses.contains_key(&3));
     assert!(!service.context().has_sent_commit());
-    assert_eq!(service.context().proposed_block_hash, None);
 
     let mut saw_change_view = false;
-    let mut saw_commit = false;
+    let mut saw_prepare_response = false;
     while let Ok(event) = rx.try_recv() {
         if let ConsensusEvent::BroadcastMessage(payload) = event {
             match payload.message_type {
-                ConsensusMessageType::ChangeView => {
-                    let cv = ChangeViewMessage::deserialize(
-                        &payload.data,
-                        payload.block_index,
-                        payload.view_number,
-                        payload.validator_index,
-                    )
-                    .expect("valid ChangeView payload");
-                    assert_eq!(cv.reason, ChangeViewReason::BlockRejectedByPolicy);
-                    saw_change_view = true;
-                }
-                ConsensusMessageType::Commit => saw_commit = true,
+                ConsensusMessageType::ChangeView => saw_change_view = true,
+                ConsensusMessageType::PrepareResponse => saw_prepare_response = true,
                 _ => {}
             }
         }
     }
     assert!(
-        saw_change_view,
-        "purged > f must immediately broadcast ChangeView"
+        !saw_change_view,
+        "must match C# v3.11.3 / NeoGo dbft and not unilaterally emit ChangeView"
     );
-    assert!(!saw_commit, "must not broadcast Commit after equivocation");
+    assert!(
+        saw_prepare_response,
+        "must accept the valid PrepareRequest and emit PrepareResponse"
+    );
 }

@@ -168,24 +168,17 @@ impl ConsensusService {
                     purged_count = purged,
                     "Purged PrepareResponses with mismatched preparation_hash - possible primary equivocation"
                 );
-                // With N = 3f + 1 validators, more than f validly signed
-                // PrepareResponses voting for a different preparation_hash
-                // proves primary equivocation (at least one honest validator
-                // received a conflicting PrepareRequest in this round/view).
+                // Match Neo C# v3.11.3 (`ReconcilePreProposalPayloads`) and NeoGo `dbft`:
+                // log loudly for operator alerting when > f mismatched pre-proposal
+                // responses are purged, while continuing to process the valid
+                // `PrepareRequest` so consensus transitions match both reference clients.
                 if purged > self.context.f() {
                     warn!(
                         block_index = self.context.block_index,
                         purged_count = purged,
                         f = self.context.f(),
-                        "Primary equivocation proven (purged > f); requesting view change"
+                        "Purged > f conflicting PrepareResponses (possible primary equivocation); following C#/NeoGo reconciliation"
                     );
-                    if !self.context.has_sent_commit() {
-                        self.request_change_view(
-                            ChangeViewReason::BlockRejectedByPolicy,
-                            self.now_ms(),
-                        )?;
-                        return Ok(());
-                    }
                 }
             }
         }

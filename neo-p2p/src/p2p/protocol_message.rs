@@ -531,11 +531,9 @@ impl NetworkMessage {
         let payload_raw: &[u8] = if wire_slice.is_empty() {
             &[]
         } else if flags.is_compressed() {
-            if !command.allows_compression() {
-                return Err(P2PMessageError::InvalidMessage(format!(
-                    "compression flag set for non-compressible command {command:?}"
-                )));
-            }
+            // Match C# v3.11.3 (`Message.DecompressPayload`) and NeoGo (`Message.Decode`):
+            // outbound compression respects `allows_compression()`, while inbound
+            // decompresses any command strictly bounded by `command_max_uncompressed_payload_size`.
             let max_uncompressed = super::framed_codec::command_max_uncompressed_payload_size(
                 command,
                 handshake_complete,
@@ -803,7 +801,12 @@ mod tests {
             .expect_err("oversized pre-handshake Block must be rejected");
         assert!(matches!(pre_err, P2PMessageError::InvalidMessage(_)));
 
-        // Non-compressible commands (`Unknown`, `Alert`, `Reject`) must reject COMPRESSED frames.
+        // Compressed payloads whose uncompressed size exceeds the command cap are rejected
+        // before allocation (C# v3.11.3 and NeoGo both accept small inbound compressed frames
+        // while enforcing uncompressed caps).
+        let over_4k = vec![0u8; 8 * 1024];
+        let compressed_over_4k =
+            neo_primitives::codec::compress_lz4(&over_4k).expect("compress 8 KiB");
         for cmd in [
             MessageCommand::Unknown(0x99),
             MessageCommand::Alert,
@@ -812,14 +815,13 @@ mod tests {
             let mut wire = Vec::new();
             wire.push(MessageFlags::COMPRESSED.to_byte());
             wire.push(cmd.to_byte());
-            neo_primitives::codec::var_int::write_var_bytes(&compressed, &mut wire);
-            let err = NetworkMessage::from_bytes_with_handshake(&wire, true)
-                .expect_err("compressed non-compressible command must be rejected");
+            neo_primitives::codec::var_int::write_var_bytes(&compressed_over_4k, &mut wire);
+            let err = NetworkMessage::from_bytes_with_handshake(&wire, false)
+                .expect_err("oversized pre-handshake compressed command must be rejected");
             assert!(matches!(err, P2PMessageError::InvalidMessage(_)));
         }
 
         // Reject / Alert / Unknown budget post-handshake is 4 KiB (reject 8 KiB).
-        let over_4k = vec![0u8; 8 * 1024];
         let mut raw_alert = Vec::new();
         raw_alert.push(MessageFlags::NONE.to_byte());
         raw_alert.push(MessageCommand::Alert.to_byte());

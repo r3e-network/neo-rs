@@ -29,6 +29,8 @@ func handleRpcBatch(req map[string]any, withStateRoot bool, pluginsMode bool) ma
 	if err != nil {
 		return map[string]any{"harness_error": err.Error()}
 	}
+	go bc.Run()
+	defer bc.Close()
 
 	genesisHash := bc.GetHeaderHash(0)
 	perBlock := make([]any, 0)

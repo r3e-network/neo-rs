@@ -106,11 +106,9 @@ pub(crate) fn handle_rpc_batch(req: &Value, rt: &Runtime) -> Value {
         Err(e) => return json!({ "harness_error": e }),
     };
 
+    let emit_state_root = req.get("op").and_then(Value::as_str) == Some("state_rpc_batch");
     let genesis_hash = system.genesis_block().hash();
-    let mut per_block_json = vec![json!({
-        "index": 0,
-        "hash": genesis_hash.to_string(),
-    })];
+    let mut per_block_meta: Vec<(u32, String)> = vec![(0, genesis_hash.to_string())];
 
     let built_blocks = match build_blocks_from_req(req, genesis_hash, &settings) {
         Ok(b) => b,
@@ -127,10 +125,7 @@ pub(crate) fn handle_rpc_batch(req: &Value, rt: &Runtime) -> Value {
             let _ = rt.block_on(system.shutdown());
             return json!({ "harness_error": format!("persist_block {h}: {e}") });
         }
-        per_block_json.push(json!({
-            "index": h,
-            "hash": b_hash,
-        }));
+        per_block_meta.push((h, b_hash));
     }
 
     let mut rpc_config = RpcServerConfig {
@@ -151,6 +146,28 @@ pub(crate) fn handle_rpc_batch(req: &Value, rt: &Runtime) -> Value {
     if system.state_store().ok().flatten().is_some() {
         server.register_handlers(RpcServerState::register_handlers());
     }
+
+    let per_block_json: Vec<Value> = per_block_meta
+        .into_iter()
+        .map(|(h, b_hash)| {
+            let mut entry = json!({
+                "index": h,
+                "hash": b_hash,
+            });
+            if emit_state_root {
+                let root_resp = server.dispatch_jsonrpc_call(None, "getstateroot", &[json!(h)]);
+                let root_le = root_resp
+                    .get("result")
+                    .and_then(|r| r.get("roothash"))
+                    .and_then(Value::as_str)
+                    .and_then(|s| s.parse::<UInt256>().ok())
+                    .map(|u| hex::encode(u.to_array()))
+                    .unwrap_or_else(|| "00".repeat(32));
+                entry["state_root"] = json!(root_le);
+            }
+            entry
+        })
+        .collect();
 
     let mut responses = Vec::new();
     if let Some(calls) = req.get("calls").and_then(Value::as_array) {

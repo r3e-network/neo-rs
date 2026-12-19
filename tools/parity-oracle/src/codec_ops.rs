@@ -121,11 +121,22 @@ pub(crate) fn handle_dbft_decode(req: &Value) -> Value {
                 .map_err(|e| e.to_string())
         }
         ConsensusMessageType::PrepareRequest => {
-            match PrepareRequestMessage::deserialize_body_bounded(&payload.data, bi, vn, vi, max_tx)
-            {
-                Ok(Ok(m)) => Ok((m.serialize(), true)),
-                // Over the limit: C# decodes it and `Verify` returns false.
-                Ok(Err(())) => Ok((Vec::new(), false)),
+            // Decode the full wire body (up to u16::MAX tx hashes) to match C# v3.11.3:
+            // truncated bodies fail deserialization (`ok: false`), while well-formed
+            // bodies exceeding `max_tx` decode cleanly with `verify: false` and full
+            // canonical bytes.
+            match PrepareRequestMessage::deserialize_body_bounded(
+                &payload.data,
+                bi,
+                vn,
+                vi,
+                u16::MAX as usize,
+            ) {
+                Ok(Ok(m)) => {
+                    let ok_verify = m.transaction_hashes.len() <= max_tx;
+                    Ok((m.serialize(), ok_verify))
+                }
+                Ok(Err(())) => Err("PrepareRequest exceeds protocol limit".to_string()),
                 Err(e) => Err(e.to_string()),
             }
         }

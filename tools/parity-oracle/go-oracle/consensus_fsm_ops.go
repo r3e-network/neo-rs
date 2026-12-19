@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/nspcc-dev/dbft"
+	"github.com/nspcc-dev/neo-go/pkg/core"
+	"github.com/nspcc-dev/neo-go/pkg/core/storage"
 	"github.com/nspcc-dev/neo-go/pkg/core/transaction"
 	"github.com/nspcc-dev/neo-go/pkg/crypto/keys"
 	gio "github.com/nspcc-dev/neo-go/pkg/io"
@@ -237,6 +239,13 @@ func handleConsensusFsm(req map[string]any) map[string]any {
 		return map[string]any{"harness_error": err.Error()}
 	}
 	cfg.SkipBlockVerification = true
+	mem := storage.NewMemoryStore()
+	bc, err = core.NewBlockchain(mem, cfg, nopLogger)
+	if err != nil {
+		return map[string]any{"harness_error": err.Error()}
+	}
+	go bc.Run()
+	defer bc.Close()
 	prevHash := bc.GetHeaderHash(0)
 	curHeight := uint32(0)
 	if blocksRaw, ok := req["blocks"].([]any); ok {
