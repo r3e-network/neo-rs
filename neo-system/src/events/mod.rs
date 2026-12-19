@@ -1,17 +1,13 @@
-//! Simple event manager mirroring the C# `Neo.Events` helpers used by the
-//! unit tests. Provides registration and triggering of typed handlers.
-//!
-//! Also provides lightweight `PluginEvent` for internal event broadcasting,
-//! replacing the removed plugin system with simple logging.
+//! Lightweight `PluginEvent` for internal event broadcasting (debug logging)
+//! and event handler traits for blockchain, remote node, and wallet events.
 
 /// Event handler traits for blockchain, remote node, and wallet events.
 pub mod handlers;
 
-use parking_lot::RwLock;
 use std::any::Any;
-use std::collections::HashMap;
-use std::sync::Arc;
 use tracing::debug;
+
+use std::sync::Arc;
 
 /// Lightweight plugin event enum for internal event broadcasting.
 /// Replaces the previous plugin system with simple logging.
@@ -132,75 +128,4 @@ impl std::fmt::Display for PluginEvent {
 #[inline]
 pub fn broadcast_plugin_event(event: &PluginEvent) {
     debug!(target: "neo::events", event = %event, "plugin event");
-}
-
-/// Trait implemented by event handlers. Matches the behaviour used by the
-/// C# `EventHandler` interface where handlers are invoked with a sender and
-/// arbitrary arguments.
-pub trait EventHandler: Send + Sync + 'static {
-    /// Handles the event, given the sender and event arguments.
-    fn handle(&self, sender: &dyn Any, args: &dyn Any);
-}
-
-/// Thread-safe manager for named events. This is a lightweight port of the
-/// C# `EventManager` utility used by integration tests.
-#[derive(Default)]
-pub struct EventManager {
-    handlers: RwLock<HashMap<String, Vec<Arc<dyn EventHandler>>>>,
-}
-
-impl std::fmt::Debug for EventManager {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("EventManager")
-            .field(
-                "event_count",
-                &self.handlers.try_read().map(|handlers| handlers.len()),
-            )
-            .finish_non_exhaustive()
-    }
-}
-
-impl EventManager {
-    /// Creates a new, empty manager.
-    pub fn new() -> Self {
-        Self {
-            handlers: RwLock::new(HashMap::new()),
-        }
-    }
-
-    /// Registers an event handler for the specified event name.
-    /// Returns `true` if the handler was added successfully.
-    pub fn register<H>(&self, event: &str, handler: H) -> bool
-    where
-        H: EventHandler,
-    {
-        let mut handlers = self.handlers.write();
-        handlers
-            .entry(event.to_string())
-            .or_default()
-            .push(Arc::new(handler));
-        true
-    }
-
-    /// Removes all handlers registered for the specified event. Returns
-    /// `true` if a handler list existed and was removed.
-    pub fn unregister(&self, event: &str) -> bool {
-        let mut handlers = self.handlers.write();
-        handlers.remove(event).is_some()
-    }
-
-    /// Triggers an event, invoking all registered handlers. Handlers are
-    /// executed synchronously on the current thread.
-    pub fn trigger(&self, event: &str, sender: &dyn Any, args: &dyn Any) {
-        let maybe_handlers = {
-            let handlers = self.handlers.read();
-            handlers.get(event).cloned()
-        };
-
-        if let Some(list) = maybe_handlers {
-            for handler in list {
-                handler.handle(sender, args);
-            }
-        }
-    }
 }

@@ -108,7 +108,7 @@ fn test_optional_transports_and_extensions_are_feature_gated() {
     );
     assert_eq!(
         manifest_assignment("neo-wallets/Cargo.toml", "[features]", "tee"),
-        "[\"dep:sha2\", \"dep:hkdf\", \"dep:aes-gcm\", \"dep:ring\"]"
+        "[\"dep:base64\", \"dep:sha2\", \"dep:hkdf\", \"dep:aes-gcm\", \"dep:ring\"]"
     );
     for dependency in [
         "rpassword",
@@ -295,26 +295,26 @@ fn test_metadata_combined_alias_build_optional_target_declaration_is_retained() 
 
 #[test]
 fn test_metadata_nested_members_and_signer_server_are_classified() {
-    let mut tool = fixture_package("validation-diff", "tools/validation-diff");
+    let mut tool = fixture_package("state-root-diff", "tools/state-root-diff");
     tool["publish"] = Value::Null;
     tool["dependencies"] = serde_json::json!([fixture_dependency("neo-primitives", "primitives")]);
     let graph = WorkspaceGraph::from_metadata(&fixture_metadata(vec![
         tool,
-        fixture_package("state-root-diff", "tools/state-root-diff"),
+        fixture_package("neo-parity-oracle", "tools/parity-oracle"),
         fixture_package("neo-primitives", "primitives"),
         fixture_package("neo-node", "apps/node"),
     ]))
     .unwrap();
     assert_eq!(graph.members.len(), 4);
     assert_eq!(
-        graph.members["opaque-package-id:validation-diff"].kind,
+        graph.members["opaque-package-id:state-root-diff"].kind,
         MemberKind::Tool
     );
     assert_eq!(
         graph.members["opaque-package-id:neo-node"].kind,
         MemberKind::Production(Layer::Assembly)
     );
-    assert_eq!(graph.dependencies("validation-diff"), ["neo-primitives"]);
+    assert_eq!(graph.dependencies("state-root-diff"), ["neo-primitives"]);
     graph.validate_edges(ALLOWED_EDGES).unwrap();
 }
 

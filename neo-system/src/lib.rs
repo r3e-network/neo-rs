@@ -11,7 +11,7 @@
 //! - [`network::p2p`]: `LocalNode`, `RemoteNode`, `TaskManager`, `TaskSession`
 //!   actors; the wire vocabulary they orchestrate is re-exported from
 //!   `neo-core::network::p2p` so historical paths keep resolving
-//! - [`events`]: `EventManager` plus the `i_event_handlers` traits
+//! - [`events`]: `PluginEvent` plus event handler traits
 //! - [`oracle_service`]: oracle service shell over the `neo-oracle` engine
 //! - [`state_service`]: state-root commit handlers wired into block persistence
 //! - [`services`]: the authoritative `SystemContext` trait
@@ -60,7 +60,7 @@ pub mod i_event_handlers {
 #[cfg(feature = "state-verifier")]
 pub use state_service::state_verification;
 
-pub use events::{EventHandler, EventManager, PluginEvent, broadcast_plugin_event};
+pub use events::{PluginEvent, broadcast_plugin_event};
 pub use services::SystemContext;
 
 pub use neo_system::persistence::stateless;

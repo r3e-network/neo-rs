@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 """Unified multi-subcommand verification entry point (`tools/neo-verify`).
 
-Consolidates `tools/parity-oracle`, `tools/state-root-diff`, and
-`tools/validation-diff` behind one consistent CLI without breaking any existing
-tool script or CI job.
+Consolidates `tools/parity-oracle` and `tools/state-root-diff` behind one
+consistent CLI without breaking any existing tool script or CI job.
 """
 
 from __future__ import annotations
@@ -18,7 +17,6 @@ ROOT = HERE.parent.parent
 PARITY_SCRIPT = ROOT / "tools" / "parity-oracle" / "run_parity_suite.py"
 THREE_WAY_SCRIPT = ROOT / "tools" / "parity-oracle" / "run_3way_check.py"
 STATE_ROOT_SCRIPT = ROOT / "tools" / "state-root-diff" / "diff_state_roots.py"
-VALIDATION_SCRIPT = ROOT / "tools" / "validation-diff" / "diff_runner.py"
 
 
 def _run(cmd: list[str]) -> int:
@@ -54,10 +52,6 @@ def main() -> int:
         "state-root",
         help="Run StateRoot differential comparison helper (when fixtures are present)",
     )
-    sub.add_parser(
-        "validation",
-        help="Run transaction/block validation differential runner",
-    )
     p_list = sub.add_parser("list", help="List available verification suites and status")
     p_list.add_argument("--check", action="store_true")
 
@@ -67,13 +61,11 @@ def main() -> int:
             ("parity-oracle", PARITY_SCRIPT),
             ("3way-check", THREE_WAY_SCRIPT),
             ("state-root-diff", STATE_ROOT_SCRIPT),
-            ("validation-diff", VALIDATION_SCRIPT),
         ]:
             status = "ready" if path.exists() else "missing"
             print(f"{label:16} {status:8} {path}")
         if args.check and not all(
-            p.exists()
-            for p in (PARITY_SCRIPT, THREE_WAY_SCRIPT, STATE_ROOT_SCRIPT, VALIDATION_SCRIPT)
+            p.exists() for p in (PARITY_SCRIPT, THREE_WAY_SCRIPT, STATE_ROOT_SCRIPT)
         ):
             return 1
         return 0
@@ -108,9 +100,6 @@ def main() -> int:
 
     if args.command == "state-root":
         return _run([sys.executable, str(STATE_ROOT_SCRIPT)])
-
-    if args.command == "validation":
-        return _run([sys.executable, str(VALIDATION_SCRIPT)])
 
     return 2
 

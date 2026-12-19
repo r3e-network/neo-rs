@@ -47,7 +47,6 @@ members = [
     "benches-package",
 
     # === Tools ===
-    "tools/validation-diff",
     "tools/state-root-diff",
     "tools/parity-oracle",
 ]

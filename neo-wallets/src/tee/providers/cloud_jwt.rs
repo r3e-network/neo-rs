@@ -19,6 +19,8 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use neo_cryptography::Hex;
 use serde_json::Value;
 use zeroize::Zeroizing;
@@ -57,38 +59,13 @@ pub struct JwtAttestationClaims {
     pub payload: Value,
 }
 
-/// Decodes RFC 4648 base64url (padded or unpadded) with strict validation.
+/// Decodes RFC 4648 base64url (padded or unpadded) with strict validation
+/// (rejecting whitespace, invalid characters, and non-canonical trailing bits).
 fn decode_base64url(input: &str) -> TeeResult<Vec<u8>> {
     let stripped = input.trim_end_matches('=');
-    let mut out = Vec::with_capacity((stripped.len() * 3) / 4);
-    let mut acc: u32 = 0;
-    let mut bits: u32 = 0;
-    for b in stripped.bytes() {
-        let val: u32 = match b {
-            b'A'..=b'Z' => u32::from(b - b'A'),
-            b'a'..=b'z' => u32::from(b - b'a') + 26,
-            b'0'..=b'9' => u32::from(b - b'0') + 52,
-            b'-' => 62,
-            b'_' => 63,
-            _ => {
-                return Err(TeeError::AttestationFailed(format!(
-                    "invalid base64url byte 0x{b:02x} in attestation JWT"
-                )));
-            }
-        };
-        acc = (acc << 6) | val;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push(((acc >> bits) & 0xFF) as u8);
-        }
-    }
-    if bits >= 6 || (bits > 0 && (acc & ((1u32 << bits) - 1)) != 0) {
-        return Err(TeeError::AttestationFailed(
-            "non-canonical trailing bits in base64url attestation JWT".to_string(),
-        ));
-    }
-    Ok(out)
+    URL_SAFE_NO_PAD.decode(stripped).map_err(|err| {
+        TeeError::AttestationFailed(format!("invalid base64url in attestation JWT: {err}"))
+    })
 }
 
 /// Strictly parses a 3-part JWS/JWT attestation token (structural validation only;
@@ -557,34 +534,7 @@ mod tests {
     use super::*;
 
     fn encode_b64url(bytes: &[u8]) -> String {
-        const TABLE: &[u8; 64] =
-            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-        let mut out = String::with_capacity((bytes.len() * 4).div_ceil(3));
-        let mut i = 0;
-        while i < bytes.len() {
-            let b0 = bytes[i] as u32;
-            let b1 = if i + 1 < bytes.len() {
-                bytes[i + 1] as u32
-            } else {
-                0
-            };
-            let b2 = if i + 2 < bytes.len() {
-                bytes[i + 2] as u32
-            } else {
-                0
-            };
-            let n = (b0 << 16) | (b1 << 8) | b2;
-            out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
-            out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
-            if i + 1 < bytes.len() {
-                out.push(TABLE[((n >> 6) & 0x3F) as usize] as char);
-            }
-            if i + 2 < bytes.len() {
-                out.push(TABLE[(n & 0x3F) as usize] as char);
-            }
-            i += 3;
-        }
-        out
+        URL_SAFE_NO_PAD.encode(bytes)
     }
 
     fn make_jwt(header: Value, payload: Value) -> Vec<u8> {
@@ -690,5 +640,15 @@ mod tests {
             .expect("valid GCP claims");
         assert!(!m.debug);
         assert!(!m.crypto_chain_verified);
+    }
+
+    #[test]
+    fn decode_base64url_rejects_non_canonical_trailing_bits_and_whitespace() {
+        assert_eq!(decode_base64url("AQ").unwrap(), vec![1]);
+        assert_eq!(decode_base64url("AQ==").unwrap(), vec![1]);
+        // Trailing bits set ('AR' encodes 0b00000001_0001 with non-zero pad bit).
+        assert!(decode_base64url("AR").is_err());
+        assert!(decode_base64url("A Q").is_err());
+        assert!(decode_base64url("AQ\n").is_err());
     }
 }

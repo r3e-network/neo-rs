@@ -245,9 +245,18 @@ impl RemoteForkSource {
         tx.send(job)
             .map_err(|_| anyhow::anyhow!("fork RPC worker disconnected"))?;
         drop(tx_guard);
-        reply_rx
-            .recv()
-            .map_err(|_| anyhow::anyhow!("fork RPC worker dropped response"))?
+        let recv = || {
+            reply_rx
+                .recv()
+                .map_err(|_| anyhow::anyhow!("fork RPC worker dropped response"))?
+        };
+        if tokio::runtime::Handle::try_current()
+            .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+        {
+            tokio::task::block_in_place(recv)
+        } else {
+            recv()
+        }
     }
 
     async fn call_async(
@@ -3071,5 +3080,33 @@ mod tests {
         }
 
         sandbox.system().clone().shutdown().await.expect("shutdown");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn call_blocking_uses_block_in_place_on_multithread_tokio() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock upstream");
+        let addr = listener.local_addr().expect("local addr");
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.expect("accept");
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await.expect("read");
+            let body = r#"{"jsonrpc":"2.0","id":1,"result":"ok"}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(resp.as_bytes()).await.expect("write");
+        });
+
+        let remote = RemoteForkSource::new(format!("http://{addr}/"), None).expect("remote");
+        let res = remote
+            .call_blocking("getblockcount", serde_json::json!([]))
+            .expect("call_blocking succeeds on multithread tokio worker");
+        assert_eq!(res["result"], "ok");
+        server.await.expect("join server");
     }
 }

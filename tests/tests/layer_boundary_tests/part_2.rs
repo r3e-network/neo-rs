@@ -23,7 +23,7 @@ fn test_metadata_unknown_production_fails_closed_even_under_tools() {
 #[test]
 fn test_metadata_tool_identity_cannot_be_reused_as_a_production_exemption() {
     let error = WorkspaceGraph::from_metadata(&fixture_metadata(vec![fixture_package(
-        "validation-diff",
+        "state-root-diff",
         "production/validation",
     )]))
     .unwrap_err();

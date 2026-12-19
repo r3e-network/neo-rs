@@ -11,7 +11,7 @@ use neo_primitives::ContainsTransactionType;
 use neo_primitives::{UINT160_SIZE, UINT256_SIZE, UInt160, UInt256};
 use neo_protocol::builders::{SignerBuilder, TransactionBuilder, WitnessBuilder};
 use neo_protocol::hardfork::{Hardfork, HardforkManager};
-use neo_system::events::{EventHandler, EventManager};
+use neo_system::neo_system::SystemEventBus;
 
 // Imports for tests moved to neo-node (Phase 2 refactoring):
 // use neo_protocol::protocol_settings::ProtocolSettings;
@@ -28,10 +28,6 @@ use neo_system::events::{EventHandler, EventManager};
 
 use num_bigint::BigInt;
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
 
 fn to_hex(bytes: &[u8], little_endian: bool) -> String {
     let mut data = bytes.to_vec();
@@ -252,33 +248,19 @@ fn test_hardfork_manager() {
     assert!(manager.is_enabled(Hardfork::HfBasilisk, 201));
 }
 
-struct TestHandler {
-    called: Arc<AtomicBool>,
-}
-
-impl EventHandler for TestHandler {
-    fn handle(&self, _sender: &dyn std::any::Any, _args: &dyn std::any::Any) {
-        self.called.store(true, Ordering::SeqCst);
-    }
-}
-
 #[test]
-fn test_event_manager() {
-    // Test EventManager
-    let manager = EventManager::new();
-    let called = Arc::new(AtomicBool::new(false));
-
-    let handler = TestHandler {
-        called: called.clone(),
-    };
-
-    // Register handler
-    assert!(manager.register("test_event", handler));
-
-    // Trigger event
-    manager.trigger("test_event", &"sender", &"args");
-
-    assert!(called.load(Ordering::SeqCst));
+fn test_system_event_bus() {
+    let bus = SystemEventBus::new();
+    let mut rx = bus.subscribe_relay_outcome();
+    bus.publish_relay_outcome(neo_execution::ledger::RelayOutcome {
+        inventory_type: neo_primitives::InventoryType::Transaction,
+        hash: UInt256::zero(),
+        block_index: Some(42),
+        result: neo_primitives::VerifyResult::Succeed,
+    });
+    let event = rx.try_recv().expect("event delivered via SystemEventBus");
+    assert_eq!(event.block_index, Some(42));
+    assert_eq!(event.result, neo_primitives::VerifyResult::Succeed);
 }
 
 // NeoSystem moved to neo-node (Phase 2 refactoring)

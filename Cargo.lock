@@ -2995,6 +2995,7 @@ dependencies = [
  "aes-gcm",
  "anyhow",
  "async-trait",
+ "base64 0.22.1",
  "bip39",
  "bytes",
  "cbc",
@@ -5355,23 +5356,6 @@ dependencies = [
  "js-sys",
  "serde",
  "wasm-bindgen",
-]
-
-[[package]]
-name = "validation-diff"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "base64 0.22.1",
- "clap",
- "neo-cryptography",
- "neo-execution",
- "neo-primitives",
- "neo-protocol",
- "neo-rpc-server",
- "neo-vm",
- "serde",
- "serde_json",
 ]
 
 [[package]]

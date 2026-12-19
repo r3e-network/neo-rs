@@ -36,7 +36,7 @@ const MIB: usize = 1024 * 1024;
 // when they stop tracking the workspace: the root Dockerfile listed three
 // crates that no longer exist and missed thirteen that do.
 
-/// Workspace members as written in Cargo.toml (`tools/validation-diff`, ...).
+/// Workspace members as written in Cargo.toml (`tools/state-root-diff`, ...).
 fn workspace_members() -> Vec<String> {
     let manifest = read_workspace_file("Cargo.toml");
     let mut members = Vec::new();

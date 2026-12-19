@@ -47,7 +47,7 @@ hsm = ["dep:futures", "dep:rpassword"]
 hsm-ledger = ["hsm", "dep:hidapi"]
 hsm-pkcs11 = ["hsm", "dep:cryptoki"]
 # TEE sealing, attestation, wallet and fair-ordering, merged from neo-tee.
-tee = ["dep:sha2", "dep:hkdf", "dep:aes-gcm", "dep:ring"]
+tee = ["dep:base64", "dep:sha2", "dep:hkdf", "dep:aes-gcm", "dep:ring"]
 tee-sgx = ["tee", "dep:sgx-isa", "dep:libloading"]
 attestation = ["tee-sgx"]
 # Test-only simulated sealing key; never enable from `[dependencies]`.
@@ -120,6 +120,7 @@ hidapi = { version = "2.6", optional = true }
 cryptoki = { version = "0.10.1", optional = true }
 
 # TEE support (`tee` / `tee-sgx` features)
+base64 = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
 hkdf = { version = "0.12", optional = true }
 aes-gcm = { version = "0.10", optional = true }
