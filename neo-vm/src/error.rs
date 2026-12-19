@@ -310,7 +310,7 @@ pub enum VmError {
     MaxTryNestingDepthExceeded,
 
     /// Abort operation - ABORT opcode was executed
-    #[error("ABORT is executed")]
+    #[error("ABORT is executed.")]
     Abort,
 
     /// Abort operation with message - ABORTMSG opcode was executed
