@@ -455,12 +455,13 @@ impl RemoteForkSource {
             return Ok(Vec::new());
         };
         let mut collected = Vec::new();
-        let mut start_b64 = String::new();
+        let mut start_b64: Option<String> = None;
         for _page in 0..MAX_FORK_FIND_PAGES {
-            let payload = self.call_blocking(
-                "findstates",
-                serde_json::json!([root_hash, contract_hash, prefix_b64, start_b64]),
-            )?;
+            let params = match &start_b64 {
+                None => serde_json::json!([root_hash, contract_hash, prefix_b64]),
+                Some(cursor) => serde_json::json!([root_hash, contract_hash, prefix_b64, cursor]),
+            };
+            let payload = self.call_blocking("findstates", params)?;
             if let Some(err) = payload.get("error") {
                 bail!("upstream findstates failed for {contract_hash}: {err}");
             }
@@ -484,6 +485,12 @@ impl RemoteForkSource {
                     ) else {
                         continue;
                     };
+                    // Neo `findstates` `from` cursor is inclusive; skip the already-collected
+                    // boundary key on subsequent pages so pagination never duplicates or stalls.
+                    if start_b64.as_deref() == Some(k_b64) {
+                        last_key_b64 = Some(k_b64.to_string());
+                        continue;
+                    }
                     let Ok(k_bytes) = neo_cryptography::Base64::decode(k_b64) else {
                         continue;
                     };
@@ -508,7 +515,9 @@ impl RemoteForkSource {
                 break;
             }
             match last_key_b64 {
-                Some(next) if next != start_b64 => start_b64 = next,
+                Some(next) if start_b64.as_deref() != Some(next.as_str()) => {
+                    start_b64 = Some(next);
+                }
                 _ => {
                     tracing::warn!(
                         target: "neo::dev",
@@ -2460,8 +2469,7 @@ mod tests {
                         assert_eq!(params[0].as_str(), Some(root_srv.as_str()));
                         assert_eq!(params[1].as_str(), Some(find_hash_srv.as_str()));
                         assert_eq!(params[2].as_str(), Some(neo_cryptography::Base64::encode([0x20u8])).as_deref());
-                        let start = params[3].as_str().unwrap_or("");
-                        if start.is_empty() {
+                        if params.len() == 3 {
                             serde_json::json!({
                                 "jsonrpc": "2.0",
                                 "id": 1,
@@ -2481,6 +2489,8 @@ mod tests {
                             })
                             .to_string()
                         } else {
+                            assert_eq!(params.len(), 4, "paginated findstates must send 4 params");
+                            let start = params[3].as_str().expect("cursor string");
                             assert_eq!(
                                 start,
                                 neo_cryptography::Base64::encode(b"\x20c")
@@ -2491,6 +2501,11 @@ mod tests {
                                 "result": {
                                     "truncated": false,
                                     "results": [
+                                        // Echo inclusive boundary key to verify client-side dedup.
+                                        {
+                                            "key": neo_cryptography::Base64::encode(b"\x20c"),
+                                            "value": neo_cryptography::Base64::encode([3u8])
+                                        },
                                         {
                                             "key": neo_cryptography::Base64::encode(b"\x20e"),
                                             "value": neo_cryptography::Base64::encode([5u8])
