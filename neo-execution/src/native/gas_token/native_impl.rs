@@ -365,10 +365,10 @@ impl GasToken {
         if to_bytes.len() != neo_primitives::UINT160_SIZE {
             return None;
         }
-        let StackItem::Integer(neo_vm::stack_item::VmInteger::Small(amount_i64)) = &args[2] else {
-            return None;
-        };
-        if *amount_i64 < 0 {
+        let amount_i64 = args[2]
+            .try_to_i64()
+            .filter(|_| matches!(args[2], StackItem::Integer(_)))?;
+        if amount_i64 < 0 {
             return None;
         }
         let Ok(from) = UInt160::from_bytes(from_bytes) else {
@@ -377,7 +377,6 @@ impl GasToken {
         let Ok(to) = UInt160::from_bytes(to_bytes) else {
             return None;
         };
-        let amount_i64 = *amount_i64;
         let amount = i128::from(amount_i64);
         let data = &args[3];
 

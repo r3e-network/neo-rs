@@ -11,7 +11,7 @@ use crate::next_stack_item_id;
 use crate::reference_counter::{StackReferenceRelease, SubItems};
 use crate::stack_item::StackItem;
 use crate::stack_item::vm_bytes::VmBytes;
-use crate::stack_item::vm_integer::VmInteger;
+use crate::stack_item::vm_integer::VmIntegerView;
 use num_traits::ToPrimitive;
 use parking_lot::Mutex;
 use std::collections::HashMap;
@@ -33,17 +33,19 @@ impl PrimitiveMapKey {
     fn from_item(item: &StackItem) -> Option<Self> {
         match item {
             StackItem::Boolean(b) => Some(Self::Bool(*b)),
-            StackItem::Integer(VmInteger::Small(v)) => Some(Self::IntSmall(*v)),
-            StackItem::Integer(VmInteger::Medium(w)) => Some(Self::IntMedium(*w)),
-            StackItem::Integer(integer @ VmInteger::Large(_)) => {
-                if let Some(small) = integer.to_bigint().to_i64() {
-                    Some(Self::IntSmall(small))
-                } else if let Some(med) = integer.to_bigint().to_i128() {
-                    Some(Self::IntMedium(crate::stack_item::vm_integer::i128_to_medium(med)))
-                } else {
-                    Some(Self::IntBig(integer.to_signed_bytes_le()))
+            StackItem::Integer(integer) => match integer.view() {
+                VmIntegerView::Small(v) => Some(Self::IntSmall(v)),
+                VmIntegerView::Medium(w) => Some(Self::IntMedium(w)),
+                VmIntegerView::Large(big) => {
+                    if let Some(small) = big.to_i64() {
+                        Some(Self::IntSmall(small))
+                    } else if let Some(med) = big.to_i128() {
+                        Some(Self::IntMedium(crate::stack_item::vm_integer::i128_to_medium(med)))
+                    } else {
+                        Some(Self::IntBig(integer.to_signed_bytes_le()))
+                    }
                 }
-            }
+            },
             StackItem::ByteString(bytes) => Some(Self::ByteString(bytes.clone())),
             _ => None,
         }

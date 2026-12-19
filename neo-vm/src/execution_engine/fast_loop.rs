@@ -124,7 +124,10 @@ const fn is_compound(item: &StackItem) -> bool {
 const fn fast_bool(item: &StackItem) -> Option<bool> {
     match item {
         StackItem::Boolean(b) => Some(*b),
-        StackItem::Integer(VmInteger::Small(v)) => Some(*v != 0),
+        StackItem::Integer(i) => match i.to_i64() {
+            Some(v) => Some(v != 0),
+            None => Some(true),
+        },
         StackItem::Null => Some(false),
         _ => None,
     }
@@ -133,7 +136,7 @@ const fn fast_bool(item: &StackItem) -> Option<bool> {
 #[inline(always)]
 const fn fast_i64(item: &StackItem) -> Option<i64> {
     match item {
-        StackItem::Integer(VmInteger::Small(v)) => Some(*v),
+        StackItem::Integer(i) => i.to_i64(),
         _ => None,
     }
 }
@@ -143,13 +146,14 @@ const fn fast_scalar_equals(lhs: &StackItem, rhs: &StackItem) -> Option<bool> {
     match (lhs, rhs) {
         (StackItem::Null, StackItem::Null) => Some(true),
         (StackItem::Boolean(a), StackItem::Boolean(b)) => Some(*a == *b),
-        (StackItem::Integer(VmInteger::Small(a)), StackItem::Integer(VmInteger::Small(b))) => {
-            Some(*a == *b)
-        }
-        (StackItem::Null, StackItem::Boolean(_) | StackItem::Integer(VmInteger::Small(_)))
-        | (StackItem::Boolean(_) | StackItem::Integer(VmInteger::Small(_)), StackItem::Null)
-        | (StackItem::Boolean(_), StackItem::Integer(VmInteger::Small(_)))
-        | (StackItem::Integer(VmInteger::Small(_)), StackItem::Boolean(_)) => Some(false),
+        (StackItem::Integer(a), StackItem::Integer(b)) => match (a.to_i64(), b.to_i64()) {
+            (Some(a), Some(b)) => Some(a == b),
+            _ => None,
+        },
+        (StackItem::Null, StackItem::Boolean(_) | StackItem::Integer(_))
+        | (StackItem::Boolean(_) | StackItem::Integer(_), StackItem::Null)
+        | (StackItem::Boolean(_), StackItem::Integer(_))
+        | (StackItem::Integer(_), StackItem::Boolean(_)) => Some(false),
         _ => None,
     }
 }
@@ -543,7 +547,7 @@ impl ExecutionEngine {
                         }
                         push_scalar(
                             items,
-                            StackItem::Integer(VmInteger::Small(imm_val)),
+                            StackItem::Integer(VmInteger::small(imm_val)),
                             &mut ref_count,
                             &mut ip,
                             step,
@@ -574,7 +578,7 @@ impl ExecutionEngine {
                         }
                         push_scalar(
                             items,
-                            StackItem::Integer(VmInteger::Small(imm_val)),
+                            StackItem::Integer(VmInteger::small(imm_val)),
                             &mut ref_count,
                             &mut ip,
                             step,
@@ -589,7 +593,7 @@ impl ExecutionEngine {
                         };
                         push_scalar(
                             items,
-                            StackItem::Integer(VmInteger::Small(i64::from_le_bytes(bytes))),
+                            StackItem::Integer(VmInteger::small(i64::from_le_bytes(bytes))),
                             &mut ref_count,
                             &mut ip,
                             step,
@@ -636,7 +640,7 @@ impl ExecutionEngine {
                         }
                         push_scalar(
                             items,
-                            StackItem::Integer(VmInteger::Small(-1)),
+                            StackItem::Integer(VmInteger::small(-1)),
                             &mut ref_count,
                             &mut ip,
                             step,
@@ -995,10 +999,10 @@ impl ExecutionEngine {
                                     progressed = true;
                                 }
                                 if let Some(v) = last_z {
-                                    slice[idx_z] = StackItem::Integer(VmInteger::Small(v));
+                                    slice[idx_z] = StackItem::Integer(VmInteger::small(v));
                                 }
                                 if let Some(v) = last_count {
-                                    slice[idx_count] = StackItem::Integer(VmInteger::Small(v));
+                                    slice[idx_count] = StackItem::Integer(VmInteger::small(v));
                                 }
                                 if stop_fast {
                                     break 'fast;
@@ -1037,7 +1041,7 @@ impl ExecutionEngine {
                                                 && let Some(next) = v.checked_add(1)
                                             {
                                                 *slot_ref =
-                                                    StackItem::Integer(VmInteger::Small(next));
+                                                    StackItem::Integer(VmInteger::small(next));
                                                 executed += 4;
                                                 spent_femto += total;
                                                 ip = target;
@@ -1057,7 +1061,7 @@ impl ExecutionEngine {
                                             && let Some(v) = fast_i64(slot_ref)
                                             && let Some(next) = v.checked_add(1)
                                         {
-                                            *slot_ref = StackItem::Integer(VmInteger::Small(next));
+                                            *slot_ref = StackItem::Integer(VmInteger::small(next));
                                             executed += 3;
                                             spent_femto += total;
                                             ip += 3;
@@ -1191,7 +1195,7 @@ impl ExecutionEngine {
                                                     executed += iters * 6;
                                                     spent_femto += iters * iter_cost;
                                                     *slot_ref = StackItem::Integer(
-                                                        VmInteger::Small(final_val),
+                                                        VmInteger::small(final_val),
                                                     );
                                                     if exited {
                                                         ip = ip_jmp + usize::from(j5.size);
@@ -1210,7 +1214,7 @@ impl ExecutionEngine {
                                                 )
                                             {
                                                 let next_item =
-                                                    StackItem::Integer(VmInteger::Small(next));
+                                                    StackItem::Integer(VmInteger::small(next));
                                                 *slot_ref = next_item.clone();
                                                 items.push(next_item);
                                                 ref_count += 1;
@@ -1256,7 +1260,7 @@ impl ExecutionEngine {
                                             && let Some(sum) = a.checked_add(b)
                                         {
                                             slice[idx_z] =
-                                                StackItem::Integer(VmInteger::Small(sum));
+                                                StackItem::Integer(VmInteger::small(sum));
                                             executed += 4;
                                             spent_femto += total;
                                             ip += 4;
@@ -1420,7 +1424,7 @@ impl ExecutionEngine {
                         };
                         push_scalar(
                             items,
-                            StackItem::Integer(VmInteger::Small(depth_i64)),
+                            StackItem::Integer(VmInteger::small(depth_i64)),
                             &mut ref_count,
                             &mut ip,
                             step,
@@ -1576,7 +1580,7 @@ impl ExecutionEngine {
                         }) else {
                             break;
                         };
-                        items[len - 1] = StackItem::Integer(VmInteger::Small(res));
+                        items[len - 1] = StackItem::Integer(VmInteger::small(res));
                         ip += step;
                     }
                     op::NOT | op::NZ => {
@@ -1667,7 +1671,7 @@ impl ExecutionEngine {
                             break;
                         };
                         items.pop();
-                        items[len - 2] = StackItem::Integer(VmInteger::Small(res));
+                        items[len - 2] = StackItem::Integer(VmInteger::small(res));
                         ref_count -= 1;
                         ip += step;
                     }

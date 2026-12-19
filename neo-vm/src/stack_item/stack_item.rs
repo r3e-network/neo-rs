@@ -20,7 +20,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use super::vm_bytes::VmBytes;
-use super::vm_integer::VmInteger;
+use super::vm_integer::{VmInteger, VmIntegerView};
 
 #[cfg(test)]
 mod buffer_bytestring_equal_tests;
@@ -147,7 +147,7 @@ impl StackItem {
     /// Creates an integer stack item from an i64 without heap allocation.
     #[inline]
     pub fn from_i64(value: i64) -> Self {
-        Self::Integer(VmInteger::Small(value))
+        Self::Integer(VmInteger::small(value))
     }
 
     /// Creates a byte string stack item.
@@ -237,13 +237,15 @@ impl StackItem {
         match self {
             Self::Null => Ok(false),
             Self::Boolean(b) => Ok(*b),
-            Self::Integer(VmInteger::Small(v)) => Ok(
-                crate::semantics::comparison::boolean_i128_value(i128::from(*v)),
-            ),
-            Self::Integer(VmInteger::Medium(_)) => Ok(true),
-            Self::Integer(VmInteger::Large(v)) => {
-                Ok(crate::semantics::comparison::boolean_bigint_value(v))
-            }
+            Self::Integer(i) => match i.view() {
+                VmIntegerView::Small(v) => Ok(
+                    crate::semantics::comparison::boolean_i128_value(i128::from(v)),
+                ),
+                VmIntegerView::Medium(_) => Ok(true),
+                VmIntegerView::Large(v) => {
+                    Ok(crate::semantics::comparison::boolean_bigint_value(v))
+                }
+            },
             Self::ByteString(b) => {
                 if b.len() > VM_INTEGER_MAX_SIZE {
                     return Err(VmError::invalid_type_simple(

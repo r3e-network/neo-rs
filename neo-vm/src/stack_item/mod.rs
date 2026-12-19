@@ -29,7 +29,7 @@ pub use stack_item::InteropInterface;
 pub use stack_item::StackItem;
 pub use struct_item::Struct;
 pub use vm_bytes::{VM_BYTES_INLINE_CAP, VmBytes};
-pub use vm_integer::VmInteger;
+pub use vm_integer::{VmInteger, VmIntegerView};
 
 /// Backward-compatibility extension trait. All operations historically provided
 /// by `StackItemExt` are inherent methods on [`StackItem`]; this empty marker

@@ -20,29 +20,47 @@ use std::sync::Arc;
 /// Maximum byte length stored inline in [`VmBytes`] without heap allocation.
 pub const VM_BYTES_INLINE_CAP: usize = 22;
 
-/// Immutable byte string backing [`crate::StackItem::ByteString`].
 #[derive(Clone)]
-pub enum VmBytes {
+enum VmBytesRepr {
     /// Inline small-string storage (`len <= VM_BYTES_INLINE_CAP`).
     Inline {
-        /// Number of valid bytes in `data`.
         len: u8,
-        /// Inline payload bytes (`data[..len]`).
         data: [u8; VM_BYTES_INLINE_CAP],
     },
     /// Reference-counted immutable storage (`len > VM_BYTES_INLINE_CAP`).
     Shared(Arc<[u8]>),
 }
 
+/// Opaque immutable byte string backing [`crate::StackItem::ByteString`].
+///
+/// The backing representation enum is private so callers cannot violate
+/// `len <= VM_BYTES_INLINE_CAP` or `Shared.len() > VM_BYTES_INLINE_CAP`.
+#[derive(Clone)]
+pub struct VmBytes(VmBytesRepr);
+
 impl VmBytes {
     /// Returns an empty inline `VmBytes`.
     #[inline]
     #[must_use]
     pub const fn empty() -> Self {
-        Self::Inline {
+        Self(VmBytesRepr::Inline {
             len: 0,
             data: [0u8; VM_BYTES_INLINE_CAP],
-        }
+        })
+    }
+
+    /// Returns `true` when stored inline without heap allocation.
+    #[inline]
+    #[must_use]
+    pub const fn is_inline(&self) -> bool {
+        matches!(self.0, VmBytesRepr::Inline { .. })
+    }
+
+    /// Returns `true` when stored in a shared `Arc<[u8]>` allocation.
+    #[inline]
+    #[must_use]
+    pub const fn is_shared(&self) -> bool {
+        matches!(self.0, VmBytesRepr::Shared(_))
     }
 
     /// Constructs a `VmBytes` from a byte slice, storing inline when `len <= 22`.
@@ -53,12 +71,12 @@ impl VmBytes {
         if len <= VM_BYTES_INLINE_CAP {
             let mut data = [0u8; VM_BYTES_INLINE_CAP];
             data[..len].copy_from_slice(bytes);
-            Self::Inline {
+            Self(VmBytesRepr::Inline {
                 len: len as u8,
                 data,
-            }
+            })
         } else {
-            Self::Shared(Arc::from(bytes))
+            Self(VmBytesRepr::Shared(Arc::from(bytes)))
         }
     }
 
@@ -70,12 +88,12 @@ impl VmBytes {
         if len <= VM_BYTES_INLINE_CAP {
             let mut data = [0u8; VM_BYTES_INLINE_CAP];
             data[..len].copy_from_slice(&bytes);
-            Self::Inline {
+            Self(VmBytesRepr::Inline {
                 len: len as u8,
                 data,
-            }
+            })
         } else {
-            Self::Shared(Arc::from(bytes))
+            Self(VmBytesRepr::Shared(Arc::from(bytes)))
         }
     }
 
@@ -87,7 +105,7 @@ impl VmBytes {
         if len <= VM_BYTES_INLINE_CAP {
             Self::from_slice(&bytes)
         } else {
-            Self::Shared(Arc::from(bytes))
+            Self(VmBytesRepr::Shared(Arc::from(bytes)))
         }
     }
 
@@ -98,7 +116,7 @@ impl VmBytes {
         if bytes.len() <= VM_BYTES_INLINE_CAP {
             Self::from_slice(&bytes)
         } else {
-            Self::Shared(bytes)
+            Self(VmBytesRepr::Shared(bytes))
         }
     }
 
@@ -106,9 +124,9 @@ impl VmBytes {
     #[inline]
     #[must_use]
     pub fn as_slice(&self) -> &[u8] {
-        match self {
-            Self::Inline { len, data } => &data[..usize::from(*len)],
-            Self::Shared(bytes) => bytes,
+        match &self.0 {
+            VmBytesRepr::Inline { len, data } => &data[..usize::from(*len)],
+            VmBytesRepr::Shared(bytes) => bytes,
         }
     }
 
@@ -116,9 +134,9 @@ impl VmBytes {
     #[inline]
     #[must_use]
     pub fn len(&self) -> usize {
-        match self {
-            Self::Inline { len, .. } => usize::from(*len),
-            Self::Shared(bytes) => bytes.len(),
+        match &self.0 {
+            VmBytesRepr::Inline { len, .. } => usize::from(*len),
+            VmBytesRepr::Shared(bytes) => bytes.len(),
         }
     }
 
@@ -140,8 +158,8 @@ impl VmBytes {
     #[inline]
     #[must_use]
     pub fn content_eq(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Shared(a), Self::Shared(b)) if Arc::ptr_eq(a, b) => true,
+        match (&self.0, &other.0) {
+            (VmBytesRepr::Shared(a), VmBytesRepr::Shared(b)) if Arc::ptr_eq(a, b) => true,
             _ => self.as_slice() == other.as_slice(),
         }
     }
@@ -150,7 +168,7 @@ impl VmBytes {
     #[inline]
     #[must_use]
     pub fn ptr_eq(&self, other: &Self) -> bool {
-        matches!((self, other), (Self::Shared(a), Self::Shared(b)) if Arc::ptr_eq(a, b))
+        matches!((&self.0, &other.0), (VmBytesRepr::Shared(a), VmBytesRepr::Shared(b)) if Arc::ptr_eq(a, b))
     }
 }
 
@@ -390,22 +408,17 @@ mod tests {
     #[test]
     fn inline_and_shared_boundary_behavior() {
         let empty = VmBytes::from_slice(&[]);
-        assert!(matches!(empty, VmBytes::Inline { len: 0, .. }));
+        assert!(empty.is_inline());
         assert!(empty.is_empty());
 
         let exact_inline = VmBytes::from_vec(vec![0xAB; VM_BYTES_INLINE_CAP]);
-        assert!(matches!(
-            exact_inline,
-            VmBytes::Inline {
-                len: 22,
-                ..
-            }
-        ));
+        assert!(exact_inline.is_inline());
+        assert_eq!(exact_inline.len(), VM_BYTES_INLINE_CAP);
         assert_eq!(exact_inline, [0xAB; VM_BYTES_INLINE_CAP]);
         assert_eq!(exact_inline.clone(), exact_inline);
 
         let shared = VmBytes::from_vec(vec![0xCD; VM_BYTES_INLINE_CAP + 1]);
-        assert!(matches!(shared, VmBytes::Shared(_)));
+        assert!(shared.is_shared());
         let cloned = shared.clone();
         assert!(shared.ptr_eq(&cloned));
         assert_eq!(shared, cloned);

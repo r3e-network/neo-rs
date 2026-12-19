@@ -133,7 +133,7 @@ fn contract_call_handler(
 
         let flags_item = engine.pop().map_err(|e| e.to_string())?;
         let call_flags_value = match &flags_item {
-            StackItem::Integer(neo_vm::stack_item::VmInteger::Small(v)) => *v,
+            StackItem::Integer(i) if i.to_i64().is_some() => i.to_i64().unwrap_or_default(),
             _ => flags_item
                 .as_int()
                 .map_err(|e| e.to_string())?

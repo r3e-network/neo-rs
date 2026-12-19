@@ -536,20 +536,20 @@ mod tests {
         let mut inc_engine = engine_with_stack(vec![StackItem::from_i64(i64::MAX)]);
         inc(&mut inc_engine, &instruction(OpCode::INC)).unwrap();
         let inc_item = pop(&mut inc_engine);
-        assert!(matches!(inc_item, StackItem::Integer(VmInteger::Medium(_))));
+        assert!(matches!(&inc_item, StackItem::Integer(i) if i.is_medium()));
         assert_eq!(inc_item.as_int().unwrap(), BigInt::from(i64::MAX) + 1);
 
         let mut dec_engine = engine_with_stack(vec![StackItem::from_i64(i64::MIN)]);
         dec(&mut dec_engine, &instruction(OpCode::DEC)).unwrap();
         let dec_item = pop(&mut dec_engine);
-        assert!(matches!(dec_item, StackItem::Integer(VmInteger::Medium(_))));
+        assert!(matches!(&dec_item, StackItem::Integer(i) if i.is_medium()));
         assert_eq!(dec_item.as_int().unwrap(), BigInt::from(i64::MIN) - 1);
 
         let mut mul_engine =
             engine_with_stack(vec![StackItem::from_i64(i64::MAX), StackItem::from_i64(2)]);
         mul(&mut mul_engine, &instruction(OpCode::MUL)).unwrap();
         let mul_item = pop(&mut mul_engine);
-        assert!(matches!(mul_item, StackItem::Integer(VmInteger::Medium(_))));
+        assert!(matches!(&mul_item, StackItem::Integer(i) if i.is_medium()));
         assert_eq!(mul_item.as_int().unwrap(), BigInt::from(i64::MAX) * 2);
 
         // Overflowing i128 promotes seamlessly to `Large(Box<BigInt>)`.
@@ -559,7 +559,7 @@ mod tests {
         ]);
         mul(&mut wide_mul, &instruction(OpCode::MUL)).unwrap();
         let wide_item = pop(&mut wide_mul);
-        assert!(matches!(wide_item, StackItem::Integer(VmInteger::Large(_))));
+        assert!(matches!(&wide_item, StackItem::Integer(i) if i.is_large()));
         assert_eq!(wide_item.as_int().unwrap(), BigInt::from(i128::MAX) * 2);
 
         // Division by zero and `i128::MIN / -1` preserve exact NeoVM semantics.

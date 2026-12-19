@@ -9,7 +9,7 @@ use crate::error::VmResult;
 use crate::evaluation_stack::EvaluationStack;
 use crate::execution_engine::ExecutionEngine;
 use crate::jump_table::{JumpTable, register_jump_handlers, require_context};
-use crate::stack_item::{StackItem, VmInteger};
+use crate::stack_item::StackItem;
 use num_bigint::Sign;
 use num_traits::ToPrimitive;
 
@@ -244,7 +244,7 @@ pub(crate) fn roll_before_575(
         if stack.len() == 1 {
             let item = stack.peek(0)?;
             match item {
-                StackItem::Integer(VmInteger::Small(v)) => *v == 0,
+                StackItem::Integer(i) if i.is_small() => i.is_zero(),
                 _ => item.as_integer()?.sign() == Sign::NoSign,
             }
         } else {
