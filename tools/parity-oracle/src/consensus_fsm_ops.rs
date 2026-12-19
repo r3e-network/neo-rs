@@ -287,13 +287,12 @@ pub(crate) fn handle_consensus_fsm(req: &Value, rt: &Runtime) -> Value {
                                 payload.view_number,
                                 payload.validator_index,
                             )
+                            && let Ok(nv) = cv.new_view_number()
                         {
-                            if let Ok(nv) = cv.new_view_number() {
-                                emitted_cvs.push(json!({
-                                    "new_view_number": nv,
-                                    "reason": format!("{:?}", cv.reason),
-                                }));
-                            }
+                            emitted_cvs.push(json!({
+                                "new_view_number": nv,
+                                "reason": format!("{:?}", cv.reason),
+                            }));
                         }
                     }
                     ConsensusEvent::BlockCommitted { .. } => {
