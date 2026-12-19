@@ -335,7 +335,7 @@ impl ExecutionRecorder {
             gas_consumed: engine.fee_consumed(),
             exception: engine.fault_exception().map(str::to_owned),
         };
-        let transaction = transaction.cloned();
+        let transaction = transaction.cloned().map(Arc::new);
         if let Some(hash) = receipt.transaction_hash {
             let state = receipt.vm_state;
             if mark_persisted {

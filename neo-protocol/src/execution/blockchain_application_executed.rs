@@ -12,13 +12,14 @@
 use crate::payloads::Transaction;
 use neo_primitives::{LogEventArgs, TriggerType};
 use neo_vm::{NotifyEventArgs, StackItem, VmState};
+use std::sync::Arc;
 
 /// Result of executing a script in the application engine, matching the C#
 /// `Neo.SmartContract.ApplicationExecuted` notification.
 #[derive(Debug, Clone)]
 pub struct ApplicationExecuted {
     /// The transaction that triggered the execution, if any.
-    pub transaction: Option<Transaction>,
+    pub transaction: Option<Arc<Transaction>>,
     /// The trigger that caused the execution (e.g. application or verification).
     pub trigger: TriggerType,
     /// Final Neo VM state after execution (HALT, FAULT, etc.).
@@ -42,7 +43,7 @@ impl ApplicationExecuted {
     /// after driving a script to completion; the protocol layer only carries the
     /// resulting data.
     pub fn new(
-        transaction: Option<Transaction>,
+        transaction: Option<Arc<Transaction>>,
         trigger: TriggerType,
         vm_state: VmState,
         exception: Option<String>,

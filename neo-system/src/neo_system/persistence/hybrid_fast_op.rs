@@ -517,7 +517,7 @@ fn emit_or_defer_executed(
         return None;
     }
     let executed = ApplicationExecuted::new(
-        Some(tx.clone()),
+        Some(Arc::new(tx.clone())),
         TriggerType::Application,
         VmState::HALT,
         None,

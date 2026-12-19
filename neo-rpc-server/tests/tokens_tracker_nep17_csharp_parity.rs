@@ -80,7 +80,7 @@ async fn nep17_tracker_matches_csharp_history_indexing() {
             logs: Vec::new(),
         },
         ApplicationExecuted {
-            transaction: Some(tx.clone()),
+            transaction: Some(Arc::new(tx.clone())),
             trigger: TriggerType::Application,
             vm_state: VMState::HALT,
             exception: None,

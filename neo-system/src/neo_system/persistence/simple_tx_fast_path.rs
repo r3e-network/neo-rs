@@ -1152,6 +1152,7 @@ impl SimpleTxFastState {
         ));
 
         for (idx, tx) in block.transactions.iter().enumerate() {
+            let mut shared_tx: Option<Arc<neo_protocol::payloads::Transaction>> = None;
             let (gas_consumed, notifications) = match &self.scratch_actions[idx].3 {
                 ParsedTxAction::TrivialRet { required_femto } => {
                     (femto_to_datoshi_ceil(*required_femto), Vec::new())
@@ -1162,7 +1163,9 @@ impl SimpleTxFastState {
                     amount,
                     required_femto,
                 } => {
-                    let tx_container: Arc<dyn Verifiable> = Arc::new(tx.clone());
+                    let tx_arc = Arc::new(tx.clone());
+                    let tx_container: Arc<dyn Verifiable> = tx_arc.clone();
+                    shared_tx = Some(tx_arc);
                     let notifications = make_gas_transfer_notification(
                         Some(&tx_container),
                         self.gas_hash,
@@ -1176,7 +1179,7 @@ impl SimpleTxFastState {
                 }
             };
             receipts.push(ApplicationExecuted::new(
-                Some(tx.clone()),
+                Some(shared_tx.unwrap_or_else(|| Arc::new(tx.clone()))),
                 TriggerType::Application,
                 VmState::HALT,
                 None,
