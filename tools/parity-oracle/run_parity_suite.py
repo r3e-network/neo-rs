@@ -24,6 +24,7 @@ from typing import Any
 
 import parity_extended
 import parity_codec
+import parity_consensus_fsm
 import parity_rpc
 import parity_state
 import parity_mempool
@@ -2109,6 +2110,7 @@ def main() -> int:
             "header-tx-attrs",
             "hardfork-matrix",
             "codec",
+            "consensus-fsm",
             "rpc",
             "rpc-mdbx",
             "state-rpc",
@@ -2237,6 +2239,12 @@ def main() -> int:
             _EXTENDED_API_STATE["codec_rust_stricter"] = parity_codec.LAST_STRICTER
             failed = len(failures) - before
             summary["codec"] = (total - failed, failed)
+
+        if args.suite in ("all", "consensus-fsm"):
+            before = len(failures)
+            total = parity_consensus_fsm.suite_consensus_fsm(_extended_api(), cs, rs, hashes, failures)
+            failed = len(failures) - before
+            summary["consensus-fsm"] = (total - failed, failed)
 
         if args.suite in ("all", "rpc"):
             before = len(failures)

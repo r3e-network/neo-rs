@@ -104,6 +104,7 @@ internal static class Program
             "mempool_sim" => MempoolOps.HandleMempoolSim(req),
             "oracle_filter" => OracleOps.HandleOracleFilter(req),
             "oracle_policy" => OracleOps.HandleOraclePolicy(req),
+            "consensus_fsm" => ConsensusFsmOps.HandleConsensusFsm(req),
             _ => new JsonObject { ["harness_error"] = $"unknown op: {op}" },
         };
     }

@@ -1,10 +1,12 @@
 //! Persistent NDJSON differential parity runner for `neo-rs` against C# Neo v3.11.3.
 
 mod codec_ops;
+mod consensus_fsm_ops;
 mod mempool_ops;
 mod oracle_ops;
 mod rpc_ops;
 use codec_ops::{handle_dbft_decode, handle_p2p_decode};
+use consensus_fsm_ops::handle_consensus_fsm;
 use mempool_ops::handle_mempool_sim;
 use oracle_ops::{handle_oracle_filter, handle_oracle_policy};
 use rpc_ops::{build_blocks_from_req, handle_rpc_batch};
@@ -106,6 +108,7 @@ fn handle_request(req: &Value, rt: &Runtime) -> Value {
         "mempool_sim" => handle_mempool_sim(req, rt),
         "oracle_filter" => handle_oracle_filter(req),
         "oracle_policy" => handle_oracle_policy(req, rt),
+        "consensus_fsm" => handle_consensus_fsm(req, rt),
         _ => json!({ "harness_error": format!("unknown op: {op}") }),
     }
 }
