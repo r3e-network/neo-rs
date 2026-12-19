@@ -106,6 +106,7 @@ fn test_add_private_keys_secp256r1() {
     assert_ne!(result, [0u8; 32]);
 }
 
+#[cfg(feature = "extra-curves")]
 #[test]
 fn test_add_private_keys_secp256k1() {
     let left = [1u8; 32];
@@ -213,6 +214,7 @@ fn test_hmac_sha512_consistency() {
     }
 }
 
+#[cfg(feature = "extra-curves")]
 #[test]
 fn test_add_private_keys_different_curves() {
     let a = [0x01u8; 32];

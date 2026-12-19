@@ -1,12 +1,14 @@
 use super::ordering::compare_compressed_short_weierstrass;
 use super::point::{VALIDATED_P256_POINT_CAP, validated_p256_points};
-use super::{
-    ECCurve, ECPoint, generate_keypair, verify_ed25519, verify_signature,
-    verify_signature_secp256k1, verify_signature_secp256r1,
-};
-use ed25519_dalek::{Signer as _, SigningKey as Ed25519SigningKey};
+#[cfg(feature = "extra-curves")]
+use super::{verify_ed25519, verify_signature_secp256k1};
+use super::{ECCurve, ECPoint, generate_keypair, verify_signature, verify_signature_secp256r1};
+#[cfg(feature = "extra-curves")]
+use ed25519_dalek::SigningKey as Ed25519SigningKey;
+#[cfg(feature = "extra-curves")]
 use k256::ecdsa::{Signature as K256Signature, SigningKey as K256SigningKey};
 use p256::ecdsa::{Signature as P256Signature, SigningKey as P256SigningKey};
+use p256::ecdsa::signature::Signer as _;
 use p256::elliptic_curve::sec1::ToSec1Point as _;
 use std::cmp::Ordering;
 
@@ -20,10 +22,12 @@ fn p256_signing_key() -> P256SigningKey {
     P256SigningKey::from_bytes(&p256::FieldBytes::from(scalar(1))).unwrap()
 }
 
+#[cfg(feature = "extra-curves")]
 fn k256_signing_key() -> K256SigningKey {
     K256SigningKey::from_bytes(&k256::FieldBytes::from(scalar(2))).unwrap()
 }
 
+#[cfg(feature = "extra-curves")]
 fn ed25519_signing_key() -> Ed25519SigningKey {
     Ed25519SigningKey::from_bytes(&[7u8; 32])
 }
@@ -315,6 +319,7 @@ fn test_verify_secp256r1_signature() {
     assert!(!verify_signature_secp256r1(&pub_bytes, message, &bad_sig).unwrap());
 }
 
+#[cfg(feature = "extra-curves")]
 #[test]
 fn test_verify_secp256k1_signature() {
     let signing_key = k256_signing_key();
@@ -343,6 +348,7 @@ fn test_verify_secp256k1_signature() {
     assert!(verify_signature_secp256k1(&pub_bytes, message, high_s_sig.as_slice()).unwrap());
 }
 
+#[cfg(feature = "extra-curves")]
 #[test]
 fn test_verify_ed25519_signature() {
     let signing_key = ed25519_signing_key();

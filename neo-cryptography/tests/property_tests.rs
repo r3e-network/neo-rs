@@ -7,8 +7,10 @@
 
 use neo_cryptography::{
     Crypto,
-    crypto_utils::{Base58, Ed25519Crypto, Hex, Secp256r1Crypto},
+    crypto_utils::{Base58, Hex, Secp256r1Crypto},
 };
+#[cfg(feature = "extra-curves")]
+use neo_cryptography::crypto_utils::Ed25519Crypto;
 use proptest::prelude::*;
 
 proptest! {
@@ -57,6 +59,7 @@ proptest! {
     }
 
     /// Test that Keccak256 produces consistent hashes
+    #[cfg(feature = "extra-hashes")]
     #[test]
     fn test_keccak256_consistency(data in any::<Vec<u8>>()) {
         let hash1 = Crypto::keccak256(&data);
@@ -65,6 +68,7 @@ proptest! {
     }
 
     /// Test that Blake2b produces consistent hashes
+    #[cfg(feature = "extra-hashes")]
     #[test]
     fn test_blake2b_consistency(data in any::<Vec<u8>>()) {
         let hash1 = Crypto::blake2b(&data);
@@ -73,6 +77,7 @@ proptest! {
     }
 
     /// Test that Blake2s produces consistent hashes
+    #[cfg(feature = "extra-hashes")]
     #[test]
     fn test_blake2s_consistency(data in any::<Vec<u8>>()) {
         let hash1 = Crypto::blake2s(&data);
@@ -147,6 +152,7 @@ proptest! {
     // =========================================================================
 
     /// Test that Ed25519 sign then verify returns true
+    #[cfg(feature = "extra-curves")]
     #[test]
     fn test_ed25519_sign_verify(message in any::<Vec<u8>>()) {
         let private_key = Ed25519Crypto::generate_private_key();
@@ -159,6 +165,7 @@ proptest! {
     }
 
     /// Test that Ed25519 verification fails for wrong message
+    #[cfg(feature = "extra-curves")]
     #[test]
     fn test_ed25519_wrong_message_fails(
         msg1 in any::<Vec<u8>>(),

@@ -28,6 +28,7 @@ pub fn hmac_sha256(key: &[u8], data: &[u8]) -> CryptoResult<[u8; 32]> {
 static SECP256R1_ORDER: LazyLock<BigUint> =
     LazyLock::new(|| BigUint::from_bytes_be(&p256::NistP256::ORDER.to_be_byte_array()));
 
+#[cfg(feature = "extra-curves")]
 static SECP256K1_ORDER: LazyLock<BigUint> =
     LazyLock::new(|| BigUint::from_bytes_be(&k256::Secp256k1::ORDER.to_be_byte_array()));
 
@@ -72,7 +73,12 @@ impl Bip32Crypto {
 fn curve_order(curve: ECCurve) -> CryptoResult<&'static BigUint> {
     match curve {
         ECCurve::Secp256r1 => Ok(&SECP256R1_ORDER),
+        #[cfg(feature = "extra-curves")]
         ECCurve::Secp256k1 => Ok(&SECP256K1_ORDER),
+        #[cfg(not(feature = "extra-curves"))]
+        ECCurve::Secp256k1 => Err(CryptoError::invalid_argument(
+            "secp256k1 support requires extra-curves feature",
+        )),
         ECCurve::Ed25519 => Err(CryptoError::invalid_argument(
             "Ed25519 is not supported for BIP32",
         )),
@@ -132,10 +138,13 @@ mod tests {
                 .expect("secp256r1 child");
         assert_eq!(child[31], 3);
 
-        let child =
-            Bip32Crypto::add_private_keys_mod_order(&left_factor, &parent, ECCurve::Secp256k1)
-                .expect("secp256k1 child");
-        assert_eq!(child[31], 3);
+        #[cfg(feature = "extra-curves")]
+        {
+            let child =
+                Bip32Crypto::add_private_keys_mod_order(&left_factor, &parent, ECCurve::Secp256k1)
+                    .expect("secp256k1 child");
+            assert_eq!(child[31], 3);
+        }
     }
 
     #[test]

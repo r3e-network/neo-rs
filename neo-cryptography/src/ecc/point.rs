@@ -2,13 +2,15 @@ use super::curve::ECCurve;
 use super::ordering::verify_signature;
 use crate::Hex;
 use crate::error::{CryptoError, CryptoResult};
+#[cfg(feature = "extra-curves")]
 use ed25519_dalek::VerifyingKey;
-use k256::{
-    AffinePoint as K256AffinePoint,
-    elliptic_curve::CurveAffine,
-    elliptic_curve::sec1::{FromSec1Point as K256FromSec1Point, ToSec1Point as K256ToSec1Point},
+#[cfg(feature = "extra-curves")]
+use k256::{AffinePoint as K256AffinePoint, elliptic_curve::CurveAffine};
+use p256::{
+    AffinePoint as P256AffinePoint,
+    ecdsa::VerifyingKey as P256VerifyingKey,
+    elliptic_curve::sec1::{FromSec1Point, ToSec1Point},
 };
-use p256::{AffinePoint as P256AffinePoint, ecdsa::VerifyingKey as P256VerifyingKey};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::hash::{Hash, Hasher};
@@ -18,6 +20,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 /// SEC1 encoding of a secp256r1 point.
 type P256Sec1Point = p256::elliptic_curve::sec1::Sec1Point<p256::NistP256>;
 /// SEC1 encoding of a secp256k1 point.
+#[cfg(feature = "extra-curves")]
 type K256Sec1Point = k256::elliptic_curve::sec1::Sec1Point<k256::Secp256k1>;
 
 /// Upper bound on the number of distinct validated secp256r1 public keys kept in
@@ -263,11 +266,17 @@ impl ECPoint {
                 let (compressed, _) = Self::parse_and_cache_p256_point(data)?;
                 Self::new_unchecked(curve, compressed.to_vec())
             }
+            #[cfg(feature = "extra-curves")]
             ECCurve::Secp256k1 => {
                 let affine = Self::parse_k256_point(data)?;
                 let compressed = affine.to_sec1_point(true);
                 Self::new_unchecked(curve, compressed.as_bytes().to_vec())
             }
+            #[cfg(not(feature = "extra-curves"))]
+            ECCurve::Secp256k1 => Err(CryptoError::invalid_point(
+                "secp256k1 support requires extra-curves feature",
+            )),
+            #[cfg(feature = "extra-curves")]
             ECCurve::Ed25519 => {
                 let bytes: [u8; 32] = data
                     .try_into()
@@ -279,6 +288,10 @@ impl ECPoint {
                 })?;
                 Self::new_unchecked(curve, bytes.to_vec())
             }
+            #[cfg(not(feature = "extra-curves"))]
+            ECCurve::Ed25519 => Err(CryptoError::invalid_point(
+                "Ed25519 support requires extra-curves feature",
+            )),
         }
     }
 
@@ -298,8 +311,17 @@ impl ECPoint {
     pub fn from_bytes(data: &[u8]) -> CryptoResult<Self> {
         match data.len() {
             32 => Self::from_bytes_with_curve(ECCurve::Ed25519, data),
-            33 | 65 => Self::from_bytes_with_curve(ECCurve::Secp256r1, data)
-                .or_else(|_| Self::from_bytes_with_curve(ECCurve::Secp256k1, data)),
+            33 | 65 => {
+                #[cfg(feature = "extra-curves")]
+                {
+                    Self::from_bytes_with_curve(ECCurve::Secp256r1, data)
+                        .or_else(|_| Self::from_bytes_with_curve(ECCurve::Secp256k1, data))
+                }
+                #[cfg(not(feature = "extra-curves"))]
+                {
+                    Self::from_bytes_with_curve(ECCurve::Secp256r1, data)
+                }
+            }
             _ => Err(CryptoError::invalid_point(format!(
                 "Invalid point length: {}",
                 data.len()
@@ -360,11 +382,13 @@ impl ECPoint {
     }
 
     /// Decodes a secp256k1 point (compressed or uncompressed).
+    #[cfg(feature = "extra-curves")]
     pub fn decode_secp256k1(data: &[u8]) -> CryptoResult<Self> {
         Self::from_bytes_with_curve(ECCurve::Secp256k1, data)
     }
 
     /// Decodes an Ed25519 public key.
+    #[cfg(feature = "extra-curves")]
     pub fn decode_ed25519(data: &[u8]) -> CryptoResult<Self> {
         Self::from_bytes_with_curve(ECCurve::Ed25519, data)
     }
@@ -444,10 +468,15 @@ impl ECPoint {
                 let (_, cached) = Self::parse_and_cache_p256_point(&self.data)?;
                 Ok(cached.uncompressed.to_vec())
             }
+            #[cfg(feature = "extra-curves")]
             ECCurve::Secp256k1 => {
                 let affine = Self::parse_k256_point(&self.data)?;
                 Ok(affine.to_sec1_point(false).as_bytes().to_vec())
             }
+            #[cfg(not(feature = "extra-curves"))]
+            ECCurve::Secp256k1 => Err(CryptoError::invalid_point(
+                "secp256k1 support requires extra-curves feature",
+            )),
             ECCurve::Ed25519 => Ok(self.data.clone()),
         }
     }
@@ -518,10 +547,16 @@ impl ECPoint {
                 Self::parse_p256_point(data)?;
                 Ok(())
             }
+            #[cfg(feature = "extra-curves")]
             ECCurve::Secp256k1 => {
                 Self::parse_k256_point(data)?;
                 Ok(())
             }
+            #[cfg(not(feature = "extra-curves"))]
+            ECCurve::Secp256k1 => Err(CryptoError::invalid_point(
+                "secp256k1 support requires extra-curves feature",
+            )),
+            #[cfg(feature = "extra-curves")]
             ECCurve::Ed25519 => {
                 let bytes: [u8; 32] = data.try_into().map_err(|_| {
                     CryptoError::invalid_point("Invalid Ed25519 point length".to_string())
@@ -532,6 +567,10 @@ impl ECPoint {
                 })?;
                 Ok(())
             }
+            #[cfg(not(feature = "extra-curves"))]
+            ECCurve::Ed25519 => Err(CryptoError::invalid_point(
+                "Ed25519 support requires extra-curves feature",
+            )),
         }
     }
 
@@ -607,6 +646,7 @@ impl ECPoint {
         Ok(point)
     }
 
+    #[cfg(feature = "extra-curves")]
     pub(super) fn parse_k256_point(data: &[u8]) -> CryptoResult<K256AffinePoint> {
         if !is_supported_sec1_point(data) {
             return Err(CryptoError::invalid_point(format!(

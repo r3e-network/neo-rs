@@ -1,16 +1,20 @@
 use super::curve::ECCurve;
-use super::point::{ECPoint, is_supported_sec1_point};
+#[cfg(feature = "extra-curves")]
+use super::point::is_supported_sec1_point;
+use super::point::ECPoint;
 use crate::error::{CryptoError, CryptoResult};
 use crate::signature::Secp256r1Crypto;
+#[cfg(feature = "extra-curves")]
 use ed25519_dalek::SigningKey as Ed25519SigningKey;
-use k256::{
-    ecdsa::{
-        Signature as K256Signature, SigningKey as K256SigningKey, VerifyingKey as K256VerifyingKey,
-    },
-    elliptic_curve::{Generate, sec1::ToSec1Point as K256ToSec1Point},
+#[cfg(feature = "extra-curves")]
+use k256::ecdsa::{
+    Signature as K256Signature, SigningKey as K256SigningKey, VerifyingKey as K256VerifyingKey,
 };
+#[cfg(feature = "extra-curves")]
 use p256::ecdsa::signature::Verifier;
 use p256::ecdsa::{Signature as P256Signature, SigningKey as P256SigningKey};
+use p256::elliptic_curve::{Generate, sec1::ToSec1Point};
+#[cfg(feature = "extra-curves")]
 use rand::{RngCore, rngs::OsRng};
 use std::cmp::Ordering;
 use zeroize::Zeroizing;
@@ -91,15 +95,22 @@ impl Ord for ECPoint {
                 {
                     return ordering;
                 }
-                match (
-                    Self::parse_k256_point(&self.data),
-                    Self::parse_k256_point(&other.data),
-                ) {
-                    (Ok(left), Ok(right)) => left
-                        .to_sec1_point(false)
-                        .as_bytes()
-                        .cmp(right.to_sec1_point(false).as_bytes()),
-                    _ => self.data.cmp(&other.data),
+                #[cfg(feature = "extra-curves")]
+                {
+                    match (
+                        Self::parse_k256_point(&self.data),
+                        Self::parse_k256_point(&other.data),
+                    ) {
+                        (Ok(left), Ok(right)) => left
+                            .to_sec1_point(false)
+                            .as_bytes()
+                            .cmp(right.to_sec1_point(false).as_bytes()),
+                        _ => self.data.cmp(&other.data),
+                    }
+                }
+                #[cfg(not(feature = "extra-curves"))]
+                {
+                    self.data.cmp(&other.data)
                 }
             }
             // Ed25519 isn't used by Neo N3 consensus/committee keys, but keep a deterministic order.
@@ -120,8 +131,18 @@ pub fn verify_signature(
 ) -> CryptoResult<bool> {
     match curve {
         ECCurve::Secp256r1 => verify_signature_secp256r1(public_key, message, signature),
+        #[cfg(feature = "extra-curves")]
         ECCurve::Secp256k1 => verify_signature_secp256k1(public_key, message, signature),
+        #[cfg(not(feature = "extra-curves"))]
+        ECCurve::Secp256k1 => Err(CryptoError::invalid_argument(
+            "secp256k1 support requires extra-curves feature",
+        )),
+        #[cfg(feature = "extra-curves")]
         ECCurve::Ed25519 => verify_ed25519(public_key, message, signature),
+        #[cfg(not(feature = "extra-curves"))]
+        ECCurve::Ed25519 => Err(CryptoError::invalid_argument(
+            "Ed25519 support requires extra-curves feature",
+        )),
     }
 }
 
@@ -149,6 +170,7 @@ pub fn verify_signature_secp256r1(
 }
 
 /// Verifies a secp256k1 signature.
+#[cfg(feature = "extra-curves")]
 pub fn verify_signature_secp256k1(
     public_key: &[u8],
     message: &[u8],
@@ -174,6 +196,7 @@ pub fn verify_signature_secp256k1(
 }
 
 /// Verifies an Ed25519 signature.
+#[cfg(feature = "extra-curves")]
 pub fn verify_ed25519(public_key: &[u8], message: &[u8], signature: &[u8]) -> CryptoResult<bool> {
     let pk_bytes: [u8; 32] = public_key
         .try_into()
@@ -200,6 +223,7 @@ pub fn generate_keypair(curve: ECCurve) -> CryptoResult<(Zeroizing<Vec<u8>>, ECP
             )?;
             Ok((private_key, public_point))
         }
+        #[cfg(feature = "extra-curves")]
         ECCurve::Secp256k1 => {
             let signing_key = K256SigningKey::generate();
             let verifying_key = signing_key.verifying_key();
@@ -210,6 +234,11 @@ pub fn generate_keypair(curve: ECCurve) -> CryptoResult<(Zeroizing<Vec<u8>>, ECP
             )?;
             Ok((private_key, public_point))
         }
+        #[cfg(not(feature = "extra-curves"))]
+        ECCurve::Secp256k1 => Err(CryptoError::invalid_argument(
+            "secp256k1 support requires extra-curves feature",
+        )),
+        #[cfg(feature = "extra-curves")]
         ECCurve::Ed25519 => {
             // ed25519-dalek 3 takes its randomness from `rand_core` 0.10, which
             // this workspace does not link; a seed is any 32 random bytes.
@@ -221,5 +250,9 @@ pub fn generate_keypair(curve: ECCurve) -> CryptoResult<(Zeroizing<Vec<u8>>, ECP
                 ECPoint::new_unchecked(curve, signing_key.verifying_key().to_bytes().to_vec())?;
             Ok((private_key, public_point))
         }
+        #[cfg(not(feature = "extra-curves"))]
+        ECCurve::Ed25519 => Err(CryptoError::invalid_argument(
+            "Ed25519 support requires extra-curves feature",
+        )),
     }
 }

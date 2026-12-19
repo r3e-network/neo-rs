@@ -1,17 +1,22 @@
 //! Signature and key helpers used by Neo cryptographic APIs.
 
 mod ecdsa_compat;
+#[cfg(feature = "extra-curves")]
 mod ed25519;
+#[cfg(feature = "extra-curves")]
 mod secp256k1;
 mod secp256r1;
-#[cfg(test)]
+#[cfg(all(test, feature = "extra-curves", feature = "extra-hashes"))]
 mod tests;
 
 pub use ecdsa_compat::{ECC, ECDsa};
+#[cfg(feature = "extra-curves")]
 pub use ed25519::Ed25519Crypto;
+#[cfg(feature = "extra-curves")]
 pub use secp256k1::Secp256k1Crypto;
 pub use secp256r1::{NEOFS_ECDSA_SHA512_PREFIX, NEOFS_ECDSA_SHA512_SIGNATURE_LEN, Secp256r1Crypto};
 
+#[cfg(feature = "extra-curves")]
 use crate::ecc::is_supported_sec1_point;
 use crate::{Crypto, ECCurve, HashAlgorithm};
 use ecdsa_compat::verify_ecdsa_raw64_with_hash;
@@ -24,6 +29,7 @@ impl Crypto {
     }
 
     /// Verifies ECDSA signature with secp256k1.
+    #[cfg(feature = "extra-curves")]
     #[must_use]
     pub fn verify_signature_secp256k1(data: &[u8], signature: &[u8], public_key: &[u8]) -> bool {
         ECDsa::verify(data, signature, public_key, ECCurve::Secp256k1).unwrap_or(false)
@@ -67,30 +73,51 @@ impl Crypto {
 
         match public_key.len() {
             32 => {
-                let mut pk = [0u8; 32];
-                pk.copy_from_slice(public_key);
-                Ed25519Crypto::verify(message, &sig, &pk).unwrap_or(false)
+                #[cfg(feature = "extra-curves")]
+                {
+                    let mut pk = [0u8; 32];
+                    pk.copy_from_slice(public_key);
+                    Ed25519Crypto::verify(message, &sig, &pk).unwrap_or(false)
+                }
+                #[cfg(not(feature = "extra-curves"))]
+                {
+                    false
+                }
             }
             33 => {
                 // Neo N3 uses secp256r1 exclusively — try it first.
-                if Secp256r1Crypto::verify(message, &sig, public_key) == Ok(true) {
-                    return true;
+                #[cfg(feature = "extra-curves")]
+                {
+                    if Secp256r1Crypto::verify(message, &sig, public_key) == Ok(true) {
+                        return true;
+                    }
+                    // secp256k1 fallback for non-Neo-N3 callers (placed after secp256r1).
+                    let mut pk = [0u8; 33];
+                    pk.copy_from_slice(public_key);
+                    Secp256k1Crypto::verify(message, &sig, &pk).unwrap_or(false)
                 }
-                // secp256k1 fallback for non-Neo-N3 callers (placed after secp256r1).
-                let mut pk = [0u8; 33];
-                pk.copy_from_slice(public_key);
-                Secp256k1Crypto::verify(message, &sig, &pk).unwrap_or(false)
+                #[cfg(not(feature = "extra-curves"))]
+                {
+                    Secp256r1Crypto::verify(message, &sig, public_key) == Ok(true)
+                }
             }
             64 | 65 => {
-                if Secp256r1Crypto::verify(message, &sig, public_key) == Ok(true) {
-                    return true;
+                #[cfg(feature = "extra-curves")]
+                {
+                    if Secp256r1Crypto::verify(message, &sig, public_key) == Ok(true) {
+                        return true;
+                    }
+                    if !is_supported_sec1_point(public_key) {
+                        return false;
+                    }
+                    let message_hash = Crypto::sha256(message);
+                    secp256k1::verify_secp256k1_digest(&message_hash, &sig, public_key)
+                        .unwrap_or(false)
                 }
-
-                if !is_supported_sec1_point(public_key) {
-                    return false;
+                #[cfg(not(feature = "extra-curves"))]
+                {
+                    Secp256r1Crypto::verify(message, &sig, public_key) == Ok(true)
                 }
-                let message_hash = Crypto::sha256(message);
-                secp256k1::verify_secp256k1_digest(&message_hash, &sig, public_key).unwrap_or(false)
             }
             _ => Secp256r1Crypto::verify(message, &sig, public_key).unwrap_or(false),
         }

@@ -41,6 +41,7 @@ pub mod batch_verifier;
 /// BIP-32 helper primitives.
 pub mod bip32;
 /// Bloom filter implementation for probabilistic set membership testing.
+#[cfg(feature = "extra-hashes")]
 pub mod bloom_filter;
 /// BLS12-381 signature helpers for Neo (feature `bls`).
 #[cfg(feature = "bls")]
@@ -59,6 +60,7 @@ pub mod hash;
 pub mod merkle_tree;
 pub mod mpt_trie;
 /// Murmur3 hash helpers used by Neo runtime and native contracts.
+#[cfg(feature = "extra-hashes")]
 pub mod murmur;
 pub mod named_curve_hash;
 #[cfg(target_arch = "x86_64")]
@@ -66,10 +68,12 @@ mod sha256_ni;
 /// Signature and key helpers used by Neo cryptographic APIs.
 pub mod signature;
 /// SIMD-accelerated BLAKE2b hashing for high-throughput MPT operations.
+#[cfg(feature = "extra-hashes")]
 pub mod simd;
 
 // Re-exports
 pub use bip32::{Bip32Crypto, hmac_sha256};
+#[cfg(feature = "extra-hashes")]
 pub use bloom_filter::BloomFilter;
 #[cfg(feature = "bls")]
 pub use bls12381::Bls12381Crypto;
@@ -83,13 +87,15 @@ pub use mpt_trie::{
     ProofBundle, ProofCache, ProofCacheConfig, ProofCacheKey, ProofCacheNamespace, ProofCacheStats,
     Trie, TrieEntry,
 };
+#[cfg(feature = "extra-hashes")]
 pub use murmur::{murmur32, murmur128};
 pub use named_curve_hash::NamedCurveHash;
 /// Decoder error behind [`Hex::try_decode`], so callers never name the codec crate.
 pub use neo_primitives::hex::FromHexError;
+#[cfg(feature = "extra-curves")]
+pub use signature::{Ed25519Crypto, Secp256k1Crypto};
 pub use signature::{
-    ECC, ECDsa, Ed25519Crypto, NEOFS_ECDSA_SHA512_PREFIX, NEOFS_ECDSA_SHA512_SIGNATURE_LEN,
-    Secp256k1Crypto, Secp256r1Crypto,
+    ECC, ECDsa, NEOFS_ECDSA_SHA512_PREFIX, NEOFS_ECDSA_SHA512_SIGNATURE_LEN, Secp256r1Crypto,
 };
 /// Constant-time comparison primitives, re-exported so crates comparing
 /// secrets never depend on `subtle` directly.

@@ -1,10 +1,15 @@
+#[cfg(feature = "extra-curves")]
 use super::ed25519::Ed25519Crypto;
+#[cfg(feature = "extra-curves")]
 use super::secp256k1::{Secp256k1Crypto, verify_secp256k1_digest};
 use super::secp256r1::Secp256r1Crypto;
+#[cfg(feature = "extra-hashes")]
 use crate::ecc::is_supported_sec1_point;
 use crate::error::CryptoError;
 use crate::{Crypto, CryptoResult, ECCurve, ECPoint, HashAlgorithm};
+#[cfg(feature = "extra-hashes")]
 use core::convert::TryFrom;
+#[cfg(feature = "extra-hashes")]
 use p256::{
     PublicKey as P256PublicKey,
     ecdsa::{Signature, VerifyingKey, signature::hazmat::PrehashVerifier},
@@ -18,10 +23,12 @@ pub(super) fn verify_ecdsa_raw64_with_hash(
     hash_algorithm: HashAlgorithm,
 ) -> CryptoResult<bool> {
     match (curve, hash_algorithm) {
+        #[cfg(all(feature = "extra-curves", feature = "extra-hashes"))]
         (ECCurve::Secp256k1, HashAlgorithm::Keccak256) => {
             let hash = Crypto::keccak256(data);
             verify_secp256k1_digest(&hash, signature, public_key)
         }
+        #[cfg(feature = "extra-hashes")]
         (ECCurve::Secp256r1, HashAlgorithm::Keccak256) => {
             if !is_supported_sec1_point(public_key) {
                 return Err(CryptoError::invalid_key(
@@ -36,6 +43,7 @@ pub(super) fn verify_ecdsa_raw64_with_hash(
             let hash = Crypto::keccak256(data);
             Ok(verifying_key.verify_prehash(&hash, &signature).is_ok())
         }
+        #[cfg(feature = "extra-curves")]
         (ECCurve::Secp256k1, HashAlgorithm::Sha256) => {
             let hash = Crypto::sha256(data);
             verify_secp256k1_digest(&hash, signature, public_key)
@@ -60,12 +68,22 @@ impl ECDsa {
     /// Signs data with ECDSA.
     pub fn sign(data: &[u8], private_key: &[u8; 32], curve: ECCurve) -> CryptoResult<[u8; 64]> {
         match curve {
+            #[cfg(feature = "extra-curves")]
             ECCurve::Secp256k1 => Secp256k1Crypto::sign(data, private_key),
+            #[cfg(not(feature = "extra-curves"))]
+            ECCurve::Secp256k1 => Err(CryptoError::invalid_argument(
+                "secp256k1 support requires extra-curves feature",
+            )),
             ECCurve::Secp256r1 => {
                 let digest = Crypto::sha256(data);
                 Secp256r1Crypto::sign_prehash(&digest, private_key)
             }
+            #[cfg(feature = "extra-curves")]
             ECCurve::Ed25519 => Ed25519Crypto::sign(data, private_key),
+            #[cfg(not(feature = "extra-curves"))]
+            ECCurve::Ed25519 => Err(CryptoError::invalid_argument(
+                "Ed25519 support requires extra-curves feature",
+            )),
         }
     }
 
@@ -77,6 +95,7 @@ impl ECDsa {
         curve: ECCurve,
     ) -> CryptoResult<bool> {
         match curve {
+            #[cfg(feature = "extra-curves")]
             ECCurve::Secp256k1 => {
                 if signature.len() != 64 {
                     return Err(CryptoError::invalid_argument(
@@ -94,6 +113,10 @@ impl ECDsa {
                     HashAlgorithm::Sha256,
                 )
             }
+            #[cfg(not(feature = "extra-curves"))]
+            ECCurve::Secp256k1 => Err(CryptoError::invalid_argument(
+                "secp256k1 support requires extra-curves feature",
+            )),
             ECCurve::Secp256r1 => {
                 if signature.len() != 64 {
                     return Err(CryptoError::invalid_signature("Invalid signature length"));
@@ -109,6 +132,7 @@ impl ECDsa {
                     HashAlgorithm::Sha256,
                 )
             }
+            #[cfg(feature = "extra-curves")]
             ECCurve::Ed25519 => {
                 if signature.len() != 64 || public_key.len() != 32 {
                     return Err(CryptoError::invalid_argument(
@@ -123,6 +147,10 @@ impl ECDsa {
                     .map_err(|_| CryptoError::invalid_key("Invalid public key length"))?;
                 Ed25519Crypto::verify(data, &sig_bytes, &pub_bytes)
             }
+            #[cfg(not(feature = "extra-curves"))]
+            ECCurve::Ed25519 => Err(CryptoError::invalid_argument(
+                "Ed25519 support requires extra-curves feature",
+            )),
         }
     }
 }
@@ -135,21 +163,31 @@ impl ECC {
     /// Generates a public key from private key.
     pub fn generate_public_key(private_key: &[u8; 32], curve: ECCurve) -> CryptoResult<ECPoint> {
         match curve {
+            #[cfg(feature = "extra-curves")]
             ECCurve::Secp256k1 => {
                 let pub_bytes = Secp256k1Crypto::derive_public_key(private_key)?;
                 ECPoint::from_bytes_with_curve(curve, &pub_bytes)
                     .map_err(|e| CryptoError::invalid_point(e.to_string()))
             }
+            #[cfg(not(feature = "extra-curves"))]
+            ECCurve::Secp256k1 => Err(CryptoError::invalid_argument(
+                "secp256k1 support requires extra-curves feature",
+            )),
             ECCurve::Secp256r1 => {
                 let pub_bytes = Secp256r1Crypto::derive_public_key(private_key)?;
                 ECPoint::from_bytes_with_curve(curve, &pub_bytes)
                     .map_err(|e| CryptoError::invalid_point(e.to_string()))
             }
+            #[cfg(feature = "extra-curves")]
             ECCurve::Ed25519 => {
                 let pub_bytes = Ed25519Crypto::derive_public_key(private_key)?;
                 ECPoint::from_bytes_with_curve(curve, &pub_bytes)
                     .map_err(|e| CryptoError::invalid_point(e.to_string()))
             }
+            #[cfg(not(feature = "extra-curves"))]
+            ECCurve::Ed25519 => Err(CryptoError::invalid_argument(
+                "Ed25519 support requires extra-curves feature",
+            )),
         }
     }
 

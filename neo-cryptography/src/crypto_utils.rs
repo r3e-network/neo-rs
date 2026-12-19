@@ -41,8 +41,11 @@
 pub use crate::bls12381::Bls12381Crypto;
 pub use crate::encoding::{Base58, Hex};
 pub use crate::hash::Crypto;
+#[cfg(feature = "extra-hashes")]
 pub use crate::murmur;
-pub use crate::signature::{ECC, ECDsa, Ed25519Crypto, Secp256k1Crypto, Secp256r1Crypto};
+#[cfg(feature = "extra-curves")]
+pub use crate::signature::{Ed25519Crypto, Secp256k1Crypto};
+pub use crate::signature::{ECC, ECDsa, Secp256r1Crypto};
 
 /// Convenience functions for Base58 encoding and decoding.
 pub mod base58 {

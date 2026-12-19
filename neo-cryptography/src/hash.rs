@@ -6,11 +6,14 @@
 //! - Hash comparisons should use `ct_eq()` or `subtle::ConstantTimeEq` to prevent timing attacks
 //!   when comparing hash values in security-sensitive contexts.
 
+#[cfg(feature = "extra-hashes")]
 use crate::error::{CryptoError, CryptoResult};
-use blake2::{Blake2s256, Digest};
-use ripemd::Ripemd160;
+#[cfg(feature = "extra-hashes")]
+use blake2::Blake2s256;
+use ripemd::{Digest, Ripemd160};
 #[cfg(target_arch = "wasm32")]
 use sha2::{Sha256, Sha512};
+#[cfg(feature = "extra-hashes")]
 use sha3::{Keccak256, Sha3_256, Sha3_512};
 use subtle::ConstantTimeEq;
 
@@ -97,6 +100,7 @@ impl Sha256Hasher {
 
 crate::impl_default_via_new!(Sha256Hasher);
 
+#[cfg(feature = "extra-hashes")]
 fn blake2b_with_salt(data: &[u8], salt: &[u8], output_size: usize) -> CryptoResult<Vec<u8>> {
     if output_size == 0 || output_size > 64 {
         return Err(CryptoError::invalid_argument(
@@ -185,6 +189,7 @@ impl Crypto {
     ///
     /// # Returns
     /// 32-byte Keccak-256 hash
+    #[cfg(feature = "extra-hashes")]
     #[must_use]
     pub fn keccak256(data: &[u8]) -> [u8; 32] {
         let mut hasher = Keccak256::new();
@@ -193,6 +198,7 @@ impl Crypto {
     }
 
     /// Computes SHA3-256 hash of the input data.
+    #[cfg(feature = "extra-hashes")]
     #[must_use]
     pub fn sha3_256(data: &[u8]) -> [u8; 32] {
         let mut hasher = Sha3_256::new();
@@ -201,6 +207,7 @@ impl Crypto {
     }
 
     /// Computes SHA3-512 hash of the input data.
+    #[cfg(feature = "extra-hashes")]
     #[must_use]
     pub fn sha3_512(data: &[u8]) -> [u8; 64] {
         let mut hasher = Sha3_512::new();
@@ -229,12 +236,14 @@ impl Crypto {
     ///
     /// # Returns
     /// 64-byte `BLAKE2b` hash
+    #[cfg(feature = "extra-hashes")]
     #[must_use]
     pub fn blake2b(data: &[u8]) -> [u8; 64] {
         Self::blake2b_512(data, None).expect("blake2b_512 without salt cannot fail")
     }
 
     /// Computes BLAKE2b-512 hash of the input data with an optional 16-byte salt.
+    #[cfg(feature = "extra-hashes")]
     pub fn blake2b_512(data: &[u8], salt: Option<&[u8]>) -> CryptoResult<[u8; 64]> {
         let salt = salt.unwrap_or(&[]);
         if !salt.is_empty() && salt.len() != 16 {
@@ -254,6 +263,7 @@ impl Crypto {
     }
 
     /// Computes BLAKE2b-256 hash of the input data with an optional 16-byte salt.
+    #[cfg(feature = "extra-hashes")]
     pub fn blake2b_256(data: &[u8], salt: Option<&[u8]>) -> CryptoResult<[u8; 32]> {
         let salt = salt.unwrap_or(&[]);
         if !salt.is_empty() && salt.len() != 16 {
@@ -282,6 +292,7 @@ impl Crypto {
     ///
     /// # Returns
     /// 32-byte BLAKE2s hash
+    #[cfg(feature = "extra-hashes")]
     #[must_use]
     pub fn blake2s(data: &[u8]) -> [u8; 32] {
         let mut hasher = Blake2s256::new();
@@ -356,10 +367,19 @@ impl Crypto {
         match algorithm {
             HashAlgorithm::Sha256 => Self::sha256(data).to_vec(),
             HashAlgorithm::Sha512 => Self::sha512(data).to_vec(),
+            #[cfg(feature = "extra-hashes")]
             HashAlgorithm::Keccak256 => Self::keccak256(data).to_vec(),
+            #[cfg(not(feature = "extra-hashes"))]
+            HashAlgorithm::Keccak256 => panic!("HashAlgorithm::Keccak256 requires extra-hashes feature"),
             HashAlgorithm::Ripemd160 => Self::ripemd160(data).to_vec(),
+            #[cfg(feature = "extra-hashes")]
             HashAlgorithm::Blake2b => Self::blake2b(data).to_vec(),
+            #[cfg(not(feature = "extra-hashes"))]
+            HashAlgorithm::Blake2b => panic!("HashAlgorithm::Blake2b requires extra-hashes feature"),
+            #[cfg(feature = "extra-hashes")]
             HashAlgorithm::Blake2s => Self::blake2s(data).to_vec(),
+            #[cfg(not(feature = "extra-hashes"))]
+            HashAlgorithm::Blake2s => panic!("HashAlgorithm::Blake2s requires extra-hashes feature"),
         }
     }
 
@@ -423,11 +443,19 @@ pub fn ct_hash_eq<const N: usize>(a: &[u8; N], b: &[u8; N]) -> bool {
 /// `true` if the slices have the same length and content, `false` otherwise.
 #[must_use]
 pub fn ct_hash_slice_eq(a: &[u8], b: &[u8]) -> bool {
+    #[cfg(feature = "extra-hashes")]
     fn digest_len_prefixed(slice: &[u8]) -> [u8; 32] {
         let mut hasher = Blake2s256::new();
         hasher.update((slice.len() as u64).to_le_bytes());
         hasher.update(slice);
         hasher.finalize().into()
+    }
+    #[cfg(not(feature = "extra-hashes"))]
+    fn digest_len_prefixed(slice: &[u8]) -> [u8; 32] {
+        let mut hasher = Sha256Hasher::new();
+        hasher.update((slice.len() as u64).to_le_bytes());
+        hasher.update(slice);
+        hasher.finalize()
     }
 
     digest_len_prefixed(a).ct_eq(&digest_len_prefixed(b)).into()
@@ -541,12 +569,14 @@ mod tests {
         assert_eq!(hash, expected);
     }
 
+    #[cfg(feature = "extra-hashes")]
     #[test]
     fn test_keccak256() {
         let hash = Crypto::keccak256(b"hello");
         assert_eq!(hash.len(), 32);
     }
 
+    #[cfg(feature = "extra-hashes")]
     #[test]
     fn test_sha3_256() {
         let hash = Crypto::sha3_256(b"hello world");
@@ -556,6 +586,7 @@ mod tests {
         assert_eq!(hash.to_vec(), expected);
     }
 
+    #[cfg(feature = "extra-hashes")]
     #[test]
     fn test_sha3_512() {
         let hash = Crypto::sha3_512(b"hello world");
@@ -564,18 +595,21 @@ mod tests {
         assert_eq!(hash.to_vec(), expected);
     }
 
+    #[cfg(feature = "extra-hashes")]
     #[test]
     fn test_blake2b() {
         let hash = Crypto::blake2b(b"hello");
         assert_eq!(hash.len(), 64);
     }
 
+    #[cfg(feature = "extra-hashes")]
     #[test]
     fn test_blake2s() {
         let hash = Crypto::blake2s(b"hello");
         assert_eq!(hash.len(), 32);
     }
 
+    #[cfg(feature = "extra-hashes")]
     #[test]
     fn test_blake2b_512() {
         let hash = Crypto::blake2b_512(b"hello world", None).unwrap();
@@ -593,6 +627,7 @@ mod tests {
         assert!(Crypto::blake2b_512(b"abc", Some(&[0u8; 17])).is_err());
     }
 
+    #[cfg(feature = "extra-hashes")]
     #[test]
     fn test_blake2b_256() {
         let hash = Crypto::blake2b_256(b"hello world", None).unwrap();
@@ -619,9 +654,12 @@ mod tests {
         assert_eq!(Crypto::hash(HashAlgorithm::Sha256, data).len(), 32);
         assert_eq!(Crypto::hash(HashAlgorithm::Sha512, data).len(), 64);
         assert_eq!(Crypto::hash(HashAlgorithm::Ripemd160, data).len(), 20);
-        assert_eq!(Crypto::hash(HashAlgorithm::Keccak256, data).len(), 32);
-        assert_eq!(Crypto::hash(HashAlgorithm::Blake2b, data).len(), 64);
-        assert_eq!(Crypto::hash(HashAlgorithm::Blake2s, data).len(), 32);
+        #[cfg(feature = "extra-hashes")]
+        {
+            assert_eq!(Crypto::hash(HashAlgorithm::Keccak256, data).len(), 32);
+            assert_eq!(Crypto::hash(HashAlgorithm::Blake2b, data).len(), 64);
+            assert_eq!(Crypto::hash(HashAlgorithm::Blake2s, data).len(), 32);
+        }
     }
 
     #[test]

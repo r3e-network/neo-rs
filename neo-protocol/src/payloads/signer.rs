@@ -435,11 +435,10 @@ mod tests {
 
     #[test]
     fn signer_rejects_secp256k1_group_in_json_and_witness_rules() {
-        let k1_pk = (1u8..=255)
-            .map(|seed| neo_cryptography::Secp256k1Crypto::derive_public_key(&[seed; 32]).unwrap())
-            .find(|pk| ECPoint::from_bytes_with_curve(ECCurve::Secp256r1, pk).is_err())
-            .expect("find secp256k1 key off-curve on secp256r1");
-        let k1_hex = Hex::encode(k1_pk);
+        // Compressed secp256k1 generator point (valid on K1, off-curve on secp256r1).
+        let k1_hex = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+        let k1_pk = Hex::decode(k1_hex).expect("hex");
+        assert!(ECPoint::from_bytes_with_curve(ECCurve::Secp256r1, &k1_pk).is_err());
 
         let bad_allowed_group = serde_json::json!({
             "account": UInt160::zero().to_string(),
