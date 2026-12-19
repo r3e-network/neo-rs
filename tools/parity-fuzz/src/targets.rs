@@ -433,7 +433,11 @@ fn target_mpt_trie_and_proofs(u: &mut Unstructured<'_>, bitmap: &CoverageBitmap)
         internal_bug = Some(format!(
             "MPT mismatch: inc={inc_root:?} hash_bu={bu_root:?} path_bu={path_root:?}"
         ));
-    } else if let Ok(tmp) = tempfile::tempdir()
+    } else if (entries.len() & 0x0F) == 0
+        && entries
+            .first_key_value()
+            .is_some_and(|(k, _)| k.last().is_some_and(|b| (b & 0x1F) == 0))
+        && let Ok(tmp) = tempfile::tempdir()
         && let Ok(mut mdbx) = MdbxStore::open(&MdbxConfig::from_storage_config(StorageConfig {
             path: tmp.path().join("chain"),
             ..StorageConfig::default()

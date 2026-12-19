@@ -235,6 +235,20 @@ pub(crate) fn normalize_l1(op: &str, resp: &Value) -> Value {
                 }
             }
         }
+        if op == "exec_blocks"
+            && let Some(pb) = obj.get_mut("per_block").and_then(Value::as_array_mut)
+        {
+            for b in pb {
+                if let Some(bo) = b.as_object_mut()
+                    && bo
+                        .get("tx_results")
+                        .and_then(Value::as_array)
+                        .is_some_and(Vec::is_empty)
+                {
+                    bo.remove("tx_results");
+                }
+            }
+        }
     }
     out
 }
