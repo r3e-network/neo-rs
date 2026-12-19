@@ -139,6 +139,7 @@ impl StateServiceCommitHandlers {
         'h: 's,
     {
         if !self.state_root_enabled
+            || self.is_catchup_mpt_deferred()
             || self.has_async_pipeline.load(Ordering::Acquire)
             || self.profile_sink_registered()
             || self.event_sink.is_some()

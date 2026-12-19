@@ -1143,6 +1143,57 @@ mod tests {
     }
 
     #[test]
+    fn catchup_defer_mpt_skips_intermediate_writes_and_rebuilds_exact_root() {
+        // Archive mode (`full_state = true`) must never defer per-block MPT updates.
+        let arch_store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        let arch_handlers = StateServiceCommitHandlers::new_with_full_state(
+            Arc::new(StoreCache::new(Arc::clone(&arch_store))),
+            true,
+            true,
+        )
+        .expect("arch handlers");
+        assert!(!arch_handlers.can_defer_mpt_for_catchup());
+        assert!(!arch_handlers.set_catchup_defer_mpt(true));
+
+        // Pruned mode (`full_state = false`) defers during catch-up and rebuilds exact tip root.
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        let cache = Arc::new(StoreCache::new(Arc::clone(&store)));
+        let handlers = StateServiceCommitHandlers::new_with_full_state(cache, true, false)
+            .expect("pruned handlers");
+        assert!(handlers.can_defer_mpt_for_catchup());
+        assert!(handlers.set_catchup_defer_mpt(true));
+        assert!(handlers.is_catchup_mpt_deferred());
+
+        let seeded = seed_plain_store(64);
+        let mut sc = StoreCache::new_from_snapshot(store.snapshot());
+        for (k, v) in seeded.find(None, SeekDirection::Forward) {
+            sc.try_add(k, v).expect("seed");
+        }
+        let mut dummy_block = neo_protocol::payloads::Block::new();
+        dummy_block.header.set_index(10);
+        handlers
+            .try_blockchain_committing_handler(None, &dummy_block, sc.data_cache(), &[])
+            .expect("deferred commit");
+        sc.try_commit().expect("commit plain state");
+        handlers.blockchain_committed_handler(None, &dummy_block);
+
+        assert!(handlers.needs_mpt_rebuild());
+        assert!(handlers.get_state_root(10).is_none());
+        assert!(handlers.current_root_hash().is_none());
+
+        let rebuilt = handlers
+            .rebuild_deferred_mpt_at_tip(&store, None, 10)
+            .expect("rebuild")
+            .expect("some root");
+        let (expected, _) = rebuild_mpt_from_plain_state(&seeded, 10, false).expect("expected");
+        assert_eq!(rebuilt.root_hash, expected.root_hash);
+        assert_eq!(handlers.current_root_hash(), Some(expected.root_hash));
+        assert_eq!(handlers.current_root_index(), Some(10));
+        assert!(!handlers.needs_mpt_rebuild());
+        assert!(!handlers.is_catchup_mpt_deferred());
+    }
+
+    #[test]
     fn snap_sync_range_proof_verifies_chunks_and_rejects_omission_forgery_and_tamper() {
         let src = seed_plain_store(300);
         let (trusted, _) = rebuild_mpt_from_plain_state(&src, 10, true).expect("build archive");

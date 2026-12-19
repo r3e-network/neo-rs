@@ -8,6 +8,14 @@ const MAX_SYNC_WRITE_BACK_BLOCKS: usize = 512;
 /// Transaction ceiling per coalesced write-back batch to keep overlay memory bounded.
 const MAX_SYNC_WRITE_BACK_TXS: usize = 4096;
 
+/// Lag (in blocks behind `header_height`) above which pruned `PathTrie` nodes defer
+/// per-block MPT updates during catch-up sync and rebuild bottom-up near tip.
+const CATCHUP_DEFER_MPT_LAG_BLOCKS: u32 = 1024;
+
+/// Lag threshold (in blocks behind `header_height`) at which deferred catch-up MPT
+/// rebuilds bottom-up from live plain state and resumes per-block updates.
+const CATCHUP_REBUILD_MPT_WITHIN_BLOCKS: u32 = 256;
+
 impl Blockchain {
     pub(in crate::blockchain) async fn handle_persist_completed(&self, persist: PersistCompleted) {
         let started = std::time::Instant::now();
@@ -162,6 +170,17 @@ impl Blockchain {
                     );
             }
             context.forget_rejections();
+
+            // Single-block transitions across `CATCHUP_REBUILD_MPT_WITHIN_BLOCKS`
+            // (including emptying the header cache at tip) also trigger bottom-up
+            // PathTrie rebuild so deferred mode always exits near tip.
+            let header_height = context
+                .header_cache()
+                .last()
+                .map(|header| header.index())
+                .unwrap_or(index);
+            self.maybe_rebuild_deferred_mpt(context, index, header_height)
+                .await;
 
             // TaskManager depends on persist notifications to release per-peer
             // block queues and request subsequent ranges.
@@ -392,6 +411,22 @@ impl Blockchain {
 
         let persisted_arcs: Vec<Arc<Block>> =
             accepted.iter().map(|r| Arc::clone(&r.block)).collect();
+        let batch_end_height = persisted_arcs
+            .last()
+            .map(|b| b.index())
+            .unwrap_or(start_index);
+        let catchup_lag = header_height.saturating_sub(batch_end_height);
+        let mpt_defer_eligible = !context.event_bus().has_post_persist_subscribers()
+            && !context
+                .event_bus()
+                .has_validated_root_persisted_subscribers();
+        if mpt_defer_eligible
+            && let Some(handlers) = system.state_commit_handlers()
+            && handlers.can_defer_mpt_for_catchup()
+            && catchup_lag > CATCHUP_DEFER_MPT_LAG_BLOCKS
+        {
+            handlers.set_catchup_defer_mpt(true);
+        }
         let exec_blocks = persisted_arcs.clone();
         let started = std::time::Instant::now();
         let system_for_batch = Arc::clone(&system);
@@ -406,6 +441,10 @@ impl Blockchain {
         match batch_result {
             Ok(_) => {
                 self.pipeline_perf.persisted(started.elapsed());
+                if mpt_defer_eligible {
+                    self.maybe_rebuild_deferred_mpt(context, batch_end_height, header_height)
+                        .await;
+                }
                 if let Some(last) = accepted.pop()
                     && !self.cache.contains_verified(&last.hash)
                 {
@@ -438,6 +477,70 @@ impl Blockchain {
                     }
                 }
                 None
+            }
+        }
+    }
+
+    async fn maybe_rebuild_deferred_mpt(
+        &self,
+        context: &Arc<NeoSystemContext>,
+        tip_height: u32,
+        header_height: u32,
+    ) {
+        if header_height.saturating_sub(tip_height) > CATCHUP_REBUILD_MPT_WITHIN_BLOCKS {
+            return;
+        }
+        if context.event_bus().has_post_persist_subscribers()
+            || context
+                .event_bus()
+                .has_validated_root_persisted_subscribers()
+        {
+            return;
+        }
+        let Some(system) = context.neo_system() else {
+            return;
+        };
+        let Some(handlers) = system.state_commit_handlers() else {
+            return;
+        };
+        if !handlers.can_defer_mpt_for_catchup() {
+            return;
+        }
+        let needs_rebuild = handlers.needs_mpt_rebuild()
+            || handlers
+                .current_root_index()
+                .is_some_and(|cur| cur < tip_height);
+        if !needs_rebuild {
+            return;
+        }
+        let store = system.store();
+        let state_store = context.state_store_typed().ok().flatten();
+        let handlers_for_rebuild = Arc::clone(&handlers);
+        let rebuild_res = tokio::task::spawn_blocking(move || {
+            handlers_for_rebuild.rebuild_deferred_mpt_at_tip(
+                &store,
+                state_store.as_ref(),
+                tip_height,
+            )
+        })
+        .await;
+        match rebuild_res {
+            Ok(Ok(_)) => {}
+            Ok(Err(err)) => {
+                warn!(
+                    target: "neo",
+                    tip_height,
+                    error = %err,
+                    "deferred catch-up MPT rebuild failed; will retry"
+                );
+            }
+            Err(join_err) => {
+                warn!(
+                    target: "neo",
+                    tip_height,
+                    error = %join_err,
+                    "deferred catch-up MPT rebuild task panicked; will retry"
+                );
             }
         }
     }

@@ -69,7 +69,106 @@ impl StateServiceCommitHandlers {
             async_pipeline: Arc::new(Mutex::new(None)),
             has_async_pipeline: Arc::new(AtomicBool::new(false)),
             pending_async_work: Arc::new(Mutex::new(None)),
+            catchup_defer_mpt: Arc::new(AtomicBool::new(false)),
+            catchup_deferred_dirty: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    /// Returns `true` when this handler may safely defer per-block MPT updates
+    /// during deep catch-up sync and rebuild bottom-up near tip.
+    ///
+    /// Restricted strictly to pruned path-addressed mode (`full_state = false`)
+    /// with no async worker, no durable `FlatHistoryStore`, no event sink, and
+    /// no profile sink attached.
+    #[inline]
+    #[must_use]
+    pub fn can_defer_mpt_for_catchup(&self) -> bool {
+        self.state_root_enabled
+            && !self.full_state
+            && !self.has_async_pipeline.load(Ordering::Acquire)
+            && !self.has_flat_history.load(Ordering::Acquire)
+            && self.event_sink.is_none()
+            && !self.profile_sink_registered()
+    }
+
+    /// Enables or disables deferred MPT catch-up mode.
+    ///
+    /// Returns `true` if deferred mode is active after this call. Calling
+    /// `set_catchup_defer_mpt(true)` on an ineligible handler (archive mode,
+    /// async pipeline, sinks, or flat history) is a safe no-op returning `false`.
+    pub fn set_catchup_defer_mpt(&self, defer: bool) -> bool {
+        if defer && !self.can_defer_mpt_for_catchup() {
+            return false;
+        }
+        self.catchup_defer_mpt.store(defer, Ordering::Release);
+        defer
+    }
+
+    /// Returns whether per-block MPT updates are currently deferred for catch-up.
+    #[inline]
+    #[must_use]
+    pub fn is_catchup_mpt_deferred(&self) -> bool {
+        self.catchup_defer_mpt.load(Ordering::Acquire) && self.can_defer_mpt_for_catchup()
+    }
+
+    /// Returns whether at least one block skipped MPT updates under deferred catch-up.
+    #[inline]
+    #[must_use]
+    pub fn needs_mpt_rebuild(&self) -> bool {
+        self.catchup_deferred_dirty.load(Ordering::Acquire)
+    }
+
+    /// Returns the height of the most recently committed local state root, if known.
+    #[must_use]
+    pub fn current_root_index(&self) -> Option<u32> {
+        self.trie_state.lock().current_root_index
+    }
+
+    /// Rebuilds the pruned `PathTrie` bottom-up from live plain state at `tip_height`,
+    /// refreshes this handler's in-memory root baseline, advances `state_store`'s
+    /// local cursor when attached, and exits deferred catch-up mode.
+    pub fn rebuild_deferred_mpt_at_tip(
+        &self,
+        store: &Arc<dyn neo_storage::persistence::Store>,
+        state_store: Option<&Arc<dyn crate::state_service::StateStoreService>>,
+        tip_height: u32,
+    ) -> Result<Option<StateRoot>, StateServiceError> {
+        if !self.state_root_enabled || self.full_state {
+            return Ok(None);
+        }
+        let (rebuilt_root, stats) =
+            crate::state_service::snap_sync::rebuild_mpt_from_plain_state(
+                store, tip_height, false,
+            )?;
+        {
+            let mut trie_state = self.trie_state.lock();
+            trie_state.current_root = Some(rebuilt_root.root_hash);
+            trie_state.current_root_index = Some(tip_height);
+            trie_state.current_root_node = None;
+            trie_state.pending_state_root = None;
+            trie_state.pending_root_node = None;
+            trie_state.highest_persisted_root_index = Some(
+                trie_state
+                    .highest_persisted_root_index
+                    .map_or(tip_height, |cur| cur.max(tip_height)),
+            );
+            trie_state.root_horizon_initialized = true;
+        }
+        self.undo_ring.clear();
+        if let Some(ss) = state_store {
+            let _ = ss.on_local_root_committed(&rebuilt_root);
+        }
+        self.catchup_deferred_dirty.store(false, Ordering::Release);
+        self.catchup_defer_mpt.store(false, Ordering::Release);
+        info!(
+            target: "neo::state_service",
+            tip_height,
+            root = %rebuilt_root.root_hash,
+            entries = stats.leaf_count,
+            nodes = stats.nodes_written,
+            "rebuilt deferred pruned PathTrie bottom-up near chain tip"
+        );
+        Ok(Some(rebuilt_root))
     }
 
     /// Attaches or clears a durable [`FlatHistoryStore`](neo_storage::persistence::providers::static_file::FlatHistoryStore)

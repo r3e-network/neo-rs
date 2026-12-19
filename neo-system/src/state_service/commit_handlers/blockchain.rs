@@ -38,6 +38,10 @@ impl StateServiceCommitHandlers {
         let height = block.index();
         let retain_pending_changes =
             context.is_some_and(StateCommitContext::has_post_persist_subscribers);
+        if self.is_catchup_mpt_deferred() && !retain_pending_changes {
+            self.catchup_deferred_dirty.store(true, Ordering::Release);
+            return;
+        }
         if self.has_async_pipeline.load(Ordering::Acquire) {
             if let Err(err) = self.stage_async_committing_block(
                 height,
@@ -117,6 +121,10 @@ impl StateServiceCommitHandlers {
         let height = block.index();
         let retain_pending_changes =
             context.is_some_and(StateCommitContext::has_post_persist_subscribers);
+        if self.is_catchup_mpt_deferred() && !retain_pending_changes {
+            self.catchup_deferred_dirty.store(true, Ordering::Release);
+            return Ok(());
+        }
         if self.has_async_pipeline.load(Ordering::Acquire) {
             return self
                 .stage_async_committing_block(
@@ -202,6 +210,12 @@ impl StateServiceCommitHandlers {
         }
 
         let index = block.index();
+
+        if self.is_catchup_mpt_deferred()
+            && !context.is_some_and(StateCommitContext::has_post_persist_subscribers)
+        {
+            return;
+        }
 
         if self.has_async_pipeline.load(Ordering::Acquire) {
             let work = self.pending_async_work.lock().take();

@@ -48,7 +48,7 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
-use tracing::{debug, error, warn};
+use tracing::{debug, error, info, warn};
 
 mod batch_session;
 mod blockchain;
@@ -382,6 +382,11 @@ pub struct StateServiceCommitHandlers {
     has_async_pipeline: Arc<AtomicBool>,
     /// Block changeset staged during committing while `async_pipeline` is enabled.
     pending_async_work: Arc<Mutex<Option<crate::state_service::async_pipeline::AsyncBlockWork>>>,
+    /// When `true` in pruned mode (`full_state = false`) without sinks/flat-history/async,
+    /// per-block MPT updates are deferred during deep catch-up and rebuilt bottom-up near tip.
+    catchup_defer_mpt: Arc<AtomicBool>,
+    /// Tracks whether at least one block skipped MPT updates under `catchup_defer_mpt`.
+    catchup_deferred_dirty: Arc<AtomicBool>,
 }
 
 impl std::fmt::Debug for StateServiceCommitHandlers {
@@ -389,6 +394,10 @@ impl std::fmt::Debug for StateServiceCommitHandlers {
         f.debug_struct("StateServiceCommitHandlers")
             .field("state_root_enabled", &self.state_root_enabled)
             .field("full_state", &self.full_state)
+            .field(
+                "catchup_defer_mpt",
+                &self.catchup_defer_mpt.load(Ordering::Relaxed),
+            )
             .field("current_root", &self.current_root_hash())
             .finish_non_exhaustive()
     }
