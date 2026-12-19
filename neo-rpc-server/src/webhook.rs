@@ -78,43 +78,53 @@ pub fn validate_webhook_url_with_policy(raw_url: &str, allow_private: bool) -> R
     if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Err("webhook URL must not contain whitespace or control characters".to_string());
     }
-    let rest = trimmed
+    let Some(rest) = trimmed
         .strip_prefix("https://")
         .or_else(|| trimmed.strip_prefix("http://"))
-        .ok_or_else(|| "webhook URL must start with https:// or http://".to_string())?;
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let host_port = authority.split('@').next_back().unwrap_or("");
-    if host_port.is_empty() || host_port.starts_with(':') {
-        return Err("webhook URL must include a non-empty host".to_string());
-    }
-    let host = if let Some(after_bracket) = host_port.strip_prefix('[') {
-        let Some((ipv6, _)) = after_bracket.split_once(']') else {
-            return Err("webhook URL has unclosed IPv6 bracket".to_string());
-        };
-        ipv6
-    } else {
-        host_port.split(':').next().unwrap_or("")
+    else {
+        return Err("webhook URL must start with https:// or http://".to_string());
     };
-    if host.is_empty() {
+    if rest.is_empty() || matches!(rest.as_bytes()[0], b'/' | b'?' | b'#' | b':') {
         return Err("webhook URL must include a non-empty host".to_string());
     }
+    let parsed = url::Url::parse(trimmed).map_err(|err| format!("invalid webhook URL: {err}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("webhook URL must start with https:// or http://".to_string());
+    }
+    let Some(host) = parsed.host() else {
+        return Err("webhook URL must include a non-empty host".to_string());
+    };
     if !allow_private {
-        let lower = host.to_ascii_lowercase();
-        if lower == "localhost"
-            || lower.ends_with(".localhost")
-            || lower.ends_with(".internal")
-            || lower == "metadata.google.internal"
-        {
-            return Err(format!(
-                "webhook URL host '{host}' is blocked by SSRF policy (set allow_private to override)"
-            ));
-        }
-        if let Ok(ip) = host.parse::<std::net::IpAddr>()
-            && is_disallowed_webhook_ip(ip)
-        {
-            return Err(format!(
-                "webhook URL IP '{ip}' is blocked by SSRF policy (set allow_private to override)"
-            ));
+        match host {
+            url::Host::Ipv4(v4) => {
+                if is_disallowed_webhook_ip(std::net::IpAddr::V4(v4)) {
+                    return Err(format!(
+                        "webhook URL IP '{v4}' is blocked by SSRF policy (set allow_private to override)"
+                    ));
+                }
+            }
+            url::Host::Ipv6(v6) => {
+                if is_disallowed_webhook_ip(std::net::IpAddr::V6(v6)) {
+                    return Err(format!(
+                        "webhook URL IP '{v6}' is blocked by SSRF policy (set allow_private to override)"
+                    ));
+                }
+            }
+            url::Host::Domain(domain) => {
+                let lower = domain.trim_end_matches('.').to_ascii_lowercase();
+                if lower.is_empty() {
+                    return Err("webhook URL must include a non-empty host".to_string());
+                }
+                if lower == "localhost"
+                    || lower.ends_with(".localhost")
+                    || lower.ends_with(".internal")
+                    || lower == "metadata.google.internal"
+                {
+                    return Err(format!(
+                        "webhook URL host '{domain}' is blocked by SSRF policy (set allow_private to override)"
+                    ));
+                }
+            }
         }
     }
     Ok(())
@@ -578,7 +588,13 @@ mod tests {
         assert!(validate_webhook_url("http://10.0.0.1/hook").is_err());
         assert!(validate_webhook_url("http://[::1]:8080/hook").is_err());
         assert!(validate_webhook_url("http://[::ffff:169.254.169.254]/hook").is_err());
+        assert!(validate_webhook_url("http://2852039166/latest/meta-data/").is_err());
+        assert!(validate_webhook_url("http://0xA9FEa9fe/latest/meta-data/").is_err());
+        assert!(validate_webhook_url("http://0177.0.0.1/hook").is_err());
+        assert!(validate_webhook_url("http://127.1/hook").is_err());
         assert!(validate_webhook_url("http://localhost:8080/hook").is_err());
+        assert!(validate_webhook_url("http://localhost./hook").is_err());
+        assert!(validate_webhook_url("http://metadata.google.internal./").is_err());
         assert!(validate_webhook_url("ftp://hooks.example.com").is_err());
         assert!(validate_webhook_url("https:///missing-host").is_err());
     }

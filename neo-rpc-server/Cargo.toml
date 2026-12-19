@@ -78,6 +78,7 @@ parking_lot = { workspace = true }
 prometheus = { workspace = true }
 base64 = { workspace = true }
 bytes = { workspace = true }
+url = { workspace = true }
 num-bigint = { workspace = true }
 num-traits = { workspace = true }
 socket2 = { workspace = true }
