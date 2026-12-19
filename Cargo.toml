@@ -215,7 +215,7 @@ base64 = "0.22"
 
 # === Numeric types ===
 num-bigint = { version = "0.4", features = ["serde"] }
-num-integer = "0.1"
+num-integer = { version = "0.1", default-features = false }
 num-traits = "0.2"
 # === Data structures ===
 smallvec = { version = "1.13", features = ["const_new", "union"] }

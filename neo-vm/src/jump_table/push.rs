@@ -142,7 +142,33 @@ fn push_data(engine: &mut ExecutionEngine, instruction: &Instruction) -> VmResul
         .limits()
         .assert_max_item_size(data.len())
         .map_err(VmError::invalid_operand_msg)?;
-    require_context(engine)?.push(StackItem::from_byte_string(data))
+    let ctx = require_context(engine)?;
+    let item = if data.len() <= crate::stack_item::VM_BYTES_INLINE_CAP {
+        StackItem::from_byte_string(data)
+    } else {
+        let prefix_len = match instruction.opcode() {
+            OpCode::PUSHDATA1 => 2,
+            OpCode::PUSHDATA2 => 3,
+            OpCode::PUSHDATA4 => 5,
+            _ => 0,
+        };
+        let ip = ctx.instruction_pointer();
+        let offset = ip.saturating_add(prefix_len);
+        let script = ctx.script();
+        if prefix_len > 0
+            && offset.saturating_add(data.len()) <= script.len()
+            && &script.as_bytes()[offset..offset + data.len()] == data
+        {
+            StackItem::ByteString(crate::stack_item::VmBytes::from_shared_slice(
+                script.shared_bytes_handle(),
+                offset,
+                data.len(),
+            ))
+        } else {
+            StackItem::from_byte_string(data)
+        }
+    };
+    ctx.push(item)
 }
 
 // Small integer push operations - all use the same pattern

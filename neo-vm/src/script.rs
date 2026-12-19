@@ -46,6 +46,7 @@ use std::sync::{Arc, OnceLock};
 #[derive(Debug)]
 struct ScriptInner {
     script: Arc<[u8]>,
+    shared_handle: OnceLock<Arc<Arc<[u8]>>>,
     instructions: OnceLock<RwLock<HashMap<usize, Arc<Instruction>>>>,
     packed: OnceLock<Option<Arc<[PackedInsn]>>>,
     strict_mode: bool,
@@ -135,6 +136,16 @@ impl Script {
             .as_ref()
     }
 
+    /// Lazily returns a thin `Arc` handle to the immutable bytecode slice so
+    /// `VmBytes::from_shared_slice` can push >22B script constants zero-copy
+    /// without retaining parsed instruction caches.
+    #[inline]
+    pub(crate) fn shared_bytes_handle(&self) -> &Arc<Arc<[u8]>> {
+        self.inner
+            .shared_handle
+            .get_or_init(|| Arc::new(Arc::clone(&self.inner.script)))
+    }
+
     /// Computes the hash code for the given script bytes.
     fn compute_hash(script: &[u8]) -> u64 {
         let mut hasher = DefaultHasher::new();
@@ -167,6 +178,7 @@ impl Script {
         Ok(Self {
             inner: Arc::new(ScriptInner {
                 script,
+                shared_handle: OnceLock::new(),
                 instructions: OnceLock::new(),
                 packed,
                 strict_mode,
@@ -189,6 +201,7 @@ impl Script {
         Self {
             inner: Arc::new(ScriptInner {
                 script: script.into(),
+                shared_handle: OnceLock::new(),
                 instructions: OnceLock::new(),
                 packed: OnceLock::new(),
                 strict_mode: false,
@@ -205,6 +218,7 @@ impl Script {
         Self {
             inner: Arc::new(ScriptInner {
                 script: Arc::from(script),
+                shared_handle: OnceLock::new(),
                 instructions: OnceLock::new(),
                 packed: OnceLock::new(),
                 strict_mode: false,
@@ -220,6 +234,7 @@ impl Script {
         Self {
             inner: Arc::new(ScriptInner {
                 script: script.into(),
+                shared_handle: OnceLock::new(),
                 instructions: OnceLock::new(),
                 packed: OnceLock::new(),
                 strict_mode: false,

@@ -607,13 +607,16 @@ impl ExecutionEngine {
                         if step != 2 + data_len || data_len > max_item_size {
                             break;
                         }
-                        push_scalar(
-                            items,
-                            StackItem::from_byte_string(&script_bytes[ip + 2..ip + step]),
-                            &mut ref_count,
-                            &mut ip,
-                            step,
-                        );
+                        let item = if data_len <= crate::stack_item::VM_BYTES_INLINE_CAP {
+                            StackItem::from_byte_string(&script_bytes[ip + 2..ip + step])
+                        } else {
+                            StackItem::ByteString(crate::stack_item::VmBytes::from_shared_slice(
+                                script.shared_bytes_handle(),
+                                ip + 2,
+                                data_len,
+                            ))
+                        };
+                        push_scalar(items, item, &mut ref_count, &mut ip, step);
                     }
                     op::PUSHDATA2 => {
                         if ref_count >= max_stack || step < 3 || ip + step > script_bytes.len() {
@@ -626,13 +629,16 @@ impl ExecutionEngine {
                         if step != 3 + data_len || data_len > max_item_size {
                             break;
                         }
-                        push_scalar(
-                            items,
-                            StackItem::from_byte_string(&script_bytes[ip + 3..ip + step]),
-                            &mut ref_count,
-                            &mut ip,
-                            step,
-                        );
+                        let item = if data_len <= crate::stack_item::VM_BYTES_INLINE_CAP {
+                            StackItem::from_byte_string(&script_bytes[ip + 3..ip + step])
+                        } else {
+                            StackItem::ByteString(crate::stack_item::VmBytes::from_shared_slice(
+                                script.shared_bytes_handle(),
+                                ip + 3,
+                                data_len,
+                            ))
+                        };
+                        push_scalar(items, item, &mut ref_count, &mut ip, step);
                     }
                     op::PUSHM1 => {
                         if ref_count >= max_stack {

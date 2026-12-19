@@ -29,6 +29,13 @@ enum VmBytesRepr {
     },
     /// Reference-counted immutable storage (`len > VM_BYTES_INLINE_CAP`).
     Shared(Arc<[u8]>),
+    /// Zero-copy subslice of a shared immutable buffer (e.g. VM `Script` bytecode)
+    /// stored as a thin `Arc` pointer plus `(offset, len)` so `VmBytes` stays 24B.
+    Slice {
+        buf: Arc<Arc<[u8]>>,
+        offset: u32,
+        len: u32,
+    },
 }
 
 /// Opaque immutable byte string backing [`crate::StackItem::ByteString`].
@@ -56,11 +63,11 @@ impl VmBytes {
         matches!(self.0, VmBytesRepr::Inline { .. })
     }
 
-    /// Returns `true` when stored in a shared `Arc<[u8]>` allocation.
+    /// Returns `true` when stored in a shared heap allocation (`Shared` or `Slice`).
     #[inline]
     #[must_use]
     pub const fn is_shared(&self) -> bool {
-        matches!(self.0, VmBytesRepr::Shared(_))
+        matches!(self.0, VmBytesRepr::Shared(_) | VmBytesRepr::Slice { .. })
     }
 
     /// Constructs a `VmBytes` from a byte slice, storing inline when `len <= 22`.
@@ -120,6 +127,25 @@ impl VmBytes {
         }
     }
 
+    /// Constructs a `VmBytes` from a subslice of a shared buffer (`buf[offset..offset + len]`),
+    /// storing inline when `len <= 22` and sharing the buffer zero-copy otherwise.
+    #[inline]
+    #[must_use]
+    pub fn from_shared_slice(buf: &Arc<Arc<[u8]>>, offset: usize, len: usize) -> Self {
+        let slice = &buf[offset..offset + len];
+        if len <= VM_BYTES_INLINE_CAP {
+            Self::from_slice(slice)
+        } else if let (Ok(offset), Ok(len)) = (u32::try_from(offset), u32::try_from(len)) {
+            Self(VmBytesRepr::Slice {
+                buf: Arc::clone(buf),
+                offset,
+                len,
+            })
+        } else {
+            Self(VmBytesRepr::Shared(Arc::from(slice)))
+        }
+    }
+
     /// Returns the underlying immutable byte slice.
     #[inline]
     #[must_use]
@@ -127,6 +153,10 @@ impl VmBytes {
         match &self.0 {
             VmBytesRepr::Inline { len, data } => &data[..usize::from(*len)],
             VmBytesRepr::Shared(bytes) => bytes,
+            VmBytesRepr::Slice { buf, offset, len } => {
+                let start = *offset as usize;
+                &buf[start..start + (*len as usize)]
+            }
         }
     }
 
@@ -137,6 +167,7 @@ impl VmBytes {
         match &self.0 {
             VmBytesRepr::Inline { len, .. } => usize::from(*len),
             VmBytesRepr::Shared(bytes) => bytes.len(),
+            VmBytesRepr::Slice { len, .. } => *len as usize,
         }
     }
 
@@ -154,21 +185,37 @@ impl VmBytes {
         self.as_slice().to_vec()
     }
 
-    /// Fast-path equality that avoids comparing bytes for identical `Shared` allocations.
+    /// Fast-path equality that avoids comparing bytes for identical shared slices.
     #[inline]
     #[must_use]
     pub fn content_eq(&self, other: &Self) -> bool {
-        match (&self.0, &other.0) {
-            (VmBytesRepr::Shared(a), VmBytesRepr::Shared(b)) if Arc::ptr_eq(a, b) => true,
-            _ => self.as_slice() == other.as_slice(),
+        if self.ptr_eq(other) {
+            true
+        } else {
+            self.as_slice() == other.as_slice()
         }
     }
 
-    /// Returns `true` when both values share the same underlying heap allocation.
+    /// Returns `true` when both values share the same underlying heap slice.
     #[inline]
     #[must_use]
     pub fn ptr_eq(&self, other: &Self) -> bool {
-        matches!((&self.0, &other.0), (VmBytesRepr::Shared(a), VmBytesRepr::Shared(b)) if Arc::ptr_eq(a, b))
+        match (&self.0, &other.0) {
+            (VmBytesRepr::Shared(a), VmBytesRepr::Shared(b)) => Arc::ptr_eq(a, b),
+            (
+                VmBytesRepr::Slice {
+                    buf: a,
+                    offset: oa,
+                    len: la,
+                },
+                VmBytesRepr::Slice {
+                    buf: b,
+                    offset: ob,
+                    len: lb,
+                },
+            ) => Arc::ptr_eq(a, b) && oa == ob && la == lb,
+            _ => false,
+        }
     }
 }
 
@@ -438,5 +485,24 @@ mod tests {
             assert_eq!(vm_bytes.as_slice(), raw.as_slice());
         }
         assert!(VmBytes::from_slice(b"abc") < VmBytes::from_slice(b"abd"));
+    }
+
+    #[test]
+    fn shared_slice_is_zero_copy_and_preserves_equality() {
+        let raw: Arc<[u8]> = (0u8..80).collect::<Vec<_>>().into();
+        let handle = Arc::new(raw);
+        let inline = VmBytes::from_shared_slice(&handle, 5, VM_BYTES_INLINE_CAP);
+        assert!(inline.is_inline());
+        assert_eq!(inline.as_slice(), &handle[5..5 + VM_BYTES_INLINE_CAP]);
+
+        let s1 = VmBytes::from_shared_slice(&handle, 4, 33);
+        let s2 = VmBytes::from_shared_slice(&handle, 4, 33);
+        let s3 = VmBytes::from_shared_slice(&handle, 5, 33);
+        assert!(s1.is_shared());
+        assert!(s1.ptr_eq(&s2));
+        assert!(!s1.ptr_eq(&s3));
+        assert_eq!(s1, s2);
+        assert_eq!(s1.as_slice(), &handle[4..37]);
+        assert_eq!(s1, VmBytes::from_slice(&handle[4..37]));
     }
 }
