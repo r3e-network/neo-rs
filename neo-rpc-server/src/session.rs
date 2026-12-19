@@ -5,7 +5,10 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use neo_native_contracts::native::ledger_contract::LedgerContract;
+use neo_execution::application_engine::ApplicationEngine;
+use neo_execution::iterators::iterator::StorageIterator as _;
+use neo_execution::iterators::{IteratorInterop, StorageIterator};
+use neo_execution::native::ledger_contract::LedgerContract;
 use neo_primitives::CallFlags;
 use neo_primitives::TriggerType;
 use neo_primitives::UInt160;
@@ -16,9 +19,6 @@ use neo_protocol::payloads::header::Header;
 use neo_protocol::payloads::transaction::Transaction;
 use neo_protocol::payloads::transaction_attribute::TransactionAttribute;
 use neo_protocol::witness::Witness;
-use neo_smart_contract::application_engine::ApplicationEngine;
-use neo_smart_contract::iterators::iterator::StorageIterator as _;
-use neo_smart_contract::iterators::{IteratorInterop, StorageIterator};
 use neo_storage::persistence::StoreCache;
 use neo_system::NeoSystem;
 use neo_vm::StackItem;
@@ -169,7 +169,7 @@ impl Session {
                 header.set_timestamp(
                     prev_block
                         .header
-                        .timestamp
+                        .timestamp()
                         .saturating_add(u64::from(settings.milliseconds_per_block)),
                 );
             } else {
@@ -182,7 +182,7 @@ impl Session {
 
         let diagnostic_box = diagnostic
             .clone()
-            .map(|diag| Box::new(diag) as Box<dyn neo_smart_contract::diagnostic::Diagnostic>);
+            .map(|diag| Box::new(diag) as Box<dyn neo_execution::diagnostic::Diagnostic>);
 
         let mut engine = ApplicationEngine::new(
             TriggerType::Application,
@@ -192,7 +192,7 @@ impl Session {
             system.settings().clone(),
             gas_limit,
             diagnostic_box,
-            neo_native_contracts::native::composition::default_native_services(),
+            neo_execution::native::composition::default_native_services(),
         )
         .map_err(|err| err.to_string())?;
 
@@ -364,15 +364,22 @@ impl Session {
         self.created_at.elapsed() >= max_lifetime
             || self.idle_since.lock().elapsed() >= idle_timeout
     }
+
+    /// Releases the session snapshot's pinned MVCC read-only transaction if it
+    /// has been held at least `max_age` (prevents `MDBX_MAP_FULL` freelist bloat
+    /// from idle RPC sessions).
+    pub fn release_stale_read_pin(&self, max_age: Duration) -> bool {
+        self.snapshot.release_read_pin_if_older_than(max_age)
+    }
 }
 
 // THREAD SAFETY
 //
-// `ApplicationEngine` (and the underlying `ExecutionEngine`) is now `Send`
-// because `HostPtr` implements `Send + Sync` with its safety invariants
-// enforced at construction time. All mutable state in `Session` is guarded
-// by `parking_lot::Mutex`, so `Session` is naturally `Send + Sync` without
-// manual unsafe impls.
+// `ApplicationEngine` owns its `ExecutionEngine` by value without self-referential
+// host pointers (scoped `execute_with_host` borrows the host only for the duration
+// of execution), so both types are naturally `Send` with zero `unsafe`. All mutable
+// state in `Session` is guarded by `parking_lot::Mutex`, so `Session` is naturally
+// `Send + Sync` without manual unsafe impls.
 
 #[cfg(test)]
 mod tests {
@@ -468,7 +475,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn session_without_signers_provides_dummy_tx_and_persisting_block() {
         let system = test_system();
-        let ledger = neo_native_contracts::native::ledger_contract::LedgerContract::new();
+        let ledger = neo_execution::native::ledger_contract::LedgerContract::new();
         let store_cache = system.store_cache();
         let tip_index = ledger.current_index(&store_cache).unwrap_or(0);
 

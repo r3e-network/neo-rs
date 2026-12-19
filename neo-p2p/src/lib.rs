@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! P2P networking layer for the node runtime (extracted from
 //! `neo-system::network`, Phase 1 S1 of the crate-architecture refactor).
 //!
@@ -11,6 +12,8 @@
 //! orchestration runtime implements the trait for its own context type, so
 //! this crate never names the system crate in production code.
 
+/// Process RSS memory-pressure controller for adaptive P2P prefetch throttling.
+pub mod memory_pressure;
 pub mod p2p;
 /// UPnP Internet Gateway Device (IGD) port-mapping helpers.
 #[cfg(feature = "upnp")]

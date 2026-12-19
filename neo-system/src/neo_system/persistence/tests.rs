@@ -1,14 +1,14 @@
 use super::*;
-use neo_ledger::{HeaderCache, LedgerContext};
-use neo_native_contracts::ledger_contract::LedgerContract;
-use neo_native_contracts::native::NativeHelpers;
-use neo_native_contracts::native::composition::default_native_services;
-use neo_native_contracts::{ContractManagement, GasToken};
+use neo_execution::application_engine::NativeContract;
+use neo_execution::ledger::{HeaderCache, LedgerContext};
+use neo_execution::ledger_contract::LedgerContract;
+use neo_execution::native::NativeHelpers;
+use neo_execution::native::composition::default_native_services;
+use neo_execution::{ContractManagement, GasToken};
 use neo_primitives::{UInt160, WitnessScope};
 use neo_protocol::ProtocolSettings;
 use neo_protocol::payloads::{Header, Signer, Transaction};
 use neo_protocol::witness::Witness;
-use neo_smart_contract::application_engine::NativeContract;
 use neo_storage::error::{StorageError, StorageResult};
 use neo_storage::persistence::providers::memory_store::MemoryStore;
 use neo_storage::persistence::{
@@ -224,7 +224,7 @@ async fn block_level_transfer_modes_match_and_faults_roll_back() {
         let block = transfer_block(&system, sender, recipient, 1_000, sender);
         let before = GasToken::new().balance_of_snapshot(&system.store_cache(), &sender);
         let executions = system
-            .persist_block_with_receipts_and_execution_mode(Block::from(&block), mode)
+            .persist_block_with_receipts_and_execution_mode((block).clone(), mode)
             .expect("successful transfer");
         let success = execution_observation(&executions);
         assert_eq!(executions[1].vm_state, VmState::HALT);
@@ -270,7 +270,7 @@ async fn block_level_transfer_modes_match_and_faults_roll_back() {
             fault.rebuild_merkle_root();
             previous_hash = fault.try_hash().expect("fault block hash");
             let executions = system
-                .persist_block_with_receipts_and_execution_mode(Block::from(&fault), mode)
+                .persist_block_with_receipts_and_execution_mode((fault).clone(), mode)
                 .expect("faulting transactions are persisted with rollback");
             assert_eq!(executions[1].vm_state, VmState::FAULT);
             fault_observations.push(execution_observation(&executions));
@@ -319,10 +319,7 @@ async fn consecutive_empty_blocks_keep_native_pipeline_across_committee_refresh(
         };
         previous_hash = payload.try_hash().expect("empty block hash");
         let executions = system
-            .persist_block_with_receipts_and_execution_mode(
-                Block::from(&payload),
-                ExecutionMode::Auto,
-            )
+            .persist_block_with_receipts_and_execution_mode((payload).clone(), ExecutionMode::Auto)
             .expect("empty block");
         assert_eq!(executions.len(), 2, "OnPersist/PostPersist must both run");
         assert!(
@@ -392,7 +389,7 @@ async fn empty_block_receipts_roots_and_pointers_match_across_execution_modes() 
         let block_hash = block.try_hash().expect("empty block hash");
 
         let executions = system
-            .persist_block_with_receipts_and_execution_mode(Block::from(&block), mode)
+            .persist_block_with_receipts_and_execution_mode((block).clone(), mode)
             .expect("empty block");
 
         assert_eq!(
@@ -470,7 +467,7 @@ async fn consecutive_empty_blocks_keep_height_dependent_transitions() {
     )
     .expect("system");
     let handlers = system.state_commit_handlers().expect("state handlers");
-    let neo = neo_native_contracts::NeoToken::new();
+    let neo = neo_execution::NeoToken::new();
     let mut previous_hash = system.genesis_block().hash();
     let mut refreshed_committee: Option<Vec<Vec<u8>>> = None;
     let mut refresh_heights = Vec::new();
@@ -479,10 +476,7 @@ async fn consecutive_empty_blocks_keep_height_dependent_transitions() {
         let payload = empty_block_at(index, previous_hash);
         previous_hash = payload.try_hash().expect("empty block hash");
         let executions = system
-            .persist_block_with_receipts_and_execution_mode(
-                Block::from(&payload),
-                ExecutionMode::Auto,
-            )
+            .persist_block_with_receipts_and_execution_mode((payload).clone(), ExecutionMode::Auto)
             .expect("empty block");
 
         assert_eq!(
@@ -612,7 +606,7 @@ async fn empty_block_batch_physical_commit_failure_poisons_system() {
         "a failed batch commit must poison the system"
     );
 
-    let error = expect_err(system.persist_block(Block::from(&blocks[0])));
+    let error = expect_err(system.persist_block((blocks[0]).clone()));
     assert!(
         error.to_lowercase().contains("poisoned"),
         "unexpected error: {error}"
@@ -670,14 +664,14 @@ async fn persisted_store_rehydrates_ledger_tip_and_native_contract_cache() {
         header,
         transactions: Vec::new(),
     };
-    let block = Block::from(&payload);
+    let block = (payload).clone();
     let block_hash = block.hash();
     system.persist_block(block).expect("persist block");
 
     let store_cache = system.store_cache();
     let ledger = Arc::new(LedgerContext::default());
     let header_cache = Arc::new(HeaderCache::new());
-    neo_ledger::hydrate_ledger(&store_cache, &ledger, &header_cache)
+    neo_execution::ledger::hydrate_ledger(&store_cache, &ledger, &header_cache)
         .expect("rehydrate persisted chain");
     assert_eq!(ledger.current_height(), 1);
     assert_eq!(ledger.block_hash_at(0), Some(genesis_hash));
@@ -821,32 +815,11 @@ fn persistence_stage_nesting_names_every_overlapping_stage() {
     }
 }
 
-/// Records `PostPersistCommit` broadcasts from the runtime event stream.
-struct PostPersistProbe {
-    events: Arc<std::sync::Mutex<Vec<crate::state_service::PostPersistCommit>>>,
-}
-
-#[async_trait::async_trait]
-impl neo_actors::Actor for PostPersistProbe {
-    async fn handle(
-        &mut self,
-        message: Box<dyn Any + Send>,
-        _ctx: &mut neo_actors::ActorContext,
-    ) -> neo_actors::ActorResult {
-        if let Some(event) = message.downcast_ref::<crate::state_service::PostPersistCommit>() {
-            self.events.lock().unwrap().push(event.clone());
-        }
-        Ok(())
-    }
-}
-
 /// End-to-end ExEx-style post-persist broadcast: a block with storage changes
-/// publishes (block, state root, changeset) exactly once to event-stream
+/// publishes (block, state root, changeset) exactly once to event-bus
 /// subscribers once the block commits.
 #[tokio::test(flavor = "multi_thread")]
 async fn post_persist_commit_broadcast_reaches_event_stream_subscribers() {
-    use neo_actors::{ActorSystem, Props};
-
     let settings = ProtocolSettings::testnet();
     let system = NeoSystem::new_with_state_service(
         settings.clone(),
@@ -856,49 +829,20 @@ async fn post_persist_commit_broadcast_reaches_event_stream_subscribers() {
     )
     .expect("system");
 
-    let events = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let recorded = Arc::clone(&events);
-    let subscribers = ActorSystem::new("post-persist-subscribers").expect("actor system");
-    let probe = subscribers
-        .actor_of(
-            Props::new(move || PostPersistProbe {
-                events: Arc::clone(&recorded),
-            }),
-            "post-persist-probe",
-        )
-        .expect("probe actor");
-    system
-        .event_stream()
-        .subscribe::<crate::state_service::PostPersistCommit>(probe);
+    let mut rx = system.event_bus().subscribe_post_persist_commit();
 
     let sender = NativeHelpers::get_bft_address(&settings.standby_validators());
     let recipient = UInt160::from_bytes(&[0x42; 20]).expect("recipient");
     let block = transfer_block(&system, sender, recipient, 1_000, sender);
     let block_hash = block.try_hash().expect("block hash");
     system
-        .persist_block_with_receipts_and_execution_mode(
-            Block::from(&block),
-            ExecutionMode::Canonical,
-        )
+        .persist_block_with_receipts_and_execution_mode((block).clone(), ExecutionMode::Canonical)
         .expect("successful transfer");
 
-    // The broadcast is published during persistence but the subscriber actor
-    // drains its mailbox asynchronously.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while events.lock().unwrap().is_empty() && std::time::Instant::now() < deadline {
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
-    // A duplicate would sit queued behind the first delivery: let the mailbox
-    // drain before counting.
-    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-    let received = events.lock().unwrap().clone();
-
-    assert_eq!(
-        received.len(),
-        1,
-        "exactly one broadcast per committed block"
-    );
-    let event = &received[0];
+    let event = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+        .await
+        .expect("post-persist timeout")
+        .expect("post-persist event");
     assert_eq!(event.index, 1);
     assert_eq!(event.block_hash, block_hash);
     assert_eq!(event.block.hash(), block_hash);
@@ -911,32 +855,18 @@ async fn post_persist_commit_broadcast_reaches_event_stream_subscribers() {
     let root = handlers.get_state_root(1).expect("persisted root");
     assert_eq!(event.state_root, root.root_hash);
 
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(150), rx.recv())
+            .await
+            .is_err(),
+        "exactly one broadcast per committed block"
+    );
+
     system.shutdown().await.expect("shutdown");
-    subscribers.shutdown().await.expect("subscriber shutdown");
-}
-
-struct ExecutedProbe {
-    events: Arc<std::sync::Mutex<Vec<ApplicationExecuted>>>,
-}
-
-#[async_trait::async_trait]
-impl neo_actors::Actor for ExecutedProbe {
-    async fn handle(
-        &mut self,
-        message: Box<dyn Any + Send>,
-        _ctx: &mut neo_actors::ActorContext,
-    ) -> neo_actors::ActorResult {
-        if let Some(executed) = message.downcast_ref::<ApplicationExecuted>() {
-            self.events.lock().unwrap().push(executed.clone());
-        }
-        Ok(())
-    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn execution_recorder_shares_snapshot_until_next_publish_and_respects_subscribers() {
-    use neo_actors::{ActorSystem, Props};
-
     fn make_executed(gas: i64) -> ApplicationExecuted {
         ApplicationExecuted::new(
             None,
@@ -950,9 +880,8 @@ async fn execution_recorder_shares_snapshot_until_next_publish_and_respects_subs
         )
     }
 
-    let actor_system = ActorSystem::new("execution-recorder-test").expect("actor system");
-    let event_stream = actor_system.event_stream();
-    let recorder = ExecutionRecorder::with_event_stream(event_stream.clone());
+    let event_bus = super::super::event_bus::SystemEventBus::new();
+    let recorder = ExecutionRecorder::with_event_bus(event_bus.clone());
 
     // Unsubscribed publish still records execution cleanly.
     recorder.publish(make_executed(10));
@@ -962,18 +891,8 @@ async fn execution_recorder_shares_snapshot_until_next_publish_and_respects_subs
     assert_eq!(snap1.len(), 1);
     assert_eq!(snap1[0].gas_consumed, 10);
 
-    // Subscribe a probe and verify subsequent publish invalidates cached snapshot and delivers event.
-    let delivered = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let recorded = Arc::clone(&delivered);
-    let probe = actor_system
-        .actor_of(
-            Props::new(move || ExecutedProbe {
-                events: Arc::clone(&recorded),
-            }),
-            "executed-probe",
-        )
-        .expect("probe");
-    event_stream.subscribe::<ApplicationExecuted>(probe);
+    // Subscribe a receiver and verify subsequent publish invalidates cached snapshot and delivers event.
+    let mut rx = event_bus.subscribe_application_executed();
 
     recorder.publish(make_executed(25));
     let snap3 = recorder.snapshot_shared();
@@ -981,19 +900,15 @@ async fn execution_recorder_shares_snapshot_until_next_publish_and_respects_subs
     assert_eq!(snap3.len(), 2);
     assert_eq!(snap3[1].gas_consumed, 25);
 
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-    while delivered.lock().unwrap().is_empty() && std::time::Instant::now() < deadline {
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
-    let received = delivered.lock().unwrap().clone();
-    assert_eq!(received.len(), 1);
-    assert_eq!(received[0].gas_consumed, 25);
+    let received = tokio::time::timeout(std::time::Duration::from_secs(3), rx.recv())
+        .await
+        .expect("executed timeout")
+        .expect("executed event");
+    assert_eq!(received.gas_consumed, 25);
 
     let taken = recorder.take_executions();
     assert_eq!(taken.len(), 2);
     assert!(recorder.snapshot_shared().is_empty());
-
-    actor_system.shutdown().await.expect("shutdown");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1018,7 +933,7 @@ async fn single_empty_fast_path_matches_canonical_across_committee_refresh() {
             transactions: Vec::new(),
         };
         payload.rebuild_merkle_root();
-        let exec_block = Block::from(&payload);
+        let exec_block = (payload).clone();
         prev_hash = exec_block.hash();
 
         fast_system
@@ -1072,7 +987,7 @@ async fn single_empty_fast_path_with_receipts_matches_canonical_across_committee
             transactions: Vec::new(),
         };
         payload.rebuild_merkle_root();
-        let exec_block = Block::from(&payload);
+        let exec_block = (payload).clone();
         prev_hash = exec_block.hash();
 
         let fast_receipts = fast_system
@@ -1148,7 +1063,7 @@ async fn persist_block_batch_pre_state_failure_does_not_poison_system() {
             transactions: Vec::new(),
         };
         payload.rebuild_merkle_root();
-        Block::from(&payload)
+        (payload).clone()
     };
 
     let b1 = make_empty(1, genesis_hash);
@@ -1180,7 +1095,7 @@ async fn queries_and_execution_stats_stay_bounded_against_extreme_inputs() {
 
     let stats = ExecutionStats::default();
     stats.profiling_enabled.store(true, Ordering::Relaxed);
-    let profiler: &dyn neo_smart_contract::application_engine::ApplicationEngineProfiler = &stats;
+    let profiler: &dyn neo_execution::application_engine::ApplicationEngineProfiler = &stats;
     for i in 0..10_050u32 {
         let method = format!("m_{i}");
         profiler.record_contract_call(
@@ -1203,7 +1118,7 @@ async fn simple_tx_fast_path_receipts_omit_script_container_on_persist_hooks() {
     let bft_account = NativeHelpers::get_bft_address(&settings.standby_validators());
     let recipient = UInt160::from_bytes(&[0x42u8; 20]).expect("recipient");
     let payload = transfer_block(&fast_system, bft_account, recipient, 1_000_000, bft_account);
-    let exec_block = Block::from(&payload);
+    let exec_block = (payload).clone();
 
     let fast_receipts = fast_system
         .persist_block_with_receipts_and_execution_mode(exec_block.clone(), ExecutionMode::Auto)
@@ -1270,7 +1185,7 @@ async fn state_root_batch_session_matches_single_block_roots_and_proofs_across_b
             transactions: Vec::new(),
         };
         payload.rebuild_merkle_root();
-        Block::from(&payload)
+        (payload).clone()
     };
 
     let bft_account = NativeHelpers::get_bft_address(&settings.standby_validators());
@@ -1293,7 +1208,7 @@ async fn state_root_batch_session_matches_single_block_roots_and_proofs_across_b
                 .header
                 .set_timestamp(1_700_000_000_000 + u64::from(h) * 15_000);
             payload.rebuild_merkle_root();
-            Block::from(&payload)
+            (payload).clone()
         } else {
             make_empty(h, prev_hash)
         };
@@ -1354,14 +1269,14 @@ async fn state_root_batch_session_matches_single_block_roots_and_proofs_across_b
             "StateRoot hash mismatch at height {h}"
         );
         if matches!(h, 1 | 10 | 21 | 25 | 30 | 45 | 48 | 50) {
-            let batch_proof = neo_state_service::proofs::get_proof(
+            let batch_proof = crate::state_service::proofs::get_proof(
                 &batch_store_cache,
                 batch_root.root_hash,
                 &gas_hash,
                 &supply_key[4..],
             )
             .expect("batch proof");
-            let single_proof = neo_state_service::proofs::get_proof(
+            let single_proof = crate::state_service::proofs::get_proof(
                 &single_store_cache,
                 single_root.root_hash,
                 &gas_hash,
@@ -1369,10 +1284,10 @@ async fn state_root_batch_session_matches_single_block_roots_and_proofs_across_b
             )
             .expect("single proof");
             let batch_val =
-                neo_state_service::proofs::verify_proof(batch_root.root_hash, &batch_proof)
+                crate::state_service::proofs::verify_proof(batch_root.root_hash, &batch_proof)
                     .expect("batch verify proof");
             let single_val =
-                neo_state_service::proofs::verify_proof(single_root.root_hash, &single_proof)
+                crate::state_service::proofs::verify_proof(single_root.root_hash, &single_proof)
                     .expect("single verify proof");
             assert_eq!(
                 batch_val, single_val,
@@ -1412,7 +1327,7 @@ async fn state_root_batch_session_matches_single_block_roots_and_proofs_across_b
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fast_caches_invalidate_when_store_mutated_externally() {
-    use neo_native_contracts::{GasToken, NativeHelpers, NeoToken};
+    use neo_execution::{GasToken, NativeHelpers, NeoToken};
     use neo_protocol::payloads::{Header, Witness};
     use neo_storage::persistence::StoreCache;
     use neo_storage::{StorageItem, StorageKey};
@@ -1444,7 +1359,7 @@ async fn fast_caches_invalidate_when_store_mutated_externally() {
             transactions: Vec::new(),
         };
         payload.rebuild_merkle_root();
-        Block::from(&payload)
+        (payload).clone()
     };
 
     // 1) Populate `empty_fast_cache` with block 1.
@@ -1523,7 +1438,7 @@ async fn fast_caches_invalidate_when_store_mutated_externally() {
         .header
         .set_timestamp(1_700_000_000_000 + 5 * 15_000);
     tx_payload5.rebuild_merkle_root();
-    let block5 = Block::from(&tx_payload5);
+    let block5 = (tx_payload5).clone();
     let hash5 = block5.hash();
     system.persist_block(block5).expect("persist tx block 5");
 
@@ -1540,7 +1455,7 @@ async fn fast_caches_invalidate_when_store_mutated_externally() {
         .header
         .set_timestamp(1_700_000_000_000 + 6 * 15_000);
     tx_payload6.rebuild_merkle_root();
-    let block6 = Block::from(&tx_payload6);
+    let block6 = (tx_payload6).clone();
     system.persist_block(block6).expect("persist tx block 6");
 
     let recipient_after_6 = gas.balance_of_snapshot(system.store_cache().data_cache(), &recipient);
@@ -1551,4 +1466,454 @@ async fn fast_caches_invalidate_when_store_mutated_externally() {
     );
 
     system.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn hybrid_block_fast_op_matches_canonical_in_mixed_blocks_serial_and_parallel() {
+    let settings = ProtocolSettings::testnet();
+    let bft_account = NativeHelpers::get_bft_address(&settings.standby_validators());
+    let alice = UInt160::from_bytes(&[0x11u8; 20]).expect("alice");
+    let bob = UInt160::from_bytes(&[0x22u8; 20]).expect("bob");
+    let carol = UInt160::from_bytes(&[0x33u8; 20]).expect("carol");
+    let gas_hash = GasToken::new().hash();
+
+    let make_gas_tx = |nonce: u32, from: UInt160, to: UInt160, amount: i64| {
+        let mut builder = ScriptBuilder::new();
+        builder.emit_opcode(OpCode::PUSHNULL);
+        builder.emit_push_int(amount);
+        builder.emit_push(&to.to_bytes());
+        builder.emit_push(&from.to_bytes());
+        builder.emit_push_int(4);
+        builder.emit_opcode(OpCode::PACK);
+        builder.emit_push_int(CallFlags::ALL.bits() as i64);
+        builder.emit_push(b"transfer");
+        builder.emit_push(&gas_hash.to_bytes());
+        builder
+            .emit_syscall("System.Contract.Call")
+            .expect("syscall");
+        builder.emit_opcode(OpCode::ASSERT);
+
+        let mut tx = Transaction::new();
+        tx.set_nonce(nonce);
+        tx.set_system_fee(100_000_000);
+        tx.set_network_fee(10_000);
+        tx.set_valid_until_block(1_000);
+        tx.set_signers(vec![Signer::new(from, WitnessScope::CALLED_BY_ENTRY)]);
+        tx.set_witnesses(vec![Witness::new()]);
+        tx.set_script(builder.to_array());
+        tx
+    };
+
+    let make_script_tx = |nonce: u32, sender: UInt160, script: Vec<u8>| {
+        let mut tx = Transaction::new();
+        tx.set_nonce(nonce);
+        tx.set_system_fee(100_000_000);
+        tx.set_network_fee(10_000);
+        tx.set_valid_until_block(1_000);
+        tx.set_signers(vec![Signer::new(sender, WitnessScope::CALLED_BY_ENTRY)]);
+        tx.set_witnesses(vec![Witness::new()]);
+        tx.set_script(script);
+        tx
+    };
+
+    // Mixed block intentionally combines:
+    // - plain GAS transfers (fast-op eligible),
+    // - trivial RET (fast-op eligible),
+    // - arbitrary non-template VM script (forces block out of block-level SimpleTxFastState),
+    // - dependent GAS transfer spending newly received funds (triggers parallel conflict + replay fast-op),
+    // - zero-amount transfer and self-transfer,
+    // - insufficient-balance GAS transfer (must fall back to canonical VM and FAULT identically).
+    let run_case = |mode: ExecutionMode, parallel: bool| {
+        let settings = settings.clone();
+        async move {
+            let system = NeoSystem::new(settings, None, None).expect("neo system");
+            system.set_parallel_execution(parallel);
+
+            // Seed alice and bob with GAS (bob only enough for OnPersist fees so tx 3
+            // still strictly depends on tx 0's 1B GAS transfer).
+            let mut seed_header = Header::new();
+            seed_header.set_index(1);
+            seed_header.set_prev_hash(system.genesis_block().hash());
+            seed_header.set_next_consensus(UInt160::zero());
+            seed_header.set_timestamp(1_700_000_000_000);
+            seed_header.witness = Witness::new();
+            let mut seed_payload = neo_protocol::payloads::Block {
+                header: seed_header,
+                transactions: vec![
+                    make_gas_tx(1, bft_account, alice, 5_000_000_000),
+                    make_gas_tx(2, bft_account, bob, 300_000_000),
+                ],
+            };
+            seed_payload.rebuild_merkle_root();
+            let block1 = (seed_payload).clone();
+            let hash1 = block1.hash();
+            system
+                .persist_block_with_execution_mode(block1, mode)
+                .expect("seed block");
+
+            let mut vm_script = ScriptBuilder::new();
+            vm_script
+                .emit_push_int(7)
+                .emit_push_int(11)
+                .emit_opcode(OpCode::ADD)
+                .emit_opcode(OpCode::DROP)
+                .emit_opcode(OpCode::RET);
+
+            let mut header = Header::new();
+            header.set_index(2);
+            header.set_prev_hash(hash1);
+            header.set_next_consensus(UInt160::zero());
+            header.set_timestamp(1_700_000_015_000);
+            header.witness = Witness::new();
+            let mut mixed = neo_protocol::payloads::Block {
+                header,
+                transactions: vec![
+                    make_gas_tx(10, alice, bob, 1_000_000_000),
+                    make_script_tx(11, alice, vec![OpCode::RET.byte()]),
+                    make_script_tx(12, alice, vm_script.to_array()),
+                    make_gas_tx(13, bob, carol, 400_000_000), // depends on tx 0!
+                    make_gas_tx(14, alice, carol, 0),         // zero-amount transfer
+                    make_gas_tx(15, alice, alice, 50_000),    // self-transfer
+                    make_gas_tx(16, bob, alice, 9_999_999_999), // insufficient -> must FAULT
+                ],
+            };
+            mixed.rebuild_merkle_root();
+            let receipts = system
+                .persist_block_with_receipts_and_execution_mode((mixed).clone(), mode)
+                .expect("persist mixed block");
+            let gas = GasToken::new();
+            let cache = system.store_cache();
+            let balances = (
+                gas.balance_of_snapshot(cache.data_cache(), &alice),
+                gas.balance_of_snapshot(cache.data_cache(), &bob),
+                gas.balance_of_snapshot(cache.data_cache(), &carol),
+            );
+            let fast_stats = system.execution_stats.fast_path_snapshot();
+            let summary: Vec<(TriggerType, VmState, i64, usize)> = receipts
+                .into_iter()
+                .map(|e| (e.trigger, e.vm_state, e.gas_consumed, e.notifications.len()))
+                .collect();
+            system.shutdown().await.expect("shutdown");
+            (summary, balances, fast_stats)
+        }
+    };
+
+    let (canon_serial, canon_bal, _) = run_case(ExecutionMode::Canonical, false).await;
+    let (auto_serial, auto_s_bal, auto_s_stats) = run_case(ExecutionMode::Auto, false).await;
+    let (auto_parallel, auto_p_bal, auto_p_stats) = run_case(ExecutionMode::Auto, true).await;
+
+    assert_eq!(
+        auto_serial, canon_serial,
+        "Auto serial mixed block must match Canonical receipt-for-receipt"
+    );
+    assert_eq!(
+        auto_s_bal, canon_bal,
+        "Auto serial mixed block balances must match Canonical"
+    );
+    assert_eq!(
+        auto_parallel, canon_serial,
+        "Auto parallel mixed block must match Canonical receipt-for-receipt"
+    );
+    assert_eq!(
+        auto_p_bal, canon_bal,
+        "Auto parallel mixed block balances must match Canonical"
+    );
+    assert!(
+        auto_s_stats.direct_halts >= 4,
+        "mixed block serial Auto should direct-dispatch eligible GAS transfers, got {:?}",
+        auto_s_stats
+    );
+    assert!(
+        auto_p_stats.direct_halts >= 4,
+        "mixed block parallel Auto should direct-dispatch eligible GAS transfers, got {:?}",
+        auto_p_stats
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pruned_path_state_service_matches_archive_roots_proofs_and_recovers_after_restart() {
+    struct SharedMemoryProvider(Arc<MemoryStore>);
+
+    impl StoreProvider for SharedMemoryProvider {
+        fn name(&self) -> &str {
+            "SharedMemory"
+        }
+
+        fn get_store(&self, _path: &str) -> StorageResult<Arc<dyn Store>> {
+            Ok(Arc::clone(&self.0) as Arc<dyn Store>)
+        }
+    }
+
+    let settings = ProtocolSettings::testnet();
+    let archive_cfg = crate::state_service::StateServiceSettings {
+        full_state: true,
+        path: String::new(),
+        network: settings.network,
+        auto_verify: false,
+        max_find_result_items: 100,
+        exception_policy: crate::state_service::UnhandledExceptionPolicy::StopPlugin,
+    };
+    let pruned_cfg = crate::state_service::StateServiceSettings {
+        full_state: false,
+        ..archive_cfg.clone()
+    };
+
+    let archive_store = Arc::new(MemoryStore::new());
+    let pruned_store = Arc::new(MemoryStore::new());
+
+    let archive_system = NeoSystem::new_with_state_service(
+        settings.clone(),
+        Some(Arc::new(SharedMemoryProvider(Arc::clone(&archive_store)))),
+        None,
+        Some(archive_cfg),
+    )
+    .expect("archive system");
+    let pruned_system = NeoSystem::new_with_state_service(
+        settings.clone(),
+        Some(Arc::new(SharedMemoryProvider(Arc::clone(&pruned_store)))),
+        None,
+        Some(pruned_cfg.clone()),
+    )
+    .expect("pruned system");
+
+    let make_empty = |index: u32, prev_hash: UInt256| -> Block {
+        let mut header = Header::new();
+        header.set_index(index);
+        header.set_prev_hash(prev_hash);
+        header.set_next_consensus(UInt160::zero());
+        header.set_timestamp(1_700_000_000_000 + u64::from(index) * 15_000);
+        header.witness = Witness::new();
+        let mut payload = neo_protocol::payloads::Block {
+            header,
+            transactions: Vec::new(),
+        };
+        payload.rebuild_merkle_root();
+        (payload).clone()
+    };
+
+    let bft_account = NativeHelpers::get_bft_address(&settings.standby_validators());
+    let recipient_a = UInt160::from_bytes(&[0x71u8; 20]).expect("recipient_a");
+    let recipient_b = UInt160::from_bytes(&[0x72u8; 20]).expect("recipient_b");
+
+    let mut all_blocks = Vec::with_capacity(35);
+    let mut prev_hash = archive_system.genesis_block().hash();
+    for h in 1..=35u32 {
+        let block = if matches!(h, 2 | 27 | 32) {
+            let to = if h == 27 { recipient_b } else { recipient_a };
+            let mut payload =
+                transfer_block(&archive_system, bft_account, to, 1_000_000, bft_account);
+            payload.header.set_index(h);
+            payload.header.set_prev_hash(prev_hash);
+            payload
+                .header
+                .set_timestamp(1_700_000_000_000 + u64::from(h) * 15_000);
+            payload.transactions[0].set_nonce(h);
+            payload.rebuild_merkle_root();
+            (payload).clone()
+        } else {
+            make_empty(h, prev_hash)
+        };
+        prev_hash = block.hash();
+        all_blocks.push(block);
+    }
+
+    // Persist blocks 1..=30 using both single-block and batch paths (crossing committee refresh at 21).
+    for block in &all_blocks[0..5] {
+        archive_system
+            .persist_block(block.clone())
+            .expect("archive single");
+        pruned_system
+            .persist_block(block.clone())
+            .expect("pruned single");
+    }
+    assert_eq!(
+        archive_system
+            .persist_block_batch(all_blocks[5..30].to_vec())
+            .expect("archive batch"),
+        25
+    );
+    assert_eq!(
+        pruned_system
+            .persist_block_batch(all_blocks[5..30].to_vec())
+            .expect("pruned batch"),
+        25
+    );
+
+    let archive_handlers = archive_system
+        .state_commit_handlers()
+        .expect("archive handlers");
+    let pruned_handlers = pruned_system
+        .state_commit_handlers()
+        .expect("pruned handlers");
+    assert!(archive_handlers.is_full_state());
+    assert!(!pruned_handlers.is_full_state());
+
+    for h in 0..=30u32 {
+        let a_root = archive_handlers.get_state_root(h).expect("archive root");
+        let p_root = pruned_handlers.get_state_root(h).expect("pruned root");
+        assert_eq!(
+            p_root.root_hash, a_root.root_hash,
+            "pruned vs archive StateRoot mismatch at height {h}"
+        );
+    }
+
+    let gas_hash = GasToken::new().hash();
+    let supply_key = GasToken::raw_total_supply_key();
+    let tip30 = archive_handlers
+        .get_state_root(30)
+        .expect("tip 30")
+        .root_hash;
+    let hist1 = archive_handlers
+        .get_state_root(1)
+        .expect("hist 1")
+        .root_hash;
+
+    let a_proof = crate::state_service::proofs::get_proof(
+        &archive_system.store_cache(),
+        tip30,
+        &gas_hash,
+        &supply_key[4..],
+    )
+    .expect("archive tip proof");
+    let p_proof = crate::state_service::proofs::get_proof(
+        &pruned_system.store_cache(),
+        tip30,
+        &gas_hash,
+        &supply_key[4..],
+    )
+    .expect("pruned tip proof");
+    assert_eq!(
+        crate::state_service::proofs::verify_proof(tip30, &p_proof).expect("verify pruned proof"),
+        crate::state_service::proofs::verify_proof(tip30, &a_proof).expect("verify archive proof"),
+    );
+
+    // Archive proves historical root 1; pruned rejects it with UnknownStateRoot.
+    assert!(
+        crate::state_service::proofs::get_proof(
+            &archive_system.store_cache(),
+            hist1,
+            &gas_hash,
+            &supply_key[4..],
+        )
+        .is_ok()
+    );
+    let hist_err = crate::state_service::proofs::get_proof(
+        &pruned_system.store_cache(),
+        hist1,
+        &gas_hash,
+        &supply_key[4..],
+    )
+    .expect_err("pruned store must reject historical root");
+    assert!(
+        matches!(
+            hist_err,
+            crate::state_service::StateProofError::UnknownStateRoot
+        ),
+        "expected UnknownStateRoot, got {hist_err:?}"
+    );
+
+    // Verify physical storage layout: pruned store uses 0xf1 path keys (zero 0xf0 hash keys)
+    // and stores strictly fewer MPT entries than archive mode.
+    let count_prefix = |store: &MemoryStore, prefix: u8| -> usize {
+        let p = crate::state_service::record_schema::trie_node_key(&[prefix]);
+        store.find(Some(&p), SeekDirection::Forward).count()
+    };
+    let archive_hash_nodes =
+        count_prefix(&archive_store, neo_cryptography::mpt_trie::NODE_KEY_PREFIX);
+    let pruned_hash_nodes =
+        count_prefix(&pruned_store, neo_cryptography::mpt_trie::NODE_KEY_PREFIX);
+    let pruned_path_nodes = count_prefix(
+        &pruned_store,
+        neo_cryptography::mpt_trie::PATH_NODE_KEY_PREFIX,
+    );
+    assert_eq!(
+        pruned_hash_nodes, 0,
+        "pruned mode must not emit 0xf0 hash nodes"
+    );
+    assert!(
+        pruned_path_nodes > 0,
+        "pruned mode must persist 0xf1 path nodes"
+    );
+    assert!(
+        pruned_path_nodes < archive_hash_nodes,
+        "pruned path nodes ({pruned_path_nodes}) should be strictly fewer than archive hash nodes ({archive_hash_nodes})"
+    );
+
+    // Cold restart on the exact same pruned store, then continue persisting single + batch blocks.
+    pruned_system.shutdown().await.expect("pruned shutdown");
+    let reopened_pruned = NeoSystem::new_with_state_service(
+        settings,
+        Some(Arc::new(SharedMemoryProvider(Arc::clone(&pruned_store)))),
+        None,
+        Some(pruned_cfg),
+    )
+    .expect("reopen pruned system");
+    let reopened_handlers = reopened_pruned
+        .state_commit_handlers()
+        .expect("reopened handlers");
+    assert_eq!(
+        reopened_handlers.current_root_hash(),
+        Some(tip30),
+        "reopened pruned system must recover height-30 root hash"
+    );
+
+    // Height 31 (empty right after restart), 32 (transfer), 33..=35 (batch).
+    for block in &all_blocks[30..32] {
+        archive_system
+            .persist_block(block.clone())
+            .expect("archive post-restart single");
+        reopened_pruned
+            .persist_block(block.clone())
+            .expect("pruned post-restart single");
+    }
+    assert_eq!(
+        archive_system
+            .persist_block_batch(all_blocks[32..35].to_vec())
+            .expect("archive post-restart batch"),
+        3
+    );
+    assert_eq!(
+        reopened_pruned
+            .persist_block_batch(all_blocks[32..35].to_vec())
+            .expect("pruned post-restart batch"),
+        3
+    );
+
+    for h in 31..=35u32 {
+        let a_root = archive_handlers.get_state_root(h).expect("archive root");
+        let p_root = reopened_handlers.get_state_root(h).expect("pruned root");
+        assert_eq!(
+            p_root.root_hash, a_root.root_hash,
+            "post-restart pruned vs archive StateRoot mismatch at height {h}"
+        );
+    }
+
+    let tip35 = archive_handlers
+        .get_state_root(35)
+        .expect("tip 35")
+        .root_hash;
+    let a_proof35 = crate::state_service::proofs::get_proof(
+        &archive_system.store_cache(),
+        tip35,
+        &gas_hash,
+        &supply_key[4..],
+    )
+    .expect("archive tip 35 proof");
+    let p_proof35 = crate::state_service::proofs::get_proof(
+        &reopened_pruned.store_cache(),
+        tip35,
+        &gas_hash,
+        &supply_key[4..],
+    )
+    .expect("pruned tip 35 proof");
+    assert_eq!(
+        crate::state_service::proofs::verify_proof(tip35, &p_proof35).expect("verify pruned 35"),
+        crate::state_service::proofs::verify_proof(tip35, &a_proof35).expect("verify archive 35"),
+    );
+
+    archive_system.shutdown().await.expect("archive shutdown");
+    reopened_pruned
+        .shutdown()
+        .await
+        .expect("reopened pruned shutdown");
 }

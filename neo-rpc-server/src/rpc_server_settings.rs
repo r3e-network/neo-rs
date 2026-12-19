@@ -4,7 +4,7 @@
 // RpcServersSettings. Provides JSON configuration deserialisation for the RPC
 // server plugin.
 
-use neo_smart_contract::error::CoreResult;
+use neo_execution::error::CoreResult;
 use parking_lot::RwLock;
 use serde::Deserialize;
 use serde::de::{self, Deserializer};
@@ -533,7 +533,7 @@ impl RpcServerSettings {
                 None | Some(Value::Null) => vec![RpcServerConfig::default()],
                 Some(servers_section) => {
                     serde_json::from_value(servers_section.clone()).map_err(|err| {
-                        neo_smart_contract::error::CoreError::invalid_data(format!(
+                        neo_execution::error::CoreError::invalid_data(format!(
                             "Invalid RpcServer Servers configuration: {err}"
                         ))
                     })?
@@ -542,7 +542,7 @@ impl RpcServerSettings {
             let exception_policy = match plugin_configuration.get("UnhandledExceptionPolicy") {
                 None | Some(Value::Null) => UnhandledExceptionPolicy::Ignore,
                 Some(policy) => serde_json::from_value(policy.clone()).map_err(|err| {
-                    neo_smart_contract::error::CoreError::invalid_data(format!(
+                    neo_execution::error::CoreError::invalid_data(format!(
                         "Invalid UnhandledExceptionPolicy in RpcServer configuration: {err}"
                     ))
                 })?,

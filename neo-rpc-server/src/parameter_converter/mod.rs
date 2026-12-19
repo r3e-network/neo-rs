@@ -1,6 +1,6 @@
-use neo_json::{JArray, JObject, JToken, MAX_SAFE_INTEGER};
+use neo_execution::contract_parameter::ContractParameter;
 use neo_primitives::UInt160;
-use neo_smart_contract::contract_parameter::ContractParameter;
+use serde_json::{Map, Value};
 use std::str::FromStr;
 use uuid::Uuid;
 
@@ -11,6 +11,9 @@ use super::rpc_helpers::{decode_trimmed_base64_text, invalid_params};
 mod signers;
 #[cfg(test)]
 mod tests;
+
+/// Maximum integer magnitude exactly representable in IEEE-754 `f64` (`2^53 - 1`).
+pub(crate) const MAX_SAFE_INTEGER: i64 = (1i64 << 53) - 1;
 
 /// Context supplied when converting RPC parameters.
 #[derive(Debug, Clone, Copy)]
@@ -24,16 +27,16 @@ impl ConversionContext {
     }
 }
 
-/// Trait implemented by types that can be constructed from a JSON-RPC token.
+/// Trait implemented by types that can be constructed from a JSON-RPC value.
 pub(crate) trait RpcConvertible: Sized {
-    fn from_token(token: &JToken, ctx: &ConversionContext) -> Result<Self, RpcException>;
+    fn from_token(token: &Value, ctx: &ConversionContext) -> Result<Self, RpcException>;
 }
 
 pub(crate) struct ParameterConverter;
 
 impl ParameterConverter {
     pub(crate) fn convert<T: RpcConvertible>(
-        token: &JToken,
+        token: &Value,
         ctx: &ConversionContext,
     ) -> Result<T, RpcException> {
         T::from_token(token, ctx)
@@ -41,14 +44,14 @@ impl ParameterConverter {
 }
 
 impl RpcConvertible for String {
-    fn from_token(token: &JToken, _ctx: &ConversionContext) -> Result<Self, RpcException> {
+    fn from_token(token: &Value, _ctx: &ConversionContext) -> Result<Self, RpcException> {
         expect_string(token, "Expected string value")
     }
 }
 
 impl RpcConvertible for bool {
-    fn from_token(token: &JToken, _ctx: &ConversionContext) -> Result<Self, RpcException> {
-        Ok(token.as_boolean())
+    fn from_token(token: &Value, _ctx: &ConversionContext) -> Result<Self, RpcException> {
+        Ok(value_as_boolean(token))
     }
 }
 
@@ -56,12 +59,12 @@ macro_rules! impl_numeric_convertible {
     ($($ty:ty),+) => {
         $(
             impl RpcConvertible for $ty {
-                fn from_token(token: &JToken, _ctx: &ConversionContext) -> Result<Self, RpcException> {
+                fn from_token(token: &Value, _ctx: &ConversionContext) -> Result<Self, RpcException> {
                     let value = numeric_from_token(token)?;
                     if value.is_nan() || value.is_infinite() {
                         return Err(invalid_params(format!(
                             "Invalid numeric value: {}",
-                            token.to_string_value()
+                            value_to_string_display(token)
                         )));
                     }
 
@@ -96,35 +99,37 @@ macro_rules! impl_numeric_convertible {
 impl_numeric_convertible!(i8, u8, i16, u16, i32, u32, i64, u64, f64);
 
 impl RpcConvertible for Vec<u8> {
-    fn from_token(token: &JToken, _ctx: &ConversionContext) -> Result<Self, RpcException> {
+    fn from_token(token: &Value, _ctx: &ConversionContext) -> Result<Self, RpcException> {
         let text = expect_string(token, "Expected Base64 string")?;
         decode_trimmed_base64_text(&text, "Invalid Base64-encoded bytes")
     }
 }
 
 impl RpcConvertible for Address {
-    fn from_token(token: &JToken, ctx: &ConversionContext) -> Result<Self, RpcException> {
+    fn from_token(token: &Value, ctx: &ConversionContext) -> Result<Self, RpcException> {
         let text = expect_string(token, "Expected address string")?;
         parse_address(&text, ctx.address_version)
     }
 }
 
 impl RpcConvertible for Vec<Address> {
-    fn from_token(token: &JToken, ctx: &ConversionContext) -> Result<Self, RpcException> {
+    fn from_token(token: &Value, ctx: &ConversionContext) -> Result<Self, RpcException> {
         let array = expect_array(token)?;
-        let mut result = Self::with_capacity(array.count());
-        for (index, item) in array.children().iter().enumerate() {
-            let token = item
-                .as_ref()
-                .ok_or_else(|| invalid_params(format!("Null address entry at index {index}")))?;
-            result.push(<Address as RpcConvertible>::from_token(token, ctx)?);
+        let mut result = Self::with_capacity(array.len());
+        for (index, item) in array.iter().enumerate() {
+            if item.is_null() {
+                return Err(invalid_params(format!(
+                    "Null address entry at index {index}"
+                )));
+            }
+            result.push(<Address as RpcConvertible>::from_token(item, ctx)?);
         }
         Ok(result)
     }
 }
 
 impl RpcConvertible for BlockHashOrIndex {
-    fn from_token(token: &JToken, _ctx: &ConversionContext) -> Result<Self, RpcException> {
+    fn from_token(token: &Value, _ctx: &ConversionContext) -> Result<Self, RpcException> {
         number_or_text(
             token,
             "block hash or index",
@@ -137,7 +142,7 @@ impl RpcConvertible for BlockHashOrIndex {
 }
 
 impl RpcConvertible for ContractNameOrHashOrId {
-    fn from_token(token: &JToken, _ctx: &ConversionContext) -> Result<Self, RpcException> {
+    fn from_token(token: &Value, _ctx: &ConversionContext) -> Result<Self, RpcException> {
         number_or_text(
             token,
             "contract identifier",
@@ -150,28 +155,29 @@ impl RpcConvertible for ContractNameOrHashOrId {
 }
 
 impl RpcConvertible for Uuid {
-    fn from_token(token: &JToken, _ctx: &ConversionContext) -> Result<Self, RpcException> {
+    fn from_token(token: &Value, _ctx: &ConversionContext) -> Result<Self, RpcException> {
         let text = expect_string(token, "Expected UUID string")?;
         Self::from_str(text.trim()).map_err(|_| invalid_params(format!("Invalid UUID: {text}")))
     }
 }
 
 impl RpcConvertible for SignersAndWitnesses {
-    fn from_token(token: &JToken, ctx: &ConversionContext) -> Result<Self, RpcException> {
+    fn from_token(token: &Value, ctx: &ConversionContext) -> Result<Self, RpcException> {
         signers::parse_signers_and_witnesses(token, ctx)
     }
 }
 
 impl RpcConvertible for Vec<ContractParameter> {
-    fn from_token(token: &JToken, _ctx: &ConversionContext) -> Result<Self, RpcException> {
+    fn from_token(token: &Value, _ctx: &ConversionContext) -> Result<Self, RpcException> {
         let array = expect_array(token)?;
-        let mut parameters = Self::with_capacity(array.count());
-        for (index, item) in array.children().iter().enumerate() {
-            let token = item.as_ref().ok_or_else(|| {
-                invalid_params(format!("Invalid contract parameter at index {index}"))
-            })?;
-            let value = jtoken_to_serde(token);
-            let parameter = ContractParameter::from_json(&value).map_err(|e| {
+        let mut parameters = Self::with_capacity(array.len());
+        for (index, item) in array.iter().enumerate() {
+            if item.is_null() {
+                return Err(invalid_params(format!(
+                    "Invalid contract parameter at index {index}"
+                )));
+            }
+            let parameter = ContractParameter::from_json(item).map_err(|e| {
                 invalid_params(format!("Invalid contract parameter at index {index}: {e}"))
             })?;
             parameters.push(parameter);
@@ -185,16 +191,24 @@ impl RpcConvertible for Vec<ContractParameter> {
 /// or out-of-range number, an unparsable string or any other token is an
 /// invalid `{what}`.
 fn number_or_text<T>(
-    token: &JToken,
+    token: &Value,
     what: &str,
     min: f64,
     max: f64,
     from_number: impl Fn(f64) -> T,
     from_text: fn(&str) -> Option<T>,
 ) -> Result<T, RpcException> {
-    let invalid = || invalid_params(format!("Invalid {what}: {}", token.to_string_value()));
+    let invalid = || {
+        invalid_params(format!(
+            "Invalid {what}: {}",
+            value_to_string_display(token)
+        ))
+    };
     match token {
-        JToken::Number(value) => {
+        Value::Number(num) => {
+            let Some(value) = num.as_f64() else {
+                return Err(invalid());
+            };
             let rounded = value.round();
             if !value.is_finite()
                 || (value - rounded).abs() > f64::EPSILON
@@ -204,7 +218,7 @@ fn number_or_text<T>(
             }
             Ok(from_number(rounded))
         }
-        JToken::String(text) => {
+        Value::String(text) => {
             from_text(text).ok_or_else(|| invalid_params(format!("Invalid {what}: {text}")))
         }
         _ => Err(invalid_params(format!("Expected {what}"))),
@@ -221,64 +235,52 @@ pub(super) fn parse_uint160(text: &str) -> Result<UInt160, RpcException> {
     UInt160::parse(text).map_err(|_| invalid_params(format!("Invalid UInt160 value: {text}")))
 }
 
-/// Converts a `JToken` into a `serde_json::Value` for downstream APIs that expect serde JSON.
-pub(super) fn jtoken_to_serde(token: &JToken) -> serde_json::Value {
-    match token {
-        JToken::Null => serde_json::Value::Null,
-        JToken::Boolean(b) => serde_json::Value::Bool(*b),
-        JToken::Number(n) => serde_json::Number::from_f64(*n)
-            .map_or(serde_json::Value::Null, serde_json::Value::Number),
-        JToken::String(s) => serde_json::Value::String(s.clone()),
-        JToken::Array(arr) => serde_json::Value::Array(
-            arr.children()
-                .iter()
-                .map(|item| {
-                    item.as_ref()
-                        .map_or(serde_json::Value::Null, jtoken_to_serde)
-                })
-                .collect(),
-        ),
-        JToken::Object(obj) => {
-            let mut map = serde_json::Map::new();
-            for (key, value) in obj.iter() {
-                map.insert(
-                    key.clone(),
-                    value
-                        .as_ref()
-                        .map_or(serde_json::Value::Null, jtoken_to_serde),
-                );
-            }
-            serde_json::Value::Object(map)
-        }
+#[inline]
+fn value_as_boolean(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::Number(n) => n.as_f64().is_some_and(|v| v != 0.0),
+        Value::String(s) => !s.is_empty(),
+        // Matches C# `JToken.AsBoolean()` semantics: arrays/objects are always truthy.
+        Value::Array(_) | Value::Object(_) => true,
     }
 }
 
-pub(super) fn expect_array(token: &JToken) -> Result<&JArray, RpcException> {
-    match token {
-        JToken::Array(array) => Ok(array),
-        _ => Err(invalid_params("Expected JSON array")),
+#[inline]
+fn value_to_string_display(value: &Value) -> String {
+    match value {
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
     }
 }
 
-pub(super) fn expect_object(token: &JToken) -> Result<&JObject, RpcException> {
-    match token {
-        JToken::Object(obj) => Ok(obj),
-        _ => Err(invalid_params("Expected JSON object")),
-    }
+pub(super) fn expect_array(token: &Value) -> Result<&[Value], RpcException> {
+    token
+        .as_array()
+        .map(Vec::as_slice)
+        .ok_or_else(|| invalid_params("Expected JSON array"))
+}
+
+pub(super) fn expect_object(token: &Value) -> Result<&Map<String, Value>, RpcException> {
+    token
+        .as_object()
+        .ok_or_else(|| invalid_params("Expected JSON object"))
 }
 
 pub(super) fn expect_string(
-    token: &JToken,
+    token: &Value,
     context: impl Into<String>,
 ) -> Result<String, RpcException> {
     token
-        .as_string()
+        .as_str()
+        .map(str::to_string)
         .ok_or_else(|| invalid_params(context.into()))
 }
 
-pub(super) fn numeric_from_token(token: &JToken) -> Result<f64, RpcException> {
+pub(super) fn numeric_from_token(token: &Value) -> Result<f64, RpcException> {
     match token {
-        JToken::String(value) => {
+        Value::String(value) => {
             let trimmed = value.trim();
             if trimmed.is_empty() {
                 return Ok(0.0);
@@ -287,8 +289,10 @@ pub(super) fn numeric_from_token(token: &JToken) -> Result<f64, RpcException> {
                 .parse::<f64>()
                 .map_err(|_| invalid_params("Expected numeric value"))
         }
-        _ => token
-            .as_number()
+        Value::Bool(b) => Ok(if *b { 1.0 } else { 0.0 }),
+        Value::Number(n) => n
+            .as_f64()
             .ok_or_else(|| invalid_params("Expected numeric value")),
+        _ => Err(invalid_params("Expected numeric value")),
     }
 }

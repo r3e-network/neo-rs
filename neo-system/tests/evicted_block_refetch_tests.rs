@@ -6,9 +6,9 @@
 //! every block passes through the real remote node, task manager and
 //! blockchain actors.
 
-use neo_ledger::{BlockCacheReservation, execution_block_cache_cost};
+use neo_execution::ledger::{BlockCacheReservation, execution_block_cache_cost};
 use neo_primitives::{UInt160, UInt256};
-use neo_protocol::execution::Block;
+use neo_protocol::payloads::Block;
 use neo_protocol::protocol_settings::ProtocolSettings;
 use neo_protocol::witness::Witness;
 use neo_system::neo_system::NeoSystem;
@@ -46,17 +46,17 @@ fn chain() -> Vec<Arc<Block>> {
     let mut previous_hash = UInt256::zero();
     (1..=CHAIN_LENGTH)
         .map(|index| {
-            let mut block = Block::default();
-            block.header.index = index;
-            block.header.previous_hash = previous_hash;
-            block.header.merkle_root = UInt256::zero();
-            block.header.next_consensus = UInt160::zero();
-            block.header.timestamp = u64::from(index);
-            block.header.witnesses = vec![if index == 2 {
+            let mut block = Block::new();
+            block.header.set_index(index);
+            block.header.set_prev_hash(previous_hash);
+            block.header.set_merkle_root(UInt256::zero());
+            block.header.set_next_consensus(UInt160::zero());
+            block.header.set_timestamp(u64::from(index));
+            block.header.witness = if index == 2 {
                 Witness::new_with_scripts(vec![0; 400], Vec::new())
             } else {
                 Witness::new()
-            }];
+            };
             previous_hash = block.hash();
             Arc::new(block)
         })
@@ -73,7 +73,7 @@ fn node_with_headers(chain: &[Arc<Block>]) -> Arc<NeoSystem> {
     let system = NeoSystem::new(ProtocolSettings::default(), None, None).expect("neo system");
     let header_cache = system.context().header_cache();
     for block in chain {
-        assert!(header_cache.add(block.to_payload_block().header));
+        assert!(header_cache.add(block.header.clone()));
     }
     system
 }
@@ -144,8 +144,8 @@ impl Peer {
         };
         system.start_node(config.clone()).expect("start node");
         system
-            .local_node_actor()
-            .tell(PeerCommand::Connect {
+            .local_node_handle()
+            .try_peer(PeerCommand::Connect {
                 endpoint,
                 is_trusted: true,
             })
@@ -204,7 +204,7 @@ impl Peer {
 
     async fn send_blocks(&mut self, indexes: impl IntoIterator<Item = u32>) {
         for index in indexes {
-            let block = self.chain[index as usize - 1].to_payload_block();
+            let block = self.chain[index as usize - 1].as_ref().clone();
             self.send(ProtocolMessage::Block(block)).await;
         }
     }

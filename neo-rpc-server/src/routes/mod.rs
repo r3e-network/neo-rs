@@ -3,16 +3,21 @@ use super::rpc_error::RpcError;
 use super::rpc_server::RpcServer;
 use super::rpc_server_settings::RpcServerConfig;
 
+use axum::Router;
+use axum::extract::{FromRequestParts, Request, WebSocketUpgrade};
+use axum::http::StatusCode;
+use axum::http::header::{
+    AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, HeaderValue, ORIGIN, TRANSFER_ENCODING,
+    WWW_AUTHENTICATE,
+};
+use axum::response::{IntoResponse, Response as HttpResponse};
+use axum::routing;
 use parking_lot::RwLock;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::{Arc, Weak};
-use warp::Filter;
-use warp::http::StatusCode;
-use warp::http::header::{CONTENT_TYPE, HeaderValue, WWW_AUTHENTICATE};
-use warp::reply::Response as HttpResponse;
 
 mod cors;
 mod gate;
@@ -54,21 +59,25 @@ struct RpcQueryParams {
     params: Option<String>,
 }
 
-pub(crate) fn build_rpc_routes(
-    handle: Weak<RwLock<RpcServer>>,
-    disabled: Arc<HashSet<String>>,
-    auth: Arc<Option<BasicAuth>>,
-    settings: RpcServerConfig,
-) -> impl Filter<Extract = (HttpResponse,), Error = warp::Rejection> + Clone {
-    let has_auth = auth.is_some();
-    let rate_limiter = if settings.max_requests_per_second > 0 {
+pub(crate) fn build_rate_limiter(settings: &RpcServerConfig) -> Option<Arc<GovernorRateLimiter>> {
+    if settings.max_requests_per_second > 0 {
         Some(Arc::new(GovernorRateLimiter::new(RateLimitConfig {
             max_rps: settings.max_requests_per_second,
             burst: settings.effective_rate_limit_burst(),
         })))
     } else {
         None
-    };
+    }
+}
+
+pub(crate) fn build_rpc_routes(
+    handle: Weak<RwLock<RpcServer>>,
+    disabled: Arc<HashSet<String>>,
+    auth: Arc<Option<BasicAuth>>,
+    settings: RpcServerConfig,
+    rate_limiter: Option<Arc<GovernorRateLimiter>>,
+) -> Router {
+    let has_auth = auth.is_some();
     let max_batch = settings.max_batch_size;
     let filters = RpcFilters {
         server: handle,
@@ -79,61 +88,489 @@ pub(crate) fn build_rpc_routes(
         max_batch_size: max_batch,
     };
 
-    let post_route = warp::path::end()
-        .and(warp::post())
-        .and(with_filters(filters.clone()))
-        .and(warp::ext::optional::<SocketAddr>())
-        .and(warp::header::optional::<HeaderValue>("origin"))
-        .and(warp::header::optional::<String>("authorization"))
-        .and(warp::body::content_length_limit(max_post_body_len(
-            &settings,
-        )))
-        .and(warp::body::bytes())
-        .and_then(handle_post_request);
-
+    let max_body_len = max_post_body_len(&settings);
     let max_query = settings.max_request_body_size as u64;
-    let get_route = warp::path::end()
-        .and(warp::get())
-        .and(with_filters(filters.clone()))
-        .and(warp::ext::optional::<SocketAddr>())
-        .and(warp::header::optional::<HeaderValue>("origin"))
-        .and(warp::header::optional::<String>("authorization"))
-        .and(warp::query::raw())
-        .and_then(move |filters, remote, origin, auth, raw_query: String| {
-            handlers::handle_get_request(filters, remote, origin, auth, raw_query, max_query)
-        });
+    let post_filters = filters.clone();
+    let get_filters = filters.clone();
+    let options_filters = filters.clone();
+    let rest_filters = filters;
 
-    let options_route = warp::path::end()
-        .and(warp::options())
-        .and(with_filters(filters))
-        .and(warp::header::optional::<HeaderValue>("origin"))
-        .map(|filters: RpcFilters, origin: Option<HeaderValue>| {
-            let mut response = HttpResponse::new(Vec::new().into());
-            *response.status_mut() = StatusCode::NO_CONTENT;
-            apply_cors(&mut response, filters.cors.as_ref(), origin.as_ref());
-            response
-        });
+    let router = Router::new().route(
+        "/",
+        routing::post(move |req: Request| {
+            let filters = post_filters.clone();
+            async move {
+                // Match warp's content_length_limit semantics: reject missing
+                // Content-Length or Transfer-Encoding with 411, and declared
+                // lengths above the limit with 413, before polling the body.
+                if req.headers().contains_key(TRANSFER_ENCODING) {
+                    return StatusCode::LENGTH_REQUIRED.into_response();
+                }
+                let Some(declared) = req
+                    .headers()
+                    .get(CONTENT_LENGTH)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.trim().parse::<u64>().ok())
+                else {
+                    return StatusCode::LENGTH_REQUIRED.into_response();
+                };
+                if declared > max_body_len {
+                    return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+                }
+                let remote = req.extensions().get::<SocketAddr>().copied();
+                let origin = req.headers().get(ORIGIN).cloned();
+                let authorization = req
+                    .headers()
+                    .get(AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned);
+                let Ok(body) = axum::body::to_bytes(req.into_body(), max_body_len as usize).await
+                else {
+                    return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+                };
+                handle_post_request(filters, remote, origin, authorization, body).await
+            }
+        })
+        .get(move |req: Request| {
+            let filters = get_filters.clone();
+            async move {
+                let remote = req.extensions().get::<SocketAddr>().copied();
+                let origin = req.headers().get(ORIGIN).cloned();
+                let authorization = req
+                    .headers()
+                    .get(AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned);
+                let raw_query = req.uri().query().unwrap_or_default().to_string();
+                handlers::handle_get_request(
+                    filters,
+                    remote,
+                    origin,
+                    authorization,
+                    raw_query,
+                    max_query,
+                )
+                .await
+            }
+        })
+        .options(move |req: Request| {
+            let filters = options_filters.clone();
+            async move {
+                let origin = req.headers().get(ORIGIN).cloned();
+                let mut response = HttpResponse::new(Vec::new().into());
+                *response.status_mut() = StatusCode::NO_CONTENT;
+                apply_cors(&mut response, filters.cors.as_ref(), origin.as_ref());
+                response
+            }
+        }),
+    );
 
-    post_route.or(get_route).unify().or(options_route).unify()
+    attach_rest_v1_routes(router, rest_filters)
+}
+
+async fn dispatch_rest_rpc(
+    filters: RpcFilters,
+    req: Request,
+    method: &'static str,
+    params: Value,
+) -> HttpResponse {
+    let remote = req.extensions().get::<SocketAddr>().copied();
+    let origin = req.headers().get(ORIGIN).cloned();
+    let authorization = req
+        .headers()
+        .get(AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let payload = serde_json::to_vec(&json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": method,
+        "params": params,
+    }))
+    .unwrap_or_default();
+    handle_post_request(
+        filters,
+        remote,
+        origin,
+        authorization,
+        bytes::Bytes::from(payload),
+    )
+    .await
+}
+
+fn attach_rest_v1_routes(router: Router, filters: RpcFilters) -> Router {
+    let f_height = filters.clone();
+    let f_version = filters.clone();
+    let f_state = filters.clone();
+    let f_mempool = filters.clone();
+    let f_peers = filters.clone();
+    let f_committee = filters.clone();
+    let f_validators = filters.clone();
+    let f_contract = filters.clone();
+    let f_block = filters.clone();
+    let f_tx = filters.clone();
+    let f_log = filters;
+
+    router
+        .route(
+            "/api/v1/height",
+            routing::get(move |req: Request| {
+                let f = f_height.clone();
+                async move { dispatch_rest_rpc(f, req, "getblockcount", json!([])).await }
+            }),
+        )
+        .route(
+            "/api/v1/version",
+            routing::get(move |req: Request| {
+                let f = f_version.clone();
+                async move { dispatch_rest_rpc(f, req, "getversion", json!([])).await }
+            }),
+        )
+        .route(
+            "/api/v1/stateheight",
+            routing::get(move |req: Request| {
+                let f = f_state.clone();
+                async move { dispatch_rest_rpc(f, req, "getstateheight", json!([])).await }
+            }),
+        )
+        .route(
+            "/api/v1/mempool",
+            routing::get(move |req: Request| {
+                let f = f_mempool.clone();
+                async move { dispatch_rest_rpc(f, req, "getrawmempool", json!([])).await }
+            }),
+        )
+        .route(
+            "/api/v1/peers",
+            routing::get(move |req: Request| {
+                let f = f_peers.clone();
+                async move { dispatch_rest_rpc(f, req, "getconnectioncount", json!([])).await }
+            }),
+        )
+        .route(
+            "/api/v1/committee",
+            routing::get(move |req: Request| {
+                let f = f_committee.clone();
+                async move { dispatch_rest_rpc(f, req, "getcommittee", json!([])).await }
+            }),
+        )
+        .route(
+            "/api/v1/validators",
+            routing::get(move |req: Request| {
+                let f = f_validators.clone();
+                async move { dispatch_rest_rpc(f, req, "getnextblockvalidators", json!([])).await }
+            }),
+        )
+        .route(
+            "/api/v1/contracts/{hash}",
+            routing::get(move |axum::extract::Path(hash): axum::extract::Path<String>, req: Request| {
+                let f = f_contract.clone();
+                async move { dispatch_rest_rpc(f, req, "getcontractstate", json!([hash])).await }
+            }),
+        )
+        .route(
+            "/api/v1/blocks/{id}",
+            routing::get(move |axum::extract::Path(id): axum::extract::Path<String>, req: Request| {
+                let f = f_block.clone();
+                async move {
+                    let block_id = id
+                        .parse::<u32>()
+                        .map_or_else(|_| Value::String(id), |h| json!(h));
+                    dispatch_rest_rpc(f, req, "getblock", json!([block_id, 1])).await
+                }
+            }),
+        )
+        .route(
+            "/api/v1/transactions/{hash}",
+            routing::get(move |axum::extract::Path(hash): axum::extract::Path<String>, req: Request| {
+                let f = f_tx.clone();
+                async move { dispatch_rest_rpc(f, req, "getrawtransaction", json!([hash, 1])).await }
+            }),
+        )
+        .route(
+            "/api/v1/applicationlog/{hash}",
+            routing::get(move |axum::extract::Path(hash): axum::extract::Path<String>, req: Request| {
+                let f = f_log.clone();
+                async move { dispatch_rest_rpc(f, req, "getapplicationlog", json!([hash])).await }
+            }),
+        )
+}
+
+pub(crate) fn build_discovery_and_mcp_routes(
+    handle: Weak<RwLock<RpcServer>>,
+    auth: Arc<Option<BasicAuth>>,
+    node_version: &'static str,
+    max_body_bytes: u64,
+    rate_limiter: Option<Arc<GovernorRateLimiter>>,
+) -> Router {
+    struct LiveMcpReader {
+        block_count: u32,
+        node_version: &'static str,
+        mempool_counts: Option<(usize, usize)>,
+        peer_count: Option<usize>,
+        state_heights: Option<(Option<u32>, Option<u32>)>,
+        handle: Weak<RwLock<RpcServer>>,
+    }
+    impl LiveMcpReader {
+        fn call_rpc(&self, method: &str, params: &[Value]) -> Result<Value, String> {
+            let Some(srv) = self.handle.upgrade() else {
+                return Err("RPC server unavailable".to_string());
+            };
+            let guard = srv
+                .try_read()
+                .ok_or_else(|| "RPC server busy; retry".to_string())?;
+            let resp = guard.dispatch_jsonrpc_call(Some(json!(1)), method, params);
+            if let Some(err) = resp.get("error") {
+                return Err(err.to_string());
+            }
+            resp.get("result")
+                .cloned()
+                .ok_or_else(|| format!("RPC method '{method}' returned empty result"))
+        }
+    }
+    impl crate::mcp::McpChainReader for LiveMcpReader {
+        fn block_count(&self) -> u32 {
+            self.block_count
+        }
+        fn node_version(&self) -> &str {
+            self.node_version
+        }
+        fn mempool_counts(&self) -> Option<(usize, usize)> {
+            self.mempool_counts
+        }
+        fn peer_count(&self) -> Option<usize> {
+            self.peer_count
+        }
+        fn state_heights(&self) -> Option<(Option<u32>, Option<u32>)> {
+            self.state_heights
+        }
+        fn get_account_portfolio(&self, address_or_hash: &str) -> Result<Value, String> {
+            if let Ok(tracked) = self.call_rpc("getnep17balances", &[json!(address_or_hash)]) {
+                return Ok(tracked);
+            }
+            // Fallback when TokensTracker is disabled: read native NEO + GAS directly.
+            let Some(srv) = self.handle.upgrade() else {
+                return Err("RPC server unavailable".to_string());
+            };
+            let guard = srv
+                .try_read()
+                .ok_or_else(|| "RPC server busy; retry".to_string())?;
+            let addr_ver = guard.system().settings().address_version;
+            let account = crate::mcp::parse_account_hash(address_or_hash, addr_ver)?;
+            let cache = guard.system().store_cache();
+            let neo_bal = neo_execution::NeoToken::new()
+                .balance_of_snapshot(cache.data_cache(), &account)
+                .unwrap_or_default();
+            let gas_bal = neo_execution::GasToken::new()
+                .balance_of_i128_snapshot(cache.data_cache(), &account)
+                .unwrap_or(0);
+            Ok(json!({
+                "address": address_or_hash,
+                "trackerFallback": true,
+                "balance": [
+                    {
+                        "assethash": neo_execution::NeoToken::contract_hash().to_string(),
+                        "symbol": "NEO",
+                        "decimals": "0",
+                        "amount": neo_bal.to_string(),
+                    },
+                    {
+                        "assethash": neo_execution::GasToken::contract_hash().to_string(),
+                        "symbol": "GAS",
+                        "decimals": "8",
+                        "amount": gas_bal.to_string(),
+                    }
+                ]
+            }))
+        }
+        fn get_contract_manifest(&self, contract: &str) -> Result<Value, String> {
+            self.call_rpc("getcontractstate", &[json!(contract)])
+        }
+        fn get_application_log(&self, tx_hash: &str) -> Result<Value, String> {
+            self.call_rpc("getapplicationlog", &[json!(tx_hash)])
+        }
+        fn simulate_transaction(
+            &self,
+            script_b64: &str,
+            max_fee_datoshi: Option<i64>,
+        ) -> Result<Value, String> {
+            let mut params = vec![json!(script_b64), json!([])];
+            if let Some(limit) = max_fee_datoshi {
+                params.push(json!(limit));
+            }
+            self.call_rpc("experimental_agentsimulatetransaction", &params)
+        }
+    }
+
+    let mcp_limit = max_body_bytes.min(1024 * 1024);
+
+    Router::new()
+        .route(
+            "/openapi.json",
+            routing::get(move || async move {
+                let body = serde_json::to_vec(&crate::openapi::openapi_spec(node_version))
+                    .unwrap_or_else(|_| b"{}".to_vec());
+                let mut resp = HttpResponse::new(axum::body::Body::from(body));
+                resp.headers_mut()
+                    .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+                resp
+            }),
+        )
+        .route(
+            "/llms.txt",
+            routing::get(move || async move {
+                let body = crate::openapi::llms_txt(node_version).into_bytes();
+                let mut resp = HttpResponse::new(axum::body::Body::from(body));
+                resp.headers_mut().insert(
+                    CONTENT_TYPE,
+                    HeaderValue::from_static("text/plain; charset=utf-8"),
+                );
+                resp
+            }),
+        )
+        .route(
+            "/mcp",
+            routing::post(move |req: Request| {
+                let auth = Arc::clone(&auth);
+                let handle = handle.clone();
+                let rate_limiter = rate_limiter.clone();
+                async move {
+                    let remote = req.extensions().get::<SocketAddr>().copied();
+                    let authorization = req
+                        .headers()
+                        .get(AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned);
+                    if let Some(credentials) = auth.as_ref()
+                        && !cors::verify_basic_auth(authorization.as_deref(), credentials)
+                    {
+                        let mut response = HttpResponse::new(Vec::new().into());
+                        *response.status_mut() = StatusCode::UNAUTHORIZED;
+                        response.headers_mut().insert(
+                            WWW_AUTHENTICATE,
+                            HeaderValue::from_static("Basic realm=\"neo-rpc\""),
+                        );
+                        return response;
+                    }
+                    if let (Some(limiter), Some(addr)) = (rate_limiter.as_ref(), remote)
+                        && limiter.check(addr.ip()).is_blocked()
+                    {
+                        let body = serde_json::to_vec(&error_response(
+                            None,
+                            RpcError::too_many_requests(),
+                        ))
+                        .unwrap_or_else(|_| b"{}".to_vec());
+                        let mut response = HttpResponse::new(body.into());
+                        *response.status_mut() = StatusCode::TOO_MANY_REQUESTS;
+                        response
+                            .headers_mut()
+                            .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+                        return response;
+                    }
+                    if req.headers().contains_key(TRANSFER_ENCODING) {
+                        return StatusCode::LENGTH_REQUIRED.into_response();
+                    }
+                    let Some(declared) = req
+                        .headers()
+                        .get(CONTENT_LENGTH)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|v| v.trim().parse::<u64>().ok())
+                    else {
+                        return StatusCode::LENGTH_REQUIRED.into_response();
+                    };
+                    if declared > mcp_limit {
+                        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+                    }
+                    let Ok(body) = axum::body::to_bytes(req.into_body(), mcp_limit as usize).await
+                    else {
+                        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+                    };
+                    let parsed = serde_json::from_slice::<crate::mcp::McpRequest>(&body);
+                    let response_json = match parsed {
+                        Ok(req) => {
+                            let (block_count, mempool_counts, peer_count, state_heights) = handle
+                                .upgrade()
+                                .and_then(|srv| {
+                                    srv.try_read().map(|g| {
+                                        let system = g.system();
+                                        let block_count =
+                                            system.current_block_index().saturating_add(1);
+                                        let mempool_counts = system
+                                            .context()
+                                            .memory_pool_handle()
+                                            .try_lock()
+                                            .map(|pool| {
+                                                (pool.verified_count(), pool.unverified_count())
+                                            });
+                                        let peer_count = system
+                                            .context()
+                                            .local_node_service()
+                                            .ok()
+                                            .flatten()
+                                            .map(|node| node.connected_peers_count());
+                                        let state_heights = system
+                                            .state_store_typed()
+                                            .ok()
+                                            .flatten()
+                                            .map(|s| {
+                                                (
+                                                    s.local_root_index_opt(),
+                                                    s.validated_root_index_opt(),
+                                                )
+                                            });
+                                        (block_count, mempool_counts, peer_count, state_heights)
+                                    })
+                                })
+                                .unwrap_or((0, None, None, None));
+                            let reader = LiveMcpReader {
+                                block_count,
+                                node_version,
+                                mempool_counts,
+                                peer_count,
+                                state_heights,
+                                handle: handle.clone(),
+                            };
+                            let mcp_resp = crate::mcp::handle_mcp_request(&req, &reader);
+                            serde_json::to_vec(&mcp_resp).unwrap_or_else(|_| b"{}".to_vec())
+                        }
+                        Err(err) => {
+                            let err_body = json!({
+                                "jsonrpc": "2.0",
+                                "id": Value::Null,
+                                "error": { "code": -32700, "message": format!("parse error: {err}") }
+                            });
+                            serde_json::to_vec(&err_body).unwrap_or_else(|_| b"{}".to_vec())
+                        }
+                    };
+                    let mut resp = HttpResponse::new(response_json.into());
+                    resp.headers_mut()
+                        .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+                    resp
+                }
+            }),
+        )
 }
 
 pub(crate) fn build_ws_route(
-    event_tx: tokio::sync::broadcast::Sender<super::ws::WsEvent>,
+    bridge: std::sync::Arc<super::ws::WsEventBridge>,
     subscription_mgr: std::sync::Arc<super::ws::SubscriptionManager>,
     auth: Arc<Option<BasicAuth>>,
-) -> impl Filter<Extract = (HttpResponse,), Error = warp::Rejection> + Clone {
-    use warp::reply::Reply;
-
-    let event_tx = std::sync::Arc::new(event_tx);
-
-    warp::path("ws")
-        .and(warp::ws())
-        .and(warp::header::optional::<String>("authorization"))
-        .map(
-            move |ws: warp::ws::Ws, authorization: Option<String>| -> HttpResponse {
+) -> Router {
+    Router::new().route(
+        "/ws",
+        routing::get(move |req: Request| {
+            let bridge = Arc::clone(&bridge);
+            let subscription_mgr = Arc::clone(&subscription_mgr);
+            let auth = Arc::clone(&auth);
+            async move {
+                let (mut parts, _body) = req.into_parts();
+                let authorization = parts
+                    .headers
+                    .get(AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok());
                 // A07: WebSocket upgrades must honor the same BasicAuth gate as HTTP RPC.
                 if let Some(credentials) = auth.as_ref()
-                    && !cors::verify_basic_auth(authorization.as_deref(), credentials)
+                    && !cors::verify_basic_auth(authorization, credentials)
                 {
                     let mut response = HttpResponse::new(Vec::new().into());
                     *response.status_mut() = StatusCode::UNAUTHORIZED;
@@ -144,24 +581,33 @@ pub(crate) fn build_ws_route(
                     return response;
                 }
 
-                let event_rx = event_tx.subscribe();
+                let ws = match WebSocketUpgrade::from_request_parts(&mut parts, &()).await {
+                    Ok(ws) => ws,
+                    Err(rejection) => return rejection.into_response(),
+                };
+                let event_rx = bridge.subscribe();
+                let replay_bridge = Arc::clone(&bridge);
                 let mgr = subscription_mgr.clone();
                 ws.max_frame_size(64 * 1024)
                     .max_message_size(64 * 1024)
-                    .on_upgrade(move |socket| super::ws::ws_handler(socket, event_rx, mgr))
+                    .on_upgrade(move |socket| {
+                        super::ws::ws_handler_with_replay(
+                            socket,
+                            event_rx,
+                            mgr,
+                            Some(replay_bridge),
+                        )
+                    })
                     .into_response()
-            },
-        )
+            }
+        }),
+    )
 }
 
 /// Largest POST body accepted, in bytes. The gate receives the body and the
 /// POST route checks its declared length; both must use the same limit.
 pub(crate) fn max_post_body_len(settings: &RpcServerConfig) -> u64 {
     (settings.max_request_body_size as u64).max(1)
-}
-
-fn with_filters(filters: RpcFilters) -> impl Filter<Extract = (RpcFilters,), Error = !> + Clone {
-    warp::any().map(move || filters.clone())
 }
 
 pub(crate) fn success_response(id: Option<Value>, result: Value) -> Value {

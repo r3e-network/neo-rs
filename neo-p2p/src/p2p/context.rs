@@ -13,20 +13,23 @@ use crate::p2p::payloads::{
     extensible_payload::ExtensiblePayload, header::Header, transaction::Transaction,
 };
 use async_trait::async_trait;
-use neo_actors::{ActorRef, ActorRuntimeResult, EventStreamHandle};
-use neo_ledger::BlockchainHandle;
+use neo_execution::ledger::{BlockchainHandle, PersistCompleted, PersistFailed, RelayReply};
 use neo_primitives::contains_transaction_type::ContainsTransactionType;
 use neo_primitives::{UInt160, UInt256};
+use tokio::sync::broadcast;
 
-/// Read-only system facilities plus actor handles required by the P2P layer.
+/// Read-only system facilities plus typed handles required by the P2P layer.
 ///
-/// Implementations must be cheap to call from actor mailbox handlers: the
-/// underlying `NeoSystemContext` accessors are lock-free reads or handle
-/// clones. The trait is object-safe so actors can hold `Arc<dyn P2PContext>`.
+/// Implementations must be cheap to call from task loops: the underlying
+/// `NeoSystemContext` accessors are lock-free reads or handle clones. The trait
+/// is object-safe so tasks can hold `Arc<dyn P2PContext>`.
 #[async_trait]
 pub trait P2PContext: Send + Sync + std::fmt::Debug {
-    /// Returns the actor event stream handle for persistence subscriptions.
-    fn event_stream(&self) -> EventStreamHandle;
+    /// Subscribes to block-persistence completion events.
+    fn subscribe_persist_completed(&self) -> broadcast::Receiver<PersistCompleted>;
+
+    /// Subscribes to block-persistence failure events.
+    fn subscribe_persist_failed(&self) -> broadcast::Receiver<PersistFailed>;
 
     /// Returns the blockchain actor handle (inventory/header forwarding).
     fn blockchain(&self) -> BlockchainHandle;
@@ -65,7 +68,7 @@ pub trait P2PContext: Send + Sync + std::fmt::Debug {
     fn contains_ledger_transaction(&self, hash: &UInt256) -> bool;
 
     /// Returns the stored execution block for `hash`, if present.
-    fn try_get_block(&self, hash: &UInt256) -> Option<neo_ledger::Block>;
+    fn try_get_block(&self, hash: &UInt256) -> Option<neo_execution::ledger::Block>;
 
     /// Returns a persisted extensible payload for `hash`, if present.
     fn try_get_extensible(&self, hash: &UInt256) -> Option<ExtensiblePayload>;
@@ -104,6 +107,6 @@ pub trait P2PContext: Send + Sync + std::fmt::Debug {
         &self,
         transaction: Transaction,
         relay: bool,
-        sender: Option<ActorRef>,
-    ) -> ActorRuntimeResult<()>;
+        reply: Option<RelayReply>,
+    ) -> Result<(), String>;
 }

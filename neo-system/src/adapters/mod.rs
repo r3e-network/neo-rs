@@ -2,9 +2,9 @@
 //! ledger and P2P port contracts.
 //!
 //! This module holds the *migration seams* approved in task 102. Each adapter
-//! implements a trait owned by a sibling crate (`neo_ledger::persistence`,
+//! implements a trait owned by a sibling crate (`neo_execution::ledger::persistence`,
 //! `neo_p2p::ports`) while naming only that crate's canonical vocabulary,
-//! `neo_primitives`, `neo_actors`, `std`, and `tokio` — never a `neo-core`
+//! `neo_primitives`, `std`, and `tokio` — never a `neo-core`
 //! type, `PersistenceDataCache`, or `StoreSnapshot` in a port parameter. The concrete wiring
 //! to `neo-core` lives in the integration lane (task 89), the only place allowed
 //! to touch both sides.
@@ -13,7 +13,7 @@
 //!
 //! * [`participant_bridge`] — [`HandlerParticipantBridge`], the temporary
 //!   middleware adapting a committing/committed handler pair to the canonical
-//!   [`neo_ledger::persistence::CommitParticipant`] lifecycle
+//!   [`neo_execution::ledger::persistence::CommitParticipant`] lifecycle
 //!   (`precommit`/`discard`/`committed`). Removed once every collaborator has a
 //!   direct participant implementation.
 //! * [`network_guard`] — [`NetworkGuard`], the L.4 constructor-injected network
@@ -31,7 +31,7 @@
 //!
 //! # Wiring status
 //!
-//! Dest-only: like `neo_p2p::ports` and `neo_ledger::persistence`, this module is
+//! Dest-only: like `neo_p2p::ports` and `neo_execution::ledger::persistence`, this module is
 //! staged source. Task 89 declares `pub mod adapters;` from the `neo-system`
 //! crate root, adds the `neo-ledger` / `neo-p2p` manifest dependencies, and hooks
 //! the adapters into the participant registry and the P2P session port bundle.
@@ -40,6 +40,6 @@ pub mod dispatch_adapter;
 pub mod network_guard;
 pub mod participant_bridge;
 
-pub use dispatch_adapter::{ActorInboundDispatch, InboundFrameDelivered, InboundMessageDispatch};
+pub use dispatch_adapter::{ChannelInboundDispatch, InboundFrameDelivered, InboundMessageDispatch};
 pub use network_guard::{NetworkGuard, NetworkMismatch};
 pub use participant_bridge::HandlerParticipantBridge;

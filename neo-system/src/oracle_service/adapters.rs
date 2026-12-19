@@ -1,7 +1,7 @@
 //! Production adapters bridging the `neo-oracle` engine ports to neo-core.
 //!
 //! The generic Oracle service engine lives in the `neo-oracle` crate and is
-//! generic over the seven port traits in `neo_oracle::ports`. The adapters in
+//! generic over the seven port traits in `crate::state_service::oracle::ports`. The adapters in
 //! this module are the concrete host-node implementations: they wrap
 //! [`NeoSystem`], the native contracts, the `ApplicationEngine`, the trusted
 //! signer client and the transaction router. They live in neo-core because
@@ -14,34 +14,34 @@
 //!   against the unified signing service.
 //! - [`CoreResponseTxBuilder`]: host side of the reference `create_response_tx`;
 //!   the quorum/witness/fee/verification domain rules live in
-//!   `neo_oracle::create_response_tx` and this adapter only supplies the
+//!   `crate::state_service::oracle::create_response_tx` and this adapter only supplies the
 //!   snapshot, native contract and engine ports. Verification runs on the
 //!   canonical production native composition
-//!   (`neo_native_contracts::native::composition::default_native_services`),
+//!   (`neo_execution::native::composition::default_native_services`),
 //!   so real state reads and witness hashes are available during the run.
 //! - [`CoreTxRelay`]: relays through the transaction router.
 //! - [`CoreSignatureVerifier`]: delegates to `ECPoint::verify_signature`.
 
 use crate::neo_system::NeoSystem;
-use async_trait::async_trait;
-use neo_cryptography::ECPoint;
-use neo_native_contracts::native_contract::NativeContract;
-use neo_native_contracts::{
-    ContractManagement, LedgerContract, OracleContract, PolicyContract, Role, RoleManagement,
-};
-use neo_oracle::ports::{
+use crate::state_service::oracle::ports::{
     OracleSigner, OracleSnapshot, OracleWallet, ResponseTxBuilder, ResponseTxHost,
     SignatureVerifier, SnapshotFactory, TxRelay, VerificationOutcome,
 };
-use neo_oracle::{OracleRequest, OracleServiceError};
+use crate::state_service::oracle::{OracleRequest, OracleServiceError};
+use async_trait::async_trait;
+use neo_cryptography::ECPoint;
+use neo_execution::application_engine::ApplicationEngine;
+use neo_execution::helper::Helper;
+use neo_execution::native_contract::NativeContract;
+use neo_execution::{Contract, ContractMethodDescriptor, ContractState};
+use neo_execution::{
+    ContractManagement, LedgerContract, OracleContract, PolicyContract, Role, RoleManagement,
+};
 use neo_primitives::{CallFlags, OracleResponseCode, TriggerType};
 use neo_primitives::{UInt160, UInt256};
 use neo_protocol::payloads::OracleResponse;
 use neo_protocol::payloads::Transaction;
 use neo_protocol::protocol_settings::ProtocolSettings;
-use neo_smart_contract::application_engine::ApplicationEngine;
-use neo_smart_contract::helper::Helper;
-use neo_smart_contract::{Contract, ContractMethodDescriptor, ContractState};
 use neo_storage::persistence::{PersistenceDataCache, StoreCache};
 use neo_wallets::Wallet;
 use neo_wallets::signing::{
@@ -142,8 +142,7 @@ impl OracleSnapshot for CoreSnapshot {
             .get_exec_fee_factor_with_decimals_snapshot(&self.data_cache, &self.settings, height)
             .unwrap_or(
                 (PolicyContract::DEFAULT_EXEC_FEE_FACTOR
-                    * neo_smart_contract::application_engine::FEE_FACTOR as u32)
-                    as i64,
+                    * neo_execution::application_engine::FEE_FACTOR as u32) as i64,
             )
     }
 
@@ -292,7 +291,7 @@ fn core_snapshot(snapshot: &dyn OracleSnapshot) -> Result<&CoreSnapshot, OracleS
 
 /// Response transaction builder adapter: the host side of the reference
 /// `create_response_tx`. Quorum, witness ordering, fee math and budget
-/// downgrades are implemented once in `neo_oracle::create_response_tx`; this
+/// downgrades are implemented once in `crate::state_service::oracle::create_response_tx`; this
 /// adapter only supplies the snapshot, native-contract and engine ports.
 pub(crate) struct CoreResponseTxBuilder {
     system: Arc<NeoSystem>,
@@ -345,7 +344,7 @@ impl ResponseTxHost for CoreResponseTxBuilder {
             // resolve the transaction's verifying hashes, so it uses the
             // canonical composition (StandardNativeStateReader +
             // StandardWitnessHashResolver), never the no-op test builder.
-            neo_native_contracts::native::composition::default_native_services(),
+            neo_execution::native::composition::default_native_services(),
         )
         .map_err(|err| OracleServiceError::Processing(err.to_string()))?;
 
@@ -376,7 +375,7 @@ impl ResponseTxBuilder for CoreResponseTxBuilder {
         use_current_height: bool,
     ) -> Result<(Transaction, OracleResponseCode), OracleServiceError> {
         let mut response = OracleResponse::new(response_id, response_code, response_result);
-        let tx = neo_oracle::create_response_tx(
+        let tx = crate::state_service::oracle::create_response_tx(
             self,
             snapshot,
             request,

@@ -9,8 +9,8 @@
 // Redistribution and use in source and binary forms, with or without
 // modifications are permitted.
 
-use neo_codec::{IoError, impl_serializable};
 use neo_primitives::UInt256;
+use neo_primitives::codec::{IoError, impl_serializable};
 use serde::{Deserialize, Serialize};
 
 /// This message is sent to request for blocks by hash.

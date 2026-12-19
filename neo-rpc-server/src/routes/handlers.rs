@@ -6,6 +6,8 @@ use super::{
 use crate::rpc_error::RpcError;
 use crate::rpc_server::{RPC_ERR_TOTAL, RPC_REQ_TOTAL, RpcHandler, RpcServer};
 use crate::rpc_server_settings::{RpcServerSettings, UnhandledExceptionPolicy};
+use axum::http::header::HeaderValue;
+use axum::response::Response as HttpResponse;
 use bytes::Bytes;
 use neo_cryptography::Base64;
 use parking_lot::RwLock;
@@ -15,8 +17,6 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::{Arc, Weak};
 use tracing::error;
-use warp::http::header::HeaderValue;
-use warp::reply::Response as HttpResponse;
 
 pub(super) async fn handle_post_request(
     filters: RpcFilters,
@@ -24,11 +24,11 @@ pub(super) async fn handle_post_request(
     origin: Option<HeaderValue>,
     auth_header: Option<String>,
     body: Bytes,
-) -> Result<HttpResponse, !> {
+) -> HttpResponse {
     let client_ip = remote.map_or(IpAddr::V4(Ipv4Addr::LOCALHOST), |addr| addr.ip());
 
     // A11: do not pre-charge Standard here — process_object charges the method tier once.
-    // Offload synchronous RPC execution (VM, RocksDB, MPT proofs, scrypt, batches)
+    // Offload synchronous RPC execution (VM, MDBX, MPT proofs, scrypt, batches)
     // so Tokio worker threads stay responsive for P2P, health, and timers.
     let blocking_filters = filters.clone();
     let blocking_auth = auth_header.clone();
@@ -54,7 +54,7 @@ pub(super) async fn handle_post_request(
     let challenge = unauthorized && should_challenge(&filters, auth_header.as_deref());
     let mut http_response = build_http_response(response, unauthorized, challenge);
     apply_cors(&mut http_response, filters.cors.as_ref(), origin.as_ref());
-    Ok(http_response)
+    http_response
 }
 
 /// A `WWW-Authenticate` challenge is only useful when credentials are
@@ -76,7 +76,7 @@ pub(super) async fn handle_get_request(
     auth_header: Option<String>,
     raw_query: String,
     max_query_len: u64,
-) -> Result<HttpResponse, !> {
+) -> HttpResponse {
     let client_ip = remote.map_or(IpAddr::V4(Ipv4Addr::LOCALHOST), |addr| addr.ip());
 
     // A11: charge only inside process_object (method tier). Pre-charging doubled GET cost.
@@ -122,7 +122,7 @@ pub(super) async fn handle_get_request(
     let challenge = unauthorized && should_challenge(&filters, auth_header.as_deref());
     let mut http_response = build_http_response(response, unauthorized, challenge);
     apply_cors(&mut http_response, filters.cors.as_ref(), origin.as_ref());
-    Ok(http_response)
+    http_response
 }
 
 fn charge_standard_rate_limit(

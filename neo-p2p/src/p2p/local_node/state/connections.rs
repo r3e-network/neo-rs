@@ -244,9 +244,4 @@ impl LocalNode {
 
         Ok(())
     }
-
-    /// Returns actor properties matching the C# `LocalNode.Props` helper.
-    pub fn props(state: Arc<Self>) -> Props {
-        Props::new(move || LocalNodeActor::new(state.clone()))
-    }
 }

@@ -9,13 +9,13 @@
 //!
 //! Ledger hydration (genesis validation, indexed-hash and block-index checks,
 //! previous-hash linkage, and the rebuild of `LedgerContext`/`HeaderCache`) is a
-//! ledger rule and lives in `neo_ledger::hydration`; the system calls it with
+//! ledger rule and lives in `neo_execution::ledger::hydration`; the system calls it with
 //! the store snapshot it opened.
 
 // The integrity validator below is a test-only helper, so its ledger types are
 // only needed for test builds.
 #[cfg(test)]
-use neo_ledger::{HeaderCache, LedgerContext};
+use neo_execution::ledger::{HeaderCache, LedgerContext};
 use neo_storage::persistence::StoreCache;
 use neo_storage::persistence::data_cache::DataCacheConfig;
 use neo_storage::persistence::store::Store;
@@ -34,9 +34,9 @@ pub struct StorageError {
     pub message: String,
 }
 
-impl From<StorageError> for neo_smart_contract::CoreError {
+impl From<StorageError> for neo_execution::CoreError {
     fn from(err: StorageError) -> Self {
-        neo_smart_contract::CoreError::invalid_operation(err.message)
+        neo_execution::CoreError::invalid_operation(err.message)
     }
 }
 
@@ -101,20 +101,16 @@ pub(crate) fn init_store_with_config(
 /// - Deserialization fails
 pub(crate) fn hydrate_native_contracts(
     store_cache: &StoreCache,
-    native_services: &neo_smart_contract::application_engine::EngineNativeServices,
+    native_services: &neo_execution::application_engine::EngineNativeServices,
     settings: &neo_protocol::ProtocolSettings,
 ) -> Result<(), StorageError> {
     // The hydration policy (which native contracts carry persisted metadata and
     // how their caches are restored) is owned by `neo-native-contracts`; the
     // node host only supplies the store snapshot, settings and native services.
-    neo_native_contracts::hydrate_native_contracts(
-        store_cache.data_cache(),
-        native_services,
-        settings,
-    )
-    .map_err(|error| StorageError {
-        message: error.to_string(),
-    })
+    neo_execution::hydrate_native_contracts(store_cache.data_cache(), native_services, settings)
+        .map_err(|error| StorageError {
+            message: error.to_string(),
+        })
 }
 
 /// Validates chain integrity after hydration.
@@ -189,16 +185,16 @@ pub(crate) fn validate_chain_integrity(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use neo_native_contracts::native::composition::default_native_services;
+    use neo_execution::native::composition::default_native_services;
     use neo_primitives::{UInt160, UInt256};
     use neo_protocol::ProtocolSettings;
-    use neo_protocol::execution::{Block, BlockHeader};
+    use neo_protocol::payloads::{Block, Header};
     use neo_protocol::witness::Witness;
     use neo_storage::persistence::providers::memory_store::MemoryStore;
 
     fn block(index: u32, previous_hash: UInt256) -> Block {
-        Block::new(
-            BlockHeader::new(
+        Block::from_parts(
+            Header::from_parts(
                 0,
                 previous_hash,
                 UInt256::zero(),
@@ -207,7 +203,8 @@ mod tests {
                 index,
                 0,
                 UInt160::zero(),
-                vec![Witness::new()],
+                Witness::new(),
+                None,
             ),
             Vec::new(),
         )
@@ -235,10 +232,8 @@ mod tests {
         let header_cache = Arc::new(HeaderCache::new());
         let genesis = block(0, UInt256::zero());
 
-        ledger.insert_block(genesis.to_payload_block()).unwrap();
-        header_cache.add(neo_protocol::execution::conversions::convert_ledger_header(
-            genesis.header,
-        ));
+        ledger.insert_block(genesis.clone()).unwrap();
+        header_cache.add(genesis.header);
         ledger.record_tip(0);
 
         validate_chain_integrity(&ledger, &header_cache, 0).expect("valid genesis");
@@ -270,7 +265,7 @@ mod tests {
         let ledger = Arc::new(LedgerContext::default());
         let header_cache = Arc::new(HeaderCache::new());
 
-        neo_ledger::hydrate_ledger(&store_cache, &ledger, &header_cache)
+        neo_execution::ledger::hydrate_ledger(&store_cache, &ledger, &header_cache)
             .expect("empty store is valid for the ledger-owned hydration");
 
         assert_eq!(ledger.current_height(), 0);

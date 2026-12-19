@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Light client for Neo N3: a verified header chain, state proof verification
 //! and transaction signing without a node, storage or sockets.
 //!

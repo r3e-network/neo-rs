@@ -10,7 +10,8 @@ use crate::test_support::{
     test_system,
 };
 use neo_cryptography::{Base64, ECPoint, Secp256r1Crypto};
-use neo_native_contracts::native::LedgerContract;
+use neo_execution::helper::Helper as ContractHelper;
+use neo_execution::native::LedgerContract;
 use neo_primitives::UInt256;
 use neo_primitives::VerifyResult;
 use neo_protocol::ProtocolSettings;
@@ -19,7 +20,6 @@ use neo_protocol::payloads::conflicts::Conflicts;
 use neo_protocol::payloads::transaction::Transaction;
 use neo_protocol::payloads::transaction_attribute::TransactionAttribute;
 use neo_protocol::witness::Witness;
-use neo_smart_contract::helper::Helper as ContractHelper;
 use neo_storage::{StorageItem, StorageKey};
 use neo_wallets::SignatureAddOutcome;
 use neo_wallets::signing::{
@@ -600,7 +600,7 @@ async fn get_wallet_balance_skips_locked_and_watch_only_while_unclaimed_gas_incl
         (watch_hash, 2_000_000i64),
     ] {
         let mut key_bytes = Vec::with_capacity(1 + 20);
-        key_bytes.push(neo_native_contracts::native::PREFIX_ACCOUNT);
+        key_bytes.push(neo_execution::native::PREFIX_ACCOUNT);
         key_bytes.extend_from_slice(&account.to_bytes());
         let state = neo_vm::StackValue::Struct(vec![
             neo_vm::StackValue::BigInteger(BigInt::from(neo_amount).to_signed_bytes_le()),

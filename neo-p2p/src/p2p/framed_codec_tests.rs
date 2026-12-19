@@ -330,7 +330,7 @@ fn rejects_oversized_ping_before_buffering_payload() {
 
     let mut codec = NeoMessageCodec::default();
     let mut raw = vec![0x00, MessageCommand::Ping.to_byte()];
-    neo_codec::var_int::write_var_int(65, &mut raw);
+    neo_primitives::codec::var_int::write_var_int(65, &mut raw);
     let mut input = BytesMut::from(raw.as_slice());
 
     let result = codec.decode(&mut input);
@@ -344,7 +344,7 @@ fn rejects_oversized_transaction_before_buffering_payload() {
 
     let mut codec = NeoMessageCodec::default();
     let mut raw = vec![0x00, MessageCommand::Transaction.to_byte()];
-    neo_codec::var_int::write_var_int((MAX_TRANSACTION_SIZE + 1) as u64, &mut raw);
+    neo_primitives::codec::var_int::write_var_int((MAX_TRANSACTION_SIZE + 1) as u64, &mut raw);
     let mut input = BytesMut::from(raw.as_slice());
 
     let result = codec.decode(&mut input);

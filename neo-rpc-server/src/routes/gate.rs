@@ -19,10 +19,12 @@ use crate::middleware::{GovernorRateLimiter, RateLimitConfig};
 use crate::rpc_error::RpcError;
 use crate::rpc_server::{RPC_ERR_TOTAL, RPC_REQ_TOTAL};
 use crate::rpc_server_settings::RpcServerConfig;
+use axum::response::Response as HttpResponse;
 use bytes::{Bytes, BytesMut};
 use http_body_util::{BodyExt, Full};
 use hyper::header::{AUTHORIZATION, CONTENT_LENGTH, HeaderValue, ORIGIN};
 use hyper::{Method, Request, StatusCode};
+use std::convert::Infallible;
 use std::fmt;
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
@@ -31,7 +33,6 @@ use std::time::Duration;
 use tokio::time::{Instant, timeout_at};
 use tower_service::Service;
 use tracing::debug;
-use warp::reply::Response as HttpResponse;
 
 /// A request body the gate has received in full, as the routes get it.
 pub(crate) type BufferedBody = Full<Bytes>;
@@ -192,7 +193,7 @@ impl HttpGate {
     where
         B: http_body::Body<Data = Bytes> + Unpin,
         B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
-        S: Service<Request<BufferedBody>, Response = HttpResponse, Error = !>,
+        S: Service<Request<BufferedBody>, Response = HttpResponse, Error = Infallible>,
     {
         client_identity::scope_client_key(
             remote.ip().to_string(),
@@ -210,7 +211,7 @@ impl HttpGate {
     where
         B: http_body::Body<Data = Bytes> + Unpin,
         B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
-        S: Service<Request<BufferedBody>, Response = HttpResponse, Error = !>,
+        S: Service<Request<BufferedBody>, Response = HttpResponse, Error = Infallible>,
     {
         let buffered = self.body.applies_to(&request);
         if let Some(refusal) = self.refuse(remote.ip(), &request) {

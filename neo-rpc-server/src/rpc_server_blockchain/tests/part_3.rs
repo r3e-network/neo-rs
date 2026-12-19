@@ -2,31 +2,31 @@
 
 use super::super::*;
 use super::*;
+use crate::client::models::RpcRawMemPool;
 use crate::rpc_server_settings::RpcServerConfig;
 use neo_cryptography::Hex;
 use neo_protocol::witness::Witness as LedgerWitness;
-use neo_rpc_client::models::RpcRawMemPool;
 // `TrimmedBlock::try_from_block` and the RPC converters operate on the execution block
 // representation owned by `neo-protocol`, matching the native `LedgerContract` API.
 use crate::test_support::{
     build_signed_transaction, encode_transaction_record, find_handler, mint_gas, parse_object,
     store_contract_state, test_system, test_system_with,
 };
-use neo_codec::SerializableExtensions as SerializableExt;
-use neo_codec::{MemoryReader, Serializable};
-use neo_native_contracts::native::LedgerContract;
-use neo_native_contracts::native::trimmed_block::TrimmedBlock;
+use neo_execution::contract_state::{ContractState, NefFile};
+use neo_execution::manifest::ContractManifest;
+use neo_execution::native::LedgerContract;
+use neo_execution::native::trimmed_block::TrimmedBlock;
 use neo_primitives::VerifyResult;
+use neo_primitives::codec::SerializableExtensions as SerializableExt;
+use neo_primitives::codec::{MemoryReader, Serializable};
 use neo_primitives::{UInt160, UInt256, WitnessScope};
 use neo_protocol::ProtocolSettings;
-use neo_protocol::execution::Block as LedgerBlock;
-use neo_protocol::execution::BlockHeader as LedgerBlockHeader;
+use neo_protocol::payloads::Block as LedgerBlock;
+use neo_protocol::payloads::Header as LedgerBlockHeader;
 use neo_protocol::payloads::Signer;
 use neo_protocol::payloads::block::Block;
 use neo_protocol::payloads::transaction::Transaction;
 use neo_protocol::witness::Witness;
-use neo_smart_contract::contract_state::{ContractState, NefFile};
-use neo_smart_contract::manifest::ContractManifest;
 use neo_storage::{StorageItem, StorageKey};
 use neo_vm::BinarySerializer;
 use neo_vm::ExecutionEngineLimits;
@@ -74,7 +74,7 @@ async fn get_storage_and_find_storage_accept_raw_numeric_contract_id() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn get_committee_returns_sorted_ecpoints_from_unsorted_cache() {
-    use neo_native_contracts::native::NativeContract;
+    use neo_execution::native::NativeContract;
     use neo_vm::StackItem;
 
     let system = test_system();
@@ -117,7 +117,7 @@ async fn get_committee_returns_sorted_ecpoints_from_unsorted_cache() {
     )
     .expect("serialize committee cache");
 
-    let neo_id = neo_native_contracts::native::NeoToken::new().id();
+    let neo_id = neo_execution::native::NeoToken::new().id();
     let mut store = system.context().store_snapshot_cache();
     store.add(
         StorageKey::new(neo_id, vec![14u8]),

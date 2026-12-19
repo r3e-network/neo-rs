@@ -8,11 +8,10 @@
 //! bookkeeping to this component while preserving actor-runtime semantics.
 
 use super::{
-    channels_config::ChannelsConfig, local_node::RemoteNodeSnapshot, payloads::VersionPayload,
-    validate_peer_endpoint,
+    PeerId, PeerRef, channels_config::ChannelsConfig, local_node::RemoteNodeSnapshot,
+    payloads::VersionPayload, validate_peer_endpoint,
 };
 use if_addrs::get_if_addrs;
-use neo_actors::{ActorContext, ActorRef, ScheduleHandle};
 use rand::{seq::IteratorRandom, thread_rng};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -23,7 +22,7 @@ use tokio::sync::oneshot;
 use tracing::{trace, warn};
 
 /// Interval used for connection maintenance checks (matches the C# timer).
-const TIMER_INTERVAL: Duration = Duration::from_millis(5_000);
+pub(crate) const PEER_TIMER_INTERVAL: Duration = Duration::from_millis(5_000);
 
 /// Ensures that we always request enough peers from the seed list when the
 /// connection pool is empty.  Mirrors C# `MaxCountFromSeedList`.
@@ -36,8 +35,8 @@ pub struct PeerTimer;
 /// Tracks per-peer connection metadata for currently connected nodes.
 #[derive(Clone, Debug)]
 pub struct ConnectedPeer {
-    /// The remote node's actor.
-    pub actor: ActorRef,
+    /// The remote node's typed session handle.
+    pub peer: PeerRef,
     /// Local endpoint the connection uses.
     pub endpoint: SocketAddr,
     /// The peer's remote endpoint.
@@ -52,13 +51,13 @@ pub struct ConnectedPeer {
 pub struct PeerState {
     config: ChannelsConfig,
     listener_tcp_port: u16,
-    connected_peers: HashMap<String, ConnectedPeer>,
+    connected_peers: HashMap<PeerId, ConnectedPeer>,
     connected_addresses: HashMap<IpAddr, usize>,
     unconnected_peers: HashSet<SocketAddr>,
     connecting_peers: HashSet<SocketAddr>,
     trusted_ip_addresses: HashSet<IpAddr>,
     local_addresses: HashSet<IpAddr>,
-    timer: Option<ScheduleHandle>,
+    timer_active: bool,
     upnp_configured: bool,
     configured: bool,
 }
@@ -72,7 +71,7 @@ impl fmt::Debug for PeerState {
             .field("connecting_peers", &self.connecting_peers.len())
             .field("trusted_ip_addresses", &self.trusted_ip_addresses.len())
             .field("local_addresses", &self.local_addresses)
-            .field("timer_active", &self.timer.is_some())
+            .field("timer_active", &self.timer_active)
             .field("upnp_configured", &self.upnp_configured)
             .finish()
     }
@@ -91,19 +90,19 @@ impl PeerState {
             connecting_peers: HashSet::new(),
             trusted_ip_addresses: HashSet::new(),
             local_addresses: HashSet::new(),
-            timer: None,
+            timer_active: false,
             upnp_configured: false,
             configured: false,
         }
     }
 
-    /// Applies the runtime configuration and starts the periodic maintenance
-    /// timer exactly like `Peer.OnStart`.
-    pub fn configure(&mut self, config: ChannelsConfig, ctx: &mut ActorContext) {
+    /// Applies the runtime configuration and activates periodic maintenance
+    /// exactly like `Peer.OnStart`.
+    pub fn configure(&mut self, config: ChannelsConfig) {
         self.listener_tcp_port = config.tcp.map_or(0, |endpoint| endpoint.port());
         self.config = config;
         self.configured = true;
-        self.ensure_timer(ctx);
+        self.timer_active = true;
     }
 
     /// Returns the active channel configuration.
@@ -116,11 +115,9 @@ impl PeerState {
         self.configured
     }
 
-    /// Cancels the scheduled maintenance timer.
+    /// Disables the periodic maintenance timer flag.
     pub fn cancel_timer(&mut self) {
-        if let Some(handle) = self.timer.take() {
-            handle.cancel();
-        }
+        self.timer_active = false;
     }
 
     /// Inserts new peers into the unconnected pool, applying the same
@@ -198,6 +195,15 @@ impl PeerState {
             return false;
         }
 
+        if self.subnet_cap_reached(endpoint.ip(), is_trusted) {
+            trace!(
+                target: "neo",
+                endpoint = %endpoint,
+                "rejecting connection: anti-eclipse subnet cap reached"
+            );
+            return false;
+        }
+
         if self
             .connected_peers
             .values()
@@ -232,10 +238,9 @@ impl PeerState {
     /// SECURITY: Validates peer endpoints before registering.
     pub fn register_connection(
         &mut self,
-        actor: ActorRef,
+        peer: PeerRef,
         snapshot: &RemoteNodeSnapshot,
         is_trusted: bool,
-        ctx: &mut ActorContext,
     ) -> bool {
         let remote_endpoint = normalize_endpoint(snapshot.remote_address);
 
@@ -274,8 +279,17 @@ impl PeerState {
             trace!(
                 target: "neo",
                 endpoint = %remote_endpoint,
-                existing = %existing.actor,
+                existing = %existing.peer.id(),
                 "duplicate peer connection ignored"
+            );
+            return false;
+        }
+
+        if self.subnet_cap_reached(remote_endpoint.ip(), is_trusted) {
+            trace!(
+                target: "neo",
+                endpoint = %remote_endpoint,
+                "rejecting registered inbound connection: anti-eclipse subnet cap reached"
             );
             return false;
         }
@@ -290,7 +304,7 @@ impl PeerState {
             self.trusted_ip_addresses.insert(remote_endpoint.ip());
         }
 
-        let path_key = actor.path().to_string();
+        let peer_id = peer.id();
         let advertised_endpoint = if snapshot.listen_tcp_port != 0
             && snapshot.listen_tcp_port != remote_endpoint.port()
         {
@@ -299,27 +313,22 @@ impl PeerState {
             remote_endpoint
         };
         self.connected_peers.insert(
-            path_key,
+            peer_id,
             ConnectedPeer {
-                actor: actor.clone(),
+                peer,
                 endpoint: advertised_endpoint,
                 remote_endpoint,
                 is_trusted,
                 established_at: Instant::now(),
             },
         );
-
-        if let Err(error) = ctx.watch(&actor) {
-            warn!(target: "neo", error = %error, "failed to watch remote node actor");
-        }
         true
     }
 
-    /// Removes bookkeeping for the specified actor and returns the associated
-    /// endpoint if it was tracked.
-    pub fn unregister_connection(&mut self, actor: &ActorRef) -> Option<(SocketAddr, SocketAddr)> {
-        let key = actor.path().to_string();
-        if let Some(peer) = self.connected_peers.remove(&key) {
+    /// Removes bookkeeping for the specified peer and returns the associated
+    /// endpoints if it was tracked.
+    pub fn unregister_connection(&mut self, peer_id: PeerId) -> Option<(SocketAddr, SocketAddr)> {
+        if let Some(peer) = self.connected_peers.remove(&peer_id) {
             let ip = peer.remote_endpoint.ip();
             if let Some(count) = self.connected_addresses.get_mut(&ip) {
                 if *count > 1 {
@@ -408,18 +417,6 @@ impl PeerState {
         allowed.saturating_sub(self.connected_peers.len() + self.connecting_peers.len())
     }
 
-    fn ensure_timer(&mut self, ctx: &mut ActorContext) {
-        self.cancel_timer();
-        let handle = ctx.schedule_tell_repeatedly_cancelable(
-            Duration::default(),
-            TIMER_INTERVAL,
-            &ctx.self_ref(),
-            PeerTimer,
-            None,
-        );
-        self.timer = Some(handle);
-    }
-
     /// Claims the one-shot UPnP setup of C# `Peer.OnStart`; returns the listener
     /// port when this node should try UPnP, marking it as configured.
     #[cfg(feature = "upnp")]
@@ -477,8 +474,8 @@ pub enum PeerCommand {
     },
     /// Registers a fully established remote node.
     ConnectionEstablished {
-        /// The remote node's actor.
-        actor: ActorRef,
+        /// The remote node's session handle.
+        peer: PeerRef,
         /// Snapshot of the remote node's handshake state.
         snapshot: RemoteNodeSnapshot,
         /// Whether the peer bypasses connection limits.
@@ -495,10 +492,10 @@ pub enum PeerCommand {
         /// The endpoint whose attempt failed.
         endpoint: SocketAddr,
     },
-    /// Handles termination of a remote actor.
+    /// Handles termination of a remote session task.
     ConnectionTerminated {
-        /// The actor that terminated.
-        actor: ActorRef,
+        /// The identifier of the terminated session.
+        peer_id: PeerId,
     },
     /// Returns the endpoints currently queued for connection.
     QueryConnectingPeers {
@@ -590,11 +587,50 @@ pub(crate) fn is_intranet_address(addr: &IpAddr) -> bool {
     }
 }
 
+fn normalize_ip_for_subnet(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+        v4 => v4,
+    }
+}
+
+/// Maps an IP address to its anti-eclipse subnet bucket (`/16` for IPv4, `/48` for IPv6).
+fn subnet_bucket(ip: IpAddr) -> IpAddr {
+    match normalize_ip_for_subnet(ip) {
+        IpAddr::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            IpAddr::V4(std::net::Ipv4Addr::new(a, b, 0, 0))
+        }
+        IpAddr::V6(v6) => {
+            let [s0, s1, s2, ..] = v6.segments();
+            IpAddr::V6(std::net::Ipv6Addr::new(s0, s1, s2, 0, 0, 0, 0, 0))
+        }
+    }
+}
+
+impl PeerState {
+    fn subnet_cap_reached(&self, raw_ip: IpAddr, is_trusted: bool) -> bool {
+        if is_trusted || self.config.max_connections_per_subnet == 0 {
+            return false;
+        }
+        let target_ip = normalize_ip_for_subnet(raw_ip);
+        if target_ip.is_loopback() {
+            return false;
+        }
+        let bucket = subnet_bucket(target_ip);
+        let subnet_count: usize = self
+            .connected_addresses
+            .iter()
+            .filter(|(ip, _)| subnet_bucket(normalize_ip_for_subnet(**ip)) == bucket)
+            .map(|(_, c)| *c)
+            .sum();
+        subnet_count >= self.config.max_connections_per_subnet
+    }
+}
+
 impl Drop for PeerState {
     fn drop(&mut self) {
-        if let Some(handle) = self.timer.take() {
-            handle.cancel();
-        }
+        self.timer_active = false;
     }
 }
 
@@ -628,6 +664,40 @@ mod upnp_tests {
 
         let mapped_public_v4: HashSet<IpAddr> = ["::ffff:8.8.8.8".parse().unwrap()].into();
         assert!(!upnp_eligible(&mapped_public_v4));
+    }
+
+    #[test]
+    fn anti_eclipse_subnet_bucketing_caps_v4_16_and_v6_48() {
+        let mut peer = PeerState::new(10333);
+        peer.config.max_connections = 40;
+        peer.config.max_connections_per_address = 3;
+        peer.config.max_connections_per_subnet = 2;
+
+        // Two distinct IPs in 203.0.0.0/16 fill the subnet bucket; 3rd IP (including IPv4-mapped) is blocked.
+        let ip1: IpAddr = "203.0.1.10".parse().unwrap();
+        let ip2: IpAddr = "203.0.2.20".parse().unwrap();
+        let ep3: SocketAddr = "203.0.3.30:10333".parse().unwrap();
+        let ep3_mapped: SocketAddr = "[::ffff:203.0.4.40]:10333".parse().unwrap();
+        let other_subnet: SocketAddr = "198.51.1.1:10333".parse().unwrap();
+
+        assert!(peer.begin_connect(SocketAddr::new(ip1, 10333), false));
+        peer.connected_addresses.insert(ip1, 1);
+        assert!(peer.begin_connect(SocketAddr::new(ip2, 10333), false));
+        peer.connected_addresses.insert(ip2, 1);
+        assert!(!peer.begin_connect(ep3, false));
+        assert!(!peer.begin_connect(ep3_mapped, false));
+        assert!(peer.begin_connect(ep3, true));
+        assert!(peer.begin_connect(other_subnet, false));
+
+        // Same /48 IPv6 prefix shares one bucket; distinct /48 is allowed.
+        assert_eq!(
+            subnet_bucket("2001:db8:abcd:1::1".parse().unwrap()),
+            subnet_bucket("2001:db8:abcd:ffff::9".parse().unwrap())
+        );
+        assert_ne!(
+            subnet_bucket("2001:db8:abcd::1".parse().unwrap()),
+            subnet_bucket("2001:db8:abce::1".parse().unwrap())
+        );
     }
 
     #[cfg(feature = "upnp")]

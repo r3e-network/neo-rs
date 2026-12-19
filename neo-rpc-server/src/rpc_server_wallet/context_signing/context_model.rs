@@ -180,7 +180,7 @@ pub(super) struct ContextItem {
 }
 
 impl ContextItem {
-    pub(super) fn from_contract(contract: &neo_smart_contract::Contract) -> Self {
+    pub(super) fn from_contract(contract: &neo_execution::Contract) -> Self {
         let parameters = contract
             .parameter_list
             .iter()
@@ -367,7 +367,7 @@ impl ParsedContractContext {
 
     pub(super) fn get_or_create_item_index(
         &mut self,
-        contract: &neo_smart_contract::Contract,
+        contract: &neo_execution::Contract,
     ) -> Option<usize> {
         let hash = contract.script_hash();
         if let Some(pos) = self.item_index(&hash) {
@@ -383,7 +383,7 @@ impl ParsedContractContext {
 
     pub(super) fn add_signature(
         &mut self,
-        contract: &neo_smart_contract::Contract,
+        contract: &neo_execution::Contract,
         pubkey_compressed: &[u8],
         signature: Vec<u8>,
     ) -> Result<bool, RpcException> {

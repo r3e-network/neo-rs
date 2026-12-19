@@ -20,13 +20,15 @@ use crate::network::p2p::payloads::{
     InventoryType, block::Block as PayloadBlock, header::Header, transaction::Transaction,
 };
 use crate::state_service::StateServiceSettings;
-use neo_codec::BinaryWriter;
-use neo_codec::Serializable;
-use neo_ledger::{LedgerContext, MAX_UNVERIFIED_CANDIDATES_PER_HEIGHT};
-use neo_native_contracts::fungible_token::{PREFIX_ACCOUNT, PREFIX_TOTAL_SUPPLY};
-use neo_native_contracts::gas_token::GasToken;
-use neo_native_contracts::{AccountState, NativeContract, Role, role_management::RoleManagement};
+use neo_execution::Contract;
+use neo_execution::error::CoreError;
+use neo_execution::fungible_token::{PREFIX_ACCOUNT, PREFIX_TOTAL_SUPPLY};
+use neo_execution::gas_token::GasToken;
+use neo_execution::ledger::{LedgerContext, MAX_UNVERIFIED_CANDIDATES_PER_HEIGHT};
+use neo_execution::{AccountState, NativeContract, Role, role_management::RoleManagement};
 use neo_primitives::WitnessScope;
+use neo_primitives::codec::BinaryWriter;
+use neo_primitives::codec::Serializable;
 use neo_primitives::{UInt160, UInt256};
 use neo_protocol::payloads::conflicts::Conflicts;
 use neo_protocol::payloads::signer::Signer;
@@ -34,8 +36,6 @@ use neo_protocol::payloads::transaction_attribute::TransactionAttribute;
 use neo_protocol::protocol_settings::ProtocolSettings;
 use neo_protocol::witness::Witness as PayloadWitness;
 use neo_protocol::witness::Witness;
-use neo_smart_contract::Contract;
-use neo_smart_contract::error::CoreError;
 use neo_storage::persistence::StoreCache;
 use neo_storage::{StorageItem, StorageKey};
 use neo_vm::BinarySerializer;
@@ -69,7 +69,7 @@ impl CommittingHandler for FailOnceCommittingHandler {
     fn blockchain_committing_handler(
         &self,
         _system: &dyn Any,
-        _block: &neo_protocol::execution::Block,
+        _block: &neo_protocol::payloads::Block,
         _snapshot: &neo_storage::persistence::PersistenceDataCache,
         _application_executed_list: &[neo_protocol::execution::ApplicationExecuted],
     ) {
@@ -78,7 +78,7 @@ impl CommittingHandler for FailOnceCommittingHandler {
     fn try_blockchain_committing_handler(
         &self,
         _system: &dyn Any,
-        _block: &neo_protocol::execution::Block,
+        _block: &neo_protocol::payloads::Block,
         _snapshot: &neo_storage::persistence::PersistenceDataCache,
         _application_executed_list: &[neo_protocol::execution::ApplicationExecuted],
     ) -> CoreResult<()> {
@@ -220,12 +220,7 @@ async fn ingress_verdict_for_future_block(transactions: Vec<Transaction>) -> Ver
 
     let mut blockchain = Blockchain::new(system.ledger_context());
     blockchain.system_context = Some(system.context());
-    blockchain
-        .on_new_block(
-            Arc::new(neo_protocol::execution::Block::from(&payload)),
-            true,
-        )
-        .await
+    blockchain.on_new_block(Arc::new(payload), true).await
 }
 
 fn distinct_transactions(count: u32, script_len: usize) -> Vec<Transaction> {

@@ -3,7 +3,7 @@
 //! Moved from `neo-core/tests` (task W3-C2) together with the blockchain actor
 //! it exercises; `BlockchainCommand`/`Import` still come from `neo-core`.
 
-use neo_ledger::{BlockchainCommand, Import};
+use neo_execution::ledger::{BlockchainCommand, Import};
 use neo_primitives::{UInt160, UInt256, WitnessScope};
 use neo_protocol::payloads::{Signer, Transaction};
 use neo_protocol::protocol_settings::ProtocolSettings;
@@ -70,7 +70,7 @@ async fn persist_block_reports_fee_burn_failure_for_unfunded_sender() {
     let system = NeoSystem::new(settings.clone(), None, None).expect("NeoSystem::new");
     let block = build_fee_burn_failure_block(&system, &settings);
 
-    let Err(err) = system.persist_block(neo_protocol::execution::Block::from(&block)) else {
+    let Err(err) = system.persist_block(block) else {
         panic!("persist should fail when sender cannot pay GAS fees")
     };
     let message = err.clone();
@@ -85,18 +85,18 @@ async fn persist_block_reports_fee_burn_failure_for_unfunded_sender() {
 async fn import_does_not_advance_height_when_persist_fails() {
     let settings = ProtocolSettings::mainnet();
     let system = NeoSystem::new(settings, None, None).expect("NeoSystem::new");
-    let blockchain = system.blockchain_actor();
+    let blockchain = system.blockchain_handle();
     let block = build_fee_burn_failure_block(&system, &ProtocolSettings::mainnet());
 
-    let block = neo_protocol::execution::Block::from(&block);
     let import = Import {
         block: Arc::new(block.clone()),
         blocks: vec![Arc::new(block)],
         verify: false,
+        reply: None,
     };
 
     blockchain
-        .tell(BlockchainCommand::Import(import))
+        .try_send(BlockchainCommand::Import(import))
         .expect("send failed");
 
     sleep(Duration::from_millis(100)).await;

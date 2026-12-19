@@ -19,7 +19,7 @@ use super::payloads::{
     AddrPayload, FilterAddPayload, FilterLoadPayload, GetBlockByIndexPayload, GetBlocksPayload,
     InvPayload, PingPayload, VersionPayload,
 };
-use neo_codec::{BinaryWriter, MemoryReader, Serializable};
+use neo_primitives::codec::{BinaryWriter, MemoryReader, Serializable};
 use neo_protocol::payloads::{Block, Extensible, Transaction};
 
 // ---------------------------------------------------------------------------
@@ -325,7 +325,7 @@ impl NetworkMessage {
     /// payload, so this is safe to use as a memory/write-budget charge.
     pub fn wire_size(&self) -> usize {
         let payload = self.payload.wire_payload_size();
-        2 + neo_codec::var_int::encoded_len(payload as u64) + payload
+        2 + neo_primitives::codec::var_int::encoded_len(payload as u64) + payload
     }
 
     /// Returns the message encoded as wire bytes (flags + command + payload).
@@ -340,8 +340,8 @@ impl NetworkMessage {
                 super::message::PAYLOAD_MAX_SIZE
             )));
         }
-        if !try_compress || payload_size <= neo_codec::COMPRESSION_MIN_SIZE {
-            let header_len = 2 + neo_codec::var_int::encoded_len(payload_size as u64);
+        if !try_compress || payload_size <= neo_primitives::codec::COMPRESSION_MIN_SIZE {
+            let header_len = 2 + neo_primitives::codec::var_int::encoded_len(payload_size as u64);
             let mut writer = BinaryWriter::with_capacity(header_len + payload_size);
             writer
                 .write_u8(MessageFlags::NONE.to_byte())
@@ -436,10 +436,13 @@ impl NetworkMessage {
                 command,
                 handshake_complete,
             );
-            decompressed_owned =
-                neo_codec::decompress_lz4(wire_slice, max_uncompressed).map_err(|e| {
-                    P2PMessageError::InvalidMessage(format!("Failed to decompress payload: {e}"))
-                })?;
+            decompressed_owned = neo_primitives::codec::decompress_lz4(
+                wire_slice,
+                max_uncompressed,
+            )
+            .map_err(|e| {
+                P2PMessageError::InvalidMessage(format!("Failed to decompress payload: {e}"))
+            })?;
             &decompressed_owned
         } else {
             wire_slice
@@ -684,11 +687,11 @@ mod tests {
     fn compressed_ping_exceeding_command_cap_is_rejected_before_allocating() {
         // Compress 1 KiB of zeros as a Ping message (command uncompressed limit is 64 bytes).
         let huge = vec![0u8; 1024];
-        let compressed = neo_codec::compress_lz4(&huge).expect("compress");
+        let compressed = neo_primitives::codec::compress_lz4(&huge).expect("compress");
         let mut wire = Vec::new();
         wire.push(MessageFlags::COMPRESSED.to_byte());
         wire.push(MessageCommand::Ping.to_byte());
-        neo_codec::var_int::write_var_bytes(&compressed, &mut wire);
+        neo_primitives::codec::var_int::write_var_bytes(&compressed, &mut wire);
 
         let err = NetworkMessage::from_bytes_with_handshake(&wire, false)
             .expect_err("oversized compressed Ping must be rejected");
@@ -696,11 +699,12 @@ mod tests {
 
         // Pre-handshake Block payload larger than 16 KiB must also be rejected before decompression.
         let large_block = vec![0u8; 32 * 1024];
-        let compressed_block = neo_codec::compress_lz4(&large_block).expect("compress block");
+        let compressed_block =
+            neo_primitives::codec::compress_lz4(&large_block).expect("compress block");
         let mut block_wire = Vec::new();
         block_wire.push(MessageFlags::COMPRESSED.to_byte());
         block_wire.push(MessageCommand::Block.to_byte());
-        neo_codec::var_int::write_var_bytes(&compressed_block, &mut block_wire);
+        neo_primitives::codec::var_int::write_var_bytes(&compressed_block, &mut block_wire);
 
         let pre_err = NetworkMessage::from_bytes_with_handshake(&block_wire, false)
             .expect_err("oversized pre-handshake Block must be rejected");
@@ -715,7 +719,7 @@ mod tests {
             let mut wire = Vec::new();
             wire.push(MessageFlags::COMPRESSED.to_byte());
             wire.push(cmd.to_byte());
-            neo_codec::var_int::write_var_bytes(&compressed, &mut wire);
+            neo_primitives::codec::var_int::write_var_bytes(&compressed, &mut wire);
             let err = NetworkMessage::from_bytes_with_handshake(&wire, true)
                 .expect_err("compressed non-compressible command must be rejected");
             assert!(matches!(err, P2PMessageError::InvalidMessage(_)));
@@ -726,7 +730,7 @@ mod tests {
         let mut raw_alert = Vec::new();
         raw_alert.push(MessageFlags::NONE.to_byte());
         raw_alert.push(MessageCommand::Alert.to_byte());
-        neo_codec::var_int::write_var_bytes(&over_4k, &mut raw_alert);
+        neo_primitives::codec::var_int::write_var_bytes(&over_4k, &mut raw_alert);
         // `framed_codec::command_payload_budget` returns 4096 even post-handshake.
         assert_eq!(
             crate::p2p::framed_codec::command_max_uncompressed_payload_size(

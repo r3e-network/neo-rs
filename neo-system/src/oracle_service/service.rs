@@ -17,9 +17,9 @@ use super::adapters::{
     CoreSnapshotFactory, CoreTxRelay,
 };
 use crate::neo_system::NeoSystem;
+pub use crate::state_service::oracle::OracleServiceError;
+use crate::state_service::oracle::service::OracleService as EngineService;
 use neo_cryptography::ECPoint;
-pub use neo_oracle::OracleServiceError;
-use neo_oracle::service::OracleService as EngineService;
 use neo_wallets::Wallet;
 use neo_wallets::signing::TrustedSignerClient;
 #[cfg(test)]
@@ -79,6 +79,12 @@ impl OracleService {
         self.inner.set_self_ref();
     }
 
+    /// Enables crash-safe persistence and recovery of unresolved Oracle response
+    /// transactions at `path`, returning the count of recovered requests.
+    pub fn enable_pending_journal(&self, path: &std::path::Path) -> Result<usize, String> {
+        self.inner.enable_pending_journal(path)
+    }
+
     /// Installs the immutable, startup-authenticated signer client.
     pub fn set_signer_client(&self, signer: TrustedSignerClient) {
         let network = self.inner.settings().network;
@@ -101,7 +107,7 @@ impl OracleService {
 
     /// Returns the current lifecycle status of the underlying Oracle engine.
     #[cfg(test)]
-    pub(crate) fn status(&self) -> neo_oracle::OracleStatus {
+    pub(crate) fn status(&self) -> crate::state_service::oracle::OracleStatus {
         self.inner.status()
     }
 
@@ -141,7 +147,7 @@ impl crate::events::handlers::CommittingHandler for OracleService {
     fn blockchain_committing_handler(
         &self,
         system: &dyn std::any::Any,
-        _block: &neo_protocol::execution::Block,
+        _block: &neo_protocol::payloads::Block,
         snapshot: &neo_storage::persistence::PersistenceDataCache,
         _application_executed_list: &[neo_protocol::execution::ApplicationExecuted],
     ) {
@@ -486,10 +492,13 @@ mod task34_signing_tests {
         let harness = signing_harness(registered.clone(), registered, 0x54);
         assert_eq!(
             harness.service.status(),
-            neo_oracle::OracleStatus::Unstarted
+            crate::state_service::oracle::OracleStatus::Unstarted
         );
         harness.service.on_wallet_changed(None);
         harness.service.stop();
-        assert_eq!(harness.service.status(), neo_oracle::OracleStatus::Stopped);
+        assert_eq!(
+            harness.service.status(),
+            crate::state_service::oracle::OracleStatus::Stopped
+        );
     }
 }

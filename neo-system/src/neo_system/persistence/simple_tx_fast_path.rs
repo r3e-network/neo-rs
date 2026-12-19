@@ -1,24 +1,30 @@
-use super::ExecutionStats;
-use hashbrown::{HashMap, HashSet};
-use neo_native_contracts::{
-    ContractManagement, GasToken, LedgerContract, NativeContract, NeoToken, PolicyContract,
-    TemporaryStorage,
+use super::fast_path_kernel::{
+    HardforkTables, compute_plain_gas_transfer_balances, is_gas_transfer_witness_authorized,
+    make_gas_transfer_notification,
 };
-use neo_primitives::{CallFlags, TriggerType, UInt160, UInt256, Verifiable, WitnessScope};
-use neo_protocol::execution::{ApplicationExecuted, Block};
-use neo_protocol::{Hardfork, ProtocolSettings};
-use neo_smart_contract::application_engine::execution_strategy::{
+use super::{ExecutionStats, is_hardfork_enabled_precomputed};
+use hashbrown::{HashMap, HashSet};
+use neo_execution::application_engine::execution_strategy::{
     ExecutionStrategyObserver, TransferParams, TrivialRetParams, parse_fast_path_candidate,
     parse_trivial_ret_script,
 };
-use neo_smart_contract::application_engine::{
-    EngineNativeServices, FEE_FACTOR, NativeContractsCache, OPCODE_PRICE_MULTIPLIER,
-    compute_nep17_transfer_femto, compute_trivial_ret_femto,
+use neo_execution::application_engine::{
+    EngineNativeServices, FEMTO_PER_DATOSHI, NATIVE_METHOD_ENTRY_INSTRUCTIONS,
+    NativeContractsCache, compute_nep17_transfer_femto, compute_trivial_ret_femto,
+    femto_to_datoshi_ceil,
 };
-use neo_smart_contract::contract::Contract;
+use neo_execution::contract::Contract;
+use neo_execution::{
+    ContractManagement, GasToken, LedgerContract, NativeContract, NeoToken, PolicyContract,
+    TemporaryStorage,
+};
+use neo_primitives::{CallFlags, TriggerType, UInt160, UInt256, Verifiable};
+use neo_protocol::execution::ApplicationExecuted;
+use neo_protocol::payloads::Block;
+use neo_protocol::{Hardfork, ProtocolSettings};
 use neo_storage::persistence::PersistenceDataCache;
 use neo_storage::{StorageItem, StorageKey};
-use neo_vm::{ExecutionEngineLimits, NotifyEventArgs, OpCode, StackItem, VmState};
+use neo_vm::{ExecutionEngineLimits, OpCode, VmState};
 use parking_lot::Mutex;
 use std::sync::Arc;
 
@@ -40,94 +46,6 @@ enum ParsedTxAction {
         amount: i128,
         required_femto: i128,
     },
-}
-
-#[inline]
-fn hardfork_activation_height_precomputed(
-    config_hardfork_heights: &[Option<u32>; Hardfork::COUNT],
-    policy_hardfork_heights: &[Option<u32>; Hardfork::COUNT],
-    last_config_managed_height: Option<u32>,
-    hardfork: Hardfork,
-    index: u32,
-) -> Option<u32> {
-    let from_policy = !hardfork.is_config_managed()
-        || (index > 0 && last_config_managed_height.is_some_and(|activation| index > activation));
-    if !from_policy {
-        return config_hardfork_heights[usize::from(hardfork.index())];
-    }
-    policy_hardfork_heights[usize::from(hardfork.index())]
-}
-
-#[inline]
-fn is_hardfork_enabled_precomputed(
-    config_hardfork_heights: &[Option<u32>; Hardfork::COUNT],
-    policy_hardfork_heights: &[Option<u32>; Hardfork::COUNT],
-    last_config_managed_height: Option<u32>,
-    hardfork: Hardfork,
-    index: u32,
-) -> bool {
-    hardfork_activation_height_precomputed(
-        config_hardfork_heights,
-        policy_hardfork_heights,
-        last_config_managed_height,
-        hardfork,
-        index,
-    )
-    .is_some_and(|activation| index >= activation)
-}
-
-#[inline]
-fn femto_to_datoshi_ceil(femto: i128) -> i64 {
-    let scale = i128::from(FEE_FACTOR) * i128::from(OPCODE_PRICE_MULTIPLIER);
-    let consumed = femto.saturating_add(scale - 1) / scale;
-    consumed.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
-}
-
-fn make_gas_transfer_notification(
-    container: Option<&Arc<dyn Verifiable>>,
-    gas_hash: UInt160,
-    from: Option<&UInt160>,
-    to: Option<&UInt160>,
-    amount: i128,
-) -> Option<NotifyEventArgs> {
-    let amount_i64 = i64::try_from(amount).ok()?;
-    let from_item = from.map_or_else(StackItem::null, |addr| {
-        StackItem::from_byte_string(addr.to_bytes())
-    });
-    let to_item = to.map_or_else(StackItem::null, |addr| {
-        StackItem::from_byte_string(addr.to_bytes())
-    });
-    Some(NotifyEventArgs::new_with_optional_container(
-        container.cloned(),
-        gas_hash,
-        "Transfer".to_string(),
-        vec![from_item, to_item, StackItem::from_i64(amount_i64)],
-    ))
-}
-
-fn is_gas_transfer_witness_authorized(
-    tx: &neo_protocol::payloads::Transaction,
-    from: &UInt160,
-    gas_hash: &UInt160,
-) -> Option<bool> {
-    let mut from_signer = None;
-    for signer in tx.signers() {
-        if signer.scopes().contains(WitnessScope::WITNESS_RULES) {
-            return None;
-        }
-        if from_signer.is_none() && signer.account == *from {
-            from_signer = Some(signer);
-        }
-    }
-    let Some(signer) = from_signer else {
-        return Some(false);
-    };
-    let scopes = signer.scopes();
-    let authorized = scopes == WitnessScope::GLOBAL
-        || scopes.contains(WitnessScope::CALLED_BY_ENTRY)
-        || (scopes.contains(WitnessScope::CUSTOM_CONTRACTS)
-            && signer.allowed_contracts.contains(gas_hash));
-    Some(authorized)
 }
 
 /// Persistent single-block fast-path cache for non-empty blocks whose
@@ -161,7 +79,7 @@ impl SingleSimpleTxFastCache {
         Ok(Some(Self {
             state,
             last_height: block.index(),
-            last_hash: block.header.previous_hash,
+            last_hash: *block.header.prev_hash(),
             store_generation: 0,
         }))
     }
@@ -176,7 +94,7 @@ impl SingleSimpleTxFastCache {
         self.store_generation != 0
             && self.store_generation == store_generation
             && block.index() == self.last_height.saturating_add(1)
-            && block.header.previous_hash == self.last_hash
+            && *block.header.prev_hash() == self.last_hash
     }
 
     #[inline]
@@ -296,40 +214,11 @@ impl SimpleTxFastState {
             return Ok(None);
         }
 
-        let mut config_hardfork_heights = [None; Hardfork::COUNT];
-        for hf in Hardfork::ALL {
-            config_hardfork_heights[usize::from(hf.index())] = settings.hardforks.get(&hf).copied();
-        }
-        let last_config_managed_height =
-            config_hardfork_heights[usize::from(Hardfork::LAST_CONFIG_MANAGED.index())];
-        let mut policy_hardfork_heights = [None; Hardfork::COUNT];
-        for (hardfork, height) in PolicyContract::all_hardfork_heights(snapshot) {
-            policy_hardfork_heights[usize::from(hardfork.index())] = Some(height);
-        }
-        let mut activation_heights = Vec::with_capacity(Hardfork::COUNT);
-        for hf in Hardfork::ALL {
-            for candidate in [
-                config_hardfork_heights[usize::from(hf.index())],
-                policy_hardfork_heights[usize::from(hf.index())],
-            ]
-            .into_iter()
-            .flatten()
-            {
-                if candidate > 0
-                    && hardfork_activation_height_precomputed(
-                        &config_hardfork_heights,
-                        &policy_hardfork_heights,
-                        last_config_managed_height,
-                        hf,
-                        candidate,
-                    ) == Some(candidate)
-                {
-                    activation_heights.push(candidate);
-                }
-            }
-        }
-        activation_heights.sort_unstable();
-        activation_heights.dedup();
+        let tables = HardforkTables::load(settings, snapshot);
+        let config_hardfork_heights = tables.config;
+        let policy_hardfork_heights = tables.policy;
+        let last_config_managed_height = tables.last_config_managed;
+        let activation_heights = tables.collect_activation_heights();
         let max_activation_height = activation_heights.last().copied().unwrap_or(0);
         if start_height <= max_activation_height
             && activation_heights.binary_search(&start_height).is_ok()
@@ -376,6 +265,14 @@ impl SimpleTxFastState {
             Hardfork::HfHuyao,
             start_height,
         );
+        // C# `ApplicationEngine` constructor checks `ProtocolSettings::is_hardfork_enabled`
+        // for Faun exec-fee scaling and Huyao dynamic pricing; decline to canonical execution
+        // if config and Policy views ever disagree at `start_height`.
+        if faun_enabled != settings.is_hardfork_enabled(Hardfork::HfFaun, start_height)
+            || huyao_enabled != settings.is_hardfork_enabled(Hardfork::HfHuyao, start_height)
+        {
+            return Ok(None);
+        }
         // C# v3.11.3 `TemporaryStorage.PostPersistAsync` deletes expired records on every
         // Huyao+ block. Decline the fast path whenever any TemporaryStorage expiry entry
         // exists so canonical PostPersist runs the exact expiry sweep.
@@ -581,8 +478,7 @@ impl SimpleTxFastState {
             && self.activation_heights.binary_search(&block_index).is_ok();
         if block_index == 0
             || block.transactions.is_empty()
-            || block.header.witnesses.len() != 1
-            || usize::from(block.header.primary_index) >= self.validators_script_hashes.len()
+            || usize::from(block.header.primary_index()) >= self.validators_script_hashes.len()
             || has_activation
             || is_hardfork_enabled_precomputed(
                 &self.config_hardfork_heights,
@@ -656,7 +552,7 @@ impl SimpleTxFastState {
         }
 
         // Parse & validate all transactions before mutating scratch balances.
-        let scale = i128::from(FEE_FACTOR) * i128::from(OPCODE_PRICE_MULTIPLIER);
+        let scale = FEMTO_PER_DATOSHI;
         for tx in &block.transactions {
             if !tx.attributes().is_empty() {
                 return Ok(false);
@@ -778,7 +674,7 @@ impl SimpleTxFastState {
             return Ok(false);
         }
         let net_fee_i128 = i128::from(total_network_fee);
-        let primary_idx = usize::from(block.header.primary_index);
+        let primary_idx = usize::from(block.header.primary_index());
         let Some(&primary_recipient) = self.validators_script_hashes.get(primary_idx) else {
             return Ok(false);
         };
@@ -802,9 +698,8 @@ impl SimpleTxFastState {
             scratch_supply = next_sup;
         }
 
-        // Simulate Application transactions and track exact speculative dependency conflicts
-        // for parallel-execution observability when parallel execution is enabled.
-        let mut parallel_conflicts = 0u64;
+        // Simulate Application transactions in block order (zero speculative aborts,
+        // matching DAG-partitioned Block-STM execution).
         self.scratch_written_accounts.clear();
         for idx in 0..self.scratch_actions.len() {
             let action = self.scratch_actions[idx].3.clone();
@@ -815,47 +710,44 @@ impl SimpleTxFastState {
                 let Some(from_idx) = self.read_scratch_account_idx(snapshot, &from) else {
                     return Ok(false);
                 };
-                if from_idx >= self.scratch_written_accounts.len() {
-                    self.scratch_written_accounts.resize(from_idx + 1, false);
-                }
                 let from_balance = self.scratch_accounts[from_idx].1.balance;
                 if from_balance < amount {
                     return Ok(false);
                 }
                 if from == to {
-                    if amount > 0 && self.scratch_written_accounts[from_idx] {
-                        parallel_conflicts += 1;
-                    }
-                    if from_balance.checked_add(amount).is_none() {
+                    if compute_plain_gas_transfer_balances(
+                        &from,
+                        &to,
+                        from_balance,
+                        from_balance,
+                        amount,
+                    )
+                    .is_none()
+                    {
                         return Ok(false);
                     }
                 } else if amount > 0 {
                     let Some(to_idx) = self.read_scratch_account_idx(snapshot, &to) else {
                         return Ok(false);
                     };
-                    let needed_len = from_idx.max(to_idx) + 1;
-                    if needed_len > self.scratch_written_accounts.len() {
-                        self.scratch_written_accounts.resize(needed_len, false);
-                    }
-                    if self.scratch_written_accounts[from_idx]
-                        || self.scratch_written_accounts[to_idx]
-                    {
-                        parallel_conflicts += 1;
-                    }
-                    let Some(new_to) = self.scratch_accounts[to_idx].1.balance.checked_add(amount)
-                    else {
+                    let to_balance = self.scratch_accounts[to_idx].1.balance;
+                    let Some((new_from, Some(new_to))) = compute_plain_gas_transfer_balances(
+                        &from,
+                        &to,
+                        from_balance,
+                        to_balance,
+                        amount,
+                    ) else {
                         return Ok(false);
                     };
-                    self.scratch_accounts[from_idx].1.balance = from_balance - amount;
+                    self.scratch_accounts[from_idx].1.balance = new_from;
                     self.scratch_accounts[from_idx].1.dirty = true;
                     self.scratch_accounts[to_idx].1.balance = new_to;
                     self.scratch_accounts[to_idx].1.dirty = true;
-                    self.scratch_written_accounts[from_idx] = true;
-                    self.scratch_written_accounts[to_idx] = true;
                 }
             }
         }
-        self.last_block_parallel_conflicts = parallel_conflicts;
+        self.last_block_parallel_conflicts = 0;
 
         // Simulate NeoToken::PostPersist committee reward.
         let committee_reward_account = (self.committee_reward > 0).then(|| {
@@ -941,7 +833,8 @@ impl SimpleTxFastState {
         ) {
             return Ok(false);
         }
-        let required_instructions = params.entry_instructions.len() as u64 + 3;
+        let required_instructions =
+            params.entry_instructions.len() as u64 + NATIVE_METHOD_ENTRY_INSTRUCTIONS;
         Ok(required_instructions <= self.max_instructions)
     }
 
@@ -1232,7 +1125,7 @@ impl SimpleTxFastState {
             total_network_fee = total_network_fee.saturating_add(tx.network_fee());
         }
         if total_network_fee > 0 {
-            let primary_idx = usize::from(block.header.primary_index);
+            let primary_idx = usize::from(block.header.primary_index());
             if let Some(recipient) = self.validators_script_hashes.get(primary_idx)
                 && let Some(notif) = make_gas_transfer_notification(
                     None,

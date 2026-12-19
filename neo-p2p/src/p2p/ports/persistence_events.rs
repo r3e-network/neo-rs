@@ -11,9 +11,6 @@
 //! Only canonical protocol payloads, p2p's own `InventoryType`/`VerifyResult`,
 //! and primitives cross the boundary.
 
-use crate::p2p::InventoryType;
-use crate::p2p::VerifyResult;
-use neo_primitives::UInt256;
 use neo_protocol::payloads::Block;
 
 /// A block that was successfully committed to the local chain.
@@ -39,24 +36,7 @@ pub struct PersistFailure {
     pub index: u32,
 }
 
-/// Outcome of relaying one inventory item.
-///
-/// Mirrors `RelayResult`. The system layer tells it back to the actor that
-/// submitted the inventory (the remote node) and publishes it on the event
-/// stream. A [`InventoryType::Block`] relay rejected on its content gets the
-/// supplying peer scored and disconnected (`RemoteNode::on_relay_outcome`);
-/// the task manager ignores it because the event carries no peer.
-#[derive(Debug, Clone)]
-pub struct RelayOutcome {
-    /// Type of inventory that was relayed.
-    pub inventory_type: InventoryType,
-    /// Hash of the relayed inventory.
-    pub hash: UInt256,
-    /// Optional block index context.
-    pub block_index: Option<u32>,
-    /// Verification result of the relay.
-    pub result: VerifyResult,
-}
+pub use neo_execution::ledger::RelayOutcome;
 
 /// A persistence/relay notification delivered to the task manager.
 #[derive(Debug, Clone)]

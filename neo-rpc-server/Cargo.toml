@@ -11,25 +11,17 @@ license.workspace = true
 keywords.workspace = true
 categories.workspace = true
 readme.workspace = true
-description = "RPC server, application logs, and token tracker for Neo blockchain"
+description = "RPC server, RPC client, application logs, and token tracker for Neo blockchain"
 
 [dependencies]
 # Internal crates
-# Phase 2 S5: shared RPC vocabulary (models/serialization/error) comes from
-# the extracted client crate; the server keeps the heavy system/ledger face.
-neo-rpc-client = { workspace = true }
-neo-primitives = { workspace = true }
+neo-primitives = { workspace = true, features = ["time", "random"] }
 neo-cryptography = { workspace = true }
-neo-codec = { workspace = true }
 # `application_logs` and `tokens_tracker` bind directly to these leaf crates
 # (task 134, D3=a; task 140).
 neo-storage = { workspace = true }
-neo-ledger = { workspace = true }
 neo-protocol = { workspace = true }
-# Task 206: the RPC server actor relay binds directly to neo-actors instead of
-# the neo-core `runtime` compatibility re-export (same types, TypeId-preserving).
-neo-actors = { workspace = true }
-neo-smart-contract = { workspace = true }
+neo-execution = { workspace = true }
 # Task 153: `NeoSystem` is consumed through the `neo_system::*` facade, which
 # re-exports the canonical `neo_core::neo_system` surface (same types), so the
 # RPC server/session code no longer needs to name neo-core for it.
@@ -37,12 +29,9 @@ neo-system = { workspace = true }
 # Phase 1 S1: P2P surface bound directly from the extracted crate.
 neo-p2p = { workspace = true }
 # Phase 1 S3: state-service surface bound directly from the extracted crate.
-neo-state-service = { workspace = true }
-neo-json = { workspace = true }
 # Wallet primitives (task D4): server RPC endpoints bind to neo-wallets directly.
 neo-wallets = { workspace = true }
 # Native contracts are used by RPC server for GAS, NEO, and other native contract interactions
-neo-native-contracts = { workspace = true }
 # `application_logs` and `tokens_tracker` bind directly to the VM, so neo-vm
 # is a non-optional dependency (task 140).
 neo-vm = { workspace = true }
@@ -63,8 +52,9 @@ thiserror = { workspace = true }
 # Logging
 tracing = { workspace = true }
 
-# Web server. `websocket`: the `/ws` subscriptions route.
-warp = { workspace = true, features = ["compression-gzip", "websocket"] }
+# Web server. `ws`: the `/ws` subscriptions route.
+axum = { workspace = true, features = ["ws"] }
+tower-http = { workspace = true }
 hyper = { workspace = true }
 hyper-util = { workspace = true }
 http-body = { workspace = true }
@@ -97,21 +87,31 @@ socket2 = { workspace = true }
 # Cryptography
 zeroize = { workspace = true }
 rand = { workspace = true }
+# RPC client transport and helpers
+reqwest = { workspace = true }
+regex = { version = "1.10" }
+# Admin console optional dependencies (activated by `admin` feature)
+toml = { workspace = true, optional = true }
+toml_edit = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
+subtle = { workspace = true, optional = true }
+hex = { workspace = true, optional = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util", "macros"] }
 tempfile = { workspace = true }
 tracing-subscriber = { workspace = true }
-# `warp::test` drives the routes in-process; `tower::service_fn` stands in
-# for the routes where the gate is tested on its own.
-warp = { workspace = true, features = ["test"] }
+# `tower::ServiceExt::oneshot` drives routes in-process; `tower::service_fn`
+# stands in for the routes where the gate is tested on its own.
 tower = { version = "0.5", features = ["util"] }
 # Test identity for the PKCS#12 TLS configuration.
 rcgen = "0.12"
+mockito = "1.0"
 
 [features]
 default = []
 jsonrpsee-server = ["dep:jsonrpsee"]
+admin = ["dep:toml", "dep:toml_edit", "dep:sha2", "dep:subtle", "dep:hex"]
 
 [lints]
 workspace = true

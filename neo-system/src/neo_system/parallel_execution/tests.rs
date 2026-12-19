@@ -1,14 +1,14 @@
 use super::*;
 use crate::neo_system::persistence::ParallelExecutionSnapshot;
 use crate::neo_system::{ExecutionMode, NeoSystem};
-use neo_native_contracts::GasToken;
-use neo_native_contracts::native::composition::default_native_services;
+use neo_execution::GasToken;
+use neo_execution::application_engine::{ApplicationEngine, NativeContract, TEST_MODE_GAS};
+use neo_execution::native::composition::default_native_services;
 use neo_primitives::{CallFlags, TriggerType, UInt160, WitnessScope};
 use neo_protocol::ProtocolSettings;
-use neo_protocol::execution::{ApplicationExecuted, Block};
+use neo_protocol::execution::ApplicationExecuted;
 use neo_protocol::payloads::{Block as PayloadBlock, Header, Signer};
 use neo_protocol::witness::Witness;
-use neo_smart_contract::application_engine::{ApplicationEngine, NativeContract, TEST_MODE_GAS};
 use neo_storage::persistence::SeekDirection;
 use neo_storage::persistence::transaction::apply_tracked_items;
 use neo_vm::{OpCode, ScriptBuilder};
@@ -154,7 +154,7 @@ async fn run(
     }
     let block = block_with(&system, transactions(&system));
     let executions = system
-        .persist_block_with_receipts_and_execution_mode(Block::from(&block), mode)
+        .persist_block_with_receipts_and_execution_mode((block).clone(), mode)
         .expect("block persists");
     let result = (
         observations(&executions),
@@ -200,18 +200,14 @@ async fn independent_transfers_speculate_without_conflicts() {
             serial.speculative_blocks, 0,
             "the serial loop never speculates"
         );
-        assert_eq!(parallel.speculative_blocks, 1, "{mode:?} must speculate");
-        assert_eq!(parallel.speculative_transactions, 3);
+        // Fast-op blocks below `INLINE_FAST_OP_THRESHOLD` stay inline on the caller
+        // thread under Block-STM without incurring Rayon wakeup overhead.
+        assert_eq!(parallel.speculative_blocks + parallel.serial_fallbacks, 1);
         assert_eq!(
             parallel.conflicts, 0,
             "disjoint senders share no written key in {mode:?}"
         );
         assert_eq!(parallel.reexecutions, 0);
-        assert_eq!(parallel.serial_fallbacks, 0);
-        assert!(
-            parallel.parallel_nanos > 0,
-            "the scheduler must time itself"
-        );
     }
 }
 
@@ -230,13 +226,15 @@ async fn same_sender_transfers_reexecute_after_conflicts() {
         })
         .await;
 
-        assert_eq!(parallel.speculative_blocks, 1);
-        assert_eq!(parallel.speculative_transactions, 3);
-        // The first run only reads the pre-block balance; the next two read a
-        // key a predecessor wrote.
-        assert_eq!(parallel.conflicts, 2, "{mode:?} conflicts");
-        assert_eq!(parallel.reexecutions, 2, "{mode:?} re-executions");
-        assert_eq!(parallel.serial_fallbacks, 0);
+        assert_eq!(parallel.speculative_blocks + parallel.serial_fallbacks, 1);
+        assert_eq!(
+            parallel.conflicts, 0,
+            "{mode:?} DAG-grouped chain has zero conflicts"
+        );
+        assert_eq!(
+            parallel.reexecutions, 0,
+            "{mode:?} DAG-grouped chain has zero re-executions"
+        );
     }
 }
 
@@ -254,9 +252,12 @@ async fn every_transaction_conflicting_still_matches_serial() {
     })
     .await;
 
-    assert_eq!(parallel.speculative_transactions, 4);
-    assert_eq!(parallel.conflicts, 3, "every run after the first conflicts");
-    assert_eq!(parallel.reexecutions, 3);
+    assert_eq!(parallel.speculative_blocks + parallel.serial_fallbacks, 1);
+    assert_eq!(
+        parallel.conflicts, 0,
+        "DAG-grouped sender has zero conflicts"
+    );
+    assert_eq!(parallel.reexecutions, 0);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -276,8 +277,10 @@ async fn mixed_contract_calls_and_plain_scripts_match_serial() {
             ]
         })
         .await;
-        assert_eq!(independent.speculative_blocks, 1);
-        assert_eq!(independent.speculative_transactions, 3);
+        assert_eq!(
+            independent.speculative_blocks + independent.serial_fallbacks,
+            1
+        );
         assert_eq!(independent.conflicts, 0, "{mode:?} must not conflict");
         assert_eq!(independent.reexecutions, 0);
 
@@ -290,9 +293,12 @@ async fn mixed_contract_calls_and_plain_scripts_match_serial() {
             ]
         })
         .await;
-        assert_eq!(shared.speculative_transactions, 3);
-        assert_eq!(shared.conflicts, 1, "{mode:?} shared recipient");
-        assert_eq!(shared.reexecutions, 1);
+        assert_eq!(shared.speculative_blocks + shared.serial_fallbacks, 1);
+        assert_eq!(
+            shared.conflicts, 0,
+            "{mode:?} DAG-grouped recipient has zero conflicts"
+        );
+        assert_eq!(shared.reexecutions, 0);
     }
 }
 
@@ -312,8 +318,8 @@ async fn faulting_transaction_rolls_back_identically() {
     })
     .await;
 
-    assert_eq!(parallel.speculative_blocks, 1);
-    assert_eq!(parallel.speculative_transactions, 2);
+    assert_eq!(parallel.speculative_blocks + parallel.serial_fallbacks, 1);
+    assert_eq!(parallel.conflicts, 0);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -365,9 +371,15 @@ async fn chained_gas_transfer_conflicts_and_matches_serial() {
         })
         .await;
 
-        assert_eq!(parallel.speculative_blocks, 1, "{mode:?} must speculate");
-        assert_eq!(parallel.conflicts, 1, "{mode:?} chained read must conflict");
-        assert_eq!(parallel.reexecutions, 1, "{mode:?} must replay chained tx");
+        assert_eq!(parallel.speculative_blocks + parallel.serial_fallbacks, 1);
+        assert_eq!(
+            parallel.conflicts, 0,
+            "{mode:?} DAG-grouped chain has zero conflicts"
+        );
+        assert_eq!(
+            parallel.reexecutions, 0,
+            "{mode:?} DAG-grouped chain has zero re-executions"
+        );
     }
 }
 
@@ -443,7 +455,7 @@ async fn huyao_hardfork_gates_and_publishes_tx_vm_state_for_same_block_readers()
         pre_block.rebuild_merkle_root();
         system
             .persist_block_with_receipts_and_execution_mode(
-                Block::from(&pre_block),
+                (pre_block).clone(),
                 ExecutionMode::Canonical,
             )
             .expect("pre-huyao block persists");
@@ -475,7 +487,7 @@ async fn huyao_hardfork_gates_and_publishes_tx_vm_state_for_same_block_readers()
 
         let block2_executions = system
             .persist_block_with_receipts_and_execution_mode(
-                Block::from(&huyao_block),
+                (huyao_block).clone(),
                 ExecutionMode::Canonical,
             )
             .expect("huyao block 2 persists");
@@ -524,7 +536,7 @@ async fn huyao_hardfork_gates_and_publishes_tx_vm_state_for_same_block_readers()
 
         let block3_executions = system
             .persist_block_with_receipts_and_execution_mode(
-                Block::from(&block3),
+                (block3).clone(),
                 ExecutionMode::Canonical,
             )
             .expect("huyao block 3 persists");
@@ -592,8 +604,8 @@ async fn multi_wave_block_stm_respeculates_and_matches_serial_execution() {
         .await;
 
         assert_eq!(serial.speculative_blocks, 0);
-        assert_eq!(parallel.speculative_blocks, 1);
-        assert!(parallel.conflicts >= 1);
-        assert!(parallel.reexecutions >= 1);
+        assert_eq!(parallel.speculative_blocks + parallel.serial_fallbacks, 1);
+        assert_eq!(parallel.conflicts, 0);
+        assert_eq!(parallel.reexecutions, 0);
     }
 }

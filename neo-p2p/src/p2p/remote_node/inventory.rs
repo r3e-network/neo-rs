@@ -9,11 +9,12 @@ use crate::p2p::payloads::merkle_block_payload::MerkleBlockPayload;
 use crate::p2p::payloads::transaction::{MAX_TRANSACTION_SIZE, Transaction};
 use crate::p2p::payloads::{block::Block, extensible_payload::ExtensiblePayload};
 use crate::p2p::task_manager::BLOCK_INDEX_LOOKAHEAD;
-use neo_codec::{HashSetCache, Serializable};
-use neo_ledger::BlockchainCommand;
+use crate::p2p::{ChannelResult, PeerRef};
+use neo_execution::ledger::BlockchainCommand;
 use neo_primitives::ContainsTransactionType;
 use neo_primitives::UInt160;
 use neo_primitives::UInt256;
+use neo_primitives::codec::{HashSetCache, Serializable};
 use std::collections::HashSet;
 use std::sync::Arc;
 use tracing::{trace, warn};
@@ -46,7 +47,7 @@ fn should_reprocess_known_block(block_index: u32, current_height: u32) -> bool {
 }
 
 impl RemoteNode {
-    pub(super) fn on_inv(&mut self, payload: &InvPayload, ctx: &mut neo_actors::ActorContext) {
+    pub(super) fn on_inv(&mut self, payload: &InvPayload, self_ref: &PeerRef) {
         if payload.is_empty() {
             return;
         }
@@ -115,7 +116,7 @@ impl RemoteNode {
         }
 
         if let Err(err) = self.system.task_manager().new_tasks(
-            ctx.self_ref(),
+            self_ref.clone(),
             InvPayload::new(payload.inventory_type, hashes),
         ) {
             warn!(
@@ -131,13 +132,14 @@ impl RemoteNode {
         hash: UInt256,
         block: Option<Block>,
         block_index: Option<u32>,
-        ctx: &neo_actors::ActorContext,
+        self_ref: &PeerRef,
     ) {
-        if let Err(err) =
-            self.system
-                .task_manager()
-                .inventory_completed(ctx.self_ref(), hash, block, block_index)
-        {
+        if let Err(err) = self.system.task_manager().inventory_completed(
+            self_ref.clone(),
+            hash,
+            block,
+            block_index,
+        ) {
             warn!(
                 target: "neo",
                 error = %err,
@@ -150,12 +152,12 @@ impl RemoteNode {
         &self,
         hash: UInt256,
         block_index: u32,
-        ctx: &neo_actors::ActorContext,
+        self_ref: &PeerRef,
     ) {
         if let Err(err) =
             self.system
                 .task_manager()
-                .inventory_duplicate(ctx.self_ref(), hash, block_index)
+                .inventory_duplicate(self_ref.clone(), hash, block_index)
         {
             warn!(
                 target: "neo",
@@ -171,9 +173,9 @@ impl RemoteNode {
     /// inventory task waiting on the payload is released.
     fn admit_received_hash(
         &mut self,
-        hash: neo_codec::IoResult<UInt256>,
+        hash: neo_primitives::codec::IoResult<UInt256>,
         what: &str,
-        ctx: &neo_actors::ActorContext,
+        self_ref: &PeerRef,
     ) -> Option<UInt256> {
         let hash = match hash {
             Ok(hash) => hash,
@@ -191,18 +193,14 @@ impl RemoteNode {
             return None;
         }
         self.pending_known_hashes.remove(&hash);
-        self.notify_inventory_completed(hash, None, None, ctx);
+        self.notify_inventory_completed(hash, None, None, self_ref);
         Some(hash)
     }
 
     /// Sends `block` to the peer, filtered through its bloom filter when one is
     /// registered and in full otherwise; a filter payload that cannot be built
     /// is logged and the block skipped.
-    async fn send_block(
-        &mut self,
-        block: Block,
-        hash: UInt256,
-    ) -> neo_actors::ActorRuntimeResult<bool> {
+    async fn send_block(&mut self, block: Block, hash: UInt256) -> ChannelResult<bool> {
         let message = match self.bloom_filter_flags(&block) {
             Some(flags) => match MerkleBlockPayload::try_create(&block, flags) {
                 Ok(payload) => ProtocolMessage::MerkleBlock(payload),
@@ -225,8 +223,8 @@ impl RemoteNode {
     pub(super) async fn on_transaction(
         &mut self,
         transaction: Transaction,
-        ctx: &mut neo_actors::ActorContext,
-    ) -> neo_actors::ActorResult {
+        self_ref: &PeerRef,
+    ) -> ChannelResult<()> {
         // Validate transaction size before processing (matches C# MAX_TRANSACTION_SIZE)
         let tx_size = transaction.size();
         if tx_size > MAX_TRANSACTION_SIZE {
@@ -240,7 +238,7 @@ impl RemoteNode {
             return Ok(());
         }
 
-        let Some(hash) = self.admit_received_hash(transaction.try_hash(), "transaction", ctx)
+        let Some(hash) = self.admit_received_hash(transaction.try_hash(), "transaction", self_ref)
         else {
             return Ok(());
         };
@@ -285,7 +283,7 @@ impl RemoteNode {
 
         if let Err(err) = self
             .system
-            .enqueue_preverify(transaction, true, Some(ctx.self_ref()))
+            .enqueue_preverify(transaction, true, Some(self_ref.relay_reply()))
             .await
         {
             // The transaction was not accepted by the preverification worker. Remove
@@ -310,11 +308,7 @@ impl RemoteNode {
         Ok(())
     }
 
-    pub(super) async fn on_block(
-        &mut self,
-        block: Block,
-        ctx: &mut neo_actors::ActorContext,
-    ) -> neo_actors::ActorResult {
+    pub(super) async fn on_block(&mut self, block: Block, self_ref: &PeerRef) -> ChannelResult<()> {
         let block_idx = block.index();
         let hash = match block.try_hash() {
             Ok(hash) => hash,
@@ -334,7 +328,7 @@ impl RemoteNode {
         // Already persisted. Release the in-flight index task; do not forward again.
         if block_idx <= current_height {
             self.known_hashes.try_add(hash);
-            self.notify_inventory_completed(hash, None, Some(block_idx), ctx);
+            self.notify_inventory_completed(hash, None, Some(block_idx), self_ref);
             return Ok(());
         }
 
@@ -359,30 +353,27 @@ impl RemoteNode {
                 // The payload was already forwarded by this session. Release only
                 // this peer's local task so it can keep requesting, without
                 // cancelling other sessions' active requests for this height.
-                self.notify_inventory_duplicate(hash, block.index(), ctx);
+                self.notify_inventory_duplicate(hash, block.index(), self_ref);
                 return Ok(());
             }
             self.reprocess_frontier = block_idx;
         }
         self.pending_known_hashes.remove(&hash);
-        self.update_last_block_index(block.index(), ctx);
+        self.update_last_block_index(block.index(), self_ref);
         let block_clone = block.clone();
-        self.notify_inventory_completed(hash, Some(block_clone), Some(block.index()), ctx);
+        self.notify_inventory_completed(hash, Some(block_clone), Some(block.index()), self_ref);
 
-        // Convert payload Block to execution Block for blockchain actor
-        let exec_block = neo_protocol::execution::Block::from(&block);
-        let block = Arc::new(exec_block);
+        let block = Arc::new(block);
 
         if let Err(err) = self
             .system
             .blockchain()
-            .tell_from_async(
-                BlockchainCommand::InventoryBlock {
-                    block,
-                    relay: false,
-                },
-                Some(ctx.self_ref()),
-            )
+            .send(BlockchainCommand::InventoryBlock {
+                block,
+                relay: false,
+                sender_id: Some(self_ref.id().0),
+                reply: Some(self_ref.relay_reply()),
+            })
             .await
         {
             warn!(
@@ -398,9 +389,10 @@ impl RemoteNode {
     pub(super) async fn on_extensible(
         &mut self,
         mut payload: ExtensiblePayload,
-        ctx: &mut neo_actors::ActorContext,
-    ) -> neo_actors::ActorResult {
-        let Some(hash) = self.admit_received_hash(payload.try_hash(), "extensible payload", ctx)
+        self_ref: &PeerRef,
+    ) -> ChannelResult<()> {
+        let Some(hash) =
+            self.admit_received_hash(payload.try_hash(), "extensible payload", self_ref)
         else {
             return Ok(());
         };
@@ -408,13 +400,11 @@ impl RemoteNode {
         if let Err(err) = self
             .system
             .blockchain()
-            .tell_from_async(
-                BlockchainCommand::InventoryExtensible {
-                    payload,
-                    relay: true,
-                },
-                Some(ctx.self_ref()),
-            )
+            .send(BlockchainCommand::InventoryExtensible {
+                payload,
+                relay: true,
+                reply: Some(self_ref.relay_reply()),
+            })
             .await
         {
             warn!(
@@ -427,7 +417,7 @@ impl RemoteNode {
         Ok(())
     }
 
-    pub(super) async fn on_mempool(&mut self) -> neo_actors::ActorResult {
+    pub(super) async fn on_mempool(&mut self) -> ChannelResult<()> {
         if !self.allow_peer_query() {
             return Ok(());
         }
@@ -448,7 +438,7 @@ impl RemoteNode {
         Ok(())
     }
 
-    pub(super) async fn on_get_data(&mut self, payload: &InvPayload) -> neo_actors::ActorResult {
+    pub(super) async fn on_get_data(&mut self, payload: &InvPayload) -> ChannelResult<()> {
         if payload.is_empty() || !self.allow_peer_query() {
             return Ok(());
         }
@@ -533,10 +523,7 @@ impl RemoteNode {
         Ok(())
     }
 
-    pub(super) async fn on_get_blocks(
-        &mut self,
-        payload: GetBlocksPayload,
-    ) -> neo_actors::ActorResult {
+    pub(super) async fn on_get_blocks(&mut self, payload: GetBlocksPayload) -> ChannelResult<()> {
         if !self.allow_peer_query() {
             return Ok(());
         }
@@ -564,7 +551,7 @@ impl RemoteNode {
     pub(super) async fn on_get_block_by_index(
         &mut self,
         payload: GetBlockByIndexPayload,
-    ) -> neo_actors::ActorResult {
+    ) -> ChannelResult<()> {
         if !self.allow_peer_query() {
             return Ok(());
         }
@@ -591,7 +578,7 @@ impl RemoteNode {
         Ok(())
     }
 
-    pub(super) fn on_not_found(&mut self, payload: InvPayload, ctx: &neo_actors::ActorContext) {
+    pub(super) fn on_not_found(&mut self, payload: InvPayload, self_ref: &PeerRef) {
         for hash in &payload.hashes {
             self.pending_known_hashes.remove(hash);
         }
@@ -599,7 +586,7 @@ impl RemoteNode {
         if let Err(err) = self
             .system
             .task_manager()
-            .restart_tasks(ctx.self_ref(), payload)
+            .restart_tasks(self_ref.clone(), payload)
         {
             warn!(
                 target: "neo",

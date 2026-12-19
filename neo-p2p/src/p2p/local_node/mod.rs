@@ -58,9 +58,10 @@
 // modifications are permitted.
 
 use super::{
+    ChannelResult, PeerId, PeerRef,
     capabilities::NodeCapability,
     channels_config::ChannelsConfig,
-    peer::{MAX_COUNT_FROM_SEED_LIST, PeerCommand, PeerState, PeerTimer},
+    peer::{MAX_COUNT_FROM_SEED_LIST, PEER_TIMER_INTERVAL, PeerCommand, PeerState},
     remote_node::{RemoteNode, RemoteNodeCommand},
 };
 use crate::p2p::P2PContext;
@@ -71,13 +72,10 @@ use crate::p2p::payloads::{
 };
 use crate::p2p::services::PeerManagerService;
 use crate::p2p::{NetworkMessage, ProtocolMessage};
-use async_trait::async_trait;
-use neo_actors::{Actor, ActorContext, ActorRef, ActorResult, Props, Terminated};
-use neo_codec::{BinaryWriter, Serializable};
+use neo_primitives::codec::{BinaryWriter, Serializable};
 use neo_protocol::protocol_settings::ProtocolSettings;
 use parking_lot::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use rand::{seq::IteratorRandom, thread_rng};
-use std::any::Any;
 use std::collections::{HashMap, HashSet};
 use std::io::ErrorKind;
 use std::net::{IpAddr, SocketAddr, TcpListener as StdTcpListener};
@@ -85,7 +83,8 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::{
     net::{TcpListener, TcpStream, lookup_host},
-    sync::oneshot,
+    sync::{mpsc, oneshot},
+    task::JoinHandle,
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tracing::{debug, error, trace, warn};
@@ -109,7 +108,7 @@ mod types;
 
 // Re-exports
 pub use actor::LocalNodeActor;
-pub use handle::LocalNodeHandle;
+pub use handle::{LocalNodeHandle, LocalNodeMsg};
 pub use state::LocalNode;
 pub use types::{BroadcastEvent, LocalNodeCommand, RelayInventory, RemoteNodeSnapshot};
 

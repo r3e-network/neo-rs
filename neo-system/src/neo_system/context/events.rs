@@ -6,10 +6,9 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::thread;
 
-use neo_actors::EventStreamHandle;
+use neo_execution::application_engine::ApplicationEngine;
+use neo_execution::error::{CoreError, CoreResult};
 use neo_primitives::{LogEventArgs, LogLevel};
-use neo_smart_contract::application_engine::ApplicationEngine;
-use neo_smart_contract::error::{CoreError, CoreResult};
 use neo_vm::NotifyEventArgs;
 use neo_wallets::{Wallet, WalletProvider};
 
@@ -163,8 +162,8 @@ impl NeoSystemContext {
         Arc::clone(&self.committed_handlers)
     }
 
-    /// Access to the actor system event stream.
-    pub fn event_stream(&self) -> EventStreamHandle {
-        self.actor_system.event_stream()
+    /// Access to the typed system event bus.
+    pub fn event_bus(&self) -> &super::super::event_bus::SystemEventBus {
+        &self.event_bus
     }
 }

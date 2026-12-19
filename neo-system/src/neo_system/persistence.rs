@@ -18,40 +18,45 @@ use super::context::{
     TransactionExecutionObservation, TransactionExecutionStage,
 };
 use super::core::NeoSystem;
-use neo_actors::EventStreamHandle;
+use super::event_bus::SystemEventBus;
 use neo_cryptography::mpt_trie::MptProfileSnapshot;
-use neo_ledger::persistence::{
-    ApplicationEnginePort, CommitParticipant, EngineFactory, EvidenceSink, ExecutionReceipt,
-    FaultCategory, FaultObservation, LedgerError, NativeCacheHandle, NativeEnginePort,
-    PersistOptions, PersistenceProfiler, PersistenceStage, RuntimeCacheSink, SeededNativeContracts,
-    SnapshotStore, SpeculativeExecution, StoreTransactionPort, TransactionLoopStrategy,
-};
-use neo_primitives::time_provider::unix_millis;
-use neo_primitives::{CallFlags, TriggerType, UInt160, UInt256, Verifiable};
-use neo_protocol::execution::{ApplicationExecuted, Block};
-use neo_smart_contract::application_engine::execution_strategy::{
+use neo_execution::application_engine::execution_strategy::{
     CanonicalVerificationSource, ExecutionMode, ExecutionReport, ExecutionRequest,
     ExecutionStrategy, ExecutionStrategyObserver, TransferParams, execute_application_script,
     parse_fast_path_candidate,
 };
-use neo_smart_contract::application_engine::{
+use neo_execution::application_engine::{
     ApplicationEngine, DirectTransferDeclineReason, EngineNativeServices, LedgerTransactionStates,
     TEST_MODE_GAS,
 };
-use neo_smart_contract::error::{CoreError, CoreResult};
+use neo_execution::error::{CoreError, CoreResult};
+use neo_execution::ledger::persistence::{
+    ApplicationEnginePort, CommitParticipant, DirectFastOpOutcome, EngineFactory, EvidenceSink,
+    ExecutionReceipt, FaultCategory, FaultObservation, LedgerError, NativeCacheHandle,
+    NativeEnginePort, PersistOptions, PersistenceProfiler, PersistenceStage, RuntimeCacheSink,
+    SeededNativeContracts, SnapshotStore, SpeculativeExecution, StoreTransactionPort,
+    TransactionLoopStrategy,
+};
+use neo_primitives::time_provider::unix_millis;
+use neo_primitives::{CallFlags, TriggerType, UInt160, UInt256, Verifiable};
+use neo_protocol::execution::ApplicationExecuted;
+use neo_protocol::payloads::Block;
 use neo_storage::persistence::data_cache::DataCacheConfig;
 use neo_storage::persistence::{
     PersistenceDataCache, StoreCommitProfiler, StoreCommitStage, StoreTransaction, store::Store,
 };
 use neo_vm::VmState;
-use parking_lot::{Mutex, RwLock};
+use parking_lot::Mutex;
 
 mod block_flow;
 mod empty_fast_path;
 mod engine_port;
+mod fast_path_kernel;
+mod hybrid_fast_op;
 mod profile;
 mod simple_tx_fast_path;
 mod snapshot_store;
+pub mod stateless;
 #[cfg(test)]
 mod tests;
 mod transaction;
@@ -64,6 +69,45 @@ pub use profile::{
     ParallelExecutionSnapshot,
 };
 pub(crate) use simple_tx_fast_path::SingleSimpleTxFastCache;
+
+/// Resolves a hardfork's effective activation height from precomputed config and
+/// policy height tables (shared across fast paths so activation semantics live
+/// in one place).
+#[inline]
+pub(super) fn hardfork_activation_height_precomputed(
+    config_hardfork_heights: &[Option<u32>; neo_protocol::Hardfork::COUNT],
+    policy_hardfork_heights: &[Option<u32>; neo_protocol::Hardfork::COUNT],
+    last_config_managed_height: Option<u32>,
+    hardfork: neo_protocol::Hardfork,
+    index: u32,
+) -> Option<u32> {
+    let from_policy = !hardfork.is_config_managed()
+        || (index > 0 && last_config_managed_height.is_some_and(|activation| index > activation));
+    if !from_policy {
+        return config_hardfork_heights[usize::from(hardfork.index())];
+    }
+    policy_hardfork_heights[usize::from(hardfork.index())]
+}
+
+/// Returns whether `hardfork` is active at `index` using precomputed config and
+/// policy height tables.
+#[inline]
+pub(super) fn is_hardfork_enabled_precomputed(
+    config_hardfork_heights: &[Option<u32>; neo_protocol::Hardfork::COUNT],
+    policy_hardfork_heights: &[Option<u32>; neo_protocol::Hardfork::COUNT],
+    last_config_managed_height: Option<u32>,
+    hardfork: neo_protocol::Hardfork,
+    index: u32,
+) -> bool {
+    hardfork_activation_height_precomputed(
+        config_hardfork_heights,
+        policy_hardfork_heights,
+        last_config_managed_height,
+        hardfork,
+        index,
+    )
+    .is_some_and(|activation| index >= activation)
+}
 
 const PROFILE_SNAPSHOT_OPEN: usize = 0;
 const PROFILE_TRANSACTION_HASH: usize = 1;
@@ -125,19 +169,12 @@ fn engine_error(error: impl std::fmt::Display) -> LedgerError {
 
 struct SystemRuntimeCache {
     context: Arc<NeoSystemContext>,
-    payload_block: Arc<RwLock<Option<Arc<neo_protocol::payloads::Block>>>>,
 }
 
 impl RuntimeCacheSink for SystemRuntimeCache {
     fn record_block(&self, block: &Block) -> Result<(), String> {
-        let payload = self
-            .payload_block
-            .write()
-            .take()
-            .map(|arc| Arc::try_unwrap(arc).unwrap_or_else(|arc| (*arc).clone()))
-            .unwrap_or_else(|| block.to_payload_block());
         self.context
-            .record_block(payload)
+            .record_block(block.clone())
             .map(|_| ())
             .map_err(|error| error.to_string())
     }
@@ -203,7 +240,7 @@ struct RecorderState {
 
 struct ExecutionRecorder {
     state: Mutex<RecorderState>,
-    event_stream: Option<EventStreamHandle>,
+    event_bus: Option<SystemEventBus>,
     materialize_executed: std::sync::atomic::AtomicBool,
 }
 
@@ -211,17 +248,17 @@ impl Default for ExecutionRecorder {
     fn default() -> Self {
         Self {
             state: Mutex::new(RecorderState::default()),
-            event_stream: None,
+            event_bus: None,
             materialize_executed: std::sync::atomic::AtomicBool::new(true),
         }
     }
 }
 
 impl ExecutionRecorder {
-    fn with_event_stream(event_stream: EventStreamHandle) -> Self {
+    fn with_event_bus(event_bus: SystemEventBus) -> Self {
         Self {
             state: Mutex::new(RecorderState::default()),
-            event_stream: Some(event_stream),
+            event_bus: Some(event_bus),
             materialize_executed: std::sync::atomic::AtomicBool::new(true),
         }
     }
@@ -249,9 +286,9 @@ impl ExecutionRecorder {
     }
 
     fn has_event_subscribers(&self) -> bool {
-        self.event_stream
+        self.event_bus
             .as_ref()
-            .is_some_and(|stream| stream.subscriber_count::<ApplicationExecuted>() > 0)
+            .is_some_and(SystemEventBus::has_application_executed_subscribers)
     }
 
     /// Projects the receipt the canonical serial loop would report for `engine`.
@@ -328,12 +365,12 @@ impl ExecutionRecorder {
         (executed, receipt)
     }
 
-    /// Releases one observation record to the event stream and the block snapshot.
+    /// Releases one observation record to the event bus and the block snapshot.
     fn publish(&self, executed: ApplicationExecuted) {
-        if let Some(event_stream) = self.event_stream.as_ref()
-            && event_stream.subscriber_count::<ApplicationExecuted>() > 0
+        if let Some(event_bus) = self.event_bus.as_ref()
+            && event_bus.has_application_executed_subscribers()
         {
-            event_stream.publish(executed.clone());
+            event_bus.publish_application_executed(executed.clone());
         }
         let mut state = self.state.lock();
         state.executions.push(executed);

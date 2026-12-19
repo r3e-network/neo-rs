@@ -65,13 +65,13 @@ pub enum ChainError {
     MissingStateValidators,
     /// A header could not be (de)serialized or hashed.
     #[error(transparent)]
-    Io(#[from] neo_codec::IoError),
+    Io(#[from] neo_primitives::codec::IoError),
     /// The signing data of a header could not be derived.
     #[error(transparent)]
     Primitive(#[from] neo_primitives::PrimitiveError),
     /// A cryptographic primitive rejected the witness.
     #[error(transparent)]
-    Crypto(#[from] neo_smart_contract::error::CoreError),
+    Crypto(#[from] neo_execution::error::CoreError),
 }
 
 /// A state proof was rejected.
@@ -89,7 +89,7 @@ pub enum StateError {
     Trie(#[from] neo_cryptography::mpt_trie::MptError),
     /// The proven value is not a fungible token account.
     #[error(transparent)]
-    Account(#[from] neo_smart_contract::error::CoreError),
+    Account(#[from] neo_execution::error::CoreError),
 }
 
 /// A transaction could not be built or signed.

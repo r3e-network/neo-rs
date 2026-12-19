@@ -1,44 +1,49 @@
 use super::TaskManagerCommand;
-use crate::p2p::P2PContext;
 use crate::p2p::payloads::{VersionPayload, block::Block, inv_payload::InvPayload};
-use neo_actors::{ActorRef, ActorRuntimeResult};
+use crate::p2p::{ChannelResult, P2PContext, PeerId, PeerRef};
 use neo_primitives::UInt256;
 use std::sync::Arc;
+use tokio::sync::mpsc;
 
-/// Typed facade for sending commands to the task manager actor.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Typed handle for sending commands to the task manager loop.
+#[derive(Clone, Debug)]
 pub struct TaskManagerHandle {
-    raw: ActorRef,
+    tx: mpsc::Sender<TaskManagerCommand>,
 }
 
 impl TaskManagerHandle {
-    /// Wraps a raw actor reference with the task manager command boundary.
-    pub fn new(raw: ActorRef) -> Self {
-        Self { raw }
+    /// Wraps a bounded command sender with the task manager API.
+    pub fn new(tx: mpsc::Sender<TaskManagerCommand>) -> Self {
+        Self { tx }
     }
 
-    /// Returns the raw actor reference for watcher/runtime integration.
-    pub fn raw_ref(&self) -> &ActorRef {
-        &self.raw
+    /// Returns a reference to the underlying channel sender.
+    pub fn sender(&self) -> &mpsc::Sender<TaskManagerCommand> {
+        &self.tx
     }
 
-    /// Sends a raw task manager command.
-    pub fn tell(&self, command: TaskManagerCommand) -> ActorRuntimeResult<()> {
-        self.raw.tell(command)
+    /// Enqueues a raw task manager command without blocking.
+    pub fn tell(&self, command: TaskManagerCommand) -> ChannelResult<()> {
+        self.tx.try_send(command).map_err(|e| e.to_string())
+    }
+
+    /// Enqueues a command asynchronously with backpressure.
+    pub async fn send(&self, command: TaskManagerCommand) -> ChannelResult<()> {
+        self.tx.send(command).await.map_err(|e| e.to_string())
     }
 
     /// Attaches the shared system context to the task manager.
-    pub fn attach_system(&self, context: Arc<dyn P2PContext>) -> ActorRuntimeResult<()> {
+    pub fn attach_system(&self, context: Arc<dyn P2PContext>) -> ChannelResult<()> {
         self.tell(TaskManagerCommand::AttachSystem { context })
     }
 
     /// Registers a peer session.
-    pub fn register_peer(&self, peer: ActorRef, version: VersionPayload) -> ActorRuntimeResult<()> {
+    pub fn register_peer(&self, peer: PeerRef, version: VersionPayload) -> ChannelResult<()> {
         self.tell(TaskManagerCommand::Register { peer, version })
     }
 
     /// Updates a peer's last advertised block index.
-    pub fn update_peer(&self, peer: ActorRef, last_block_index: u32) -> ActorRuntimeResult<()> {
+    pub fn update_peer(&self, peer: PeerRef, last_block_index: u32) -> ChannelResult<()> {
         self.tell(TaskManagerCommand::Update {
             peer,
             last_block_index,
@@ -46,28 +51,28 @@ impl TaskManagerHandle {
     }
 
     /// Announces new inventory tasks from a peer.
-    pub fn new_tasks(&self, peer: ActorRef, payload: InvPayload) -> ActorRuntimeResult<()> {
+    pub fn new_tasks(&self, peer: PeerRef, payload: InvPayload) -> ChannelResult<()> {
         self.tell(TaskManagerCommand::NewTasks { peer, payload })
     }
 
     /// Restarts inventory tasks for a specific peer.
-    pub fn restart_tasks(&self, peer: ActorRef, payload: InvPayload) -> ActorRuntimeResult<()> {
+    pub fn restart_tasks(&self, peer: PeerRef, payload: InvPayload) -> ChannelResult<()> {
         self.tell(TaskManagerCommand::RestartTasks { peer, payload })
     }
 
     /// Broadcasts inventory restart requests across registered peer sessions.
-    pub fn broadcast_restart_tasks(&self, payload: InvPayload) -> ActorRuntimeResult<()> {
+    pub fn broadcast_restart_tasks(&self, payload: InvPayload) -> ChannelResult<()> {
         self.tell(TaskManagerCommand::BroadcastRestartTasks { payload })
     }
 
     /// Marks a peer-delivered inventory item as completed.
     pub fn inventory_completed(
         &self,
-        peer: ActorRef,
+        peer: PeerRef,
         hash: UInt256,
         block: Option<Block>,
         block_index: Option<u32>,
-    ) -> ActorRuntimeResult<()> {
+    ) -> ChannelResult<()> {
         self.tell(TaskManagerCommand::InventoryCompleted {
             peer,
             hash,
@@ -80,10 +85,10 @@ impl TaskManagerHandle {
     /// deduplication without cancelling other peers' requests for `block_index`.
     pub fn inventory_duplicate(
         &self,
-        peer: ActorRef,
+        peer: PeerRef,
         hash: UInt256,
         block_index: u32,
-    ) -> ActorRuntimeResult<()> {
+    ) -> ChannelResult<()> {
         self.tell(TaskManagerCommand::InventoryDuplicate {
             peer,
             hash,
@@ -92,18 +97,23 @@ impl TaskManagerHandle {
     }
 
     /// Records that a peer delivered headers.
-    pub fn headers(&self, peer: ActorRef) -> ActorRuntimeResult<()> {
+    pub fn headers(&self, peer: PeerRef) -> ChannelResult<()> {
         self.tell(TaskManagerCommand::Headers { peer })
     }
 
     /// Forgets a hash whose inventory processing failed before acceptance.
-    pub fn forget_hash(&self, hash: UInt256) -> ActorRuntimeResult<()> {
+    pub fn forget_hash(&self, hash: UInt256) -> ChannelResult<()> {
         self.tell(TaskManagerCommand::ForgetHash { hash })
     }
-}
 
-impl From<ActorRef> for TaskManagerHandle {
-    fn from(raw: ActorRef) -> Self {
-        Self::new(raw)
+    /// Notifies the task manager that `peer_id`'s session task exited.
+    pub fn try_peer_terminated(&self, peer_id: PeerId) -> ChannelResult<()> {
+        self.tell(TaskManagerCommand::PeerTerminated { peer_id })
+    }
+
+    /// Asynchronously notifies the task manager that `peer_id`'s session task exited.
+    pub async fn peer_terminated(&self, peer_id: PeerId) -> ChannelResult<()> {
+        self.send(TaskManagerCommand::PeerTerminated { peer_id })
+            .await
     }
 }

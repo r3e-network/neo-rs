@@ -1,37 +1,22 @@
 //! Integration tests for [`LocalNode`](neo_system::network::p2p::LocalNode) inventory and payload relay.
 
-use async_trait::async_trait;
-use neo_actors::{Actor, ActorContext, ActorRef, ActorResult, ActorSystem, Props};
 use neo_protocol::protocol_settings::ProtocolSettings;
 use neo_system::network::MessageCommand;
 use neo_system::network::p2p::capabilities::NodeCapability;
 use neo_system::network::p2p::payloads::{VersionPayload, extensible_payload::ExtensiblePayload};
 use neo_system::network::p2p::{
-    ChannelsConfig, LocalNode, LocalNodeCommand, PeerCommand, PeerTimer, RelayInventory,
-    RemoteNodeCommand, RemoteNodeSnapshot,
+    ChannelsConfig, LocalNode, LocalNodeActor, LocalNodeCommand, LocalNodeHandle, PeerCommand,
+    PeerRef, RelayInventory, RemoteNodeCommand, RemoteNodeSnapshot, allocate_peer_id,
 };
-use std::any::Any;
 use std::sync::Arc;
-use tokio::sync::mpsc;
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::{Duration, timeout};
+use tokio_util::sync::CancellationToken;
 
-struct CaptureActor {
-    tx: mpsc::UnboundedSender<RemoteNodeCommand>,
-}
-
-#[async_trait]
-impl Actor for CaptureActor {
-    async fn handle(
-        &mut self,
-        message: Box<dyn Any + Send>,
-        _ctx: &mut ActorContext,
-    ) -> ActorResult {
-        if let Ok(command) = message.downcast::<RemoteNodeCommand>() {
-            let _ = self.tx.send((*command).clone());
-        }
-        Ok(())
-    }
+fn make_peer() -> (PeerRef, mpsc::Receiver<RemoteNodeCommand>) {
+    let (tx, rx) = mpsc::channel(64);
+    let (relay_tx, _relay_rx) = mpsc::channel(16);
+    (PeerRef::new(allocate_peer_id(), tx, relay_tx), rx)
 }
 
 fn peer_version(settings: &ProtocolSettings) -> VersionPayload {
@@ -65,18 +50,18 @@ fn extensible_inventory() -> RelayInventory {
     RelayInventory::Extensible(payload)
 }
 
-async fn unconnected_count(local_actor: &ActorRef) -> usize {
+async fn unconnected_count(local: &LocalNodeHandle) -> usize {
     let (reply_tx, reply_rx) = oneshot::channel();
-    local_actor
+    local
         .tell(LocalNodeCommand::UnconnectedCount { reply: reply_tx })
         .expect("query unconnected count");
     reply_rx.await.expect("unconnected count")
 }
 
-async fn connecting_peers(local_actor: &ActorRef) -> Vec<std::net::SocketAddr> {
+async fn connecting_peers(local: &LocalNodeHandle) -> Vec<std::net::SocketAddr> {
     let (reply_tx, reply_rx) = oneshot::channel();
-    local_actor
-        .tell(PeerCommand::QueryConnectingPeers { reply: reply_tx })
+    local
+        .try_peer(PeerCommand::QueryConnectingPeers { reply: reply_tx })
         .expect("query connecting peers");
     reply_rx.await.expect("connecting peers")
 }
@@ -89,27 +74,15 @@ async fn relay_directly_announces_inventory_to_remote_nodes() {
         10333,
         "/agent".to_string(),
     ));
-    let system = ActorSystem::new("local-node-relay").expect("actor system");
-    let local_actor = system
-        .actor_of(LocalNode::props(node.clone()), "local-node")
-        .expect("local actor");
+    let shutdown = CancellationToken::new();
+    let (local, task) = LocalNodeActor::spawn(node.clone(), shutdown.child_token());
 
-    let (tx, mut rx) = mpsc::unbounded_channel();
-    let probe = system
-        .actor_of(
-            Props::new(move || CaptureActor { tx: tx.clone() }),
-            "remote-probe-relay",
-        )
-        .expect("probe actor");
-
+    let (probe, mut rx) = make_peer();
     let version = peer_version(&settings);
     node.register_remote_node(probe, peer_snapshot(&version), version);
 
-    local_actor
-        .tell(LocalNodeCommand::RelayDirectly {
-            inventory: extensible_inventory(),
-            block_index: None,
-        })
+    local
+        .relay_directly(extensible_inventory(), None)
         .expect("send relay command");
 
     let command = timeout(Duration::from_secs(2), rx.recv())
@@ -125,7 +98,8 @@ async fn relay_directly_announces_inventory_to_remote_nodes() {
         }
     ));
 
-    system.shutdown().await.expect("shutdown");
+    shutdown.cancel();
+    let _ = task.await;
 }
 
 #[tokio::test]
@@ -136,27 +110,15 @@ async fn send_directly_pushes_full_inventory_to_remote_nodes() {
         10333,
         "/agent".to_string(),
     ));
-    let system = ActorSystem::new("local-node-send").expect("actor system");
-    let local_actor = system
-        .actor_of(LocalNode::props(node.clone()), "local-node")
-        .expect("local actor");
+    let shutdown = CancellationToken::new();
+    let (local, task) = LocalNodeActor::spawn(node.clone(), shutdown.child_token());
 
-    let (tx, mut rx) = mpsc::unbounded_channel();
-    let probe = system
-        .actor_of(
-            Props::new(move || CaptureActor { tx: tx.clone() }),
-            "remote-probe-send",
-        )
-        .expect("probe actor");
-
+    let (probe, mut rx) = make_peer();
     let version = peer_version(&settings);
     node.register_remote_node(probe, peer_snapshot(&version), version);
 
-    local_actor
-        .tell(LocalNodeCommand::SendDirectly {
-            inventory: extensible_inventory(),
-            block_index: None,
-        })
+    local
+        .send_directly(extensible_inventory(), None)
         .expect("send direct command");
 
     let command = timeout(Duration::from_secs(2), rx.recv())
@@ -171,7 +133,8 @@ async fn send_directly_pushes_full_inventory_to_remote_nodes() {
         }
     ));
 
-    system.shutdown().await.expect("shutdown");
+    shutdown.cancel();
+    let _ = task.await;
 }
 
 #[tokio::test]
@@ -182,16 +145,8 @@ async fn address_book_ignores_peers_without_tcp_server_capability() {
         10333,
         "/agent".to_string(),
     ));
-    let system = ActorSystem::new("local-node-address-book").expect("actor system");
 
-    let (tx, _rx) = mpsc::unbounded_channel();
-    let probe = system
-        .actor_of(
-            Props::new(move || CaptureActor { tx: tx.clone() }),
-            "remote-probe-address-book",
-        )
-        .expect("probe actor");
-
+    let (probe, _rx) = make_peer();
     let version = VersionPayload::create(
         settings.network,
         99,
@@ -210,8 +165,6 @@ async fn address_book_ignores_peers_without_tcp_server_capability() {
     node.register_remote_node(probe, snapshot, version);
 
     assert!(node.address_book().is_empty());
-
-    system.shutdown().await.expect("shutdown");
 }
 
 #[tokio::test]
@@ -228,15 +181,8 @@ async fn register_remote_node_updates_and_clears_per_ip_connection_index() {
         ..Default::default()
     });
 
-    let system = ActorSystem::new("local-node-per-ip-index").expect("actor system");
-    let (tx, _rx) = mpsc::unbounded_channel();
-    let probe = system
-        .actor_of(
-            Props::new(move || CaptureActor { tx: tx.clone() }),
-            "remote-probe-per-ip-index",
-        )
-        .expect("probe actor");
-
+    let (probe, _rx) = make_peer();
+    let probe_id = probe.id();
     let version_a = VersionPayload::create(
         settings.network,
         node.nonce.wrapping_add(1),
@@ -252,7 +198,7 @@ async fn register_remote_node_updates_and_clears_per_ip_connection_index() {
         services: 0,
         timestamp: 1,
     };
-    node.register_remote_node(probe.clone(), registered.clone(), version_a);
+    node.register_remote_node(probe, registered.clone(), version_a);
 
     let version_b = VersionPayload::create(
         settings.network,
@@ -272,14 +218,12 @@ async fn register_remote_node_updates_and_clears_per_ip_connection_index() {
 
     assert!(!node.allow_new_connection(&incoming, &version_b));
     assert_eq!(
-        node.unregister_remote_node(&probe)
+        node.unregister_remote_node(probe_id)
             .expect("registered remote node")
             .remote_address,
         registered.remote_address
     );
     assert!(node.allow_new_connection(&incoming, &version_b));
-
-    system.shutdown().await.expect("shutdown");
 }
 
 #[tokio::test]
@@ -292,33 +236,22 @@ async fn timer_elapsed_with_connected_peers_uses_getaddr_without_seeding() {
     ));
     node.set_seed_list(vec!["127.0.0.2:20333".to_string()]);
 
-    let system = ActorSystem::new("local-node-need-more-peers").expect("actor system");
-    let local_actor = system
-        .actor_of(LocalNode::props(node.clone()), "local-node")
-        .expect("local actor");
+    let shutdown = CancellationToken::new();
+    let (local, task) = LocalNodeActor::spawn(node.clone(), shutdown.child_token());
 
-    local_actor
-        .tell(PeerCommand::Configure {
-            config: ChannelsConfig {
-                min_desired_connections: 2,
-                ..Default::default()
-            },
+    local
+        .configure(ChannelsConfig {
+            min_desired_connections: 2,
+            ..Default::default()
         })
         .expect("configure");
 
-    let (tx, mut rx) = mpsc::unbounded_channel();
-    let probe = system
-        .actor_of(
-            Props::new(move || CaptureActor { tx: tx.clone() }),
-            "remote-probe-peers",
-        )
-        .expect("probe actor");
-
+    let (probe, mut rx) = make_peer();
     let version = peer_version(&settings);
     let (reply_tx, reply_rx) = oneshot::channel();
-    local_actor
-        .tell(PeerCommand::ConnectionEstablished {
-            actor: probe,
+    local
+        .try_peer(PeerCommand::ConnectionEstablished {
+            peer: probe,
             snapshot: peer_snapshot(&version),
             is_trusted: false,
             inbound: false,
@@ -328,7 +261,7 @@ async fn timer_elapsed_with_connected_peers_uses_getaddr_without_seeding() {
         .expect("register connected peer");
     assert!(reply_rx.await.expect("reply"));
 
-    local_actor.tell(PeerTimer).expect("trigger timer");
+    local.trigger_timer().expect("trigger timer");
 
     let command = timeout(Duration::from_secs(2), rx.recv())
         .await
@@ -339,14 +272,14 @@ async fn timer_elapsed_with_connected_peers_uses_getaddr_without_seeding() {
         other => panic!("expected getaddr send, got {other:?}"),
     }
 
-    let (count_tx, count_rx) = oneshot::channel();
-    local_actor
-        .tell(LocalNodeCommand::UnconnectedCount { reply: count_tx })
-        .expect("query unconnected count");
-    let count = count_rx.await.expect("count");
-    assert_eq!(count, 0, "connected peers should suppress seed fallback");
+    assert_eq!(
+        unconnected_count(&local).await,
+        0,
+        "connected peers should suppress seed fallback"
+    );
 
-    system.shutdown().await.expect("shutdown");
+    shutdown.cancel();
+    let _ = task.await;
 }
 
 #[tokio::test]
@@ -357,33 +290,22 @@ async fn timer_elapsed_does_not_request_more_peers_when_unconnected_pool_is_non_
         10333,
         "/agent".to_string(),
     ));
-    let system = ActorSystem::new("local-node-existing-unconnected").expect("actor system");
-    let local_actor = system
-        .actor_of(LocalNode::props(node.clone()), "local-node")
-        .expect("local actor");
+    let shutdown = CancellationToken::new();
+    let (local, task) = LocalNodeActor::spawn(node.clone(), shutdown.child_token());
 
-    local_actor
-        .tell(PeerCommand::Configure {
-            config: ChannelsConfig {
-                min_desired_connections: 2,
-                ..Default::default()
-            },
+    local
+        .configure(ChannelsConfig {
+            min_desired_connections: 2,
+            ..Default::default()
         })
         .expect("configure");
 
-    let (tx, mut rx) = mpsc::unbounded_channel();
-    let probe = system
-        .actor_of(
-            Props::new(move || CaptureActor { tx: tx.clone() }),
-            "remote-probe-existing-unconnected",
-        )
-        .expect("probe actor");
-
+    let (probe, mut rx) = make_peer();
     let version = peer_version(&settings);
     let (reply_tx, reply_rx) = oneshot::channel();
-    local_actor
-        .tell(PeerCommand::ConnectionEstablished {
-            actor: probe,
+    local
+        .try_peer(PeerCommand::ConnectionEstablished {
+            peer: probe,
             snapshot: peer_snapshot(&version),
             is_trusted: false,
             inbound: false,
@@ -393,15 +315,13 @@ async fn timer_elapsed_does_not_request_more_peers_when_unconnected_pool_is_non_
         .expect("register connected peer");
     assert!(reply_rx.await.expect("reply"));
 
-    local_actor
-        .tell(LocalNodeCommand::AddUnconnectedPeers {
-            endpoints: vec!["127.0.0.2:20333".parse().expect("endpoint")],
-        })
+    local
+        .add_unconnected_peers(vec!["127.0.0.2:20333".parse().expect("endpoint")])
         .expect("add unconnected peer");
 
     while rx.try_recv().is_ok() {}
 
-    local_actor.tell(PeerTimer).expect("trigger timer");
+    local.trigger_timer().expect("trigger timer");
 
     let result = timeout(Duration::from_millis(300), rx.recv()).await;
     assert!(
@@ -409,7 +329,8 @@ async fn timer_elapsed_does_not_request_more_peers_when_unconnected_pool_is_non_
         "existing unconnected peers should suppress getaddr discovery"
     );
 
-    system.shutdown().await.expect("shutdown");
+    shutdown.cancel();
+    let _ = task.await;
 }
 
 #[tokio::test]
@@ -420,36 +341,31 @@ async fn timer_elapsed_drops_endpoint_when_connect_attempt_is_rejected() {
         10333,
         "/agent".to_string(),
     ));
-    let system = ActorSystem::new("local-node-drop-rejected-target").expect("actor system");
-    let local_actor = system
-        .actor_of(LocalNode::props(node.clone()), "local-node")
-        .expect("local actor");
+    let shutdown = CancellationToken::new();
+    let (local, task) = LocalNodeActor::spawn(node.clone(), shutdown.child_token());
 
-    local_actor
-        .tell(PeerCommand::Configure {
-            config: ChannelsConfig {
-                min_desired_connections: 1,
-                max_connections_per_address: 0,
-                ..Default::default()
-            },
+    local
+        .configure(ChannelsConfig {
+            min_desired_connections: 1,
+            max_connections_per_address: 0,
+            ..Default::default()
         })
         .expect("configure");
 
-    local_actor
-        .tell(LocalNodeCommand::AddUnconnectedPeers {
-            endpoints: vec!["127.0.0.2:20333".parse().expect("endpoint")],
-        })
+    local
+        .add_unconnected_peers(vec!["127.0.0.2:20333".parse().expect("endpoint")])
         .expect("add unconnected peer");
 
-    local_actor.tell(PeerTimer).expect("trigger timer");
+    local.trigger_timer().expect("trigger timer");
 
     assert_eq!(
-        unconnected_count(&local_actor).await,
+        unconnected_count(&local).await,
         0,
         "rejected connect targets should not be requeued automatically"
     );
 
-    system.shutdown().await.expect("shutdown");
+    shutdown.cancel();
+    let _ = task.await;
 }
 
 #[tokio::test]
@@ -460,22 +376,9 @@ async fn address_book_groups_same_ip_and_uses_version_timestamp() {
         10333,
         "/agent".to_string(),
     ));
-    let system = ActorSystem::new("local-node-address-book-grouping").expect("actor system");
 
-    let (tx_a, _rx_a) = mpsc::unbounded_channel();
-    let (tx_b, _rx_b) = mpsc::unbounded_channel();
-    let probe_a = system
-        .actor_of(
-            Props::new(move || CaptureActor { tx: tx_a.clone() }),
-            "remote-probe-address-a",
-        )
-        .expect("probe actor a");
-    let probe_b = system
-        .actor_of(
-            Props::new(move || CaptureActor { tx: tx_b.clone() }),
-            "remote-probe-address-b",
-        )
-        .expect("probe actor b");
+    let (probe_a, _rx_a) = make_peer();
+    let (probe_b, _rx_b) = make_peer();
 
     let mut version_a = peer_version(&settings);
     version_a.timestamp = 111;
@@ -493,7 +396,7 @@ async fn address_book_groups_same_ip_and_uses_version_timestamp() {
             services: 0,
             timestamp: 9_999,
         },
-        version_a.clone(),
+        version_a,
     );
     node.register_remote_node(
         probe_b,
@@ -512,8 +415,6 @@ async fn address_book_groups_same_ip_and_uses_version_timestamp() {
     let addresses = node.address_book();
     assert_eq!(addresses.len(), 1, "Neo groups addr responses by peer IP");
     assert_eq!(addresses[0].timestamp, 111);
-
-    system.shutdown().await.expect("shutdown");
 }
 
 #[tokio::test]
@@ -524,25 +425,24 @@ async fn handshake_failure_does_not_requeue_outbound_endpoint() {
         10333,
         "/agent".to_string(),
     ));
-    let system = ActorSystem::new("local-node-no-handshake-requeue").expect("actor system");
-    let local_actor = system
-        .actor_of(LocalNode::props(node.clone()), "local-node")
-        .expect("local actor");
+    let shutdown = CancellationToken::new();
+    let (local, task) = LocalNodeActor::spawn(node.clone(), shutdown.child_token());
 
     let endpoint = "35.238.34.240:20333".parse().expect("endpoint");
     node.track_pending(endpoint);
 
-    local_actor
-        .tell(PeerCommand::ConnectionFailed { endpoint })
+    local
+        .try_peer(PeerCommand::ConnectionFailed { endpoint })
         .expect("report handshake failure");
 
     assert_eq!(
-        unconnected_count(&local_actor).await,
+        unconnected_count(&local).await,
         0,
         "failed handshakes should not be requeued immediately"
     );
 
-    system.shutdown().await.expect("shutdown");
+    shutdown.cancel();
+    let _ = task.await;
 }
 
 #[tokio::test]
@@ -553,36 +453,32 @@ async fn connect_before_config_is_deferred_until_configure() {
         10333,
         "/agent".to_string(),
     ));
-    let system = ActorSystem::new("local-node-connect-pre-config").expect("actor system");
-    let local_actor = system
-        .actor_of(LocalNode::props(node.clone()), "local-node")
-        .expect("local actor");
+    let shutdown = CancellationToken::new();
+    let (local, task) = LocalNodeActor::spawn(node.clone(), shutdown.child_token());
 
     let endpoint = "192.0.2.1:20333".parse().expect("endpoint");
-    local_actor
-        .tell(PeerCommand::Connect {
+    local
+        .try_peer(PeerCommand::Connect {
             endpoint,
             is_trusted: false,
         })
         .expect("connect before config");
 
     assert!(
-        !connecting_peers(&local_actor).await.contains(&endpoint),
+        !connecting_peers(&local).await.contains(&endpoint),
         "pre-config connect should be deferred until configuration arrives"
     );
 
-    local_actor
-        .tell(PeerCommand::Configure {
-            config: ChannelsConfig {
-                min_desired_connections: 1,
-                ..Default::default()
-            },
+    local
+        .configure(ChannelsConfig {
+            min_desired_connections: 1,
+            ..Default::default()
         })
         .expect("configure");
 
     timeout(Duration::from_millis(200), async {
         loop {
-            if connecting_peers(&local_actor).await.contains(&endpoint) {
+            if connecting_peers(&local).await.contains(&endpoint) {
                 break;
             }
             tokio::task::yield_now().await;
@@ -591,7 +487,8 @@ async fn connect_before_config_is_deferred_until_configure() {
     .await
     .expect("configured local node should process the deferred connect request");
 
-    system.shutdown().await.expect("shutdown");
+    shutdown.cancel();
+    let _ = task.await;
 }
 
 #[tokio::test]
@@ -602,15 +499,13 @@ async fn outbound_tcp_failure_does_not_requeue_endpoint() {
         10333,
         "/agent".to_string(),
     ));
-    let system = ActorSystem::new("local-node-no-tcp-failure-requeue").expect("actor system");
-    let local_actor = system
-        .actor_of(LocalNode::props(node.clone()), "local-node")
-        .expect("local actor");
+    let shutdown = CancellationToken::new();
+    let (local, task) = LocalNodeActor::spawn(node.clone(), shutdown.child_token());
 
     let endpoint = "35.238.34.240:20333".parse().expect("endpoint");
     node.track_pending(endpoint);
 
-    local_actor
+    local
         .tell(LocalNodeCommand::OutboundTcpFailed {
             endpoint,
             is_trusted: false,
@@ -621,10 +516,11 @@ async fn outbound_tcp_failure_does_not_requeue_endpoint() {
         .expect("report tcp failure");
 
     assert_eq!(
-        unconnected_count(&local_actor).await,
+        unconnected_count(&local).await,
         0,
         "failed tcp dials should not be requeued immediately"
     );
 
-    system.shutdown().await.expect("shutdown");
+    shutdown.cancel();
+    let _ = task.await;
 }

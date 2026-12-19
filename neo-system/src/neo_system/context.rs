@@ -11,10 +11,10 @@ use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 
-use neo_actors::{ActorRef, ActorRuntimeResult, ActorSystemHandle, EventStreamHandle};
 use tracing::trace;
 
 use super::actors::TransactionRouterHandle;
+use super::event_bus::SystemEventBus;
 use super::registry::ServiceRegistry;
 use super::relay::RelayExtensibleCache;
 use super::system::{ReadinessSource, ReadinessStatus};
@@ -28,15 +28,17 @@ use crate::network::p2p::{
 use crate::services::StateStoreService as StateStore;
 use crate::services::SystemContext;
 use crate::services::{MempoolService, PeerManagerService, StateStoreService};
-use neo_codec::HashSetCache;
-use neo_ledger::{HeaderCache, LedgerContext};
-use neo_native_contracts::ledger_contract::LedgerContract;
+use neo_execution::application_engine::ApplicationEngine;
+use neo_execution::error::CoreResult;
+use neo_execution::ledger::{
+    HeaderCache, LedgerContext, PersistCompleted, PersistFailed, RelayReply,
+};
+use neo_execution::ledger_contract::LedgerContract;
 use neo_primitives::LogEventArgs;
+use neo_primitives::codec::HashSetCache;
 use neo_primitives::contains_transaction_type::ContainsTransactionType;
 use neo_primitives::{UInt160, UInt256};
 use neo_protocol::protocol_settings::ProtocolSettings;
-use neo_smart_contract::application_engine::ApplicationEngine;
-use neo_smart_contract::error::CoreResult;
 use neo_storage::persistence::data_cache::{DataCacheConfig, PrefetchConfig};
 use neo_storage::persistence::{StoreCache, store::Store, store_provider::StoreProvider};
 use neo_vm::NotifyEventArgs;
@@ -57,13 +59,13 @@ pub use observation::{
 
 /// Lightweight handle exposing shared system facilities to actors outside the core module.
 pub struct NeoSystemContext {
-    /// Handle to the actor runtime for scheduling and event stream access.
-    pub actor_system: ActorSystemHandle,
-    /// Reference to the blockchain actor hierarchy root.
+    /// Typed broadcast event bus for this system instance.
+    pub event_bus: SystemEventBus,
+    /// Handle to the blockchain loop.
     pub blockchain: BlockchainHandle,
-    /// Reference to the local node actor (peer supervisor).
+    /// Handle to the local node loop (peer supervisor).
     pub local_node: LocalNodeHandle,
-    /// Reference to the task manager actor coordinating inventory download.
+    /// Handle to the task manager loop coordinating inventory download.
     pub task_manager: TaskManagerHandle,
     /// Handle to the transaction router worker.
     pub tx_router: TransactionRouterHandle,
@@ -81,7 +83,7 @@ pub struct NeoSystemContext {
     /// store's latest state (disabled unless the owner opts in).
     pub(crate) store_prefetch: PrefetchConfig,
     /// Cached genesis block shared with the blockchain actor.
-    pub(crate) genesis_block: Arc<neo_protocol::execution::Block>,
+    pub(crate) genesis_block: Arc<neo_protocol::payloads::Block>,
     pub(crate) ledger: Arc<LedgerContext>,
     pub(crate) state_service_enabled: bool,
     pub(crate) state_store: Option<Arc<dyn StateStore>>,
@@ -108,7 +110,7 @@ pub(crate) const RECENT_REJECTS_CAPACITY: usize = 50_000;
 impl fmt::Debug for NeoSystemContext {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("NeoSystemContext")
-            .field("actor_system", &"ActorSystemHandle")
+            .field("event_bus", &"SystemEventBus")
             .field("blockchain", &self.blockchain)
             .field("local_node", &self.local_node)
             .field("task_manager", &self.task_manager)
@@ -152,13 +154,15 @@ impl NeoSystemContext {
 
     /// Opens a typed read/write cache directly over the store's latest state.
     pub fn store_cache(&self) -> StoreCache {
-        let use_layered_caches = !self.store.is_in_memory() || self.store_prefetch.enabled;
+        let use_hot_key_cache = !self.store.is_in_memory() || self.store_prefetch.enabled;
+        let use_read_cache = (!self.store.is_in_memory() && !self.store.is_memory_mapped())
+            || self.store_prefetch.enabled;
         StoreCache::new_from_store_with_config(
             self.store.clone(),
             false,
             DataCacheConfig {
-                enable_read_cache: use_layered_caches,
-                enable_hot_key_cache: use_layered_caches,
+                enable_read_cache: use_read_cache,
+                enable_hot_key_cache: use_hot_key_cache,
                 prefetch: self.store_prefetch,
                 ..DataCacheConfig::default()
             },
@@ -173,12 +177,14 @@ impl NeoSystemContext {
     /// is forwarded only so counters and configuration stay observable.
     pub fn store_snapshot_cache(&self) -> StoreCache {
         let snapshot = self.store.snapshot();
-        let use_layered_caches = !self.store.is_in_memory() || self.store_prefetch.enabled;
+        let use_hot_key_cache = !self.store.is_in_memory() || self.store_prefetch.enabled;
+        let use_read_cache = (!self.store.is_in_memory() && !self.store.is_memory_mapped())
+            || self.store_prefetch.enabled;
         StoreCache::new_from_snapshot_with_config(
             snapshot,
             DataCacheConfig {
-                enable_read_cache: use_layered_caches,
-                enable_hot_key_cache: use_layered_caches,
+                enable_read_cache: use_read_cache,
+                enable_hot_key_cache: use_hot_key_cache,
                 prefetch: self.store_prefetch,
                 ..DataCacheConfig::default()
             },
@@ -186,7 +192,7 @@ impl NeoSystemContext {
     }
 
     /// Returns the canonical genesis block.
-    pub fn genesis_block(&self) -> Arc<neo_protocol::execution::Block> {
+    pub fn genesis_block(&self) -> Arc<neo_protocol::payloads::Block> {
         self.genesis_block.clone()
     }
 
@@ -398,8 +404,12 @@ impl SystemContext for NeoSystemContext {
 
 #[async_trait]
 impl P2PContext for NeoSystemContext {
-    fn event_stream(&self) -> EventStreamHandle {
-        NeoSystemContext::event_stream(self)
+    fn subscribe_persist_completed(&self) -> tokio::sync::broadcast::Receiver<PersistCompleted> {
+        self.event_bus.subscribe_persist_completed()
+    }
+
+    fn subscribe_persist_failed(&self) -> tokio::sync::broadcast::Receiver<PersistFailed> {
+        self.event_bus.subscribe_persist_failed()
     }
 
     fn blockchain(&self) -> BlockchainHandle {
@@ -451,7 +461,7 @@ impl P2PContext for NeoSystemContext {
         }
     }
 
-    fn try_get_block(&self, hash: &UInt256) -> Option<neo_ledger::Block> {
+    fn try_get_block(&self, hash: &UInt256) -> Option<neo_execution::ledger::Block> {
         NeoSystemContext::try_get_block(self, hash)
     }
 
@@ -499,10 +509,10 @@ impl P2PContext for NeoSystemContext {
         &self,
         transaction: Transaction,
         relay: bool,
-        sender: Option<ActorRef>,
-    ) -> ActorRuntimeResult<()> {
+        reply: Option<RelayReply>,
+    ) -> Result<(), String> {
         self.tx_router
-            .enqueue_preverify_from(transaction, relay, sender)
+            .enqueue_preverify_from(transaction, relay, reply)
             .await
     }
 }

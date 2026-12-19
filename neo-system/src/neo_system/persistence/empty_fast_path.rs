@@ -5,12 +5,12 @@
 //! committee refresh, hardfork activation, receipt capture, profiling, or
 //! pending temporary-storage expiration sweep.
 
-use neo_native_contracts::{
-    ContractManagement, GasToken, LedgerContract, NativeContract as _, NeoToken, PolicyContract,
-    TemporaryStorage,
+use neo_execution::{
+    ContractManagement, GasToken, LedgerContract, NativeContract as _, NeoToken, TemporaryStorage,
 };
 use neo_primitives::{TriggerType, UInt160, UInt256};
-use neo_protocol::execution::{ApplicationExecuted, Block};
+use neo_protocol::execution::ApplicationExecuted;
+use neo_protocol::payloads::Block;
 use neo_protocol::{Hardfork, ProtocolSettings};
 use neo_storage::persistence::data_cache::RawWriteArena;
 use neo_storage::persistence::{PersistenceDataCache, Store};
@@ -50,7 +50,7 @@ pub(super) struct EmptyBatchFastState {
     /// Grouped `0x05` (`PREFIX_BLOCK`) trimmed block payloads, de-interleaved from `0x09`.
     pending_block_body_arena: RawWriteArena,
     /// Reusable block header serializer eliminating per-block `Vec<u8>` allocations.
-    block_writer: neo_codec::BinaryWriter,
+    block_writer: neo_primitives::codec::BinaryWriter,
     ledger: LedgerContract,
     gas: GasToken,
 }
@@ -95,7 +95,7 @@ impl SingleEmptyFastCache {
         self.store_generation != 0
             && self.store_generation == store_generation
             && self.expected_height == block.index()
-            && self.expected_prev_hash == block.header.previous_hash
+            && self.expected_prev_hash == *block.header.prev_hash()
             && self.state.can_reuse_for_range(block.index(), block.index())
             && self.state.can_handle_block(block)
     }
@@ -109,7 +109,7 @@ impl SingleEmptyFastCache {
         self.store_generation != 0
             && self.store_generation == store_generation
             && self.expected_height == first_block.index()
-            && self.expected_prev_hash == first_block.header.previous_hash
+            && self.expected_prev_hash == *first_block.header.prev_hash()
             && self
                 .state
                 .can_reuse_for_range(first_block.index(), max_height)
@@ -129,7 +129,7 @@ impl SingleEmptyFastCache {
         state.preload_cached_balances_and_rewards(snapshot);
         Some(Self {
             expected_height: height,
-            expected_prev_hash: block.header.previous_hash,
+            expected_prev_hash: *block.header.prev_hash(),
             store_generation: 0,
             state,
         })
@@ -227,16 +227,10 @@ impl EmptyBatchFastState {
             return None;
         }
 
-        let mut config_hardfork_heights = [None; Hardfork::COUNT];
-        for hf in Hardfork::ALL {
-            config_hardfork_heights[usize::from(hf.index())] = settings.hardforks.get(&hf).copied();
-        }
-        let last_config_managed_height =
-            config_hardfork_heights[usize::from(Hardfork::LAST_CONFIG_MANAGED.index())];
-        let mut policy_hardfork_heights = [None; Hardfork::COUNT];
-        for (hardfork, height) in PolicyContract::all_hardfork_heights(snapshot) {
-            policy_hardfork_heights[usize::from(hardfork.index())] = Some(height);
-        }
+        let tables = super::fast_path_kernel::HardforkTables::load(&settings, snapshot);
+        let config_hardfork_heights = tables.config;
+        let policy_hardfork_heights = tables.policy;
+        let last_config_managed_height = tables.last_config_managed;
 
         let neo = NeoToken::new();
         if neo.has_gas_per_block_record_after(snapshot, start_height) {
@@ -291,25 +285,11 @@ impl EmptyBatchFastState {
             last_current_block: None,
             pending_block_hash_arena: RawWriteArena::new(),
             pending_block_body_arena: RawWriteArena::new(),
-            block_writer: neo_codec::BinaryWriter::with_capacity(192),
+            block_writer: neo_primitives::codec::BinaryWriter::with_capacity(192),
             ledger: LedgerContract::new(),
             gas: GasToken::new(),
         };
-        let mut activation_heights = Vec::new();
-        for hf in Hardfork::ALL {
-            for candidate in [
-                state.config_hardfork_heights[usize::from(hf.index())],
-                state.policy_hardfork_heights[usize::from(hf.index())],
-            ] {
-                if let Some(h) = candidate
-                    && h > 0
-                    && state.hardfork_activation_height_at(hf, h) == Some(h)
-                    && !activation_heights.contains(&h)
-                {
-                    activation_heights.push(h);
-                }
-            }
-        }
+        let activation_heights = tables.collect_activation_heights();
         state.max_activation_height = activation_heights.iter().copied().max().unwrap_or(0);
         state.activation_heights = activation_heights;
 
@@ -372,19 +352,6 @@ impl EmptyBatchFastState {
     }
 
     #[inline]
-    fn hardfork_activation_height_at(&self, hardfork: Hardfork, index: u32) -> Option<u32> {
-        let from_policy = !hardfork.is_config_managed()
-            || (index > 0
-                && self
-                    .last_config_managed_height
-                    .is_some_and(|height| index > height));
-        if !from_policy {
-            return self.config_hardfork_heights[usize::from(hardfork.index())];
-        }
-        self.policy_hardfork_heights[usize::from(hardfork.index())]
-    }
-
-    #[inline]
     fn has_hardfork_activation_at(&self, block_height: u32) -> bool {
         if block_height == 0 {
             return true;
@@ -397,8 +364,13 @@ impl EmptyBatchFastState {
 
     #[inline]
     fn is_hardfork_enabled_at(&self, hardfork: Hardfork, index: u32) -> bool {
-        self.hardfork_activation_height_at(hardfork, index)
-            .is_some_and(|height| index >= height)
+        super::is_hardfork_enabled_precomputed(
+            &self.config_hardfork_heights,
+            &self.policy_hardfork_heights,
+            self.last_config_managed_height,
+            hardfork,
+            index,
+        )
     }
 
     #[inline]
@@ -442,9 +414,7 @@ impl EmptyBatchFastState {
 
     #[inline]
     pub(super) fn can_handle_block(&self, block: &Block) -> bool {
-        block.transactions.is_empty()
-            && block.header.witnesses.len() == 1
-            && self.can_handle_height(block.index())
+        block.transactions.is_empty() && self.can_handle_height(block.index())
     }
 
     fn prepare_block_state_updates(
@@ -842,13 +812,13 @@ impl EmptyBatchFastState {
     }
 
     /// Accumulates writes across contiguous empty blocks while advancing a batch-scoped
-    /// [`neo_state_service::StateRootBatchSession`] directly on stack-encoded contract
+    /// [`crate::state_service::StateRootBatchSession`] directly on stack-encoded contract
     /// storage changes, avoiding per-block logical overlays and HashMap extraction while
     /// producing every exact intermediate `StateRoot(h)` and full-state MPT node.
     pub(super) fn apply_block_for_state_root_session(
         &mut self,
         snapshot: &PersistenceDataCache,
-        session: &mut neo_state_service::StateRootBatchSession<'_, '_>,
+        session: &mut crate::state_service::StateRootBatchSession<'_, '_>,
         block: &Block,
         block_hash: &UInt256,
         expected_remaining: usize,

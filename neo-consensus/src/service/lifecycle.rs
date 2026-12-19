@@ -1,5 +1,4 @@
 use super::ConsensusService;
-use super::helpers::current_timestamp;
 use crate::messages::ConsensusPayload;
 use crate::{ChangeViewReason, ConsensusError, ConsensusMessageType, ConsensusResult};
 use neo_primitives::UInt256;
@@ -113,7 +112,7 @@ impl ConsensusService {
         // payload hash and its witness bytes so an attacker supplying a forged
         // witness cannot poison valid validator messages sharing the unsigned hash.
         let rejected_hash = Self::rejected_message_key(&msg_hash, &payload.witness);
-        let now = current_timestamp();
+        let now = self.now_ms();
         if self
             .context
             .has_recently_rejected_message(&rejected_hash, now)
@@ -260,6 +259,12 @@ impl ConsensusService {
                 let payload = self
                     .create_payload(ConsensusMessageType::RecoveryMessage, recovery.serialize())?;
                 self.broadcast(payload)?;
+                // Also ask peers (including already-Committed nodes, which drop
+                // RecoveryMessage once stopped) for missing Commit signatures so a
+                // validator stuck at M-1 commits after packet loss recovers cleanly.
+                if !self.context.has_enough_commits() {
+                    self.request_recovery()?;
+                }
                 let two_block_times = self.context.effective_block_time().saturating_mul(2);
                 self.context.change_timer(timestamp, two_block_times);
             } else {

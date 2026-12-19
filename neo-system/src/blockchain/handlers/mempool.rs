@@ -5,7 +5,7 @@ impl Blockchain {
     pub(in crate::blockchain) async fn handle_fill_memory_pool(
         &self,
         fill: FillMemoryPool,
-        ctx: &ActorContext,
+        self_tx: &mpsc::Sender<BlockchainCommand>,
     ) {
         if let Some(context) = &self.system_context {
             let store_cache = context.store_cache();
@@ -14,20 +14,17 @@ impl Blockchain {
             let memory_pool = context.memory_pool();
             let mut pool = memory_pool.lock();
             pool.invalidate_all_transactions();
-            // Filling is best effort: every verdict but `Succeed` means an
-            // admission gate refused the transaction, so it is skipped. The
-            // transactions come from a block, not a peer, so refusals are not
-            // reported to the admission observer.
             for tx in fill.transactions {
                 pool.try_remove_unverified_tx(&tx.hash());
-                let _ =
-                    neo_mempool::admit_transaction_unobserved(&mut pool, &tx, &chain, &settings);
+                let _ = neo_consensus::mempool::admit_transaction_unobserved(
+                    &mut pool, &tx, &chain, &settings,
+                );
             }
 
             let needs_idle = pool.unverified_count() > 0;
             drop(pool);
 
-            if needs_idle && let Err(error) = ctx.self_ref().tell(BlockchainCommand::Idle) {
+            if needs_idle && let Err(error) = self_tx.try_send(BlockchainCommand::Idle) {
                 tracing::debug!(
                     target: "neo",
                     %error,
@@ -35,8 +32,8 @@ impl Blockchain {
                 );
             }
 
-            if let Some(sender) = ctx.sender() {
-                let _ = sender.tell(FillCompleted);
+            if let Some(reply) = fill.reply {
+                let _ = reply.send(FillCompleted);
             }
         }
     }
@@ -44,14 +41,14 @@ impl Blockchain {
     pub(in crate::blockchain) async fn handle_reverify(
         &self,
         reverify: Reverify,
-        ctx: &ActorContext,
+        self_tx: &mpsc::Sender<BlockchainCommand>,
     ) {
         for item in reverify.inventories {
             match item.payload {
                 InventoryPayload::Raw(inventory_type, payload) => {
                     let cache_key = InventoryCacheKey::new(inventory_type, &payload);
                     if let Some(cached) = self.inventory_cache_get(&cache_key).await {
-                        self.handle_reverify_payload(cached, ctx).await;
+                        self.handle_reverify_payload(cached, self_tx).await;
                         continue;
                     }
 
@@ -59,7 +56,7 @@ impl Blockchain {
                         InventoryType::Block => {
                             Self::deserialize_inventory::<neo_protocol::payloads::Block>(&payload)
                                 .map(|payload_block| {
-                                    let exec_block = Block::from(&payload_block);
+                                    let exec_block = payload_block;
                                     InventoryPayload::Block(Arc::new(exec_block))
                                 })
                         }
@@ -76,7 +73,7 @@ impl Blockchain {
                     if let Some(payload) = decoded {
                         self.inventory_cache_insert(cache_key, payload.clone())
                             .await;
-                        self.handle_reverify_payload(payload, ctx).await;
+                        self.handle_reverify_payload(payload, self_tx).await;
                     } else {
                         tracing::debug!(
                             target: "neo",
@@ -86,34 +83,27 @@ impl Blockchain {
                     }
                 }
                 payload => {
-                    self.handle_reverify_payload(payload, ctx).await;
+                    self.handle_reverify_payload(payload, self_tx).await;
                 }
             }
         }
     }
 
-    async fn handle_reverify_payload(&self, payload: InventoryPayload, ctx: &ActorContext) {
+    async fn handle_reverify_payload(
+        &self,
+        payload: InventoryPayload,
+        self_tx: &mpsc::Sender<BlockchainCommand>,
+    ) {
         match payload {
             InventoryPayload::Block(block) => {
-                if let Err(error) = self.handle_block_inventory(block, false, ctx).await {
-                    tracing::debug!(
-                        target: "neo",
-                        %error,
-                        "failed to reverify block inventory"
-                    );
-                }
+                self.handle_block_inventory(block, false, None, None, self_tx)
+                    .await;
             }
             InventoryPayload::Transaction(tx) => {
                 let _ = self.on_new_transaction(&tx);
             }
             InventoryPayload::Extensible(payload) => {
-                if let Err(error) = self.handle_extensible_inventory(payload, false, ctx).await {
-                    tracing::debug!(
-                        target: "neo",
-                        %error,
-                        "failed to reverify extensible payload"
-                    );
-                }
+                self.handle_extensible_inventory(payload, false, None).await;
             }
             InventoryPayload::Raw(_, _) => {}
         }

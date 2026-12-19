@@ -4,13 +4,13 @@
 //!
 //! This module exposes the Neo handlers through a bare [`jsonrpsee`]
 //! [`RpcModule`]. A module only owns per-method dispatch: it cannot see the
-//! HTTP request, so it cannot reproduce everything the warp front end does.
+//! HTTP request, so it cannot reproduce everything the axum front end does.
 //! The adapter intentionally enforces the parts of [`RpcServerConfig`] that are
 //! evaluable at method level and refuses to build when a control it cannot
 //! implement is required:
 //!
 //! * `DisabledMethods` — applied at dispatch: the methods stay registered so
-//!   callers receive Neo's `AccessDenied` error, exactly as the warp front end
+//!   callers receive Neo's `AccessDenied` error, exactly as the axum front end
 //!   reports them, instead of a generic "method not found". The configured
 //!   names are matched case-insensitively and merged with any caller-supplied
 //!   deny list.
@@ -25,14 +25,14 @@
 //!   ceiling (`per-client rate × MaxConcurrentConnections`) because the module
 //!   API exposes no peer identity to key a per-client limiter on.
 //! * JSON nesting depth — `params` reach the module as unparsed text and are
-//!   measured before they are parsed, against the limit of the warp front end
+//!   measured before they are parsed, against the limit of the axum front end
 //!   and counted the way it counts: as part of the request they came in. Over
-//!   the limit the call is refused with the warp front end's error and its
+//!   the limit the call is refused with the axum front end's error and its
 //!   handler does not run. A method call cannot tell whether it arrived in a
 //!   batch, where the batch array adds a level; [`JsonRpseeBatchLimits`] is
 //!   the RPC middleware that accounts for it. Members of a request that
 //!   jsonrpsee does not know are not measured: it skips them without building
-//!   anything from them, where the warp front end counts them too.
+//!   anything from them, where the axum front end counts them too.
 //! * `MaxRequestBodySize`, `MaxBatchSize` — a module never sees the request
 //!   body, so the jsonrpsee server has to enforce these: build its settings
 //!   with [`jsonrpsee_server_config`]. As a backstop for a server configured
@@ -69,7 +69,7 @@
 //!
 //! Treat the adapter as a convenience for embedding the handlers in an
 //! existing, already-hardened jsonrpsee deployment. Do not expose it directly
-//! to untrusted networks: use the warp server (`RpcServer::start_rpc_server`)
+//! to untrusted networks: use the axum server (`RpcServer::start_rpc_server`)
 //! or place this module behind external middleware that supplies the missing
 //! controls.
 
@@ -214,7 +214,7 @@ pub fn build_jsonrpsee_module_with_external_auth(
 
 /// Settings for the jsonrpsee server that serves the module, carrying the
 /// request limits of `config` that only the server can enforce:
-/// `MaxRequestBodySize` and `MaxBatchSize`, as the warp front end applies
+/// `MaxRequestBodySize` and `MaxBatchSize`, as the axum front end applies
 /// them.
 ///
 /// Returned as a builder so the caller can add what else the deployment
@@ -233,7 +233,7 @@ pub fn jsonrpsee_server_config(config: &RpcServerConfig) -> ServerConfigBuilder 
 ///
 /// The module checks every call on its own, but a call does not know it came
 /// in a batch, where the batch array puts its `params` one level deeper. This
-/// counts that level and, like the warp front end, refuses the whole batch
+/// counts that level and, like the axum front end, refuses the whole batch
 /// when any of it is too deep: none of its calls run.
 ///
 /// Install it with

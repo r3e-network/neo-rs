@@ -1,63 +1,27 @@
-//! Integration tests for [`TaskManagerActor`](neo_system::network::p2p::TaskManagerActor) restart behavior.
+//! Integration tests for [`TaskManager`](neo_system::network::p2p::TaskManager) restart behavior.
 
-use async_trait::async_trait;
-use neo_actors::{Actor, ActorContext, ActorResult, ActorSystem, Props};
 use neo_primitives::UInt256;
 use neo_system::neo_system::NeoSystem;
 use neo_system::network::p2p::messages::ProtocolMessage;
 use neo_system::network::p2p::payloads::{InvPayload, InventoryType, VersionPayload};
 use neo_system::network::p2p::{
-    MessageCommand, NetworkMessage, RemoteNodeCommand, TaskManagerActor, TaskManagerHandle,
+    MessageCommand, PeerRef, RemoteNodeCommand, TaskManager, allocate_peer_id,
 };
-use std::any::Any;
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
 };
 use tokio::sync::mpsc;
 use tokio::time::{Duration, timeout};
+use tokio_util::sync::CancellationToken;
 use tracing::{Event, Level, Subscriber};
 use tracing_subscriber::layer::{Context, Layer};
 use tracing_subscriber::prelude::*;
 
-struct CaptureActor {
-    tx: mpsc::UnboundedSender<MessageCommand>,
-}
-
-#[async_trait]
-impl Actor for CaptureActor {
-    async fn handle(
-        &mut self,
-        message: Box<dyn Any + Send>,
-        _ctx: &mut ActorContext,
-    ) -> ActorResult {
-        if let Ok(command) = message.downcast::<RemoteNodeCommand>()
-            && let RemoteNodeCommand::Send(message) = *command
-        {
-            let _ = self.tx.send(message.command());
-        }
-        Ok(())
-    }
-}
-
-struct MessageCaptureActor {
-    tx: mpsc::UnboundedSender<NetworkMessage>,
-}
-
-#[async_trait]
-impl Actor for MessageCaptureActor {
-    async fn handle(
-        &mut self,
-        message: Box<dyn Any + Send>,
-        _ctx: &mut ActorContext,
-    ) -> ActorResult {
-        if let Ok(command) = message.downcast::<RemoteNodeCommand>()
-            && let RemoteNodeCommand::Send(message) = *command
-        {
-            let _ = self.tx.send(message);
-        }
-        Ok(())
-    }
+fn make_peer() -> (PeerRef, mpsc::Receiver<RemoteNodeCommand>) {
+    let (tx, rx) = mpsc::channel(64);
+    let (relay_tx, _relay_rx) = mpsc::channel(16);
+    (PeerRef::new(allocate_peer_id(), tx, relay_tx), rx)
 }
 
 #[derive(Clone)]
@@ -78,42 +42,19 @@ where
 
 #[tokio::test]
 async fn restart_tasks_from_unknown_peer_does_not_broadcast_getdata() {
-    let system = ActorSystem::new("task-manager-restart-runtime").expect("actor system");
-    let task_manager = TaskManagerHandle::new(
-        system
-            .actor_of(Props::new(TaskManagerActor::default), "task-manager")
-            .expect("task manager actor"),
-    );
+    let shutdown = CancellationToken::new();
+    let (task_manager, task) = TaskManager::spawn(shutdown.child_token());
 
-    let (tx_a, mut rx_a) = mpsc::unbounded_channel();
-    let (tx_b, mut rx_b) = mpsc::unbounded_channel();
-    let actor_a = system
-        .actor_of(
-            Props::new(move || CaptureActor { tx: tx_a.clone() }),
-            "peer-a",
-        )
-        .expect("peer a");
-    let actor_b = system
-        .actor_of(
-            Props::new(move || CaptureActor { tx: tx_b.clone() }),
-            "peer-b",
-        )
-        .expect("peer b");
-    let unknown_sender = system
-        .actor_of(
-            Props::new(move || CaptureActor {
-                tx: mpsc::unbounded_channel().0,
-            }),
-            "unknown-sender",
-        )
-        .expect("unknown sender");
+    let (peer_a, mut rx_a) = make_peer();
+    let (peer_b, mut rx_b) = make_peer();
+    let (unknown_sender, _unknown_rx) = make_peer();
 
     let version = VersionPayload::default();
     task_manager
-        .register_peer(actor_a.clone(), version.clone())
+        .register_peer(peer_a, version.clone())
         .expect("register a");
     task_manager
-        .register_peer(actor_b.clone(), version)
+        .register_peer(peer_b, version)
         .expect("register b");
 
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -132,29 +73,18 @@ async fn restart_tasks_from_unknown_peer_does_not_broadcast_getdata() {
     assert!(rx_a.try_recv().is_err(), "unknown peer restarted peer a");
     assert!(rx_b.try_recv().is_err(), "unknown peer restarted peer b");
 
-    system.shutdown().await.expect("shutdown");
+    shutdown.cancel();
+    let _ = task.await;
 }
 
 #[tokio::test]
 async fn broadcast_restart_tasks_broadcasts_getdata() {
-    let system = ActorSystem::new("task-manager-restart-no-sender").expect("actor system");
-    let task_manager = TaskManagerHandle::new(
-        system
-            .actor_of(Props::new(TaskManagerActor::default), "task-manager")
-            .expect("task manager actor"),
-    );
+    let shutdown = CancellationToken::new();
+    let (task_manager, task) = TaskManager::spawn(shutdown.child_token());
 
-    let (tx_a, mut rx_a) = mpsc::unbounded_channel();
-    let actor_a = system
-        .actor_of(
-            Props::new(move || CaptureActor { tx: tx_a.clone() }),
-            "peer-a",
-        )
-        .expect("peer a");
-
-    let version = VersionPayload::default();
+    let (peer_a, mut rx_a) = make_peer();
     task_manager
-        .register_peer(actor_a.clone(), version)
+        .register_peer(peer_a, VersionPayload::default())
         .expect("register a");
 
     let hash = UInt256::from([10u8; 32]);
@@ -162,14 +92,17 @@ async fn broadcast_restart_tasks_broadcasts_getdata() {
         .broadcast_restart_tasks(InvPayload::create(InventoryType::Transaction, &[hash]))
         .expect("restart tasks");
 
-    let cmd_a = timeout(Duration::from_secs(2), rx_a.recv())
+    let cmd = timeout(Duration::from_secs(2), rx_a.recv())
         .await
         .expect("timeout waiting for peer a")
         .expect("peer a command");
+    match cmd {
+        RemoteNodeCommand::Send(msg) => assert_eq!(msg.command(), MessageCommand::GetData),
+        other => panic!("expected Send(GetData), got {other:?}"),
+    }
 
-    assert_eq!(cmd_a, MessageCommand::GetData);
-
-    system.shutdown().await.expect("shutdown");
+    shutdown.cancel();
+    let _ = task.await;
 }
 
 #[tokio::test]
@@ -180,17 +113,9 @@ async fn new_extensible_tasks_from_registered_peer_request_getdata() {
         None,
     )
     .expect("neo system");
-    let system = ActorSystem::new("task-manager-extensible-new-tasks").expect("actor system");
     let task_manager = neo_system.task_manager_handle();
 
-    let (tx, mut rx) = mpsc::unbounded_channel();
-    let actor = system
-        .actor_of(
-            Props::new(move || CaptureActor { tx: tx.clone() }),
-            "peer-extensible",
-        )
-        .expect("peer actor");
-
+    let (peer, mut rx) = make_peer();
     let version = VersionPayload::create(
         neo_protocol::protocol_settings::ProtocolSettings::default().network,
         42,
@@ -198,21 +123,20 @@ async fn new_extensible_tasks_from_registered_peer_request_getdata() {
         vec![],
     );
     task_manager
-        .register_peer(actor.clone(), version)
+        .register_peer(peer.clone(), version)
         .expect("register peer");
 
     let hash = UInt256::from([0x2e_u8; 32]);
     task_manager
-        .new_tasks(
-            actor,
-            InvPayload::create(InventoryType::Extensible, &[hash]),
-        )
+        .new_tasks(peer, InvPayload::create(InventoryType::Extensible, &[hash]))
         .expect("new tasks");
 
     let getdata = timeout(Duration::from_secs(2), async {
         loop {
             match rx.recv().await {
-                Some(MessageCommand::GetData) => break MessageCommand::GetData,
+                Some(RemoteNodeCommand::Send(msg)) if msg.command() == MessageCommand::GetData => {
+                    break MessageCommand::GetData;
+                }
                 Some(_) => continue,
                 None => panic!("peer channel closed before getdata"),
             }
@@ -222,8 +146,6 @@ async fn new_extensible_tasks_from_registered_peer_request_getdata() {
     .expect("timeout waiting for getdata");
 
     assert_eq!(getdata, MessageCommand::GetData);
-
-    system.shutdown().await.expect("shutdown");
     neo_system.shutdown().await.expect("shutdown");
 }
 
@@ -235,17 +157,9 @@ async fn register_peer_requests_headers_with_default_count_sentinel() {
         None,
     )
     .expect("neo system");
-    let system = ActorSystem::new("task-manager-header-sentinel").expect("actor system");
     let task_manager = neo_system.task_manager_handle();
 
-    let (tx, mut rx) = mpsc::unbounded_channel();
-    let actor = system
-        .actor_of(
-            Props::new(move || MessageCaptureActor { tx: tx.clone() }),
-            "peer-headers",
-        )
-        .expect("peer actor");
-
+    let (peer, mut rx) = make_peer();
     let version = VersionPayload::create(
         neo_protocol::protocol_settings::ProtocolSettings::default().network,
         77,
@@ -253,13 +167,17 @@ async fn register_peer_requests_headers_with_default_count_sentinel() {
         vec![neo_system::network::p2p::capabilities::NodeCapability::FullNode { start_height: 5 }],
     );
     task_manager
-        .register_peer(actor, version)
+        .register_peer(peer, version)
         .expect("register peer");
 
     let message = timeout(Duration::from_secs(2), async {
         loop {
             match rx.recv().await {
-                Some(message) if message.command() == MessageCommand::GetHeaders => break message,
+                Some(RemoteNodeCommand::Send(message))
+                    if message.command() == MessageCommand::GetHeaders =>
+                {
+                    break message;
+                }
                 Some(_) => continue,
                 None => panic!("peer channel closed before getheaders"),
             }
@@ -273,13 +191,6 @@ async fn register_peer_requests_headers_with_default_count_sentinel() {
         other => panic!("expected getheaders payload, got {other:?}"),
     }
 
-    // Fast sync (commit 2358182c) intentionally pipelines GetBlockByIndex
-    // alongside GetHeaders to overlap header download with block download.
-    // The original `no_extra` assertion was from the pre-fast-sync era and is
-    // no longer valid — the sentinel-count GetHeaders is what this test really
-    // verifies, and that assertion remains.
-
-    system.shutdown().await.expect("shutdown");
     neo_system.shutdown().await.expect("shutdown");
 }
 
@@ -292,39 +203,14 @@ async fn register_closed_peer_does_not_emit_task_manager_warnings() {
     let dispatch = tracing::Dispatch::new(subscriber);
     let _guard = tracing::dispatcher::set_default(&dispatch);
 
-    let system = ActorSystem::new("task-manager-dead-peer").expect("actor system");
-    let task_manager = TaskManagerHandle::new(
-        system
-            .actor_of(Props::new(TaskManagerActor::default), "task-manager")
-            .expect("task manager actor"),
-    );
+    let shutdown = CancellationToken::new();
+    let (task_manager, task) = TaskManager::spawn(shutdown.child_token());
 
-    let dead_actor = system
-        .actor_of(
-            Props::new(move || MessageCaptureActor {
-                tx: mpsc::unbounded_channel().0,
-            }),
-            "dead-peer",
-        )
-        .expect("dead peer actor");
-
-    dead_actor.stop().expect("stop dead peer");
-    timeout(Duration::from_secs(2), async {
-        loop {
-            let result = dead_actor.tell(RemoteNodeCommand::Send(NetworkMessage::new(
-                ProtocolMessage::Mempool,
-            )));
-            if result.is_err() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("dead peer should stop");
+    let (dead_peer, dead_rx) = make_peer();
+    drop(dead_rx);
 
     task_manager
-        .register_peer(dead_actor, VersionPayload::default())
+        .register_peer(dead_peer, VersionPayload::default())
         .expect("register dead peer");
 
     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -335,5 +221,6 @@ async fn register_closed_peer_does_not_emit_task_manager_warnings() {
         "registering a closed peer should be ignored without warning noise",
     );
 
-    system.shutdown().await.expect("shutdown");
+    shutdown.cancel();
+    let _ = task.await;
 }

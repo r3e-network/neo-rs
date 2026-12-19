@@ -3,7 +3,6 @@
 //! This module provides utility functions used internally by the NeoSystem:
 //!
 //! - `initialise_plugins` - Bootstrap event logging (plugin system removed)
-//! - `to_core_error` - Convert actor runtime errors to CoreError
 //! - `hydration_error` - Convert ledger hydration failures to CoreError
 
 use std::sync::Arc;
@@ -11,7 +10,7 @@ use std::sync::Arc;
 use tracing::info;
 
 use crate::events::{PluginEvent, broadcast_plugin_event};
-use neo_smart_contract::error::{CoreError, CoreResult};
+use neo_execution::error::{CoreError, CoreResult};
 
 use super::NeoSystem;
 
@@ -27,8 +26,8 @@ pub(crate) fn initialise_plugins(system: &Arc<NeoSystem>) -> CoreResult<()> {
     Ok(())
 }
 
-/// Converts an actor runtime error into a CoreError.
-pub(crate) fn to_core_error(err: neo_actors::ActorRuntimeError) -> CoreError {
+/// Converts a channel/task runtime error string into a CoreError.
+pub(crate) fn to_core_error(err: impl std::fmt::Display) -> CoreError {
     CoreError::system(err.to_string())
 }
 
@@ -36,7 +35,7 @@ pub(crate) fn to_core_error(err: neo_actors::ActorRuntimeError) -> CoreError {
 ///
 /// Hydration rejects persisted state the ledger cannot prove to be a chain, so
 /// the lifted error carries the ledger-owned diagnostic verbatim.
-pub(crate) fn hydration_error(err: neo_ledger::LedgerHydrationError) -> CoreError {
+pub(crate) fn hydration_error(err: neo_execution::ledger::LedgerHydrationError) -> CoreError {
     CoreError::invalid_operation(err.to_string())
 }
 
@@ -46,8 +45,7 @@ mod tests {
 
     #[test]
     fn to_core_error_preserves_message() {
-        let runtime_err = neo_actors::ActorRuntimeError::actor("test_actor not found");
-        let core_err = to_core_error(runtime_err);
+        let core_err = to_core_error("test_actor not found");
         let msg = format!("{core_err}");
         assert!(msg.contains("test_actor"));
     }

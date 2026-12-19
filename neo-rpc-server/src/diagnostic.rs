@@ -1,12 +1,13 @@
+use crate::client::serialization::stack_item_json::stack_item_rpc_json;
 use neo_cryptography::Crypto;
+use neo_execution::application_engine::ApplicationEngine;
+use neo_execution::diagnostic::Diagnostic as EngineDiagnostic;
+use neo_execution::execution_context_state::ExecutionContextState;
 use neo_primitives::UInt160;
-use neo_rpc_client::serialization::stack_item_json::stack_item_rpc_json;
-use neo_smart_contract::application_engine::ApplicationEngine;
-use neo_smart_contract::diagnostic::Diagnostic as EngineDiagnostic;
-use neo_smart_contract::execution_context_state::ExecutionContextState;
 use neo_vm::{ExecutionContext, ExecutionEngine, Instruction, OpCode, StackItem};
 use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
@@ -24,13 +25,32 @@ pub struct Diagnostic {
     inner: Arc<Mutex<DiagnosticState>>,
 }
 
-#[derive(Default)]
 struct DiagnosticState {
     trace_nodes: Vec<TraceNode>,
     trace_root: Option<usize>,
     current_trace: Option<usize>,
     trace_truncated: bool,
     captured_bytes: usize,
+    opcode_counts: Box<[u64; 256]>,
+    syscall_counts: BTreeMap<String, u64>,
+    syscall_gas_inclusive: BTreeMap<String, u64>,
+    pending_syscalls: Vec<(String, u64)>,
+}
+
+impl Default for DiagnosticState {
+    fn default() -> Self {
+        Self {
+            trace_nodes: Vec::new(),
+            trace_root: None,
+            current_trace: None,
+            trace_truncated: false,
+            captured_bytes: 0,
+            opcode_counts: Box::new([0u64; 256]),
+            syscall_counts: BTreeMap::new(),
+            syscall_gas_inclusive: BTreeMap::new(),
+            pending_syscalls: Vec::new(),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -497,6 +517,61 @@ impl Diagnostic {
             .lock()
             .trace_snapshot_json(max_stack_size, remaining_budget)
     }
+
+    /// Returns a compact flamegraph-style breakdown of executed opcodes and
+    /// syscalls (exact counts plus inclusive gas delta observed around each
+    /// `SYSCALL` instruction).
+    pub(crate) fn flamegraph_json(&self) -> Value {
+        let inner = self.inner.lock();
+        let mut opcodes: Vec<(u8, u64)> = inner
+            .opcode_counts
+            .iter()
+            .enumerate()
+            .filter_map(|(op, &count)| (count > 0).then_some((op as u8, count)))
+            .collect();
+        opcodes.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let total_opcodes: u64 = opcodes.iter().map(|(_, c)| *c).sum();
+        let opcode_breakdown: Vec<Value> = opcodes
+            .into_iter()
+            .map(|(byte, count)| {
+                let name = OpCode::from_u8(byte)
+                    .map_or_else(|| format!("0x{byte:02x}"), |op| format!("{op:?}"));
+                json!({ "opcode": name, "count": count })
+            })
+            .collect();
+
+        let mut syscalls: Vec<(String, u64, u64)> = inner
+            .syscall_counts
+            .iter()
+            .map(|(name, &count)| {
+                let gas = inner.syscall_gas_inclusive.get(name).copied().unwrap_or(0);
+                (name.clone(), count, gas)
+            })
+            .collect();
+        syscalls.sort_by(|a, b| {
+            b.2.cmp(&a.2)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        let total_syscalls: u64 = syscalls.iter().map(|(_, c, _)| *c).sum();
+        let syscall_breakdown: Vec<Value> = syscalls
+            .into_iter()
+            .map(|(name, count, gas)| {
+                json!({
+                    "syscall": name,
+                    "count": count,
+                    "inclusiveGasObserved": gas,
+                })
+            })
+            .collect();
+
+        json!({
+            "totalOpcodes": total_opcodes,
+            "totalSyscalls": total_syscalls,
+            "opcodeBreakdown": opcode_breakdown,
+            "syscallBreakdown": syscall_breakdown,
+        })
+    }
 }
 
 impl fmt::Debug for Diagnostic {
@@ -562,11 +637,25 @@ impl EngineDiagnostic for Diagnostic {
         engine: &ExecutionEngine,
         instruction: &Instruction,
     ) {
+        let mut inner = self.inner.lock();
+        let op_byte = instruction.opcode.byte() as usize;
+        inner.opcode_counts[op_byte] = inner.opcode_counts[op_byte].saturating_add(1);
+        if instruction.opcode == OpCode::SYSCALL {
+            let name = engine
+                .interop_service()
+                .and_then(|s| s.syscall_name(instruction.token_u32()))
+                .map_or_else(
+                    || format!("0x{:08x}", instruction.token_u32()),
+                    str::to_string,
+                );
+            *inner.syscall_counts.entry(name.clone()).or_insert(0) += 1;
+            inner.pending_syscalls.push((name, engine.gas_consumed()));
+        }
+
         let Some(current_ctx) = engine.current_context() else {
             return;
         };
 
-        let mut inner = self.inner.lock();
         if inner.trace_truncated {
             return;
         }
@@ -812,6 +901,11 @@ impl EngineDiagnostic for Diagnostic {
             return;
         }
         let mut inner = self.inner.lock();
+        if let Some((name, gas_before)) = inner.pending_syscalls.pop() {
+            let delta = engine.gas_consumed().saturating_sub(gas_before);
+            let entry = inner.syscall_gas_inclusive.entry(name).or_insert(0);
+            *entry = entry.saturating_add(delta);
+        }
         if inner.trace_truncated {
             return;
         }

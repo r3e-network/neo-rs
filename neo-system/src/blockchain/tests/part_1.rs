@@ -16,13 +16,15 @@ use crate::network::p2p::payloads::{
     InventoryType, block::Block as PayloadBlock, header::Header, transaction::Transaction,
 };
 use crate::state_service::StateServiceSettings;
-use neo_codec::BinaryWriter;
-use neo_codec::Serializable;
-use neo_ledger::{LedgerContext, MAX_UNVERIFIED_CANDIDATES_PER_HEIGHT};
-use neo_native_contracts::fungible_token::{PREFIX_ACCOUNT, PREFIX_TOTAL_SUPPLY};
-use neo_native_contracts::gas_token::GasToken;
-use neo_native_contracts::{AccountState, NativeContract, Role, role_management::RoleManagement};
+use neo_execution::Contract;
+use neo_execution::error::CoreError;
+use neo_execution::fungible_token::{PREFIX_ACCOUNT, PREFIX_TOTAL_SUPPLY};
+use neo_execution::gas_token::GasToken;
+use neo_execution::ledger::{LedgerContext, MAX_UNVERIFIED_CANDIDATES_PER_HEIGHT};
+use neo_execution::{AccountState, NativeContract, Role, role_management::RoleManagement};
 use neo_primitives::WitnessScope;
+use neo_primitives::codec::BinaryWriter;
+use neo_primitives::codec::Serializable;
 use neo_primitives::{UInt160, UInt256};
 use neo_protocol::payloads::conflicts::Conflicts;
 use neo_protocol::payloads::signer::Signer;
@@ -30,8 +32,6 @@ use neo_protocol::payloads::transaction_attribute::TransactionAttribute;
 use neo_protocol::protocol_settings::ProtocolSettings;
 use neo_protocol::witness::Witness as PayloadWitness;
 use neo_protocol::witness::Witness;
-use neo_smart_contract::Contract;
-use neo_smart_contract::error::CoreError;
 use neo_storage::persistence::StoreCache;
 use neo_storage::{StorageItem, StorageKey};
 use neo_vm::BinarySerializer;
@@ -386,10 +386,10 @@ async fn reverify_accepts_deserialized_payload() {
         inventories: vec![item],
     };
 
-    // Send to blockchain actor
-    let blockchain = system.blockchain_actor();
+    // Send to blockchain loop
+    let blockchain = system.blockchain_handle();
     blockchain
-        .tell(BlockchainCommand::Reverify(reverify))
+        .try_send(BlockchainCommand::Reverify(reverify))
         .expect("send failed");
 
     // Wait a bit for processing to ensure no crashes
@@ -430,13 +430,13 @@ async fn actor_persist_failure_clears_state_service_staging_for_retry() {
         .register_committing_handler(handler)
         .expect("register committing handler");
 
-    let mut block = neo_protocol::execution::Block::default();
-    block.header.index = 1;
-    block.header.previous_hash = UInt256::zero();
-    block.header.merkle_root = UInt256::zero();
-    block.header.next_consensus = UInt160::zero();
-    block.header.timestamp = 1;
-    block.header.witnesses = vec![Witness::new()];
+    let mut block = neo_protocol::payloads::Block::new();
+    block.header.set_index(1);
+    block.header.set_prev_hash(UInt256::zero());
+    block.header.set_merkle_root(UInt256::zero());
+    block.header.set_next_consensus(UInt160::zero());
+    block.header.set_timestamp(1);
+    block.header.witness = Witness::new();
 
     let state_store = system
         .state_store()
@@ -462,7 +462,7 @@ async fn actor_persist_failure_clears_state_service_staging_for_retry() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn persist_completed_updates_memory_pool_during_fast_sync() {
-    use neo_ledger::PersistCompleted;
+    use neo_execution::ledger::PersistCompleted;
 
     let settings = ProtocolSettings::default();
     let system = NeoSystem::new(settings.clone(), None, None).expect("neo system");
@@ -481,13 +481,13 @@ async fn persist_completed_updates_memory_pool_during_fast_sync() {
     let memory_pool = system.context().memory_pool_handle();
     assert!(memory_pool.lock().contains_key(&tx.hash()));
 
-    let mut block = neo_protocol::execution::Block::default();
-    block.header.index = 1;
-    block.header.previous_hash = UInt256::zero();
-    block.header.merkle_root = UInt256::zero();
-    block.header.next_consensus = UInt160::zero();
-    block.header.timestamp = 1;
-    block.header.witnesses = vec![Witness::new()];
+    let mut block = neo_protocol::payloads::Block::new();
+    block.header.set_index(1);
+    block.header.set_prev_hash(UInt256::zero());
+    block.header.set_merkle_root(UInt256::zero());
+    block.header.set_next_consensus(UInt160::zero());
+    block.header.set_timestamp(1);
+    block.header.witness = Witness::new();
     block.transactions = vec![tx.clone()];
 
     system.persist_block(block.clone()).expect("persist block");
@@ -505,7 +505,7 @@ async fn persist_completed_updates_memory_pool_during_fast_sync() {
 #[tokio::test(flavor = "multi_thread")]
 async fn refused_transaction_is_remembered_until_a_block_is_persisted() {
     use crate::blockchain::BlockchainCommand;
-    use neo_ledger::PersistCompleted;
+    use neo_execution::ledger::PersistCompleted;
 
     let settings = ProtocolSettings::default();
     let system = NeoSystem::new(settings.clone(), None, None).expect("neo system");
@@ -532,17 +532,17 @@ async fn refused_transaction_is_remembered_until_a_block_is_persisted() {
     .expect("the refused transaction is remembered");
     assert!(!context.is_recently_rejected(&accepted.hash()));
 
-    let mut block = neo_protocol::execution::Block::default();
-    block.header.index = 1;
-    block.header.previous_hash = UInt256::zero();
-    block.header.merkle_root = UInt256::zero();
-    block.header.next_consensus = UInt160::zero();
-    block.header.timestamp = 1;
-    block.header.witnesses = vec![Witness::new()];
+    let mut block = neo_protocol::payloads::Block::new();
+    block.header.set_index(1);
+    block.header.set_prev_hash(UInt256::zero());
+    block.header.set_merkle_root(UInt256::zero());
+    block.header.set_next_consensus(UInt160::zero());
+    block.header.set_timestamp(1);
+    block.header.witness = Witness::new();
     system.persist_block(block.clone()).expect("persist block");
     system
-        .blockchain_actor()
-        .tell(BlockchainCommand::PersistCompleted(PersistCompleted {
+        .blockchain_handle()
+        .try_send(BlockchainCommand::PersistCompleted(PersistCompleted {
             block: Arc::new(block),
         }))
         .expect("send");
@@ -592,7 +592,7 @@ async fn relay_rejects_unserializable_transaction_hash_before_pool_checks() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn complete_persist_removes_block_header_before_mempool_reverification() {
-    use neo_ledger::PersistCompleted;
+    use neo_execution::ledger::PersistCompleted;
 
     let settings = ProtocolSettings::default();
     let system = NeoSystem::new(settings.clone(), None, None).expect("neo system");
@@ -614,14 +614,14 @@ async fn complete_persist_removes_block_header_before_mempool_reverification() {
     // arrive before the tip block). Persisting block 1 must clear height 1 from
     // header_cache BEFORE checking for a header backlog so surviving mempool txs
     // are immediately reverified rather than stranded in `unverified`.
-    let mut block = neo_protocol::execution::Block::default();
-    block.header.index = 1;
-    block.header.previous_hash = UInt256::zero();
-    block.header.merkle_root = UInt256::zero();
-    block.header.next_consensus = UInt160::zero();
-    block.header.timestamp = 1;
-    block.header.witnesses = vec![Witness::new()];
-    let payload_block = block.to_payload_block();
+    let mut block = neo_protocol::payloads::Block::new();
+    block.header.set_index(1);
+    block.header.set_prev_hash(UInt256::zero());
+    block.header.set_merkle_root(UInt256::zero());
+    block.header.set_next_consensus(UInt160::zero());
+    block.header.set_timestamp(1);
+    block.header.witness = Witness::new();
+    let payload_block = block.clone();
     context.header_cache().add(payload_block.header);
     assert_eq!(context.header_cache().count(), 1);
 

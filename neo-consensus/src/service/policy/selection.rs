@@ -149,9 +149,9 @@ pub fn block_size_with_transactions(
     transaction_bytes: usize,
 ) -> usize {
     block_overhead_size
-        .saturating_add(neo_codec::serializable::helper::get_var_size_usize(
-            transaction_count,
-        ))
+        .saturating_add(
+            neo_primitives::codec::serializable::helper::get_var_size_usize(transaction_count),
+        )
         .saturating_add(transaction_bytes)
 }
 

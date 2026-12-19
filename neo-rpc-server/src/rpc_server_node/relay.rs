@@ -4,12 +4,12 @@ use crate::rpc_helpers::{internal_error, invalid_params};
 use crate::rpc_relay;
 use crate::rpc_server::RpcServer;
 use crate::smart_contract::helpers::contract_parameter_to_stack_value;
-use neo_codec::Serializable;
 use neo_cryptography::{Base64, ECCurve, ECPoint, Hex};
+use neo_execution::contract_parameter::ContractParameter;
+use neo_primitives::codec::Serializable;
 use neo_primitives::{UInt160, UInt256};
 use neo_protocol::payloads::transaction::{MAX_TRANSACTION_SIZE, Transaction};
 use neo_protocol::witness::Witness;
-use neo_smart_contract::contract_parameter::ContractParameter;
 use neo_vm::ScriptBuilder;
 use serde_json::{Map, Value};
 use std::collections::HashMap;
@@ -229,11 +229,11 @@ pub(super) fn relay(server: &RpcServer, params: &[Value]) -> Result<Value, RpcEx
             .into());
     }
 
-    let relay_result = rpc_relay::with_relay_responder(server, move |sender| {
+    let relay_result = rpc_relay::with_relay_responder(server, move |reply| {
         server
             .system()
             .tx_router_actor()
-            .try_enqueue_preverify_from(transaction, true, Some(sender))
+            .try_enqueue_preverify_from(transaction, true, Some(reply))
             .map_err(|err| internal_error(err.to_string()))
     })?;
     rpc_relay::map_relay_result(relay_result)

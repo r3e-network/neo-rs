@@ -38,6 +38,10 @@ pub struct ConsensusService {
     /// unable to reach M commits after recovery installed the proposal.
     /// Key: validator index; value: (view, signature, invocation script).
     pub(super) pending_commits: HashMap<u8, (u8, Vec<u8>, Vec<u8>)>,
+    /// Optional injectable clock returning Unix milliseconds (defaults to system wall clock).
+    pub(super) clock: Option<Arc<dyn Fn() -> u64 + Send + Sync>>,
+    /// Optional injectable nonce generator (defaults to `neo_primitives::random::random_u64`).
+    pub(super) nonce_source: Option<Arc<dyn Fn() -> u64 + Send + Sync>>,
     /// Set once the commit quorum is reached but `BlockCommitted` has not been
     /// delivered yet.
     ///
@@ -100,6 +104,36 @@ impl ConsensusService {
             signature_verification_count: std::cell::Cell::new(0),
             pending_commits: HashMap::new(),
             finalization_pending: false,
+            clock: None,
+            nonce_source: None,
+        }
+    }
+
+    /// Overrides the local clock used for view timeouts, proposal timestamps, and
+    /// replay-cache expiration (used by deterministic simulation testing).
+    pub fn set_clock(&mut self, clock: Option<Arc<dyn Fn() -> u64 + Send + Sync>>) {
+        self.clock = clock;
+    }
+
+    /// Overrides the block-proposal nonce generator (used by deterministic
+    /// simulation testing for bit-exact single-seed replays).
+    pub fn set_nonce_source(&mut self, source: Option<Arc<dyn Fn() -> u64 + Send + Sync>>) {
+        self.nonce_source = source;
+    }
+
+    #[inline]
+    pub(in crate::service) fn now_ms(&self) -> u64 {
+        match &self.clock {
+            Some(clock) => clock(),
+            None => super::helpers::current_timestamp(),
+        }
+    }
+
+    #[inline]
+    pub(in crate::service) fn next_nonce(&self) -> u64 {
+        match &self.nonce_source {
+            Some(source) => source(),
+            None => super::helpers::generate_nonce(),
         }
     }
 }

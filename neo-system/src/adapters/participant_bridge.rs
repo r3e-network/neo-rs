@@ -1,5 +1,5 @@
 //! Migration middleware adapting a committing/committed handler pair to the
-//! canonical [`CommitParticipant`] lifecycle owned by `neo_ledger::persistence`.
+//! canonical [`CommitParticipant`] lifecycle owned by `neo_execution::ledger::persistence`.
 //!
 //! The legacy core split block collaboration across two independent hooks:
 //!
@@ -24,14 +24,14 @@
 //!
 //! # Type discipline
 //!
-//! This module names only `neo_ledger::persistence` participant types and `std`.
+//! This module names only `neo_execution::ledger::persistence` participant types and `std`.
 //! It never names `PersistenceDataCache`, `StoreSnapshot`, `ExecutionReceipt`,
 //! `ApplicationExecuted`, or any `neo-core` type: the concrete handler bodies
 //! are supplied as closures by the wiring lane (task 89), which is the only place
 //! allowed to translate a [`StageContext`] into the legacy
 //! `(system, block, snapshot, application_executed_list)` arguments.
 
-use neo_ledger::persistence::{CommitContext, CommitParticipant, StageContext};
+use neo_execution::ledger::persistence::{CommitContext, CommitParticipant, StageContext};
 use std::fmt;
 
 /// Boxed *committing* handler body: fallible precommit vote (step 12).

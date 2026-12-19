@@ -12,8 +12,8 @@
 
 use crate::events::handlers::{CommittedHandler, CommittingHandler, CoreResult};
 use crate::neo_system::{NeoSystem, NeoSystemContext};
-use neo_state_service::commit_handlers::{StateServiceCommitHandlers, StateServiceError};
-use neo_state_service::{
+use crate::state_service::commit_handlers::{StateServiceCommitHandlers, StateServiceError};
+use crate::state_service::{
     PostPersistCommit, StateCommitContext, StateStoreService, ValidatedRootPersisted,
 };
 use neo_storage::persistence::PersistenceDataCache;
@@ -45,18 +45,19 @@ impl StateCommitContext for NeoSystemStateCommitContext<'_> {
     }
 
     fn publish_validated_root_persisted(&self, event: ValidatedRootPersisted) {
-        self.context().event_stream().publish(event);
+        self.context()
+            .event_bus()
+            .publish_validated_root_persisted(event);
     }
 
     fn has_post_persist_subscribers(&self) -> bool {
-        self.context()
-            .event_stream()
-            .subscriber_count::<PostPersistCommit>()
-            > 0
+        self.context().event_bus().has_post_persist_subscribers()
     }
 
     fn publish_post_persist_commit(&self, event: PostPersistCommit) {
-        self.context().event_stream().publish(event);
+        self.context()
+            .event_bus()
+            .publish_post_persist_commit(event);
     }
 }
 
@@ -89,7 +90,7 @@ impl CommittingHandler for StateServiceCommitHandlers {
     fn blockchain_committing_handler(
         &self,
         system: &dyn std::any::Any,
-        block: &neo_protocol::execution::Block,
+        block: &neo_protocol::payloads::Block,
         snapshot: &PersistenceDataCache,
         application_executed_list: &[neo_protocol::execution::ApplicationExecuted],
     ) {
@@ -106,7 +107,7 @@ impl CommittingHandler for StateServiceCommitHandlers {
     fn try_blockchain_committing_handler(
         &self,
         system: &dyn std::any::Any,
-        block: &neo_protocol::execution::Block,
+        block: &neo_protocol::payloads::Block,
         snapshot: &PersistenceDataCache,
         application_executed_list: &[neo_protocol::execution::ApplicationExecuted],
     ) -> CoreResult<()> {
@@ -124,7 +125,7 @@ impl CommittingHandler for StateServiceCommitHandlers {
     fn blockchain_rollback_handler(
         &self,
         system: &dyn std::any::Any,
-        block: &neo_protocol::execution::Block,
+        block: &neo_protocol::payloads::Block,
         snapshot: &PersistenceDataCache,
     ) -> CoreResult<()> {
         let context = resolve_commit_context(system);
@@ -147,7 +148,7 @@ impl CommittedHandler for StateServiceCommitHandlers {
     fn blockchain_committed_handler(
         &self,
         system: &dyn std::any::Any,
-        block: &neo_protocol::execution::Block,
+        block: &neo_protocol::payloads::Block,
     ) {
         let context = resolve_commit_context(system);
         StateServiceCommitHandlers::blockchain_committed_handler(
@@ -163,7 +164,7 @@ impl CommittedHandler for StateServiceCommitHandlers {
 // `on_wallet_changed` hook.
 #[cfg(feature = "state-verifier")]
 impl crate::events::handlers::WalletChangedHandler
-    for neo_state_service::state_verification::StateServiceVerification
+    for crate::state_service::state_verification::StateServiceVerification
 {
     fn wallet_provider_wallet_changed_handler(
         &self,

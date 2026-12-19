@@ -6,21 +6,21 @@ use crate::rpc_server_settings::RpcServerConfig;
 use crate::session::Session;
 use crate::test_support::{find_handler, test_system};
 use neo_cryptography::Base64;
-use neo_native_contracts::native::{ContractManagement, CryptoLib, NativeContract, NeoToken};
+use neo_execution::StorageItemExt;
+use neo_execution::application_engine::ApplicationEngine;
+use neo_execution::contract::Contract;
+use neo_execution::contract_state::{ContractState, NefFile};
+use neo_execution::helper::Helper as ContractHelper;
+use neo_execution::iterators::{IteratorInterop, StorageIterator};
+use neo_execution::manifest::{
+    ContractAbi, ContractManifest, ContractMethodDescriptor, ContractParameterDefinition,
+};
+use neo_execution::native::{ContractManagement, CryptoLib, NativeContract, NeoToken};
 use neo_primitives::{ContractParameterType, FindOptions, TriggerType, UInt160, WitnessScope};
 use neo_protocol::ProtocolSettings;
 use neo_protocol::payloads::Signer;
 use neo_protocol::payloads::transaction::Transaction;
 use neo_protocol::witness::Witness;
-use neo_smart_contract::StorageItemExt;
-use neo_smart_contract::application_engine::ApplicationEngine;
-use neo_smart_contract::contract::Contract;
-use neo_smart_contract::contract_state::{ContractState, NefFile};
-use neo_smart_contract::helper::Helper as ContractHelper;
-use neo_smart_contract::iterators::{IteratorInterop, StorageIterator};
-use neo_smart_contract::manifest::{
-    ContractAbi, ContractManifest, ContractMethodDescriptor, ContractParameterDefinition,
-};
 use neo_storage::persistence::transaction::apply_tracked_items;
 use neo_storage::{StorageItem, StorageKey};
 use neo_system::NeoSystem;
@@ -232,7 +232,7 @@ async fn invokefunction_passes_hash160_in_display_form_to_the_contract() {
     let mut store = server.system().context().store_snapshot_cache();
     let key = StorageKey::create_with_uint160(
         NeoToken::new().id(),
-        neo_native_contracts::native::fungible_token::PREFIX_ACCOUNT,
+        neo_execution::native::fungible_token::PREFIX_ACCOUNT,
         &account,
     );
     let state = neo_vm::StackValue::Struct(vec![
@@ -286,7 +286,7 @@ async fn invokefunction_passes_hash160_in_display_form_to_the_contract() {
 fn invoke_arguments_keep_the_integer_width() {
     // C# EmitPush(BigInteger) rounds the width up to PUSHINT8..256.
     let wide = BigInt::from(2).pow(70);
-    let parameter = neo_smart_contract::ContractParameter::integer(wide);
+    let parameter = neo_execution::ContractParameter::integer(wide);
     let script = super::super::helpers::build_dynamic_call_script(
         UInt160::zero(),
         "op",
@@ -303,7 +303,7 @@ fn invoke_arguments_keep_the_integer_width() {
         "script {script:02x?} must open with PUSHINT128 {expected_operand:02x?}"
     );
 
-    let oversized = neo_smart_contract::ContractParameter::integer(BigInt::from(2).pow(255));
+    let oversized = neo_execution::ContractParameter::integer(BigInt::from(2).pow(255));
     let err = super::super::helpers::build_dynamic_call_script(
         UInt160::zero(),
         "op",

@@ -467,15 +467,15 @@ fn test_load_corrupted_file() {
     let corrupted_path = temp_dir.join("test_consensus_corrupted.bin");
 
     // Write garbage data
-    std::fs::write(&corrupted_path, b"this is not valid bincode data")
+    std::fs::write(&corrupted_path, b"this is not valid persisted state data")
         .expect("Failed to write corrupted file");
 
     // Should return a serialization error
     let result = ConsensusContext::load(&corrupted_path, validators, None);
     assert!(result.is_err());
     match result {
-        Err(ConsensusError::BincodeError(_)) => {} // Expected
-        _ => panic!("Expected BincodeError"),
+        Err(ConsensusError::SerializationError(_)) => {} // Expected
+        _ => panic!("Expected SerializationError"),
     }
 
     // Clean up

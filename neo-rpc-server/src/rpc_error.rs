@@ -4,8 +4,8 @@
 // following idiomatic Rust patterns. It provides strongly-typed error instances
 // that can be serialised to JSON responses for the RPC subsystem.
 
-use neo_json::{JObject, JToken};
 use neo_primitives::RpcException;
+use serde_json::{Map, Value};
 use std::fmt;
 
 /// Represents a JSON-RPC error returned by the RPC server (matches the C#
@@ -116,22 +116,16 @@ impl RpcError {
         self.envelope.to_string()
     }
 
-    /// Serialises the error into a Neo JSON token (matches C# `ToJson`).
+    /// Serialises the error into a JSON object (matches C# `ToJson`).
     #[must_use]
-    pub fn to_json(&self) -> JToken {
-        let mut obj = JObject::new();
-        obj.set(
-            "code".to_string(),
-            Some(JToken::Number(f64::from(self.envelope.code()))),
-        );
-        obj.set(
-            "message".to_string(),
-            Some(JToken::String(self.error_message())),
-        );
+    pub fn to_json(&self) -> Value {
+        let mut obj = Map::new();
+        obj.insert("code".to_string(), Value::from(self.envelope.code()));
+        obj.insert("message".to_string(), Value::String(self.error_message()));
         if let Some(data) = self.envelope.data() {
-            obj.set("data".to_string(), Some(JToken::String(data.to_string())));
+            obj.insert("data".to_string(), Value::String(data.to_string()));
         }
-        JToken::Object(obj)
+        Value::Object(obj)
     }
 
     rpc_error_constructors! {
@@ -232,7 +226,7 @@ impl RpcError {
     }
 }
 
-impl From<RpcError> for JToken {
+impl From<RpcError> for Value {
     fn from(error: RpcError) -> Self {
         error.to_json()
     }

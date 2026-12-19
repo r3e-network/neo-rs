@@ -3,6 +3,7 @@ use super::{
     BLOCK_INDEX_REDUNDANT_SPAN, BLOCK_INDEX_REQUEST_BATCH, FRONTIER_EXTRA_SOURCE_DELAY,
     FRONTIER_REDUNDANT_DELAY, TaskManager, UNRESPONSIVE_BACKOFF, UNRESPONSIVE_MAX_BACKOFF,
 };
+use crate::p2p::PeerId;
 use std::time::Instant;
 
 /// The first stretch of consecutive unclaimed heights of `run` that `free` accepts:
@@ -82,10 +83,10 @@ impl TaskManager {
             ..Default::default()
         };
 
-        let session_paths: Vec<String> = self.sessions.keys().cloned().collect();
+        let peer_ids: Vec<PeerId> = self.sessions.keys().copied().collect();
         let mut request_cooldown = Vec::new();
-        for path in &session_paths {
-            self.with_session_mut(path, |entry, this| {
+        for peer_id in &peer_ids {
+            self.with_session_mut(*peer_id, |entry, this| {
                 let expired = entry.session.prune_timed_out_inv_tasks(timeout);
                 for hash in expired {
                     this.decrement_inv_task(&hash);
@@ -103,7 +104,7 @@ impl TaskManager {
                 if had_expired_indexes {
                     tracing::debug!(
                         target: "neo::task_manager",
-                        actor = %entry.actor.path(),
+                        peer = %entry.peer.id(),
                         first_height = expired_first,
                         count = expired_index_count,
                         "block tasks timed out; the heights are free again"
@@ -114,7 +115,7 @@ impl TaskManager {
                     entry.session.note_block_task_timeouts(expired_index_count);
                     // Do not let a peer whose batch just expired immediately
                     // reclaim the whole window before healthy peers can take it.
-                    request_cooldown.push(path.clone());
+                    request_cooldown.push(*peer_id);
                 }
 
                 // A peer that has delivered nothing while holding requests
@@ -134,13 +135,13 @@ impl TaskManager {
                         }
                     }
                     entry.session.note_block_task_timeouts(1);
-                    request_cooldown.push(path.clone());
+                    request_cooldown.push(*peer_id);
                     let pause = entry
                         .session
                         .note_unanswered_timeout(UNRESPONSIVE_BACKOFF, UNRESPONSIVE_MAX_BACKOFF);
                     tracing::debug!(
                         target: "neo::task_manager",
-                        actor = %entry.actor.path(),
+                        peer = %entry.peer.id(),
                         start_height = start,
                         count,
                         pause_ms = pause.as_millis() as u64,
@@ -154,7 +155,7 @@ impl TaskManager {
                 entry.session.note_tick();
                 tracing::debug!(
                     target: "neo::task_manager",
-                    actor = %entry.actor.path(),
+                    peer = %entry.peer.id(),
                     peer_height = entry.session.last_block_index,
                     tasks = entry.session.index_tasks.len(),
                     held = entry.session.received_block.len(),
@@ -181,9 +182,9 @@ impl TaskManager {
         }
         let hedge_order = self.hedge_sessions();
         self.reinforce_stalled_frontier_requests(frontier, &hedge_order);
-        for path in &ordered {
-            if !request_cooldown.contains(path) {
-                self.request_tasks_for_path(path);
+        for peer_id in &ordered {
+            if !request_cooldown.contains(peer_id) {
+                self.request_tasks_for_peer(*peer_id);
             }
         }
     }
@@ -196,14 +197,14 @@ impl TaskManager {
     /// the one whose queue takes the least time at its own pace, not the one
     /// that owes the fewest heights. The lowest free heights go down this
     /// list, so they are the next thing each peer sends.
-    pub(super) fn ordered_sessions(&self) -> Vec<String> {
-        let mut ordered: Vec<(String, bool, usize, u32, u64, usize)> = self
+    pub(super) fn ordered_sessions(&self) -> Vec<PeerId> {
+        let mut ordered: Vec<(PeerId, bool, usize, u32, u64, usize)> = self
             .sessions
             .iter()
-            .map(|(path, entry)| {
+            .map(|(peer_id, entry)| {
                 let session = &entry.session;
                 (
-                    path.clone(),
+                    *peer_id,
                     session.is_unresponsive(),
                     session.queued_request_count(),
                     session.block_task_timeouts,
@@ -212,12 +213,12 @@ impl TaskManager {
                 )
             })
             .collect();
-        ordered.sort_by_key(|(path, paused, queued, timeouts, owed_s, owed)| {
-            (*paused, *queued, *timeouts, *owed_s, *owed, path.clone())
+        ordered.sort_by_key(|(peer_id, paused, queued, timeouts, owed_s, owed)| {
+            (*paused, *queued, *timeouts, *owed_s, *owed, *peer_id)
         });
         ordered
             .into_iter()
-            .map(|(path, _, _, _, _, _)| path)
+            .map(|(peer_id, _, _, _, _, _)| peer_id)
             .collect()
     }
 
@@ -229,14 +230,14 @@ impl TaskManager {
     /// number of heights or requests it holds. The request limit of the regular
     /// rounds does not apply, because nothing is persisted while the frontier
     /// waits.
-    pub(super) fn hedge_sessions(&self) -> Vec<String> {
-        let mut ordered: Vec<(String, bool, u64, usize, u32)> = self
+    pub(super) fn hedge_sessions(&self) -> Vec<PeerId> {
+        let mut ordered: Vec<(PeerId, bool, u64, usize, u32)> = self
             .sessions
             .iter()
-            .map(|(path, entry)| {
+            .map(|(peer_id, entry)| {
                 let session = &entry.session;
                 (
-                    path.clone(),
+                    *peer_id,
                     session.is_unresponsive(),
                     session.drain_seconds().round() as u64,
                     session.unreceived_heights(),
@@ -244,10 +245,13 @@ impl TaskManager {
                 )
             })
             .collect();
-        ordered.sort_by_key(|(path, paused, owed_s, owed, timeouts)| {
-            (*paused, *owed_s, *owed, *timeouts, path.clone())
+        ordered.sort_by_key(|(peer_id, paused, owed_s, owed, timeouts)| {
+            (*paused, *owed_s, *owed, *timeouts, *peer_id)
         });
-        ordered.into_iter().map(|(path, _, _, _, _)| path).collect()
+        ordered
+            .into_iter()
+            .map(|(peer_id, _, _, _, _)| peer_id)
+            .collect()
     }
 
     /// Re-opens the frontier after persistence stalled for
@@ -257,7 +261,7 @@ impl TaskManager {
     /// the cached copies are dropped together with the requests that have not
     /// been answered for that long. The height is then asked again from the
     /// peers with the shortest queues, within the global redundancy limit.
-    fn recover_persistence_frontier(&mut self, frontier: u32, ordered: &[String]) {
+    fn recover_persistence_frontier(&mut self, frontier: u32, ordered: &[PeerId]) {
         tracing::warn!(
             target: "neo",
             persisted_height = self.last_seen_persisted_index,
@@ -265,8 +269,8 @@ impl TaskManager {
             "recovering stalled persistence frontier"
         );
         self.last_persisted_at = Instant::now();
-        for path in ordered {
-            self.with_session_mut(path, |entry, this| {
+        for &peer_id in ordered {
+            self.with_session_mut(peer_id, |entry, this| {
                 // Only peers that can actually receive the direct retry may
                 // drop a cached copy: once the global redundancy limit is
                 // reached, the copies in flight are all the chain can get.
@@ -276,7 +280,7 @@ impl TaskManager {
                 if entry.session.remove_received_block(frontier).is_some() {
                     tracing::debug!(
                         target: "neo::task_manager",
-                        actor = %entry.actor.path(),
+                        peer = %entry.peer.id(),
                         height = frontier,
                         "dropping frontier block the blockchain did not persist"
                     );
@@ -286,11 +290,11 @@ impl TaskManager {
                 }
             });
         }
-        for path in ordered {
+        for &peer_id in ordered {
             if !self.global_index_tasks.has_capacity_for(&frontier) {
                 break;
             }
-            self.with_session_mut(path, |entry, this| {
+            self.with_session_mut(peer_id, |entry, this| {
                 let session = &mut entry.session;
                 if session.index_tasks.contains_key(&frontier)
                     || session.is_unresponsive()
@@ -304,14 +308,14 @@ impl TaskManager {
                     return;
                 }
                 session.register_index_task(frontier);
-                match send_get_blocks_by_index(&entry.actor, frontier, 1) {
+                match send_get_blocks_by_index(&entry.peer, frontier, 1) {
                     Ok(()) => {
                         session.note_index_request(frontier, 1);
                         this.tick.requests += 1;
                         this.tick.requested_heights += 1;
                         tracing::debug!(
                             target: "neo::task_manager",
-                            actor = %entry.actor.path(),
+                            peer = %entry.peer.id(),
                             height = frontier,
                             "asking for the stalled persistence frontier"
                         );
@@ -319,7 +323,7 @@ impl TaskManager {
                     Err(error) => {
                         tracing::warn!(
                             target: "neo",
-                            actor = %entry.actor.path(),
+                            peer = %entry.peer.id(),
                             retry_height = frontier,
                             %error,
                             "failed to directly retry persistence frontier"
@@ -353,7 +357,7 @@ impl TaskManager {
     pub(super) fn reinforce_stalled_frontier_requests(
         &mut self,
         frontier: u32,
-        hedge_order: &[String],
+        hedge_order: &[PeerId],
     ) {
         if !self.height_is_stalled(frontier) {
             return;
@@ -364,7 +368,7 @@ impl TaskManager {
             .filter(|height| self.height_is_stalled(*height))
             .collect();
 
-        let mut hedged: Vec<&str> = Vec::new();
+        let mut hedged: Vec<PeerId> = Vec::new();
         let mut position = 0;
         while position < stalled.len() {
             let start = stalled[position];
@@ -387,9 +391,9 @@ impl TaskManager {
 
             let takers = hedge_order
                 .iter()
-                .filter(|path| {
-                    !hedged.contains(&path.as_str())
-                        && self.sessions.get(path.as_str()).is_some_and(|entry| {
+                .filter(|peer_id| {
+                    !hedged.contains(peer_id)
+                        && self.sessions.get(peer_id).is_some_and(|entry| {
                             !entry.session.is_unresponsive()
                                 && run.iter().any(|&height| {
                                     height <= entry.session.last_block_index
@@ -400,14 +404,14 @@ impl TaskManager {
                 .count();
             let slice = (run.len() as u32).div_ceil(takers.max(1) as u32);
             let mut claimed = vec![false; run.len()];
-            for path in hedge_order {
+            for &peer_id in hedge_order {
                 if claimed.iter().all(|&taken| taken) {
                     break;
                 }
-                if hedged.contains(&path.as_str()) {
+                if hedged.contains(&peer_id) {
                     continue;
                 }
-                self.with_session_mut(path, |entry, this| {
+                self.with_session_mut(peer_id, |entry, this| {
                     if entry.session.is_unresponsive() {
                         return;
                     }
@@ -430,16 +434,16 @@ impl TaskManager {
                     for height in start..start + count {
                         entry.session.register_index_task(height);
                     }
-                    match send_get_blocks_by_index(&entry.actor, start, count as i16) {
+                    match send_get_blocks_by_index(&entry.peer, start, count as i16) {
                         Ok(()) => {
                             claimed[start_idx..end_idx].fill(true);
                             entry.session.note_index_request(start, count);
                             this.tick.requests += 1;
                             this.tick.requested_heights += count;
-                            hedged.push(path);
+                            hedged.push(peer_id);
                             tracing::debug!(
                                 target: "neo::task_manager",
-                                actor = %entry.actor.path(),
+                                peer = %entry.peer.id(),
                                 start_height = start,
                                 count,
                                 waited_ms,
@@ -451,7 +455,7 @@ impl TaskManager {
                         Err(error) => {
                             tracing::debug!(
                                 target: "neo::task_manager",
-                                actor = %entry.actor.path(),
+                                peer = %entry.peer.id(),
                                 start_height = start,
                                 count,
                                 %error,

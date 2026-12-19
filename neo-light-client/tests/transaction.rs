@@ -1,10 +1,10 @@
 //! Transfer signing: the installed witness verifies against the sender.
 
+use neo_execution::witness_verification::WitnessExt;
 use neo_light_client::Fees;
 use neo_light_client::transaction::{build_transfer, sign, stamp};
 use neo_primitives::{UInt160, WitnessScope};
 use neo_protocol::get_sign_data_vec;
-use neo_smart_contract::witness_verification::WitnessExt;
 use neo_wallets::KeyPair;
 use num_bigint::BigInt;
 

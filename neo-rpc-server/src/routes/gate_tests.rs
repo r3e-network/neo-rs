@@ -102,14 +102,14 @@ fn get(path_and_query: &str, authorization: Option<&str>) -> Request<TestBody> {
 /// Stands in for the routes: counts calls and reads the whole body.
 fn draining_service(
     calls: &Arc<AtomicUsize>,
-) -> impl Service<Request<BufferedBody>, Response = HttpResponse, Error = !> + use<> {
+) -> impl Service<Request<BufferedBody>, Response = HttpResponse, Error = Infallible> + use<> {
     let calls = Arc::clone(calls);
     service_fn(move |request: Request<BufferedBody>| {
         let calls = Arc::clone(&calls);
         async move {
             calls.fetch_add(1, Ordering::SeqCst);
             let _ = request.into_body().collect().await;
-            Ok::<_, !>(HttpResponse::new(Bytes::new().into()))
+            Ok::<_, Infallible>(HttpResponse::new(Bytes::new().into()))
         }
     })
 }
@@ -164,7 +164,7 @@ impl Answer {
 /// them, with one public method (`echo`) that counts its invocations.
 struct Harness {
     gate: Arc<HttpGate>,
-    routes: warp::filters::BoxedFilter<(HttpResponse,)>,
+    routes: Router,
     handler_calls: Arc<AtomicUsize>,
     _server: Arc<RwLock<RpcServer>>,
 }
@@ -185,13 +185,14 @@ impl Harness {
         let server = Arc::new(RwLock::new(server));
 
         let auth = Arc::new(BasicAuth::from_settings(&settings));
+        let rate_limiter = build_rate_limiter(&settings);
         let routes = build_rpc_routes(
             Arc::downgrade(&server),
             Arc::new(HashSet::new()),
             Arc::clone(&auth),
             settings.clone(),
-        )
-        .boxed();
+            rate_limiter,
+        );
         Self {
             gate: Arc::new(HttpGate::new(auth, &settings)),
             routes,
@@ -206,7 +207,7 @@ impl Harness {
 
     async fn send_from(&self, remote: SocketAddr, request: Request<TestBody>) -> Answer {
         let response = Arc::clone(&self.gate)
-            .serve_scoped(remote, request, warp::service(self.routes.clone()))
+            .serve_scoped(remote, request, self.routes.clone())
             .await
             .expect("gate");
         Answer::from_response(response).await
@@ -296,7 +297,7 @@ async fn timed<S>(
     service: S,
 ) -> (Result<HttpResponse, BodyReadError>, Duration)
 where
-    S: Service<Request<BufferedBody>, Response = HttpResponse, Error = !>,
+    S: Service<Request<BufferedBody>, Response = HttpResponse, Error = Infallible>,
 {
     let started = tokio::time::Instant::now();
     let result = Arc::clone(gate)

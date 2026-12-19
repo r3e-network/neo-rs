@@ -20,15 +20,13 @@ upnp = ["dep:quick-xml", "dep:reqwest", "dep:url"]
 
 [dependencies]
 # Internal crates (registered in workspace.dependencies)
-neo-primitives = { workspace = true }
+neo-primitives = { workspace = true, features = ["time"] }
 neo-cryptography = { workspace = true }
-neo-actors = { workspace = true }
 neo-protocol = { workspace = true }
 
 # Internal crates (registered in workspace.dependencies)
-neo-ledger = { workspace = true }
+neo-execution = { workspace = true }
 # Shared caches (HashSetCache/RelayCache) used by the P2P actors.
-neo-codec = { workspace = true }
 
 # Third-party
 async-trait = { workspace = true }
@@ -43,11 +41,15 @@ quick-xml = { workspace = true, optional = true }
 rand = { workspace = true }
 reqwest = { workspace = true, optional = true }
 serde = { workspace = true }
+socket2 = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true, features = ["codec", "rt"] }
 tracing = { workspace = true }
 url = { workspace = true, optional = true }
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+sysinfo = { workspace = true }
 
 [dev-dependencies]
 # OpCode is test-only (remote_node + bloom_filter unit tests).

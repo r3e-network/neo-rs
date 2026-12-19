@@ -5,16 +5,15 @@
 
 use std::sync::Arc;
 
-use neo_codec::{BinaryWriter, Serializable};
-use neo_json::{JObject, JToken};
-use neo_native_contracts::native::{GasToken, LedgerContract};
+use neo_execution::application_engine::ApplicationEngine;
+use neo_execution::contract_state::ContractState;
+use neo_execution::native::{GasToken, LedgerContract};
+use neo_primitives::codec::{BinaryWriter, Serializable};
 use neo_primitives::{TriggerType, UInt160, Verifiable, WitnessScope};
 use neo_protocol::ProtocolSettings;
 use neo_protocol::get_sign_data_vec;
 use neo_protocol::payloads::{Signer, transaction::Transaction};
 use neo_protocol::witness::Witness;
-use neo_smart_contract::application_engine::ApplicationEngine;
-use neo_smart_contract::contract_state::ContractState;
 use neo_storage::persistence::StoreCache;
 use neo_storage::persistence::transaction::apply_tracked_items;
 use neo_storage::{StorageItem, StorageKey};
@@ -36,11 +35,9 @@ pub(crate) fn find_handler<'a>(handlers: &'a [RpcHandler], name: &str) -> &'a Rp
     RpcHandler::find(handlers, name).unwrap_or_else(|| panic!("handler {name} not found"))
 }
 
-/// Re-parses a handler result as a `neo_json` object, the way RPC clients do.
-pub(crate) fn parse_object(value: &Value) -> JObject {
-    let json = serde_json::to_string(value).expect("serialize");
-    let token = JToken::parse(&json, 128).expect("parse");
-    token.as_object().cloned().expect("expected JSON object")
+/// Returns the handler result as a JSON object, matching what RPC clients read.
+pub(crate) fn parse_object(value: &Value) -> serde_json::Map<String, Value> {
+    value.as_object().cloned().expect("expected JSON object")
 }
 
 /// Starts a node system with default protocol settings and no storage or
@@ -95,7 +92,7 @@ pub(crate) fn store_contract_state(store: &mut StoreCache, contract: &ContractSt
     const PREFIX_CONTRACT: u8 = 0x08;
     const PREFIX_CONTRACT_HASH: u8 = 0x0c;
 
-    let contract_mgmt_id = neo_native_contracts::native::composition::standard_registry()
+    let contract_mgmt_id = neo_execution::native::composition::standard_registry()
         .get_by_name("ContractManagement")
         .expect("contract management")
         .id();
@@ -212,7 +209,7 @@ pub(crate) fn mint_gas(
         settings.clone(),
         400_000_000,
         None,
-        neo_native_contracts::native::composition::default_native_services(),
+        neo_execution::native::composition::default_native_services(),
     )
     .expect("engine");
 

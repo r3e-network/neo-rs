@@ -121,7 +121,7 @@ async fn body_deadlines_end_once_the_body_is_complete() {
             .expect("buffered body")
             .to_bytes();
         tokio::time::sleep(HANDLING).await;
-        Ok::<_, !>(HttpResponse::new(body.into()))
+        Ok::<_, Infallible>(HttpResponse::new(body.into()))
     });
 
     let (result, elapsed) = timed(&gate, post(whole_body(ECHO), ECHO.len(), None), slow).await;

@@ -1,8 +1,8 @@
 //! Capability container implementation (mirrors `NodeCapability.cs`).
 
-use neo_codec::serializable::helper;
-use neo_codec::{BinaryWriter, IoError, IoResult, MemoryReader, Serializable};
 use neo_primitives::NodeCapabilityType;
+use neo_primitives::codec::serializable::helper;
+use neo_primitives::codec::{BinaryWriter, IoError, IoResult, MemoryReader, Serializable};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 

@@ -1,119 +1,96 @@
 //
-// actor.rs - Actor trait implementation for Blockchain
+// actor.rs - Typed Tokio event loop for Blockchain
 //
 
 use super::*;
 
-/// Interval at which the blockchain actor checks its unverified cache for
-/// blocks that are ready to persist.  Without this timer, a stall can occur
-/// when the TaskManager stops sending InventoryBlock messages (e.g. because
-/// all blocks in the window are already in `received_block`) — the drain
-/// would never run again.
+/// Interval at which the blockchain loop checks its unverified cache for
+/// blocks that are ready to persist.
 const DRAIN_TIMER_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 
-#[async_trait]
-impl Actor for Blockchain {
-    async fn pre_start(&mut self, ctx: &mut ActorContext) -> ActorResult {
-        self._drain_timer = Some(ctx.schedule_tell_repeatedly_cancelable(
-            DRAIN_TIMER_INTERVAL,
-            DRAIN_TIMER_INTERVAL,
-            &ctx.self_ref(),
-            BlockchainCommand::DrainUnverified,
-            None,
-        ));
-        Ok(())
-    }
+pub(super) async fn run_blockchain(
+    mut state: Blockchain,
+    self_tx: mpsc::Sender<BlockchainCommand>,
+    mut rx: mpsc::Receiver<BlockchainCommand>,
+    shared_ctx: Arc<OnceLock<Arc<NeoSystemContext>>>,
+    shutdown: CancellationToken,
+) {
+    let mut drain_timer = tokio::time::interval_at(
+        tokio::time::Instant::now() + DRAIN_TIMER_INTERVAL,
+        DRAIN_TIMER_INTERVAL,
+    );
+    drain_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-    async fn post_stop(&mut self, _ctx: &mut ActorContext) -> ActorResult {
-        self._drain_timer.take();
-        Ok(())
-    }
-
-    async fn handle(
-        &mut self,
-        envelope: Box<dyn Any + Send>,
-        ctx: &mut ActorContext,
-    ) -> ActorResult {
-        let started = std::time::Instant::now();
-        let result = self.dispatch(envelope, ctx).await;
-        self.pipeline_perf.handled(started.elapsed());
-        self.pipeline_perf.report_due(self.ledger.current_height());
-        result
-    }
-
-    async fn on_failure(
-        &mut self,
-        _ctx: &mut ActorContext,
-        error: &neo_actors::ActorRuntimeError,
-    ) -> neo_actors::SupervisorDirective {
-        tracing::error!(
-            target: "neo",
-            %error,
-            "blockchain actor failed while handling message; restarting actor to preserve pipeline"
-        );
-        neo_actors::SupervisorDirective::Restart
+    loop {
+        tokio::select! {
+            biased;
+            () = shutdown.cancelled() => break,
+            cmd = rx.recv() => {
+                let Some(cmd) = cmd else { break };
+                if state.system_context.is_none() {
+                    state.system_context = shared_ctx.get().cloned();
+                }
+                let started = std::time::Instant::now();
+                state.dispatch(cmd, &self_tx).await;
+                state.pipeline_perf.handled(started.elapsed());
+                state.pipeline_perf.report_due(state.ledger.current_height());
+            }
+            _ = drain_timer.tick() => {
+                if state.system_context.is_none() {
+                    state.system_context = shared_ctx.get().cloned();
+                }
+                let started = std::time::Instant::now();
+                state.handle_drain_unverified(&self_tx).await;
+                state.pipeline_perf.handled(started.elapsed());
+                state.pipeline_perf.report_due(state.ledger.current_height());
+            }
+        }
     }
 }
 
 impl Blockchain {
     async fn dispatch(
         &mut self,
-        envelope: Box<dyn Any + Send>,
-        ctx: &mut ActorContext,
-    ) -> ActorResult {
-        // `Box::downcast` consumes the envelope; the failed cast returns it by
-        // value, so the system envelope is probed from the `Err` arm.
-        match envelope.downcast::<BlockchainCommand>() {
-            Ok(message) => {
-                match *message {
-                    BlockchainCommand::PersistCompleted(persist) => {
-                        self.handle_persist_completed(persist).await;
-                    }
-                    BlockchainCommand::Import(import) => self.handle_import(import, ctx).await,
-                    BlockchainCommand::FillMemoryPool(fill) => {
-                        self.handle_fill_memory_pool(fill, ctx).await;
-                    }
-                    BlockchainCommand::Reverify(reverify) => {
-                        self.handle_reverify(reverify, ctx).await;
-                    }
-                    BlockchainCommand::InventoryBlock { block, relay } => {
-                        self.handle_block_inventory(block, relay, ctx).await?;
-                    }
-                    BlockchainCommand::InventoryExtensible { payload, relay } => {
-                        self.handle_extensible_inventory(payload, relay, ctx)
-                            .await?;
-                    }
-                    BlockchainCommand::PreverifyCompleted(preverify) => {
-                        self.handle_preverify_completed(preverify, ctx).await;
-                    }
-                    BlockchainCommand::Headers(headers) => {
-                        self.handle_headers(headers).await;
-                    }
-                    BlockchainCommand::Idle => self.handle_idle(ctx).await,
-                    BlockchainCommand::DrainUnverified => self.handle_drain_unverified(ctx).await,
-                    BlockchainCommand::FillCompleted(_) => {}
-                    BlockchainCommand::RelayResult(result) => {
-                        self.handle_relay_result(result).await;
-                    }
-                    BlockchainCommand::Initialize => self.initialize().await,
-                }
-                Ok(())
+        command: BlockchainCommand,
+        self_tx: &mpsc::Sender<BlockchainCommand>,
+    ) {
+        match command {
+            BlockchainCommand::PersistCompleted(persist) => {
+                self.handle_persist_completed(persist).await;
             }
-            // System attachment lives in this crate (see `BlockchainSystemCommand`),
-            // so it arrives as a distinct envelope type downcast after
-            // `BlockchainCommand`.
-            Err(envelope) => match envelope.downcast::<BlockchainSystemCommand>() {
-                Ok(message) => {
-                    match *message {
-                        BlockchainSystemCommand::AttachSystem(context) => {
-                            *self.shared_system_context.write() = Some(Arc::clone(&context));
-                            self.system_context = Some(context);
-                        }
-                    }
-                    Ok(())
-                }
-                Err(_) => Ok(()),
-            },
+            BlockchainCommand::Import(import) => self.handle_import(import).await,
+            BlockchainCommand::FillMemoryPool(fill) => {
+                self.handle_fill_memory_pool(fill, self_tx).await;
+            }
+            BlockchainCommand::Reverify(reverify) => {
+                self.handle_reverify(reverify, self_tx).await;
+            }
+            BlockchainCommand::InventoryBlock {
+                block,
+                relay,
+                sender_id,
+                reply,
+            } => {
+                self.handle_block_inventory(block, relay, sender_id, reply, self_tx)
+                    .await;
+            }
+            BlockchainCommand::InventoryExtensible {
+                payload,
+                relay,
+                reply,
+            } => {
+                self.handle_extensible_inventory(payload, relay, reply)
+                    .await;
+            }
+            BlockchainCommand::PreverifyCompleted { completed, reply } => {
+                self.handle_preverify_completed(completed, reply).await;
+            }
+            BlockchainCommand::Headers(headers) => {
+                self.handle_headers(headers).await;
+            }
+            BlockchainCommand::Idle => self.handle_idle(self_tx).await,
+            BlockchainCommand::DrainUnverified => self.handle_drain_unverified(self_tx).await,
+            BlockchainCommand::Initialize => self.initialize().await,
         }
     }
 }

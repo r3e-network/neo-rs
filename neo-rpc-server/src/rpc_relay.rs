@@ -1,31 +1,14 @@
 use crate::rpc_error::RpcError;
 use crate::rpc_exception::RpcException;
-use crate::rpc_helpers::internal_error;
+use crate::rpc_helpers::{block_on_rpc, internal_error};
 use crate::rpc_server::RpcServer;
-use async_trait::async_trait;
-use neo_actors::{Actor, ActorContext, ActorRef, ActorResult, ActorSystem, Props};
+use neo_execution::ledger::RelayReply;
 use neo_p2p::p2p::{VerifyResult, ports::RelayOutcome};
-use parking_lot::Mutex;
 use serde_json::{Value, json};
-use std::any::Any;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
 use std::time::Duration;
+use tokio::sync::oneshot;
 
-static RELAY_RESPONDER_SEQ: AtomicU64 = AtomicU64::new(0);
 const RELAY_RESULT_TIMEOUT: Duration = Duration::from_secs(30);
-
-struct ResponderGuard<'a> {
-    actor_system: &'a ActorSystem,
-    responder: ActorRef,
-}
-
-impl Drop for ResponderGuard<'_> {
-    fn drop(&mut self) {
-        let _ = self.actor_system.stop(&self.responder);
-    }
-}
 
 pub(super) fn map_relay_result(result: RelayOutcome) -> Result<Value, RpcException> {
     match result.result {
@@ -89,74 +72,28 @@ pub(super) fn map_relay_result(result: RelayOutcome) -> Result<Value, RpcExcepti
 }
 
 pub(super) fn with_relay_responder<F>(
-    server: &RpcServer,
+    _server: &RpcServer,
     send: F,
 ) -> Result<RelayOutcome, RpcException>
 where
-    F: FnOnce(ActorRef) -> Result<(), RpcException>,
+    F: FnOnce(RelayReply) -> Result<(), RpcException>,
 {
-    let system = server.system();
-    let actor_system = system.actor_system();
-    with_relay_responder_timeout(actor_system, RELAY_RESULT_TIMEOUT, send)
+    with_relay_responder_timeout(RELAY_RESULT_TIMEOUT, send)
 }
 
-fn with_relay_responder_timeout<F>(
-    actor_system: &ActorSystem,
-    timeout: Duration,
-    send: F,
-) -> Result<RelayOutcome, RpcException>
+fn with_relay_responder_timeout<F>(timeout: Duration, send: F) -> Result<RelayOutcome, RpcException>
 where
-    F: FnOnce(ActorRef) -> Result<(), RpcException>,
+    F: FnOnce(RelayReply) -> Result<(), RpcException>,
 {
-    let (responder, rx) = spawn_relay_responder(actor_system)?;
-    let _guard = ResponderGuard {
-        actor_system,
-        responder: responder.clone(),
-    };
-    send(responder)?;
-    rx.recv_timeout(timeout).map_err(|err| match err {
-        RecvTimeoutError::Timeout => internal_error("relay result timed out"),
-        RecvTimeoutError::Disconnected => internal_error("relay result channel closed"),
-    })
-}
-
-fn spawn_relay_responder(
-    actor_system: &ActorSystem,
-) -> Result<(ActorRef, mpsc::Receiver<RelayOutcome>), RpcException> {
-    let (tx, rx) = mpsc::sync_channel(1);
-    let completion = Arc::new(Mutex::new(Some(tx)));
-    let props = {
-        let completion = completion;
-        Props::new(move || RelayResultResponder {
-            completion: completion.clone(),
-        })
-    };
-    let unique = RELAY_RESPONDER_SEQ.fetch_add(1, Ordering::Relaxed);
-    let actor = actor_system
-        .actor_of(props, format!("rpc-relay-{unique}"))
-        .map_err(|err| internal_error(err.to_string()))?;
-    Ok((actor, rx))
-}
-
-struct RelayResultResponder {
-    completion: Arc<Mutex<Option<SyncSender<RelayOutcome>>>>,
-}
-
-#[async_trait]
-impl Actor for RelayResultResponder {
-    async fn handle(
-        &mut self,
-        message: Box<dyn Any + Send>,
-        ctx: &mut ActorContext,
-    ) -> ActorResult {
-        if let Ok(result) = message.downcast::<RelayOutcome>() {
-            let mut guard = self.completion.lock();
-            if let Some(tx) = guard.take() {
-                let _ = tx.try_send(*result);
-            }
-            let _ = ctx.stop_self();
-        }
-        Ok(())
+    let (tx, rx) = oneshot::channel::<RelayOutcome>();
+    send(RelayReply::Oneshot(tx))?;
+    match block_on_rpc(
+        async move { Ok::<_, RpcException>(tokio::time::timeout(timeout, rx).await) },
+    ) {
+        Ok(Ok(Ok(outcome))) => Ok(outcome),
+        Ok(Ok(Err(_))) => Err(internal_error("relay result channel closed")),
+        Ok(Err(_)) => Err(internal_error("relay result timed out")),
+        Err(err) => Err(err),
     }
 }
 
@@ -217,11 +154,10 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn with_relay_responder_timeout_returns_error_and_cleans_up_actor() {
-        let actor_system = ActorSystem::new("test-relay-timeout").expect("actor system");
+    async fn with_relay_responder_timeout_returns_error() {
         let err = tokio::task::block_in_place(|| {
-            with_relay_responder_timeout(&actor_system, Duration::from_millis(20), |actor| {
-                assert!(actor.path().to_string().contains("rpc-relay-"));
+            with_relay_responder_timeout(Duration::from_millis(20), |reply| {
+                assert!(matches!(reply, RelayReply::Oneshot(_)));
                 Ok(())
             })
         })

@@ -1,15 +1,14 @@
 use crate::p2p::{
-    NetworkMessage, PeerFault, ProtocolMessage, RemoteNodeCommand,
+    ChannelResult, NetworkMessage, PeerFault, PeerRef, ProtocolMessage, RemoteNodeCommand,
     payloads::{
         InventoryType, get_block_by_index_payload::GetBlockByIndexPayload, inv_payload::InvPayload,
     },
 };
-use neo_actors::{ActorRef, ActorRuntimeResult};
 use neo_primitives::UInt256;
 use tracing::warn;
 
 pub(super) fn send_get_data_groups<I>(
-    actor: &ActorRef,
+    peer: &PeerRef,
     inventory_type: InventoryType,
     hashes: I,
     failure_message: &'static str,
@@ -17,43 +16,43 @@ pub(super) fn send_get_data_groups<I>(
     I: IntoIterator<Item = UInt256>,
 {
     for group in InvPayload::create_group(inventory_type, hashes) {
-        if let Err(error) = send_protocol_message(actor, ProtocolMessage::GetData(group)) {
+        if let Err(error) = send_protocol_message(peer, ProtocolMessage::GetData(group)) {
             warn!(
                 target: "neo",
-                actor = %actor.path(),
+                peer = %peer.id(),
                 %error,
                 "{failure_message}");
         }
     }
 }
 
-pub(super) fn send_get_headers(actor: &ActorRef, start_index: u32) -> ActorRuntimeResult<()> {
+pub(super) fn send_get_headers(peer: &PeerRef, start_index: u32) -> ChannelResult<()> {
     let payload = GetBlockByIndexPayload::create(start_index, -1);
-    send_protocol_message(actor, ProtocolMessage::GetHeaders(payload))
+    send_protocol_message(peer, ProtocolMessage::GetHeaders(payload))
 }
 
 pub(super) fn send_get_blocks_by_index(
-    actor: &ActorRef,
+    peer: &PeerRef,
     start_index: u32,
     count: i16,
-) -> ActorRuntimeResult<()> {
+) -> ChannelResult<()> {
     let payload = GetBlockByIndexPayload::create(start_index, count);
-    send_protocol_message(actor, ProtocolMessage::GetBlockByIndex(payload))
+    send_protocol_message(peer, ProtocolMessage::GetBlockByIndex(payload))
 }
 
-pub(super) fn send_mempool(actor: &ActorRef) -> ActorRuntimeResult<()> {
-    send_protocol_message(actor, ProtocolMessage::Mempool)
+pub(super) fn send_mempool(peer: &PeerRef) -> ChannelResult<()> {
+    send_protocol_message(peer, ProtocolMessage::Mempool)
 }
 
 /// Disconnects a peer. `fault` scores it when the reason is something it did.
 pub(super) fn disconnect(
-    actor: &ActorRef,
+    peer: &PeerRef,
     reason: String,
     fault: Option<PeerFault>,
-) -> ActorRuntimeResult<()> {
-    actor.tell(RemoteNodeCommand::Disconnect { reason, fault })
+) -> ChannelResult<()> {
+    peer.try_send(RemoteNodeCommand::Disconnect { reason, fault })
 }
 
-fn send_protocol_message(actor: &ActorRef, message: ProtocolMessage) -> ActorRuntimeResult<()> {
-    actor.tell(RemoteNodeCommand::Send(NetworkMessage::new(message)))
+fn send_protocol_message(peer: &PeerRef, message: ProtocolMessage) -> ChannelResult<()> {
+    peer.try_send(RemoteNodeCommand::Send(NetworkMessage::new(message)))
 }

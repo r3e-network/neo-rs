@@ -1,7 +1,7 @@
 use super::{collect_extensible_get_data, should_reprocess_known_block};
 use crate::p2p::payloads::extensible_payload::ExtensiblePayload;
-use neo_codec::HashSetCache;
 use neo_primitives::UInt256;
+use neo_primitives::codec::HashSetCache;
 
 #[test]
 fn known_block_retry_is_limited_to_the_persistence_frontier() {
@@ -58,8 +58,7 @@ mod remote_node_backpressure_and_dedup {
         ChannelsConfig, ContainsTransactionType, InventoryType, LocalNode, P2PContext,
     };
     use async_trait::async_trait;
-    use neo_actors::{ActorRef, ActorRuntimeResult, EventStreamHandle};
-    use neo_ledger::BlockchainHandle;
+    use neo_execution::ledger::{BlockchainHandle, PersistCompleted, PersistFailed, RelayReply};
     use neo_primitives::{UInt160, UInt256};
     use neo_protocol::protocol_settings::ProtocolSettings;
     use std::collections::HashMap;
@@ -89,7 +88,12 @@ mod remote_node_backpressure_and_dedup {
         fn contains_ledger_transaction(&self, _hash: &UInt256) -> bool {
             false
         }
-        fn event_stream(&self) -> EventStreamHandle {
+        fn subscribe_persist_completed(
+            &self,
+        ) -> tokio::sync::broadcast::Receiver<PersistCompleted> {
+            unimplemented!()
+        }
+        fn subscribe_persist_failed(&self) -> tokio::sync::broadcast::Receiver<PersistFailed> {
             unimplemented!()
         }
         fn blockchain(&self) -> BlockchainHandle {
@@ -152,8 +156,8 @@ mod remote_node_backpressure_and_dedup {
             &self,
             _transaction: Transaction,
             _relay: bool,
-            _sender: Option<ActorRef>,
-        ) -> ActorRuntimeResult<()> {
+            _reply: Option<RelayReply>,
+        ) -> Result<(), String> {
             Ok(())
         }
     }

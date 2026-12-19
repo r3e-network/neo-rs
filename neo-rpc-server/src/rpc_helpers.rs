@@ -3,14 +3,14 @@
 //! This module consolidates common helper functions used across RPC server modules
 //! to eliminate code duplication.
 
-use neo_codec::Serializable;
+use neo_primitives::codec::Serializable;
 use neo_primitives::{CallFlags, UInt160, UInt256};
 use neo_vm::ScriptBuilder;
 use serde_json::Value;
 use std::future::Future;
 use std::str::FromStr;
 
-use neo_actors::block_on_send;
+use crate::client::runtime_bridge::block_on_send;
 
 use crate::rpc_error::RpcError;
 use crate::rpc_exception::RpcException;
@@ -97,7 +97,7 @@ pub fn serialize_to_base64<T>(value: &T) -> Result<String, RpcException>
 where
     T: Serializable,
 {
-    neo_rpc_client::serialization::serializable_to_base64(value).map_err(internal_error)
+    crate::client::serialization::serializable_to_base64(value).map_err(internal_error)
 }
 
 /// Emits the tail of a `System.Contract.Call` invocation: the call flags, the

@@ -2,11 +2,11 @@
 //!
 //! Every decision this actor makes *about blocks* is owned by `neo-ledger`:
 //!
-//! - [`neo_ledger::admit_block_for_persistence`] decides whether a block may be
+//! - [`neo_execution::ledger::admit_block_for_persistence`] decides whether a block may be
 //!   persisted, reading the chain state through
-//!   [`neo_ledger::BlockAdmissionPort`], which the system context implements
+//!   [`neo_execution::ledger::BlockAdmissionPort`], which the system context implements
 //!   below;
-//! - [`neo_ledger::BlockCachePolicy`] owns the verified and unverified block
+//! - [`neo_execution::ledger::BlockCachePolicy`] owns the verified and unverified block
 //!   caches, their shared byte budget and every retention, eviction and
 //!   displacement decision.
 //!
@@ -30,45 +30,34 @@ use crate::network::p2p::{
     payloads::{InventoryType, extensible_payload::ExtensiblePayload, transaction::Transaction},
 };
 use crate::state_service::{STATE_SERVICE_CATEGORY, StateRoot};
-use async_trait::async_trait;
 use lru::LruCache;
-use neo_actors::{Actor, ActorContext, ActorResult, Props, ScheduleHandle};
-use neo_codec::{MemoryReader, Serializable};
-use neo_ledger::{
+use neo_execution::LedgerContract;
+use neo_execution::error::CoreError;
+use neo_execution::error::CoreResult;
+use neo_execution::ledger::{
     BlockAdmissionPort, BlockCachePolicy, LedgerContext, MAX_BLOCK_CACHE_SIZE,
-    MAX_UNVERIFIED_CACHE_BYTES, PersistenceAdmission,
+    MAX_UNVERIFIED_CACHE_BYTES, PersistenceAdmission, RelayReply,
 };
-use neo_native_contracts::LedgerContract;
+use neo_primitives::codec::{MemoryReader, Serializable};
 use neo_primitives::{UInt160, UInt256};
-use neo_protocol::execution::Block;
+use neo_protocol::payloads::Block;
 use neo_protocol::payloads::{Block as PayloadBlock, Header};
 use neo_protocol::protocol_settings::ProtocolSettings;
-use neo_smart_contract::error::CoreError;
-use neo_smart_contract::error::CoreResult;
 use neo_storage::persistence::PersistenceDataCache;
 use neo_storage::persistence::StoreCache;
-use std::any::Any;
 use std::collections::HashSet;
 use std::num::NonZeroUsize;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use tokio::sync::RwLock;
+use std::sync::{Arc, OnceLock};
+use tokio::sync::{RwLock, mpsc};
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
-use neo_ledger::blockchain::types::{ImportDisposition, classify_import_block};
+use neo_execution::ledger::blockchain::types::{ImportDisposition, classify_import_block};
 use neo_primitives::VerifyResult;
 
-/// System-attachment command accepted by the blockchain actor.
-///
-/// Split from `BlockchainCommand` (which stays in `neo-core` so the wider
-/// workspace can keep sending it without depending on this crate) because
-/// the `AttachSystem` payload carries [`NeoSystemContext`], which now lives
-/// here. The actor downcasts this envelope after `BlockchainCommand`.
-#[derive(Debug, Clone)]
-pub enum BlockchainSystemCommand {
-    /// Attach the system context.
-    AttachSystem(Arc<NeoSystemContext>),
-}
+const BLOCKCHAIN_MAILBOX_CAPACITY: usize = 65_536;
 
 const MAX_TX_TO_REVERIFY_PER_IDLE: usize = 10;
 const MAX_REVERIFY_INVENTORY_CACHE: usize = 256;
@@ -95,31 +84,23 @@ impl InventoryCacheKey {
 // only this crate knows how large a peer payload may be, so the check lives
 // here.
 const _: () = assert!(
-    neo_ledger::DEFAULT_BLOCK_CACHE_BUDGET_BYTES
+    neo_execution::ledger::DEFAULT_BLOCK_CACHE_BUDGET_BYTES
         >= MAX_UNVERIFIED_CACHE_BYTES + 2 * crate::network::p2p::PAYLOAD_MAX_SIZE
 );
 
-/// Rust analogue of `Neo.Ledger.Blockchain` using the async actor runtime.
+/// Rust analogue of `Neo.Ledger.Blockchain` running on a typed Tokio loop.
 pub struct Blockchain {
     ledger: Arc<LedgerContext>,
     system_context: Option<Arc<NeoSystemContext>>,
-    /// Shared attachment slot so an actor supervisor restart preserves `AttachSystem`.
-    shared_system_context: Arc<parking_lot::RwLock<Option<Arc<NeoSystemContext>>>>,
     /// Ledger-owned retention policy of the verified and unverified caches.
     cache: BlockCachePolicy,
-    /// Tracks which peer/sender actors have already submitted an unverified candidate per height.
+    /// Tracks which peer/sender IDs have already submitted an unverified candidate per height.
     unverified_senders: parking_lot::Mutex<std::collections::BTreeMap<u32, HashSet<String>>>,
     _extensible_witness_white_list: Arc<RwLock<HashSet<UInt160>>>,
     _inventory_cache: Arc<RwLock<LruCache<InventoryCacheKey, InventoryPayload>>>,
-    /// Number of times a local persistence attempt failed since actor start.
-    ///
-    /// `on_new_block` collapses "the block is invalid" and "local storage could
-    /// not commit" into `VerifyResult::Invalid`. Inventory handlers sample this
-    /// counter around the call so a failure that advanced it is reported as a
-    /// transient local failure instead of an invalid-block verdict.
+    /// Number of times a local persistence attempt failed since task start.
     _local_persist_failures: Arc<AtomicU64>,
-    _drain_timer: Option<ScheduleHandle>,
-    /// Where the actor spends its time while blocks arrive in bulk.
+    /// Where the loop spends its time while blocks arrive in bulk.
     pipeline_perf: pipeline_perf::PipelinePerf,
 }
 
@@ -133,27 +114,17 @@ impl std::fmt::Debug for Blockchain {
                     ._local_persist_failures
                     .load(std::sync::atomic::Ordering::Relaxed),
             )
-            .field("has_drain_timer", &self._drain_timer.is_some())
             .finish_non_exhaustive()
     }
 }
 
 impl Blockchain {
-    /// Creates the blockchain actor over the given ledger context.
+    /// Creates blockchain state over the given ledger context.
     pub fn new(ledger: Arc<LedgerContext>) -> Self {
-        Self::new_with_shared_context(ledger, Arc::new(parking_lot::RwLock::new(None)))
-    }
-
-    fn new_with_shared_context(
-        ledger: Arc<LedgerContext>,
-        shared_system_context: Arc<parking_lot::RwLock<Option<Arc<NeoSystemContext>>>>,
-    ) -> Self {
         let block_cache_budget = ledger.block_cache_budget();
-        let system_context = shared_system_context.read().clone();
         Self {
             ledger,
-            system_context,
-            shared_system_context,
+            system_context: None,
             cache: BlockCachePolicy::new(block_cache_budget),
             unverified_senders: parking_lot::Mutex::new(std::collections::BTreeMap::new()),
             _extensible_witness_white_list: Arc::new(RwLock::new(HashSet::new())),
@@ -162,17 +133,32 @@ impl Blockchain {
                     .expect("inventory cache capacity is non-zero"),
             ))),
             _local_persist_failures: Arc::new(AtomicU64::new(0)),
-            _drain_timer: None,
             pipeline_perf: pipeline_perf::PipelinePerf::default(),
         }
     }
 
-    /// Builds actor `Props` that spawn a `Blockchain` over `ledger`.
-    pub fn props(ledger: Arc<LedgerContext>) -> Props {
-        let shared_system_context = Arc::new(parking_lot::RwLock::new(None));
-        Props::new(move || {
-            Self::new_with_shared_context(ledger.clone(), Arc::clone(&shared_system_context))
-        })
+    /// Spawns the typed Tokio blockchain loop and returns its handle, deferred
+    /// context slot, and join handle.
+    pub fn spawn(
+        ledger: Arc<LedgerContext>,
+        shutdown: CancellationToken,
+    ) -> (
+        BlockchainHandle,
+        Arc<OnceLock<Arc<NeoSystemContext>>>,
+        JoinHandle<()>,
+    ) {
+        let (tx, rx) = mpsc::channel(BLOCKCHAIN_MAILBOX_CAPACITY);
+        let handle = BlockchainHandle::new(tx.clone());
+        let shared_ctx = Arc::new(OnceLock::new());
+        let run_ctx = Arc::clone(&shared_ctx);
+        let task = tokio::spawn(actor::run_blockchain(
+            Self::new(ledger),
+            tx,
+            rx,
+            run_ctx,
+            shutdown,
+        ));
+        (handle, shared_ctx, task)
     }
 
     fn try_block_hash(block: &Block) -> CoreResult<UInt256> {
@@ -183,10 +169,10 @@ impl Blockchain {
     ///
     /// The admission policy itself (next-height check, body integrity, the
     /// cached-header fast path and the choice between cached and store-backed
-    /// header verification) is owned by `neo_ledger::admit_block_for_persistence`;
+    /// header verification) is owned by `neo_execution::ledger::admit_block_for_persistence`;
     /// the actor only logs the verdict and reports it.
     fn verify_block_for_persistence(&self, block: &Block, context: &NeoSystemContext) -> bool {
-        let verdict = neo_ledger::admit_block_for_persistence(block, context);
+        let verdict = neo_execution::ledger::admit_block_for_persistence(block, context);
         if verdict.is_accepted() {
             return true;
         }
@@ -291,7 +277,7 @@ impl Blockchain {
                 // persistence is still healthy; when poisoned, avoid a futile
                 // retry storm across the same poisoned instance.
                 if !poisoned {
-                    context.actor_system.event_stream().publish(PersistFailed {
+                    context.event_bus().publish_persist_failed(PersistFailed {
                         block: Arc::clone(block),
                         error: error.clone(),
                     });
@@ -350,7 +336,7 @@ impl BlockAdmissionPort for NeoSystemContext {
     }
 
     fn verify_against_cached_headers(&self, block: &PayloadBlock) -> bool {
-        neo_ledger::verify_block_with_cache(
+        neo_execution::ledger::verify_block_with_cache(
             block,
             self.settings().as_ref(),
             &self.store_cache(),
@@ -359,7 +345,7 @@ impl BlockAdmissionPort for NeoSystemContext {
     }
 
     fn verify_against_store(&self, block: &PayloadBlock) -> bool {
-        neo_ledger::verify_block(block, self.settings().as_ref(), &self.store_cache())
+        neo_execution::ledger::verify_block(block, self.settings().as_ref(), &self.store_cache())
     }
 }
 
@@ -370,7 +356,7 @@ mod pipeline_perf;
 mod transaction;
 
 // Re-export types from neo-ledger
-pub use neo_ledger::blockchain::{
+pub use neo_execution::ledger::blockchain::{
     BlockchainCommand, BlockchainHandle, FillCompleted, FillMemoryPool, Import, ImportError,
     ImportResult, InventoryPayload, PersistCompleted, PersistFailed, PreverifyCompleted,
     RelayResult, Reverify, ReverifyItem,

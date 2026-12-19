@@ -1,13 +1,13 @@
 //! Integration tests for `getrawtransaction` verbose output and VM state fields.
 
-use neo_codec::{
+use neo_cryptography::Base64;
+use neo_execution::native::{LedgerContract, trimmed_block::TrimmedBlock};
+use neo_primitives::codec::{
     BinaryWriter, MemoryReader, Serializable, SerializableExtensions as SerializableExt,
 };
-use neo_cryptography::Base64;
-use neo_native_contracts::native::{LedgerContract, trimmed_block::TrimmedBlock};
 use neo_primitives::{UInt160, UInt256, WitnessScope};
-use neo_protocol::execution::{Block as LedgerBlock, BlockHeader as LedgerBlockHeader};
 use neo_protocol::payloads::transaction::Transaction;
+use neo_protocol::payloads::{Block as LedgerBlock, Header as LedgerBlockHeader};
 use neo_protocol::payloads::{signer::Signer, witness::Witness as PayloadWitness};
 use neo_protocol::witness::Witness as LedgerWitness;
 use neo_rpc_server::{RpcHandler, RpcServer, RpcServerBlockchain, RpcServerConfig};
@@ -55,7 +55,7 @@ fn make_ledger_block(
         neo_cryptography::MerkleTree::compute_root(&hashes).unwrap_or_else(UInt256::zero)
     };
 
-    let header = LedgerBlockHeader::new(
+    let header = LedgerBlockHeader::from_parts(
         0,               // version
         prev_hash,       // previous_hash
         merkle_root,     // merkle_root
@@ -64,10 +64,11 @@ fn make_ledger_block(
         index,           // index
         0,               // primary_index
         UInt160::zero(), // next_consensus
-        vec![LedgerWitness::empty()],
+        LedgerWitness::empty(),
+        None,
     );
 
-    LedgerBlock::new(header, transactions)
+    LedgerBlock::from_parts(header, transactions)
 }
 
 fn store_block(store: &mut neo_storage::persistence::StoreCache, block: &LedgerBlock) {

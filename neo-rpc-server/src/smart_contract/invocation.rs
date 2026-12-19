@@ -101,6 +101,146 @@ pub(super) fn invoke_script(server: &RpcServer, params: &[Value]) -> Result<Valu
     execute_script(server, script, signers, witnesses, use_diagnostic)
 }
 
+/// Runs a caller-supplied script under full diagnostic capture and returns a
+/// structured `neodbg-trace-v1` envelope with call tree, storage changes, and
+/// extracted NEP-17/NEP-11 transfers (read-only simulation, experimental API).
+pub(crate) fn trace_script_with_diagnostic(
+    server: &RpcServer,
+    script: Vec<u8>,
+    signers: Option<Vec<Signer>>,
+    witnesses: Option<Vec<Witness>>,
+) -> Result<Value, RpcException> {
+    let diagnostic = Diagnostic::new();
+    let invoked = execute_script_with_diagnostic(
+        server,
+        script,
+        signers,
+        witnesses,
+        Some(diagnostic.clone()),
+    )?;
+    let notifications = invoked
+        .get("notifications")
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    let transfers = crate::debug_trace::extract_transfers_from_notifications(notifications);
+    let call_tree = invoked
+        .get("diagnostics")
+        .and_then(|d| d.get("traces"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    let storage_changes = invoked
+        .get("diagnostics")
+        .and_then(|d| d.get("storagechanges"))
+        .cloned()
+        .unwrap_or_else(|| Value::Array(Vec::new()));
+    Ok(json!({
+        "format": "neodbg-trace-v1",
+        "state": invoked.get("state").cloned().unwrap_or(Value::Null),
+        "gasConsumed": invoked.get("gasconsumed").cloned().unwrap_or(Value::Null),
+        "exception": invoked.get("exception").cloned().unwrap_or(Value::Null),
+        "callTree": call_tree,
+        "storageChanges": storage_changes,
+        "flamegraph": diagnostic.flamegraph_json(),
+        "transfers": transfers,
+        "stack": invoked.get("stack").cloned().unwrap_or_else(|| Value::Array(Vec::new())),
+    }))
+}
+
+pub(super) fn debug_trace_script(
+    server: &RpcServer,
+    params: &[Value],
+) -> Result<Value, RpcException> {
+    let _span = tracing::info_span!("rpc_debug_trace_script").entered();
+
+    let script = expect_base64_param_with_decode_message(
+        params,
+        0,
+        "experimental_debugtracescript",
+        "invalid script payload",
+    )?;
+    let (signers, witnesses) = parse_signers_and_witnesses(server, params.get(1))?;
+    trace_script_with_diagnostic(server, script, signers, witnesses)
+}
+
+/// Read-only AI-Agent intent pre-simulation returning human-readable transfer
+/// flows, risk flags, and a deterministic SHA-256 `simulationTicket`.
+pub(super) fn agent_simulate_transaction(
+    server: &RpcServer,
+    params: &[Value],
+) -> Result<Value, RpcException> {
+    let _span = tracing::info_span!("rpc_agent_simulate_transaction").entered();
+    let script = expect_base64_param_with_decode_message(
+        params,
+        0,
+        "experimental_agentsimulatetransaction",
+        "invalid script payload",
+    )?;
+    let (signers, witnesses) = parse_signers_and_witnesses(server, params.get(1))?;
+    let max_fee_datoshi = parse_max_fee_datoshi(params.get(2))?;
+    let traced = {
+        let invoked = execute_script(server, script.clone(), signers, witnesses, true)?;
+        let notifications = invoked
+            .get("notifications")
+            .and_then(Value::as_array)
+            .map_or(&[][..], Vec::as_slice);
+        let transfers = crate::debug_trace::extract_transfers_from_notifications(notifications);
+        let state = invoked
+            .get("state")
+            .and_then(Value::as_str)
+            .unwrap_or("FAULT")
+            .to_string();
+        let gas_str = invoked
+            .get("gasconsumed")
+            .and_then(Value::as_str)
+            .unwrap_or("0");
+        let gas_datoshi = gas_str.parse::<i64>().unwrap_or(i64::MAX);
+        let mut risks: Vec<&'static str> = Vec::new();
+        if state != "HALT" {
+            risks.push("vm_fault");
+        }
+        if let Some(limit) = max_fee_datoshi
+            && gas_datoshi > limit
+        {
+            risks.push("exceeds_declared_max_fee");
+        }
+        if gas_datoshi >= 10_000_000_000 {
+            risks.push("high_gas_consumption");
+        }
+        let has_dynamic = invoked
+            .get("diagnostics")
+            .and_then(|d| d.get("traces"))
+            .is_some_and(trace_contains_dynamic_call);
+        if has_dynamic {
+            risks.push("dynamic_script_execution");
+        }
+        if !transfers.is_empty() {
+            let store_cache = server.system().store_cache();
+            let snapshot = store_cache.data_cache();
+            for flag in inspect_transfer_firewall_risks(snapshot, &transfers) {
+                if !risks.contains(&flag) {
+                    risks.push(flag);
+                }
+            }
+        }
+        let script_hash = neo_cryptography::Crypto::hash160(&script);
+        let summary_json = json!({
+            "scriptHash": neo_primitives::UInt160::from(script_hash).to_string(),
+            "state": state,
+            "gasConsumed": gas_str,
+            "transfers": transfers,
+            "risks": risks,
+        });
+        let ticket_bytes = neo_cryptography::Crypto::sha256(summary_json.to_string().as_bytes());
+        let approved = risks.is_empty();
+        json!({
+            "approved": approved,
+            "simulationTicket": neo_cryptography::Hex::encode(ticket_bytes),
+            "summary": summary_json,
+        })
+    };
+    Ok(traced)
+}
+
 /// Executes `script` and renders the VM result.
 ///
 /// # Security
@@ -116,11 +256,17 @@ fn execute_script(
     witnesses: Option<Vec<Witness>>,
     use_diagnostic: bool,
 ) -> Result<Value, RpcException> {
-    let diagnostic = if use_diagnostic {
-        Some(Diagnostic::new())
-    } else {
-        None
-    };
+    let diagnostic = use_diagnostic.then(Diagnostic::new);
+    execute_script_with_diagnostic(server, script, signers, witnesses, diagnostic)
+}
+
+fn execute_script_with_diagnostic(
+    server: &RpcServer,
+    script: Vec<u8>,
+    signers: Option<Vec<Signer>>,
+    witnesses: Option<Vec<Witness>>,
+    diagnostic: Option<Diagnostic>,
+) -> Result<Value, RpcException> {
     let mut session = Session::new(
         server.system(),
         script,
@@ -265,10 +411,225 @@ fn execute_script(
     Ok(Value::Object(result))
 }
 
+fn parse_max_fee_datoshi(options: Option<&Value>) -> Result<Option<i64>, RpcException> {
+    let Some(raw) = options.and_then(|v| v.get("maxFeeDatoshi")) else {
+        return Ok(None);
+    };
+    match raw {
+        Value::Null => Ok(None),
+        Value::Number(n) => n
+            .as_i64()
+            .filter(|&v| v >= 0)
+            .map(Some)
+            .ok_or_else(|| invalid_params("maxFeeDatoshi must be a non-negative integer")),
+        Value::String(s) => s
+            .trim()
+            .parse::<i64>()
+            .ok()
+            .filter(|&v| v >= 0)
+            .map(Some)
+            .ok_or_else(|| {
+                invalid_params("maxFeeDatoshi must be a non-negative integer or decimal string")
+            }),
+        _ => Err(invalid_params(
+            "maxFeeDatoshi must be a non-negative integer or decimal string",
+        )),
+    }
+}
+
+fn inspect_transfer_firewall_risks(
+    snapshot: &neo_storage::persistence::PersistenceDataCache,
+    transfers: &[crate::debug_trace::TraceTransfer],
+) -> Vec<&'static str> {
+    use neo_execution::native::contract_management::ContractManagement;
+    use neo_execution::{GasToken, NeoToken};
+    use std::str::FromStr;
+
+    let gas_hash = GasToken::contract_hash();
+    let neo_hash = NeoToken::contract_hash();
+    let mut risks = Vec::new();
+    let mut push_unique = |flag: &'static str| {
+        if !risks.contains(&flag) {
+            risks.push(flag);
+        }
+    };
+
+    for transfer in transfers {
+        if let Some(to_b64) = &transfer.to
+            && let Ok(raw) = neo_cryptography::Base64::decode(to_b64)
+            && let Ok(to_hash) = neo_primitives::UInt160::from_bytes(&raw)
+            && let Ok(Some(contract)) =
+                ContractManagement::get_contract_from_snapshot(snapshot, &to_hash)
+        {
+            if transfer.token_id_hex.is_none() {
+                if contract
+                    .manifest
+                    .abi
+                    .get_method_ref("onNEP17Payment", 3)
+                    .is_none()
+                {
+                    push_unique("recipient_contract_missing_on_nep17_payment");
+                }
+            } else if contract
+                .manifest
+                .abi
+                .get_method_ref("onNEP11Payment", 4)
+                .is_none()
+            {
+                push_unique("recipient_contract_missing_on_nep11_payment");
+            }
+        }
+
+        if let Ok(asset_hash) = neo_primitives::UInt160::from_str(&transfer.asset)
+            && asset_hash != gas_hash
+            && asset_hash != neo_hash
+            && let Ok(Some(contract)) =
+                ContractManagement::get_contract_from_snapshot(snapshot, &asset_hash)
+        {
+            let name = contract.manifest.name.trim().to_ascii_lowercase();
+            if matches!(name.as_str(), "gas" | "neo" | "gastoken" | "neotoken") {
+                push_unique("spoofed_native_token_symbol");
+            }
+        }
+    }
+
+    risks
+}
+
+fn trace_contains_dynamic_call(node: &Value) -> bool {
+    let mut stack = vec![node];
+    while let Some(curr) = stack.pop() {
+        if curr.get("type").and_then(Value::as_str) == Some("dynamic") {
+            return true;
+        }
+        if let Some(calls) = curr.get("calls").and_then(Value::as_array) {
+            stack.extend(calls);
+        }
+    }
+    false
+}
+
 fn normalize_fault_message(message: &str) -> String {
     if message.contains("Gas exhausted") || message.contains("Gas limit exceeded") {
         "Insufficient GAS".to_string()
     } else {
         message.to_string()
+    }
+}
+
+#[cfg(test)]
+mod firewall_tests {
+    use super::*;
+    use crate::debug_trace::TraceTransfer;
+    use neo_execution::ContractManagement;
+    use neo_execution::contract_state::{ContractState, NefFile};
+    use neo_execution::manifest::{ContractAbi, ContractManifest, ContractMethodDescriptor};
+    use neo_primitives::{ContractParameterType, UInt160};
+    use neo_storage::persistence::PersistenceDataCache;
+    use neo_storage::{StorageItem, StorageKey};
+    use neo_vm::{BinarySerializer, ExecutionEngineLimits, Interoperable};
+
+    fn seed_contract(snapshot: &PersistenceDataCache, id: i32, hash: UInt160, name: &str) {
+        let nef = NefFile::new("fw-test".to_string(), vec![neo_vm::OpCode::RET.byte()]);
+        let mut manifest = ContractManifest::new(name.to_string());
+        let method = ContractMethodDescriptor::new(
+            "noop".to_string(),
+            Vec::new(),
+            ContractParameterType::Void,
+            0,
+            false,
+        )
+        .expect("method");
+        manifest.abi = ContractAbi::new(vec![method], Vec::new());
+        let state = ContractState::new(id, hash, nef, manifest);
+        let bytes = BinarySerializer::serialize(
+            &state.to_stack_item().expect("stack item"),
+            &ExecutionEngineLimits::default(),
+        )
+        .expect("serialize");
+        snapshot.add(
+            StorageKey::new(
+                ContractManagement::ID,
+                ContractManagement::contract_storage_key(&hash),
+            ),
+            StorageItem::from_bytes(bytes),
+        );
+    }
+
+    #[test]
+    fn transfer_firewall_flags_missing_payment_callback_and_spoofed_native_symbol() {
+        let snapshot = PersistenceDataCache::new(false);
+        let bad_recipient = UInt160::from_bytes(&[0x33; 20]).expect("recipient");
+        let fake_gas = UInt160::from_bytes(&[0x44; 20]).expect("fake gas");
+        seed_contract(&snapshot, 10, bad_recipient, "NoReceiver");
+        seed_contract(&snapshot, 11, fake_gas, "GasToken");
+
+        let plain_recipient = UInt160::from_bytes(&[0x55; 20]).expect("plain");
+        let safe_transfer = TraceTransfer {
+            asset: neo_execution::GasToken::contract_hash().to_string(),
+            from: None,
+            to: Some(neo_cryptography::Base64::encode(plain_recipient.to_bytes())),
+            amount: "100".to_string(),
+            token_id_hex: None,
+        };
+        assert!(inspect_transfer_firewall_risks(&snapshot, &[safe_transfer]).is_empty());
+
+        let risky_nep17 = TraceTransfer {
+            asset: fake_gas.to_string(),
+            from: None,
+            to: Some(neo_cryptography::Base64::encode(bad_recipient.to_bytes())),
+            amount: "100".to_string(),
+            token_id_hex: None,
+        };
+        let flags = inspect_transfer_firewall_risks(&snapshot, &[risky_nep17]);
+        assert!(flags.contains(&"recipient_contract_missing_on_nep17_payment"));
+        assert!(flags.contains(&"spoofed_native_token_symbol"));
+
+        let risky_nep11 = TraceTransfer {
+            asset: neo_execution::GasToken::contract_hash().to_string(),
+            from: None,
+            to: Some(neo_cryptography::Base64::encode(bad_recipient.to_bytes())),
+            amount: "1".to_string(),
+            token_id_hex: Some("abcd".to_string()),
+        };
+        assert_eq!(
+            inspect_transfer_firewall_risks(&snapshot, &[risky_nep11]),
+            vec!["recipient_contract_missing_on_nep11_payment"]
+        );
+    }
+
+    #[test]
+    fn parse_max_fee_datoshi_accepts_non_negative_ints_and_strings_only() {
+        assert_eq!(parse_max_fee_datoshi(None).unwrap(), None);
+        assert_eq!(parse_max_fee_datoshi(Some(&json!({}))).unwrap(), None);
+        assert_eq!(
+            parse_max_fee_datoshi(Some(&json!({"maxFeeDatoshi": null}))).unwrap(),
+            None
+        );
+        assert_eq!(
+            parse_max_fee_datoshi(Some(&json!({"maxFeeDatoshi": 0}))).unwrap(),
+            Some(0)
+        );
+        assert_eq!(
+            parse_max_fee_datoshi(Some(&json!({"maxFeeDatoshi": 500_000}))).unwrap(),
+            Some(500_000)
+        );
+        assert_eq!(
+            parse_max_fee_datoshi(Some(&json!({"maxFeeDatoshi": "1234567"}))).unwrap(),
+            Some(1_234_567)
+        );
+        for bad in [
+            json!({"maxFeeDatoshi": -1}),
+            json!({"maxFeeDatoshi": "-5"}),
+            json!({"maxFeeDatoshi": "abc"}),
+            json!({"maxFeeDatoshi": 1.5}),
+            json!({"maxFeeDatoshi": true}),
+        ] {
+            assert_eq!(
+                parse_max_fee_datoshi(Some(&bad)).unwrap_err().code(),
+                -32602,
+                "expected -32602 for {bad}"
+            );
+        }
     }
 }

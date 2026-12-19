@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 // Copyright (c) 2024 R3E Network
 // This file is part of the neo-rs project
 // Licensed under the MIT License
@@ -249,6 +250,9 @@ pub mod messages;
 ///
 /// The [`ConsensusService`] is the main state machine implementing dBFT 2.0.
 pub mod service;
+
+/// Transaction memory pool, quarantine, and preverification router.
+pub mod mempool;
 
 /// Consensus signer for message signing.
 pub mod signer;

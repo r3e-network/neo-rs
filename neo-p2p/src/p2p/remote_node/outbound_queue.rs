@@ -17,11 +17,11 @@
 //! is already at the front of the queue.
 
 use super::RemoteNode;
+use crate::p2p::ChannelResult;
 use crate::p2p::MessageCommand;
 use crate::p2p::message_command::OutboundClass;
 use crate::p2p::messages::{NetworkMessage, ProtocolMessage};
-use neo_actors::{ActorContext, ActorResult, ActorRuntimeResult};
-use neo_codec::Serializable;
+use neo_primitives::codec::Serializable;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 use tracing::warn;
@@ -486,7 +486,7 @@ impl RemoteNode {
     const MAX_MEMORY_PER_PEER: usize = 8 * 1024 * 1024;
 
     /// Queues a message using its command-level outbound class.
-    pub(super) async fn enqueue_message(&mut self, message: NetworkMessage) -> ActorResult {
+    pub(super) async fn enqueue_message(&mut self, message: NetworkMessage) -> ChannelResult<()> {
         let _ = self.try_enqueue_message(message).await?;
         Ok(())
     }
@@ -497,7 +497,7 @@ impl RemoteNode {
     pub(super) async fn try_enqueue_message(
         &mut self,
         message: NetworkMessage,
-    ) -> ActorRuntimeResult<bool> {
+    ) -> ChannelResult<bool> {
         let class = message.command().outbound_class();
         self.try_enqueue_message_as(message, class).await
     }
@@ -506,7 +506,7 @@ impl RemoteNode {
     ///
     /// Request answers use this even when the command is batchable by default,
     /// because the peer is waiting on that reply.
-    pub(super) async fn enqueue_immediate(&mut self, message: NetworkMessage) -> ActorResult {
+    pub(super) async fn enqueue_immediate(&mut self, message: NetworkMessage) -> ChannelResult<()> {
         let _ = self.try_enqueue_immediate(message).await?;
         Ok(())
     }
@@ -516,7 +516,7 @@ impl RemoteNode {
     pub(super) async fn try_enqueue_immediate(
         &mut self,
         message: NetworkMessage,
-    ) -> ActorRuntimeResult<bool> {
+    ) -> ChannelResult<bool> {
         self.try_enqueue_message_as(message, OutboundClass::Immediate)
             .await
     }
@@ -525,7 +525,7 @@ impl RemoteNode {
         &mut self,
         message: NetworkMessage,
         class: OutboundClass,
-    ) -> ActorRuntimeResult<bool> {
+    ) -> ChannelResult<bool> {
         let command = message.command();
 
         match self.message_queues.push_back_as(
@@ -563,7 +563,7 @@ impl RemoteNode {
     }
 
     /// Writes everything the queue can release, in queue order.
-    pub(super) async fn flush_queue(&mut self) -> ActorResult {
+    pub(super) async fn flush_queue(&mut self) -> ChannelResult<()> {
         if !self.verack_received || !self.ack_ready {
             return Ok(());
         }
@@ -590,7 +590,7 @@ impl RemoteNode {
     }
 
     /// Writes one coalesced batch with a single vectored write call.
-    async fn send_batch(&mut self, taken: PendingBatchTaken) -> ActorResult {
+    async fn send_batch(&mut self, taken: PendingBatchTaken) -> ChannelResult<()> {
         let count = taken.messages.len();
         self.ack_ready = false;
         for message in &taken.messages {
@@ -622,14 +622,13 @@ impl RemoteNode {
                     error = %err,
                     "failed to write outbound message batch"
                 );
-                Err(neo_actors::ActorRuntimeError::system(err.to_string()))
+                Err(err.to_string())
             }
         }
     }
 
     /// Writes any pending batch before the connection closes (best effort).
     pub(super) async fn drain_pending_batch(&mut self) {
-        self.cancel_batch_timer();
         let Some(taken) = self.message_queues.take_pending_batch() else {
             return;
         };
@@ -670,43 +669,19 @@ impl RemoteNode {
         }
     }
 
-    /// Arms the one-shot timer that closes the pending batch delay window.
+    /// Returns the deadline for the pending sparse batch when it can be flushed.
     ///
-    /// The timer is skipped while the acknowledgement gate is closed: the queue
-    /// cannot write anything in that state, so re-arming a zero delay would
-    /// spin the scheduler.
-    pub(super) fn sync_batch_timer(&mut self, ctx: &ActorContext) {
+    /// Returns `None` while the acknowledgement gate is closed so the session
+    /// loop never spins on a zero delay.
+    pub(super) fn next_batch_deadline(&self) -> Option<tokio::time::Instant> {
         if !self.verack_received || !self.ack_ready || self.message_queues.pending_batch_is_empty()
         {
-            self.cancel_batch_timer();
-            return;
+            return None;
         }
-        if self.batch_timer.is_some() {
-            return;
-        }
-
         let delay = self
             .message_queues
             .pending_batch_remaining_delay(Instant::now());
-        self.batch_generation = self.batch_generation.wrapping_add(1);
-        let handle = ctx.schedule_tell_once_cancelable(
-            delay,
-            &ctx.self_ref(),
-            super::RemoteNodeCommand::FlushBatch {
-                generation: self.batch_generation,
-            },
-            None,
-        );
-        self.batch_timer = Some(handle);
-    }
-
-    pub(super) fn cancel_batch_timer(&mut self) {
-        if let Some(timer) = self.batch_timer.take() {
-            timer.cancel();
-            // Invalidate the cancelled timer so a message that was already
-            // enqueued by the scheduler is recognised as stale.
-            self.batch_generation = self.batch_generation.wrapping_add(1);
-        }
+        Some(tokio::time::Instant::now() + delay)
     }
 
     /// Returns the outbound batching telemetry snapshot for this peer.

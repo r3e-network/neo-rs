@@ -11,15 +11,15 @@ use crate::p2p::payloads::{
     ping_payload::PingPayload,
 };
 use crate::p2p::peer::{PeerCommand, is_intranet_address};
-use neo_actors::{ActorContext, ActorResult};
-use neo_ledger::BlockchainCommand;
+use crate::p2p::{ChannelResult, LocalNodeHandle, PeerRef};
+use neo_execution::ledger::BlockchainCommand;
 use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tracing::warn;
 
 impl RemoteNode {
-    pub(super) fn update_last_block_index(&mut self, last_block_index: u32, ctx: &ActorContext) {
+    pub(super) fn update_last_block_index(&mut self, last_block_index: u32, self_ref: &PeerRef) {
         if last_block_index <= self.last_block_index {
             return;
         }
@@ -29,7 +29,7 @@ impl RemoteNode {
         if let Err(err) = self
             .system
             .task_manager()
-            .update_peer(ctx.self_ref(), self.last_block_index)
+            .update_peer(self_ref.clone(), self.last_block_index)
         {
             warn!(target: "neo", error = %err, "failed to forward peer height update to task manager");
         }
@@ -38,21 +38,21 @@ impl RemoteNode {
     pub(super) async fn on_ping(
         &mut self,
         payload: &PingPayload,
-        ctx: &mut ActorContext,
-    ) -> ActorResult {
-        self.update_last_block_index(payload.last_block_index, ctx);
+        self_ref: &PeerRef,
+    ) -> ChannelResult<()> {
+        self.update_last_block_index(payload.last_block_index, self_ref);
         let local_index = self.current_local_block_index();
         let pong = ProtocolMessage::pong_with_block_index(local_index, payload.nonce);
         self.enqueue_message(NetworkMessage::new(pong)).await
     }
 
-    pub(super) fn on_pong(&mut self, payload: &PingPayload, ctx: &ActorContext) {
+    pub(super) fn on_pong(&mut self, payload: &PingPayload, self_ref: &PeerRef) {
         // C# forwards Pong heights through monotonic UpdateLastBlockIndex; without
         // this a peer that never sends PING stays frozen at its VERSION height.
-        self.update_last_block_index(payload.last_block_index, ctx);
+        self.update_last_block_index(payload.last_block_index, self_ref);
     }
 
-    pub(super) fn on_addr(&mut self, payload: AddrPayload, ctx: &ActorContext) {
+    pub(super) fn on_addr(&mut self, payload: AddrPayload, parent: &LocalNodeHandle) {
         if !self.consume_sent_command(MessageCommand::GetAddr) {
             return;
         }
@@ -62,9 +62,7 @@ impl RemoteNode {
             return;
         }
 
-        if let Some(parent) = ctx.parent()
-            && let Err(err) = parent.tell(PeerCommand::AddPeers { endpoints })
-        {
+        if let Err(err) = parent.try_peer(PeerCommand::AddPeers { endpoints }) {
             warn!(
                 target: "neo",
                 error = %err,
@@ -73,7 +71,10 @@ impl RemoteNode {
         }
     }
 
-    pub(super) async fn on_get_headers(&mut self, payload: GetBlockByIndexPayload) -> ActorResult {
+    pub(super) async fn on_get_headers(
+        &mut self,
+        payload: GetBlockByIndexPayload,
+    ) -> ChannelResult<()> {
         if !self.allow_peer_query() {
             return Ok(());
         }
@@ -89,7 +90,7 @@ impl RemoteNode {
         self.enqueue_message(message).await
     }
 
-    pub(super) async fn on_headers(&mut self, payload: HeadersPayload, ctx: &ActorContext) {
+    pub(super) async fn on_headers(&mut self, payload: HeadersPayload, self_ref: &PeerRef) {
         if !self.consume_sent_command(MessageCommand::GetHeaders) {
             return;
         }
@@ -98,33 +99,24 @@ impl RemoteNode {
         // of all reports, so this cannot lower a Version/Ping height.
         if !payload.headers.is_empty() {
             if let Some(last) = payload.headers.last() {
-                self.update_last_block_index(last.index(), ctx);
+                self.update_last_block_index(last.index(), self_ref);
             }
             if let Err(err) = self
                 .system
                 .blockchain()
-                .tell_from_async(
-                    BlockchainCommand::Headers(
-                        payload
-                            .headers
-                            .into_iter()
-                            .map(|h| {
-                                let block_header: neo_protocol::execution::BlockHeader = h.into();
-                                Arc::new(neo_protocol::execution::Block::new(
-                                    block_header,
-                                    Vec::new(),
-                                ))
-                            })
-                            .collect(),
-                    ),
-                    Some(ctx.self_ref()),
-                )
+                .send(BlockchainCommand::Headers(
+                    payload
+                        .headers
+                        .into_iter()
+                        .map(|h| Arc::new(neo_protocol::payloads::Block::from_parts(h, Vec::new())))
+                        .collect(),
+                ))
                 .await
             {
                 warn!(target: "neo", error = %err, "failed to forward headers to blockchain");
             }
 
-            if let Err(err) = self.system.task_manager().headers(ctx.self_ref()) {
+            if let Err(err) = self.system.task_manager().headers(self_ref.clone()) {
                 warn!(target: "neo", error = %err, "failed to notify task manager about headers");
             }
         }

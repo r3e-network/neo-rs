@@ -11,54 +11,40 @@ license.workspace = true
 keywords.workspace = true
 categories.workspace = true
 readme.workspace = true
-description = "Actor runtime and system adapters for neo-rs"
+description = "System runtime, state-root service, oracle service, and NeoFS client for neo-rs"
+build = "build.rs"
 
 [features]
-default = []
-# Task 208: state root verification actor + wallet-changed handler moved from
-# neo-core::state_service::verification. Enabled by consumers (neo-node) that
-# register the verification service with the unified signer.
-# Phase 1 S3: the service lives in neo-state-service; forward the feature.
-state-verifier = ["neo-state-service/state-verifier"]
-# Task W3-C2: moved P2P peer discovery UPnP transport support.
-# Phase 1 S1: the transport lives in neo-p2p; forward the feature.
+default = ["oracle"]
+# State-root verification service (`state_service::state_verification`).
+state-verifier = []
+# Oracle service engine and NeoFS client (`state_service::oracle`).
+oracle = [
+    "dep:base64",
+    "dep:percent-encoding",
+    "dep:reqwest",
+    "dep:serde_json",
+    "dep:url",
+    "dep:zeroize",
+]
+# NeoFS gRPC client transport (activates oracle + tonic/prost).
+neofs-grpc = ["oracle", "dep:tonic", "dep:prost"]
+# P2P peer discovery UPnP transport support.
 upnp = ["neo-p2p/upnp"]
-full = ["state-verifier", "upnp"]
+# Sandboxed pure-Rust WebAssembly ExEx plugin host (no FS/net/clock capabilities).
+exex-wasm = ["dep:wasmi"]
+full = ["state-verifier", "oracle", "neofs-grpc", "upnp", "exex-wasm"]
 
 [dependencies]
 # Internal crates (registered in workspace.dependencies)
-neo-primitives = { workspace = true }
-# Phase 1 S1: P2P actor layer extracted from neo-system::network.
+neo-primitives = { workspace = true, features = ["time"] }
 neo-p2p = { workspace = true }
-# Phase 1 S2: mempool extracted from neo-system::mempool.
-neo-mempool = { workspace = true }
-# Phase 1 S3: state-root service extracted from neo-system::state_service.
-neo-state-service = { workspace = true }
-# Task 208: state verification builds extensible-payload witness invocation
-# scripts with VM opcodes (PUSHDATA1).
+neo-consensus = { workspace = true }
 neo-vm = { workspace = true }
-
-# Internal crates (registered in workspace.dependencies)
-neo-ledger = { workspace = true }
-neo-storage = { workspace = true }
+neo-storage = { workspace = true, features = ["static-file"] }
 neo-cryptography = { workspace = true }
-neo-native-contracts = { workspace = true }
-neo-oracle = { workspace = true }
-
-# Task D4: neo-system binds wallet primitives directly from neo-wallets.
 neo-wallets = { workspace = true }
-
-# Task 230 (D2 phase 1): authoritative CoreError/CoreResult live in
-# neo-smart-contract; neo-system binds them directly instead of through the
-# neo-core error re-export shim.
-neo-smart-contract = { workspace = true }
-# Wave D1-L1 (task 215): the moved node actors bind directly to the generic
-# actor runtime instead of the neo-core `runtime` compatibility re-export
-# (same types, TypeId-preserving).
-neo-actors = { workspace = true }
-# Shared caches (HashSetCache/RelayCache) used by the P2P actors.
-neo-codec = { workspace = true }
-# Execution payload types used by the moved converters and unit tests.
+neo-execution = { workspace = true }
 neo-protocol = { workspace = true }
 
 # Third-party
@@ -72,19 +58,33 @@ if-addrs = { workspace = true }
 indexmap = { workspace = true }
 lru = { workspace = true }
 parking_lot = { workspace = true }
-# Task 45 (Phase 7B): the speculative transaction scheduler runs independent
-# transactions on the Rayon pool, the same primitive already used for parallel
-# transaction hashing in `neo-ledger`.
 rayon = { workspace = true }
+serde = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["full"] }
 tokio-util = { workspace = true, features = ["codec", "rt"] }
 tracing = { workspace = true }
 uuid = { workspace = true }
 
+# Oracle service / NeoFS client dependencies (optional, `oracle` / `neofs-grpc` features)
+base64 = { workspace = true, optional = true }
+percent-encoding = { workspace = true, optional = true }
+reqwest = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+url = { workspace = true, optional = true }
+zeroize = { workspace = true, optional = true }
+tonic = { workspace = true, optional = true }
+prost = { workspace = true, optional = true }
+wasmi = { version = "2.0.6", optional = true }
+
+[build-dependencies]
+tonic-build = { workspace = true }
+protoc-bin-vendored = { workspace = true }
+
 [dev-dependencies]
 num-bigint = { workspace = true }
 serde_json = { workspace = true }
+tokio = { workspace = true, features = ["full", "test-util"] }
 tracing-subscriber = { workspace = true, features = ["env-filter"] }
 
 [lints]

@@ -2,8 +2,8 @@
 //!
 //! Common transfer key structure used by both NEP-11 and NEP-17.
 
-use neo_codec::{BinaryWriter, IoResult, MemoryReader, Serializable};
 use neo_primitives::UInt160;
+use neo_primitives::codec::{BinaryWriter, IoResult, MemoryReader, Serializable};
 use serde::{Deserialize, Serialize};
 
 /// Key for transfer history records.

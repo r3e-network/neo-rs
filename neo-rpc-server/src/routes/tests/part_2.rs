@@ -11,13 +11,13 @@ use crate::rpc_server_blockchain::RpcServerBlockchain;
 use crate::rpc_server_node::RpcServerNode;
 use crate::rpc_server_settings::RpcServerConfig;
 use crate::test_support::{build_signed_transaction, persist_transaction_record, test_system};
+use axum::http::header::{ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_ORIGIN, VARY};
 use neo_cryptography::Base64;
 use neo_protocol::ProtocolSettings;
 use neo_wallets::KeyPair;
 use parking_lot::RwLock;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use warp::http::header::{ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_ORIGIN, VARY};
 
 #[tokio::test(flavor = "multi_thread")]
 async fn wallet_method_reaches_its_handler_with_valid_credentials() {
@@ -136,36 +136,40 @@ async fn protected_method_over_http_is_refused_without_a_challenge() {
     );
     let routes = routes_for(&server, None);
 
-    let post = warp::test::request()
+    let body_bytes = r#"{"jsonrpc": "2.0", "method": "secret", "params": [], "id": 1}"#;
+    let req = axum::http::Request::builder()
         .method("POST")
-        .path("/")
-        .body(r#"{"jsonrpc": "2.0", "method": "secret", "params": [], "id": 1}"#)
-        .reply(&routes)
-        .await;
-    assert_eq!(post.status(), StatusCode::UNAUTHORIZED);
+        .uri("/")
+        .header(CONTENT_LENGTH, body_bytes.len())
+        .body(axum::body::Body::from(body_bytes))
+        .expect("request");
+    let (status, headers, resp_body) = send_test_request(&routes, req).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
     // Nothing is configured, so there is nothing a client could supply.
-    assert!(post.headers().get(WWW_AUTHENTICATE).is_none());
-    let body: Value = serde_json::from_slice(post.body()).expect("json body");
+    assert!(headers.get(WWW_AUTHENTICATE).is_none());
+    let body: Value = serde_json::from_slice(&resp_body).expect("json body");
     assert_eq!(error_code(&body), Some(ACCESS_DENIED));
 
-    let get = warp::test::request()
+    let req = axum::http::Request::builder()
         .method("GET")
-        .path("/?jsonrpc=2.0&id=1&method=secret&params=%5B%5D")
-        .reply(&routes)
-        .await;
-    assert_eq!(get.status(), StatusCode::UNAUTHORIZED);
-    assert!(get.headers().get(WWW_AUTHENTICATE).is_none());
-    let body: Value = serde_json::from_slice(get.body()).expect("json body");
+        .uri("/?jsonrpc=2.0&id=1&method=secret&params=%5B%5D")
+        .body(axum::body::Body::empty())
+        .expect("request");
+    let (status, headers, resp_body) = send_test_request(&routes, req).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(headers.get(WWW_AUTHENTICATE).is_none());
+    let body: Value = serde_json::from_slice(&resp_body).expect("json body");
     assert_eq!(error_code(&body), Some(ACCESS_DENIED));
 
     // Public methods stay open when nothing is configured.
-    let public = warp::test::request()
+    let req = axum::http::Request::builder()
         .method("GET")
-        .path("/?jsonrpc=2.0&id=1&method=ping&params=%5B%5D")
-        .reply(&routes)
-        .await;
-    assert_eq!(public.status(), StatusCode::OK);
-    let body: Value = serde_json::from_slice(public.body()).expect("json body");
+        .uri("/?jsonrpc=2.0&id=1&method=ping&params=%5B%5D")
+        .body(axum::body::Body::empty())
+        .expect("request");
+    let (status, _, resp_body) = send_test_request(&routes, req).await;
+    assert_eq!(status, StatusCode::OK);
+    let body: Value = serde_json::from_slice(&resp_body).expect("json body");
     assert_eq!(body.get("result").and_then(Value::as_str), Some("pong"));
 
     assert_eq!(public_calls.load(Ordering::SeqCst), 1);
@@ -183,38 +187,42 @@ async fn protected_method_over_http_runs_with_valid_credentials() {
     let routes = routes_for(&server, Some(test_credentials()));
     let header = basic_header("testuser", "testpass");
 
-    let post = warp::test::request()
+    let body_bytes = r#"{"jsonrpc": "2.0", "method": "secret", "params": [], "id": 1}"#;
+    let req = axum::http::Request::builder()
         .method("POST")
-        .path("/")
+        .uri("/")
         .header("authorization", &header)
-        .body(r#"{"jsonrpc": "2.0", "method": "secret", "params": [], "id": 1}"#)
-        .reply(&routes)
-        .await;
-    assert_eq!(post.status(), StatusCode::OK);
-    let body: Value = serde_json::from_slice(post.body()).expect("json body");
+        .header(CONTENT_LENGTH, body_bytes.len())
+        .body(axum::body::Body::from(body_bytes))
+        .expect("request");
+    let (status, _, resp_body) = send_test_request(&routes, req).await;
+    assert_eq!(status, StatusCode::OK);
+    let body: Value = serde_json::from_slice(&resp_body).expect("json body");
     assert_eq!(
         body.get("result").and_then(Value::as_str),
         Some("classified")
     );
 
-    let get = warp::test::request()
+    let req = axum::http::Request::builder()
         .method("GET")
-        .path("/?jsonrpc=2.0&id=1&method=secret&params=%5B%5D")
+        .uri("/?jsonrpc=2.0&id=1&method=secret&params=%5B%5D")
         .header("authorization", &header)
-        .reply(&routes)
-        .await;
-    assert_eq!(get.status(), StatusCode::OK);
+        .body(axum::body::Body::empty())
+        .expect("request");
+    let (status, _, _) = send_test_request(&routes, req).await;
+    assert_eq!(status, StatusCode::OK);
     assert_eq!(protected_calls.load(Ordering::SeqCst), 2);
 
     // Credentials are configured, so a missing header is challenged.
-    let missing = warp::test::request()
+    let req = axum::http::Request::builder()
         .method("POST")
-        .path("/")
-        .body(r#"{"jsonrpc": "2.0", "method": "secret", "params": [], "id": 1}"#)
-        .reply(&routes)
-        .await;
-    assert_eq!(missing.status(), StatusCode::UNAUTHORIZED);
-    assert!(missing.headers().get(WWW_AUTHENTICATE).is_some());
+        .uri("/")
+        .header(CONTENT_LENGTH, body_bytes.len())
+        .body(axum::body::Body::from(body_bytes))
+        .expect("request");
+    let (status, headers, _) = send_test_request(&routes, req).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(headers.get(WWW_AUTHENTICATE).is_some());
     assert_eq!(protected_calls.load(Ordering::SeqCst), 2);
 }
 
@@ -237,37 +245,42 @@ async fn empty_password_authenticates_public_methods_but_not_protected_ones() {
 
     // Global authentication is unchanged: the empty password is accepted for
     // public methods and a missing header is challenged.
-    let public = warp::test::request()
+    let ping_body = r#"{"jsonrpc": "2.0", "method": "ping", "params": [], "id": 1}"#;
+    let req = axum::http::Request::builder()
         .method("POST")
-        .path("/")
+        .uri("/")
         .header("authorization", &header)
-        .body(r#"{"jsonrpc": "2.0", "method": "ping", "params": [], "id": 1}"#)
-        .reply(&routes)
-        .await;
-    assert_eq!(public.status(), StatusCode::OK);
+        .header(CONTENT_LENGTH, ping_body.len())
+        .body(axum::body::Body::from(ping_body))
+        .expect("request");
+    let (status, _, _) = send_test_request(&routes, req).await;
+    assert_eq!(status, StatusCode::OK);
     assert_eq!(public_calls.load(Ordering::SeqCst), 1);
 
-    let missing = warp::test::request()
+    let req = axum::http::Request::builder()
         .method("POST")
-        .path("/")
-        .body(r#"{"jsonrpc": "2.0", "method": "ping", "params": [], "id": 1}"#)
-        .reply(&routes)
-        .await;
-    assert_eq!(missing.status(), StatusCode::UNAUTHORIZED);
-    assert!(missing.headers().get(WWW_AUTHENTICATE).is_some());
+        .uri("/")
+        .header(CONTENT_LENGTH, ping_body.len())
+        .body(axum::body::Body::from(ping_body))
+        .expect("request");
+    let (status, headers, _) = send_test_request(&routes, req).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(headers.get(WWW_AUTHENTICATE).is_some());
 
     // An empty password is not a secret, so it cannot unlock protected
     // methods; the client already authenticated, so no challenge is sent.
-    let protected = warp::test::request()
+    let secret_body = r#"{"jsonrpc": "2.0", "method": "secret", "params": [], "id": 1}"#;
+    let req = axum::http::Request::builder()
         .method("POST")
-        .path("/")
+        .uri("/")
         .header("authorization", &header)
-        .body(r#"{"jsonrpc": "2.0", "method": "secret", "params": [], "id": 1}"#)
-        .reply(&routes)
-        .await;
-    assert_eq!(protected.status(), StatusCode::UNAUTHORIZED);
-    assert!(protected.headers().get(WWW_AUTHENTICATE).is_none());
-    let body: Value = serde_json::from_slice(protected.body()).expect("json body");
+        .header(CONTENT_LENGTH, secret_body.len())
+        .body(axum::body::Body::from(secret_body))
+        .expect("request");
+    let (status, headers, resp_body) = send_test_request(&routes, req).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(headers.get(WWW_AUTHENTICATE).is_none());
+    let body: Value = serde_json::from_slice(&resp_body).expect("json body");
     assert_eq!(error_code(&body), Some(ACCESS_DENIED));
 
     assert_eq!(public_calls.load(Ordering::SeqCst), 1);

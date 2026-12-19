@@ -2,7 +2,7 @@
 
 mod contract_verify;
 pub(crate) mod helpers;
-mod invocation;
+pub(crate) mod invocation;
 mod iterators;
 mod unclaimed_gas;
 
@@ -33,6 +33,8 @@ impl RpcServerSmartContract {
             "traverseiterator" => iterators::traverse_iterator,
             "terminatesession" => iterators::terminate_session,
             "getunclaimedgas" => unclaimed_gas::get_unclaimed_gas,
+            "experimental_debugtracescript" => invocation::debug_trace_script,
+            "experimental_agentsimulatetransaction" => invocation::agent_simulate_transaction,
         ]
     }
 }

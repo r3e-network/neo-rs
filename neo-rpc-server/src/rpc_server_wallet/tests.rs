@@ -9,7 +9,8 @@ use crate::test_support::{
     test_system,
 };
 use neo_cryptography::{Base64, ECPoint, Secp256r1Crypto};
-use neo_native_contracts::native::LedgerContract;
+use neo_execution::helper::Helper as ContractHelper;
+use neo_execution::native::LedgerContract;
 use neo_primitives::UInt256;
 use neo_primitives::VerifyResult;
 use neo_protocol::ProtocolSettings;
@@ -18,7 +19,6 @@ use neo_protocol::payloads::conflicts::Conflicts;
 use neo_protocol::payloads::transaction::Transaction;
 use neo_protocol::payloads::transaction_attribute::TransactionAttribute;
 use neo_protocol::witness::Witness;
-use neo_smart_contract::helper::Helper as ContractHelper;
 use neo_storage::{StorageItem, StorageKey};
 use neo_wallets::SignatureAddOutcome;
 use neo_wallets::signing::{

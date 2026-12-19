@@ -10,25 +10,25 @@ use super::{
     HEADER_TASK_HASH, SessionEntry, TaskManager, request_mempool_once,
 };
 use crate::p2p::{
+    PeerId, PeerRef,
     payloads::{
         InventoryType,
         inv_payload::{InvPayload, MAX_HASHES_COUNT},
     },
     sessions::TaskSession,
 };
-use neo_actors::ActorRef;
 use neo_primitives::UInt256;
 use std::sync::Arc;
 use tracing::{trace, warn};
 
 impl TaskManager {
     /// Schedules inventory-data requests for `hashes` on the session and sends
-    /// the grouped fetch to `actor_ref` when anything was scheduled. Returns
+    /// the grouped fetch to `peer` when anything was scheduled. Returns
     /// `true` when at least one hash was newly scheduled.
     pub(super) fn schedule_inv_requests(
         &mut self,
         entry: &mut SessionEntry,
-        actor_ref: &ActorRef,
+        peer: &PeerRef,
         hashes: &[UInt256],
         inventory_type: InventoryType,
         failure_message: &'static str,
@@ -49,21 +49,21 @@ impl TaskManager {
 
         let scheduled_any = !scheduled.is_empty();
         if scheduled_any {
-            send_get_data_groups(actor_ref, inventory_type, scheduled, failure_message);
+            send_get_data_groups(peer, inventory_type, scheduled, failure_message);
         }
         scheduled_any
     }
 
-    pub(super) fn request_tasks_for_path(&mut self, path: &str) {
-        self.with_session_mut(path, |entry, this| {
+    pub(super) fn request_tasks_for_peer(&mut self, peer_id: PeerId) {
+        self.with_session_mut(peer_id, |entry, this| {
             this.request_tasks_entry(entry);
         });
     }
 
     pub(super) fn request_tasks_all(&mut self) {
-        let session_paths: Vec<String> = self.sessions.keys().cloned().collect();
-        for path in session_paths {
-            self.with_session_mut(&path, |entry, this| {
+        let peer_ids: Vec<PeerId> = self.sessions.keys().copied().collect();
+        for peer_id in peer_ids {
+            self.with_session_mut(peer_id, |entry, this| {
                 this.request_tasks_entry(entry);
             });
         }
@@ -79,7 +79,7 @@ impl TaskManager {
         };
         let system = Arc::clone(context);
 
-        let actor = entry.actor.clone();
+        let peer = entry.peer.clone();
         let session = &mut entry.session;
 
         let current_height = system
@@ -88,7 +88,7 @@ impl TaskManager {
 
         trace!(
             target: "neo::task_manager",
-            actor = %actor.path(),
+            peer = %peer.id(),
             current_height = current_height,
             peer_height = session.last_block_index,
             available_tasks = session.available_tasks.len(),
@@ -137,7 +137,7 @@ impl TaskManager {
 
             if !scheduled.is_empty() {
                 send_get_data_groups(
-                    &actor,
+                    &peer,
                     InventoryType::Block,
                     scheduled,
                     "failed to request available tasks from peer",
@@ -164,10 +164,10 @@ impl TaskManager {
         {
             session.register_inv_task(HEADER_TASK_HASH);
             session.record_header_request(header_request.start_index);
-            if let Err(error) = send_get_headers(&actor, header_request.start_index) {
+            if let Err(error) = send_get_headers(&peer, header_request.start_index) {
                 warn!(
                     target: "neo",
-                    actor = %actor.path(),
+                    peer = %peer.id(),
                     %error,
                     "failed to request headers from peer"
                 );
@@ -184,7 +184,7 @@ impl TaskManager {
         if session.is_unresponsive()
             || session.queued_request_count() >= BLOCK_INDEX_MAX_QUEUED_REQUESTS
         {
-            request_mempool_once(&actor, session);
+            request_mempool_once(&peer, session);
             return;
         }
 
@@ -205,11 +205,14 @@ impl TaskManager {
         // the span, and a peer busy with later blocks must be able to fill a
         // frontier hole.
         let span_end = next_height.saturating_add(BLOCK_INDEX_URGENT_SPAN);
+        let pressure = self.memory_pressure.current_level();
+        let effective_peer_pipeline =
+            pressure.scale_capacity(BLOCK_INDEX_PEER_PIPELINE, BLOCK_INDEX_MIN_PIPELINE);
         let pipeline_remaining = session
             .pipeline_capacity(
                 BLOCK_INDEX_PIPELINE_SECONDS,
                 BLOCK_INDEX_MIN_PIPELINE,
-                BLOCK_INDEX_PEER_PIPELINE,
+                effective_peer_pipeline,
             )
             .saturating_sub(session.index_tasks.len() as u32);
         if current_height < session.last_block_index && buffer_can_take_next {
@@ -218,7 +221,8 @@ impl TaskManager {
             // Anything deeper would be shorter than the minimum anyway, and
             // this keeps the cost of the per-persistence request round
             // independent of the window size.
-            let pipeline_full = pipeline_remaining < BLOCK_INDEX_MIN_REQUEST_RUN;
+            let pipeline_full = pipeline_remaining < BLOCK_INDEX_MIN_REQUEST_RUN
+                || !pressure.allows_speculative_prefetch();
             let scan_height = if pipeline_full {
                 span_end.saturating_sub(1)
             } else {
@@ -233,7 +237,7 @@ impl TaskManager {
             if nothing_in_flight {
                 tracing::debug!(
                     target: "neo::task_manager",
-                    actor = %actor.path(),
+                    peer = %peer.id(),
                     start_height = runs
                         .first()
                         .map_or(next_height, |run| run.start_height),
@@ -308,7 +312,7 @@ impl TaskManager {
                     continue;
                 }
 
-                match send_get_blocks_by_index(&actor, request.start_height, granted as i16) {
+                match send_get_blocks_by_index(&peer, request.start_height, granted as i16) {
                     Ok(()) => {
                         sent_requests += 1;
                         granted_heights
@@ -318,7 +322,7 @@ impl TaskManager {
                         session.note_index_request(request.start_height, granted);
                         tracing::debug!(
                             target: "neo::task_manager",
-                            actor = %actor.path(),
+                            peer = %peer.id(),
                             start_height = request.start_height,
                             count = granted,
                             peer_height = session.last_block_index,
@@ -330,7 +334,7 @@ impl TaskManager {
                     Err(error) => {
                         warn!(
                             target: "neo",
-                            actor = %actor.path(),
+                            peer = %peer.id(),
                             %error,
                             "failed to request blocks by index from peer"
                         );
@@ -352,27 +356,27 @@ impl TaskManager {
             }
         }
 
-        request_mempool_once(&actor, session);
+        request_mempool_once(&peer, session);
     }
 
-    pub(super) fn with_session_mut<F>(&mut self, path: &str, mut f: F)
+    pub(super) fn with_session_mut<F>(&mut self, peer_id: PeerId, mut f: F)
     where
         F: FnMut(&mut SessionEntry, &mut TaskManager),
     {
-        if let Some(mut entry) = self.sessions.remove(path) {
+        if let Some(mut entry) = self.sessions.remove(&peer_id) {
             f(&mut entry, self);
-            self.sessions.insert(path.to_string(), entry);
+            self.sessions.insert(peer_id, entry);
         }
     }
 
-    pub(super) fn on_headers(&mut self, actor: &ActorRef) {
-        let path = actor.path().to_string();
-        if !self.sessions.contains_key(&path) {
-            trace!(target: "neo", actor = %path, "ignoring headers from unknown session");
+    pub(super) fn on_headers(&mut self, peer: &PeerRef) {
+        let peer_id = peer.id();
+        if !self.sessions.contains_key(&peer_id) {
+            trace!(target: "neo", peer = %peer_id, "ignoring headers from unknown session");
             return;
         }
 
-        self.with_session_mut(&path, |entry, this| {
+        self.with_session_mut(peer_id, |entry, this| {
             if entry.session.complete_inv_task(&HEADER_TASK_HASH) {
                 this.decrement_inv_task(&HEADER_TASK_HASH);
             }
@@ -380,14 +384,14 @@ impl TaskManager {
         });
     }
 
-    pub(super) fn on_new_tasks(&mut self, actor: &ActorRef, payload: InvPayload) {
-        let path = actor.path().to_string();
+    pub(super) fn on_new_tasks(&mut self, peer: &PeerRef, payload: InvPayload) {
+        let peer_id = peer.id();
         if payload.is_empty() {
             return;
         }
 
-        if !self.sessions.contains_key(&path) {
-            trace!(target: "neo", actor = %path, "ignoring NewTasks from unknown session");
+        if !self.sessions.contains_key(&peer_id) {
+            trace!(target: "neo", peer = %peer_id, "ignoring NewTasks from unknown session");
             return;
         }
 
@@ -404,8 +408,8 @@ impl TaskManager {
 
         let inventory_type = payload.inventory_type;
         let hashes = payload.hashes.clone();
-        let actor_ref = actor.clone();
-        self.with_session_mut(&path, move |entry, this| {
+        let peer_ref = peer.clone();
+        self.with_session_mut(peer_id, move |entry, this| {
             if current_height < header_height
                 && (inventory_type == InventoryType::Transaction
                     || (inventory_type == InventoryType::Block
@@ -449,7 +453,7 @@ impl TaskManager {
 
             if !this.schedule_inv_requests(
                 entry,
-                &actor_ref,
+                &peer_ref,
                 &pending,
                 inventory_type,
                 "failed to request inventory data from peer",
@@ -458,6 +462,6 @@ impl TaskManager {
             }
         });
 
-        self.request_tasks_for_path(&path);
+        self.request_tasks_for_peer(peer_id);
     }
 }

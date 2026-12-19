@@ -1,13 +1,13 @@
 //! Integration tests verifying NEP-17 token tracker parity with Neo C# history indexing.
 
-use neo_ledger::ApplicationExecuted;
-use neo_native_contracts::native::{GasToken, NativeContract, NeoToken};
+use neo_execution::ledger::ApplicationExecuted;
+use neo_execution::native::{GasToken, NativeContract, NeoToken};
 use neo_primitives::TriggerType;
 use neo_primitives::{UInt160, UInt256, WitnessScope};
 use neo_protocol::ProtocolSettings;
-use neo_protocol::execution::{Block, BlockHeader};
 use neo_protocol::payloads::signer::Signer;
 use neo_protocol::payloads::transaction::Transaction;
+use neo_protocol::payloads::{Block, Header};
 use neo_protocol::witness::Witness;
 use neo_rpc_server::tokens_tracker::{
     Nep17Tracker, Nep17TransferKey, TokenTransfer, TokenTransferKeyView, Tracker, find_prefix,
@@ -41,8 +41,8 @@ async fn nep17_tracker_matches_csharp_history_indexing() {
     let tx_hash = tx.hash();
     let tx_container: Arc<dyn neo_primitives::Verifiable> = Arc::new(tx.clone());
 
-    let block = Block::new(
-        BlockHeader::new(
+    let block = Block::from_parts(
+        Header::from_parts(
             0,
             UInt256::zero(),
             UInt256::zero(),
@@ -51,7 +51,8 @@ async fn nep17_tracker_matches_csharp_history_indexing() {
             38_781,
             0,
             UInt160::zero(),
-            vec![Witness::empty()],
+            Witness::empty(),
+            None,
         ),
         vec![tx.clone()],
     );
@@ -132,14 +133,14 @@ async fn nep17_tracker_matches_csharp_history_indexing() {
     assert_eq!(received.len(), 1);
 
     let (sent_key, sent_value) = &sent[0];
-    assert_eq!(sent_key.timestamp_ms(), block.header.timestamp);
+    assert_eq!(sent_key.timestamp_ms(), block.header.timestamp());
     assert_eq!(sent_key.block_xfer_notification_index(), 0);
     assert_eq!(sent_value.tx_hash, tx_hash);
     assert_eq!(sent_value.amount, BigInt::from(33i64));
     assert_eq!(sent_value.user_script_hash, recipient);
 
     let (recv_key, recv_value) = &received[0];
-    assert_eq!(recv_key.timestamp_ms(), block.header.timestamp);
+    assert_eq!(recv_key.timestamp_ms(), block.header.timestamp());
     assert_eq!(recv_key.block_xfer_notification_index(), 1);
     assert_eq!(recv_value.tx_hash, tx_hash);
     assert_eq!(recv_value.amount, BigInt::from(660i64));

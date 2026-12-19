@@ -1,5 +1,6 @@
 //! Blockchain RPC endpoints (`RpcServer.Blockchain.cs`).
 
+use crate::client::models::RpcContractState;
 use crate::model::block_hash_or_index::BlockHashOrIndex as RpcBlockHashOrIndex;
 use crate::model::contract_name_or_hash_or_id::ContractNameOrHashOrId;
 use crate::model::parse_identifier;
@@ -10,17 +11,16 @@ use crate::rpc_helpers::{
     serialize_to_base64,
 };
 use crate::rpc_server::{RpcHandler, RpcServer};
-use neo_codec::Serializable;
 use neo_cryptography::Base64;
 use neo_cryptography::Hex;
-use neo_native_contracts::native::{
+use neo_execution::contract_state::ContractState;
+use neo_execution::native::{
     contract_management::ContractManagement,
     ledger_contract::{HashOrIndex, LedgerContract},
 };
+use neo_primitives::codec::Serializable;
 use neo_primitives::{UInt160, UInt256};
 use neo_protocol::payloads::{block::Block, header::Header};
-use neo_rpc_client::models::RpcContractState;
-use neo_smart_contract::contract_state::ContractState;
 use neo_storage::StorageKey;
 use neo_storage::persistence::{ReadOnlyStore, SeekDirection, StoreCache};
 use neo_wallets::helper::Helper as WalletHelper;
@@ -269,7 +269,7 @@ impl RpcServerBlockchain {
                     .get_block(&store, HashOrIndex::Index(block_index))
                     .map_err(internal_error)?
                 {
-                    obj.insert("blocktime".to_string(), json!(block.header.timestamp));
+                    obj.insert("blocktime".to_string(), json!(block.header.timestamp()));
                 }
             }
         }
@@ -362,7 +362,7 @@ impl RpcServerBlockchain {
         let system = server.system();
         let store = system.store_cache();
 
-        let registry = neo_native_contracts::native::composition::standard_registry();
+        let registry = neo_execution::native::composition::standard_registry();
         let mut contract_states = Vec::new();
 
         for contract in registry.contracts() {
@@ -389,7 +389,7 @@ impl RpcServerBlockchain {
         let settings = system.settings();
         let store = system.store_cache();
         let snapshot = store.data_cache().clone();
-        let neo = neo_native_contracts::native::neo_token::NeoToken::new();
+        let neo = neo_execution::native::neo_token::NeoToken::new();
         let validators = neo
             .get_next_block_validators_snapshot(
                 &snapshot,
@@ -418,7 +418,7 @@ impl RpcServerBlockchain {
         let settings = system.settings();
         let store = system.store_cache();
         let snapshot = store.data_cache().clone();
-        let neo = neo_native_contracts::native::neo_token::NeoToken::new();
+        let neo = neo_execution::native::neo_token::NeoToken::new();
         let candidates = neo.get_candidates_snapshot(&snapshot).map_err(|_| {
             RpcException::from(RpcError::internal_server_error().with_data("Can't get candidates."))
         })?;
@@ -461,7 +461,7 @@ impl RpcServerBlockchain {
     fn get_committee(server: &RpcServer, _params: &[Value]) -> Result<Value, RpcException> {
         let store = server.system().store_cache();
         let snapshot = store.data_cache();
-        let neo = neo_native_contracts::native::neo_token::NeoToken::new();
+        let neo = neo_execution::native::neo_token::NeoToken::new();
         let mut committee = neo.committee_from_snapshot(snapshot).ok_or_else(|| {
             RpcException::from(
                 RpcError::internal_server_error().with_data("committee not available"),
@@ -522,9 +522,7 @@ impl RpcServerBlockchain {
             .get_block(store, selector)
             .map_err(internal_error)?
             .ok_or_else(|| RpcException::from(RpcError::unknown_block()))?;
-        Ok(neo_protocol::execution::conversions::convert_ledger_block(
-            ledger_block,
-        ))
+        Ok(ledger_block)
     }
 
     fn block_to_json(
@@ -643,7 +641,7 @@ impl RpcServerBlockchain {
     }
 
     fn contract_name_to_hash(name: &str) -> Result<UInt160, RpcException> {
-        let registry = neo_native_contracts::native::composition::standard_registry();
+        let registry = neo_execution::native::composition::standard_registry();
         if let Some(contract) = registry.get_by_name(name) {
             return Ok(contract.hash());
         }
@@ -671,8 +669,7 @@ fn contract_state_to_json(contract: &ContractState) -> Value {
     };
 
     match rpc_contract.to_json() {
-        Ok(jobj) => serde_json::from_str(&jobj.to_string())
-            .unwrap_or_else(|err| json!({ "error": err.to_string() })),
+        Ok(obj) => Value::Object(obj),
         Err(err) => json!({ "error": err }),
     }
 }

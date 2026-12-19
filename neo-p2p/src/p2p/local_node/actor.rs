@@ -10,24 +10,26 @@ use tokio::time::timeout;
 
 mod network;
 
-/// Actor responsible for orchestrating peer management, mirroring C# `LocalNode` behaviour.
+/// Task responsible for orchestrating peer management, mirroring C# `LocalNode` behaviour.
 #[derive(Debug)]
 pub struct LocalNodeActor {
     pub(super) state: Arc<LocalNode>,
     pub(super) peer: PeerState,
     pub(super) listener_cancellation: Option<CancellationToken>,
-    /// Tracked background tasks (connection attempts, reputation updates).
+    /// Tracked background tasks (connection attempts, remote sessions, reputation updates).
     pub(super) spawned_tasks: TaskTracker,
-    /// Cancellation signal for tracked tasks during actor shutdown.
+    /// Cancellation signal for tracked tasks during shutdown.
     pub(super) task_cancellation: CancellationToken,
     /// Connect requests received before Configure; replayed once Configure arrives.
     pub(super) deferred_connects: Vec<(SocketAddr, bool)>,
     /// Last time expired/idle reputation entries were pruned.
     pub(super) last_reputation_cleanup: std::time::Instant,
+    /// Set when a fatal listener bind error requests loop exit.
+    pub(super) stop_requested: bool,
 }
 
 impl LocalNodeActor {
-    /// Creates a new actor wrapping the provided shared state.
+    /// Creates a new local node controller wrapping the provided shared state.
     pub fn new(state: Arc<LocalNode>) -> Self {
         let peer = PeerState::new(state.port());
         Self {
@@ -38,29 +40,30 @@ impl LocalNodeActor {
             task_cancellation: CancellationToken::new(),
             deferred_connects: Vec::new(),
             last_reputation_cleanup: std::time::Instant::now(),
+            stop_requested: false,
         }
     }
 
     pub(super) async fn handle_peer_command(
         &mut self,
         command: PeerCommand,
-        ctx: &mut ActorContext,
-    ) -> ActorResult {
+        self_handle: &LocalNodeHandle,
+    ) -> ChannelResult<()> {
         match command {
             PeerCommand::Configure { config } => {
-                self.peer.configure(config, ctx);
+                self.peer.configure(config);
                 #[cfg(feature = "upnp")]
-                self.start_upnp(ctx);
+                self.start_upnp(self_handle);
                 self.state.apply_channels_config(self.peer.config());
-                self.start_listener(ctx);
+                self.start_listener(self_handle);
                 // Process any connect requests that arrived before Configure.
                 let deferred = std::mem::take(&mut self.deferred_connects);
                 for (endpoint, is_trusted) in deferred {
                     if !self.state.is_ip_banned(&endpoint.ip()) {
-                        self.begin_tracked_connect(ctx, endpoint, is_trusted);
+                        self.begin_tracked_connect(self_handle, endpoint, is_trusted);
                     }
                 }
-                self.handle_peer_timer(ctx).await
+                self.handle_peer_timer(self_handle).await
             }
             PeerCommand::AddPeers { endpoints } => {
                 self.peer.add_unconnected_peers(endpoints);
@@ -82,11 +85,11 @@ impl LocalNodeActor {
                     );
                     return Ok(());
                 }
-                self.begin_tracked_connect(ctx, endpoint, is_trusted);
+                self.begin_tracked_connect(self_handle, endpoint, is_trusted);
                 Ok(())
             }
             PeerCommand::ConnectionEstablished {
-                actor,
+                peer,
                 snapshot,
                 is_trusted,
                 inbound,
@@ -120,7 +123,7 @@ impl LocalNodeActor {
                 // double-count this connection, and the slot is re-taken by the
                 // peer registry if registration succeeds.
                 if inbound {
-                    self.state.release_inbound_slot(&actor.path().to_string());
+                    self.state.release_inbound_slot(&peer.label());
                 }
 
                 let allowed = self
@@ -129,7 +132,7 @@ impl LocalNodeActor {
                 if allowed {
                     let registered =
                         self.peer
-                            .register_connection(actor.clone(), &snapshot, is_trusted, ctx);
+                            .register_connection(peer.clone(), &snapshot, is_trusted);
                     if !registered {
                         debug!(
                             target: "neo",
@@ -142,11 +145,8 @@ impl LocalNodeActor {
                         let _ = reply.send(false);
                         return Ok(());
                     }
-                    self.state.register_remote_node(
-                        actor.clone(),
-                        snapshot.clone(),
-                        version.clone(),
-                    );
+                    self.state
+                        .register_remote_node(peer, snapshot.clone(), version.clone());
                     self.state.add_peer(
                         snapshot.remote_address,
                         Some(snapshot.listen_tcp_port),
@@ -177,7 +177,7 @@ impl LocalNodeActor {
                 self.release_pending(endpoint, false);
                 Ok(())
             }
-            PeerCommand::ConnectionTerminated { actor } => self.handle_terminated(actor, ctx).await,
+            PeerCommand::ConnectionTerminated { peer_id } => self.handle_terminated(peer_id).await,
             PeerCommand::QueryConnectingPeers { reply } => {
                 let _ = reply.send(self.peer.connecting_endpoints());
                 Ok(())
@@ -188,8 +188,8 @@ impl LocalNodeActor {
     pub(super) async fn handle_local_command(
         &mut self,
         command: LocalNodeCommand,
-        ctx: &mut ActorContext,
-    ) -> ActorResult {
+        self_handle: &LocalNodeHandle,
+    ) -> ChannelResult<()> {
         match command {
             LocalNodeCommand::AddPeer {
                 remote_address,
@@ -232,7 +232,7 @@ impl LocalNodeActor {
                 let ip = LocalNode::normalize_ip_addr(ip);
                 for entry in self.state.remote_entries() {
                     if LocalNode::normalize_ip_addr(entry.snapshot.remote_address.ip()) == ip {
-                        let _ = entry.actor.tell(RemoteNodeCommand::Disconnect {
+                        let _ = entry.peer.try_send(RemoteNodeCommand::Disconnect {
                             reason: "banned".to_string(),
                             fault: None,
                         });
@@ -284,8 +284,9 @@ impl LocalNodeActor {
                         self.state.record_direct_bytes(bytes);
                     }
                     for entry in self.state.remote_entries() {
-                        if let Err(error) =
-                            entry.actor.tell(RemoteNodeCommand::Send(message.clone()))
+                        if let Err(error) = entry
+                            .peer
+                            .try_send(RemoteNodeCommand::Send(message.clone()))
                         {
                             warn!(
                                 target: "neo",
@@ -336,7 +337,7 @@ impl LocalNodeActor {
                     return Ok(());
                 }
 
-                self.spawn_remote(ctx, stream, remote, local, false, true)
+                self.spawn_remote(self_handle, stream, remote, local, false, true)
                     .await?;
             }
             LocalNodeCommand::OutboundTcpConnected {
@@ -346,7 +347,7 @@ impl LocalNodeActor {
                 is_trusted,
             } => {
                 if let Err(error) = self
-                    .spawn_remote(ctx, stream, endpoint, local, is_trusted, false)
+                    .spawn_remote(self_handle, stream, endpoint, local, is_trusted, false)
                     .await
                 {
                     warn!(
@@ -398,7 +399,10 @@ impl LocalNodeActor {
         Ok(())
     }
 
-    pub(super) async fn handle_peer_timer(&mut self, ctx: &mut ActorContext) -> ActorResult {
+    pub(super) async fn handle_peer_timer(
+        &mut self,
+        self_handle: &LocalNodeHandle,
+    ) -> ChannelResult<()> {
         const REPUTATION_CLEANUP_INTERVAL: Duration = Duration::from_secs(60);
 
         // Expired terms are dead weight; dropping them here bounds the list.
@@ -425,7 +429,7 @@ impl LocalNodeActor {
 
         // Only request more peers when the unconnected pool is empty.
         if self.peer.unconnected_count() == 0 {
-            self.need_more_peers(ctx, MAX_COUNT_FROM_SEED_LIST).await?;
+            self.need_more_peers(MAX_COUNT_FROM_SEED_LIST).await?;
         }
 
         let targets = self.peer.take_connect_targets(deficit);
@@ -439,35 +443,27 @@ impl LocalNodeActor {
                 continue;
             }
             // Rejected connect attempts are dropped, not requeued.
-            self.begin_tracked_connect(ctx, endpoint, false);
+            self.begin_tracked_connect(self_handle, endpoint, false);
         }
 
         Ok(())
     }
 
-    pub(super) async fn handle_terminated(
-        &mut self,
-        actor: ActorRef,
-        ctx: &mut ActorContext,
-    ) -> ActorResult {
-        if let Err(error) = ctx.unwatch(&actor) {
-            trace!(target: "neo", error = %error, "failed to unwatch remote node");
-        }
-
+    pub(super) async fn handle_terminated(&mut self, peer_id: PeerId) -> ChannelResult<()> {
         // SECURITY: Free the slot reserved when an inbound connection was
         // accepted. Registered peers already released theirs at registration
         // time, so this fires for connections that never completed the
         // handshake (timeout, disconnect, protocol error).
-        let path_key = actor.path().to_string();
-        if self.state.release_inbound_slot(&path_key) {
+        let slot_key = peer_id.to_string();
+        if self.state.release_inbound_slot(&slot_key) {
             debug!(
                 target: "neo",
-                actor = %path_key,
+                peer = %slot_key,
                 "released pre-Version inbound connection slot"
             );
         }
 
-        if let Some((_, remote_endpoint)) = self.peer.unregister_connection(&actor) {
+        if let Some((_, remote_endpoint)) = self.peer.unregister_connection(peer_id) {
             let was_pending = self.state.is_pending(&remote_endpoint);
             self.state.remove_peer(&remote_endpoint);
             self.state.clear_pending(&remote_endpoint);
@@ -476,7 +472,7 @@ impl LocalNodeActor {
             }
         }
 
-        self.state.unregister_remote_node(&actor);
+        self.state.unregister_remote_node(peer_id);
         Ok(())
     }
 
@@ -484,7 +480,7 @@ impl LocalNodeActor {
     /// begin-connect/track/queue triplet shared by every connect entry point.
     fn begin_tracked_connect(
         &mut self,
-        ctx: &ActorContext,
+        self_handle: &LocalNodeHandle,
         endpoint: SocketAddr,
         is_trusted: bool,
     ) {
@@ -492,7 +488,7 @@ impl LocalNodeActor {
             return;
         }
         self.state.track_pending(endpoint);
-        self.queue_outbound_connect(ctx, endpoint, is_trusted);
+        self.queue_outbound_connect(self_handle, endpoint, is_trusted);
     }
 
     /// Releases pending bookkeeping for `endpoint`, optionally requeueing it
@@ -507,11 +503,11 @@ impl LocalNodeActor {
 
     fn queue_outbound_connect(
         &mut self,
-        ctx: &ActorContext,
+        self_handle: &LocalNodeHandle,
         endpoint: SocketAddr,
         is_trusted: bool,
     ) {
-        let actor = ctx.self_ref();
+        let local_handle = self_handle.clone();
         self.spawn_background(async move {
             match timeout(TCP_CONNECTION_TIMEOUT, TcpStream::connect(endpoint)).await {
                 Ok(Ok(stream)) => {
@@ -523,7 +519,7 @@ impl LocalNodeActor {
                         .local_addr()
                         .unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], 0)));
 
-                    if let Err(err) = actor.tell(LocalNodeCommand::OutboundTcpConnected {
+                    if let Err(err) = local_handle.tell(LocalNodeCommand::OutboundTcpConnected {
                         stream,
                         endpoint,
                         local,
@@ -539,7 +535,7 @@ impl LocalNodeActor {
                 }
                 Ok(Err(error)) => {
                     let permission_denied = error.kind() == ErrorKind::PermissionDenied;
-                    if let Err(err) = actor.tell(LocalNodeCommand::OutboundTcpFailed {
+                    if let Err(err) = local_handle.tell(LocalNodeCommand::OutboundTcpFailed {
                         endpoint,
                         is_trusted,
                         error: error.to_string(),
@@ -555,7 +551,7 @@ impl LocalNodeActor {
                     }
                 }
                 Err(_) => {
-                    if let Err(err) = actor.tell(LocalNodeCommand::OutboundTcpFailed {
+                    if let Err(err) = local_handle.tell(LocalNodeCommand::OutboundTcpFailed {
                         endpoint,
                         is_trusted,
                         error: format!(
@@ -677,7 +673,7 @@ impl LocalNodeActor {
                 }
             };
 
-            if let Err(error) = entry.actor.tell(command) {
+            if let Err(error) = entry.peer.try_send(command) {
                 warn!(
                     target: "neo",
                     remote = %entry.snapshot.remote_address,

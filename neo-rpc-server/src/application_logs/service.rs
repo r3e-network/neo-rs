@@ -1,11 +1,11 @@
 //! ApplicationLogs service for capturing execution logs and serving RPC queries.
 
-use neo_ledger::ApplicationExecuted;
+use crate::client::serialization::stack_item_json::stack_item_rpc_json;
+use neo_execution::ledger::ApplicationExecuted;
 use neo_primitives::TriggerType;
 use neo_primitives::UInt256;
 use neo_primitives::panic_message;
-use neo_protocol::execution::Block as ExecutionBlock;
-use neo_rpc_client::serialization::stack_item_json::stack_item_rpc_json;
+use neo_protocol::payloads::Block as ExecutionBlock;
 use neo_storage::persistence::{
     PersistenceDataCache, Store, StoreSnapshot, commit_snapshot, with_exclusive_snapshot,
 };
@@ -343,7 +343,7 @@ impl ApplicationLogsService {
     /// Forces the committed logs to durable storage and advances the watermark
     /// they cover.
     ///
-    /// Import uses a RocksDB profile with the write-ahead log disabled, so a
+    /// Import may run under a relaxed durability profile (`CatchUp`), so a
     /// checkpoint must flush this store or a restart drops the logs. The flush is
     /// fallible for exactly that reason: [`Store::flush`] logs a backend error and
     /// returns, which cannot back a success report, so this method surfaces the

@@ -34,10 +34,11 @@ use crate::p2p::messages::{NetworkMessage, ProtocolMessage};
 use crate::p2p::payloads::inv_payload::InvPayload;
 use crate::p2p::peer_policy::{PeerContribution, PeerFault};
 use crate::p2p::ports::RelayOutcome;
-use crate::p2p::{InventoryType, VerifyResult};
-use neo_actors::{ActorContext, ActorResult, Props, ScheduleHandle};
-use neo_codec::{HashSetCache, IoResult};
+use crate::p2p::{
+    ChannelResult, InventoryType, LocalNodeHandle, PeerRef, TaskManagerHandle, VerifyResult,
+};
 use neo_primitives::UInt256;
+use neo_primitives::codec::{HashSetCache, IoResult};
 use neo_primitives::time_provider::unix_secs;
 use neo_protocol::protocol_settings::ProtocolSettings;
 use std::net::SocketAddr;
@@ -46,24 +47,108 @@ use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use std::time::{Duration, Instant};
-use tokio::sync::{Notify, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tracing::{debug, error, info, trace, warn};
 
 use bloom_filter::BloomFilterState;
 use lifecycle::HandshakeGateDecision;
-pub use message_handlers::{
-    MessageHandlerSubscription, register_message_received_handler,
-    unregister_message_received_handler,
-};
+pub(crate) use message_handlers::{MessageHandlerEntry, MessageHandlerRegistry};
+pub use message_handlers::{MessageHandlerSubscription, unregister_message_received_handler};
 pub use outbound_queue::OutboundBatchStats;
 use outbound_queue::{CommandBitSet, OutboundQueues};
 use pending_known_hashes::PendingKnownHashes;
 
 const READER_TASK_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
-const MAX_INBOUND_QUEUED_BYTES: usize = 64 * 1024 * 1024;
+const MAX_INBOUND_QUEUED_BYTES: usize = 8 * 1024 * 1024;
+const MAX_GLOBAL_INBOUND_QUEUED_BYTES: usize = 256 * 1024 * 1024;
 const PEER_QUERY_BURST: f64 = 256.0;
 const PEER_QUERY_REFILL_PER_SEC: f64 = 64.0;
+
+/// Tracks per-peer and per-`LocalNode` queued inbound bytes and returns any
+/// unread remainder to the global counter when the last handle drops.
+pub(super) struct InboundQueueAccount {
+    peer_bytes: AtomicUsize,
+    peer_notify: Notify,
+    global_bytes: Arc<AtomicUsize>,
+    global_notify: Arc<Notify>,
+}
+
+impl InboundQueueAccount {
+    fn new(global_bytes: Arc<AtomicUsize>, global_notify: Arc<Notify>) -> Self {
+        Self {
+            peer_bytes: AtomicUsize::new(0),
+            peer_notify: Notify::new(),
+            global_bytes,
+            global_notify,
+        }
+    }
+
+    pub(super) fn try_reserve(&self, weight: usize) -> bool {
+        let peer_cur = self.peer_bytes.load(Ordering::Acquire);
+        if peer_cur != 0 && peer_cur.saturating_add(weight) > MAX_INBOUND_QUEUED_BYTES {
+            return false;
+        }
+        loop {
+            let global_cur = self.global_bytes.load(Ordering::Acquire);
+            if global_cur != 0
+                && global_cur.saturating_add(weight) > MAX_GLOBAL_INBOUND_QUEUED_BYTES
+            {
+                return false;
+            }
+            let global_next = global_cur.saturating_add(weight);
+            if self
+                .global_bytes
+                .compare_exchange_weak(global_cur, global_next, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                self.peer_bytes.fetch_add(weight, Ordering::AcqRel);
+                return true;
+            }
+        }
+    }
+
+    pub(super) fn release(&self, weight: usize) {
+        let mut released = 0usize;
+        let _ = self
+            .peer_bytes
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                released = cur.min(weight);
+                Some(cur - released)
+            });
+        if released > 0 {
+            let _ = self
+                .global_bytes
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                    Some(cur.saturating_sub(released))
+                });
+            self.peer_notify.notify_one();
+            self.global_notify.notify_waiters();
+        }
+    }
+
+    pub(super) fn peer_notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.peer_notify.notified()
+    }
+
+    pub(super) fn global_notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.global_notify.notified()
+    }
+}
+
+impl Drop for InboundQueueAccount {
+    fn drop(&mut self) {
+        let remaining = self.peer_bytes.swap(0, Ordering::AcqRel);
+        if remaining > 0 {
+            let _ = self
+                .global_bytes
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                    Some(cur.saturating_sub(remaining))
+                });
+            self.global_notify.notify_waiters();
+        }
+    }
+}
 
 pub(super) fn inbound_message_weight(message: &NetworkMessage) -> usize {
     let wire_len = message.wire_payload().map_or(0, <[u8]>::len);
@@ -94,8 +179,9 @@ pub struct RemoteNode {
     sent_hashes: HashSetCache<UInt256>,
     pending_known_hashes: PendingKnownHashes,
     bloom_filter: BloomFilterState,
-    timer: Option<ScheduleHandle>,
-    handshake_timeout: Option<ScheduleHandle>,
+    timer_armed: bool,
+    handshake_deadline: Option<tokio::time::Instant>,
+    stop_requested: bool,
     last_block_index: u32,
     _last_height_sent: u32,
     message_queues: OutboundQueues,
@@ -103,11 +189,6 @@ pub struct RemoteNode {
     verack_received: bool,
     ack_ready: bool,
     last_sent: Instant,
-    /// One-shot timer that closes the pending batch delay window.
-    batch_timer: Option<ScheduleHandle>,
-    /// Identifies the currently armed batch timer so a stale `FlushBatch`
-    /// message can never cancel or replace a newer batch deadline.
-    batch_generation: u64,
     /// Bounded outbound batching telemetry for this peer.
     batch_stats: OutboundBatchStats,
     /// Indicates if the remote peer advertised FullNode capability.
@@ -120,10 +201,9 @@ pub struct RemoteNode {
     last_received: Instant,
     /// Command of the most recent message read from the peer.
     last_received_command: Option<MessageCommand>,
-    /// Approximate decompressed bytes of inbound messages waiting in this actor's mailbox.
-    inbound_queued_bytes: Arc<AtomicUsize>,
-    /// Notifies the reader task when queued inbound bytes drop below the budget.
-    inbound_budget_notify: Arc<Notify>,
+    /// Approximate decompressed bytes of inbound messages waiting in this actor's mailbox,
+    /// accounted against both the per-peer and per-`LocalNode` caps.
+    inbound_queue: Arc<InboundQueueAccount>,
     /// Per-peer query rate-limiter tokens for expensive read/sync requests.
     query_tokens: f64,
     /// Last refill timestamp for [`Self::query_tokens`].
@@ -180,7 +260,7 @@ impl RemoteNode {
         &mut self,
         inventory_type: InventoryType,
         hash: UInt256,
-    ) -> ActorResult {
+    ) -> ChannelResult<()> {
         if self.should_skip_inventory(&hash) {
             return Ok(());
         }
@@ -190,7 +270,7 @@ impl RemoteNode {
     }
 
     fn dispatch_message_received(&self, message: &NetworkMessage) -> bool {
-        message_handlers::with_handlers(|handlers| {
+        self.local_node.with_message_handlers(|handlers| {
             if handlers.is_empty() {
                 return true;
             }
@@ -231,6 +311,7 @@ impl RemoteNode {
     ) -> Self {
         let cache_capacity = config.max_known_hashes.max(1);
         let (reader, writer) = connection.into_split();
+        let (global_inbound_bytes, global_inbound_notify) = local_node.inbound_budget();
         Self {
             system,
             local_node,
@@ -254,8 +335,9 @@ impl RemoteNode {
             sent_hashes: HashSetCache::new(cache_capacity),
             pending_known_hashes: PendingKnownHashes::new(cache_capacity),
             bloom_filter: BloomFilterState::default(),
-            timer: None,
-            handshake_timeout: None,
+            timer_armed: false,
+            handshake_deadline: None,
+            stop_requested: false,
             last_block_index: 0,
             _last_height_sent: 0,
             message_queues: OutboundQueues::default(),
@@ -263,64 +345,117 @@ impl RemoteNode {
             verack_received: false,
             ack_ready: true,
             last_sent: Instant::now(),
-            batch_timer: None,
-            batch_generation: 0,
             batch_stats: OutboundBatchStats::default(),
             is_full_node: false,
             connected_at: Instant::now(),
             messages_received: 0,
             last_received: Instant::now(),
             last_received_command: None,
-            inbound_queued_bytes: Arc::new(AtomicUsize::new(0)),
-            inbound_budget_notify: Arc::new(Notify::new()),
+            inbound_queue: Arc::new(InboundQueueAccount::new(
+                global_inbound_bytes,
+                global_inbound_notify,
+            )),
             query_tokens: PEER_QUERY_BURST,
             query_last_refill: Instant::now(),
             reprocess_frontier: 0,
         }
     }
 
-    /// Builds actor `Props` spawning a `RemoteNode` for this connection.
-    pub fn props(
-        system: Arc<dyn P2PContext>,
-        local_node: Arc<LocalNode>,
-        connection: Arc<std::sync::Mutex<Option<PeerConnection>>>,
-        endpoint: SocketAddr,
-        local_endpoint: SocketAddr,
-        local_version: VersionPayload,
-        settings: Arc<ProtocolSettings>,
-        config: ChannelsConfig,
-        is_trusted: bool,
-        inbound: bool,
-    ) -> Props {
-        Props::new(move || {
-            let conn = connection
-                .lock()
-                .expect("remote node connection mutex poisoned")
-                .take()
-                .expect("RemoteNode::props factory invoked more than once");
-            Self::new(
-                Arc::clone(&system),
-                Arc::clone(&local_node),
-                conn,
-                endpoint,
-                local_endpoint,
-                local_version.clone(),
-                Arc::clone(&settings),
-                config.clone(),
-                is_trusted,
-                inbound,
-            )
-        })
+    /// Runs the remote-node session loop until disconnect, failure, or shutdown.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run(
+        mut self,
+        self_ref: PeerRef,
+        parent: LocalNodeHandle,
+        task_manager: TaskManagerHandle,
+        mut rx: mpsc::Receiver<RemoteNodeCommand>,
+        mut relay_rx: mpsc::Receiver<RelayOutcome>,
+        shutdown: CancellationToken,
+    ) {
+        let mut teardown_guard = PeerTeardownGuard {
+            active: true,
+            peer_id: self_ref.id(),
+            inbound: self.inbound,
+            local_node: Arc::clone(&self.local_node),
+            parent: parent.clone(),
+            task_manager: task_manager.clone(),
+        };
+
+        let mut timer = tokio::time::interval_at(
+            tokio::time::Instant::now() + timers::TIMER_INTERVAL,
+            timers::TIMER_INTERVAL,
+        );
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        loop {
+            if self.stop_requested {
+                break;
+            }
+            let handshake_deadline = self.handshake_deadline;
+            let batch_deadline = self.next_batch_deadline();
+
+            let result = tokio::select! {
+                biased;
+                () = shutdown.cancelled() => break,
+                outcome = relay_rx.recv() => match outcome {
+                    Some(outcome) => self.on_relay_outcome(&outcome).await,
+                    None => Ok(()),
+                },
+                cmd = rx.recv() => match cmd {
+                    Some(cmd) => self.handle_command(cmd, &self_ref, &parent).await,
+                    None => break,
+                },
+                () = async {
+                    match handshake_deadline {
+                        Some(deadline) => tokio::time::sleep_until(deadline).await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    self.handshake_deadline = None;
+                    if self.handshake_complete {
+                        Ok(())
+                    } else {
+                        let error = NetworkError::timeout("handshake");
+                        self.fail(&parent, error).await
+                    }
+                }
+                () = async {
+                    match batch_deadline {
+                        Some(deadline) => tokio::time::sleep_until(deadline).await,
+                        None => std::future::pending().await,
+                    }
+                } => self.flush_queue().await,
+                _ = timer.tick(), if self.timer_armed => self.on_timer(&parent).await,
+            };
+
+            if let Err(err) = result {
+                warn!(
+                    target: "neo",
+                    endpoint = %self.endpoint,
+                    error = %err,
+                    "remote node loop error; stopping session"
+                );
+                break;
+            }
+        }
+
+        self.teardown().await;
+        teardown_guard.active = false;
+        let peer_id = self_ref.id();
+        let _ = task_manager.peer_terminated(peer_id).await;
+        let _ = parent
+            .send_peer(PeerCommand::ConnectionTerminated { peer_id })
+            .await;
     }
 
-    async fn on_inbound(&mut self, message: NetworkMessage, ctx: &mut ActorContext) -> ActorResult {
+    async fn on_inbound(
+        &mut self,
+        message: NetworkMessage,
+        self_ref: &PeerRef,
+        parent: &LocalNodeHandle,
+    ) -> ChannelResult<()> {
         let weight = inbound_message_weight(&message);
-        let _ = self
-            .inbound_queued_bytes
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                Some(cur.saturating_sub(weight))
-            });
-        self.inbound_budget_notify.notify_one();
+        self.inbound_queue.release(weight);
 
         let command = message.command();
         self.messages_received += 1;
@@ -343,28 +478,35 @@ impl RemoteNode {
         ) {
             HandshakeGateDecision::AcceptVersion => {
                 if let ProtocolMessage::Version(payload) = message.payload {
-                    self.on_version(payload, ctx).await
+                    self.on_version(payload, self_ref, parent).await
                 } else {
                     let error = NetworkError::ProtocolViolation {
                         peer: self.endpoint,
                         violation: "expected version payload".to_string(),
                     };
-                    self.fail(ctx, error).await
+                    self.fail(parent, error).await
                 }
             }
-            HandshakeGateDecision::AcceptVerack => self.on_verack(ctx).await,
-            HandshakeGateDecision::AcceptProtocol => self.forward_protocol(message, ctx).await,
+            HandshakeGateDecision::AcceptVerack => self.on_verack(self_ref).await,
+            HandshakeGateDecision::AcceptProtocol => {
+                self.forward_protocol(message, self_ref, parent).await
+            }
             HandshakeGateDecision::Reject(reason) => {
                 let error = NetworkError::ProtocolViolation {
                     peer: self.endpoint,
                     violation: reason.to_string(),
                 };
-                self.fail(ctx, error).await
+                self.fail(parent, error).await
             }
         }
     }
 
-    async fn on_version(&mut self, payload: VersionPayload, ctx: &mut ActorContext) -> ActorResult {
+    async fn on_version(
+        &mut self,
+        payload: VersionPayload,
+        self_ref: &PeerRef,
+        parent: &LocalNodeHandle,
+    ) -> ChannelResult<()> {
         if payload.network != self.settings.network {
             // A node on another network (mainnet dialing a testnet port) is
             // misconfigured rather than hostile: drop it without scoring.
@@ -372,7 +514,7 @@ impl RemoteNode {
                 "network magic mismatch (expected {:#X}, received {:#X})",
                 self.settings.network, payload.network
             ));
-            return self.fail(ctx, error).await;
+            return self.fail(parent, error).await;
         }
 
         {
@@ -397,10 +539,6 @@ impl RemoteNode {
 
         let snapshot = self.build_snapshot(&payload);
 
-        let Some(parent) = ctx.parent() else {
-            return Ok(());
-        };
-
         debug!(
             target: "neo",
             endpoint = %self.endpoint,
@@ -413,10 +551,9 @@ impl RemoteNode {
             "received version payload"
         );
 
-        let self_ref = ctx.self_ref();
         let (reply_tx, reply_rx) = oneshot::channel();
-        if let Err(err) = parent.tell(PeerCommand::ConnectionEstablished {
-            actor: self_ref,
+        if let Err(err) = parent.try_peer(PeerCommand::ConnectionEstablished {
+            peer: self_ref.clone(),
             snapshot: snapshot.clone(),
             is_trusted: self.is_trusted,
             inbound: self.inbound,
@@ -431,7 +568,7 @@ impl RemoteNode {
             let error = NetworkError::ConnectionError(
                 "unable to coordinate connection establishment with local node".to_string(),
             );
-            return self.fail(ctx, error).await;
+            return self.fail(parent, error).await;
         }
 
         match reply_rx.await {
@@ -462,7 +599,7 @@ impl RemoteNode {
                 let error = NetworkError::ConnectionError(
                     "connection rejected by local node policy".to_string(),
                 );
-                return self.fail(ctx, error).await;
+                return self.fail(parent, error).await;
             }
             Err(_) => {
                 debug!(
@@ -473,7 +610,7 @@ impl RemoteNode {
                 let error = NetworkError::ConnectionError(
                     "connection authorization response dropped".to_string(),
                 );
-                return self.fail(ctx, error).await;
+                return self.fail(parent, error).await;
             }
         }
 
@@ -483,7 +620,7 @@ impl RemoteNode {
         Ok(())
     }
 
-    async fn on_verack(&mut self, ctx: &mut ActorContext) -> ActorResult {
+    async fn on_verack(&mut self, self_ref: &PeerRef) -> ChannelResult<()> {
         self.cancel_handshake_timeout();
         self.writer.set_state(ConnectionState::Ready);
         self.handshake_complete = true;
@@ -509,7 +646,7 @@ impl RemoteNode {
             && let Err(err) = self
                 .system
                 .task_manager()
-                .register_peer(ctx.self_ref(), version)
+                .register_peer(self_ref.clone(), version)
         {
             warn!(target: "neo", error = %err, "failed to notify task manager about session registration");
         }
@@ -517,7 +654,7 @@ impl RemoteNode {
         self.flush_queue().await
     }
 
-    async fn fail(&mut self, ctx: &mut ActorContext, error: NetworkError) -> ActorResult {
+    async fn fail(&mut self, parent: &LocalNodeHandle, error: NetworkError) -> ChannelResult<()> {
         // What the peer did before closing says whether a failure is a refused
         // handshake, a peer that dropped a working session, or a stall.
         warn!(
@@ -538,14 +675,13 @@ impl RemoteNode {
             self.record_fault(fault).await;
         }
         if !self.inbound
-            && let Some(parent) = ctx.parent()
-            && let Err(err) = parent.tell(PeerCommand::ConnectionFailed {
+            && let Err(err) = parent.try_peer(PeerCommand::ConnectionFailed {
                 endpoint: self.endpoint,
             })
         {
             error!(target: "neo", error = %err, "failed to notify parent about connection failure");
         }
-        ctx.stop_self()?;
+        self.stop_requested = true;
         Ok(())
     }
 
@@ -559,15 +695,11 @@ impl RemoteNode {
 
     /// Acts on the verification verdict of an inventory this node relayed.
     ///
-    /// The system layer tells the verdict back to the actor that submitted the
+    /// The system layer tells the verdict back to the task that submitted the
     /// inventory, so it arrives here with the peer already known. A block that
     /// fails verification gets the peer scored and disconnected; the peer that
     /// delivered a block that passed is credited.
-    async fn on_relay_outcome(
-        &mut self,
-        outcome: &RelayOutcome,
-        ctx: &mut ActorContext,
-    ) -> ActorResult {
+    async fn on_relay_outcome(&mut self, outcome: &RelayOutcome) -> ChannelResult<()> {
         if let Some(contribution) = relay_contribution(outcome.inventory_type, outcome.result) {
             self.local_node
                 .reward(self.endpoint.ip(), contribution)
@@ -605,7 +737,7 @@ impl RemoteNode {
             "peer relayed inventory that failed verification; disconnecting"
         );
         self.record_fault(fault).await;
-        ctx.stop_self()?;
+        self.stop_requested = true;
         Ok(())
     }
 
@@ -703,4 +835,29 @@ fn relay_contribution(
 ) -> Option<PeerContribution> {
     (inventory_type == InventoryType::Block && result == VerifyResult::Succeed)
         .then_some(PeerContribution::ValidBlock)
+}
+
+struct PeerTeardownGuard {
+    active: bool,
+    peer_id: crate::p2p::PeerId,
+    inbound: bool,
+    local_node: Arc<LocalNode>,
+    parent: LocalNodeHandle,
+    task_manager: TaskManagerHandle,
+}
+
+impl Drop for PeerTeardownGuard {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        if self.inbound {
+            self.local_node
+                .release_inbound_slot(&self.peer_id.to_string());
+        }
+        let _ = self.task_manager.try_peer_terminated(self.peer_id);
+        let _ = self.parent.try_peer(PeerCommand::ConnectionTerminated {
+            peer_id: self.peer_id,
+        });
+    }
 }

@@ -1,12 +1,11 @@
+use crate::client::serialization::stack_item_json::stack_item_rpc_json_deferred_size_check;
 use neo_cryptography::Base64;
-use neo_json::JToken;
+use neo_execution::application_engine::ApplicationEngine;
+use neo_execution::contract_parameter::{ContractParameter, ContractParameterValue};
 use neo_primitives::CallFlags;
 use neo_primitives::UInt160;
 use neo_protocol::payloads::Signer;
 use neo_protocol::witness::Witness;
-use neo_rpc_client::serialization::stack_item_json::stack_item_rpc_json_deferred_size_check;
-use neo_smart_contract::application_engine::ApplicationEngine;
-use neo_smart_contract::contract_parameter::{ContractParameter, ContractParameterValue};
 use neo_vm::{NotifyEventArgs, ScriptBuilder, StackItem, StackValue, VmState};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
@@ -55,10 +54,8 @@ pub(super) fn parse_signers_and_witnesses(
     if token_value.is_null() {
         return Ok((None, None));
     }
-    let jtoken: JToken = serde_json::from_value(token_value.clone())
-        .map_err(|err| invalid_params(err.to_string()))?;
     let ctx = ConversionContext::new(server.system().settings().address_version);
-    let parsed = ParameterConverter::convert::<SignersAndWitnesses>(&jtoken, &ctx)?;
+    let parsed = ParameterConverter::convert::<SignersAndWitnesses>(token_value, &ctx)?;
     let signers = if parsed.signers().is_empty() {
         None
     } else {

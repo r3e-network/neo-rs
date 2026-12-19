@@ -5,8 +5,8 @@
 use super::super::tracker_base::{ContractCall, Tracker, TrackerBase, TransferRecord};
 use super::nep11_balance_key::Nep11BalanceKey;
 use super::nep11_transfer_key::Nep11TransferKey;
-use neo_ledger::ApplicationExecuted;
-use neo_native_contracts::native::contract_management::ContractManagement;
+use neo_execution::ledger::ApplicationExecuted;
+use neo_execution::native::contract_management::ContractManagement;
 use neo_primitives::UInt160;
 use neo_primitives::log_level::LogLevel;
 use neo_storage::persistence::PersistenceDataCache;
@@ -256,11 +256,11 @@ mod tests {
     use super::*;
     use crate::test_support::{store_contract_state, test_system};
     use crate::tokens_tracker::{TokenBalance, find_prefix};
-    use neo_primitives::ContractParameterType;
-    use neo_smart_contract::contract_state::{ContractState, NefFile};
-    use neo_smart_contract::manifest::{
+    use neo_execution::contract_state::{ContractState, NefFile};
+    use neo_execution::manifest::{
         ContractAbi, ContractManifest, ContractMethodDescriptor, ContractParameterDefinition,
     };
+    use neo_primitives::ContractParameterType;
     use neo_storage::persistence::{StoreProvider, providers::MemoryStoreProvider};
     use neo_vm::{OpCode, ScriptBuilder};
 

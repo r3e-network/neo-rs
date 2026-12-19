@@ -1,7 +1,7 @@
 use super::message::PAYLOAD_MAX_SIZE;
 use super::{MessageCommand, MessageFlags};
 use bytes::{BufMut, Bytes, BytesMut};
-use neo_codec::var_int::{encoded_len, read_var_int_prefix, write_var_int};
+use neo_primitives::codec::var_int::{encoded_len, read_var_int_prefix, write_var_int};
 use neo_primitives::{NetworkError, NetworkResult};
 use neo_protocol::payloads::transaction::MAX_TRANSACTION_SIZE;
 use tokio_util::codec::{Decoder, Encoder};

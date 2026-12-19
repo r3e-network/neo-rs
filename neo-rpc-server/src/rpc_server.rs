@@ -31,7 +31,10 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use super::routes::{BasicAuth, HttpGate, build_rpc_routes, build_ws_route};
+use super::routes::{
+    BasicAuth, HttpGate, build_discovery_and_mcp_routes, build_rate_limiter, build_rpc_routes,
+    build_ws_route,
+};
 use super::rpc_error::RpcError;
 use super::rpc_server_privacy::EncryptedTransactionSubmitter;
 use super::rpc_server_settings::RpcServerConfig;
@@ -39,8 +42,8 @@ use super::session::Session;
 use crate::rpc_transport::{
     PlainConnection, RpcConnection, TlsConnection, bind_listener, log_join_error, spawn_accept_loop,
 };
-use warp::Filter;
-use warp::filters::compression;
+use axum::Router;
+use tower_http::compression::CompressionLayer;
 
 /// Type alias for wallet change callback to reduce complexity.
 pub(crate) type WalletChangeCallback = Arc<dyn Fn(Option<Arc<dyn Wallet>>) + Send + Sync>;
@@ -80,7 +83,7 @@ pub(crate) static RPC_ERR_TOTAL: LazyLock<Counter> = LazyLock::new(|| {
 /// the detached accept loop, is aborted with the server.
 fn serve_connections<C, I>(
     connections: I,
-    routes: warp::filters::BoxedFilter<(impl warp::Reply + 'static,)>,
+    routes: Router,
     gate: Arc<HttpGate>,
     settings: &RpcServerConfig,
     shutdown_rx: oneshot::Receiver<()>,
@@ -90,7 +93,6 @@ where
     C: RpcConnection,
     I: Stream<Item = io::Result<C>> + Send + 'static,
 {
-    let routes = warp::service(routes);
     // `0` switches the deadline for a request head off, as it always has.
     let header_timeout =
         (settings.request_headers_timeout > 0).then(|| settings.request_headers_timeout_duration());
@@ -172,13 +174,12 @@ pub struct RpcServer {
     /// mode is explicitly enabled in node configuration. While `None` the
     /// encrypted submission endpoint is not registered at all.
     privacy_submitter: Option<Arc<dyn EncryptedTransactionSubmitter>>,
-    /// Session storage using Mutex instead of `RwLock` to enforce exclusive access.
-    ///
-    /// # Security Note
-    /// Sessions contain `ApplicationEngine` which wraps `ExecutionEngine` with a raw pointer
-    /// that is NOT thread-safe. Using `Mutex` instead of `RwLock` prevents accidental
-    /// concurrent reads that would cause undefined behavior. See session.rs for details.
-    sessions: Arc<Mutex<HashMap<Uuid, Session>>>,
+    /// Per-session mutexes inside a sharded `DashMap` (paired with immutable
+    /// `client_key` for lock-free per-client quota accounting) so a slow iterator
+    /// traversal on one session never blocks requests on unrelated sessions.
+    sessions: Arc<dashmap::DashMap<Uuid, (String, Arc<Mutex<Session>>)>>,
+    /// Serializes quota accounting (`max_sessions` / `max_sessions_per_client`) on session insert.
+    session_insert_lock: Arc<Mutex<()>>,
     server_task: Option<JoinHandle<()>>,
     /// Address the listener is bound to while the server is started.
     local_addr: Option<SocketAddr>,
@@ -190,6 +191,8 @@ pub struct RpcServer {
     ws_bridge: Option<Arc<super::ws::WsEventBridge>>,
     /// WebSocket subscription manager
     ws_subscription_mgr: Option<Arc<super::ws::SubscriptionManager>>,
+    /// AI-Agent session-key policy vault (deny-all until sessions are registered).
+    policy_vault: Arc<neo_wallets::signing::PolicyVault>,
 }
 
 impl std::fmt::Debug for RpcServer {
@@ -214,7 +217,8 @@ impl RpcServer {
             wallet_change_callback: None,
             signer_runtime: None,
             privacy_submitter: None,
-            sessions: Arc::new(Mutex::new(HashMap::new())),
+            sessions: Arc::new(dashmap::DashMap::new()),
+            session_insert_lock: Arc::new(Mutex::new(())),
             server_task: None,
             local_addr: None,
             shutdown_signal: None,
@@ -223,6 +227,7 @@ impl RpcServer {
             self_handle: None,
             ws_bridge: None,
             ws_subscription_mgr: None,
+            policy_vault: Arc::new(neo_wallets::signing::PolicyVault::new()),
         }
     }
 
@@ -241,6 +246,17 @@ impl RpcServer {
     #[must_use]
     pub fn system(&self) -> Arc<NeoSystem> {
         Arc::clone(&self.system)
+    }
+
+    /// Returns the server's AI-Agent [`PolicyVault`](neo_wallets::signing::PolicyVault).
+    #[must_use]
+    pub fn policy_vault(&self) -> Arc<neo_wallets::signing::PolicyVault> {
+        Arc::clone(&self.policy_vault)
+    }
+
+    /// Replaces the server's AI-Agent [`PolicyVault`](neo_wallets::signing::PolicyVault).
+    pub fn set_policy_vault(&mut self, vault: Arc<neo_wallets::signing::PolicyVault>) {
+        self.policy_vault = vault;
     }
 
     /// Enable WebSocket subscriptions
@@ -348,11 +364,7 @@ impl RpcServer {
         Ok(())
     }
 
-    fn build_rpc_filter(
-        &self,
-        handle: Weak<RwLock<Self>>,
-        auth: Arc<Option<BasicAuth>>,
-    ) -> warp::filters::BoxedFilter<(warp::reply::Response,)> {
+    fn build_rpc_filter(&self, handle: Weak<RwLock<Self>>, auth: Arc<Option<BasicAuth>>) -> Router {
         let disabled_methods: Arc<HashSet<String>> = Arc::new(
             self.settings
                 .disabled_methods
@@ -360,23 +372,32 @@ impl RpcServer {
                 .map(|name| name.to_ascii_lowercase())
                 .collect(),
         );
+        let rate_limiter = build_rate_limiter(&self.settings);
         let rpc_routes = build_rpc_routes(
-            handle,
+            handle.clone(),
             disabled_methods,
             Arc::clone(&auth),
             self.settings.clone(),
+            rate_limiter.clone(),
         )
-        .with(compression::gzip())
-        .map(warp::reply::Reply::into_response);
+        .layer(CompressionLayer::new());
+        let discovery_and_mcp = build_discovery_and_mcp_routes(
+            handle,
+            Arc::clone(&auth),
+            env!("CARGO_PKG_VERSION"),
+            self.settings.max_request_body_size as u64,
+            rate_limiter,
+        );
+        let base_routes = rpc_routes.merge(discovery_and_mcp);
 
         // Combine RPC routes with WebSocket route if enabled
         if let (Some(bridge), Some(subscription_mgr)) = (&self.ws_bridge, &self.ws_subscription_mgr)
         {
             info!("WebSocket subscriptions enabled at /ws");
-            let ws_route = build_ws_route(bridge.sender(), Arc::clone(subscription_mgr), auth);
-            rpc_routes.or(ws_route).unify().boxed()
+            let ws_route = build_ws_route(Arc::clone(bridge), Arc::clone(subscription_mgr), auth);
+            base_routes.merge(ws_route)
         } else {
-            rpc_routes.boxed()
+            base_routes
         }
     }
 
@@ -385,7 +406,7 @@ impl RpcServer {
         address: SocketAddr,
         tls_config: Arc<ServerConfig>,
         connection_limiter: Arc<Semaphore>,
-        routes: warp::filters::BoxedFilter<(warp::reply::Response,)>,
+        routes: Router,
         gate: Arc<HttpGate>,
         shutdown_rx: oneshot::Receiver<()>,
     ) -> Result<(JoinHandle<()>, SocketAddr), RpcError> {
@@ -452,7 +473,7 @@ impl RpcServer {
         &self,
         address: SocketAddr,
         connection_limiter: Arc<Semaphore>,
-        routes: warp::filters::BoxedFilter<(warp::reply::Response,)>,
+        routes: Router,
         gate: Arc<HttpGate>,
         shutdown_rx: oneshot::Receiver<()>,
     ) -> Result<(JoinHandle<()>, SocketAddr), RpcError> {
@@ -491,7 +512,8 @@ impl RpcServer {
             return;
         }
         let interval_secs = self.settings.session_expiration_time.max(1) / 2;
-        let interval = Duration::from_secs(interval_secs.max(5));
+        // Poll at least every 5s so surviving sessions release stale MDBX read pins promptly.
+        let interval = Duration::from_secs(interval_secs.clamp(1, 5));
         let (purge_tx, mut purge_rx) = oneshot::channel();
         let purge_task = tokio::spawn(async move {
             loop {
@@ -541,7 +563,7 @@ impl RpcServer {
         }
 
         // Drop any lingering sessions to avoid carrying over state across restarts.
-        self.sessions.lock().clear();
+        self.sessions.clear();
         self.set_wallet(None);
 
         info!("Stopping RPC server for network {}", self.settings.network);
@@ -573,7 +595,7 @@ impl RpcServer {
         self.stop_rpc_server();
         self.handler_lookup.write().clear();
         self.set_wallet(None);
-        self.sessions.lock().clear();
+        self.sessions.clear();
     }
 
     /// Sets or clears the active wallet and invokes any registered change callback.

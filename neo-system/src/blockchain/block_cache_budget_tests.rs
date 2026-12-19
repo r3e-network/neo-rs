@@ -6,7 +6,7 @@
 use super::*;
 use crate::NeoSystem;
 use crate::network::p2p::payloads::{block::Block as PayloadBlock, transaction::Transaction};
-use neo_ledger::{
+use neo_execution::ledger::{
     BlockCacheBudget, BlockCacheReservation, MAX_UNVERIFIED_CACHE_BYTES, MAX_UNVERIFIED_CACHE_SIZE,
     MAX_UNVERIFIED_CANDIDATES_PER_HEIGHT, RetainedBlock, execution_block_cache_cost,
 };
@@ -32,7 +32,7 @@ fn sized_payload(index: u32, script_len: usize) -> PayloadBlock {
 /// A block at `index` that passes the body integrity check and whose cost
 /// grows with `script_len`. Its header is not part of any chain.
 fn sized_block(index: u32, script_len: usize) -> Arc<Block> {
-    Arc::new(Block::from(&sized_payload(index, script_len)))
+    Arc::new(sized_payload(index, script_len))
 }
 
 fn far_block(index: u32) -> Arc<Block> {
@@ -53,13 +53,13 @@ fn chain(length: u32) -> Vec<Arc<Block>> {
     let mut previous_hash = UInt256::zero();
     (1..=length)
         .map(|index| {
-            let mut block = Block::default();
-            block.header.index = index;
-            block.header.previous_hash = previous_hash;
-            block.header.merkle_root = UInt256::zero();
-            block.header.next_consensus = UInt160::zero();
-            block.header.timestamp = u64::from(index);
-            block.header.witnesses = vec![Witness::new()];
+            let mut block = Block::new();
+            block.header.set_index(index);
+            block.header.set_prev_hash(previous_hash);
+            block.header.set_merkle_root(UInt256::zero());
+            block.header.set_next_consensus(UInt160::zero());
+            block.header.set_timestamp(u64::from(index));
+            block.header.witness = Witness::new();
             previous_hash = block.hash();
             Arc::new(block)
         })
@@ -71,7 +71,7 @@ fn chain(length: u32) -> Vec<Arc<Block>> {
 fn announce_headers(context: &NeoSystemContext, chain: &[Arc<Block>]) {
     let header_cache = context.header_cache();
     for block in chain {
-        assert!(header_cache.add(block.to_payload_block().header));
+        assert!(header_cache.add(block.header.clone()));
     }
 }
 
@@ -293,15 +293,15 @@ fn chain_with_large_second_block() -> Vec<Arc<Block>> {
 
     let mut second = sized_payload(2, FAR_SCRIPT_LEN);
     second.header.set_prev_hash(first.hash());
-    let second = Arc::new(Block::from(&second));
+    let second = Arc::new(second);
 
-    let mut third = Block::default();
-    third.header.index = 3;
-    third.header.previous_hash = second.hash();
-    third.header.merkle_root = UInt256::zero();
-    third.header.next_consensus = UInt160::zero();
-    third.header.timestamp = 3;
-    third.header.witnesses = vec![Witness::new()];
+    let mut third = Block::new();
+    third.header.set_index(3);
+    third.header.set_prev_hash(second.hash());
+    third.header.set_merkle_root(UInt256::zero());
+    third.header.set_next_consensus(UInt160::zero());
+    third.header.set_timestamp(3);
+    third.header.witness = Witness::new();
 
     vec![first, second, Arc::new(third)]
 }

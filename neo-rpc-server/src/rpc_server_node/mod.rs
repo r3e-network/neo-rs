@@ -7,9 +7,9 @@ use crate::rpc_helpers::{
 };
 use crate::rpc_relay;
 use crate::rpc_server::{RpcHandler, RpcServer};
-use neo_codec::{MemoryReader, Serializable};
-use neo_ledger::BlockchainCommand;
+use neo_execution::ledger::BlockchainCommand;
 use neo_p2p::p2p::{PAYLOAD_MAX_SIZE, local_node::LocalNode};
+use neo_primitives::codec::{MemoryReader, Serializable};
 use neo_protocol::hardfork::Hardfork;
 use neo_protocol::payloads::{
     block::Block,
@@ -211,11 +211,11 @@ impl RpcServerNode {
         }
         let transaction = Transaction::from_bytes(&raw)
             .map_err(|err| invalid_params(format!("Invalid transaction: {err}")))?;
-        let relay_result = rpc_relay::with_relay_responder(server, move |sender| {
+        let relay_result = rpc_relay::with_relay_responder(server, move |reply| {
             server
                 .system()
                 .tx_router_actor()
-                .try_enqueue_preverify_from(transaction, true, Some(sender))
+                .try_enqueue_preverify_from(transaction, true, Some(reply))
                 .map_err(|err| internal_error(err.to_string()))
         })?;
         rpc_relay::map_relay_result(relay_result)
@@ -239,18 +239,16 @@ impl RpcServerNode {
         if reader.remaining() != 0 {
             return Err(invalid_params("Invalid block: trailing bytes"));
         }
-        let execution_block = neo_protocol::execution::Block::from(&block);
-        let relay_result = rpc_relay::with_relay_responder(server, |sender| {
+        let relay_result = rpc_relay::with_relay_responder(server, |reply| {
             server
                 .system()
-                .blockchain_actor()
-                .tell_from(
-                    BlockchainCommand::InventoryBlock {
-                        block: Arc::new(execution_block),
-                        relay: true,
-                    },
-                    Some(sender),
-                )
+                .blockchain_handle()
+                .try_send(BlockchainCommand::InventoryBlock {
+                    block: Arc::new(block),
+                    relay: true,
+                    sender_id: None,
+                    reply: Some(reply),
+                })
                 .map_err(|err| internal_error(err.to_string()))
         })?;
         rpc_relay::map_relay_result(relay_result)

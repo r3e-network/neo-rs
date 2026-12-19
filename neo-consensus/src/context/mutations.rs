@@ -189,6 +189,21 @@ impl ConsensusContext {
         Ok(())
     }
 
+    /// Drops buffered `PrepareResponse` entries whose `preparation_hash` does not match `expected`.
+    ///
+    /// Must run whenever `preparation_hash` is established (both when accepting a
+    /// remote `PrepareRequest` and when the primary creates its own proposal) so
+    /// stale or equivocated early responses cannot occupy a validator slot and
+    /// block its valid response with `AlreadyReceived`.
+    pub fn purge_mismatched_prepare_responses(&mut self, expected: UInt256) -> usize {
+        let before_count = self.prepare_responses.len();
+        self.prepare_responses
+            .retain(|idx, _| self.prepare_response_hashes.get(idx) == Some(&expected));
+        self.prepare_response_hashes
+            .retain(|_, hash| *hash == expected);
+        before_count - self.prepare_responses.len()
+    }
+
     /// Adds a commit signature
     pub fn add_commit(
         &mut self,
@@ -207,7 +222,9 @@ impl ConsensusContext {
         Ok(())
     }
 
-    /// Adds a change view request
+    /// Adds a change view request monotonically per validator, ignoring stale or
+    /// duplicate requests (`new_view <= existing`) just like C#
+    /// `ConsensusService.OnChangeViewMessageReceived`.
     pub fn add_change_view(
         &mut self,
         validator_index: u8,
@@ -216,6 +233,11 @@ impl ConsensusContext {
         timestamp: u64,
     ) -> ConsensusResult<()> {
         self.ensure_validator_index(validator_index)?;
+        if let Some((expected_view, _)) = self.change_views.get(&validator_index)
+            && new_view <= *expected_view
+        {
+            return Ok(());
+        }
         self.change_views
             .insert(validator_index, (new_view, reason));
         self.last_change_view_timestamps
@@ -536,14 +558,12 @@ impl ConsensusContext {
     }
 
     fn encode_state(state: &PersistedConsensusState) -> ConsensusResult<Vec<u8>> {
-        Ok(bincode::serialize(state)?)
+        serde_json::to_vec(state).map_err(|err| ConsensusError::SerializationError(err.to_string()))
     }
 
     pub(super) fn decode_state(encoded: &[u8]) -> ConsensusResult<PersistedConsensusState> {
-        use bincode::Options;
-
-        const MAX_PERSISTED_CONSENSUS_STATE_BYTES: u64 = 16 * 1024 * 1024;
-        if encoded.len() as u64 > MAX_PERSISTED_CONSENSUS_STATE_BYTES {
+        const MAX_PERSISTED_CONSENSUS_STATE_BYTES: usize = 16 * 1024 * 1024;
+        if encoded.len() > MAX_PERSISTED_CONSENSUS_STATE_BYTES {
             return Err(ConsensusError::State {
                 message: format!(
                     "Persisted consensus state size {} exceeds maximum allowed {} bytes",
@@ -552,10 +572,7 @@ impl ConsensusContext {
                 ),
             });
         }
-        Ok(bincode::DefaultOptions::new()
-            .with_fixint_encoding()
-            .allow_trailing_bytes()
-            .with_limit(MAX_PERSISTED_CONSENSUS_STATE_BYTES)
-            .deserialize(encoded)?)
+        serde_json::from_slice(encoded)
+            .map_err(|err| ConsensusError::SerializationError(err.to_string()))
     }
 }

@@ -24,6 +24,9 @@ pub struct ChannelsConfig {
     pub max_connections: usize,
     /// Maximum simultaneous connections allowed from the same address.
     pub max_connections_per_address: usize,
+    /// Maximum simultaneous connections allowed from the same `/16` (IPv4) or
+    /// `/48` (IPv6) subnet prefix (anti-eclipse protection; loopback/trusted exempt).
+    pub max_connections_per_subnet: usize,
     /// Number of inventory hashes we keep track of to avoid duplicates.
     pub max_known_hashes: usize,
     /// Maximum number of recent broadcasts to retain for diagnostics (0 disables retention).
@@ -47,6 +50,8 @@ impl ChannelsConfig {
     pub const DEFAULT_MAX_CONNECTIONS: usize = Self::DEFAULT_MIN_DESIRED_CONNECTIONS * 4;
     /// Default per-address connection cap (mirrors `DefaultMaxConnectionsPerAddress`).
     pub const DEFAULT_MAX_CONNECTIONS_PER_ADDRESS: usize = 3;
+    /// Default anti-eclipse per-subnet connection cap (`/16` IPv4, `/48` IPv6).
+    pub const DEFAULT_MAX_CONNECTIONS_PER_SUBNET: usize = 12;
     /// Default size of the known-hash cache.
     pub const DEFAULT_MAX_KNOWN_HASHES: usize = 1000;
     /// Default number of broadcast history entries to retain (0 disables retention).
@@ -77,6 +82,7 @@ impl Default for ChannelsConfig {
             min_desired_connections: Self::DEFAULT_MIN_DESIRED_CONNECTIONS,
             max_connections: Self::DEFAULT_MAX_CONNECTIONS,
             max_connections_per_address: Self::DEFAULT_MAX_CONNECTIONS_PER_ADDRESS,
+            max_connections_per_subnet: Self::DEFAULT_MAX_CONNECTIONS_PER_SUBNET,
             max_known_hashes: Self::DEFAULT_MAX_KNOWN_HASHES,
             broadcast_history_limit: Self::DEFAULT_BROADCAST_HISTORY_LIMIT,
             handshake_timeout: Self::DEFAULT_HANDSHAKE_TIMEOUT,

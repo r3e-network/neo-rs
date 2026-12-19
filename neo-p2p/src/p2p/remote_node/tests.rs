@@ -1,7 +1,4 @@
-use super::{
-    RemoteNode, lifecycle::HandshakeGateDecision, message_handlers,
-    register_message_received_handler, service_mask,
-};
+use super::{RemoteNode, lifecycle::HandshakeGateDecision, service_mask};
 use crate::p2p::events::{MessageReceivedHandler, NetworkMessageRef};
 use crate::p2p::payloads::extensible_payload::ExtensiblePayload;
 use crate::p2p::{InventoryType, MessageCommand, MessageFlags, VerifyResult};
@@ -153,34 +150,39 @@ impl MessageReceivedHandler for TestHandler {
 
 #[test]
 fn register_handler_tracks_subscription() {
-    message_handlers::reset();
+    use crate::p2p::local_node::LocalNode;
+    use neo_protocol::protocol_settings::ProtocolSettings;
+
+    let node_a = LocalNode::new(Arc::new(ProtocolSettings::default()), 10333, "a".into());
+    let node_b = LocalNode::new(Arc::new(ProtocolSettings::default()), 10334, "b".into());
+    node_a.reset_message_handlers();
 
     let handler = Arc::new(TestHandler::default());
-    let subscription = register_message_received_handler(handler.clone());
-    let count = message_handlers::with_handlers(<[_]>::len);
-    assert_eq!(count, 1);
+    let subscription = node_a.register_message_received_handler(handler.clone());
+    assert_eq!(node_a.with_message_handlers(<[_]>::len), 1);
+    assert_eq!(node_b.with_message_handlers(<[_]>::len), 0);
 
     drop(subscription);
-    let count = message_handlers::with_handlers(<[_]>::len);
-    assert_eq!(count, 0);
+    assert_eq!(node_a.with_message_handlers(<[_]>::len), 0);
 }
 
 #[test]
 fn handler_iteration_allows_unregister_during_callback() {
-    message_handlers::reset();
+    use crate::p2p::local_node::LocalNode;
+    use neo_protocol::protocol_settings::ProtocolSettings;
 
+    let node = LocalNode::new(Arc::new(ProtocolSettings::default()), 10333, "a".into());
     let handler = Arc::new(TestHandler::default());
-    let mut subscription = Some(register_message_received_handler(handler));
+    let mut subscription = Some(node.register_message_received_handler(handler));
 
-    let seen = message_handlers::with_handlers(|handlers| {
+    let seen = node.with_message_handlers(|handlers| {
         let seen = handlers.len();
         subscription.take().expect("subscription").unregister();
         seen
     });
 
     assert_eq!(seen, 1);
-    let count = message_handlers::with_handlers(<[_]>::len);
-    assert_eq!(count, 0);
+    assert_eq!(node.with_message_handlers(<[_]>::len), 0);
 }
 
 #[test]
@@ -352,4 +354,51 @@ fn rejected_tx_and_extensible_relay_outcomes_release_known_hash() {
         InventoryType::Block,
         VerifyResult::Invalid
     ));
+}
+
+#[test]
+fn inbound_queue_account_enforces_peer_and_global_caps_and_releases_on_drop() {
+    use super::{InboundQueueAccount, MAX_GLOBAL_INBOUND_QUEUED_BYTES, MAX_INBOUND_QUEUED_BYTES};
+    use crate::p2p::local_node::LocalNode;
+    use neo_protocol::protocol_settings::ProtocolSettings;
+
+    assert_eq!(MAX_INBOUND_QUEUED_BYTES, 8 * 1024 * 1024);
+    assert_eq!(MAX_GLOBAL_INBOUND_QUEUED_BYTES, 256 * 1024 * 1024);
+
+    let node_a = LocalNode::new(Arc::new(ProtocolSettings::default()), 10333, "a".into());
+    let node_b = LocalNode::new(Arc::new(ProtocolSettings::default()), 10334, "b".into());
+    let (global_a, notify_a) = node_a.inbound_budget();
+    let (global_b, notify_b) = node_b.inbound_budget();
+
+    // Per-peer cap: allows 8 MiB, rejects extra while occupied, allows single >8 MiB when idle.
+    let peer_a1 = InboundQueueAccount::new(Arc::clone(&global_a), Arc::clone(&notify_a));
+    assert!(peer_a1.try_reserve(MAX_INBOUND_QUEUED_BYTES));
+    assert!(!peer_a1.try_reserve(1));
+    peer_a1.release(MAX_INBOUND_QUEUED_BYTES);
+    assert!(peer_a1.try_reserve(MAX_INBOUND_QUEUED_BYTES + 1024));
+    assert!(!peer_a1.try_reserve(1));
+    assert_eq!(
+        global_a.load(Ordering::Acquire),
+        MAX_INBOUND_QUEUED_BYTES + 1024
+    );
+
+    // Dropping an account with unread bytes returns exact leftover bytes to global_a.
+    drop(peer_a1);
+    assert_eq!(global_a.load(Ordering::Acquire), 0);
+
+    // Global cap blocks another peer on node_a without affecting isolated node_b.
+    let peer_a2 = InboundQueueAccount::new(Arc::clone(&global_a), Arc::clone(&notify_a));
+    global_a.store(MAX_GLOBAL_INBOUND_QUEUED_BYTES - 512, Ordering::Release);
+    assert!(peer_a2.try_reserve(512));
+    assert!(!peer_a2.try_reserve(1));
+
+    let peer_b1 = InboundQueueAccount::new(Arc::clone(&global_b), Arc::clone(&notify_b));
+    assert!(peer_b1.try_reserve(MAX_INBOUND_QUEUED_BYTES));
+    drop(peer_a2);
+    assert_eq!(
+        global_a.load(Ordering::Acquire),
+        MAX_GLOBAL_INBOUND_QUEUED_BYTES - 512
+    );
+    drop(peer_b1);
+    assert_eq!(global_b.load(Ordering::Acquire), 0);
 }

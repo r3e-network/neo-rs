@@ -16,13 +16,15 @@ use crate::network::p2p::payloads::{
     InventoryType, block::Block as PayloadBlock, header::Header, transaction::Transaction,
 };
 use crate::state_service::StateServiceSettings;
-use neo_codec::BinaryWriter;
-use neo_codec::Serializable;
-use neo_ledger::{LedgerContext, MAX_UNVERIFIED_CANDIDATES_PER_HEIGHT};
-use neo_native_contracts::fungible_token::{PREFIX_ACCOUNT, PREFIX_TOTAL_SUPPLY};
-use neo_native_contracts::gas_token::GasToken;
-use neo_native_contracts::{AccountState, NativeContract, Role, role_management::RoleManagement};
+use neo_execution::Contract;
+use neo_execution::error::CoreError;
+use neo_execution::fungible_token::{PREFIX_ACCOUNT, PREFIX_TOTAL_SUPPLY};
+use neo_execution::gas_token::GasToken;
+use neo_execution::ledger::{LedgerContext, MAX_UNVERIFIED_CANDIDATES_PER_HEIGHT};
+use neo_execution::{AccountState, NativeContract, Role, role_management::RoleManagement};
 use neo_primitives::WitnessScope;
+use neo_primitives::codec::BinaryWriter;
+use neo_primitives::codec::Serializable;
 use neo_primitives::{UInt160, UInt256};
 use neo_protocol::payloads::conflicts::Conflicts;
 use neo_protocol::payloads::signer::Signer;
@@ -30,8 +32,6 @@ use neo_protocol::payloads::transaction_attribute::TransactionAttribute;
 use neo_protocol::protocol_settings::ProtocolSettings;
 use neo_protocol::witness::Witness as PayloadWitness;
 use neo_protocol::witness::Witness;
-use neo_smart_contract::Contract;
-use neo_smart_contract::error::CoreError;
 use neo_storage::persistence::StoreCache;
 use neo_storage::{StorageItem, StorageKey};
 use neo_vm::BinarySerializer;
@@ -74,13 +74,13 @@ async fn relay_rejects_on_chain_conflict_with_same_sender() {
         ],
     );
 
-    let mut block = neo_protocol::execution::Block::default();
-    block.header.index = 1;
-    block.header.previous_hash = UInt256::zero();
-    block.header.merkle_root = UInt256::zero();
-    block.header.next_consensus = UInt160::zero();
-    block.header.timestamp = 1;
-    block.header.witnesses = vec![Witness::new()];
+    let mut block = neo_protocol::payloads::Block::new();
+    block.header.set_index(1);
+    block.header.set_prev_hash(UInt256::zero());
+    block.header.set_merkle_root(UInt256::zero());
+    block.header.set_next_consensus(UInt160::zero());
+    block.header.set_timestamp(1);
+    block.header.witness = Witness::new();
     block.transactions = vec![tx1];
 
     system.persist_block(block).expect("persist block");
@@ -101,21 +101,22 @@ async fn import_rejects_out_of_order_blocks() {
 
     let settings = ProtocolSettings::mainnet();
     let system = NeoSystem::new(settings.clone(), None, None).expect("NeoSystem::new");
-    let blockchain = system.blockchain_actor();
+    let blockchain = system.blockchain_handle();
 
     // Genesis is block 0. Current height is 0.
     // Send block 2 (future gap).
     let mut block = system.genesis_block().as_ref().clone();
-    block.header.index = 2;
+    block.header.set_index(2);
 
     let import = Import {
         block: Arc::new(block.clone()),
         blocks: vec![Arc::new(block)],
         verify: true,
+        reply: None,
     };
 
     blockchain
-        .tell(BlockchainCommand::Import(import))
+        .try_send(BlockchainCommand::Import(import))
         .expect("send failed");
 
     sleep(Duration::from_millis(100)).await;
@@ -132,21 +133,22 @@ async fn import_rejects_invalid_block_when_verify_enabled() {
 
     let settings = ProtocolSettings::mainnet();
     let system = NeoSystem::new(settings.clone(), None, None).expect("NeoSystem::new");
-    let blockchain = system.blockchain_actor();
+    let blockchain = system.blockchain_handle();
 
     let mut block = system.genesis_block().as_ref().clone();
-    block.header.index = 1;
+    block.header.set_index(1);
     let invalid_prev = UInt256::from_bytes(&[1u8; 32]).expect("construct invalid prev hash");
-    block.header.previous_hash = invalid_prev;
+    block.header.set_prev_hash(invalid_prev);
 
     let import = Import {
         block: Arc::new(block.clone()),
         blocks: vec![Arc::new(block)],
         verify: true,
+        reply: None,
     };
 
     blockchain
-        .tell(BlockchainCommand::Import(import))
+        .try_send(BlockchainCommand::Import(import))
         .expect("send failed");
 
     sleep(Duration::from_millis(100)).await;
@@ -165,13 +167,13 @@ async fn ingress_rejects_block_with_transactions_not_matching_merkle_root() {
     let system = NeoSystem::new(settings.clone(), None, None).expect("neo system");
     let keypair = KeyPair::generate().expect("keypair");
 
-    let mut block = neo_protocol::execution::Block::default();
-    block.header.index = 1;
-    block.header.previous_hash = UInt256::zero();
-    block.header.merkle_root = UInt256::zero();
-    block.header.next_consensus = UInt160::zero();
-    block.header.timestamp = 1;
-    block.header.witnesses = vec![Witness::new()];
+    let mut block = neo_protocol::payloads::Block::new();
+    block.header.set_index(1);
+    block.header.set_prev_hash(UInt256::zero());
+    block.header.set_merkle_root(UInt256::zero());
+    block.header.set_next_consensus(UInt160::zero());
+    block.header.set_timestamp(1);
+    block.header.witness = Witness::new();
     block.transactions = vec![build_signed_transaction(&settings, &keypair)];
 
     let mut blockchain = Blockchain::new(system.ledger_context());
@@ -226,13 +228,13 @@ async fn persist_block_with_underfunded_sender_and_no_standby_validators_does_no
     let keypair = KeyPair::generate().expect("keypair");
 
     let tx = build_signed_transaction(&settings, &keypair);
-    let mut block = neo_protocol::execution::Block::default();
-    block.header.index = 1;
-    block.header.previous_hash = UInt256::zero();
-    block.header.merkle_root = tx.hash();
-    block.header.next_consensus = UInt160::zero();
-    block.header.timestamp = 1;
-    block.header.witnesses = vec![Witness::new()];
+    let mut block = neo_protocol::payloads::Block::new();
+    block.header.set_index(1);
+    block.header.set_prev_hash(UInt256::zero());
+    block.header.set_merkle_root(tx.hash());
+    block.header.set_next_consensus(UInt160::zero());
+    block.header.set_timestamp(1);
+    block.header.witness = Witness::new();
     block.transactions = vec![tx];
 
     let result = system.persist_block(block);
@@ -269,9 +271,9 @@ async fn reverify_accepts_raw_transaction_payload() {
         inventories: vec![item],
     };
 
-    let blockchain = system.blockchain_actor();
+    let blockchain = system.blockchain_handle();
     blockchain
-        .tell(BlockchainCommand::Reverify(reverify))
+        .try_send(BlockchainCommand::Reverify(reverify))
         .expect("send failed");
 
     sleep(Duration::from_millis(100)).await;
@@ -396,9 +398,9 @@ async fn reverify_does_not_schedule_idle_when_header_backlog_exists() {
         inventories: Vec::new(),
     };
 
-    let blockchain = system.blockchain_actor();
+    let blockchain = system.blockchain_handle();
     blockchain
-        .tell(BlockchainCommand::Reverify(reverify))
+        .try_send(BlockchainCommand::Reverify(reverify))
         .expect("send failed");
 
     sleep(Duration::from_millis(200)).await;
@@ -423,11 +425,11 @@ async fn pre_persist_verification_rejects_block_with_mismatched_cached_header() 
     // because a header for this height happens to be cached. The block is
     // body-consistent (one witness, empty body, zero root), so only the
     // hash comparison can reject it.
-    let mut block = neo_protocol::execution::Block::default();
-    block.header.index = index;
-    block.header.nonce = 2;
-    block.header.witnesses = vec![Witness::new()];
-    assert!(neo_ledger::verify_execution_block_integrity(&block).is_ok());
+    let mut block = neo_protocol::payloads::Block::new();
+    block.header.set_index(index);
+    block.header.set_nonce(2);
+    block.header.witness = Witness::new();
+    assert!(neo_execution::ledger::verify_execution_block_integrity(&block).is_ok());
     assert!(!blockchain.verify_block_for_persistence(&block, &context));
 }
 
@@ -449,7 +451,7 @@ async fn pre_persist_verification_rejects_substituted_body_under_verified_cached
     assert!(context.header_cache().add(payload_block.header.clone()));
 
     // The genuine body under the verified cached header takes the fast path.
-    let genuine = neo_protocol::execution::Block::from(&payload_block);
+    let genuine = payload_block.clone();
     assert!(blockchain.verify_block_for_persistence(&genuine, &context));
 
     // Same header, so the same block hash as the verified cached header,
@@ -481,7 +483,7 @@ async fn pre_persist_verification_accepts_block_matching_cached_header() {
 
     let mut payload_block = PayloadBlock::new();
     payload_block.header = header;
-    let block = neo_protocol::execution::Block::from(&payload_block);
+    let block = payload_block.clone();
     assert!(blockchain.verify_block_for_persistence(&block, &context));
 }
 
@@ -491,21 +493,21 @@ async fn unverified_cache_dedupes_and_caps_candidates_per_height() {
     let system = NeoSystem::new(settings, None, None).expect("NeoSystem::new");
     let blockchain = Blockchain::new(system.ledger_context());
 
-    let mut first = neo_protocol::execution::Block::default();
-    first.header.index = 10;
-    first.header.nonce = 0;
+    let mut first = neo_protocol::payloads::Block::new();
+    first.header.set_index(10);
+    first.header.set_nonce(0);
     blockchain.add_unverified_block(Arc::new(first)).await;
 
     // Re-adding an existing hash must not consume a second slot.
-    let mut duplicate = neo_protocol::execution::Block::default();
-    duplicate.header.index = 10;
-    duplicate.header.nonce = 0;
+    let mut duplicate = neo_protocol::payloads::Block::new();
+    duplicate.header.set_index(10);
+    duplicate.header.set_nonce(0);
     blockchain.add_unverified_block(Arc::new(duplicate)).await;
 
     for nonce in 1..5u64 {
-        let mut block = neo_protocol::execution::Block::default();
-        block.header.index = 10;
-        block.header.nonce = nonce;
+        let mut block = neo_protocol::payloads::Block::new();
+        block.header.set_index(10);
+        block.header.set_nonce(nonce);
         blockchain.add_unverified_block(Arc::new(block)).await;
     }
 
@@ -536,7 +538,6 @@ async fn unverified_cache_dedupes_and_caps_candidates_per_height() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn near_tip_relay_suppresses_historical_blocks_and_relays_drained_tail() {
-    use neo_protocol::execution::conversions::convert_payload_block;
     use neo_protocol::payloads::Header as PayloadHeader;
 
     let settings = ProtocolSettings::testnet();
@@ -557,7 +558,7 @@ async fn near_tip_relay_suppresses_historical_blocks_and_relays_drained_tail() {
 
     let make_block_at = |index: u32,
                          prev_hash: UInt256|
-     -> (Arc<neo_protocol::execution::Block>, PayloadHeader, UInt256) {
+     -> (Arc<neo_protocol::payloads::Block>, PayloadHeader, UInt256) {
         let mut header = PayloadHeader::new();
         header.set_index(index);
         header.set_prev_hash(prev_hash);
@@ -567,7 +568,7 @@ async fn near_tip_relay_suppresses_historical_blocks_and_relays_drained_tail() {
         let mut payload = PayloadBlock::new();
         payload.header = header.clone();
         let hash = payload.hash();
-        let exec = Arc::new(convert_payload_block(&payload));
+        let exec = Arc::new(payload);
         (exec, header, hash)
     };
 
@@ -624,39 +625,20 @@ async fn near_tip_relay_suppresses_historical_blocks_and_relays_drained_tail() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn new_with_shared_context_preserves_attachment_across_restarts() {
-    let settings = ProtocolSettings::mainnet();
-    let system = NeoSystem::new(settings, None, None).expect("NeoSystem::new");
-    let context = system.context();
-    let shared = Arc::new(parking_lot::RwLock::new(None));
-
-    let first = Blockchain::new_with_shared_context(system.ledger_context(), Arc::clone(&shared));
-    assert!(first.system_context.is_none());
-
-    *shared.write() = Some(Arc::clone(&context));
-    let restarted =
-        Blockchain::new_with_shared_context(system.ledger_context(), Arc::clone(&shared));
-    assert!(
-        restarted.system_context.is_some(),
-        "restarted actor constructed from shared context must retain AttachSystem state"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn add_unverified_block_from_sender_deduplicates_per_height_and_prunes() {
     let settings = ProtocolSettings::mainnet();
     let system = NeoSystem::new(settings, None, None).expect("NeoSystem::new");
     let blockchain = Blockchain::new(system.ledger_context());
 
-    let mut block_a1 = neo_protocol::execution::Block::default();
-    block_a1.header.index = 10;
-    block_a1.header.nonce = 1;
-    let mut block_a2 = neo_protocol::execution::Block::default();
-    block_a2.header.index = 10;
-    block_a2.header.nonce = 2;
-    let mut block_b1 = neo_protocol::execution::Block::default();
-    block_b1.header.index = 10;
-    block_b1.header.nonce = 3;
+    let mut block_a1 = neo_protocol::payloads::Block::new();
+    block_a1.header.set_index(10);
+    block_a1.header.set_nonce(1);
+    let mut block_a2 = neo_protocol::payloads::Block::new();
+    block_a2.header.set_index(10);
+    block_a2.header.set_nonce(2);
+    let mut block_b1 = neo_protocol::payloads::Block::new();
+    block_b1.header.set_index(10);
+    block_b1.header.set_nonce(3);
 
     blockchain
         .add_unverified_block_from_sender(Arc::new(block_a1), Some("peer-a"))

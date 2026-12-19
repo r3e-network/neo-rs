@@ -1,8 +1,8 @@
 //! `PrepareRequest` message - sent by the primary to propose a block.
 
 use crate::{ConsensusMessageType, ConsensusResult};
-use neo_codec::{BinaryWriter, MemoryReader, Serializable};
 use neo_primitives::UInt256;
+use neo_primitives::codec::{BinaryWriter, MemoryReader, Serializable};
 use serde::{Deserialize, Serialize};
 
 /// `PrepareRequest` message sent by the primary (speaker) to propose a new block.

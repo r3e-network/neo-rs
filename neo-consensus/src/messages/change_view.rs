@@ -1,8 +1,8 @@
 //! `ChangeView` message - request to change the current view.
 
 use crate::{ChangeViewReason, ConsensusMessageType, ConsensusResult};
-use neo_codec::{BinaryWriter, MemoryReader};
 use neo_primitives::UInt256;
+use neo_primitives::codec::{BinaryWriter, MemoryReader};
 use serde::{Deserialize, Serialize};
 
 /// `ChangeView` message sent when a validator wants to change the view.
@@ -126,7 +126,7 @@ impl ChangeViewMessage {
                 reason,
                 ChangeViewReason::TxInvalid | ChangeViewReason::TxRejectedByPolicy
             ) {
-            use neo_codec::serializable::helper::deserialize_array;
+            use neo_primitives::codec::serializable::helper::deserialize_array;
             let mut reader = MemoryReader::new(&data[9..]);
             deserialize_array::<UInt256>(&mut reader, u16::MAX as usize).map_err(|_| {
                 crate::ConsensusError::invalid_proposal("ChangeView rejected hashes")

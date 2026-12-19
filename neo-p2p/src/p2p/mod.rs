@@ -14,7 +14,10 @@
 pub mod local_node;
 pub mod peer;
 pub mod remote_node;
+pub mod runtime;
 pub mod task_manager;
+
+pub use runtime::{ChannelResult, PeerId, PeerRef, allocate_peer_id};
 
 // Wire protocol modules
 pub mod connection;
@@ -95,16 +98,16 @@ pub use services::PeerManagerService;
 
 // Actor layer exports
 pub use local_node::{
-    BroadcastEvent, LocalNode, LocalNodeActor, LocalNodeCommand, LocalNodeHandle, RelayInventory,
-    RemoteNodeSnapshot,
+    BroadcastEvent, LocalNode, LocalNodeActor, LocalNodeCommand, LocalNodeHandle, LocalNodeMsg,
+    RelayInventory, RemoteNodeSnapshot,
 };
 pub use peer::{ConnectedPeer, MAX_COUNT_FROM_SEED_LIST, PeerCommand, PeerState, PeerTimer};
 pub use remote_node::{
     MessageHandlerSubscription, OutboundBatchStats, RemoteNode, RemoteNodeCommand,
-    register_message_received_handler, unregister_message_received_handler,
+    unregister_message_received_handler,
 };
 pub use sessions::task_session::TaskSession;
-pub use task_manager::{TaskManager, TaskManagerActor, TaskManagerCommand, TaskManagerHandle};
+pub use task_manager::{TaskManager, TaskManagerCommand, TaskManagerHandle};
 
 // Re-export capabilities for compatibility
 pub use payloads::node_capability as capabilities;

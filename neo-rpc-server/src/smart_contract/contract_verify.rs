@@ -2,6 +2,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use neo_cryptography::Base64;
+use neo_execution::application_engine::ApplicationEngine;
 use neo_primitives::CallFlags;
 use neo_primitives::ContractParameterType;
 use neo_primitives::TriggerType;
@@ -10,7 +11,6 @@ use neo_protocol::payloads::Signer;
 use neo_protocol::payloads::transaction::Transaction;
 use neo_protocol::payloads::transaction_attribute::TransactionAttribute;
 use neo_protocol::witness::Witness;
-use neo_smart_contract::application_engine::ApplicationEngine;
 use serde_json::{Value, json};
 
 use crate::rpc_error::RpcError;
@@ -40,7 +40,7 @@ pub(super) fn invoke_contract_verify(
     let snapshot_cache = Arc::new(store_cache.data_cache().clone());
 
     let contract =
-        neo_native_contracts::native::contract_management::ContractManagement::get_contract_from_snapshot(
+        neo_execution::native::contract_management::ContractManagement::get_contract_from_snapshot(
             snapshot_cache.as_ref(),
             &script_hash,
         )
@@ -98,7 +98,7 @@ pub(super) fn invoke_contract_verify(
         system.settings_arc(),
         server.settings().max_gas_invoke,
         None,
-        neo_native_contracts::native::composition::default_native_services(),
+        neo_execution::native::composition::default_native_services(),
     )
     .map_err(|err| internal_error(err.to_string()))?;
 
@@ -149,7 +149,7 @@ pub(super) fn invoke_contract_verify(
 }
 
 fn build_verification_invocation_script(
-    parameters: &[neo_smart_contract::ContractParameter],
+    parameters: &[neo_execution::ContractParameter],
 ) -> Result<Vec<u8>, RpcException> {
     let mut builder = neo_vm::ScriptBuilder::new();
     for parameter in parameters.iter().rev() {

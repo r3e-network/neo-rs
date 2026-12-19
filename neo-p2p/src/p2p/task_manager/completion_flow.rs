@@ -4,14 +4,13 @@ use super::block_validation::{
 };
 use super::peer_commands::disconnect as disconnect_peer;
 use super::{HEADER_TASK_HASH, TaskManager};
-use crate::p2p::{PeerFault, payloads::block::Block};
-use neo_actors::ActorRef;
-use neo_primitives::{RelayError, UInt256};
+use crate::p2p::{PeerFault, PeerRef, payloads::block::Block};
+use neo_primitives::UInt256;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tracing::{trace, warn};
 
 fn note_received_block_drop(
-    actor: &ActorRef,
+    peer: &PeerRef,
     block_index: u32,
     retained_blocks: usize,
     retained_bytes: usize,
@@ -23,7 +22,7 @@ fn note_received_block_drop(
     }
     warn!(
         target: "neo",
-        actor = %actor.path(),
+        peer = %peer.id(),
         block_index,
         retained_blocks,
         retained_bytes,
@@ -45,12 +44,12 @@ impl TaskManager {
 
     pub(super) fn complete_inventory(
         &mut self,
-        actor: &ActorRef,
+        peer: &PeerRef,
         hash: UInt256,
         block: Option<Block>,
         block_index: Option<u32>,
     ) {
-        self.complete_inventory_inner(actor, hash, block, block_index, true);
+        self.complete_inventory_inner(peer, hash, block, block_index, true);
     }
 
     /// Releases only the completing session's task for `block_index` after
@@ -58,27 +57,27 @@ impl TaskManager {
     /// requests for the height.
     pub(super) fn complete_inventory_duplicate(
         &mut self,
-        actor: &ActorRef,
+        peer: &PeerRef,
         hash: UInt256,
         block_index: u32,
     ) {
-        self.complete_inventory_inner(actor, hash, None, Some(block_index), false);
+        self.complete_inventory_inner(peer, hash, None, Some(block_index), false);
     }
 
     fn complete_inventory_inner(
         &mut self,
-        actor: &ActorRef,
+        peer: &PeerRef,
         hash: UInt256,
         block: Option<Block>,
         block_index: Option<u32>,
         allow_empty_block_supply: bool,
     ) {
-        let path = actor.path().to_string();
+        let peer_id = peer.id();
         let index = block.as_ref().map(Block::index).or(block_index);
 
         trace!(
             target: "neo",
-            actor = %actor.path(),
+            peer = %peer_id,
             hash = %hash,
             block_index = ?block_index,
             has_block = block.is_some(),
@@ -86,12 +85,12 @@ impl TaskManager {
             "inventory completed"
         );
 
-        let Some(mut entry) = self.sessions.remove(&path) else {
-            trace!(target: "neo", actor = %path, "inventory completion for unknown session");
+        let Some(mut entry) = self.sessions.remove(&peer_id) else {
+            trace!(target: "neo", peer = %peer_id, "inventory completion for unknown session");
             return;
         };
 
-        let actor_ref = entry.actor.clone();
+        let peer_ref = entry.peer.clone();
 
         let authorized = if let Some(payload) = block.as_ref() {
             let payload_index = payload.index();
@@ -107,12 +106,12 @@ impl TaskManager {
         if !authorized {
             trace!(
                 target: "neo",
-                actor = %actor_ref.path(),
+                peer = %peer_ref.id(),
                 block_index = ?index,
                 hash = %hash,
                 "dropping unsolicited inventory completion"
             );
-            self.sessions.insert(path, entry);
+            self.sessions.insert(peer_id, entry);
             return;
         }
 
@@ -172,7 +171,7 @@ impl TaskManager {
                         // The copies other sessions wait for stay requested.
                         should_request = false;
                         note_received_block_drop(
-                            &actor_ref,
+                            &peer_ref,
                             index,
                             entry.session.received_block.len(),
                             entry.session.received_block_bytes(),
@@ -190,7 +189,7 @@ impl TaskManager {
                             IncomingBlockDisconnect::InvalidIncomingHash => {
                                 warn!(
                                     target: "neo",
-                                    actor = %actor_ref.path(),
+                                    peer = %peer_ref.id(),
                                     block_index = index,
                                     %error,
                                     "disconnecting peer after receiving block with unhashable header"
@@ -247,16 +246,16 @@ impl TaskManager {
             entry.session.register_index_task(index);
         }
 
-        self.sessions.insert(path.clone(), entry);
+        self.sessions.insert(peer_id, entry);
         if let Some(index) = index {
             self.retrack_index_task(index);
         }
 
         if let Some((reason, fault)) = disconnect {
-            if let Err(error) = disconnect_peer(&actor_ref, reason, fault) {
+            if let Err(error) = disconnect_peer(&peer_ref, reason, fault) {
                 warn!(
                     target: "neo",
-                    actor = %actor_ref.path(),
+                    peer = %peer_ref.id(),
                     %error,
                     "failed to disconnect peer after conflicting block"
                 );
@@ -265,7 +264,7 @@ impl TaskManager {
         }
 
         if should_request {
-            self.request_tasks_for_path(&path);
+            self.request_tasks_for_peer(peer_id);
         }
     }
 
@@ -302,7 +301,7 @@ impl TaskManager {
         let mut to_disconnect = Vec::new();
         let mut to_request = Vec::with_capacity(session_count);
 
-        for (path, entry) in &mut self.sessions {
+        for (peer_id, entry) in &mut self.sessions {
             let mut released = false;
             if let Some(stored) = entry.session.remove_received_block(index) {
                 match match_persisted_block(stored, &hash) {
@@ -312,15 +311,11 @@ impl TaskManager {
                     PersistedBlockMatch::Mismatch => {
                         // The peer's copy differs from the block the chain
                         // committed at this height.
-                        to_disconnect.push((entry.actor.clone(), Some(PeerFault::InvalidBlock)));
+                        to_disconnect.push((entry.peer.clone(), Some(PeerFault::InvalidBlock)));
                     }
                 }
             }
             if sequential {
-                // Only the sessions that waited for this height lost a task,
-                // so only they have a pipeline slot to refill. The others keep
-                // their schedule; the timer round and the other completion
-                // paths give them one whenever their state changes.
                 released |= entry.session.index_tasks.remove(&index).is_some();
                 entry.session.note_height_supplied(index);
             } else {
@@ -328,36 +323,32 @@ impl TaskManager {
                 entry.session.prune_unanswered_up_to(index);
             }
             if released || !sequential {
-                to_request.push(path.clone());
+                to_request.push(*peer_id);
             }
         }
 
-        for (actor, fault) in to_disconnect {
+        for (peer, fault) in to_disconnect {
             if let Err(error) =
-                disconnect_peer(&actor, "persisted block hash mismatch".to_string(), fault)
+                disconnect_peer(&peer, "persisted block hash mismatch".to_string(), fault)
             {
                 warn!(
                     target: "neo",
-                    actor = %actor.path(),
+                    peer = %peer.id(),
                     %error,
                     "failed to disconnect peer after mismatched block persistence"
                 );
             }
         }
 
-        for path in to_request {
-            self.request_tasks_for_path(&path);
+        for peer_id in to_request {
+            self.request_tasks_for_peer(peer_id);
         }
     }
 
     pub(super) fn on_persist_failed(&mut self, index: u32) {
-        // The payload already passed block verification. A local commit failure
-        // must not be treated as an invalid peer block, but its completed task
-        // and cached payload have to be released so the height can be requested
-        // again instead of pinning the sliding window forever.
-        let session_paths: Vec<String> = self.sessions.keys().cloned().collect();
-        for path in session_paths {
-            self.with_session_mut(&path, |entry, this| {
+        let session_ids: Vec<crate::p2p::PeerId> = self.sessions.keys().copied().collect();
+        for peer_id in session_ids {
+            self.with_session_mut(peer_id, |entry, this| {
                 entry.session.remove_received_block(index);
                 if entry.session.complete_index_task(index) {
                     this.decrement_index_task(index);
@@ -365,62 +356,5 @@ impl TaskManager {
             });
         }
         self.request_tasks_all();
-    }
-
-    pub(super) fn on_relay_result(&mut self, result: &neo_ledger::RelayResult<()>) {
-        // Handle relay result from blockchain
-        //
-        // RelayResult<()> is Result<(), RelayError> indicating whether the
-        // inventory (block/transaction) was successfully relayed to the network.
-        //
-        // Success case (Ok(())): Inventory validated and added, normal flow continues
-        //
-        // Error cases are logged for monitoring only. This result carries no
-        // peer, so no score can be taken from it; peer scoring happens where the
-        // sender is known (`RemoteNode::on_relay_outcome`).
-
-        if let Err(error) = result {
-            match error {
-                RelayError::ValidationFailed { message } => {
-                    tracing::warn!(
-                        target: "neo::p2p",
-                        message = %message,
-                        "block validation failed from peer"
-                    );
-                }
-                RelayError::AlreadyExists { hash } => {
-                    // Normal P2P behavior - multiple peers may send same block
-                    tracing::trace!(
-                        target: "neo::p2p",
-                        hash = %hash,
-                        "duplicate block received"
-                    );
-                }
-                RelayError::TransactionInvalid { message } => {
-                    tracing::warn!(
-                        target: "neo::p2p",
-                        message = %message,
-                        "invalid transaction from peer"
-                    );
-                }
-                RelayError::MempoolFull { current, max } => {
-                    tracing::debug!(
-                        target: "neo::p2p",
-                        current = %current,
-                        max = %max,
-                        "mempool full, relay rejected"
-                    );
-                    // Future: Temporarily pause requesting transactions
-                }
-                _ => {
-                    // Handle any other relay errors (InvalidHeight, etc.)
-                    tracing::debug!(
-                        target: "neo::p2p",
-                        error = %error,
-                        "relay failed"
-                    );
-                }
-            }
-        }
     }
 }

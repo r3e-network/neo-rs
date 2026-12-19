@@ -1,6 +1,6 @@
 use std::str::FromStr;
 
-use neo_native_contracts::native::{NeoToken, ledger_contract::LedgerContract};
+use neo_execution::native::{NeoToken, ledger_contract::LedgerContract};
 use neo_primitives::BigDecimal;
 use neo_primitives::UInt160;
 use neo_wallets::helper::Helper as WalletHelper;

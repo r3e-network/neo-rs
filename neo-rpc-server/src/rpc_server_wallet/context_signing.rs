@@ -1,15 +1,17 @@
 use super::*;
 
 use super::prepared::TRANSACTION_TYPE_NAME;
-use neo_codec::{BinaryWriter, MemoryReader, Serializable};
 use neo_cryptography::{Base64, Crypto, ECCurve, ECPoint, Hex, MerkleTree, Secp256r1Crypto};
-use neo_ledger::{block_script_hashes_for_verifying, header_script_hashes_for_verifying};
-use neo_native_contracts::native::ContractManagement;
+use neo_execution::ledger::{
+    block_script_hashes_for_verifying, header_script_hashes_for_verifying,
+};
+use neo_execution::native::ContractManagement;
+use neo_execution::{Contract, ContractParameter, ContractParameterValue};
+use neo_primitives::codec::{BinaryWriter, MemoryReader, Serializable};
 use neo_primitives::{ContractParameterType, UInt256, Verifiable};
 use neo_protocol::get_sign_data_vec;
 use neo_protocol::payloads::block::BLOCK_MAX_TX_WIRE_LIMIT;
 use neo_protocol::payloads::{Block, Extensible, Header, Transaction};
-use neo_smart_contract::{Contract, ContractParameter, ContractParameterValue};
 use rand::{RngCore, rngs::OsRng};
 use std::collections::HashMap;
 

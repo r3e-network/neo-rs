@@ -29,6 +29,7 @@ mod core;
 // Extracted submodules with clean implementations
 pub(crate) mod actors;
 pub mod builder;
+pub mod event_bus;
 pub(crate) mod helpers;
 pub(crate) mod mempool;
 pub(crate) mod network;
@@ -52,11 +53,14 @@ pub use core::*;
 // Re-export from extracted modules (these override legacy exports)
 pub use actors::TransactionRouterHandle;
 pub use builder::NeoSystemBuilder;
+pub use event_bus::SystemEventBus;
 // Execution strategy (`ExecutionMode`, fast-path eligibility, dual-execution
 // verification) is execution semantics and lives in `neo-smart-contract`; this
 // re-export keeps the historical `neo_system::ExecutionMode` path resolving.
-pub use neo_smart_contract::application_engine::execution_strategy::ExecutionMode;
-pub use parallel_execution::{ParallelTransactionLoop, parallel_execute_block};
+pub use neo_execution::application_engine::execution_strategy::ExecutionMode;
+pub use parallel_execution::{
+    BlockStmTransactionLoop, DagPartition, MvMemory, TxFootprint, block_stm_execute_block,
+};
 pub use persistence::{
     EmptyBlockProfileSnapshot, ExecutionProfileSnapshot, ExecutionStats, FastPathStatsSnapshot,
     PERSISTENCE_STAGE_NESTING, ParallelExecutionSnapshot,

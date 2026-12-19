@@ -1,14 +1,14 @@
 //! Integration tests for the canonical `NeoSystem` persistence pipeline and
 //! its fast-sync handler / fault-observation behavior.
 
-use neo_native_contracts::ledger_contract::{HashOrIndex, LedgerContract};
+use neo_execution::error::CoreError;
+use neo_execution::ledger_contract::{HashOrIndex, LedgerContract};
 use neo_primitives::{UInt160, UInt256, WitnessScope};
 use neo_protocol::execution::ApplicationExecuted;
-use neo_protocol::execution::Block as LedgerBlock;
+use neo_protocol::payloads::Block as LedgerBlock;
 use neo_protocol::payloads::signer::Signer;
 use neo_protocol::protocol_settings::ProtocolSettings;
 use neo_protocol::witness::Witness;
-use neo_smart_contract::error::CoreError;
 use neo_storage::persistence::PersistenceDataCache;
 use neo_system::events::handlers::CoreResult;
 use neo_system::i_event_handlers::{CommittedHandler, CommittingHandler};
@@ -187,7 +187,7 @@ async fn fast_sync_opt_in_handler_receives_application_executed_data() {
     block.transactions = Vec::new();
 
     system
-        .persist_block(LedgerBlock::from(&block))
+        .persist_block((block).clone())
         .expect("persist block");
 
     assert!(
@@ -200,11 +200,11 @@ async fn fast_sync_opt_in_handler_receives_application_executed_data() {
 async fn persisted_block_and_transaction_state_are_readable_from_ledger_contract() {
     let system = NeoSystem::new(ProtocolSettings::default(), None, None).expect("system");
     let block = faulting_block(&system, 1);
-    let block_hash = LedgerBlock::from(&block).hash();
+    let block_hash = (block).clone().hash();
     let transaction_hash = block.transactions[0].hash();
 
     system
-        .persist_block(LedgerBlock::from(&block))
+        .persist_block((block).clone())
         .expect("persist block");
 
     let store_cache = system.store_cache();
@@ -265,7 +265,7 @@ async fn committing_runs_once_before_committed() {
         .expect("register committed handler");
 
     system
-        .persist_block(LedgerBlock::from(&faulting_block(&system, 0)))
+        .persist_block((faulting_block(&system, 0)).clone())
         .expect("persist block");
 
     assert_eq!(
@@ -289,7 +289,7 @@ async fn persist_block_stops_before_commit_when_committing_handler_fails() {
         .register_committing_handler(Arc::new(FailingCommittingHandler))
         .expect("register handler");
 
-    let Err(err) = system.persist_block(LedgerBlock::from(&block)) else {
+    let Err(err) = system.persist_block((block).clone()) else {
         panic!("committing handler should block persistence")
     };
 
@@ -333,7 +333,7 @@ async fn successful_commit_emits_fault_observation() {
         .expect("register sink");
 
     system
-        .persist_block(LedgerBlock::from(&faulting_block(&system, 1)))
+        .persist_block((faulting_block(&system, 1)).clone())
         .expect("persist faulting block");
 
     let observed = receiver.try_recv().expect("fault observation");
@@ -373,10 +373,7 @@ async fn fault_observation_staging_is_strictly_bounded_after_successful_commit()
         .expect("register sink");
 
     system
-        .persist_block(LedgerBlock::from(&faulting_block(
-            &system,
-            TRANSACTION_COUNT,
-        )))
+        .persist_block((faulting_block(&system, TRANSACTION_COUNT)).clone())
         .expect("persist faulting block");
 
     let mut observations = Vec::new();
@@ -404,7 +401,7 @@ async fn unavailable_sinks_do_not_change_canonical_fault_results() {
     let unregistered_system =
         NeoSystem::new(ProtocolSettings::default(), None, None).expect("system");
     unregistered_system
-        .persist_block(LedgerBlock::from(&faulting_block(&unregistered_system, 8)))
+        .persist_block((faulting_block(&unregistered_system, 8)).clone())
         .expect("missing sink cannot fail persistence");
     assert_eq!(unregistered_system.current_block_index(), 1);
     assert_eq!(
@@ -426,7 +423,7 @@ async fn unavailable_sinks_do_not_change_canonical_fault_results() {
         .expect("register full sink");
 
     full_system
-        .persist_block(LedgerBlock::from(&faulting_block(&full_system, 8)))
+        .persist_block((faulting_block(&full_system, 8)).clone())
         .expect("full sink cannot fail persistence");
     assert_eq!(full_system.current_block_index(), 1);
     assert_eq!(full_receiver.try_recv().expect("sentinel"), sentinel);
@@ -447,7 +444,7 @@ async fn unavailable_sinks_do_not_change_canonical_fault_results() {
         .expect("register closed sink");
 
     closed_system
-        .persist_block(LedgerBlock::from(&faulting_block(&closed_system, 8)))
+        .persist_block((faulting_block(&closed_system, 8)).clone())
         .expect("closed sink cannot fail persistence");
     assert_eq!(closed_system.current_block_index(), 1);
     assert_eq!(
@@ -478,10 +475,7 @@ async fn capacity_shrink_after_staging_drops_without_affecting_commit() {
         .expect("register queue filler");
 
     system
-        .persist_block(LedgerBlock::from(&faulting_block(
-            &system,
-            TRANSACTION_COUNT,
-        )))
+        .persist_block((faulting_block(&system, TRANSACTION_COUNT)).clone())
         .expect("queue capacity changes cannot fail persistence");
 
     assert_eq!(system.current_block_index(), 1);

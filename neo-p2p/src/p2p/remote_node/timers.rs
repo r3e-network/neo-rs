@@ -1,42 +1,26 @@
 //! Timer scheduling and periodic upkeep for `RemoteNode` (pings and cache pruning).
 use super::RemoteNode;
 use super::pending_known_hashes::PENDING_KNOWN_HASH_TTL;
-use crate::p2p::ProtocolMessage;
 use crate::p2p::messages::NetworkMessage;
 use crate::p2p::payloads::ping_payload::PingPayload;
+use crate::p2p::{ChannelResult, LocalNodeHandle, ProtocolMessage};
 use std::time::{Duration, Instant};
 use tracing::trace;
 
-const TIMER_INTERVAL: Duration = Duration::from_secs(30);
+pub(super) const TIMER_INTERVAL: Duration = Duration::from_secs(30);
 const PING_INTERVAL: Duration = Duration::from_secs(60);
 const INBOUND_LIVENESS_TIMEOUT: Duration = Duration::from_secs(180);
 
 impl RemoteNode {
-    pub(super) fn ensure_timer(&mut self, ctx: &mut neo_actors::ActorContext) {
-        if self.timer.is_some() {
-            return;
-        }
-
-        let handle = ctx.schedule_tell_repeatedly_cancelable(
-            TIMER_INTERVAL,
-            TIMER_INTERVAL,
-            &ctx.self_ref(),
-            super::RemoteNodeCommand::TimerTick,
-            None,
-        );
-        self.timer = Some(handle);
+    pub(super) fn ensure_timer(&mut self) {
+        self.timer_armed = true;
     }
 
     pub(super) fn cancel_timer(&mut self) {
-        if let Some(timer) = self.timer.take() {
-            timer.cancel();
-        }
+        self.timer_armed = false;
     }
 
-    pub(super) async fn on_timer(
-        &mut self,
-        ctx: &mut neo_actors::ActorContext,
-    ) -> neo_actors::ActorResult {
+    pub(super) async fn on_timer(&mut self, parent: &LocalNodeHandle) -> ChannelResult<()> {
         let cutoff = Instant::now()
             .checked_sub(PENDING_KNOWN_HASH_TTL)
             .unwrap_or_else(Instant::now);
@@ -48,7 +32,7 @@ impl RemoteNode {
         if self.handshake_complete && self.last_received.elapsed() >= INBOUND_LIVENESS_TIMEOUT {
             return self
                 .fail(
-                    ctx,
+                    parent,
                     crate::p2p::error::P2PError::timeout("peer inbound liveness"),
                 )
                 .await;
@@ -61,7 +45,7 @@ impl RemoteNode {
         }
 
         self.log_outbound_batch_snapshot();
-        self.ensure_timer(ctx);
+        self.ensure_timer();
         Ok(())
     }
 

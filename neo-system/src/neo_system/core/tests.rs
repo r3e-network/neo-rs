@@ -1,14 +1,13 @@
 use super::*;
 use crate::i_event_handlers::{CommittingHandler, WalletChangedHandler};
 use crate::network::p2p::ChannelsConfig;
-use neo_native_contracts::ledger_contract::LedgerContract;
+use neo_execution::contract::Contract;
+use neo_execution::ledger_contract::LedgerContract;
 use neo_primitives::{UInt160, UInt256};
-use neo_protocol::execution::Block as LedgerBlock;
-use neo_protocol::execution::BlockHeader as LedgerBlockHeader;
-use neo_protocol::execution::conversions::{convert_ledger_block, convert_ledger_header};
+use neo_protocol::payloads::Block as LedgerBlock;
+use neo_protocol::payloads::Header as LedgerBlockHeader;
 use neo_protocol::witness::Witness as PayloadWitness;
 use neo_protocol::witness::Witness;
-use neo_smart_contract::contract::Contract;
 use neo_storage::persistence::StoreCache;
 use neo_storage::persistence::providers::memory_store::MemoryStore;
 use neo_storage::persistence::store::Store;
@@ -25,7 +24,7 @@ fn test_chain(length: u32) -> Vec<LedgerBlock> {
     let mut previous_hash = UInt256::zero();
     (0..length)
         .map(|index| {
-            let header = LedgerBlockHeader::new(
+            let header = LedgerBlockHeader::from_parts(
                 0,
                 previous_hash,
                 UInt256::zero(),
@@ -34,9 +33,10 @@ fn test_chain(length: u32) -> Vec<LedgerBlock> {
                 index,
                 0,
                 UInt160::zero(),
-                vec![Witness::new()],
+                Witness::new(),
+                None,
             );
-            let block = LedgerBlock::new(header, Vec::new());
+            let block = LedgerBlock::from_parts(header, Vec::new());
             previous_hash = block.hash();
             block
         })
@@ -120,7 +120,8 @@ fn hydrate_ledger_from_empty_store_is_noop() {
     let ledger = Arc::new(LedgerContext::default());
     let header_cache = Arc::new(HeaderCache::new());
 
-    neo_ledger::hydrate_ledger(&store_cache, &ledger, &header_cache).expect("empty store is valid");
+    neo_execution::ledger::hydrate_ledger(&store_cache, &ledger, &header_cache)
+        .expect("empty store is valid");
 
     assert_eq!(ledger.current_height(), 0);
     assert_eq!(header_cache.count(), 0);
@@ -145,7 +146,7 @@ fn hydrate_ledger_restores_height_and_headers() {
 
     let ledger = Arc::new(LedgerContext::default());
     let header_cache = Arc::new(HeaderCache::new());
-    neo_ledger::hydrate_ledger(&store_cache, &ledger, &header_cache)
+    neo_execution::ledger::hydrate_ledger(&store_cache, &ledger, &header_cache)
         .expect("hydrate complete chain");
 
     assert_eq!(ledger.current_height(), 1);
@@ -164,7 +165,7 @@ fn sample_u160(byte: u8) -> UInt160 {
 
 fn sample_ledger_header() -> LedgerBlockHeader {
     let witness = neo_protocol::witness::Witness::new_with_scripts(vec![1, 2, 3], vec![4, 5, 6]);
-    LedgerBlockHeader::new(
+    LedgerBlockHeader::from_parts(
         1,
         sample_u256(1),
         sample_u256(2),
@@ -173,46 +174,40 @@ fn sample_ledger_header() -> LedgerBlockHeader {
         10,
         3,
         sample_u160(5),
-        vec![witness],
+        witness,
+        None,
     )
 }
 
 #[test]
-fn convert_ledger_header_preserves_fields() {
+fn unified_header_preserves_fields() {
     let header = sample_ledger_header();
-    let converted = convert_ledger_header(header.clone());
 
-    assert_eq!(converted.version(), 1);
-    assert_eq!(converted.prev_hash(), &sample_u256(1));
-    assert_eq!(converted.merkle_root(), &sample_u256(2));
-    assert_eq!(converted.timestamp(), 42);
-    assert_eq!(converted.nonce(), 7);
-    assert_eq!(converted.index(), 10);
-    assert_eq!(converted.primary_index(), 3);
-    assert_eq!(converted.next_consensus(), &sample_u160(5));
+    assert_eq!(header.version(), 1);
+    assert_eq!(header.prev_hash(), &sample_u256(1));
+    assert_eq!(header.merkle_root(), &sample_u256(2));
+    assert_eq!(header.timestamp(), 42);
+    assert_eq!(header.nonce(), 7);
+    assert_eq!(header.index(), 10);
+    assert_eq!(header.primary_index(), 3);
+    assert_eq!(header.next_consensus(), &sample_u160(5));
 
     let expected_witness = PayloadWitness::new_with_scripts(vec![1, 2, 3], vec![4, 5, 6]);
     assert_eq!(
-        converted.witness.invocation_script(),
+        header.witness.invocation_script(),
         expected_witness.invocation_script()
     );
     assert_eq!(
-        converted.witness.verification_script(),
+        header.witness.verification_script(),
         expected_witness.verification_script()
     );
-
-    assert_eq!(header.witnesses.len(), 1);
 }
 
 #[test]
-fn convert_ledger_block_transfers_transactions() {
+fn unified_block_preserves_transactions() {
     let header = sample_ledger_header();
     let txs = Vec::new();
-    let ledger_block = LedgerBlock {
-        header,
-        transactions: txs.clone(),
-    };
-    let block = convert_ledger_block(ledger_block);
+    let block = LedgerBlock::from_parts(header, txs.clone());
     assert_eq!(block.transactions.len(), txs.len());
     assert_eq!(block.header.index(), 10);
 }
@@ -479,7 +474,7 @@ impl CommittingHandler for GenesisIndexCapture {
     fn blockchain_committing_handler(
         &self,
         _system: &dyn Any,
-        block: &neo_protocol::execution::Block,
+        block: &neo_protocol::payloads::Block,
         _snapshot: &neo_storage::persistence::PersistenceDataCache,
         _executed: &[neo_protocol::execution::ApplicationExecuted],
     ) {
@@ -512,18 +507,15 @@ async fn deferred_genesis_persist_notifies_handlers_registered_after_new() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn genesis_persist_never_replaces_the_block_zero_of_another_network() {
-    use neo_protocol::execution::conversions::convert_payload_block;
-
     let other_network = ProtocolSettings::testnet();
     let settings = ProtocolSettings::mainnet();
-    let foreign = neo_ledger::create_genesis_block(&other_network).hash();
+    let foreign = neo_execution::ledger::create_genesis_block(&other_network).hash();
     let shared_store = Arc::new(MemoryStore::new());
 
     // The store holds the complete block 0 of another network, as a data
     // directory copied from one does.
     {
-        let payload = neo_ledger::create_genesis_block(&other_network);
-        let block = convert_payload_block(&payload);
+        let block = neo_execution::ledger::create_genesis_block(&other_network);
         let mut store_cache =
             StoreCache::new_from_store(Arc::clone(&shared_store) as Arc<dyn Store>, false);
         let ledger_contract = LedgerContract::new();
@@ -563,7 +555,7 @@ async fn genesis_persist_never_replaces_the_block_zero_of_another_network() {
         Some(foreign),
         "the stored block 0 must be left as it was"
     );
-    let genesis = neo_ledger::create_genesis_block(&settings).hash();
+    let genesis = neo_execution::ledger::create_genesis_block(&settings).hash();
     assert!(
         !ledger_contract.contains_block(&cache, &genesis),
         "no genesis block may be written over a foreign chain"
@@ -572,7 +564,6 @@ async fn genesis_persist_never_replaces_the_block_zero_of_another_network() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn headers_from_index_checks_current_index_then_header_cache_and_trimmed_store() {
-    use neo_protocol::execution::conversions::convert_payload_block;
     use neo_protocol::payloads::{Block as PayloadBlock, Header as PayloadHeader, Witness};
 
     let settings = ProtocolSettings::testnet();
@@ -596,9 +587,7 @@ async fn headers_from_index_checks_current_index_then_header_cache_and_trimmed_s
     let (_block2, h2, hash2) = make_header(2, hash1);
     let (_block3, h3, _hash3) = make_header(3, hash2);
 
-    system
-        .persist_block(convert_payload_block(&block1))
-        .expect("persist block 1");
+    system.persist_block(block1).expect("persist block 1");
     assert_eq!(system.current_block_index(), 1);
 
     let context = system.context();
@@ -641,8 +630,7 @@ async fn persist_block_batch_64_empty_blocks_with_state_service_matches_single_a
 
 #[tokio::test(flavor = "multi_thread")]
 async fn persist_block_batch_committee_refresh_with_active_voters_matches_single() {
-    use neo_native_contracts::{NativeContract, NeoToken};
-    use neo_protocol::execution::Block as ExecutionBlock;
+    use neo_execution::{NativeContract, NeoToken};
     use neo_protocol::payloads::{Block as PayloadBlock, Header as PayloadHeader, Witness};
     use neo_storage::persistence::{SeekDirection, StoreTransaction};
     use neo_storage::{StorageItem, StorageKey};
@@ -710,7 +698,7 @@ async fn persist_block_batch_committee_refresh_with_active_voters_matches_single
         };
         block.rebuild_merkle_root();
         prev_hash = block.hash();
-        blocks.push(ExecutionBlock::from(&block));
+        blocks.push((block).clone());
     }
 
     for block in blocks.clone() {
@@ -766,9 +754,8 @@ async fn assert_mixed_batch_parity(
     enable_node_cache: bool,
     tx_heights: &[u32],
 ) {
-    use neo_native_contracts::{GasToken, NativeContract, NativeHelpers};
+    use neo_execution::{GasToken, NativeContract, NativeHelpers};
     use neo_primitives::{CallFlags, WitnessScope};
-    use neo_protocol::execution::Block as ExecutionBlock;
     use neo_protocol::payloads::{
         Block as PayloadBlock, Header as PayloadHeader, Signer, Transaction, Witness,
     };
@@ -853,7 +840,7 @@ async fn assert_mixed_batch_parity(
         };
         block.rebuild_merkle_root();
         prev_hash = block.hash();
-        blocks.push(ExecutionBlock::from(&block));
+        blocks.push((block).clone());
     }
 
     for block in blocks.clone() {
@@ -929,15 +916,14 @@ async fn assert_mixed_batch_parity(
 
 #[tokio::test(flavor = "multi_thread")]
 async fn simple_tx_fast_path_single_and_batch_match_canonical_byte_for_byte() {
-    use neo_native_contracts::{GasToken, NativeContract, NativeHelpers, NeoToken};
+    use neo_execution::application_engine::ExecutionMode;
+    use neo_execution::{GasToken, NativeContract, NativeHelpers, NeoToken};
     use neo_primitives::{CallFlags, WitnessScope};
     use neo_protocol::Hardfork;
-    use neo_protocol::execution::Block as ExecutionBlock;
     use neo_protocol::payloads::{
         Block as PayloadBlock, Header as PayloadHeader, Signer, Transaction, TransactionAttribute,
         Witness,
     };
-    use neo_smart_contract::application_engine::ExecutionMode;
     use neo_storage::persistence::SeekDirection;
     use neo_vm::{OpCode, ScriptBuilder, VmState};
 
@@ -1154,7 +1140,7 @@ async fn simple_tx_fast_path_single_and_batch_match_canonical_byte_for_byte() {
             };
             block.rebuild_merkle_root();
             prev_hash = block.hash();
-            blocks.push(ExecutionBlock::from(&block));
+            blocks.push((block).clone());
         }
 
         for block in blocks.clone() {

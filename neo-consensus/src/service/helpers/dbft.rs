@@ -16,7 +16,7 @@ impl ConsensusService {
         &self,
         payload: &ConsensusPayload,
     ) -> ConsensusResult<Vec<u8>> {
-        use neo_codec::BinaryWriter;
+        use neo_primitives::codec::BinaryWriter;
 
         let sender = self.dbft_sender(payload.validator_index)?;
         let message_bytes = payload.to_message_bytes();

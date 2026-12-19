@@ -3,8 +3,7 @@ use super::{RemoteNode, RemoteNodeCommand};
 use crate::p2p::connection::ConnectionState;
 use crate::p2p::error::P2PError as NetworkError;
 use crate::p2p::messages::{NetworkMessage, ProtocolMessage};
-use crate::p2p::timeouts;
-use neo_actors::{ActorContext, ActorResult};
+use crate::p2p::{ChannelResult, LocalNodeHandle, PeerRef, timeouts};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
@@ -32,15 +31,19 @@ async fn wait_for_handshake_ready(
 }
 
 impl RemoteNode {
-    pub(super) async fn start_protocol(&mut self, ctx: &mut ActorContext) -> ActorResult {
+    pub(super) async fn start_protocol(
+        &mut self,
+        self_ref: &PeerRef,
+        parent: &LocalNodeHandle,
+    ) -> ChannelResult<()> {
         debug!(
             target: "neo",
             endpoint = %self.endpoint,
             reader_spawned = self.reader_spawned,
             "starting protocol handshake"
         );
-        self.ensure_timer(ctx);
-        self.arm_handshake_timeout(ctx);
+        self.ensure_timer();
+        self.arm_handshake_timeout();
 
         self.writer.set_state(ConnectionState::Handshaking);
 
@@ -53,21 +56,21 @@ impl RemoteNode {
         });
         self.writer.compression_allowed = allow_compression && self.config.enable_compression;
 
-        self.spawn_reader(ctx);
+        self.spawn_reader(self_ref);
 
         let message = NetworkMessage::new(ProtocolMessage::Version(self.local_version.clone()));
 
         // Send version message immediately on the split write half.
         if let Err(err) = self.writer.send_message_immediate(&message).await {
             let network_error = NetworkError::ConnectionError(err.to_string());
-            return self.fail(ctx, network_error).await;
+            return self.fail(parent, network_error).await;
         }
 
         self.last_sent = Instant::now();
         Ok(())
     }
 
-    pub(super) fn spawn_reader(&mut self, ctx: &ActorContext) {
+    pub(super) fn spawn_reader(&mut self, self_ref: &PeerRef) {
         if self.reader_spawned {
             return;
         }
@@ -75,12 +78,11 @@ impl RemoteNode {
             return;
         };
 
-        let actor = ctx.self_ref();
+        let peer = self_ref.clone();
         let endpoint = self.endpoint;
         let handshake_done = Arc::clone(&self.handshake_done);
         let handshake_notify = Arc::clone(&self.handshake_notify);
-        let inbound_queued_bytes = Arc::clone(&self.inbound_queued_bytes);
-        let inbound_budget_notify = Arc::clone(&self.inbound_budget_notify);
+        let inbound_queue = Arc::clone(&self.inbound_queue);
         let cancellation = self.reader_cancellation.child_token();
         // Detached tracked reader task: dropping the handle (rather than
         // awaiting) is intentional; the tracker owns cancellation/teardown.
@@ -97,44 +99,29 @@ impl RemoteNode {
                         let command = message.command();
                         let weight = super::inbound_message_weight(&message);
                         loop {
-                            let current = inbound_queued_bytes.load(Ordering::Acquire);
-                            if current == 0
-                                || current.saturating_add(weight)
-                                    <= super::MAX_INBOUND_QUEUED_BYTES
-                            {
-                                inbound_queued_bytes.fetch_add(weight, Ordering::AcqRel);
+                            if inbound_queue.try_reserve(weight) {
                                 break;
                             }
-                            let notified = inbound_budget_notify.notified();
-                            if inbound_queued_bytes
-                                .load(Ordering::Acquire)
-                                .saturating_add(weight)
-                                <= super::MAX_INBOUND_QUEUED_BYTES
-                            {
-                                continue;
+                            let peer_notified = inbound_queue.peer_notified();
+                            let global_notified = inbound_queue.global_notified();
+                            if inbound_queue.try_reserve(weight) {
+                                break;
                             }
                             tokio::select! {
                                 () = cancellation.cancelled() => return,
-                                () = notified => {}
+                                () = peer_notified => {}
+                                () = global_notified => {}
                             }
                         }
                         let delivered = tokio::select! {
                             () = cancellation.cancelled() => {
-                                let _ = inbound_queued_bytes.try_update(
-                                    Ordering::AcqRel,
-                                    Ordering::Acquire,
-                                    |cur| Some(cur.saturating_sub(weight)),
-                                );
+                                inbound_queue.release(weight);
                                 break;
                             }
-                            delivered = actor.tell_async(RemoteNodeCommand::Inbound(message)) => delivered,
+                            delivered = peer.send(RemoteNodeCommand::Inbound(message)) => delivered,
                         };
                         if let Err(err) = delivered {
-                            let _ = inbound_queued_bytes.try_update(
-                                Ordering::AcqRel,
-                                Ordering::Acquire,
-                                |cur| Some(cur.saturating_sub(weight)),
-                            );
+                            inbound_queue.release(weight);
                             warn!(target: "neo", error = %err, "failed to deliver inbound message to remote node actor");
                             break;
                         } else {
@@ -195,7 +182,7 @@ impl RemoteNode {
                             error = %error,
                             "read loop encountered network error"
                         );
-                        let _ = actor.tell(RemoteNodeCommand::ConnectionError { error });
+                        let _ = peer.try_send(RemoteNodeCommand::ConnectionError { error });
                         break;
                     }
                 }
@@ -222,25 +209,15 @@ impl RemoteNode {
         }
     }
 
-    pub(super) fn arm_handshake_timeout(&mut self, ctx: &ActorContext) {
-        if self.handshake_timeout.is_some() {
+    pub(super) fn arm_handshake_timeout(&mut self) {
+        if self.handshake_deadline.is_some() {
             return;
         }
-
-        let actor = ctx.self_ref();
-        let handle = ctx.schedule_tell_once_cancelable(
-            self.config.handshake_timeout,
-            &actor,
-            RemoteNodeCommand::HandshakeTimeout,
-            None,
-        );
-        self.handshake_timeout = Some(handle);
+        self.handshake_deadline = Some(tokio::time::Instant::now() + self.config.handshake_timeout);
     }
 
     pub(super) fn cancel_handshake_timeout(&mut self) {
-        if let Some(timeout) = self.handshake_timeout.take() {
-            timeout.cancel();
-        }
+        self.handshake_deadline = None;
     }
 }
 

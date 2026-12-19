@@ -6,21 +6,21 @@ use crate::rpc_server_settings::RpcServerConfig;
 use crate::session::Session;
 use crate::test_support::{find_handler, test_system};
 use neo_cryptography::Base64;
-use neo_native_contracts::native::{ContractManagement, CryptoLib, NativeContract, NeoToken};
+use neo_execution::StorageItemExt;
+use neo_execution::application_engine::ApplicationEngine;
+use neo_execution::contract::Contract;
+use neo_execution::contract_state::{ContractState, NefFile};
+use neo_execution::helper::Helper as ContractHelper;
+use neo_execution::iterators::{IteratorInterop, StorageIterator};
+use neo_execution::manifest::{
+    ContractAbi, ContractManifest, ContractMethodDescriptor, ContractParameterDefinition,
+};
+use neo_execution::native::{ContractManagement, CryptoLib, NativeContract, NeoToken};
 use neo_primitives::{ContractParameterType, FindOptions, TriggerType, UInt160, WitnessScope};
 use neo_protocol::ProtocolSettings;
 use neo_protocol::payloads::Signer;
 use neo_protocol::payloads::transaction::Transaction;
 use neo_protocol::witness::Witness;
-use neo_smart_contract::StorageItemExt;
-use neo_smart_contract::application_engine::ApplicationEngine;
-use neo_smart_contract::contract::Contract;
-use neo_smart_contract::contract_state::{ContractState, NefFile};
-use neo_smart_contract::helper::Helper as ContractHelper;
-use neo_smart_contract::iterators::{IteratorInterop, StorageIterator};
-use neo_smart_contract::manifest::{
-    ContractAbi, ContractManifest, ContractMethodDescriptor, ContractParameterDefinition,
-};
 use neo_storage::persistence::transaction::apply_tracked_items;
 use neo_storage::{StorageItem, StorageKey};
 use neo_system::NeoSystem;
@@ -191,7 +191,7 @@ async fn invokefunction_reports_unserializable_notification_in_place() {
         false,
     )
     .expect("run method");
-    let dag_event = neo_smart_contract::manifest::ContractEventDescriptor::new(
+    let dag_event = neo_execution::manifest::ContractEventDescriptor::new(
         "DagBomb".to_string(),
         vec![
             ContractParameterDefinition::new("payload".to_string(), ContractParameterType::Any)
@@ -218,7 +218,7 @@ async fn invokefunction_reports_unserializable_notification_in_place() {
         system.settings().clone(),
         50_000_000_000,
         None,
-        neo_native_contracts::native::composition::default_native_services(),
+        neo_execution::native::composition::default_native_services(),
     )
     .expect("engine");
     let contract_bytes = engine

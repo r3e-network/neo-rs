@@ -8,12 +8,12 @@ use crate::tokens_tracker::{
     Nep17TransferKey, TokenBalance, TokenTransfer, TokenTransferKey, TokensTrackerService,
     TokensTrackerSettings, find_prefix, find_range,
 };
-use neo_codec::Serializable;
 use neo_cryptography::Hex;
-use neo_native_contracts::native::contract_management::ContractManagement;
+use neo_execution::application_engine::TEST_MODE_GAS;
+use neo_execution::native::contract_management::ContractManagement;
 use neo_primitives::CallFlags;
 use neo_primitives::UInt160;
-use neo_smart_contract::application_engine::TEST_MODE_GAS;
+use neo_primitives::codec::Serializable;
 use neo_vm::OpCode;
 use neo_vm::ScriptBuilder;
 use neo_vm::VmState as VMState;

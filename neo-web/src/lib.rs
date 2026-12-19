@@ -52,11 +52,13 @@
 //! validators given to `chain_open` (`RoleManagement.getDesignatedByRole`), so
 //! `balance` is as trustworthy as the header chain and those keys.
 
+#![deny(unsafe_code)]
 use std::slice;
 
 mod api;
 
 #[cfg(target_arch = "wasm32")]
+#[allow(unsafe_code)]
 mod host_random {
     //! Entropy supplied by the page.
     use core::num::NonZeroU32;
@@ -69,7 +71,7 @@ mod host_random {
         fn neo_web_random(ptr: *mut u8, len: usize) -> u8;
     }
 
-    pub fn fill(dest: &mut [u8]) -> Result<(), Error> {
+    pub(crate) fn fill(dest: &mut [u8]) -> Result<(), Error> {
         // SAFETY: the host writes at most `dest.len()` bytes into `dest`.
         if unsafe { neo_web_random(dest.as_mut_ptr(), dest.len()) } == 0 {
             Ok(())
@@ -93,14 +95,17 @@ const MAX_WEB_ALLOC_BYTES: usize = 16 * 1024 * 1024;
 ///
 /// The caller writes at most `len` bytes to the returned pointer and passes
 /// the pointer with the same `len` to [`neo_web_call`].
+#[allow(unsafe_code)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn neo_web_alloc(len: usize) -> *mut u8 {
     if len > MAX_WEB_ALLOC_BYTES {
         return core::ptr::null_mut();
     }
-    let mut buffer = Vec::<u8>::with_capacity(len);
-    let pointer = buffer.as_mut_ptr();
-    core::mem::forget(buffer);
+    // Use `Box<[u8]>` so the exact allocation layout matches `neo_web_free`
+    // (avoiding `Vec` over-capacity UB in `Vec::from_raw_parts(ptr, len, len)`).
+    let mut boxed: Box<[u8]> = vec![0u8; len].into_boxed_slice();
+    let pointer = boxed.as_mut_ptr();
+    core::mem::forget(boxed);
     pointer
 }
 
@@ -111,6 +116,7 @@ pub unsafe extern "C" fn neo_web_alloc(len: usize) -> *mut u8 {
 /// `ptr` must point to `len` initialized bytes, or be null for an empty
 /// request. The caller releases the result with [`neo_web_free`], passing
 /// `4 + length`.
+#[allow(unsafe_code)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn neo_web_call(ptr: *const u8, len: usize) -> *mut u8 {
     let request = if ptr.is_null() {
@@ -118,16 +124,21 @@ pub unsafe extern "C" fn neo_web_call(ptr: *const u8, len: usize) -> *mut u8 {
     } else if len > MAX_WEB_ALLOC_BYTES {
         return core::ptr::null_mut();
     } else {
+        // SAFETY: Caller contract guarantees `ptr` is valid for `len` initialized bytes.
         unsafe { slice::from_raw_parts(ptr, len) }
     };
     let response = api::handle(request);
     let length = u32::try_from(response.len()).unwrap_or(u32::MAX);
     let written = usize::try_from(length).expect("u32 fits in usize");
-    let mut buffer = Vec::with_capacity(4 + written);
+    let Some(total) = 4usize.checked_add(written) else {
+        return core::ptr::null_mut();
+    };
+    let mut buffer = Vec::with_capacity(total);
     buffer.extend_from_slice(&length.to_le_bytes());
     buffer.extend_from_slice(&response[..written]);
-    let pointer = buffer.as_mut_ptr();
-    core::mem::forget(buffer);
+    let mut boxed = buffer.into_boxed_slice();
+    let pointer = boxed.as_mut_ptr();
+    core::mem::forget(boxed);
     pointer
 }
 
@@ -137,9 +148,43 @@ pub unsafe extern "C" fn neo_web_call(ptr: *const u8, len: usize) -> *mut u8 {
 ///
 /// `ptr` must come from [`neo_web_alloc`] or [`neo_web_call`] with the same
 /// `len`, and must not be used again afterwards.
+#[allow(unsafe_code)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn neo_web_free(ptr: *mut u8, len: usize) {
     if !ptr.is_null() {
-        drop(unsafe { Vec::from_raw_parts(ptr, len, len) });
+        // SAFETY: `neo_web_alloc` and `neo_web_call` both forget a `Box<[u8]>` of length `len`.
+        drop(unsafe { Box::from_raw(core::ptr::slice_from_raw_parts_mut(ptr, len)) });
+    }
+}
+
+#[cfg(test)]
+#[allow(unsafe_code)]
+mod ffi_tests {
+    use super::*;
+
+    #[test]
+    fn alloc_call_and_free_roundtrip_with_exact_boxed_slice_layout() {
+        let req = br#"{"method":"unknown_probe"}"#;
+        // SAFETY: `neo_web_alloc` returns a writable buffer of `req.len()` bytes.
+        let in_ptr = unsafe { neo_web_alloc(req.len()) };
+        assert!(!in_ptr.is_null());
+        unsafe {
+            core::ptr::copy_nonoverlapping(req.as_ptr(), in_ptr, req.len());
+        }
+        // SAFETY: `in_ptr` holds `req.len()` initialized bytes.
+        let out_ptr = unsafe { neo_web_call(in_ptr, req.len()) };
+        assert!(!out_ptr.is_null());
+        unsafe { neo_web_free(in_ptr, req.len()) };
+
+        let len_bytes = unsafe { slice::from_raw_parts(out_ptr, 4) };
+        let body_len =
+            u32::from_le_bytes([len_bytes[0], len_bytes[1], len_bytes[2], len_bytes[3]]) as usize;
+        let body = unsafe { slice::from_raw_parts(out_ptr.add(4), body_len) };
+        assert!(body.starts_with(br#"{"error":"#));
+        unsafe { neo_web_free(out_ptr, 4 + body_len) };
+
+        // Zero-length allocation/free must remain sound.
+        let empty = unsafe { neo_web_alloc(0) };
+        unsafe { neo_web_free(empty, 0) };
     }
 }

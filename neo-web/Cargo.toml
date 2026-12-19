@@ -22,8 +22,7 @@ crate-type = ["cdylib", "rlib"]
 # Internal crates. Every dependency builds for wasm32-unknown-unknown; see the
 # trust model in neo-light-client, which this crate exposes unchanged.
 neo-light-client = { workspace = true }
-neo-primitives = { workspace = true }
-neo-codec = { workspace = true }
+neo-primitives = { workspace = true, default-features = false }
 neo-protocol = { workspace = true }
 # Public keys of the state validators (`chain_open`).
 neo-cryptography = { workspace = true }
@@ -39,10 +38,11 @@ serde_json = { workspace = true }
 # random bytes from the page through `register_custom_getrandom!`.
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 getrandom = { version = "0.2", features = ["custom"] }
+getrandom_04 = { package = "getrandom", version = "0.4", features = ["wasm_js"] }
 
 [dev-dependencies]
 # Checks the signed witness of `transfer_sign` with the verifier of the node.
-neo-smart-contract = { workspace = true }
+neo-execution = { workspace = true, default-features = false }
 
 [lints]
 workspace = true

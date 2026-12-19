@@ -354,7 +354,7 @@ async fn client_identity_is_the_tcp_peer_not_a_forwarding_header() {
                     client_identity::current_client_key(),
                     request.extensions().get::<SocketAddr>().copied(),
                 ));
-                Ok::<_, !>(HttpResponse::new(Bytes::new().into()))
+                Ok::<_, Infallible>(HttpResponse::new(Bytes::new().into()))
             }
         })
     };

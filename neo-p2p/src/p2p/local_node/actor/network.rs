@@ -6,15 +6,16 @@ use super::LocalNodeActor;
 impl LocalNodeActor {
     pub(super) async fn spawn_remote(
         &mut self,
-        ctx: &mut ActorContext,
+        self_handle: &LocalNodeHandle,
         stream: TcpStream,
         remote: SocketAddr,
         local: SocketAddr,
         is_trusted: bool,
         inbound: bool,
-    ) -> ActorResult {
+    ) -> ChannelResult<()> {
         let config = self.peer.config().clone();
-        let actor_name = format!("remote-{:016x}", neo_primitives::random::random_u64());
+        let peer_id = crate::p2p::allocate_peer_id();
+        let slot_key = peer_id.to_string();
 
         let version_payload = self.state.version_payload();
         let settings = self.state.settings();
@@ -24,10 +25,10 @@ impl LocalNodeActor {
         };
 
         // SECURITY: Reserve a connection slot *before* the frame buffers, reader
-        // task, and remote node actor are created. Connections that withhold the
+        // task, and remote node task are created. Connections that withhold the
         // `version` message previously consumed all of those resources without
         // counting against `max_connections` / `max_connections_per_address`.
-        if inbound && let Err(reason) = self.state.try_reserve_inbound_slot(&actor_name, remote) {
+        if inbound && let Err(reason) = self.state.try_reserve_inbound_slot(&slot_key, remote) {
             debug!(
                 target: "neo",
                 endpoint = %remote,
@@ -37,14 +38,13 @@ impl LocalNodeActor {
             return Ok(());
         }
 
-        let connection = Arc::new(std::sync::Mutex::new(Some(
-            crate::p2p::PeerConnection::from_channels_config(stream, remote, inbound, &config),
-        )));
-
-        let props = RemoteNode::props(
+        let connection =
+            crate::p2p::PeerConnection::from_channels_config(stream, remote, inbound, &config);
+        let task_manager = system_context.task_manager();
+        let remote_node = RemoteNode::new(
             Arc::clone(&system_context),
             Arc::clone(&self.state),
-            Arc::clone(&connection),
+            connection,
             remote,
             local,
             version_payload,
@@ -54,64 +54,30 @@ impl LocalNodeActor {
             inbound,
         );
 
-        match ctx.actor_of(props, actor_name.clone()) {
-            Ok(actor) => {
-                if inbound {
-                    // Re-key the reservation onto the actor path so every
-                    // teardown path can find and release it.
-                    let path_key = actor.path().to_string();
-                    self.state.rename_inbound_slot(&actor_name, &path_key);
-                    // The slot must never outlive the connection: watch the actor
-                    // even before registration so handshake timeouts, disconnects
-                    // and protocol errors all release it via `handle_terminated`.
-                    if let Err(err) = ctx.watch(&actor) {
-                        warn!(
-                            target: "neo",
-                            endpoint = %remote,
-                            error = %err,
-                            "failed to watch inbound remote node; dropping connection"
-                        );
-                        self.state.release_inbound_slot(&path_key);
-                        if let Err(stop_err) = ctx.stop(&actor) {
-                            warn!(
-                                target: "neo",
-                                endpoint = %remote,
-                                error = %stop_err,
-                                "failed to stop untracked inbound remote node"
-                            );
-                        }
-                        return Ok(());
-                    }
-                }
-                if let Err(err) = actor.tell(RemoteNodeCommand::StartProtocol) {
-                    warn!(target: "neo", endpoint = %remote, error = %err, "failed to start protocol");
-                    if inbound {
-                        self.state.release_inbound_slot(&actor.path().to_string());
-                    }
-                    if !inbound {
-                        self.release_pending(remote, true);
-                    }
-                }
-                Ok(())
-            }
-            Err(err) => {
-                warn!(target: "neo", endpoint = %remote, error = %err, "failed to spawn remote node actor");
-                if inbound {
-                    self.state.release_inbound_slot(&actor_name);
-                }
-                if !inbound {
-                    self.release_pending(remote, true);
-                }
-                Ok(())
+        let (tx, rx) = mpsc::channel(crate::p2p::runtime::PEER_MAILBOX_CAPACITY);
+        let (relay_tx, relay_rx) = mpsc::channel(crate::p2p::runtime::PEER_RELAY_CAPACITY);
+        let peer_ref = PeerRef::new(peer_id, tx, relay_tx);
+        let parent = self_handle.clone();
+        let peer_cancel = self.task_cancellation.child_token();
+        let run_ref = peer_ref.clone();
+        drop(self.spawned_tasks.spawn(async move {
+            remote_node
+                .run(run_ref, parent, task_manager, rx, relay_rx, peer_cancel)
+                .await;
+        }));
+
+        if let Err(err) = peer_ref.try_send(RemoteNodeCommand::StartProtocol) {
+            warn!(target: "neo", endpoint = %remote, error = %err, "failed to start protocol");
+            if inbound {
+                self.state.release_inbound_slot(&slot_key);
+            } else {
+                self.release_pending(remote, true);
             }
         }
+        Ok(())
     }
 
-    pub(super) async fn need_more_peers(
-        &mut self,
-        _ctx: &mut ActorContext,
-        count: usize,
-    ) -> ActorResult {
+    pub(super) async fn need_more_peers(&mut self, count: usize) -> ChannelResult<()> {
         if count == 0 {
             return Ok(());
         }
@@ -126,7 +92,10 @@ impl LocalNodeActor {
             trace!(target: "neo", requested, "requesting additional peers from network");
             let message = NetworkMessage::new(ProtocolMessage::GetAddr);
             for entry in self.state.remote_entries() {
-                if let Err(error) = entry.actor.tell(RemoteNodeCommand::Send(message.clone())) {
+                if let Err(error) = entry
+                    .peer
+                    .try_send(RemoteNodeCommand::Send(message.clone()))
+                {
                     warn!(
                         target: "neo",
                         remote = %entry.snapshot.remote_address,
@@ -194,11 +163,11 @@ impl LocalNodeActor {
     /// tracked wrapper is cancelled on stop; the blocking call ends within the
     /// UPnP timeouts and its result is then dropped.
     #[cfg(feature = "upnp")]
-    pub(super) fn start_upnp(&mut self, ctx: &ActorContext) {
+    pub(super) fn start_upnp(&mut self, self_handle: &LocalNodeHandle) {
         let Some(port) = self.peer.claim_upnp_setup() else {
             return;
         };
-        let actor_ref = ctx.self_ref();
+        let local_handle = self_handle.clone();
         self.spawn_background(async move {
             let outcome = tokio::task::spawn_blocking(move || {
                 use crate::upnp::UPnP;
@@ -213,7 +182,7 @@ impl LocalNodeActor {
             .await;
             match outcome {
                 Ok(Some(address)) => {
-                    if let Err(err) = actor_ref.tell(LocalNodeCommand::UpnpExternalAddress {
+                    if let Err(err) = local_handle.tell(LocalNodeCommand::UpnpExternalAddress {
                         address,
                     }) {
                         warn!(target: "neo", error = %err, "failed to deliver UPnP external address");
@@ -225,7 +194,7 @@ impl LocalNodeActor {
         });
     }
 
-    pub(super) fn start_listener(&mut self, ctx: &ActorContext) {
+    pub(super) fn start_listener(&mut self, self_handle: &LocalNodeHandle) {
         if let Some(cancel) = self.listener_cancellation.take() {
             cancel.cancel();
         }
@@ -235,13 +204,13 @@ impl LocalNodeActor {
         };
 
         // Bind synchronously to detect errors early and avoid silent listener failures.
-        let std_listener = match StdTcpListener::bind(endpoint) {
+        // For IPv6 listeners, request dual-stack (`IPV6_V6ONLY = false`) via safe
+        // `socket2` APIs so IPv4-mapped and native IPv6 peers share one socket.
+        let std_listener = match bind_p2p_listener(endpoint) {
             Ok(listener) => listener,
             Err(error) => {
                 error!(target: "neo", endpoint = %endpoint, %error, "failed to bind TCP listener; local node will stop");
-                if let Err(err) = ctx.stop_self() {
-                    warn!(target: "neo", error = %err, "failed to stop local node after bind error");
-                }
+                self.stop_requested = true;
                 return;
             }
         };
@@ -253,13 +222,11 @@ impl LocalNodeActor {
             Ok(l) => l,
             Err(err) => {
                 error!(target: "neo", %err, "failed to convert std listener to tokio; local node will stop");
-                if let Err(e) = ctx.stop_self() {
-                    warn!(target: "neo", error = %e, "failed to stop local node after listener conversion error");
-                }
+                self.stop_requested = true;
                 return;
             }
         };
-        let actor_ref = ctx.self_ref();
+        let local_handle = self_handle.clone();
         let listener_cancellation = self.task_cancellation.child_token();
         self.listener_cancellation = Some(listener_cancellation.clone());
         self.spawn_background(async move {
@@ -273,7 +240,7 @@ impl LocalNodeActor {
                                 if let Err(err) = stream.set_nodelay(true) {
                                     warn!(target: "neo", endpoint = %remote, error = %err, "failed to enable TCP_NODELAY for inbound connection");
                                 }
-                                if let Err(err) = actor_ref.tell(LocalNodeCommand::InboundTcpAccepted {
+                                if let Err(err) = local_handle.tell(LocalNodeCommand::InboundTcpAccepted {
                                     stream,
                                     remote,
                                     local,
@@ -293,5 +260,39 @@ impl LocalNodeActor {
                 }
             }
         });
+    }
+}
+
+fn bind_p2p_listener(endpoint: SocketAddr) -> std::io::Result<StdTcpListener> {
+    if !endpoint.is_ipv6() {
+        return StdTcpListener::bind(endpoint);
+    }
+    let socket = socket2::Socket::new(
+        socket2::Domain::IPV6,
+        socket2::Type::STREAM,
+        Some(socket2::Protocol::TCP),
+    )?;
+    // Enable dual-stack reception where supported by the OS.
+    let _ = socket.set_only_v6(false);
+    let _ = socket.set_reuse_address(true);
+    socket.bind(&endpoint.into())?;
+    socket.listen(1024)?;
+    Ok(StdTcpListener::from(socket))
+}
+
+#[cfg(test)]
+mod listener_tests {
+    use super::*;
+
+    #[test]
+    fn bind_p2p_listener_supports_ipv4_and_ipv6_loopback() {
+        let v4: SocketAddr = "127.0.0.1:0".parse().expect("v4 addr");
+        let l4 = bind_p2p_listener(v4).expect("bind v4");
+        assert!(l4.local_addr().expect("local v4").is_ipv4());
+
+        let v6: SocketAddr = "[::1]:0".parse().expect("v6 addr");
+        if let Ok(l6) = bind_p2p_listener(v6) {
+            assert!(l6.local_addr().expect("local v6").is_ipv6());
+        }
     }
 }

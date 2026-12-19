@@ -3,7 +3,7 @@
 //
 
 use super::*;
-use neo_mempool::{AdmissionChainPort, ChainQuery, ChainQueryError, ChainQueryResult};
+use neo_consensus::mempool::{AdmissionChainPort, ChainQuery, ChainQueryError, ChainQueryResult};
 
 /// The node's persisted chain state, as mempool admission asks for it.
 ///
@@ -71,7 +71,7 @@ impl Blockchain {
     ///
     /// The admission policy itself (pool membership, on-chain presence, persisted
     /// conflicts, then the pool's own checks) is owned by
-    /// `neo_mempool::admit_transaction`; the actor only supplies the runtime pool
+    /// `neo_consensus::mempool::admit_transaction`; the actor only supplies the runtime pool
     /// handle and the chain-state view and returns the verdict.
     #[tracing::instrument(name = "blockchain_new_tx", skip(self, transaction), fields(tx_hash = tracing::field::Empty))]
     pub(super) fn on_new_transaction(&self, transaction: &Transaction) -> VerifyResult {
@@ -102,9 +102,14 @@ impl Blockchain {
         let memory_pool = context.memory_pool_handle();
         let mut pool = memory_pool.lock();
         if preverified {
-            neo_mempool::admit_preverified_transaction(&mut pool, transaction, &chain, &settings)
+            neo_consensus::mempool::admit_preverified_transaction(
+                &mut pool,
+                transaction,
+                &chain,
+                &settings,
+            )
         } else {
-            neo_mempool::admit_transaction(&mut pool, transaction, &chain, &settings)
+            neo_consensus::mempool::admit_transaction(&mut pool, transaction, &chain, &settings)
         }
     }
 }

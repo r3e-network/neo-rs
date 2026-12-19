@@ -14,64 +14,36 @@ use crate::NeoSystem;
 use crate::network::p2p::payloads::{
     block::Block as PayloadBlock, header::Header, transaction::Transaction,
 };
-use async_trait::async_trait;
-use neo_actors::{Actor, ActorContext, ActorResult, Props};
-use neo_native_contracts::LedgerContract;
+use neo_execution::LedgerContract;
 use neo_primitives::{UInt160, UInt256};
-use neo_protocol::execution::Block;
+use neo_protocol::payloads::Block;
 use neo_protocol::protocol_settings::ProtocolSettings;
 use neo_protocol::witness::Witness;
-use std::any::Any;
 use std::sync::Arc;
-use tokio::sync::mpsc;
+use tokio::sync::oneshot;
 use tokio::time::{Duration, timeout};
-
-struct ImportResultProbe {
-    tx: mpsc::UnboundedSender<ImportResult>,
-}
-
-#[async_trait]
-impl Actor for ImportResultProbe {
-    async fn handle(
-        &mut self,
-        envelope: Box<dyn Any + Send>,
-        _ctx: &mut ActorContext,
-    ) -> ActorResult {
-        if let Ok(result) = envelope.downcast::<ImportResult>() {
-            let _ = self.tx.send(*result);
-        }
-        Ok(())
-    }
-}
 
 fn new_system() -> Arc<NeoSystem> {
     NeoSystem::new(ProtocolSettings::default(), None, None).expect("neo system")
 }
 
-/// Sends `blocks` through the blockchain actor's Import message and returns the
+/// Sends `blocks` through the blockchain loop's Import command and returns the
 /// typed reply.
 async fn import(system: &NeoSystem, blocks: Vec<Block>, verify: bool) -> ImportResult {
-    let (tx, mut rx) = mpsc::unbounded_channel();
-    let probe = system
-        .actor_system()
-        .actor_of(
-            Props::new(move || ImportResultProbe { tx: tx.clone() }),
-            "import_result_probe",
-        )
-        .expect("probe actor");
-
+    let (tx, rx) = oneshot::channel();
     let blocks: Vec<Arc<Block>> = blocks.into_iter().map(Arc::new).collect();
     let import = Import {
         block: Arc::clone(blocks.first().expect("at least one block")),
         blocks,
         verify,
+        reply: Some(tx),
     };
     system
-        .blockchain_actor()
-        .tell_from(BlockchainCommand::Import(import), Some(probe))
+        .blockchain_handle()
+        .try_send(BlockchainCommand::Import(import))
         .expect("send import");
 
-    timeout(Duration::from_secs(30), rx.recv())
+    timeout(Duration::from_secs(30), rx)
         .await
         .expect("import reply timeout")
         .expect("import reply")
@@ -119,7 +91,7 @@ fn body_consistent_block(index: u32, transactions: Vec<Transaction>) -> Block {
     payload.header = header;
     payload.transactions = transactions;
     payload.rebuild_merkle_root();
-    Block::from(&payload)
+    payload
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -127,7 +99,7 @@ async fn trusted_import_rejects_body_not_matching_merkle_root() {
     let system = new_system();
     // Header commits to an empty body; a transaction is substituted in.
     let mut block = body_consistent_block(1, Vec::new());
-    assert_eq!(block.header.merkle_root, UInt256::zero());
+    assert_eq!(*block.header.merkle_root(), UInt256::zero());
     block.transactions = vec![distinct_transaction(1)];
 
     let result = import(&system, vec![block], false).await;
@@ -138,7 +110,7 @@ async fn trusted_import_rejects_body_not_matching_merkle_root() {
 async fn trusted_import_rejects_non_zero_merkle_root_for_empty_body() {
     let system = new_system();
     let mut block = body_consistent_block(1, vec![distinct_transaction(1)]);
-    assert_ne!(block.header.merkle_root, UInt256::zero());
+    assert_ne!(*block.header.merkle_root(), UInt256::zero());
     block.transactions.clear();
 
     let result = import(&system, vec![block], false).await;
@@ -152,7 +124,7 @@ async fn trusted_import_rejects_duplicate_transactions() {
     // duplicate rule can reject this block.
     let tx = distinct_transaction(1);
     let block = body_consistent_block(1, vec![tx.clone(), tx]);
-    assert!(block.to_payload_block().verify_merkle_root());
+    assert!(block.verify_merkle_root());
 
     let result = import(&system, vec![block], false).await;
     assert_rejected_before_execution(&system, &result, 1);
@@ -162,31 +134,15 @@ async fn trusted_import_rejects_duplicate_transactions() {
 async fn trusted_import_rejects_unsupported_block_version() {
     let system = new_system();
     let mut block = body_consistent_block(1, Vec::new());
-    block.header.version = 1;
+    block.header.set_version(1);
 
     let result = import(&system, vec![block], false).await;
     assert_rejected_before_execution(&system, &result, 1);
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn trusted_import_rejects_header_without_witness() {
-    let system = new_system();
-    let mut block = body_consistent_block(1, Vec::new());
-    block.header.witnesses.clear();
-
-    let result = import(&system, vec![block], false).await;
-    assert_rejected_before_execution(&system, &result, 1);
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn trusted_import_rejects_header_with_two_witnesses() {
-    let system = new_system();
-    let mut block = body_consistent_block(1, Vec::new());
-    block.header.witnesses = vec![Witness::new(), Witness::new()];
-
-    let result = import(&system, vec![block], false).await;
-    assert_rejected_before_execution(&system, &result, 1);
-}
+// Note: single-witness header cardinality is now enforced structurally by
+// `neo_protocol::payloads::Header` and verified on wire decode in
+// `neo-protocol/tests/normative_data_tests.rs::header_rejects_a_second_witness`.
 
 #[tokio::test(flavor = "multi_thread")]
 async fn trusted_import_still_skips_header_verification() {

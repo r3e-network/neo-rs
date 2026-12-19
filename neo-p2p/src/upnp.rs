@@ -24,6 +24,22 @@ use std::time::{Duration, Instant};
 /// is what the XML parser runs on.
 const MAX_RESPONSE_BYTES: u64 = 64 * 1024;
 
+/// Escapes XML text characters before interpolating values into SOAP envelopes.
+fn xml_escape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 /// Reads a reply body as text, refusing one longer than [`MAX_RESPONSE_BYTES`].
 fn read_body(body: impl std::io::Read) -> Result<String, String> {
     let mut text = String::new();
@@ -115,6 +131,7 @@ impl UPnP {
 
         let mut buffer = [0u8; 0x1000];
         let start = Instant::now();
+        let mut recv_errors = 0u32;
 
         loop {
             if start.elapsed() >= timeout {
@@ -123,6 +140,7 @@ impl UPnP {
 
             match socket.recv(&mut buffer) {
                 Ok(length) => {
+                    recv_errors = 0;
                     if let Ok(resp) = std::str::from_utf8(&buffer[..length]) {
                         let resp_lower = resp.to_lowercase();
                         if resp_lower.contains("upnp:rootdevice")
@@ -143,7 +161,20 @@ impl UPnP {
                         }
                     }
                 }
-                Err(_) => continue,
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                    ) =>
+                {
+                    break;
+                }
+                Err(_) => {
+                    recv_errors += 1;
+                    if recv_errors >= 8 {
+                        break;
+                    }
+                }
             }
         }
 
@@ -226,7 +257,7 @@ impl UPnP {
                 }
                 Event::End(e) => {
                     let name = e.name();
-                    if name.as_ref().ends_with("service") {
+                    if name.as_ref().to_ascii_lowercase().ends_with("service") {
                         in_service = false;
                     }
                 }
@@ -327,6 +358,8 @@ impl UPnP {
             return false;
         };
 
+        let protocol = xml_escape(protocol);
+        let description = xml_escape(description);
         let args = format!(
             "<NewRemoteHost></NewRemoteHost>\
             <NewExternalPort>{port}</NewExternalPort>\
@@ -355,6 +388,7 @@ impl UPnP {
             return false;
         };
 
+        let protocol = xml_escape(protocol);
         let args = format!(
             "<NewRemoteHost></NewRemoteHost>\
             <NewExternalPort>{port}</NewExternalPort>\
@@ -422,6 +456,10 @@ impl UPnP {
             // cloud IMDS (169.254.169.254) and must never be treated as LAN-safe.
             Some(url::Host::Ipv4(v4)) => v4.is_private() || v4.is_loopback(),
             Some(url::Host::Ipv6(v6)) => {
+                // Reject AWS IPv6 IMDS (`fd00:ec2::254`) even though it sits in fc00::/7.
+                if v6 == std::net::Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x254) {
+                    return false;
+                }
                 v6.is_loopback() || v6.is_unique_local() || v6.is_unicast_link_local()
             }
             // Hostnames are rejected: SSDP LOCATION must be an IP on the LAN.
@@ -577,5 +615,22 @@ mod tests {
         assert!(UPnP::is_safe_upnp_location(
             "http://[fd12:3456:789a::1]:1900/rootDesc.xml"
         ));
+        assert!(!UPnP::is_safe_upnp_location(
+            "http://[fd00:ec2::254]/latest/meta-data/"
+        ));
+    }
+
+    #[test]
+    fn xml_escape_and_case_insensitive_service_end_tag_work() {
+        assert_eq!(
+            xml_escape("TCP</NewProtocol>&\"'"),
+            "TCP&lt;/NewProtocol&gt;&amp;&quot;&apos;"
+        );
+        let mixed_case = "<root>\
+            <deviceType>urn:schemas-upnp-org:device:InternetGatewayDevice:1</deviceType>\
+            <SERVICE><serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType></SERVICE>\
+            <controlURL>/ctl/Outside</controlURL>\
+            </root>";
+        assert_eq!(UPnP::control_url_from_description(mixed_case), None);
     }
 }

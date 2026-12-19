@@ -1,0 +1,534 @@
+//! Protected RPC handlers exposing the AI-Agent [`PolicyVault`].
+//!
+//! Pairs with read-only `experimental_agentsimulatetransaction`: agents first
+//! obtain a deterministic `simulationTicket`, then evaluate spending requests
+//! through these protected endpoints without exposing raw private keys or
+//! adding mutating tools to the read-only `/mcp` endpoint.
+
+use std::collections::BTreeSet;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use neo_wallets::signing::{PasskeyApproval, SessionPolicy, VaultDecision, VaultRequest};
+use serde_json::{Value, json};
+
+use super::RpcServerWallet;
+use crate::rpc_exception::RpcException;
+use crate::rpc_helpers::{expect_string_param, invalid_params};
+use crate::rpc_server::RpcServer;
+
+const MAX_SESSION_ID_LEN: usize = 128;
+const MAX_ALLOWED_CONTRACTS: usize = 256;
+const MAX_AUDIT_PAGE: usize = 500;
+
+fn current_unix_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_millis()).ok())
+        .unwrap_or(0)
+}
+
+fn parse_fixed_hex<const N: usize>(raw: &str, label: &str) -> Result<[u8; N], RpcException> {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    let bytes = neo_cryptography::Hex::decode(stripped)
+        .map_err(|_| invalid_params(format!("invalid hex encoding for {label}")))?;
+    bytes
+        .try_into()
+        .map_err(|_| invalid_params(format!("{label} must be exactly {N} bytes")))
+}
+
+fn parse_u64_field(obj: &serde_json::Map<String, Value>, key: &str) -> Result<u64, RpcException> {
+    let value = obj
+        .get(key)
+        .ok_or_else(|| invalid_params(format!("missing required field '{key}'")))?;
+    if let Some(n) = value.as_u64() {
+        return Ok(n);
+    }
+    if let Some(s) = value.as_str() {
+        return s
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| invalid_params(format!("field '{key}' must be an unsigned integer")));
+    }
+    Err(invalid_params(format!(
+        "field '{key}' must be an unsigned integer"
+    )))
+}
+
+fn parse_i64_field(obj: &serde_json::Map<String, Value>, key: &str) -> Result<i64, RpcException> {
+    let value = obj
+        .get(key)
+        .ok_or_else(|| invalid_params(format!("missing required field '{key}'")))?;
+    if let Some(n) = value.as_i64() {
+        return Ok(n);
+    }
+    if let Some(s) = value.as_str() {
+        return s
+            .trim()
+            .parse::<i64>()
+            .map_err(|_| invalid_params(format!("field '{key}' must be a signed integer")));
+    }
+    Err(invalid_params(format!(
+        "field '{key}' must be a signed integer"
+    )))
+}
+
+fn parse_session_id(raw: &str) -> Result<String, RpcException> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_SESSION_ID_LEN {
+        return Err(invalid_params(format!(
+            "sessionId must be 1..={MAX_SESSION_ID_LEN} bytes"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+impl RpcServerWallet {
+    /// Registers or updates an AI-Agent session policy in the server's [`PolicyVault`].
+    pub(super) fn agent_policy_register(
+        server: &RpcServer,
+        params: &[Value],
+    ) -> Result<Value, RpcException> {
+        let obj = params
+            .first()
+            .and_then(Value::as_object)
+            .ok_or_else(|| invalid_params("expected policy object as first parameter"))?;
+        let session_id = parse_session_id(
+            obj.get("sessionId")
+                .and_then(Value::as_str)
+                .ok_or_else(|| invalid_params("missing required field 'sessionId'"))?,
+        )?;
+        let expires_at_ms = parse_i64_field(obj, "expiresAtMs")?;
+        let max_fee_per_tx_datoshi = parse_u64_field(obj, "maxFeePerTxDatoshi")?;
+        let max_spend_per_tx_datoshi = parse_u64_field(obj, "maxSpendPerTxDatoshi")?;
+        let max_spend_per_window_datoshi = parse_u64_field(obj, "maxSpendPerWindowDatoshi")?;
+        let window_ms = parse_i64_field(obj, "windowMs")?;
+        if window_ms < 0 {
+            return Err(invalid_params("field 'windowMs' must be non-negative"));
+        }
+        let require_simulation_ticket = obj
+            .get("requireSimulationTicket")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+
+        let mut allowed_contracts = BTreeSet::new();
+        if let Some(arr) = obj.get("allowedContracts") {
+            let items = arr
+                .as_array()
+                .ok_or_else(|| invalid_params("field 'allowedContracts' must be an array"))?;
+            if items.len() > MAX_ALLOWED_CONTRACTS {
+                return Err(invalid_params(format!(
+                    "field 'allowedContracts' exceeds limit of {MAX_ALLOWED_CONTRACTS}"
+                )));
+            }
+            for item in items {
+                let s = item
+                    .as_str()
+                    .ok_or_else(|| invalid_params("allowedContracts entries must be strings"))?;
+                allowed_contracts.insert(Self::parse_script_hash(server, s)?);
+            }
+        }
+
+        let approver_pubkey = match obj.get("approverPubkey") {
+            None | Some(Value::Null) => None,
+            Some(v) => {
+                let raw = v
+                    .as_str()
+                    .ok_or_else(|| invalid_params("field 'approverPubkey' must be a hex string"))?;
+                let stripped = raw
+                    .trim()
+                    .strip_prefix("0x")
+                    .or_else(|| raw.trim().strip_prefix("0X"))
+                    .unwrap_or(raw.trim());
+                let bytes = neo_cryptography::Hex::decode(stripped)
+                    .map_err(|_| invalid_params("invalid hex encoding for approverPubkey"))?;
+                if bytes.len() != 33 && bytes.len() != 65 {
+                    return Err(invalid_params(
+                        "approverPubkey must be a 33-byte compressed or 65-byte uncompressed P-256 key",
+                    ));
+                }
+                Some(bytes)
+            }
+        };
+
+        server.policy_vault().register_session(SessionPolicy {
+            session_id: session_id.clone(),
+            expires_at_ms,
+            max_fee_per_tx_datoshi,
+            max_spend_per_tx_datoshi,
+            max_spend_per_window_datoshi,
+            window_ms,
+            allowed_contracts,
+            require_simulation_ticket,
+            approver_pubkey,
+        });
+
+        Ok(json!({
+            "registered": true,
+            "sessionId": session_id,
+        }))
+    }
+
+    /// Revokes an AI-Agent session key immediately.
+    pub(super) fn agent_policy_revoke(
+        server: &RpcServer,
+        params: &[Value],
+    ) -> Result<Value, RpcException> {
+        let session_id = parse_session_id(&expect_string_param(
+            params,
+            0,
+            "experimental_agentpolicyrevoke",
+        )?)?;
+        let revoked = server.policy_vault().revoke_session(&session_id);
+        Ok(json!({
+            "sessionId": session_id,
+            "revoked": revoked,
+        }))
+    }
+
+    /// Evaluates a proposed AI-Agent action against the server's [`PolicyVault`].
+    pub(super) fn agent_policy_evaluate(
+        server: &RpcServer,
+        params: &[Value],
+    ) -> Result<Value, RpcException> {
+        let obj = params.first().and_then(Value::as_object).ok_or_else(|| {
+            invalid_params("expected evaluation request object as first parameter")
+        })?;
+        let session_id = parse_session_id(
+            obj.get("sessionId")
+                .and_then(Value::as_str)
+                .ok_or_else(|| invalid_params("missing required field 'sessionId'"))?,
+        )?;
+        let script_hash_str = obj
+            .get("scriptHash")
+            .and_then(Value::as_str)
+            .ok_or_else(|| invalid_params("missing required field 'scriptHash'"))?;
+        let script_hash = Self::parse_script_hash(server, script_hash_str)?;
+        let fee_datoshi = parse_u64_field(obj, "feeDatoshi")?;
+        let spend_datoshi = parse_u64_field(obj, "spendDatoshi")?;
+        let now_ms = match obj.get("nowMs") {
+            None | Some(Value::Null) => current_unix_ms(),
+            Some(_) => parse_i64_field(obj, "nowMs")?,
+        };
+        let simulation_ticket = match obj.get("simulationTicket") {
+            None | Some(Value::Null) => None,
+            Some(v) => {
+                let s = v.as_str().ok_or_else(|| {
+                    invalid_params("field 'simulationTicket' must be a 32-byte hex string")
+                })?;
+                Some(parse_fixed_hex::<32>(s, "simulationTicket")?)
+            }
+        };
+        let human_approval = match obj.get("humanApproval") {
+            None | Some(Value::Null) => None,
+            Some(v) => {
+                let approval_obj = v
+                    .as_object()
+                    .ok_or_else(|| invalid_params("field 'humanApproval' must be an object"))?;
+                let sig_str = approval_obj
+                    .get("signature")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| invalid_params("missing 'humanApproval.signature'"))?;
+                let signature = parse_fixed_hex::<64>(sig_str, "humanApproval.signature")?;
+                let expires_at_ms = parse_i64_field(approval_obj, "expiresAtMs")?;
+                Some(PasskeyApproval {
+                    signature,
+                    expires_at_ms,
+                })
+            }
+        };
+
+        let decision = server.policy_vault().evaluate(&VaultRequest {
+            session_id,
+            script_hash,
+            fee_datoshi,
+            spend_datoshi,
+            simulation_ticket,
+            now_ms,
+            human_approval,
+        });
+
+        Ok(match decision {
+            VaultDecision::Approved => json!({
+                "decision": "approved",
+                "approved": true,
+            }),
+            VaultDecision::Denied { reason } => json!({
+                "decision": "denied",
+                "approved": false,
+                "reason": reason,
+            }),
+            VaultDecision::RequireHumanApproval {
+                challenge_digest,
+                challenge_expires_at_ms,
+                reason,
+            } => json!({
+                "decision": "require_human_approval",
+                "approved": false,
+                "reason": reason,
+                "challengeDigest": neo_cryptography::Hex::encode(challenge_digest),
+                "challengeExpiresAtMs": challenge_expires_at_ms,
+            }),
+        })
+    }
+
+    /// Returns a bounded slice of the hash-chained [`PolicyVault`] audit ledger
+    /// along with full-chain integrity verification status.
+    pub(super) fn agent_policy_audit(
+        server: &RpcServer,
+        params: &[Value],
+    ) -> Result<Value, RpcException> {
+        let offset = params.first().and_then(Value::as_u64).unwrap_or(0) as usize;
+        let limit = params
+            .get(1)
+            .and_then(Value::as_u64)
+            .map_or(MAX_AUDIT_PAGE, |n| (n as usize).min(MAX_AUDIT_PAGE));
+        let records = server.policy_vault().audit_log();
+        let chain_valid = neo_wallets::signing::verify_audit_records(&records);
+        let total = records.len();
+        let entries: Vec<Value> = records
+            .into_iter()
+            .skip(offset)
+            .take(limit)
+            .map(|r| {
+                json!({
+                    "seq": r.seq,
+                    "prevHash": neo_cryptography::Hex::encode(r.prev_hash),
+                    "entryHash": neo_cryptography::Hex::encode(r.entry_hash),
+                    "sessionId": r.session_id,
+                    "scriptHash": r.script_hash.to_string(),
+                    "feeDatoshi": r.fee_datoshi,
+                    "spendDatoshi": r.spend_datoshi,
+                    "simulationTicket": r.simulation_ticket.map(neo_cryptography::Hex::encode),
+                    "decision": r.decision,
+                    "reason": r.reason,
+                    "timestampMs": r.timestamp_ms,
+                })
+            })
+            .collect();
+        Ok(json!({
+            "chainValid": chain_valid,
+            "total": total,
+            "offset": offset,
+            "entries": entries,
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::RpcServerSmartContract;
+    use crate::test_support::test_system;
+    use base64::Engine as _;
+    use neo_vm::OpCode;
+    use neo_wallets::KeyPair;
+    use neo_wallets::signing::build_approval_challenge;
+
+    fn call(server: &RpcServer, method: &str, params: Value) -> Value {
+        let handler = server
+            .handlers_guard()
+            .get(method)
+            .cloned()
+            .unwrap_or_else(|| panic!("handler '{method}' must be registered"));
+        let slice = params.as_array().map_or(&[][..], Vec::as_slice);
+        (handler.callback())(server, slice).unwrap_or_else(|e| panic!("{method} failed: {e:?}"))
+    }
+
+    #[tokio::test]
+    async fn simulate_ticket_flows_through_policy_vault_rpc_with_passkey_and_audit_chain() {
+        let system = test_system();
+        let mut server = RpcServer::new(system, Default::default());
+        server.register_handlers(RpcServerSmartContract::register_handlers());
+        server.register_handlers(RpcServerWallet::register_handlers());
+
+        // Confirm all policy endpoints are registered as protected.
+        for name in [
+            "experimental_agentpolicyregister",
+            "experimental_agentpolicyrevoke",
+            "experimental_agentpolicyevaluate",
+            "experimental_agentpolicyaudit",
+        ] {
+            let handler = server
+                .handlers_guard()
+                .get(name)
+                .cloned()
+                .expect("handler registered");
+            assert!(
+                handler.descriptor().requires_auth,
+                "{name} must require auth"
+            );
+        }
+
+        // 1. Produce a real simulationTicket via read-only agent simulation.
+        let script = [OpCode::PUSH1 as u8, OpCode::RET as u8];
+        let sim = call(
+            &server,
+            "experimental_agentsimulatetransaction",
+            json!([base64::engine::general_purpose::STANDARD.encode(script)]),
+        );
+        assert_eq!(sim["approved"], true);
+        let ticket_hex = sim["simulationTicket"].as_str().expect("simulationTicket");
+        let sim_hash = sim["summary"]["scriptHash"].as_str().expect("scriptHash");
+        let sim_fee: u64 = sim["summary"]["gasConsumed"]
+            .as_str()
+            .expect("gasConsumed")
+            .parse()
+            .expect("u64 fee");
+
+        // 2. Register an AI-Agent session policy with a P-256 Passkey approver.
+        let approver = KeyPair::generate().expect("p256 keypair");
+        let reg = call(
+            &server,
+            "experimental_agentpolicyregister",
+            json!([{
+                "sessionId": "ai-ops-1",
+                "expiresAtMs": 100_000,
+                "maxFeePerTxDatoshi": sim_fee.saturating_add(100),
+                "maxSpendPerTxDatoshi": 500,
+                "maxSpendPerWindowDatoshi": 700,
+                "windowMs": 5_000,
+                "allowedContracts": [sim_hash],
+                "requireSimulationTicket": true,
+                "approverPubkey": neo_cryptography::Hex::encode(approver.compressed_public_key()),
+            }]),
+        );
+        assert_eq!(reg["registered"], true);
+
+        // 3. Missing ticket is denied unconditionally.
+        let denied = call(
+            &server,
+            "experimental_agentpolicyevaluate",
+            json!([{
+                "sessionId": "ai-ops-1",
+                "scriptHash": sim_hash,
+                "feeDatoshi": sim_fee,
+                "spendDatoshi": 100,
+                "nowMs": 1_000,
+            }]),
+        );
+        assert_eq!(denied["decision"], "denied");
+
+        // 4. Real ticket within caps is approved.
+        let approved = call(
+            &server,
+            "experimental_agentpolicyevaluate",
+            json!([{
+                "sessionId": "ai-ops-1",
+                "scriptHash": sim_hash,
+                "feeDatoshi": sim_fee,
+                "spendDatoshi": 400,
+                "simulationTicket": ticket_hex,
+                "nowMs": 1_100,
+            }]),
+        );
+        assert_eq!(approved["decision"], "approved");
+        assert_eq!(approved["approved"], true);
+
+        // 5. Over rolling window escalates with exact challengeExpiresAtMs & digest.
+        let escalated = call(
+            &server,
+            "experimental_agentpolicyevaluate",
+            json!([{
+                "sessionId": "ai-ops-1",
+                "scriptHash": sim_hash,
+                "feeDatoshi": sim_fee,
+                "spendDatoshi": 400,
+                "simulationTicket": ticket_hex,
+                "nowMs": 1_200,
+            }]),
+        );
+        assert_eq!(escalated["decision"], "require_human_approval");
+        let exp = escalated["challengeExpiresAtMs"]
+            .as_i64()
+            .expect("challengeExpiresAtMs");
+        let expected_digest = escalated["challengeDigest"]
+            .as_str()
+            .expect("challengeDigest");
+        let hash_val = RpcServerWallet::parse_script_hash(&server, sim_hash).expect("hash");
+        let ticket_bytes = parse_fixed_hex::<32>(ticket_hex, "ticket").expect("ticket");
+        let challenge = build_approval_challenge(
+            "ai-ops-1",
+            &hash_val,
+            sim_fee,
+            400,
+            Some(&ticket_bytes),
+            exp,
+        );
+        assert_eq!(
+            neo_cryptography::Hex::encode(neo_cryptography::Crypto::sha256(&challenge)),
+            expected_digest
+        );
+
+        // 6. Sign the exact challenge with the P-256 Passkey -> approved ONCE.
+        let sig = approver.sign(&challenge).expect("sign challenge");
+        let sig_hex = neo_cryptography::Hex::encode(&sig);
+        let escalated_ok = call(
+            &server,
+            "experimental_agentpolicyevaluate",
+            json!([{
+                "sessionId": "ai-ops-1",
+                "scriptHash": sim_hash,
+                "feeDatoshi": sim_fee,
+                "spendDatoshi": 400,
+                "simulationTicket": ticket_hex,
+                "nowMs": 1_250,
+                "humanApproval": {
+                    "signature": sig_hex,
+                    "expiresAtMs": exp,
+                }
+            }]),
+        );
+        assert_eq!(escalated_ok["decision"], "approved");
+
+        // 7. Replay of the same approval is rejected.
+        let replay = call(
+            &server,
+            "experimental_agentpolicyevaluate",
+            json!([{
+                "sessionId": "ai-ops-1",
+                "scriptHash": sim_hash,
+                "feeDatoshi": sim_fee,
+                "spendDatoshi": 400,
+                "simulationTicket": ticket_hex,
+                "nowMs": 1_251,
+                "humanApproval": {
+                    "signature": sig_hex,
+                    "expiresAtMs": exp,
+                }
+            }]),
+        );
+        assert_eq!(replay["decision"], "denied");
+
+        // 8. Audit chain verifies intact across all 5 evaluations.
+        let audit = call(&server, "experimental_agentpolicyaudit", json!([0, 50]));
+        assert_eq!(audit["chainValid"], true);
+        assert_eq!(audit["total"], 5);
+        assert_eq!(audit["entries"].as_array().unwrap().len(), 5);
+
+        // 9. Revocation immediately blocks future evaluations.
+        let revoked = call(
+            &server,
+            "experimental_agentpolicyrevoke",
+            json!(["ai-ops-1"]),
+        );
+        assert_eq!(revoked["revoked"], true);
+        let after_revoke = call(
+            &server,
+            "experimental_agentpolicyevaluate",
+            json!([{
+                "sessionId": "ai-ops-1",
+                "scriptHash": sim_hash,
+                "feeDatoshi": sim_fee,
+                "spendDatoshi": 1,
+                "simulationTicket": ticket_hex,
+                "nowMs": 1_300,
+            }]),
+        );
+        assert_eq!(after_revoke["decision"], "denied");
+    }
+}

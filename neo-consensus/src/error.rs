@@ -155,13 +155,9 @@ pub enum ConsensusError {
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
 
-    /// Serialization error (stringly-typed fallback).
+    /// Serialization error.
     #[error("Serialization error: {0}")]
     SerializationError(String),
-
-    /// Bincode serialization/deserialization error.
-    #[error("Serialization error")]
-    BincodeError(#[from] bincode::Error),
 
     /// Insufficient signatures for block assembly.
     #[error("Insufficient signatures: required {required}, got {got}")]

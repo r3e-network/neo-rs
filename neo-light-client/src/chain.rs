@@ -1,7 +1,7 @@
 //! Header chain verification without chain state.
 //!
 //! The chain starts at a trusted [`Anchor`] and accepts a header only when it
-//! extends the tip under the rules `neo_ledger::validation::header` applies:
+//! extends the tip under the rules `neo_execution::ledger::validation::header` applies:
 //! consecutive index, previous hash, strictly increasing timestamp, primary
 //! index below the validator count, and a validator witness for the previous
 //! header's `next_consensus` account.
@@ -10,17 +10,17 @@
 //! `Role::StateValidator`, which the headers do not reveal; see
 //! [`HeaderChain::set_state_validators`].
 
-use neo_codec::{MemoryReader, Serializable};
 use neo_cryptography::ECPoint;
-use neo_native_contracts::create_genesis_block;
+use neo_execution::contract::Contract;
+use neo_execution::create_genesis_block;
+use neo_execution::helper::Helper;
+use neo_execution::witness_verification::{WitnessExt, verify_witness_multi_signature};
+use neo_primitives::codec::{MemoryReader, Serializable};
 use neo_primitives::consensus::required_signatures;
 use neo_primitives::{UInt160, UInt256, Verifiable};
 use neo_protocol::get_sign_data_vec;
 use neo_protocol::payloads::{Header, Witness};
 use neo_protocol::protocol_settings::ProtocolSettings;
-use neo_smart_contract::contract::Contract;
-use neo_smart_contract::helper::Helper;
-use neo_smart_contract::witness_verification::{WitnessExt, verify_witness_multi_signature};
 
 use crate::error::ChainError;
 use crate::state::StateRoot;

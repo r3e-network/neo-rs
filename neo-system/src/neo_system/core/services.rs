@@ -3,14 +3,9 @@
 use super::*;
 
 impl NeoSystem {
-    /// View of the underlying actor system.
-    pub fn actor_system(&self) -> &ActorSystem {
-        &self.actor_system
-    }
-
-    /// Accessor for broadcasting over the event stream.
-    pub fn event_stream(&self) -> EventStreamHandle {
-        self.actor_system.event_stream()
+    /// Accessor for the typed broadcast event bus.
+    pub fn event_bus(&self) -> &SystemEventBus {
+        &self.event_bus
     }
 
     /// Returns a cloneable context handle with references to core actors and services.
@@ -108,32 +103,17 @@ impl NeoSystem {
             .unwrap_or(settings.max_traceable_blocks)
     }
 
-    /// Reference to the blockchain actor.
-    pub fn blockchain_actor(&self) -> ActorRef {
-        self.blockchain.raw_ref().clone()
-    }
-
-    /// Typed command handle for the blockchain actor.
+    /// Typed command handle for the blockchain loop.
     pub fn blockchain_handle(&self) -> BlockchainHandle {
         self.blockchain.clone()
     }
 
-    /// Reference to the local node actor.
-    pub fn local_node_actor(&self) -> ActorRef {
-        self.local_node.raw_ref().clone()
-    }
-
-    /// Typed command handle for the local node actor.
+    /// Typed command handle for the local node loop.
     pub fn local_node_handle(&self) -> LocalNodeHandle {
         self.local_node.clone()
     }
 
-    /// Reference to the task manager actor.
-    pub fn task_manager_actor(&self) -> ActorRef {
-        self.task_manager.raw_ref().clone()
-    }
-
-    /// Typed command handle for the task manager actor.
+    /// Typed command handle for the task manager loop.
     pub fn task_manager_handle(&self) -> TaskManagerHandle {
         self.task_manager.clone()
     }
@@ -149,7 +129,7 @@ impl NeoSystem {
     }
 
     /// Returns the canonical genesis block for this system instance.
-    pub fn genesis_block(&self) -> Arc<neo_protocol::execution::Block> {
+    pub fn genesis_block(&self) -> Arc<neo_protocol::payloads::Block> {
         self.genesis_block.clone()
     }
 
@@ -173,14 +153,51 @@ impl NeoSystem {
         self.context.state_store()
     }
 
-    /// Gracefully shuts down the actor hierarchy.
+    /// Gracefully shuts down the actor hierarchy and drains any pending async Stage-B MPT work.
     pub async fn shutdown(self: Arc<Self>) -> CoreResult<()> {
         broadcast_plugin_event(&PluginEvent::NodeStopping);
         // Drop the global logging hook to avoid leaking callbacks across system lifetimes.
         ExtensionsUtility::set_logging(None);
         timeouts::log_stats();
         self.tx_router.abort();
-        let result = self.actor_system.shutdown().await.map_err(to_core_error);
+        self.shutdown_token.cancel();
+        let tasks = std::mem::take(&mut *self.core_tasks.lock());
+        for task in tasks {
+            if let Err(err) = task.await {
+                tracing::warn!(target: "neo", error = %err, "core task join failed during shutdown");
+            }
+        }
+        let result: CoreResult<()> = Ok(());
+        // Drain Stage-B AFTER actors stop so no block can commit between the
+        // watermark read, the MPT wait, and the caller's final durable flush.
+        if self.state_commit_handlers().is_some() {
+            let drain_sys = Arc::clone(&self);
+            let final_tip = drain_sys.current_block_index();
+            let drain_res = tokio::task::spawn_blocking(move || {
+                drain_sys
+                    .wait_until_state_root_height(final_tip, std::time::Duration::from_secs(30))
+            })
+            .await;
+            match drain_res {
+                Ok(Ok(_)) => {}
+                Ok(Err(err)) => {
+                    tracing::warn!(
+                        target: "neo",
+                        ledger_tip = final_tip,
+                        error = %err,
+                        "async Stage-B MPT pipeline did not catch up during shutdown (0xf5 journal will replay on restart)"
+                    );
+                }
+                Err(join_err) => {
+                    tracing::warn!(
+                        target: "neo",
+                        ledger_tip = final_tip,
+                        error = %join_err,
+                        "async Stage-B MPT drain task failed during shutdown"
+                    );
+                }
+            }
+        }
         self.context.local_node_state.clear_system_context();
         let context: Arc<dyn SystemContext> = self.context.clone();
         super::super::system_context::clear_system_context(&context);
@@ -239,50 +256,48 @@ pub(super) fn register_builtin_services_without_state(
     Ok(())
 }
 
-pub(super) fn spawn_core_actors(
-    actor_system: &ActorSystem,
+pub(super) fn spawn_core_tasks(
+    shutdown: &CancellationToken,
     ledger: Arc<LedgerContext>,
     local_node_state: Arc<LocalNode>,
     settings: Arc<ProtocolSettings>,
-) -> CoreResult<(
+) -> (
     BlockchainHandle,
+    Arc<std::sync::OnceLock<Arc<NeoSystemContext>>>,
     LocalNodeHandle,
     TaskManagerHandle,
     TransactionRouterHandle,
-)> {
-    let blockchain = actor_system
-        .actor_of(Blockchain::props(ledger), "blockchain")
-        .map_err(to_core_error)?;
-    let blockchain = BlockchainHandle::new(blockchain);
-    let local_node = actor_system
-        .actor_of(LocalNode::props(local_node_state), "local_node")
-        .map_err(to_core_error)?;
-    let local_node = LocalNodeHandle::new(local_node);
-    let task_manager = actor_system
-        .actor_of(TaskManager::props(), "task_manager")
-        .map_err(to_core_error)?;
-    let task_manager = TaskManagerHandle::new(task_manager);
+    Vec<JoinHandle<()>>,
+) {
+    let (blockchain, blockchain_ctx, blockchain_task) =
+        Blockchain::spawn(ledger, shutdown.child_token());
+    let (local_node, local_node_task) =
+        LocalNodeActor::spawn(local_node_state, shutdown.child_token());
+    let (task_manager, task_manager_task) = TaskManager::spawn(shutdown.child_token());
     let tx_router = TransactionRouterHandle::spawn(settings, blockchain.clone());
-    Ok((blockchain, local_node, task_manager, tx_router))
+    (
+        blockchain,
+        blockchain_ctx,
+        local_node,
+        task_manager,
+        tx_router,
+        vec![blockchain_task, local_node_task, task_manager_task],
+    )
 }
 
 pub(super) fn attach_system_to_actors(
     blockchain: &BlockchainHandle,
+    blockchain_ctx: &Arc<std::sync::OnceLock<Arc<NeoSystemContext>>>,
     local_node_state: &Arc<LocalNode>,
     task_manager: &TaskManagerHandle,
     context: Arc<NeoSystemContext>,
 ) -> CoreResult<()> {
-    // System attachment travels as this crate's `BlockchainSystemCommand`
-    // envelope (split from the neo-core-resident `BlockchainCommand`).
-    blockchain
-        .raw_ref()
-        .tell(BlockchainSystemCommand::AttachSystem(context.clone()))
-        .map_err(|e| CoreError::system(e.to_string()))?;
+    let _ = blockchain_ctx.set(context.clone());
     local_node_state.set_system_context(context.clone());
     task_manager.attach_system(context).map_err(to_core_error)?;
     blockchain
-        .tell(BlockchainCommand::Initialize)
-        .map_err(|e| CoreError::system(e.clone()))?;
+        .try_send(BlockchainCommand::Initialize)
+        .map_err(to_core_error)?;
     Ok(())
 }
 

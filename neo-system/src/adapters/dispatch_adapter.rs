@@ -14,9 +14,7 @@
 //!
 //! * [`InboundMessageDispatch`] — wraps a synchronous veto handler and preserves
 //!   the port contract (`true` continues default processing, `false` cancels).
-//! * [`ActorInboundDispatch`] — forwards each frame to an observer actor. It uses
-//!   [`neo_actors::ActorRef`] *internally* but never exposes it through the port
-//!   signature.
+//! * [`ChannelInboundDispatch`] — forwards each frame to an observer channel.
 //!
 //! # Contract (preserved from `dispatch_message_received`)
 //!
@@ -39,8 +37,8 @@
 
 use crate::network::p2p::MessageCommand;
 use crate::network::p2p::ports::{InboundDispatchPort, PeerHandle};
-use neo_actors::ActorRef;
 use std::fmt;
+use tokio::sync::mpsc;
 
 /// Boxed synchronous veto handler body.
 type DispatchHandler = dyn Fn(PeerHandle, MessageCommand, &[u8]) -> bool + Send + Sync;
@@ -145,46 +143,34 @@ impl InboundFrameDelivered {
     }
 }
 
-/// Actor-forwarding dispatch adapter for observation-only hooks.
+/// Channel-forwarding dispatch adapter for observation-only hooks.
 ///
-/// Holds an [`ActorRef`] internally and `tell`s it an [`InboundFrameDelivered`]
-/// for every inbound frame. Because an actor round-trip cannot produce a
-/// synchronous veto decision, this adapter always returns `true`
-/// (fail-open-to-default): it lets an embedding application *observe* frames
-/// without ever injecting unvalidated handling. Use [`InboundMessageDispatch`]
-/// when a real veto is required.
-///
-/// The [`ActorRef`] lives only inside this struct; the [`InboundDispatchPort`]
-/// signature it implements names just [`PeerHandle`], [`MessageCommand`], and the
-/// payload bytes.
+/// Holds a bounded [`mpsc::Sender`] internally and `try_send`s an
+/// [`InboundFrameDelivered`] for every inbound frame. Because a queued send
+/// cannot produce a synchronous veto decision, this adapter always returns
+/// `true` (fail-open-to-default).
 #[derive(Debug, Clone)]
-pub struct ActorInboundDispatch {
-    observer: ActorRef,
+pub struct ChannelInboundDispatch {
+    observer: mpsc::Sender<InboundFrameDelivered>,
 }
 
-impl ActorInboundDispatch {
-    /// Wraps an observer actor that receives every inbound frame.
-    pub fn new(observer: ActorRef) -> Self {
+impl ChannelInboundDispatch {
+    /// Wraps an observer channel that receives every inbound frame.
+    pub fn new(observer: mpsc::Sender<InboundFrameDelivered>) -> Self {
         Self { observer }
     }
 
-    /// Returns a reference to the observer actor.
-    ///
-    /// Exposed for the wiring lane that owns the actor registry; it is not part
-    /// of the dispatch port surface.
-    pub fn observer(&self) -> &ActorRef {
+    /// Returns a reference to the observer sender.
+    pub fn observer(&self) -> &mpsc::Sender<InboundFrameDelivered> {
         &self.observer
     }
 }
 
-impl InboundDispatchPort for ActorInboundDispatch {
+impl InboundDispatchPort for ChannelInboundDispatch {
     fn dispatch_inbound(&self, peer: PeerHandle, command: MessageCommand, payload: &[u8]) -> bool {
-        // Fire-and-forget observation. A delivery failure (full or stopped
-        // mailbox) must not cancel the session's own validated handling, so the
-        // result is intentionally ignored and we fail open.
         let _ = self
             .observer
-            .tell(InboundFrameDelivered::new(peer, command, payload));
+            .try_send(InboundFrameDelivered::new(peer, command, payload));
         true
     }
 }
@@ -195,7 +181,7 @@ impl InboundDispatchPort for ActorInboundDispatch {
 const _: fn() = || {
     fn assert_port<T: InboundDispatchPort + Send + Sync + 'static>() {}
     assert_port::<InboundMessageDispatch>();
-    assert_port::<ActorInboundDispatch>();
+    assert_port::<ChannelInboundDispatch>();
 };
 
 #[cfg(test)]

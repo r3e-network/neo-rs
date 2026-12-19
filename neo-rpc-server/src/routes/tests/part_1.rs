@@ -11,13 +11,13 @@ use crate::rpc_server_blockchain::RpcServerBlockchain;
 use crate::rpc_server_node::RpcServerNode;
 use crate::rpc_server_settings::RpcServerConfig;
 use crate::test_support::{build_signed_transaction, persist_transaction_record, test_system};
+use axum::http::header::{ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_ORIGIN, VARY};
 use neo_cryptography::Base64;
 use neo_protocol::ProtocolSettings;
 use neo_wallets::KeyPair;
 use parking_lot::RwLock;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use warp::http::header::{ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_ORIGIN, VARY};
 
 #[test]
 fn per_method_rate_limiting_blocks_expensive_methods() {
@@ -102,26 +102,27 @@ async fn cors_echoes_matching_origin_from_allowlist() {
 
     let routes = build_test_routes(settings);
 
-    let resp = warp::test::request()
+    let req = axum::http::Request::builder()
         .method("OPTIONS")
-        .path("/")
+        .uri("/")
         .header("origin", "https://b.example")
-        .reply(&routes)
-        .await;
+        .body(axum::body::Body::empty())
+        .expect("request");
+    let (status, headers, _) = send_test_request(&routes, req).await;
 
-    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    assert_eq!(status, StatusCode::NO_CONTENT);
     assert_eq!(
-        resp.headers()
+        headers
             .get(ACCESS_CONTROL_ALLOW_ORIGIN)
             .and_then(|v| v.to_str().ok()),
         Some("https://b.example")
     );
     assert_eq!(
-        resp.headers().get(VARY).and_then(|v| v.to_str().ok()),
+        headers.get(VARY).and_then(|v| v.to_str().ok()),
         Some("origin")
     );
     assert_eq!(
-        resp.headers()
+        headers
             .get(ACCESS_CONTROL_ALLOW_HEADERS)
             .and_then(|v| v.to_str().ok()),
         Some("content-type, authorization")
@@ -138,21 +139,22 @@ async fn cors_omits_allow_origin_for_disallowed_origin() {
 
     let routes = build_test_routes(settings);
 
-    let resp = warp::test::request()
+    let req = axum::http::Request::builder()
         .method("OPTIONS")
-        .path("/")
+        .uri("/")
         .header("origin", "https://b.example")
-        .reply(&routes)
-        .await;
+        .body(axum::body::Body::empty())
+        .expect("request");
+    let (status, headers, _) = send_test_request(&routes, req).await;
 
-    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
-    assert!(resp.headers().get(ACCESS_CONTROL_ALLOW_ORIGIN).is_none());
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert!(headers.get(ACCESS_CONTROL_ALLOW_ORIGIN).is_none());
     assert_eq!(
-        resp.headers().get(VARY).and_then(|v| v.to_str().ok()),
+        headers.get(VARY).and_then(|v| v.to_str().ok()),
         Some("origin")
     );
     assert_eq!(
-        resp.headers()
+        headers
             .get(ACCESS_CONTROL_ALLOW_HEADERS)
             .and_then(|v| v.to_str().ok()),
         Some("content-type, authorization")
@@ -169,21 +171,22 @@ async fn cors_wildcard_allows_any_origin() {
 
     let routes = build_test_routes(settings);
 
-    let resp = warp::test::request()
+    let req = axum::http::Request::builder()
         .method("OPTIONS")
-        .path("/")
+        .uri("/")
         .header("origin", "https://whatever.example")
-        .reply(&routes)
-        .await;
+        .body(axum::body::Body::empty())
+        .expect("request");
+    let (status, headers, _) = send_test_request(&routes, req).await;
 
-    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    assert_eq!(status, StatusCode::NO_CONTENT);
     assert_eq!(
-        resp.headers()
+        headers
             .get(ACCESS_CONTROL_ALLOW_ORIGIN)
             .and_then(|v| v.to_str().ok()),
         Some("*")
     );
-    assert!(resp.headers().get(VARY).is_none());
+    assert!(headers.get(VARY).is_none());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -449,12 +452,20 @@ async fn every_wallet_method_is_denied_without_auth_config() {
         .filter(|handler| !handler.descriptor().requires_auth())
         .map(|handler| handler.descriptor().name.clone())
         .collect::<Vec<_>>();
-    assert_eq!(protected_methods.len(), 14);
+    assert_eq!(protected_methods.len(), 18);
     assert_eq!(
         public_methods,
         vec!["calculatenetworkfee".to_string(), "verifymsg".to_string()]
     );
-    for name in ["dumpprivkey", "sendtoaddress", "openwallet"] {
+    for name in [
+        "dumpprivkey",
+        "sendtoaddress",
+        "openwallet",
+        "experimental_agentpolicyregister",
+        "experimental_agentpolicyrevoke",
+        "experimental_agentpolicyevaluate",
+        "experimental_agentpolicyaudit",
+    ] {
         assert!(
             protected_methods.iter().any(|method| method == name),
             "{name}"

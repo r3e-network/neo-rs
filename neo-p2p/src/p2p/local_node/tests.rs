@@ -441,12 +441,11 @@ mod tests {
             services: 1,
             timestamp: 100,
         };
-        let system = neo_actors::ActorSystem::new("test-height-sync").unwrap();
-        let actor = system
-            .actor_of(LocalNode::props(Arc::clone(&node)), "remote-test")
-            .unwrap();
+        let (tx, _rx) = mpsc::channel(8);
+        let (relay_tx, _relay_rx) = mpsc::channel(8);
+        let peer = PeerRef::new(crate::p2p::allocate_peer_id(), tx, relay_tx);
         let version = VersionPayload::create(network, 0, "/neo:3.11.2".to_string(), vec![]);
-        node.register_remote_node(actor, snapshot, version);
+        node.register_remote_node(peer, snapshot, version);
 
         node.update_peer_height(&remote, 42);
 
@@ -461,6 +460,5 @@ mod tests {
         node.update_peer_height(&remote, 15);
         assert_eq!(node.remote_nodes()[0].last_block_index, 42);
         assert_eq!(node.remote_entries()[0].snapshot.last_block_index, 42);
-        let _ = system.shutdown().await;
     }
 }

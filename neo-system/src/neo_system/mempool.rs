@@ -50,13 +50,11 @@ pub(crate) fn attach_mempool_callbacks(
     }));
 
     let local_node_ref = local_node.clone();
-    let blockchain_ref = blockchain.raw_ref().clone();
+    let _ = blockchain;
     pool.transaction_relay = Some(Box::new(move |tx: &Transaction| {
-        if let Err(error) = local_node_ref.relay_directly_from(
-            RelayInventory::Transaction(tx.clone()),
-            None,
-            Some(blockchain_ref.clone()),
-        ) {
+        if let Err(error) =
+            local_node_ref.relay_directly(RelayInventory::Transaction(tx.clone()), None)
+        {
             debug!(
                 target: "neo",
                 %error,

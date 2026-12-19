@@ -127,7 +127,7 @@ impl RpcServerWallet {
             server.system().settings_arc(),
             server.settings().max_gas_invoke,
             None,
-            neo_native_contracts::native::composition::default_native_services(),
+            neo_execution::native::composition::default_native_services(),
         )
         .map_err(|err| internal_error(err.to_string()))?;
         engine

@@ -10,7 +10,8 @@ use crate::test_support::{
     test_system,
 };
 use neo_cryptography::{Base64, ECPoint, Secp256r1Crypto};
-use neo_native_contracts::native::LedgerContract;
+use neo_execution::helper::Helper as ContractHelper;
+use neo_execution::native::LedgerContract;
 use neo_primitives::UInt256;
 use neo_primitives::VerifyResult;
 use neo_protocol::ProtocolSettings;
@@ -19,7 +20,6 @@ use neo_protocol::payloads::conflicts::Conflicts;
 use neo_protocol::payloads::transaction::Transaction;
 use neo_protocol::payloads::transaction_attribute::TransactionAttribute;
 use neo_protocol::witness::Witness;
-use neo_smart_contract::helper::Helper as ContractHelper;
 use neo_storage::{StorageItem, StorageKey};
 use neo_wallets::SignatureAddOutcome;
 use neo_wallets::signing::{
@@ -51,7 +51,7 @@ fn wallet_context_requires_m_of_n_multisig_signatures() {
         .map(|key| key.get_public_key_point().expect("point"))
         .collect();
     // 2-of-3 contract: the threshold must come from the script's PUSH2 opcode.
-    let contract = neo_smart_contract::Contract::create_multi_sig_contract(2, &points);
+    let contract = neo_execution::Contract::create_multi_sig_contract(2, &points);
     let mut tx = Transaction::new();
     tx.set_signers(vec![Signer::new(
         contract.script_hash(),
@@ -74,7 +74,7 @@ fn wallet_context_requires_m_of_n_multisig_signatures() {
     let digest = b"wallet context multisig";
     fn add_signature(
         authorizer: &mut TransactionAuthorizer,
-        contract: &neo_smart_contract::Contract,
+        contract: &neo_execution::Contract,
         key: &KeyPair,
         digest: &[u8],
     ) -> SignatureAddOutcome {
@@ -113,7 +113,7 @@ fn wallet_context_requires_m_of_n_multisig_signatures() {
     let (_, script_keys) =
         ContractHelper::parse_multi_sig_contract(&contract.script).expect("canonical script");
     assert!(
-        neo_smart_contract::witness_verification::verify_witness_multi_signature(
+        neo_execution::witness_verification::verify_witness_multi_signature(
             digest,
             &contract.script_hash(),
             2,

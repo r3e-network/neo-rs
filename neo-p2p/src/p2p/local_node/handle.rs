@@ -1,50 +1,77 @@
 use super::{LocalNode, LocalNodeCommand, RelayInventory, RemoteNodeSnapshot};
-use crate::p2p::{ChannelsConfig, PeerCommand};
-use neo_actors::{ActorRef, ActorRuntimeError, ActorRuntimeResult};
+use crate::p2p::{ChannelResult, ChannelsConfig, PeerCommand};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 
-/// Typed facade for sending commands to the local node actor.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Typed envelope accepted by the `LocalNode` background loop.
+#[derive(Debug)]
+pub enum LocalNodeMsg {
+    /// Peer lifecycle and connection-management commands.
+    Peer(PeerCommand),
+    /// Node query, relay, and network-event commands.
+    Local(LocalNodeCommand),
+    /// Immediate peer maintenance timer tick.
+    Timer,
+}
+
+/// Typed facade for sending commands to the local node loop.
+#[derive(Clone, Debug)]
 pub struct LocalNodeHandle {
-    raw: ActorRef,
+    tx: mpsc::Sender<LocalNodeMsg>,
 }
 
 impl LocalNodeHandle {
-    /// Wraps a raw actor reference with the local node command boundary.
-    pub fn new(raw: ActorRef) -> Self {
-        Self { raw }
+    /// Wraps a bounded command sender with the local node command boundary.
+    pub fn new(tx: mpsc::Sender<LocalNodeMsg>) -> Self {
+        Self { tx }
     }
 
-    /// Returns the raw actor reference for watcher/runtime integration.
-    pub fn raw_ref(&self) -> &ActorRef {
-        &self.raw
+    /// Returns a reference to the underlying channel sender.
+    pub fn sender(&self) -> &mpsc::Sender<LocalNodeMsg> {
+        &self.tx
     }
 
-    /// Sends a local node command without an actor sender.
-    pub fn tell(&self, command: LocalNodeCommand) -> ActorRuntimeResult<()> {
-        self.raw.tell(command)
+    /// Returns `true` once the local node loop has exited.
+    pub fn is_closed(&self) -> bool {
+        self.tx.is_closed()
     }
 
-    /// Sends a local node command with an optional actor sender.
-    pub fn tell_from(
-        &self,
-        command: LocalNodeCommand,
-        sender: Option<ActorRef>,
-    ) -> ActorRuntimeResult<()> {
-        self.raw.tell_from(command, sender)
+    /// Enqueues a raw [`LocalNodeMsg`] without waiting for capacity.
+    pub fn try_send(&self, msg: LocalNodeMsg) -> ChannelResult<()> {
+        self.tx.try_send(msg).map_err(|e| e.to_string())
     }
 
-    fn tell_peer(&self, command: PeerCommand) -> ActorRuntimeResult<()> {
-        self.raw.tell(command)
+    /// Enqueues a raw [`LocalNodeMsg`] with backpressure.
+    pub async fn send(&self, msg: LocalNodeMsg) -> ChannelResult<()> {
+        self.tx.send(msg).await.map_err(|e| e.to_string())
+    }
+
+    /// Sends a local node command without waiting for mailbox capacity.
+    pub fn tell(&self, command: LocalNodeCommand) -> ChannelResult<()> {
+        self.try_send(LocalNodeMsg::Local(command))
+    }
+
+    /// Sends a peer command without waiting for mailbox capacity.
+    pub fn try_peer(&self, command: PeerCommand) -> ChannelResult<()> {
+        self.try_send(LocalNodeMsg::Peer(command))
+    }
+
+    /// Sends a peer command asynchronously with backpressure.
+    pub async fn send_peer(&self, command: PeerCommand) -> ChannelResult<()> {
+        self.send(LocalNodeMsg::Peer(command)).await
+    }
+
+    /// Triggers an immediate peer maintenance timer tick.
+    pub fn trigger_timer(&self) -> ChannelResult<()> {
+        self.try_send(LocalNodeMsg::Timer)
     }
 
     async fn ask<T>(
         &self,
         build: impl FnOnce(oneshot::Sender<T>) -> LocalNodeCommand,
-    ) -> ActorRuntimeResult<T>
+    ) -> ChannelResult<T>
     where
         T: Send + 'static,
     {
@@ -52,12 +79,12 @@ impl LocalNodeHandle {
         self.tell(build(reply))?;
         response
             .await
-            .map_err(|_| ActorRuntimeError::system("local node actor dropped response"))
+            .map_err(|_| "local node loop dropped response".to_string())
     }
 
     /// Starts or reconfigures local node networking.
-    pub fn configure(&self, config: ChannelsConfig) -> ActorRuntimeResult<()> {
-        self.tell_peer(PeerCommand::Configure { config })
+    pub fn configure(&self, config: ChannelsConfig) -> ChannelResult<()> {
+        self.try_peer(PeerCommand::Configure { config })
     }
 
     /// Records a connected peer snapshot.
@@ -68,7 +95,7 @@ impl LocalNodeHandle {
         version: u32,
         services: u64,
         last_block_index: u32,
-    ) -> ActorRuntimeResult<()> {
+    ) -> ChannelResult<()> {
         self.tell(LocalNodeCommand::AddPeer {
             remote_address,
             listener_tcp_port,
@@ -79,7 +106,7 @@ impl LocalNodeHandle {
     }
 
     /// Adds endpoints to the unconnected peer queue.
-    pub fn add_unconnected_peers(&self, endpoints: Vec<SocketAddr>) -> ActorRuntimeResult<()> {
+    pub fn add_unconnected_peers(&self, endpoints: Vec<SocketAddr>) -> ChannelResult<()> {
         self.tell(LocalNodeCommand::AddUnconnectedPeers { endpoints })
     }
 
@@ -88,7 +115,7 @@ impl LocalNodeHandle {
         &self,
         remote_address: SocketAddr,
         last_block_index: u32,
-    ) -> ActorRuntimeResult<()> {
+    ) -> ChannelResult<()> {
         self.tell(LocalNodeCommand::UpdatePeerHeight {
             remote_address,
             last_block_index,
@@ -96,7 +123,7 @@ impl LocalNodeHandle {
     }
 
     /// Removes a connected peer.
-    pub async fn remove_peer(&self, remote_address: SocketAddr) -> ActorRuntimeResult<bool> {
+    pub async fn remove_peer(&self, remote_address: SocketAddr) -> ChannelResult<bool> {
         self.ask(|reply| LocalNodeCommand::RemovePeer {
             remote_address,
             reply,
@@ -111,7 +138,7 @@ impl LocalNodeHandle {
         ip: IpAddr,
         duration: Duration,
         reason: impl Into<String>,
-    ) -> ActorRuntimeResult<()> {
+    ) -> ChannelResult<()> {
         self.ask(|reply| LocalNodeCommand::BanPeer {
             ip,
             duration,
@@ -122,66 +149,50 @@ impl LocalNodeHandle {
     }
 
     /// Returns the connected peer count.
-    pub async fn peer_count(&self) -> ActorRuntimeResult<usize> {
+    pub async fn peer_count(&self) -> ChannelResult<usize> {
         self.ask(|reply| LocalNodeCommand::PeerCount { reply })
             .await
     }
 
     /// Returns the queued unconnected peer count.
-    pub async fn unconnected_count(&self) -> ActorRuntimeResult<usize> {
+    pub async fn unconnected_count(&self) -> ChannelResult<usize> {
         self.ask(|reply| LocalNodeCommand::UnconnectedCount { reply })
             .await
     }
 
     /// Returns queued unconnected peer endpoints.
-    pub async fn unconnected_peers(&self) -> ActorRuntimeResult<Vec<SocketAddr>> {
+    pub async fn unconnected_peers(&self) -> ChannelResult<Vec<SocketAddr>> {
         self.ask(|reply| LocalNodeCommand::GetUnconnectedPeers { reply })
             .await
     }
 
     /// Returns connected peer endpoints.
-    pub async fn peers(&self) -> ActorRuntimeResult<Vec<SocketAddr>> {
+    pub async fn peers(&self) -> ChannelResult<Vec<SocketAddr>> {
         self.ask(|reply| LocalNodeCommand::GetPeers { reply }).await
     }
 
     /// Returns detailed connected peer snapshots.
-    pub async fn remote_node_snapshots(&self) -> ActorRuntimeResult<Vec<RemoteNodeSnapshot>> {
+    pub async fn remote_node_snapshots(&self) -> ChannelResult<Vec<RemoteNodeSnapshot>> {
         self.ask(|reply| LocalNodeCommand::GetRemoteNodes { reply })
             .await
     }
 
     /// Fetches the shared local node state.
-    pub async fn local_node_state(&self) -> ActorRuntimeResult<Arc<LocalNode>> {
+    pub async fn local_node_state(&self) -> ChannelResult<Arc<LocalNode>> {
         self.ask(|reply| LocalNodeCommand::GetInstance { reply })
             .await
     }
 
-    /// Relays inventory to peers without an actor sender.
+    /// Relays inventory to peers.
     pub fn relay_directly(
         &self,
         inventory: RelayInventory,
         block_index: Option<u32>,
-    ) -> ActorRuntimeResult<()> {
+    ) -> ChannelResult<()> {
         self.tell(LocalNodeCommand::RelayDirectly {
             inventory,
             block_index,
         })
-    }
-
-    /// Relays inventory to peers with an actor sender.
-    pub fn relay_directly_from(
-        &self,
-        inventory: RelayInventory,
-        block_index: Option<u32>,
-        sender: Option<ActorRef>,
-    ) -> ActorRuntimeResult<()> {
-        self.tell_from(
-            LocalNodeCommand::RelayDirectly {
-                inventory,
-                block_index,
-            },
-            sender,
-        )
     }
 
     /// Sends inventory directly to peers.
@@ -189,7 +200,7 @@ impl LocalNodeHandle {
         &self,
         inventory: RelayInventory,
         block_index: Option<u32>,
-    ) -> ActorRuntimeResult<()> {
+    ) -> ChannelResult<()> {
         self.tell(LocalNodeCommand::SendDirectly {
             inventory,
             block_index,
@@ -201,7 +212,7 @@ impl LocalNodeHandle {
         &self,
         inventory_type: crate::p2p::payloads::InventoryType,
         hashes: Vec<neo_primitives::UInt256>,
-    ) -> ActorRuntimeResult<()> {
+    ) -> ChannelResult<()> {
         if hashes.is_empty() {
             return Ok(());
         }
@@ -209,11 +220,5 @@ impl LocalNodeHandle {
             inventory_type,
             hashes,
         })
-    }
-}
-
-impl From<ActorRef> for LocalNodeHandle {
-    fn from(raw: ActorRef) -> Self {
-        Self::new(raw)
     }
 }

@@ -11,16 +11,12 @@ pub(super) struct SystemEngineFactory {
     pub(super) recorder: Arc<ExecutionRecorder>,
     pub(super) execution_mode: ExecutionMode,
     pub(super) stats: Arc<ExecutionStats>,
-    pub(super) payload_block: Arc<RwLock<Option<Arc<neo_protocol::payloads::Block>>>>,
+    pub(super) hybrid_fast_ctx: std::sync::OnceLock<Option<hybrid_fast_op::HybridBlockFastContext>>,
 }
 
 impl SystemEngineFactory {
-    fn payload_block(&self, block: &Block) -> Arc<neo_protocol::payloads::Block> {
-        if let Some(existing) = self.payload_block.read().as_ref() {
-            return Arc::clone(existing);
-        }
-        let mut guard = self.payload_block.write();
-        Arc::clone(guard.get_or_insert_with(|| Arc::new(block.to_payload_block())))
+    fn payload_block(&self, block: &Arc<Block>) -> Arc<Block> {
+        Arc::clone(block)
     }
 
     fn engine_port(
@@ -34,9 +30,7 @@ impl SystemEngineFactory {
         );
         if self.stats.profiling_enabled.load(Ordering::Relaxed) {
             engine.set_profiler(Some(Arc::clone(&self.stats)
-                as Arc<
-                    dyn neo_smart_contract::application_engine::ApplicationEngineProfiler,
-                >));
+                as Arc<dyn neo_execution::application_engine::ApplicationEngineProfiler>));
         }
         SystemEnginePort {
             engine: Some(engine),
@@ -204,6 +198,32 @@ impl EngineFactory for SystemEngineFactory {
             self.engine_port(engine, self.native_engine_pool.clone()),
         ))
     }
+
+    fn try_execute_direct_fast_op(
+        &self,
+        tx: &neo_protocol::payloads::Transaction,
+        tx_hash: &UInt256,
+        container: &Arc<dyn Verifiable>,
+        snapshot: &Arc<PersistenceDataCache>,
+        block: &Arc<Block>,
+        cache: &NativeCacheHandle,
+        detailed: bool,
+        defer_publish: bool,
+        rw_set: Option<&mut neo_vm::RwSetTracker>,
+    ) -> Result<Option<DirectFastOpOutcome>, LedgerError> {
+        hybrid_fast_op::try_execute_direct_fast_op(
+            self,
+            tx,
+            tx_hash,
+            container,
+            snapshot,
+            block,
+            cache,
+            detailed,
+            defer_publish,
+            rw_set,
+        )
+    }
 }
 
 #[derive(Clone)]
@@ -252,7 +272,7 @@ struct SystemEnginePort {
     script_deferred: bool,
     transfer: Option<Box<TransferParams>>,
     has_transfer: bool,
-    trivial_ret: Option<neo_smart_contract::application_engine::TrivialRetParams>,
+    trivial_ret: Option<neo_execution::application_engine::TrivialRetParams>,
     verification: Option<VerificationContext>,
     verification_error: Option<String>,
     pending_capture: Option<ApplicationExecuted>,
@@ -382,7 +402,7 @@ impl ApplicationEnginePort for SystemEnginePort {
         self.verification_error = None;
         if self.execution_mode != ExecutionMode::Canonical {
             if let Some(params) =
-                neo_smart_contract::application_engine::parse_trivial_ret_script(&script)
+                neo_execution::application_engine::parse_trivial_ret_script(&script)
             {
                 self.has_transfer = false;
                 self.trivial_ret = Some(params);
@@ -411,7 +431,7 @@ impl ApplicationEnginePort for SystemEnginePort {
         self.verification_error = None;
         if self.execution_mode == ExecutionMode::Auto {
             if let Some(params) =
-                neo_smart_contract::application_engine::parse_trivial_ret_script(script)
+                neo_execution::application_engine::parse_trivial_ret_script(script)
             {
                 self.has_transfer = false;
                 self.trivial_ret = Some(params);
@@ -487,7 +507,7 @@ impl ApplicationEnginePort for SystemEnginePort {
         let profiling = self.stats.profiling_enabled.load(Ordering::Relaxed);
         let profiler = profiling.then(|| {
             Arc::clone(&self.stats)
-                as Arc<dyn neo_smart_contract::application_engine::ApplicationEngineProfiler>
+                as Arc<dyn neo_execution::application_engine::ApplicationEngineProfiler>
         });
         let engine = self.engine_mut();
         engine.set_profiler(profiler);
@@ -513,11 +533,44 @@ impl ApplicationEnginePort for SystemEnginePort {
         let profiling = self.stats.profiling_enabled.load(Ordering::Relaxed);
         let profiler = profiling.then(|| {
             Arc::clone(&self.stats)
-                as Arc<dyn neo_smart_contract::application_engine::ApplicationEngineProfiler>
+                as Arc<dyn neo_execution::application_engine::ApplicationEngineProfiler>
         });
         let engine = self.engine_mut();
         engine.set_profiler(profiler);
         engine.try_reset_for_next_speculation(Some(container), snapshot, system_fee, seeded)
+    }
+
+    fn try_reset_for_next_speculation_with_cache(
+        &mut self,
+        container: Arc<dyn Verifiable>,
+        snapshot: Arc<PersistenceDataCache>,
+        system_fee: i64,
+        seeded: &SeededNativeContracts,
+        native_cache: &NativeCacheHandle,
+    ) -> bool {
+        if self.verification.is_some() {
+            return false;
+        }
+        self.script = None;
+        self.script_deferred = false;
+        self.has_transfer = false;
+        self.trivial_ret = None;
+        self.verification_error = None;
+        self.pending_capture = None;
+        let profiling = self.stats.profiling_enabled.load(Ordering::Relaxed);
+        let profiler = profiling.then(|| {
+            Arc::clone(&self.stats)
+                as Arc<dyn neo_execution::application_engine::ApplicationEngineProfiler>
+        });
+        let engine = self.engine_mut();
+        engine.set_profiler(profiler);
+        engine.try_reset_for_next_speculation_with_cache(
+            Some(container),
+            snapshot,
+            system_fee,
+            seeded,
+            Arc::clone(native_cache),
+        )
     }
 
     fn is_huyao_enabled(&self) -> bool {

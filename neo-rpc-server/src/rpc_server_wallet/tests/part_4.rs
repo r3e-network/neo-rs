@@ -10,7 +10,8 @@ use crate::test_support::{
     test_system,
 };
 use neo_cryptography::{Base64, ECPoint, Secp256r1Crypto};
-use neo_native_contracts::native::LedgerContract;
+use neo_execution::helper::Helper as ContractHelper;
+use neo_execution::native::LedgerContract;
 use neo_primitives::UInt256;
 use neo_primitives::VerifyResult;
 use neo_protocol::ProtocolSettings;
@@ -19,7 +20,6 @@ use neo_protocol::payloads::conflicts::Conflicts;
 use neo_protocol::payloads::transaction::Transaction;
 use neo_protocol::payloads::transaction_attribute::TransactionAttribute;
 use neo_protocol::witness::Witness;
-use neo_smart_contract::helper::Helper as ContractHelper;
 use neo_storage::{StorageItem, StorageKey};
 use neo_wallets::SignatureAddOutcome;
 use neo_wallets::signing::{
@@ -283,7 +283,7 @@ async fn sign_rpc_completes_single_and_multisig_context_for_relay() {
         kp3.get_public_key_point().expect("p3"),
     ];
     points.sort();
-    let multisig_contract = neo_smart_contract::Contract::create_multi_sig_contract(2, &points);
+    let multisig_contract = neo_execution::Contract::create_multi_sig_contract(2, &points);
     let multisig_hash = multisig_contract.script_hash();
 
     let dir = std::env::temp_dir();
@@ -419,7 +419,7 @@ async fn listaddress_and_wallet_balance_include_unlocked_multisig_contract_accou
     let kp2 = KeyPair::from_private_key(&[0x55u8; 32]).unwrap();
     let pk1 = keypair.get_public_key_point().unwrap();
     let pk2 = kp2.get_public_key_point().unwrap();
-    let multisig = neo_smart_contract::Contract::create_multi_sig_contract(1, &[pk1, pk2]);
+    let multisig = neo_execution::Contract::create_multi_sig_contract(1, &[pk1, pk2]);
     let multisig_hash = multisig.script_hash();
 
     let system = test_system();
@@ -476,7 +476,7 @@ async fn listaddress_and_wallet_balance_include_unlocked_multisig_contract_accou
         .expect("pure watchonly present");
     assert_eq!(pw_entry["watchonly"], Value::Bool(true));
 
-    let gas_hash = neo_native_contracts::native::GasToken::new().hash();
+    let gas_hash = neo_execution::native::GasToken::new().hash();
     let bal = (balance_handler.callback())(&server, &[Value::String(gas_hash.to_string())])
         .expect("getwalletbalance");
     assert_eq!(bal["balance"], "700000000");
@@ -490,7 +490,7 @@ async fn authorize_transaction_signs_multisig_constituents_and_emits_canonical_c
     let password = test_passphrase();
     let (path, kp1, _) = create_wallet_file(password).await;
     let kp2 = KeyPair::from_private_key(&[0x66u8; 32]).unwrap();
-    let multisig = neo_smart_contract::Contract::create_multi_sig_contract(
+    let multisig = neo_execution::Contract::create_multi_sig_contract(
         2,
         &[
             kp1.get_public_key_point().unwrap(),

@@ -1,4 +1,3 @@
-use super::super::helpers::current_timestamp;
 use super::super::helpers::invocation_script_from_signature;
 use super::super::{ConsensusEvent, ConsensusService};
 use crate::messages::{ChangeViewMessage, ConsensusPayload, RecoveryRequestMessage};
@@ -146,7 +145,7 @@ impl ConsensusService {
         // so reschedule the timer for view 255 and fall back to requesting recovery.
         if self.context.view_number == u8::MAX {
             self.context
-                .change_timer_for_view(current_timestamp(), self.context.view_number);
+                .change_timer_for_view(self.now_ms(), self.context.view_number);
             return self.request_recovery();
         }
 
@@ -154,8 +153,7 @@ impl ConsensusService {
 
         // C# ChangeTimer uses the local clock; the ChangeView timestamp is
         // remote protocol data and must not affect the local deadline.
-        self.context
-            .change_timer_for_view(current_timestamp(), new_view);
+        self.context.change_timer_for_view(self.now_ms(), new_view);
 
         // Check if we should request recovery instead of change view
         // This matches C# DBFTPlugin's RequestChangeView logic
@@ -260,7 +258,7 @@ impl ConsensusService {
     /// committed or are lost. It broadcasts a `RecoveryRequest` to get the
     /// current consensus state from other nodes.
     pub fn request_recovery(&mut self) -> ConsensusResult<()> {
-        let timestamp = current_timestamp();
+        let timestamp = self.now_ms();
 
         info!(
             block_index = self.context.block_index,
@@ -287,7 +285,7 @@ impl ConsensusService {
     /// Changes to a new view
     fn change_view(&mut self, new_view: u8) -> ConsensusResult<()> {
         let old_view = self.context.view_number;
-        let timestamp = current_timestamp();
+        let timestamp = self.now_ms();
 
         // The block is already decided once the commit quorum is reached; only
         // its publication is outstanding. Advancing the view would discard the

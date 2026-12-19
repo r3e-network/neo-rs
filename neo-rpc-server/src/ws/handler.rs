@@ -2,12 +2,13 @@
 
 use super::events::{WsEvent, WsEventType, WsNotification};
 use super::subscription::{ConnectionSubscription, SubscriptionManager};
+use axum::extract::ws::{Message, WebSocket};
+use bytes::Bytes;
 use futures::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tokio::sync::broadcast;
 use tracing::{debug, info, warn};
-use warp::ws::{Message, WebSocket};
 
 /// JSON-RPC 2.0 WebSocket request
 #[derive(Debug, Deserialize)]
@@ -76,11 +77,22 @@ const WS_MAX_LIFETIME: std::time::Duration = std::time::Duration::from_secs(24 *
 const WS_RATE_LIMIT_RPS: f64 = 60.0;
 const WS_RATE_LIMIT_BURST: f64 = 120.0;
 
-/// Handle a WebSocket connection.
+/// Handle a WebSocket connection without reconnect replay history.
 pub async fn ws_handler(
+    ws: WebSocket,
+    event_rx: broadcast::Receiver<WsEvent>,
+    subscription_mgr: Arc<SubscriptionManager>,
+) {
+    ws_handler_with_replay(ws, event_rx, subscription_mgr, None).await;
+}
+
+/// Handle a WebSocket connection with optional `from_block` reconnect replay
+/// backed by [`super::bridge::WsEventBridge`].
+pub async fn ws_handler_with_replay(
     ws: WebSocket,
     mut event_rx: broadcast::Receiver<WsEvent>,
     subscription_mgr: Arc<SubscriptionManager>,
+    replay_bridge: Option<Arc<super::bridge::WsEventBridge>>,
 ) {
     let (mut tx, mut rx) = ws.split();
     let mut subscription: Option<ConnectionSubscription> = None;
@@ -96,17 +108,17 @@ pub async fn ws_handler(
 
     info!("WebSocket client connected");
 
-    loop {
+    'session: loop {
         let idle_deadline = last_activity + WS_IDLE_TIMEOUT;
         let timeout_deadline = idle_deadline.min(session_deadline);
         tokio::select! {
             _ = tokio::time::sleep_until(timeout_deadline) => {
                 debug!("WebSocket connection closed due to idle or max lifetime");
-                let _ = tx.send(Message::close()).await;
+                let _ = tx.send(Message::Close(None)).await;
                 break;
             }
             _ = ping_interval.tick() => {
-                if let Err(e) = tx.send(Message::ping(Vec::new())).await {
+                if let Err(e) = tx.send(Message::Ping(Bytes::new())).await {
                     warn!("Failed to send WebSocket ping: {e}");
                     break;
                 }
@@ -114,10 +126,10 @@ pub async fn ws_handler(
             // Handle incoming WebSocket messages
             msg = rx.next() => {
                 match msg {
-                    Some(Ok(msg)) if msg.is_pong() => {
+                    Some(Ok(Message::Pong(_))) => {
                         last_activity = tokio::time::Instant::now();
                     }
-                    Some(Ok(msg)) if msg.is_text() => {
+                    Some(Ok(Message::Text(text))) => {
                         let now = tokio::time::Instant::now();
                         last_activity = now;
                         let elapsed = now.saturating_duration_since(last_refill).as_secs_f64();
@@ -125,7 +137,7 @@ pub async fn ws_handler(
                         last_refill = now;
                         if tokens < 1.0 {
                             let response = WsResponse::error(None, -32029, "WebSocket rate limit exceeded");
-                            if let Err(e) = tx.send(Message::text(response.to_json())).await {
+                            if let Err(e) = tx.send(Message::Text(response.to_json().into())).await {
                                 warn!("Failed to send WebSocket rate-limit error: {e}");
                                 break;
                             }
@@ -133,32 +145,51 @@ pub async fn ws_handler(
                         }
                         tokens -= 1.0;
 
-                        let Ok(text) = msg.to_str() else { continue };
-
-                        match serde_json::from_str::<WsRequest>(text) {
+                        match serde_json::from_str::<WsRequest>(text.as_str()) {
                             Ok(req) => {
-                                let response = handle_request(&req, &subscription_mgr, &mut subscription);
-                                if let Err(e) = tx.send(Message::text(response.to_json())).await {
+                                let (response, replay_from_block) =
+                                    handle_request(&req, &subscription_mgr, &mut subscription);
+                                if let Err(e) = tx.send(Message::Text(response.to_json().into())).await {
                                     warn!("Failed to send WebSocket response: {e}");
                                     break;
+                                }
+                                if let (Some(from_block), Some(bridge), Some(sub)) = (
+                                    replay_from_block,
+                                    replay_bridge.as_ref(),
+                                    subscription.as_ref(),
+                                ) {
+                                    for ws_event in bridge.events_since_block(from_block) {
+                                        if sub.is_subscribed(ws_event.event_type()) {
+                                            let notification = WsNotification::from_event(&ws_event);
+                                            if let Err(e) = tx
+                                                .send(Message::Text(notification.to_json().into()))
+                                                .await
+                                            {
+                                                warn!(
+                                                    "Failed to send replayed WebSocket notification: {e}"
+                                                );
+                                                break 'session;
+                                            }
+                                        }
+                                    }
                                 }
                             }
                             Err(e) => {
                                 let response = WsResponse::error(None, -32700, &format!("Parse error: {e}"));
-                                if let Err(e) = tx.send(Message::text(response.to_json())).await {
+                                if let Err(e) = tx.send(Message::Text(response.to_json().into())).await {
                                     warn!("Failed to send WebSocket error: {e}");
                                     break;
                                 }
                             }
                         }
                     }
-                    Some(Ok(msg)) if msg.is_close() => {
+                    Some(Ok(Message::Close(_))) => {
                         debug!("WebSocket client sent close");
                         break;
                     }
-                    Some(Ok(msg)) if msg.is_ping() => {
+                    Some(Ok(Message::Ping(payload))) => {
                         last_activity = tokio::time::Instant::now();
-                        if let Err(e) = tx.send(Message::pong(msg.into_bytes())).await {
+                        if let Err(e) = tx.send(Message::Pong(payload)).await {
                             warn!("Failed to send pong: {e}");
                             break;
                         }
@@ -182,7 +213,7 @@ pub async fn ws_handler(
                         if let Some(subscription) = &subscription
                             && subscription.is_subscribed(ws_event.event_type()) {
                                 let notification = WsNotification::from_event(&ws_event);
-                                if let Err(e) = tx.send(Message::text(notification.to_json())).await {
+                                if let Err(e) = tx.send(Message::Text(notification.to_json().into())).await {
                                     warn!("Failed to send event notification: {e}");
                                     break;
                                 }
@@ -208,23 +239,29 @@ pub async fn ws_handler(
     info!("WebSocket client disconnected");
 }
 
-/// Handle a JSON-RPC request
+/// Handle a JSON-RPC request, returning `(response, optional_from_block_replay)`.
 fn handle_request(
     req: &WsRequest,
     subscription_mgr: &SubscriptionManager,
     current_subscription: &mut Option<ConnectionSubscription>,
-) -> WsResponse {
+) -> (WsResponse, Option<u32>) {
     if req.jsonrpc != "2.0" {
-        return WsResponse::error(req.id.clone(), -32600, "Invalid JSON-RPC version");
+        return (
+            WsResponse::error(req.id.clone(), -32600, "Invalid JSON-RPC version"),
+            None,
+        );
     }
 
     match req.method.as_str() {
         "subscribe" => handle_subscribe(req, subscription_mgr, current_subscription),
-        "unsubscribe" => handle_unsubscribe(req, current_subscription),
-        _ => WsResponse::error(
-            req.id.clone(),
-            -32601,
-            &format!("Method not found: {}", req.method),
+        "unsubscribe" => (handle_unsubscribe(req, current_subscription), None),
+        _ => (
+            WsResponse::error(
+                req.id.clone(),
+                -32601,
+                &format!("Method not found: {}", req.method),
+            ),
+            None,
         ),
     }
 }
@@ -243,6 +280,19 @@ fn parse_event_types(params: &[serde_json::Value]) -> Vec<WsEventType> {
         .collect()
 }
 
+fn parse_from_block(params: &[serde_json::Value]) -> Option<u32> {
+    params.iter().find_map(|param| {
+        if let Some(n) = param.as_u64() {
+            u32::try_from(n).ok()
+        } else {
+            param
+                .get("from_block")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok())
+        }
+    })
+}
+
 fn parse_subscription_id(param: &serde_json::Value) -> Option<u64> {
     param
         .as_u64()
@@ -253,18 +303,22 @@ fn handle_subscribe(
     req: &WsRequest,
     subscription_mgr: &SubscriptionManager,
     current_subscription: &mut Option<ConnectionSubscription>,
-) -> WsResponse {
+) -> (WsResponse, Option<u32>) {
     let event_types = req
         .params
         .as_deref()
         .map(parse_event_types)
         .unwrap_or_default();
+    let from_block = req.params.as_deref().and_then(parse_from_block);
 
     if event_types.is_empty() {
-        return WsResponse::error(
-            req.id.clone(),
-            -32602,
-            "Invalid params: no valid event types provided. Valid types: block_added, transaction_added, transaction_removed, notification",
+        return (
+            WsResponse::error(
+                req.id.clone(),
+                -32602,
+                "Invalid params: no valid event types provided. Valid types: block_added, transaction_added, transaction_removed, notification",
+            ),
+            None,
         );
     }
 
@@ -272,12 +326,15 @@ fn handle_subscribe(
     if let Some(subscription) = current_subscription.as_mut() {
         subscription.add_events(event_types);
         let subscribed = event_type_names(subscription.subscribed_events());
-        return WsResponse::success(
-            req.id.clone(),
-            serde_json::json!({
-                "subscription_id": subscription.id(),
-                "subscribed": subscribed,
-            }),
+        return (
+            WsResponse::success(
+                req.id.clone(),
+                serde_json::json!({
+                    "subscription_id": subscription.id(),
+                    "subscribed": subscribed,
+                }),
+            ),
+            from_block,
         );
     }
 
@@ -287,12 +344,15 @@ fn handle_subscribe(
     let id = subscription.id();
     *current_subscription = Some(subscription);
 
-    WsResponse::success(
-        req.id.clone(),
-        serde_json::json!({
-            "subscription_id": id,
-            "subscribed": subscribed,
-        }),
+    (
+        WsResponse::success(
+            req.id.clone(),
+            serde_json::json!({
+                "subscription_id": id,
+                "subscribed": subscribed,
+            }),
+        ),
+        from_block,
     )
 }
 
@@ -379,9 +439,41 @@ mod tests {
             params: Some(vec![serde_json::json!("block_added")]),
         };
 
-        let response = handle_request(&req, &mgr, &mut sub_id);
+        let (response, replay) = handle_request(&req, &mgr, &mut sub_id);
         assert!(response.result.is_some());
+        assert_eq!(replay, None);
         assert!(sub_id.is_some());
+    }
+
+    #[test]
+    fn subscribe_parses_from_block_for_replay() {
+        let mgr = SubscriptionManager::new();
+        let mut sub_id = None;
+
+        let req_obj = WsRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(serde_json::json!(1)),
+            method: "subscribe".to_string(),
+            params: Some(vec![
+                serde_json::json!("block_added"),
+                serde_json::json!({ "from_block": 42 }),
+            ]),
+        };
+        let (resp, replay) = handle_request(&req_obj, &mgr, &mut sub_id);
+        assert!(resp.result.is_some());
+        assert_eq!(replay, Some(42));
+
+        let req_num = WsRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(serde_json::json!(2)),
+            method: "subscribe".to_string(),
+            params: Some(vec![
+                serde_json::json!("notification"),
+                serde_json::json!(99),
+            ]),
+        };
+        let (_, replay2) = handle_request(&req_num, &mgr, &mut sub_id);
+        assert_eq!(replay2, Some(99));
     }
 
     #[test]
@@ -396,7 +488,7 @@ mod tests {
             params: None,
         };
 
-        let response = handle_request(&req, &mgr, &mut sub_id);
+        let (response, _) = handle_request(&req, &mgr, &mut sub_id);
         assert!(response.error.is_some());
     }
 
@@ -411,7 +503,7 @@ mod tests {
             method: "subscribe".to_string(),
             params: Some(vec![serde_json::json!("block_added")]),
         };
-        let block_response = handle_request(&block_req, &mgr, &mut subscription);
+        let (block_response, _) = handle_request(&block_req, &mgr, &mut subscription);
         let block_result = block_response.result.expect("subscribe result");
         let subscription_id = block_result["subscription_id"]
             .as_u64()
@@ -428,7 +520,7 @@ mod tests {
             method: "subscribe".to_string(),
             params: Some(vec![serde_json::json!("transaction_added")]),
         };
-        let tx_response = handle_request(&tx_req, &mgr, &mut subscription);
+        let (tx_response, _) = handle_request(&tx_req, &mgr, &mut subscription);
         let tx_result = tx_response.result.expect("merged subscribe result");
 
         assert_eq!(tx_result["subscription_id"].as_u64(), Some(subscription_id));
@@ -455,7 +547,7 @@ mod tests {
                 serde_json::json!("transaction_added"),
             ]),
         };
-        handle_request(&subscribe_req, &mgr, &mut subscription);
+        let _ = handle_request(&subscribe_req, &mgr, &mut subscription);
 
         let remove_block_req = WsRequest {
             jsonrpc: "2.0".to_string(),
@@ -463,7 +555,7 @@ mod tests {
             method: "unsubscribe".to_string(),
             params: Some(vec![serde_json::json!("block_added")]),
         };
-        let remove_block_response = handle_request(&remove_block_req, &mgr, &mut subscription);
+        let (remove_block_response, _) = handle_request(&remove_block_req, &mgr, &mut subscription);
         let remove_block_result = remove_block_response.result.expect("partial unsubscribe");
 
         assert_eq!(
@@ -484,7 +576,7 @@ mod tests {
             method: "unsubscribe".to_string(),
             params: Some(vec![serde_json::json!("transaction_added")]),
         };
-        let remove_tx_response = handle_request(&remove_tx_req, &mgr, &mut subscription);
+        let (remove_tx_response, _) = handle_request(&remove_tx_req, &mgr, &mut subscription);
         assert_eq!(
             remove_tx_response.result,
             Some(serde_json::json!({ "unsubscribed": true }))
@@ -503,7 +595,7 @@ mod tests {
             method: "subscribe".to_string(),
             params: Some(vec![serde_json::json!("block_added")]),
         };
-        let subscribe_response = handle_request(&subscribe_req, &mgr, &mut subscription);
+        let (subscribe_response, _) = handle_request(&subscribe_req, &mgr, &mut subscription);
         let subscription_id =
             subscribe_response.result.expect("subscribe result")["subscription_id"]
                 .as_u64()
@@ -515,7 +607,7 @@ mod tests {
             method: "unsubscribe".to_string(),
             params: Some(vec![serde_json::json!(subscription_id)]),
         };
-        let unsubscribe_response = handle_request(&unsubscribe_req, &mgr, &mut subscription);
+        let (unsubscribe_response, _) = handle_request(&unsubscribe_req, &mgr, &mut subscription);
 
         assert_eq!(
             unsubscribe_response.result,
@@ -535,7 +627,7 @@ mod tests {
             method: "subscribe".to_string(),
             params: Some(vec![serde_json::json!("block_added")]),
         };
-        handle_request(&subscribe_req, &mgr, &mut subscription);
+        let _ = handle_request(&subscribe_req, &mgr, &mut subscription);
 
         let unsubscribe_req = WsRequest {
             jsonrpc: "2.0".to_string(),
@@ -543,7 +635,7 @@ mod tests {
             method: "unsubscribe".to_string(),
             params: Some(vec![serde_json::json!("block_aded")]),
         };
-        let unsubscribe_response = handle_request(&unsubscribe_req, &mgr, &mut subscription);
+        let (unsubscribe_response, _) = handle_request(&unsubscribe_req, &mgr, &mut subscription);
 
         assert!(unsubscribe_response.error.is_some());
         assert!(

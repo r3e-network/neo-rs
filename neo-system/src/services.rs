@@ -11,9 +11,9 @@
 //! (`StoreCache`, `ProtocolSettings`, `ApplicationEngine`, `LogEventArgs`,
 //! `NotifyEventArgs`) are resolved through `neo-core`'s public surface.
 
+use neo_execution::ApplicationEngine;
 use neo_primitives::UInt256;
 use neo_protocol::protocol_settings::ProtocolSettings;
-use neo_smart_contract::ApplicationEngine;
 use neo_storage::persistence::StoreCache;
 use std::sync::Arc;
 

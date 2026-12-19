@@ -1,0 +1,592 @@
+#![allow(dead_code, unused_imports)]
+
+use super::super::trie_stores::{BlockTrieNodeStore, STATE_ROOT_NODE_CACHE_CAPACITY};
+use super::super::*;
+use super::*;
+use crate::state_service::services::StateStoreService;
+use neo_cryptography::mpt_trie::{ProofCache, ProofCacheNamespace};
+use neo_protocol::execution::ApplicationExecuted;
+use neo_protocol::payloads::{Block, Header};
+use neo_storage::persistence::providers::memory_store::MemoryStore;
+use neo_storage::persistence::store::Store;
+
+#[test]
+fn test_recover_from_storage_seeds_baseline() {
+    let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let handlers =
+        StateServiceCommitHandlers::new(Arc::new(StoreCache::new(store.clone())), true).unwrap();
+
+    // Commit two real blocks: root records, trie nodes and the local cursor
+    // are all persisted by the commit path.
+    let mut committed_root = None;
+    for (height, value) in [(3u32, b"three".as_slice()), (5, b"five".as_slice())] {
+        let snapshot = snapshot_with_changes(&[(1, b"account".to_vec(), value.to_vec())]);
+        handlers.commit_block(height, &snapshot).unwrap();
+        committed_root = Some(pending_root(&handlers));
+        finish_commit(&handlers, height, &snapshot);
+    }
+    stage_local_cursor(&handlers, 5);
+    persist_to_store(&handlers, &store);
+    let root = committed_root.expect("committed root");
+
+    // A fresh handler over a fresh cache recovers the locally committed root.
+    let cache = Arc::new(StoreCache::new(store));
+    let recovered = StateServiceCommitHandlers::new(cache, true).unwrap();
+    assert_eq!(recovered.current_root_hash(), None);
+    assert_eq!(recovered.recover_from_storage().unwrap(), Some(5));
+    assert_eq!(recovered.current_root_hash(), Some(root));
+    assert_eq!(recovered.get_state_root(5).unwrap().root_hash, root);
+    assert!(recovered.get_state_root(4).is_none());
+
+    // The recovered baseline extends the hydrated trie, so the next block
+    // derives the same root as the original handler would.
+    let changes = [(1, b"account".to_vec(), b"six".to_vec())];
+    handlers
+        .commit_block(6, &snapshot_with_changes(&changes))
+        .unwrap();
+    recovered
+        .commit_block(6, &snapshot_with_changes(&changes))
+        .unwrap();
+    assert_eq!(pending_root(&handlers), pending_root(&recovered));
+}
+
+/// Blocks committed through the real pipeline stay provable at every root,
+/// both through the handler's cache and through a cache over the persisted store.
+#[test]
+fn committed_blocks_stay_provable_at_every_root() {
+    use crate::state_service::proofs::{StateProofError, get_proof, get_state, verify_proof};
+    use neo_execution::contract_management::ContractManagement;
+    use neo_execution::{ContractState, NefFile, manifest::ContractManifest};
+    use neo_primitives::UInt160;
+    use neo_vm::{BinarySerializer, ExecutionEngineLimits, OpCode};
+
+    const TOKEN_ID: i32 = 7;
+    let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let handlers =
+        StateServiceCommitHandlers::new(Arc::new(StoreCache::new(store.clone())), true).unwrap();
+
+    let token_hash = UInt160::from_bytes(&[0x42; 20]).unwrap();
+    let contract = ContractState::new(
+        TOKEN_ID,
+        token_hash,
+        NefFile::new("neo-rs-test".to_string(), vec![OpCode::RET.byte()]),
+        ContractManifest::new("proof-token".to_string()),
+    );
+    let contract_bytes = BinarySerializer::serialize_stack_value(
+        &contract.to_stack_value(),
+        &ExecutionEngineLimits::default(),
+    )
+    .unwrap();
+    let mut balance_key = vec![20];
+    balance_key.extend_from_slice(&UInt160::zero().as_bytes());
+
+    // Block 1 deploys the contract and credits a balance; block 2 changes the balance.
+    let genesis = snapshot_with_changes(&[
+        (
+            -1,
+            ContractManagement::contract_storage_key(&token_hash),
+            contract_bytes,
+        ),
+        (TOKEN_ID, balance_key.clone(), vec![0xd2, 0x04]),
+    ]);
+    handlers.commit_block(1, &genesis).unwrap();
+    let first_root = pending_root(&handlers);
+    finish_commit(&handlers, 1, &genesis);
+
+    let update = snapshot_with_changes(&[(TOKEN_ID, balance_key.clone(), vec![0xe8, 0x07])]);
+    handlers.commit_block(2, &update).unwrap();
+    let second_root = pending_root(&handlers);
+    finish_commit(&handlers, 2, &update);
+    assert_ne!(first_root, second_root);
+    persist_to_store(&handlers, &store);
+
+    let persisted = StoreCache::new(store);
+    for cache in [handlers.store_cache.as_ref(), &persisted] {
+        let proof = get_proof(cache, first_root, &token_hash, &balance_key).unwrap();
+        assert_eq!(verify_proof(first_root, &proof).unwrap(), vec![0xd2, 0x04]);
+        let proof = get_proof(cache, second_root, &token_hash, &balance_key).unwrap();
+        assert_eq!(verify_proof(second_root, &proof).unwrap(), vec![0xe8, 0x07]);
+        assert_eq!(
+            verify_proof(first_root, &proof),
+            Err(StateProofError::InvalidProof),
+            "a proof for the new root must not verify under the old one"
+        );
+        assert_eq!(
+            get_state(cache, second_root, &token_hash, &balance_key).unwrap(),
+            vec![0xe8, 0x07]
+        );
+        assert_eq!(
+            get_proof(cache, UInt256::from([0x11; 32]), &token_hash, &balance_key),
+            Err(StateProofError::UnknownStateRoot)
+        );
+    }
+}
+
+#[test]
+fn recovery_never_adopts_a_network_root_above_the_local_cursor() {
+    let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let handlers =
+        StateServiceCommitHandlers::new(Arc::new(StoreCache::new(store.clone())), true).unwrap();
+
+    let snapshot = snapshot_with_changes(&[(1, b"account".to_vec(), b"local".to_vec())]);
+    handlers.commit_block(7, &snapshot).unwrap();
+    let local_root = pending_root(&handlers);
+    finish_commit(&handlers, 7, &snapshot);
+    stage_local_cursor(&handlers, 7);
+
+    // A quorum-validated root was persisted for a height whose block does
+    // not exist locally yet. It must not become the trie baseline.
+    let network = network_root_record(42, UInt256::from([0xAB; 32]));
+    handlers
+        .store_cache
+        .data_cache()
+        .try_add(
+            state_root_record_key(42),
+            StorageItem::from_bytes(serialize_state_root_record(&network)),
+        )
+        .unwrap();
+    persist_to_store(&handlers, &store);
+
+    let recovered =
+        StateServiceCommitHandlers::new(Arc::new(StoreCache::new(store)), true).unwrap();
+    assert_eq!(recovered.recover_from_storage().unwrap(), Some(7));
+    assert_eq!(recovered.current_root_hash(), Some(local_root));
+}
+
+#[test]
+fn recovery_without_a_cursor_ignores_network_only_records() {
+    let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let mut writer = StoreCache::new(store.clone());
+    let network = network_root_record(9, UInt256::from([0xCD; 32]));
+    writer
+        .data_cache()
+        .try_add(
+            state_root_record_key(9),
+            StorageItem::from_bytes(serialize_state_root_record(&network)),
+        )
+        .unwrap();
+    writer.commit();
+
+    // No local cursor and no unsigned record: this node has no locally
+    // committed state, so recovery must start from an empty trie.
+    let handlers = StateServiceCommitHandlers::new(Arc::new(StoreCache::new(store)), true).unwrap();
+    assert_eq!(handlers.recover_from_storage().unwrap(), None);
+    assert_eq!(handlers.current_root_hash(), None);
+}
+
+#[test]
+fn recovery_refuses_a_cursor_whose_trie_node_is_missing() {
+    let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let mut writer = StoreCache::new(store.clone());
+    let root = UInt256::from([0x5A; 32]);
+    writer
+        .data_cache()
+        .try_add(
+            state_root_record_key(11),
+            StorageItem::from_bytes(serialize_state_root_record(&StateRoot::new_current(
+                11, root,
+            ))),
+        )
+        .unwrap();
+    writer
+        .data_cache()
+        .try_add(
+            StorageKey::new(STATE_ROOT_STORAGE_ID, vec![PREFIX_LOCAL_ROOT_INDEX]),
+            StorageItem::from_bytes(11u64.to_be_bytes().to_vec()),
+        )
+        .unwrap();
+    writer.commit();
+
+    let handlers = StateServiceCommitHandlers::new(Arc::new(StoreCache::new(store)), true).unwrap();
+    let error = handlers
+        .recover_from_storage()
+        .expect_err("a root without its trie must not be adopted");
+    assert!(
+        error.message.contains("missing from local storage"),
+        "unexpected error: {}",
+        error.message
+    );
+    assert_eq!(handlers.current_root_hash(), None);
+}
+
+#[test]
+fn test_recover_from_storage_without_records() {
+    let store = Arc::new(MemoryStore::new());
+    let cache = Arc::new(StoreCache::new(store));
+    let handlers = StateServiceCommitHandlers::new(cache, true).unwrap();
+
+    assert_eq!(handlers.recover_from_storage().unwrap(), None);
+    assert_eq!(handlers.current_root_hash(), None);
+}
+
+#[test]
+fn test_state_service_storage_keys_are_namespaced() {
+    let key = state_root_record_key(42);
+    assert_eq!(key.id, STATE_ROOT_STORAGE_ID);
+    assert_eq!(key.key(), &[PREFIX_STATE_ROOT, 0, 0, 0, 42][..]);
+
+    // The dedicated id cannot collide with native contracts (small
+    // negative ids) or deployed contracts (positive ids).
+    assert!(STATE_ROOT_STORAGE_ID < -100);
+
+    // Root-record and trie-node keys share the id but differ in prefix.
+    let node_key = TrieNodeStore::namespaced_key(&[0u8; 33]);
+    assert_eq!(node_key.id, STATE_ROOT_STORAGE_ID);
+    assert_eq!(node_key.key()[0], PREFIX_TRIE_NODE);
+    assert_ne!(node_key.key()[0], PREFIX_STATE_ROOT);
+}
+
+#[test]
+fn test_state_root_record_serialization_round_trip() {
+    let root_hash = UInt256::from([7u8; 32]);
+
+    // Unsigned record.
+    let state_root = StateRoot::new_current(12, root_hash);
+    let bytes = serialize_state_root_record(&state_root);
+    assert_eq!(bytes.len(), 32 + 1 + 1);
+    let decoded = deserialize_state_root_record(12, &bytes).unwrap();
+    assert_eq!(decoded.index, 12);
+    assert_eq!(
+        decoded.version,
+        super::super::super::state_root::CURRENT_VERSION
+    );
+    assert_eq!(decoded.root_hash, root_hash);
+    assert!(decoded.witness.is_none());
+
+    // Signed record.
+    let invocation = vec![0x01u8, 0x02, 0x03];
+    let verification = vec![0x04u8, 0x05];
+    let mut signed = StateRoot::new_current(13, root_hash);
+    signed.witness = Some(neo_protocol::witness::Witness::new_with_scripts(
+        invocation.clone(),
+        verification.clone(),
+    ));
+    let bytes = serialize_state_root_record(&signed);
+    let decoded = deserialize_state_root_record(13, &bytes).unwrap();
+    let witness = decoded.witness.expect("witness round trip");
+    assert_eq!(witness.invocation_script(), invocation);
+    assert_eq!(witness.verification_script(), verification);
+
+    // Malformed inputs are rejected (fail-closed).
+    assert!(deserialize_state_root_record(1, &[]).is_none());
+    assert!(deserialize_state_root_record(1, &bytes[..40]).is_none());
+}
+
+#[test]
+fn test_committing_handler() {
+    let store = Arc::new(MemoryStore::new());
+    let cache = Arc::new(StoreCache::new(store.clone()));
+    let handlers = StateServiceCommitHandlers::new(cache, true).unwrap();
+
+    // Create minimal block
+    let header = Header::default();
+    let mut block = Block::from_parts(header, vec![]);
+    block.header.set_index(42);
+
+    let snapshot = snapshot_with_changes(&[(1, b"account".to_vec(), b"v1".to_vec())]);
+    let app_executed: Vec<ApplicationExecuted> = vec![];
+
+    // Call committing hook (no runtime context: direct-embedder fallback)
+    handlers.blockchain_committing_handler(None, &block, &snapshot, &app_executed);
+
+    // Should have computed state root
+    let state = handlers.trie_state.lock();
+    assert!(state.pending_state_root.is_some());
+    assert_eq!(state.pending_state_root.as_ref().unwrap().index, 42);
+}
+
+#[test]
+fn test_committed_handler_persists_and_announces() {
+    let store = Arc::new(MemoryStore::new());
+    let cache = Arc::new(StoreCache::new(store));
+    let captured: Arc<Mutex<Vec<ValidatedRootPersisted>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink_capture = captured.clone();
+    let handlers = StateServiceCommitHandlers::new(cache, true)
+        .unwrap()
+        .with_event_sink(Arc::new(move |event| {
+            sink_capture.lock().push(event);
+        }));
+
+    // First compute state root
+    let snapshot = snapshot_with_changes(&[(1, b"account".to_vec(), b"v1".to_vec())]);
+    assert!(handlers.commit_block(99, &snapshot).is_ok());
+    let expected_root = pending_root(&handlers);
+
+    // Create minimal block
+    let header = Header::default();
+    let mut block = Block::from_parts(header, vec![]);
+    block.header.set_index(99);
+
+    // Commit the child snapshot into its parent before the committed callback.
+    handlers
+        .store_cache
+        .data_cache()
+        .merge_tracked_items(&snapshot.tracked_items());
+    snapshot.commit();
+
+    handlers.blockchain_committed_handler(None, &block);
+
+    // Should have persisted (cleared pending), stored the record and
+    // announced the ValidatedRootPersisted event through the sink.
+    assert!(handlers.trie_state.lock().pending_state_root.is_none());
+    assert_eq!(handlers.current_root_hash(), Some(expected_root));
+    assert_eq!(
+        handlers.get_state_root(99).unwrap().root_hash,
+        expected_root
+    );
+
+    let events = captured.lock();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].index, 99);
+}
+
+#[test]
+fn test_run_during_fast_sync() {
+    let store = Arc::new(MemoryStore::new());
+    let cache = Arc::new(StoreCache::new(store));
+
+    let enabled_handlers = StateServiceCommitHandlers::new(Arc::clone(&cache), true).unwrap();
+    let disabled_handlers = StateServiceCommitHandlers::new(cache, false).unwrap();
+
+    assert!(enabled_handlers.run_during_fast_sync());
+    assert!(!disabled_handlers.run_during_fast_sync());
+}
+
+#[test]
+fn test_try_committing_handler() {
+    let store = Arc::new(MemoryStore::new());
+    let cache = Arc::new(StoreCache::new(store.clone()));
+    let handlers = StateServiceCommitHandlers::new(cache, true).unwrap();
+
+    let header = Header::default();
+    let mut block = Block::from_parts(header, vec![]);
+    block.header.set_index(77);
+
+    let snapshot = snapshot_with_changes(&[(1, b"account".to_vec(), b"v1".to_vec())]);
+    let app_executed: Vec<ApplicationExecuted> = vec![];
+
+    // Call fallible version
+    let result = handlers.try_blockchain_committing_handler(None, &block, &snapshot, &app_executed);
+
+    assert!(result.is_ok());
+
+    // Should have computed state root
+    let state = handlers.trie_state.lock();
+    assert!(state.pending_state_root.is_some());
+    assert_eq!(state.pending_state_root.as_ref().unwrap().index, 77);
+}
+
+#[test]
+fn committed_handler_broadcasts_block_root_and_changeset_to_subscribers() {
+    let cache = Arc::new(StoreCache::new(Arc::new(MemoryStore::new())));
+    let handlers = StateServiceCommitHandlers::new(cache, true).unwrap();
+    let context = RecordingContext::with_subscribers();
+
+    let block = block_at(4);
+    let snapshot = snapshot_with_changes(&[(1, b"account".to_vec(), b"balance".to_vec())]);
+    handlers
+        .commit_block(4, &snapshot)
+        .expect("compute state root");
+    let root = pending_root(&handlers);
+    commit_snapshot(&handlers, &snapshot);
+
+    handlers.blockchain_committed_handler(Some(&context), &block);
+
+    let events = context.events();
+    assert_eq!(events.len(), 1, "exactly one broadcast per committed block");
+    let event = &events[0];
+    assert_eq!(event.index, 4);
+    assert_eq!(event.block_hash, block.hash());
+    assert_eq!(event.block.hash(), block.hash());
+    assert_eq!(event.block.index(), 4);
+    assert_eq!(event.state_root, root);
+    assert_eq!(event.changeset.len(), 1);
+    assert_eq!(event.changeset[0].1.as_deref(), Some(b"balance".as_slice()));
+    // Consumed: the changeset cannot leak into a later block's broadcast.
+    assert!(handlers.pending_changes.lock().is_none());
+    handlers.blockchain_committed_handler(Some(&context), &block);
+    assert_eq!(context.events().len(), 1);
+}
+
+#[test]
+fn committed_handler_skips_the_broadcast_without_subscribers() {
+    let cache = Arc::new(StoreCache::new(Arc::new(MemoryStore::new())));
+    let handlers = StateServiceCommitHandlers::new(cache, true).unwrap();
+    let context = RecordingContext::without_subscribers();
+
+    let snapshot = snapshot_with_changes(&[(1, b"account".to_vec(), b"balance".to_vec())]);
+    handlers
+        .commit_block(4, &snapshot)
+        .expect("compute state root");
+    commit_snapshot(&handlers, &snapshot);
+
+    handlers.blockchain_committed_handler(Some(&context), &block_at(4));
+
+    assert!(context.events().is_empty());
+    // Even without a subscriber the staged changeset is consumed.
+    assert!(handlers.pending_changes.lock().is_none());
+}
+
+#[test]
+fn rollback_discards_the_staged_changeset() {
+    let cache = Arc::new(StoreCache::new(Arc::new(MemoryStore::new())));
+    let handlers = StateServiceCommitHandlers::new(cache, true).unwrap();
+
+    let snapshot = snapshot_with_changes(&[(1, b"account".to_vec(), b"balance".to_vec())]);
+    handlers
+        .commit_block(2, &snapshot)
+        .expect("compute state root");
+    assert!(handlers.pending_changes.lock().is_some());
+
+    handlers.rollback().expect("rollback");
+
+    assert!(handlers.pending_changes.lock().is_none());
+    assert!(handlers.trie_state.lock().pending_state_root.is_none());
+}
+
+#[test]
+fn a_block_without_changes_broadcasts_an_empty_changeset() {
+    let cache = Arc::new(StoreCache::new(Arc::new(MemoryStore::new())));
+    let handlers = StateServiceCommitHandlers::new(cache, true).unwrap();
+
+    // The first block establishes the trie baseline.
+    let first = snapshot_with_changes(&[(1, b"account".to_vec(), b"balance".to_vec())]);
+    handlers
+        .commit_block(0, &first)
+        .expect("compute state root");
+    commit_snapshot(&handlers, &first);
+    handlers.blockchain_committed_handler(None, &block_at(0));
+
+    // The second block changes nothing: the root is kept and the broadcast
+    // carries an empty changeset.
+    let context = RecordingContext::with_subscribers();
+    let empty = empty_snapshot();
+    handlers
+        .commit_block(1, &empty)
+        .expect("empty block keeps the root");
+    let root = pending_root(&handlers);
+    commit_snapshot(&handlers, &empty);
+    handlers.blockchain_committed_handler(Some(&context), &block_at(1));
+
+    let events = context.events();
+    assert_eq!(events.len(), 1);
+    assert!(events[0].changeset.is_empty());
+    assert_eq!(events[0].state_root, root);
+}
+
+#[test]
+fn empty_change_fast_path_preserves_warm_root_and_batch_nodes_stay_provable() {
+    use super::super::trie_stores::TrieNodeReader;
+
+    let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let handlers =
+        StateServiceCommitHandlers::new(Arc::new(StoreCache::new(Arc::clone(&store))), true)
+            .unwrap();
+
+    // Block 0 with a change computes root and stages batch-updated trie nodes.
+    let key = b"acct".to_vec();
+    let first = snapshot_with_changes(&[(1, key.clone(), b"v1".to_vec())]);
+    handlers.commit_block(0, &first).unwrap();
+    let root0 = pending_root(&handlers);
+    commit_snapshot(&handlers, &first);
+    handlers.blockchain_committed_handler(None, &block_at(0));
+
+    // Block 1 has zero storage changes and hits the empty-change fast path.
+    let empty = empty_snapshot();
+    handlers.commit_block(1, &empty).unwrap();
+    let root1 = pending_root(&handlers);
+    assert_eq!(root1, root0);
+    commit_snapshot(&handlers, &empty);
+    handlers.blockchain_committed_handler(None, &block_at(1));
+    assert_eq!(handlers.current_root_hash(), Some(root0));
+
+    persist_to_store(&handlers, &store);
+    let persisted = StoreCache::new(store);
+    let mut trie = Trie::new(Arc::new(TrieNodeReader::new(&persisted)), Some(root0), true);
+    assert_eq!(
+        trie.get(&StorageKey::new(1, key).to_array()).unwrap(),
+        Some(b"v1".to_vec())
+    );
+}
+
+#[test]
+fn validated_horizon_retains_conflict_check_and_sequential_commits_reuse_scratch() {
+    use super::super::trie_stores::TrieNodeReader;
+
+    let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let handlers =
+        StateServiceCommitHandlers::new(Arc::new(StoreCache::new(Arc::clone(&store))), true)
+            .unwrap();
+
+    // Sequential commits with a live validated horizon advance the persisted root
+    // horizon, reuse MptScratch, and keep resulting MPT nodes provable.
+    let key0 = b"k0".to_vec();
+    let s0 = snapshot_with_changes(&[(1, key0.clone(), b"v0".to_vec())]);
+    handlers
+        .commit_block_with_options_and_horizon(0, &s0, true, false, Some(None))
+        .expect("block 0 commit");
+    commit_snapshot(&handlers, &s0);
+    handlers.blockchain_committed_handler(None, &block_at(0));
+
+    let key1 = b"k1".to_vec();
+    let s1 = snapshot_with_changes(&[
+        (1, b"k2".to_vec(), b"v2".to_vec()),
+        (1, b"k3".to_vec(), b"v3".to_vec()),
+        (1, b"k4".to_vec(), b"v4".to_vec()),
+        (1, key1.clone(), b"v1".to_vec()),
+    ]);
+    handlers
+        .commit_block_with_options_and_horizon(1, &s1, false, false, Some(None))
+        .expect("block 1 commit");
+    let root1 = pending_root(&handlers);
+    commit_snapshot(&handlers, &s1);
+    handlers.blockchain_committed_handler(None, &block_at(1));
+
+    {
+        let trie_state = handlers.trie_state.lock();
+        assert_eq!(trie_state.highest_persisted_root_index, Some(1));
+        assert!(trie_state.root_horizon_initialized);
+    }
+
+    // An out-of-order quorum-validated root persisted ahead at height 5 forces
+    // `commit_block_with_options_and_horizon` to probe storage and reject mismatches.
+    let rogue = network_root_record(5, UInt256::from([0xEE; 32]));
+    handlers
+        .store_cache
+        .data_cache()
+        .try_add(
+            state_root_record_key(5),
+            StorageItem::from_bytes(serialize_state_root_record(&rogue)),
+        )
+        .unwrap();
+    persist_to_store(&handlers, &store);
+
+    let cache5 = StoreCache::new_from_store(Arc::clone(&store), false);
+    let s5 = cache5.data_cache();
+    s5.try_add(
+        StorageKey::new(1, b"k5".to_vec()),
+        StorageItem::from_bytes(b"v5".to_vec()),
+    )
+    .unwrap();
+    let err = handlers
+        .commit_block_with_options_and_horizon(5, s5, false, false, Some(Some(5)))
+        .expect_err("out-of-order validated horizon must still detect conflicts");
+    assert!(
+        err.message.contains("state root conflict at index 5"),
+        "unexpected error: {}",
+        err.message
+    );
+    handlers.rollback().unwrap();
+
+    persist_to_store(&handlers, &store);
+    let persisted = StoreCache::new(store);
+    let mut trie = Trie::new(Arc::new(TrieNodeReader::new(&persisted)), Some(root1), true);
+    assert_eq!(
+        trie.get(&StorageKey::new(1, key0).to_array()).unwrap(),
+        Some(b"v0".to_vec())
+    );
+    assert_eq!(
+        trie.get(&StorageKey::new(1, key1).to_array()).unwrap(),
+        Some(b"v1".to_vec())
+    );
+}

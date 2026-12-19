@@ -1,13 +1,13 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use neo_cryptography::mpt_trie::{MptResult, MptStoreSnapshot, Trie};
-use neo_native_contracts::contract_management::ContractManagement;
+use neo_execution::contract_management::ContractManagement;
+use neo_execution::{ContractState, NefFile, manifest::ContractManifest};
 use neo_primitives::{UInt160, UInt256};
 use neo_protocol::ProtocolSettings;
 use neo_protocol::witness::Witness;
-use neo_smart_contract::{ContractState, NefFile, manifest::ContractManifest};
-use neo_state_service::{StateRoot, StateServiceSettings, UnhandledExceptionPolicy};
 use neo_storage::types::{StorageItem, StorageKey};
 use neo_system::NeoSystem;
+use neo_system::state_service::{StateRoot, StateServiceSettings, UnhandledExceptionPolicy};
 use neo_vm::{BinarySerializer, ExecutionEngineLimits, OpCode};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -102,7 +102,7 @@ fn seed_state(system: &Arc<NeoSystem>) -> UInt256 {
     for (mpt_key, value) in nodes.0.lock().unwrap().clone() {
         cache
             .try_add(
-                neo_state_service::record_schema::trie_node_key(&mpt_key),
+                neo_system::state_service::record_schema::trie_node_key(&mpt_key),
                 StorageItem::from_bytes(value),
             )
             .expect("stage trie node");
@@ -110,10 +110,10 @@ fn seed_state(system: &Arc<NeoSystem>) -> UInt256 {
     let record = StateRoot::new_current(1, root);
     cache
         .try_add(
-            neo_state_service::record_schema::state_root_record_key(1),
-            StorageItem::from_bytes(neo_state_service::record_schema::encode_state_root_record(
-                &record,
-            )),
+            neo_system::state_service::record_schema::state_root_record_key(1),
+            StorageItem::from_bytes(
+                neo_system::state_service::record_schema::encode_state_root_record(&record),
+            ),
         )
         .expect("stage root record");
     cache.try_commit().expect("persist seeded state");
@@ -140,7 +140,8 @@ fn registers_only_canonically_supported_state_methods() {
             "getproof",
             "verifyproof",
             "getstate",
-            "findstates"
+            "findstates",
+            "experimental_getstoragewithproof",
         ]
     );
 }
@@ -230,10 +231,10 @@ async fn getstateroot_serves_the_signed_root_once_accepted() {
     let mut cache = system.context().store_cache();
     cache
         .try_add(
-            neo_state_service::record_schema::validated_state_root_record_key(1),
-            StorageItem::from_bytes(neo_state_service::record_schema::encode_state_root_record(
-                &signed,
-            )),
+            neo_system::state_service::record_schema::validated_state_root_record_key(1),
+            StorageItem::from_bytes(
+                neo_system::state_service::record_schema::encode_state_root_record(&signed),
+            ),
         )
         .expect("stage signed root record");
     cache.try_commit().expect("persist signed root");
@@ -430,7 +431,7 @@ async fn findstates_paginates_and_matches_verifyproof() {
     for (mpt_key, value) in nodes.0.lock().unwrap().clone() {
         cache
             .try_add(
-                neo_state_service::record_schema::trie_node_key(&mpt_key),
+                neo_system::state_service::record_schema::trie_node_key(&mpt_key),
                 StorageItem::from_bytes(value),
             )
             .expect("stage trie node");
@@ -506,5 +507,28 @@ async fn findstates_paginates_and_matches_verifyproof() {
     )
     .expect("count=-1 defaults to MAX_FIND_STATES_RESULTS");
     assert_eq!(neg_count["results"].as_array().unwrap().len(), 3);
+    system.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn experimental_getstoragewithproof_returns_self_verifiable_proof() {
+    let (system, server, _temp) = make_server();
+    let root = seed_state(&system);
+    let resp = RpcServerState::get_storage_with_proof(
+        &server,
+        &[
+            json!(token_hash().to_string()),
+            json!(STANDARD.encode(balance_key())),
+            json!(1),
+        ],
+    )
+    .expect("get_storage_with_proof");
+    assert_eq!(resp["rootIndex"], json!(1));
+    assert_eq!(resp["rootHash"], json!(root.to_string()));
+    assert_eq!(resp["value"], json!(STANDARD.encode(BALANCE)));
+    let verified =
+        RpcServerState::verify_proof(&server, &[resp["rootHash"].clone(), resp["proof"].clone()])
+            .expect("verify returned proof");
+    assert_eq!(verified, resp["value"]);
     system.shutdown().await.expect("shutdown");
 }

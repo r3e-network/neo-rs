@@ -8,11 +8,13 @@ use crate::p2p::{
     PeerContribution, PeerFault, PeerReputationTracker,
 };
 use neo_primitives::time_provider::unix_secs;
+use std::sync::atomic::AtomicUsize;
+use tokio::sync::Notify;
 
 mod connections;
 #[derive(Debug, Clone)]
 pub(super) struct RemoteActorEntry {
-    pub(super) actor: ActorRef,
+    pub(super) peer: PeerRef,
     pub(super) snapshot: RemoteNodeSnapshot,
     pub(super) version: VersionPayload,
 }
@@ -37,8 +39,8 @@ pub struct LocalNode {
     /// SECURITY: Index of peer addresses by IP for O(1) connection-per-IP lookups.
     /// This prevents DoS attacks where checking max_connections_per_address was O(n).
     peers_by_ip: Arc<RwLock<HashMap<IpAddr, HashSet<SocketAddr>>>>,
-    /// Remote node actors keyed by their path string.
-    remote_nodes: Arc<RwLock<HashMap<String, RemoteActorEntry>>>,
+    /// Remote node sessions keyed by their unique [`PeerId`].
+    remote_nodes: Arc<RwLock<HashMap<PeerId, RemoteActorEntry>>>,
     /// History of broadcast operations for diagnostics/testing.
     broadcasts: Arc<RwLock<std::collections::VecDeque<BroadcastEvent>>>,
     /// Seed addresses configured via protocol settings.
@@ -59,6 +61,12 @@ pub struct LocalNode {
     ban_list: RwLock<BanList>,
     /// SECURITY: Peer reputation tracker for identifying good/bad peers.
     reputation_tracker: Arc<PeerReputationTracker>,
+    /// Shared inbound queued-byte counter across all peers attached to this local node.
+    inbound_queued_bytes: Arc<AtomicUsize>,
+    /// Wakes peer reader tasks blocked on the global inbound queued-byte cap.
+    inbound_budget_notify: Arc<Notify>,
+    /// Instance-scoped inbound message-received callback registry.
+    message_handlers: Arc<crate::p2p::remote_node::MessageHandlerRegistry>,
 }
 
 impl PeerManagerService for LocalNode {
@@ -94,7 +102,38 @@ impl LocalNode {
             inbound_rate_limiter: RwLock::new(InboundRateLimiter::default()),
             ban_list: RwLock::new(BanList::new()),
             reputation_tracker: Arc::new(PeerReputationTracker::new()),
+            inbound_queued_bytes: Arc::new(AtomicUsize::new(0)),
+            inbound_budget_notify: Arc::new(Notify::new()),
+            message_handlers: Arc::new(crate::p2p::remote_node::MessageHandlerRegistry::new()),
         }
+    }
+
+    /// Registers an inbound message-received handler scoped to this `LocalNode` instance.
+    pub fn register_message_received_handler(
+        &self,
+        handler: Arc<dyn crate::p2p::events::MessageReceivedHandler + Send + Sync>,
+    ) -> crate::p2p::remote_node::MessageHandlerSubscription {
+        self.message_handlers.register(handler)
+    }
+
+    pub(crate) fn with_message_handlers<T>(
+        &self,
+        f: impl FnMut(&[crate::p2p::remote_node::MessageHandlerEntry]) -> T,
+    ) -> T {
+        self.message_handlers.with_handlers(f)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reset_message_handlers(&self) {
+        self.message_handlers.reset();
+    }
+
+    /// Returns the shared per-node inbound byte counter and wake notifier.
+    pub(crate) fn inbound_budget(&self) -> (Arc<AtomicUsize>, Arc<Notify>) {
+        (
+            Arc::clone(&self.inbound_queued_bytes),
+            Arc::clone(&self.inbound_budget_notify),
+        )
     }
 
     /// Adds a capability to the node.
@@ -500,14 +539,14 @@ impl LocalNode {
         }
     }
 
-    /// Registers a remote node actor and synchronises its snapshot with the peer registry.
+    /// Registers a remote node session and synchronises its snapshot with the peer registry.
     pub fn register_remote_node(
         &self,
-        actor: ActorRef,
+        peer: PeerRef,
         snapshot: RemoteNodeSnapshot,
         version: VersionPayload,
     ) {
-        let path_key = actor.path().to_string();
+        let peer_id = peer.id();
 
         {
             let mut peers = self.write_peers();
@@ -525,9 +564,9 @@ impl LocalNode {
 
         let mut nodes = self.write_remote_nodes();
         nodes.insert(
-            path_key,
+            peer_id,
             RemoteActorEntry {
-                actor,
+                peer,
                 snapshot,
                 version,
             },
@@ -535,11 +574,10 @@ impl LocalNode {
     }
 
     /// Removes the remote node entry and associated peer snapshot.
-    pub fn unregister_remote_node(&self, actor: &ActorRef) -> Option<RemoteNodeSnapshot> {
-        let path_key = actor.path().to_string();
+    pub fn unregister_remote_node(&self, peer_id: PeerId) -> Option<RemoteNodeSnapshot> {
         let entry = {
             let mut nodes = self.write_remote_nodes();
-            nodes.remove(&path_key)
+            nodes.remove(&peer_id)
         };
 
         if let Some(entry) = entry {
@@ -551,11 +589,11 @@ impl LocalNode {
         }
     }
 
-    /// Returns the actor references for all registered remote nodes.
-    pub fn remote_actor_refs(&self) -> Vec<ActorRef> {
+    /// Returns handles for all registered remote node sessions.
+    pub fn remote_peer_refs(&self) -> Vec<PeerRef> {
         self.read_remote_nodes()
             .values()
-            .map(|entry| entry.actor.clone())
+            .map(|entry| entry.peer.clone())
             .collect()
     }
 
@@ -567,11 +605,11 @@ impl LocalNode {
         self.peers.write()
     }
 
-    fn read_remote_nodes(&self) -> RwLockReadGuard<'_, HashMap<String, RemoteActorEntry>> {
+    fn read_remote_nodes(&self) -> RwLockReadGuard<'_, HashMap<PeerId, RemoteActorEntry>> {
         self.remote_nodes.read()
     }
 
-    fn write_remote_nodes(&self) -> RwLockWriteGuard<'_, HashMap<String, RemoteActorEntry>> {
+    fn write_remote_nodes(&self) -> RwLockWriteGuard<'_, HashMap<PeerId, RemoteActorEntry>> {
         self.remote_nodes.write()
     }
 }

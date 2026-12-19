@@ -6,18 +6,18 @@
 use super::token_balance::TokenBalance;
 use super::token_transfer::TokenTransfer;
 use super::token_transfer_key::TokenTransferKey;
-use neo_codec::{Serializable, SerializableExtensions as SerializableExt};
-use neo_ledger::ApplicationExecuted;
-use neo_native_contracts::native::contract_management::ContractManagement;
+use neo_execution::application_engine::ApplicationEngine;
+use neo_execution::ledger::ApplicationExecuted;
+use neo_execution::native::contract_management::ContractManagement;
 use neo_primitives::CallFlags;
 use neo_primitives::TriggerType;
 use neo_primitives::UInt160;
 use neo_primitives::Verifiable;
+use neo_primitives::codec::{Serializable, SerializableExtensions as SerializableExt};
 use neo_primitives::log_level::LogLevel;
 use neo_protocol::ProtocolSettings;
-use neo_protocol::execution::Block;
+use neo_protocol::payloads::Block;
 use neo_protocol::payloads::Transaction;
-use neo_smart_contract::application_engine::ApplicationEngine;
 use neo_storage::persistence::{
     PersistenceDataCache, Store, StoreSnapshot, commit_snapshot, with_exclusive_snapshot,
 };
@@ -343,13 +343,11 @@ impl TrackerBase {
             TriggerType::Application,
             None,
             Arc::new(snapshot.clone()),
-            block
-                .cloned()
-                .map(neo_protocol::execution::conversions::convert_ledger_block),
+            block.cloned(),
             settings.clone(),
             gas,
             None,
-            neo_native_contracts::native::composition::default_native_services(),
+            neo_execution::native::composition::default_native_services(),
         )
         .map_err(|error| error.to_string())?;
         engine
@@ -525,7 +523,7 @@ impl TrackerBase {
             else {
                 return;
             };
-            (block.header.timestamp, block.index(), tx.hash())
+            (block.header.timestamp(), block.index(), tx.hash())
         };
 
         let index = *transfer_index;

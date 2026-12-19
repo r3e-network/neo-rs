@@ -1,6 +1,6 @@
 use super::super::ConsensusService;
 use super::super::helpers::invocation_script_from_signature;
-use super::super::helpers::{compute_header_hash, compute_merkle_root, current_timestamp};
+use super::super::helpers::{compute_header_hash, compute_merkle_root};
 use crate::context::{ConsensusState, MAX_PREPARE_REQUEST_FUTURE_MS_FACTOR};
 use crate::messages::{ConsensusPayload, PrepareRequestMessage, PrepareResponseMessage};
 use crate::{ChangeViewReason, ConsensusError, ConsensusMessageType, ConsensusResult};
@@ -68,7 +68,7 @@ impl ConsensusService {
                 limit = self.context.max_transactions_per_block,
                 "PrepareRequest rejected: exceeds MaxTransactionsPerBlock"
             );
-            self.request_change_view(ChangeViewReason::BlockRejectedByPolicy, current_timestamp())?;
+            self.request_change_view(ChangeViewReason::BlockRejectedByPolicy, self.now_ms())?;
             return Ok(());
         };
         prepare_request.validate(expected_primary)?;
@@ -84,7 +84,7 @@ impl ConsensusService {
                 proposal_version = prepare_request.version,
                 "PrepareRequest rejected: invalid block version"
             );
-            self.request_change_view(ChangeViewReason::BlockRejectedByPolicy, current_timestamp())?;
+            self.request_change_view(ChangeViewReason::BlockRejectedByPolicy, self.now_ms())?;
             return Ok(());
         }
         if prepare_request.prev_hash != self.context.prev_hash {
@@ -94,7 +94,7 @@ impl ConsensusService {
                 proposal_prev_hash = %prepare_request.prev_hash,
                 "PrepareRequest rejected: prev_hash does not match local block"
             );
-            self.request_change_view(ChangeViewReason::BlockRejectedByPolicy, current_timestamp())?;
+            self.request_change_view(ChangeViewReason::BlockRejectedByPolicy, self.now_ms())?;
             return Ok(());
         }
 
@@ -106,7 +106,7 @@ impl ConsensusService {
                 limit = self.context.max_transactions_per_block,
                 "PrepareRequest rejected: exceeds MaxTransactionsPerBlock"
             );
-            self.request_change_view(ChangeViewReason::BlockRejectedByPolicy, current_timestamp())?;
+            self.request_change_view(ChangeViewReason::BlockRejectedByPolicy, self.now_ms())?;
             return Ok(());
         }
 
@@ -123,10 +123,10 @@ impl ConsensusService {
                 prev_timestamp = self.context.prev_timestamp,
                 "PrepareRequest rejected: timestamp not after parent block"
             );
-            self.request_change_view(ChangeViewReason::BlockRejectedByPolicy, current_timestamp())?;
+            self.request_change_view(ChangeViewReason::BlockRejectedByPolicy, self.now_ms())?;
             return Ok(());
         }
-        let now_ms = current_timestamp();
+        let now_ms = self.now_ms();
         let horizon = self
             .context
             .effective_block_time()
@@ -138,12 +138,12 @@ impl ConsensusService {
                 now = now_ms,
                 "PrepareRequest rejected: timestamp too far in the future"
             );
-            self.request_change_view(ChangeViewReason::BlockRejectedByPolicy, current_timestamp())?;
+            self.request_change_view(ChangeViewReason::BlockRejectedByPolicy, self.now_ms())?;
             return Ok(());
         }
 
         // C# extends the timer after a valid PrepareRequest is accepted.
-        self.context.extend_timer_by_factor(current_timestamp(), 2);
+        self.context.extend_timer_by_factor(self.now_ms(), 2);
 
         // Mark prepare request as received and store proposal fields.
         self.context.prepare_request_received = true;
@@ -161,15 +161,7 @@ impl ConsensusService {
         if let Some(expected) = self.context.preparation_hash {
             // Drop buffered PrepareResponses that voted for a different hash
             // (early responses stored before this PrepareRequest arrived).
-            let before_count = self.context.prepare_responses.len();
-            self.context
-                .prepare_responses
-                .retain(|idx, _| self.context.prepare_response_hashes.get(idx) == Some(&expected));
-            self.context
-                .prepare_response_hashes
-                .retain(|_, hash| *hash == expected);
-
-            let purged = before_count - self.context.prepare_responses.len();
+            let purged = self.context.purge_mismatched_prepare_responses(expected);
             if purged > 0 {
                 warn!(
                     block_index = self.context.block_index,
@@ -288,7 +280,7 @@ impl ConsensusService {
         }
 
         // C# extends the timer after a valid PrepareResponse is accepted.
-        self.context.extend_timer_by_factor(current_timestamp(), 2);
+        self.context.extend_timer_by_factor(self.now_ms(), 2);
 
         // Add the response
         let invocation_script = invocation_script_from_signature(&payload.witness);
@@ -335,7 +327,7 @@ impl ConsensusService {
             self.create_payload(ConsensusMessageType::PrepareResponse, response.serialize())?;
         let my_witness = response_payload.witness.clone();
         let invocation_script = invocation_script_from_signature(&my_witness);
-        self.context.extend_timer_by_factor(current_timestamp(), 2);
+        self.context.extend_timer_by_factor(self.now_ms(), 2);
         self.broadcast(response_payload)?;
 
         // Add our own response

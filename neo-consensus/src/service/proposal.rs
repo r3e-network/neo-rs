@@ -1,4 +1,4 @@
-use super::helpers::{compute_header_hash, compute_merkle_root, current_timestamp, generate_nonce};
+use super::helpers::{compute_header_hash, compute_merkle_root};
 use super::{ConsensusEvent, ConsensusService};
 use crate::messages::PrepareRequestMessage;
 use crate::{ConsensusMessageType, ConsensusResult};
@@ -49,8 +49,10 @@ impl ConsensusService {
             // C# `MakePrepareRequest`: max(now, PrevHeader.Timestamp + 1).
             // Using the local clock alone lets a slightly-behind primary emit
             // a timestamp that every validator rejects as non-increasing.
-            let timestamp = current_timestamp().max(self.context.prev_timestamp.saturating_add(1));
-            let nonce = generate_nonce();
+            let timestamp = self
+                .now_ms()
+                .max(self.context.prev_timestamp.saturating_add(1));
+            let nonce = self.next_nonce();
 
             // Store proposal data
             self.context.proposed_timestamp = timestamp;
@@ -74,9 +76,11 @@ impl ConsensusService {
             let payload =
                 self.create_payload(ConsensusMessageType::PrepareRequest, msg.serialize())?;
 
-            // Cache the primary PrepareRequest payload hash (ExtensiblePayload.Hash).
+            // Cache the primary PrepareRequest payload hash (ExtensiblePayload.Hash)
+            // and purge any early PrepareResponses that voted for a different hash.
             if let Ok(hash) = self.dbft_payload_hash(&payload) {
                 self.context.preparation_hash = Some(hash);
+                self.context.purge_mismatched_prepare_responses(hash);
             }
             self.context.prepare_request_invocation = if payload.witness.is_empty() {
                 None
@@ -106,7 +110,7 @@ impl ConsensusService {
             // timer specified by C# ConsensusService.
             self.context.prepare_request_received = true;
             self.context
-                .change_timer(current_timestamp(), self.context.prepare_request_timeout());
+                .change_timer(self.now_ms(), self.context.prepare_request_timeout());
 
             // The primary's own `PrepareRequest` is its preparation vote, so a
             // small validator set can already satisfy the quorum right here and

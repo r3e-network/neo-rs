@@ -41,7 +41,7 @@ pub(in crate::service) fn compute_header_hash(
     primary_index: u8,
     next_consensus: UInt160,
 ) -> UInt256 {
-    use neo_codec::BinaryWriter;
+    use neo_primitives::codec::BinaryWriter;
 
     let mut writer = BinaryWriter::new();
     writer

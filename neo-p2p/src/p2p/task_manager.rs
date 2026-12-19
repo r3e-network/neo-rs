@@ -30,20 +30,17 @@ use super::payloads::{
     inv_payload::{InvPayload, MAX_HASHES_COUNT},
 };
 use super::sessions::task_session::TaskSession;
-use crate::p2p::P2PContext;
-use async_trait::async_trait;
-use neo_actors::{
-    Actor, ActorContext, ActorRef, ActorResult, ActorRuntimeError, EventStreamHandle, Props,
-    ScheduleHandle, SupervisorDirective, Terminated,
-};
-use neo_codec::HashSetCache;
-use neo_ledger::{PersistCompleted, PersistFailed};
+use crate::p2p::{P2PContext, PeerId, PeerRef};
+use neo_execution::ledger::{PersistCompleted, PersistFailed};
 use neo_primitives::UInt256;
+use neo_primitives::codec::HashSetCache;
 use scheduling::TaskCounter;
-use std::any::Any;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::{broadcast, mpsc};
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
 mod block_validation;
@@ -202,20 +199,20 @@ const BLOCK_INDEX_WINDOW_MULTIPLIER: u32 = 32;
 pub(crate) const BLOCK_INDEX_LOOKAHEAD: u32 = MAX_BLOCK_INDEX_BATCH * BLOCK_INDEX_WINDOW_MULTIPLIER;
 const HEADER_TASK_HASH: UInt256 = UInt256::zero();
 struct SessionEntry {
-    actor: ActorRef,
+    peer: PeerRef,
     session: TaskSession,
 }
 
-fn request_mempool_once(actor: &ActorRef, session: &mut TaskSession) -> bool {
+fn request_mempool_once(peer: &PeerRef, session: &mut TaskSession) -> bool {
     if session.mempool_sent {
         return false;
     }
 
     session.mempool_sent = true;
-    if let Err(error) = send_mempool(actor) {
+    if let Err(error) = send_mempool(peer) {
         warn!(
             target: "neo",
-            actor = %actor.path(),
+            peer = %peer.id(),
             %error,
             "failed to request mempool from peer"
         );
@@ -223,12 +220,11 @@ fn request_mempool_once(actor: &ActorRef, session: &mut TaskSession) -> bool {
     true
 }
 
-/// Actor-independent state for the task manager.
+/// Task manager state: tracks peer sessions, inventory requests, and retries.
 pub struct TaskManager {
     system: Option<Arc<dyn P2PContext>>,
-    sessions: HashMap<String, SessionEntry>,
+    sessions: HashMap<PeerId, SessionEntry>,
     known_hashes: HashSetCache<UInt256>,
-    event_stream: Option<EventStreamHandle>,
     last_seen_persisted_index: u32,
     last_persisted_at: std::time::Instant,
     global_inv_tasks: TaskCounter<UInt256>,
@@ -238,6 +234,7 @@ pub struct TaskManager {
     timer_interval: Duration,
     task_timeout: Duration,
     answer_timeout: Duration,
+    memory_pressure: crate::memory_pressure::MemoryPressureController,
 }
 
 impl std::fmt::Debug for TaskManager {
@@ -269,13 +266,12 @@ impl Default for TaskManager {
 }
 
 impl TaskManager {
-    /// Creates empty task-manager state; call [`Self::props`] for actors.
+    /// Creates empty task-manager state; call [`Self::spawn`] to start its loop.
     pub fn new() -> Self {
         Self {
             system: None,
             sessions: HashMap::with_capacity(32),
             known_hashes: HashSetCache::new(1024),
-            event_stream: None,
             last_seen_persisted_index: 0,
             last_persisted_at: std::time::Instant::now(),
             global_inv_tasks: TaskCounter::with_capacity(256),
@@ -284,207 +280,131 @@ impl TaskManager {
             timer_interval: TIMER_INTERVAL,
             task_timeout: TASK_TIMEOUT,
             answer_timeout: BLOCK_INDEX_ANSWER_TIMEOUT,
+            memory_pressure: crate::memory_pressure::MemoryPressureController::from_env_and_host(),
         }
     }
 
-    /// Builds actor `Props` spawning a `TaskManagerActor`.
-    pub fn props() -> Props {
-        Props::new(|| TaskManagerActor::new(Self::new()))
+    /// Spawns the typed Tokio task manager loop.
+    pub fn spawn(shutdown: CancellationToken) -> (TaskManagerHandle, JoinHandle<()>) {
+        let (tx, rx) = mpsc::channel(crate::p2p::runtime::P2P_MAILBOX_CAPACITY);
+        let handle = TaskManagerHandle::new(tx);
+        let task = tokio::spawn(run_task_manager(Self::new(), rx, shutdown));
+        (handle, task)
     }
-}
 
-// neo_core::impl_default_via_new! - macro removed(TaskManager);
-
-/// Actor-runtime wrapper around [`TaskManager`].
-#[derive(Debug)]
-pub struct TaskManagerActor {
-    state: TaskManager,
-    timer: Option<ScheduleHandle>,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct TaskManagerTick;
-
-enum TaskManagerMessage {
-    Command(TaskManagerCommand),
-    PersistCompleted(PersistCompleted),
-    PersistFailed(PersistFailed),
-    RelayResult(neo_ledger::RelayResult<()>),
-    Terminated(Terminated),
-    TimerTick,
-}
-
-impl TaskManagerMessage {
-    fn from_envelope(envelope: Box<dyn Any + Send>) -> Result<Self, Box<dyn Any + Send>> {
-        match envelope.downcast::<TaskManagerCommand>() {
-            Ok(command) => Ok(Self::Command(*command)),
-            Err(envelope) => match envelope.downcast::<PersistCompleted>() {
-                Ok(persist) => Ok(Self::PersistCompleted(*persist)),
-                Err(envelope) => match envelope.downcast::<PersistFailed>() {
-                    Ok(persist) => Ok(Self::PersistFailed(*persist)),
-                    Err(envelope) => match envelope.downcast::<neo_ledger::RelayResult<()>>() {
-                        Ok(result) => Ok(Self::RelayResult(*result)),
-                        Err(envelope) => match envelope.downcast::<Terminated>() {
-                            Ok(terminated) => Ok(Self::Terminated(*terminated)),
-                            Err(envelope) => match envelope.downcast::<TaskManagerTick>() {
-                                Ok(_) => Ok(Self::TimerTick),
-                                Err(envelope) => Err(envelope),
-                            },
-                        },
-                    },
-                },
-            },
+    fn handle_command(&mut self, command: TaskManagerCommand) {
+        match command {
+            TaskManagerCommand::AttachSystem { context } => {
+                self.attach_system(context);
+            }
+            TaskManagerCommand::Register { peer, version } => {
+                self.register_session(peer, version);
+            }
+            TaskManagerCommand::Update {
+                peer,
+                last_block_index,
+            } => {
+                self.update_session(&peer, last_block_index);
+            }
+            TaskManagerCommand::NewTasks { peer, payload } => {
+                self.on_new_tasks(&peer, payload);
+            }
+            TaskManagerCommand::RestartTasks { peer, payload } => {
+                self.on_restart_tasks(&peer, payload);
+            }
+            TaskManagerCommand::BroadcastRestartTasks { payload } => {
+                self.broadcast_restart_tasks(payload);
+            }
+            TaskManagerCommand::InventoryCompleted {
+                peer,
+                hash,
+                block,
+                block_index,
+            } => {
+                self.complete_inventory(&peer, hash, *block, block_index);
+            }
+            TaskManagerCommand::InventoryDuplicate {
+                peer,
+                hash,
+                block_index,
+            } => {
+                self.complete_inventory_duplicate(&peer, hash, block_index);
+            }
+            TaskManagerCommand::Headers { peer } => {
+                self.on_headers(&peer);
+            }
+            TaskManagerCommand::ForgetHash { hash } => {
+                self.forget_hash(&hash);
+            }
+            TaskManagerCommand::PeerTerminated { peer_id } => {
+                self.remove_session_by_id(peer_id);
+            }
         }
     }
 }
 
-impl TaskManagerActor {
-    /// Wraps `state` into the actor shell.
-    pub fn new(state: TaskManager) -> Self {
-        Self { state, timer: None }
-    }
+async fn run_task_manager(
+    mut state: TaskManager,
+    mut rx: mpsc::Receiver<TaskManagerCommand>,
+    shutdown: CancellationToken,
+) {
+    let mut persist_completed_rx: Option<broadcast::Receiver<PersistCompleted>> = None;
+    let mut persist_failed_rx: Option<broadcast::Receiver<PersistFailed>> = None;
+    let mut tick = tokio::time::interval(state.timer_interval);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-    fn schedule_timer(&mut self, ctx: &mut ActorContext) {
-        if self.timer.is_some() {
-            return;
-        }
-        let cancelable = ctx.schedule_tell_repeatedly_cancelable(
-            self.state.timer_interval,
-            self.state.timer_interval,
-            &ctx.self_ref(),
-            TaskManagerTick,
-            None,
-        );
-        self.timer = Some(cancelable);
-    }
-
-    fn cancel_timer(&mut self) {
-        if let Some(timer) = self.timer.take() {
-            timer.cancel();
-        }
-    }
-
-    fn handle_message(&mut self, message: TaskManagerMessage, ctx: &mut ActorContext) {
-        match message {
-            TaskManagerMessage::Command(command) => match command {
-                TaskManagerCommand::AttachSystem { context } => {
-                    self.state.attach_system(context, ctx);
-                    self.schedule_timer(ctx);
+    loop {
+        tokio::select! {
+            biased;
+            () = shutdown.cancelled() => break,
+            cmd = rx.recv() => {
+                let Some(cmd) = cmd else { break };
+                if let TaskManagerCommand::AttachSystem { ref context } = cmd {
+                    persist_completed_rx = Some(context.subscribe_persist_completed());
+                    persist_failed_rx = Some(context.subscribe_persist_failed());
                 }
-                TaskManagerCommand::Register { peer, version } => {
-                    self.state.register_session(peer, version, ctx);
+                state.handle_command(cmd);
+            }
+            evt = async {
+                match persist_completed_rx.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
                 }
-                TaskManagerCommand::Update {
-                    peer,
-                    last_block_index,
-                } => {
-                    self.state.update_session(&peer, last_block_index);
+            } => match evt {
+                Ok(persist) => {
+                    state.on_persist_completed(&persist.block);
                 }
-                TaskManagerCommand::NewTasks { peer, payload } => {
-                    self.state.on_new_tasks(&peer, payload);
+                Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                    warn!(target: "neo", skipped, "task manager persist_completed receiver lagged");
                 }
-                TaskManagerCommand::RestartTasks { peer, payload } => {
-                    self.state.on_restart_tasks(&peer, payload);
-                }
-                TaskManagerCommand::BroadcastRestartTasks { payload } => {
-                    self.state.broadcast_restart_tasks(payload);
-                }
-                TaskManagerCommand::InventoryCompleted {
-                    peer,
-                    hash,
-                    block,
-                    block_index,
-                } => {
-                    self.state
-                        .complete_inventory(&peer, hash, *block, block_index);
-                }
-                TaskManagerCommand::InventoryDuplicate {
-                    peer,
-                    hash,
-                    block_index,
-                } => {
-                    self.state
-                        .complete_inventory_duplicate(&peer, hash, block_index);
-                }
-                TaskManagerCommand::Headers { peer } => {
-                    self.state.on_headers(&peer);
-                }
-                TaskManagerCommand::ForgetHash { hash } => {
-                    self.state.forget_hash(&hash);
+                Err(broadcast::error::RecvError::Closed) => {
+                    persist_completed_rx = None;
                 }
             },
-            TaskManagerMessage::PersistCompleted(persist) => {
-                let payload_block = persist.block.to_payload_block();
-                self.state.on_persist_completed(&payload_block);
-            }
-            TaskManagerMessage::PersistFailed(persist) => {
-                self.state.on_persist_failed(persist.block.index());
-            }
-            TaskManagerMessage::RelayResult(result) => {
-                self.state.on_relay_result(&result);
-            }
-            TaskManagerMessage::Terminated(terminated) => {
-                self.state.remove_session_by_ref(&terminated.actor);
-            }
-            TaskManagerMessage::TimerTick => {
-                self.handle_timer_tick();
+            evt = async {
+                match persist_failed_rx.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => match evt {
+                Ok(persist) => {
+                    state.on_persist_failed(persist.block.index());
+                }
+                Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                    warn!(target: "neo", skipped, "task manager persist_failed receiver lagged");
+                }
+                Err(broadcast::error::RecvError::Closed) => {
+                    persist_failed_rx = None;
+                }
+            },
+            _ = tick.tick(), if state.system.is_some() => {
+                state.prune_timeouts();
             }
         }
-    }
-
-    fn handle_timer_tick(&mut self) {
-        self.state.prune_timeouts();
     }
 }
 
-impl Default for TaskManagerActor {
-    fn default() -> Self {
-        Self::new(TaskManager::new())
-    }
-}
-
-#[async_trait]
-impl Actor for TaskManagerActor {
-    async fn handle(
-        &mut self,
-        envelope: Box<dyn Any + Send>,
-        ctx: &mut ActorContext,
-    ) -> ActorResult {
-        let message_type_id = envelope.as_ref().type_id();
-
-        match TaskManagerMessage::from_envelope(envelope) {
-            Ok(message) => self.handle_message(message, ctx),
-            Err(other) => {
-                warn!(
-                    target: "neo",
-                    message_type_id = ?message_type_id,
-                    "unknown message routed to task manager actor"
-                );
-                drop(other);
-            }
-        }
-        Ok(())
-    }
-
-    async fn post_stop(&mut self, ctx: &mut ActorContext) -> ActorResult {
-        self.cancel_timer();
-        if let Some(stream) = self.state.event_stream.take() {
-            stream.unsubscribe_all(&ctx.self_ref());
-        }
-        Ok(())
-    }
-
-    async fn on_failure(
-        &mut self,
-        _ctx: &mut ActorContext,
-        error: &ActorRuntimeError,
-    ) -> SupervisorDirective {
-        warn!(target: "neo", error = %error, "task manager actor failed; restarting");
-        SupervisorDirective::Restart
-    }
-}
-
-/// Message variants handled by [`TaskManagerActor`].
+/// Message variants handled by the task manager loop.
 #[derive(Debug, Clone)]
 pub enum TaskManagerCommand {
     /// Binds the manager to the node's system context.
@@ -494,29 +414,29 @@ pub enum TaskManagerCommand {
     },
     /// Registers a peer after handshake with its advertised version.
     Register {
-        /// The peer actor.
-        peer: ActorRef,
+        /// The peer handle.
+        peer: PeerRef,
         /// The peer's version payload.
         version: VersionPayload,
     },
     /// Updates a peer's advertised last block index.
     Update {
-        /// The peer actor.
-        peer: ActorRef,
+        /// The peer handle.
+        peer: PeerRef,
         /// The peer's latest block index.
         last_block_index: u32,
     },
     /// Requests task scheduling for inventories announced by a peer.
     NewTasks {
         /// The announcing peer.
-        peer: ActorRef,
+        peer: PeerRef,
         /// The announced inventory payload.
         payload: InvPayload,
     },
     /// Re-requests inventories from one peer (e.g. after a timeout).
     RestartTasks {
         /// The peer to re-request from.
-        peer: ActorRef,
+        peer: PeerRef,
         /// The inventory payload to restart.
         payload: InvPayload,
     },
@@ -528,7 +448,7 @@ pub enum TaskManagerCommand {
     /// Reports a fetched inventory item as processed.
     InventoryCompleted {
         /// The peer that delivered the item.
-        peer: ActorRef,
+        peer: PeerRef,
         /// The item's hash.
         hash: UInt256,
         /// The fetched block, if the inventory was a block.
@@ -540,7 +460,7 @@ pub enum TaskManagerCommand {
     /// sessions' tasks for that height.
     InventoryDuplicate {
         /// The peer that delivered the duplicate block.
-        peer: ActorRef,
+        peer: PeerRef,
         /// The block's hash.
         hash: UInt256,
         /// The block's height.
@@ -549,12 +469,17 @@ pub enum TaskManagerCommand {
     /// Triggers a headers sync toward a peer.
     Headers {
         /// The peer to request headers from.
-        peer: ActorRef,
+        peer: PeerRef,
     },
     /// Forgets an inventory hash after processing failed before acceptance.
     ForgetHash {
         /// The hash to forget.
         hash: UInt256,
+    },
+    /// Notifies the task manager that a peer session task has stopped.
+    PeerTerminated {
+        /// Identifier of the stopped session.
+        peer_id: PeerId,
     },
 }
 

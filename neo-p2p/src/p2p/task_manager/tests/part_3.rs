@@ -2,15 +2,14 @@
 
 use super::super::*;
 use super::*;
+use crate::p2p::RemoteNodeCommand;
 use crate::p2p::payloads::{
     InventoryType, extensible_payload::ExtensiblePayload, header::Header, inv_payload::InvPayload,
     transaction::Transaction,
 };
 use async_trait::async_trait;
-use neo_actors::{ActorPath, ActorRuntimeResult, EventStreamHandle};
-use neo_ledger::{BlockchainHandle, HeaderCache, LedgerContext};
+use neo_execution::ledger::{BlockchainHandle, HeaderCache, LedgerContext};
 use neo_primitives::{UInt160, contains_transaction_type::ContainsTransactionType};
-use std::sync::Weak;
 use tokio::sync::mpsc;
 
 #[test]
@@ -70,18 +69,18 @@ fn stalled_runs_longer_than_a_batch_are_split_into_protocol_batches() {
     // has had the batch for as long as a lost request takes to notice, a
     // third peer is asked for it, in one protocol batch, even though the
     // second source still streams.
-    manager.with_session_mut(&fast_path, |entry, _| entry.session.note_block_arrived(9));
+    manager.with_session_mut(fast_path, |entry, _| entry.session.note_block_arrived(9));
     let (third_mailbox, _third_rx) = mpsc::channel(32);
-    let third = ActorRef::new(
-        ActorPath::root("test", "peer-third-source"),
+    let third = PeerRef::new(
+        crate::p2p::allocate_peer_id(),
         third_mailbox,
-        Weak::new(),
+        mpsc::channel(8).0,
     );
     let third_path = insert_session(&mut manager, &third);
-    manager.with_session_mut(&third_path, |entry, _| {
+    manager.with_session_mut(third_path, |entry, _| {
         entry.session.last_block_index = end + 59;
     });
-    for path in [&slow_path, &fast_path] {
+    for path in [slow_path, fast_path] {
         manager.with_session_mut(path, |entry, _| {
             for at in entry.session.index_tasks.values_mut() {
                 *at = std::time::Instant::now() - FRONTIER_EXTRA_SOURCE_DELAY;
@@ -105,7 +104,7 @@ fn advancing_frontier_gets_no_redundant_copies() {
     let (slow_path, fast_path, _receivers) =
         stalled_run_sources(&mut manager, 10..41, FRONTIER_REDUNDANT_DELAY, 100);
     // The frontier block itself has arrived and only waits for persistence.
-    manager.with_session_mut(&slow_path, |entry, this| {
+    manager.with_session_mut(slow_path, |entry, this| {
         entry.session.register_index_task(9);
         entry
             .session
@@ -131,10 +130,10 @@ fn request_round_stripes_the_window_across_providers() {
     manager.system = Some(TestContext::shared());
     let mut paths = Vec::new();
     let mut receivers: Vec<Box<dyn std::any::Any>> = Vec::new();
-    for name in ["peer-first-provider", "peer-second-provider"] {
+    for _name in ["peer-first-provider", "peer-second-provider"] {
         let (mailbox, rx) = mpsc::channel(64);
         receivers.push(Box::new(rx));
-        let actor = ActorRef::new(ActorPath::root("test", name), mailbox, Weak::new());
+        let actor = PeerRef::new(crate::p2p::allocate_peer_id(), mailbox, mpsc::channel(8).0);
         let path = insert_session(&mut manager, &actor);
         manager
             .sessions
@@ -146,7 +145,7 @@ fn request_round_stripes_the_window_across_providers() {
     }
     // Timer rounds: both providers are known when the first one is asked, and
     // every request is answered before the next round.
-    fill_pipelines(&mut manager, &[paths[0].as_str(), paths[1].as_str()]);
+    fill_pipelines(&mut manager, &[paths[0], paths[1]]);
 
     let first = &manager.sessions.get(&paths[0]).expect("session").session;
     let second = &manager.sessions.get(&paths[1]).expect("session").session;
@@ -184,17 +183,17 @@ async fn timed_out_block_peer_does_not_reclaim_batch_before_other_peers() {
     manager.last_persisted_at = std::time::Instant::now();
 
     let (timed_out_mailbox, mut timed_out_rx) = mpsc::channel(32);
-    let timed_out_actor = ActorRef::new(
-        ActorPath::root("test", "peer-timed-out-batch"),
+    let timed_out_actor = PeerRef::new(
+        crate::p2p::allocate_peer_id(),
         timed_out_mailbox,
-        Weak::new(),
+        mpsc::channel(8).0,
     );
     let timed_out_path = insert_session(&mut manager, &timed_out_actor);
     let (healthy_mailbox, mut healthy_rx) = mpsc::channel(32);
-    let healthy_actor = ActorRef::new(
-        ActorPath::root("test", "peer-healthy-batch"),
+    let healthy_actor = PeerRef::new(
+        crate::p2p::allocate_peer_id(),
         healthy_mailbox,
-        Weak::new(),
+        mpsc::channel(8).0,
     );
     let healthy_path = insert_session(&mut manager, &healthy_actor);
 
@@ -248,11 +247,7 @@ async fn timed_out_block_peer_does_not_reclaim_batch_before_other_peers() {
 fn persist_completed_disconnects_mismatched_cached_block() {
     let mut manager = TaskManager::new();
     let (mailbox, mut rx) = mpsc::channel(8);
-    let actor = ActorRef::new(
-        ActorPath::root("test", "peer-persist-mismatch"),
-        mailbox,
-        Weak::new(),
-    );
+    let actor = PeerRef::new(crate::p2p::allocate_peer_id(), mailbox, mpsc::channel(8).0);
     let path = insert_session(&mut manager, &actor);
     let stored = block_with_index_and_nonce(9, 1);
     manager
@@ -283,13 +278,9 @@ fn complete_inventory_clears_task_entries_from_all_sessions() {
     let hash = UInt256::from([11u8; 32]);
 
     let mut actors = Vec::new();
-    for number in 0..2 {
+    for _number in 0..2 {
         let (mailbox, _rx) = mpsc::channel(8);
-        let actor = ActorRef::new(
-            ActorPath::root("test", format!("peer-completion-{number}")),
-            mailbox,
-            Weak::new(),
-        );
+        let actor = PeerRef::new(crate::p2p::allocate_peer_id(), mailbox, mpsc::channel(8).0);
         let path = insert_session(&mut manager, &actor);
         let session = &mut manager.sessions.get_mut(&path).expect("session").session;
         session.register_inv_task(hash);
@@ -319,10 +310,10 @@ fn timer_prefers_peers_with_fewer_timed_out_block_tasks() {
     manager.last_persisted_at = std::time::Instant::now();
 
     let (busy_mailbox, _busy_rx) = mpsc::channel(32);
-    let busy_actor = ActorRef::new(
-        ActorPath::root("test", "peer-many-timeouts"),
+    let busy_actor = PeerRef::new(
+        crate::p2p::allocate_peer_id(),
         busy_mailbox,
-        Weak::new(),
+        mpsc::channel(8).0,
     );
     let busy_path = insert_session(&mut manager, &busy_actor);
     {
@@ -336,10 +327,10 @@ fn timer_prefers_peers_with_fewer_timed_out_block_tasks() {
     }
 
     let (fresh_mailbox, _fresh_rx) = mpsc::channel(32);
-    let fresh_actor = ActorRef::new(
-        ActorPath::root("test", "peer-fresh"),
+    let fresh_actor = PeerRef::new(
+        crate::p2p::allocate_peer_id(),
         fresh_mailbox,
-        Weak::new(),
+        mpsc::channel(8).0,
     );
     let fresh_path = insert_session(&mut manager, &fresh_actor);
     {
@@ -378,11 +369,7 @@ async fn request_tasks_does_not_re_request_hashes_already_in_flight() {
     let other = UInt256::from([13u8; 32]);
 
     let (mailbox, mut rx) = mpsc::channel(8);
-    let actor = ActorRef::new(
-        ActorPath::root("test", "peer-available-in-flight"),
-        mailbox,
-        Weak::new(),
-    );
+    let actor = PeerRef::new(crate::p2p::allocate_peer_id(), mailbox, mpsc::channel(8).0);
     let path = insert_session(&mut manager, &actor);
     {
         let session = &mut manager.sessions.get_mut(&path).expect("session").session;
@@ -392,7 +379,7 @@ async fn request_tasks_does_not_re_request_hashes_already_in_flight() {
     }
     assert!(manager.increment_inv_task(hash));
 
-    manager.with_session_mut(&path, |entry, this| {
+    manager.with_session_mut(path, |entry, this| {
         this.request_tasks_entry(entry);
     });
 
@@ -418,11 +405,7 @@ async fn on_new_tasks_marks_available_only_when_not_in_flight() {
     let hash = UInt256::from([14u8; 32]);
 
     let (mailbox, mut rx) = mpsc::channel(8);
-    let actor = ActorRef::new(
-        ActorPath::root("test", "peer-new-tasks-in-flight"),
-        mailbox,
-        Weak::new(),
-    );
+    let actor = PeerRef::new(crate::p2p::allocate_peer_id(), mailbox, mpsc::channel(8).0);
     let path = insert_session(&mut manager, &actor);
     {
         let session = &mut manager.sessions.get_mut(&path).expect("session").session;
@@ -475,19 +458,15 @@ async fn on_restart_tasks_routes_not_found_to_other_session_without_re_asking_se
     let foreign_hash = UInt256::from([22u8; 32]);
 
     let (tx_sender, mut rx_sender) = mpsc::channel(8);
-    let actor_sender = ActorRef::new(
-        ActorPath::root("test", "peer-notfound-sender"),
+    let actor_sender = PeerRef::new(
+        crate::p2p::allocate_peer_id(),
         tx_sender,
-        Weak::new(),
+        mpsc::channel(8).0,
     );
     let path_sender = insert_session(&mut manager, &actor_sender);
 
     let (tx_other, mut rx_other) = mpsc::channel(8);
-    let actor_other = ActorRef::new(
-        ActorPath::root("test", "peer-notfound-other"),
-        tx_other,
-        Weak::new(),
-    );
+    let actor_other = PeerRef::new(crate::p2p::allocate_peer_id(), tx_other, mpsc::channel(8).0);
     let path_other = insert_session(&mut manager, &actor_other);
 
     manager
@@ -556,11 +535,7 @@ async fn schedule_inv_requests_and_on_new_tasks_respect_max_pending_tasks() {
     let mut manager = TaskManager::new();
     manager.system = Some(TestContext::shared());
     let (mailbox, _rx) = mpsc::channel(8);
-    let actor = ActorRef::new(
-        ActorPath::root("test", "peer-max-pending"),
-        mailbox,
-        Weak::new(),
-    );
+    let actor = PeerRef::new(crate::p2p::allocate_peer_id(), mailbox, mpsc::channel(8).0);
     let path = insert_session(&mut manager, &actor);
 
     // Saturate inv_tasks at MAX_PENDING_TASKS so request_tasks_entry returns early,
@@ -593,11 +568,7 @@ async fn schedule_inv_requests_and_on_new_tasks_respect_max_pending_tasks() {
 
     // Now fill inv_tasks to MAX_PENDING_TASKS - 1 and verify schedule_inv_requests stops at the cap.
     let (mailbox2, mut rx2) = mpsc::channel(8);
-    let actor2 = ActorRef::new(
-        ActorPath::root("test", "peer-max-inv"),
-        mailbox2,
-        Weak::new(),
-    );
+    let actor2 = PeerRef::new(crate::p2p::allocate_peer_id(), mailbox2, mpsc::channel(8).0);
     let path2 = insert_session(&mut manager, &actor2);
     for i in 0..(TaskSession::MAX_PENDING_TASKS - 1) {
         let mut bytes = [0u8; 32];
@@ -614,7 +585,7 @@ async fn schedule_inv_requests_and_on_new_tasks_respect_max_pending_tasks() {
     let c1 = UInt256::from([0x81u8; 32]);
     let c2 = UInt256::from([0x82u8; 32]);
     let mut scheduled = false;
-    manager.with_session_mut(&path2, |entry, this| {
+    manager.with_session_mut(path2, |entry, this| {
         scheduled = this.schedule_inv_requests(
             entry,
             &actor2,
@@ -643,35 +614,35 @@ fn frontier_hedge_does_not_starve_earlier_heights_when_peer_skips_or_fails() {
     manager.task_timeout = std::time::Duration::from_secs(60);
 
     let (slow_mb, _slow_rx) = mpsc::channel(16);
-    let slow_actor = ActorRef::new(ActorPath::root("test", "peer-slow"), slow_mb, Weak::new());
+    let slow_actor = PeerRef::new(crate::p2p::allocate_peer_id(), slow_mb, mpsc::channel(8).0);
     let slow_path = insert_session(&mut manager, &slow_actor);
 
     let (mid_mb, mut mid_rx) = mpsc::channel(16);
-    let mid_actor = ActorRef::new(ActorPath::root("test", "peer-mid"), mid_mb, Weak::new());
+    let mid_actor = PeerRef::new(crate::p2p::allocate_peer_id(), mid_mb, mpsc::channel(8).0);
     let mid_path = insert_session(&mut manager, &mid_actor);
 
     let (spare_mb, mut spare_rx) = mpsc::channel(16);
-    let spare_actor = ActorRef::new(ActorPath::root("test", "peer-spare"), spare_mb, Weak::new());
+    let spare_actor = PeerRef::new(crate::p2p::allocate_peer_id(), spare_mb, mpsc::channel(8).0);
     let spare_path = insert_session(&mut manager, &spare_actor);
 
     let stalled_at = std::time::Instant::now()
         .checked_sub(FRONTIER_EXTRA_SOURCE_DELAY)
         .unwrap();
-    manager.with_session_mut(&slow_path, |entry, this| {
+    manager.with_session_mut(slow_path, |entry, this| {
         entry.session.last_block_index = 20;
         for height in 9..17 {
             entry.session.index_tasks.insert(height, stalled_at);
             assert!(this.increment_index_task(height));
         }
     });
-    manager.with_session_mut(&mid_path, |entry, this| {
+    manager.with_session_mut(mid_path, |entry, this| {
         entry.session.last_block_index = 20;
         for height in 9..13 {
             entry.session.index_tasks.insert(height, stalled_at);
             assert!(this.increment_index_task(height));
         }
     });
-    manager.with_session_mut(&spare_path, |entry, _this| {
+    manager.with_session_mut(spare_path, |entry, _this| {
         entry.session.last_block_index = 20;
         // More owed heights puts `spare` after `mid` in `hedge_order`.
         for height in 100..110 {
@@ -702,32 +673,32 @@ fn frontier_hedge_does_not_starve_earlier_heights_when_peer_skips_or_fails() {
     manager2.task_timeout = std::time::Duration::from_secs(60);
 
     let (slow2_mb, _slow2_rx) = mpsc::channel(16);
-    let slow2_actor = ActorRef::new(ActorPath::root("test", "peer-slow2"), slow2_mb, Weak::new());
+    let slow2_actor = PeerRef::new(crate::p2p::allocate_peer_id(), slow2_mb, mpsc::channel(8).0);
     let slow2_path = insert_session(&mut manager2, &slow2_actor);
 
     let (dead_mb, dead_rx) = mpsc::channel(16);
     drop(dead_rx);
-    let dead_actor = ActorRef::new(ActorPath::root("test", "peer-dead"), dead_mb, Weak::new());
+    let dead_actor = PeerRef::new(crate::p2p::allocate_peer_id(), dead_mb, mpsc::channel(8).0);
     let dead_path = insert_session(&mut manager2, &dead_actor);
 
     let (ok_mb, mut ok_rx) = mpsc::channel(16);
-    let ok_actor = ActorRef::new(ActorPath::root("test", "peer-ok"), ok_mb, Weak::new());
+    let ok_actor = PeerRef::new(crate::p2p::allocate_peer_id(), ok_mb, mpsc::channel(8).0);
     let ok_path = insert_session(&mut manager2, &ok_actor);
 
     let delayed_at = std::time::Instant::now()
         .checked_sub(FRONTIER_REDUNDANT_DELAY)
         .unwrap();
-    manager2.with_session_mut(&slow2_path, |entry, this| {
+    manager2.with_session_mut(slow2_path, |entry, this| {
         entry.session.last_block_index = 20;
         for height in 9..13 {
             entry.session.index_tasks.insert(height, delayed_at);
             assert!(this.increment_index_task(height));
         }
     });
-    manager2.with_session_mut(&dead_path, |entry, _this| {
+    manager2.with_session_mut(dead_path, |entry, _this| {
         entry.session.last_block_index = 20;
     });
-    manager2.with_session_mut(&ok_path, |entry, _this| {
+    manager2.with_session_mut(ok_path, |entry, _this| {
         entry.session.last_block_index = 20;
         entry.session.block_task_timeouts = 2;
     });
@@ -749,11 +720,7 @@ async fn on_new_tasks_deduplicates_duplicate_hashes_so_not_found_clears_global_c
     let mut manager = TaskManager::new();
     manager.system = Some(TestContext::shared());
     let (mailbox, mut rx) = mpsc::channel(8);
-    let actor = ActorRef::new(
-        ActorPath::root("test", "peer-dup-inv"),
-        mailbox,
-        Weak::new(),
-    );
+    let actor = PeerRef::new(crate::p2p::allocate_peer_id(), mailbox, mpsc::channel(8).0);
     let _path = insert_session(&mut manager, &actor);
 
     let hash = UInt256::from([0x61u8; 32]);

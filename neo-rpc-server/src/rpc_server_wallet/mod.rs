@@ -1,20 +1,18 @@
 //! RPC wallet endpoints mirroring RpcServer.Wallet.cs.
 
-use neo_codec::Serializable;
-use neo_native_contracts::native::{
-    GasToken, LedgerContract, NativeContract, NeoToken, PolicyContract,
-};
+use neo_execution::application_engine::ApplicationEngine;
+use neo_execution::helper::Helper as ContractHelper;
+use neo_execution::native::{GasToken, LedgerContract, NativeContract, NeoToken, PolicyContract};
 use neo_primitives::BigDecimal;
 use neo_primitives::CallFlags;
 use neo_primitives::TriggerType;
+use neo_primitives::codec::Serializable;
 use neo_primitives::{UInt160, WitnessScope};
 use neo_protocol::payloads::Signer;
 use neo_protocol::payloads::conflicts::Conflicts;
 use neo_protocol::payloads::transaction::Transaction;
 use neo_protocol::payloads::transaction_attribute::TransactionAttribute;
 use neo_protocol::witness::Witness;
-use neo_smart_contract::application_engine::ApplicationEngine;
-use neo_smart_contract::helper::Helper as ContractHelper;
 use neo_storage::persistence::PersistenceDataCache;
 use neo_vm::OpCode;
 use neo_vm::ScriptBuilder;
@@ -51,6 +49,7 @@ use crate::rpc_server::{RpcHandler, RpcServer, RpcSignerRuntime};
 
 mod context_signing;
 mod management;
+mod policy_vault;
 mod prepared;
 mod query;
 mod signing;
@@ -97,6 +96,10 @@ impl RpcServerWallet {
             "canceltransaction" => Self::cancel_transaction,
             "sign" => Self::sign,
             "signmsg" => Self::sign_msg,
+            "experimental_agentpolicyregister" => Self::agent_policy_register,
+            "experimental_agentpolicyrevoke" => Self::agent_policy_revoke,
+            "experimental_agentpolicyevaluate" => Self::agent_policy_evaluate,
+            "experimental_agentpolicyaudit" => Self::agent_policy_audit,
         ]);
         handlers.extend(super::rpc_handlers![
             "verifymsg" => Self::verify_msg,

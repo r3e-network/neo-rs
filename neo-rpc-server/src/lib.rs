@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! RPC Server implementation
 //!
 //! This crate provides the JSON-RPC server for Neo N3 nodes.
@@ -6,14 +7,23 @@
 //! `application_logs` and `tokens_tracker` subsystems. The historical
 //! `neo_rpc::server::*` paths remain available through the `neo-rpc` facade.
 
+#[cfg(feature = "admin")]
+pub mod admin;
 pub mod application_logs;
+pub mod client;
 mod client_identity;
+/// Structured transaction/block trace and `.neodbg`-compatible export builder.
+pub mod debug_trace;
 mod diagnostic;
 #[cfg(feature = "jsonrpsee-server")]
 mod jsonrpsee_adapter;
+/// Read-only Model Context Protocol (MCP) JSON-RPC 2.0 handler.
+pub mod mcp;
 pub mod middleware;
 /// JSON-RPC parameter model types (`Address`, block identifiers, contract identifiers, signers/witnesses).
 pub mod model;
+/// OpenAPI v3.1 specification and `/llms.txt` discovery descriptors.
+pub mod openapi;
 mod parameter_converter;
 mod routes;
 mod rpc_error;
@@ -42,9 +52,12 @@ pub mod smart_contract;
 #[cfg(test)]
 mod test_support;
 pub mod tokens_tracker;
+/// Enterprise HMAC-SHA256 signed webhook envelopes and replay verification.
+pub mod webhook;
 pub mod ws;
 
 // Public exports
+pub use crate::client::runtime_bridge::{BlockOnError, block_on_send};
 pub use rpc_error::RpcError as ServerRpcError;
 pub use rpc_exception::RpcException;
 pub(crate) use rpc_handler_macros::rpc_handlers;
@@ -75,4 +88,6 @@ pub use jsonrpsee_adapter::{
 pub use smart_contract::RpcServerSmartContract;
 
 // Re-export WebSocket types
-pub use ws::{SharedWsEventBridge, WsEvent, WsEventBridge, WsEventType, WsNotification};
+pub use ws::{
+    SharedWsEventBridge, WsEvent, WsEventBridge, WsEventType, WsNotification, stack_item_to_ws_json,
+};

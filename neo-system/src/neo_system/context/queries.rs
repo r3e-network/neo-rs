@@ -4,13 +4,12 @@ use parking_lot::Mutex;
 use std::any::Any;
 use std::sync::Arc;
 
-use neo_ledger::LedgerContext;
-use neo_native_contracts::ledger_contract::{HashOrIndex, LedgerContract};
+use neo_execution::error::CoreResult;
+use neo_execution::ledger::LedgerContext;
+use neo_execution::ledger_contract::{HashOrIndex, LedgerContract};
 use neo_primitives::contains_transaction_type::ContainsTransactionType;
 use neo_primitives::{UInt160, UInt256, VerifyResult};
-use neo_protocol::execution::conversions::{convert_ledger_block, convert_ledger_header};
 use neo_protocol::protocol_settings::ProtocolSettings;
-use neo_smart_contract::error::CoreResult;
 
 use super::NeoSystemContext;
 use crate::mempool::MemoryPool;
@@ -57,7 +56,7 @@ impl NeoSystemContext {
     }
 
     /// Attempts to retrieve a block by its hash from the local store.
-    pub fn try_get_block(&self, hash: &UInt256) -> Option<neo_ledger::Block> {
+    pub fn try_get_block(&self, hash: &UInt256) -> Option<neo_execution::ledger::Block> {
         if let Some(block) = self.ledger.get_block(hash) {
             return Some(block);
         }
@@ -68,7 +67,6 @@ impl NeoSystemContext {
             .get_block(&store_cache, HashOrIndex::Hash(*hash))
             .ok()
             .flatten()
-            .map(convert_ledger_block)
     }
 
     /// Attempts to retrieve an extensible payload by hash.
@@ -264,7 +262,7 @@ impl NeoSystemContext {
             let Ok(Some(trimmed)) = ledger_contract.get_trimmed_block(&store_cache, &hash) else {
                 break;
             };
-            headers.push(convert_ledger_header(trimmed.header));
+            headers.push(trimmed.header);
             let Some(next) = next_index.checked_add(1) else {
                 break;
             };
@@ -283,17 +281,17 @@ impl NeoSystemContext {
     /// Registers a block with the in-memory ledger cache and returns its hash.
     pub fn record_block(
         &self,
-        block: neo_ledger::Block,
-    ) -> neo_smart_contract::error::CoreResult<UInt256> {
+        block: neo_execution::ledger::Block,
+    ) -> neo_execution::error::CoreResult<UInt256> {
         self.ledger.insert_block(block).map_err(|e| {
-            neo_smart_contract::error::CoreError::invalid_operation(format!(
+            neo_execution::error::CoreError::invalid_operation(format!(
                 "Failed to insert block: {e}"
             ))
         })
     }
 
     /// Registers a batch of persisted `(hash, block)` entries in the ledger cache.
-    pub fn record_blocks_batch(&self, blocks: Vec<(UInt256, neo_ledger::Block)>) {
+    pub fn record_blocks_batch(&self, blocks: Vec<(UInt256, neo_execution::ledger::Block)>) {
         self.ledger.insert_blocks_batch(blocks);
     }
 
@@ -301,7 +299,7 @@ impl NeoSystemContext {
     pub fn record_extensible(
         &self,
         payload: ExtensiblePayload,
-    ) -> neo_smart_contract::error::CoreResult<UInt256> {
+    ) -> neo_execution::error::CoreResult<UInt256> {
         let entry = RelayExtensibleEntry::try_new(payload.clone())?;
         let hash = entry.hash();
         self.relay_cache.add(entry);
@@ -326,7 +324,7 @@ impl NeoSystemContext {
         {
             return self.settings.time_per_block();
         }
-        neo_native_contracts::PolicyContract::get_milliseconds_per_block_snapshot(&store_cache)
+        neo_execution::PolicyContract::get_milliseconds_per_block_snapshot(&store_cache)
             .map_or_else(
                 || self.settings.time_per_block(),
                 |ms| std::time::Duration::from_millis(ms as u64),

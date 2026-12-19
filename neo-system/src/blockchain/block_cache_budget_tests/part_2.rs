@@ -4,7 +4,7 @@ use super::super::*;
 use super::*;
 use crate::NeoSystem;
 use crate::network::p2p::payloads::{block::Block as PayloadBlock, transaction::Transaction};
-use neo_ledger::{
+use neo_execution::ledger::{
     BlockCacheBudget, BlockCacheReservation, MAX_UNVERIFIED_CACHE_BYTES, MAX_UNVERIFIED_CACHE_SIZE,
     MAX_UNVERIFIED_CANDIDATES_PER_HEIGHT, RetainedBlock, execution_block_cache_cost,
 };
@@ -254,7 +254,7 @@ async fn refused_block_does_not_displace_a_candidate_at_its_own_height() {
 
 #[tokio::test]
 async fn block_the_unverified_byte_cap_cannot_take_evicts_nothing() {
-    let blockchain = actor_with_budget(neo_ledger::DEFAULT_BLOCK_CACHE_BUDGET_BYTES);
+    let blockchain = actor_with_budget(neo_execution::ledger::DEFAULT_BLOCK_CACHE_BUDGET_BYTES);
     let block_cost = cost(&far_block(20));
 
     // The unverified cache holds a block above height 20 and, below it, all
@@ -284,7 +284,7 @@ async fn block_the_unverified_byte_cap_cannot_take_evicts_nothing() {
 
 #[tokio::test]
 async fn unverified_byte_cap_is_measured_without_the_candidate_a_block_replaces() {
-    let blockchain = actor_with_budget(neo_ledger::DEFAULT_BLOCK_CACHE_BUDGET_BYTES);
+    let blockchain = actor_with_budget(neo_execution::ledger::DEFAULT_BLOCK_CACHE_BUDGET_BYTES);
 
     // Height 10 holds as many candidates as a height may and, with them,
     // every byte the unverified cache may hold.

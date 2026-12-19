@@ -6,27 +6,44 @@ use crate::p2p::payloads::{
     transaction::Transaction,
 };
 use async_trait::async_trait;
-use neo_actors::{ActorPath, ActorRuntimeResult, EventStreamHandle};
-use neo_ledger::{BlockchainHandle, HeaderCache, LedgerContext};
+use neo_execution::ledger::{
+    BlockchainHandle, HeaderCache, LedgerContext, PersistCompleted, PersistFailed, RelayReply,
+};
 use neo_primitives::{UInt160, contains_transaction_type::ContainsTransactionType};
-use std::sync::Weak;
-use tokio::sync::mpsc;
+use tokio::sync::{broadcast, mpsc};
 
 mod part_1;
 mod part_2;
 mod part_3;
 mod part_4;
 
-pub(super) fn insert_session(manager: &mut TaskManager, actor: &ActorRef) -> String {
-    let path = actor.path().to_string();
+pub(super) fn make_peer(
+    name: &str,
+) -> (
+    PeerRef,
+    mpsc::Receiver<crate::p2p::RemoteNodeCommand>,
+    mpsc::Receiver<neo_execution::ledger::RelayOutcome>,
+) {
+    let _ = name;
+    let (tx, rx) = mpsc::channel(32);
+    let (relay_tx, relay_rx) = mpsc::channel(32);
+    (
+        PeerRef::new(crate::p2p::allocate_peer_id(), tx, relay_tx),
+        rx,
+        relay_rx,
+    )
+}
+
+pub(super) fn insert_session(manager: &mut TaskManager, peer: &PeerRef) -> PeerId {
+    let peer_id = peer.id();
     manager.sessions.insert(
-        path.clone(),
+        peer_id,
         SessionEntry {
-            actor: actor.clone(),
+            peer: peer.clone(),
             session: TaskSession::new(&VersionPayload::default()),
         },
     );
-    path
+    peer_id
 }
 
 /// An otherwise default block identified by `index` and `nonce`.
@@ -42,26 +59,26 @@ pub(super) fn block_hash(block: &Block) -> UInt256 {
     clone.try_hash().expect("block hash")
 }
 
-/// One request round for `path`; whether it sent a block request.
-pub(super) fn request_round(manager: &mut TaskManager, path: &str) -> bool {
+/// One request round for `peer_id`; whether it sent a block request.
+pub(super) fn request_round(manager: &mut TaskManager, peer_id: PeerId) -> bool {
     let before = manager.tick.requests;
-    manager.with_session_mut(path, |entry, this| this.request_tasks_entry(entry));
+    manager.with_session_mut(peer_id, |entry, this| this.request_tasks_entry(entry));
     manager.tick.requests != before
 }
 
-/// Fills the pipelines of `paths` the way a live sync does: the peers get a
+/// Fills the pipelines of `peer_ids` the way a live sync does: the peers get a
 /// request round in turn, and the first block of every request arrives before
 /// the next round, which releases the peer's next request.
-pub(super) fn fill_pipelines(manager: &mut TaskManager, paths: &[&str]) {
+pub(super) fn fill_pipelines(manager: &mut TaskManager, peer_ids: &[PeerId]) {
     loop {
         let mut sent = false;
-        for path in paths {
-            manager.with_session_mut(path, |entry, _| {
+        for &peer_id in peer_ids {
+            manager.with_session_mut(peer_id, |entry, _| {
                 if let Some((start, _)) = entry.session.pending_index_request() {
                     entry.session.note_block_arrived(start);
                 }
             });
-            sent |= request_round(manager, path);
+            sent |= request_round(manager, peer_id);
         }
         if !sent {
             return;
@@ -69,8 +86,8 @@ pub(super) fn fill_pipelines(manager: &mut TaskManager, paths: &[&str]) {
     }
 }
 
-pub(super) fn fill_pipeline(manager: &mut TaskManager, path: &str) {
-    fill_pipelines(manager, &[path]);
+pub(super) fn fill_pipeline(manager: &mut TaskManager, peer_id: PeerId) {
+    fill_pipelines(manager, &[peer_id]);
 }
 
 /// Minimal in-memory `P2PContext` for scheduling tests: empty store plus fresh
@@ -115,7 +132,11 @@ impl P2PContext for TestContext {
         false
     }
 
-    fn event_stream(&self) -> EventStreamHandle {
+    fn subscribe_persist_completed(&self) -> broadcast::Receiver<PersistCompleted> {
+        unimplemented!("not exercised by scheduling tests")
+    }
+
+    fn subscribe_persist_failed(&self) -> broadcast::Receiver<PersistFailed> {
         unimplemented!("not exercised by scheduling tests")
     }
 
@@ -139,7 +160,7 @@ impl P2PContext for TestContext {
         self.ledger.current_height()
     }
 
-    fn try_get_block(&self, _hash: &UInt256) -> Option<neo_ledger::Block> {
+    fn try_get_block(&self, _hash: &UInt256) -> Option<neo_execution::ledger::Block> {
         None
     }
 
@@ -187,8 +208,8 @@ impl P2PContext for TestContext {
         &self,
         _transaction: Transaction,
         _relay: bool,
-        _sender: Option<ActorRef>,
-    ) -> ActorRuntimeResult<()> {
+        _reply: Option<RelayReply>,
+    ) -> Result<(), String> {
         Ok(())
     }
 }
@@ -199,36 +220,35 @@ impl P2PContext for TestContext {
 pub(super) fn frontier_sources(
     manager: &mut TaskManager,
     waited: Duration,
-) -> (String, String, Vec<Box<dyn std::any::Any>>) {
+) -> (PeerId, PeerId, Vec<Box<dyn std::any::Any>>) {
     manager.system = Some(TestContext::shared());
     manager.last_seen_persisted_index = 8;
     manager.last_persisted_at = std::time::Instant::now();
 
-    let mut paths = Vec::new();
+    let mut peer_ids = Vec::new();
     let mut receivers: Vec<Box<dyn std::any::Any>> = Vec::new();
     for name in ["peer-slow-frontier", "peer-second-source"] {
-        let (mailbox, rx) = mpsc::channel(32);
-        receivers.push(Box::new(rx));
-        let actor = ActorRef::new(ActorPath::root("test", name), mailbox, Weak::new());
-        let path = insert_session(manager, &actor);
+        let (peer, rx, relay_rx) = make_peer(name);
+        receivers.push(Box::new((rx, relay_rx)));
+        let peer_id = insert_session(manager, &peer);
         manager
             .sessions
-            .get_mut(&path)
+            .get_mut(&peer_id)
             .expect("session")
             .session
             .last_block_index = 20;
-        paths.push(path);
+        peer_ids.push(peer_id);
     }
     let slow = &mut manager
         .sessions
-        .get_mut(&paths[0])
+        .get_mut(&peer_ids[0])
         .expect("slow session")
         .session;
     slow.register_index_task(9);
     slow.index_tasks
         .insert(9, std::time::Instant::now().checked_sub(waited).unwrap());
     assert!(manager.increment_index_task(9));
-    (paths[0].clone(), paths[1].clone(), receivers)
+    (peer_ids[0], peer_ids[1], receivers)
 }
 
 /// Two peers at height `peer_height`; the first is asked for `requested`
@@ -240,30 +260,29 @@ pub(super) fn stalled_run_sources(
     requested: std::ops::Range<u32>,
     waited: Duration,
     peer_height: u32,
-) -> (String, String, Vec<Box<dyn std::any::Any>>) {
+) -> (PeerId, PeerId, Vec<Box<dyn std::any::Any>>) {
     manager.system = Some(TestContext::shared());
     manager.last_seen_persisted_index = 8;
     manager.last_persisted_at = std::time::Instant::now();
 
-    let mut paths = Vec::new();
+    let mut peer_ids = Vec::new();
     let mut receivers: Vec<Box<dyn std::any::Any>> = Vec::new();
     for name in ["peer-stalled-run", "peer-second-run-source"] {
-        let (mailbox, rx) = mpsc::channel(32);
-        receivers.push(Box::new(rx));
-        let actor = ActorRef::new(ActorPath::root("test", name), mailbox, Weak::new());
-        let path = insert_session(manager, &actor);
-        manager.with_session_mut(&path, |entry, _this| {
+        let (peer, rx, relay_rx) = make_peer(name);
+        receivers.push(Box::new((rx, relay_rx)));
+        let peer_id = insert_session(manager, &peer);
+        manager.with_session_mut(peer_id, |entry, _this| {
             entry.session.last_block_index = peer_height;
         });
-        paths.push(path);
+        peer_ids.push(peer_id);
     }
 
     let requested_at = std::time::Instant::now().checked_sub(waited).unwrap();
-    manager.with_session_mut(&paths[0], |entry, this| {
+    manager.with_session_mut(peer_ids[0], |entry, this| {
         for height in requested.clone() {
             entry.session.index_tasks.insert(height, requested_at);
             assert!(this.increment_index_task(height));
         }
     });
-    (paths[0].clone(), paths[1].clone(), receivers)
+    (peer_ids[0], peer_ids[1], receivers)
 }

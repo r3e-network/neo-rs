@@ -5,10 +5,10 @@
 //! threads fork their overlays, eliminating serialized store misses across
 //! parallel transactions.
 
-use neo_ledger::persistence::TransactionLoopContext;
-use neo_native_contracts::{ContractManagement, GasToken, NeoToken, PREFIX_ACCOUNT};
+use neo_execution::application_engine::execution_strategy::parse_fast_path_candidate;
+use neo_execution::ledger::persistence::TransactionLoopContext;
+use neo_execution::{ContractManagement, GasToken, NeoToken, PREFIX_ACCOUNT};
 use neo_primitives::UInt160;
-use neo_smart_contract::application_engine::execution_strategy::parse_fast_path_candidate;
 use neo_storage::StorageKey;
 use std::collections::HashSet;
 

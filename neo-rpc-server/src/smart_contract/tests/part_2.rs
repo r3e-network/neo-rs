@@ -6,21 +6,21 @@ use crate::rpc_server_settings::RpcServerConfig;
 use crate::session::Session;
 use crate::test_support::{find_handler, test_system};
 use neo_cryptography::Base64;
-use neo_native_contracts::native::{ContractManagement, CryptoLib, NativeContract, NeoToken};
+use neo_execution::StorageItemExt;
+use neo_execution::application_engine::ApplicationEngine;
+use neo_execution::contract::Contract;
+use neo_execution::contract_state::{ContractState, NefFile};
+use neo_execution::helper::Helper as ContractHelper;
+use neo_execution::iterators::{IteratorInterop, StorageIterator};
+use neo_execution::manifest::{
+    ContractAbi, ContractManifest, ContractMethodDescriptor, ContractParameterDefinition,
+};
+use neo_execution::native::{ContractManagement, CryptoLib, NativeContract, NeoToken};
 use neo_primitives::{ContractParameterType, FindOptions, TriggerType, UInt160, WitnessScope};
 use neo_protocol::ProtocolSettings;
 use neo_protocol::payloads::Signer;
 use neo_protocol::payloads::transaction::Transaction;
 use neo_protocol::witness::Witness;
-use neo_smart_contract::StorageItemExt;
-use neo_smart_contract::application_engine::ApplicationEngine;
-use neo_smart_contract::contract::Contract;
-use neo_smart_contract::contract_state::{ContractState, NefFile};
-use neo_smart_contract::helper::Helper as ContractHelper;
-use neo_smart_contract::iterators::{IteratorInterop, StorageIterator};
-use neo_smart_contract::manifest::{
-    ContractAbi, ContractManifest, ContractMethodDescriptor, ContractParameterDefinition,
-};
 use neo_storage::persistence::transaction::apply_tracked_items;
 use neo_storage::{StorageItem, StorageKey};
 use neo_system::NeoSystem;
@@ -452,9 +452,8 @@ fn notification_state_is_the_json_of_one_array_stack_item() {
     assert_eq!(json["eventname"], "Transfer");
 
     // The node's own client model decodes it.
-    let token = neo_json::JToken::parse(&json.to_string(), 128).expect("token");
-    let parsed = neo_rpc_client::models::RpcNotifyEventArgs::from_json(
-        token.as_object().expect("object"),
+    let parsed = crate::client::models::RpcNotifyEventArgs::from_json(
+        json.as_object().expect("object"),
         &ProtocolSettings::default_settings(),
     )
     .expect("the node's client model reads the node's own notification");
@@ -596,8 +595,8 @@ async fn execute_script_serializes_nested_and_sessionless_iterators() {
 #[tokio::test(flavor = "multi_thread")]
 async fn circular_stack_item_preserves_subsequent_items_and_dup_iterator_renders() {
     use super::super::helpers::{IteratorRenderMode, stack_item_to_json_with_mode};
+    use neo_execution::iterators::{IteratorInterop, StorageIterator};
     use neo_primitives::FindOptions;
-    use neo_smart_contract::iterators::{IteratorInterop, StorageIterator};
     use neo_storage::{StorageItem, StorageKey};
     use neo_vm::{OpCode, StackItem, stack_item::InteropInterface as VmInteropInterface};
 
@@ -729,7 +728,7 @@ async fn invokecontractverify_enforces_response_budget_across_stack_items() {
         system.settings().clone(),
         50_000_000_000,
         None,
-        neo_native_contracts::native::composition::default_native_services(),
+        neo_execution::native::composition::default_native_services(),
     )
     .expect("engine");
     let contract_bytes = engine

@@ -4,7 +4,7 @@ use super::super::*;
 use super::*;
 use crate::NeoSystem;
 use crate::network::p2p::payloads::{block::Block as PayloadBlock, transaction::Transaction};
-use neo_ledger::{
+use neo_execution::ledger::{
     BlockCacheBudget, BlockCacheReservation, MAX_UNVERIFIED_CACHE_BYTES, MAX_UNVERIFIED_CACHE_SIZE,
     MAX_UNVERIFIED_CANDIDATES_PER_HEIGHT, RetainedBlock, execution_block_cache_cost,
 };
@@ -307,11 +307,11 @@ async fn higher_blocks_never_displace_lower_ones() {
 
 #[tokio::test]
 async fn full_unverified_cache_gives_up_higher_blocks_only() {
-    let blockchain = actor_with_budget(neo_ledger::DEFAULT_BLOCK_CACHE_BUDGET_BYTES);
+    let blockchain = actor_with_budget(neo_execution::ledger::DEFAULT_BLOCK_CACHE_BUDGET_BYTES);
     let empty_block = |index: u32| {
-        let mut block = Block::default();
-        block.header.index = index;
-        block.header.witnesses = vec![Witness::new()];
+        let mut block = Block::new();
+        block.header.set_index(index);
+        block.header.witness = Witness::new();
         Arc::new(block)
     };
     let capacity = u32::try_from(MAX_UNVERIFIED_CACHE_SIZE).expect("capacity fits u32");

@@ -3,7 +3,7 @@ use super::simple_tx_fast_path::{SimpleTxFastState, SingleSimpleTxFastCache};
 use super::snapshot_store::SystemSnapshotStore;
 use super::write_back::EmptyBlockProfileGuard;
 use super::*;
-use neo_ledger::persistence::{CommitContext, StageContext};
+use neo_execution::ledger::persistence::{CommitContext, StageContext};
 
 /// RAII scope bracketing a coalesced physical write-back batch so `StateStoreService`
 /// defers advancing `local_root_index` and promoting buffered future validated roots
@@ -75,7 +75,7 @@ impl NeoSystem {
     /// Such a block never went through the P2P block pipeline, and the file it
     /// came from is only as trustworthy as the channel that delivered it. It
     /// therefore gets the acceptance check of a peer-sent block
-    /// (`neo_ledger::verify_block`): body integrity, then the header against its
+    /// (`neo_execution::ledger::verify_block`): body integrity, then the header against its
     /// predecessor, including the validator signature. C# runs the same check
     /// when it loads block archives.
     ///
@@ -93,16 +93,19 @@ impl NeoSystem {
         block: &neo_protocol::payloads::Block,
     ) -> Result<(), String> {
         let index = block.index();
-        neo_ledger::verify_block_integrity(block).map_err(|error| {
+        neo_execution::ledger::verify_block_integrity(block).map_err(|error| {
             format!("imported block {index} failed the body integrity check: {error}")
         })?;
         let store_cache = self.store_cache();
         let settings = self.settings();
         let verified = match parent {
-            Some(parent) => {
-                neo_ledger::verify_header_after(parent, &block.header, settings, &store_cache)
-            }
-            None => neo_ledger::verify_header(&block.header, settings, &store_cache),
+            Some(parent) => neo_execution::ledger::verify_header_after(
+                parent,
+                &block.header,
+                settings,
+                &store_cache,
+            ),
+            None => neo_execution::ledger::verify_header(&block.header, settings, &store_cache),
         };
         if verified {
             Ok(())
@@ -132,7 +135,7 @@ impl NeoSystem {
         block: neo_protocol::payloads::Block,
         execution_mode: ExecutionMode,
     ) -> CoreResult<Vec<ApplicationExecuted>> {
-        self.persist_block_internal(Block::from(&block), false, execution_mode, true)
+        self.persist_block_internal(block, false, execution_mode, true)
             .map_err(CoreError::system)
     }
 
@@ -170,18 +173,18 @@ impl NeoSystem {
             let hash = block.hash();
             if let Some((previous_index, previous_hash)) = previous
                 && (block.index() != previous_index.saturating_add(1)
-                    || block.header.previous_hash != previous_hash)
+                    || *block.header.prev_hash() != previous_hash)
             {
                 return Err("block write-back batch requires contiguous block hashes".to_string());
             }
-            all_empty_fast_candidate &= block.transactions.is_empty()
-                && block.index() > 0
-                && block.header.witnesses.len() == 1;
+            all_empty_fast_candidate &= block.transactions.is_empty() && block.index() > 0 && true;
             previous = Some((block.index(), hash));
         }
 
         let context = self.context();
-        let batch_recorder = Arc::new(ExecutionRecorder::with_event_stream(context.event_stream()));
+        let batch_recorder = Arc::new(ExecutionRecorder::with_event_bus(
+            context.event_bus().clone(),
+        ));
         let batch_participants = self.commit_participants(Arc::clone(&batch_recorder))?;
         let native_engine_pool = Arc::clone(&self.native_engine_pool);
         let profiling_enabled = self
@@ -212,7 +215,8 @@ impl NeoSystem {
             .iter()
             .any(|participant| participant.needs_runtime_block_cache_on_commit());
         let defer_runtime_cache = batch_participants.is_empty() || !participants_need_runtime_cache;
-        let parallel_enabled = self.is_parallel_execution_enabled();
+        let parallel_enabled =
+            self.is_parallel_execution_enabled() || self.is_block_stm_execution_enabled();
         let mut deferred_runtime_blocks: Vec<(UInt256, neo_protocol::payloads::Block)> =
             if defer_runtime_cache {
                 Vec::with_capacity(count)
@@ -247,13 +251,12 @@ impl NeoSystem {
             let (staged_state_root, retained_empty_state, retained_simple_state) = {
                 let batch_cumulative = store.block_batch().map(|b| b.cumulative_snapshot());
                 let mut state_root_session: Option<
-                    neo_state_service::StateRootBatchSession<'_, '_>,
+                    crate::state_service::StateRootBatchSession<'_, '_>,
                 > = None;
                 for (idx, block) in blocks.into_iter().enumerate() {
                     if allow_empty_fast_path
                         && block.transactions.is_empty()
                         && block.index() > 0
-                        && block.header.witnesses.len() == 1
                         && let Some(batch) = store.block_batch()
                     {
                         if let Some(mut st) = simple_fast_state.take() {
@@ -303,8 +306,7 @@ impl NeoSystem {
                                         self.execution_stats.record_serial_fallback();
                                     }
                                     let block_idx = block.index();
-                                    deferred_runtime_blocks
-                                        .push((block_hash, block.into_payload_block()));
+                                    deferred_runtime_blocks.push((block_hash, block));
                                     last_empty_fast_block = Some((block_idx, block_hash));
                                     continue;
                                 }
@@ -331,8 +333,7 @@ impl NeoSystem {
                                             self.execution_stats.record_serial_fallback();
                                         }
                                         let block_idx = block.index();
-                                        deferred_runtime_blocks
-                                            .push((block_hash, block.into_payload_block()));
+                                        deferred_runtime_blocks.push((block_hash, block));
                                         last_empty_fast_block = Some((block_idx, block_hash));
                                         continue;
                                     }
@@ -422,7 +423,6 @@ impl NeoSystem {
                     } else if allow_simple_tx_fast_path
                         && !block.transactions.is_empty()
                         && block.index() > 0
-                        && block.header.witnesses.len() == 1
                         && let Some(batch) = store.block_batch()
                     {
                         last_empty_fast_block = None;
@@ -465,8 +465,7 @@ impl NeoSystem {
                                             started.elapsed(),
                                         );
                                     }
-                                    deferred_runtime_blocks
-                                        .push((block_hash, block.into_payload_block()));
+                                    deferred_runtime_blocks.push((block_hash, block));
                                     last_simple_fast_block = Some((
                                         deferred_runtime_blocks.last().expect("pushed").1.index(),
                                         block_hash,
@@ -672,7 +671,9 @@ impl NeoSystem {
         }
 
         let context = self.context();
-        let batch_recorder = Arc::new(ExecutionRecorder::with_event_stream(context.event_stream()));
+        let batch_recorder = Arc::new(ExecutionRecorder::with_event_bus(
+            context.event_bus().clone(),
+        ));
         let batch_participants = self.commit_participants(Arc::clone(&batch_recorder))?;
         let native_engine_pool = Arc::clone(&self.native_engine_pool);
         let commit_profiler = self
@@ -692,7 +693,7 @@ impl NeoSystem {
             for block in blocks {
                 batch_recorder.reset_for_next_block();
                 executions.push(self.persist_block_with_store_and_resources(
-                    Block::from(&block),
+                    block,
                     false,
                     execution_mode,
                     &store,
@@ -728,7 +729,6 @@ impl NeoSystem {
             && execution_mode != ExecutionMode::Verify
             && block.transactions.is_empty()
             && block.index() > 0
-            && block.header.witnesses.len() == 1
         {
             match self.try_persist_single_empty_fast(
                 block,
@@ -744,7 +744,6 @@ impl NeoSystem {
             && execution_mode == ExecutionMode::Auto
             && !block.transactions.is_empty()
             && block.index() > 0
-            && block.header.witnesses.len() == 1
         {
             match self.try_persist_single_simple_tx_fast(
                 block,
@@ -818,7 +817,7 @@ impl NeoSystem {
         }
         if !defer_runtime_cache {
             context
-                .record_block(block.to_payload_block())
+                .record_block(block.clone())
                 .map_err(|error| error.to_string())?;
         }
         let commit_context = CommitContext {
@@ -839,7 +838,7 @@ impl NeoSystem {
             self.execution_stats.record_serial_fallback();
         }
         if defer_runtime_cache {
-            deferred_runtime_blocks.push((block_hash, block.into_payload_block()));
+            deferred_runtime_blocks.push((block_hash, block));
         }
         Ok(())
     }
@@ -862,7 +861,7 @@ impl NeoSystem {
             let block_hash_str = emit_event.then(|| block.hash().to_string());
             if update_runtime_cache {
                 context
-                    .record_block(block.into_payload_block())
+                    .record_block(block)
                     .map_err(|error| error.to_string())?;
             } else {
                 context.ledger_handle().record_tip(block_height);
@@ -907,7 +906,7 @@ impl NeoSystem {
             let block_hash_str = emit_event.then(|| block.hash().to_string());
             if update_runtime_cache {
                 context
-                    .record_block(block.to_payload_block())
+                    .record_block(block.clone())
                     .map_err(|error| error.to_string())?;
             } else {
                 context.ledger_handle().record_tip(block_height);
@@ -932,11 +931,7 @@ impl NeoSystem {
         capture_receipts: bool,
     ) -> Result<Result<Vec<ApplicationExecuted>, Block>, String> {
         let context = self.context();
-        if context
-            .event_stream()
-            .subscriber_count::<ApplicationExecuted>()
-            > 0
-        {
+        if context.event_bus().has_application_executed_subscribers() {
             return Ok(Err(block));
         }
 
@@ -972,7 +967,7 @@ impl NeoSystem {
                 let block_hash_str = emit_event.then(|| block_hash.to_string());
                 if update_runtime_cache {
                     context
-                        .record_block(block.into_payload_block())
+                        .record_block(block)
                         .map_err(|error| error.to_string())?;
                 } else {
                     context.ledger_handle().record_tip(block_height);
@@ -983,7 +978,7 @@ impl NeoSystem {
                         block_height,
                     });
                 }
-                if self.is_parallel_execution_enabled() {
+                if self.is_parallel_execution_enabled() || self.is_block_stm_execution_enabled() {
                     self.execution_stats.record_serial_fallback();
                 }
                 self.simple_tx_fast_cache.lock().take();
@@ -1041,7 +1036,7 @@ impl NeoSystem {
             fast_sync,
             update_runtime_cache,
         )?;
-        if self.is_parallel_execution_enabled() {
+        if self.is_parallel_execution_enabled() || self.is_block_stm_execution_enabled() {
             self.execution_stats.record_serial_fallback();
         }
         self.simple_tx_fast_cache.lock().take();
@@ -1078,15 +1073,12 @@ impl NeoSystem {
         update_runtime_cache: bool,
         capture_receipts: bool,
     ) -> Result<Result<Vec<ApplicationExecuted>, Block>, String> {
-        let parallel_enabled = self.is_parallel_execution_enabled();
+        let parallel_enabled =
+            self.is_parallel_execution_enabled() || self.is_block_stm_execution_enabled();
         let parallel_started = parallel_enabled.then(std::time::Instant::now);
         let tx_count = block.transactions.len();
         let context = self.context();
-        if context
-            .event_stream()
-            .subscriber_count::<ApplicationExecuted>()
-            > 0
-        {
+        if context.event_bus().has_application_executed_subscribers() {
             return Ok(Err(block));
         }
 
@@ -1204,10 +1196,13 @@ impl NeoSystem {
     ) -> Result<Vec<ApplicationExecuted>, String> {
         let context = self.context();
         let recorder = shared_recorder.map_or_else(
-            || Arc::new(ExecutionRecorder::with_event_stream(context.event_stream())),
+            || {
+                Arc::new(ExecutionRecorder::with_event_bus(
+                    context.event_bus().clone(),
+                ))
+            },
             Arc::clone,
         );
-        let shared_payload_block = Arc::new(RwLock::new(None));
         let owned_pool = (native_engine_pool.is_none() && block.transactions.len() >= 2)
             .then(|| Arc::new(Mutex::new(Vec::with_capacity(4))));
         let engines = SystemEngineFactory {
@@ -1218,11 +1213,10 @@ impl NeoSystem {
             recorder: Arc::clone(&recorder),
             execution_mode,
             stats: Arc::clone(&self.execution_stats),
-            payload_block: Arc::clone(&shared_payload_block),
+            hybrid_fast_ctx: std::sync::OnceLock::new(),
         };
         let runtime_cache = SystemRuntimeCache {
             context: Arc::clone(&context),
-            payload_block: shared_payload_block,
         };
         let evidence = SystemEvidenceSink {
             context: Arc::clone(&context),
@@ -1257,10 +1251,13 @@ impl NeoSystem {
             profiling_enabled.then(|| self.execution_stats.as_ref() as &dyn PersistenceProfiler);
         let _empty_block_profile =
             profiler.map(|_| EmptyBlockProfileGuard::new(block.transactions.is_empty()));
-        let parallel_loop = self
-            .is_parallel_execution_enabled()
-            .then(|| super::super::ParallelTransactionLoop::new(Arc::clone(&self.execution_stats)));
-        neo_ledger::persist_block_with_loop_strategy(
+        let block_stm_loop = self
+            .is_block_stm_execution_enabled()
+            .then(|| super::super::BlockStmTransactionLoop::new(Arc::clone(&self.execution_stats)));
+        let loop_strategy: Option<&dyn TransactionLoopStrategy> = block_stm_loop
+            .as_ref()
+            .map(|s| s as &dyn TransactionLoopStrategy);
+        neo_execution::ledger::persist_block_with_loop_strategy(
             block,
             store,
             &engines,
@@ -1269,9 +1266,7 @@ impl NeoSystem {
             participants,
             &options,
             profiler,
-            parallel_loop
-                .as_ref()
-                .map(|scheduler| scheduler as &dyn TransactionLoopStrategy),
+            loop_strategy,
         )
         .map_err(|error| {
             // C# v3.11.2 rethrows `UnknownHardforkException` out of
@@ -1306,14 +1301,10 @@ impl NeoSystem {
         {
             return None;
         }
-        if context
-            .event_stream()
-            .subscriber_count::<neo_state_service::PostPersistCommit>()
-            > 0
+        if context.event_bus().has_post_persist_subscribers()
             || context
-                .event_stream()
-                .subscriber_count::<neo_state_service::ValidatedRootPersisted>()
-                > 0
+                .event_bus()
+                .has_validated_root_persisted_subscribers()
         {
             return None;
         }

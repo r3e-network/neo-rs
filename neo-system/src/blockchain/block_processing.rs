@@ -96,19 +96,17 @@ impl Blockchain {
         // C# and are not checked on acceptance: a block the validators signed
         // must be accepted whatever its size, or this node stalls on a chain
         // every other node follows.
-        let payload_block = match neo_ledger::verify_execution_block_integrity(block.as_ref()) {
-            Ok(payload_block) => payload_block,
-            Err(error) => {
-                tracing::warn!(
-                    target: "neo",
-                    index = block_index,
-                    %hash,
-                    %error,
-                    "block failed body integrity check"
-                );
-                return VerifyResult::Invalid;
-            }
-        };
+        if let Err(error) = neo_execution::ledger::verify_block_integrity(block.as_ref()) {
+            tracing::warn!(
+                target: "neo",
+                index = block_index,
+                %hash,
+                %error,
+                "block failed body integrity check"
+            );
+            return VerifyResult::Invalid;
+        }
+        let payload_block = block.as_ref();
 
         if match header_height.checked_add(1) {
             Some(next_header_height) => block_index > next_header_height,
@@ -121,9 +119,8 @@ impl Blockchain {
 
         if verify {
             if header_height.checked_add(1) == Some(block_index) {
-                // Convert to payload block for validation
-                if !neo_ledger::verify_block_with_cache(
-                    &payload_block,
+                if !neo_execution::ledger::verify_block_with_cache(
+                    payload_block,
                     settings.as_ref(),
                     &store_cache,
                     &header_cache,
@@ -132,7 +129,7 @@ impl Blockchain {
                         target: "neo",
                         index = block_index,
                         %hash,
-                        prev = %block.header.previous_hash,
+                        prev = %block.header.prev_hash(),
                         "block verification failed against header cache"
                     );
                     return VerifyResult::Invalid;
@@ -220,7 +217,7 @@ impl Blockchain {
         self.cache.insert_verified(retained.clone());
 
         if header_height.checked_add(1) == Some(block_index) {
-            header_cache.add(payload_block.header);
+            header_cache.add(payload_block.header.clone());
         }
         // Parked under the reservation the verified cache entry already
         // holds, so the block is charged once.
@@ -228,7 +225,7 @@ impl Blockchain {
             .admit_unverified(block.clone(), hash, Some(retained), self.ledger.as_ref());
         if !explicit_relay && block_index.saturating_add(99) >= header_height {
             let _ = context.local_node.relay_directly(
-                RelayInventory::Block(block.to_payload_block()),
+                RelayInventory::Block(block.as_ref().clone()),
                 Some(block_index),
             );
         }
@@ -266,11 +263,12 @@ impl Blockchain {
             if let Some(height_senders) = senders.get(&height) {
                 if height_senders.contains(sender)
                     || height_senders.len()
-                        >= neo_ledger::MAX_UNVERIFIED_CANDIDATES_PER_HEIGHT.saturating_mul(4)
+                        >= neo_execution::ledger::MAX_UNVERIFIED_CANDIDATES_PER_HEIGHT
+                            .saturating_mul(4)
                 {
                     return;
                 }
-            } else if senders.len() >= neo_ledger::MAX_UNVERIFIED_CACHE_SIZE
+            } else if senders.len() >= neo_execution::ledger::MAX_UNVERIFIED_CACHE_SIZE
                 && let Some(&highest) = senders.keys().next_back()
                 && height >= highest
             {
@@ -283,7 +281,7 @@ impl Blockchain {
         if admitted && let Some(sender) = sender_id {
             let height = block.index();
             let mut senders = self.unverified_senders.lock();
-            if senders.len() >= neo_ledger::MAX_UNVERIFIED_CACHE_SIZE
+            if senders.len() >= neo_execution::ledger::MAX_UNVERIFIED_CACHE_SIZE
                 && !senders.contains_key(&height)
                 && let Some(&highest) = senders.keys().next_back()
             {
@@ -317,7 +315,7 @@ impl Blockchain {
         for block in &persisted_blocks[skip..] {
             if block.index().saturating_add(99) >= header_height
                 && let Err(error) = context.local_node.relay_directly(
-                    RelayInventory::Block(block.to_payload_block()),
+                    RelayInventory::Block(block.as_ref().clone()),
                     Some(block.index()),
                 )
             {
@@ -443,7 +441,7 @@ impl Blockchain {
     /// Self-schedules another DrainUnverified if more blocks remain after the batch limit.
     /// This ensures persistence continues even when the specific InventoryBlock message
     /// for the next block is delayed behind stale messages in the actor mailbox.
-    pub(super) async fn handle_drain_unverified(&self, ctx: &ActorContext) {
+    pub(super) async fn handle_drain_unverified(&self, self_tx: &mpsc::Sender<BlockchainCommand>) {
         let Some(context) = &self.system_context else {
             return;
         };
@@ -547,7 +545,7 @@ impl Blockchain {
         if persisted >= DRAIN_BATCH_SIZE {
             let next_index = current_height.saturating_add(1);
             if self.cache.contains_unverified_height(next_index) {
-                let _ = ctx.self_ref().tell(BlockchainCommand::DrainUnverified);
+                let _ = self_tx.try_send(BlockchainCommand::DrainUnverified);
             }
         }
     }
@@ -569,7 +567,7 @@ impl Blockchain {
             return VerifyResult::Invalid;
         }
 
-        let current_height = neo_native_contracts::LedgerContract::new()
+        let current_height = neo_execution::LedgerContract::new()
             .current_index(snapshot)
             .unwrap_or(0);
         if current_height < payload.valid_block_start || current_height >= payload.valid_block_end {
@@ -577,7 +575,7 @@ impl Blockchain {
         }
 
         const MAX_EXTENSIBLE_WITNESS_GAS: i64 = 6_000_000;
-        if !neo_ledger::verify_witnesses(
+        if !neo_execution::ledger::verify_witnesses(
             &payload,
             settings.as_ref(),
             snapshot,
@@ -625,9 +623,9 @@ impl Blockchain {
         settings: &ProtocolSettings,
         snapshot: &PersistenceDataCache,
     ) -> std::collections::HashSet<UInt160> {
-        use neo_native_contracts::helpers::NativeHelpers;
-        use neo_native_contracts::{NeoToken, Role, RoleManagement};
-        use neo_smart_contract::Contract;
+        use neo_execution::Contract;
+        use neo_execution::helpers::NativeHelpers;
+        use neo_execution::{NeoToken, Role, RoleManagement};
 
         let current_height = LedgerContract::new().current_index(snapshot).unwrap_or(0);
         let mut whitelist = std::collections::HashSet::new();
@@ -693,7 +691,7 @@ impl Blockchain {
 
         let (accepted, persisted) = state_store.on_new_state_root_status(state_root.clone());
         if persisted {
-            context.actor_system.event_stream().publish(
+            context.event_bus().publish_validated_root_persisted(
                 crate::state_service::ValidatedRootPersisted {
                     index: state_root.index,
                 },

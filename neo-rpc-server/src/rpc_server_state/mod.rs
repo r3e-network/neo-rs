@@ -7,12 +7,14 @@
 
 use neo_cryptography::Base64;
 use neo_primitives::{UInt160, UInt256};
-use neo_state_service::{
-    StateProofError, StateRoot,
+use neo_system::state_service::{
+    DEFAULT_MAX_HISTORY_REPLAY_BLOCKS, FlatHistoryFallback, FlatHistoryStore, StateProofError,
+    StateRoot,
     commit_handlers::{read_state_root_record, read_validated_state_root_record},
     proofs::{
-        MAX_FIND_STATES_RESULTS, find_states as scan_state_values, get_proof as build_state_proof,
-        get_state as read_state_value, verify_proof as check_state_proof,
+        MAX_FIND_STATES_RESULTS, find_states_with_history as scan_state_values,
+        get_proof_with_history as build_state_proof, get_state_with_history as read_state_value,
+        verify_proof as check_state_proof,
     },
 };
 use serde_json::{Map, Value, json};
@@ -39,7 +41,38 @@ impl RpcServerState {
             "verifyproof" => Self::verify_proof,
             "getstate" => Self::get_state,
             "findstates" => Self::find_states,
+            "experimental_getstoragewithproof" => Self::get_storage_with_proof,
         ]
+    }
+
+    fn history_args(
+        system: &neo_system::NeoSystem,
+    ) -> (
+        Option<UInt256>,
+        Option<u32>,
+        Option<&neo_system::state_service::StateUndoRing>,
+        Option<Arc<FlatHistoryStore>>,
+    ) {
+        system
+            .state_history_context()
+            .map_or((None, None, None, None), |(tip, ring, history)| {
+                let (tip_root, tip_height) = tip.map_or((None, None), |(r, h)| (Some(r), Some(h)));
+                (tip_root, tip_height, Some(ring.as_ref()), history)
+            })
+    }
+
+    fn flat_history_fallback<'a>(
+        tip_height: Option<u32>,
+        history: &'a Option<Arc<FlatHistoryStore>>,
+    ) -> Option<FlatHistoryFallback<'a>> {
+        let (Some(tip_height), Some(store)) = (tip_height, history.as_deref()) else {
+            return None;
+        };
+        Some(FlatHistoryFallback {
+            store,
+            tip_height,
+            max_replay_blocks: DEFAULT_MAX_HISTORY_REPLAY_BLOCKS,
+        })
     }
 
     /// Returns a base64 MPT proof for one storage key at one state root.
@@ -55,9 +88,22 @@ impl RpcServerState {
         let root_hash = Self::parse_root_hash(params, 0)?;
         let script_hash = Self::parse_script_hash(params, 1)?;
         let key = Self::parse_base64(params, 2, "Invalid key")?;
-        let store = server.system().store_cache();
-        let proof =
-            build_state_proof(&store, root_hash, &script_hash, &key).map_err(Self::proof_error)?;
+        let store = neo_storage::persistence::StoreCache::new_from_snapshot(
+            server.system().store().snapshot(),
+        );
+        let system = server.system();
+        let (tip_root, tip_height, undo_ring, history) = Self::history_args(&system);
+        let fallback = Self::flat_history_fallback(tip_height, &history);
+        let proof = build_state_proof(
+            &store,
+            root_hash,
+            &script_hash,
+            &key,
+            tip_root,
+            undo_ring,
+            fallback,
+        )
+        .map_err(Self::proof_error)?;
         Ok(Value::String(Base64::encode(proof)))
     }
 
@@ -89,9 +135,22 @@ impl RpcServerState {
         let root_hash = Self::parse_root_hash(params, 0)?;
         let script_hash = Self::parse_script_hash(params, 1)?;
         let key = Self::parse_base64(params, 2, "Invalid key")?;
-        let store = server.system().store_cache();
-        let value =
-            read_state_value(&store, root_hash, &script_hash, &key).map_err(Self::proof_error)?;
+        let store = neo_storage::persistence::StoreCache::new_from_snapshot(
+            server.system().store().snapshot(),
+        );
+        let system = server.system();
+        let (tip_root, tip_height, undo_ring, history) = Self::history_args(&system);
+        let fallback = Self::flat_history_fallback(tip_height, &history);
+        let value = read_state_value(
+            &store,
+            root_hash,
+            &script_hash,
+            &key,
+            tip_root,
+            undo_ring,
+            fallback,
+        )
+        .map_err(Self::proof_error)?;
         Ok(Value::String(Base64::encode(value)))
     }
 
@@ -131,9 +190,24 @@ impl RpcServerState {
             }
         };
 
-        let store = server.system().store_cache();
-        let found = scan_state_values(&store, root_hash, &script_hash, &prefix, &from, count)
-            .map_err(Self::proof_error)?;
+        let store = neo_storage::persistence::StoreCache::new_from_snapshot(
+            server.system().store().snapshot(),
+        );
+        let system = server.system();
+        let (tip_root, tip_height, undo_ring, history) = Self::history_args(&system);
+        let fallback = Self::flat_history_fallback(tip_height, &history);
+        let found = scan_state_values(
+            &store,
+            root_hash,
+            &script_hash,
+            &prefix,
+            &from,
+            count,
+            tip_root,
+            undo_ring,
+            fallback,
+        )
+        .map_err(Self::proof_error)?;
 
         let results: Vec<Value> = found
             .results
@@ -161,6 +235,77 @@ impl RpcServerState {
         }
         obj.insert("truncated".to_string(), Value::Bool(found.truncated));
         Ok(Value::Object(obj))
+    }
+
+    /// Proof-carrying storage lookup anchored to the latest validated (or local)
+    /// state root, returning `{ rootIndex, rootHash, validated, value, proof }`.
+    ///
+    /// Parameters: script hash (`UInt160`), key (base64), optional `rootIndex` (`u32`).
+    pub fn get_storage_with_proof(
+        server: &RpcServer,
+        params: &[Value],
+    ) -> Result<Value, RpcException> {
+        let state_store = Self::ensure_state_service(server)?;
+        if !(2..=3).contains(&params.len()) {
+            return Err(invalid_params(
+                "experimental_getstoragewithproof expects script hash, key, and optional root index",
+            ));
+        }
+        let script_hash = Self::parse_script_hash(params, 0)?;
+        let key = Self::parse_base64(params, 1, "Invalid key")?;
+        let requested_index = match params.get(2) {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(
+                v.as_u64()
+                    .and_then(|n| u32::try_from(n).ok())
+                    .ok_or_else(|| invalid_params("Invalid root index"))?,
+            ),
+        };
+        let target_index = requested_index
+            .or_else(|| state_store.validated_root_index_opt())
+            .or_else(|| state_store.local_root_index_opt())
+            .ok_or_else(|| RpcException::from(RpcError::unknown_state_root()))?;
+        let cache = server.system().store_cache();
+        let (state_root, validated) =
+            match read_validated_state_root_record(&cache, target_index).map_err(internal_error)? {
+                Some(root) => (root, true),
+                None => (
+                    read_state_root_record(&cache, target_index)
+                        .map_err(internal_error)?
+                        .ok_or_else(|| RpcException::from(RpcError::unknown_state_root()))?,
+                    false,
+                ),
+            };
+        let system = server.system();
+        let (tip_root, tip_height, undo_ring, history) = Self::history_args(&system);
+        let fallback = Self::flat_history_fallback(tip_height, &history);
+        let value = read_state_value(
+            &cache,
+            state_root.root_hash,
+            &script_hash,
+            &key,
+            tip_root,
+            undo_ring,
+            fallback,
+        )
+        .map_err(Self::proof_error)?;
+        let proof = build_state_proof(
+            &cache,
+            state_root.root_hash,
+            &script_hash,
+            &key,
+            tip_root,
+            undo_ring,
+            fallback,
+        )
+        .map_err(Self::proof_error)?;
+        Ok(json!({
+            "rootIndex": state_root.index,
+            "rootHash": state_root.root_hash.to_string(),
+            "validated": validated,
+            "value": Base64::encode(value),
+            "proof": Base64::encode(proof),
+        }))
     }
 
     /// Reads the string at `index`, reporting it with the C# StateService
@@ -247,7 +392,7 @@ impl RpcServerState {
 
     fn ensure_state_service(
         server: &RpcServer,
-    ) -> Result<Arc<dyn neo_state_service::StateStoreService>, RpcException> {
+    ) -> Result<Arc<dyn neo_system::state_service::StateStoreService>, RpcException> {
         server
             .system()
             .state_store_typed()

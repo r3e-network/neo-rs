@@ -2,6 +2,8 @@ use super::super::rpc_error::RpcError;
 use super::super::session::Session;
 use super::RpcServer;
 use crate::client_identity;
+use parking_lot::Mutex;
+use std::sync::Arc;
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -24,15 +26,34 @@ impl RpcServer {
         self.settings.session_enabled
     }
 
-    /// Removes all invocation sessions whose idle or absolute lifetime has expired.
+    /// Maximum age for an RPC session's pinned MVCC read-only transaction
+    /// before its pin is released to prevent MDBX freelist growth (`MAP_FULL`).
+    pub const MAX_SNAPSHOT_READ_PIN_AGE: Duration = Duration::from_secs(5);
+
+    /// Removes all invocation sessions whose idle or absolute lifetime has expired
+    /// and releases stale MVCC read pins on surviving sessions.
     pub fn purge_expired_sessions(&self) {
         if !self.session_enabled() {
             return;
         }
         let expiration = self.session_expiration();
         let max_lifetime = self.session_max_lifetime();
-        let mut guard = self.sessions.lock();
-        guard.retain(|_, session| !session.is_expired(expiration, max_lifetime));
+        self.sessions.retain(|_, (_, session_arc)| {
+            let Some(session) = session_arc.try_lock() else {
+                // Actively running session; leave it intact until the request finishes.
+                return true;
+            };
+            if session.is_expired(expiration, max_lifetime) {
+                return false;
+            }
+            if session.release_stale_read_pin(Self::MAX_SNAPSHOT_READ_PIN_AGE) {
+                tracing::debug!(
+                    target: "neo_rpc::session",
+                    "released stale MVCC read pin on surviving RPC session"
+                );
+            }
+            true
+        });
     }
 
     /// Stores a session attributed to the client serving the current request.
@@ -58,15 +79,16 @@ impl RpcServer {
             .max_sessions_per_client
             .max(1)
             .min(max_sessions);
-        let mut guard = self.sessions.lock();
-        if guard.len() >= max_sessions {
+        let _insert_guard = self.session_insert_lock.lock();
+        if self.sessions.len() >= max_sessions {
             return Err(
                 RpcError::access_denied().with_data("State iterator session capacity reached.")
             );
         }
-        let client_sessions = guard
-            .values()
-            .filter(|existing| existing.client_key() == Some(client_key))
+        let client_sessions = self
+            .sessions
+            .iter()
+            .filter(|entry| entry.value().0 == client_key)
             .count();
         if client_sessions >= max_per_client {
             return Err(
@@ -75,7 +97,8 @@ impl RpcServer {
         }
         session.set_client_key(client_key);
         let id = Uuid::new_v4();
-        guard.insert(id, session);
+        self.sessions
+            .insert(id, (client_key.to_owned(), Arc::new(Mutex::new(session))));
         Ok(id)
     }
 
@@ -84,13 +107,17 @@ impl RpcServer {
     where
         F: FnOnce(&mut Session) -> R,
     {
-        let mut guard = self.sessions.lock();
-        guard.get_mut(id).map(func)
+        let session_arc = self
+            .sessions
+            .get(id)
+            .map(|entry| Arc::clone(&entry.value().1))?;
+        let mut guard = session_arc.lock();
+        Some(func(&mut guard))
     }
 
     /// Terminates and removes the session identified by `id`, returning `true` if it existed.
     #[must_use]
     pub fn terminate_session(&self, id: &Uuid) -> bool {
-        self.sessions.lock().remove(id).is_some()
+        self.sessions.remove(id).is_some()
     }
 }

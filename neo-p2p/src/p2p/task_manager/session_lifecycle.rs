@@ -1,55 +1,38 @@
 use super::{SessionEntry, TaskManager};
 use crate::p2p::payloads::VersionPayload;
 use crate::p2p::sessions::task_session::TaskSession;
-use neo_actors::{ActorContext, ActorRef};
+use crate::p2p::{PeerId, PeerRef};
 use tracing::trace;
 
 impl TaskManager {
-    pub(super) fn register_session(
-        &mut self,
-        actor: ActorRef,
-        version: VersionPayload,
-        ctx: &mut ActorContext,
-    ) {
-        let path = actor.path().to_string();
-        if self.sessions.contains_key(&path) {
-            trace!(target: "neo", actor = %path, "task session already registered");
+    pub(super) fn register_session(&mut self, peer: PeerRef, version: VersionPayload) {
+        let peer_id = peer.id();
+        if self.sessions.contains_key(&peer_id) {
+            trace!(target: "neo", peer = %peer_id, "task session already registered");
             return;
         }
-
-        if let Err(err) = ctx.watch(&actor) {
-            trace!(
-                target: "neo",
-                actor = %path,
-                error = %err,
-                "ignoring peer session that could not be watched"
-            );
+        if peer.is_closed() {
+            trace!(target: "neo", peer = %peer_id, "ignoring closed peer session");
             return;
         }
 
         let session = TaskSession::new(&version);
-        self.sessions.insert(
-            path.clone(),
-            SessionEntry {
-                actor: actor.clone(),
-                session,
-            },
-        );
-        trace!(target: "neo", actor = %path, "task session registered successfully");
-        self.request_tasks_for_path(&path);
+        self.sessions
+            .insert(peer_id, SessionEntry { peer, session });
+        trace!(target: "neo", peer = %peer_id, "task session registered successfully");
+        self.request_tasks_for_peer(peer_id);
     }
 
-    pub(super) fn update_session(&mut self, actor: &ActorRef, last_block_index: u32) {
-        let path = actor.path().to_string();
-        if let Some(entry) = self.sessions.get_mut(&path) {
+    pub(super) fn update_session(&mut self, peer: &PeerRef, last_block_index: u32) {
+        let peer_id = peer.id();
+        if let Some(entry) = self.sessions.get_mut(&peer_id) {
             entry.session.update_last_block_index(last_block_index);
         }
-        self.request_tasks_for_path(&path);
+        self.request_tasks_for_peer(peer_id);
     }
 
-    pub(super) fn remove_session_by_ref(&mut self, actor: &ActorRef) {
-        let path = actor.path().to_string();
-        if let Some(entry) = self.sessions.remove(&path) {
+    pub(super) fn remove_session_by_id(&mut self, peer_id: PeerId) {
+        if let Some(entry) = self.sessions.remove(&peer_id) {
             for hash in entry.session.inv_tasks.keys() {
                 self.decrement_inv_task(hash);
             }

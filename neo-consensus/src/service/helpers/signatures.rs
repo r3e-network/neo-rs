@@ -1,5 +1,4 @@
 use super::super::ConsensusService;
-use super::time::current_timestamp;
 use crate::messages::CommitMessage;
 use crate::{ConsensusError, ConsensusMessageType, ConsensusResult, ConsensusSignContext};
 #[cfg(test)]
@@ -161,7 +160,7 @@ impl ConsensusService {
         self.context.seal_commit_persistence_permit()?;
         self.broadcast(payload)?;
         self.context
-            .change_timer(current_timestamp(), self.context.effective_block_time());
+            .change_timer(self.now_ms(), self.context.effective_block_time());
         self.check_commits()?;
         Ok(())
     }

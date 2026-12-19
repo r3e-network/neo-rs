@@ -1,5 +1,5 @@
 use super::*;
-use neo_ledger::PersistenceAdmission;
+use neo_execution::ledger::PersistenceAdmission;
 use rayon::prelude::*;
 
 /// Maximum contiguous blocks coalesced into one write-back transaction during sync.
@@ -151,7 +151,7 @@ impl Blockchain {
                 let snapshot = store_cache.data_cache();
                 let settings = context.settings();
                 let header_backlog_present = self.has_header_backlog(context);
-                let payload_block = block.to_payload_block();
+                let payload_block = block.as_ref().clone();
                 context
                     .memory_pool()
                     .lock()
@@ -167,9 +167,8 @@ impl Blockchain {
             // TaskManager depends on persist notifications to release per-peer
             // block queues and request subsequent ranges.
             context
-                .actor_system
-                .event_stream()
-                .publish(PersistCompleted {
+                .event_bus()
+                .publish_persist_completed(PersistCompleted {
                     block: Arc::clone(&block),
                 });
         }
@@ -241,7 +240,7 @@ impl Blockchain {
                 let mempool = context.memory_pool();
                 let mut pool = mempool.lock();
                 for block in blocks {
-                    let payload_block = block.to_payload_block();
+                    let payload_block = block.as_ref().clone();
                     pool.update_pool_for_block_persisted(
                         &payload_block,
                         snapshot,
@@ -251,9 +250,9 @@ impl Blockchain {
                 }
             }
             context.forget_rejections();
-            let stream = context.actor_system.event_stream();
+            let bus = context.event_bus();
             for block in blocks {
-                stream.publish(PersistCompleted {
+                bus.publish_persist_completed(PersistCompleted {
                     block: Arc::clone(block),
                 });
             }
@@ -336,7 +335,7 @@ impl Blockchain {
                 .enumerate()
                 .map(|(offset, retained)| {
                     let expected = start_index.saturating_add(offset as u32);
-                    neo_ledger::admit_contiguous_cached_block(
+                    neo_execution::ledger::admit_contiguous_cached_block(
                         &retained.block,
                         expected,
                         context_for_verify.as_ref(),
@@ -434,9 +433,9 @@ impl Blockchain {
                 );
                 self._local_persist_failures.fetch_add(1, Ordering::Relaxed);
                 if !poisoned {
-                    let stream = context.actor_system.event_stream();
+                    let bus = context.event_bus();
                     for block in persisted_arcs {
-                        stream.publish(PersistFailed {
+                        bus.publish_persist_failed(PersistFailed {
                             block,
                             error: error.clone(),
                         });

@@ -1,21 +1,21 @@
 use super::TaskManager;
 use crate::p2p::payloads::{InventoryType, inv_payload::InvPayload};
-use neo_actors::ActorRef;
+use crate::p2p::{PeerId, PeerRef};
 use neo_primitives::UInt256;
 use tracing::trace;
 
 impl TaskManager {
     pub(super) fn restart_tasks_for_session(
         &mut self,
-        path: &str,
+        peer_id: PeerId,
         inventory_type: InventoryType,
         hashes: &[UInt256],
     ) {
-        self.with_session_mut(path, move |entry, this| {
-            let actor_ref = entry.actor.clone();
+        self.with_session_mut(peer_id, move |entry, this| {
+            let peer_ref = entry.peer.clone();
             this.schedule_inv_requests(
                 entry,
-                &actor_ref,
+                &peer_ref,
                 hashes,
                 inventory_type,
                 "failed to restart inventory fetch from peer",
@@ -23,28 +23,24 @@ impl TaskManager {
         });
     }
 
-    pub(super) fn on_restart_tasks(&mut self, actor: &ActorRef, payload: InvPayload) {
+    pub(super) fn on_restart_tasks(&mut self, peer: &PeerRef, payload: InvPayload) {
         let inventory_type = payload.inventory_type;
         let hashes: Vec<UInt256> = payload.hashes.clone();
-        let path = actor.path().to_string();
+        let peer_id = peer.id();
 
-        if !self.sessions.contains_key(&path) {
+        if !self.sessions.contains_key(&peer_id) {
             trace!(
                 target: "neo",
-                actor = %path,
+                peer = %peer_id,
                 "ignoring RestartTasks from unknown session"
             );
             return;
         }
 
-        // Only release counts this session actually owns. `NotFound` is
-        // peer-controlled and may name a hash tracked by another session;
-        // decrementing unconditionally stole that session's task slot and let
-        // more than MAX_CONCURRENT_TASKS peers request the same inventory.
         let mut owned_hashes = Vec::new();
         let mut restart_allowed = false;
         let now = std::time::Instant::now();
-        self.with_session_mut(&path, |entry, this| {
+        self.with_session_mut(peer_id, |entry, this| {
             for hash in &hashes {
                 if entry.session.complete_inv_task(hash) {
                     this.decrement_inv_task(hash);
@@ -63,20 +59,20 @@ impl TaskManager {
         if !owned_hashes.is_empty() && restart_allowed {
             let max_headroom =
                 crate::p2p::sessions::task_session::TaskSession::MAX_PENDING_TASKS / 2;
-            let other_paths: Vec<String> = self
+            let other_ids: Vec<PeerId> = self
                 .sessions
                 .iter()
                 .filter(|(other, entry)| {
-                    other.as_str() != path.as_str() && entry.session.inv_tasks.len() < max_headroom
+                    **other != peer_id && entry.session.inv_tasks.len() < max_headroom
                 })
-                .map(|(other, _)| other.clone())
+                .map(|(other, _)| *other)
                 .take(super::MAX_CONCURRENT_TASKS as usize)
                 .collect();
-            for other in other_paths {
-                self.restart_tasks_for_session(&other, inventory_type, &owned_hashes);
+            for other in other_ids {
+                self.restart_tasks_for_session(other, inventory_type, &owned_hashes);
             }
         }
-        self.request_tasks_for_path(&path);
+        self.request_tasks_for_peer(peer_id);
     }
 
     pub(super) fn broadcast_restart_tasks(&mut self, payload: InvPayload) {
@@ -93,9 +89,9 @@ impl TaskManager {
             }
         }
 
-        let session_paths: Vec<String> = self.sessions.keys().cloned().collect();
-        for path in session_paths {
-            self.restart_tasks_for_session(&path, inventory_type, &hashes);
+        let session_ids: Vec<PeerId> = self.sessions.keys().copied().collect();
+        for peer_id in session_ids {
+            self.restart_tasks_for_session(peer_id, inventory_type, &hashes);
         }
     }
 }

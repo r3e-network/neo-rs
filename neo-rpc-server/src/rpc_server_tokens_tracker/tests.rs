@@ -4,19 +4,19 @@ use crate::tokens_tracker::{
     Nep11Tracker, Nep11TransferKey, Nep17Tracker, Nep17TransferKey, TokenBalance, TokenTransfer,
     TokensTrackerService, TokensTrackerSettings, find_prefix, find_range,
 };
-use neo_codec::{Serializable, SerializableExtensions as SerializableExt};
 use neo_cryptography::Base64;
 use neo_cryptography::Hex;
-use neo_native_contracts::NativeContract;
-use neo_native_contracts::native::GasToken;
-use neo_native_contracts::native::contract_management::ContractManagement;
-use neo_primitives::UInt256;
-use neo_primitives::{CallFlags, ContractParameterType, TriggerType, UInt160};
-use neo_smart_contract::application_engine::{ApplicationEngine, TEST_MODE_GAS};
-use neo_smart_contract::contract_state::{ContractState, NefFile};
-use neo_smart_contract::manifest::{
+use neo_execution::NativeContract;
+use neo_execution::application_engine::{ApplicationEngine, TEST_MODE_GAS};
+use neo_execution::contract_state::{ContractState, NefFile};
+use neo_execution::manifest::{
     ContractAbi, ContractManifest, ContractMethodDescriptor, ContractParameterDefinition,
 };
+use neo_execution::native::GasToken;
+use neo_execution::native::contract_management::ContractManagement;
+use neo_primitives::UInt256;
+use neo_primitives::codec::{Serializable, SerializableExtensions as SerializableExt};
+use neo_primitives::{CallFlags, ContractParameterType, TriggerType, UInt160};
 use neo_storage::persistence::Store;
 use neo_storage::persistence::StoreProvider;
 use neo_storage::persistence::providers::MemoryStoreProvider;
@@ -166,7 +166,7 @@ async fn get_nep17_balances_reports_asset_metadata() {
         system.settings().clone(),
         TEST_MODE_GAS,
         None,
-        neo_native_contracts::native::composition::default_native_services(),
+        neo_execution::native::composition::default_native_services(),
     )
     .expect("engine");
     engine
@@ -707,7 +707,7 @@ async fn get_nep17_transfers_treats_zero_timestamps_as_default_window() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn query_asset_metadata_does_not_forge_calling_script_hash_as_asset() {
-    use neo_smart_contract::manifest::{
+    use neo_execution::manifest::{
         ContractPermission, ContractPermissionDescriptor, WildCardContainer,
     };
 

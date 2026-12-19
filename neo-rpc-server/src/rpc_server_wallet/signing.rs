@@ -33,11 +33,11 @@ impl RpcServerWallet {
         Self::validate_transaction_before_signing(server, &tx, current_snapshot.data_cache())?;
         before_relay();
 
-        match rpc_relay::with_relay_responder(server, |sender| {
+        match rpc_relay::with_relay_responder(server, |reply| {
             server
                 .system()
                 .tx_router_actor()
-                .try_enqueue_preverify_from(tx.clone(), true, Some(sender))
+                .try_enqueue_preverify_from(tx.clone(), true, Some(reply))
                 .map_err(|err| internal_error(err.to_string()))
         }) {
             Ok(relay_result) => {

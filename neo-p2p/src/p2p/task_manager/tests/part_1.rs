@@ -2,26 +2,21 @@
 
 use super::super::*;
 use super::*;
+use crate::p2p::RemoteNodeCommand;
 use crate::p2p::payloads::{
     InventoryType, extensible_payload::ExtensiblePayload, header::Header, inv_payload::InvPayload,
     transaction::Transaction,
 };
 use async_trait::async_trait;
-use neo_actors::{ActorPath, ActorRuntimeResult, EventStreamHandle};
-use neo_ledger::{BlockchainHandle, HeaderCache, LedgerContext};
+use neo_execution::ledger::{BlockchainHandle, HeaderCache, LedgerContext};
 use neo_primitives::{UInt160, contains_transaction_type::ContainsTransactionType};
-use std::sync::Weak;
 use tokio::sync::mpsc;
 
 #[test]
 fn complete_inventory_records_non_header_hashes_only() {
     let mut manager = TaskManager::new();
     let (mailbox, _rx) = mpsc::channel(8);
-    let actor = ActorRef::new(
-        ActorPath::root("test", "peer-known-hash"),
-        mailbox,
-        Weak::new(),
-    );
+    let actor = PeerRef::new(crate::p2p::allocate_peer_id(), mailbox, mpsc::channel(8).0);
     let block_hash = UInt256::from([9u8; 32]);
 
     let path = insert_session(&mut manager, &actor);
@@ -43,17 +38,9 @@ fn complete_inventory_records_non_header_hashes_only() {
 fn unknown_session_cannot_poison_known_hashes_or_cancel_tasks() {
     let mut manager = TaskManager::new();
     let (auth_tx, _auth_rx) = mpsc::channel(8);
-    let auth_actor = ActorRef::new(
-        ActorPath::root("test", "peer-authorized"),
-        auth_tx,
-        Weak::new(),
-    );
+    let auth_actor = PeerRef::new(crate::p2p::allocate_peer_id(), auth_tx, mpsc::channel(8).0);
     let (rogue_tx, _rogue_rx) = mpsc::channel(8);
-    let rogue_actor = ActorRef::new(
-        ActorPath::root("test", "peer-unregistered"),
-        rogue_tx,
-        Weak::new(),
-    );
+    let rogue_actor = PeerRef::new(crate::p2p::allocate_peer_id(), rogue_tx, mpsc::channel(8).0);
     let block_hash = UInt256::from([0x7a; 32]);
 
     let auth_path = insert_session(&mut manager, &auth_actor);
@@ -86,11 +73,7 @@ fn unknown_session_cannot_poison_known_hashes_or_cancel_tasks() {
 fn mempool_request_is_one_shot_and_marks_sent_before_delivery_result() {
     let mut session = TaskSession::new(&VersionPayload::default());
     let (mailbox, mut rx) = mpsc::channel(8);
-    let actor = ActorRef::new(
-        ActorPath::root("test", "peer-mempool"),
-        mailbox,
-        Weak::new(),
-    );
+    let actor = PeerRef::new(crate::p2p::allocate_peer_id(), mailbox, mpsc::channel(8).0);
 
     assert!(request_mempool_once(&actor, &mut session));
     assert!(session.mempool_sent);
@@ -106,11 +89,7 @@ async fn request_tasks_rolls_back_header_and_index_tasks_when_peer_send_fails() 
     manager.system = Some(TestContext::shared());
     let (mailbox, rx) = mpsc::channel(1);
     drop(rx);
-    let actor = ActorRef::new(
-        ActorPath::root("test", "peer-send-failure"),
-        mailbox,
-        Weak::new(),
-    );
+    let actor = PeerRef::new(crate::p2p::allocate_peer_id(), mailbox, mpsc::channel(8).0);
     let path = insert_session(&mut manager, &actor);
     {
         let session = &mut manager.sessions.get_mut(&path).expect("session").session;
@@ -118,7 +97,7 @@ async fn request_tasks_rolls_back_header_and_index_tasks_when_peer_send_fails() 
         session.last_block_index = 5;
     }
 
-    manager.with_session_mut(&path, |entry, this| {
+    manager.with_session_mut(path, |entry, this| {
         this.request_tasks_entry(entry);
     });
 
@@ -135,10 +114,10 @@ fn restart_tasks_from_non_owner_preserves_other_session_inventory_count() {
     let hash = UInt256::from([7u8; 32]);
 
     let (owner_mailbox, _owner_rx) = mpsc::channel(8);
-    let owner = ActorRef::new(
-        ActorPath::root("test", "peer-inv-owner"),
+    let owner = PeerRef::new(
+        crate::p2p::allocate_peer_id(),
         owner_mailbox,
-        Weak::new(),
+        mpsc::channel(8).0,
     );
     let owner_path = insert_session(&mut manager, &owner);
     assert!(manager.increment_inv_task(hash));
@@ -150,10 +129,10 @@ fn restart_tasks_from_non_owner_preserves_other_session_inventory_count() {
         .register_inv_task(hash);
 
     let (reporter_mailbox, mut reporter_rx) = mpsc::channel(8);
-    let reporter = ActorRef::new(
-        ActorPath::root("test", "peer-inv-not-found"),
+    let reporter = PeerRef::new(
+        crate::p2p::allocate_peer_id(),
         reporter_mailbox,
-        Weak::new(),
+        mpsc::channel(8).0,
     );
     let reporter_path = insert_session(&mut manager, &reporter);
 
@@ -189,11 +168,7 @@ fn restart_tasks_from_non_owner_preserves_other_session_inventory_count() {
 fn complete_inventory_stores_hashable_block() {
     let mut manager = TaskManager::new();
     let (mailbox, mut rx) = mpsc::channel(8);
-    let actor = ActorRef::new(
-        ActorPath::root("test", "peer-valid-block"),
-        mailbox,
-        Weak::new(),
-    );
+    let actor = PeerRef::new(crate::p2p::allocate_peer_id(), mailbox, mpsc::channel(8).0);
     let path = insert_session(&mut manager, &actor);
     manager
         .sessions
@@ -219,11 +194,7 @@ fn complete_inventory_stores_hashable_block() {
 fn complete_inventory_disconnects_conflicting_block() {
     let mut manager = TaskManager::new();
     let (mailbox, mut rx) = mpsc::channel(8);
-    let actor = ActorRef::new(
-        ActorPath::root("test", "peer-conflict-block"),
-        mailbox,
-        Weak::new(),
-    );
+    let actor = PeerRef::new(crate::p2p::allocate_peer_id(), mailbox, mpsc::channel(8).0);
     let path = insert_session(&mut manager, &actor);
     let existing = block_with_index_and_nonce(7, 1);
     manager
@@ -244,11 +215,7 @@ fn complete_inventory_disconnects_conflicting_block() {
 fn persist_failed_releases_cached_height_for_retry() {
     let mut manager = TaskManager::new();
     let (mailbox, _rx) = mpsc::channel(8);
-    let actor = ActorRef::new(
-        ActorPath::root("test", "peer-persist-retry"),
-        mailbox,
-        Weak::new(),
-    );
+    let actor = PeerRef::new(crate::p2p::allocate_peer_id(), mailbox, mpsc::channel(8).0);
     let path = insert_session(&mut manager, &actor);
     let block = block_with_index_and_nonce(9, 1);
     let session = &mut manager.sessions.get_mut(&path).expect("session").session;
@@ -268,11 +235,7 @@ fn persist_failed_releases_cached_height_for_retry() {
 fn stalled_frontier_is_released_and_directly_requested_after_persistence_timeout() {
     let mut manager = TaskManager::new();
     let (mailbox, mut rx) = mpsc::channel(8);
-    let actor = ActorRef::new(
-        ActorPath::root("test", "peer-stalled-frontier"),
-        mailbox,
-        Weak::new(),
-    );
+    let actor = PeerRef::new(crate::p2p::allocate_peer_id(), mailbox, mpsc::channel(8).0);
     let path = insert_session(&mut manager, &actor);
     manager.last_seen_persisted_index = 8;
     manager.last_persisted_at = std::time::Instant::now()
@@ -300,11 +263,7 @@ fn stalled_frontier_is_released_and_directly_requested_after_persistence_timeout
 fn stalled_frontier_skips_peer_behind_frontier() {
     let mut manager = TaskManager::new();
     let (mailbox, mut rx) = mpsc::channel(8);
-    let actor = ActorRef::new(
-        ActorPath::root("test", "peer-behind-frontier"),
-        mailbox,
-        Weak::new(),
-    );
+    let actor = PeerRef::new(crate::p2p::allocate_peer_id(), mailbox, mpsc::channel(8).0);
     let path = insert_session(&mut manager, &actor);
     manager.last_seen_persisted_index = 8;
     manager.last_persisted_at = std::time::Instant::now()
@@ -334,11 +293,7 @@ fn saturated_frontier_retry_does_not_evict_other_peer_caches() {
     let mut sessions = Vec::new();
     for number in 0..4 {
         let (mailbox, _rx) = mpsc::channel(8);
-        let actor = ActorRef::new(
-            ActorPath::root("test", format!("peer-frontier-cache-{number}")),
-            mailbox,
-            Weak::new(),
-        );
+        let actor = PeerRef::new(crate::p2p::allocate_peer_id(), mailbox, mpsc::channel(8).0);
         let path = insert_session(&mut manager, &actor);
         let session = &mut manager.sessions.get_mut(&path).expect("session").session;
         session.store_received_block(9, block_hash(&block_with_index_and_nonce(9, number)));
@@ -360,11 +315,7 @@ fn requested_and_received_heights_share_the_peer_pipeline() {
     let mut manager = TaskManager::new();
     manager.system = Some(TestContext::shared());
     let (mailbox, _rx) = mpsc::channel(16);
-    let actor = ActorRef::new(
-        ActorPath::root("test", "peer-pipeline-capacity"),
-        mailbox,
-        Weak::new(),
-    );
+    let actor = PeerRef::new(crate::p2p::allocate_peer_id(), mailbox, mpsc::channel(8).0);
     let path = insert_session(&mut manager, &actor);
     manager
         .sessions
@@ -373,7 +324,7 @@ fn requested_and_received_heights_share_the_peer_pipeline() {
         .session
         .last_block_index = 100_000;
 
-    fill_pipeline(&mut manager, &path);
+    fill_pipeline(&mut manager, path);
 
     let session = &manager.sessions.get(&path).expect("session").session;
     assert_eq!(
@@ -418,11 +369,7 @@ fn peer_keeps_at_most_two_block_requests_waiting() {
     let mut manager = TaskManager::new();
     manager.system = Some(TestContext::shared());
     let (mailbox, _rx) = mpsc::channel(16);
-    let actor = ActorRef::new(
-        ActorPath::root("test", "peer-two-queued-requests"),
-        mailbox,
-        Weak::new(),
-    );
+    let actor = PeerRef::new(crate::p2p::allocate_peer_id(), mailbox, mpsc::channel(8).0);
     let path = insert_session(&mut manager, &actor);
     manager
         .sessions
@@ -431,9 +378,9 @@ fn peer_keeps_at_most_two_block_requests_waiting() {
         .session
         .last_block_index = 100_000;
 
-    assert!(request_round(&mut manager, &path));
+    assert!(request_round(&mut manager, path));
     assert!(
-        request_round(&mut manager, &path),
+        request_round(&mut manager, path),
         "the next request waits at the peer, ready when the answer before it ends"
     );
     assert_eq!(
@@ -441,7 +388,7 @@ fn peer_keeps_at_most_two_block_requests_waiting() {
         2 * BLOCK_INDEX_REQUEST_BATCH
     );
     assert!(
-        !request_round(&mut manager, &path),
+        !request_round(&mut manager, path),
         "a longer queue only delays each answer behind the ones before it"
     );
 
@@ -459,11 +406,7 @@ fn streaming_peer_keeps_the_requests_waiting_behind_its_answer() {
     let mut manager = TaskManager::new();
     manager.system = Some(TestContext::shared());
     let (mailbox, _rx) = mpsc::channel(16);
-    let actor = ActorRef::new(
-        ActorPath::root("test", "peer-streaming-its-answer"),
-        mailbox,
-        Weak::new(),
-    );
+    let actor = PeerRef::new(crate::p2p::allocate_peer_id(), mailbox, mpsc::channel(8).0);
     let path = insert_session(&mut manager, &actor);
     manager
         .sessions
@@ -471,8 +414,8 @@ fn streaming_peer_keeps_the_requests_waiting_behind_its_answer() {
         .expect("session")
         .session
         .last_block_index = 100_000;
-    assert!(request_round(&mut manager, &path));
-    assert!(request_round(&mut manager, &path));
+    assert!(request_round(&mut manager, path));
+    assert!(request_round(&mut manager, path));
 
     // The first block of the first request frees a place, which the round
     // fills at once, then more of the stream arrives. Two requests now wait
@@ -482,7 +425,7 @@ fn streaming_peer_keeps_the_requests_waiting_behind_its_answer() {
         manager.complete_inventory(&actor, block_hash(&block), Some(block), Some(index));
     }
     manager.answer_timeout = Duration::from_secs(5);
-    manager.with_session_mut(&path, |entry, _| {
+    manager.with_session_mut(path, |entry, _| {
         entry
             .session
             .age_unanswered_requests(Duration::from_secs(10));
@@ -508,21 +451,21 @@ fn stalled_frontier_copy_goes_to_a_busy_peer_never_to_a_paused_one() {
     let (_slow_path, busy_path, _receivers) =
         stalled_run_sources(&mut manager, 9..41, FRONTIER_REDUNDANT_DELAY, 100);
     let (paused_mailbox, _paused_rx) = mpsc::channel(32);
-    let paused = ActorRef::new(
-        ActorPath::root("test", "peer-fell-silent"),
+    let paused = PeerRef::new(
+        crate::p2p::allocate_peer_id(),
         paused_mailbox,
-        Weak::new(),
+        mpsc::channel(8).0,
     );
     let paused_path = insert_session(&mut manager, &paused);
-    manager.with_session_mut(&paused_path, |entry, _| {
+    manager.with_session_mut(paused_path, |entry, _| {
         entry.session.last_block_index = 500;
     });
-    assert!(request_round(&mut manager, &busy_path));
-    assert!(request_round(&mut manager, &paused_path));
+    assert!(request_round(&mut manager, busy_path));
+    assert!(request_round(&mut manager, paused_path));
     manager.answer_timeout = Duration::from_millis(1);
     std::thread::sleep(Duration::from_millis(5));
     // The busy peer is still streaming the answer its request waits behind.
-    manager.with_session_mut(&busy_path, |entry, _| {
+    manager.with_session_mut(busy_path, |entry, _| {
         entry.session.note_block_arrived(43);
         entry
             .session
@@ -545,7 +488,7 @@ fn stalled_frontier_copy_goes_to_a_busy_peer_never_to_a_paused_one() {
     assert!(paused.index_tasks.is_empty());
     assert!(paused.is_unresponsive());
     assert!(
-        !request_round(&mut manager, &paused_path),
+        !request_round(&mut manager, paused_path),
         "the heights it dropped go to the peers that answer, not back to it"
     );
 }
@@ -556,11 +499,7 @@ fn unanswered_block_request_releases_its_heights_after_the_answer_timeout() {
     manager.system = Some(TestContext::shared());
     manager.answer_timeout = Duration::ZERO;
     let (mailbox, _rx) = mpsc::channel(16);
-    let actor = ActorRef::new(
-        ActorPath::root("test", "peer-never-answers"),
-        mailbox,
-        Weak::new(),
-    );
+    let actor = PeerRef::new(crate::p2p::allocate_peer_id(), mailbox, mpsc::channel(8).0);
     let path = insert_session(&mut manager, &actor);
     manager
         .sessions
@@ -568,7 +507,7 @@ fn unanswered_block_request_releases_its_heights_after_the_answer_timeout() {
         .expect("session")
         .session
         .last_block_index = 100_000;
-    assert!(request_round(&mut manager, &path));
+    assert!(request_round(&mut manager, path));
     assert!(manager.global_index_tasks.is_tracked(&1));
 
     manager.prune_timeouts();
@@ -587,17 +526,17 @@ fn unanswered_block_request_releases_its_heights_after_the_answer_timeout() {
         "a peer that fell silent sits out a pause"
     );
     assert!(
-        !request_round(&mut manager, &path),
+        !request_round(&mut manager, path),
         "the lowest free heights go to the peers that answer"
     );
 
-    manager.with_session_mut(&path, |entry, _| {
+    manager.with_session_mut(path, |entry, _| {
         entry
             .session
             .store_received_block(1, block_hash(&block_with_index_and_nonce(1, 1)));
     });
     assert!(
-        request_round(&mut manager, &path),
+        request_round(&mut manager, path),
         "any block the peer delivers ends the pause"
     );
     assert!(manager.global_index_tasks.is_tracked(&1));
@@ -608,17 +547,13 @@ fn peer_going_silent_after_first_block_times_out_and_releases_queued_requests() 
     let mut manager = TaskManager::new();
     manager.system = Some(TestContext::shared());
     let (mailbox, _rx) = mpsc::channel(16);
-    let actor = ActorRef::new(
-        ActorPath::root("test", "peer-silent-after-first-block"),
-        mailbox,
-        Weak::new(),
-    );
+    let actor = PeerRef::new(crate::p2p::allocate_peer_id(), mailbox, mpsc::channel(8).0);
     let path = insert_session(&mut manager, &actor);
-    manager.with_session_mut(&path, |entry, _| {
+    manager.with_session_mut(path, |entry, _| {
         entry.session.last_block_index = 100_000;
     });
-    assert!(request_round(&mut manager, &path));
-    assert!(request_round(&mut manager, &path));
+    assert!(request_round(&mut manager, path));
+    assert!(request_round(&mut manager, path));
 
     // Deliver the first request's blocks so `last_block_received` is newer
     // than the queued second request's `sent_at`, then simulate the peer going silent.
@@ -627,7 +562,7 @@ fn peer_going_silent_after_first_block_times_out_and_releases_queued_requests() 
         manager.complete_inventory(&actor, block_hash(&block), Some(block), Some(index));
     }
     manager.answer_timeout = Duration::from_secs(5);
-    manager.with_session_mut(&path, |entry, _| {
+    manager.with_session_mut(path, |entry, _| {
         entry
             .session
             .age_unanswered_requests(Duration::from_secs(10));
@@ -648,16 +583,12 @@ fn persist_and_index_timeout_prune_obsolete_unanswered_requests() {
     let mut manager = TaskManager::new();
     manager.system = Some(TestContext::shared());
     let (mailbox, _rx) = mpsc::channel(16);
-    let actor = ActorRef::new(
-        ActorPath::root("test", "peer-prune-unanswered"),
-        mailbox,
-        Weak::new(),
-    );
+    let actor = PeerRef::new(crate::p2p::allocate_peer_id(), mailbox, mpsc::channel(8).0);
     let path = insert_session(&mut manager, &actor);
-    manager.with_session_mut(&path, |entry, _| {
+    manager.with_session_mut(path, |entry, _| {
         entry.session.last_block_index = 100_000;
     });
-    assert!(request_round(&mut manager, &path));
+    assert!(request_round(&mut manager, path));
     assert!(
         manager
             .sessions
@@ -670,7 +601,7 @@ fn persist_and_index_timeout_prune_obsolete_unanswered_requests() {
     // Non-sequential jump persist across the whole queued batch clears its
     // `unanswered_requests` entry (cap `last_block_index` first so `on_persist_completed`
     // doesn't immediately enqueue a follow-up request for height 51+).
-    manager.with_session_mut(&path, |entry, _| {
+    manager.with_session_mut(path, |entry, _| {
         entry.session.last_block_index = BLOCK_INDEX_REQUEST_BATCH;
     });
     let jump_block = block_with_index_and_nonce(BLOCK_INDEX_REQUEST_BATCH, 99);
@@ -685,7 +616,7 @@ fn persist_and_index_timeout_prune_obsolete_unanswered_requests() {
     );
 
     // An index-task timeout on another queued request also clears `unanswered_requests`.
-    manager.with_session_mut(&path, |entry, _| {
+    manager.with_session_mut(path, |entry, _| {
         entry.session.note_index_request(201, 2);
         entry
             .session
@@ -708,11 +639,7 @@ fn persist_runs_a_request_round_for_the_peers_that_waited_for_the_height_only() 
     let mut manager = TaskManager::new();
     manager.system = Some(TestContext::shared());
     let (mailbox, _rx) = mpsc::channel(32);
-    let actor = ActorRef::new(
-        ActorPath::root("test", "peer-waits-for-persisted-height"),
-        mailbox,
-        Weak::new(),
-    );
+    let actor = PeerRef::new(crate::p2p::allocate_peer_id(), mailbox, mpsc::channel(8).0);
     let path = insert_session(&mut manager, &actor);
     manager
         .sessions
@@ -723,10 +650,10 @@ fn persist_runs_a_request_round_for_the_peers_that_waited_for_the_height_only() 
     // A second peer with an empty pipeline. Heights beyond the first peer's
     // pipeline are free, so any request round would hand it a batch.
     let (other_mailbox, mut other_rx) = mpsc::channel(32);
-    let other = ActorRef::new(
-        ActorPath::root("test", "peer-not-waiting"),
+    let other = PeerRef::new(
+        crate::p2p::allocate_peer_id(),
         other_mailbox,
-        Weak::new(),
+        mpsc::channel(8).0,
     );
     let other_path = insert_session(&mut manager, &other);
     manager
@@ -738,7 +665,7 @@ fn persist_runs_a_request_round_for_the_peers_that_waited_for_the_height_only() 
 
     // Steady state of a striped window: the second peer owns the runs between
     // the first peer's ones, so no height near the frontier is free.
-    fill_pipelines(&mut manager, &[path.as_str(), other_path.as_str()]);
+    fill_pipelines(&mut manager, &[path, other_path]);
     while other_rx.try_recv().is_ok() {}
     let other_tasks = manager
         .sessions

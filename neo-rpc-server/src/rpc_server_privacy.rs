@@ -131,11 +131,11 @@ impl RpcServerPrivacy {
             .open_encrypted(&tx_hash, &ciphertext)
             .map_err(|err| invalid_params(format!("Encrypted transaction rejected: {err}")))?;
 
-        let relay_result = rpc_relay::with_relay_responder(server, move |sender| {
+        let relay_result = rpc_relay::with_relay_responder(server, move |reply| {
             server
                 .system()
                 .tx_router_actor()
-                .try_enqueue_preverify_from((*transaction).clone(), true, Some(sender))
+                .try_enqueue_preverify_from((*transaction).clone(), true, Some(reply))
                 .map_err(|err| internal_error(err.to_string()))
         })?;
         let mut result = rpc_relay::map_relay_result(relay_result)?;

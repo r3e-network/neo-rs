@@ -1,20 +1,22 @@
 #![allow(dead_code, unused_imports)]
 use super::*;
+use crate::client::models::RpcPeers;
 use crate::rpc_error::RpcError;
 use crate::rpc_server_settings::RpcServerConfig;
-use neo_codec::SerializableExtensions as SerializableExt;
 use neo_cryptography::Base64;
-use neo_ledger::TransactionVerificationContext;
-use neo_ledger::verify_transaction;
-use neo_native_contracts::native::GasToken;
-use neo_native_contracts::native::LedgerContract;
-use neo_native_contracts::native::NativeContract;
-use neo_native_contracts::native::Notary;
-use neo_native_contracts::native::PolicyContract;
-use neo_native_contracts::native::helpers::NativeHelpers;
-use neo_native_contracts::native::{Role, RoleManagement};
+use neo_execution::contract::Contract;
+use neo_execution::ledger::TransactionVerificationContext;
+use neo_execution::ledger::verify_transaction;
+use neo_execution::native::GasToken;
+use neo_execution::native::LedgerContract;
+use neo_execution::native::NativeContract;
+use neo_execution::native::Notary;
+use neo_execution::native::PolicyContract;
+use neo_execution::native::helpers::NativeHelpers;
+use neo_execution::native::{Role, RoleManagement};
 use neo_primitives::CallFlags;
 use neo_primitives::VerifyResult;
+use neo_primitives::codec::SerializableExtensions as SerializableExt;
 use neo_primitives::{UInt256, WitnessScope};
 use neo_protocol::ProtocolSettings;
 use neo_protocol::get_sign_data_vec;
@@ -27,8 +29,6 @@ use neo_protocol::payloads::oracle_response_code::OracleResponseCode;
 use neo_protocol::payloads::transaction::Transaction;
 use neo_protocol::payloads::{Block, Header};
 use neo_protocol::witness::{Witness, WitnessData};
-use neo_rpc_client::models::RpcPeers;
-use neo_smart_contract::contract::Contract;
 use neo_storage::persistence::StoreCache;
 use neo_storage::{StorageItem, StorageKey};
 use neo_vm::OpCode;
@@ -92,7 +92,7 @@ fn build_signed_block(
         .expect("prev trimmed query")
         .expect("prev trimmed block");
     let prev_index = prev_trimmed.header.index();
-    let prev_timestamp = prev_trimmed.header.timestamp;
+    let prev_timestamp = prev_trimmed.header.timestamp();
 
     let validators = settings.standby_validators();
     let next_consensus = NativeHelpers::get_bft_address(&validators);

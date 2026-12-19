@@ -66,35 +66,38 @@ use std::time::Duration;
 // Use extracted modules
 use super::actors::TransactionRouterHandle;
 use super::context::{NeoSystemContext, RECENT_REJECTS_CAPACITY};
+use super::event_bus::SystemEventBus;
 use super::helpers::{hydration_error, initialise_plugins, to_core_error};
 use super::mempool::attach_mempool_callbacks;
 use super::registry::ServiceRegistry;
 use super::relay::{RELAY_CACHE_CAPACITY, RelayExtensibleCache};
 use super::system::STATE_STORE_SERVICE;
 
-use neo_actors::{ActorRef, ActorSystem, EventStreamHandle};
-
-use crate::blockchain::{Blockchain, BlockchainCommand, BlockchainHandle, BlockchainSystemCommand};
+use crate::blockchain::{Blockchain, BlockchainCommand, BlockchainHandle};
 use crate::events::{PluginEvent, broadcast_plugin_event};
 use crate::mempool::MemoryPool;
-use crate::network::p2p::{LocalNode, LocalNodeHandle, TaskManager, TaskManagerHandle, timeouts};
+use crate::network::p2p::{
+    LocalNode, LocalNodeActor, LocalNodeHandle, TaskManager, TaskManagerHandle, timeouts,
+};
 use crate::services::StateStoreService as StateStore;
 use crate::services::{MempoolService, PeerManagerService, StateStoreService, SystemContext};
-use neo_codec::HashSetCache;
-use neo_ledger::{HeaderCache, LedgerContext};
-use neo_native_contracts::PolicyContract;
-use neo_native_contracts::ledger_contract::LedgerContract;
+use neo_execution::PolicyContract;
+use neo_execution::error::{CoreError, CoreResult};
+use neo_execution::ledger::{HeaderCache, LedgerContext};
+use neo_execution::ledger_contract::LedgerContract;
 use neo_primitives::UInt256;
+use neo_primitives::codec::HashSetCache;
 use neo_primitives::{ExtensionsUtility, LogLevel};
 use neo_protocol::hardfork::Hardfork;
 pub(super) use neo_protocol::protocol_settings::ProtocolSettings;
-use neo_smart_contract::error::{CoreError, CoreResult};
 use neo_storage::persistence::data_cache::{DataCacheConfig, PrefetchConfig};
 use neo_storage::persistence::{
     StoreCache, StoreFactory, store::Store, store_provider::StoreProvider,
 };
 #[cfg(test)]
 use std::sync::LazyLock;
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 
 // initialise_plugins and to_core_error have been extracted to super::helpers module
 #[cfg(test)]
@@ -131,7 +134,9 @@ static TEST_SYSTEM_MUTEX: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()))
 /// are needed, clone the data or drop the lock before awaiting.
 pub struct NeoSystem {
     settings: ProtocolSettings,
-    actor_system: ActorSystem,
+    event_bus: SystemEventBus,
+    shutdown_token: CancellationToken,
+    core_tasks: Mutex<Vec<JoinHandle<()>>>,
     blockchain: BlockchainHandle,
     pub(crate) local_node: LocalNodeHandle,
     task_manager: TaskManagerHandle,
@@ -139,21 +144,19 @@ pub struct NeoSystem {
     store_provider: Arc<dyn StoreProvider>,
     store: Arc<dyn Store>,
     ledger: Arc<LedgerContext>,
-    genesis_block: Arc<neo_protocol::execution::Block>,
-    pub(crate) native_services: neo_smart_contract::application_engine::EngineNativeServices,
+    genesis_block: Arc<neo_protocol::payloads::Block>,
+    pub(crate) native_services: neo_execution::application_engine::EngineNativeServices,
     state_commit_handlers: Option<Arc<crate::state_service::StateServiceCommitHandlers>>,
     context: Arc<NeoSystemContext>,
     execution_mode: AtomicU8,
-    /// Opt-in speculative parallel transaction execution for block persistence.
-    ///
-    /// Disabled by default: the canonical serial transaction loop stays the
-    /// behaviour every existing deployment observes.
-    parallel_execution: AtomicBool,
+    /// Authoritative switch enabling DAG-partitioned Block-STM (`MvMemory`)
+    /// execution. Disabled by default.
+    block_stm_execution: AtomicBool,
     pub(crate) execution_stats: Arc<super::ExecutionStats>,
     pub(crate) native_method_cache:
-        Arc<Mutex<neo_smart_contract::application_engine::NativeContractsCache>>,
+        Arc<Mutex<neo_execution::application_engine::NativeContractsCache>>,
     pub(crate) native_engine_pool:
-        Arc<Mutex<Vec<neo_smart_contract::application_engine::ApplicationEngine>>>,
+        Arc<Mutex<Vec<neo_execution::application_engine::ApplicationEngine>>>,
     pub(crate) empty_fast_cache: Mutex<Option<super::persistence::SingleEmptyFastCache>>,
     pub(crate) simple_tx_fast_cache: Mutex<Option<super::persistence::SingleSimpleTxFastCache>>,
     pub(crate) self_ref: Mutex<Weak<NeoSystem>>,
@@ -167,7 +170,10 @@ impl std::fmt::Debug for NeoSystem {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("NeoSystem")
             .field("execution_mode", &self.execution_mode())
-            .field("parallel_execution", &self.is_parallel_execution_enabled())
+            .field(
+                "block_stm_execution",
+                &self.is_block_stm_execution_enabled(),
+            )
             .field(
                 "persistence_poisoned",
                 &self
@@ -185,7 +191,7 @@ impl std::fmt::Debug for NeoSystem {
 impl NeoSystem {
     pub(crate) fn native_method_cache_handle(
         &self,
-    ) -> Arc<Mutex<neo_smart_contract::application_engine::NativeContractsCache>> {
+    ) -> Arc<Mutex<neo_execution::application_engine::NativeContractsCache>> {
         Arc::clone(&self.native_method_cache)
     }
 
@@ -200,19 +206,32 @@ impl NeoSystem {
         self.execution_mode.store(mode.code(), Ordering::Relaxed);
     }
 
-    /// Returns whether speculative parallel transaction execution is enabled.
+    /// Returns whether DAG-partitioned Block-STM (`MvMemory`) execution is enabled.
+    ///
+    /// Legacy alias for [`Self::is_block_stm_execution_enabled`].
     pub fn is_parallel_execution_enabled(&self) -> bool {
-        self.parallel_execution.load(Ordering::Relaxed)
+        self.is_block_stm_execution_enabled()
     }
 
-    /// Enables or disables speculative parallel transaction execution.
+    /// Enables or disables DAG-partitioned Block-STM (`MvMemory`) execution.
     ///
-    /// The scheduler only reorders *execution*; commit order, receipts,
-    /// notifications and faults stay bit-identical to the serial loop, so this
-    /// switch cannot change a consensus result. It is off by default and
-    /// explicit per-call execution-mode APIs are unaffected.
+    /// Legacy alias for [`Self::set_block_stm_execution`]. Both access the same
+    /// authoritative switch so disabling either cannot leave split-brain state.
     pub fn set_parallel_execution(&self, enabled: bool) {
-        self.parallel_execution.store(enabled, Ordering::Relaxed);
+        self.set_block_stm_execution(enabled);
+    }
+
+    /// Returns whether DAG-partitioned Block-STM (`MvMemory`) execution is enabled.
+    pub fn is_block_stm_execution_enabled(&self) -> bool {
+        self.block_stm_execution.load(Ordering::Relaxed)
+    }
+
+    /// Enables or disables the DAG-partitioned Block-STM (`MvMemory`) scheduler.
+    ///
+    /// Commit order, receipts, notifications, and storage state stay bit-identical
+    /// to canonical serial execution.
+    pub fn set_block_stm_execution(&self, enabled: bool) {
+        self.block_stm_execution.store(enabled, Ordering::Relaxed);
     }
 
     /// Enables observation-only persistence profiling.
@@ -250,6 +269,66 @@ impl NeoSystem {
     /// Returns the current best block index tracked by the system.
     pub fn current_block_index(&self) -> u32 {
         self.context.current_block_index()
+    }
+
+    /// Returns the latest committed state root and pruned-mode undo ring when
+    /// the canonical state service is enabled on this system.
+    pub fn state_undo_context(
+        &self,
+    ) -> Option<(
+        Option<UInt256>,
+        &Arc<crate::state_service::undo_ring::StateUndoRing>,
+    )> {
+        self.state_commit_handlers
+            .as_ref()
+            .map(|handlers| (handlers.current_root_hash(), handlers.undo_ring()))
+    }
+
+    /// Returns `(tip_root_and_height, undo_ring, flat_history)` when the canonical
+    /// state service is enabled, keeping `tip_root` and `tip_height` paired cleanly.
+    pub fn state_history_context(
+        &self,
+    ) -> Option<(
+        Option<(UInt256, u32)>,
+        &Arc<crate::state_service::undo_ring::StateUndoRing>,
+        Option<Arc<crate::state_service::FlatHistoryStore>>,
+    )> {
+        self.state_commit_handlers
+            .as_ref()
+            .map(|handlers| handlers.history_context())
+    }
+
+    /// Enables the opt-in non-blocking Stage-B MPT pipeline (`--state-root-async`).
+    ///
+    /// Keeping this disabled preserves the default synchronous commit path
+    /// (`--state-root-sync` Kill-Switch).
+    pub fn enable_async_state_root_pipeline(
+        &self,
+        config: crate::state_service::AsyncStateRootConfig,
+    ) -> CoreResult<()> {
+        let handlers = self.state_commit_handlers().ok_or_else(|| {
+            CoreError::invalid_operation("state service commit handlers are not enabled")
+        })?;
+        let state_store = self.state_store()?;
+        handlers
+            .enable_async_pipeline(self.store(), state_store, config)
+            .map_err(|e| CoreError::invalid_operation(&e.message))
+    }
+
+    /// Waits until the async Stage-B MPT pipeline has durably committed `height`.
+    ///
+    /// Returns `Ok(None)` when running in default synchronous mode.
+    pub fn wait_until_state_root_height(
+        &self,
+        height: u32,
+        timeout: std::time::Duration,
+    ) -> CoreResult<Option<UInt256>> {
+        let Some(handlers) = self.state_commit_handlers() else {
+            return Ok(None);
+        };
+        handlers
+            .wait_until_height(height, timeout)
+            .map_err(|e| CoreError::invalid_operation(&e.message))
     }
 
     /// Returns whether a failed persistence call permanently poisoned this instance.
@@ -436,17 +515,18 @@ impl NeoSystem {
     ) -> CoreResult<Arc<Self>> {
         #[cfg(test)]
         let _test_guard = TEST_SYSTEM_MUTEX.lock();
-        let actor_system = ActorSystem::new("neo").map_err(to_core_error)?;
+        let event_bus = SystemEventBus::new();
+        let shutdown_token = CancellationToken::new();
         let settings_arc = Arc::new(settings.clone());
-        let genesis_payload = neo_ledger::create_genesis_block(&settings);
-        let genesis_block = Arc::new(neo_protocol::execution::conversions::convert_payload_block(
-            &genesis_payload,
-        ));
+        let genesis_block = Arc::new(neo_execution::ledger::create_genesis_block(&settings));
 
         let service_registry = Arc::new(ServiceRegistry::new());
         let wallet_changed_handlers = Arc::new(RwLock::new(Vec::new()));
 
         let state_service_enabled = state_service_settings.is_some();
+        let state_service_full_state = state_service_settings
+            .as_ref()
+            .is_none_or(|settings| settings.full_state);
 
         let store_provider = match storage_provider {
             Some(provider) => provider,
@@ -470,11 +550,15 @@ impl NeoSystem {
         let header_cache = Arc::new(HeaderCache::new());
         match hydration {
             LedgerHydration::Complete => {
-                neo_ledger::hydrate_ledger(&store_cache_for_hydration, &ledger, &header_cache)
-                    .map_err(hydration_error)?;
+                neo_execution::ledger::hydrate_ledger(
+                    &store_cache_for_hydration,
+                    &ledger,
+                    &header_cache,
+                )
+                .map_err(hydration_error)?;
             }
             LedgerHydration::CheckpointTip => {
-                neo_ledger::hydrate_ledger_tip_for_checkpoint_replay(
+                neo_execution::ledger::hydrate_ledger_tip_for_checkpoint_replay(
                     &store_cache_for_hydration,
                     &ledger,
                     &header_cache,
@@ -482,7 +566,7 @@ impl NeoSystem {
                 .map_err(hydration_error)?;
             }
         }
-        let native_services = neo_native_contracts::native::composition::default_native_services();
+        let native_services = neo_execution::native::composition::default_native_services();
         super::storage::hydrate_native_contracts(
             &store_cache_for_hydration,
             &native_services,
@@ -516,9 +600,9 @@ impl NeoSystem {
                 )
                 .map_err(|error| CoreError::invalid_operation(&error.message))?,
             );
-            let event_stream = actor_system.event_stream();
+            let validated_bus = event_bus.clone();
             state_store.set_validated_root_sink(Arc::new(move |event| {
-                event_stream.publish(event);
+                validated_bus.publish_validated_root_persisted(event);
             }));
             Some(state_store as Arc<dyn StateStoreService>)
         } else {
@@ -543,14 +627,15 @@ impl NeoSystem {
             )?;
         }
 
-        let (blockchain, local_node, task_manager, tx_router) = spawn_core_actors(
-            &actor_system,
-            ledger.clone(),
-            local_node_state.clone(),
-            settings_arc.clone(),
-        )?;
+        let (blockchain, blockchain_ctx, local_node, task_manager, tx_router, core_tasks) =
+            spawn_core_tasks(
+                &shutdown_token,
+                ledger.clone(),
+                local_node_state.clone(),
+                settings_arc.clone(),
+            );
         let context = Arc::new(NeoSystemContext {
-            actor_system: actor_system.handle(),
+            event_bus: event_bus.clone(),
             blockchain: blockchain.clone(),
             local_node: local_node.clone(),
             task_manager: task_manager.clone(),
@@ -581,9 +666,10 @@ impl NeoSystem {
 
         let state_commit_handlers = if state_service_enabled && state_store.is_some() {
             let handlers = Arc::new(
-                crate::state_service::commit_handlers::StateServiceCommitHandlers::new(
+                crate::state_service::commit_handlers::StateServiceCommitHandlers::new_with_full_state(
                     store_cache_for_hydration.clone(),
                     true,
+                    state_service_full_state,
                 )
                 .map_err(|e| CoreError::invalid_operation(&e.message))?,
             );
@@ -606,6 +692,7 @@ impl NeoSystem {
 
         attach_system_to_actors(
             &blockchain,
+            &blockchain_ctx,
             &local_node_state,
             &task_manager,
             context.clone(),
@@ -613,7 +700,9 @@ impl NeoSystem {
 
         let system = Arc::new(Self {
             settings,
-            actor_system,
+            event_bus,
+            shutdown_token,
+            core_tasks: Mutex::new(core_tasks),
             blockchain,
             local_node,
             task_manager,
@@ -626,7 +715,7 @@ impl NeoSystem {
             state_commit_handlers,
             context,
             execution_mode: AtomicU8::new(0),
-            parallel_execution: AtomicBool::new(false),
+            block_stm_execution: AtomicBool::new(false),
             execution_stats: Arc::new(super::ExecutionStats::default()),
             native_method_cache: Arc::new(Mutex::new(Default::default())),
             native_engine_pool: Arc::new(Mutex::new(Vec::with_capacity(32))),
@@ -698,7 +787,7 @@ impl NeoSystem {
 mod services;
 use services::{
     attach_system_to_actors, configure_logging_hook, register_builtin_services,
-    register_builtin_services_without_state, spawn_core_actors,
+    register_builtin_services_without_state, spawn_core_tasks,
 };
 
 #[cfg(test)]

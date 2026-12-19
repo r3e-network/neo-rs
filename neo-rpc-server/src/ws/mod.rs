@@ -11,7 +11,9 @@ mod events;
 mod handler;
 mod subscription;
 
-pub use bridge::{SharedWsEventBridge, WsEventBridge};
+pub use bridge::{
+    DEFAULT_WS_REPLAY_BUFFER_LEN, SharedWsEventBridge, WsEventBridge, stack_item_to_ws_json,
+};
 pub use events::{WsEvent, WsEventType, WsNotification};
-pub use handler::ws_handler;
+pub use handler::{ws_handler, ws_handler_with_replay};
 pub use subscription::{SubscriptionId, SubscriptionManager};

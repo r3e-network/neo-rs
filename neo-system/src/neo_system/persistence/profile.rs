@@ -617,7 +617,7 @@ impl StoreCommitProfiler for ExecutionStats {
     }
 }
 
-impl neo_smart_contract::application_engine::ApplicationEngineProfiler for ExecutionStats {
+impl neo_execution::application_engine::ApplicationEngineProfiler for ExecutionStats {
     fn record_syscall(&self, hash: u32, elapsed: Duration) {
         if !self.profiling_enabled.load(Ordering::Relaxed) {
             return;

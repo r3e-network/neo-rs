@@ -1,4 +1,4 @@
-use super::super::helpers::{current_timestamp, invocation_script_from_signature};
+use super::super::helpers::invocation_script_from_signature;
 use super::super::{BlockData, ConsensusEvent, ConsensusService};
 use crate::context::ConsensusState;
 use crate::messages::ConsensusPayload;
@@ -86,7 +86,7 @@ impl ConsensusService {
             self.context
                 .pending_commit_validators
                 .insert(payload.validator_index);
-            self.context.extend_timer_by_factor(current_timestamp(), 4);
+            self.context.extend_timer_by_factor(self.now_ms(), 4);
             debug!(
                 validator = payload.validator_index,
                 "Commit buffered until the proposal block hash is available"
@@ -109,7 +109,7 @@ impl ConsensusService {
         // Add the commit (signature is in the payload data) and extend the timer
         // only after block-hash signature verification and commit insertion succeed.
         self.record_commit(payload, commit_signature)?;
-        self.context.extend_timer_by_factor(current_timestamp(), 4);
+        self.context.extend_timer_by_factor(self.now_ms(), 4);
 
         self.check_commits()?;
 
@@ -207,7 +207,7 @@ impl ConsensusService {
                     self.context
                         .commit_invocations
                         .insert(validator_index, invocation);
-                    self.context.extend_timer_by_factor(current_timestamp(), 4);
+                    self.context.extend_timer_by_factor(self.now_ms(), 4);
                 }
                 Err(ConsensusError::AlreadyReceived(_)) => {}
                 Err(error) => {

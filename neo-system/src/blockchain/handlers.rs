@@ -33,7 +33,7 @@ impl Blockchain {
         context.header_cache().count() > 0 || self.ledger.has_future_headers()
     }
 
-    pub(super) async fn handle_idle(&self, ctx: &ActorContext) {
+    pub(super) async fn handle_idle(&self, self_tx: &mpsc::Sender<BlockchainCommand>) {
         if let Some(system_context) = &self.system_context {
             let store_cache = system_context.store_cache();
             let settings = system_context.settings();
@@ -49,7 +49,7 @@ impl Blockchain {
                     header_backlog,
                 );
 
-            if more_pending && let Err(error) = ctx.self_ref().tell(BlockchainCommand::Idle) {
+            if more_pending && let Err(error) = self_tx.try_send(BlockchainCommand::Idle) {
                 tracing::debug!(
                     target: "neo",
                     %error,
@@ -58,8 +58,6 @@ impl Blockchain {
             }
         }
     }
-
-    pub(super) async fn handle_relay_result(&self, _result: neo_ledger::RelayResult<()>) {}
 
     pub(super) async fn initialize(&self) {
         let Some(context) = &self.system_context else {
