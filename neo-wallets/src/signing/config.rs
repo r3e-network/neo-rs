@@ -76,6 +76,8 @@ pub enum SignerProviderKind {
     Remote,
     /// Remotely attested hardware TEE signer requiring a production verifier.
     RemoteTee,
+    /// Distributed `t-of-n` mTLS DKLs23 P-256 MPC-TSS signer quorum.
+    RemoteTss,
 }
 
 /// One explicitly capability-scoped signer provider.
@@ -107,6 +109,57 @@ pub struct SignerProviderSection {
     pub remote: Option<RemoteSignerSection>,
     /// PKCS#11 HSM backend configuration for `hardware_tee` providers.
     pub pkcs11: Option<Pkcs11ProviderSection>,
+    /// Distributed `t-of-n` mTLS DKLs23 P-256 MPC-TSS configuration for `remote_tss`.
+    pub tss: Option<RemoteTssSection>,
+}
+
+/// One isolated remote mTLS TSS party endpoint.
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct TssPartyEndpointSection {
+    /// 1-based DKLs23 party share index.
+    pub party_index: u8,
+    /// Credential-free HTTPS base URL of the isolated signer server.
+    pub endpoint: String,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+/// Distributed `t-of-n` mTLS DKLs23 P-256 MPC-TSS provider configuration.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RemoteTssSection {
+    /// Minimum participating parties required to produce a signature (`t`).
+    pub threshold: u8,
+    /// Total shares issued in the group (`n`).
+    pub share_count: u8,
+    /// Isolated remote mTLS TSS party endpoints (at least `threshold` distinct entries).
+    pub party_endpoints: Vec<TssPartyEndpointSection>,
+    /// PEM trust anchor file; platform roots are deliberately disabled.
+    pub ca_certificate_path: String,
+    /// PEM client certificate chain.
+    pub client_certificate_path: String,
+    /// PEM client private key.
+    pub client_private_key_path: String,
+    /// Normalize produced P-256 signatures to low-S (defaults to `true` for Neo N3).
+    #[serde(default = "default_true")]
+    pub normalize_low_s: bool,
+}
+
+impl Default for RemoteTssSection {
+    fn default() -> Self {
+        Self {
+            threshold: 0,
+            share_count: 0,
+            party_endpoints: Vec::new(),
+            ca_certificate_path: String::new(),
+            client_certificate_path: String::new(),
+            client_private_key_path: String::new(),
+            normalize_low_s: true,
+        }
+    }
 }
 
 /// Dedicated remote signer transport configuration.

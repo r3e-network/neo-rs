@@ -35,7 +35,7 @@ mdbx = ["neo-storage/mdbx"]
 sqlite-wallet = ["neo-wallets/sqlite"]
 jit = ["neo-vm/jit", "neo-execution/jit"]
 exex-wasm = ["neo-system/exex-wasm"]
-tss = ["neo-wallets/tss"]
+tss = ["neo-wallets/signer-server", "neo-wallets/tss"]
 admin = ["neo-rpc-server/admin"]
 # NeoFS archive block sync (`--neofs-sync` / `[neofs_sync]`): the ported
 # neo-go helper's gRPC client (object SEARCH/GET + container GET). tonic

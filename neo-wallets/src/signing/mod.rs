@@ -43,8 +43,9 @@ pub use authorizer::{
     TransactionAuthorizationError, TransactionAuthorizer, TransactionChainQuery, TransactionSigner,
 };
 pub use config::{
-    Pkcs11ProviderSection, RemoteAttestationPolicySection, RemoteSignerSection, SignerKeySection,
-    SignerProviderKind, SignerProviderSection, SignerServiceSection,
+    Pkcs11ProviderSection, RemoteAttestationPolicySection, RemoteSignerSection, RemoteTssSection,
+    SignerKeySection, SignerProviderKind, SignerProviderSection, SignerServiceSection,
+    TssPartyEndpointSection,
 };
 pub use durable_store::DurableSigningStore;
 pub use error::{SIGN_ERROR_SCHEMA_VERSION, SignError, SignErrorCode, SignResult};
@@ -67,7 +68,8 @@ pub use remote::{
 };
 #[cfg(feature = "remote")]
 pub use remote_client::{
-    MtlsRemoteSignerTransport, RemoteSignerProvider, validate_remote_provider_config,
+    MtlsRemoteSignerTransport, RemoteSignerProvider, build_pinned_mtls_client,
+    validate_remote_provider_config,
 };
 pub use scripts::signature_invocation;
 pub use scripts::witness_from_signature;

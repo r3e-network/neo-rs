@@ -383,6 +383,7 @@ fn provider_config(key_public: &[u8]) -> SignerProviderSection {
             }),
         }),
         pkcs11: None,
+        tss: None,
     }
 }
 

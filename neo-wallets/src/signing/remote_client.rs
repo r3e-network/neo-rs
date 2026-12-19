@@ -136,7 +136,7 @@ mod session;
 mod transport;
 
 pub use provider::RemoteSignerProvider;
-pub use transport::MtlsRemoteSignerTransport;
+pub use transport::{MtlsRemoteSignerTransport, build_pinned_mtls_client};
 
 #[cfg(all(test, feature = "remote"))]
 mod tests;

@@ -603,6 +603,123 @@ pub(crate) fn validate_service_config(config: &SignerServiceSection) -> Result<(
     Ok(())
 }
 
+/// Validates and constructs a distributed `t-of-n` mTLS DKLs23 MPC-TSS provider.
+#[cfg(feature = "tss")]
+fn build_remote_tss_provider(
+    provider: &crate::config::SignerProviderSection,
+    network: u32,
+) -> Result<neo_wallets::signing::RemoteTssSigningProvider> {
+    if provider.security_level != Some(SecurityLevel::Software) {
+        bail!(
+            "remote_tss provider '{}' must declare security_level = \"software\" (distributed shares without per-party hardware attestation cannot claim hardware_tee)",
+            provider.id
+        );
+    }
+    if provider.keys.len() != 1 {
+        bail!(
+            "remote_tss provider '{}' must declare exactly one group public key entry, got {}",
+            provider.id,
+            provider.keys.len()
+        );
+    }
+    let tss = provider.tss.as_ref().with_context(|| {
+        format!(
+            "remote_tss provider '{}' requires a [signer_service.providers.tss] section",
+            provider.id
+        )
+    })?;
+    if tss.threshold == 0 || tss.threshold > tss.share_count {
+        bail!(
+            "remote_tss provider '{}' has invalid threshold {}/{}",
+            provider.id,
+            tss.threshold,
+            tss.share_count
+        );
+    }
+    if tss.party_endpoints.len() < usize::from(tss.threshold) {
+        bail!(
+            "remote_tss provider '{}' requires at least {} party endpoints, got {}",
+            provider.id,
+            tss.threshold,
+            tss.party_endpoints.len()
+        );
+    }
+    if tss.ca_certificate_path.trim().is_empty()
+        || tss.client_certificate_path.trim().is_empty()
+        || tss.client_private_key_path.trim().is_empty()
+    {
+        bail!(
+            "remote_tss provider '{}' requires pinned CA and client mTLS certificate/key paths",
+            provider.id
+        );
+    }
+    let mut seen_parties = BTreeSet::new();
+    let mut party_endpoints = Vec::with_capacity(tss.party_endpoints.len());
+    for entry in &tss.party_endpoints {
+        if entry.party_index == 0
+            || entry.party_index > tss.share_count
+            || !seen_parties.insert(entry.party_index)
+        {
+            bail!(
+                "remote_tss provider '{}' has invalid or duplicate party_index {}",
+                provider.id,
+                entry.party_index
+            );
+        }
+        let url = reqwest::Url::parse(&entry.endpoint).with_context(|| {
+            format!(
+                "remote_tss provider '{}' party {} has invalid endpoint URL",
+                provider.id, entry.party_index
+            )
+        })?;
+        if url.scheme() != "https"
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.host_str().is_none()
+        {
+            bail!(
+                "remote_tss provider '{}' party {} endpoint must be credential-free HTTPS",
+                provider.id,
+                entry.party_index
+            );
+        }
+        party_endpoints.push((entry.party_index, entry.endpoint.clone()));
+    }
+    let key = &provider.keys[0];
+    let (_, pub_vec) = parse_provider_key(provider, key)?;
+    let compressed_public_key: [u8; 33] = pub_vec.try_into().map_err(|_| {
+        anyhow::anyhow!(
+            "remote_tss provider '{}' key '{}' must be a 33-byte compressed P-256 public key",
+            provider.id,
+            key.key_id
+        )
+    })?;
+    let client = neo_wallets::signing::build_pinned_mtls_client(
+        &provider.id,
+        &tss.ca_certificate_path,
+        &tss.client_certificate_path,
+        &tss.client_private_key_path,
+    )?;
+    let cfg = neo_wallets::signing::RemoteTssProviderConfig {
+        key_ref: KeyRef {
+            schema_version: SIGNING_SCHEMA_VERSION,
+            provider: provider.id.clone(),
+            key_id: key.key_id.clone(),
+            version: key.version,
+        },
+        network,
+        compressed_public_key,
+        threshold: tss.threshold,
+        share_count: tss.share_count,
+        party_endpoints,
+        purposes: provider.purposes.iter().cloned().collect(),
+        canonical_encodings: provider.canonical_encodings.iter().cloned().collect(),
+        normalize_low_s: tss.normalize_low_s,
+    };
+    neo_wallets::signing::RemoteTssSigningProvider::new(cfg, client)
+        .map_err(|e| anyhow::anyhow!("failed to construct remote_tss provider '{}': {e}", provider.id))
+}
+
 /// Binds `provider` to the loaded local wallet. The caller has already
 /// matched its kind and security level against the active backend.
 fn local_wallet_provider(
@@ -684,6 +801,7 @@ pub(crate) fn initialize_signer_service(
             provider.kind,
             SignerProviderKind::Remote
                 | SignerProviderKind::RemoteTee
+                | SignerProviderKind::RemoteTss
                 | SignerProviderKind::Tpm2Cng
         )
     });
@@ -737,6 +855,24 @@ pub(crate) fn initialize_signer_service(
                     watermark_guard.clone(),
                     shadow_canary.clone(),
                 ))
+            }
+            SignerProviderKind::RemoteTss => {
+                #[cfg(feature = "tss")]
+                {
+                    let tss_provider = build_remote_tss_provider(provider, network)?;
+                    Arc::new(GuardedSignerProvider::new(
+                        tss_provider,
+                        watermark_guard.clone(),
+                        shadow_canary.clone(),
+                    ))
+                }
+                #[cfg(not(feature = "tss"))]
+                {
+                    bail!(
+                        "signer provider '{}' requests 'remote_tss', which requires building neo-node with feature `tss` (refusing software fallback)",
+                        provider.id
+                    );
+                }
             }
             SignerProviderKind::Tpm2Cng => {
                 #[cfg(all(windows, feature = "windows-tpm"))]

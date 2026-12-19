@@ -256,6 +256,7 @@ fn provider_kind_label(kind: SignerProviderKind) -> &'static str {
         SignerProviderKind::HardwareTee => "local-hardware-tee",
         SignerProviderKind::Remote => "mtls-remote",
         SignerProviderKind::RemoteTee => "mtls-remote-tee",
+        SignerProviderKind::RemoteTss => "mtls-remote-tss",
     }
 }
 

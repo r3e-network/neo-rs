@@ -42,6 +42,7 @@ fn provider_section(public_key: &[u8], account: &str) -> SignerProviderSection {
         endpoint: None,
         remote: None,
         pkcs11: None,
+        tss: None,
     }
 }
 
@@ -562,4 +563,97 @@ async fn guarded_remote_provider_blocks_equivocation_across_reopen() {
         0,
         "remote backend must never be called on watermark violation"
     );
+}
+
+#[cfg(feature = "tss")]
+#[test]
+fn remote_tss_provider_fails_closed_on_misconfiguration() {
+    use neo_wallets::signing::{RemoteTssSection, TssPartyEndpointSection};
+
+    let base_provider = || {
+        let mut p = provider_section(&[2; 33], &UInt160::zero().to_string());
+        p.id = "tss-quorum".to_string();
+        p.kind = SignerProviderKind::RemoteTss;
+        p.security_level = Some(SecurityLevel::Software);
+        p.tss = Some(RemoteTssSection {
+            threshold: 2,
+            share_count: 3,
+            party_endpoints: vec![
+                TssPartyEndpointSection {
+                    party_index: 1,
+                    endpoint: "https://p1.example/".to_string(),
+                },
+                TssPartyEndpointSection {
+                    party_index: 2,
+                    endpoint: "https://p2.example/".to_string(),
+                },
+            ],
+            ca_certificate_path: "nonexistent-ca.pem".to_string(),
+            client_certificate_path: "nonexistent-client.pem".to_string(),
+            client_private_key_path: "nonexistent-key.pem".to_string(),
+            normalize_low_s: true,
+        });
+        p
+    };
+
+    // 1. Overclaiming HardwareTee without per-party attestation must fail closed.
+    let mut bad_level = base_provider();
+    bad_level.security_level = Some(SecurityLevel::HardwareTee);
+    assert!(
+        build_remote_tss_provider(&bad_level, 860_833_102)
+            .unwrap_err()
+            .to_string()
+            .contains("software")
+    );
+
+    // 2. Non-HTTPS party endpoint must fail closed.
+    let mut bad_scheme = base_provider();
+    bad_scheme.tss.as_mut().unwrap().party_endpoints[0].endpoint =
+        "http://p1.example/".to_string();
+    assert!(
+        build_remote_tss_provider(&bad_scheme, 860_833_102)
+            .unwrap_err()
+            .to_string()
+            .contains("HTTPS")
+    );
+
+    // 3. Duplicate party_index must fail closed.
+    let mut dup_party = base_provider();
+    dup_party.tss.as_mut().unwrap().party_endpoints[1].party_index = 1;
+    assert!(
+        build_remote_tss_provider(&dup_party, 860_833_102)
+            .unwrap_err()
+            .to_string()
+            .contains("duplicate")
+    );
+
+    // 4. Multiple key entries must fail closed.
+    let mut two_keys = base_provider();
+    two_keys.keys.push(two_keys.keys[0].clone());
+    assert!(
+        build_remote_tss_provider(&two_keys, 860_833_102)
+            .unwrap_err()
+            .to_string()
+            .contains("exactly one")
+    );
+
+    // 5. Missing mTLS files must fail closed (never fall back to unpinned TLS).
+    assert!(build_remote_tss_provider(&base_provider(), 860_833_102).is_err());
+
+    // 6. Default `RemoteTssSection::normalize_low_s` is `true` for Neo N3 canonical signatures.
+    assert!(RemoteTssSection::default().normalize_low_s);
+}
+
+#[cfg(not(feature = "tss"))]
+#[test]
+fn remote_tss_provider_refuses_fallback_without_tss_feature() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut p = provider_section(&[2; 33], &UInt160::zero().to_string());
+    p.kind = SignerProviderKind::RemoteTss;
+    let mut cfg = service_section(p, &dir.path().join("journal").to_string_lossy());
+    cfg.required_security_level = Some(SecurityLevel::Software);
+    let err = initialize_signer_service(Some(&cfg), 860_833_102, None, None)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("remote_tss") && err.contains("tss"));
 }
