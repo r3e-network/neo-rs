@@ -101,6 +101,7 @@ pub(crate) enum DrainTrigger {
     /// The run reaches the configured stop height.
     StopHeight,
     /// The next record carries transactions, so it ends the empty run.
+    #[cfg_attr(not(test), allow(dead_code))]
     NonEmptySuccessor,
     /// The archive ended.
     EndOfArchive,
@@ -232,6 +233,7 @@ pub(crate) fn validate_contiguous_run(
 }
 
 /// Rejects a run that is not a contiguous chain of transaction-free blocks.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn validate_empty_run(
     parent: Option<UInt256>,
     blocks: &[BlockMeta],

@@ -53,6 +53,7 @@ pub(super) struct ImportRun<'a> {
     pub(super) chain_parent: Option<UInt256>,
     pub(super) last_verified_checkpoint: Option<PersistedCheckpoint>,
     pub(super) pending: Vec<DecodedBlock>,
+    pub(super) pending_txs: usize,
     pub(super) empty_block_batches: u64,
     pub(super) last_drain: Option<DrainTrigger>,
     pub(super) progress_window_started_at: Instant,
@@ -90,6 +91,7 @@ impl<'a> ImportRun<'a> {
             chain_parent,
             last_verified_checkpoint: None,
             pending: Vec::new(),
+            pending_txs: 0,
             empty_block_batches: 0,
             last_drain: None,
             progress_window_started_at: started_at,
@@ -132,7 +134,10 @@ impl<'a> ImportRun<'a> {
             return Ok(false);
         }
         let run = std::mem::take(&mut self.pending);
+        self.pending_txs = 0;
         let len = run.len();
+        let tx_counts: Vec<usize> = run.iter().map(|d| d.meta.transaction_count).collect();
+        let all_empty = tx_counts.iter().all(|&c| c == 0);
         let outcome = if len == 1 {
             let decoded = run
                 .into_iter()
@@ -140,24 +145,26 @@ impl<'a> ImportRun<'a> {
                 .expect("a run of one block holds one block");
             persist_single_block(self.system, self.chain_parent, decoded).with_context(|| {
                 format!(
-                    "failed to persist the decoded empty block ({})",
+                    "failed to persist the decoded block ({})",
                     trigger.as_str()
                 )
             })?
         } else {
             persist_empty_run(self.system, self.chain_parent, run, trigger).with_context(|| {
                 format!(
-                    "failed to persist a decoded run of {len} empty blocks ({})",
+                    "failed to persist a decoded batch of {len} blocks ({})",
                     trigger.as_str()
                 )
             })?
         };
         self.accept(outcome);
-        if len >= 2 {
+        if len >= 2 && all_empty {
             self.counters.record_empty_batch(len);
             self.empty_block_batches = self.empty_block_batches.saturating_add(1);
         } else {
-            self.counters.record_block(0);
+            for tx_count in tx_counts {
+                self.counters.record_block(tx_count);
+            }
         }
         self.last_drain = Some(trigger);
         self.after_unit()

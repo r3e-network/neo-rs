@@ -646,18 +646,28 @@ impl NeoSystem {
     /// a poison error until the instance is dropped and storage is reopened.
     pub fn persist_consecutive_empty_blocks_without_runtime_cache(
         &self,
+        blocks: Vec<neo_protocol::payloads::Block>,
+    ) -> Result<Vec<Vec<ApplicationExecuted>>, String> {
+        if blocks.iter().any(|block| !block.transactions.is_empty()) {
+            return Err("empty-block write-back rejected a transaction-bearing block".to_string());
+        }
+        self.persist_block_batch_without_runtime_cache(blocks)
+    }
+
+    /// Persists a contiguous batch of empty or transaction-bearing blocks offline
+    /// (without populating online runtime caches) inside a single physical store
+    /// commit transaction.
+    pub fn persist_block_batch_without_runtime_cache(
+        &self,
         mut blocks: Vec<neo_protocol::payloads::Block>,
     ) -> Result<Vec<Vec<ApplicationExecuted>>, String> {
         self.ensure_persistence_live()?;
         self.invalidate_fast_block_caches();
         if !(2..=Self::MAX_EMPTY_BLOCK_WRITE_BACK_BLOCKS).contains(&blocks.len()) {
             return Err(format!(
-                "empty-block write-back requires 2..={} blocks",
+                "block batch write-back requires 2..={} blocks",
                 Self::MAX_EMPTY_BLOCK_WRITE_BACK_BLOCKS
             ));
-        }
-        if blocks.iter().any(|block| !block.transactions.is_empty()) {
-            return Err("empty-block write-back rejected a transaction-bearing block".to_string());
         }
         let mut previous: Option<(u32, neo_primitives::UInt256)> = None;
         for block in &mut blocks {
@@ -665,7 +675,7 @@ impl NeoSystem {
                 && (previous_index.checked_add(1) != Some(block.index())
                     || block.prev_hash() != &previous_hash)
             {
-                return Err("empty-block write-back requires contiguous block hashes".to_string());
+                return Err("block batch write-back requires contiguous block hashes".to_string());
             }
             previous = Some((block.index(), block.hash()));
         }

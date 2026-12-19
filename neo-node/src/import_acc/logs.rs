@@ -1,6 +1,6 @@
 use super::env::*;
 use super::run::*;
-use crate::import_batching::{BlockMeta, DrainTrigger, validate_empty_run};
+use crate::import_batching::{BlockMeta, DrainTrigger, validate_contiguous_run};
 use crate::import_telemetry::LogsDeltas;
 use anyhow::{Context, Result, bail};
 use neo_primitives::UInt256;
@@ -204,11 +204,11 @@ pub(super) fn persist_empty_run(
     let last = *metas
         .last()
         .expect("a drained run always contains at least one block");
-    validate_empty_run(parent, &metas)
+    validate_contiguous_run(parent, &metas)
         .map_err(|err| anyhow::anyhow!(err))
         .with_context(|| {
             format!(
-                "empty-block run ending at {} rejected before persistence ({})",
+                "block batch ending at {} rejected before persistence ({})",
                 last.index,
                 trigger.as_str()
             )
@@ -227,7 +227,7 @@ pub(super) fn persist_empty_run(
     let blocks = run.into_iter().map(|decoded| decoded.block).collect();
 
     let unit = LogsUnit::begin(system)?;
-    match system.persist_consecutive_empty_blocks_without_runtime_cache(blocks) {
+    match system.persist_block_batch_without_runtime_cache(blocks) {
         Ok(_) => {
             unit.finish().with_context(|| {
                 format!(

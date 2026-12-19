@@ -283,23 +283,34 @@ fn import_acc_file_inner(
                 }
             };
 
-            let stop = if decoded.meta.transaction_count == 0 {
-                run.pending.push(decoded);
-                match empty_run_drain_trigger(
-                    run.pending.len(),
-                    run.imported,
-                    run.last_pending_height(),
-                    run.stop_height,
-                    run.heartbeat_due(),
-                    run.policy,
-                ) {
-                    Some(trigger) => run.drain(trigger)?,
-                    None => false,
+            // Mixed empty and transaction-bearing blocks share one atomic write-back batch
+            // capped at `empty_batch_cap` blocks (<= 512) or 4,096 transactions.
+            const MAX_MIXED_BATCH_TXS: usize = 4_096;
+            let stop = if run.policy.batching_enabled() {
+                let next_txs = decoded.meta.transaction_count;
+                let mut stopped = false;
+                if !run.pending.is_empty()
+                    && run.pending_txs.saturating_add(next_txs) > MAX_MIXED_BATCH_TXS
+                {
+                    stopped = run.drain(DrainTrigger::BatchCap)?;
                 }
-            } else if run.drain(DrainTrigger::NonEmptySuccessor)? {
-                // The stop height was reached while draining, so this
-                // transaction-bearing block must not be persisted.
-                true
+                if stopped {
+                    true
+                } else {
+                    run.pending_txs = run.pending_txs.saturating_add(next_txs);
+                    run.pending.push(decoded);
+                    match empty_run_drain_trigger(
+                        run.pending.len(),
+                        run.imported,
+                        run.last_pending_height(),
+                        run.stop_height,
+                        run.heartbeat_due(),
+                        run.policy,
+                    ) {
+                        Some(trigger) => run.drain(trigger)?,
+                        None => false,
+                    }
+                }
             } else {
                 run.persist_one(decoded)?
             };
