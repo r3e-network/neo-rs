@@ -266,17 +266,19 @@ impl MvMemory {
         }
         let mut native_mask = 0u32;
         let mut non_native = false;
-        let mut prefix_log = Vec::with_capacity(writes.len());
         for key in writes {
             classify_contract_key(key.as_bytes(), &mut native_mask, &mut non_native);
-            {
-                let mut shard = self.shards[Self::shard_index(key)].write();
-                let bucket = shard.entry(key.clone()).or_default();
-                upsert_commit_bucket(bucket, tx_idx, component_id);
-            }
-            prefix_log.push((tx_idx, component_id, key.clone()));
+            let mut shard = self.shards[Self::shard_index(key)].write();
+            let bucket = shard.entry(key.clone()).or_default();
+            upsert_commit_bucket(bucket, tx_idx, component_id);
         }
-        self.committed_writes.write().extend(prefix_log);
+        {
+            let mut log = self.committed_writes.write();
+            log.reserve(writes.len());
+            for key in writes {
+                log.push((tx_idx, component_id, key.clone()));
+            }
+        }
         if native_mask != 0 {
             self.committed_native_mask
                 .fetch_or(native_mask, Ordering::Release);
@@ -365,34 +367,23 @@ impl MvMemory {
             }
         }
 
-        // Prefix-scan (`Find`) validation with O(1) contract-level fast skip.
+        // Prefix-scan (`Find`) validation with O(1) contract-level fast skip and zero allocation.
         let prefixes = rw_set.read_prefix_set();
         if !prefixes.is_empty() {
             let native_mask = self.committed_native_mask.load(Ordering::Acquire);
             let non_native = self.committed_non_native.load(Ordering::Acquire);
-            let mut active_prefixes: Vec<&[u8]> = Vec::new();
-            for prefix in prefixes {
-                let pbytes = prefix.as_bytes();
-                if pbytes.len() >= 4 {
-                    let cid = i32::from_le_bytes([pbytes[0], pbytes[1], pbytes[2], pbytes[3]]);
-                    let may_match = if (-32..=-1).contains(&cid) {
-                        (native_mask & (1u32 << ((-cid - 1) as u32))) != 0
-                    } else {
-                        non_native
-                    };
-                    if may_match {
-                        active_prefixes.push(pbytes);
-                    }
-                } else if non_native || native_mask != 0 {
-                    active_prefixes.push(pbytes);
-                }
-            }
-            if !active_prefixes.is_empty() {
+            let any_active = prefixes
+                .iter()
+                .any(|p| prefix_may_match(p.as_bytes(), native_mask, non_native));
+            if any_active {
                 let log = self.committed_writes.read();
                 for (writer_tx, writer_comp, written_key) in log.iter() {
                     if *writer_tx < tx_idx && *writer_comp != component_id {
                         let wbytes = written_key.as_bytes();
-                        if active_prefixes.iter().any(|p| wbytes.starts_with(p)) {
+                        if prefixes.iter().any(|p| {
+                            let pb = p.as_bytes();
+                            prefix_may_match(pb, native_mask, non_native) && wbytes.starts_with(pb)
+                        }) {
                             return true;
                         }
                     }
@@ -401,6 +392,20 @@ impl MvMemory {
         }
 
         false
+    }
+}
+
+#[inline]
+fn prefix_may_match(pbytes: &[u8], native_mask: u32, non_native: bool) -> bool {
+    if pbytes.len() >= 4 {
+        let cid = i32::from_le_bytes([pbytes[0], pbytes[1], pbytes[2], pbytes[3]]);
+        if (-32..=-1).contains(&cid) {
+            (native_mask & (1u32 << ((-cid - 1) as u32))) != 0
+        } else {
+            non_native
+        }
+    } else {
+        non_native || native_mask != 0
     }
 }
 
@@ -428,6 +433,17 @@ fn upsert_bucket(bucket: &mut MvBucket, tx_idx: usize, entry: MvEntry) {
 /// value already stored at `tx_idx` (never clobbering `Some(item)` with `None`).
 #[inline]
 fn upsert_commit_bucket(bucket: &mut MvBucket, tx_idx: usize, component_id: usize) {
+    if bucket.last().is_none_or(|(last_tx, _)| *last_tx < tx_idx) {
+        bucket.push((
+            tx_idx,
+            MvEntry::Write {
+                component_id,
+                value: None,
+                committed: true,
+            },
+        ));
+        return;
+    }
     match bucket.binary_search_by_key(&tx_idx, |(idx, _)| *idx) {
         Ok(pos) => match &mut bucket[pos].1 {
             MvEntry::Write {

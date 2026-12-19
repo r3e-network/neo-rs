@@ -111,7 +111,7 @@ impl BlockStmTransactionLoop {
         recorded_block: &mut bool,
     ) -> LedgerResult<bool> {
         let transactions = &context.block.transactions[window_start..window_end];
-        let partition = DagPartition::analyze(transactions);
+        let mut partition = DagPartition::analyze(transactions);
 
         // Cost-aware gate: small blocks dominated by zero-engine fast-ops finish
         // faster inline on the warm caller thread than paying Rayon wakeup + overlays.
@@ -143,23 +143,29 @@ impl BlockStmTransactionLoop {
         // one reused `ApplicationEngine` and `NativeContractsCache` per worker.
         let mut worker_buckets: Vec<Vec<(usize, Vec<usize>)>> =
             (0..max_workers).map(|_| Vec::new()).collect();
-        // Sort longest chains first (LPT bin-packing) to minimize tail latency.
-        let mut comp_order: Vec<(usize, usize)> = partition
-            .components
-            .iter()
-            .enumerate()
-            .map(|(cid, comp)| (cid, comp.len()))
-            .collect();
-        comp_order.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        let mut bucket_loads = vec![0usize; max_workers];
-        for (cid, clen) in comp_order {
-            let target = bucket_loads
+        if component_count <= max_workers {
+            for (cid, comp) in partition.components.iter_mut().enumerate() {
+                worker_buckets[cid].push((cid, std::mem::take(comp)));
+            }
+        } else {
+            // Sort longest chains first (LPT bin-packing) to minimize tail latency.
+            let mut comp_order: Vec<(usize, usize)> = partition
+                .components
                 .iter()
                 .enumerate()
-                .min_by_key(|(_, load)| **load)
-                .map_or(0, |(idx, _)| idx);
-            bucket_loads[target] += clen;
-            worker_buckets[target].push((cid, partition.components[cid].clone()));
+                .map(|(cid, comp)| (cid, comp.len()))
+                .collect();
+            comp_order.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            let mut bucket_loads = vec![0usize; max_workers];
+            for (cid, clen) in comp_order {
+                let target = bucket_loads
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, load)| **load)
+                    .map_or(0, |(idx, _)| idx);
+                bucket_loads[target] += clen;
+                worker_buckets[target].push((cid, std::mem::take(&mut partition.components[cid])));
+            }
         }
 
         let mv = MvMemory::new();
