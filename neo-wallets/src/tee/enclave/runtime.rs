@@ -50,6 +50,12 @@ pub struct TeeEnclave {
     floor_lock: parking_lot::Mutex<()>,
     /// Initialization error details (if any)
     init_error: RwLock<Option<String>>,
+    /// Optional caller-supplied [`TeeProvider`] (e.g. TDX/SEV-SNP/Nitro with a
+    /// configured root-of-trust [`ChainVerifier`]).
+    custom_provider: Option<std::sync::Arc<dyn crate::tee::providers::TeeProvider>>,
+    /// Hardware-verified attestation measurement binding the active ephemeral
+    /// CVM session key (when `allow_ephemeral_cvm_key` was opted in).
+    cvm_binding_measurement: RwLock<Option<crate::tee::providers::TeeMeasurement>>,
     /// Verified SGX quote evidence (strict hardware mode only).
     #[cfg(feature = "tee-sgx")]
     sgx_evidence: RwLock<Option<VerifiedSgxEvidence>>,
@@ -80,11 +86,30 @@ impl TeeEnclave {
             monotonic_counter: RwLock::new(0),
             floor_lock: parking_lot::Mutex::new(()),
             init_error: RwLock::new(None),
+            custom_provider: None,
+            cvm_binding_measurement: RwLock::new(None),
             #[cfg(feature = "tee-sgx")]
             sgx_evidence: RwLock::new(None),
             #[cfg(feature = "tee-sgx")]
             quote_cache: RwLock::new(Vec::new()),
         }
+    }
+
+    /// Creates a new TEE enclave wired to an explicit [`TeeProvider`] (for
+    /// example `IntelTdxProvider::new().with_chain_verifier(...)`).
+    pub fn new_with_provider(
+        config: EnclaveConfig,
+        provider: std::sync::Arc<dyn crate::tee::providers::TeeProvider>,
+    ) -> Self {
+        let mut enclave = Self::new(config);
+        enclave.custom_provider = Some(provider);
+        enclave
+    }
+
+    /// Returns the verified CVM attestation measurement bound to the active
+    /// ephemeral session key, if one was initialized.
+    pub fn cvm_attestation_measurement(&self) -> Option<crate::tee::providers::TeeMeasurement> {
+        self.cvm_binding_measurement.read().clone()
     }
 
     /// Initialize the enclave with comprehensive error handling
@@ -638,13 +663,34 @@ impl TeeEnclave {
         }
 
         if self.config.backend != TeeBackend::IntelSgx {
-            let registry = TeeProviderRegistry::with_builtins();
-            let provider = registry.get(self.config.backend).ok_or_else(|| {
-                TeeError::FeatureNotEnabled(format!(
-                    "TEE backend '{}' is not registered",
-                    self.config.backend
-                ))
-            })?;
+            let provider: std::sync::Arc<dyn TeeProvider> =
+                if let Some(ref custom) = self.custom_provider {
+                    std::sync::Arc::clone(custom)
+                } else {
+                    let registry = TeeProviderRegistry::with_builtins();
+                    registry.get(self.config.backend).ok_or_else(|| {
+                        TeeError::FeatureNotEnabled(format!(
+                            "TEE backend '{}' is not registered",
+                            self.config.backend
+                        ))
+                    })?
+                };
+            if self.config.allow_ephemeral_cvm_key
+                && matches!(
+                    self.config.backend,
+                    TeeBackend::IntelTdx | TeeBackend::AmdSevSnp | TeeBackend::AwsNitro
+                )
+            {
+                let binding = provider.init_ephemeral_session_key()?;
+                warn!(
+                    target: "neo::tee",
+                    backend = %self.config.backend,
+                    "initialized volatile ephemeral CVM session key bound into verified hardware \
+                     quote report_data (in-memory only; lost on restart)"
+                );
+                *self.cvm_binding_measurement.write() = Some(binding.measurement);
+                return Ok(*binding.key);
+            }
             let key = provider.derive_sealing_key(&self.config.sealed_data_path)?;
             return Ok(*key);
         }

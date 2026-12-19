@@ -295,6 +295,9 @@ impl TeeRuntime {
             ));
         }
 
+        let allow_ephemeral_cvm_key =
+            neo_primitives::env::flag("NEO_TEE_ALLOW_EPHEMERAL_CVM_KEY", false);
+
         let enclave_config = EnclaveConfig {
             backend,
             sealed_data_path: data_path.clone(),
@@ -306,6 +309,7 @@ impl TeeRuntime {
             expected_mrenclave: pins.mrenclave,
             expected_mrsigner: pins.mrsigner,
             min_isv_svn: pins.min_isv_svn,
+            allow_ephemeral_cvm_key,
         };
 
         // Initialize enclave

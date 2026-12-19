@@ -254,6 +254,10 @@ impl TeeProvider for AmdSevSnpProvider {
         measurement.aux_blob = tsm.auxblob;
         Ok(measurement)
     }
+
+    fn init_ephemeral_session_key(&self) -> TeeResult<super::EphemeralSessionBinding> {
+        super::bind_ephemeral_session_key(self)
+    }
 }
 
 #[cfg(test)]

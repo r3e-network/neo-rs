@@ -482,6 +482,94 @@ pub trait TeeProvider: Send + Sync {
 
     /// Generates an attestation measurement binding `report_data`.
     fn attest(&self, report_data: &[u8; 64]) -> TeeResult<TeeMeasurement>;
+
+    /// Generates an ephemeral in-memory CSPRNG session sealing key whose
+    /// SHA-256 commitment is cryptographically bound into `report_data[0..32]`
+    /// of a live hardware-verified attestation quote.
+    ///
+    /// Returns `Err(TeeError::FeatureNotEnabled)` for backends without CVM
+    /// ephemeral session-key support. The returned key is volatile (never
+    /// persisted to disk) and lost on process restart.
+    fn init_ephemeral_session_key(&self) -> TeeResult<EphemeralSessionBinding> {
+        Err(TeeError::FeatureNotEnabled(format!(
+            "ephemeral attestation-bound session keys are not supported for TEE backend '{}'",
+            self.backend()
+        )))
+    }
+}
+
+/// Domain separation prefix committed into CVM `report_data[0..32]`.
+pub const CVM_SESSION_KEY_DOMAIN: &[u8] = b"neo-cvm-session-key-v1:";
+
+/// In-memory ephemeral CVM session sealing key bound to a verified hardware quote.
+pub struct EphemeralSessionBinding {
+    /// Volatile 32-byte OS CSPRNG sealing root key (zeroized on drop).
+    pub key: Zeroizing<[u8; 32]>,
+    /// Exact 64-byte `report_data` passed to [`TeeProvider::attest`]
+    /// (`SHA-256(domain || key)` in `[0..32]`, fresh CSPRNG nonce in `[32..64]`).
+    pub report_data: [u8; 64],
+    /// Hardware-verified attestation measurement binding `report_data`.
+    pub measurement: TeeMeasurement,
+}
+
+impl fmt::Debug for EphemeralSessionBinding {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EphemeralSessionBinding")
+            .field("backend", &self.measurement.backend)
+            .field(
+                "crypto_chain_verified",
+                &self.measurement.crypto_chain_verified,
+            )
+            .finish_non_exhaustive()
+    }
+}
+
+/// Generates an OS CSPRNG 32-byte session key, binds
+/// `SHA-256(CVM_SESSION_KEY_DOMAIN || key)` into `report_data[0..32]` alongside
+/// a 32-byte CSPRNG nonce in `[32..64]`, calls [`TeeProvider::attest`], and
+/// verifies that the returned measurement is hardware-backed, chain-verified,
+/// and carries the exact `report_data` prefix.
+pub fn bind_ephemeral_session_key(provider: &dyn TeeProvider) -> TeeResult<EphemeralSessionBinding> {
+    if !provider.is_available() {
+        return Err(TeeError::FeatureNotEnabled(format!(
+            "TEE hardware device for '{}' is not available on this host",
+            provider.backend()
+        )));
+    }
+    let key = Zeroizing::new(neo_primitives::random::random_array::<32>());
+    let nonce = neo_primitives::random::random_array::<32>();
+    let mut hasher = neo_cryptography::Sha256Hasher::new();
+    hasher.update(CVM_SESSION_KEY_DOMAIN);
+    hasher.update(key.as_ref());
+    let digest = hasher.finalize();
+    let mut report_data = [0u8; 64];
+    report_data[..32].copy_from_slice(&digest);
+    report_data[32..].copy_from_slice(&nonce);
+
+    let measurement = provider.attest(&report_data)?;
+    if !measurement.security_tier.is_hardware() {
+        return Err(TeeError::AttestationFailed(format!(
+            "ephemeral CVM key binding refused non-hardware tier {:?}",
+            measurement.security_tier
+        )));
+    }
+    if !measurement.crypto_chain_verified {
+        return Err(TeeError::AttestationFailed(format!(
+            "ephemeral CVM key binding refused unverified attestation chain for '{}'",
+            provider.backend()
+        )));
+    }
+    if measurement.report_data.len() < 32 || measurement.report_data[..32] != digest {
+        return Err(TeeError::AttestationFailed(format!(
+            "attestation report_data did not bind ephemeral session key commitment for '{}'",
+            provider.backend()
+        )));
+    }
+    Ok(EphemeralSessionBinding {
+        key,
+        report_data,
+        measurement,
+    })
 }
 
 /// Registry holding all built-in and custom [`TeeProvider`] implementations.

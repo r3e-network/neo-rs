@@ -29,6 +29,12 @@ pub struct EnclaveConfig {
     pub allow_debug_in_production: bool,
     /// Minimum ISV SVN (security version) allowed
     pub min_isv_svn: u16,
+    /// Opt-in to an in-memory OS CSPRNG session sealing key bound into a live
+    /// hardware Quote's `report_data` for CVM/enclave backends (`IntelTdx`,
+    /// `AmdSevSnp`, `AwsNitro`). Defaults to `false` so persistent wallets fail
+    /// closed instead of silently losing sealed state on restart.
+    #[serde(default)]
+    pub allow_ephemeral_cvm_key: bool,
 }
 
 impl Default for EnclaveConfig {
@@ -44,6 +50,7 @@ impl Default for EnclaveConfig {
             expected_mrsigner: None,
             allow_debug_in_production: false,
             min_isv_svn: 1,
+            allow_ephemeral_cvm_key: false,
         }
     }
 }

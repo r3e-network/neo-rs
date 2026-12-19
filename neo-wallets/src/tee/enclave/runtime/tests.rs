@@ -322,3 +322,135 @@ fn test_config_validation() {
     };
     assert!(config.validate().is_err());
 }
+
+#[test]
+fn cvm_ephemeral_session_key_binds_to_verified_quote_and_fails_closed() {
+    use crate::tee::providers::{
+        EphemeralSessionBinding, SecurityTier, TeeBackend, TeeCapabilities, TeeEvidencePolicy,
+        TeeMeasurement, TeeProvider, bind_ephemeral_session_key,
+    };
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use zeroize::Zeroizing;
+
+    struct MockCvmProvider {
+        available: bool,
+        verified: bool,
+        corrupt_report_data: bool,
+        tier: SecurityTier,
+    }
+
+    impl TeeProvider for MockCvmProvider {
+        fn backend(&self) -> TeeBackend {
+            TeeBackend::IntelTdx
+        }
+        fn capabilities(&self) -> TeeCapabilities {
+            TeeCapabilities {
+                backend: TeeBackend::IntelTdx,
+                security_tier: self.tier,
+                supported_clouds: Vec::new(),
+                hardware_attested_capable: self.tier.is_hardware(),
+                device_detected: self.available,
+                supports_fresh_quote: self.available,
+                probed_paths: Vec::new(),
+                notes: String::new(),
+            }
+        }
+        fn is_available(&self) -> bool {
+            self.available
+        }
+        fn derive_sealing_key(&self, _sealed_data_path: &Path) -> TeeResult<Zeroizing<[u8; 32]>> {
+            Err(TeeError::FeatureNotEnabled("no persistent key".to_string()))
+        }
+        fn verify_evidence(
+            &self,
+            _evidence: &[u8],
+            _policy: &TeeEvidencePolicy,
+        ) -> TeeResult<TeeMeasurement> {
+            Err(TeeError::FeatureNotEnabled("unused".to_string()))
+        }
+        fn attest(&self, report_data: &[u8; 64]) -> TeeResult<TeeMeasurement> {
+            let mut rd = report_data.to_vec();
+            if self.corrupt_report_data {
+                rd[0] ^= 0xFF;
+            }
+            Ok(TeeMeasurement {
+                backend: TeeBackend::IntelTdx,
+                security_tier: self.tier,
+                report_data: rd,
+                primary_measurement: vec![0xAB; 48],
+                secondary_measurements: BTreeMap::new(),
+                svn: Some(3),
+                debug: false,
+                raw_evidence: Some(vec![0x01; 16]),
+                aux_blob: None,
+                timestamp_secs: None,
+                crypto_chain_verified: self.verified,
+                platform_claims: BTreeMap::new(),
+            })
+        }
+        fn init_ephemeral_session_key(&self) -> TeeResult<EphemeralSessionBinding> {
+            bind_ephemeral_session_key(self)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = |allow_ephemeral_cvm_key| EnclaveConfig {
+        backend: TeeBackend::IntelTdx,
+        sealed_data_path: dir.path().to_path_buf(),
+        allow_ephemeral_cvm_key,
+        ..EnclaveConfig::default()
+    };
+
+    // 1. Default (allow_ephemeral_cvm_key = false) stays fail-closed.
+    let p_ok = Arc::new(MockCvmProvider {
+        available: true,
+        verified: true,
+        corrupt_report_data: false,
+        tier: SecurityTier::HardwareConfidentialVm,
+    });
+    assert!(TeeEnclave::new_with_provider(cfg(false), p_ok.clone()).initialize().is_err());
+
+    // 2. Opt-in happy path binds a CSPRNG key into verified quote report_data.
+    let enclave = TeeEnclave::new_with_provider(cfg(true), p_ok);
+    enclave.initialize().expect("verified CVM starts cleanly");
+    let m = enclave
+        .cvm_attestation_measurement()
+        .expect("binding measurement stored");
+    assert!(m.crypto_chain_verified);
+    assert_eq!(m.report_data.len(), 64);
+
+    // 3. Off-hardware, unverified chain, mismatched report_data, and software tier all fail closed.
+    for bad in [
+        MockCvmProvider {
+            available: false,
+            verified: true,
+            corrupt_report_data: false,
+            tier: SecurityTier::HardwareConfidentialVm,
+        },
+        MockCvmProvider {
+            available: true,
+            verified: false,
+            corrupt_report_data: false,
+            tier: SecurityTier::HardwareConfidentialVm,
+        },
+        MockCvmProvider {
+            available: true,
+            verified: true,
+            corrupt_report_data: true,
+            tier: SecurityTier::HardwareConfidentialVm,
+        },
+        MockCvmProvider {
+            available: true,
+            verified: true,
+            corrupt_report_data: false,
+            tier: SecurityTier::Software,
+        },
+    ] {
+        assert!(
+            TeeEnclave::new_with_provider(cfg(true), Arc::new(bad))
+                .initialize()
+                .is_err()
+        );
+    }
+}
