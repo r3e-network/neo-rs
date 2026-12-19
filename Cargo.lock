@@ -2748,7 +2748,9 @@ dependencies = [
  "neo-wallets",
  "num-bigint",
  "serde_json",
+ "tempfile",
  "tokio",
+ "url",
 ]
 
 [[package]]

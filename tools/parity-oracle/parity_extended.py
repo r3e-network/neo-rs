@@ -1562,6 +1562,23 @@ def verify_dynamic_coverage(cov: dict[str, Any]) -> list[str]:
     return errors
 
 
+def fault_coverage_summary(cov: dict[str, Any]) -> dict[str, Any]:
+    """Report FAULT-engine dynamic coverage separately from HALT coverage."""
+    fault_ops = set(cov.get("fault_opcodes", []))
+    fault_sys = set(cov.get("fault_syscalls", []))
+    fault_nat = set(cov.get("fault_natives", []))
+    all_nat = [f"{c}.{m}" for c, ms in ALL_NATIVE_METHODS_V3113.items() for m in ms]
+    missing_sys = [s for s in ALL_SYSCALLS_V3113 if s not in fault_sys]
+    missing_nat = [n for n in all_nat if n not in fault_nat]
+    return {
+        "opcodes": f"{len([n for n, _, _, _ in NEO_VM_OPCODES_V3113 if n in fault_ops])}/{len(NEO_VM_OPCODES_V3113)}",
+        "syscalls": f"{len(ALL_SYSCALLS_V3113) - len(missing_sys)}/{len(ALL_SYSCALLS_V3113)}",
+        "natives": f"{len(all_nat) - len(missing_nat)}/{len(all_nat)}",
+        "missing_fault_syscalls": missing_sys,
+        "missing_fault_natives": missing_nat,
+    }
+
+
 def verify_protocol_coverage(
     scripts_hex: list[str],
     called_natives: dict[str, set[str]],

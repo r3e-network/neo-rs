@@ -21,6 +21,9 @@ internal sealed class CoverageEngine : ApplicationEngine
     internal static readonly HashSet<byte> HaltOpcodes = new();
     internal static readonly HashSet<string> HaltSyscalls = new();
     internal static readonly HashSet<string> HaltNatives = new();
+    internal static readonly HashSet<byte> FaultOpcodes = new();
+    internal static readonly HashSet<string> FaultSyscalls = new();
+    internal static readonly HashSet<string> FaultNatives = new();
     internal static readonly HashSet<byte> AnyOpcodes = new();
     internal static readonly HashSet<string> AnySyscalls = new();
     internal static readonly HashSet<string> AnyNatives = new();
@@ -69,6 +72,7 @@ internal sealed class CoverageEngine : ApplicationEngine
     protected override void Dispose(bool disposing)
     {
         var halted = State == VMState.HALT;
+        var faulted = State == VMState.FAULT;
         lock (HaltOpcodes)
         {
             AnyOpcodes.UnionWith(_opcodes);
@@ -79,6 +83,12 @@ internal sealed class CoverageEngine : ApplicationEngine
                 HaltOpcodes.UnionWith(_opcodes);
                 HaltSyscalls.UnionWith(_syscalls);
                 HaltNatives.UnionWith(_natives);
+            }
+            else if (faulted)
+            {
+                FaultOpcodes.UnionWith(_opcodes);
+                FaultSyscalls.UnionWith(_syscalls);
+                FaultNatives.UnionWith(_natives);
             }
         }
         base.Dispose(disposing);
@@ -96,6 +106,9 @@ internal sealed class CoverageEngine : ApplicationEngine
                 ["halt_opcodes"] = Ops(HaltOpcodes),
                 ["halt_syscalls"] = Strs(HaltSyscalls),
                 ["halt_natives"] = Strs(HaltNatives),
+                ["fault_opcodes"] = Ops(FaultOpcodes),
+                ["fault_syscalls"] = Strs(FaultSyscalls),
+                ["fault_natives"] = Strs(FaultNatives),
                 ["any_opcodes"] = Ops(AnyOpcodes),
                 ["any_syscalls"] = Strs(AnySyscalls),
                 ["any_natives"] = Strs(AnyNatives),
@@ -103,6 +116,7 @@ internal sealed class CoverageEngine : ApplicationEngine
             if (reset)
             {
                 HaltOpcodes.Clear(); HaltSyscalls.Clear(); HaltNatives.Clear();
+                FaultOpcodes.Clear(); FaultSyscalls.Clear(); FaultNatives.Clear();
                 AnyOpcodes.Clear(); AnySyscalls.Clear(); AnyNatives.Clear();
             }
         }

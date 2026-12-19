@@ -4,11 +4,13 @@ mod codec_ops;
 mod consensus_fsm_ops;
 mod mempool_ops;
 mod oracle_ops;
+mod plugins_rpc_ops;
 mod rpc_ops;
 use codec_ops::{handle_dbft_decode, handle_p2p_decode};
 use consensus_fsm_ops::handle_consensus_fsm;
 use mempool_ops::handle_mempool_sim;
 use oracle_ops::{handle_oracle_filter, handle_oracle_policy};
+use plugins_rpc_ops::handle_plugins_rpc_batch;
 use rpc_ops::{build_blocks_from_req, handle_rpc_batch};
 
 use neo_cryptography::mpt_trie::{MemorySnapshot, Trie};
@@ -109,6 +111,7 @@ fn handle_request(req: &Value, rt: &Runtime) -> Value {
         "oracle_filter" => handle_oracle_filter(req),
         "oracle_policy" => handle_oracle_policy(req, rt),
         "consensus_fsm" => handle_consensus_fsm(req, rt),
+        "plugins_rpc_batch" => handle_plugins_rpc_batch(req, rt),
         _ => json!({ "harness_error": format!("unknown op: {op}") }),
     }
 }

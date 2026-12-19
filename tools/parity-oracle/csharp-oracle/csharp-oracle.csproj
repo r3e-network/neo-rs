@@ -29,6 +29,8 @@
     <Compile Include="$(NeoNodeSrc)\plugins\OracleService\OracleSettings.cs" LinkBase="OracleService" />
     <Compile Include="$(NeoNodeSrc)\plugins\OracleService\Protocols\IOracleProtocol.cs" LinkBase="OracleService" />
     <Compile Include="$(NeoNodeSrc)\plugins\OracleService\Protocols\OracleHttpsProtocol.cs" LinkBase="OracleService" />
+    <Compile Include="$(NeoNodeSrc)\plugins\ApplicationLogs\**\*.cs" Exclude="$(NeoNodeSrc)\plugins\ApplicationLogs\obj\**;$(NeoNodeSrc)\plugins\ApplicationLogs\bin\**" LinkBase="ApplicationLogs" />
+    <Compile Include="$(NeoNodeSrc)\plugins\TokensTracker\**\*.cs" Exclude="$(NeoNodeSrc)\plugins\TokensTracker\obj\**;$(NeoNodeSrc)\plugins\TokensTracker\bin\**" LinkBase="TokensTracker" />
   </ItemGroup>
 
 </Project>

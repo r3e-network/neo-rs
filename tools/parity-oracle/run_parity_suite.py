@@ -28,10 +28,12 @@ import parity_consensus_fsm
 import parity_rpc
 import parity_state
 import parity_mempool
+import parity_negative
 import parity_contracts
 import parity_governance
 import parity_oracle_crypto
 import parity_oracle_filter
+import parity_plugins_rpc
 import parity_reentrancy
 import parity_stm
 
@@ -2115,7 +2117,9 @@ def main() -> int:
             "rpc-mdbx",
             "state-rpc",
             "state-rpc-mdbx",
+            "plugins-rpc",
             "mempool",
+            "negative-matrix",
             "contract-lifecycle",
             "governance",
             "oracle-crypto-stdlib",
@@ -2272,11 +2276,23 @@ def main() -> int:
             failed = len(failures) - before
             summary["state-rpc-mdbx"] = (total - failed, failed)
 
+        if args.suite in ("all", "plugins-rpc"):
+            before = len(failures)
+            total = parity_plugins_rpc.suite_plugins_rpc(_extended_api(), cs, rs, hashes, failures)
+            failed = len(failures) - before
+            summary["plugins-rpc"] = (total - failed, failed)
+
         if args.suite in ("all", "mempool"):
             before = len(failures)
             total = parity_mempool.suite_mempool(_extended_api(), cs, rs, hashes, failures, random.Random(args.seed))
             failed = len(failures) - before
             summary["mempool"] = (total - failed, failed)
+
+        if args.suite in ("all", "negative-matrix"):
+            before = len(failures)
+            total = parity_negative.suite_negative_matrix(_extended_api(), cs, rs, hashes, failures)
+            failed = len(failures) - before
+            summary["negative-matrix"] = (total - failed, failed)
 
         if args.suite in ("all", "contract-lifecycle"):
             before = len(failures)
@@ -2340,14 +2356,17 @@ def main() -> int:
             total = suite_fuzz(cs, rs, hashes, args.fuzz_count, args.seed, failures)
             failed = len(failures) - before
             summary["fuzz"] = (total - failed, failed)
-        coverage_reply = cs.call({"op": "coverage", "reset": True}) if args.suite == "all" else {}
+        coverage_reply = cs.call({"op": "coverage", "reset": True}) if args.suite in ("all", "negative-matrix") else {}
     finally:
         cs.close()
         rs.close()
 
     coverage_errors: list[str] = []
+    fault_cov: dict[str, Any] = {}
     if args.suite == "all":
         coverage_errors = parity_extended.verify_dynamic_coverage(coverage_reply)
+    if args.suite in ("all", "negative-matrix") and coverage_reply:
+        fault_cov = parity_extended.fault_coverage_summary(coverage_reply)
 
     elapsed = time.time() - t0
     report = {
@@ -2356,6 +2375,7 @@ def main() -> int:
         "fuzz_count": args.fuzz_count,
         "summary": {k: {"passed": v[0], "failed": v[1]} for k, v in summary.items()},
         "coverage_errors": coverage_errors,
+        "fault_coverage": fault_cov,
         "codec_rust_stricter": _EXTENDED_API_STATE.get("codec_rust_stricter", {}),
         "jit_counters": _EXTENDED_API_STATE.get("jit_counters", {}),
         "total_failures": len(failures),
@@ -2377,6 +2397,12 @@ def main() -> int:
             print(f"  - {err}", file=sys.stderr)
     elif args.suite == "all":
         print("  COVERAGE GATE    (C# dynamic, HALTed engines) opcodes=196/196  syscalls=43/43  natives=127/127")
+    if fault_cov:
+        print(f"  FAULT COVERAGE   (C# dynamic, FAULTed engines) opcodes={fault_cov['opcodes']}  syscalls={fault_cov['syscalls']}  natives={fault_cov['natives']}")
+        if fault_cov["missing_fault_syscalls"]:
+            print(f"    missing fault syscalls: {', '.join(fault_cov['missing_fault_syscalls'])}")
+        if fault_cov["missing_fault_natives"]:
+            print(f"    missing fault natives ({len(fault_cov['missing_fault_natives'])}): {', '.join(fault_cov['missing_fault_natives'][:20])}")
     if _EXTENDED_API_STATE.get("codec_rust_stricter"):
         print("  CODEC rust-stricter (C# accepts, neo-rs rejects; never emitted/relayed by C#):", _EXTENDED_API_STATE["codec_rust_stricter"])
     if _EXTENDED_API_STATE.get("jit_counters"):

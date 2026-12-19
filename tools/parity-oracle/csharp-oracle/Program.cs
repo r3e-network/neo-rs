@@ -105,6 +105,7 @@ internal static class Program
             "oracle_filter" => OracleOps.HandleOracleFilter(req),
             "oracle_policy" => OracleOps.HandleOraclePolicy(req),
             "consensus_fsm" => ConsensusFsmOps.HandleConsensusFsm(req),
+            "plugins_rpc_batch" => PluginsRpcOps.HandlePluginsRpcBatch(req),
             _ => new JsonObject { ["harness_error"] = $"unknown op: {op}" },
         };
     }
