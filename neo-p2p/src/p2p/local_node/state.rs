@@ -267,6 +267,13 @@ impl LocalNode {
         self.record_broadcast(BroadcastEvent::Direct(inventory.to_bytes()));
     }
 
+    /// Returns whether broadcast history tracking is enabled.
+    #[inline]
+    #[must_use]
+    pub fn broadcast_history_enabled(&self) -> bool {
+        self.config.read().broadcast_history_limit > 0
+    }
+
     /// Records raw serialized direct broadcast bytes when history tracking is enabled.
     pub fn record_direct_bytes(&self, bytes: Vec<u8>) {
         if self.config.read().broadcast_history_limit == 0 {

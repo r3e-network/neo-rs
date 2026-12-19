@@ -279,9 +279,12 @@ impl LocalNodeActor {
                 ) {
                     let message = crate::p2p::messages::NetworkMessage::new(
                         crate::p2p::ProtocolMessage::Inv(group),
-                    );
-                    if let Ok(bytes) = message.to_bytes(false) {
-                        self.state.record_direct_bytes(bytes);
+                    )
+                    .with_shared_wire_cache();
+                    if self.state.broadcast_history_enabled()
+                        && let Ok(frame) = message.to_wire_frame(false)
+                    {
+                        self.state.record_direct_bytes(frame.into_vec());
                     }
                     for entry in self.state.remote_entries() {
                         if let Err(error) = entry
@@ -650,6 +653,26 @@ impl LocalNodeActor {
             None
         };
 
+        let shared_direct_msg = if relay_target.is_none() {
+            match inventory {
+                RelayInventory::Block(block) => Some(
+                    crate::p2p::messages::NetworkMessage::new(
+                        crate::p2p::ProtocolMessage::Block(block.clone()),
+                    )
+                    .with_shared_wire_cache(),
+                ),
+                RelayInventory::Extensible(payload) => Some(
+                    crate::p2p::messages::NetworkMessage::new(
+                        crate::p2p::ProtocolMessage::Extensible(payload.clone()),
+                    )
+                    .with_shared_wire_cache(),
+                ),
+                RelayInventory::Transaction(_) => None,
+            }
+        } else {
+            None
+        };
+
         for entry in self.state.remote_entries() {
             // For blocks, optionally skip peers that already have this block height.
             if let Some(target_index) = block_height
@@ -666,8 +689,11 @@ impl LocalNodeActor {
                     hash,
                     tx_accounts: tx_accounts.clone(),
                 }
+            } else if let Some(ref message) = shared_direct_msg {
+                // Direct send for Block/Extensible: share one lazy wire-frame cache across peers.
+                RemoteNodeCommand::SendFullNode(message.clone())
             } else {
-                // Direct send: push the full payload immediately.
+                // Direct send for Transaction: each peer applies its own bloom filter.
                 RemoteNodeCommand::SendInventory {
                     inventory: inventory.clone(),
                 }

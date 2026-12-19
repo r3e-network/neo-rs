@@ -18,6 +18,12 @@ impl RemoteNode {
         match command {
             RemoteNodeCommand::StartProtocol => self.start_protocol(self_ref, parent).await,
             RemoteNodeCommand::Send(message) => self.enqueue_message(message).await,
+            RemoteNodeCommand::SendFullNode(message) => {
+                if !self.is_full_node {
+                    return Ok(());
+                }
+                self.enqueue_message(message).await
+            }
             RemoteNodeCommand::Inbound(message) => self.on_inbound(message, self_ref, parent).await,
             RemoteNodeCommand::ConnectionError { error } => self.fail(parent, error).await,
             RemoteNodeCommand::Disconnect { reason, fault } => {
@@ -128,6 +134,8 @@ pub enum RemoteNodeCommand {
     StartProtocol,
     /// Serializes and sends a protocol message to the peer.
     Send(NetworkMessage),
+    /// Serializes and sends a pre-built fanout message only to full-node peers.
+    SendFullNode(NetworkMessage),
     /// Delivers a message received from the peer.
     Inbound(NetworkMessage),
     /// The underlying connection hit a network error.

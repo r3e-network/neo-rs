@@ -21,6 +21,8 @@ use super::payloads::{
 };
 use neo_primitives::codec::{BinaryWriter, MemoryReader, Serializable};
 use neo_protocol::payloads::{Block, Extensible, Transaction};
+use std::ops::Deref;
+use std::sync::{Arc, OnceLock};
 
 // ---------------------------------------------------------------------------
 // MessageHeader
@@ -283,6 +285,64 @@ impl ProtocolMessage {
 // NetworkMessage
 // ---------------------------------------------------------------------------
 
+/// Encoded P2P wire frame returned by [`NetworkMessage::to_wire_frame`].
+///
+/// Uncached single-peer messages stay [`Self::Owned`] without extra atomic
+/// allocation; fanout messages created via
+/// [`NetworkMessage::with_shared_wire_cache`] share a single [`Arc`] buffer
+/// across every recipient peer.
+#[derive(Debug, Clone)]
+pub enum EncodedWireFrame {
+    /// Freshly serialized wire bytes for an uncached message.
+    Owned(Vec<u8>),
+    /// Reference-counted wire bytes shared across all clones of a fanout message.
+    Shared(Arc<[u8]>),
+}
+
+impl EncodedWireFrame {
+    /// Borrows the encoded wire bytes.
+    #[inline]
+    #[must_use]
+    pub fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Owned(bytes) => bytes.as_slice(),
+            Self::Shared(bytes) => bytes.as_ref(),
+        }
+    }
+
+    /// Copies or unwraps into an owned `Vec<u8>`.
+    #[inline]
+    #[must_use]
+    pub fn into_vec(self) -> Vec<u8> {
+        match self {
+            Self::Owned(bytes) => bytes,
+            Self::Shared(bytes) => bytes.to_vec(),
+        }
+    }
+}
+
+impl Deref for EncodedWireFrame {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.as_slice()
+    }
+}
+
+impl AsRef<[u8]> for EncodedWireFrame {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+#[derive(Debug, Default)]
+struct EncodedWireCache {
+    uncompressed: OnceLock<Arc<[u8]>>,
+    compressed: OnceLock<Arc<[u8]>>,
+}
+
 /// Fully decoded network message combining header metadata and typed payload.
 #[derive(Debug, Clone)]
 pub struct NetworkMessage {
@@ -294,6 +354,8 @@ pub struct NetworkMessage {
     pub payload: ProtocolMessage,
     /// Raw payload bytes as sent on the wire (compressed when flag is set).
     wire_payload: Option<Vec<u8>>,
+    /// Lazily populated shared wire-frame cache enabled for fanout broadcasts.
+    encoded_cache: Option<Arc<EncodedWireCache>>,
 }
 
 impl NetworkMessage {
@@ -305,7 +367,20 @@ impl NetworkMessage {
             flags: MessageFlags::NONE,
             payload,
             wire_payload: None,
+            encoded_cache: None,
         }
+    }
+
+    /// Enables lazy single-encode wire-frame sharing across clones of this message.
+    ///
+    /// Call once before fanning out a broadcast message so every peer reuses the
+    /// exact same serialized (and optionally LZ4-compressed) frame buffer.
+    #[must_use]
+    pub fn with_shared_wire_cache(mut self) -> Self {
+        if self.encoded_cache.is_none() {
+            self.encoded_cache = Some(Arc::new(EncodedWireCache::default()));
+        }
+        self
     }
 
     /// Convenience accessor for the command associated with the payload.
@@ -326,6 +401,35 @@ impl NetworkMessage {
     pub fn wire_size(&self) -> usize {
         let payload = self.payload.wire_payload_size();
         2 + neo_primitives::codec::var_int::encoded_len(payload as u64) + payload
+    }
+
+    /// Returns the message encoded as wire bytes, reusing the shared fanout cache
+    /// when enabled via [`Self::with_shared_wire_cache`].
+    pub fn to_wire_frame(&self, allow_compression: bool) -> P2PResult<EncodedWireFrame> {
+        let Some(cache) = &self.encoded_cache else {
+            return self.to_bytes(allow_compression).map(EncodedWireFrame::Owned);
+        };
+        let may_compress = allow_compression
+            && self.payload.should_try_compress()
+            && self.payload.wire_payload_size() > neo_primitives::codec::COMPRESSION_MIN_SIZE;
+        if !may_compress {
+            if let Some(cached) = cache.uncompressed.get() {
+                return Ok(EncodedWireFrame::Shared(Arc::clone(cached)));
+            }
+            let encoded: Arc<[u8]> = Arc::from(self.to_bytes(false)?);
+            let _ = cache.uncompressed.set(Arc::clone(&encoded));
+            return Ok(EncodedWireFrame::Shared(encoded));
+        }
+        if let Some(cached) = cache.compressed.get() {
+            return Ok(EncodedWireFrame::Shared(Arc::clone(cached)));
+        }
+        let encoded: Arc<[u8]> = Arc::from(self.to_bytes(true)?);
+        if encoded.first() == Some(&MessageFlags::NONE.to_byte()) {
+            // Compression did not shrink the frame, so uncompressed peers share it too.
+            let _ = cache.uncompressed.set(Arc::clone(&encoded));
+        }
+        let _ = cache.compressed.set(Arc::clone(&encoded));
+        Ok(EncodedWireFrame::Shared(encoded))
     }
 
     /// Returns the message encoded as wire bytes (flags + command + payload).
@@ -455,6 +559,7 @@ impl NetworkMessage {
             flags,
             payload,
             wire_payload: Some(wire_slice.to_vec()),
+            encoded_cache: None,
         })
     }
 }
@@ -747,5 +852,42 @@ mod tests {
             4 * 1024
         );
         let _ = raw_alert;
+    }
+
+    #[test]
+    fn shared_wire_cache_reuses_single_encoded_buffer_across_clones() {
+        let uncached = NetworkMessage::new(ProtocolMessage::GetAddr);
+        assert!(matches!(
+            uncached.to_wire_frame(false).expect("encode uncached"),
+            EncodedWireFrame::Owned(_)
+        ));
+
+        let hashes = vec![neo_primitives::UInt256::from([0x11; 32]); 16];
+        let inv = InvPayload::new(crate::p2p::payloads::InventoryType::Transaction, hashes);
+        let msg = NetworkMessage::new(ProtocolMessage::Inv(inv)).with_shared_wire_cache();
+        let peer_a = msg.clone();
+        let peer_b = msg.clone();
+
+        let expected_raw = msg.to_bytes(false).expect("expected raw");
+        let expected_cmp = msg.to_bytes(true).expect("expected compressed");
+        let frame_a = peer_a.to_wire_frame(false).expect("frame a");
+        let frame_b = peer_b.to_wire_frame(false).expect("frame b");
+        assert_eq!(frame_a.as_slice(), expected_raw.as_slice());
+        match (frame_a, frame_b) {
+            (EncodedWireFrame::Shared(a), EncodedWireFrame::Shared(b)) => {
+                assert!(Arc::ptr_eq(&a, &b), "uncompressed fanout must share Arc");
+            }
+            _ => panic!("expected Shared wire frames"),
+        }
+
+        let cmp_a = peer_a.to_wire_frame(true).expect("cmp a");
+        let cmp_b = peer_b.to_wire_frame(true).expect("cmp b");
+        assert_eq!(cmp_a.as_slice(), expected_cmp.as_slice());
+        match (cmp_a, cmp_b) {
+            (EncodedWireFrame::Shared(a), EncodedWireFrame::Shared(b)) => {
+                assert!(Arc::ptr_eq(&a, &b), "compressed fanout must share Arc");
+            }
+            _ => panic!("expected Shared compressed frames"),
+        }
     }
 }

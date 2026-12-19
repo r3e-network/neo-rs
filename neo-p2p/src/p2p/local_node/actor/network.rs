@@ -90,7 +90,7 @@ impl LocalNodeActor {
         if self.peer.connected_count() > 0 {
             // When we already have connected peers, rely on GetAddr only.
             trace!(target: "neo", requested, "requesting additional peers from network");
-            let message = NetworkMessage::new(ProtocolMessage::GetAddr);
+            let message = NetworkMessage::new(ProtocolMessage::GetAddr).with_shared_wire_cache();
             for entry in self.state.remote_entries() {
                 if let Err(error) = entry
                     .peer

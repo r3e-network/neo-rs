@@ -273,7 +273,7 @@ impl PeerConnection {
         self.ensure_active()?;
 
         let command = message.command();
-        let bytes = message.to_bytes(self.compression_allowed)?;
+        let bytes = message.to_wire_frame(self.compression_allowed)?;
         let _timeout = self.frame_config.write_timeout;
 
         tracing::debug!(
@@ -693,7 +693,7 @@ impl PeerWriter {
                 .await?;
         }
 
-        let bytes = message.to_bytes(self.compression_allowed)?;
+        let bytes = message.to_wire_frame(self.compression_allowed)?;
         write_all_with_timeout(&mut self.writer, self.frame_config.write_timeout, &bytes).await?;
 
         self.stats.messages_sent += 1;
@@ -714,15 +714,15 @@ impl PeerWriter {
             self.flush().await?;
         }
 
-        let mut buffers: Vec<Vec<u8>> = Vec::with_capacity(messages.len());
+        let mut buffers = Vec::with_capacity(messages.len());
         let mut total_bytes = 0;
         for message in messages {
-            let bytes = message.to_bytes(self.compression_allowed)?;
+            let bytes = message.to_wire_frame(self.compression_allowed)?;
             total_bytes += bytes.len();
             buffers.push(bytes);
         }
 
-        let buffer_refs: Vec<&[u8]> = buffers.iter().map(Vec::as_slice).collect();
+        let buffer_refs: Vec<&[u8]> = buffers.iter().map(|b| b.as_slice()).collect();
         write_frame_vectored(&mut self.writer, &self.frame_config, &buffer_refs).await?;
 
         self.stats.messages_sent += messages.len() as u64;
