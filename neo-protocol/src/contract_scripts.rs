@@ -90,6 +90,118 @@ pub fn check_multisig_hash() -> [u8; 4] {
     })
 }
 
+/// Returns the 4-byte interop hash of `System.Contract.Call`.
+#[inline]
+#[must_use]
+pub fn contract_call_hash() -> [u8; 4] {
+    static HASH: OnceLock<[u8; 4]> = OnceLock::new();
+    *HASH.get_or_init(|| {
+        let digest = Crypto::sha256(b"System.Contract.Call");
+        [digest[0], digest[1], digest[2], digest[3]]
+    })
+}
+
+const WITNESS_CACHE_SHARDS: usize = 64;
+const WITNESS_CACHE_PER_SHARD: usize = 1024;
+
+struct WitnessCacheShard {
+    set: std::collections::HashSet<[u8; 32]>,
+    ring: std::collections::VecDeque<[u8; 32]>,
+}
+
+impl WitnessCacheShard {
+    fn new() -> Self {
+        Self {
+            set: std::collections::HashSet::new(),
+            ring: std::collections::VecDeque::new(),
+        }
+    }
+
+    fn contains(&self, key: &[u8; 32]) -> bool {
+        self.set.contains(key)
+    }
+
+    fn insert(&mut self, key: [u8; 32]) {
+        if !self.set.insert(key) {
+            return;
+        }
+        self.ring.push_back(key);
+        if self.ring.len() > WITNESS_CACHE_PER_SHARD
+            && let Some(evicted) = self.ring.pop_front()
+        {
+            self.set.remove(&evicted);
+        }
+    }
+}
+
+struct VerifiedWitnessCache {
+    shards: [parking_lot::Mutex<WitnessCacheShard>; WITNESS_CACHE_SHARDS],
+}
+
+impl VerifiedWitnessCache {
+    fn global() -> &'static Self {
+        static CACHE: OnceLock<VerifiedWitnessCache> = OnceLock::new();
+        CACHE.get_or_init(|| Self {
+            shards: std::array::from_fn(|_| parking_lot::Mutex::new(WitnessCacheShard::new())),
+        })
+    }
+
+    #[inline]
+    fn contains(&self, key: &[u8; 32]) -> bool {
+        let shard = usize::from(key[0]) & (WITNESS_CACHE_SHARDS - 1);
+        self.shards[shard].lock().contains(key)
+    }
+
+    #[inline]
+    fn insert(&self, key: [u8; 32]) {
+        let shard = usize::from(key[0]) & (WITNESS_CACHE_SHARDS - 1);
+        self.shards[shard].lock().insert(key);
+    }
+}
+
+fn single_sig_cache_key(
+    hash_data: &[u8],
+    account: &UInt160,
+    signature: &[u8; 64],
+    public_key: &[u8],
+) -> [u8; 32] {
+    let mut hasher = Sha256Hasher::new();
+    hasher.update(b"neo-wit-single-v1:");
+    hasher.update((hash_data.len() as u64).to_le_bytes());
+    hasher.update(hash_data);
+    hasher.update(account.to_bytes());
+    hasher.update(signature);
+    hasher.update((public_key.len() as u64).to_le_bytes());
+    hasher.update(public_key);
+    hasher.finalize()
+}
+
+fn multi_sig_cache_key(
+    message: &[u8],
+    account: &UInt160,
+    required_signatures: usize,
+    public_keys: &[Vec<u8>],
+    signatures: &[Vec<u8>],
+) -> [u8; 32] {
+    let mut hasher = Sha256Hasher::new();
+    hasher.update(b"neo-wit-multi-v1:");
+    hasher.update((message.len() as u64).to_le_bytes());
+    hasher.update(message);
+    hasher.update(account.to_bytes());
+    hasher.update((required_signatures as u64).to_le_bytes());
+    hasher.update((public_keys.len() as u64).to_le_bytes());
+    for pk in public_keys {
+        hasher.update((pk.len() as u64).to_le_bytes());
+        hasher.update(pk);
+    }
+    hasher.update((signatures.len() as u64).to_le_bytes());
+    for sig in signatures {
+        hasher.update((sig.len() as u64).to_le_bytes());
+        hasher.update(sig);
+    }
+    hasher.finalize()
+}
+
 /// Encodes a signed `i64` as NeoVM push-integer bytecode matching
 /// `ScriptBuilder::emit_push_int`.
 #[inline]
@@ -408,8 +520,17 @@ pub fn verify_witness_signature(
     let signature_bytes: [u8; 64] = signature
         .try_into()
         .map_err(|_| "Invalid signature length".to_string())?;
-    Secp256r1Crypto::verify(hash_data, &signature_bytes, public_key)
-        .map_err(|e| format!("ECDSA verification failed: {e}"))
+    let cache_key = single_sig_cache_key(hash_data, account, &signature_bytes, public_key);
+    let cache = VerifiedWitnessCache::global();
+    if cache.contains(&cache_key) {
+        return Ok(true);
+    }
+    let valid = Secp256r1Crypto::verify(hash_data, &signature_bytes, public_key)
+        .map_err(|e| format!("ECDSA verification failed: {e}"))?;
+    if valid {
+        cache.insert(cache_key);
+    }
+    Ok(valid)
 }
 
 /// Verifies a multi-signature witness against `message` and `account`.
@@ -432,6 +553,11 @@ pub fn verify_witness_multi_signature(
     };
     if expected_account != *account {
         return Ok(false);
+    }
+    let cache_key = multi_sig_cache_key(message, account, required_signatures, public_keys, signatures);
+    let cache = VerifiedWitnessCache::global();
+    if cache.contains(&cache_key) {
+        return Ok(true);
     }
 
     let total_keys = public_keys.len();
@@ -458,7 +584,11 @@ pub fn verify_witness_multi_signature(
         }
     }
 
-    Ok(sig_index == required_signatures)
+    let valid = sig_index == required_signatures;
+    if valid {
+        cache.insert(cache_key);
+    }
+    Ok(valid)
 }
 
 /// Represents a contract verification script and parameter list (matches C# `Contract`).
