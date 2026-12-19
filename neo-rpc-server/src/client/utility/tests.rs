@@ -59,10 +59,10 @@ fn get_key_pair_accepts_wif_and_hex() {
 #[test]
 fn get_key_pair_rejects_invalid_input() {
     let err = RpcUtility::key_pair("").expect_err("empty");
-    assert_eq!(err, "Key cannot be empty");
+    assert_eq!(err.data(), Some("Key cannot be empty"));
 
     let err = RpcUtility::key_pair("00").expect_err("invalid");
-    assert_eq!(err, "Invalid key format");
+    assert_eq!(err.data(), Some("Invalid key format"));
 }
 
 #[test]
@@ -81,11 +81,11 @@ fn get_script_hash_accepts_hash_and_rejects_invalid() {
 
     let err =
         RpcUtility::get_script_hash("", &ProtocolSettings::default_settings()).expect_err("empty");
-    assert_eq!(err, "Account cannot be empty");
+    assert_eq!(err.data(), Some("Account cannot be empty"));
 
     let err = RpcUtility::get_script_hash("00", &ProtocolSettings::default_settings())
         .expect_err("invalid");
-    assert_eq!(err, "Invalid account format");
+    assert_eq!(err.data(), Some("Invalid account format"));
 }
 
 #[test]
@@ -246,7 +246,7 @@ fn transaction_from_json_rejects_empty_optional_array_entries() {
 
         let err = RpcUtility::transaction_from_json(&json, &ProtocolSettings::default_settings())
             .expect_err("empty array slot should fail");
-        assert_eq!(err, expected);
+        assert_eq!(err.data(), Some(expected));
     }
 }
 
@@ -324,7 +324,7 @@ fn header_from_json_rejects_empty_witness_entry() {
 
     let err = RpcUtility::header_from_json(&json, &ProtocolSettings::default_settings())
         .expect_err("empty witness slot should fail");
-    assert_eq!(err, "Witness entry must be an object");
+    assert_eq!(err.data(), Some("Witness entry must be an object"));
 }
 
 #[test]

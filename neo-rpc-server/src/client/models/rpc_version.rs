@@ -84,49 +84,56 @@ impl RpcVersion {
 
     /// Creates from JSON
     /// Matches C# `FromJson`
-    pub fn from_json(json: &Map<String, Value>) -> Result<Self, String> {
-        let tcp_port = json
-            .get("tcpport")
-            .and_then(neo_primitives::codec::json::as_csharp_number)
-            .ok_or("Missing or invalid 'tcpport' field")? as i32;
+    pub fn from_json(
+        json: &Map<String, Value>,
+    ) -> Result<Self, crate::client::client_error::ClientRpcError> {
+        let result: Result<_, String> = (|| {
+            let tcp_port = json
+                .get("tcpport")
+                .and_then(neo_primitives::codec::json::as_csharp_number)
+                .ok_or("Missing or invalid 'tcpport' field")? as i32;
 
-        let nonce = json
-            .get("nonce")
-            .and_then(neo_primitives::codec::json::as_csharp_number)
-            .ok_or("Missing or invalid 'nonce' field")? as u32;
+            let nonce = json
+                .get("nonce")
+                .and_then(neo_primitives::codec::json::as_csharp_number)
+                .ok_or("Missing or invalid 'nonce' field")? as u32;
 
-        let user_agent = json
-            .get("useragent")
-            .and_then(neo_primitives::codec::json::as_csharp_string)
-            .ok_or("Missing or invalid 'useragent' field")?;
+            let user_agent = json
+                .get("useragent")
+                .and_then(neo_primitives::codec::json::as_csharp_string)
+                .ok_or("Missing or invalid 'useragent' field")?;
 
-        let protocol_json = json
-            .get("protocol")
-            .and_then(|v| v.as_object())
-            .ok_or("Missing or invalid 'protocol' field")?;
-        let protocol = RpcProtocol::from_json(protocol_json)?;
+            let protocol_json = json
+                .get("protocol")
+                .and_then(|v| v.as_object())
+                .ok_or("Missing or invalid 'protocol' field")?;
+            let protocol = RpcProtocol::from_json(protocol_json).map_err(|e| e.to_string())?;
 
-        let ws_port = match json.get("wsport") {
-            Some(Value::Number(number)) => number.as_f64().map(|v| v as i32),
-            Some(Value::String(text)) => Some(
-                text.parse::<i32>()
-                    .map_err(|_| format!("Invalid 'wsport' field: {text}"))?,
-            ),
-            _ => None,
-        };
-        let rpc = json
-            .get("rpc")
-            .and_then(|v| v.as_object())
-            .map(RpcServerSettings::from_json)
-            .transpose()?;
+            let ws_port = match json.get("wsport") {
+                Some(Value::Number(number)) => number.as_f64().map(|v| v as i32),
+                Some(Value::String(text)) => Some(
+                    text.parse::<i32>()
+                        .map_err(|_| format!("Invalid 'wsport' field: {text}"))?,
+                ),
+                _ => None,
+            };
+            let rpc = json
+                .get("rpc")
+                .and_then(|v| v.as_object())
+                .map(|obj| RpcServerSettings::from_json(obj).map_err(|e| e.to_string()))
+                .transpose()?;
 
-        Ok(Self {
-            tcp_port,
-            nonce,
-            user_agent,
-            ws_port,
-            protocol,
-            rpc,
+            Ok(Self {
+                tcp_port,
+                nonce,
+                user_agent,
+                ws_port,
+                protocol,
+                rpc,
+            })
+        })();
+        result.map_err(|err| {
+            crate::client::client_error::ClientRpcError::invalid_params().with_data(err)
         })
     }
 }
@@ -160,18 +167,26 @@ impl RpcServerSettings {
     }
 
     /// Creates from JSON
-    pub fn from_json(json: &Map<String, Value>) -> Result<Self, String> {
-        let max_iterator_result_items =
-            json.get("maxiteratorresultitems")
+    pub fn from_json(
+        json: &Map<String, Value>,
+    ) -> Result<Self, crate::client::client_error::ClientRpcError> {
+        let result: Result<_, String> = (|| {
+            let max_iterator_result_items = json
+                .get("maxiteratorresultitems")
                 .and_then(neo_primitives::codec::json::as_csharp_number)
-                .ok_or("Missing or invalid 'maxiteratorresultitems' field")? as u32;
-        let session_enabled = neo_primitives::codec::json::as_csharp_boolean(
-            json.get("sessionenabled")
-                .ok_or("Missing or invalid 'sessionenabled' field")?,
-        );
-        Ok(Self {
-            max_iterator_result_items,
-            session_enabled,
+                .ok_or("Missing or invalid 'maxiteratorresultitems' field")?
+                as u32;
+            let session_enabled = neo_primitives::codec::json::as_csharp_boolean(
+                json.get("sessionenabled")
+                    .ok_or("Missing or invalid 'sessionenabled' field")?,
+            );
+            Ok(Self {
+                max_iterator_result_items,
+                session_enabled,
+            })
+        })();
+        result.map_err(|err| {
+            crate::client::client_error::ClientRpcError::invalid_params().with_data(err)
         })
     }
 }
@@ -308,89 +323,99 @@ impl RpcProtocol {
 
     /// Creates from JSON
     /// Matches C# `FromJson`
-    pub fn from_json(json: &Map<String, Value>) -> Result<Self, String> {
-        let network = json
-            .get("network")
-            .and_then(neo_primitives::codec::json::as_csharp_number)
-            .ok_or("Missing or invalid 'network' field")? as u32;
-
-        let validators_count =
-            json.get("validatorscount")
+    pub fn from_json(
+        json: &Map<String, Value>,
+    ) -> Result<Self, crate::client::client_error::ClientRpcError> {
+        let result: Result<_, String> = (|| {
+            let network = json
+                .get("network")
                 .and_then(neo_primitives::codec::json::as_csharp_number)
-                .ok_or("Missing or invalid 'validatorscount' field")? as i32;
+                .ok_or("Missing or invalid 'network' field")? as u32;
 
-        let milliseconds_per_block =
-            json.get("msperblock")
+            let validators_count =
+                json.get("validatorscount")
+                    .and_then(neo_primitives::codec::json::as_csharp_number)
+                    .ok_or("Missing or invalid 'validatorscount' field")? as i32;
+
+            let milliseconds_per_block =
+                json.get("msperblock")
+                    .and_then(neo_primitives::codec::json::as_csharp_number)
+                    .ok_or("Missing or invalid 'msperblock' field")? as u32;
+
+            let max_valid_until_block_increment = json
+                .get("maxvaliduntilblockincrement")
                 .and_then(neo_primitives::codec::json::as_csharp_number)
-                .ok_or("Missing or invalid 'msperblock' field")? as u32;
+                .ok_or("Missing or invalid 'maxvaliduntilblockincrement' field")?
+                as u32;
 
-        let max_valid_until_block_increment = json
-            .get("maxvaliduntilblockincrement")
-            .and_then(neo_primitives::codec::json::as_csharp_number)
-            .ok_or("Missing or invalid 'maxvaliduntilblockincrement' field")?
-            as u32;
+            let max_traceable_blocks =
+                json.get("maxtraceableblocks")
+                    .and_then(neo_primitives::codec::json::as_csharp_number)
+                    .ok_or("Missing or invalid 'maxtraceableblocks' field")? as u32;
 
-        let max_traceable_blocks =
-            json.get("maxtraceableblocks")
+            let address_version =
+                json.get("addressversion")
+                    .and_then(neo_primitives::codec::json::as_csharp_number)
+                    .ok_or("Missing or invalid 'addressversion' field")? as u8;
+
+            let max_transactions_per_block = json
+                .get("maxtransactionsperblock")
                 .and_then(neo_primitives::codec::json::as_csharp_number)
-                .ok_or("Missing or invalid 'maxtraceableblocks' field")? as u32;
+                .ok_or("Missing or invalid 'maxtransactionsperblock' field")?
+                as u32;
 
-        let address_version =
-            json.get("addressversion")
+            let memory_pool_max_transactions = json
+                .get("memorypoolmaxtransactions")
                 .and_then(neo_primitives::codec::json::as_csharp_number)
-                .ok_or("Missing or invalid 'addressversion' field")? as u8;
+                .ok_or("Missing or invalid 'memorypoolmaxtransactions' field")?
+                as i32;
 
-        let max_transactions_per_block =
-            json.get("maxtransactionsperblock")
+            let initial_gas_distribution = json
+                .get("initialgasdistribution")
                 .and_then(neo_primitives::codec::json::as_csharp_number)
-                .ok_or("Missing or invalid 'maxtransactionsperblock' field")? as u32;
+                .ok_or("Missing or invalid 'initialgasdistribution' field")?
+                as i64;
 
-        let memory_pool_max_transactions =
-            json.get("memorypoolmaxtransactions")
-                .and_then(neo_primitives::codec::json::as_csharp_number)
-                .ok_or("Missing or invalid 'memorypoolmaxtransactions' field")? as i32;
+            // Parse hardforks
+            let hardforks = json
+                .get("hardforks")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter(|item| !item.is_null())
+                        .filter_map(|token| token.as_object())
+                        .filter_map(|obj| {
+                            let name = obj.get("name")?.as_str().map(str::to_owned)?;
+                            let block_height = obj.get("blockheight")?.as_f64()? as u32;
+                            Some((name, block_height))
+                        })
+                        .collect::<BTreeMap<_, _>>()
+                })
+                .unwrap_or_default();
 
-        let initial_gas_distribution =
-            json.get("initialgasdistribution")
-                .and_then(neo_primitives::codec::json::as_csharp_number)
-                .ok_or("Missing or invalid 'initialgasdistribution' field")? as i64;
+            // Parse seed list
+            let seed_list = parse_string_array_lossy(json, "seedlist");
 
-        // Parse hardforks
-        let hardforks = json
-            .get("hardforks")
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter(|item| !item.is_null())
-                    .filter_map(|token| token.as_object())
-                    .filter_map(|obj| {
-                        let name = obj.get("name")?.as_str().map(str::to_owned)?;
-                        let block_height = obj.get("blockheight")?.as_f64()? as u32;
-                        Some((name, block_height))
-                    })
-                    .collect::<BTreeMap<_, _>>()
+            // Parse standby committee
+            let standby_committee = parse_string_array_lossy(json, "standbycommittee");
+
+            Ok(Self {
+                network,
+                validators_count,
+                milliseconds_per_block,
+                max_valid_until_block_increment,
+                max_traceable_blocks,
+                address_version,
+                max_transactions_per_block,
+                memory_pool_max_transactions,
+                initial_gas_distribution,
+                hardforks,
+                seed_list,
+                standby_committee,
             })
-            .unwrap_or_default();
-
-        // Parse seed list
-        let seed_list = parse_string_array_lossy(json, "seedlist");
-
-        // Parse standby committee
-        let standby_committee = parse_string_array_lossy(json, "standbycommittee");
-
-        Ok(Self {
-            network,
-            validators_count,
-            milliseconds_per_block,
-            max_valid_until_block_increment,
-            max_traceable_blocks,
-            address_version,
-            max_transactions_per_block,
-            memory_pool_max_transactions,
-            initial_gas_distribution,
-            hardforks,
-            seed_list,
-            standby_committee,
+        })();
+        result.map_err(|err| {
+            crate::client::client_error::ClientRpcError::invalid_params().with_data(err)
         })
     }
 }

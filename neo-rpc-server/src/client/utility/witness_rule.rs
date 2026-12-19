@@ -87,7 +87,8 @@ fn condition_from_json(
                 .get("hash")
                 .and_then(neo_primitives::codec::json::as_csharp_string)
                 .ok_or_else(|| "CalledByContract missing hash".to_string())?;
-            let hash = super::RpcUtility::get_script_hash(&hash, protocol_settings)?;
+            let hash = super::RpcUtility::get_script_hash(&hash, protocol_settings)
+                .map_err(|e| e.to_string())?;
             Ok(WitnessCondition::CalledByContract { hash })
         }
         "ScriptHash" => {
@@ -95,7 +96,8 @@ fn condition_from_json(
                 .get("hash")
                 .and_then(neo_primitives::codec::json::as_csharp_string)
                 .ok_or_else(|| "ScriptHash condition missing hash".to_string())?;
-            let hash = super::RpcUtility::get_script_hash(&hash, protocol_settings)?;
+            let hash = super::RpcUtility::get_script_hash(&hash, protocol_settings)
+                .map_err(|e| e.to_string())?;
             Ok(WitnessCondition::ScriptHash { hash })
         }
         "CalledByEntry" => Ok(WitnessCondition::CalledByEntry),

@@ -86,13 +86,12 @@ impl RpcServerBlockchain {
     }
 
     fn get_best_block_hash(server: &RpcServer, _params: &[Value]) -> Result<Value, RpcError> {
-        Ok(Value::String(Self::best_block_hash_val(server)?.to_string()))
+        Ok(Value::String(
+            Self::best_block_hash_val(server)?.to_string(),
+        ))
     }
 
-    fn get_best_block_hash_raw(
-        server: &RpcServer,
-        _params: &[Value],
-    ) -> Result<Vec<u8>, RpcError> {
+    fn get_best_block_hash_raw(server: &RpcServer, _params: &[Value]) -> Result<Vec<u8>, RpcError> {
         Ok(json_display_string(&Self::best_block_hash_val(server)?))
     }
 
@@ -109,10 +108,7 @@ impl RpcServerBlockchain {
         Ok(json!(Self::block_count_val(server)?))
     }
 
-    fn get_block_count_raw(
-        server: &RpcServer,
-        _params: &[Value],
-    ) -> Result<Vec<u8>, RpcError> {
+    fn get_block_count_raw(server: &RpcServer, _params: &[Value]) -> Result<Vec<u8>, RpcError> {
         Ok(json_u32(Self::block_count_val(server)?))
     }
 
@@ -130,10 +126,7 @@ impl RpcServerBlockchain {
         Ok(base_height.saturating_add(1))
     }
 
-    fn get_block_header_count(
-        server: &RpcServer,
-        _params: &[Value],
-    ) -> Result<Value, RpcError> {
+    fn get_block_header_count(server: &RpcServer, _params: &[Value]) -> Result<Value, RpcError> {
         Ok(json!(Self::block_header_count_val(server)?))
     }
 
@@ -165,10 +158,7 @@ impl RpcServerBlockchain {
         ))
     }
 
-    fn get_block_hash_raw(
-        server: &RpcServer,
-        params: &[Value],
-    ) -> Result<Vec<u8>, RpcError> {
+    fn get_block_hash_raw(server: &RpcServer, params: &[Value]) -> Result<Vec<u8>, RpcError> {
         Ok(json_display_string(&Self::block_hash_val(server, params)?))
     }
 
@@ -255,10 +245,7 @@ impl RpcServerBlockchain {
         Ok(Value::String(serialize_to_base64(&header)?))
     }
 
-    fn get_block_header_raw(
-        server: &RpcServer,
-        params: &[Value],
-    ) -> Result<Vec<u8>, RpcError> {
+    fn get_block_header_raw(server: &RpcServer, params: &[Value]) -> Result<Vec<u8>, RpcError> {
         let identifier = Self::parse_block_identifier(params, "getblockheader")?;
         let verbose = Self::parse_verbose(params.get(1))?;
         let store = server.system().store_cache();
@@ -272,8 +259,10 @@ impl RpcServerBlockchain {
             .get_block_hash_by_index(&store, header.index().saturating_add(1))
             .map_err(internal_error)?;
         let hash = header.hash();
-        let next_consensus =
-            WalletHelper::to_address(header.next_consensus(), server.system().settings().address_version);
+        let next_consensus = WalletHelper::to_address(
+            header.next_consensus(),
+            server.system().settings().address_version,
+        );
         let payload = RpcHeaderFields::new(
             &header,
             &hash,
@@ -330,10 +319,7 @@ impl RpcServerBlockchain {
         }))
     }
 
-    fn get_raw_transaction_raw(
-        server: &RpcServer,
-        params: &[Value],
-    ) -> Result<Vec<u8>, RpcError> {
+    fn get_raw_transaction_raw(server: &RpcServer, params: &[Value]) -> Result<Vec<u8>, RpcError> {
         let verbose = Self::parse_verbose(params.get(1))?;
         if !verbose {
             let _span = tracing::info_span!("rpc_get_raw_transaction").entered();
@@ -517,10 +503,7 @@ impl RpcServerBlockchain {
         ))
     }
 
-    fn get_next_block_validators(
-        server: &RpcServer,
-        _params: &[Value],
-    ) -> Result<Value, RpcError> {
+    fn get_next_block_validators(server: &RpcServer, _params: &[Value]) -> Result<Value, RpcError> {
         let system = server.system();
         let settings = system.settings();
         let store = system.store_cache();
@@ -555,9 +538,9 @@ impl RpcServerBlockchain {
         let store = system.store_cache();
         let snapshot = store.data_cache().clone();
         let neo = neo_execution::native::neo_token::NeoToken::new();
-        let candidates = neo.get_candidates_snapshot(&snapshot).map_err(|_| {
-            RpcError::internal_server_error().with_data("Can't get candidates.")
-        })?;
+        let candidates = neo
+            .get_candidates_snapshot(&snapshot)
+            .map_err(|_| RpcError::internal_server_error().with_data("Can't get candidates."))?;
         let validators = neo
             .get_next_block_validators_snapshot(
                 &snapshot,
@@ -922,7 +905,7 @@ fn contract_state_to_json(contract: &ContractState) -> Value {
 
     match rpc_contract.to_json() {
         Ok(obj) => Value::Object(obj),
-        Err(err) => json!({ "error": err }),
+        Err(err) => json!({ "error": err.to_string() }),
     }
 }
 

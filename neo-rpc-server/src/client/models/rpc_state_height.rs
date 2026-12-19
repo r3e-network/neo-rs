@@ -45,29 +45,38 @@ impl RpcStateHeight {
     }
 
     /// Creates from JSON
-    pub fn from_json(json: &Map<String, Value>) -> Result<Self, String> {
-        let local_root_index = match json.get("localrootindex") {
-            None => return Err("Missing 'localrootindex' field".to_string()),
-            Some(Value::Null) => None,
-            Some(token) => Some(
-                token
-                    .as_f64()
-                    .ok_or("Missing or invalid 'localrootindex' field")? as u32,
-            ),
-        };
-        let validated_root_index = match json.get("validatedrootindex") {
-            None => return Err("Missing 'validatedrootindex' field".to_string()),
-            Some(Value::Null) => None,
-            Some(token) => Some(
-                token
-                    .as_f64()
-                    .ok_or("Missing or invalid 'validatedrootindex' field")? as u32,
-            ),
-        };
+    pub fn from_json(
+        json: &Map<String, Value>,
+    ) -> Result<Self, crate::client::client_error::ClientRpcError> {
+        let result: Result<_, String> = (|| {
+            let local_root_index = match json.get("localrootindex") {
+                None => return Err("Missing 'localrootindex' field".to_string()),
+                Some(Value::Null) => None,
+                Some(token) => Some(
+                    token
+                        .as_f64()
+                        .ok_or("Missing or invalid 'localrootindex' field")?
+                        as u32,
+                ),
+            };
+            let validated_root_index = match json.get("validatedrootindex") {
+                None => return Err("Missing 'validatedrootindex' field".to_string()),
+                Some(Value::Null) => None,
+                Some(token) => Some(
+                    token
+                        .as_f64()
+                        .ok_or("Missing or invalid 'validatedrootindex' field")?
+                        as u32,
+                ),
+            };
 
-        Ok(Self {
-            local_root_index,
-            validated_root_index,
+            Ok(Self {
+                local_root_index,
+                validated_root_index,
+            })
+        })();
+        result.map_err(|err| {
+            crate::client::client_error::ClientRpcError::invalid_params().with_data(err)
         })
     }
 }

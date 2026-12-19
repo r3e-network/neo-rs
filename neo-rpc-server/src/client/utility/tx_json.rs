@@ -158,7 +158,7 @@ pub(super) fn header_from_json(
             let obj = token
                 .as_object()
                 .ok_or_else(|| "Witness entry must be an object".to_string())?;
-            super::RpcUtility::witness_from_json(obj)
+            super::RpcUtility::witness_from_json(obj).map_err(|e| e.to_string())
         },
     )?;
 

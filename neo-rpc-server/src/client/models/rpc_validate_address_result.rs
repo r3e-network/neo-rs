@@ -33,18 +33,25 @@ impl RpcValidateAddressResult {
 
     /// Creates from JSON
     /// Matches C# `FromJson`
-    pub fn from_json(json: &Map<String, Value>) -> Result<Self, String> {
-        let address = json
-            .get("address")
-            .and_then(neo_primitives::codec::json::as_csharp_string)
-            .ok_or("Missing or invalid 'address' field")?;
+    pub fn from_json(
+        json: &Map<String, Value>,
+    ) -> Result<Self, crate::client::client_error::ClientRpcError> {
+        let result: Result<_, String> = (|| {
+            let address = json
+                .get("address")
+                .and_then(neo_primitives::codec::json::as_csharp_string)
+                .ok_or("Missing or invalid 'address' field")?;
 
-        let is_valid = json
-            .get("isvalid")
-            .map(neo_primitives::codec::json::as_csharp_boolean)
-            .ok_or("Missing or invalid 'isvalid' field")?;
+            let is_valid = json
+                .get("isvalid")
+                .map(neo_primitives::codec::json::as_csharp_boolean)
+                .ok_or("Missing or invalid 'isvalid' field")?;
 
-        Ok(Self { address, is_valid })
+            Ok(Self { address, is_valid })
+        })();
+        result.map_err(|err| {
+            crate::client::client_error::ClientRpcError::invalid_params().with_data(err)
+        })
     }
 }
 

@@ -48,28 +48,37 @@ impl RpcValidator {
 
     /// Creates from JSON
     /// Matches C# `FromJson`
-    pub fn from_json(json: &Map<String, Value>) -> Result<Self, String> {
-        let public_key = json
-            .get("publickey")
-            .and_then(neo_primitives::codec::json::as_csharp_string)
-            .ok_or("Missing or invalid 'publickey' field")?;
+    pub fn from_json(
+        json: &Map<String, Value>,
+    ) -> Result<Self, crate::client::client_error::ClientRpcError> {
+        let result: Result<_, String> = (|| {
+            let public_key = json
+                .get("publickey")
+                .and_then(neo_primitives::codec::json::as_csharp_string)
+                .ok_or("Missing or invalid 'publickey' field")?;
 
-        let votes_token = json
-            .get("votes")
-            .ok_or("Missing or invalid 'votes' field")?;
-        let votes =
-            parse_number_or_string_token(votes_token, "votes", "Invalid 'votes' field", |value| {
-                BigInt::from(value as i64)
-            })?;
+            let votes_token = json
+                .get("votes")
+                .ok_or("Missing or invalid 'votes' field")?;
+            let votes = parse_number_or_string_token(
+                votes_token,
+                "votes",
+                "Invalid 'votes' field",
+                |value| BigInt::from(value as i64),
+            )?;
 
-        let active = json
-            .get("active")
-            .is_some_and(neo_primitives::codec::json::as_csharp_boolean);
+            let active = json
+                .get("active")
+                .is_some_and(neo_primitives::codec::json::as_csharp_boolean);
 
-        Ok(Self {
-            public_key,
-            votes,
-            active,
+            Ok(Self {
+                public_key,
+                votes,
+                active,
+            })
+        })();
+        result.map_err(|err| {
+            crate::client::client_error::ClientRpcError::invalid_params().with_data(err)
         })
     }
 }

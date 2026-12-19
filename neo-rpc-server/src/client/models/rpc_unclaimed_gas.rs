@@ -39,19 +39,26 @@ impl RpcUnclaimedGas {
 
     /// Creates from JSON
     /// Matches C# `FromJson`
-    pub fn from_json(json: &Map<String, Value>) -> Result<Self, String> {
-        let unclaimed = match json.get("unclaimed") {
-            Some(Value::String(text)) if is_decimal(text) => text.clone(),
-            Some(Value::Number(number)) => number.to_string(),
-            _ => return Err("Missing or invalid 'unclaimed' field".to_string()),
-        };
+    pub fn from_json(
+        json: &Map<String, Value>,
+    ) -> Result<Self, crate::client::client_error::ClientRpcError> {
+        let result: Result<_, String> = (|| {
+            let unclaimed = match json.get("unclaimed") {
+                Some(Value::String(text)) if is_decimal(text) => text.clone(),
+                Some(Value::Number(number)) => number.to_string(),
+                _ => return Err("Missing or invalid 'unclaimed' field".to_string()),
+            };
 
-        let address = json
-            .get("address")
-            .and_then(neo_primitives::codec::json::as_csharp_string)
-            .ok_or("Missing or invalid 'address' field")?;
+            let address = json
+                .get("address")
+                .and_then(neo_primitives::codec::json::as_csharp_string)
+                .ok_or("Missing or invalid 'address' field")?;
 
-        Ok(Self { unclaimed, address })
+            Ok(Self { unclaimed, address })
+        })();
+        result.map_err(|err| {
+            crate::client::client_error::ClientRpcError::invalid_params().with_data(err)
+        })
     }
 }
 

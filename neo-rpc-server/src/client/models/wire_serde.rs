@@ -18,12 +18,13 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 
 /// Reads one JSON object and hands it to the model's `from_json`.
-pub(crate) fn deserialize_wire_object<'de, D, T>(
+pub(crate) fn deserialize_wire_object<'de, D, T, E>(
     deserializer: D,
-    parse: impl FnOnce(&Map<String, Value>) -> Result<T, String>,
+    parse: impl FnOnce(&Map<String, Value>) -> Result<T, E>,
 ) -> Result<T, D::Error>
 where
     D: serde::Deserializer<'de>,
+    E: std::fmt::Display,
 {
     match Value::deserialize(deserializer)? {
         Value::Object(json) => parse(&json).map_err(serde::de::Error::custom),

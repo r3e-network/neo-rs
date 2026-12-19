@@ -50,14 +50,21 @@ impl RpcNep17Transfers {
     pub fn from_json(
         json: &Map<String, Value>,
         protocol_settings: &ProtocolSettings,
-    ) -> Result<Self, String> {
-        let (sent, received, user_script_hash) =
-            parse_transfer_lists(json, protocol_settings, RpcNep17Transfer::from_json)?;
+    ) -> Result<Self, crate::client::client_error::ClientRpcError> {
+        let result: Result<_, String> = (|| {
+            let (sent, received, user_script_hash) =
+                parse_transfer_lists(json, protocol_settings, |obj, settings| {
+                    RpcNep17Transfer::from_json(obj, settings).map_err(|e| e.to_string())
+                })?;
 
-        Ok(Self {
-            user_script_hash,
-            sent,
-            received,
+            Ok(Self {
+                user_script_hash,
+                sent,
+                received,
+            })
+        })();
+        result.map_err(|err| {
+            crate::client::client_error::ClientRpcError::invalid_params().with_data(err)
         })
     }
 }
@@ -114,17 +121,22 @@ impl RpcNep17Transfer {
     pub fn from_json(
         json: &Map<String, Value>,
         protocol_settings: &ProtocolSettings,
-    ) -> Result<Self, String> {
-        let fields = parse_nep_transfer_fields(json, protocol_settings)?;
+    ) -> Result<Self, crate::client::client_error::ClientRpcError> {
+        let result: Result<_, String> = (|| {
+            let fields = parse_nep_transfer_fields(json, protocol_settings)?;
 
-        Ok(Self {
-            timestamp_ms: fields.timestamp_ms,
-            asset_hash: fields.asset_hash,
-            user_script_hash: fields.user_script_hash,
-            amount: fields.amount,
-            block_index: fields.block_index,
-            transfer_notify_index: fields.transfer_notify_index,
-            tx_hash: fields.tx_hash,
+            Ok(Self {
+                timestamp_ms: fields.timestamp_ms,
+                asset_hash: fields.asset_hash,
+                user_script_hash: fields.user_script_hash,
+                amount: fields.amount,
+                block_index: fields.block_index,
+                transfer_notify_index: fields.transfer_notify_index,
+                tx_hash: fields.tx_hash,
+            })
+        })();
+        result.map_err(|err| {
+            crate::client::client_error::ClientRpcError::invalid_params().with_data(err)
         })
     }
 }

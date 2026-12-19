@@ -690,7 +690,9 @@ fn durable_flush_failure_keeps_the_watermark_unadvanced() {
         .try_flush_durable()
         .expect_err("a failing durable flush must surface its error");
     assert!(
-        error.contains("injected application logs flush failure"),
+        error
+            .error_message()
+            .contains("injected application logs flush failure"),
         "unexpected error: {error}"
     );
     assert_eq!(
@@ -758,7 +760,11 @@ fn failed_commit_returns_the_records_to_the_pending_set() {
     finish_one_unit(&service, &block_log_hash(0x81), 1);
 
     let error = service.flush_accepted().expect_err("write failure");
-    assert!(error.contains("injected application logs write failure"));
+    assert!(
+        error
+            .error_message()
+            .contains("injected application logs write failure")
+    );
 
     let telemetry = service.flush_telemetry();
     assert_eq!(telemetry.flushes, 0);
@@ -784,7 +790,11 @@ fn automatic_cap_commit_failure_is_reported_and_keeps_records_pending() {
     let error = service
         .finish_persistence_unit()
         .expect_err("the automatic cap commit must report its failure");
-    assert!(error.contains("injected application logs write failure"));
+    assert!(
+        error
+            .error_message()
+            .contains("injected application logs write failure")
+    );
     assert_eq!(service.flush_telemetry().pending_records, 1);
 }
 

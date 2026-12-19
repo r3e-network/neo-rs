@@ -25,45 +25,52 @@ pub struct RpcMethodToken {
 impl RpcMethodToken {
     /// Creates from JSON
     /// Matches C# `FromJson`
-    pub fn from_json(json: &Map<String, Value>) -> Result<Self, String> {
-        let hash = json
-            .get("hash")
-            .and_then(neo_primitives::codec::json::as_csharp_string)
-            .and_then(|s| UInt160::parse(&s).ok())
-            .ok_or("Missing or invalid 'hash' field")?;
+    pub fn from_json(
+        json: &Map<String, Value>,
+    ) -> Result<Self, crate::client::client_error::ClientRpcError> {
+        let result: Result<_, String> = (|| {
+            let hash = json
+                .get("hash")
+                .and_then(neo_primitives::codec::json::as_csharp_string)
+                .and_then(|s| UInt160::parse(&s).ok())
+                .ok_or("Missing or invalid 'hash' field")?;
 
-        let method = json
-            .get("method")
-            .and_then(neo_primitives::codec::json::as_csharp_string)
-            .ok_or("Missing or invalid 'method' field")?;
+            let method = json
+                .get("method")
+                .and_then(neo_primitives::codec::json::as_csharp_string)
+                .ok_or("Missing or invalid 'method' field")?;
 
-        let parameters_count = parse_u16_field(json, "paramcount")?;
+            let parameters_count = parse_u16_field(json, "paramcount")?;
 
-        let has_return_value = json
-            .get("hasreturnvalue")
-            .map(neo_primitives::codec::json::as_csharp_boolean)
-            .ok_or("Missing or invalid 'hasreturnvalue' field")?;
+            let has_return_value = json
+                .get("hasreturnvalue")
+                .map(neo_primitives::codec::json::as_csharp_boolean)
+                .ok_or("Missing or invalid 'hasreturnvalue' field")?;
 
-        let call_flags_token = json
-            .get("callflags")
-            .ok_or("Missing or invalid 'callflags' field")?;
-        let call_flags = if let Some(text) = call_flags_token.as_str().map(str::to_owned) {
-            parse_call_flags(&text).ok_or_else(|| format!("Invalid call flags: {text}"))?
-        } else if let Some(number) = call_flags_token.as_f64() {
-            CallFlags::from_bits(number as u8)
-                .ok_or_else(|| format!("Invalid call flags bits: {}", number as u8))?
-        } else {
-            return Err("Invalid 'callflags' field".to_string());
-        };
+            let call_flags_token = json
+                .get("callflags")
+                .ok_or("Missing or invalid 'callflags' field")?;
+            let call_flags = if let Some(text) = call_flags_token.as_str().map(str::to_owned) {
+                parse_call_flags(&text).ok_or_else(|| format!("Invalid call flags: {text}"))?
+            } else if let Some(number) = call_flags_token.as_f64() {
+                CallFlags::from_bits(number as u8)
+                    .ok_or_else(|| format!("Invalid call flags bits: {}", number as u8))?
+            } else {
+                return Err("Invalid 'callflags' field".to_string());
+            };
 
-        Ok(Self {
-            method_token: MethodToken {
-                hash,
-                method,
-                parameters_count,
-                has_return_value,
-                call_flags,
-            },
+            Ok(Self {
+                method_token: MethodToken {
+                    hash,
+                    method,
+                    parameters_count,
+                    has_return_value,
+                    call_flags,
+                },
+            })
+        })();
+        result.map_err(|err| {
+            crate::client::client_error::ClientRpcError::invalid_params().with_data(err)
         })
     }
 

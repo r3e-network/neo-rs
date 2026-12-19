@@ -365,7 +365,8 @@ fn attach_node_wallet_action(
     table.insert("is_active", toml_edit::value(true));
 
     let updated = document.to_string();
-    let report = persist_document(profile, &original, &updated, Some(validator))?;
+    let report = persist_document(profile, &original, &updated, Some(validator))
+        .map_err(|err| err.to_string())?;
     Ok(json!({
         "applied": ["unlock_wallet.path", "unlock_wallet.is_active"],
         "backup": report.backup,
@@ -420,7 +421,8 @@ fn rotate_rpc_credentials_action(
             value: json!(true),
         });
     }
-    let report = apply_config_changes(profile, &changes, Some(validator))?;
+    let report =
+        apply_config_changes(profile, &changes, Some(validator)).map_err(|err| err.to_string())?;
 
     info!(
         target: "neo::admin",
@@ -564,7 +566,8 @@ fn configure_signer_service_action(
     crate::signing_provider::validate_service_config(section)
         .map_err(|err| format!("generated signer configuration is invalid: {err}"))?;
 
-    let report = persist_document(profile, &original, &updated, Some(validator))?;
+    let report = persist_document(profile, &original, &updated, Some(validator))
+        .map_err(|err| err.to_string())?;
     Ok(json!({
         "applied": ["signer_service"],
         "backup": report.backup,

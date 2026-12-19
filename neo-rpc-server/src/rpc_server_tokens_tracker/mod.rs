@@ -119,8 +119,7 @@ impl RpcServerTokensTracker {
             TEST_MODE_GAS,
             &script.to_array(),
             None,
-        )
-        .map_err(internal_error)?;
+        )?;
 
         if engine.state() != VMState::HALT {
             return Ok(Value::Object(Map::new()));

@@ -4,14 +4,11 @@ use crate::rpc_error::RpcError;
 use crate::rpc_server::RpcServer;
 
 use super::helpers::{
-    DEFAULT_RESPONSE_BUDGET_BYTES, expect_u32_param, expect_uuid_param, internal_error,
-    invalid_params, stack_item_to_json,
+    DEFAULT_RESPONSE_BUDGET_BYTES, expect_u32_param, expect_uuid_param, invalid_params,
+    stack_item_to_json,
 };
 
-pub(super) fn traverse_iterator(
-    server: &RpcServer,
-    params: &[Value],
-) -> Result<Value, RpcError> {
+pub(super) fn traverse_iterator(server: &RpcServer, params: &[Value]) -> Result<Value, RpcError> {
     if !server.session_enabled() {
         return Err(RpcError::sessions_disabled());
     }
@@ -31,40 +28,30 @@ pub(super) fn traverse_iterator(
     server.purge_expired_sessions();
     let result = server
         .with_session_mut(&session_id, |session| {
-            match session.traverse_iterator(&iterator_id, count as usize) {
-                Ok(items) => {
-                    // R-7(c): only a traversal that actually yields items counts
-                    // as activity; empty scans must not extend the idle TTL.
-                    if !items.is_empty() {
-                        session.touch_idle();
-                    }
-                    let mut budget = DEFAULT_RESPONSE_BUDGET_BYTES;
-                    let mut session_ref = Some(session);
-                    let mut values = Vec::new();
-                    for item in items {
-                        values.push(stack_item_to_json(
-                            &item,
-                            session_ref.as_deref_mut(),
-                            &mut budget,
-                        )?);
-                    }
-                    Ok(Value::Array(values))
-                }
-                Err(message) if message == "Unknown iterator" => {
-                    Err(RpcError::unknown_iterator())
-                }
-                Err(message) => Err(internal_error(message)),
+            let items = session.traverse_iterator(&iterator_id, count as usize)?;
+            // R-7(c): only a traversal that actually yields items counts
+            // as activity; empty scans must not extend the idle TTL.
+            if !items.is_empty() {
+                session.touch_idle();
             }
+            let mut budget = DEFAULT_RESPONSE_BUDGET_BYTES;
+            let mut session_ref = Some(session);
+            let mut values = Vec::new();
+            for item in items {
+                values.push(stack_item_to_json(
+                    &item,
+                    session_ref.as_deref_mut(),
+                    &mut budget,
+                )?);
+            }
+            Ok(Value::Array(values))
         })
         .ok_or_else(RpcError::unknown_session)??;
 
     Ok(result)
 }
 
-pub(super) fn terminate_session(
-    server: &RpcServer,
-    params: &[Value],
-) -> Result<Value, RpcError> {
+pub(super) fn terminate_session(server: &RpcServer, params: &[Value]) -> Result<Value, RpcError> {
     if !server.session_enabled() {
         return Err(RpcError::sessions_disabled());
     }

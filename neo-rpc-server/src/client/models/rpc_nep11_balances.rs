@@ -44,13 +44,20 @@ impl RpcNep11Balances {
     pub fn from_json(
         json: &Map<String, Value>,
         protocol_settings: &ProtocolSettings,
-    ) -> Result<Self, String> {
-        let (balances, user_script_hash) =
-            parse_balance_list(json, protocol_settings, RpcNep11Balance::from_json)?;
+    ) -> Result<Self, crate::client::client_error::ClientRpcError> {
+        let result: Result<_, String> = (|| {
+            let (balances, user_script_hash) =
+                parse_balance_list(json, protocol_settings, |obj| {
+                    RpcNep11Balance::from_json(obj).map_err(|e| e.to_string())
+                })?;
 
-        Ok(Self {
-            user_script_hash,
-            balances,
+            Ok(Self {
+                user_script_hash,
+                balances,
+            })
+        })();
+        result.map_err(|err| {
+            crate::client::client_error::ClientRpcError::invalid_params().with_data(err)
         })
     }
 }
@@ -93,37 +100,46 @@ impl RpcNep11Balance {
     }
 
     /// Parses a NEP-11 asset balance from its JSON object representation.
-    pub fn from_json(json: &Map<String, Value>) -> Result<Self, String> {
-        let asset_hash_str = required_string(json, "assethash")?;
-        let asset_hash = UInt160::parse(&asset_hash_str)
-            .map_err(|_| format!("Invalid asset hash: {asset_hash_str}"))?;
+    pub fn from_json(
+        json: &Map<String, Value>,
+    ) -> Result<Self, crate::client::client_error::ClientRpcError> {
+        let result: Result<_, String> = (|| {
+            let asset_hash_str = required_string(json, "assethash")?;
+            let asset_hash = UInt160::parse(&asset_hash_str)
+                .map_err(|_| format!("Invalid asset hash: {asset_hash_str}"))?;
 
-        let name = json
-            .get("name")
-            .and_then(neo_primitives::codec::json::as_csharp_string)
-            .unwrap_or_default();
-        let symbol = json
-            .get("symbol")
-            .and_then(neo_primitives::codec::json::as_csharp_string)
-            .unwrap_or_default();
+            let name = json
+                .get("name")
+                .and_then(neo_primitives::codec::json::as_csharp_string)
+                .unwrap_or_default();
+            let symbol = json
+                .get("symbol")
+                .and_then(neo_primitives::codec::json::as_csharp_string)
+                .unwrap_or_default();
 
-        let decimals_token = json.get("decimals");
-        let decimals = match decimals_token.and_then(neo_primitives::codec::json::as_csharp_string)
-        {
-            Some(text) => text.parse::<u8>().unwrap_or(0),
-            None => decimals_token
-                .and_then(neo_primitives::codec::json::as_csharp_number)
-                .map_or(0, |n| n as u8),
-        };
+            let decimals_token = json.get("decimals");
+            let decimals =
+                match decimals_token.and_then(neo_primitives::codec::json::as_csharp_string) {
+                    Some(text) => text.parse::<u8>().unwrap_or(0),
+                    None => decimals_token
+                        .and_then(neo_primitives::codec::json::as_csharp_number)
+                        .map_or(0, |n| n as u8),
+                };
 
-        let tokens = parse_object_array_lossy(json, "tokens", RpcNep11TokenBalance::from_json);
+            let tokens = parse_object_array_lossy(json, "tokens", |obj| {
+                RpcNep11TokenBalance::from_json(obj).map_err(|e| e.to_string())
+            });
 
-        Ok(Self {
-            asset_hash,
-            name,
-            symbol,
-            decimals,
-            tokens,
+            Ok(Self {
+                asset_hash,
+                name,
+                symbol,
+                decimals,
+                tokens,
+            })
+        })();
+        result.map_err(|err| {
+            crate::client::client_error::ClientRpcError::invalid_params().with_data(err)
         })
     }
 }
@@ -159,17 +175,24 @@ impl RpcNep11TokenBalance {
     }
 
     /// Parses a NEP-11 token balance entry from its JSON object representation.
-    pub fn from_json(json: &Map<String, Value>) -> Result<Self, String> {
-        let token_id_str = required_string(json, "tokenid")?;
-        let token_id = Hex::try_decode(token_id_str.trim_start_matches("0x"))
-            .map_err(|_| format!("Invalid tokenid: {token_id_str}"))?;
+    pub fn from_json(
+        json: &Map<String, Value>,
+    ) -> Result<Self, crate::client::client_error::ClientRpcError> {
+        let result: Result<_, String> = (|| {
+            let token_id_str = required_string(json, "tokenid")?;
+            let token_id = Hex::try_decode(token_id_str.trim_start_matches("0x"))
+                .map_err(|_| format!("Invalid tokenid: {token_id_str}"))?;
 
-        let fields = parse_nep_balance_fields(json)?;
+            let fields = parse_nep_balance_fields(json)?;
 
-        Ok(Self {
-            token_id,
-            amount: fields.amount,
-            last_updated_block: fields.last_updated_block,
+            Ok(Self {
+                token_id,
+                amount: fields.amount,
+                last_updated_block: fields.last_updated_block,
+            })
+        })();
+        result.map_err(|err| {
+            crate::client::client_error::ClientRpcError::invalid_params().with_data(err)
         })
     }
 }

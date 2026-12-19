@@ -37,27 +37,34 @@ pub struct RpcResponse {
 impl RpcResponse {
     /// Creates an RPC response from JSON
     /// Matches C# `FromJson`
-    pub fn from_json(json: &Map<String, Value>) -> Result<Self, String> {
-        let id = json.get("id").ok_or("Missing 'id' field")?.clone();
+    pub fn from_json(
+        json: &Map<String, Value>,
+    ) -> Result<Self, crate::client::client_error::ClientRpcError> {
+        let result: Result<_, String> = (|| {
+            let id = json.get("id").ok_or("Missing 'id' field")?.clone();
 
-        let json_rpc = json
-            .get("jsonrpc")
-            .and_then(neo_primitives::codec::json::as_csharp_string)
-            .ok_or("Missing or invalid 'jsonrpc' field")?;
+            let json_rpc = json
+                .get("jsonrpc")
+                .and_then(neo_primitives::codec::json::as_csharp_string)
+                .ok_or("Missing or invalid 'jsonrpc' field")?;
 
-        let result = json.get("result").cloned();
+            let result = json.get("result").cloned();
 
-        let error = json
-            .get("error")
-            .and_then(|e| e.as_object())
-            .and_then(|obj| RpcResponseError::from_json(obj).ok());
+            let error = json
+                .get("error")
+                .and_then(|e| e.as_object())
+                .and_then(|obj| RpcResponseError::from_json(obj).ok());
 
-        Ok(Self {
-            id,
-            json_rpc,
-            error,
-            result,
-            raw_response: None,
+            Ok(Self {
+                id,
+                json_rpc,
+                error,
+                result,
+                raw_response: None,
+            })
+        })();
+        result.map_err(|err| {
+            crate::client::client_error::ClientRpcError::invalid_params().with_data(err)
         })
     }
 
@@ -99,23 +106,30 @@ pub struct RpcResponseError {
 impl RpcResponseError {
     /// Creates an RPC response error from JSON
     /// Matches C# `FromJson`
-    pub fn from_json(json: &Map<String, Value>) -> Result<Self, String> {
-        let code = json
-            .get("code")
-            .and_then(neo_primitives::codec::json::as_csharp_number)
-            .ok_or("Missing or invalid 'code' field")? as i32;
+    pub fn from_json(
+        json: &Map<String, Value>,
+    ) -> Result<Self, crate::client::client_error::ClientRpcError> {
+        let result: Result<_, String> = (|| {
+            let code = json
+                .get("code")
+                .and_then(neo_primitives::codec::json::as_csharp_number)
+                .ok_or("Missing or invalid 'code' field")? as i32;
 
-        let message = json
-            .get("message")
-            .and_then(neo_primitives::codec::json::as_csharp_string)
-            .ok_or("Missing or invalid 'message' field")?;
+            let message = json
+                .get("message")
+                .and_then(neo_primitives::codec::json::as_csharp_string)
+                .ok_or("Missing or invalid 'message' field")?;
 
-        let data = json.get("data").cloned();
+            let data = json.get("data").cloned();
 
-        Ok(Self {
-            code,
-            message,
-            data,
+            Ok(Self {
+                code,
+                message,
+                data,
+            })
+        })();
+        result.map_err(|err| {
+            crate::client::client_error::ClientRpcError::invalid_params().with_data(err)
         })
     }
 

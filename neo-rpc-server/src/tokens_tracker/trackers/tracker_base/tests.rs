@@ -117,7 +117,10 @@ async fn tracker_base_commit_propagates_snapshot_try_commit_failure() {
         .commit()
         .expect_err("tracker commit should propagate snapshot commit failure");
 
-    assert!(err.contains("injected tracker commit failure"));
+    assert!(
+        err.error_message()
+            .contains("injected tracker commit failure")
+    );
 }
 
 fn balance_of_script(asset: &UInt160, caller: [u8; 20]) -> Vec<u8> {

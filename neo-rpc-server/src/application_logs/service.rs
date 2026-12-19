@@ -139,7 +139,9 @@ impl ApplicationLogsService {
     /// leading the chain by at most one interval if a crash loses the chain
     /// memtable. The opposite direction — logs behind the chain — is what the
     /// importer detects on resume.
-    pub fn finish_persistence_unit(&self) -> Result<PersistenceUnitOutcome, String> {
+    pub fn finish_persistence_unit(
+        &self,
+    ) -> Result<PersistenceUnitOutcome, crate::rpc_error::RpcError> {
         let (count, cap_reached) = {
             let mut unit = self.unit.lock();
             let Some(open) = unit.as_mut() else {
@@ -199,7 +201,7 @@ impl ApplicationLogsService {
     /// A failed commit returns the records to the pending set, so a retry writes
     /// the same bytes and the reported pending count keeps describing what is not
     /// yet durable.
-    pub fn flush_accepted(&self) -> Result<AcceptedFlush, String> {
+    pub fn flush_accepted(&self) -> Result<AcceptedFlush, crate::rpc_error::RpcError> {
         let (records, bytes, watermark) = {
             let mut accepted = self.accepted.lock();
             if accepted.records.is_empty() {
@@ -214,7 +216,7 @@ impl ApplicationLogsService {
 
         if let Err(err) = self.write_accepted(&records) {
             self.restore_accepted(records, bytes, watermark);
-            return Err(err);
+            return Err(crate::rpc_error::RpcError::internal_server_error().with_data(err));
         }
 
         let mut accepted = self.accepted.lock();
@@ -294,7 +296,7 @@ impl ApplicationLogsService {
     ///
     /// The counters and the watermark stay readable afterwards, so the importer
     /// can report and verify them once the session is closed.
-    pub fn end_import_session(&self) -> Result<ImportSessionOutcome, String> {
+    pub fn end_import_session(&self) -> Result<ImportSessionOutcome, crate::rpc_error::RpcError> {
         if !self.accepted.lock().session_active {
             return Ok(ImportSessionOutcome::NotOpen);
         }
@@ -352,10 +354,11 @@ impl ApplicationLogsService {
     /// The watermark is promoted only after the backend confirms the flush. A
     /// failure therefore leaves the logs certified only up to their last durable
     /// commit, and the caller fails its checkpoint instead of reporting one.
-    pub fn try_flush_durable(&self) -> Result<(), String> {
-        self.store
-            .try_flush_durable()
-            .map_err(|err| format!("application logs durable flush failed: {err}"))?;
+    pub fn try_flush_durable(&self) -> Result<(), crate::rpc_error::RpcError> {
+        self.store.try_flush_durable().map_err(|err| {
+            crate::rpc_error::RpcError::internal_server_error()
+                .with_data(format!("application logs durable flush failed: {err}"))
+        })?;
         let mut accepted = self.accepted.lock();
         if accepted.committed_watermark.is_some() {
             accepted.durable_watermark = accepted.committed_watermark;
@@ -380,8 +383,9 @@ impl ApplicationLogsService {
     /// C# records a successful one as `HALT`. Committed blocks only reach this
     /// store when native persist succeeded, so `BREAK` there is that initial
     /// state, not a breakpoint.
-    pub fn rewrite_native_persist_break_to_halt(&self) -> Result<u64, String> {
+    pub fn rewrite_native_persist_break_to_halt(&self) -> Result<u64, crate::rpc_error::RpcError> {
         self.rewrite_stored_logs(&[Self::PREFIX_BLOCK], promote_native_persist_vmstate)
+            .map_err(|err| crate::rpc_error::RpcError::internal_server_error().with_data(err))
     }
 
     /// Rewrites stored fault exception text so it matches the C# application log.
@@ -389,11 +393,12 @@ impl ApplicationLogsService {
     /// Gas exhaustion becomes `Insufficient GAS.`, a trailing VM diagnostic
     /// suffix is removed, and a missing-method fault drops the Rust
     /// `System.Contract.Call` wrapper. See `csharp_fault_exception_message`.
-    pub fn rewrite_fault_exception_messages(&self) -> Result<u64, String> {
+    pub fn rewrite_fault_exception_messages(&self) -> Result<u64, crate::rpc_error::RpcError> {
         self.rewrite_stored_logs(
             &[Self::PREFIX_BLOCK, Self::PREFIX_TX],
             normalize_stored_fault_exceptions,
         )
+        .map_err(|err| crate::rpc_error::RpcError::internal_server_error().with_data(err))
     }
 
     /// Rewrites every stored log under `prefixes` that `rewrite` changes, in

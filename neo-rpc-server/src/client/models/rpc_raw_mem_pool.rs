@@ -52,24 +52,31 @@ impl RpcRawMemPool {
 
     /// Creates from JSON
     /// Matches C# `FromJson`
-    pub fn from_json(json: &Map<String, Value>) -> Result<Self, String> {
-        let height_token = json
-            .get("height")
-            .ok_or("Missing or invalid 'height' field")?;
-        let height = parse_number_or_string_token(
-            height_token,
-            "height",
-            "Missing or invalid 'height' field",
-            |value| value as u32,
-        )?;
+    pub fn from_json(
+        json: &Map<String, Value>,
+    ) -> Result<Self, crate::client::client_error::ClientRpcError> {
+        let result: Result<_, String> = (|| {
+            let height_token = json
+                .get("height")
+                .ok_or("Missing or invalid 'height' field")?;
+            let height = parse_number_or_string_token(
+                height_token,
+                "height",
+                "Missing or invalid 'height' field",
+                |value| value as u32,
+            )?;
 
-        let verified = parse_uint256_array_lossy(json, "verified");
-        let unverified = parse_uint256_array_lossy(json, "unverified");
+            let verified = parse_uint256_array_lossy(json, "verified");
+            let unverified = parse_uint256_array_lossy(json, "unverified");
 
-        Ok(Self {
-            height,
-            verified,
-            unverified,
+            Ok(Self {
+                height,
+                verified,
+                unverified,
+            })
+        })();
+        result.map_err(|err| {
+            crate::client::client_error::ClientRpcError::invalid_params().with_data(err)
         })
     }
 }

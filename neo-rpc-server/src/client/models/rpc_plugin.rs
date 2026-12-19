@@ -50,32 +50,39 @@ impl RpcPlugin {
 
     /// Creates from JSON
     /// Matches C# `FromJson`
-    pub fn from_json(json: &Map<String, Value>) -> Result<Self, String> {
-        let name = json
-            .get("name")
-            .and_then(neo_primitives::codec::json::as_csharp_string)
-            .ok_or("Missing or invalid 'name' field")?;
+    pub fn from_json(
+        json: &Map<String, Value>,
+    ) -> Result<Self, crate::client::client_error::ClientRpcError> {
+        let result: Result<_, String> = (|| {
+            let name = json
+                .get("name")
+                .and_then(neo_primitives::codec::json::as_csharp_string)
+                .ok_or("Missing or invalid 'name' field")?;
 
-        let version = json
-            .get("version")
-            .and_then(neo_primitives::codec::json::as_csharp_string)
-            .ok_or("Missing or invalid 'version' field")?;
+            let version = json
+                .get("version")
+                .and_then(neo_primitives::codec::json::as_csharp_string)
+                .ok_or("Missing or invalid 'version' field")?;
 
-        let interfaces = parse_optional_string_array_strict(
-            json,
-            "interfaces",
-            "Interface entry must be a string",
-        )?;
+            let interfaces = parse_optional_string_array_strict(
+                json,
+                "interfaces",
+                "Interface entry must be a string",
+            )?;
 
-        let category = json
-            .get("category")
-            .and_then(neo_primitives::codec::json::as_csharp_string);
+            let category = json
+                .get("category")
+                .and_then(neo_primitives::codec::json::as_csharp_string);
 
-        Ok(Self {
-            name,
-            version,
-            interfaces,
-            category,
+            Ok(Self {
+                name,
+                version,
+                interfaces,
+                category,
+            })
+        })();
+        result.map_err(|err| {
+            crate::client::client_error::ClientRpcError::invalid_params().with_data(err)
         })
     }
 }
@@ -128,14 +135,14 @@ mod tests {
         let empty_slot = vec![Value::Null];
         json.insert("interfaces".to_string(), Value::Array(empty_slot));
         let err = RpcPlugin::from_json(&json).expect_err("empty slot should fail");
-        assert_eq!(err, "Interface entry must be a string");
+        assert_eq!(err.data(), Some("Interface entry must be a string"));
 
         json.insert(
             "interfaces".to_string(),
             Value::Array(vec![neo_primitives::codec::json::number_value(1.0)]),
         );
         let err = RpcPlugin::from_json(&json).expect_err("non-string should fail");
-        assert_eq!(err, "Interface entry must be a string");
+        assert_eq!(err.data(), Some("Interface entry must be a string"));
     }
 
     #[test]

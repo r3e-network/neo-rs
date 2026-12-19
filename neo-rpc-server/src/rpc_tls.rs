@@ -1,4 +1,5 @@
 use super::rpc_server_settings::RpcServerConfig;
+use crate::rpc_error::RpcError;
 use neo_cryptography::{Crypto, Hex};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -11,8 +12,10 @@ use tracing::warn;
 /// Builds TLS configuration from RPC server settings asynchronously.
 pub async fn build_tls_config_from_settings(
     settings: &RpcServerConfig,
-) -> Result<Option<Arc<ServerConfig>>, String> {
-    build_tls_config(settings).await
+) -> Result<Option<Arc<ServerConfig>>, RpcError> {
+    build_tls_config(settings)
+        .await
+        .map_err(|err| RpcError::internal_server_error().with_data(err))
 }
 
 async fn build_tls_config(settings: &RpcServerConfig) -> Result<Option<Arc<ServerConfig>>, String> {

@@ -70,10 +70,7 @@ impl RpcServerWallet {
         Ok(Value::String(total.to_string()))
     }
 
-    pub(super) fn list_address(
-        server: &RpcServer,
-        _params: &[Value],
-    ) -> Result<Value, RpcError> {
+    pub(super) fn list_address(server: &RpcServer, _params: &[Value]) -> Result<Value, RpcError> {
         let wallet = Self::require_wallet(server)?;
         let entries = wallet
             .get_accounts()
@@ -144,10 +141,7 @@ impl RpcServerWallet {
         Ok(amount_value)
     }
 
-    fn build_balance_script(
-        asset: &UInt160,
-        accounts: &[UInt160],
-    ) -> Result<Vec<u8>, RpcError> {
+    fn build_balance_script(asset: &UInt160, accounts: &[UInt160]) -> Result<Vec<u8>, RpcError> {
         let mut builder = ScriptBuilder::new();
         builder.emit_push_int(0);
         for account in accounts {
@@ -183,6 +177,5 @@ impl RpcServerWallet {
         }
 
         crate::rpc_helpers::emit_contract_invocation(builder, contract, method, flags)
-            .map_err(internal_error)
     }
 }

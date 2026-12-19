@@ -44,30 +44,37 @@ impl RpcRequest {
 
     /// Creates an RPC request from JSON
     /// Matches C# `FromJson`
-    pub fn from_json(json: &Map<String, Value>) -> Result<Self, String> {
-        let id = json.get("id").ok_or("Missing 'id' field")?.clone();
+    pub fn from_json(
+        json: &Map<String, Value>,
+    ) -> Result<Self, crate::client::client_error::ClientRpcError> {
+        let result: Result<_, String> = (|| {
+            let id = json.get("id").ok_or("Missing 'id' field")?.clone();
 
-        let json_rpc = json
-            .get("jsonrpc")
-            .and_then(neo_primitives::codec::json::as_csharp_string)
-            .ok_or("Missing or invalid 'jsonrpc' field")?;
+            let json_rpc = json
+                .get("jsonrpc")
+                .and_then(neo_primitives::codec::json::as_csharp_string)
+                .ok_or("Missing or invalid 'jsonrpc' field")?;
 
-        let method = json
-            .get("method")
-            .and_then(neo_primitives::codec::json::as_csharp_string)
-            .ok_or("Missing or invalid 'method' field")?;
+            let method = json
+                .get("method")
+                .and_then(neo_primitives::codec::json::as_csharp_string)
+                .ok_or("Missing or invalid 'method' field")?;
 
-        let params = json
-            .get("params")
-            .and_then(|v| v.as_array())
-            .cloned()
-            .unwrap_or_default();
+            let params = json
+                .get("params")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
 
-        Ok(Self {
-            id,
-            json_rpc,
-            method,
-            params,
+            Ok(Self {
+                id,
+                json_rpc,
+                method,
+                params,
+            })
+        })();
+        result.map_err(|err| {
+            crate::client::client_error::ClientRpcError::invalid_params().with_data(err)
         })
     }
 

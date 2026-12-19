@@ -24,7 +24,7 @@ pub(super) async fn get_config(state: Arc<AdminState>) -> Response {
             "tree": view.tree,
             "raw_masked": view.raw_masked,
         })),
-        Ok(Err(message)) => json_error(StatusCode::INTERNAL_SERVER_ERROR, message),
+        Ok(Err(err)) => json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
         Err(error) => json_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("config read task failed: {error}"),
@@ -41,7 +41,7 @@ pub(super) async fn put_config(state: Arc<AdminState>, request: ConfigPatchReque
     .await
     {
         Ok(Ok(report)) => json_report(&report),
-        Ok(Err(message)) => json_error(StatusCode::BAD_REQUEST, message),
+        Ok(Err(err)) => json_error(StatusCode::BAD_REQUEST, err.to_string()),
         Err(error) => json_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("config update task failed: {error}"),
@@ -354,7 +354,7 @@ pub(super) async fn dispatch_action(action: Option<AdminAction>, body: bytes::By
     let outcome = tokio::task::spawn_blocking(move || action(params)).await;
     match outcome {
         Ok(Ok(data)) => json_ok(json!({ "ok": true, "data": data })),
-        Ok(Err(message)) => json_error(StatusCode::BAD_REQUEST, message),
+        Ok(Err(err)) => json_error(StatusCode::BAD_REQUEST, err.to_string()),
         Err(error) => json_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("action failed: {error}"),

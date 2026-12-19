@@ -304,7 +304,8 @@ impl RpcClient {
 
         let result = self.rpc_send_async("invokescript", parameters).await?;
         let obj = token_as_object(result, "invokescript")?;
-        RpcInvokeResult::from_json(&obj).map_err(|err| ClientRpcError::with_code(-32603, err))
+        RpcInvokeResult::from_json(&obj)
+            .map_err(|err| ClientRpcError::with_code(-32603, err.to_string()))
     }
 
     /// Invokes a function on a contract.
@@ -325,7 +326,8 @@ impl RpcClient {
             )
             .await?;
         let obj = token_as_object(result, "invokefunction")?;
-        RpcInvokeResult::from_json(&obj).map_err(|err| ClientRpcError::with_code(-32603, err))
+        RpcInvokeResult::from_json(&obj)
+            .map_err(|err| ClientRpcError::with_code(-32603, err.to_string()))
     }
 
     /// Gets a block by hash or index (verbose).
@@ -394,8 +396,9 @@ impl RpcClient {
             )
             .await?;
         match result {
-            Value::String(value) => BigInt::from_str(&value)
-                .map_err(|_| ClientRpcError::with_code(-32603, format!("Invalid sysfee value: {value}"))),
+            Value::String(value) => BigInt::from_str(&value).map_err(|_| {
+                ClientRpcError::with_code(-32603, format!("Invalid sysfee value: {value}"))
+            }),
             Value::Number(value) => value
                 .as_i64()
                 .or_else(|| value.as_f64().map(|v| v as i64))
@@ -418,7 +421,7 @@ impl RpcClient {
         let result = self.get_block(hash_or_index).await?;
         let obj = token_as_object(result, "getblock")?;
         super::super::models::RpcBlock::from_json(&obj, &self.protocol_settings)
-            .map_err(|err| ClientRpcError::with_code(-32603, err))
+            .map_err(|err| ClientRpcError::with_code(-32603, err.to_string()))
     }
 
     /// Gets a block header by hash or index (verbose).
@@ -446,7 +449,7 @@ impl RpcClient {
         let result = self.get_block_header(hash_or_index).await?;
         let obj = token_as_object(result, "getblockheader")?;
         super::super::models::RpcBlockHeader::from_json(&obj, &self.protocol_settings)
-            .map_err(|err| ClientRpcError::with_code(-32603, err))
+            .map_err(|err| ClientRpcError::with_code(-32603, err.to_string()))
     }
 
     /// Obtains the number of connections for the node.
@@ -461,7 +464,7 @@ impl RpcClient {
     pub async fn get_peers(&self) -> Result<RpcPeers, ClientRpcError> {
         let result = self.rpc_send_async("getpeers", vec![]).await?;
         let obj = token_as_object(result, "getpeers")?;
-        RpcPeers::from_json(&obj).map_err(|err| ClientRpcError::with_code(-32603, err))
+        RpcPeers::from_json(&obj).map_err(|err| ClientRpcError::with_code(-32603, err.to_string()))
     }
 
     /// Returns the node version details.
@@ -469,7 +472,8 @@ impl RpcClient {
     pub async fn get_version(&self) -> Result<RpcVersion, ClientRpcError> {
         let result = self.rpc_send_async("getversion", vec![]).await?;
         let obj = token_as_object(result, "getversion")?;
-        RpcVersion::from_json(&obj).map_err(|err| ClientRpcError::with_code(-32603, err))
+        RpcVersion::from_json(&obj)
+            .map_err(|err| ClientRpcError::with_code(-32603, err.to_string()))
     }
 
     /// Returns the current committee members.
@@ -487,10 +491,9 @@ impl RpcClient {
                     "getcommittee returned null entry",
                 ));
             }
-            let key = token
-                .as_str()
-                .map(str::to_owned)
-                .ok_or_else(|| ClientRpcError::with_code(-32603, "getcommittee returned non-string"))?;
+            let key = token.as_str().map(str::to_owned).ok_or_else(|| {
+                ClientRpcError::with_code(-32603, "getcommittee returned non-string")
+            })?;
             members.push(key);
         }
         Ok(members)

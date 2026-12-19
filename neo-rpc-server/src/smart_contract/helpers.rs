@@ -97,8 +97,7 @@ pub(super) fn build_dynamic_call_script(
         &script_hash,
         operation,
         CallFlags::ALL,
-    )
-    .map_err(internal_error)?;
+    )?;
 
     Ok(builder.to_array())
 }

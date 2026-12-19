@@ -122,7 +122,7 @@ impl Session {
         witnesses: Option<Vec<Witness>>,
         gas_limit: i64,
         diagnostic: Option<Diagnostic>,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, crate::rpc_error::RpcError> {
         let store_cache = system.store_cache();
         let ledger = LedgerContract::new();
         let settings = system.settings();
@@ -198,7 +198,7 @@ impl Session {
         persisting_block: Option<Block>,
         gas_limit: i64,
         diagnostic: Option<Diagnostic>,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, crate::rpc_error::RpcError> {
         let store_cache = system.store_cache();
         let script = tx.script().to_vec();
         let tx_container = Some(Arc::new(tx) as Arc<dyn Verifiable>);
@@ -221,7 +221,7 @@ impl Session {
         persisting_block: Option<Block>,
         gas_limit: i64,
         diagnostic: Option<Diagnostic>,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, crate::rpc_error::RpcError> {
         let snapshot_cache = Arc::new(store_cache.data_cache().clone());
         let diagnostic_box = diagnostic
             .clone()
@@ -237,11 +237,15 @@ impl Session {
             diagnostic_box,
             neo_execution::native::composition::default_native_services(),
         )
-        .map_err(|err| err.to_string())?;
+        .map_err(|err| {
+            crate::rpc_error::RpcError::internal_server_error().with_data(err.to_string())
+        })?;
 
         engine
             .load_script(script.clone(), CallFlags::ALL, None)
-            .map_err(|err| err.to_string())?;
+            .map_err(|err| {
+                crate::rpc_error::RpcError::internal_server_error().with_data(err.to_string())
+            })?;
         engine.execute_allow_fault();
 
         Ok(Self {
@@ -366,10 +370,10 @@ impl Session {
         &self,
         iterator_id: &Uuid,
         count: usize,
-    ) -> Result<Vec<StackItem>, String> {
+    ) -> Result<Vec<StackItem>, crate::rpc_error::RpcError> {
         let mut iterators = self.iterators.lock();
         let Some(entry) = iterators.get_mut(iterator_id) else {
-            return Err("Unknown iterator".to_string());
+            return Err(crate::rpc_error::RpcError::unknown_iterator());
         };
 
         let mut remaining = count;

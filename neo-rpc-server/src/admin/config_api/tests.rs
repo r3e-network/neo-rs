@@ -62,7 +62,7 @@ fn apply_rejects_unknown_section_and_key() {
         None,
     )
     .unwrap_err();
-    assert!(err.contains("unknown section"));
+    assert!(err.error_message().contains("unknown section"));
 
     let err = apply_config_changes(
         &path,
@@ -74,7 +74,7 @@ fn apply_rejects_unknown_section_and_key() {
         None,
     )
     .unwrap_err();
-    assert!(err.contains("unknown key"));
+    assert!(err.error_message().contains("unknown key"));
 }
 
 #[test]
@@ -92,7 +92,7 @@ fn apply_rejects_masked_secret_placeholder() {
         None,
     )
     .unwrap_err();
-    assert!(err.contains("masked placeholder"));
+    assert!(err.error_message().contains("masked placeholder"));
     // The profile is untouched.
     assert!(std::fs::read_to_string(&path).unwrap().contains("hunter2"));
 }
@@ -112,7 +112,7 @@ fn apply_rejects_type_mismatch() {
         None,
     )
     .unwrap_err();
-    assert!(err.contains("type mismatch"));
+    assert!(err.error_message().contains("type mismatch"));
 }
 
 #[test]
@@ -133,7 +133,7 @@ fn apply_runs_embedded_validator_and_keeps_file_on_failure() {
         Some(&validator),
     )
     .unwrap_err();
-    assert!(err.contains("bad config"));
+    assert!(err.error_message().contains("bad config"));
     assert!(
         std::fs::read_to_string(&path)
             .unwrap()
@@ -274,7 +274,7 @@ fn apply_refuses_the_masked_placeholder_for_extended_secret_names() {
         None,
     )
     .unwrap_err();
-    assert!(err.contains("masked placeholder"));
+    assert!(err.error_message().contains("masked placeholder"));
     assert!(std::fs::read_to_string(&path).unwrap().contains("deadbeef"));
 }
 

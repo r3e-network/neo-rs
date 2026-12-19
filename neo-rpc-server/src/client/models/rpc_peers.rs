@@ -51,15 +51,22 @@ impl RpcPeers {
 
     /// Creates from JSON
     /// Matches C# `FromJson`
-    pub fn from_json(json: &Map<String, Value>) -> Result<Self, String> {
-        let unconnected = parse_peer_list(json, "unconnected")?;
-        let bad = parse_peer_list(json, "bad")?;
-        let connected = parse_peer_list(json, "connected")?;
+    pub fn from_json(
+        json: &Map<String, Value>,
+    ) -> Result<Self, crate::client::client_error::ClientRpcError> {
+        let result: Result<_, String> = (|| {
+            let unconnected = parse_peer_list(json, "unconnected")?;
+            let bad = parse_peer_list(json, "bad")?;
+            let connected = parse_peer_list(json, "connected")?;
 
-        Ok(Self {
-            unconnected,
-            bad,
-            connected,
+            Ok(Self {
+                unconnected,
+                bad,
+                connected,
+            })
+        })();
+        result.map_err(|err| {
+            crate::client::client_error::ClientRpcError::invalid_params().with_data(err)
         })
     }
 }
@@ -90,21 +97,28 @@ impl RpcPeer {
 
     /// Creates from JSON
     /// Matches C# `FromJson`
-    pub fn from_json(json: &Map<String, Value>) -> Result<Self, String> {
-        let address = json
-            .get("address")
-            .and_then(neo_primitives::codec::json::as_csharp_string)
-            .ok_or("Missing or invalid 'address' field")?;
+    pub fn from_json(
+        json: &Map<String, Value>,
+    ) -> Result<Self, crate::client::client_error::ClientRpcError> {
+        let result: Result<_, String> = (|| {
+            let address = json
+                .get("address")
+                .and_then(neo_primitives::codec::json::as_csharp_string)
+                .ok_or("Missing or invalid 'address' field")?;
 
-        let port_token = json.get("port").ok_or("Missing or invalid 'port' field")?;
-        let port = parse_number_or_string_token(
-            port_token,
-            "port",
-            "Invalid 'port' field type",
-            |value| value as i32,
-        )?;
+            let port_token = json.get("port").ok_or("Missing or invalid 'port' field")?;
+            let port = parse_number_or_string_token(
+                port_token,
+                "port",
+                "Invalid 'port' field type",
+                |value| value as i32,
+            )?;
 
-        Ok(Self { address, port })
+            Ok(Self { address, port })
+        })();
+        result.map_err(|err| {
+            crate::client::client_error::ClientRpcError::invalid_params().with_data(err)
+        })
     }
 }
 
@@ -116,7 +130,10 @@ fn parse_peer_list(json: &Map<String, Value>, field: &str) -> Result<Vec<RpcPeer
         token
             .as_object()
             .ok_or_else(|| format!("{field} entry must be an object"))
-            .and_then(RpcPeer::from_json)
+            .and_then(|obj| {
+                RpcPeer::from_json(obj)
+                    .map_err(|e| e.data().unwrap_or_else(|| e.message()).to_string())
+            })
     })
 }
 
@@ -200,8 +217,8 @@ mod tests {
         );
         let parsed = RpcPeers::from_json(&invalid);
         assert_eq!(
-            parsed.expect_err("peer parse error propagates"),
-            "Missing or invalid 'port' field"
+            parsed.expect_err("peer parse error propagates").data(),
+            Some("Missing or invalid 'port' field")
         );
     }
 

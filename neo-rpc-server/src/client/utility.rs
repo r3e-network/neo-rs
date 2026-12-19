@@ -47,6 +47,7 @@ pub(crate) use witness::{
 #[allow(unused_imports)]
 pub(crate) use witness_rule::rule_from_json;
 
+use super::client_error::ClientRpcError;
 use neo_cryptography::{ECCurve, ECPoint, Hex};
 use neo_execution::contract::Contract;
 use neo_execution::ledger::Block;
@@ -79,16 +80,18 @@ impl RpcUtility {
     pub fn to_script_hash(
         value: &Value,
         protocol_settings: &ProtocolSettings,
-    ) -> Result<UInt160, String> {
+    ) -> Result<UInt160, ClientRpcError> {
         let address_or_script_hash = value
             .as_str()
             .map(str::to_owned)
-            .ok_or("Value is not a string")?;
+            .ok_or_else(|| ClientRpcError::invalid_params().with_data("Value is not a string"))?;
 
         if address_or_script_hash.len() < 40 && !address_or_script_hash.starts_with("0x") {
             WalletHelper::to_script_hash(&address_or_script_hash, protocol_settings.address_version)
+                .map_err(|e| ClientRpcError::invalid_params().with_data(e))
         } else {
-            UInt160::parse(&address_or_script_hash).map_err(|e| e.to_string())
+            UInt160::parse(&address_or_script_hash)
+                .map_err(|e| ClientRpcError::invalid_params().with_data(e.to_string()))
         }
     }
 
@@ -116,9 +119,9 @@ impl RpcUtility {
 
     /// Parse WIF or private key hex string to `KeyPair`
     /// Matches C# `GetKeyPair`
-    pub fn key_pair(key: &str) -> Result<KeyPair, String> {
+    pub fn key_pair(key: &str) -> Result<KeyPair, ClientRpcError> {
         if key.is_empty() {
-            return Err("Key cannot be empty".to_string());
+            return Err(ClientRpcError::invalid_params().with_data("Key cannot be empty"));
         }
 
         let key = key.strip_prefix("0x").unwrap_or(key);
@@ -126,14 +129,17 @@ impl RpcUtility {
         match key.len() {
             52 => {
                 // WIF format
-                KeyPair::from_wif(key).map_err(|e| e.to_string())
+                KeyPair::from_wif(key)
+                    .map_err(|e| ClientRpcError::invalid_params().with_data(e.to_string()))
             }
             64 => {
                 // Hex private key
-                let bytes = Hex::try_decode(key).map_err(|e| e.to_string())?;
-                KeyPair::from_private_key(&bytes).map_err(|e| e.to_string())
+                let bytes = Hex::try_decode(key)
+                    .map_err(|e| ClientRpcError::invalid_params().with_data(e.to_string()))?;
+                KeyPair::from_private_key(&bytes)
+                    .map_err(|e| ClientRpcError::invalid_params().with_data(e.to_string()))
             }
-            _ => Err("Invalid key format".to_string()),
+            _ => Err(ClientRpcError::invalid_params().with_data("Invalid key format")),
         }
     }
 
@@ -142,9 +148,9 @@ impl RpcUtility {
     pub fn get_script_hash(
         account: &str,
         protocol_settings: &ProtocolSettings,
-    ) -> Result<UInt160, String> {
+    ) -> Result<UInt160, ClientRpcError> {
         if account.is_empty() {
-            return Err("Account cannot be empty".to_string());
+            return Err(ClientRpcError::invalid_params().with_data("Account cannot be empty"));
         }
 
         let account = account.strip_prefix("0x").unwrap_or(account);
@@ -153,21 +159,27 @@ impl RpcUtility {
             34 => {
                 // Address
                 WalletHelper::to_script_hash(account, protocol_settings.address_version)
+                    .map_err(|e| ClientRpcError::invalid_params().with_data(e))
             }
             40 => {
                 // Script hash
-                UInt160::parse(account).map_err(|e| e.to_string())
+                UInt160::parse(account)
+                    .map_err(|e| ClientRpcError::invalid_params().with_data(e.to_string()))
             }
             66 => {
                 // Public key - Neo N3 uses secp256r1 (NIST P-256) curve
-                let key_bytes = Hex::try_decode(account)
-                    .map_err(|err| format!("Invalid public key hex: {err}"))?;
+                let key_bytes = Hex::try_decode(account).map_err(|err| {
+                    ClientRpcError::invalid_params()
+                        .with_data(format!("Invalid public key hex: {err}"))
+                })?;
                 let point = ECPoint::decode_compressed_with_curve(ECCurve::Secp256r1, &key_bytes)
-                    .map_err(|err| err.to_string())?;
+                    .map_err(|err| {
+                    ClientRpcError::invalid_params().with_data(err.to_string())
+                })?;
                 let script = Contract::create_signature_redeem_script(point);
                 Ok(UInt160::from_script(&script))
             }
-            _ => Err("Invalid account format".to_string()),
+            _ => Err(ClientRpcError::invalid_params().with_data("Invalid account format")),
         }
     }
 
@@ -194,8 +206,9 @@ impl RpcUtility {
     pub fn header_from_json(
         json: &Map<String, Value>,
         protocol_settings: &ProtocolSettings,
-    ) -> Result<BlockHeader, String> {
+    ) -> Result<BlockHeader, ClientRpcError> {
         tx_json::header_from_json(json, protocol_settings)
+            .map_err(|e| ClientRpcError::invalid_params().with_data(e))
     }
 
     /// Converts JSON to a block
@@ -203,8 +216,9 @@ impl RpcUtility {
     pub fn block_from_json(
         json: &Map<String, Value>,
         protocol_settings: &ProtocolSettings,
-    ) -> Result<Block, String> {
+    ) -> Result<Block, ClientRpcError> {
         tx_json::block_from_json(json, protocol_settings)
+            .map_err(|e| ClientRpcError::invalid_params().with_data(e))
     }
 
     /// Converts a transaction to JSON
@@ -221,24 +235,27 @@ impl RpcUtility {
     pub fn transaction_from_json(
         json: &Map<String, Value>,
         protocol_settings: &ProtocolSettings,
-    ) -> Result<Transaction, String> {
+    ) -> Result<Transaction, ClientRpcError> {
         tx_json::transaction_from_json(json, protocol_settings)
+            .map_err(|e| ClientRpcError::invalid_params().with_data(e))
     }
 
     /// Converts a `neo-json` representation of a stack item into `neo-vm-rs`.
-    pub fn stack_item_from_json(json: &Map<String, Value>) -> Result<StackValue, String> {
-        stack::stack_item_from_json(json)
+    pub fn stack_item_from_json(json: &Map<String, Value>) -> Result<StackValue, ClientRpcError> {
+        stack::stack_item_from_json(json).map_err(|e| ClientRpcError::invalid_params().with_data(e))
     }
 
     /// Converts a `neo-vm-rs` stack value into a `neo-json` representation.
-    pub fn stack_item_to_json(item: &StackValue) -> Result<Map<String, Value>, String> {
+    pub fn stack_item_to_json(item: &StackValue) -> Result<Map<String, Value>, ClientRpcError> {
         stack::stack_item_to_json(item)
+            .map_err(|e| ClientRpcError::internal_server_error().with_data(e))
     }
 
     /// Converts an RPC stack value with the VM integer rules, which bound a
     /// byte value to 32 bytes.
-    pub fn stack_value_to_bigint(value: &StackValue) -> Result<BigInt, String> {
+    pub fn stack_value_to_bigint(value: &StackValue) -> Result<BigInt, ClientRpcError> {
         stack::stack_value_to_bigint(value)
+            .map_err(|e| ClientRpcError::invalid_params().with_data(e))
     }
 
     /// Converts an RPC stack value using NeoVM truthiness rules.
@@ -248,21 +265,23 @@ impl RpcUtility {
     }
 
     /// Converts an RPC stack value to a display/API string.
-    pub fn stack_value_to_string(value: &StackValue) -> Result<String, String> {
+    pub fn stack_value_to_string(value: &StackValue) -> Result<String, ClientRpcError> {
         stack::stack_value_to_string(value)
+            .map_err(|e| ClientRpcError::invalid_params().with_data(e))
     }
 
     /// Creates a witness from JSON (invocation/verification scripts encoded as base64).
-    pub fn witness_from_json(json: &Map<String, Value>) -> Result<Witness, String> {
-        witness::witness_from_json(json)
+    pub fn witness_from_json(json: &Map<String, Value>) -> Result<Witness, ClientRpcError> {
+        witness::witness_from_json(json).map_err(|e| ClientRpcError::invalid_params().with_data(e))
     }
 
     /// Parses a witness rule from JSON (RPC utility parity).
     pub fn rule_from_json(
         json: &Map<String, Value>,
         protocol_settings: &ProtocolSettings,
-    ) -> Result<neo_primitives::codec::witness_rule::WitnessRule, String> {
+    ) -> Result<neo_primitives::codec::witness_rule::WitnessRule, ClientRpcError> {
         witness_rule::rule_from_json(json, protocol_settings)
+            .map_err(|e| ClientRpcError::invalid_params().with_data(e))
     }
 }
 
@@ -277,7 +296,7 @@ pub(crate) fn block_to_json(
 pub(crate) fn block_from_json(
     json: &Map<String, Value>,
     protocol_settings: &ProtocolSettings,
-) -> Result<Block, String> {
+) -> Result<Block, ClientRpcError> {
     RpcUtility::block_from_json(json, protocol_settings)
 }
 
@@ -291,19 +310,21 @@ pub(crate) fn transaction_to_json(
 pub(crate) fn transaction_from_json(
     json: &Map<String, Value>,
     protocol_settings: &ProtocolSettings,
-) -> Result<Transaction, String> {
+) -> Result<Transaction, ClientRpcError> {
     RpcUtility::transaction_from_json(json, protocol_settings)
 }
 
-pub(crate) fn stack_item_from_json(json: &Map<String, Value>) -> Result<StackValue, String> {
+pub(crate) fn stack_item_from_json(
+    json: &Map<String, Value>,
+) -> Result<StackValue, ClientRpcError> {
     RpcUtility::stack_item_from_json(json)
 }
 
-pub(crate) fn stack_item_to_json(item: &StackValue) -> Result<Map<String, Value>, String> {
+pub(crate) fn stack_item_to_json(item: &StackValue) -> Result<Map<String, Value>, ClientRpcError> {
     RpcUtility::stack_item_to_json(item)
 }
 
-pub(crate) fn witness_from_json(json: &Map<String, Value>) -> Result<Witness, String> {
+pub(crate) fn witness_from_json(json: &Map<String, Value>) -> Result<Witness, ClientRpcError> {
     RpcUtility::witness_from_json(json)
 }
 

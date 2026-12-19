@@ -49,45 +49,50 @@ impl RpcTransferOut {
     pub fn from_json(
         json: &Map<String, Value>,
         protocol_settings: &ProtocolSettings,
-    ) -> Result<Self, String> {
-        let asset_str = json
-            .get("asset")
-            .and_then(neo_primitives::codec::json::as_csharp_string)
-            .ok_or("Missing or invalid 'asset' field")?;
+    ) -> Result<Self, crate::client::client_error::ClientRpcError> {
+        let result: Result<_, String> = (|| {
+            let asset_str = json
+                .get("asset")
+                .and_then(neo_primitives::codec::json::as_csharp_string)
+                .ok_or("Missing or invalid 'asset' field")?;
 
-        let asset = if asset_str.starts_with("0x") || asset_str.len() == 40 {
-            UInt160::parse(&asset_str).map_err(|_| format!("Invalid asset: {asset_str}"))?
-        } else {
-            WalletHelper::to_script_hash(&asset_str, protocol_settings.address_version)
-                .map_err(|_| format!("Invalid asset: {asset_str}"))?
-        };
+            let asset = if asset_str.starts_with("0x") || asset_str.len() == 40 {
+                UInt160::parse(&asset_str).map_err(|_| format!("Invalid asset: {asset_str}"))?
+            } else {
+                WalletHelper::to_script_hash(&asset_str, protocol_settings.address_version)
+                    .map_err(|_| format!("Invalid asset: {asset_str}"))?
+            };
 
-        let value = json
-            .get("value")
-            .and_then(neo_primitives::codec::json::as_csharp_string)
-            .ok_or("Missing or invalid 'value' field")?;
+            let value = json
+                .get("value")
+                .and_then(neo_primitives::codec::json::as_csharp_string)
+                .ok_or("Missing or invalid 'value' field")?;
 
-        let address = json
-            .get("address")
-            .and_then(neo_primitives::codec::json::as_csharp_string)
-            .or_else(|| {
-                json.get("scripthash")
-                    .and_then(neo_primitives::codec::json::as_csharp_string)
+            let address = json
+                .get("address")
+                .and_then(neo_primitives::codec::json::as_csharp_string)
+                .or_else(|| {
+                    json.get("scripthash")
+                        .and_then(neo_primitives::codec::json::as_csharp_string)
+                })
+                .ok_or("Missing or invalid 'address' field")?;
+
+            let script_hash = if address.len() == 40 || address.starts_with("0x") {
+                UInt160::parse(&address)
+                    .map_err(|_| format!("Invalid address or scripthash: {address}"))?
+            } else {
+                WalletHelper::to_script_hash(&address, protocol_settings.address_version)
+                    .map_err(|_| format!("Invalid address or scripthash: {address}"))?
+            };
+
+            Ok(Self {
+                asset,
+                script_hash,
+                value,
             })
-            .ok_or("Missing or invalid 'address' field")?;
-
-        let script_hash = if address.len() == 40 || address.starts_with("0x") {
-            UInt160::parse(&address)
-                .map_err(|_| format!("Invalid address or scripthash: {address}"))?
-        } else {
-            WalletHelper::to_script_hash(&address, protocol_settings.address_version)
-                .map_err(|_| format!("Invalid address or scripthash: {address}"))?
-        };
-
-        Ok(Self {
-            asset,
-            script_hash,
-            value,
+        })();
+        result.map_err(|err| {
+            crate::client::client_error::ClientRpcError::invalid_params().with_data(err)
         })
     }
 }

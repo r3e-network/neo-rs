@@ -31,19 +31,26 @@ impl RpcNetworkFee {
     }
 
     /// Creates from JSON
-    pub fn from_json(json: &Map<String, Value>) -> Result<Self, String> {
-        let network_fee = match json.get("networkfee") {
-            Some(Value::Number(number)) => number
-                .as_i64()
-                .or_else(|| number.as_f64().map(|v| v as i64))
-                .ok_or_else(|| "Missing or invalid 'networkfee' field".to_string())?,
-            Some(Value::String(text)) => text
-                .parse::<i64>()
-                .map_err(|_| format!("Invalid 'networkfee' field: {text}"))?,
-            _ => return Err("Missing or invalid 'networkfee' field".to_string()),
-        };
+    pub fn from_json(
+        json: &Map<String, Value>,
+    ) -> Result<Self, crate::client::client_error::ClientRpcError> {
+        let result: Result<_, String> = (|| {
+            let network_fee = match json.get("networkfee") {
+                Some(Value::Number(number)) => number
+                    .as_i64()
+                    .or_else(|| number.as_f64().map(|v| v as i64))
+                    .ok_or_else(|| "Missing or invalid 'networkfee' field".to_string())?,
+                Some(Value::String(text)) => text
+                    .parse::<i64>()
+                    .map_err(|_| format!("Invalid 'networkfee' field: {text}"))?,
+                _ => return Err("Missing or invalid 'networkfee' field".to_string()),
+            };
 
-        Ok(Self { network_fee })
+            Ok(Self { network_fee })
+        })();
+        result.map_err(|err| {
+            crate::client::client_error::ClientRpcError::invalid_params().with_data(err)
+        })
     }
 }
 

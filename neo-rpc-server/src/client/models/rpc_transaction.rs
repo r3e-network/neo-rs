@@ -77,42 +77,48 @@ impl RpcTransaction {
     pub fn from_json(
         json: &Map<String, Value>,
         protocol_settings: &ProtocolSettings,
-    ) -> Result<Self, String> {
-        let transaction = super::super::utility::transaction_from_json(json, protocol_settings)?;
+    ) -> Result<Self, crate::client::client_error::ClientRpcError> {
+        let result: Result<_, String> = (|| {
+            let transaction = super::super::utility::transaction_from_json(json, protocol_settings)
+                .map_err(|e| e.to_string())?;
 
-        let (block_hash, confirmations, block_time, vm_state) =
-            if json.get("confirmations").is_some() {
-                let block_hash = json
-                    .get("blockhash")
-                    .and_then(neo_primitives::codec::json::as_csharp_string)
-                    .and_then(|s| UInt256::parse(&s).ok());
+            let (block_hash, confirmations, block_time, vm_state) =
+                if json.get("confirmations").is_some() {
+                    let block_hash = json
+                        .get("blockhash")
+                        .and_then(neo_primitives::codec::json::as_csharp_string)
+                        .and_then(|s| UInt256::parse(&s).ok());
 
-                let confirmations = json
-                    .get("confirmations")
-                    .and_then(neo_primitives::codec::json::as_csharp_number)
-                    .map(|n| n as u32);
+                    let confirmations = json
+                        .get("confirmations")
+                        .and_then(neo_primitives::codec::json::as_csharp_number)
+                        .map(|n| n as u32);
 
-                let block_time = json
-                    .get("blocktime")
-                    .and_then(neo_primitives::codec::json::as_csharp_number)
-                    .map(|n| n as u64);
+                    let block_time = json
+                        .get("blocktime")
+                        .and_then(neo_primitives::codec::json::as_csharp_number)
+                        .map(|n| n as u64);
 
-                let vm_state = json
-                    .get("vmstate")
-                    .and_then(neo_primitives::codec::json::as_csharp_string)
-                    .and_then(|s| vm_state_from_str(&s));
+                    let vm_state = json
+                        .get("vmstate")
+                        .and_then(neo_primitives::codec::json::as_csharp_string)
+                        .and_then(|s| vm_state_from_str(&s));
 
-                (block_hash, confirmations, block_time, vm_state)
-            } else {
-                (None, None, None, None)
-            };
+                    (block_hash, confirmations, block_time, vm_state)
+                } else {
+                    (None, None, None, None)
+                };
 
-        Ok(Self {
-            transaction,
-            block_hash,
-            confirmations,
-            block_time,
-            vm_state,
+            Ok(Self {
+                transaction,
+                block_hash,
+                confirmations,
+                block_time,
+                vm_state,
+            })
+        })();
+        result.map_err(|err| {
+            crate::client::client_error::ClientRpcError::invalid_params().with_data(err)
         })
     }
 }

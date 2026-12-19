@@ -151,7 +151,8 @@ pub(in super::super) fn configure_role_action(
     // Re-parse with the node's loader so an invalid write never reaches the
     // profile; persist_document re-validates through the validator as well.
     load_profile_text(&updated)?;
-    let report = persist_document(profile, &original, &updated, Some(validator))?;
+    let report = persist_document(profile, &original, &updated, Some(validator))
+        .map_err(|err| err.to_string())?;
     info!(
         target: "neo::admin",
         role = %role,
@@ -196,7 +197,8 @@ pub(in super::super) fn configure_telemetry_action(
 
     let updated = document.to_string();
     load_profile_text(&updated)?;
-    let report = persist_document(profile, &original, &updated, Some(validator))?;
+    let report = persist_document(profile, &original, &updated, Some(validator))
+        .map_err(|err| err.to_string())?;
     info!(target: "neo::admin", "admin console updated the telemetry section");
     Ok(json!({
         "applied": applied,

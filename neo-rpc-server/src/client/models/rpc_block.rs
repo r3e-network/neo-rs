@@ -52,23 +52,29 @@ impl RpcBlock {
     pub fn from_json(
         json: &Map<String, Value>,
         protocol_settings: &ProtocolSettings,
-    ) -> Result<Self, String> {
-        let block = super::super::utility::block_from_json(json, protocol_settings)?;
+    ) -> Result<Self, crate::client::client_error::ClientRpcError> {
+        let result: Result<_, String> = (|| {
+            let block = super::super::utility::block_from_json(json, protocol_settings)
+                .map_err(|e| e.to_string())?;
 
-        let confirmations = json
-            .get("confirmations")
-            .and_then(neo_primitives::codec::json::as_csharp_number)
-            .ok_or("Missing or invalid 'confirmations' field")? as u32;
+            let confirmations =
+                json.get("confirmations")
+                    .and_then(neo_primitives::codec::json::as_csharp_number)
+                    .ok_or("Missing or invalid 'confirmations' field")? as u32;
 
-        let next_block_hash = json
-            .get("nextblockhash")
-            .and_then(neo_primitives::codec::json::as_csharp_string)
-            .and_then(|s| UInt256::parse(&s).ok());
+            let next_block_hash = json
+                .get("nextblockhash")
+                .and_then(neo_primitives::codec::json::as_csharp_string)
+                .and_then(|s| UInt256::parse(&s).ok());
 
-        Ok(Self {
-            block,
-            confirmations,
-            next_block_hash,
+            Ok(Self {
+                block,
+                confirmations,
+                next_block_hash,
+            })
+        })();
+        result.map_err(|err| {
+            crate::client::client_error::ClientRpcError::invalid_params().with_data(err)
         })
     }
 }

@@ -32,8 +32,8 @@ use neo_vm::StackItem;
 use super::helpers::{
     DEFAULT_RESPONSE_BUDGET_BYTES, IteratorRenderMode, build_dynamic_call_script,
     charge_response_budget, diagnostic_invocation_opt_to_json, diagnostic_storage_changes_to_json,
-    expect_string_param, final_rpc_vm_state_string, internal_error, invalid_params,
-    notification_to_json_with_mode, parse_contract_parameters, parse_signers_and_witnesses,
+    expect_string_param, final_rpc_vm_state_string, invalid_params, notification_to_json_with_mode,
+    parse_contract_parameters, parse_signers_and_witnesses,
     snapshot_diagnostic_storage_changes_budgeted, stack_item_to_json_with_mode,
 };
 
@@ -135,8 +135,7 @@ pub(crate) fn trace_transaction_replay_with_diagnostic(
         persisting_block,
         server.settings().max_gas_invoke,
         Some(diagnostic.clone()),
-    )
-    .map_err(internal_error)?;
+    )?;
     let invoked = render_session_result(server, session)?;
     Ok(build_trace_envelope(invoked, &diagnostic))
 }
@@ -170,10 +169,7 @@ fn build_trace_envelope(invoked: Value, diagnostic: &Diagnostic) -> Value {
     })
 }
 
-pub(super) fn debug_trace_script(
-    server: &RpcServer,
-    params: &[Value],
-) -> Result<Value, RpcError> {
+pub(super) fn debug_trace_script(server: &RpcServer, params: &[Value]) -> Result<Value, RpcError> {
     let _span = tracing::info_span!("rpc_debug_trace_script").entered();
 
     let script = expect_base64_param_with_decode_message(
@@ -298,13 +294,11 @@ fn execute_script_with_diagnostic(
         witnesses,
         server.settings().max_gas_invoke,
         diagnostic,
-    )
-    .map_err(internal_error)?;
+    )?;
     render_session_result(server, session)
 }
 
 fn render_session_result(server: &RpcServer, mut session: Session) -> Result<Value, RpcError> {
-
     let max_stack_size = Some(server.settings().max_stack_size);
     let (
         engine_state,

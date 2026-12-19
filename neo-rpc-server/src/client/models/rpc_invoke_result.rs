@@ -73,44 +73,51 @@ impl RpcInvokeResult {
 
     /// Creates from JSON
     /// Matches C# `FromJson`
-    pub fn from_json(json: &Map<String, Value>) -> Result<Self, String> {
-        let script = required_string(json, "script")?;
+    pub fn from_json(
+        json: &Map<String, Value>,
+    ) -> Result<Self, crate::client::client_error::ClientRpcError> {
+        let result: Result<_, String> = (|| {
+            let script = required_string(json, "script")?;
 
-        let state = parse_vm_state_field(json, "state")?;
-        let gas_consumed = match json.get("gasconsumed") {
-            Some(Value::String(text)) => text.clone(),
-            Some(Value::Number(number)) => number.to_string(),
-            _ => return Err("Missing or invalid 'gasconsumed' field".to_string()),
-        };
+            let state = parse_vm_state_field(json, "state")?;
+            let gas_consumed = match json.get("gasconsumed") {
+                Some(Value::String(text)) => text.clone(),
+                Some(Value::Number(number)) => number.to_string(),
+                _ => return Err("Missing or invalid 'gasconsumed' field".to_string()),
+            };
 
-        let exception = optional_string(json, "exception");
+            let exception = optional_string(json, "exception");
 
-        let session = optional_string(json, "session");
+            let session = optional_string(json, "session");
 
-        let tx = optional_string(json, "tx");
+            let tx = optional_string(json, "tx");
 
-        let stack = stack_items_from_json_field(json, "stack");
+            let stack = stack_items_from_json_field(json, "stack");
 
-        let protocol_settings = ProtocolSettings::default_settings();
-        let notifications = parse_object_array_lossy(json, "notifications", |obj| {
-            RpcNotifyEventArgs::from_json(obj, &protocol_settings)
-        });
+            let protocol_settings = ProtocolSettings::default_settings();
+            let notifications = parse_object_array_lossy(json, "notifications", |obj| {
+                RpcNotifyEventArgs::from_json(obj, &protocol_settings).map_err(|e| e.to_string())
+            });
 
-        let diagnostics = json
-            .get("diagnostics")
-            .and_then(Value::as_object)
-            .and_then(|obj| RpcInvocationDiagnostics::from_json(obj).ok());
+            let diagnostics = json
+                .get("diagnostics")
+                .and_then(Value::as_object)
+                .and_then(|obj| RpcInvocationDiagnostics::from_json(obj).ok());
 
-        Ok(Self {
-            script,
-            state,
-            gas_consumed,
-            stack,
-            notifications,
-            diagnostics,
-            tx,
-            exception,
-            session,
+            Ok(Self {
+                script,
+                state,
+                gas_consumed,
+                stack,
+                notifications,
+                diagnostics,
+                tx,
+                exception,
+                session,
+            })
+        })();
+        result.map_err(|err| {
+            crate::client::client_error::ClientRpcError::invalid_params().with_data(err)
         })
     }
 
@@ -189,17 +196,26 @@ pub struct RpcInvocationDiagnostics {
 
 impl RpcInvocationDiagnostics {
     /// Creates from JSON
-    pub fn from_json(json: &Map<String, Value>) -> Result<Self, String> {
-        let invoked_contracts = match json.get("invokedcontracts") {
-            Some(Value::Object(root)) => Some(RpcInvokedContract::from_json(root)?),
-            _ => None,
-        };
-        let storage_changes = parse_object_array_lossy(json, "storagechanges", |obj| {
-            RpcStorageChange::from_json(obj)
-        });
-        Ok(Self {
-            invoked_contracts,
-            storage_changes,
+    pub fn from_json(
+        json: &Map<String, Value>,
+    ) -> Result<Self, crate::client::client_error::ClientRpcError> {
+        let result: Result<_, String> = (|| {
+            let invoked_contracts = match json.get("invokedcontracts") {
+                Some(Value::Object(root)) => {
+                    Some(RpcInvokedContract::from_json(root).map_err(|e| e.to_string())?)
+                }
+                _ => None,
+            };
+            let storage_changes = parse_object_array_lossy(json, "storagechanges", |obj| {
+                RpcStorageChange::from_json(obj).map_err(|e| e.to_string())
+            });
+            Ok(Self {
+                invoked_contracts,
+                storage_changes,
+            })
+        })();
+        result.map_err(|err| {
+            crate::client::client_error::ClientRpcError::invalid_params().with_data(err)
         })
     }
 
@@ -240,8 +256,12 @@ const MAX_INVOKED_CONTRACT_DEPTH: usize = 64;
 
 impl RpcInvokedContract {
     /// Creates from JSON
-    pub fn from_json(json: &Map<String, Value>) -> Result<Self, String> {
-        Self::from_json_with_depth(json, 0)
+    pub fn from_json(
+        json: &Map<String, Value>,
+    ) -> Result<Self, crate::client::client_error::ClientRpcError> {
+        Self::from_json_with_depth(json, 0).map_err(|err| {
+            crate::client::client_error::ClientRpcError::invalid_params().with_data(err)
+        })
     }
 
     fn from_json_with_depth(json: &Map<String, Value>, depth: usize) -> Result<Self, String> {
@@ -298,11 +318,18 @@ pub struct RpcStorageChange {
 
 impl RpcStorageChange {
     /// Creates from JSON
-    pub fn from_json(json: &Map<String, Value>) -> Result<Self, String> {
-        Ok(Self {
-            state: required_string(json, "state")?,
-            key: required_string(json, "key")?,
-            value: required_string(json, "value")?,
+    pub fn from_json(
+        json: &Map<String, Value>,
+    ) -> Result<Self, crate::client::client_error::ClientRpcError> {
+        let result: Result<_, String> = (|| {
+            Ok(Self {
+                state: required_string(json, "state")?,
+                key: required_string(json, "key")?,
+                value: required_string(json, "value")?,
+            })
+        })();
+        result.map_err(|err| {
+            crate::client::client_error::ClientRpcError::invalid_params().with_data(err)
         })
     }
 
@@ -335,15 +362,22 @@ pub struct RpcStack {
 impl RpcStack {
     /// Creates from JSON
     /// Matches C# `FromJson`
-    pub fn from_json(json: &Map<String, Value>) -> Result<Self, String> {
-        let item_type = json
-            .get("type")
-            .and_then(neo_primitives::codec::json::as_csharp_string)
-            .ok_or("Missing or invalid 'type' field")?;
+    pub fn from_json(
+        json: &Map<String, Value>,
+    ) -> Result<Self, crate::client::client_error::ClientRpcError> {
+        let result: Result<_, String> = (|| {
+            let item_type = json
+                .get("type")
+                .and_then(neo_primitives::codec::json::as_csharp_string)
+                .ok_or("Missing or invalid 'type' field")?;
 
-        let value = json.get("value").ok_or("Missing 'value' field")?.clone();
+            let value = json.get("value").ok_or("Missing 'value' field")?.clone();
 
-        Ok(Self { item_type, value })
+            Ok(Self { item_type, value })
+        })();
+        result.map_err(|err| {
+            crate::client::client_error::ClientRpcError::invalid_params().with_data(err)
+        })
     }
 
     /// Converts to JSON

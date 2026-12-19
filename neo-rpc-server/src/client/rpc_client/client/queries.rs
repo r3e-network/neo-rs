@@ -13,9 +13,9 @@ impl RpcClient {
             )
             .await?;
         let value = token_as_string(result, "gettransactionheight")?;
-        value
-            .parse::<u32>()
-            .map_err(|_| ClientRpcError::with_code(-32603, format!("Invalid height value: {value}")))
+        value.parse::<u32>().map_err(|_| {
+            ClientRpcError::with_code(-32603, format!("Invalid height value: {value}"))
+        })
     }
 
     /// Returns the list of native contracts.
@@ -61,7 +61,8 @@ impl RpcClient {
             .rpc_send_async("getrawmempool", vec![Value::Bool(true)])
             .await?;
         let obj = token_as_object(result, "getrawmempool")?;
-        RpcRawMemPool::from_json(&obj).map_err(|err| ClientRpcError::with_code(-32603, err))
+        RpcRawMemPool::from_json(&obj)
+            .map_err(|err| ClientRpcError::with_code(-32603, err.to_string()))
     }
 
     /// Gets NEP-17 transfers.
@@ -84,7 +85,7 @@ impl RpcClient {
         let result = self.rpc_send_async("getnep17transfers", params).await?;
         let obj = token_as_object(result, "getnep17transfers")?;
         RpcNep17Transfers::from_json(&obj, &self.protocol_settings)
-            .map_err(|err| ClientRpcError::with_code(-32603, err))
+            .map_err(|err| ClientRpcError::with_code(-32603, err.to_string()))
     }
 
     /// Gets NEP-17 balances.
@@ -97,7 +98,7 @@ impl RpcClient {
             .await?;
         let obj = token_as_object(result, "getnep17balances")?;
         RpcNep17Balances::from_json(&obj, &self.protocol_settings)
-            .map_err(|err| ClientRpcError::with_code(-32603, err))
+            .map_err(|err| ClientRpcError::with_code(-32603, err.to_string()))
     }
 
     /// Gets NEP-11 transfers.
@@ -113,7 +114,7 @@ impl RpcClient {
             .await?;
         let obj = token_as_object(result, "getnep11transfers")?;
         RpcNep11Transfers::from_json(&obj, &self.protocol_settings)
-            .map_err(|err| ClientRpcError::with_code(-32603, err))
+            .map_err(|err| ClientRpcError::with_code(-32603, err.to_string()))
     }
 
     /// Gets NEP-11 balances.
@@ -126,7 +127,7 @@ impl RpcClient {
             .await?;
         let obj = token_as_object(result, "getnep11balances")?;
         RpcNep11Balances::from_json(&obj, &self.protocol_settings)
-            .map_err(|err| ClientRpcError::with_code(-32603, err))
+            .map_err(|err| ClientRpcError::with_code(-32603, err.to_string()))
     }
 
     /// Gets contract state by hash.
@@ -135,7 +136,8 @@ impl RpcClient {
             .rpc_send_async("getcontractstate", vec![Value::String(hash.to_string())])
             .await?;
         let obj = token_as_object(result, "getcontractstate")?;
-        RpcContractState::from_json(&obj).map_err(|err| ClientRpcError::with_code(-32603, err))
+        RpcContractState::from_json(&obj)
+            .map_err(|err| ClientRpcError::with_code(-32603, err.to_string()))
     }
 
     /// Gets contract state by numeric contract ID.
@@ -150,7 +152,8 @@ impl RpcClient {
             )
             .await?;
         let obj = token_as_object(result, "getcontractstate")?;
-        RpcContractState::from_json(&obj).map_err(|err| ClientRpcError::with_code(-32603, err))
+        RpcContractState::from_json(&obj)
+            .map_err(|err| ClientRpcError::with_code(-32603, err.to_string()))
     }
 
     /// Gets NEP-11 properties.
@@ -178,7 +181,7 @@ impl RpcClient {
             .await?;
         let obj = token_as_object(result, "getrawtransaction")?;
         RpcTransaction::from_json(&obj, &self.protocol_settings)
-            .map_err(|err| ClientRpcError::with_code(-32603, err))
+            .map_err(|err| ClientRpcError::with_code(-32603, err.to_string()))
     }
 
     /// Retrieves the application log for a block or transaction hash.
@@ -192,7 +195,7 @@ impl RpcClient {
             .await?;
         let obj = token_as_object(result, "getapplicationlog")?;
         RpcApplicationLog::from_json(&obj, &self.protocol_settings)
-            .map_err(|err| ClientRpcError::with_code(-32603, err))
+            .map_err(|err| ClientRpcError::with_code(-32603, err.to_string()))
     }
 
     /// Retrieves the application log for a block or transaction hash with trigger filtering.
@@ -209,7 +212,7 @@ impl RpcClient {
         let result = self.rpc_send_async("getapplicationlog", params).await?;
         let obj = token_as_object(result, "getapplicationlog")?;
         RpcApplicationLog::from_json(&obj, &self.protocol_settings)
-            .map_err(|err| ClientRpcError::with_code(-32603, err))
+            .map_err(|err| ClientRpcError::with_code(-32603, err.to_string()))
     }
 
     /// Retrieves a transaction by hash as raw hex.
@@ -284,15 +287,14 @@ impl RpcClient {
             ));
         }
         let mut bytes = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|e| ClientRpcError::with_code(-32603, format!("Failed to read response: {e}")))?
-        {
+        while let Some(chunk) = response.chunk().await.map_err(|e| {
+            ClientRpcError::with_code(-32603, format!("Failed to read response: {e}"))
+        })? {
             Self::collect_bounded_chunk(&mut bytes, &chunk, max_bytes)?;
         }
-        String::from_utf8(bytes)
-            .map_err(|e| ClientRpcError::with_code(-32603, format!("Invalid UTF-8 in response: {e}")))
+        String::from_utf8(bytes).map_err(|e| {
+            ClientRpcError::with_code(-32603, format!("Invalid UTF-8 in response: {e}"))
+        })
     }
 
     /// Broadcasts a block.

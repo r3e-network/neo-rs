@@ -46,14 +46,20 @@ impl RpcNep17Balances {
     pub fn from_json(
         json: &Map<String, Value>,
         protocol_settings: &ProtocolSettings,
-    ) -> Result<Self, String> {
-        let (balances, user_script_hash) = parse_balance_list(json, protocol_settings, |obj| {
-            RpcNep17Balance::from_json(obj, protocol_settings)
-        })?;
+    ) -> Result<Self, crate::client::client_error::ClientRpcError> {
+        let result: Result<_, String> = (|| {
+            let (balances, user_script_hash) =
+                parse_balance_list(json, protocol_settings, |obj| {
+                    RpcNep17Balance::from_json(obj, protocol_settings).map_err(|e| e.to_string())
+                })?;
 
-        Ok(Self {
-            user_script_hash,
-            balances,
+            Ok(Self {
+                user_script_hash,
+                balances,
+            })
+        })();
+        result.map_err(|err| {
+            crate::client::client_error::ClientRpcError::invalid_params().with_data(err)
         })
     }
 }
@@ -99,15 +105,24 @@ impl RpcNep17Balance {
     pub fn from_json(
         json: &Map<String, Value>,
         _protocol_settings: &ProtocolSettings,
-    ) -> Result<Self, String> {
-        let asset_hash =
-            required_script_hash_or_address(json, "assethash", _protocol_settings, "asset hash")?;
-        let fields = parse_nep_balance_fields(json)?;
+    ) -> Result<Self, crate::client::client_error::ClientRpcError> {
+        let result: Result<_, String> = (|| {
+            let asset_hash = required_script_hash_or_address(
+                json,
+                "assethash",
+                _protocol_settings,
+                "asset hash",
+            )?;
+            let fields = parse_nep_balance_fields(json)?;
 
-        Ok(Self {
-            asset_hash,
-            amount: fields.amount,
-            last_updated_block: fields.last_updated_block,
+            Ok(Self {
+                asset_hash,
+                amount: fields.amount,
+                last_updated_block: fields.last_updated_block,
+            })
+        })();
+        result.map_err(|err| {
+            crate::client::client_error::ClientRpcError::invalid_params().with_data(err)
         })
     }
 }

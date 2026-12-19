@@ -88,13 +88,16 @@ pub struct ConfigView {
 ///
 /// # Errors
 ///
-/// Returns an error string describing the I/O or parse failure.
-pub fn load_config_view(path: &Path) -> Result<ConfigView, String> {
-    let text = std::fs::read_to_string(path)
-        .map_err(|err| format!("failed to read {}: {err}", path.display()))?;
-    let mut document: toml_edit::DocumentMut = text
-        .parse()
-        .map_err(|err| format!("failed to parse {}: {err}", path.display()))?;
+/// Returns an [`RpcError`] describing the I/O or parse failure.
+pub fn load_config_view(path: &Path) -> Result<ConfigView, crate::rpc_error::RpcError> {
+    let text = std::fs::read_to_string(path).map_err(|err| {
+        crate::rpc_error::RpcError::internal_server_error()
+            .with_data(format!("failed to read {}: {err}", path.display()))
+    })?;
+    let mut document: toml_edit::DocumentMut = text.parse().map_err(|err| {
+        crate::rpc_error::RpcError::internal_server_error()
+            .with_data(format!("failed to parse {}: {err}", path.display()))
+    })?;
 
     // Mask first, at every depth, so both the raw text and the descriptors
     // below are derived from already-redacted values.
@@ -210,16 +213,19 @@ pub fn apply_config_changes(
     path: &Path,
     changes: &[ConfigChange],
     validator: Option<&crate::admin::state::ConfigValidator>,
-) -> Result<ApplyReport, String> {
+) -> Result<ApplyReport, crate::rpc_error::RpcError> {
     if changes.is_empty() {
-        return Err("no changes supplied".to_string());
+        return Err(crate::rpc_error::RpcError::invalid_params().with_data("no changes supplied"));
     }
 
-    let original = std::fs::read_to_string(path)
-        .map_err(|err| format!("failed to read {}: {err}", path.display()))?;
-    let mut document: toml_edit::DocumentMut = original
-        .parse()
-        .map_err(|err| format!("failed to parse {}: {err}", path.display()))?;
+    let original = std::fs::read_to_string(path).map_err(|err| {
+        crate::rpc_error::RpcError::internal_server_error()
+            .with_data(format!("failed to read {}: {err}", path.display()))
+    })?;
+    let mut document: toml_edit::DocumentMut = original.parse().map_err(|err| {
+        crate::rpc_error::RpcError::internal_server_error()
+            .with_data(format!("failed to parse {}: {err}", path.display()))
+    })?;
 
     let mut applied = Vec::new();
     for change in changes {
@@ -227,19 +233,27 @@ pub fn apply_config_changes(
             .as_table_mut()
             .get_mut(&change.table)
             .and_then(|item| item.as_table_mut())
-            .ok_or_else(|| format!("unknown section '{}'", change.table))?;
+            .ok_or_else(|| {
+                crate::rpc_error::RpcError::invalid_params()
+                    .with_data(format!("unknown section '{}'", change.table))
+            })?;
 
         if !table.contains_key(&change.key) {
-            return Err(format!(
-                "unknown key '{}.{}': only existing keys can be edited",
-                change.table, change.key
-            ));
+            return Err(
+                crate::rpc_error::RpcError::invalid_params().with_data(format!(
+                    "unknown key '{}.{}': only existing keys can be edited",
+                    change.table, change.key
+                )),
+            );
         }
 
         if change.value.is_null() {
-            table
-                .remove(&change.key)
-                .ok_or_else(|| format!("failed to remove '{}.{}'", change.table, change.key))?;
+            table.remove(&change.key).ok_or_else(|| {
+                crate::rpc_error::RpcError::internal_server_error().with_data(format!(
+                    "failed to remove '{}.{}'",
+                    change.table, change.key
+                ))
+            })?;
             applied.push(format!("{}.{}", change.table, change.key));
             continue;
         }
@@ -249,36 +263,40 @@ pub fn apply_config_changes(
             .and_then(|item| item.as_value())
             .cloned()
             .ok_or_else(|| {
-                format!(
+                crate::rpc_error::RpcError::invalid_params().with_data(format!(
                     "'{}.{}' is not a scalar value and cannot be edited",
                     change.table, change.key
-                )
+                ))
             })?;
 
         if is_secret_key(&change.key)
             && change.value == serde_json::Value::String(SECRET_MASK.to_string())
         {
-            return Err(format!(
-                "'{}.{}': refusing to write the masked placeholder; type a real value",
-                change.table, change.key
-            ));
+            return Err(
+                crate::rpc_error::RpcError::invalid_params().with_data(format!(
+                    "'{}.{}': refusing to write the masked placeholder; type a real value",
+                    change.table, change.key
+                )),
+            );
         }
 
         let new_value = json_to_toml(&change.value).ok_or_else(|| {
-            format!(
+            crate::rpc_error::RpcError::invalid_params().with_data(format!(
                 "'{}.{}': unsupported value type (expected scalar or array of scalars)",
                 change.table, change.key
-            )
+            ))
         })?;
 
         if !toml_type_matches(&existing, &new_value) {
-            return Err(format!(
-                "'{}.{}': type mismatch (profile has '{}', change has '{}')",
-                change.table,
-                change.key,
-                toml_kind(&existing),
-                toml_kind(&new_value)
-            ));
+            return Err(
+                crate::rpc_error::RpcError::invalid_params().with_data(format!(
+                    "'{}.{}': type mismatch (profile has '{}', change has '{}')",
+                    change.table,
+                    change.key,
+                    toml_kind(&existing),
+                    toml_kind(&new_value)
+                )),
+            );
         }
 
         // Carry the old value's decor (prefix, suffix, inline comments) onto
@@ -303,20 +321,22 @@ pub fn apply_config_changes(
 ///
 /// # Errors
 ///
-/// Returns an error string when validation or any I/O step fails; the file on
+/// Returns an [`RpcError`] when validation or any I/O step fails; the file on
 /// disk is unchanged in that case.
 pub fn persist_document(
     path: &Path,
     original: &str,
     updated: &str,
     validator: Option<&crate::admin::state::ConfigValidator>,
-) -> Result<ApplyReport, String> {
+) -> Result<ApplyReport, crate::rpc_error::RpcError> {
     if let Some(validator) = validator
         && let Err(message) = validator(updated)
     {
-        return Err(format!(
-            "configuration rejected by the node loader: {message}"
-        ));
+        return Err(
+            crate::rpc_error::RpcError::invalid_params().with_data(format!(
+                "configuration rejected by the node loader: {message}"
+            )),
+        );
     }
 
     // Backup, then atomic replace: write a temp file in the same directory
@@ -325,14 +345,21 @@ pub fn persist_document(
     // of the profile, so they inherit its permission bits.
     let mode = profile_mode(path);
     let backup = backup_path(path);
-    write_like_profile(&backup, original, mode)
-        .map_err(|err| format!("failed to write backup {}: {err}", backup.display()))?;
+    write_like_profile(&backup, original, mode).map_err(|err| {
+        crate::rpc_error::RpcError::internal_server_error().with_data(format!(
+            "failed to write backup {}: {err}",
+            backup.display()
+        ))
+    })?;
     let temp = sibling_temp_path(path);
-    write_like_profile(&temp, updated, mode)
-        .map_err(|err| format!("failed to write {}: {err}", temp.display()))?;
+    write_like_profile(&temp, updated, mode).map_err(|err| {
+        crate::rpc_error::RpcError::internal_server_error()
+            .with_data(format!("failed to write {}: {err}", temp.display()))
+    })?;
     if let Err(err) = std::fs::rename(&temp, path) {
         let _ = std::fs::remove_file(&temp);
-        return Err(format!("failed to replace {}: {err}", path.display()));
+        return Err(crate::rpc_error::RpcError::internal_server_error()
+            .with_data(format!("failed to replace {}: {err}", path.display())));
     }
 
     tracing::info!(

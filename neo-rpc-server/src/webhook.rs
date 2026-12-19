@@ -4,6 +4,7 @@
 //! `<unix_timestamp>.<raw_json_body>` so subscribers can verify authenticity and
 //! reject replayed deliveries outside the configured clock-skew window.
 
+use crate::rpc_error::RpcError;
 use crate::ws::{WsEvent, WsEventBridge};
 use neo_cryptography::{Hex, ct_hash_eq, hmac_sha256};
 use serde::{Deserialize, Serialize};
@@ -49,52 +50,67 @@ pub fn is_disallowed_webhook_ip(ip: std::net::IpAddr) -> bool {
 /// Validates that a webhook destination URL uses `http://` or `https://` with a
 /// non-empty host, rejecting loopback, private, link-local/metadata, and
 /// `localhost` destinations unless `allow_private` is explicitly `true`.
-pub fn validate_webhook_url_with_policy(raw_url: &str, allow_private: bool) -> Result<(), String> {
+pub fn validate_webhook_url_with_policy(
+    raw_url: &str,
+    allow_private: bool,
+) -> Result<(), RpcError> {
     let trimmed = raw_url.trim();
     if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
-        return Err("webhook URL must not contain whitespace or control characters".to_string());
+        return Err(RpcError::invalid_params()
+            .with_data("webhook URL must not contain whitespace or control characters"));
     }
     let Some(rest) = trimmed
         .strip_prefix("https://")
         .or_else(|| trimmed.strip_prefix("http://"))
     else {
-        return Err("webhook URL must start with https:// or http://".to_string());
+        return Err(
+            RpcError::invalid_params().with_data("webhook URL must start with https:// or http://")
+        );
     };
     if rest.is_empty() || matches!(rest.as_bytes()[0], b'/' | b'?' | b'#' | b':') {
-        return Err("webhook URL must include a non-empty host".to_string());
+        return Err(
+            RpcError::invalid_params().with_data("webhook URL must include a non-empty host")
+        );
     }
-    let parsed = url::Url::parse(trimmed).map_err(|err| format!("invalid webhook URL: {err}"))?;
+    let parsed = url::Url::parse(trimmed).map_err(|err| {
+        RpcError::invalid_params().with_data(format!("invalid webhook URL: {err}"))
+    })?;
     if !matches!(parsed.scheme(), "http" | "https") {
-        return Err("webhook URL must start with https:// or http://".to_string());
+        return Err(
+            RpcError::invalid_params().with_data("webhook URL must start with https:// or http://")
+        );
     }
     let Some(host) = parsed.host() else {
-        return Err("webhook URL must include a non-empty host".to_string());
+        return Err(
+            RpcError::invalid_params().with_data("webhook URL must include a non-empty host")
+        );
     };
     if !allow_private {
         match host {
             url::Host::Ipv4(v4) => {
                 if is_disallowed_webhook_ip(std::net::IpAddr::V4(v4)) {
-                    return Err(format!(
+                    return Err(RpcError::invalid_params().with_data(format!(
                         "webhook URL IP '{v4}' is blocked by SSRF policy (set allow_private to override)"
-                    ));
+                    )));
                 }
             }
             url::Host::Ipv6(v6) => {
                 if is_disallowed_webhook_ip(std::net::IpAddr::V6(v6)) {
-                    return Err(format!(
+                    return Err(RpcError::invalid_params().with_data(format!(
                         "webhook URL IP '{v6}' is blocked by SSRF policy (set allow_private to override)"
-                    ));
+                    )));
                 }
             }
             url::Host::Domain(domain) => {
                 let lower = domain.trim_end_matches('.').to_ascii_lowercase();
                 if lower.is_empty() {
-                    return Err("webhook URL must include a non-empty host".to_string());
+                    return Err(RpcError::invalid_params()
+                        .with_data("webhook URL must include a non-empty host"));
                 }
                 if neo_p2p::ssrf::is_localhost_name(domain) {
-                    return Err(format!(
+                    return Err(RpcError::invalid_params().with_data(format!(
                         "webhook URL host '{domain}' is blocked by SSRF policy (set allow_private to override)"
-                    ));
+                    )));
                 }
             }
         }
@@ -103,7 +119,7 @@ pub fn validate_webhook_url_with_policy(raw_url: &str, allow_private: bool) -> R
 }
 
 /// Validates a webhook destination URL with SSRF protections enabled (`allow_private = false`).
-pub fn validate_webhook_url(raw_url: &str) -> Result<(), String> {
+pub fn validate_webhook_url(raw_url: &str) -> Result<(), RpcError> {
     validate_webhook_url_with_policy(raw_url, false)
 }
 
@@ -113,15 +129,18 @@ pub fn sign_webhook_body(
     secret: &[u8],
     timestamp_unix_secs: u64,
     body: &[u8],
-) -> Result<String, String> {
+) -> Result<String, RpcError> {
     if secret.is_empty() {
-        return Err("webhook signing secret must not be empty".to_string());
+        return Err(
+            RpcError::invalid_params().with_data("webhook signing secret must not be empty")
+        );
     }
     let prefix = format!("{timestamp_unix_secs}.");
     let mut signed = Vec::with_capacity(prefix.len() + body.len());
     signed.extend_from_slice(prefix.as_bytes());
     signed.extend_from_slice(body);
-    let mac = hmac_sha256(secret, &signed).map_err(|e| e.to_string())?;
+    let mac = hmac_sha256(secret, &signed)
+        .map_err(|e| RpcError::internal_server_error().with_data(e.to_string()))?;
     Ok(format!("sha256={}", Hex::encode(mac)))
 }
 
@@ -133,32 +152,38 @@ pub fn verify_webhook_signature(
     body: &[u8],
     signature_header: &str,
     max_skew_secs: u64,
-) -> Result<(), String> {
+) -> Result<(), RpcError> {
     if secret.is_empty() {
-        return Err("webhook signing secret must not be empty".to_string());
+        return Err(
+            RpcError::invalid_params().with_data("webhook signing secret must not be empty")
+        );
     }
     let skew = now_unix_secs.abs_diff(timestamp_unix_secs);
     if skew > max_skew_secs {
-        return Err(format!(
+        return Err(RpcError::invalid_params().with_data(format!(
             "webhook timestamp skew {skew}s exceeds limit {max_skew_secs}s"
-        ));
+        )));
     }
     let hex_sig = signature_header
         .trim()
         .strip_prefix("sha256=")
-        .ok_or_else(|| "webhook signature must begin with 'sha256='".to_string())?;
-    let provided_vec = Hex::decode(hex_sig).map_err(|_| "invalid hex signature".to_string())?;
+        .ok_or_else(|| {
+            RpcError::invalid_params().with_data("webhook signature must begin with 'sha256='")
+        })?;
+    let provided_vec = Hex::decode(hex_sig)
+        .map_err(|_| RpcError::invalid_params().with_data("invalid hex signature"))?;
     let provided: [u8; 32] = provided_vec
         .try_into()
-        .map_err(|_| "webhook signature must be 32 bytes".to_string())?;
+        .map_err(|_| RpcError::invalid_params().with_data("webhook signature must be 32 bytes"))?;
 
     let prefix = format!("{timestamp_unix_secs}.");
     let mut signed = Vec::with_capacity(prefix.len() + body.len());
     signed.extend_from_slice(prefix.as_bytes());
     signed.extend_from_slice(body);
-    let expected = hmac_sha256(secret, &signed).map_err(|e| e.to_string())?;
+    let expected = hmac_sha256(secret, &signed)
+        .map_err(|e| RpcError::internal_server_error().with_data(e.to_string()))?;
     if !ct_hash_eq(&expected, &provided) {
-        return Err("webhook HMAC-SHA256 signature mismatch".to_string());
+        return Err(RpcError::invalid_params().with_data("webhook HMAC-SHA256 signature mismatch"));
     }
     Ok(())
 }
@@ -200,7 +225,7 @@ impl WebhookTarget {
         url: impl Into<String>,
         secret: Vec<u8>,
         events: Vec<String>,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, RpcError> {
         Self::new_with_policy(url, secret, events, false)
     }
 
@@ -210,11 +235,13 @@ impl WebhookTarget {
         secret: Vec<u8>,
         events: Vec<String>,
         allow_private: bool,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, RpcError> {
         let url = url.into();
         validate_webhook_url_with_policy(&url, allow_private)?;
         if secret.is_empty() {
-            return Err("webhook signing secret must not be empty".to_string());
+            return Err(
+                RpcError::invalid_params().with_data("webhook signing secret must not be empty")
+            );
         }
         Ok(Self {
             url,
@@ -666,7 +693,7 @@ mod tests {
             Vec::new(),
             true,
         )
-            .expect("valid target");
+        .expect("valid target");
         let (handle, worker) = WebhookDispatcher::spawn(
             WebhookConfig {
                 targets: vec![target],

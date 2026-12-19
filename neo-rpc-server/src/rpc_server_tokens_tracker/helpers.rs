@@ -25,9 +25,7 @@ use std::sync::Arc;
 
 use super::RpcServer;
 
-pub(super) fn tracker_service(
-    server: &RpcServer,
-) -> Result<Arc<TokensTrackerService>, RpcError> {
+pub(super) fn tracker_service(server: &RpcServer) -> Result<Arc<TokensTrackerService>, RpcError> {
     server
         .system()
         .get_service::<TokensTrackerService>()
@@ -110,8 +108,7 @@ where
 
     // R-6: the bound is pushed into the scan so the tracker never loads more
     // than a page worth of transfers into memory.
-    let pairs = find_range::<K, TokenTransfer>(store, &start_key, &end_key, max_results)
-        .map_err(internal_error)?;
+    let pairs = find_range::<K, TokenTransfer>(store, &start_key, &end_key, max_results)?;
 
     let mut newest_first = pairs.into_iter().enumerate().collect::<Vec<_>>();
     newest_first.sort_by(|(left_index, left), (right_index, right)| {
@@ -349,8 +346,7 @@ pub(super) fn asset_balances<K: BalanceKey>(
     let mut prefix = Vec::with_capacity(1 + UInt160::LENGTH);
     prefix.push(balance_prefix);
     prefix.extend_from_slice(&script_hash.to_bytes());
-    let balances = find_prefix::<K, TokenBalance>(service.store().as_ref(), &prefix, max_results)
-        .map_err(internal_error)?;
+    let balances = find_prefix::<K, TokenBalance>(service.store().as_ref(), &prefix, max_results)?;
 
     let store_cache = server.system().store_cache();
     let snapshot = Arc::new(store_cache.data_cache().clone());
@@ -453,7 +449,6 @@ pub(super) fn emit_contract_call(
     builder.emit_opcode(OpCode::PUSH0);
     builder.emit_opcode(OpCode::NEWARRAY);
     crate::rpc_helpers::emit_contract_invocation(builder, contract, method, CallFlags::ALL)
-        .map_err(internal_error)
 }
 
 pub(super) fn emit_contract_call_with_arg(
@@ -467,5 +462,4 @@ pub(super) fn emit_contract_call_with_arg(
     builder.emit_push_int(1);
     builder.emit_opcode(OpCode::PACK);
     crate::rpc_helpers::emit_contract_invocation(builder, contract, method, call_flags)
-        .map_err(internal_error)
 }

@@ -148,13 +148,16 @@ pub(super) fn parse_uint256_object_field(
     )
 }
 
-pub(super) fn parse_object_array_result<T>(
+pub(super) fn parse_object_array_result<T, E>(
     result: &Value,
     non_array_error: &str,
     null_entry_error: &str,
     non_object_error: &str,
-    mut parse_object: impl FnMut(&Map<String, Value>) -> Result<T, String>,
-) -> Result<Vec<T>, ClientRpcError> {
+    mut parse_object: impl FnMut(&Map<String, Value>) -> Result<T, E>,
+) -> Result<Vec<T>, ClientRpcError>
+where
+    E: std::fmt::Display,
+{
     let array = result
         .as_array()
         .ok_or_else(|| ClientRpcError::with_code(-32603, non_array_error))?;
@@ -168,7 +171,7 @@ pub(super) fn parse_object_array_result<T>(
             let obj = token
                 .as_object()
                 .ok_or_else(|| ClientRpcError::with_code(-32603, non_object_error))?;
-            parse_object(obj).map_err(|err| ClientRpcError::with_code(-32603, err))
+            parse_object(obj).map_err(|err| ClientRpcError::with_code(-32603, err.to_string()))
         })
         .collect()
 }
@@ -229,7 +232,7 @@ mod tests {
             "ctx",
             "field",
             "missing field",
-            |_| Ok(()),
+            |_| Ok::<(), ClientRpcError>(()),
         )
         .expect_err("missing field should fail");
         assert_eq!(err.message(), "missing field");
@@ -278,7 +281,7 @@ mod tests {
             "not array",
             "null entry",
             "not object",
-            |_| Ok(()),
+            |_| Ok::<(), ClientRpcError>(()),
         )
         .expect_err("non-array should fail");
         assert_eq!(err.message(), "not array");
@@ -288,7 +291,7 @@ mod tests {
             "not array",
             "null entry",
             "not object",
-            |_| Ok(()),
+            |_| Ok::<(), ClientRpcError>(()),
         )
         .expect_err("null entry should fail");
         assert_eq!(err.message(), "null entry");
@@ -298,7 +301,7 @@ mod tests {
             "not array",
             "null entry",
             "not object",
-            |_| Ok(()),
+            |_| Ok::<(), ClientRpcError>(()),
         )
         .expect_err("non-object entry should fail");
         assert_eq!(err.message(), "not object");

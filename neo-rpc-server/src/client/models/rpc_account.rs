@@ -43,31 +43,38 @@ impl RpcAccount {
 
     /// Creates from JSON
     /// Matches C# `FromJson`
-    pub fn from_json(json: &Map<String, Value>) -> Result<Self, String> {
-        let address = json
-            .get("address")
-            .and_then(neo_primitives::codec::json::as_csharp_string)
-            .ok_or("Missing or invalid 'address' field")?;
+    pub fn from_json(
+        json: &Map<String, Value>,
+    ) -> Result<Self, crate::client::client_error::ClientRpcError> {
+        let result: Result<_, String> = (|| {
+            let address = json
+                .get("address")
+                .and_then(neo_primitives::codec::json::as_csharp_string)
+                .ok_or("Missing or invalid 'address' field")?;
 
-        let has_key = json
-            .get("haskey")
-            .map(neo_primitives::codec::json::as_csharp_boolean)
-            .ok_or("Missing or invalid 'haskey' field")?;
+            let has_key = json
+                .get("haskey")
+                .map(neo_primitives::codec::json::as_csharp_boolean)
+                .ok_or("Missing or invalid 'haskey' field")?;
 
-        let label = json
-            .get("label")
-            .and_then(neo_primitives::codec::json::as_csharp_string);
+            let label = json
+                .get("label")
+                .and_then(neo_primitives::codec::json::as_csharp_string);
 
-        let watch_only = json
-            .get("watchonly")
-            .map(neo_primitives::codec::json::as_csharp_boolean)
-            .ok_or("Missing or invalid 'watchonly' field")?;
+            let watch_only = json
+                .get("watchonly")
+                .map(neo_primitives::codec::json::as_csharp_boolean)
+                .ok_or("Missing or invalid 'watchonly' field")?;
 
-        Ok(Self {
-            address,
-            has_key,
-            label,
-            watch_only,
+            Ok(Self {
+                address,
+                has_key,
+                label,
+                watch_only,
+            })
+        })();
+        result.map_err(|err| {
+            crate::client::client_error::ClientRpcError::invalid_params().with_data(err)
         })
     }
 }

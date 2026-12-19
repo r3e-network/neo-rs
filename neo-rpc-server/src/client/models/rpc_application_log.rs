@@ -44,7 +44,7 @@ impl RpcApplicationLog {
     pub fn from_json(
         json: &Map<String, Value>,
         protocol_settings: &ProtocolSettings,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, crate::client::client_error::ClientRpcError> {
         let tx_id = json
             .get("txid")
             .and_then(neo_primitives::codec::json::as_csharp_string)
@@ -56,7 +56,7 @@ impl RpcApplicationLog {
             .and_then(|s| UInt256::parse(&s).ok());
 
         let executions = parse_object_array_lossy(json, "executions", |obj| {
-            Execution::from_json(obj, protocol_settings)
+            Execution::from_json(obj, protocol_settings).map_err(|e| e.to_string())
         });
 
         Ok(Self {
@@ -126,31 +126,36 @@ impl Execution {
     pub fn from_json(
         json: &Map<String, Value>,
         protocol_settings: &ProtocolSettings,
-    ) -> Result<Self, String> {
-        let trigger_str = required_string(json, "trigger")?;
-        let trigger = TriggerType::from_str(&trigger_str)
-            .map_err(|_| format!("Invalid trigger type: {trigger_str}"))?;
+    ) -> Result<Self, crate::client::client_error::ClientRpcError> {
+        let result: Result<_, String> = (|| {
+            let trigger_str = required_string(json, "trigger")?;
+            let trigger = TriggerType::from_str(&trigger_str)
+                .map_err(|_| format!("Invalid trigger type: {trigger_str}"))?;
 
-        let vm_state = parse_vm_state_field(json, "vmstate")?;
-        let gas_consumed = parse_gas_consumed_field(json)?;
+            let vm_state = parse_vm_state_field(json, "vmstate")?;
+            let gas_consumed = parse_gas_consumed_field(json)?;
 
-        let exception_message = json
-            .get("exception")
-            .and_then(neo_primitives::codec::json::as_csharp_string);
+            let exception_message = json
+                .get("exception")
+                .and_then(neo_primitives::codec::json::as_csharp_string);
 
-        let stack = stack_items_from_json_field(json, "stack");
+            let stack = stack_items_from_json_field(json, "stack");
 
-        let notifications = parse_object_array_lossy(json, "notifications", |obj| {
-            RpcNotifyEventArgs::from_json(obj, protocol_settings)
-        });
+            let notifications = parse_object_array_lossy(json, "notifications", |obj| {
+                RpcNotifyEventArgs::from_json(obj, protocol_settings).map_err(|e| e.to_string())
+            });
 
-        Ok(Self {
-            trigger,
-            vm_state,
-            gas_consumed,
-            exception_message,
-            stack,
-            notifications,
+            Ok(Self {
+                trigger,
+                vm_state,
+                gas_consumed,
+                exception_message,
+                stack,
+                notifications,
+            })
+        })();
+        result.map_err(|err| {
+            crate::client::client_error::ClientRpcError::invalid_params().with_data(err)
         })
     }
 
@@ -203,25 +208,30 @@ impl RpcNotifyEventArgs {
     pub fn from_json(
         json: &Map<String, Value>,
         _protocol_settings: &ProtocolSettings,
-    ) -> Result<Self, String> {
-        let contract = json
-            .get("contract")
-            .and_then(neo_primitives::codec::json::as_csharp_string)
-            .and_then(|s| UInt160::parse(&s).ok())
-            .ok_or("Missing or invalid 'contract' field")?;
+    ) -> Result<Self, crate::client::client_error::ClientRpcError> {
+        let result: Result<_, String> = (|| {
+            let contract = json
+                .get("contract")
+                .and_then(neo_primitives::codec::json::as_csharp_string)
+                .and_then(|s| UInt160::parse(&s).ok())
+                .ok_or("Missing or invalid 'contract' field")?;
 
-        let event_name = required_string(json, "eventname")?;
+            let event_name = required_string(json, "eventname")?;
 
-        let state_json = json
-            .get("state")
-            .and_then(|v| v.as_object())
-            .ok_or("Missing or invalid 'state' field")?;
-        let state = stack_item_from_json(state_json)?;
+            let state_json = json
+                .get("state")
+                .and_then(|v| v.as_object())
+                .ok_or("Missing or invalid 'state' field")?;
+            let state = stack_item_from_json(state_json).map_err(|e| e.to_string())?;
 
-        Ok(Self {
-            contract,
-            event_name,
-            state,
+            Ok(Self {
+                contract,
+                event_name,
+                state,
+            })
+        })();
+        result.map_err(|err| {
+            crate::client::client_error::ClientRpcError::invalid_params().with_data(err)
         })
     }
 

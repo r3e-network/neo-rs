@@ -2,6 +2,7 @@
 //!
 //! Utility functions for serialization size calculation and database queries.
 
+use crate::rpc_error::RpcError;
 use neo_primitives::codec::serializable::helper::get_var_size_bytes;
 use neo_primitives::codec::{MemoryReader, Serializable};
 use neo_storage::persistence::{SeekDirection, Store};
@@ -35,7 +36,7 @@ pub fn find_prefix<TKey, TValue>(
     db: &dyn Store,
     prefix: &[u8],
     max_results: usize,
-) -> Result<Vec<(TKey, TValue)>, String>
+) -> Result<Vec<(TKey, TValue)>, RpcError>
 where
     TKey: Serializable,
     TValue: Serializable,
@@ -49,7 +50,7 @@ pub fn find_prefix_with_limits<TKey, TValue>(
     prefix: &[u8],
     max_results: usize,
     max_scan_count: usize,
-) -> Result<Vec<(TKey, TValue)>, String>
+) -> Result<Vec<(TKey, TValue)>, RpcError>
 where
     TKey: Serializable,
     TValue: Serializable,
@@ -75,10 +76,12 @@ where
         }
 
         let mut key_reader = MemoryReader::new(&key_bytes[1..]);
-        let key = TKey::deserialize(&mut key_reader).map_err(|e| e.to_string())?;
+        let key = TKey::deserialize(&mut key_reader)
+            .map_err(|e| RpcError::internal_server_error().with_data(e.to_string()))?;
 
         let mut value_reader = MemoryReader::new(&value_bytes);
-        let value = TValue::deserialize(&mut value_reader).map_err(|e| e.to_string())?;
+        let value = TValue::deserialize(&mut value_reader)
+            .map_err(|e| RpcError::internal_server_error().with_data(e.to_string()))?;
 
         results.push((key, value));
     }
@@ -94,7 +97,7 @@ pub fn find_range<TKey, TValue>(
     start_key: &[u8],
     end_key: &[u8],
     max_results: usize,
-) -> Result<Vec<(TKey, TValue)>, String>
+) -> Result<Vec<(TKey, TValue)>, RpcError>
 where
     TKey: Serializable,
     TValue: Serializable,
@@ -109,7 +112,7 @@ pub fn find_range_with_limits<TKey, TValue>(
     end_key: &[u8],
     max_results: usize,
     max_scan_count: usize,
-) -> Result<Vec<(TKey, TValue)>, String>
+) -> Result<Vec<(TKey, TValue)>, RpcError>
 where
     TKey: Serializable,
     TValue: Serializable,
@@ -156,10 +159,12 @@ where
         }
 
         let mut key_reader = MemoryReader::new(&key_bytes[1..]);
-        let key = TKey::deserialize(&mut key_reader).map_err(|e| e.to_string())?;
+        let key = TKey::deserialize(&mut key_reader)
+            .map_err(|e| RpcError::internal_server_error().with_data(e.to_string()))?;
 
         let mut value_reader = MemoryReader::new(&value_bytes);
-        let value = TValue::deserialize(&mut value_reader).map_err(|e| e.to_string())?;
+        let value = TValue::deserialize(&mut value_reader)
+            .map_err(|e| RpcError::internal_server_error().with_data(e.to_string()))?;
 
         results.push((key, value));
     }

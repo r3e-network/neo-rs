@@ -31,35 +31,42 @@ pub struct RpcStateRoot {
 impl RpcStateRoot {
     /// Creates from JSON
     /// Matches C# `FromJson`
-    pub fn from_json(json: &Map<String, Value>) -> Result<Self, String> {
-        let version = json
-            .get("version")
-            .and_then(neo_primitives::codec::json::as_csharp_number)
-            .ok_or("Missing or invalid 'version' field")? as u8;
+    pub fn from_json(
+        json: &Map<String, Value>,
+    ) -> Result<Self, crate::client::client_error::ClientRpcError> {
+        let result: Result<_, String> = (|| {
+            let version = json
+                .get("version")
+                .and_then(neo_primitives::codec::json::as_csharp_number)
+                .ok_or("Missing or invalid 'version' field")? as u8;
 
-        let index = json
-            .get("index")
-            .and_then(neo_primitives::codec::json::as_csharp_number)
-            .ok_or("Missing or invalid 'index' field")? as u32;
+            let index = json
+                .get("index")
+                .and_then(neo_primitives::codec::json::as_csharp_number)
+                .ok_or("Missing or invalid 'index' field")? as u32;
 
-        let root_hash = json
-            .get("roothash")
-            .and_then(neo_primitives::codec::json::as_csharp_string)
-            .and_then(|s| UInt256::parse(&s).ok())
-            .ok_or("Missing or invalid 'roothash' field")?;
+            let root_hash = json
+                .get("roothash")
+                .and_then(neo_primitives::codec::json::as_csharp_string)
+                .and_then(|s| UInt256::parse(&s).ok())
+                .ok_or("Missing or invalid 'roothash' field")?;
 
-        let witness = json
-            .get("witnesses")
-            .and_then(|v| v.as_array())
-            .and_then(|arr| arr.first())
-            .and_then(|token| token.as_object())
-            .and_then(|obj| super::super::utility::witness_from_json(obj).ok());
+            let witness = json
+                .get("witnesses")
+                .and_then(|v| v.as_array())
+                .and_then(|arr| arr.first())
+                .and_then(|token| token.as_object())
+                .and_then(|obj| super::super::utility::witness_from_json(obj).ok());
 
-        Ok(Self {
-            version,
-            index,
-            root_hash,
-            witness,
+            Ok(Self {
+                version,
+                index,
+                root_hash,
+                witness,
+            })
+        })();
+        result.map_err(|err| {
+            crate::client::client_error::ClientRpcError::invalid_params().with_data(err)
         })
     }
 

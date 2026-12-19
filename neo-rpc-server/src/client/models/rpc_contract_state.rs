@@ -25,88 +25,105 @@ pub struct RpcContractState {
 impl RpcContractState {
     /// Creates from JSON
     /// Matches C# `FromJson`
-    pub fn from_json(json: &serde_json::Map<String, JsonValue>) -> Result<Self, String> {
-        let id = json
-            .get("id")
-            .and_then(neo_primitives::codec::json::as_csharp_number)
-            .ok_or("Missing or invalid 'id' field")? as i32;
+    pub fn from_json(
+        json: &serde_json::Map<String, JsonValue>,
+    ) -> Result<Self, crate::client::client_error::ClientRpcError> {
+        let result: Result<_, String> = (|| {
+            let id = json
+                .get("id")
+                .and_then(neo_primitives::codec::json::as_csharp_number)
+                .ok_or("Missing or invalid 'id' field")? as i32;
 
-        let update_counter = json
-            .get("updatecounter")
-            .and_then(neo_primitives::codec::json::as_csharp_number)
-            .ok_or("Missing or invalid 'updatecounter' field")? as u16;
+            let update_counter =
+                json.get("updatecounter")
+                    .and_then(neo_primitives::codec::json::as_csharp_number)
+                    .ok_or("Missing or invalid 'updatecounter' field")? as u16;
 
-        let hash = json
-            .get("hash")
-            .and_then(neo_primitives::codec::json::as_csharp_string)
-            .and_then(|s| UInt160::parse(&s).ok())
-            .ok_or("Missing or invalid 'hash' field")?;
+            let hash = json
+                .get("hash")
+                .and_then(neo_primitives::codec::json::as_csharp_string)
+                .and_then(|s| UInt160::parse(&s).ok())
+                .ok_or("Missing or invalid 'hash' field")?;
 
-        let nef_json = json
-            .get("nef")
-            .and_then(|v| v.as_object())
-            .ok_or("Missing or invalid 'nef' field")?;
-        let nef = RpcNefFile::from_json(nef_json)?;
+            let nef_json = json
+                .get("nef")
+                .and_then(|v| v.as_object())
+                .ok_or("Missing or invalid 'nef' field")?;
+            let nef = RpcNefFile::from_json(nef_json).map_err(|e| e.to_string())?;
 
-        let manifest_json = json
-            .get("manifest")
-            .and_then(|v| v.as_object())
-            .ok_or("Missing or invalid 'manifest' field")?;
-        let manifest_str =
-            normalize_numeric_json(JsonValue::Object(manifest_json.clone())).to_string();
-        let manifest = ContractManifest::from_json(&manifest_str)
-            .map_err(|err| format!("Invalid manifest: {err}"))?;
+            let manifest_json = json
+                .get("manifest")
+                .and_then(|v| v.as_object())
+                .ok_or("Missing or invalid 'manifest' field")?;
+            let manifest_str =
+                normalize_numeric_json(JsonValue::Object(manifest_json.clone())).to_string();
+            let manifest = ContractManifest::from_json(&manifest_str)
+                .map_err(|err| format!("Invalid manifest: {err}"))?;
 
-        Ok(Self {
-            contract_state: ContractState {
-                id,
-                update_counter,
-                hash,
-                nef: nef.nef_file,
-                manifest,
-            },
+            Ok(Self {
+                contract_state: ContractState {
+                    id,
+                    update_counter,
+                    hash,
+                    nef: nef.nef_file,
+                    manifest,
+                },
+            })
+        })();
+        result.map_err(|err| {
+            crate::client::client_error::ClientRpcError::invalid_params().with_data(err)
         })
     }
 
     /// Converts to JSON
     /// Matches C# `ToJson`
-    pub fn to_json(&self) -> Result<serde_json::Map<String, JsonValue>, String> {
-        let mut json = serde_json::Map::new();
-        json.insert(
-            "id".to_string(),
-            neo_primitives::codec::json::number_value(f64::from(self.contract_state.id)),
-        );
-        json.insert(
-            "updatecounter".to_string(),
-            neo_primitives::codec::json::number_value(f64::from(
-                self.contract_state.update_counter,
-            )),
-        );
-        json.insert(
-            "hash".to_string(),
-            JsonValue::String(self.contract_state.hash.to_string()),
-        );
-        json.insert(
-            "nef".to_string(),
-            JsonValue::Object(
-                RpcNefFile {
-                    nef_file: self.contract_state.nef.clone(),
-                }
-                .to_json(),
-            ),
-        );
+    pub fn to_json(
+        &self,
+    ) -> Result<serde_json::Map<String, JsonValue>, crate::client::client_error::ClientRpcError>
+    {
+        let result: Result<_, String> = (|| {
+            let mut json = serde_json::Map::new();
+            json.insert(
+                "id".to_string(),
+                neo_primitives::codec::json::number_value(f64::from(self.contract_state.id)),
+            );
+            json.insert(
+                "updatecounter".to_string(),
+                neo_primitives::codec::json::number_value(f64::from(
+                    self.contract_state.update_counter,
+                )),
+            );
+            json.insert(
+                "hash".to_string(),
+                JsonValue::String(self.contract_state.hash.to_string()),
+            );
+            json.insert(
+                "nef".to_string(),
+                JsonValue::Object(
+                    RpcNefFile {
+                        nef_file: self.contract_state.nef.clone(),
+                    }
+                    .to_json(),
+                ),
+            );
 
-        let manifest_json_value = self
-            .contract_state
-            .manifest
-            .to_json()
-            .map_err(|err| err.to_string())?;
-        let manifest_jtoken =
-            neo_primitives::codec::json::parse_strict_str(&manifest_json_value.to_string(), 128)
+            let manifest_json_value = self
+                .contract_state
+                .manifest
+                .to_json()
                 .map_err(|err| err.to_string())?;
-        json.insert("manifest".to_string(), manifest_jtoken);
+            let manifest_jtoken = neo_primitives::codec::json::parse_strict_str(
+                &manifest_json_value.to_string(),
+                128,
+            )
+            .map_err(|err| err.to_string())?;
+            json.insert("manifest".to_string(), manifest_jtoken);
 
-        Ok(json)
+            Ok(json)
+        })();
+        result.map_err(|err| {
+            crate::client::client_error::ClientRpcError::internal_server_error().with_data(err)
+        })
     }
 }
 

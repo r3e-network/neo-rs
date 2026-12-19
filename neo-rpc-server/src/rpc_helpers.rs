@@ -108,14 +108,14 @@ pub fn emit_contract_invocation(
     contract: &UInt160,
     method: &str,
     flags: CallFlags,
-) -> Result<(), String> {
+) -> Result<(), RpcError> {
     builder.emit_push_int(i64::from(flags.bits()));
     builder.emit_push(method.as_bytes());
     let hash_bytes = contract.to_bytes();
     builder.emit_push(&hash_bytes);
     builder
         .emit_syscall("System.Contract.Call")
-        .map_err(|err| err.to_string())?;
+        .map_err(|err| internal_error(err.to_string()))?;
     Ok(())
 }
 
@@ -217,11 +217,7 @@ pub fn expect_u64_param(params: &[Value], index: usize, method: &str) -> Result<
 
 /// Parses a UInt160 from JSON-RPC params.
 #[inline]
-pub fn parse_uint160(
-    params: &[Value],
-    index: usize,
-    method: &str,
-) -> Result<UInt160, RpcError> {
+pub fn parse_uint160(params: &[Value], index: usize, method: &str) -> Result<UInt160, RpcError> {
     let text = expect_string_param(params, index, method)?;
     UInt160::from_str(&text)
         .map_err(|err| invalid_params(format!("invalid UInt160 '{text}': {err}")))
@@ -229,11 +225,7 @@ pub fn parse_uint160(
 
 /// Parses a UInt256 from JSON-RPC params.
 #[inline]
-pub fn parse_uint256(
-    params: &[Value],
-    index: usize,
-    method: &str,
-) -> Result<UInt256, RpcError> {
+pub fn parse_uint256(params: &[Value], index: usize, method: &str) -> Result<UInt256, RpcError> {
     let text = expect_string_param(params, index, method)?;
     UInt256::from_str(&text)
         .map_err(|err| invalid_params(format!("invalid UInt256 '{text}': {err}")))

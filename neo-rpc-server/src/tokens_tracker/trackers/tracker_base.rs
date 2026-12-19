@@ -125,7 +125,7 @@ pub trait Tracker: Send + Sync {
 
     /// Commits the current batch to the database.
     fn commit(&mut self) -> Result<(), String> {
-        self.base_mut().commit()
+        self.base_mut().commit().map_err(|e| e.to_string())
     }
 }
 
@@ -200,9 +200,10 @@ impl TrackerBase {
     }
 
     /// Commits the current snapshot to the database.
-    pub fn commit(&mut self) -> Result<(), String> {
+    pub fn commit(&mut self) -> Result<(), crate::rpc_error::RpcError> {
         match self.snapshot.as_mut() {
-            Some(snapshot) => commit_snapshot(snapshot, "snapshot commit"),
+            Some(snapshot) => commit_snapshot(snapshot, "snapshot commit")
+                .map_err(|e| crate::rpc_error::RpcError::internal_server_error().with_data(e)),
             None => Ok(()),
         }
     }
@@ -220,7 +221,7 @@ impl TrackerBase {
         prefix: u8,
         key: &K,
         value: &V,
-    ) -> Result<(), String> {
+    ) -> Result<(), crate::rpc_error::RpcError> {
         let Some(snapshot_arc) = self.snapshot.as_mut() else {
             return Ok(());
         };
@@ -231,10 +232,15 @@ impl TrackerBase {
                 .put(key_bytes, value_bytes)
                 .map_err(|e| format!("storage put failed: {e}"))
         })
+        .map_err(|e| crate::rpc_error::RpcError::internal_server_error().with_data(e))
     }
 
     /// Deletes a key with the given prefix.
-    pub fn delete<K: Serializable>(&mut self, prefix: u8, key: &K) -> Result<(), String> {
+    pub fn delete<K: Serializable>(
+        &mut self,
+        prefix: u8,
+        key: &K,
+    ) -> Result<(), crate::rpc_error::RpcError> {
         let Some(snapshot_arc) = self.snapshot.as_mut() else {
             return Ok(());
         };
@@ -244,6 +250,7 @@ impl TrackerBase {
                 .delete(key_bytes)
                 .map_err(|e| format!("storage delete failed: {e}"))
         })
+        .map_err(|e| crate::rpc_error::RpcError::internal_server_error().with_data(e))
     }
 
     /// Builds the script that makes every call in `calls` against `asset`.
@@ -311,8 +318,9 @@ impl TrackerBase {
         gas: i64,
         script: &[u8],
         script_hash: Option<UInt160>,
-    ) -> Result<ApplicationEngine, String> {
+    ) -> Result<ApplicationEngine, crate::rpc_error::RpcError> {
         Self::run_script_inner(snapshot, block, settings, gas, script, script_hash, false)
+            .map_err(|e| crate::rpc_error::RpcError::internal_server_error().with_data(e))
     }
 
     /// Executes `script` against `snapshot`, returning a `FAULT`ed engine
@@ -324,8 +332,9 @@ impl TrackerBase {
         gas: i64,
         script: &[u8],
         script_hash: Option<UInt160>,
-    ) -> Result<ApplicationEngine, String> {
+    ) -> Result<ApplicationEngine, crate::rpc_error::RpcError> {
         Self::run_script_inner(snapshot, block, settings, gas, script, script_hash, true)
+            .map_err(|e| crate::rpc_error::RpcError::internal_server_error().with_data(e))
     }
 
     fn run_script_inner(

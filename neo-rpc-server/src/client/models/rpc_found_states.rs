@@ -31,36 +31,43 @@ pub struct RpcFoundStates {
 impl RpcFoundStates {
     /// Creates from JSON
     /// Matches C# `FromJson`
-    pub fn from_json(json: &Map<String, Value>) -> Result<Self, String> {
-        let truncated = json
-            .get("truncated")
-            .map(neo_primitives::codec::json::as_csharp_boolean)
-            .ok_or("Missing or invalid 'truncated' field")?;
+    pub fn from_json(
+        json: &Map<String, Value>,
+    ) -> Result<Self, crate::client::client_error::ClientRpcError> {
+        let result: Result<_, String> = (|| {
+            let truncated = json
+                .get("truncated")
+                .map(neo_primitives::codec::json::as_csharp_boolean)
+                .ok_or("Missing or invalid 'truncated' field")?;
 
-        let results = json
-            .get("results")
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter(|item| !item.is_null())
-                    .filter_map(|token| token.as_object())
-                    .filter_map(|obj| {
-                        let key = optional_base64_field_lossy(obj, "key")?;
-                        let value = optional_base64_field_lossy(obj, "value")?;
-                        Some((key, value))
-                    })
-                    .collect()
+            let results = json
+                .get("results")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter(|item| !item.is_null())
+                        .filter_map(|token| token.as_object())
+                        .filter_map(|obj| {
+                            let key = optional_base64_field_lossy(obj, "key")?;
+                            let value = optional_base64_field_lossy(obj, "value")?;
+                            Some((key, value))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            let first_proof = optional_base64_field_lossy(json, "firstProof");
+            let last_proof = optional_base64_field_lossy(json, "lastProof");
+
+            Ok(Self {
+                truncated,
+                results,
+                first_proof,
+                last_proof,
             })
-            .unwrap_or_default();
-
-        let first_proof = optional_base64_field_lossy(json, "firstProof");
-        let last_proof = optional_base64_field_lossy(json, "lastProof");
-
-        Ok(Self {
-            truncated,
-            results,
-            first_proof,
-            last_proof,
+        })();
+        result.map_err(|err| {
+            crate::client::client_error::ClientRpcError::invalid_params().with_data(err)
         })
     }
 
