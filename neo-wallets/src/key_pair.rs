@@ -10,6 +10,7 @@
 //! accidental exposure in logs. Use [`KeyPair::private_key`] for explicit access.
 
 use crate::helper::Helper;
+use crate::memlock::LockedSecret;
 use crate::nep2::{self, PRIVATE_KEY_SIZE, ScryptParameters};
 use crate::wallet::{WalletError, WalletResult};
 use neo_cryptography::{
@@ -33,7 +34,7 @@ const WIF_DECODED_SIZE: usize = 34;
 #[derive(Clone, Zeroize)]
 #[zeroize(drop)]
 pub struct KeyPair {
-    private_key: [u8; PRIVATE_KEY_SIZE],
+    private_key: LockedSecret<PRIVATE_KEY_SIZE>,
     public_key: Vec<u8>,
     compressed_public_key: Vec<u8>,
 }
@@ -100,7 +101,7 @@ impl KeyPair {
             .map_err(|e| WalletError::Crypto(format!("Failed to compress public key: {e}")))?;
 
         Ok(Self {
-            private_key: *key_bytes,
+            private_key: LockedSecret::new(*key_bytes),
             public_key,
             compressed_public_key,
         })
@@ -175,7 +176,14 @@ impl KeyPair {
     /// Gets the private key.
     #[must_use]
     pub const fn private_key(&self) -> &[u8; PRIVATE_KEY_SIZE] {
-        &self.private_key
+        self.private_key.as_bytes()
+    }
+
+    /// Returns `true` when this key pair's private key page is locked against
+    /// OS paging/swap (`VirtualLock` on Windows, `mlock` on Unix).
+    #[must_use]
+    pub const fn is_private_key_locked(&self) -> bool {
+        self.private_key.is_locked()
     }
 
     /// Gets the public key (uncompressed).

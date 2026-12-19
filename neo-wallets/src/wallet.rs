@@ -8,9 +8,9 @@
 
 use crate::account::WalletAccount;
 use crate::key_pair::KeyPair;
+use neo_execution::contract::Contract;
 use neo_primitives::{UInt160, UInt256};
 use neo_protocol::ProtocolSettings;
-use neo_smart_contract::contract::Contract;
 use std::fmt;
 use std::sync::Arc;
 
@@ -196,6 +196,21 @@ pub trait Wallet: Send + Sync {
 
     /// Gets all accounts in the wallet.
     fn get_accounts(&self) -> Vec<Arc<dyn WalletAccount>>;
+
+    /// Returns the total number of accounts in the wallet without cloning account handles.
+    fn account_count(&self) -> usize {
+        self.get_accounts().len()
+    }
+
+    /// Returns at most `limit` accounts together with the total account count.
+    ///
+    /// Wallet implementations holding large indexed account sets override this to
+    /// avoid allocating and cloning handles past `limit`.
+    fn get_accounts_bounded(&self, limit: usize) -> (Vec<Arc<dyn WalletAccount>>, usize) {
+        let accounts = self.get_accounts();
+        let total = accounts.len();
+        (accounts.into_iter().take(limit).collect(), total)
+    }
 
     /// Gets the default account.
     fn get_default_account(&self) -> Option<Arc<dyn WalletAccount>>;

@@ -1,0 +1,798 @@
+//! Shared physical double-sign high-watermark protection ledger.
+//!
+//! Covers **both** dBFT consensus messages `(network_id, block_height, view_number, phase)`
+//! and `StateRoot` signatures `(network_id, root_index)` in one durable `fsync`
+//! append-only JSONL file backed by [`neo_primitives::durable_fs::JsonlJournal`].
+//!
+//! Designed to be shared identically across local `neo-node` wallets, HSM/TEE
+//! providers, and remote `neo-signer-server` enclaves so a restart, failover,
+//! or misconfigured duplicate validator can never sign two conflicting payloads
+//! for the same consensus slot or state-root height.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use neo_primitives::durable_fs::{JsonlJournal, OpenError};
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+/// One uniquely signable position protected against equivocation.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WatermarkSlot {
+    /// dBFT 2.0 consensus message slot.
+    Consensus {
+        /// Neo network magic.
+        network_id: u32,
+        /// Block height.
+        block_height: u32,
+        /// Consensus view number within the height.
+        view_number: u8,
+        /// Canonical phase (`prepare_request`, `prepare_response`, `commit`, `change_view`, etc.).
+        phase: String,
+    },
+    /// StateService signed `StateRoot` slot.
+    StateRoot {
+        /// Neo network magic.
+        network_id: u32,
+        /// Block index the state root commits to.
+        root_index: u32,
+    },
+}
+
+impl WatermarkSlot {
+    /// Creates a normalized lowercase consensus slot.
+    #[must_use]
+    pub fn consensus(network_id: u32, block_height: u32, view_number: u8, phase: &str) -> Self {
+        Self::Consensus {
+            network_id,
+            block_height,
+            view_number,
+            phase: phase.to_ascii_lowercase(),
+        }
+    }
+
+    /// Creates a `StateRoot` slot.
+    #[must_use]
+    pub const fn state_root(network_id: u32, root_index: u32) -> Self {
+        Self::StateRoot {
+            network_id,
+            root_index,
+        }
+    }
+
+    /// Returns a human-readable slot label for rejection messages and alerts.
+    #[must_use]
+    pub fn describe(&self) -> String {
+        match self {
+            Self::Consensus {
+                network_id,
+                block_height,
+                view_number,
+                phase,
+            } => format!(
+                "consensus(network={network_id}, height={block_height}, view={view_number}, phase={phase})"
+            ),
+            Self::StateRoot {
+                network_id,
+                root_index,
+            } => format!("state_root(network={network_id}, index={root_index})"),
+        }
+    }
+}
+
+/// Rejection returned when a signing request violates double-sign invariants.
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum DoubleSignError {
+    /// A conflicting payload digest was already signed (or attempted) for this slot.
+    #[error(
+        "double-sign refused for {slot}: existing digest {existing_hex}, attempted {attempted_hex}"
+    )]
+    Equivocation {
+        /// Human-readable slot description.
+        slot: String,
+        /// Hex-encoded digest already bound to the slot.
+        existing_hex: String,
+        /// Hex-encoded conflicting digest rejected.
+        attempted_hex: String,
+    },
+    /// Signing at or below a quorum-anchored consensus height was refused
+    /// (defends against whole-directory snapshot rollback double-signing).
+    #[error(
+        "double-sign refused for network {network_id}: height {attempted_height} <= quorum-anchored floor {anchored_floor}"
+    )]
+    BelowAnchoredFloor {
+        /// Neo network magic.
+        network_id: u32,
+        /// Height attempted by the signing request.
+        attempted_height: u32,
+        /// Monotonic height anchored via verified `M = 2f + 1` committee quorum.
+        anchored_floor: u32,
+    },
+    /// Quorum-anchor verification rejected the header proof.
+    #[error("quorum state anchor failed: {0}")]
+    InvalidQuorumAnchor(String),
+    /// Durable watermark journal could not be opened or synced safely.
+    #[error("double-sign watermark journal error: {0}")]
+    Journal(String),
+}
+
+/// Default number of most-recent heights retained per network before older slots
+/// collapse into a monotonic floor (`consensus_floor` / `state_root_floor`).
+pub const DEFAULT_SLOT_WINDOW: u32 = 1024;
+
+/// Number of appended journal records after which [`DoubleSignGuard`] compacts
+/// the log atomically into a bounded snapshot.
+pub const DEFAULT_COMPACT_THRESHOLD: usize = 4096;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct WatermarkRecord {
+    slot: WatermarkSlot,
+    digest: [u8; 32],
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct FloorRecord {
+    floor_network: u32,
+    consensus_floor: Option<u32>,
+    state_root_floor: Option<u32>,
+    highest_consensus_height: Option<u32>,
+    highest_state_root_index: Option<u32>,
+}
+
+/// Backward-compatible JSONL line format: existing logs contain bare
+/// [`WatermarkRecord`] objects; compacted snapshots and floor anchors append
+/// [`FloorRecord`] objects.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+enum JournalLine {
+    Floor(FloorRecord),
+    Slot(WatermarkRecord),
+}
+
+#[derive(Debug)]
+struct GuardState {
+    slots: BTreeMap<WatermarkSlot, [u8; 32]>,
+    highest_consensus_height: BTreeMap<u32, u32>,
+    highest_state_root_index: BTreeMap<u32, u32>,
+    /// Monotonic floor defending against full-directory rollback and bounding slot memory.
+    consensus_floor: BTreeMap<u32, u32>,
+    /// Monotonic floor for `StateRoot` indices so pruned heights remain permanently blocked.
+    state_root_floor: BTreeMap<u32, u32>,
+    slot_window: u32,
+    appended_since_compact: usize,
+}
+
+impl Default for GuardState {
+    fn default() -> Self {
+        Self::with_window(DEFAULT_SLOT_WINDOW)
+    }
+}
+
+impl GuardState {
+    fn with_window(slot_window: u32) -> Self {
+        Self {
+            slots: BTreeMap::new(),
+            highest_consensus_height: BTreeMap::new(),
+            highest_state_root_index: BTreeMap::new(),
+            consensus_floor: BTreeMap::new(),
+            state_root_floor: BTreeMap::new(),
+            slot_window,
+            appended_since_compact: 0,
+        }
+    }
+
+    fn check_floor(&self, slot: &WatermarkSlot) -> Result<(), DoubleSignError> {
+        match slot {
+            WatermarkSlot::Consensus {
+                network_id,
+                block_height,
+                ..
+            } => {
+                if let Some(&floor) = self.consensus_floor.get(network_id)
+                    && *block_height <= floor
+                {
+                    return Err(DoubleSignError::BelowAnchoredFloor {
+                        network_id: *network_id,
+                        attempted_height: *block_height,
+                        anchored_floor: floor,
+                    });
+                }
+            }
+            WatermarkSlot::StateRoot {
+                network_id,
+                root_index,
+            } => {
+                if let Some(&floor) = self.state_root_floor.get(network_id)
+                    && *root_index <= floor
+                {
+                    return Err(DoubleSignError::BelowAnchoredFloor {
+                        network_id: *network_id,
+                        attempted_height: *root_index,
+                        anchored_floor: floor,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn prune_network(&mut self, network_id: u32) {
+        if let Some(&highest) = self.highest_consensus_height.get(&network_id)
+            && highest > self.slot_window
+        {
+            let target_floor = highest.saturating_sub(self.slot_window);
+            let floor_entry = self.consensus_floor.entry(network_id).or_insert(0);
+            if target_floor > *floor_entry {
+                *floor_entry = target_floor;
+            }
+            let effective_floor = *floor_entry;
+            self.slots.retain(|slot, _| match slot {
+                WatermarkSlot::Consensus {
+                    network_id: net,
+                    block_height,
+                    ..
+                } if *net == network_id => *block_height > effective_floor,
+                _ => true,
+            });
+        }
+        if let Some(&highest) = self.highest_state_root_index.get(&network_id)
+            && highest > self.slot_window
+        {
+            let target_floor = highest.saturating_sub(self.slot_window);
+            let floor_entry = self.state_root_floor.entry(network_id).or_insert(0);
+            if target_floor > *floor_entry {
+                *floor_entry = target_floor;
+            }
+            let effective_floor = *floor_entry;
+            self.slots.retain(|slot, _| match slot {
+                WatermarkSlot::StateRoot {
+                    network_id: net,
+                    root_index,
+                } if *net == network_id => *root_index > effective_floor,
+                _ => true,
+            });
+        }
+    }
+
+    fn apply_floor(&mut self, rec: FloorRecord) {
+        let net = rec.floor_network;
+        if let Some(f) = rec.consensus_floor {
+            self.consensus_floor
+                .entry(net)
+                .and_modify(|h| *h = (*h).max(f))
+                .or_insert(f);
+        }
+        if let Some(f) = rec.state_root_floor {
+            self.state_root_floor
+                .entry(net)
+                .and_modify(|h| *h = (*h).max(f))
+                .or_insert(f);
+        }
+        if let Some(h) = rec.highest_consensus_height {
+            self.highest_consensus_height
+                .entry(net)
+                .and_modify(|cur| *cur = (*cur).max(h))
+                .or_insert(h);
+        }
+        if let Some(h) = rec.highest_state_root_index {
+            self.highest_state_root_index
+                .entry(net)
+                .and_modify(|cur| *cur = (*cur).max(h))
+                .or_insert(h);
+        }
+        self.prune_network(net);
+    }
+
+    fn apply_line(&mut self, line: JournalLine) -> Result<(), DoubleSignError> {
+        match line {
+            JournalLine::Floor(floor) => {
+                self.apply_floor(floor);
+                Ok(())
+            }
+            JournalLine::Slot(record) => self.apply(record),
+        }
+    }
+
+    fn apply(&mut self, record: WatermarkRecord) -> Result<(), DoubleSignError> {
+        if let Some(&existing) = self.slots.get(&record.slot)
+            && !neo_cryptography::ct_hash_eq(&existing, &record.digest)
+        {
+            return Err(DoubleSignError::Equivocation {
+                slot: record.slot.describe(),
+                existing_hex: to_hex(&existing),
+                attempted_hex: to_hex(&record.digest),
+            });
+        }
+        let net = match &record.slot {
+            WatermarkSlot::Consensus {
+                network_id,
+                block_height,
+                ..
+            } => {
+                self.highest_consensus_height
+                    .entry(*network_id)
+                    .and_modify(|h| *h = (*h).max(*block_height))
+                    .or_insert(*block_height);
+                *network_id
+            }
+            WatermarkSlot::StateRoot {
+                network_id,
+                root_index,
+            } => {
+                self.highest_state_root_index
+                    .entry(*network_id)
+                    .and_modify(|h| *h = (*h).max(*root_index))
+                    .or_insert(*root_index);
+                *network_id
+            }
+        };
+        self.slots.insert(record.slot, record.digest);
+        self.prune_network(net);
+        Ok(())
+    }
+
+    fn snapshot_lines(&self) -> Vec<JournalLine> {
+        let mut nets = std::collections::BTreeSet::new();
+        nets.extend(self.consensus_floor.keys().copied());
+        nets.extend(self.state_root_floor.keys().copied());
+        nets.extend(self.highest_consensus_height.keys().copied());
+        nets.extend(self.highest_state_root_index.keys().copied());
+        let mut out = Vec::with_capacity(nets.len() + self.slots.len());
+        for net in nets {
+            out.push(JournalLine::Floor(FloorRecord {
+                floor_network: net,
+                consensus_floor: self.consensus_floor.get(&net).copied(),
+                state_root_floor: self.state_root_floor.get(&net).copied(),
+                highest_consensus_height: self.highest_consensus_height.get(&net).copied(),
+                highest_state_root_index: self.highest_state_root_index.get(&net).copied(),
+            }));
+        }
+        for (slot, &digest) in &self.slots {
+            out.push(JournalLine::Slot(WatermarkRecord {
+                slot: slot.clone(),
+                digest,
+            }));
+        }
+        out
+    }
+}
+
+/// Durable fail-closed double-sign guard shared across local and remote signers.
+pub struct DoubleSignGuard {
+    inner: Mutex<(JsonlJournal, GuardState)>,
+}
+
+impl std::fmt::Debug for DoubleSignGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let guard = self.inner.lock();
+        f.debug_struct("DoubleSignGuard")
+            .field("tracked_slots", &guard.1.slots.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl DoubleSignGuard {
+    /// Opens (or creates) the durable `fsync` watermark ledger at `path`.
+    ///
+    /// Repairs a torn trailing record caused by a crash mid-write; fails closed
+    /// on corruption anywhere else in the log.
+    pub fn open(path: &Path) -> Result<Self, DoubleSignError> {
+        Self::open_with_window(path, DEFAULT_SLOT_WINDOW)
+    }
+
+    /// Opens (or creates) the durable watermark ledger with an explicit
+    /// sliding-window retention height count per network.
+    pub fn open_with_window(path: &Path, slot_window: u32) -> Result<Self, DoubleSignError> {
+        let mut state = GuardState::with_window(slot_window);
+        let journal = JsonlJournal::open(path, |line: JournalLine| state.apply_line(line))
+            .map_err(|e| match e {
+                OpenError::Replay(err) => err,
+                other => DoubleSignError::Journal(format!("open {}: {other}", path.display())),
+            })?;
+        Ok(Self {
+            inner: Mutex::new((journal, state)),
+        })
+    }
+
+    fn compact_locked(
+        journal: &mut JsonlJournal,
+        state: &mut GuardState,
+    ) -> Result<usize, DoubleSignError> {
+        let lines = state.snapshot_lines();
+        let mut buf = Vec::with_capacity(lines.len() * 128);
+        for line in &lines {
+            serde_json::to_writer(&mut buf, line)
+                .map_err(|e| DoubleSignError::Journal(format!("encode snapshot: {e}")))?;
+            buf.push(b'\n');
+        }
+        let target_path = journal.path().to_path_buf();
+        let mut tmp_os = target_path.as_os_str().to_os_string();
+        tmp_os.push(".compact.tmp");
+        let tmp_path = std::path::PathBuf::from(tmp_os);
+        {
+            use std::io::Write;
+            let mut file = std::fs::File::create(&tmp_path)
+                .map_err(|e| DoubleSignError::Journal(format!("create compact tmp: {e}")))?;
+            file.write_all(&buf)
+                .map_err(|e| DoubleSignError::Journal(format!("write compact tmp: {e}")))?;
+            file.sync_all()
+                .map_err(|e| DoubleSignError::Journal(format!("sync compact tmp: {e}")))?;
+        }
+        journal.close();
+        let swap_res = neo_primitives::durable_fs::replace_file_durable(&tmp_path, &target_path);
+        let reopen_res = journal.reopen();
+        if let Err(e) = swap_res {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(DoubleSignError::Journal(format!("compact swap: {e}")));
+        }
+        reopen_res.map_err(|e| DoubleSignError::Journal(format!("compact reopen: {e}")))?;
+        state.appended_since_compact = 0;
+        Ok(lines.len())
+    }
+
+    /// Atomically compacts the durable JSONL watermark file down to the current
+    /// monotonic floors, highest heights, and in-window slots.
+    pub fn compact(&self) -> Result<usize, DoubleSignError> {
+        let mut guard = self.inner.lock();
+        let (journal, state) = &mut *guard;
+        Self::compact_locked(journal, state)
+    }
+
+    /// Returns the number of live slot bindings currently retained in memory.
+    #[must_use]
+    pub fn tracked_slots(&self) -> usize {
+        self.inner.lock().1.slots.len()
+    }
+
+    /// Atomically checks `slot` against `digest` and persists the binding via
+    /// `fsync` **before** returning `Ok(())`.
+    ///
+    /// Re-signing the exact same `(slot, digest)` is idempotent (`Ok(())`);
+    /// signing any different digest for an already-bound `slot` returns
+    /// [`DoubleSignError::Equivocation`] without mutating the ledger.
+    pub fn check_and_record(
+        &self,
+        slot: WatermarkSlot,
+        digest: [u8; 32],
+    ) -> Result<(), DoubleSignError> {
+        let mut guard = self.inner.lock();
+        let (journal, state) = &mut *guard;
+        state.check_floor(&slot)?;
+        if let Some(&existing) = state.slots.get(&slot) {
+            if neo_cryptography::ct_hash_eq(&existing, &digest) {
+                return Ok(());
+            }
+            return Err(DoubleSignError::Equivocation {
+                slot: slot.describe(),
+                existing_hex: to_hex(&existing),
+                attempted_hex: to_hex(&digest),
+            });
+        }
+        let record = WatermarkRecord {
+            slot: slot.clone(),
+            digest,
+        };
+        journal
+            .append(&JournalLine::Slot(record.clone()))
+            .map_err(|e| DoubleSignError::Journal(e.to_string()))?;
+        state.apply(record)?;
+        state.appended_since_compact = state.appended_since_compact.saturating_add(1);
+        if state.appended_since_compact >= DEFAULT_COMPACT_THRESHOLD {
+            Self::compact_locked(journal, state)?;
+        }
+        Ok(())
+    }
+
+    /// Returns the highest consensus height recorded for `network_id`, if any.
+    #[must_use]
+    pub fn highest_consensus_height(&self, network_id: u32) -> Option<u32> {
+        self.inner
+            .lock()
+            .1
+            .highest_consensus_height
+            .get(&network_id)
+            .copied()
+    }
+
+    /// Returns the highest `StateRoot` index recorded for `network_id`, if any.
+    #[must_use]
+    pub fn highest_state_root_index(&self, network_id: u32) -> Option<u32> {
+        self.inner
+            .lock()
+            .1
+            .highest_state_root_index
+            .get(&network_id)
+            .copied()
+    }
+
+    /// Monotonically raises the quorum-anchored consensus floor for `network_id`.
+    ///
+    /// Never regresses below an already-anchored floor. Once set, consensus
+    /// signing requests at or below `anchored_height` fail closed with
+    /// [`DoubleSignError::BelowAnchoredFloor`].
+    pub fn advance_consensus_floor(&self, network_id: u32, anchored_height: u32) {
+        let mut guard = self.inner.lock();
+        let (journal, state) = &mut *guard;
+        let rec = FloorRecord {
+            floor_network: network_id,
+            consensus_floor: Some(anchored_height),
+            state_root_floor: None,
+            highest_consensus_height: None,
+            highest_state_root_index: None,
+        };
+        let _ = journal.append(&JournalLine::Floor(rec.clone()));
+        state.apply_floor(rec);
+    }
+
+    /// Returns the currently active quorum-anchored consensus floor for `network_id`.
+    #[must_use]
+    pub fn consensus_floor(&self, network_id: u32) -> Option<u32> {
+        self.inner
+            .lock()
+            .1
+            .consensus_floor
+            .get(&network_id)
+            .copied()
+    }
+}
+
+/// Verifies an `M = n - (n - 1) / 3` Neo dBFT committee quorum over
+/// `header_sign_data` and advances `guard`'s monotonic consensus floor to
+/// `header_index`.
+///
+/// Defends TEE validators against whole-directory snapshot rollback attacks:
+/// even if the host restores a stale/empty watermark file, cold-start signing
+/// cannot emit consensus votes at or below any quorum-finalized network height.
+pub fn anchor_consensus_floor_with_quorum_signatures(
+    guard: &DoubleSignGuard,
+    network_id: u32,
+    header_index: u32,
+    header_sign_data: &[u8],
+    committee_pubkeys_compressed: &[[u8; 33]],
+    sigs: &[(usize, [u8; 64])],
+) -> Result<u32, DoubleSignError> {
+    let n = committee_pubkeys_compressed.len();
+    if n == 0 {
+        return Err(DoubleSignError::InvalidQuorumAnchor(
+            "committee public key list is empty".to_string(),
+        ));
+    }
+    let f = (n - 1) / 3;
+    let quorum = n - f;
+    let mut seen = std::collections::BTreeSet::new();
+    let mut valid_count = 0usize;
+    for &(idx, ref sig) in sigs {
+        if idx >= n {
+            return Err(DoubleSignError::InvalidQuorumAnchor(format!(
+                "validator index {idx} out of range for committee size {n}"
+            )));
+        }
+        if !seen.insert(idx) {
+            continue;
+        }
+        let pubkey = &committee_pubkeys_compressed[idx];
+        let ok = neo_cryptography::Secp256r1Crypto::verify(header_sign_data, sig, pubkey)
+            .unwrap_or(false);
+        if ok {
+            valid_count += 1;
+        }
+    }
+    if valid_count < quorum {
+        return Err(DoubleSignError::InvalidQuorumAnchor(format!(
+            "insufficient valid committee signatures: {valid_count}/{quorum} required (n={n})"
+        )));
+    }
+    guard.advance_consensus_floor(network_id, header_index);
+    Ok(header_index)
+}
+
+fn to_hex(bytes: &[u8; 32]) -> String {
+    let mut out = String::with_capacity(64);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn double_sign_guard_blocks_consensus_and_state_root_equivocation_across_restarts() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("double-sign-watermark.log");
+        let d1 = [0x11u8; 32];
+        let d2 = [0x22u8; 32];
+
+        {
+            let guard = DoubleSignGuard::open(&path).expect("open");
+            let c_slot = WatermarkSlot::consensus(860_833_102, 100, 0, "COMMIT");
+            let sr_slot = WatermarkSlot::state_root(860_833_102, 99);
+
+            guard
+                .check_and_record(c_slot.clone(), d1)
+                .expect("first consensus sign");
+            // Same slot + same digest is idempotent.
+            guard
+                .check_and_record(c_slot.clone(), d1)
+                .expect("idempotent replay");
+            // Different digest on same slot MUST fail closed!
+            assert!(matches!(
+                guard.check_and_record(c_slot, d2),
+                Err(DoubleSignError::Equivocation { .. })
+            ));
+            // Same height + different phase is allowed.
+            guard
+                .check_and_record(
+                    WatermarkSlot::consensus(860_833_102, 100, 0, "prepare_response"),
+                    d2,
+                )
+                .expect("distinct phase");
+
+            // StateRoot high-watermark equivocation protection.
+            guard
+                .check_and_record(sr_slot.clone(), d1)
+                .expect("first state root");
+            assert!(matches!(
+                guard.check_and_record(sr_slot, d2),
+                Err(DoubleSignError::Equivocation { .. })
+            ));
+            // Distinct network magic is isolated cleanly.
+            guard
+                .check_and_record(WatermarkSlot::state_root(894_710_606, 99), d2)
+                .expect("distinct network");
+        }
+
+        // Reopen across simulated crash/restart: bindings and watermarks survive!
+        let reopened = DoubleSignGuard::open(&path).expect("reopen");
+        assert_eq!(reopened.highest_consensus_height(860_833_102), Some(100));
+        assert_eq!(reopened.highest_state_root_index(860_833_102), Some(99));
+        assert!(matches!(
+            reopened.check_and_record(WatermarkSlot::consensus(860_833_102, 100, 0, "commit"), d2),
+            Err(DoubleSignError::Equivocation { .. })
+        ));
+        assert!(matches!(
+            reopened.check_and_record(WatermarkSlot::state_root(860_833_102, 99), d2),
+            Err(DoubleSignError::Equivocation { .. })
+        ));
+    }
+
+    #[test]
+    fn quorum_state_anchor_blocks_rollback_double_signing_below_finalized_height() {
+        use crate::KeyPair;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        // Simulate a cold-start empty watermark file restored by a rollback attack.
+        let rolled_back_guard = DoubleSignGuard::open(&dir.path().join("rolled-back.log"))
+            .expect("open rolled-back guard");
+
+        let keys: Vec<KeyPair> = (1u8..=4)
+            .map(|seed| KeyPair::from_private_key(&[seed; 32]).expect("keypair"))
+            .collect();
+        let pubs: Vec<[u8; 33]> = keys
+            .iter()
+            .map(|k| k.public_key().to_vec().try_into().expect("33 bytes"))
+            .collect();
+        let header_sign_data = b"neo-n3-header-500-sign-data";
+        let sigs: Vec<(usize, [u8; 64])> = keys
+            .iter()
+            .enumerate()
+            .map(|(idx, k)| {
+                let raw = k.sign(header_sign_data).expect("sign");
+                (idx, raw.try_into().expect("64 bytes"))
+            })
+            .collect();
+
+        // For n=4, f=1, quorum M=3: duplicate signer or 2 signatures MUST fail closed.
+        let dup_two = vec![sigs[0], sigs[0], sigs[1]];
+        assert!(
+            anchor_consensus_floor_with_quorum_signatures(
+                &rolled_back_guard,
+                860_833_102,
+                500,
+                header_sign_data,
+                &pubs,
+                &dup_two,
+            )
+            .is_err()
+        );
+        assert_eq!(rolled_back_guard.consensus_floor(860_833_102), None);
+
+        // Valid 3-of-4 committee quorum anchors monotonic floor at height 500.
+        let three = vec![sigs[0], sigs[2], sigs[3]];
+        let anchored = anchor_consensus_floor_with_quorum_signatures(
+            &rolled_back_guard,
+            860_833_102,
+            500,
+            header_sign_data,
+            &pubs,
+            &three,
+        )
+        .expect("3-of-4 anchors floor");
+        assert_eq!(anchored, 500);
+        assert_eq!(rolled_back_guard.consensus_floor(860_833_102), Some(500));
+
+        // Heights <= 500 are refused even though the rolled-back file was empty.
+        assert!(matches!(
+            rolled_back_guard.check_and_record(
+                WatermarkSlot::consensus(860_833_102, 499, 0, "commit"),
+                [0xAA; 32],
+            ),
+            Err(DoubleSignError::BelowAnchoredFloor {
+                attempted_height: 499,
+                anchored_floor: 500,
+                ..
+            })
+        ));
+        assert!(matches!(
+            rolled_back_guard.check_and_record(
+                WatermarkSlot::consensus(860_833_102, 500, 0, "prepare_response"),
+                [0xBB; 32],
+            ),
+            Err(DoubleSignError::BelowAnchoredFloor {
+                attempted_height: 500,
+                anchored_floor: 500,
+                ..
+            })
+        ));
+
+        // Height 501 (> anchored floor) is permitted.
+        rolled_back_guard
+            .check_and_record(
+                WatermarkSlot::consensus(860_833_102, 501, 0, "commit"),
+                [0xCC; 32],
+            )
+            .expect("height above quorum floor allowed");
+    }
+
+    #[test]
+    fn sliding_window_prunes_slots_persists_floor_and_compacts_atomically() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("window-watermark.jsonl");
+        let net = 860_833_102u32;
+        {
+            let guard = DoubleSignGuard::open_with_window(&path, 16).expect("open");
+            for h in 1u32..=60 {
+                guard
+                    .check_and_record(WatermarkSlot::consensus(net, h, 0, "commit"), [h as u8; 32])
+                    .expect("record consensus");
+            }
+            // Only heights 45..=60 (16 entries) remain tracked; floor promoted to 44.
+            assert_eq!(guard.tracked_slots(), 16);
+            assert_eq!(guard.consensus_floor(net), Some(44));
+            assert!(matches!(
+                guard.check_and_record(WatermarkSlot::consensus(net, 44, 0, "commit"), [0xEE; 32]),
+                Err(DoubleSignError::BelowAnchoredFloor {
+                    attempted_height: 44,
+                    anchored_floor: 44,
+                    ..
+                })
+            ));
+            let lines_written = guard.compact().expect("compact");
+            assert_eq!(lines_written, 17); // 1 floor + 16 live slots
+        }
+        let raw_lines = std::fs::read_to_string(&path).unwrap().lines().count();
+        assert_eq!(raw_lines, 17);
+
+        let reopened = DoubleSignGuard::open_with_window(&path, 16).expect("reopen");
+        assert_eq!(reopened.tracked_slots(), 16);
+        assert_eq!(reopened.consensus_floor(net), Some(44));
+        assert_eq!(reopened.highest_consensus_height(net), Some(60));
+        assert!(matches!(
+            reopened.check_and_record(WatermarkSlot::consensus(net, 20, 0, "commit"), [0xFF; 32]),
+            Err(DoubleSignError::BelowAnchoredFloor {
+                attempted_height: 20,
+                anchored_floor: 44,
+                ..
+            })
+        ));
+        assert!(matches!(
+            reopened.check_and_record(WatermarkSlot::consensus(net, 60, 0, "commit"), [0xAA; 32]),
+            Err(DoubleSignError::Equivocation { .. })
+        ));
+    }
+}

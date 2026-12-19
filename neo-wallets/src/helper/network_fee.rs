@@ -1,19 +1,19 @@
 use super::Helper;
 use crate::wallet::Wallet;
-use neo_codec::serializable::helper::{
-    get_var_size, get_var_size_bytes, get_var_size_serializable_slice,
-};
-use neo_native_contracts::{
+use neo_execution::application_engine::{ApplicationEngine, FEE_FACTOR};
+use neo_execution::helper::Helper as ContractHelper;
+use neo_execution::{
     ContractManagement, LedgerContract, PolicyContract,
     composition::default_native_services,
     contract_management::{ContractVerifyMethod, VerifyMethodError},
+};
+use neo_primitives::codec::serializable::helper::{
+    get_var_size, get_var_size_bytes, get_var_size_serializable_slice,
 };
 use neo_primitives::{CallFlags, ContractParameterType, TriggerType, UInt160, UInt256};
 use neo_protocol::ProtocolSettings;
 use neo_protocol::payloads::Transaction;
 use neo_protocol::transaction::HEADER_SIZE;
-use neo_smart_contract::application_engine::{ApplicationEngine, FEE_FACTOR};
-use neo_smart_contract::helper::Helper as ContractHelper;
 use neo_storage::persistence::PersistenceDataCache;
 use neo_vm::{OpCode, ScriptBuilder, VmState};
 use std::sync::Arc;
@@ -87,7 +87,7 @@ fn calculate_network_fee_impl(
     max_execution_cost: i64,
 ) -> Result<i64, String> {
     // `Transaction::script_hashes_for_verifying` is exactly its signer accounts
-    // (see `neo_ledger::validation::resolver`); use the protocol accessor
+    // (see `neo_execution::ledger::validation::resolver`); use the protocol accessor
     // directly so `neo-wallets` need not depend on `neo-ledger`.
     let hashes = tx.signer_accounts();
 
@@ -252,7 +252,7 @@ fn calculate_network_fee_impl(
     for attribute in tx.attributes() {
         // The attribute-fee policy is owned by `neo-native-contracts`, so fee
         // estimation charges exactly what `neo-ledger` validation enforces.
-        network_fee = network_fee.saturating_add(neo_native_contracts::attribute_network_fee(
+        network_fee = network_fee.saturating_add(neo_execution::attribute_network_fee(
             attribute, snapshot, tx,
         ));
     }

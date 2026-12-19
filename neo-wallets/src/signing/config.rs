@@ -66,6 +66,8 @@ pub enum SignerProviderKind {
     Nep6,
     /// Local HSM wallet adapter.
     Hsm,
+    /// Native Windows CNG TPM 2.0 / Microsoft Pluton P-256 provider.
+    Tpm2Cng,
     /// Existing host-sealed TEE wallet adapter.
     HostSealedTee,
     /// Locally attested hardware TEE.

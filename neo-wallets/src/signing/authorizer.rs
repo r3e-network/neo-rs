@@ -26,10 +26,10 @@
 
 use crate::account::Witness;
 use crate::multisig::{ContractSignatureContext, SignatureAddOutcome};
+use neo_execution::contract::Contract;
 use neo_primitives::UInt160;
 use neo_protocol::get_sign_data_vec;
 use neo_protocol::payloads::{Transaction, TransactionAttribute};
-use neo_smart_contract::contract::Contract;
 use num_bigint::BigInt;
 use std::fmt;
 

@@ -1,3 +1,4 @@
+#![deny(unsafe_code)]
 //! Wallet primitives and account management.
 //!
 //! This crate hosts the wallet layer extracted from `neo-core`:
@@ -31,15 +32,33 @@ pub mod bip39;
 pub mod account;
 pub mod external_key;
 pub mod helper;
+/// Hardware Security Module signing (Ledger / PKCS#11) (feature `hsm`).
+#[cfg(feature = "hsm")]
+pub mod hsm;
 pub mod key_pair;
+/// Page-locked, zeroize-on-drop secret byte buffer (`VirtualLock` / `mlock`).
+pub mod memlock;
 pub mod multisig;
 pub mod nep2;
 /// NEP-6 wallet container format and JSON types.
 pub mod nep6;
+/// Dedicated mTLS remote signer reference service (feature `signer-server`).
+#[cfg(feature = "signer-server")]
+#[forbid(unsafe_code)]
+pub mod signer_server;
 /// Unified external signer client, policy, and routing services.
 pub mod signing;
+/// Official Neo C# `v3.11.3` `SQLiteWallet` (`.db3`) format support.
+#[cfg(feature = "sqlite")]
+pub mod sqlite_wallet;
+/// TEE sealing, attestation, wallet and fair-ordering support (feature `tee`).
+#[cfg(feature = "tee")]
+pub mod tee;
 /// Token transfer destination output descriptor.
 pub mod transfer_output;
+/// Distributed ECDSA P-256 (`secp256r1`) threshold signing (MPC-TSS, feature `tss`).
+#[cfg(feature = "tss")]
+pub mod tss;
 /// Wallet trait and standard wallet implementation.
 pub mod wallet;
 /// Thread-safe wallet provider abstraction for node services.
@@ -54,12 +73,15 @@ pub use bip32::{ExtendedKey, KeyPath};
 pub use external_key::{AccountIndex, ExternalKeyAccount, SigningBackend};
 pub use helper::{AccountScriptResolver, Base58CheckDecode, Helper, emit_transfer};
 pub use key_pair::KeyPair;
+pub use memlock::LockedSecret;
 pub use multisig::{ContractSignatureContext, MultiSigWitnessBuilder, SignatureAddOutcome};
 pub use nep2::ScryptParameters;
 pub use nep6::{
     Nep6Account, Nep6AccountFile, Nep6ContractFile, Nep6ContractParameterFile, Nep6Wallet,
     Nep6WalletFactory, Nep6WalletFile,
 };
+#[cfg(feature = "sqlite")]
+pub use sqlite_wallet::{SqliteWallet, SqliteWalletAccount, SqliteWalletFactory};
 pub use transfer_output::TransferOutput;
 pub use wallet::{Version, Wallet, WalletError, WalletFactory, WalletManager, WalletResult};
 pub use wallet_provider::WalletProvider;

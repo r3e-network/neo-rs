@@ -11,30 +11,67 @@ license.workspace = true
 keywords.workspace = true
 categories.workspace = true
 readme.workspace = true
-description = "Wallet primitives: BIP-32 key paths and BIP-39 mnemonics for neo-rs"
+description = "Wallet primitives, HSM, TEE, and mTLS remote signer service for neo-rs"
+build = "build.rs"
+
+[[bin]]
+name = "neo-signer-server"
+path = "src/bin/neo_signer_server.rs"
+required-features = ["signer-server"]
+
+[[test]]
+name = "tee_sealing_fail_closed"
+required-features = ["tee"]
+
+[[test]]
+name = "signer_e2e_mtls"
+required-features = ["signer-server", "tee-sgx-sim"]
 
 [features]
 default = ["remote"]
-# Phase 9 (F14): the outbound HTTP/TLS remote-signer transport
-# (`signing::remote_client`, the only `reqwest` consumer) plus the chain-backed
-# helpers that ship alongside it. Disabling it (`--no-default-features`) keeps
-# the wallet core — keys, accounts, NEP-2/NEP-6, signing-service contracts —
-# fully usable without linking a TLS stack. It stays on by default so existing
-# consumers (neo-node, neo-system, neo-rpc-client, ...) are unaffected.
+# Outbound HTTP/TLS remote-signer transport (`signing::remote_client`).
+# Disabling default features (`--no-default-features`) keeps the wallet core
+# usable without linking a TLS stack (used by neo-light-client / neo-web).
 remote = ["dep:reqwest"]
+# Official Neo C# v3.11.3 SQLiteWallet (.db3) compatibility (non-wasm targets).
+sqlite = ["dep:rusqlite", "dep:cbc"]
+# Hardware Security Module signing (Ledger / PKCS#11), merged from neo-hsm.
+hsm = ["dep:futures", "dep:rpassword"]
+hsm-ledger = ["hsm", "dep:hidapi"]
+hsm-pkcs11 = ["hsm", "dep:cryptoki"]
+# TEE sealing, attestation, wallet and fair-ordering, merged from neo-tee.
+tee = ["dep:sha2", "dep:hkdf", "dep:aes-gcm", "dep:ring"]
+tee-sgx = ["tee", "dep:sgx-isa", "dep:libloading"]
+attestation = ["tee-sgx"]
+# Test-only simulated sealing key; never enable from `[dependencies]`.
+tee-sgx-sim = ["tee"]
+# Reference mTLS remote signer server, merged from neo-signer-server.
+signer-server = [
+    "tee",
+    "dep:bytes",
+    "dep:hyper",
+    "dep:hyper-util",
+    "dep:http-body-util",
+    "dep:rustls",
+    "dep:rustls-pemfile",
+    "dep:tokio-rustls",
+    "dep:uuid",
+]
+# Official Neo C# v3.11.3 SignClient gRPC compatibility (servicepb/signpb).
+signclient-grpc = ["signer-server", "dep:tonic", "dep:prost"]
+# Distributed ECDSA P-256 (secp256r1) threshold signing via pure-Rust DKLs23 (feature `tss`).
+tss = ["dep:dkls23-secp256r1", "dep:p256"]
+# Native Windows CNG TPM 2.0 / Microsoft Pluton P-256 hardware key provider.
+windows-tpm = ["dep:windows-sys", "dep:p256"]
 
 [dependencies]
 # Internal crates (registered in workspace.dependencies)
-neo-primitives = { workspace = true }
+neo-primitives = { workspace = true, features = ["time", "random"] }
 neo-protocol = { workspace = true }
 neo-cryptography = { workspace = true }
-neo-codec = { workspace = true }
 neo-vm = { workspace = true }
 neo-storage = { workspace = true }
-neo-native-contracts = { workspace = true }
-
-# Internal crates (registered by task 89; path deps like the other consumers)
-neo-smart-contract = { workspace = true }
+neo-execution = { workspace = true, default-features = false }
 
 # Serialization / error handling
 serde = { workspace = true }
@@ -45,10 +82,7 @@ anyhow = { workspace = true }
 # Async support
 async-trait = { workspace = true }
 
-# Phase 3 S6a: dedicated mTLS remote-signer transport (signing::remote_client).
-# rustls-tls mirrors the node's reqwest feature selection (platform roots are
-# deliberately disabled by the transport itself). Optional since Phase 9 (F14):
-# activated by the `remote` feature so a core-only wallet build links no TLS.
+# Remote signer transport (`remote` feature)
 reqwest = { workspace = true, features = ["rustls-tls"], optional = true }
 
 # Transaction / fee construction helpers
@@ -64,30 +98,67 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 clap = { workspace = true }
 
-# NEP-2 crypto (scrypt KDF + AES-256). Pinned with explicit versions to
-# match neo-core's declaration style; not centralized in workspace.dependencies.
+# NEP-2 crypto (scrypt KDF + AES-256)
 aes = "0.8"
 scrypt = "0.11"
+cbc = { version = "0.1", optional = true }
+rusqlite = { version = "0.37", optional = true, features = ["bundled"] }
+
+# HSM backends (`hsm` / `hsm-ledger` / `hsm-pkcs11` features)
+futures = { workspace = true, optional = true }
+rpassword = { version = "7.3", optional = true }
+hidapi = { version = "2.6", optional = true }
+cryptoki = { version = "0.10.1", optional = true }
+
+# TEE support (`tee` / `tee-sgx` features)
+sha2 = { workspace = true, optional = true }
+hkdf = { version = "0.12", optional = true }
+aes-gcm = { version = "0.10", optional = true }
+libloading = { version = "0.8", optional = true }
+ring = { workspace = true, optional = true }
+sgx-isa = { version = "0.4", optional = true }
+
+# Signer server (`signer-server` / `signclient-grpc` features)
+bytes = { workspace = true, optional = true }
+hyper = { workspace = true, optional = true }
+hyper-util = { workspace = true, optional = true }
+http-body-util = { workspace = true, optional = true }
+rustls = { workspace = true, optional = true }
+rustls-pemfile = { version = "2.2", optional = true }
+tokio-rustls = { workspace = true, optional = true }
+uuid = { workspace = true, optional = true }
+tonic = { workspace = true, optional = true }
+prost = { workspace = true, optional = true }
+dkls23-secp256r1 = { version = "0.6.2", optional = true }
+p256 = { workspace = true, optional = true }
 
 # The workspace spec enables tokio's `net` and `fs` features, which do not build
-# for wasm32 (the browser light client links this crate). That target gets the
-# subset the signing service needs; the remote transport brings its own tokio
-# features through reqwest.
+# for wasm32 (the browser light client links this crate).
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["signal"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Security_Cryptography"], optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 tokio = { version = "1.35", default-features = false, features = ["sync", "time", "macros"] }
 
+[target.'cfg(not(target_arch = "wasm32"))'.build-dependencies]
+tonic-build = { workspace = true }
+protoc-bin-vendored = { workspace = true }
+
 [dev-dependencies]
 chrono = { workspace = true }
-# Phase 3 S6a: local HTTP fault-injection servers in remote_client tests. Those
-# tests are `cfg(feature = "remote")`, so this edge is inert in a core-only run.
 hyper = { workspace = true }
 hyper-util = { workspace = true }
 http-body-util = { workspace = true }
 bytes = { workspace = true }
 tempfile = { workspace = true }
+rcgen = "0.12"
+reqwest = { workspace = true, features = ["json", "rustls-tls"] }
 
 [lints]
 workspace = true

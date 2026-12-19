@@ -10,7 +10,7 @@
 //!   (`CheckSig`, `CheckMultisig`, or an opaque deployed/stub script), collects
 //!   signatures in verification-script order and builds the final witness.
 //!
-//! Parsing of the scripts themselves stays in `neo_smart_contract::helper`.
+//! Parsing of the scripts themselves stays in `neo_execution::helper`.
 //!
 //! Neo N3 m-of-n verification scripts push `m`, the public keys in ascending
 //! order, `n`, and the `System.Crypto.CheckMultisig` syscall. At verification
@@ -23,15 +23,15 @@
 //! parameter slot.
 //!
 //! The produced witnesses are byte-level compatible with the ledger-side
-//! verifier in `neo_smart_contract::witness_verification` and the
+//! verifier in `neo_execution::witness_verification` and the
 //! `System.Crypto.CheckMultisig` syscall implementation.
 
 use crate::account::Witness;
 use crate::key_pair::KeyPair;
 use crate::signing::witness_from_signature;
 use crate::wallet::{WalletError, WalletResult};
-use neo_smart_contract::contract::Contract;
-use neo_smart_contract::helper::Helper as ContractHelper;
+use neo_execution::contract::Contract;
+use neo_execution::helper::Helper as ContractHelper;
 
 /// `PUSHDATA1` opcode byte (matches `neo_vm::OpCode::PUSHDATA1`).
 const OP_PUSHDATA1: u8 = 0x0C;

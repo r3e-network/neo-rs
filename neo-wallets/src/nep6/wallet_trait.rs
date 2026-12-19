@@ -105,6 +105,26 @@ impl Wallet for Nep6Wallet {
             .unwrap_or_default()
     }
 
+    fn account_count(&self) -> usize {
+        self.accounts.read().map(|a| a.len()).unwrap_or(0)
+    }
+
+    fn get_accounts_bounded(&self, limit: usize) -> (Vec<Arc<dyn WalletAccount>>, usize) {
+        self.accounts
+            .read()
+            .map(|a| {
+                let total = a.len();
+                let kept = a
+                    .values()
+                    .take(limit)
+                    .cloned()
+                    .map(|acc| Arc::new(acc) as Arc<dyn WalletAccount>)
+                    .collect();
+                (kept, total)
+            })
+            .unwrap_or_default()
+    }
+
     fn get_default_account(&self) -> Option<Arc<dyn WalletAccount>> {
         let accounts = self.accounts.read().ok()?;
         accounts

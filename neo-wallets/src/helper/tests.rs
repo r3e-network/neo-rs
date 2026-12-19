@@ -3,13 +3,13 @@ use super::transfer::{find_paying_accounts, signing_accounts};
 use super::*;
 use crate::key_pair::KeyPair;
 use crate::wallet::WalletError;
-use neo_native_contracts::{ContractManagement, NativeContract, PolicyContract};
+use neo_execution::application_engine::FEE_FACTOR;
+use neo_execution::helper::Helper as ContractHelper;
+use neo_execution::{ContractManagement, NativeContract, PolicyContract};
 use neo_primitives::{ContractParameterType, UInt160, WitnessScope};
 use neo_protocol::ProtocolSettings;
 use neo_protocol::payloads::Transaction;
 use neo_protocol::signer::Signer;
-use neo_smart_contract::application_engine::FEE_FACTOR;
-use neo_smart_contract::helper::Helper as ContractHelper;
 use neo_storage::persistence::PersistenceDataCache;
 use neo_vm::OpCode;
 use num_bigint::BigInt;
@@ -155,8 +155,8 @@ fn calculate_network_fee_empty_wallet_script_falls_back_to_witness() {
 
 #[test]
 fn calculate_network_fee_generates_placeholder_verify_args_for_empty_witness() {
-    use neo_smart_contract::contract_state::{ContractState, NefFile};
-    use neo_smart_contract::manifest::{
+    use neo_execution::contract_state::{ContractState, NefFile};
+    use neo_execution::manifest::{
         ContractAbi, ContractManifest, ContractMethodDescriptor, ContractParameterDefinition,
     };
     use neo_storage::{StorageItem, StorageKey};
@@ -216,8 +216,8 @@ fn calculate_network_fee_generates_placeholder_verify_args_for_empty_witness() {
 
 #[test]
 fn calculate_network_fee_accepts_contract_verify_returning_false_or_faulting() {
-    use neo_smart_contract::contract_state::{ContractState, NefFile};
-    use neo_smart_contract::manifest::{
+    use neo_execution::contract_state::{ContractState, NefFile};
+    use neo_execution::manifest::{
         ContractAbi, ContractManifest, ContractMethodDescriptor, ContractParameterDefinition,
     };
     use neo_storage::{StorageItem, StorageKey};
@@ -343,7 +343,7 @@ fn find_paying_accounts_breaks_descending_loop_and_removes_exact_remainder() {
 #[test]
 fn signing_accounts_includes_unlocked_multisig_contract_accounts() {
     use crate::{KeyPair, Nep6Wallet, Wallet};
-    use neo_smart_contract::Contract;
+    use neo_execution::Contract;
     use std::sync::Arc;
 
     let settings = Arc::new(ProtocolSettings::default());
@@ -386,8 +386,8 @@ fn signing_accounts_includes_unlocked_multisig_contract_accounts() {
 #[test]
 fn calculate_network_fee_allows_non_standard_inline_scripts_and_skips_budget_cap_on_standard() {
     use crate::KeyPair;
+    use neo_execution::Contract;
     use neo_protocol::payloads::{Transaction, Witness};
-    use neo_smart_contract::Contract;
     use neo_storage::persistence::PersistenceDataCache;
 
     let settings = ProtocolSettings::default();

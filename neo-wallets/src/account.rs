@@ -42,16 +42,16 @@ use crate::nep2::ScryptParameters;
 use crate::signing::witness_from_signature;
 use crate::wallet::{WalletError, WalletResult};
 use async_trait::async_trait;
+use neo_execution::helper::Helper as ContractHelper;
 use neo_primitives::UInt160;
 use neo_protocol::ProtocolSettings;
-use neo_smart_contract::helper::Helper as ContractHelper;
 use parking_lot::RwLock;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 // Re-export types from their canonical locations
+pub use neo_execution::contract::Contract;
 pub use neo_protocol::witness::Witness;
-pub use neo_smart_contract::contract::Contract;
 
 /// `PUSHDATA1` opcode byte (matches `neo_vm::OpCode::PUSHDATA1`).
 #[cfg(test)]

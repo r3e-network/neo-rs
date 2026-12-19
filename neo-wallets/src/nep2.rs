@@ -157,24 +157,41 @@ pub fn encrypt_with_params(
         &crate::helper::Helper::signature_redeem_script(&public_key),
         address_version,
     );
-    encrypt_with_address_hash(private_key, password, &address_hash, params)
+    encrypt_with_address_hash_bytes(private_key, password.as_bytes(), &address_hash, params)
 }
 
-/// Encrypts a private key against an explicit 4-byte address hash.
+/// Encrypts a private key into a raw 39-byte NEP-2 payload using arbitrary
+/// raw key bytes as the scrypt passphrase (used by C# `SQLiteWallet`, which
+/// encrypts account keys with the 32-byte binary `MasterKey`).
+pub fn encrypt_with_key_bytes(
+    private_key: &[u8; PRIVATE_KEY_SIZE],
+    key_bytes: &[u8],
+    address_version: u8,
+    params: &ScryptParameters,
+) -> WalletResult<Vec<u8>> {
+    let public_key = public_key_bytes(private_key)?;
+    let address_hash = address_hash(
+        &crate::helper::Helper::signature_redeem_script(&public_key),
+        address_version,
+    );
+    encrypt_with_address_hash_bytes(private_key, key_bytes, &address_hash, params)
+}
+
+/// Encrypts a private key against an explicit 4-byte address hash using raw key bytes.
 ///
 /// # Errors
 ///
 /// Returns [`WalletError`] when scrypt or AES encryption fails.
-fn encrypt_with_address_hash(
+fn encrypt_with_address_hash_bytes(
     private_key: &[u8; PRIVATE_KEY_SIZE],
-    password: &str,
+    key_bytes: &[u8],
     address_hash: &[u8; 4],
     params: &ScryptParameters,
 ) -> WalletResult<Vec<u8>> {
     let scrypt_params = params.to_scrypt_params()?;
     let mut derived_key = Zeroizing::new([0u8; DERIVED_KEY_SIZE]);
     scrypt::scrypt(
-        password.as_bytes(),
+        key_bytes,
         address_hash,
         &scrypt_params,
         derived_key.as_mut(),
@@ -238,7 +255,18 @@ pub fn decrypt_with_params(
     address_version: u8,
     params: &ScryptParameters,
 ) -> WalletResult<[u8; PRIVATE_KEY_SIZE]> {
-    let (private_key, expected_hash) = decrypt_payload(encrypted_key, password, params)?;
+    decrypt_with_key_bytes(encrypted_key, password.as_bytes(), address_version, params)
+}
+
+/// Decrypts a raw NEP-2 payload using arbitrary raw key bytes as the scrypt
+/// passphrase (used by C# `SQLiteWallet`, which passes its 32-byte `MasterKey`).
+pub fn decrypt_with_key_bytes(
+    encrypted_key: &[u8],
+    key_bytes: &[u8],
+    address_version: u8,
+    params: &ScryptParameters,
+) -> WalletResult<[u8; PRIVATE_KEY_SIZE]> {
+    let (private_key, expected_hash) = decrypt_payload_bytes(encrypted_key, key_bytes, params)?;
     // A random key from a wrong password is almost always a valid scalar, so one
     // that is not is treated the same as a hash mismatch.
     let public_key = public_key_bytes(&private_key).map_err(|_| WalletError::InvalidPassword)?;
@@ -260,9 +288,9 @@ pub fn decrypt_with_params(
 ///
 /// Returns [`WalletError::InvalidNep2Key`] for malformed payloads and
 /// scrypt/AES errors otherwise.
-fn decrypt_payload(
+fn decrypt_payload_bytes(
     encrypted_key: &[u8],
-    password: &str,
+    key_bytes: &[u8],
     params: &ScryptParameters,
 ) -> WalletResult<(Zeroizing<[u8; PRIVATE_KEY_SIZE]>, [u8; 4])> {
     if encrypted_key.len() != NEP2_PAYLOAD_SIZE {
@@ -288,7 +316,7 @@ fn decrypt_payload(
     let scrypt_params = params.to_scrypt_params()?;
     let mut derived_key = Zeroizing::new([0u8; DERIVED_KEY_SIZE]);
     scrypt::scrypt(
-        password.as_bytes(),
+        key_bytes,
         &address_hash,
         &scrypt_params,
         derived_key.as_mut(),
@@ -326,6 +354,36 @@ pub fn encrypt_to_string(
 ) -> WalletResult<String> {
     let encrypted = encrypt_with_params(private_key, password, address_version, params)?;
     Ok(Base58::encode_check(&encrypted))
+}
+
+/// Encrypts a private key with raw key bytes and returns its Base58Check NEP-2 string.
+pub fn encrypt_to_string_with_key_bytes(
+    private_key: &[u8; PRIVATE_KEY_SIZE],
+    key_bytes: &[u8],
+    address_version: u8,
+    params: &ScryptParameters,
+) -> WalletResult<String> {
+    let encrypted = encrypt_with_key_bytes(private_key, key_bytes, address_version, params)?;
+    Ok(Base58::encode_check(&encrypted))
+}
+
+/// Decrypts a Base58Check NEP-2 key string using raw key bytes.
+pub fn decrypt_from_string_with_key_bytes(
+    encrypted_key: &str,
+    key_bytes: &[u8],
+    address_version: u8,
+    params: &ScryptParameters,
+) -> WalletResult<[u8; PRIVATE_KEY_SIZE]> {
+    let text = encrypted_key.trim();
+    if text.len() != NEP2_STRING_SIZE {
+        return Err(WalletError::InvalidNep2Key(format!(
+            "invalid NEP-2 key string length: expected {NEP2_STRING_SIZE} characters"
+        )));
+    }
+    let decoded = Base58::decode_check(text).map_err(|_| {
+        WalletError::InvalidNep2Key("invalid NEP-2 key string checksum".to_string())
+    })?;
+    decrypt_with_key_bytes(&decoded, key_bytes, address_version, params)
 }
 
 /// Decrypts a NEP-2 key string (58-character Base58Check).

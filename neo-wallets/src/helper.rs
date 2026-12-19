@@ -21,9 +21,9 @@ pub use transfer::emit_transfer;
 
 use crate::key_pair::KeyPair;
 use base58::map_address_error;
+use neo_execution::helper::Helper as ContractHelper;
 use neo_primitives::{UInt160, Verifiable};
 use neo_protocol::get_sign_data_vec;
-use neo_smart_contract::helper::Helper as ContractHelper;
 
 /// A helper class related to wallets.
 ///

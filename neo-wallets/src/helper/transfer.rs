@@ -1,14 +1,14 @@
 use super::Helper;
 use crate::transfer_output::TransferOutput;
 use crate::wallet::{Wallet, WalletError};
-use neo_native_contracts::{
+use neo_execution::application_engine::ApplicationEngine;
+use neo_execution::{
     GasToken, LedgerContract, NativeContract, PolicyContract, composition::default_native_services,
 };
 use neo_primitives::{CallFlags, TriggerType, UInt160, Verifiable, WitnessScope};
 use neo_protocol::ProtocolSettings;
 use neo_protocol::payloads::{Transaction, TransactionAttribute};
 use neo_protocol::signer::Signer;
-use neo_smart_contract::application_engine::ApplicationEngine;
 use neo_storage::persistence::PersistenceDataCache;
 use neo_vm::{OpCode, ScriptBuilder, VmState};
 use num_bigint::{BigInt, Sign};

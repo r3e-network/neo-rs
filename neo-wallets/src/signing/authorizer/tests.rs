@@ -1,8 +1,8 @@
 use super::*;
 use crate::key_pair::KeyPair;
+use neo_execution::helper::Helper as ContractHelper;
 use neo_primitives::WitnessScope;
 use neo_protocol::payloads::Signer;
-use neo_smart_contract::helper::Helper as ContractHelper;
 
 const NETWORK: u32 = 0x334F_454E;
 
