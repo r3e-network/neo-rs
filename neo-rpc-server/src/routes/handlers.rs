@@ -17,7 +17,83 @@ use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant};
 use tracing::error;
+
+/// Maximum wall-clock duration allowed for one JSON-RPC batch request.
+const BATCH_MAX_WALL_CLOCK: Duration = Duration::from_secs(10);
+/// Maximum number of CPU/I/O-heavy VM or state-proof calls allowed in one batch.
+const BATCH_MAX_HEAVY_CALLS: usize = 32;
+/// Maximum cumulative `gasconsumed` (in datoshi, 200 GAS) across VM calls in one batch.
+const BATCH_MAX_CUMULATIVE_GAS: i64 = 20_000_000_000;
+
+/// Returns whether `method_key` (lowercased) invokes heavy VM execution or
+/// multi-entry state/proof scans guarded by [`crate::rpc_transport::HeavyCallLimiter`].
+pub(super) fn is_heavy_rpc_method(method_key: &str) -> bool {
+    matches!(
+        method_key,
+        "invokescript"
+            | "invokefunction"
+            | "invokecontractverify"
+            | "experimental_agentsimulatetransaction"
+            | "getproof"
+            | "findstates"
+    ) || method_key.starts_with("debugtrace")
+}
+
+#[derive(Clone, Copy)]
+struct BatchBudget {
+    started: Instant,
+    max_wall_clock: Duration,
+    heavy_calls: usize,
+    max_heavy_calls: usize,
+    cumulative_gas: i64,
+    max_cumulative_gas: i64,
+}
+
+impl BatchBudget {
+    fn new(max_wall_clock: Duration, max_heavy_calls: usize, max_cumulative_gas: i64) -> Self {
+        Self {
+            started: Instant::now(),
+            max_wall_clock,
+            heavy_calls: 0,
+            max_heavy_calls,
+            cumulative_gas: 0,
+            max_cumulative_gas,
+        }
+    }
+
+    fn is_exhausted(&self) -> bool {
+        self.started.elapsed() >= self.max_wall_clock
+            || self.heavy_calls >= self.max_heavy_calls
+            || self.cumulative_gas >= self.max_cumulative_gas
+    }
+
+    fn record_response(&mut self, is_heavy: bool, response: &RpcResponseBody) {
+        if !is_heavy {
+            return;
+        }
+        self.heavy_calls = self.heavy_calls.saturating_add(1);
+        if let Some(gas) = extract_gas_consumed(response) {
+            self.cumulative_gas = self.cumulative_gas.saturating_add(gas);
+        }
+    }
+}
+
+fn extract_gas_consumed(response: &RpcResponseBody) -> Option<i64> {
+    let parse_from_value = |v: &Value| -> Option<i64> {
+        let gas = v.get("result")?.get("gasconsumed")?;
+        gas.as_i64()
+            .or_else(|| gas.as_str().and_then(|s| s.parse::<i64>().ok()))
+    };
+    match response {
+        RpcResponseBody::Value(v) => parse_from_value(v),
+        RpcResponseBody::Raw(bytes) => {
+            let v: Value = serde_json::from_slice(bytes).ok()?;
+            parse_from_value(&v)
+        }
+    }
+}
 
 pub(super) async fn handle_post_request(
     filters: RpcFilters,
@@ -207,6 +283,26 @@ fn process_array(
     auth_header: Option<&str>,
     client_ip: Option<IpAddr>,
 ) -> (Option<RpcResponseBody>, bool) {
+    process_array_with_budget(
+        entries,
+        filters,
+        auth_header,
+        client_ip,
+        BATCH_MAX_WALL_CLOCK,
+        BATCH_MAX_HEAVY_CALLS,
+        BATCH_MAX_CUMULATIVE_GAS,
+    )
+}
+
+pub(super) fn process_array_with_budget(
+    entries: Vec<Value>,
+    filters: &RpcFilters,
+    auth_header: Option<&str>,
+    client_ip: Option<IpAddr>,
+    max_wall_clock: Duration,
+    max_heavy_calls: usize,
+    max_cumulative_gas: i64,
+) -> (Option<RpcResponseBody>, bool) {
     // Refused whole, so each is charged once at the Standard tier.
     if entries.is_empty() {
         return rejected_request_raw(filters, client_ip, RpcError::invalid_request());
@@ -228,17 +324,35 @@ fn process_array(
         );
     }
 
+    let mut budget = BatchBudget::new(max_wall_clock, max_heavy_calls, max_cumulative_gas);
     let mut responses: Vec<RpcResponseBody> = Vec::with_capacity(entries.len());
     let mut unauthorized = false;
     let mut has_raw = false;
     for entry in entries {
         match entry {
             Value::Object(obj) => {
+                if budget.is_exhausted() {
+                    if let Some(id) = obj.get("id").cloned() {
+                        RPC_ERR_TOTAL.inc();
+                        responses.push(RpcResponseBody::Value(error_response(
+                            Some(id),
+                            RpcError::new(-32000, "Batch execution budget exceeded", None),
+                        )));
+                    }
+                    continue;
+                }
+                let is_heavy = obj
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .is_some_and(|m| is_heavy_rpc_method(&m.to_ascii_lowercase()));
                 let outcome = process_object(obj, filters, auth_header, client_ip);
                 unauthorized |= outcome.unauthorized;
                 if let Some(response) = outcome.response {
+                    budget.record_response(is_heavy, &response);
                     has_raw |= matches!(response, RpcResponseBody::Raw(_));
                     responses.push(response);
+                } else if is_heavy {
+                    budget.heavy_calls = budget.heavy_calls.saturating_add(1);
                 }
             }
             // Not a request: charged at the Standard tier, as an unparsable
@@ -450,6 +564,23 @@ fn invoke_rpc_fn<T>(
     method: &str,
     call: impl FnOnce() -> Result<T, crate::rpc_error::RpcError>,
 ) -> Result<T, RpcError> {
+    let method_key = method.to_ascii_lowercase();
+    let heavy_limiter =
+        is_heavy_rpc_method(&method_key).then(|| server_arc.read().heavy_rpc_limiter());
+    let _heavy_guard = match heavy_limiter.as_ref() {
+        Some(limiter) => Some(
+            limiter
+                .acquire_timeout(crate::rpc_transport::HEAVY_RPC_WAIT_TIMEOUT)
+                .ok_or_else(|| {
+                    RpcError::new(
+                        -32000,
+                        "Server busy: heavy RPC concurrency limit reached",
+                        None,
+                    )
+                })?,
+        ),
+        None => None,
+    };
     let policy = RpcServerSettings::current().exception_policy();
     let call_result = panic::catch_unwind(AssertUnwindSafe(call));
 

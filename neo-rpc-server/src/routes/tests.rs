@@ -302,8 +302,14 @@ async fn mcp_route_enforces_shared_rate_limiter() {
         ..RpcServerConfig::default()
     };
     let limiter = build_rate_limiter(&settings);
-    let router =
-        build_discovery_and_mcp_routes(Weak::new(), Arc::new(None), "0.26.0", 1024 * 1024, limiter);
+    let router = build_discovery_and_mcp_routes(
+        Weak::new(),
+        Arc::new(HashSet::new()),
+        Arc::new(None),
+        "0.26.0",
+        1024 * 1024,
+        limiter,
+    );
     let body = br#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#;
     let peer: SocketAddr = "127.0.0.1:41234".parse().expect("addr");
 
@@ -328,4 +334,100 @@ async fn mcp_route_enforces_shared_rate_limiter() {
     assert_eq!(status2, StatusCode::TOO_MANY_REQUESTS);
     let json: Value = serde_json::from_slice(&resp_body).expect("json");
     assert_eq!(json["error"]["code"], RpcError::too_many_requests().code());
+}
+
+#[tokio::test]
+async fn mcp_route_enforces_disabled_methods_and_batch_budget_halts_excess() {
+    use crate::rpc_server::{RpcHandler, RpcMethodDescriptor};
+    use crate::rpc_transport::HeavyCallLimiter;
+    use std::time::Duration;
+
+    // 1. /mcp must reject tools whose underlying RPC method is in disabled_methods.
+    let mut rpc = RpcServer::new(test_system(), RpcServerConfig::default());
+    rpc.register_method(RpcHandler::new(
+        RpcMethodDescriptor::new("getcontractstate"),
+        Arc::new(|_srv, _params| Ok(json!({ "ok": true }))),
+    ));
+    rpc.register_method(RpcHandler::new(
+        RpcMethodDescriptor::new("invokescript"),
+        Arc::new(|_srv, _params| Ok(json!({ "gasconsumed": "100" }))),
+    ));
+    let server = Arc::new(RwLock::new(rpc));
+    let mut disabled = HashSet::new();
+    disabled.insert("getcontractstate".to_string());
+    let router = build_discovery_and_mcp_routes(
+        Arc::downgrade(&server),
+        Arc::new(disabled),
+        Arc::new(None),
+        "0.26.0",
+        1024 * 1024,
+        None,
+    );
+    let body = br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"neo_get_contract_manifest","arguments":{"contract":"0xef4073a0f2b305a38ec4050e4d3d28bc40ea63f5"}}}"#;
+    let req = axum::http::Request::builder()
+        .method("POST")
+        .uri("/mcp")
+        .header(CONTENT_LENGTH, body.len().to_string())
+        .body(axum::body::Body::from(body.to_vec()))
+        .expect("req");
+    let (status, _, resp_body) = send_test_request(&router, req).await;
+    assert_eq!(status, StatusCode::OK);
+    let resp_text = String::from_utf8_lossy(&resp_body);
+    assert!(
+        resp_text.contains("Access denied") || resp_text.contains("-32602") || resp_text.contains("-32000"),
+        "expected disabled_methods denial in /mcp response, got: {resp_text}"
+    );
+
+    // 2. HeavyCallLimiter returns None on timeout when saturated.
+    let heavy = HeavyCallLimiter::new(1);
+    let guard = heavy.acquire_timeout(Duration::from_millis(50)).expect("slot");
+    assert!(heavy.acquire_timeout(Duration::from_millis(20)).is_none());
+    drop(guard);
+    assert!(heavy.acquire_timeout(Duration::from_millis(50)).is_some());
+
+    // 3. Batch budget stops further entries once heavy-call cap or cumulative GAS is reached.
+    let filters = RpcFilters {
+        server: Arc::downgrade(&server),
+        disabled: Arc::new(HashSet::new()),
+        auth: Arc::new(None),
+        rate_limiter: None,
+        cors: None,
+        max_batch_size: 10,
+    };
+    let batch = vec![
+        json!({"jsonrpc": "2.0", "id": 1, "method": "invokescript", "params": []}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "invokescript", "params": []}),
+        json!({"jsonrpc": "2.0", "id": 3, "method": "invokescript", "params": []}),
+    ];
+    let (body, _) = handlers::process_array_with_budget(
+        batch,
+        &filters,
+        None,
+        None,
+        Duration::from_secs(5),
+        1,
+        1_000,
+    );
+    let arr = body.expect("batch body").into_value();
+    assert_eq!(arr.as_array().unwrap().len(), 3);
+    assert!(arr[0]["result"].is_object());
+    assert_eq!(arr[1]["error"]["code"], -32000);
+    assert_eq!(arr[2]["error"]["code"], -32000);
+    // Cumulative gas cap (50 < 100 returned by call #1) halts entry #2.
+    let gas_batch = vec![
+        json!({"jsonrpc": "2.0", "id": 1, "method": "invokescript", "params": []}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "invokescript", "params": []}),
+    ];
+    let (gas_body, _) = handlers::process_array_with_budget(
+        gas_batch,
+        &filters,
+        None,
+        None,
+        Duration::from_secs(5),
+        10,
+        50,
+    );
+    let gas_arr = gas_body.expect("gas batch body").into_value();
+    assert!(gas_arr[0]["result"].is_object());
+    assert_eq!(gas_arr[1]["error"]["code"], -32000);
 }

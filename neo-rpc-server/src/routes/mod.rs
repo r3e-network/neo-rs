@@ -296,6 +296,7 @@ fn attach_rest_v1_routes(router: Router, filters: RpcFilters) -> Router {
 
 pub(crate) fn build_discovery_and_mcp_routes(
     handle: Weak<RwLock<RpcServer>>,
+    disabled: Arc<HashSet<String>>,
     auth: Arc<Option<BasicAuth>>,
     node_version: &'static str,
     max_body_bytes: u64,
@@ -308,22 +309,57 @@ pub(crate) fn build_discovery_and_mcp_routes(
         peer_count: Option<usize>,
         state_heights: Option<(Option<u32>, Option<u32>)>,
         handle: Weak<RwLock<RpcServer>>,
+        disabled: Arc<HashSet<String>>,
+        rate_limiter: Option<Arc<GovernorRateLimiter>>,
+        client_ip: Option<std::net::IpAddr>,
     }
     impl LiveMcpReader {
-        fn call_rpc(&self, method: &str, params: &[Value]) -> Result<Value, String> {
+        fn call_rpc(&self, method: &str, params: &[Value]) -> Result<Value, RpcError> {
+            let method_key = method.to_ascii_lowercase();
+            if self.disabled.contains(&method_key) {
+                return Err(RpcError::access_denied());
+            }
+            if let (Some(limiter), Some(ip)) = (self.rate_limiter.as_ref(), self.client_ip)
+                && limiter.check_for_method(ip, method).is_blocked()
+            {
+                return Err(RpcError::too_many_requests());
+            }
             let Some(srv) = self.handle.upgrade() else {
-                return Err("RPC server unavailable".to_string());
+                return Err(RpcError::internal_server_error());
+            };
+            let heavy_limiter = handlers::is_heavy_rpc_method(&method_key)
+                .then(|| srv.read().heavy_rpc_limiter());
+            let _heavy_guard = match heavy_limiter.as_ref() {
+                Some(limiter) => Some(
+                    limiter
+                        .acquire_timeout(super::rpc_transport::HEAVY_RPC_WAIT_TIMEOUT)
+                        .ok_or_else(|| {
+                            RpcError::new(
+                                -32000,
+                                "Server busy: heavy RPC concurrency limit reached",
+                                None,
+                            )
+                        })?,
+                ),
+                None => None,
             };
             let guard = srv
                 .try_read()
-                .ok_or_else(|| "RPC server busy; retry".to_string())?;
+                .ok_or_else(|| RpcError::new(-32000, "RPC server busy; retry", None))?;
             let resp = guard.dispatch_jsonrpc_call(Some(json!(1)), method, params);
             if let Some(err) = resp.get("error") {
-                return Err(err.to_string());
+                let code = err.get("code").and_then(Value::as_i64).unwrap_or(-32603) as i32;
+                let message = err
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("RPC error")
+                    .to_string();
+                let data = err.get("data").and_then(Value::as_str).map(str::to_owned);
+                return Err(RpcError::new(code, message, data));
             }
             resp.get("result")
                 .cloned()
-                .ok_or_else(|| format!("RPC method '{method}' returned empty result"))
+                .ok_or_else(RpcError::internal_server_error)
         }
     }
     impl crate::mcp::McpChainReader for LiveMcpReader {
@@ -343,8 +379,12 @@ pub(crate) fn build_discovery_and_mcp_routes(
             self.state_heights
         }
         fn get_account_portfolio(&self, address_or_hash: &str) -> Result<Value, String> {
-            if let Ok(tracked) = self.call_rpc("getnep17balances", &[json!(address_or_hash)]) {
-                return Ok(tracked);
+            match self.call_rpc("getnep17balances", &[json!(address_or_hash)]) {
+                Ok(tracked) => return Ok(tracked),
+                // Only fall back when TokensTracker is unavailable (-32601 MethodNotFound);
+                // never bypass disabled_methods, rate limiting, or server-busy rejections.
+                Err(err) if err.code() == RpcError::method_not_found().code() => {}
+                Err(err) => return Err(format!("{}: {}", err.code(), err.error_message())),
             }
             // Fallback when TokensTracker is disabled: read native NEO + GAS directly.
             let Some(srv) = self.handle.upgrade() else {
@@ -383,9 +423,11 @@ pub(crate) fn build_discovery_and_mcp_routes(
         }
         fn get_contract_manifest(&self, contract: &str) -> Result<Value, String> {
             self.call_rpc("getcontractstate", &[json!(contract)])
+                .map_err(|err| format!("{}: {}", err.code(), err.error_message()))
         }
         fn get_application_log(&self, tx_hash: &str) -> Result<Value, String> {
             self.call_rpc("getapplicationlog", &[json!(tx_hash)])
+                .map_err(|err| format!("{}: {}", err.code(), err.error_message()))
         }
         fn simulate_transaction(
             &self,
@@ -397,6 +439,7 @@ pub(crate) fn build_discovery_and_mcp_routes(
                 params.push(json!(limit));
             }
             self.call_rpc("experimental_agentsimulatetransaction", &params)
+                .map_err(|err| format!("{}: {}", err.code(), err.error_message()))
         }
     }
 
@@ -431,6 +474,7 @@ pub(crate) fn build_discovery_and_mcp_routes(
             routing::post(move |req: Request| {
                 let auth = Arc::clone(&auth);
                 let handle = handle.clone();
+                let disabled = Arc::clone(&disabled);
                 let rate_limiter = rate_limiter.clone();
                 async move {
                     let remote = req.extensions().get::<SocketAddr>().copied();
@@ -486,50 +530,80 @@ pub(crate) fn build_discovery_and_mcp_routes(
                     let parsed = serde_json::from_slice::<crate::mcp::McpRequest>(&body);
                     let response_json = match parsed {
                         Ok(req) => {
-                            let (block_count, mempool_counts, peer_count, state_heights) = handle
-                                .upgrade()
-                                .and_then(|srv| {
-                                    srv.try_read().map(|g| {
-                                        let system = g.system();
-                                        let block_count =
-                                            system.current_block_index().saturating_add(1);
-                                        let mempool_counts = system
-                                            .context()
-                                            .memory_pool_handle()
-                                            .try_lock()
-                                            .map(|pool| {
-                                                (pool.verified_count(), pool.unverified_count())
-                                            });
-                                        let peer_count = system
-                                            .context()
-                                            .local_node_service()
-                                            .ok()
-                                            .flatten()
-                                            .map(|node| node.connected_peers_count());
-                                        let state_heights = system
-                                            .state_store_typed()
-                                            .ok()
-                                            .flatten()
-                                            .map(|s| {
+                            let client_key = crate::client_identity::current_client_key();
+                            let blocking_handle = handle.clone();
+                            let blocking_disabled = Arc::clone(&disabled);
+                            let blocking_limiter = rate_limiter.clone();
+                            let client_ip = remote.as_ref().map(SocketAddr::ip);
+                            tokio::task::spawn_blocking(move || {
+                                let _client_key_guard =
+                                    crate::client_identity::enter_blocking_client_key(client_key);
+                                let (block_count, mempool_counts, peer_count, state_heights) =
+                                    blocking_handle
+                                        .upgrade()
+                                        .and_then(|srv| {
+                                            srv.try_read().map(|g| {
+                                                let system = g.system();
+                                                let block_count =
+                                                    system.current_block_index().saturating_add(1);
+                                                let mempool_counts = system
+                                                    .context()
+                                                    .memory_pool_handle()
+                                                    .try_lock()
+                                                    .map(|pool| {
+                                                        (
+                                                            pool.verified_count(),
+                                                            pool.unverified_count(),
+                                                        )
+                                                    });
+                                                let peer_count = system
+                                                    .context()
+                                                    .local_node_service()
+                                                    .ok()
+                                                    .flatten()
+                                                    .map(|node| node.connected_peers_count());
+                                                let state_heights = system
+                                                    .state_store_typed()
+                                                    .ok()
+                                                    .flatten()
+                                                    .map(|s| {
+                                                        (
+                                                            s.local_root_index_opt(),
+                                                            s.validated_root_index_opt(),
+                                                        )
+                                                    });
                                                 (
-                                                    s.local_root_index_opt(),
-                                                    s.validated_root_index_opt(),
+                                                    block_count,
+                                                    mempool_counts,
+                                                    peer_count,
+                                                    state_heights,
                                                 )
-                                            });
-                                        (block_count, mempool_counts, peer_count, state_heights)
-                                    })
-                                })
-                                .unwrap_or((0, None, None, None));
-                            let reader = LiveMcpReader {
-                                block_count,
-                                node_version,
-                                mempool_counts,
-                                peer_count,
-                                state_heights,
-                                handle: handle.clone(),
-                            };
-                            let mcp_resp = crate::mcp::handle_mcp_request(&req, &reader);
-                            serde_json::to_vec(&mcp_resp).unwrap_or_else(|_| b"{}".to_vec())
+                                            })
+                                        })
+                                        .unwrap_or((0, None, None, None));
+                                let reader = LiveMcpReader {
+                                    block_count,
+                                    node_version,
+                                    mempool_counts,
+                                    peer_count,
+                                    state_heights,
+                                    handle: blocking_handle,
+                                    disabled: blocking_disabled,
+                                    rate_limiter: blocking_limiter,
+                                    client_ip,
+                                };
+                                let mcp_resp = crate::mcp::handle_mcp_request(&req, &reader);
+                                serde_json::to_vec(&mcp_resp).unwrap_or_else(|_| b"{}".to_vec())
+                            })
+                            .await
+                            .unwrap_or_else(|err| {
+                                tracing::error!(target: "neo::rpc", error = %err, "MCP worker task failed");
+                                serde_json::to_vec(&error_response(
+                                    None,
+                                    RpcError::internal_server_error(),
+                                ))
+                                .unwrap_or_else(|_| b"{}".to_vec())
+                            })
                         }
                         Err(err) => {
                             let err_body = json!({

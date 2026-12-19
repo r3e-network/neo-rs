@@ -360,3 +360,83 @@ async fn forged_witness_rejection_does_not_poison_valid_witness_for_same_unsigne
         Some(&(1, ChangeViewReason::Timeout))
     );
 }
+
+/// F05: receiving more than `f` validly signed PrepareResponses voting for a
+/// different preparation_hash proves primary equivocation and must immediately
+/// trigger a ChangeView without finalizing or signing a Commit.
+#[tokio::test]
+async fn prepare_request_with_more_than_f_conflicting_responses_requests_change_view() {
+    use crate::messages::{PrepareRequestMessage, PrepareResponseMessage};
+
+    let network = 0x4E454F;
+    let (tx, mut rx) = mpsc::channel(64);
+    let (validators, keys) = create_validators_with_keys(4);
+    // Node 3 is a backup in view 0 (primary is 0, f = 1).
+    let mut service = ConsensusService::new(network, validators, Some(3), keys[3].to_vec(), tx);
+    service
+        .start(0, 1_000, UInt256::zero(), 0)
+        .expect("consensus service should start");
+
+    let conflicting_hash = UInt256::from([0xAB; 32]);
+    // Buffer f + 1 = 2 valid PrepareResponses from validators 1 and 2.
+    for validator_index in [1u8, 2u8] {
+        let resp = PrepareResponseMessage::new(0, 0, validator_index, conflicting_hash);
+        let mut payload = ConsensusPayload::new(
+            network,
+            0,
+            validator_index,
+            0,
+            ConsensusMessageType::PrepareResponse,
+            resp.serialize(),
+        );
+        sign_payload(&service, &mut payload, &keys[validator_index as usize]);
+        service
+            .process_message(payload)
+            .expect("early prepare response should buffer");
+    }
+
+    // Now deliver a validly signed PrepareRequest from primary 0 (different hash).
+    let req = PrepareRequestMessage::new(0, 0, 0, 0, UInt256::zero(), 2_000, 42, vec![]);
+    let mut req_payload = ConsensusPayload::new(
+        network,
+        0,
+        0,
+        0,
+        ConsensusMessageType::PrepareRequest,
+        req.serialize(),
+    );
+    sign_payload(&service, &mut req_payload, &keys[0]);
+    service
+        .process_message(req_payload)
+        .expect("equivocated prepare request should trigger change view");
+
+    assert!(!service.context().has_sent_commit());
+    assert_eq!(service.context().proposed_block_hash, None);
+
+    let mut saw_change_view = false;
+    let mut saw_commit = false;
+    while let Ok(event) = rx.try_recv() {
+        if let ConsensusEvent::BroadcastMessage(payload) = event {
+            match payload.message_type {
+                ConsensusMessageType::ChangeView => {
+                    let cv = ChangeViewMessage::deserialize(
+                        &payload.data,
+                        payload.block_index,
+                        payload.view_number,
+                        payload.validator_index,
+                    )
+                    .expect("valid ChangeView payload");
+                    assert_eq!(cv.reason, ChangeViewReason::BlockRejectedByPolicy);
+                    saw_change_view = true;
+                }
+                ConsensusMessageType::Commit => saw_commit = true,
+                _ => {}
+            }
+        }
+    }
+    assert!(
+        saw_change_view,
+        "purged > f must immediately broadcast ChangeView"
+    );
+    assert!(!saw_commit, "must not broadcast Commit after equivocation");
+}

@@ -40,7 +40,8 @@ use super::rpc_server_privacy::EncryptedTransactionSubmitter;
 use super::rpc_server_settings::RpcServerConfig;
 use super::session::Session;
 use crate::rpc_transport::{
-    DEFAULT_MAX_WS_CONNECTIONS, DEFAULT_MAX_WS_CONNECTIONS_PER_IP, PlainConnection, RpcConnection,
+    DEFAULT_MAX_CONCURRENT_HEAVY_RPCS, DEFAULT_MAX_WS_CONNECTIONS,
+    DEFAULT_MAX_WS_CONNECTIONS_PER_IP, HeavyCallLimiter, PlainConnection, RpcConnection,
     TlsConnection, WsConnectionLimiter, bind_listener, log_join_error, spawn_accept_loop,
 };
 use axum::Router;
@@ -196,6 +197,8 @@ pub struct RpcServer {
     ws_subscription_mgr: Option<Arc<super::ws::SubscriptionManager>>,
     /// AI-Agent session-key policy vault (deny-all until sessions are registered).
     policy_vault: Arc<neo_wallets::signing::PolicyVault>,
+    /// Shared heavy-RPC concurrency limiter protecting CPU/MDBX across HTTP and `/mcp`.
+    heavy_rpc_limiter: Arc<HeavyCallLimiter>,
 }
 
 impl std::fmt::Debug for RpcServer {
@@ -231,7 +234,12 @@ impl RpcServer {
             ws_bridge: None,
             ws_subscription_mgr: None,
             policy_vault: Arc::new(neo_wallets::signing::PolicyVault::new()),
+            heavy_rpc_limiter: Arc::new(HeavyCallLimiter::new(DEFAULT_MAX_CONCURRENT_HEAVY_RPCS)),
         }
+    }
+
+    pub(crate) fn heavy_rpc_limiter(&self) -> Arc<HeavyCallLimiter> {
+        Arc::clone(&self.heavy_rpc_limiter)
     }
 
     /// Returns the active server configuration.
@@ -378,7 +386,7 @@ impl RpcServer {
         let rate_limiter = build_rate_limiter(&self.settings);
         let rpc_routes = build_rpc_routes(
             handle.clone(),
-            disabled_methods,
+            Arc::clone(&disabled_methods),
             Arc::clone(&auth),
             self.settings.clone(),
             rate_limiter.clone(),
@@ -386,6 +394,7 @@ impl RpcServer {
         .layer(CompressionLayer::new());
         let discovery_and_mcp = build_discovery_and_mcp_routes(
             handle,
+            disabled_methods,
             Arc::clone(&auth),
             env!("CARGO_PKG_VERSION"),
             self.settings.max_request_body_size as u64,

@@ -49,14 +49,19 @@ pub struct ConnectedPeer {
     pub established_at: Instant,
 }
 
+/// Maximum number of unconnected peers kept from any single `/16` (IPv4) or `/48` (IPv6) subnet.
+const MAX_UNCONNECTED_PER_SUBNET: usize = 16;
+
 /// Internal state mirroring the C# `Peer` fields.
 pub struct PeerState {
     config: ChannelsConfig,
     listener_tcp_port: u16,
     connected_peers: HashMap<PeerId, ConnectedPeer>,
+    connected_endpoint_index: HashSet<SocketAddr>,
     connected_addresses: HashMap<IpAddr, usize>,
     inbound_peers_count: usize,
     unconnected_peers: HashSet<SocketAddr>,
+    unconnected_subnet_counts: HashMap<IpAddr, usize>,
     connecting_peers: HashSet<SocketAddr>,
     trusted_ip_addresses: HashSet<IpAddr>,
     local_addresses: HashSet<IpAddr>,
@@ -88,9 +93,11 @@ impl PeerState {
             config: ChannelsConfig::default(),
             listener_tcp_port: initial_port,
             connected_peers: HashMap::new(),
+            connected_endpoint_index: HashSet::new(),
             connected_addresses: HashMap::new(),
             inbound_peers_count: 0,
             unconnected_peers: HashSet::new(),
+            unconnected_subnet_counts: HashMap::new(),
             connecting_peers: HashSet::new(),
             trusted_ip_addresses: HashSet::new(),
             local_addresses: HashSet::new(),
@@ -131,11 +138,13 @@ impl PeerState {
     where
         I: IntoIterator<Item = SocketAddr>,
     {
-        if self.unconnected_peers.len() >= self.unconnected_max() {
+        let cap = self.unconnected_max();
+        if cap == 0 {
             return;
         }
-
         self.ensure_local_addresses();
+        let mut rng = thread_rng();
+
         for endpoint in endpoints {
             let endpoint = normalize_endpoint(endpoint);
 
@@ -151,15 +160,50 @@ impl PeerState {
 
             if (endpoint.port() == self.listener_tcp_port
                 && self.local_addresses.contains(&endpoint.ip()))
-                || self
-                    .connected_peers
-                    .values()
-                    .any(|p| p.endpoint == endpoint || p.remote_endpoint == endpoint)
+                || self.connected_endpoint_index.contains(&endpoint)
+                || self.unconnected_peers.contains(&endpoint)
             {
                 continue;
             }
 
-            self.unconnected_peers.insert(endpoint);
+            let is_loopback = normalize_ip_for_subnet(endpoint.ip()).is_loopback();
+            let bucket = subnet_bucket(endpoint.ip());
+            if !is_loopback
+                && self
+                    .unconnected_subnet_counts
+                    .get(&bucket)
+                    .copied()
+                    .unwrap_or(0)
+                    >= MAX_UNCONNECTED_PER_SUBNET
+            {
+                continue;
+            }
+
+            if self.unconnected_peers.len() >= cap {
+                let Some(evicted) = self.unconnected_peers.iter().copied().choose(&mut rng) else {
+                    break;
+                };
+                self.remove_unconnected_entry(&evicted);
+            }
+
+            if self.unconnected_peers.insert(endpoint) && !is_loopback {
+                *self.unconnected_subnet_counts.entry(bucket).or_insert(0) += 1;
+            }
+        }
+    }
+
+    fn remove_unconnected_entry(&mut self, endpoint: &SocketAddr) {
+        if self.unconnected_peers.remove(endpoint)
+            && !normalize_ip_for_subnet(endpoint.ip()).is_loopback()
+        {
+            let bucket = subnet_bucket(endpoint.ip());
+            if let Some(count) = self.unconnected_subnet_counts.get_mut(&bucket) {
+                if *count > 1 {
+                    *count -= 1;
+                } else {
+                    self.unconnected_subnet_counts.remove(&bucket);
+                }
+            }
         }
     }
 
@@ -214,11 +258,7 @@ impl PeerState {
             return false;
         }
 
-        if self
-            .connected_peers
-            .values()
-            .any(|p| p.remote_endpoint == endpoint || p.endpoint == endpoint)
-        {
+        if self.connected_endpoint_index.contains(&endpoint) {
             return false;
         }
 
@@ -352,6 +392,8 @@ impl PeerState {
         } else {
             remote_endpoint
         };
+        self.connected_endpoint_index.insert(advertised_endpoint);
+        self.connected_endpoint_index.insert(remote_endpoint);
         self.connected_peers.insert(
             peer_id,
             ConnectedPeer {
@@ -373,6 +415,8 @@ impl PeerState {
     /// endpoints if it was tracked.
     pub fn unregister_connection(&mut self, peer_id: PeerId) -> Option<(SocketAddr, SocketAddr)> {
         if let Some(peer) = self.connected_peers.remove(&peer_id) {
+            self.connected_endpoint_index.remove(&peer.endpoint);
+            self.connected_endpoint_index.remove(&peer.remote_endpoint);
             if peer.is_inbound {
                 self.inbound_peers_count = self.inbound_peers_count.saturating_sub(1);
             }
@@ -444,7 +488,7 @@ impl PeerState {
             .choose_multiple(&mut rng, limit.min(self.unconnected_peers.len()));
 
         for endpoint in &selection {
-            self.unconnected_peers.remove(endpoint);
+            self.remove_unconnected_entry(endpoint);
         }
 
         selection
@@ -860,5 +904,52 @@ mod upnp_tests {
             "reserved outbound slot 2 must succeed"
         );
         assert_eq!(peer_state.connected_count(), 4);
+    }
+
+    #[test]
+    fn add_unconnected_peers_caps_single_batch_and_enforces_subnet_quota() {
+        let mut peer_state = PeerState::new(10333);
+        let cap = peer_state.unconnected_max();
+
+        // Single batch exceeding cap must stay strictly bounded at `cap`.
+        let mut batch = Vec::with_capacity(cap + 250);
+        for i in 0..(cap + 250) {
+            let a = ((i / 250) % 200) + 1;
+            let b = (i % 250) + 1;
+            // Use public routable space (e.g. 1.x.y.1..250 -> avoid reserved prefixes).
+            let octet0 = 20 + (a as u8 % 100);
+            let octet1 = b as u8;
+            let octet2 = (i % 200) as u8;
+            let addr = SocketAddr::new(
+                IpAddr::V4(std::net::Ipv4Addr::new(octet0, octet1, octet2, 1)),
+                10333,
+            );
+            batch.push(addr);
+        }
+        peer_state.add_unconnected_peers(batch);
+        assert_eq!(peer_state.unconnected_count(), cap);
+
+        // One /16 subnet must not insert more than MAX_UNCONNECTED_PER_SUBNET entries.
+        let mut fresh = PeerState::new(10333);
+        let same_subnet: Vec<SocketAddr> = (1..=50u8)
+            .map(|c| SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::new(198, 60, c, 1)), 10333))
+            .collect();
+        fresh.add_unconnected_peers(same_subnet);
+        assert_eq!(fresh.unconnected_count(), MAX_UNCONNECTED_PER_SUBNET);
+
+        // Adding a new peer from a fresh subnet when full evicts one existing peer.
+        let replacement: SocketAddr = "45.67.89.10:10333".parse().unwrap();
+        peer_state.add_unconnected_peers([replacement]);
+        assert_eq!(peer_state.unconnected_count(), cap);
+        assert!(peer_state.unconnected_peers.contains(&replacement));
+
+        // Taking targets keeps subnet counters consistent so new peers from same subnet fit again.
+        let taken = fresh.take_connect_targets(4);
+        assert_eq!(taken.len(), 4);
+        let refill: Vec<SocketAddr> = (100..=110u8)
+            .map(|c| SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::new(198, 60, c, 1)), 10333))
+            .collect();
+        fresh.add_unconnected_peers(refill);
+        assert_eq!(fresh.unconnected_count(), MAX_UNCONNECTED_PER_SUBNET);
     }
 }

@@ -168,16 +168,24 @@ impl ConsensusService {
                     purged_count = purged,
                     "Purged PrepareResponses with mismatched preparation_hash - possible primary equivocation"
                 );
-                // If more than f responses were purged, consider requesting view change
-                // as this suggests the primary may be equivocating (sending different
-                // proposals to different validators).
+                // With N = 3f + 1 validators, more than f validly signed
+                // PrepareResponses voting for a different preparation_hash
+                // proves primary equivocation (at least one honest validator
+                // received a conflicting PrepareRequest in this round/view).
                 if purged > self.context.f() {
                     warn!(
                         block_index = self.context.block_index,
                         purged_count = purged,
                         f = self.context.f(),
-                        "Suspicious: purged count exceeds f - primary may be equivocating"
+                        "Primary equivocation proven (purged > f); requesting view change"
                     );
+                    if !self.context.has_sent_commit() {
+                        self.request_change_view(
+                            ChangeViewReason::BlockRejectedByPolicy,
+                            self.now_ms(),
+                        )?;
+                        return Ok(());
+                    }
                 }
             }
         }
