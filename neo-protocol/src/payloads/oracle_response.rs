@@ -82,19 +82,19 @@ fn build_oracle_finish_script() -> Vec<u8> {
             return Vec::new();
         }
     };
-    let mut builder = neo_vm::ScriptBuilder::new();
-    builder.emit_opcode(neo_vm::OpCode::NEWARRAY0);
-    builder.emit_push_int(neo_primitives::CallFlags::ALL.bits() as i64);
-    builder.emit_push(b"finish");
-    builder.emit_push(&oracle_hash.to_array());
-    if let Err(err) = builder.emit_syscall(CONTRACT_CALL_INTEROP) {
-        tracing::error!(
-            ?err,
-            "Failed to build the OracleContract finish syscall script"
-        );
-        return Vec::new();
-    }
-    builder.to_array()
+    let digest = neo_cryptography::Crypto::sha256(CONTRACT_CALL_INTEROP.as_bytes());
+    let mut script = Vec::with_capacity(37);
+    script.push(0xc2); // NEWARRAY0
+    script.push(0x10 + neo_primitives::CallFlags::ALL.bits()); // PUSH15
+    script.push(0x0c); // PUSHDATA1
+    script.push(b"finish".len() as u8);
+    script.extend_from_slice(b"finish");
+    script.push(0x0c); // PUSHDATA1
+    script.push(20);
+    script.extend_from_slice(&oracle_hash.to_array());
+    script.push(0x41); // SYSCALL
+    script.extend_from_slice(&digest[..4]);
+    script
 }
 impl Serializable for OracleResponse {
     fn size(&self) -> usize {

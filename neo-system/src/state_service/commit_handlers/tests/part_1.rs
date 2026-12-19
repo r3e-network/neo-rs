@@ -5,7 +5,7 @@ use super::super::*;
 use super::*;
 use crate::state_service::services::StateStoreService;
 use neo_cryptography::mpt_trie::{ProofCache, ProofCacheNamespace};
-use neo_protocol::execution::ApplicationExecuted;
+use neo_execution::ledger::ApplicationExecuted;
 use neo_protocol::payloads::{Block, Header};
 use neo_storage::persistence::providers::memory_store::MemoryStore;
 use neo_storage::persistence::store::Store;

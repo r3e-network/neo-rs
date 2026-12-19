@@ -270,7 +270,7 @@ mod tests {
                 _system: &dyn Any,
                 _block: &neo_protocol::payloads::Block,
                 _snapshot: &neo_storage::persistence::PersistenceDataCache,
-                _executed: &[neo_protocol::execution::ApplicationExecuted],
+                _executed: &[neo_execution::ledger::ApplicationExecuted],
             ) {
                 self.committing.fetch_add(1, Ordering::Relaxed);
             }

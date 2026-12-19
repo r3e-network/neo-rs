@@ -29,7 +29,7 @@ impl StateServiceCommitHandlers {
         context: Option<&dyn StateCommitContext>,
         block: &neo_protocol::payloads::Block,
         snapshot: &PersistenceDataCache,
-        _application_executed_list: &[neo_protocol::execution::ApplicationExecuted],
+        _application_executed_list: &[neo_execution::ledger::ApplicationExecuted],
     ) {
         if !self.state_root_enabled {
             return;
@@ -109,7 +109,7 @@ impl StateServiceCommitHandlers {
         context: Option<&dyn StateCommitContext>,
         block: &neo_protocol::payloads::Block,
         snapshot: &PersistenceDataCache,
-        _application_executed_list: &[neo_protocol::execution::ApplicationExecuted],
+        _application_executed_list: &[neo_execution::ledger::ApplicationExecuted],
     ) -> Result<(), StateServiceError> {
         if !self.state_root_enabled {
             return Ok(());

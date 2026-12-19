@@ -6,7 +6,7 @@ use neo_execution::application_engine::{ApplicationEngine, NativeContract, TEST_
 use neo_execution::native::composition::default_native_services;
 use neo_primitives::{CallFlags, TriggerType, UInt160, WitnessScope};
 use neo_protocol::ProtocolSettings;
-use neo_protocol::execution::ApplicationExecuted;
+use neo_execution::ledger::ApplicationExecuted;
 use neo_protocol::payloads::{Block as PayloadBlock, Header, Signer};
 use neo_protocol::witness::Witness;
 use neo_storage::persistence::SeekDirection;

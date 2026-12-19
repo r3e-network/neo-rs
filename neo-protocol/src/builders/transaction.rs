@@ -3,9 +3,11 @@
 
 //! Convenience builder for constructing protocol [`Transaction`] payloads.
 
-use super::{ScriptBuilder, SignerBuilder, TransactionAttributesBuilder, WitnessBuilder};
+use super::{SignerBuilder, TransactionAttributesBuilder, WitnessBuilder};
 use crate::payloads::{Signer, Transaction, Witness};
-use neo_vm::OpCode;
+
+/// NeoVM `RET` opcode byte used to seed an empty transaction script.
+const OPCODE_RET: u8 = 0x40;
 
 /// Convenience builder for constructing transactions in tests.
 #[derive(Debug, Default)]
@@ -18,7 +20,7 @@ impl TransactionBuilder {
     /// Creates a builder seeded with an empty transaction.
     pub fn new() -> Self {
         let mut tx = Transaction::new();
-        tx.set_script(vec![OpCode::RET.byte()]);
+        tx.set_script(vec![OPCODE_RET]);
         Self { inner: tx }
     }
 
@@ -31,17 +33,6 @@ impl TransactionBuilder {
     /// Sets the script for the transaction being built.
     pub fn script(mut self, script: Vec<u8>) -> Self {
         self.inner.set_script(script);
-        self
-    }
-
-    /// Builds the script using a script builder (C# AttachSystem parity).
-    pub fn attach_system<F>(mut self, config: F) -> Self
-    where
-        F: FnOnce(&mut ScriptBuilder),
-    {
-        let mut builder = ScriptBuilder::new();
-        config(&mut builder);
-        self.inner.set_script(builder.to_array());
         self
     }
 

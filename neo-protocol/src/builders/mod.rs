@@ -3,19 +3,16 @@
 
 //! Builder helpers for the protocol layer.
 //!
-//! Exposes the VM [`ScriptBuilder`] used by contract redeem-script construction
-//! and witness script helpers, together with fluent builders that produce the
-//! canonical protocol payload types (`Transaction`, `Signer`, `Witness`,
-//! witness conditions/rules, and transaction attributes).
+//! Fluent builders that produce the canonical protocol payload types
+//! (`Transaction`, `Signer`, `Witness`, witness conditions/rules, and
+//! transaction attributes).
 
-pub mod script_builder;
 mod signer;
 mod transaction;
 mod transaction_attributes;
 mod witness;
 mod witness_condition;
 
-pub use script_builder::ScriptBuilder;
 pub use signer::SignerBuilder;
 pub use transaction::TransactionBuilder;
 pub use transaction_attributes::TransactionAttributesBuilder;

@@ -149,7 +149,7 @@ impl crate::events::handlers::CommittingHandler for OracleService {
         system: &dyn std::any::Any,
         _block: &neo_protocol::payloads::Block,
         snapshot: &neo_storage::persistence::PersistenceDataCache,
-        _application_executed_list: &[neo_protocol::execution::ApplicationExecuted],
+        _application_executed_list: &[neo_execution::ledger::ApplicationExecuted],
     ) {
         let Some(system) = system.downcast_ref::<NeoSystem>() else {
             return;

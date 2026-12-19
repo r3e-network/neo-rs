@@ -6,7 +6,7 @@ use neo_execution::application_engine::{ApplicationEngine, NativeContract, TEST_
 use neo_execution::{GasToken, NeoToken};
 use neo_primitives::{CallFlags, TriggerType, UInt160, Verifiable, WitnessScope};
 use neo_protocol::ProtocolSettings;
-use neo_protocol::execution::ApplicationExecuted;
+use neo_execution::ledger::ApplicationExecuted;
 use neo_protocol::payloads::{Block as PayloadBlock, Header, Signer, Transaction};
 use neo_protocol::witness::Witness;
 use neo_storage::StorageItem;

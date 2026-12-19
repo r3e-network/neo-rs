@@ -39,7 +39,7 @@ use neo_execution::ledger::persistence::{
 };
 use neo_primitives::time_provider::unix_millis;
 use neo_primitives::{CallFlags, TriggerType, UInt160, UInt256, Verifiable};
-use neo_protocol::execution::ApplicationExecuted;
+use neo_execution::ledger::ApplicationExecuted;
 use neo_protocol::payloads::Block;
 use neo_storage::persistence::data_cache::DataCacheConfig;
 use neo_storage::persistence::{

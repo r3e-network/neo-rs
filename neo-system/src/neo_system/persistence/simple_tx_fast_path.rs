@@ -19,7 +19,7 @@ use neo_execution::{
     TemporaryStorage,
 };
 use neo_primitives::{CallFlags, TriggerType, UInt160, UInt256, Verifiable};
-use neo_protocol::execution::ApplicationExecuted;
+use neo_execution::ledger::ApplicationExecuted;
 use neo_protocol::payloads::Block;
 use neo_protocol::{Hardfork, ProtocolSettings};
 use neo_storage::persistence::PersistenceDataCache;

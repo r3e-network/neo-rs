@@ -71,7 +71,7 @@ impl CommittingHandler for FailOnceCommittingHandler {
         _system: &dyn Any,
         _block: &neo_protocol::payloads::Block,
         _snapshot: &neo_storage::persistence::PersistenceDataCache,
-        _application_executed_list: &[neo_protocol::execution::ApplicationExecuted],
+        _application_executed_list: &[neo_execution::ledger::ApplicationExecuted],
     ) {
     }
 
@@ -80,7 +80,7 @@ impl CommittingHandler for FailOnceCommittingHandler {
         _system: &dyn Any,
         _block: &neo_protocol::payloads::Block,
         _snapshot: &neo_storage::persistence::PersistenceDataCache,
-        _application_executed_list: &[neo_protocol::execution::ApplicationExecuted],
+        _application_executed_list: &[neo_execution::ledger::ApplicationExecuted],
     ) -> CoreResult<()> {
         if !self.failed.swap(true, Ordering::SeqCst) {
             return Err(CoreError::system("injected blockchain committing failure").into());

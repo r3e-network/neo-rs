@@ -2,7 +2,7 @@
 
 use crate::state_service::{PostPersistCommit, ValidatedRootPersisted};
 use neo_execution::ledger::{PersistCompleted, PersistFailed, RelayOutcome};
-use neo_protocol::execution::ApplicationExecuted;
+use neo_execution::ledger::ApplicationExecuted;
 use tokio::sync::broadcast;
 
 const PERSIST_EVENT_CAPACITY: usize = 4_096;

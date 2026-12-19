@@ -15,7 +15,7 @@ use crate::startup::tasks::BackgroundTasks;
 use anyhow::{Context, Result, bail};
 use neo_consensus::mempool::MemoryPool;
 use neo_primitives::{UInt160, UInt256};
-use neo_protocol::execution::ApplicationExecuted;
+use neo_execution::ledger::ApplicationExecuted;
 use neo_protocol::payloads::Block;
 use neo_rpc_server::webhook::{
     WEBHOOK_SIGNATURE_HEADER, WEBHOOK_TIMESTAMP_HEADER, WebhookConfig, WebhookDelivery,

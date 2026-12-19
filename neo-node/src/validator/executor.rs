@@ -5,7 +5,7 @@ use anyhow::{Context, Result, bail};
 use neo_execution::ledger_contract::{HashOrIndex, LedgerContract};
 use neo_primitives::{TriggerType, UInt256};
 use neo_protocol::ProtocolSettings;
-use neo_protocol::execution::ApplicationExecuted;
+use neo_execution::ledger::ApplicationExecuted;
 use neo_protocol::payloads::Block;
 use neo_storage::persistence::store_provider::StoreProvider;
 use neo_system::state_service::{

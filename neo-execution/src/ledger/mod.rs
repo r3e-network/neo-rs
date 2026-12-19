@@ -82,5 +82,5 @@ pub use neo_protocol::block::Block;
 // Re-export genesis block creation from neo-native-contracts
 pub use crate::create_genesis_block;
 
-// Re-export ApplicationExecuted from neo-protocol
-pub use neo_protocol::execution::ApplicationExecuted;
+pub mod application_executed;
+pub use application_executed::ApplicationExecuted;

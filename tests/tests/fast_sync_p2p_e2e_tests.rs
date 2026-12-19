@@ -9,7 +9,7 @@
 use neo_primitives::codec::{BinaryWriter, MemoryReader, Serializable};
 use neo_primitives::{InventoryType, UInt160, UInt256, WitnessScope};
 use neo_protocol::ProtocolSettings;
-use neo_protocol::execution::ApplicationExecuted;
+use neo_execution::ledger::ApplicationExecuted;
 use neo_protocol::payloads::Block as ExecBlock;
 use neo_protocol::payloads::Signer;
 use neo_protocol::payloads::block::Block as PayloadBlock;

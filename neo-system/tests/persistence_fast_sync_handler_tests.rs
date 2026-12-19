@@ -4,7 +4,7 @@
 use neo_execution::error::CoreError;
 use neo_execution::ledger_contract::{HashOrIndex, LedgerContract};
 use neo_primitives::{UInt160, UInt256, WitnessScope};
-use neo_protocol::execution::ApplicationExecuted;
+use neo_execution::ledger::ApplicationExecuted;
 use neo_protocol::payloads::Block as LedgerBlock;
 use neo_protocol::payloads::signer::Signer;
 use neo_protocol::protocol_settings::ProtocolSettings;

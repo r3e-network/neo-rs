@@ -92,7 +92,7 @@ impl CommittingHandler for StateServiceCommitHandlers {
         system: &dyn std::any::Any,
         block: &neo_protocol::payloads::Block,
         snapshot: &PersistenceDataCache,
-        application_executed_list: &[neo_protocol::execution::ApplicationExecuted],
+        application_executed_list: &[neo_execution::ledger::ApplicationExecuted],
     ) {
         let context = resolve_commit_context(system);
         StateServiceCommitHandlers::blockchain_committing_handler(
@@ -109,7 +109,7 @@ impl CommittingHandler for StateServiceCommitHandlers {
         system: &dyn std::any::Any,
         block: &neo_protocol::payloads::Block,
         snapshot: &PersistenceDataCache,
-        application_executed_list: &[neo_protocol::execution::ApplicationExecuted],
+        application_executed_list: &[neo_execution::ledger::ApplicationExecuted],
     ) -> CoreResult<()> {
         let context = resolve_commit_context(system);
         StateServiceCommitHandlers::try_blockchain_committing_handler(

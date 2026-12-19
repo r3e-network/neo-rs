@@ -3,14 +3,12 @@
 
 //! Data representation of an application execution result.
 //!
-//! This mirrors the C# `Neo.SmartContract.ApplicationExecuted` notification but
-//! is deliberately engine-agnostic: it lives in the protocol layer, which has no
-//! access to `ApplicationEngine` (that would invert the `neo-smart-contract` →
-//! `neo-protocol` dependency). Higher layers construct this value from a
-//! finished engine run.
+//! Mirrors C# `Neo.SmartContract.ApplicationExecuted` and lives in
+//! `neo-execution::ledger` so `neo-protocol` stays free of any `neo-vm`
+//! dependency.
 
-use crate::payloads::Transaction;
 use neo_primitives::{LogEventArgs, TriggerType};
+use neo_protocol::payloads::Transaction;
 use neo_vm::{NotifyEventArgs, StackItem, VmState};
 use std::sync::Arc;
 
@@ -38,10 +36,6 @@ pub struct ApplicationExecuted {
 
 impl ApplicationExecuted {
     /// Creates an execution result from its constituent parts.
-    ///
-    /// The application engine adapter (a higher layer) populates these fields
-    /// after driving a script to completion; the protocol layer only carries the
-    /// resulting data.
     pub fn new(
         transaction: Option<Arc<Transaction>>,
         trigger: TriggerType,

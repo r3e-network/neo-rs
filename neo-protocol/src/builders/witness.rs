@@ -10,7 +10,6 @@
 //!   cannot be consumed before the caller observes the error.
 //! - `build()` consumes the builder.
 
-use super::ScriptBuilder;
 use crate::payloads::Witness;
 use neo_primitives::codec::{IoError, IoResult};
 
@@ -60,24 +59,6 @@ impl WitnessBuilder {
         Ok(self)
     }
 
-    /// Builds an invocation script with a [`ScriptBuilder`] callback and adds it (mutable reference).
-    pub fn add_invocation_with_builder<F>(&mut self, config: F) -> IoResult<&mut Self>
-    where
-        F: FnOnce(&mut ScriptBuilder),
-    {
-        let script = build_script(config);
-        self.add_invocation(script)
-    }
-
-    /// Builds a verification script with a [`ScriptBuilder`] callback and adds it (mutable reference).
-    pub fn add_verification_with_builder<F>(&mut self, config: F) -> IoResult<&mut Self>
-    where
-        F: FnOnce(&mut ScriptBuilder),
-    {
-        let script = build_script(config);
-        self.add_verification(script)
-    }
-
     /// Builds the witness, returning an empty witness when no scripts were set.
     pub fn build(self) -> Witness {
         if self.invocation.is_empty() && self.verification.is_empty() {
@@ -86,12 +67,6 @@ impl WitnessBuilder {
             Witness::new_with_scripts(self.invocation, self.verification)
         }
     }
-}
-
-fn build_script(config: impl FnOnce(&mut ScriptBuilder)) -> Vec<u8> {
-    let mut builder = ScriptBuilder::new();
-    config(&mut builder);
-    builder.to_array()
 }
 
 fn set_script_once(

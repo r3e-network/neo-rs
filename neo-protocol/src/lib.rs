@@ -2,9 +2,7 @@
 //! Neo protocol settings, hardfork activation, and signing data.
 
 pub mod builders;
-pub mod call_flags;
 mod config;
-pub mod execution;
 pub mod hardfork;
 pub mod header_wire;
 pub mod oracle_request;

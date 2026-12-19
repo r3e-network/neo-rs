@@ -20,7 +20,7 @@ upnp = ["dep:quick-xml", "dep:reqwest", "dep:url"]
 
 [dependencies]
 # Internal crates (registered in workspace.dependencies)
-neo-primitives = { workspace = true, features = ["time"] }
+neo-primitives = { workspace = true, features = ["time", "random"] }
 neo-cryptography = { workspace = true }
 neo-protocol = { workspace = true }
 

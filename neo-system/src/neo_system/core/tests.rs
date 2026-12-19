@@ -476,7 +476,7 @@ impl CommittingHandler for GenesisIndexCapture {
         _system: &dyn Any,
         block: &neo_protocol::payloads::Block,
         _snapshot: &neo_storage::persistence::PersistenceDataCache,
-        _executed: &[neo_protocol::execution::ApplicationExecuted],
+        _executed: &[neo_execution::ledger::ApplicationExecuted],
     ) {
         self.seen.store(block.index(), Ordering::SeqCst);
     }
