@@ -4,8 +4,8 @@ use super::{
     Conflicts, NotValidBefore, NotaryAssisted, OracleResponse, OracleResponseCode,
     TransactionAttributeType,
 };
-use neo_codec::{BinaryWriter, IoError, IoResult, MemoryReader, Serializable};
 use neo_cryptography::Base64;
+use neo_primitives::codec::{BinaryWriter, IoError, IoResult, MemoryReader, Serializable};
 use serde::{Deserialize, Serialize};
 
 /// Normative attributes; snapshot verification and fee policy live in the ledger.

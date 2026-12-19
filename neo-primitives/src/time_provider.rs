@@ -2,8 +2,7 @@
 // Licensed under the MIT License.
 
 use chrono::{DateTime, Utc};
-use parking_lot::RwLock;
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, PoisonError, RwLock};
 
 /// Supplies UTC time to protocol code and deterministic tests.
 pub trait TimeSource: Send + Sync {
@@ -53,17 +52,24 @@ pub struct TimeProvider;
 impl TimeProvider {
     /// Returns a shared handle to the active time source.
     pub fn current() -> Arc<dyn TimeSource> {
-        CURRENT_TIME_SOURCE.read().clone()
+        CURRENT_TIME_SOURCE
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// Replaces the active time source.
     pub fn set_current(provider: Arc<dyn TimeSource>) {
-        *CURRENT_TIME_SOURCE.write() = provider;
+        *CURRENT_TIME_SOURCE
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = provider;
     }
 
     /// Restores the system UTC clock.
     pub fn reset_to_default() {
-        *CURRENT_TIME_SOURCE.write() = Arc::new(SystemTimeSource);
+        *CURRENT_TIME_SOURCE
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Arc::new(SystemTimeSource);
     }
 }
 

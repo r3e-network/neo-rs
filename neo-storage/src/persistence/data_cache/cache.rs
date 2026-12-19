@@ -14,6 +14,8 @@ use crate::persistence::read_cache::{
 };
 use crate::persistence::read_only_store::{ReadOnlyStore, ReadOnlyStoreGeneric};
 use crate::persistence::seek_direction::SeekDirection;
+use crate::persistence::store::Store;
+use crate::persistence::store_snapshot::StoreSnapshot;
 use crate::types::{StorageItem, StorageKey, TrackState};
 use parking_lot::RwLock;
 use std::collections::BTreeMap;
@@ -38,6 +40,7 @@ pub type OnEntryDelegate =
 
 /// Represents a cache for the underlying storage of the NEO blockchain.
 pub(crate) type StoreGetFn = dyn Fn(&StorageKey) -> Option<StorageItem> + Send + Sync;
+pub(crate) type StoreWithRawFn = dyn Fn(&[u8], &mut dyn FnMut(&[u8])) -> bool + Send + Sync;
 pub(crate) type StoreMultiGetFn = dyn Fn(&[StorageKey]) -> Vec<Option<StorageItem>> + Send + Sync;
 pub(crate) type StoreFindFn =
     dyn Fn(Option<&StorageKey>, SeekDirection) -> Vec<(StorageKey, StorageItem)> + Send + Sync;
@@ -68,6 +71,14 @@ pub trait StorageAccessObserver: Send + Sync {
     fn on_write(&self, key: &StorageKey);
 }
 
+/// Single shared backing store or MVCC snapshot handle, eliminating six
+/// redundant `Arc<dyn Fn(...)>` closures and handle clones per `StoreCache`.
+#[derive(Clone)]
+pub(crate) enum StoreBacking {
+    Store(Arc<dyn Store>),
+    Snapshot(Arc<dyn StoreSnapshot>),
+}
+
 /// Represents a cache for the underlying storage of the NEO blockchain.
 pub struct PersistenceDataCache {
     /// Consolidated shared state and lock-free presence masks behind a single `Arc`.
@@ -82,8 +93,12 @@ pub struct PersistenceDataCache {
     on_update: OnceLock<Arc<RwLock<Vec<OnEntryDelegate>>>>,
     /// Lock-free flag indicating at least one `on_update` callback is registered
     has_on_update: AtomicBool,
+    /// Single direct backing handle for store- or snapshot-backed caches.
+    pub(crate) backing: Option<StoreBacking>,
     /// Optional store getter for cache misses
     store_get: Option<Arc<StoreGetFn>>,
+    /// Optional zero-copy raw-byte store reader bypassing `StorageItem`/`Vec<u8>` allocation
+    store_with_raw: Option<Arc<StoreWithRawFn>>,
     /// Optional batched store getter for coalesced cache misses
     store_multi_get: Option<Arc<StoreMultiGetFn>>,
     /// Optional raw-byte batched getter bypassing `StorageKey`/`StorageItem` wrapping
@@ -152,6 +167,7 @@ impl std::fmt::Debug for PersistenceDataCache {
                 "observed_generation",
                 &self.observed_generation.load(Ordering::Relaxed),
             )
+            .field("has_backing", &self.backing.is_some())
             .field("has_store_get", &self.store_get.is_some())
             .field("has_store_find", &self.store_find.is_some())
             .field("has_store_seek", &self.store_seek.is_some())
@@ -212,7 +228,9 @@ impl Clone for PersistenceDataCache {
             has_on_read: AtomicBool::new(self.has_on_read.load(Ordering::Acquire)),
             on_update,
             has_on_update: AtomicBool::new(self.has_on_update.load(Ordering::Acquire)),
+            backing: self.backing.clone(),
             store_get: self.store_get.as_ref().map(Arc::clone),
+            store_with_raw: self.store_with_raw.as_ref().map(Arc::clone),
             store_multi_get: self.store_multi_get.as_ref().map(Arc::clone),
             store_multi_get_raw: self.store_multi_get_raw.as_ref().map(Arc::clone),
             store_find: self.store_find.as_ref().map(Arc::clone),
@@ -299,6 +317,102 @@ impl PersistenceDataCache {
         result
     }
 
+    /// Borrows the raw value bytes for `key` and invokes `f(bytes)` without
+    /// allocating or cloning a `StorageItem`/`Vec<u8>` when served from the
+    /// write dictionary, staged raw writes, or a zero-copy backing store
+    /// (`MDBX` mmap, `RocksDB` pinned slices, or `MemoryStore`).
+    ///
+    /// Notifies any attached [`StorageAccessObserver`] so speculative RwSet
+    /// tracking remains exact. `f` must not re-enter this cache (neither reads
+    /// nor writes), as internal read locks or backend transaction guards may be
+    /// held across the callback.
+    #[inline]
+    pub fn with_value_bytes<R>(&self, key: &StorageKey, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
+        let result = self.with_value_bytes_unobserved(key, f);
+        if let Some(observer) = self.current_access_observer() {
+            observer.on_read(key, result.is_some());
+        }
+        result
+    }
+
+    /// Borrows the raw value bytes for `key` without notifying the access observer.
+    ///
+    /// `f` must not re-enter this cache (neither reads nor writes).
+    #[inline]
+    pub fn with_value_bytes_unobserved<R>(
+        &self,
+        key: &StorageKey,
+        f: impl FnOnce(&[u8]) -> R,
+    ) -> Option<R> {
+        self.refresh_if_store_changed();
+        if self.shared.dictionary_non_empty.load(Ordering::Acquire) {
+            let state = self.shared.inner.read();
+            if let Some(trackable) = state.dictionary.get(key) {
+                return if matches!(trackable.state, TrackState::Deleted | TrackState::NotFound) {
+                    None
+                } else {
+                    Some(f(trackable.item.value_bytes().as_ref()))
+                };
+            }
+        }
+        if key.id == i32::MIN {
+            let mut f = Some(f);
+            if let Some(out) = self.try_with_bulk_raw_state_root_entry(key, |bytes| {
+                f.take().expect("visitor invoked once")(bytes)
+            }) {
+                return Some(out);
+            }
+            return self.with_value_bytes_from_backing(key, f.expect("visitor unused"));
+        }
+        self.with_value_bytes_from_backing(key, f)
+    }
+
+    #[inline]
+    fn with_value_bytes_from_backing<R>(
+        &self,
+        key: &StorageKey,
+        f: impl FnOnce(&[u8]) -> R,
+    ) -> Option<R> {
+        if let Some(backing) = &self.backing {
+            let mut f = Some(f);
+            let mut out = None;
+            key.with_serialized_bytes(|raw_key| match backing {
+                StoreBacking::Store(store) => {
+                    store.with_raw_value_bytes(raw_key, &mut |bytes| {
+                        if let Some(cb) = f.take() {
+                            out = Some(cb(bytes));
+                        }
+                    });
+                }
+                StoreBacking::Snapshot(snapshot) => {
+                    snapshot.with_raw_value_bytes(raw_key, &mut |bytes| {
+                        if let Some(cb) = f.take() {
+                            out = Some(cb(bytes));
+                        }
+                    });
+                }
+            });
+            out
+        } else if let Some(with_raw) = &self.store_with_raw {
+            let mut f = Some(f);
+            let mut out = None;
+            key.with_serialized_bytes(|raw_key| {
+                with_raw(raw_key, &mut |bytes| {
+                    if let Some(cb) = f.take() {
+                        out = Some(cb(bytes));
+                    }
+                });
+            });
+            out
+        } else if let Some(store_get) = &self.store_get {
+            store_get(key).map(|item| f(item.value_bytes().as_ref()))
+        } else if let Some(ref parent) = self.commit_parent {
+            parent.with_value_bytes_unobserved(key, f)
+        } else {
+            None
+        }
+    }
+
     pub(super) fn try_get_unobserved(&self, key: &StorageKey) -> Option<StorageItem> {
         self.refresh_if_store_changed();
         if self.shared.dictionary_non_empty.load(Ordering::Acquire) {
@@ -314,8 +428,28 @@ impl PersistenceDataCache {
         if let Some(item) = self.try_get_bulk_raw_state_root_entry(key) {
             return Some(item);
         }
-        if let Some(store_get) = &self.store_get {
-            store_get(key)
+        if let Some(item) = self.backing_get(key) {
+            return Some(item);
+        }
+        if self.backing.is_none()
+            && self.store_get.is_none()
+            && let Some(ref parent) = self.commit_parent
+        {
+            parent.try_get_unobserved(key)
+        } else {
+            None
+        }
+    }
+
+    /// Reads `key` strictly from the underlying backing store or parent cache,
+    /// bypassing this cache's staged overlay.
+    ///
+    /// Used to capture exact pre-images for undo logs and historical state
+    /// changesets even when a handler's own cache wraps an older snapshot.
+    #[must_use]
+    pub fn try_get_backing(&self, key: &StorageKey) -> Option<StorageItem> {
+        if self.backing.is_some() || self.store_get.is_some() {
+            self.backing_get(key)
         } else if let Some(ref parent) = self.commit_parent {
             parent.try_get_unobserved(key)
         } else {
@@ -390,13 +524,9 @@ impl PersistenceDataCache {
             }
         }
         if !miss_keys.is_empty() {
-            if let Some(store_multi_get) = &self.store_multi_get {
-                for (idx, item) in miss_indices.into_iter().zip(store_multi_get(&miss_keys)) {
+            if let Some(fetched) = self.backing_multi_get(&miss_keys) {
+                for (idx, item) in miss_indices.into_iter().zip(fetched) {
                     results[idx] = item;
-                }
-            } else if let Some(store_get) = &self.store_get {
-                for (idx, key) in miss_indices.into_iter().zip(&miss_keys) {
-                    results[idx] = store_get(key);
                 }
             } else if let Some(ref parent) = self.commit_parent {
                 for (idx, item) in miss_indices
@@ -442,21 +572,10 @@ impl PersistenceDataCache {
     }
 
     /// Returns the stored payload byte length without cloning the `StorageItem`
-    /// when it already lives in the write dictionary.
+    /// or allocating on zero-copy backing stores.
     #[inline]
     pub fn get_value_len_unobserved(&self, key: &StorageKey) -> Option<usize> {
-        self.refresh_if_store_changed();
-        if self.shared.dictionary_non_empty.load(Ordering::Acquire) {
-            let state = self.shared.inner.read();
-            if let Some(trackable) = state.dictionary.get(key) {
-                if trackable.state != TrackState::Deleted && trackable.state != TrackState::NotFound
-                {
-                    return Some(trackable.item.value_bytes().len());
-                }
-                return None;
-            }
-        }
-        self.get_inner(key).map(|item| item.value_bytes().len())
+        self.with_value_bytes_unobserved(key, <[u8]>::len)
     }
 
     /// Gets an item from the cache without notifying the `StorageAccessObserver`.
@@ -566,8 +685,8 @@ impl PersistenceDataCache {
         // an exclusive write lock to insert `TrackState::None` mirrors, avoiding
         // cross-thread lock contention and preventing speculative misses from
         // polluting the parent dictionary.
-        let fetched = if let Some(getter) = &self.store_get {
-            getter(key)
+        let fetched = if self.backing.is_some() || self.store_get.is_some() {
+            self.backing_get(key)
         } else if let Some(ref parent) = self.commit_parent {
             if self.has_access_observer.load(Ordering::Relaxed) {
                 parent.try_get_unobserved(key)

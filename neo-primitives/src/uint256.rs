@@ -1,5 +1,7 @@
 //! Implementation of `UInt256`, a 256-bit unsigned integer.
 
+#[cfg(not(feature = "std"))]
+use crate::alloc_prelude::*;
 use serde::{Deserialize, Serialize};
 
 /// The length of `UInt256` values in bytes.

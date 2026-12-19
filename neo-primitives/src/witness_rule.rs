@@ -16,12 +16,18 @@
 //! `neo-vm` and `neo-protocol` depend on, so it can own the types without
 //! creating a dependency edge (or a trait-impl orphan problem) between them.
 
+#[cfg(not(feature = "std"))]
+use crate::alloc_prelude::*;
 use crate::{UInt160, WitnessConditionType, WitnessRuleAction};
+use core::fmt;
+#[cfg(feature = "std")]
+use core::str::FromStr;
+#[cfg(feature = "std")]
 use serde::de::Error as SerdeDeError;
+#[cfg(feature = "std")]
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+#[cfg(feature = "std")]
 use serde_json::{Value, json};
-use std::fmt;
-use std::str::FromStr;
 
 /// Size of a `UInt160` in bytes (matches C# `UInt160.Length`).
 const ADDRESS_SIZE: usize = 20;
@@ -168,6 +174,7 @@ impl WitnessCondition {
     }
 
     /// Serializes this condition to a JSON value.
+    #[cfg(feature = "std")]
     #[must_use]
     pub fn to_json(&self) -> Value {
         match self {
@@ -214,6 +221,7 @@ impl WitnessCondition {
     /// # Errors
     ///
     /// Returns a message when the value is not a recognised witness condition.
+    #[cfg(feature = "std")]
     pub fn from_json(json: &Value) -> Result<Self, String> {
         Self::from_json_with_depth(json, Self::MAX_NESTING_DEPTH)
     }
@@ -223,6 +231,7 @@ impl WitnessCondition {
     /// # Errors
     ///
     /// Returns a message when the value is malformed or exceeds `max_depth`.
+    #[cfg(feature = "std")]
     pub fn from_json_with_depth(json: &Value, max_depth: usize) -> Result<Self, String> {
         if max_depth == 0 {
             return Err("Max nesting depth exceeded".to_string());
@@ -339,6 +348,7 @@ impl WitnessRule {
     }
 
     /// Serializes this rule to a JSON value.
+    #[cfg(feature = "std")]
     #[must_use]
     pub fn to_json(&self) -> Value {
         json!({
@@ -352,6 +362,7 @@ impl WitnessRule {
     /// # Errors
     ///
     /// Returns a message when the value is not a recognised witness rule.
+    #[cfg(feature = "std")]
     pub fn from_json(value: &Value) -> Result<Self, String> {
         Self::from_json_with_depth(value, WitnessCondition::MAX_NESTING_DEPTH)
     }
@@ -361,6 +372,7 @@ impl WitnessRule {
     /// # Errors
     ///
     /// Returns a message when the value is malformed or exceeds `max_depth`.
+    #[cfg(feature = "std")]
     pub fn from_json_with_depth(value: &Value, max_depth: usize) -> Result<Self, String> {
         let action_str = value
             .get("action")
@@ -385,7 +397,7 @@ impl fmt::Display for WitnessCondition {
                 "And([{}])",
                 conditions
                     .iter()
-                    .map(std::string::ToString::to_string)
+                    .map(ToString::to_string)
                     .collect::<Vec<_>>()
                     .join(", ")
             ),
@@ -394,7 +406,7 @@ impl fmt::Display for WitnessCondition {
                 "Or([{}])",
                 conditions
                     .iter()
-                    .map(std::string::ToString::to_string)
+                    .map(ToString::to_string)
                     .collect::<Vec<_>>()
                     .join(", ")
             ),
@@ -419,6 +431,7 @@ impl fmt::Display for WitnessRule {
 
 /// The JSON serde bridge of the rule types: both delegate to `to_json` and
 /// `from_json` so the JSON form stays in one place.
+#[cfg(feature = "std")]
 macro_rules! json_serde_impls {
     ($($name:ident),*) => {$(
         impl Serialize for $name {
@@ -442,11 +455,12 @@ macro_rules! json_serde_impls {
     )*};
 }
 
+#[cfg(feature = "std")]
 json_serde_impls!(WitnessCondition, WitnessRule);
 
 /// Encoded size of `value` as a Neo variable-length integer.
 ///
-/// Mirrors `neo_codec::serializable::helper::get_var_size_usize`, which cannot be
+/// Mirrors `neo_primitives::codec::serializable::helper::get_var_size_usize`, which cannot be
 /// used here: `neo-codec` builds on this crate, not the other way around.
 const fn var_size_usize(value: usize) -> usize {
     if value < 0xFD {

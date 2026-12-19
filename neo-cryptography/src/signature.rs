@@ -14,7 +14,6 @@ pub use secp256r1::{NEOFS_ECDSA_SHA512_PREFIX, NEOFS_ECDSA_SHA512_SIGNATURE_LEN,
 
 use crate::ecc::is_supported_sec1_point;
 use crate::{Crypto, ECCurve, HashAlgorithm};
-use ::secp256k1::PublicKey as Secp256k1PublicKey;
 use ecdsa_compat::verify_ecdsa_raw64_with_hash;
 
 impl Crypto {
@@ -90,13 +89,8 @@ impl Crypto {
                 if !is_supported_sec1_point(public_key) {
                     return false;
                 }
-                if let Ok(pk) = Secp256k1PublicKey::from_slice(public_key) {
-                    let compressed = pk.serialize();
-                    let mut buf = [0u8; 33];
-                    buf.copy_from_slice(&compressed);
-                    return Secp256k1Crypto::verify(message, &sig, &buf).unwrap_or(false);
-                }
-                false
+                let message_hash = Crypto::sha256(message);
+                secp256k1::verify_secp256k1_digest(&message_hash, &sig, public_key).unwrap_or(false)
             }
             _ => Secp256r1Crypto::verify(message, &sig, public_key).unwrap_or(false),
         }

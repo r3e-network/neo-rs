@@ -3,11 +3,11 @@ use super::{
     HEADER_SIZE, MAX_TRANSACTION_ATTRIBUTES, MAX_TRANSACTION_SIZE, Signer, Transaction,
     TransactionAttribute, TransactionInner,
 };
-use neo_codec::serializable::helper::{
+use neo_cryptography::Crypto;
+use neo_primitives::codec::serializable::helper::{
     deserialize_exact_array, get_var_size_bytes, get_var_size_serializable_slice, serialize_array,
 };
-use neo_codec::{BinaryWriter, IoError, IoResult, MemoryReader, Serializable};
-use neo_cryptography::Crypto;
+use neo_primitives::codec::{BinaryWriter, IoError, IoResult, MemoryReader, Serializable};
 use neo_primitives::{UInt256, WitnessScope};
 use std::sync::Arc;
 
@@ -59,18 +59,18 @@ impl Transaction {
         out.extend_from_slice(&inner.system_fee.to_le_bytes());
         out.extend_from_slice(&inner.network_fee.to_le_bytes());
         out.extend_from_slice(&inner.valid_until_block.to_le_bytes());
-        neo_codec::var_int::write_var_int(inner.signers.len() as u64, out);
+        neo_primitives::codec::var_int::write_var_int(inner.signers.len() as u64, out);
         for signer in &inner.signers {
             out.extend_from_slice(&signer.account.to_array());
             out.push(signer.scopes.bits());
         }
         // Attributes are empty on the fast path.
         out.push(0);
-        neo_codec::var_int::write_var_bytes(&inner.script, out);
-        neo_codec::var_int::write_var_int(inner.witnesses.len() as u64, out);
+        neo_primitives::codec::var_int::write_var_bytes(&inner.script, out);
+        neo_primitives::codec::var_int::write_var_int(inner.witnesses.len() as u64, out);
         for witness in &inner.witnesses {
-            neo_codec::var_int::write_var_bytes(witness.invocation_script(), out);
-            neo_codec::var_int::write_var_bytes(witness.verification_script(), out);
+            neo_primitives::codec::var_int::write_var_bytes(witness.invocation_script(), out);
+            neo_primitives::codec::var_int::write_var_bytes(witness.verification_script(), out);
         }
         Ok(())
     }

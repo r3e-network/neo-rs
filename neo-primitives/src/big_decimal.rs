@@ -36,15 +36,17 @@
 //! assert_eq!(parsed.to_string(), "123.456");
 //! ```
 
+#[cfg(not(feature = "std"))]
+use crate::alloc_prelude::*;
 use crate::error::{PrimitiveError, PrimitiveResult};
+use core::cmp::Ordering;
+use core::fmt;
+use core::hash::{Hash, Hasher};
+use core::ops::{Add, Mul};
+use core::str::FromStr;
 use num_bigint::BigInt;
 use num_integer::Integer;
 use num_traits::{One, Pow, Signed, Zero};
-use std::cmp::Ordering;
-use std::fmt;
-use std::hash::{Hash, Hasher};
-use std::ops::{Add, Mul};
-use std::str::FromStr;
 
 /// Represents a fixed-point number of arbitrary precision.
 #[derive(Debug, Clone, Eq)]

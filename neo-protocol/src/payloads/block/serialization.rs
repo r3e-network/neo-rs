@@ -1,8 +1,10 @@
 use super::{Block, Header, Transaction};
-use neo_codec::serializable::helper::{get_var_size_serializable_slice, serialize_array};
-use neo_codec::{BinaryWriter, IoError, IoResult, MemoryReader, Serializable};
 use neo_cryptography::MerkleTree;
 use neo_primitives::UInt256;
+use neo_primitives::codec::serializable::helper::{
+    get_var_size_serializable_slice, serialize_array,
+};
+use neo_primitives::codec::{BinaryWriter, IoError, IoResult, MemoryReader, Serializable};
 use std::collections::HashSet;
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};

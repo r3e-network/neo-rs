@@ -2,10 +2,12 @@
 //!
 //! Matches C# `Neo.Network.P2P.Payloads.WitnessScope` exactly.
 
+#[cfg(not(feature = "std"))]
+use crate::alloc_prelude::*;
+use core::fmt;
+use core::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign, Not};
+use core::str::FromStr;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use std::fmt;
-use std::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign, Not};
-use std::str::FromStr;
 
 macro_rules! define_witness_scope {
     (

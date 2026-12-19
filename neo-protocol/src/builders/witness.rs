@@ -12,7 +12,7 @@
 
 use super::ScriptBuilder;
 use crate::payloads::Witness;
-use neo_codec::{IoError, IoResult};
+use neo_primitives::codec::{IoError, IoResult};
 
 /// Builder for `Witness` instances.
 #[derive(Debug, Default)]

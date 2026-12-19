@@ -3,8 +3,8 @@
 use crate::mpt_trie::{
     MptCache, MptResult, MptStoreSnapshot, NODE_KEY_PREFIX, Node, NodeType, Trie, node_key,
 };
-use neo_codec::{BinaryWriter, MemoryReader, Serializable};
 use neo_primitives::UInt256;
+use neo_primitives::codec::{BinaryWriter, MemoryReader, Serializable};
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -20,7 +20,7 @@ mod part_3;
 
 /// Helper trait to provide to_array method for serialization
 pub(super) trait SerializableExt: Serializable {
-    fn to_array(&self) -> neo_codec::IoResult<Vec<u8>> {
+    fn to_array(&self) -> neo_primitives::codec::IoResult<Vec<u8>> {
         let mut writer = BinaryWriter::new();
         self.serialize(&mut writer)?;
         Ok(writer.into_bytes())

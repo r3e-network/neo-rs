@@ -16,6 +16,8 @@
 //! assert_eq!(value, restored);
 //! ```
 
+#[cfg(not(feature = "std"))]
+use crate::alloc_prelude::*;
 use thiserror::Error;
 
 /// Errors that can occur during storage operations.

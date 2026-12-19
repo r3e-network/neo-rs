@@ -158,22 +158,22 @@ macro_rules! __p2p_message_command_parse_from_table {
 #[macro_export]
 macro_rules! __p2p_message_command_shared_impls {
     ($name:ident, $error_ty:ty) => {
-        impl ::std::fmt::Display for $name {
-            fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        impl ::core::fmt::Display for $name {
+            fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
                 write!(f, "{}", self.as_str())
             }
         }
 
-        impl ::std::str::FromStr for $name {
+        impl ::core::str::FromStr for $name {
             type Err = $error_ty;
 
-            fn from_str(s: &str) -> ::std::result::Result<Self, Self::Err> {
+            fn from_str(s: &str) -> ::core::result::Result<Self, Self::Err> {
                 Self::parse_str(s)
             }
         }
 
         impl ::serde::Serialize for $name {
-            fn serialize<S>(&self, serializer: S) -> ::std::result::Result<S::Ok, S::Error>
+            fn serialize<S>(&self, serializer: S) -> ::core::result::Result<S::Ok, S::Error>
             where
                 S: ::serde::Serializer,
             {
@@ -225,12 +225,12 @@ macro_rules! p2p_message_command {
 
         impl $name {
             /// Creates a command value from its byte representation.
-            pub fn from_byte(byte: u8) -> ::std::result::Result<Self, $error_ty> {
+            pub fn from_byte(byte: u8) -> ::core::result::Result<Self, $error_ty> {
                 Ok(Self::from_byte_unchecked(byte))
             }
 
             /// Parses a command from its textual form.
-            pub fn parse_str(s: &str) -> ::std::result::Result<Self, $error_ty> {
+            pub fn parse_str(s: &str) -> ::core::result::Result<Self, $error_ty> {
                 $crate::__p2p_message_command_parse!($name, s, $parse_error, true)
             }
         }
@@ -238,7 +238,7 @@ macro_rules! p2p_message_command {
         $crate::__p2p_message_command_shared_impls!($name, $error_ty);
 
         impl<'de> ::serde::Deserialize<'de> for $name {
-            fn deserialize<D>(deserializer: D) -> ::std::result::Result<Self, D::Error>
+            fn deserialize<D>(deserializer: D) -> ::core::result::Result<Self, D::Error>
             where
                 D: ::serde::Deserializer<'de>,
             {
@@ -269,7 +269,7 @@ macro_rules! p2p_message_command {
             }
 
             /// Parses a command from its textual form.
-            pub fn parse_str(s: &str) -> ::std::result::Result<Self, $error_ty> {
+            pub fn parse_str(s: &str) -> ::core::result::Result<Self, $error_ty> {
                 $crate::__p2p_message_command_parse!($name, s, $parse_error, false)
             }
         }
@@ -277,7 +277,7 @@ macro_rules! p2p_message_command {
         $crate::__p2p_message_command_shared_impls!($name, $error_ty);
 
         impl<'de> ::serde::Deserialize<'de> for $name {
-            fn deserialize<D>(deserializer: D) -> ::std::result::Result<Self, D::Error>
+            fn deserialize<D>(deserializer: D) -> ::core::result::Result<Self, D::Error>
             where
                 D: ::serde::Deserializer<'de>,
             {
@@ -336,9 +336,11 @@ macro_rules! protocol_message_flags {
             #[must_use]
             pub fn $from_byte(byte: u8) -> Self {
                 if byte & !Self::COMPRESSED.bits() != 0 {
-                    ::tracing::warn!(
-                        target: $warn_target,
-                        "message flags include unknown bits (0x{byte:02x}); preserving raw value"
+                    $crate::__log_warn(
+                        $warn_target,
+                        &$crate::__format!(
+                            "message flags include unknown bits (0x{byte:02x}); preserving raw value"
+                        ),
                     );
                 }
                 Self::from_bits_retain(byte)
@@ -368,8 +370,8 @@ macro_rules! protocol_message_flags {
             }
         }
 
-        impl ::std::fmt::Display for $name {
-            fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        impl ::core::fmt::Display for $name {
+            fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
                 let raw = self.to_byte();
                 if raw == 0 {
                     write!(f, "None")
@@ -382,7 +384,7 @@ macro_rules! protocol_message_flags {
         }
 
         impl ::serde::Serialize for $name {
-            fn serialize<S>(&self, serializer: S) -> ::std::result::Result<S::Ok, S::Error>
+            fn serialize<S>(&self, serializer: S) -> ::core::result::Result<S::Ok, S::Error>
             where
                 S: ::serde::Serializer,
             {
@@ -391,7 +393,7 @@ macro_rules! protocol_message_flags {
         }
 
         impl<'de> ::serde::Deserialize<'de> for $name {
-            fn deserialize<D>(deserializer: D) -> ::std::result::Result<Self, D::Error>
+            fn deserialize<D>(deserializer: D) -> ::core::result::Result<Self, D::Error>
             where
                 D: ::serde::Deserializer<'de>,
             {

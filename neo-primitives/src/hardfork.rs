@@ -2,9 +2,11 @@
 //!
 //! Matches C# Neo.Hardfork enum exactly.
 
+#[cfg(not(feature = "std"))]
+use crate::alloc_prelude::*;
 use crate::protocol_enum_repr;
+use core::str::FromStr;
 use serde::{Deserialize, Serialize};
-use std::str::FromStr;
 
 protocol_enum_repr! {
     all;

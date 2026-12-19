@@ -3,13 +3,95 @@ use crate::persistence::read_cache::{ReadCacheConfig, raw_storage_key_namespace_
 use crate::types::{StorageItem, StorageKey};
 use hashbrown::{HashMap, HashTable};
 use parking_lot::RwLock;
+use std::fmt;
 use std::hash::{BuildHasher, Hasher};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
 use thiserror::Error;
 
-/// Represents an entry in the cache.
-pub use crate::cache::Trackable;
+/// Represents an entry in the cache with tracking state.
+///
+/// Used by [`PersistenceDataCache`](super::PersistenceDataCache) to track the state of each entry
+/// for efficient commit operations.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct TrackableEntry<T> {
+    /// The storage item data.
+    pub item: T,
+    /// The tracking state of this entry.
+    pub state: crate::types::TrackState,
+}
+
+/// Storage-item trackable entry used by [`PersistenceDataCache`](super::PersistenceDataCache).
+pub type Trackable = TrackableEntry<StorageItem>;
+
+impl<T> TrackableEntry<T> {
+    /// Creates a new trackable entry.
+    #[must_use]
+    pub const fn new(item: T, state: crate::types::TrackState) -> Self {
+        Self { item, state }
+    }
+
+    /// Creates a trackable entry with `TrackState::None`.
+    #[must_use]
+    pub fn unchanged(item: T) -> Self {
+        Self::new(item, crate::types::TrackState::None)
+    }
+
+    /// Creates a trackable entry with `TrackState::Added`.
+    #[must_use]
+    pub fn added(item: T) -> Self {
+        Self::new(item, crate::types::TrackState::Added)
+    }
+
+    /// Creates a trackable entry with `TrackState::Changed`.
+    #[must_use]
+    pub fn changed(item: T) -> Self {
+        Self::new(item, crate::types::TrackState::Changed)
+    }
+
+    /// Returns whether this entry has been modified (added, changed, or deleted).
+    #[must_use]
+    pub const fn is_modified(&self) -> bool {
+        matches!(
+            self.state,
+            crate::types::TrackState::Added
+                | crate::types::TrackState::Changed
+                | crate::types::TrackState::Deleted
+        )
+    }
+
+    /// Returns whether this entry should be persisted on commit.
+    #[must_use]
+    pub const fn should_persist(&self) -> bool {
+        matches!(
+            self.state,
+            crate::types::TrackState::Added | crate::types::TrackState::Changed
+        )
+    }
+
+    /// Returns whether this entry should be removed on commit.
+    #[must_use]
+    pub const fn should_delete(&self) -> bool {
+        matches!(self.state, crate::types::TrackState::Deleted)
+    }
+}
+
+impl<T: Default> TrackableEntry<T> {
+    /// Creates a trackable entry with `TrackState::Deleted`.
+    #[must_use]
+    pub fn deleted() -> Self {
+        Self::new(T::default(), crate::types::TrackState::Deleted)
+    }
+}
+
+impl<T: fmt::Debug> fmt::Debug for TrackableEntry<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Trackable")
+            .field("item", &self.item)
+            .field("state", &self.state)
+            .finish()
+    }
+}
 
 /// Shared mutable storage-item cell used by [`crate::persistence::PersistenceDataCache::find_live_items`]
 /// so [`StorageIterator`](crate) mirrors C# `DataCache.Seek` live `Trackable.Item` references.
@@ -642,3 +724,41 @@ pub enum DataCacheError {
 
 /// Result alias for [`PersistenceDataCache`](super::PersistenceDataCache) operations.
 pub type DataCacheResult<T = ()> = Result<T, DataCacheError>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::TrackState;
+
+    #[test]
+    fn trackable_state_transitions_and_helpers() {
+        let item = StorageItem::from_bytes(vec![0xAA]);
+        let added = Trackable::added(item.clone());
+        assert_eq!(added.item, item);
+        assert_eq!(added.state, TrackState::Added);
+        assert!(added.is_modified());
+        assert!(added.should_persist());
+        assert!(!added.should_delete());
+
+        let unchanged = Trackable::unchanged(item.clone());
+        assert_eq!(unchanged.state, TrackState::None);
+        assert!(!unchanged.is_modified());
+        assert!(!unchanged.should_persist());
+
+        let changed = Trackable::changed(item);
+        assert_eq!(changed.state, TrackState::Changed);
+        assert!(changed.is_modified());
+        assert!(changed.should_persist());
+
+        let deleted = Trackable::deleted();
+        assert_eq!(deleted.state, TrackState::Deleted);
+        assert!(deleted.is_modified());
+        assert!(deleted.should_delete());
+        assert!(!deleted.should_persist());
+
+        let not_found = Trackable::new(StorageItem::default(), TrackState::NotFound);
+        assert!(!not_found.is_modified());
+        assert!(!not_found.should_persist());
+        assert!(!not_found.should_delete());
+    }
+}

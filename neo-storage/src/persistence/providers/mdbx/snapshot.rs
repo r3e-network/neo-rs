@@ -1,7 +1,12 @@
 //! MVCC snapshot overlay for [`MdbxStore`].
 
-use super::codec::{DATA_TABLE_NAME, bounded_reverse_interval, decode_tagged_value};
-use super::store::{MdbxStore, fetch_range_chunk, get_raw_with_dbi, seek_limited_from_ro_txn};
+#![allow(unsafe_code)]
+
+use super::codec::{bounded_reverse_interval, decode_tagged_value};
+use super::store::{
+    MdbxStore, ReadCursor, fetch_range_chunk, get_raw_with_dbi, seek_limited_from_ro_txn,
+    with_raw_with_dbi,
+};
 use crate::error::StorageResult;
 use crate::persistence::{
     commit_profile::StoreCommitProfiler,
@@ -16,16 +21,14 @@ use crate::persistence::{
 use hashbrown::HashMap as FastHashMap;
 use libmdbx::{Database, NoWriteMap, RO, Transaction};
 use parking_lot::Mutex;
-use std::borrow::Cow;
 use std::collections::BTreeMap;
-use std::mem::ManuallyDrop;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 /// Point-in-time writable MVCC snapshot over an [`MdbxStore`].
 pub struct MdbxSnapshot {
-    tx: ManuallyDrop<Transaction<'static, RO, NoWriteMap>>,
-    tx_read_lock: Mutex<()>,
+    tx: Mutex<Option<(Transaction<'static, RO, NoWriteMap>, Instant)>>,
     data_dbi: mdbx_sys::MDBX_dbi,
     pending_changes: Mutex<FastHashMap<Vec<u8>, Option<Vec<u8>>, FastStorageHashBuilder>>,
     has_pending_changes: AtomicBool,
@@ -56,13 +59,12 @@ impl MdbxSnapshot {
         static_files: Arc<StaticFileStore>,
         tx: Transaction<'_, RO, NoWriteMap>,
     ) -> Self {
-        // SAFETY: `self.db` outlives `self.tx` because `Drop` explicitly drops
-        // `self.tx` before `self.db`.
+        // SAFETY: `self.db` outlives `self.tx` because `Drop` explicitly takes and drops
+        // the `Transaction` inside `self.tx` before `self.db` is dropped.
         let tx_static: Transaction<'static, RO, NoWriteMap> = unsafe { std::mem::transmute(tx) };
         let store_view: Arc<dyn Store> = Arc::clone(&store) as Arc<dyn Store>;
         Self {
-            tx: ManuallyDrop::new(tx_static),
-            tx_read_lock: Mutex::new(()),
+            tx: Mutex::new(Some((tx_static, Instant::now()))),
             data_dbi,
             pending_changes: Mutex::new(FastHashMap::with_hasher(FastStorageHashBuilder)),
             has_pending_changes: AtomicBool::new(false),
@@ -72,6 +74,42 @@ impl MdbxSnapshot {
             store_view,
             commit_profiler: None,
         }
+    }
+
+    #[inline]
+    fn with_ro_txn<R>(&self, f: impl FnOnce(&Transaction<'_, RO, NoWriteMap>) -> R) -> R {
+        let guard = self.tx.lock();
+        if let Some((txn, _opened_at)) = guard.as_ref() {
+            f(txn)
+        } else {
+            drop(guard);
+            let fresh = MdbxStore::begin_ro_txn_resilient(&self.db)
+                .expect("MDBX begin_ro_txn after release_read_pin");
+            f(&fresh)
+        }
+    }
+
+    /// Returns how long the pinned MVCC read-only transaction has been held,
+    /// or `None` if already released.
+    #[must_use]
+    pub fn ro_txn_age(&self) -> Option<Duration> {
+        self.tx.lock().as_ref().map(|(_, opened)| opened.elapsed())
+    }
+
+    /// Releases the pinned MVCC read-only transaction if it has been held at
+    /// least `max_age`, preventing long-lived RPC readers from blocking MDBX
+    /// page reclamation and causing `MDBX_MAP_FULL` freelist bloat.
+    ///
+    /// Returns `true` if a pinned transaction was released.
+    pub fn release_read_pin_if_older_than(&self, max_age: Duration) -> bool {
+        let mut guard = self.tx.lock();
+        if let Some((_, opened)) = guard.as_ref()
+            && opened.elapsed() >= max_age
+        {
+            let _ = guard.take();
+            return true;
+        }
+        false
     }
 
     fn pending_change(&self, key: &[u8]) -> Option<Option<Vec<u8>>> {
@@ -88,19 +126,12 @@ impl MdbxSnapshot {
         direction: SeekDirection,
     ) -> Vec<(Vec<u8>, Vec<u8>)> {
         let mut merged = BTreeMap::<Vec<u8>, Vec<u8>>::new();
-        {
-            let _guard = self.tx_read_lock.lock();
-            let tx_ref: &Transaction<'_, RO, NoWriteMap> = &self.tx;
-            let data_tbl = tx_ref.open_table(DATA_TABLE_NAME).expect("open data table");
-            let mut cursor = tx_ref.cursor(&data_tbl).expect("open cursor");
+        self.with_ro_txn(|tx_ref| {
+            let cursor = ReadCursor::open(tx_ref.txn().0, self.data_dbi);
 
             let mut item = match key_prefix {
-                Some(p) if !p.is_empty() => cursor
-                    .set_range::<Cow<'_, [u8]>, Cow<'_, [u8]>>(p)
-                    .expect("set_range"),
-                _ => cursor
-                    .first::<Cow<'_, [u8]>, Cow<'_, [u8]>>()
-                    .expect("first"),
+                Some(p) if !p.is_empty() => cursor.set_range(p),
+                _ => cursor.first(),
             };
             while let Some((key, tagged)) = item {
                 if let Some(p) = key_prefix
@@ -110,15 +141,15 @@ impl MdbxSnapshot {
                     break;
                 }
                 if let Some(u) = upper_exclusive
-                    && key.as_ref() >= u
+                    && key >= u
                 {
                     break;
                 }
-                let val = decode_tagged_value(&tagged, &self.static_files).expect("decode");
-                merged.insert(key.into_owned(), val);
-                item = cursor.next::<Cow<'_, [u8]>, Cow<'_, [u8]>>().expect("next");
+                let val = decode_tagged_value(tagged, &self.static_files).expect("decode");
+                merged.insert(key.to_vec(), val);
+                item = cursor.next();
             }
-        }
+        });
 
         if self.has_pending_changes.load(Ordering::Acquire) {
             let pending = self.pending_changes.lock();
@@ -246,6 +277,9 @@ impl ReadOnlyStoreGeneric<Vec<u8>, Vec<u8>> for MdbxSnapshot {
 
 struct MdbxBorrowedRangeIter<'a> {
     snapshot: &'a MdbxSnapshot,
+    /// Lazily acquired if `snapshot.tx` was released via `release_read_pin_if_older_than`,
+    /// preserving single-point MVCC snapshot isolation across all chunks of this scan.
+    unpinned_tx: Option<Transaction<'static, RO, NoWriteMap>>,
     prefix: Option<Vec<u8>>,
     upper_exclusive: Option<Vec<u8>>,
     direction: SeekDirection,
@@ -264,6 +298,7 @@ impl<'a> MdbxBorrowedRangeIter<'a> {
     ) -> Self {
         Self {
             snapshot,
+            unpinned_tx: None,
             prefix: prefix.filter(|p| !p.is_empty()).map(<[u8]>::to_vec),
             upper_exclusive: upper_exclusive.map(<[u8]>::to_vec),
             direction,
@@ -284,10 +319,10 @@ impl<'a> MdbxBorrowedRangeIter<'a> {
         } else {
             64
         };
-        let (rows, exhausted) = {
-            let _guard = self.snapshot.tx_read_lock.lock();
+        let (rows, exhausted) = if let Some(tx) = self.unpinned_tx.as_ref() {
             fetch_range_chunk(
-                &self.snapshot.tx,
+                tx,
+                self.snapshot.data_dbi,
                 &self.snapshot.static_files,
                 self.prefix.as_deref(),
                 self.upper_exclusive.as_deref(),
@@ -295,12 +330,51 @@ impl<'a> MdbxBorrowedRangeIter<'a> {
                 self.last_yielded_key.as_deref(),
                 chunk_limit,
             )
+        } else {
+            let guard = self.snapshot.tx.lock();
+            if let Some((tx, _opened_at)) = guard.as_ref() {
+                fetch_range_chunk(
+                    tx,
+                    self.snapshot.data_dbi,
+                    &self.snapshot.static_files,
+                    self.prefix.as_deref(),
+                    self.upper_exclusive.as_deref(),
+                    self.direction,
+                    self.last_yielded_key.as_deref(),
+                    chunk_limit,
+                )
+            } else {
+                drop(guard);
+                let fresh = MdbxStore::begin_ro_txn_resilient(&self.snapshot.db)
+                    .expect("MDBX begin_ro_txn for unpinned snapshot iterator");
+                // SAFETY: `self.snapshot.db` is held alive by `self.snapshot: &'a MdbxSnapshot`
+                // and `Drop` explicitly drops `unpinned_tx` before the iterator finishes.
+                let tx_static: Transaction<'static, RO, NoWriteMap> =
+                    unsafe { std::mem::transmute(fresh) };
+                let tx_ref = self.unpinned_tx.insert(tx_static);
+                fetch_range_chunk(
+                    tx_ref,
+                    self.snapshot.data_dbi,
+                    &self.snapshot.static_files,
+                    self.prefix.as_deref(),
+                    self.upper_exclusive.as_deref(),
+                    self.direction,
+                    self.last_yielded_key.as_deref(),
+                    chunk_limit,
+                )
+            }
         };
         self.exhausted = exhausted;
         if let Some((last_key, _)) = rows.last() {
             self.last_yielded_key = Some(last_key.clone());
         }
         self.buffer = rows.into_iter();
+    }
+}
+
+impl Drop for MdbxBorrowedRangeIter<'_> {
+    fn drop(&mut self) {
+        let _ = self.unpinned_tx.take();
     }
 }
 
@@ -338,9 +412,36 @@ impl StoreSnapshot for MdbxSnapshot {
         if let Some(pending) = self.pending_change(key) {
             return pending;
         }
-        let _guard = self.tx_read_lock.lock();
-        let txn_raw = self.tx.txn().0;
-        get_raw_with_dbi(txn_raw, self.data_dbi, key, &self.static_files)
+        self.with_ro_txn(|txn| {
+            get_raw_with_dbi(txn.txn().0, self.data_dbi, key, &self.static_files)
+        })
+    }
+
+    fn with_raw_value_bytes(&self, key: &[u8], visitor: &mut dyn FnMut(&[u8])) -> bool {
+        if self.has_pending_changes.load(Ordering::Acquire) {
+            let pending = self.pending_changes.lock();
+            if let Some(entry) = pending.get(key) {
+                return match entry.as_deref() {
+                    Some(bytes) => {
+                        visitor(bytes);
+                        true
+                    }
+                    None => false,
+                };
+            }
+        }
+        self.with_ro_txn(|txn| {
+            with_raw_with_dbi(
+                txn.txn().0,
+                self.data_dbi,
+                key,
+                &self.static_files,
+                |bytes| {
+                    visitor(bytes);
+                },
+            )
+            .is_some()
+        })
     }
 
     fn try_multi_get_bytes(&self, keys: &[&[u8]]) -> Vec<Option<Vec<u8>>> {
@@ -349,29 +450,42 @@ impl StoreSnapshot for MdbxSnapshot {
         }
         let has_pending = self.has_pending_changes.load(Ordering::Acquire);
         if !has_pending {
-            let _guard = self.tx_read_lock.lock();
-            let txn_raw = self.tx.txn().0;
-            return keys
-                .iter()
-                .map(|key| get_raw_with_dbi(txn_raw, self.data_dbi, key, &self.static_files))
-                .collect();
+            return self.with_ro_txn(|txn| {
+                let txn_raw = txn.txn().0;
+                keys.iter()
+                    .map(|key| get_raw_with_dbi(txn_raw, self.data_dbi, key, &self.static_files))
+                    .collect()
+            });
         }
 
         let pending = self.pending_changes.lock();
-        let _guard = self.tx_read_lock.lock();
-        let txn_raw = self.tx.txn().0;
-        keys.iter()
-            .map(|&key| {
-                if let Some(entry) = pending.get(key) {
-                    return entry.clone();
-                }
-                get_raw_with_dbi(txn_raw, self.data_dbi, key, &self.static_files)
-            })
-            .collect()
+        self.with_ro_txn(|txn| {
+            let txn_raw = txn.txn().0;
+            keys.iter()
+                .map(|&key| {
+                    if let Some(entry) = pending.get(key) {
+                        return entry.clone();
+                    }
+                    get_raw_with_dbi(txn_raw, self.data_dbi, key, &self.static_files)
+                })
+                .collect()
+        })
     }
 
     fn store(&self) -> Arc<dyn Store> {
         Arc::clone(&self.store_view)
+    }
+
+    fn release_read_pin(&self) {
+        let _ = self.tx.lock().take();
+    }
+
+    fn ro_txn_age(&self) -> Option<Duration> {
+        MdbxSnapshot::ro_txn_age(self)
+    }
+
+    fn release_read_pin_if_older_than(&self, max_age: Duration) -> bool {
+        MdbxSnapshot::release_read_pin_if_older_than(self, max_age)
     }
 
     fn seek_limited_bytes(
@@ -385,15 +499,17 @@ impl StoreSnapshot for MdbxSnapshot {
             return Vec::new();
         }
         if !self.has_pending_changes.load(Ordering::Acquire) {
-            let _guard = self.tx_read_lock.lock();
-            return seek_limited_from_ro_txn(
-                &self.tx,
-                &self.static_files,
-                key_prefix,
-                start,
-                direction,
-                limit,
-            );
+            return self.with_ro_txn(|tx| {
+                seek_limited_from_ro_txn(
+                    tx,
+                    self.data_dbi,
+                    &self.static_files,
+                    key_prefix,
+                    start,
+                    direction,
+                    limit,
+                )
+            });
         }
 
         // Fast bounded merge: count matching pending deletes so we request at most
@@ -430,17 +546,17 @@ impl StoreSnapshot for MdbxSnapshot {
         };
 
         let db_fetch_limit = limit.saturating_add(matching_deletes.len());
-        let committed = {
-            let _guard = self.tx_read_lock.lock();
+        let committed = self.with_ro_txn(|tx| {
             seek_limited_from_ro_txn(
-                &self.tx,
+                tx,
+                self.data_dbi,
                 &self.static_files,
                 key_prefix,
                 start,
                 direction,
                 db_fetch_limit,
             )
-        };
+        });
 
         let mut merged = BTreeMap::<Vec<u8>, Vec<u8>>::new();
         for (k, v) in committed {
@@ -473,10 +589,8 @@ impl StoreSnapshot for MdbxSnapshot {
 
 impl Drop for MdbxSnapshot {
     fn drop(&mut self) {
-        // SAFETY: Drop the MVCC read transaction before releasing `self.db`.
-        unsafe {
-            ManuallyDrop::drop(&mut self.tx);
-        }
+        // Explicitly release the MVCC read transaction before dropping `self.db`.
+        let _ = self.tx.get_mut().take();
         let _ = &self.db;
     }
 }

@@ -69,7 +69,7 @@ macro_rules! uint_type {
                 let mut offset = 0usize;
                 $(
                     {
-                        const FIELD_SIZE: usize = std::mem::size_of::<$fty>();
+                        const FIELD_SIZE: usize = core::mem::size_of::<$fty>();
                         let mut buf = [0u8; FIELD_SIZE];
                         buf.copy_from_slice(&value[offset..offset + FIELD_SIZE]);
                         result.$field = <$fty>::from_le_bytes(buf);
@@ -91,7 +91,10 @@ macro_rules! uint_type {
                 match Self::from_bytes(value) {
                     Ok(result) => result,
                     Err(e) => {
-                        tracing::error!("Invalid {} input: {e}", stringify!($name));
+                        $crate::__log_error(&$crate::__format!(
+                            "Invalid {} input: {e}",
+                            stringify!($name)
+                        ));
                         Self::zero()
                     }
                 }
@@ -153,31 +156,31 @@ macro_rules! uint_type {
             }
         }
 
-        impl std::fmt::Display for $name {
-            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        impl core::fmt::Display for $name {
+            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
                 write!(f, "{}", self.to_hex_string())
             }
         }
 
-        impl std::fmt::Debug for $name {
-            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        impl core::fmt::Debug for $name {
+            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
                 write!(f, "{}({})", stringify!($name), self.to_hex_string())
             }
         }
 
-        impl std::str::FromStr for $name {
+        impl core::str::FromStr for $name {
             type Err = $crate::PrimitiveError;
             fn from_str(s: &str) -> Result<Self, Self::Err> { Self::parse(s) }
         }
 
         impl PartialOrd for $name {
-            fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+            fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
                 Some(self.cmp(other))
             }
         }
 
         impl Ord for $name {
-            fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+            fn cmp(&self, other: &Self) -> core::cmp::Ordering {
                 $crate::__uint_type_cmp!(@reverse self, other; [$($field),+])
             }
         }
@@ -210,10 +213,18 @@ macro_rules! __uint_type_as_ref {
             #[inline]
             fn as_ref(&self) -> &[u8; $size] {
                 const _: () = assert!(
-                    std::mem::size_of::<$name>() == $size,
+                    core::mem::size_of::<$name>() == $size,
                     concat!(stringify!($name), " has unexpected padding")
                 );
-                unsafe { &*(self as *const Self).cast::<[u8; $size]>() }
+                // SAFETY: `$name` is `#[repr(C)]` with exact size `$size` (no padding
+                // bytes) and `[u8; $size]` has alignment 1, so any well-aligned `&$name`
+                // is validly aligned for `&[u8; $size]`.
+                const _: () =
+                    assert!(core::mem::align_of::<$name>() >= core::mem::align_of::<[u8; $size]>());
+                #[allow(unsafe_code)]
+                unsafe {
+                    &*(self as *const Self).cast::<[u8; $size]>()
+                }
             }
         }
     };
@@ -234,13 +245,13 @@ macro_rules! __uint_type_cmp {
     };
     (@compare $a:expr_2021, $b:expr_2021; $first:ident $(, $rest:ident)*) => {
         match $a.$first.cmp(&$b.$first) {
-            std::cmp::Ordering::Equal => {
+            core::cmp::Ordering::Equal => {
                 $crate::__uint_type_cmp!(@compare $a, $b; $($rest),*)
             }
             other => other,
         }
     };
     (@compare $a:expr_2021, $b:expr_2021;) => {
-        std::cmp::Ordering::Equal
+        core::cmp::Ordering::Equal
     };
 }

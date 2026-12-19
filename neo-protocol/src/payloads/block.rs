@@ -2,9 +2,9 @@
 // Licensed under the MIT License. See LICENSE file for details.
 use super::{Header, Transaction, codec_hash};
 use crate::witness::{Witness, WitnessData};
-use neo_codec::{IoResult, Serializable};
 use neo_cryptography::MerkleTree;
 use neo_primitives::PrimitiveResult;
+use neo_primitives::codec::{IoResult, Serializable};
 use neo_primitives::{Inventory, InventoryType, SerializablePayload, UInt160, UInt256};
 use serde::{Deserialize, Serialize};
 use std::any::Any;
@@ -27,6 +27,13 @@ impl Block {
         Self {
             header: Header::new(),
             transactions: Vec::new(),
+        }
+    }
+    /// Creates a block from a header and transaction list without cloning.
+    pub fn from_parts(header: Header, transactions: Vec<Transaction>) -> Self {
+        Self {
+            header,
+            transactions,
         }
     }
     /// Gets the header hash.

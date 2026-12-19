@@ -2,18 +2,15 @@
 
 use super::*;
 use crate::Crypto;
-use neo_codec::serializable::helper::get_var_size_bytes;
-use neo_codec::var_int::write_var_int;
+use neo_primitives::codec::serializable::helper::get_var_size_bytes;
+use neo_primitives::codec::var_int::write_var_int;
 use rayon::prelude::*;
 
 impl<S> Trie<S>
 where
     S: MptStoreSnapshot,
 {
-    pub(in super::super) fn serial_hash_subtrees(
-        node: &Node,
-        profile: Option<&MptProfile>,
-    ) -> MptResult<()> {
+    pub(crate) fn serial_hash_subtrees(node: &Node, profile: Option<&MptProfile>) -> MptResult<()> {
         let _timer = MptProfileTimer::new(profile, MptProfileStage::Hash);
         Self::serial_hash_subtrees_depth(node, profile)
     }

@@ -4,6 +4,8 @@
 //! and `Trie` types together with the supporting serialization logic used
 //! throughout the Neo stack.
 
+/// Single-pass O(N) bottom-up canonical MPT builder (Staged Sync / Snap Sync)
+pub mod bottom_up;
 /// Cache management for MPT nodes
 pub mod cache;
 /// Error types for MPT operations
@@ -12,6 +14,8 @@ pub mod error;
 pub mod node;
 /// Node type enumeration
 pub mod node_type;
+/// Path-addressed (pruned) MPT trie implementation
+pub mod path_trie;
 /// Optional MPT wall-clock profiling
 pub mod profile;
 /// Opt-in cache for repeated MPT proof construction
@@ -24,6 +28,7 @@ pub mod trie;
 #[cfg(test)]
 mod tests;
 
+pub use bottom_up::{BottomUpBuildStats, build_hash_trie_bottom_up, build_path_trie_bottom_up};
 pub use cache::get_cache_count;
 pub use cache::get_cache_stats;
 pub use cache::{
@@ -33,8 +38,9 @@ pub use cache::{
 /// Type alias for [`MptCache`].
 pub type Cache<S> = MptCache<S>;
 pub use error::{MptError, MptResult};
-pub use node::Node;
+pub use node::{MAX_KEY_LENGTH, MAX_VALUE_LENGTH, Node};
 pub use node_type::NodeType;
+pub use path_trie::{PATH_NODE_KEY_PREFIX, PATH_VALUE_SLOT_SENTINEL, PathTrie, path_node_key};
 pub use profile::{MptProfile, MptProfileSnapshot, MptProfileStage};
 pub use proof_cache::{
     CommittedRoot, PROOF_FORMAT_VERSION, ProofBundle, ProofCache, ProofCacheConfig, ProofCacheKey,

@@ -6,9 +6,9 @@ mod storage_watch;
 pub mod trackable;
 
 pub use cache::{OnEntryDelegate, PersistenceDataCache, StorageAccessObserver};
-pub(crate) use cache::{StoreFindFn, StoreGetFn, StoreSeekFn};
+pub(crate) use cache::{StoreFindFn, StoreGetFn};
 pub use prefetch::{PrefetchConfig, PrefetchLimits, PrefetchMetricsSnapshot, PrefetchPattern};
 pub use trackable::{
     DataCacheConfig, DataCacheError, DataCacheResult, LiveStorageItem, RawWriteArena, Trackable,
-    live_storage_item,
+    TrackableEntry, live_storage_item,
 };

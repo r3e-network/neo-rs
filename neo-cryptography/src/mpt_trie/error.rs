@@ -1,5 +1,5 @@
-use neo_codec::IoError;
 use neo_primitives::PrimitiveError;
+use neo_primitives::codec::IoError;
 use thiserror::Error;
 
 /// Result type alias for MPT trie operations.

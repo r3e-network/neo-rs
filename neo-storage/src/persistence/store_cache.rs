@@ -4,7 +4,7 @@ use super::{
     commit_profile::{StoreCommitProfiler, StoreCommitStage, StoreCommitTimer},
     data_cache::{
         DataCacheConfig, DataCacheError, DataCacheResult, PersistenceDataCache,
-        PrefetchMetricsSnapshot, StoreSeekFn,
+        PrefetchMetricsSnapshot, cache::StoreBacking,
     },
     read_only_store::{ReadOnlyStore, ReadOnlyStoreGeneric},
     seek_direction::SeekDirection,
@@ -17,16 +17,14 @@ use crate::types::{StorageItem, StorageKey};
 use std::sync::Arc;
 use tracing::warn;
 
-/// Represents a cache for the snapshot or database of the NEO blockchain.
-type StoreGetFn = dyn Fn(&StorageKey) -> Option<StorageItem> + Send + Sync;
-type StoreFindFn =
-    dyn Fn(Option<&StorageKey>, SeekDirection) -> Vec<(StorageKey, StorageItem)> + Send + Sync;
+/// Exact number of `Arc<dyn StoreSnapshot>` handles held internally by a
+/// `StoreCache` constructed via `StoreCache::new_from_snapshot_with_config`:
+/// 1 single handle inside [`PersistenceDataCache::backing`] (no wrapper closures).
+const SNAPSHOT_INTERNAL_REFS: usize = 1;
 
 /// Write-tracking cache fronting a [`Store`] or [`StoreSnapshot`].
 pub struct StoreCache {
     data_cache: Arc<PersistenceDataCache>,
-    store: Option<Arc<dyn Store>>,
-    snapshot: Option<Arc<dyn StoreSnapshot>>,
     commit_profiler: Option<Arc<dyn StoreCommitProfiler>>,
 }
 
@@ -34,8 +32,11 @@ impl std::fmt::Debug for StoreCache {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("StoreCache")
             .field("data_cache", &self.data_cache)
-            .field("has_store", &self.store.is_some())
-            .field("has_snapshot", &self.snapshot.is_some())
+            .field("has_store", &self.data_cache.backing_store().is_some())
+            .field(
+                "has_snapshot",
+                &self.data_cache.backing_snapshot().is_some(),
+            )
             .field("has_commit_profiler", &self.commit_profiler.is_some())
             .finish_non_exhaustive()
     }
@@ -48,8 +49,18 @@ impl StoreCache {
     }
 
     /// Initializes a new instance of the StoreCache class with a store.
+    ///
+    /// Automatically disables the layered `ReadCache` LRU/bloom filter when the
+    /// backing store is already in-memory or serves reads directly from OS
+    /// page-cached `mmap` pages (such as `MdbxStore`).
     pub fn new_from_store(store: Arc<dyn Store>, read_only: bool) -> Self {
-        Self::new_from_store_with_config(store, read_only, DataCacheConfig::default())
+        let bypass_read_cache = store.is_in_memory() || store.is_memory_mapped();
+        let config = DataCacheConfig {
+            enable_read_cache: !bypass_read_cache,
+            enable_hot_key_cache: !store.is_in_memory(),
+            ..DataCacheConfig::default()
+        };
+        Self::new_from_store_with_config(store, read_only, config)
     }
 
     /// Initializes a new instance with a store and custom configuration.
@@ -58,42 +69,11 @@ impl StoreCache {
         read_only: bool,
         config: DataCacheConfig,
     ) -> Self {
-        let store_for_get = store.clone();
-        let store_for_multi_get = store.clone();
-        let store_for_find = store.clone();
-        let store_for_seek = store.clone();
-        let store_generation = store.clone();
-        let store_get: Arc<StoreGetFn> =
-            Arc::new(move |key: &StorageKey| store_for_get.try_get(key));
-        let store_find: Arc<StoreFindFn> = Arc::new(move |prefix, direction| {
-            store_for_find
-                .find(prefix, direction)
-                .collect::<Vec<(StorageKey, StorageItem)>>()
-        });
-        // Prefetch scans go through the bounded seek so the backing store stops
-        // at the requested row count instead of materialising a whole prefix.
-        let store_seek: Arc<StoreSeekFn> = Arc::new(move |prefix, start, direction, limit| {
-            store_for_seek.seek_limited(prefix, start, direction, limit)
-        });
-        let mut data_cache = PersistenceDataCache::new_with_config(
-            read_only,
-            Some(store_get),
-            Some(store_find),
-            config,
-        );
-        data_cache.set_store_multi_get(move |keys| store_for_multi_get.try_multi_get(keys));
-        data_cache.set_store_seek(move |prefix, start, direction, limit| {
-            store_seek(prefix, start, direction, limit)
-        });
-        // A store-backed cache is a latest-state view: other writers may commit
-        // to the same store, so cached reads must be revalidated against the
-        // store's version before they are returned.
-        data_cache.set_generation_source(move || store_generation.state_generation());
+        let data_cache =
+            PersistenceDataCache::new_with_backing(read_only, StoreBacking::Store(store), config);
         Self {
             data_cache: Arc::new(data_cache),
             commit_profiler: None,
-            store: Some(store),
-            snapshot: None,
         }
     }
 
@@ -117,6 +97,17 @@ impl StoreCache {
         self.data_cache.prefetch_metrics()
     }
 
+    /// Releases the backing snapshot's pinned MVCC read-only transaction if it
+    /// has been held at least `max_age` (preventing long-lived RPC readers from
+    /// blocking MDBX freelist page reclamation and triggering `MDBX_MAP_FULL`).
+    ///
+    /// Returns `true` when a pinned read transaction was released.
+    pub fn release_read_pin_if_older_than(&self, max_age: std::time::Duration) -> bool {
+        self.data_cache
+            .backing_snapshot()
+            .is_some_and(|snapshot| snapshot.release_read_pin_if_older_than(max_age))
+    }
+
     /// Initializes a new instance of the StoreCache class with a snapshot.
     pub fn new_from_snapshot(snapshot: Arc<dyn StoreSnapshot>) -> Self {
         Self::new_from_snapshot_with_config(snapshot, DataCacheConfig::default())
@@ -127,78 +118,11 @@ impl StoreCache {
         snapshot: Arc<dyn StoreSnapshot>,
         config: DataCacheConfig,
     ) -> Self {
-        let snapshot_for_get = snapshot.clone();
-        let snapshot_for_multi_get = snapshot.clone();
-        let snapshot_for_multi_get_raw = snapshot.clone();
-        let snapshot_for_find = snapshot.clone();
-        let snapshot_for_seek = snapshot.clone();
-        let snapshot_get: Arc<StoreGetFn> = Arc::new(move |key: &StorageKey| {
-            key.with_serialized_bytes(|key_bytes| {
-                snapshot_for_get
-                    .try_get_bytes(key_bytes)
-                    .map(StorageItem::from_bytes)
-            })
-        });
-        let snapshot_find: Arc<StoreFindFn> = Arc::new(move |prefix, direction| {
-            let prefix_bytes = prefix.map(|key| key.as_bytes().into_owned());
-            snapshot_for_find
-                .find(prefix_bytes.as_ref(), direction)
-                .map(|(key, value)| (StorageKey::from_bytes(&key), StorageItem::from_bytes(value)))
-                .collect::<Vec<(StorageKey, StorageItem)>>()
-        });
-        let snapshot_seek = move |prefix: Option<&StorageKey>,
-                                  start: Option<&StorageKey>,
-                                  direction: SeekDirection,
-                                  limit: usize| {
-            let prefix_bytes = prefix.map(|key| key.as_bytes().into_owned());
-            let start_bytes = start.map(|key| key.as_bytes().into_owned());
-            snapshot_for_seek
-                .seek_limited_bytes(
-                    prefix_bytes.as_deref(),
-                    start_bytes.as_deref(),
-                    direction,
-                    limit,
-                )
-                .into_iter()
-                .map(|(key, value)| (StorageKey::from_bytes(&key), StorageItem::from_bytes(value)))
-                .collect()
-        };
-        let mut data_cache = PersistenceDataCache::new_with_config(
-            false,
-            Some(snapshot_get),
-            Some(snapshot_find),
-            config,
-        );
-        data_cache.set_benefits_from_prewarm(snapshot.benefits_from_prewarm());
-        data_cache.set_store_multi_get(move |keys| {
-            let mut arena = Vec::with_capacity(keys.len() * 36);
-            let mut ranges = Vec::with_capacity(keys.len());
-            for key in keys {
-                let start = arena.len();
-                key.with_serialized_bytes(|raw| arena.extend_from_slice(raw));
-                ranges.push((start, arena.len()));
-            }
-            let key_slices: Vec<&[u8]> = ranges
-                .into_iter()
-                .map(|(start, end)| &arena[start..end])
-                .collect();
-            snapshot_for_multi_get
-                .try_multi_get_bytes(&key_slices)
-                .into_iter()
-                .map(|opt| opt.map(StorageItem::from_bytes))
-                .collect()
-        });
-        data_cache.set_store_multi_get_raw(move |raw_keys| {
-            snapshot_for_multi_get_raw.try_multi_get_bytes(raw_keys)
-        });
-        data_cache.set_store_seek(snapshot_seek);
-        data_cache.set_store_token(snapshot.store_token());
-        data_cache.set_snapshot_generation(snapshot.store().state_generation());
+        let data_cache =
+            PersistenceDataCache::new_with_backing(false, StoreBacking::Snapshot(snapshot), config);
         Self {
             data_cache: Arc::new(data_cache),
             commit_profiler: None,
-            store: None,
-            snapshot: Some(snapshot),
         }
     }
 
@@ -238,16 +162,16 @@ impl StoreCache {
             return Ok(());
         }
 
-        let backing_store = self
-            .snapshot
-            .as_ref()
+        let backing_snapshot = self.data_cache.backing_snapshot();
+        let backing_store = backing_snapshot
             .map(|snapshot| snapshot.store())
-            .or_else(|| self.store.clone());
+            .or_else(|| self.data_cache.backing_store().cloned());
         if let Some(store_arc) = backing_store.as_ref() {
             let consumed_owned = release_exclusive_pin && self.data_cache.is_exclusively_owned();
             if consumed_owned
                 && store_arc.supports_direct_commit()
-                && let Some(snapshot) = self.snapshot.as_ref()
+                && let Some(snapshot) = backing_snapshot
+                && Arc::strong_count(snapshot) == SNAPSHOT_INTERNAL_REFS
             {
                 snapshot.release_read_pin();
             }
@@ -301,9 +225,9 @@ impl StoreCache {
                 self.commit_profiler.as_deref(),
                 StoreCommitStage::WriterSnapshotOpen,
             );
-            if let Some(snapshot_arc) = self.snapshot.as_ref() {
+            if let Some(snapshot_arc) = self.data_cache.backing_snapshot() {
                 snapshot_arc.store().snapshot()
-            } else if let Some(store_arc) = self.store.as_ref() {
+            } else if let Some(store_arc) = self.data_cache.backing_store() {
                 store_arc.snapshot()
             } else {
                 let msg = "no backing store available for commit";
@@ -501,5 +425,42 @@ mod tests {
         // Key 3 was deleted in snapshot, so only Key 4 remains.
         assert_eq!(tail.len(), 1);
         assert_eq!(tail[0].0.suffix(), &[0xAA, 4]);
+    }
+
+    #[test]
+    fn snapshot_pin_release_respects_external_snapshot_holders() {
+        let store = Arc::new(MemoryStore::new());
+        let key = StorageKey::new(7, vec![0xBB]);
+        {
+            let mut init = StoreCache::new_from_store(store.clone(), false);
+            init.add(key.clone(), StorageItem::from_bytes(vec![1]));
+            init.commit();
+        }
+
+        // Exclusive snapshot refcount matches `SNAPSHOT_INTERNAL_REFS`.
+        let exclusive_snap = store.snapshot();
+        let exclusive_cache = StoreCache::new_from_snapshot(exclusive_snap);
+        assert_eq!(
+            Arc::strong_count(
+                exclusive_cache
+                    .data_cache
+                    .backing_snapshot()
+                    .expect("snapshot")
+            ),
+            SNAPSHOT_INTERNAL_REFS
+        );
+
+        // External clone must keep its MVCC read pin intact when a StoreTransaction commits.
+        let shared_snap = store.snapshot();
+        let mut tx = crate::persistence::StoreTransaction::from_snapshot(Arc::clone(&shared_snap));
+        tx.cache_mut()
+            .update(key.clone(), StorageItem::from_bytes(vec![2]));
+        tx.commit().expect("commit");
+        assert_eq!(
+            shared_snap.try_get_bytes(&key.to_array()),
+            Some(vec![1]),
+            "external snapshot holder must retain its pre-commit MVCC view"
+        );
+        assert!(!exclusive_cache.release_read_pin_if_older_than(std::time::Duration::ZERO));
     }
 }

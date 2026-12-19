@@ -1,5 +1,7 @@
 //! `ContractParameterType` - matches C# Neo.SmartContract.ContractParameterType exactly
 
+#[cfg(not(feature = "std"))]
+use crate::alloc_prelude::*;
 use crate::{impl_protocol_enum_from_str, protocol_enum_repr};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 

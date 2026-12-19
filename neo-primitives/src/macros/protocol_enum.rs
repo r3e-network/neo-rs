@@ -149,7 +149,7 @@ macro_rules! protocol_enum {
             fn serialize<S: ::serde::Serializer>(
                 &self,
                 serializer: S,
-            ) -> ::std::result::Result<S::Ok, S::Error> {
+            ) -> ::core::result::Result<S::Ok, S::Error> {
                 serializer.serialize_u8(self.to_byte())
             }
         }
@@ -157,10 +157,10 @@ macro_rules! protocol_enum {
         impl<'de> ::serde::Deserialize<'de> for $name {
             fn deserialize<D: ::serde::Deserializer<'de>>(
                 deserializer: D,
-            ) -> ::std::result::Result<Self, D::Error> {
+            ) -> ::core::result::Result<Self, D::Error> {
                 let byte = <u8 as ::serde::Deserialize>::deserialize(deserializer)?;
                 Self::from_byte(byte).ok_or_else(|| {
-                    ::serde::de::Error::custom(format!(
+                    ::serde::de::Error::custom($crate::__format!(
                         "Invalid {} byte: {byte}",
                         stringify!($name)
                     ))
@@ -185,10 +185,10 @@ macro_rules! impl_protocol_enum_from_str {
             $(aliases = [$($alias:literal => $alias_variant:ident),* $(,)?];)?
         }
     ) => {
-        impl ::std::str::FromStr for $name {
-            type Err = ::std::string::String;
+        impl ::core::str::FromStr for $name {
+            type Err = $crate::__String;
 
-            fn from_str(value: &str) -> ::std::result::Result<Self, Self::Err> {
+            fn from_str(value: &str) -> ::core::result::Result<Self, Self::Err> {
                 for candidate in Self::ALL {
                     if value.eq_ignore_ascii_case(candidate.as_str()) {
                         return Ok(candidate);
@@ -285,8 +285,8 @@ macro_rules! protocol_enum_repr {
             }
         }
 
-        impl ::std::fmt::Display for $name {
-            fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        impl ::core::fmt::Display for $name {
+            fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
                 write!(f, "{}", self.as_str())
             }
         }

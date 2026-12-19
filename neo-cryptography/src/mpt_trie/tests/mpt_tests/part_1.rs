@@ -4,8 +4,8 @@ use super::*;
 use crate::mpt_trie::{
     MptCache, MptResult, MptStoreSnapshot, NODE_KEY_PREFIX, Node, NodeType, Trie, node_key,
 };
-use neo_codec::{BinaryWriter, MemoryReader, Serializable};
 use neo_primitives::UInt256;
+use neo_primitives::codec::{BinaryWriter, MemoryReader, Serializable};
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::sync::Arc;

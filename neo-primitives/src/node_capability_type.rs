@@ -34,8 +34,8 @@ impl NodeCapabilityType {
     pub const MAX_VALUE: u8 = u8::MAX;
 }
 
-impl std::fmt::Display for NodeCapabilityType {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for NodeCapabilityType {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Unknown(value) => write!(f, "Unknown(0x{value:02x})"),
             _ => write!(f, "{}", self.as_str()),

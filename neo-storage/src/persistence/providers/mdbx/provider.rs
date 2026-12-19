@@ -70,18 +70,37 @@ impl MdbxStoreProvider {
     }
 
     /// Opens a concrete [`MdbxStore`] handle for callers or tests inspecting tiering telemetry.
+    ///
+    /// Deduplicates already-open environments by normalized path so libmdbx's
+    /// single-open-per-process constraint is respected.
     pub fn open_mdbx_store(&self, path: &str) -> StorageResult<Arc<MdbxStore>> {
         let resolved = self.resolved_path(path);
+        let source = absolute_normalized(&resolved);
+        let mut opened = self.opened.lock();
+        opened.retain(|(_, store)| store.strong_count() > 0);
+        if let Some((_, existing)) = opened.iter().find(|(p, _)| *p == source)
+            && let Some(store) = existing.upgrade()
+        {
+            if store.is_read_only() != self.config.storage.read_only {
+                return Err(StorageError::invalid_operation(format!(
+                    "MDBX store at {} is already open with read_only={} (requested read_only={})",
+                    source.display(),
+                    store.is_read_only(),
+                    self.config.storage.read_only
+                )));
+            }
+            return Ok(store);
+        }
+
         let store_config = MdbxConfig {
             storage: StorageConfig {
-                path: resolved.clone(),
+                path: resolved,
                 ..self.config.storage.clone()
             },
             ..self.config.clone()
         };
         let store = Arc::new(MdbxStore::open(&store_config)?);
-        let source = absolute_normalized(&resolved);
-        self.opened.lock().push((source, Arc::downgrade(&store)));
+        opened.push((source, Arc::downgrade(&store)));
         Ok(store)
     }
 

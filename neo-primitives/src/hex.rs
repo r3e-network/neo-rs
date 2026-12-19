@@ -4,6 +4,9 @@
 //! are its implementation and the form available to the crates `neo-cryptography`
 //! itself builds on, so no other crate binds the `hex` crate directly.
 
+#[cfg(not(feature = "std"))]
+use crate::alloc_prelude::*;
+
 /// Lowercase hex string for `data`.
 #[must_use]
 #[inline]

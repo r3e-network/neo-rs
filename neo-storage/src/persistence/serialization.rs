@@ -1,6 +1,6 @@
 //! Storage-owned serialization facade.
 //!
-//! Thin wrappers over [`neo_codec::serialization`] that surface codec failures as
+//! Thin wrappers over [`neo_primitives::codec::serialization`] that surface codec failures as
 //! [`StorageError`] instead of the raw [`CodecError`]. This makes neo-storage the
 //! persistence authority for serialization: callers inside the storage crate (and
 //! downstream crates that depend on it) get a single, storage-native error type
@@ -10,9 +10,9 @@
 //! the C# Neo implementation exactly; this module only adapts the error channel.
 
 use crate::error::{StorageError, StorageResult};
-use neo_codec::codec_error::CodecError;
-use neo_codec::serialization as codec;
-use neo_codec::{BinaryWriter, Serializable};
+use neo_primitives::codec::codec_error::CodecError;
+use neo_primitives::codec::serialization as codec;
+use neo_primitives::codec::{BinaryWriter, Serializable};
 use serde::{Deserialize, Serialize};
 
 /// Maps a codec failure onto the storage-native error type, preserving the
@@ -92,8 +92,8 @@ pub fn decompress_data(compressed_data: &[u8]) -> StorageResult<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use neo_codec::{IoError, IoResult, MemoryReader};
     use neo_primitives::UInt160;
+    use neo_primitives::codec::{IoError, IoResult, MemoryReader};
 
     #[derive(Debug, Default)]
     struct RejectNeo;

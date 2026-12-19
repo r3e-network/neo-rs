@@ -2,8 +2,8 @@
 // Licensed under the MIT License. See LICENSE file for details.
 use super::{codec_hash, single_witness_script};
 use crate::witness::{Witness, WitnessData};
-use neo_codec::IoResult;
 use neo_primitives::PrimitiveResult;
+use neo_primitives::codec::IoResult;
 use neo_primitives::{UInt160, UInt256};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -41,7 +41,24 @@ impl Clone for Header {
         }
     }
 }
+impl PartialEq for Header {
+    fn eq(&self, other: &Self) -> bool {
+        self.version == other.version
+            && self.prev_hash == other.prev_hash
+            && self.merkle_root == other.merkle_root
+            && self.timestamp == other.timestamp
+            && self.nonce == other.nonce
+            && self.index == other.index
+            && self.primary_index == other.primary_index
+            && self.next_consensus == other.next_consensus
+            && self.witness == other.witness
+    }
+}
+impl Eq for Header {}
 impl Header {
+    /// Fixed serialized width of the unsigned header prefix.
+    pub const UNSIGNED_WIRE_SIZE: usize = crate::header_wire::UnsignedHeader::WIRE_SIZE;
+
     /// Creates a header from explicit field values and an optional precomputed hash.
     #[allow(clippy::too_many_arguments)]
     pub fn from_parts(
@@ -218,21 +235,5 @@ impl neo_primitives::SerializablePayload for Header {
     }
     fn verification_script(&self, index: usize) -> &[u8] {
         single_witness_script(&self.witness, index, Witness::verification_script)
-    }
-}
-
-impl From<Header> for crate::execution::BlockHeader {
-    fn from(header: Header) -> Self {
-        crate::execution::BlockHeader::new(
-            header.version,
-            header.prev_hash,
-            header.merkle_root,
-            header.timestamp,
-            header.nonce,
-            header.index,
-            header.primary_index,
-            header.next_consensus,
-            vec![header.witness],
-        )
     }
 }

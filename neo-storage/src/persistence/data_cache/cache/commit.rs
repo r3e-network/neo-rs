@@ -783,8 +783,8 @@ impl PersistenceDataCache {
             }
         }
 
-        let store_item = if let Some(getter) = &self.store_get {
-            getter(key)
+        let store_item = if self.backing.is_some() || self.store_get.is_some() {
+            self.backing_get(key)
         } else if let Some(ref parent) = self.commit_parent {
             parent.get_unobserved(key)
         } else {
@@ -860,6 +860,52 @@ impl PersistenceDataCache {
                 );
             }
         }
+    }
+
+    /// Records a deletion tombstone for `key` even on a detached cache that has
+    /// no backing store reader (when the caller already verified existence in an
+    /// external persistent store).
+    pub fn try_delete_tombstone(&self, key: &StorageKey) -> DataCacheResult {
+        if self.read_only {
+            return Err(DataCacheError::ReadOnly);
+        }
+        if self.has_backing_store() || self.commit_parent.is_some() {
+            return self.try_delete(key);
+        }
+        let mut state = self.shared.inner.write();
+        if !state.live_cells.is_empty() {
+            state.live_cells.remove(key);
+        }
+        let current_state = state
+            .dictionary
+            .get(key)
+            .map_or(TrackState::NotFound, |t| t.state);
+        match current_state {
+            TrackState::Added => {
+                state.dictionary.remove(key);
+                if state.dictionary.is_empty() {
+                    self.shared
+                        .dictionary_non_empty
+                        .store(false, Ordering::Release);
+                }
+            }
+            TrackState::Changed | TrackState::None | TrackState::NotFound => {
+                let contract_id = key.id;
+                if contract_id == i32::MIN {
+                    state.state_root_dict_prefix_mask |= Self::storage_key_raw_prefix_bit(key);
+                }
+                state.dictionary.insert(
+                    key.clone(),
+                    Trackable::new(StorageItem::default(), TrackState::Deleted),
+                );
+                self.shared
+                    .dictionary_non_empty
+                    .store(true, Ordering::Release);
+                self.mark_pending_contract_write(contract_id);
+            }
+            TrackState::Deleted => {}
+        }
+        Ok(())
     }
 
     /// Commits tracked changes into the parent overlay (draining the local

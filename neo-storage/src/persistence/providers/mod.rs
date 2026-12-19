@@ -7,11 +7,8 @@ pub mod memory_snapshot;
 pub mod memory_store;
 /// Provider that creates [`MemoryStore`] instances.
 pub mod memory_store_provider;
-/// RocksDB-backed persistent storage provider and store implementation.
-#[cfg(feature = "rocksdb")]
-pub mod rocksdb;
 /// Pure Rust segmented append-only flat file cold payload store.
-#[cfg(feature = "mdbx")]
+#[cfg(feature = "static-file")]
 pub mod static_file;
 
 #[cfg(feature = "mdbx")]
@@ -19,5 +16,3 @@ pub use mdbx::{MdbxConfig, MdbxStoreProvider, MdbxSyncProfile, TieringPolicy};
 pub use memory_snapshot::MemorySnapshot;
 pub use memory_store::MemoryStore;
 pub use memory_store_provider::MemoryStoreProvider;
-#[cfg(feature = "rocksdb")]
-pub use rocksdb::RocksDBStoreProvider;

@@ -1,5 +1,7 @@
 //! FindOptions - matches C# Neo.SmartContract.FindOptions exactly
 
+#[cfg(not(feature = "std"))]
+use crate::alloc_prelude::*;
 use bitflags::bitflags;
 
 bitflags! {

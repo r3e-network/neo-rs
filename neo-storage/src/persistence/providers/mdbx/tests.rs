@@ -393,3 +393,396 @@ fn runtime_sync_modes_reopen_checkpoint_and_key_space_sizes() {
         Some(vec![2u8; 2048])
     );
 }
+
+#[test]
+fn zero_copy_reads_direct_arena_commit_and_read_pin_release() {
+    use crate::persistence::{
+        data_cache::RawWriteArena, providers::static_file::StaticFileConfig,
+        store_cache::StoreCache,
+    };
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    // Tiny cold segment ceiling forces rollover so we test BOTH sealed mmap
+    // and active-segment RAM mirror zero-copy paths in one test.
+    let cfg = test_config(dir.path()).with_static_file_config(StaticFileConfig {
+        segment_max_bytes: 1024,
+        verify_checksums_on_read: true,
+    });
+    let provider = MdbxStoreProvider::new(cfg);
+    let store = provider.get_store("").expect("open mdbx");
+    assert!(store.supports_direct_commit());
+
+    let k_inline = StorageKey::new(1, vec![0x01]);
+    let k_sealed_cold = StorageKey::new(1, vec![0x02]);
+    let k_active_cold = StorageKey::new(1, vec![0x03]);
+    let k_override = StorageKey::new(1, vec![0x04]);
+
+    let v_inline = vec![0x11u8; 32];
+    let v_sealed_cold = vec![0x22u8; 900];
+    let v_active_cold = vec![0x33u8; 700];
+    let v_arena = vec![0x44u8; 24];
+    let v_singleton = vec![0x55u8; 24];
+
+    let mut arena = RawWriteArena::new();
+    arena.push(&k_sealed_cold.to_array(), &v_sealed_cold);
+    arena.push(&k_override.to_array(), &v_arena);
+
+    let owned = vec![(k_active_cold.to_array(), v_active_cold.clone())];
+    let singletons = vec![(k_override.to_array(), v_singleton.clone())];
+    let mut tracked = vec![(&k_inline, Some(v_inline.as_slice()))];
+
+    store
+        .commit_tracked_and_raw_arena(&mut tracked, &arena, &owned, &singletons, None)
+        .expect("supported")
+        .expect("direct arena commit");
+
+    // 1. Direct zero-copy reads on Store (inline, sealed cold mmap, active cold mirror, singleton precedence).
+    assert_eq!(
+        store.with_raw_value(&k_inline.to_array(), <[u8]>::to_vec),
+        Some(v_inline.clone())
+    );
+    assert_eq!(
+        store.with_raw_value(&k_sealed_cold.to_array(), <[u8]>::to_vec),
+        Some(v_sealed_cold.clone())
+    );
+    assert_eq!(
+        store.with_raw_value(&k_active_cold.to_array(), <[u8]>::to_vec),
+        Some(v_active_cold.clone())
+    );
+    assert_eq!(
+        store.with_raw_value(&k_override.to_array(), <[u8]>::to_vec),
+        Some(v_singleton.clone())
+    );
+    assert!(
+        store
+            .with_raw_value(&StorageKey::new(9, vec![0xFF]).to_array(), <[u8]>::len)
+            .is_none()
+    );
+
+    // 2. Zero-copy reads on StoreSnapshot (including uncommitted puts & tombstones).
+    let mut snap = store.snapshot();
+    {
+        let sm = Arc::get_mut(&mut snap).expect("exclusive");
+        sm.put(k_inline.to_array(), vec![0xAA; 16]).unwrap();
+        sm.delete(k_override.to_array()).unwrap();
+    }
+    assert_eq!(
+        snap.with_raw_value(&k_inline.to_array(), <[u8]>::to_vec),
+        Some(vec![0xAA; 16])
+    );
+    assert!(
+        snap.with_raw_value(&k_override.to_array(), <[u8]>::len)
+            .is_none()
+    );
+    assert_eq!(
+        snap.with_raw_value(&k_sealed_cold.to_array(), <[u8]>::len),
+        Some(v_sealed_cold.len())
+    );
+
+    // 3. Releasing the MVCC read pin still permits fallback reads and clean drop.
+    snap.release_read_pin();
+    assert_eq!(
+        snap.with_raw_value(&k_active_cold.to_array(), <[u8]>::to_vec),
+        Some(v_active_cold.clone())
+    );
+    drop(snap);
+
+    // 4. End-to-end StoreCache -> PersistenceDataCache::with_value_bytes (dict + backing + overlay).
+    let sc = StoreCache::new_from_snapshot(store.snapshot());
+    let dc = sc.data_cache();
+    assert_eq!(
+        dc.with_value_bytes(&k_inline, <[u8]>::to_vec),
+        Some(v_inline)
+    );
+    assert_eq!(
+        dc.with_value_bytes(&k_sealed_cold, <[u8]>::len),
+        Some(v_sealed_cold.len())
+    );
+    let overlay = dc.clone_cache();
+    assert_eq!(
+        overlay.with_value_bytes(&k_active_cold, <[u8]>::to_vec),
+        Some(v_active_cold)
+    );
+}
+
+#[test]
+fn audit_regressions_short_keys_provider_dedup_snapshot_pin_and_rollover_rollback() {
+    use crate::persistence::{
+        StoreCache, StoreTransaction,
+        providers::static_file::{StaticFileConfig, StaticFileHead, StaticFileStore},
+    };
+    use crate::types::StorageItem;
+
+    // 1. Short raw StorageKey (< 4 bytes, is_short_raw == true) must round-trip and delete
+    //    cleanly through MDBX direct commit without gaining a bogus 4-byte zero prefix.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cfg = MdbxConfig::from_storage_config(StorageConfig {
+        path: dir.path().to_path_buf(),
+        ..Default::default()
+    });
+    let provider = MdbxStoreProvider::new(cfg);
+    let store_a = provider.open_mdbx_store("").expect("open A");
+    let store_b = provider.open_mdbx_store("").expect("open B dedup");
+    assert!(
+        Arc::ptr_eq(&store_a, &store_b),
+        "MdbxStoreProvider must deduplicate identical normalized paths"
+    );
+
+    let short_key = StorageKey::from_bytes(&[0x01, 0x02]);
+    let dyn_store: Arc<dyn Store> = store_a.clone();
+    {
+        let mut sc = StoreCache::new_from_snapshot(dyn_store.snapshot());
+        sc.add(
+            short_key.clone(),
+            StorageItem::from_bytes(b"short-val".to_vec()),
+        );
+        sc.try_commit().expect("direct commit short key");
+    }
+    assert_eq!(
+        dyn_store.with_raw_value(&[0x01, 0x02], <[u8]>::to_vec),
+        Some(b"short-val".to_vec())
+    );
+    assert_eq!(
+        dyn_store.try_get(&short_key).map(StorageItem::into_bytes),
+        Some(b"short-val".to_vec())
+    );
+    // External snapshot holder must keep MVCC pin intact across another StoreTransaction commit.
+    let external_snap = dyn_store.snapshot();
+    {
+        let mut tx = StoreTransaction::from_snapshot(Arc::clone(&external_snap));
+        tx.cache_mut().update(
+            short_key.clone(),
+            StorageItem::from_bytes(b"updated".to_vec()),
+        );
+        tx.commit().expect("tx commit");
+    }
+    assert_eq!(
+        external_snap.with_raw_value(&[0x01, 0x02], <[u8]>::to_vec),
+        Some(b"short-val".to_vec()),
+        "external MdbxSnapshot holder must remain pinned to pre-commit MVCC view"
+    );
+    drop(external_snap);
+
+    // Deleting the short key via StoreCache must delete the exact 2-byte key.
+    {
+        let mut sc = StoreCache::new_from_snapshot(dyn_store.snapshot());
+        sc.delete(short_key.clone());
+        sc.try_commit().expect("delete short key");
+    }
+    assert!(
+        dyn_store
+            .with_raw_value(&[0x01, 0x02], <[u8]>::len)
+            .is_none()
+    );
+
+    // 2. StaticFileStore rollback across rollover (with open handles on Windows) + unsynced sync().
+    let sf_dir = tempfile::tempdir().expect("sf tempdir");
+    let sf_cfg = StaticFileConfig {
+        segment_max_bytes: 128,
+        verify_checksums_on_read: true,
+    };
+    let sf = StaticFileStore::open(sf_dir.path(), StaticFileHead::default(), sf_cfg, false)
+        .expect("open sf");
+    let (refs0, head0) = sf
+        .append_batch(&[b"committed-seg0"], false)
+        .expect("append0");
+    sf.commit_sealed_segments();
+    // Append enough to roll over into seg 1 & seg 2, then roll back to head0!
+    let (_refs_uncommitted, head_uncommitted) = sf
+        .append_batch(&[&[0xAA; 100], &[0xBB; 100]], false)
+        .expect("append rollover");
+    assert!(head_uncommitted.segment_id > head0.segment_id);
+    sf.rollback_uncommitted_tail(head0)
+        .expect("rollback across rollover must succeed on Windows and Unix");
+    assert_eq!(sf.current_head(), head0);
+    assert_eq!(
+        sf.read(refs0[0]).expect("read seg0 after rollback"),
+        b"committed-seg0"
+    );
+    // Subsequent append after rollback must keep active RAM mirror valid and sync rolled segments.
+    let (refs1, head1) = sf
+        .append_batch(&[&[0xCC; 100], &[0xDD; 100]], false)
+        .expect("append after rollback");
+    sf.commit_sealed_segments();
+    sf.sync().expect("sync unsynced sealed and active segments");
+    assert!(head1.segment_id > head0.segment_id);
+    assert_eq!(
+        sf.read(refs1[0]).expect("read post-rollback 0"),
+        vec![0xCC; 100]
+    );
+    assert_eq!(
+        sf.read(refs1[1]).expect("read post-rollback 1"),
+        vec![0xDD; 100]
+    );
+    drop(sf);
+
+    // 3. MdbxSnapshot RO-txn age tracking and freelist-bloat guard.
+    let snap = store_a.snapshot();
+    assert!(snap.ro_txn_age().is_some());
+    assert!(
+        !snap.release_read_pin_if_older_than(std::time::Duration::from_secs(60)),
+        "fresh RO txn must not be released early"
+    );
+    assert!(
+        snap.release_read_pin_if_older_than(std::time::Duration::ZERO),
+        "stale RO txn must release pin cleanly"
+    );
+    assert!(snap.ro_txn_age().is_none());
+    // Reads continue to succeed transparently via fresh RO txn after pin release.
+    assert!(snap.with_raw_value(&[0x01, 0x02], <[u8]>::len).is_none());
+}
+
+#[test]
+fn mdbx_prune_refuses_hybrid_default_and_allows_cold_ledger_only() {
+    let hybrid_dir = tempfile::tempdir().expect("hybrid");
+    let hybrid_store = MdbxStore::open(&test_config(hybrid_dir.path())).expect("open hybrid");
+    let err = hybrid_store
+        .prune_cold_ledger_segments_before_height(100)
+        .expect_err("hybrid must refuse height-gated prune");
+    assert!(err.to_string().contains("ColdLedgerOnly"));
+    drop(hybrid_store);
+
+    // Even reopening a HybridDefault database with ColdLedgerOnly must STILL refuse pruning!
+    let mut reopened_cfg = test_config(hybrid_dir.path());
+    reopened_cfg.tiering = TieringPolicy::ColdLedgerOnly {
+        cold_ledger_min_bytes: 64,
+    };
+    let reopened_hybrid = MdbxStore::open(&reopened_cfg).expect("reopen hybrid");
+    assert!(
+        reopened_hybrid
+            .prune_cold_ledger_segments_before_height(100)
+            .is_err(),
+        "persisted HybridDefault tier marker must block pruning even if reopened ColdLedgerOnly"
+    );
+
+    let cold_dir = tempfile::tempdir().expect("cold");
+    let mut cfg = test_config(cold_dir.path());
+    cfg.tiering = TieringPolicy::ColdLedgerOnly {
+        cold_ledger_min_bytes: 64,
+    };
+    cfg.static_file.segment_max_bytes = 128;
+    let cold_store = MdbxStore::open(&cfg).expect("open cold");
+    assert_eq!(cold_store.cold_segment_watermark(), (0, 0));
+    cold_store
+        .record_cold_segment_max_height(0, 10)
+        .expect("record height");
+    assert_eq!(
+        cold_store
+            .prune_cold_ledger_segments_before_height(50)
+            .expect("empty prune succeeds"),
+        (0, 0)
+    );
+    // Verify dispatch through `dyn Store` trait object matches concrete methods.
+    let dyn_store: &dyn Store = &cold_store;
+    assert_eq!(dyn_store.cold_segment_watermark(), Some((0, 0)));
+    assert_eq!(
+        dyn_store
+            .prune_cold_ledger_segments_before_height(50)
+            .expect("dyn prune succeeds"),
+        (0, 0)
+    );
+}
+
+#[test]
+fn mdbx_validates_schema_version_and_keeps_unpinned_iterator_isolated() {
+    use super::codec::{META_KEY_VERSION, META_TABLE_NAME};
+    use crate::persistence::write_store::WriteStore;
+    use libmdbx::{Database, DatabaseOptions, Mode, NoWriteMap, WriteFlags};
+
+    // 1. Unsupported / corrupt schema version fails closed in both RW and RO modes.
+    let ver_dir = tempfile::tempdir().expect("ver_dir");
+    {
+        let store = MdbxStore::open(&test_config(ver_dir.path())).expect("init store");
+        drop(store);
+    }
+    {
+        let options = DatabaseOptions {
+            max_tables: Some(8),
+            mode: Mode::ReadWrite(Default::default()),
+            ..Default::default()
+        };
+        let db = Database::<NoWriteMap>::open_with_options(ver_dir.path(), options)
+            .expect("open raw mdbx");
+        let txn = db.begin_rw_txn().expect("rw txn");
+        let meta = txn.open_table(META_TABLE_NAME).expect("meta table");
+        txn.put(
+            &meta,
+            META_KEY_VERSION,
+            99u32.to_le_bytes(),
+            WriteFlags::UPSERT,
+        )
+        .expect("poison version");
+        txn.commit().expect("commit poisoned version");
+    }
+    let rw_err = MdbxStore::open(&test_config(ver_dir.path()))
+        .expect_err("rw open must reject schema version 99");
+    assert!(
+        rw_err.to_string().contains("schema version 99"),
+        "unexpected error: {rw_err}"
+    );
+    let mut ro_cfg = test_config(ver_dir.path());
+    ro_cfg.storage.read_only = true;
+    let ro_err = MdbxStore::open(&ro_cfg).expect_err("ro open must reject schema version 99");
+    assert!(
+        ro_err.to_string().contains("schema version 99"),
+        "unexpected error: {ro_err}"
+    );
+
+    // 2. Unpinned `MdbxBorrowedRangeIter` keeps a single MVCC view across >64-row refills.
+    let iter_dir = tempfile::tempdir().expect("iter_dir");
+    let mut store = MdbxStore::open(&test_config(iter_dir.path())).expect("open iter store");
+    for i in 0u8..80 {
+        store.put(vec![0x10, i], vec![1]).expect("seed initial row");
+    }
+    let snap = store.snapshot();
+    assert!(
+        snap.release_read_pin_if_older_than(std::time::Duration::ZERO),
+        "release snapshot pin"
+    );
+    let prefix = vec![0x10];
+    let mut iter = snap.find(Some(&prefix), SeekDirection::Forward);
+    // Pull first chunk (1 item) so `unpinned_tx` captures the pre-mutation MVCC view.
+    let first = iter.next().expect("first row");
+    assert_eq!(first, (vec![0x10, 0], vec![1]));
+
+    // Mutate rows beyond the initial pull AND beyond the 64-row chunk boundary.
+    store
+        .put(vec![0x10, 75], vec![2])
+        .expect("concurrent overwrite");
+    store
+        .put(vec![0x10, 80], vec![2])
+        .expect("concurrent insert");
+
+    let remaining: Vec<(Vec<u8>, Vec<u8>)> = iter.collect();
+    assert_eq!(remaining.len(), 79, "iterator must not see row 80");
+    assert!(
+        remaining.iter().all(|(_, v)| v.as_slice() == [1]),
+        "iterator must not see overwritten value 2 on row 75"
+    );
+}
+
+#[test]
+fn store_cache_bypasses_read_cache_on_mdbx_and_memory_store() {
+    use crate::persistence::providers::MemoryStore;
+    use crate::persistence::store_cache::StoreCache;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mdbx: Arc<dyn Store> = Arc::new(MdbxStore::open(&test_config(dir.path())).expect("open"));
+    assert!(mdbx.is_memory_mapped());
+    let mdbx_cache = StoreCache::new_from_store(mdbx, true);
+    assert!(
+        !mdbx_cache.data_cache().has_read_cache(),
+        "StoreCache must bypass layered ReadCache on memory-mapped MdbxStore"
+    );
+
+    let mem: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let mem_cache = StoreCache::new_from_store(mem, true);
+    assert!(
+        !mem_cache.data_cache().has_read_cache(),
+        "StoreCache must bypass layered ReadCache on in-memory MemoryStore"
+    );
+    assert!(
+        !mem_cache.data_cache().has_hot_key_cache(),
+        "StoreCache must bypass HotKeyCache on in-memory MemoryStore"
+    );
+}

@@ -97,6 +97,7 @@ pub fn replace_file_durable(
 }
 
 #[cfg(not(windows))]
+#[allow(unsafe_code)]
 mod platform {
     use std::fs;
     use std::path::Path;
@@ -113,6 +114,7 @@ mod platform {
 }
 
 #[cfg(windows)]
+#[allow(unsafe_code)]
 mod platform {
     use std::os::windows::ffi::OsStrExt;
     use std::path::Path;

@@ -34,7 +34,7 @@ impl PersistenceDataCache {
     ) -> Box<dyn Iterator<Item = (StorageKey, LiveStorageItem)> + '_> {
         let prefix_bytes = key_prefix.map(|k| k.as_bytes().into_owned());
 
-        if self.store_find.is_some() || self.commit_parent.is_some() {
+        if self.has_backing_find() || self.commit_parent.is_some() {
             let overlays = {
                 let mut state = self.shared.inner.write();
                 let InnerState {
@@ -62,8 +62,8 @@ impl PersistenceDataCache {
                 overlays
             };
 
-            let store_rows = if let Some(store_find) = &self.store_find {
-                store_find(key_prefix, direction)
+            let store_rows = if let Some(rows) = self.backing_find(key_prefix, direction) {
+                rows
             } else if let Some(ref parent) = self.commit_parent {
                 parent.find_unobserved(key_prefix, direction).collect()
             } else {
@@ -250,7 +250,7 @@ impl PersistenceDataCache {
     ) -> Box<dyn Iterator<Item = (StorageKey, StorageItem)> + '_> {
         let prefix_bytes = key_prefix.map(|k| k.as_bytes().into_owned());
 
-        if self.store_find.is_some() || self.commit_parent.is_some() {
+        if self.has_backing_find() || self.commit_parent.is_some() {
             let skip_dictionary_scan = !self.shared.dictionary_non_empty.load(Ordering::Acquire)
                 || key_prefix
                     .and_then(|prefix| Self::native_contract_bit(prefix.id))
@@ -281,22 +281,20 @@ impl PersistenceDataCache {
 
             if overlays.is_empty() {
                 let prefix_bytes = prefix_bytes.clone();
-                if let Some(store_find) = &self.store_find {
-                    if observed && self.has_access_observer.load(Ordering::Relaxed) {
-                        let rows: Vec<_> = store_find(key_prefix, direction)
-                            .into_iter()
-                            .filter(|(key, _)| key_matches_prefix(key, prefix_bytes.as_deref()))
-                            .collect();
-                        self.notify_observed_find(key_prefix, &rows);
-                        return Box::new(rows.into_iter());
+                if self.has_backing_find() {
+                    if let Some(store_rows) = self.backing_find(key_prefix, direction) {
+                        if observed && self.has_access_observer.load(Ordering::Relaxed) {
+                            let rows: Vec<_> = store_rows
+                                .into_iter()
+                                .filter(|(key, _)| key_matches_prefix(key, prefix_bytes.as_deref()))
+                                .collect();
+                            self.notify_observed_find(key_prefix, &rows);
+                            return Box::new(rows.into_iter());
+                        }
+                        return Box::new(store_rows.into_iter().filter(move |(key, _)| {
+                            key_matches_prefix(key, prefix_bytes.as_deref())
+                        }));
                     }
-                    return Box::new(
-                        store_find(key_prefix, direction)
-                            .into_iter()
-                            .filter(move |(key, _)| {
-                                key_matches_prefix(key, prefix_bytes.as_deref())
-                            }),
-                    );
                 } else if let Some(ref parent) = self.commit_parent {
                     if observed && self.has_access_observer.load(Ordering::Relaxed) {
                         let rows: Vec<_> = parent.find_unobserved(key_prefix, direction).collect();
@@ -307,8 +305,8 @@ impl PersistenceDataCache {
                 }
             }
 
-            let store_rows = if let Some(store_find) = &self.store_find {
-                store_find(key_prefix, direction)
+            let store_rows = if let Some(rows) = self.backing_find(key_prefix, direction) {
+                rows
             } else if let Some(ref parent) = self.commit_parent {
                 parent.find_unobserved(key_prefix, direction).collect()
             } else {

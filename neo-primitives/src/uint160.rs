@@ -1,5 +1,7 @@
 //! Implementation of `UInt160`, a 160-bit unsigned integer.
 
+#[cfg(not(feature = "std"))]
+use crate::alloc_prelude::*;
 use crate::constants::ADDRESS_SIZE;
 use crate::{base58_check, base58_check::AddressDecodeError};
 use ripemd::Ripemd160;

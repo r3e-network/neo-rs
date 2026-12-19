@@ -1,7 +1,7 @@
 use crate::persistence::data_cache::trackable::FastStorageHashBuilder;
 use crate::types::{StorageItem, StorageKey};
 use lru::LruCache;
-use neo_codec::caching::cache_stats::{CacheCounters, CacheCountersSnapshot};
+use neo_primitives::codec::caching::cache_stats::{CacheCounters, CacheCountersSnapshot};
 use parking_lot::RwLock;
 use std::hash::Hash;
 use std::num::NonZeroUsize;

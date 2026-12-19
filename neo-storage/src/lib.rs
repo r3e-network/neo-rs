@@ -1,3 +1,4 @@
+#![deny(unsafe_code)]
 //! # Neo Storage
 //!
 //! Storage traits and types for the Neo blockchain.
@@ -9,7 +10,7 @@
 //!
 //! - **Storage traits**: `ReadOnlyStore`, `WriteStore`, `Store`, `StoreSnapshot`
 //! - **Storage types**: `StorageKey`, `StorageItem`, `SeekDirection`, `TrackState`
-//! - **Cache**: `DataCache`, `Trackable` for in-memory caching with tracking
+//! - **Cache**: `PersistenceDataCache`, `Trackable` for in-memory caching with tracking
 //! - **Hash utilities**: C#-compatible xxhash3 implementation for storage keys
 //! - **Key building**: Fluent API for constructing storage keys
 //!
@@ -21,7 +22,7 @@
 //! - [`persistence::StoreSnapshot`]: Point-in-time snapshot with seek/find operations
 //! - [`StorageKey`]: Storage key with contract ID and key suffix (C# parity)
 //! - [`StorageItem`]: Storage value with constant flag support
-//! - [`DataCache`]: In-memory cache with change tracking
+//! - [`persistence::PersistenceDataCache`]: In-memory cache with change tracking
 //! - [`SeekDirection`]: Forward/Backward iteration direction
 //! - [`TrackState`]: Cache tracking states (None, Added, Changed, Deleted, `NotFound`)
 //!
@@ -40,7 +41,6 @@
 //! let key = StorageKey::create_with_uint160(-1, 0x14, &hash);
 //! ```
 
-pub mod cache;
 pub mod error;
 pub mod hash_utils;
 pub mod key_builder;
@@ -48,14 +48,12 @@ pub mod key_builder;
 pub mod persistence;
 pub mod types;
 
-pub use cache::{
-    ClonedCache, DataCache, DataCacheError, DataCacheResult, Trackable, TrackableEntry,
-};
 pub use error::{StorageError, StorageResult};
 pub use hash_utils::{
     DEFAULT_XX_HASH3_SEED, default_xx_hash3_seed, hash_code_combine_i32, xx_hash3_32,
 };
 pub use key_builder::{KeyBuilder, KeyBuilderError};
+pub use persistence::data_cache::{DataCacheError, DataCacheResult, Trackable, TrackableEntry};
 pub use types::{SeekDirection, StorageItem, StorageKey, TrackState};
 
 /// Implements `Default` for a struct by calling `Self::new()`.

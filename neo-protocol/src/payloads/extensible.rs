@@ -8,10 +8,12 @@
 
 use super::{cached_sha256, codec_hash, encode_bytes, encode_hash_data, single_witness_script};
 use crate::witness::{Witness, WitnessData};
-use neo_codec::serializable::helper::{
+use neo_primitives::codec::serializable::helper::{
     get_var_size, get_var_size_bytes, get_var_size_str, serialize_array,
 };
-use neo_codec::{BinaryWriter, IoError, IoResult, MemoryReader, Serializable, ValidateLength};
+use neo_primitives::codec::{
+    BinaryWriter, IoError, IoResult, MemoryReader, Serializable, ValidateLength,
+};
 use neo_primitives::error::PrimitiveResult;
 use neo_primitives::{Inventory, InventoryType, SerializablePayload, UInt160, UInt256};
 use serde::{Deserialize, Serialize};
@@ -70,7 +72,7 @@ impl Extensible {
     /// 4. Category format validation
     ///
     /// Note: Witness verification is performed separately by the caller using
-    /// neo_ledger::verify_witness functions.
+    /// neo_execution::ledger::verify_witness functions.
     ///
     /// Reference: C# Neo ExtensiblePayload.Verify()
     pub fn verify(
@@ -291,8 +293,8 @@ impl Default for Extensible {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use neo_codec::SerializableExtensions;
     use neo_cryptography::Crypto;
+    use neo_primitives::codec::SerializableExtensions;
 
     // ---- Preserved from neo-core extensible_payload.rs `mod tests` ----
     //

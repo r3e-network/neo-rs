@@ -317,7 +317,7 @@ impl ProofCacheStats {
     /// Returns the hit rate as a percentage in `0.0..=100.0`.
     #[must_use]
     pub fn hit_rate_percent(&self) -> f64 {
-        neo_codec::caching::cache_stats::hit_rate_percent(self.hits, self.misses)
+        neo_primitives::codec::caching::cache_stats::hit_rate_percent(self.hits, self.misses)
     }
 }
 

@@ -1,5 +1,7 @@
 //! Base58Check helpers shared by primitive, crypto, and wallet APIs.
 
+#[cfg(not(feature = "std"))]
+use crate::alloc_prelude::*;
 use crate::constants::ADDRESS_SIZE;
 use thiserror::Error;
 

@@ -1,8 +1,10 @@
 // Copyright (C) 2015-2025 The Neo Project.
 // Licensed under the MIT License. See LICENSE file for details.
-use neo_codec::serializable::helper::get_var_size_bytes;
-use neo_codec::{BinaryWriter, IoError, IoResult, MemoryReader, Serializable, ValidateLength};
 use neo_primitives::OracleResponseCode;
+use neo_primitives::codec::serializable::helper::get_var_size_bytes;
+use neo_primitives::codec::{
+    BinaryWriter, IoError, IoResult, MemoryReader, Serializable, ValidateLength,
+};
 use serde::{Deserialize, Serialize};
 use std::sync::OnceLock;
 

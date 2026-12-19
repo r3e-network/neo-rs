@@ -4,8 +4,8 @@ use super::*;
 use crate::mpt_trie::{
     MptCache, MptResult, MptStoreSnapshot, NODE_KEY_PREFIX, Node, NodeType, Trie, node_key,
 };
-use neo_codec::{BinaryWriter, MemoryReader, Serializable};
 use neo_primitives::UInt256;
+use neo_primitives::codec::{BinaryWriter, MemoryReader, Serializable};
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -199,7 +199,7 @@ fn prefetch_paths_coalesces_cold_nodes_and_preserves_root() {
 #[test]
 fn node_deserialize_rejects_empty_extension_and_deep_nesting_and_find_limited_caps() {
     use crate::mpt_trie::node_type::NodeType;
-    use neo_codec::{MemoryReader, Serializable};
+    use neo_primitives::codec::{MemoryReader, Serializable};
 
     // Empty extension node key: type=Extension, varint(0), Empty, ref(1)
     let bad_ext = [

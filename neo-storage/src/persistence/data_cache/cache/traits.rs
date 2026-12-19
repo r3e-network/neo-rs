@@ -44,70 +44,70 @@ impl ReadOnlyStore for PersistenceDataCache {
         }
 
         let mut merged: BTreeMap<StorageKey, StorageItem> = BTreeMap::new();
-        match &self.store_seek {
-            Some(seek) => {
-                if deleted_keys.is_empty() {
-                    for (key, item) in seek(key_prefix, start, direction, limit) {
-                        merged.insert(key, item);
+        if self.has_backing_seek() {
+            if deleted_keys.is_empty() {
+                for (key, item) in self
+                    .backing_seek(key_prefix, start, direction, limit)
+                    .unwrap_or_default()
+                {
+                    merged.insert(key, item);
+                }
+            } else {
+                let mut cursor = start.cloned();
+                loop {
+                    let batch = self
+                        .backing_seek(key_prefix, cursor.as_ref(), direction, limit)
+                        .unwrap_or_default();
+                    if batch.is_empty() {
+                        break;
                     }
-                } else {
-                    let mut cursor = start.cloned();
-                    loop {
-                        let batch = seek(key_prefix, cursor.as_ref(), direction, limit);
-                        if batch.is_empty() {
-                            break;
+                    let batch_len = batch.len();
+                    let next_cursor = match direction {
+                        SeekDirection::Forward => batch
+                            .iter()
+                            .map(|(key, _)| key)
+                            .max_by(|a, b| a.compare_serialized(b))
+                            .cloned(),
+                        SeekDirection::Backward => batch
+                            .iter()
+                            .map(|(key, _)| key)
+                            .min_by(|a, b| a.compare_serialized(b))
+                            .cloned(),
+                    };
+                    for (key, item) in batch {
+                        if !deleted_keys.contains(&key) {
+                            merged.insert(key, item);
                         }
-                        let batch_len = batch.len();
-                        let next_cursor = match direction {
-                            SeekDirection::Forward => batch
-                                .iter()
-                                .map(|(key, _)| key)
-                                .max_by(|a, b| a.compare_serialized(b))
-                                .cloned(),
-                            SeekDirection::Backward => batch
-                                .iter()
-                                .map(|(key, _)| key)
-                                .min_by(|a, b| a.compare_serialized(b))
-                                .cloned(),
-                        };
-                        for (key, item) in batch {
-                            if !deleted_keys.contains(&key) {
-                                merged.insert(key, item);
-                            }
-                        }
-                        if merged.len() >= limit || batch_len < limit || next_cursor == cursor {
-                            break;
-                        }
-                        cursor = next_cursor;
                     }
+                    if merged.len() >= limit || batch_len < limit || next_cursor == cursor {
+                        break;
+                    }
+                    cursor = next_cursor;
                 }
             }
-            None => {
-                if let Some(find) = &self.store_find {
-                    for (key, item) in find(key_prefix, direction)
-                        .into_iter()
-                        .filter(|(key, _)| {
-                            key_matches_prefix(key, prefix_bytes.as_deref())
-                                && inside_cursor(key)
-                                && !deleted_keys.contains(key)
-                        })
-                        .take(limit)
-                    {
-                        merged.insert(key, item);
-                    }
-                } else if let Some(ref parent) = self.commit_parent {
-                    for (key, item) in parent
-                        .find_unobserved(key_prefix, direction)
-                        .filter(|(key, _)| {
-                            key_matches_prefix(key, prefix_bytes.as_deref())
-                                && inside_cursor(key)
-                                && !deleted_keys.contains(key)
-                        })
-                        .take(limit)
-                    {
-                        merged.insert(key, item);
-                    }
-                }
+        } else if let Some(rows) = self.backing_find(key_prefix, direction) {
+            for (key, item) in rows
+                .into_iter()
+                .filter(|(key, _)| {
+                    key_matches_prefix(key, prefix_bytes.as_deref())
+                        && inside_cursor(key)
+                        && !deleted_keys.contains(key)
+                })
+                .take(limit)
+            {
+                merged.insert(key, item);
+            }
+        } else if let Some(ref parent) = self.commit_parent {
+            for (key, item) in parent
+                .find_unobserved(key_prefix, direction)
+                .filter(|(key, _)| {
+                    key_matches_prefix(key, prefix_bytes.as_deref())
+                        && inside_cursor(key)
+                        && !deleted_keys.contains(key)
+                })
+                .take(limit)
+            {
+                merged.insert(key, item);
             }
         }
 

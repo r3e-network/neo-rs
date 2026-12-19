@@ -5,6 +5,8 @@
 //! This enables the P2P networking layer to serialize/deserialize messages
 //! without depending on the smart contract execution engine.
 
+#[cfg(not(feature = "std"))]
+use crate::alloc_prelude::*;
 use crate::UInt256;
 
 /// Trait for blockchain payloads that can be serialized and hashed.

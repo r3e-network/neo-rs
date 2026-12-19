@@ -1,7 +1,12 @@
 //! LogEventArgs - matches C# Neo.SmartContract.LogEventArgs exactly
 
+#[cfg(not(feature = "std"))]
+use crate::alloc_prelude::*;
 use crate::{UInt160, Verifiable};
-use std::fmt;
+#[cfg(not(feature = "std"))]
+use alloc::sync::Arc;
+use core::fmt;
+#[cfg(feature = "std")]
 use std::sync::Arc;
 
 /// The EventArgs of ApplicationEngine.Log (matches C# LogEventArgs)

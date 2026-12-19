@@ -1,5 +1,7 @@
 //! Error types for Neo primitives.
 
+#[cfg(not(feature = "std"))]
+use crate::alloc_prelude::*;
 use thiserror::Error;
 
 /// Errors that can occur when working with primitive types.
@@ -73,4 +75,4 @@ impl PrimitiveError {
 }
 
 /// Result type for primitive operations.
-pub type PrimitiveResult<T> = std::result::Result<T, PrimitiveError>;
+pub type PrimitiveResult<T> = core::result::Result<T, PrimitiveError>;

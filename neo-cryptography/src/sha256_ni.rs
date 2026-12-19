@@ -7,6 +7,8 @@
 //! Availability is detected at runtime and `Crypto::sha256` keeps the `ring`
 //! fallback when the extensions are absent.
 
+#![allow(unsafe_code)]
+
 use std::arch::x86_64::*;
 use std::sync::atomic::{AtomicU8, Ordering};
 

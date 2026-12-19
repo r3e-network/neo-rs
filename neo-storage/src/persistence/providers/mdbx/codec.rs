@@ -11,6 +11,14 @@ pub(crate) const META_TABLE_NAME: Option<&str> = Some("meta");
 pub(crate) const META_KEY_STATIC_HEAD: &[u8] = b"static_head";
 /// Metadata key holding the on-disk schema format version (`u32` LE).
 pub(crate) const META_KEY_VERSION: &[u8] = b"version";
+/// Metadata key recording the tiering policy chosen when the database was initialized.
+pub(crate) const META_KEY_TIERING: &[u8] = b"tiering";
+/// `META_KEY_TIERING` value for `TieringPolicy::HybridDefault`.
+pub(crate) const TIERING_TAG_HYBRID: u8 = 0;
+/// `META_KEY_TIERING` value for `TieringPolicy::ColdLedgerOnly`.
+pub(crate) const TIERING_TAG_COLD_LEDGER_ONLY: u8 = 1;
+/// `META_KEY_TIERING` value for `TieringPolicy::InlineOnly`.
+pub(crate) const TIERING_TAG_INLINE_ONLY: u8 = 2;
 /// Schema format version written on initialization.
 pub(crate) const SCHEMA_VERSION: u32 = 1;
 
@@ -19,19 +27,21 @@ pub(crate) const TAG_INLINE: u8 = 0x00;
 /// Tag byte marking a 16-byte [`StaticFileRef`] pointer into [`StaticFileStore`].
 pub(crate) const TAG_STATIC_REF: u8 = 0x01;
 
-/// Decodes a tagged `MDBX` value into the caller's original payload bytes, reading from
-/// `static_files` when the entry carries [`TAG_STATIC_REF`].
-pub(crate) fn decode_tagged_value(
+/// Borrows a decoded `MDBX` value slice and passes it to `f` without allocating
+/// an intermediate `Vec<u8>` for inline values or mmap-backed cold records.
+#[inline]
+pub(crate) fn with_decoded_tagged_value<R>(
     tagged: &[u8],
     static_files: &StaticFileStore,
-) -> StorageResult<Vec<u8>> {
+    f: impl FnOnce(&[u8]) -> R,
+) -> StorageResult<R> {
     let Some((&tag, payload)) = tagged.split_first() else {
         return Err(StorageError::serialization(
             "corrupt empty tagged value in MDBX data table",
         ));
     };
     match tag {
-        TAG_INLINE => Ok(payload.to_vec()),
+        TAG_INLINE => Ok(f(payload)),
         TAG_STATIC_REF => {
             let ptr = StaticFileRef::decode(payload).ok_or_else(|| {
                 StorageError::serialization(format!(
@@ -39,12 +49,21 @@ pub(crate) fn decode_tagged_value(
                     payload.len()
                 ))
             })?;
-            static_files.read(ptr)
+            static_files.with_payload(ptr, f)
         }
         other => Err(StorageError::serialization(format!(
             "unknown MDBX value tag byte {other:#04x}"
         ))),
     }
+}
+
+/// Decodes a tagged `MDBX` value into the caller's original payload bytes, reading from
+/// `static_files` when the entry carries [`TAG_STATIC_REF`].
+pub(crate) fn decode_tagged_value(
+    tagged: &[u8],
+    static_files: &StaticFileStore,
+) -> StorageResult<Vec<u8>> {
+    with_decoded_tagged_value(tagged, static_files, <[u8]>::to_vec)
 }
 
 /// Returns the logical uncompressed byte length of a tagged value without reading

@@ -13,7 +13,7 @@
 //! serving `getproof` / `verifyproof` and a client verifying it offline) use
 //! this module so the layout has a single definition.
 
-use neo_codec::{BinaryWriter, MemoryReader};
+use neo_primitives::codec::{BinaryWriter, MemoryReader};
 use neo_primitives::{UINT256_SIZE, UInt256};
 
 use super::error::MptResult;
@@ -359,7 +359,7 @@ mod tests {
     fn verify_proof_rejects_deep_hash_chain_and_inline_nested_wire_nodes_without_stack_overflow() {
         use crate::Crypto;
         use crate::mpt_trie::node::BRANCH_VALUE_INDEX;
-        use neo_codec::{MemoryReader, Serializable};
+        use neo_primitives::codec::{MemoryReader, Serializable};
 
         // 1. Direct HashNode->HashNode indirection must return Err cleanly.
         let leaf = Node::new_leaf(b"v".to_vec())

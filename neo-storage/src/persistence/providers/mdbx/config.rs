@@ -33,6 +33,14 @@ pub enum TieringPolicy {
         /// Minimum payload size in bytes for immutable Ledger block/tx entries to spill into `StaticFileStore`.
         cold_ledger_min_bytes: usize,
     },
+    /// Routes ONLY immutable cold Ledger blocks/transactions (`>= cold_ledger_min_bytes`)
+    /// to [`StaticFileStore`], keeping ALL mutable contract state inline in `MDBX` so
+    /// cold segment files never hold pointers to live hot contract state (prerequisite
+    /// for safe height-indexed online sliding-window pruning).
+    ColdLedgerOnly {
+        /// Minimum payload size in bytes for immutable Ledger block/tx entries to spill into `StaticFileStore`.
+        cold_ledger_min_bytes: usize,
+    },
     /// Stores every entry inline in `MDBX` without writing to [`StaticFileStore`].
     InlineOnly,
 }
@@ -52,6 +60,9 @@ impl TieringPolicy {
     pub fn should_offload(&self, key: &[u8], value: &[u8]) -> bool {
         match *self {
             Self::InlineOnly => false,
+            Self::ColdLedgerOnly {
+                cold_ledger_min_bytes,
+            } => is_cold_ledger_key(key) && value.len() >= cold_ledger_min_bytes,
             Self::HybridDefault {
                 inline_threshold_bytes,
                 cold_ledger_min_bytes,
@@ -147,5 +158,37 @@ impl MdbxConfig {
     pub const fn with_static_file_config(mut self, static_file: StaticFileConfig) -> Self {
         self.static_file = static_file;
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cold_ledger_only_policy_keeps_mutable_contract_state_inline() {
+        let policy = TieringPolicy::ColdLedgerOnly {
+            cold_ledger_min_bytes: 512,
+        };
+        let mut ledger_block_key = [0u8; 37];
+        ledger_block_key[..4].copy_from_slice(&LEDGER_CONTRACT_ID_LE);
+        ledger_block_key[4] = LEDGER_PREFIX_BLOCK;
+        let mut ledger_tx_key = ledger_block_key;
+        ledger_tx_key[4] = LEDGER_PREFIX_TRANSACTION;
+        let mut mutable_contract_key = [0u8; 37];
+        mutable_contract_key[..4].copy_from_slice(&1i32.to_le_bytes());
+        mutable_contract_key[4] = 0x01;
+
+        let large = vec![0xAB; 1024];
+        let small = vec![0xAB; 128];
+
+        assert!(policy.should_offload(&ledger_block_key, &large));
+        assert!(policy.should_offload(&ledger_tx_key, &large));
+        assert!(!policy.should_offload(&ledger_block_key, &small));
+        assert!(!policy.should_offload(&mutable_contract_key, &large));
+
+        let hybrid = TieringPolicy::default();
+        assert!(hybrid.should_offload(&mutable_contract_key, &large));
+        assert!(!TieringPolicy::InlineOnly.should_offload(&ledger_block_key, &large));
     }
 }

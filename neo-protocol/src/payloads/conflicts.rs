@@ -1,7 +1,7 @@
 // Copyright (C) 2015-2025 The Neo Project.
 // Licensed under the MIT License. See LICENSE file for details.
-use neo_codec::impl_serializable;
 use neo_primitives::UInt256;
+use neo_primitives::codec::impl_serializable;
 use serde::{Deserialize, Serialize};
 
 /// A transaction conflict declaration.

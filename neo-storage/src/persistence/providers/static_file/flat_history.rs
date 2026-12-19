@@ -1,0 +1,657 @@
+//! Append-only flat historical state-changeset store backed by [`StaticFileStore`].
+//!
+//! Stores per-block reverse pre-image deltas `(key, prev_value)` sequentially in
+//! checksummed `mmap` cold segment files alongside a fixed-width 16-byte-per-height
+//! pointer table (`height_index.dat`). Together with the pruned [`PathTrie`](neo_cryptography)
+//! baseline, this replaces hash-keyed reference-counted (`0xf0`) MPT history nodes
+//! with compact sequential I/O and O(1) height lookup.
+//!
+//! # On-disk format
+//! - `seg_<id>.dat`: standard [`StaticFileStore`] segments holding encoded [`FlatHistoryRecord`]s.
+//! - `height_index.dat`: entry `h` at byte offset `h * 16` stores a [`StaticFileRef`]
+//!   (all zeros denotes an unpopulated slot).
+//! - `history_head.meta`: 24-byte durable header `[next_height: u32 LE][segment_id: u32 LE][offset: u64 LE][xxh3_64: u64 LE]`.
+
+use super::{StaticFileConfig, StaticFileHead, StaticFileRef, StaticFileStore};
+use crate::error::{StorageError, StorageResult};
+use parking_lot::Mutex;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use xxhash_rust::xxh3::xxh3_64;
+
+const RECORD_VERSION: u8 = 1;
+const HEAD_META_FILE: &str = "history_head.meta";
+const HEIGHT_INDEX_FILE: &str = "height_index.dat";
+const HEAD_META_BYTES: usize = 24;
+const INDEX_ENTRY_BYTES: u64 = StaticFileRef::ENCODED_SIZE as u64;
+const MAX_RECORD_ENTRIES: u32 = 1_000_000;
+const MAX_KEY_BYTES: usize = 1024 * 1024;
+const MAX_VALUE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Reverse pre-image changeset for a single committed block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FlatHistoryRecord {
+    /// Block height (`>= 0`).
+    pub height: u32,
+    /// State root hash immediately before this block (`[0; 32]` for genesis).
+    pub prev_root: [u8; 32],
+    /// State root hash immediately after this block.
+    pub new_root: [u8; 32],
+    /// Ordered reverse operations `(raw_storage_key, previous_value)` that roll
+    /// `new_root` back to `prev_root`. `None` deletes a key added in this block.
+    pub reverse_changes: Vec<(Vec<u8>, Option<Vec<u8>>)>,
+}
+
+/// Encodes a [`FlatHistoryRecord`] into a compact, deterministic binary frame.
+pub fn encode_flat_history_record(record: &FlatHistoryRecord) -> StorageResult<Vec<u8>> {
+    let entry_count = u32::try_from(record.reverse_changes.len()).map_err(|_| {
+        StorageError::invalid_operation("flat history entry count exceeds u32::MAX")
+    })?;
+    if entry_count > MAX_RECORD_ENTRIES {
+        return Err(StorageError::invalid_operation(format!(
+            "flat history entry count {entry_count} exceeds limit {MAX_RECORD_ENTRIES}"
+        )));
+    }
+    let estimated = 1
+        + 4
+        + 32
+        + 32
+        + 4
+        + record.reverse_changes.iter().fold(0usize, |acc, (k, v)| {
+            acc.saturating_add(4)
+                .saturating_add(k.len())
+                .saturating_add(1)
+                .saturating_add(v.as_ref().map_or(0, |b| 4 + b.len()))
+        });
+    let mut buf = Vec::with_capacity(estimated);
+    buf.push(RECORD_VERSION);
+    buf.extend_from_slice(&record.height.to_le_bytes());
+    buf.extend_from_slice(&record.prev_root);
+    buf.extend_from_slice(&record.new_root);
+    buf.extend_from_slice(&entry_count.to_le_bytes());
+
+    for (key, value) in &record.reverse_changes {
+        if key.len() > MAX_KEY_BYTES {
+            return Err(StorageError::invalid_operation(format!(
+                "flat history key length {} exceeds limit {MAX_KEY_BYTES}",
+                key.len()
+            )));
+        }
+        let key_len = u32::try_from(key.len()).map_err(|_| {
+            StorageError::invalid_operation("flat history key length exceeds u32::MAX")
+        })?;
+        buf.extend_from_slice(&key_len.to_le_bytes());
+        buf.extend_from_slice(key);
+        match value {
+            None => buf.push(0),
+            Some(bytes) => {
+                if bytes.len() > MAX_VALUE_BYTES {
+                    return Err(StorageError::invalid_operation(format!(
+                        "flat history value length {} exceeds limit {MAX_VALUE_BYTES}",
+                        bytes.len()
+                    )));
+                }
+                let val_len = u32::try_from(bytes.len()).map_err(|_| {
+                    StorageError::invalid_operation("flat history value length exceeds u32::MAX")
+                })?;
+                buf.push(1);
+                buf.extend_from_slice(&val_len.to_le_bytes());
+                buf.extend_from_slice(bytes);
+            }
+        }
+    }
+    Ok(buf)
+}
+
+/// Strictly decodes a [`FlatHistoryRecord`], failing closed on version mismatch,
+/// length overflows, invalid tags, or trailing bytes.
+pub fn decode_flat_history_record(bytes: &[u8]) -> StorageResult<FlatHistoryRecord> {
+    if bytes.len() < 1 + 4 + 32 + 32 + 4 {
+        return Err(StorageError::serialization(
+            "truncated flat history record header",
+        ));
+    }
+    let version = bytes[0];
+    if version != RECORD_VERSION {
+        return Err(StorageError::serialization(format!(
+            "unsupported flat history record version {version}"
+        )));
+    }
+    let height = u32::from_le_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
+    let mut prev_root = [0u8; 32];
+    prev_root.copy_from_slice(&bytes[5..37]);
+    let mut new_root = [0u8; 32];
+    new_root.copy_from_slice(&bytes[37..69]);
+    let entry_count = u32::from_le_bytes([bytes[69], bytes[70], bytes[71], bytes[72]]);
+    if entry_count > MAX_RECORD_ENTRIES {
+        return Err(StorageError::serialization(format!(
+            "flat history record entry count {entry_count} exceeds limit {MAX_RECORD_ENTRIES}"
+        )));
+    }
+
+    let mut offset = 73usize;
+    let mut reverse_changes = Vec::with_capacity((entry_count as usize).min(1024));
+    for _ in 0..entry_count {
+        let key_len = read_u32_le(bytes, &mut offset)? as usize;
+        if key_len > MAX_KEY_BYTES || offset.saturating_add(key_len) > bytes.len() {
+            return Err(StorageError::serialization(
+                "flat history record key out of bounds",
+            ));
+        }
+        let key = bytes[offset..offset + key_len].to_vec();
+        offset += key_len;
+        if offset >= bytes.len() {
+            return Err(StorageError::serialization(
+                "truncated flat history value tag",
+            ));
+        }
+        let tag = bytes[offset];
+        offset += 1;
+        let value = match tag {
+            0 => None,
+            1 => {
+                let val_len = read_u32_le(bytes, &mut offset)? as usize;
+                if val_len > MAX_VALUE_BYTES || offset.saturating_add(val_len) > bytes.len() {
+                    return Err(StorageError::serialization(
+                        "flat history record value out of bounds",
+                    ));
+                }
+                let val = bytes[offset..offset + val_len].to_vec();
+                offset += val_len;
+                Some(val)
+            }
+            other => {
+                return Err(StorageError::serialization(format!(
+                    "invalid flat history value tag {other}"
+                )));
+            }
+        };
+        reverse_changes.push((key, value));
+    }
+    if offset != bytes.len() {
+        return Err(StorageError::serialization(
+            "trailing bytes in flat history record",
+        ));
+    }
+    Ok(FlatHistoryRecord {
+        height,
+        prev_root,
+        new_root,
+        reverse_changes,
+    })
+}
+
+fn read_u32_le(bytes: &[u8], offset: &mut usize) -> StorageResult<u32> {
+    let end = offset.saturating_add(4);
+    if end > bytes.len() {
+        return Err(StorageError::serialization(
+            "unexpected end of flat history record",
+        ));
+    }
+    let val = u32::from_le_bytes([
+        bytes[*offset],
+        bytes[*offset + 1],
+        bytes[*offset + 2],
+        bytes[*offset + 3],
+    ]);
+    *offset = end;
+    Ok(val)
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct HistoryHeadMeta {
+    next_height: u32,
+    static_head: StaticFileHead,
+}
+
+impl HistoryHeadMeta {
+    fn encode(self) -> [u8; HEAD_META_BYTES] {
+        let mut buf = [0u8; HEAD_META_BYTES];
+        buf[0..4].copy_from_slice(&self.next_height.to_le_bytes());
+        buf[4..16].copy_from_slice(&self.static_head.encode());
+        let checksum = xxh3_64(&buf[0..16]);
+        buf[16..24].copy_from_slice(&checksum.to_le_bytes());
+        buf
+    }
+
+    fn decode(bytes: &[u8]) -> StorageResult<Self> {
+        if bytes.len() != HEAD_META_BYTES {
+            return Err(StorageError::serialization(
+                "corrupt flat history head metadata length",
+            ));
+        }
+        let expected = u64::from_le_bytes([
+            bytes[16], bytes[17], bytes[18], bytes[19], bytes[20], bytes[21], bytes[22], bytes[23],
+        ]);
+        let actual = xxh3_64(&bytes[0..16]);
+        if actual != expected {
+            return Err(StorageError::serialization(
+                "flat history head metadata checksum mismatch",
+            ));
+        }
+        let next_height = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        let static_head = StaticFileHead::decode(&bytes[4..16]).ok_or_else(|| {
+            StorageError::serialization("corrupt static head in flat history metadata")
+        })?;
+        Ok(Self {
+            next_height,
+            static_head,
+        })
+    }
+}
+
+struct HistoryWriterState {
+    next_height: u32,
+    index_file: Option<File>,
+}
+
+/// Crash-safe, append-only flat history store for per-block reverse state deltas.
+pub struct FlatHistoryStore {
+    dir: PathBuf,
+    segments: StaticFileStore,
+    read_only: bool,
+    index_path: PathBuf,
+    meta_path: PathBuf,
+    writer: Mutex<HistoryWriterState>,
+}
+
+impl std::fmt::Debug for FlatHistoryStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FlatHistoryStore")
+            .field("dir", &self.dir)
+            .field("read_only", &self.read_only)
+            .field(
+                "next_height",
+                &self.writer.try_lock().map(|g| g.next_height),
+            )
+            .finish_non_exhaustive()
+    }
+}
+
+impl FlatHistoryStore {
+    /// Opens or creates a [`FlatHistoryStore`] in `dir`, truncating any uncommitted
+    /// tail past the checksummed `history_head.meta` cursor before mapping segments.
+    pub fn open(dir: &Path, config: StaticFileConfig, read_only: bool) -> StorageResult<Self> {
+        let meta_path = dir.join(HEAD_META_FILE);
+        let index_path = dir.join(HEIGHT_INDEX_FILE);
+        if !read_only {
+            fs::create_dir_all(dir).map_err(|e| {
+                StorageError::io(format!(
+                    "failed to create flat history directory {}: {e}",
+                    dir.display()
+                ))
+            })?;
+        }
+
+        let head_meta = if meta_path.exists() {
+            let bytes = fs::read(&meta_path).map_err(|e| {
+                StorageError::io(format!(
+                    "failed to read flat history head metadata {}: {e}",
+                    meta_path.display()
+                ))
+            })?;
+            HistoryHeadMeta::decode(&bytes)?
+        } else {
+            HistoryHeadMeta::default()
+        };
+
+        let segments = StaticFileStore::open(dir, head_meta.static_head, config, read_only)?;
+
+        let index_file = if read_only {
+            None
+        } else {
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&index_path)
+                .map_err(|e| {
+                    StorageError::io(format!(
+                        "failed to open flat history index {}: {e}",
+                        index_path.display()
+                    ))
+                })?;
+            // Crash recovery: truncate any partial/uncommitted height slots.
+            let expected_len = u64::from(head_meta.next_height).saturating_mul(INDEX_ENTRY_BYTES);
+            let actual_len = file
+                .metadata()
+                .map_err(|e| StorageError::io(format!("stat flat history index: {e}")))?
+                .len();
+            if actual_len > expected_len {
+                file.set_len(expected_len).map_err(|e| {
+                    StorageError::io(format!("truncate flat history index tail: {e}"))
+                })?;
+            }
+            Some(file)
+        };
+
+        Ok(Self {
+            dir: dir.to_path_buf(),
+            segments,
+            read_only,
+            index_path,
+            meta_path,
+            writer: Mutex::new(HistoryWriterState {
+                next_height: head_meta.next_height,
+                index_file,
+            }),
+        })
+    }
+
+    /// Returns the next contiguous height expected by [`Self::append_block`].
+    #[must_use]
+    pub fn next_height(&self) -> u32 {
+        self.writer.lock().next_height
+    }
+
+    /// Appends one block's reverse changeset contiguously and advances the durable cursor.
+    pub fn append_block(&self, record: &FlatHistoryRecord, durable: bool) -> StorageResult<()> {
+        if self.read_only {
+            return Err(StorageError::invalid_operation(
+                "cannot append to read-only FlatHistoryStore",
+            ));
+        }
+        let mut writer = self.writer.lock();
+        if record.height != writer.next_height {
+            return Err(StorageError::invalid_operation(format!(
+                "flat history height {} is not contiguous (expected {})",
+                record.height, writer.next_height
+            )));
+        }
+        let prev_seg = self.segments.active_segment_id();
+        let encoded = encode_flat_history_record(record)?;
+        let (refs, new_head) = self.segments.append_batch(&[encoded.as_slice()], durable)?;
+        let ptr = refs[0];
+
+        if ptr.segment_id > prev_seg
+            && let Some(prev_max) = record.height.checked_sub(1)
+        {
+            self.segments
+                .record_segment_max_height(prev_seg, prev_max)?;
+        }
+
+        let slot_offset = u64::from(record.height).saturating_mul(INDEX_ENTRY_BYTES);
+        let index_file = writer.index_file.as_mut().ok_or_else(|| {
+            StorageError::invalid_operation("flat history index handle missing in writable mode")
+        })?;
+        index_file
+            .seek(SeekFrom::Start(slot_offset))
+            .map_err(|e| StorageError::io(format!("seek flat history index: {e}")))?;
+        index_file
+            .write_all(&ptr.encode())
+            .map_err(|e| StorageError::io(format!("write flat history index: {e}")))?;
+        if durable {
+            index_file
+                .sync_data()
+                .map_err(|e| StorageError::io(format!("sync flat history index: {e}")))?;
+        }
+
+        let next_height = record.height.checked_add(1).ok_or_else(|| {
+            StorageError::invalid_operation("flat history height overflowed u32::MAX")
+        })?;
+        let meta = HistoryHeadMeta {
+            next_height,
+            static_head: new_head,
+        };
+        write_head_meta_atomic(&self.meta_path, meta, durable)?;
+        self.segments.commit_sealed_segments();
+        writer.next_height = next_height;
+        Ok(())
+    }
+
+    /// Returns the lowest retained cold segment ID after sliding-window pruning.
+    #[must_use]
+    pub fn pruned_floor(&self) -> u32 {
+        self.segments.pruned_floor()
+    }
+
+    /// Prunes sealed flat-history segments whose indexed maximum block height is
+    /// strictly below `keep_from_height`, returning `(segments_removed, bytes_reclaimed)`.
+    pub fn prune_before_height(&self, keep_from_height: u32) -> StorageResult<(usize, u64)> {
+        self.segments
+            .prune_sealed_segments_before_height(keep_from_height)
+    }
+
+    /// Reads and strictly decodes the reverse changeset record at `height`.
+    pub fn read_block(&self, height: u32) -> StorageResult<Option<FlatHistoryRecord>> {
+        let next = self.writer.lock().next_height;
+        if height >= next {
+            return Ok(None);
+        }
+        if !self.index_path.exists() {
+            return Ok(None);
+        }
+        let mut file = OpenOptions::new()
+            .read(true)
+            .open(&self.index_path)
+            .map_err(|e| StorageError::io(format!("open flat history index for read: {e}")))?;
+        let slot_offset = u64::from(height).saturating_mul(INDEX_ENTRY_BYTES);
+        file.seek(SeekFrom::Start(slot_offset))
+            .map_err(|e| StorageError::io(format!("seek flat history index for read: {e}")))?;
+        let mut raw_ptr = [0u8; StaticFileRef::ENCODED_SIZE];
+        file.read_exact(&mut raw_ptr)
+            .map_err(|e| StorageError::io(format!("read flat history index slot {height}: {e}")))?;
+        if raw_ptr == [0u8; StaticFileRef::ENCODED_SIZE] {
+            return Ok(None);
+        }
+        let ptr = StaticFileRef::decode(&raw_ptr).ok_or_else(|| {
+            StorageError::serialization(format!("corrupt flat history pointer at height {height}"))
+        })?;
+        if ptr.segment_id < self.segments.pruned_floor() {
+            return Ok(None);
+        }
+        let record = self
+            .segments
+            .with_payload(ptr, decode_flat_history_record)??;
+        if record.height != height {
+            return Err(StorageError::serialization(format!(
+                "flat history record height mismatch: slot {height} holds height {}",
+                record.height
+            )));
+        }
+        Ok(Some(record))
+    }
+
+    /// Collects ordered reverse deltas to roll state from `from_height` down to
+    /// `target_height` inclusive, failing closed on any missing record or broken
+    /// `(prev_root, new_root)` hash link.
+    pub fn collect_rollback_ops(
+        &self,
+        from_height: u32,
+        target_height: u32,
+        expected_tip_root: [u8; 32],
+    ) -> StorageResult<([u8; 32], Vec<(Vec<u8>, Option<Vec<u8>>)>)> {
+        if target_height > from_height {
+            return Err(StorageError::invalid_operation(format!(
+                "flat history target height {target_height} exceeds from height {from_height}"
+            )));
+        }
+        if target_height == from_height {
+            return Ok((expected_tip_root, Vec::new()));
+        }
+        let mut expected_root = expected_tip_root;
+        let mut ops = Vec::new();
+        let mut height = from_height;
+        while height > target_height {
+            let record = self.read_block(height)?.ok_or_else(|| {
+                StorageError::backend(format!(
+                    "missing flat history record at height {height} while rolling back to {target_height}"
+                ))
+            })?;
+            if record.new_root != expected_root {
+                return Err(StorageError::serialization(format!(
+                    "flat history root chain broken at height {height}"
+                )));
+            }
+            ops.extend(record.reverse_changes);
+            expected_root = record.prev_root;
+            height -= 1;
+        }
+        Ok((expected_root, ops))
+    }
+
+    /// Returns approximate total disk usage across segment, index, and metadata files.
+    #[must_use]
+    pub fn disk_usage_bytes(&self) -> u64 {
+        let index_bytes = fs::metadata(&self.index_path).map_or(0, |m| m.len());
+        let meta_bytes = fs::metadata(&self.meta_path).map_or(0, |m| m.len());
+        self.segments
+            .disk_usage_bytes()
+            .saturating_add(index_bytes)
+            .saturating_add(meta_bytes)
+    }
+}
+
+fn write_head_meta_atomic(path: &Path, meta: HistoryHeadMeta, durable: bool) -> StorageResult<()> {
+    let tmp = path.with_extension("meta.tmp");
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&tmp)
+        .map_err(|e| StorageError::io(format!("create temp flat history meta: {e}")))?;
+    file.write_all(&meta.encode())
+        .map_err(|e| StorageError::io(format!("write temp flat history meta: {e}")))?;
+    if durable {
+        file.sync_data()
+            .map_err(|e| StorageError::io(format!("sync temp flat history meta: {e}")))?;
+    }
+    drop(file);
+    fs::rename(&tmp, path)
+        .map_err(|e| StorageError::io(format!("commit flat history meta rename: {e}")))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn root(byte: u8) -> [u8; 32] {
+        [byte; 32]
+    }
+
+    #[test]
+    fn flat_history_roundtrip_chain_rollback_and_crash_tail_recovery() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg = StaticFileConfig {
+            segment_max_bytes: 256,
+            verify_checksums_on_read: true,
+        };
+        let store = FlatHistoryStore::open(dir.path(), cfg, false).expect("open");
+        assert_eq!(store.next_height(), 0);
+
+        for h in 0..6u32 {
+            let rec = FlatHistoryRecord {
+                height: h,
+                prev_root: root(h as u8),
+                new_root: root((h + 1) as u8),
+                reverse_changes: vec![
+                    (vec![0x01, h as u8], None),
+                    (
+                        vec![0x02],
+                        if h == 0 { None } else { Some(vec![h as u8; 8]) },
+                    ),
+                ],
+            };
+            store.append_block(&rec, true).expect("append");
+        }
+        assert_eq!(store.next_height(), 6);
+        assert!(store.disk_usage_bytes() > 0);
+
+        // Non-contiguous height must fail closed.
+        let bad = FlatHistoryRecord {
+            height: 8,
+            prev_root: root(6),
+            new_root: root(7),
+            reverse_changes: Vec::new(),
+        };
+        assert!(store.append_block(&bad, true).is_err());
+
+        // Rollback from height 5 back to height 2 collects heights 5, 4, 3 in reverse order.
+        let (target_root, ops) = store
+            .collect_rollback_ops(5, 2, root(6))
+            .expect("collect rollback");
+        assert_eq!(target_root, root(3));
+        assert_eq!(ops.len(), 6);
+        assert_eq!(ops[0].0, vec![0x01, 5]);
+        assert_eq!(ops[2].0, vec![0x01, 4]);
+        assert_eq!(ops[4].0, vec![0x01, 3]);
+
+        // Mismatched tip root must fail closed.
+        assert!(store.collect_rollback_ops(5, 2, root(99)).is_err());
+
+        // Simulate uncommitted trailing garbage in height_index.dat before reopen.
+        let mut idx = OpenOptions::new()
+            .append(true)
+            .open(dir.path().join(HEIGHT_INDEX_FILE))
+            .expect("open index");
+        idx.write_all(&[0xAA; 11]).expect("append garbage");
+        drop(idx);
+        drop(store);
+
+        let reopened = FlatHistoryStore::open(dir.path(), cfg, false).expect("reopen");
+        assert_eq!(reopened.next_height(), 6);
+        let r3 = reopened.read_block(3).expect("read h3").expect("present");
+        assert_eq!(r3.prev_root, root(3));
+        assert_eq!(r3.new_root, root(4));
+        assert!(reopened.read_block(6).expect("read h6").is_none());
+    }
+
+    #[test]
+    fn flat_history_decoder_rejects_corrupt_records() {
+        assert!(decode_flat_history_record(&[]).is_err());
+        let rec = FlatHistoryRecord {
+            height: 7,
+            prev_root: root(1),
+            new_root: root(2),
+            reverse_changes: vec![(vec![0xAA], Some(vec![0xBB; 3]))],
+        };
+        let mut encoded = encode_flat_history_record(&rec).expect("encode");
+        // Bad version.
+        let mut bad_ver = encoded.clone();
+        bad_ver[0] = 9;
+        assert!(decode_flat_history_record(&bad_ver).is_err());
+        // Trailing byte.
+        encoded.push(0);
+        assert!(decode_flat_history_record(&encoded).is_err());
+    }
+
+    #[test]
+    fn flat_history_height_gated_pruning_reclaims_old_segments_and_keeps_recent_tail() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg = StaticFileConfig {
+            segment_max_bytes: 200,
+            verify_checksums_on_read: true,
+        };
+        let store = FlatHistoryStore::open(dir.path(), cfg, false).expect("open");
+        for h in 0..8u32 {
+            let rec = FlatHistoryRecord {
+                height: h,
+                prev_root: root(h as u8),
+                new_root: root((h + 1) as u8),
+                reverse_changes: vec![(vec![0x10, h as u8], Some(vec![h as u8; 40]))],
+            };
+            store.append_block(&rec, true).expect("append");
+        }
+        assert!(store.segments.active_segment_id() >= 3);
+        let bytes_before = store.disk_usage_bytes();
+        let (pruned, reclaimed) = store.prune_before_height(5).expect("prune");
+        assert!(pruned > 0, "expected at least one sealed segment pruned");
+        assert!(reclaimed > 0);
+        assert!(store.disk_usage_bytes() < bytes_before);
+        // Pruned height 0 must return None cleanly; recent tail 5..=7 stays intact.
+        assert!(store.read_block(0).expect("read pruned h0").is_none());
+        for h in 5..=7u32 {
+            assert_eq!(
+                store
+                    .read_block(h)
+                    .expect("read kept")
+                    .expect("present")
+                    .height,
+                h
+            );
+        }
+    }
+}

@@ -178,6 +178,24 @@ impl Node {
         Self::new_extension_inline(ExtensionKey::from_slice(key), next)
     }
 
+    /// Creates a new extension node wrapping an existing child `Arc<Node>` without cloning.
+    #[inline]
+    pub(super) fn new_extension_with_arc(key: &[u8], next: Arc<Self>) -> MptResult<Self> {
+        if key.is_empty() {
+            return Err(MptError::invalid("extension node requires non-empty key"));
+        }
+        Ok(Self {
+            node_type: NodeType::ExtensionNode,
+            dirty: true,
+            reference: 1,
+            cached_hash: OnceLock::new(),
+            body: NodeBody::Extension {
+                key: ExtensionKey::from_slice(key),
+                next: Some(next),
+            },
+        })
+    }
+
     #[inline]
     pub(super) fn new_extension_inline(key: ExtensionKey, next: Self) -> MptResult<Self> {
         if key.is_empty() {

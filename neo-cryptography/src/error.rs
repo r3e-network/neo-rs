@@ -104,17 +104,6 @@ impl CryptoError {
 // From impls for underlying library error types
 // ---------------------------------------------------------------------------
 
-impl From<secp256k1::Error> for CryptoError {
-    fn from(e: secp256k1::Error) -> Self {
-        // secp256k1::Error covers invalid keys, signatures, and messages.
-        // Map to the most general variant; callers that need finer granularity
-        // should use map_err with a specific constructor instead.
-        Self::InvalidKey {
-            message: e.to_string(),
-        }
-    }
-}
-
 // p256::ecdsa::Error is a re-export of `signature::Error`, which is also
 // `ed25519_dalek::SignatureError`. A single From impl covers both.
 impl From<p256::ecdsa::Error> for CryptoError {

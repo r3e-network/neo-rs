@@ -60,7 +60,9 @@ impl StoreTransaction {
     /// Commits the transaction, returning ownership of `self` alongside the error
     /// on failure so callers can inspect the staged snapshot during rollback.
     pub fn commit_or_keep(mut self) -> Result<(), Box<(Self, super::data_cache::DataCacheError)>> {
-        match self.cache.try_commit_releasing_read_pin() {
+        // Keep the MVCC read pin alive across the commit attempt so a failed
+        // commit still returns an intact pre-commit snapshot to the caller.
+        match self.cache.try_commit() {
             Ok(()) => Ok(()),
             Err(err) => Err(Box::new((self, err))),
         }

@@ -1,6 +1,6 @@
 use super::super::node::Node;
 use lru::LruCache;
-use neo_codec::caching::cache_stats::{CacheCounters, hit_rate_percent};
+use neo_primitives::codec::caching::cache_stats::{CacheCounters, hit_rate_percent};
 use neo_primitives::{UINT256_SIZE, UInt256};
 use parking_lot::RwLock;
 use std::hash::{BuildHasher, Hasher};

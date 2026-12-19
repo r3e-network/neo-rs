@@ -45,7 +45,9 @@ impl PersistenceDataCache {
             has_on_read: AtomicBool::new(false),
             on_update: OnceLock::new(),
             has_on_update: AtomicBool::new(false),
+            backing: None,
             store_get,
+            store_with_raw: None,
             store_multi_get: None,
             store_multi_get_raw: None,
             store_find,
@@ -67,6 +69,219 @@ impl PersistenceDataCache {
             access_observer: RwLock::new(None),
             has_access_observer: AtomicBool::new(false),
             benefits_from_prewarm: false,
+        }
+    }
+
+    /// Creates a new `PersistenceDataCache` directly backed by a single shared
+    /// [`Store`] or [`StoreSnapshot`] handle without allocating six wrapper closures.
+    pub(crate) fn new_with_backing(
+        read_only: bool,
+        backing: StoreBacking,
+        mut config: DataCacheConfig,
+    ) -> Self {
+        if config.prefetch.enabled {
+            config.prefetch = config.prefetch.sanitized();
+        }
+        let read_cache = config
+            .enable_read_cache
+            .then(|| Arc::new(ReadCache::new(config.read_cache_config)));
+        let hot_key_cache = config.enable_hot_key_cache.then(|| {
+            Arc::new(HotKeyCache::new(
+                config.hot_key_cache_capacity,
+                HOT_KEY_CACHE_SHARDS,
+            ))
+        });
+        let prefetch_enabled = config.prefetch.enabled;
+        let window_cap = prefetch_window_capacity(&config);
+        let (observed_generation, store_token, benefits_from_prewarm) = match &backing {
+            StoreBacking::Store(store) => (store.state_generation(), store.store_token(), false),
+            StoreBacking::Snapshot(snapshot) => (
+                snapshot.store().state_generation(),
+                snapshot.store_token(),
+                snapshot.benefits_from_prewarm(),
+            ),
+        };
+        Self {
+            shared: Arc::new(SharedCacheState::new()),
+            read_only,
+            on_read: OnceLock::new(),
+            has_on_read: AtomicBool::new(false),
+            on_update: OnceLock::new(),
+            has_on_update: AtomicBool::new(false),
+            backing: Some(backing),
+            store_get: None,
+            store_with_raw: None,
+            store_multi_get: None,
+            store_multi_get_raw: None,
+            store_find: None,
+            store_seek: None,
+            read_cache,
+            hot_key_cache,
+            prefetch_window: prefetch_enabled.then(|| RwLock::new(PrefetchWindow::new(window_cap))),
+            prefetch_metrics: (prefetch_enabled || config.enable_read_cache)
+                .then(|| Arc::new(PrefetchMetrics::new())),
+            config,
+            pattern_tracker: prefetch_enabled.then(|| RwLock::new(AccessPatternTracker::new())),
+            access_seq: AtomicU64::new(0),
+            commit_apply: None,
+            commit_parent: None,
+            isolated_fork: false,
+            generation_source: None,
+            observed_generation: AtomicU64::new(observed_generation),
+            store_token,
+            access_observer: RwLock::new(None),
+            has_access_observer: AtomicBool::new(false),
+            benefits_from_prewarm,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn backing_snapshot(&self) -> Option<&Arc<dyn StoreSnapshot>> {
+        match &self.backing {
+            Some(StoreBacking::Snapshot(snapshot)) => Some(snapshot),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn backing_store(&self) -> Option<&Arc<dyn Store>> {
+        match &self.backing {
+            Some(StoreBacking::Store(store)) => Some(store),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub(super) fn has_backing_find(&self) -> bool {
+        self.backing.is_some() || self.store_find.is_some()
+    }
+
+    #[inline]
+    pub(super) fn has_backing_seek(&self) -> bool {
+        self.backing.is_some() || self.store_seek.is_some()
+    }
+
+    #[inline]
+    pub(super) fn has_backing_multi_get_raw(&self) -> bool {
+        matches!(self.backing, Some(StoreBacking::Snapshot(_)))
+            || self.store_multi_get_raw.is_some()
+    }
+
+    #[inline]
+    pub(super) fn backing_get(&self, key: &StorageKey) -> Option<StorageItem> {
+        match &self.backing {
+            Some(StoreBacking::Store(store)) => store.try_get(key),
+            Some(StoreBacking::Snapshot(snapshot)) => key.with_serialized_bytes(|key_bytes| {
+                snapshot
+                    .try_get_bytes(key_bytes)
+                    .map(StorageItem::from_bytes)
+            }),
+            None => self.store_get.as_ref().and_then(|getter| getter(key)),
+        }
+    }
+
+    pub(super) fn backing_multi_get(
+        &self,
+        keys: &[StorageKey],
+    ) -> Option<Vec<Option<StorageItem>>> {
+        match &self.backing {
+            Some(StoreBacking::Store(store)) => Some(store.try_multi_get(keys)),
+            Some(StoreBacking::Snapshot(snapshot)) => {
+                let mut arena = Vec::with_capacity(keys.len() * 36);
+                let mut ranges = Vec::with_capacity(keys.len());
+                for key in keys {
+                    let start = arena.len();
+                    key.with_serialized_bytes(|raw| arena.extend_from_slice(raw));
+                    ranges.push((start, arena.len()));
+                }
+                let key_slices: Vec<&[u8]> = ranges
+                    .into_iter()
+                    .map(|(start, end)| &arena[start..end])
+                    .collect();
+                Some(
+                    snapshot
+                        .try_multi_get_bytes(&key_slices)
+                        .into_iter()
+                        .map(|opt| opt.map(StorageItem::from_bytes))
+                        .collect(),
+                )
+            }
+            None => {
+                if let Some(store_multi_get) = &self.store_multi_get {
+                    Some(store_multi_get(keys))
+                } else {
+                    self.store_get
+                        .as_ref()
+                        .map(|getter| keys.iter().map(|key| getter(key)).collect())
+                }
+            }
+        }
+    }
+
+    pub(super) fn backing_multi_get_raw(&self, raw_keys: &[&[u8]]) -> Option<Vec<Option<Vec<u8>>>> {
+        match &self.backing {
+            Some(StoreBacking::Snapshot(snapshot)) => Some(snapshot.try_multi_get_bytes(raw_keys)),
+            Some(StoreBacking::Store(_)) | None => {
+                self.store_multi_get_raw.as_ref().map(|g| g(raw_keys))
+            }
+        }
+    }
+
+    pub(super) fn backing_find(
+        &self,
+        prefix: Option<&StorageKey>,
+        direction: SeekDirection,
+    ) -> Option<Vec<(StorageKey, StorageItem)>> {
+        match &self.backing {
+            Some(StoreBacking::Store(store)) => Some(store.find(prefix, direction).collect()),
+            Some(StoreBacking::Snapshot(snapshot)) => {
+                let prefix_bytes = prefix.map(|key| key.as_bytes().into_owned());
+                Some(
+                    snapshot
+                        .find(prefix_bytes.as_ref(), direction)
+                        .map(|(key, value)| {
+                            (StorageKey::from_bytes(&key), StorageItem::from_bytes(value))
+                        })
+                        .collect(),
+                )
+            }
+            None => self.store_find.as_ref().map(|find| find(prefix, direction)),
+        }
+    }
+
+    pub(super) fn backing_seek(
+        &self,
+        prefix: Option<&StorageKey>,
+        start: Option<&StorageKey>,
+        direction: SeekDirection,
+        limit: usize,
+    ) -> Option<Vec<(StorageKey, StorageItem)>> {
+        match &self.backing {
+            Some(StoreBacking::Store(store)) => {
+                Some(store.seek_limited(prefix, start, direction, limit))
+            }
+            Some(StoreBacking::Snapshot(snapshot)) => {
+                let prefix_bytes = prefix.map(|key| key.as_bytes().into_owned());
+                let start_bytes = start.map(|key| key.as_bytes().into_owned());
+                Some(
+                    snapshot
+                        .seek_limited_bytes(
+                            prefix_bytes.as_deref(),
+                            start_bytes.as_deref(),
+                            direction,
+                            limit,
+                        )
+                        .into_iter()
+                        .map(|(key, value)| {
+                            (StorageKey::from_bytes(&key), StorageItem::from_bytes(value))
+                        })
+                        .collect(),
+                )
+            }
+            None => self
+                .store_seek
+                .as_ref()
+                .map(|seek| seek(prefix, start, direction, limit)),
         }
     }
 
@@ -116,6 +331,14 @@ impl PersistenceDataCache {
         {
             self.prefetch_metrics = Some(Arc::new(PrefetchMetrics::new()));
         }
+    }
+
+    /// Installs a zero-copy raw-byte reader used by [`Self::with_value_bytes`].
+    pub fn set_store_with_raw<F>(&mut self, with_raw: F)
+    where
+        F: Fn(&[u8], &mut dyn FnMut(&[u8])) -> bool + Send + Sync + 'static,
+    {
+        self.store_with_raw = Some(Arc::new(with_raw));
     }
 
     /// Installs a batched lookup delegate used by `try_multi_get_uncached`.
@@ -177,7 +400,9 @@ impl PersistenceDataCache {
     /// Returns the store generation counter currently seen by this cache.
     #[inline]
     pub fn store_generation(&self) -> u64 {
-        if let Some(source) = &self.generation_source {
+        if let Some(StoreBacking::Store(store)) = &self.backing {
+            store.state_generation()
+        } else if let Some(source) = &self.generation_source {
             source()
         } else if let Some(parent) = &self.commit_parent {
             parent.store_generation()
@@ -226,10 +451,13 @@ impl PersistenceDataCache {
     /// entries are pending writes owned by this cache and must survive.
     #[inline]
     pub(super) fn refresh_if_store_changed(&self) {
-        let Some(source) = &self.generation_source else {
+        let current = if let Some(StoreBacking::Store(store)) = &self.backing {
+            store.state_generation()
+        } else if let Some(source) = &self.generation_source {
+            source()
+        } else {
             return;
         };
-        let current = source();
         if current == self.observed_generation.load(Ordering::Acquire) {
             return;
         }
@@ -276,7 +504,7 @@ impl PersistenceDataCache {
     /// must retain a separate fallback only for detached caches without one.
     #[must_use]
     pub fn has_backing_store(&self) -> bool {
-        self.store_get.is_some() || self.commit_parent.is_some()
+        self.backing.is_some() || self.store_get.is_some() || self.commit_parent.is_some()
     }
 
     /// Adds a handler for read events.
@@ -325,7 +553,9 @@ impl PersistenceDataCache {
             has_on_read: AtomicBool::new(false),
             on_update: OnceLock::new(),
             has_on_update: AtomicBool::new(false),
+            backing: None,
             store_get: None,
+            store_with_raw: None,
             store_multi_get: None,
             store_multi_get_raw: None,
             store_find: None,
@@ -751,7 +981,9 @@ impl PersistenceDataCache {
             has_on_read: AtomicBool::new(self.has_on_read.load(Ordering::Acquire)),
             on_update,
             has_on_update: AtomicBool::new(self.has_on_update.load(Ordering::Acquire)),
+            backing: self.backing.clone(),
             store_get: self.store_get.as_ref().map(Arc::clone),
+            store_with_raw: self.store_with_raw.as_ref().map(Arc::clone),
             store_multi_get: self.store_multi_get.as_ref().map(Arc::clone),
             store_multi_get_raw: self.store_multi_get_raw.as_ref().map(Arc::clone),
             store_find: self.store_find.as_ref().map(Arc::clone),

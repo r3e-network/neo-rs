@@ -89,17 +89,43 @@ impl MemoryStoreState {
 
     /// Resolves `key` at historical snapshot version `snap_ver` (`snap_ver < self.version`).
     pub(super) fn get_at_version(&self, snap_ver: u64, key: &[u8]) -> Option<Vec<u8>> {
+        let mut out = None;
+        self.with_at_version(snap_ver, key, &mut |bytes| {
+            out = Some(bytes.to_vec());
+        });
+        out
+    }
+
+    /// Borrows `key` at historical snapshot version `snap_ver` without allocating.
+    pub(super) fn with_at_version(
+        &self,
+        snap_ver: u64,
+        key: &[u8],
+        visitor: &mut dyn FnMut(&[u8]),
+    ) -> bool {
         if snap_ver < self.version {
             let start = self.undo_start_index(snap_ver);
             for (_, deltas) in self.undo_log.iter().skip(start) {
                 for (k, prev) in deltas {
                     if k.as_slice() == key {
-                        return prev.clone();
+                        return match prev.as_deref() {
+                            Some(bytes) => {
+                                visitor(bytes);
+                                true
+                            }
+                            None => false,
+                        };
                     }
                 }
             }
         }
-        self.data.get(key).cloned()
+        match self.data.get(key) {
+            Some(bytes) => {
+                visitor(bytes.as_slice());
+                true
+            }
+            None => false,
+        }
     }
 
     /// Returns the first `undo_log` index with `entry_version >= snap_ver`.
@@ -471,6 +497,17 @@ impl Store for MemoryStore {
         self.snapshot_handlers.trigger(self, snapshot.clone());
 
         snapshot
+    }
+
+    fn with_raw_value_bytes(&self, key: &[u8], visitor: &mut dyn FnMut(&[u8])) -> bool {
+        let state = self.inner.read();
+        match state.data.get(key) {
+            Some(bytes) => {
+                visitor(bytes.as_slice());
+                true
+            }
+            None => false,
+        }
     }
 
     fn on_new_snapshot(&self, handler: OnNewSnapshotDelegate) {

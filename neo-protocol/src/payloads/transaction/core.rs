@@ -1,8 +1,8 @@
 // Transaction construction, caches, accessors, and hashing.
 use super::{Signer, Transaction, TransactionAttribute, TransactionInner, Witness};
 use crate::payloads::encode_hash_data;
-use neo_codec::{IoResult, MemoryReader, Serializable};
 use neo_cryptography::Crypto;
+use neo_primitives::codec::{IoResult, MemoryReader, Serializable};
 use neo_primitives::{TransactionAttributeType, UInt160, UInt256, random};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -163,12 +163,14 @@ impl Transaction {
     /// Returns unsigned bytes, preserving low-level wire errors.
     pub fn try_get_hash_data(&self) -> IoResult<Vec<u8>> {
         let estimated = super::HEADER_SIZE
-            + neo_codec::serializable::helper::get_var_size_serializable_slice(&self.inner.signers)
-            + neo_codec::serializable::helper::get_var_size_serializable_slice(
+            + neo_primitives::codec::serializable::helper::get_var_size_serializable_slice(
+                &self.inner.signers,
+            )
+            + neo_primitives::codec::serializable::helper::get_var_size_serializable_slice(
                 &self.inner.attributes,
             )
-            + neo_codec::serializable::helper::get_var_size_bytes(&self.inner.script);
-        let mut writer = neo_codec::BinaryWriter::with_capacity(estimated);
+            + neo_primitives::codec::serializable::helper::get_var_size_bytes(&self.inner.script);
+        let mut writer = neo_primitives::codec::BinaryWriter::with_capacity(estimated);
         Self::serialize_unsigned(self, &mut writer)?;
         Ok(writer.into_bytes())
     }
@@ -324,13 +326,13 @@ mod tests {
     fn warm_transaction() -> Transaction {
         let tx = transaction_with_script(vec![0x21, 0x00]);
         let _ = tx.try_hash().unwrap();
-        let _ = neo_codec::Serializable::size(&tx);
+        let _ = neo_primitives::codec::Serializable::size(&tx);
         tx
     }
 
     fn warm_transaction_clone() -> Transaction {
         let tx = warm_transaction().clone();
-        let _ = neo_codec::Serializable::size(&tx);
+        let _ = neo_primitives::codec::Serializable::size(&tx);
         tx
     }
 
@@ -354,8 +356,8 @@ mod tests {
         assert_eq!(cloned._size.load(Ordering::Relaxed), 0);
         assert_eq!(cloned.try_hash().unwrap(), tx.try_hash().unwrap());
         assert_eq!(
-            neo_codec::Serializable::size(&cloned),
-            neo_codec::Serializable::size(&tx)
+            neo_primitives::codec::Serializable::size(&cloned),
+            neo_primitives::codec::Serializable::size(&tx)
         );
         assert_ne!(cloned._size.load(Ordering::Relaxed), 0);
     }
@@ -407,8 +409,8 @@ mod tests {
 
     #[test]
     fn deserialize_caches_consumed_wire_size_for_uncompressed_group_key() {
-        use neo_codec::{BinaryWriter, MemoryReader, Serializable};
         use neo_cryptography::{ECCurve, ECPoint};
+        use neo_primitives::codec::{BinaryWriter, MemoryReader, Serializable};
 
         // NIST P-256 base point in uncompressed SEC1 form (65 bytes) vs compressed (33 bytes).
         let raw_uncompressed: [u8; 65] = [

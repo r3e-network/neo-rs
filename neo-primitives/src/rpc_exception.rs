@@ -1,3 +1,5 @@
+#[cfg(not(feature = "std"))]
+use crate::alloc_prelude::*;
 use thiserror::Error;
 
 /// Shared JSON-RPC exception representation containing the error code,

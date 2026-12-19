@@ -1,7 +1,9 @@
 //! Shared unhandled exception policy for plugin-like services.
 
+#[cfg(not(feature = "std"))]
+use crate::alloc_prelude::*;
+use core::any::Any;
 use serde::Deserialize;
-use std::any::Any;
 
 /// Exception handling policy for plugin-style services.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
@@ -27,6 +29,7 @@ impl UnhandledExceptionPolicy {
     /// Returns `true` when the caller may continue processing. `StopPlugin`
     /// invokes `stop_plugin` and returns `false`; process-wide policies do not
     /// return.
+    #[cfg(feature = "std")]
     pub fn apply(self, stop_plugin: impl FnOnce()) -> bool {
         match self {
             Self::Ignore | Self::Log | Self::Continue => true,

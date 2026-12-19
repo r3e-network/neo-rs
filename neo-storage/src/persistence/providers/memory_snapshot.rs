@@ -358,6 +358,33 @@ impl StoreSnapshot for MemorySnapshot {
         }
     }
 
+    fn with_raw_value_bytes(&self, key: &[u8], visitor: &mut dyn FnMut(&[u8])) -> bool {
+        {
+            let batch = self.write_batch.read();
+            if let Some(batch_value) = batch.get(key) {
+                return match batch_value.as_deref() {
+                    Some(bytes) => {
+                        visitor(bytes);
+                        true
+                    }
+                    None => false,
+                };
+            }
+        }
+        let state = self.state.read();
+        if self.version >= state.version {
+            match state.data.get(key) {
+                Some(bytes) => {
+                    visitor(bytes.as_slice());
+                    true
+                }
+                None => false,
+            }
+        } else {
+            state.with_at_version(self.version, key, visitor)
+        }
+    }
+
     fn try_multi_get_bytes(&self, keys: &[&[u8]]) -> Vec<Option<Vec<u8>>> {
         if keys.is_empty() {
             return Vec::new();

@@ -8,6 +8,8 @@
 //! - The currently active writable segment is read via lock-free positional OS
 //!   reads (`seek_read` on Windows, `read_at` on Unix) so Windows never faces
 //!   `STATUS_USER_MAPPED_FILE` conflicts when appending or truncating.
+
+#![allow(unsafe_code)]
 //! - Crash recovery is guaranteed because the authoritative `(segment_id, offset)`
 //!   write head is committed atomically inside the hot `MDBX` metadata table; any
 //!   uncommitted trailing bytes left by a crash are truncated away on reopen before
@@ -16,14 +18,32 @@
 use crate::error::{StorageError, StorageResult};
 use memmap2::{Mmap, MmapOptions};
 use parking_lot::{Mutex, RwLock};
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use xxhash_rust::xxh3::xxh3_64;
+
+pub mod flat_history;
+pub use flat_history::{
+    FlatHistoryRecord, FlatHistoryStore, decode_flat_history_record, encode_flat_history_record,
+};
+
+/// Durable metadata filename recording the lowest retained sealed segment ID
+/// after sliding-window pruning (`[min_segment_id: u32 LE]`).
+const PRUNED_FLOOR_FILE: &str = "seg_floor.meta";
+
+/// Durable metadata filename recording per-segment inclusive maximum block height
+/// as repeated `[segment_id: u32 LE][max_height: u32 LE]` pairs.
+const SEGMENT_HEIGHTS_FILE: &str = "seg_heights.meta";
 
 /// Size in bytes of the fixed record header `[len: u32 LE][checksum: u64 LE]`.
 const RECORD_HEADER_SIZE: usize = 12;
+
+/// Maximum permitted byte length of a single static record payload (64 MiB).
+const MAX_STATIC_RECORD_BYTES: usize = 64 * 1024 * 1024;
 
 /// Default maximum size of a single cold segment file before rollover (32 MiB).
 pub const DEFAULT_SEGMENT_MAX_BYTES: u64 = 32 * 1024 * 1024;
@@ -136,6 +156,10 @@ struct ActiveSegmentState {
     offset: u64,
     write_file: Option<File>,
     scratch: Vec<u8>,
+    /// Rolled-over segments awaiting outer MDBX commit before being published to `sealed_mmaps`.
+    pending_sealed_segments: Vec<u32>,
+    /// Rolled-over segments closed while `durable == false` that still need `sync_data()`.
+    unsynced_sealed_segments: Vec<u32>,
 }
 
 /// Segmented append-only cold payload store backed by immutable `mmap` segments
@@ -144,12 +168,17 @@ pub struct StaticFileStore {
     dir: PathBuf,
     config: StaticFileConfig,
     read_only: bool,
+    /// Lowest retained segment ID (segments `< pruned_floor` have been pruned).
+    pruned_floor: AtomicU32,
     /// Sealed immutable segments (`0..active_segment_id`), indexed by `segment_id`.
-    sealed_mmaps: RwLock<Vec<Arc<Mmap>>>,
+    /// Entries below `pruned_floor` are `None` so handles are dropped before unlink.
+    sealed_mmaps: RwLock<Vec<Option<Arc<Mmap>>>>,
     /// Open read-only file handles indexed by `segment_id` for tail/active fallback reads.
-    read_files: RwLock<Vec<Arc<File>>>,
+    read_files: RwLock<Vec<Option<Arc<File>>>>,
     /// In-memory mirror `(segment_id, raw_bytes)` of the active segment for zero-syscall reads.
     active_segment_cache: RwLock<(u32, Vec<u8>)>,
+    /// Durable map of `segment_id -> inclusive max block height` used by height-gated pruning.
+    segment_max_heights: RwLock<BTreeMap<u32, u32>>,
     writer: Mutex<ActiveSegmentState>,
 }
 
@@ -192,7 +221,6 @@ impl StaticFileStore {
                     dir.display()
                 ))
             })?;
-            recover_segments(dir, committed_head)?;
         } else if !dir.exists() && (committed_head.segment_id > 0 || committed_head.offset > 0) {
             return Err(StorageError::backend(format!(
                 "static file directory missing for committed head: {}",
@@ -200,11 +228,38 @@ impl StaticFileStore {
             )));
         }
 
+        let pruned_floor = if dir.exists() {
+            read_pruned_floor(dir)?
+        } else {
+            0
+        };
+        let mut segment_max_heights = if dir.exists() {
+            read_segment_heights(dir)?
+        } else {
+            BTreeMap::new()
+        };
+        segment_max_heights.retain(|&seg_id, _| seg_id >= pruned_floor);
+        if pruned_floor > committed_head.segment_id {
+            return Err(StorageError::backend(format!(
+                "static file pruned floor {pruned_floor} exceeds committed head segment {}",
+                committed_head.segment_id
+            )));
+        }
+
+        if !read_only {
+            recover_segments(dir, committed_head, pruned_floor)?;
+        }
+
         let mut sealed_mmaps = Vec::with_capacity(committed_head.segment_id as usize);
         let mut read_files = Vec::with_capacity(committed_head.segment_id as usize + 1);
 
         if dir.exists() {
             for seg_id in 0..committed_head.segment_id {
+                if seg_id < pruned_floor {
+                    sealed_mmaps.push(None);
+                    read_files.push(None);
+                    continue;
+                }
                 let path = segment_path(dir, seg_id);
                 let file = File::open(&path).map_err(|err| {
                     StorageError::io(format!(
@@ -220,8 +275,8 @@ impl StaticFileStore {
                         path.display()
                     ))
                 })?;
-                sealed_mmaps.push(Arc::new(mmap));
-                read_files.push(Arc::new(file));
+                sealed_mmaps.push(Some(Arc::new(mmap)));
+                read_files.push(Some(Arc::new(file)));
             }
         }
 
@@ -250,7 +305,7 @@ impl StaticFileStore {
         };
 
         if let Some(rf) = active_read_file {
-            read_files.push(rf);
+            read_files.push(Some(rf));
         }
 
         // Preload existing committed active segment prefix (up to segment_max_bytes) into
@@ -258,7 +313,7 @@ impl StaticFileStore {
         let mut active_cache_bytes = Vec::new();
         if committed_head.offset > 0
             && committed_head.offset <= config.segment_max_bytes
-            && let Some(rf) = read_files.last()
+            && let Some(Some(rf)) = read_files.last()
         {
             let preload_len = committed_head.offset as usize;
             let mut buf = vec![0u8; preload_len];
@@ -275,14 +330,18 @@ impl StaticFileStore {
             dir: dir.to_path_buf(),
             config,
             read_only,
+            pruned_floor: AtomicU32::new(pruned_floor),
             sealed_mmaps: RwLock::new(sealed_mmaps),
             read_files: RwLock::new(read_files),
             active_segment_cache: RwLock::new((committed_head.segment_id, active_cache_bytes)),
+            segment_max_heights: RwLock::new(segment_max_heights),
             writer: Mutex::new(ActiveSegmentState {
                 segment_id: committed_head.segment_id,
                 offset: committed_head.offset,
                 write_file,
                 scratch: Vec::with_capacity(64 * 1024),
+                pending_sealed_segments: Vec::new(),
+                unsynced_sealed_segments: Vec::new(),
             }),
         })
     }
@@ -324,6 +383,12 @@ impl StaticFileStore {
 
             while idx < payloads.len() {
                 let payload = payloads[idx];
+                if payload.len() > MAX_STATIC_RECORD_BYTES {
+                    return Err(StorageError::invalid_operation(format!(
+                        "static payload length {} exceeds maximum {MAX_STATIC_RECORD_BYTES}",
+                        payload.len()
+                    )));
+                }
                 let payload_len = u32::try_from(payload.len()).map_err(|_| {
                     StorageError::invalid_operation(format!(
                         "static payload length {} exceeds u32::MAX",
@@ -346,6 +411,12 @@ impl StaticFileStore {
 
                 while idx < payloads.len() {
                     let item = payloads[idx];
+                    if item.len() > MAX_STATIC_RECORD_BYTES {
+                        return Err(StorageError::invalid_operation(format!(
+                            "static payload length {} exceeds maximum {MAX_STATIC_RECORD_BYTES}",
+                            item.len()
+                        )));
+                    }
                     let item_len = u32::try_from(item.len()).map_err(|_| {
                         StorageError::invalid_operation(format!(
                             "static payload length {} exceeds u32::MAX",
@@ -446,26 +517,16 @@ impl StaticFileStore {
                         "failed syncing static segment {finished_id}: {err}"
                     ))
                 })?;
+            } else {
+                writer.unsynced_sealed_segments.push(finished_id);
             }
         }
 
-        // Open immutable mmap for the finished segment.
-        let finished_path = segment_path(&self.dir, finished_id);
-        let ro_file = File::open(&finished_path).map_err(|err| {
-            StorageError::io(format!(
-                "failed opening sealed segment {}: {err}",
-                finished_path.display()
-            ))
-        })?;
-        // SAFETY: The old write handle was flushed and closed above; this segment
-        // is immutable for the rest of its lifetime.
-        let mmap = unsafe { MmapOptions::new().map(&ro_file) }.map_err(|err| {
-            StorageError::io(format!(
-                "failed mapping sealed segment {}: {err}",
-                finished_path.display()
-            ))
-        })?;
-        self.sealed_mmaps.write().push(Arc::new(mmap));
+        // Defer mmap publication until the outer MDBX transaction commits so a rollback
+        // can safely truncate or delete uncommitted segments without conflicting with any
+        // live memory map (`ERROR_USER_MAPPED_FILE` on Windows / `SIGBUS` UB on Unix).
+        // Reads against `finished_id` before commit are served via `read_files`.
+        writer.pending_sealed_segments.push(finished_id);
 
         let next_id = finished_id.checked_add(1).ok_or_else(|| {
             StorageError::invalid_operation("static segment id space exhausted (u32::MAX)")
@@ -478,7 +539,7 @@ impl StaticFileStore {
                 next_path.display()
             ))
         })?;
-        self.read_files.write().push(Arc::new(next_read));
+        self.read_files.write().push(Some(Arc::new(next_read)));
 
         writer.segment_id = next_id;
         writer.offset = 0;
@@ -491,8 +552,39 @@ impl StaticFileStore {
         Ok(())
     }
 
+    /// Publishes any rolled-over segments into `sealed_mmaps` after the outer
+    /// MDBX metadata transaction has durably committed their `StaticFileHead`.
+    pub(crate) fn commit_sealed_segments(&self) {
+        if self.read_only {
+            return;
+        }
+        let mut writer = self.writer.lock();
+        if writer.pending_sealed_segments.is_empty() {
+            return;
+        }
+        let pending = std::mem::take(&mut writer.pending_sealed_segments);
+        for seg_id in pending {
+            let expected_idx = seg_id as usize;
+            let mut mmaps = self.sealed_mmaps.write();
+            if mmaps.len() != expected_idx {
+                continue;
+            }
+            let path = segment_path(&self.dir, seg_id);
+            let Ok(ro_file) = File::open(&path) else {
+                continue;
+            };
+            // SAFETY: The outer MDBX transaction has committed `StaticFileHead` past
+            // `seg_id` and its write handle is closed; this segment is now permanently
+            // immutable for the lifetime of this `StaticFileStore`.
+            if let Ok(mmap) = unsafe { MmapOptions::new().map(&ro_file) } {
+                mmaps.push(Some(Arc::new(mmap)));
+            }
+        }
+    }
+
     /// Rolls back any payloads appended after `prev_head` when an outer
     /// transaction fails before committing metadata.
+    #[cfg(feature = "mdbx")]
     pub(crate) fn rollback_uncommitted_tail(&self, prev_head: StaticFileHead) -> StorageResult<()> {
         if self.read_only {
             return Ok(());
@@ -510,7 +602,14 @@ impl StaticFileStore {
             return Ok(());
         }
 
+        // Release active write handle and all uncommitted read handles BEFORE
+        // `recover_segments` truncates or deletes files (required on Windows).
+        writer.write_file = None;
         writer.scratch.clear();
+        writer.pending_sealed_segments.clear();
+        writer
+            .unsynced_sealed_segments
+            .retain(|&id| id < prev_head.segment_id);
         {
             self.sealed_mmaps
                 .write()
@@ -520,7 +619,11 @@ impl StaticFileStore {
                 .truncate(prev_head.segment_id as usize + 1);
         }
 
-        recover_segments(&self.dir, prev_head)?;
+        recover_segments(
+            &self.dir,
+            prev_head,
+            self.pruned_floor.load(Ordering::Acquire),
+        )?;
         let active_path = segment_path(&self.dir, prev_head.segment_id);
         let write_file = open_append_segment(&active_path, prev_head.offset)?;
         writer.segment_id = prev_head.segment_id;
@@ -533,6 +636,21 @@ impl StaticFileStore {
                 && cache.1.len() >= offset
             {
                 cache.1.truncate(offset);
+            } else if prev_head.offset > 0
+                && prev_head.offset <= self.config.segment_max_bytes
+                && let Ok(offset) = usize::try_from(prev_head.offset)
+                && let Some(Some(rf)) = self
+                    .read_files
+                    .read()
+                    .get(prev_head.segment_id as usize)
+                    .cloned()
+            {
+                let mut reloaded = vec![0u8; offset];
+                if read_exact_at(&rf, &mut reloaded, 0).is_ok() {
+                    *cache = (prev_head.segment_id, reloaded);
+                } else {
+                    *cache = (prev_head.segment_id, Vec::new());
+                }
             } else {
                 *cache = (prev_head.segment_id, Vec::new());
             }
@@ -542,7 +660,17 @@ impl StaticFileStore {
 
     /// Reads the cold payload addressed by `ptr`.
     pub fn read(&self, ptr: StaticFileRef) -> StorageResult<Vec<u8>> {
-        const MAX_STATIC_RECORD_BYTES: usize = 64 * 1024 * 1024;
+        self.with_payload(ptr, <[u8]>::to_vec)
+    }
+
+    /// Borrows the verified cold payload addressed by `ptr` and passes it to `f`
+    /// without allocating a `Vec<u8>` on sealed `mmap` segments or the active
+    /// segment RAM mirror.
+    pub fn with_payload<R>(
+        &self,
+        ptr: StaticFileRef,
+        f: impl FnOnce(&[u8]) -> R,
+    ) -> StorageResult<R> {
         let seg_idx = ptr.segment_id as usize;
         let payload_len = ptr.len as usize;
         if payload_len > MAX_STATIC_RECORD_BYTES {
@@ -555,7 +683,7 @@ impl StaticFileStore {
         })?;
 
         // Fast zero-copy path #1: sealed immutable mmap segments.
-        if let Some(mmap) = self.sealed_mmaps.read().get(seg_idx).cloned() {
+        if let Some(Some(mmap)) = self.sealed_mmaps.read().get(seg_idx).cloned() {
             let start = usize::try_from(ptr.offset).map_err(|_| {
                 StorageError::backend("static file offset overflow usize".to_string())
             })?;
@@ -570,10 +698,11 @@ impl StaticFileStore {
                     mmap.len()
                 )));
             }
-            return self.decode_frame(ptr, &mmap[start..end]);
+            let payload = self.validate_frame_payload(ptr, &mmap[start..end])?;
+            return Ok(f(payload));
         }
 
-        // Fast zero-syscall path #2: active segment RAM mirror.
+        // Fast zero-syscall, zero-copy path #2: active segment RAM mirror.
         {
             let cache = self.active_segment_cache.read();
             if cache.0 == ptr.segment_id
@@ -581,7 +710,8 @@ impl StaticFileStore {
                 && let Some(end) = start.checked_add(total_len)
                 && end <= cache.1.len()
             {
-                return self.decode_frame(ptr, &cache.1[start..end]);
+                let payload = self.validate_frame_payload(ptr, &cache.1[start..end])?;
+                return Ok(f(payload));
             }
         }
 
@@ -590,7 +720,7 @@ impl StaticFileStore {
             .read_files
             .read()
             .get(seg_idx)
-            .cloned()
+            .and_then(Clone::clone)
             .ok_or_else(|| {
                 StorageError::key_not_found(format!(
                     "static segment {} is not open or does not exist",
@@ -621,10 +751,15 @@ impl StaticFileStore {
             ))
         })?;
 
-        self.decode_frame(ptr, &buf)
+        let payload = self.validate_frame_payload(ptr, &buf)?;
+        Ok(f(payload))
     }
 
-    fn decode_frame(&self, ptr: StaticFileRef, frame: &[u8]) -> StorageResult<Vec<u8>> {
+    fn validate_frame_payload<'a>(
+        &self,
+        ptr: StaticFileRef,
+        frame: &'a [u8],
+    ) -> StorageResult<&'a [u8]> {
         if frame.len() < RECORD_HEADER_SIZE {
             return Err(StorageError::serialization(format!(
                 "truncated static record header in segment {} at offset {}",
@@ -651,15 +786,34 @@ impl StaticFileStore {
                 )));
             }
         }
-        Ok(payload.to_vec())
+        Ok(payload)
     }
 
-    /// Flushes OS buffers for the active segment file to durable storage.
+    /// Flushes OS buffers for all unsynced sealed segments and the active segment
+    /// file to durable storage.
     pub fn sync(&self) -> StorageResult<()> {
         if self.read_only {
             return Ok(());
         }
-        let writer = self.writer.lock();
+        let mut writer = self.writer.lock();
+        while let Some(&seg_id) = writer.unsynced_sealed_segments.first() {
+            let path = segment_path(&self.dir, seg_id);
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&path)
+                .map_err(|err| {
+                    StorageError::io(format!(
+                        "failed opening sealed static segment {seg_id} for sync: {err}"
+                    ))
+                })?;
+            file.sync_data().map_err(|err| {
+                StorageError::io(format!(
+                    "failed syncing sealed static segment {seg_id}: {err}"
+                ))
+            })?;
+            writer.unsynced_sealed_segments.remove(0);
+        }
         if let Some(file) = writer.write_file.as_ref() {
             file.sync_data().map_err(|err| {
                 StorageError::io(format!(
@@ -667,6 +821,12 @@ impl StaticFileStore {
                     writer.segment_id
                 ))
             })?;
+        }
+        #[cfg(unix)]
+        {
+            if let Ok(dir_file) = File::open(&self.dir) {
+                let _ = dir_file.sync_all();
+            }
         }
         Ok(())
     }
@@ -684,7 +844,36 @@ impl StaticFileStore {
             ))
         })?;
 
-        for seg_id in 0..=committed_head.segment_id {
+        let pruned_floor = self.pruned_floor.load(Ordering::Acquire);
+        if pruned_floor > 0 {
+            let floor_src = self.dir.join(PRUNED_FLOOR_FILE);
+            if floor_src.exists() {
+                fs::copy(&floor_src, target_dir.join(PRUNED_FLOOR_FILE)).map_err(|err| {
+                    StorageError::io(format!(
+                        "failed copying static pruned floor marker {}: {err}",
+                        floor_src.display()
+                    ))
+                })?;
+            } else {
+                write_pruned_floor(target_dir, pruned_floor)?;
+            }
+        }
+        {
+            let heights: BTreeMap<u32, u32> = self
+                .segment_max_heights
+                .read()
+                .iter()
+                .filter(|&(&seg_id, _)| {
+                    seg_id >= pruned_floor && seg_id <= committed_head.segment_id
+                })
+                .map(|(&seg_id, &max_h)| (seg_id, max_h))
+                .collect();
+            if !heights.is_empty() {
+                write_segment_heights(target_dir, &heights)?;
+            }
+        }
+
+        for seg_id in pruned_floor..=committed_head.segment_id {
             let src_path = segment_path(&self.dir, seg_id);
             let dst_path = segment_path(target_dir, seg_id);
             if seg_id < committed_head.segment_id {
@@ -734,6 +923,159 @@ impl StaticFileStore {
         Ok(())
     }
 
+    /// Returns the lowest retained segment ID (segments strictly below this ID
+    /// have been pruned and are no longer readable locally).
+    #[must_use]
+    pub fn pruned_floor(&self) -> u32 {
+        self.pruned_floor.load(Ordering::Acquire)
+    }
+
+    /// Returns the currently active writable segment ID.
+    #[must_use]
+    pub fn active_segment_id(&self) -> u32 {
+        self.writer.lock().segment_id
+    }
+
+    /// Returns the recorded inclusive maximum block height for `segment_id`, if indexed.
+    #[must_use]
+    pub fn segment_max_height(&self, segment_id: u32) -> Option<u32> {
+        self.segment_max_heights.read().get(&segment_id).copied()
+    }
+
+    /// Monotonically records the inclusive maximum block height contained in `segment_id`
+    /// and durably persists `seg_heights.meta`.
+    pub fn record_segment_max_height(&self, segment_id: u32, max_height: u32) -> StorageResult<()> {
+        if self.read_only {
+            return Err(StorageError::invalid_operation(
+                "cannot record segment height on a read-only StaticFileStore",
+            ));
+        }
+        let mut heights = self.segment_max_heights.write();
+        let entry = heights.entry(segment_id).or_insert(max_height);
+        if max_height > *entry {
+            *entry = max_height;
+        }
+        write_segment_heights(&self.dir, &heights)
+    }
+
+    /// Prunes the longest contiguous prefix of sealed, committed segments starting at
+    /// [`Self::pruned_floor`] where every segment has a recorded `max_height < keep_from_height`.
+    ///
+    /// Stops immediately at the first unindexed segment or any segment whose recorded
+    /// `max_height >= keep_from_height`, preventing accidental deletion of unindexed data.
+    pub fn prune_sealed_segments_before_height(
+        &self,
+        keep_from_height: u32,
+    ) -> StorageResult<(usize, u64)> {
+        let current_floor = self.pruned_floor();
+        let safe_limit = {
+            let writer = self.writer.lock();
+            writer
+                .pending_sealed_segments
+                .iter()
+                .copied()
+                .min()
+                .map_or(writer.segment_id, |p| p.min(writer.segment_id))
+        };
+        let target_floor = {
+            let heights = self.segment_max_heights.read();
+            let mut next = current_floor;
+            while next < safe_limit {
+                match heights.get(&next) {
+                    Some(&max_h) if max_h < keep_from_height => next += 1,
+                    _ => break,
+                }
+            }
+            next
+        };
+        if target_floor <= current_floor {
+            return Ok((0, 0));
+        }
+        self.prune_sealed_segments_before(target_floor)
+    }
+
+    /// Prunes strictly sealed, committed cold segment files with `segment_id < min_segment_id`.
+    ///
+    /// Guarantees crash-safe ordering:
+    /// 1. Never touches the active segment or any rolled-over segment awaiting outer MDBX commit.
+    /// 2. Durably persists the raised `seg_floor.meta` marker before unlinking files so a
+    ///    crash mid-unlink never causes reopen to mistake pruned segments for missing data.
+    /// 3. Releases in-process `Mmap` and `File` handles before calling `remove_file`
+    ///    (required on Windows to avoid sharing violations).
+    ///
+    /// Returns `(segments_removed, bytes_reclaimed)`.
+    pub fn prune_sealed_segments_before(&self, min_segment_id: u32) -> StorageResult<(usize, u64)> {
+        if self.read_only {
+            return Err(StorageError::invalid_operation(
+                "cannot prune segments on a read-only StaticFileStore",
+            ));
+        }
+        let mut writer = self.writer.lock();
+        let current_floor = self.pruned_floor.load(Ordering::Acquire);
+        let pending_min = writer.pending_sealed_segments.iter().copied().min();
+        let safe_limit = pending_min.map_or(writer.segment_id, |p| p.min(writer.segment_id));
+        let target_floor = min_segment_id.min(safe_limit);
+        if target_floor <= current_floor {
+            return Ok((0, 0));
+        }
+
+        // Persist floor durably before dropping handles or removing segment files.
+        write_pruned_floor(&self.dir, target_floor)?;
+        self.pruned_floor.store(target_floor, Ordering::Release);
+        {
+            let mut heights = self.segment_max_heights.write();
+            let before = heights.len();
+            heights.retain(|&seg_id, _| seg_id >= target_floor);
+            if heights.len() != before {
+                let _ = write_segment_heights(&self.dir, &heights);
+            }
+        }
+        writer
+            .unsynced_sealed_segments
+            .retain(|&id| id >= target_floor);
+
+        // Release in-process handles BEFORE unlinking so Windows never blocks deletion.
+        {
+            let mut mmaps = self.sealed_mmaps.write();
+            let end = (target_floor as usize).min(mmaps.len());
+            for slot in mmaps.iter_mut().take(end).skip(current_floor as usize) {
+                *slot = None;
+            }
+        }
+        {
+            let mut files = self.read_files.write();
+            let end = (target_floor as usize).min(files.len());
+            for slot in files.iter_mut().take(end).skip(current_floor as usize) {
+                *slot = None;
+            }
+        }
+
+        let mut removed = 0usize;
+        let mut reclaimed = 0u64;
+        for seg_id in current_floor..target_floor {
+            let path = segment_path(&self.dir, seg_id);
+            let bytes = match fs::metadata(&path) {
+                Ok(meta) => meta.len(),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => {
+                    return Err(StorageError::io(format!(
+                        "failed stating static segment {} before prune: {err}",
+                        path.display()
+                    )));
+                }
+            };
+            fs::remove_file(&path).map_err(|err| {
+                StorageError::io(format!(
+                    "failed removing pruned static segment {}: {err}",
+                    path.display()
+                ))
+            })?;
+            removed += 1;
+            reclaimed = reclaimed.saturating_add(bytes);
+        }
+        Ok((removed, reclaimed))
+    }
+
     /// Returns total bytes currently occupied on disk by all cold segment files.
     #[must_use]
     pub fn disk_usage_bytes(&self) -> u64 {
@@ -761,7 +1103,125 @@ fn parse_segment_id(file_name: &str) -> Option<u32> {
     rest.parse::<u32>().ok()
 }
 
-fn recover_segments(dir: &Path, committed_head: StaticFileHead) -> StorageResult<()> {
+fn read_pruned_floor(dir: &Path) -> StorageResult<u32> {
+    let path = dir.join(PRUNED_FLOOR_FILE);
+    if !path.exists() {
+        return Ok(0);
+    }
+    let bytes = fs::read(&path).map_err(|err| {
+        StorageError::io(format!(
+            "failed reading static pruned floor marker {}: {err}",
+            path.display()
+        ))
+    })?;
+    let raw: [u8; 4] = bytes.as_slice().try_into().map_err(|_| {
+        StorageError::backend(format!(
+            "corrupt static pruned floor marker {} (expected 4 bytes, got {})",
+            path.display(),
+            bytes.len()
+        ))
+    })?;
+    Ok(u32::from_le_bytes(raw))
+}
+
+fn read_segment_heights(dir: &Path) -> StorageResult<BTreeMap<u32, u32>> {
+    let path = dir.join(SEGMENT_HEIGHTS_FILE);
+    if !path.exists() {
+        return Ok(BTreeMap::new());
+    }
+    let bytes = fs::read(&path).map_err(|err| {
+        StorageError::io(format!(
+            "failed reading static segment height index {}: {err}",
+            path.display()
+        ))
+    })?;
+    if !bytes.len().is_multiple_of(8) {
+        return Err(StorageError::backend(format!(
+            "corrupt static segment height index {} (byte length {} not multiple of 8)",
+            path.display(),
+            bytes.len()
+        )));
+    }
+    let mut map = BTreeMap::new();
+    for chunk in bytes.as_chunks::<8>().0 {
+        let seg_id = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        let max_height = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+        map.insert(seg_id, max_height);
+    }
+    Ok(map)
+}
+
+fn write_segment_heights(dir: &Path, heights: &BTreeMap<u32, u32>) -> StorageResult<()> {
+    let tmp = dir.join(format!("{SEGMENT_HEIGHTS_FILE}.tmp"));
+    let dst = dir.join(SEGMENT_HEIGHTS_FILE);
+    let mut buf = Vec::with_capacity(heights.len() * 8);
+    for (&seg_id, &max_height) in heights {
+        buf.extend_from_slice(&seg_id.to_le_bytes());
+        buf.extend_from_slice(&max_height.to_le_bytes());
+    }
+    let mut file = File::create(&tmp).map_err(|err| {
+        StorageError::io(format!(
+            "failed creating temp static segment height index {}: {err}",
+            tmp.display()
+        ))
+    })?;
+    file.write_all(&buf).map_err(|err| {
+        StorageError::io(format!(
+            "failed writing static segment height index {}: {err}",
+            tmp.display()
+        ))
+    })?;
+    file.sync_all().map_err(|err| {
+        StorageError::io(format!(
+            "failed syncing static segment height index {}: {err}",
+            tmp.display()
+        ))
+    })?;
+    drop(file);
+    fs::rename(&tmp, &dst).map_err(|err| {
+        StorageError::io(format!(
+            "failed replacing static segment height index {}: {err}",
+            dst.display()
+        ))
+    })
+}
+
+fn write_pruned_floor(dir: &Path, floor: u32) -> StorageResult<()> {
+    let tmp = dir.join(format!("{PRUNED_FLOOR_FILE}.tmp"));
+    let dst = dir.join(PRUNED_FLOOR_FILE);
+    let mut file = File::create(&tmp).map_err(|err| {
+        StorageError::io(format!(
+            "failed creating temp static pruned floor marker {}: {err}",
+            tmp.display()
+        ))
+    })?;
+    file.write_all(&floor.to_le_bytes()).map_err(|err| {
+        StorageError::io(format!(
+            "failed writing static pruned floor marker {}: {err}",
+            tmp.display()
+        ))
+    })?;
+    file.sync_all().map_err(|err| {
+        StorageError::io(format!(
+            "failed syncing static pruned floor marker {}: {err}",
+            tmp.display()
+        ))
+    })?;
+    drop(file);
+    fs::rename(&tmp, &dst).map_err(|err| {
+        StorageError::io(format!(
+            "failed replacing static pruned floor marker {}: {err}",
+            dst.display()
+        ))
+    })?;
+    Ok(())
+}
+
+fn recover_segments(
+    dir: &Path,
+    committed_head: StaticFileHead,
+    pruned_floor: u32,
+) -> StorageResult<()> {
     let entries = fs::read_dir(dir).map_err(|err| {
         StorageError::io(format!(
             "failed to read static file directory {}: {err}",
@@ -780,10 +1240,10 @@ fn recover_segments(dir: &Path, committed_head: StaticFileHead) -> StorageResult
         let Some(seg_id) = parse_segment_id(&name.to_string_lossy()) else {
             continue;
         };
-        if seg_id > committed_head.segment_id {
+        if seg_id > committed_head.segment_id || seg_id < pruned_floor {
             fs::remove_file(entry.path()).map_err(|err| {
                 StorageError::io(format!(
-                    "failed removing orphan static segment {}: {err}",
+                    "failed removing orphan/pruned static segment {}: {err}",
                     entry.path().display()
                 ))
             })?;
@@ -1060,5 +1520,145 @@ mod tests {
         for (ptr, expected) in refs.iter().zip(&items) {
             assert_eq!(&ckpt_store.read(*ptr).expect("ckpt read"), expected);
         }
+    }
+
+    #[test]
+    fn prune_sealed_segments_releases_handles_reclaims_bytes_and_reopens_cleanly() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ckpt_dir = tempfile::tempdir().expect("ckpt");
+        let config = StaticFileConfig {
+            segment_max_bytes: 120,
+            verify_checksums_on_read: true,
+        };
+        let store = StaticFileStore::open(dir.path(), StaticFileHead::default(), config, false)
+            .expect("open");
+
+        let payloads: Vec<Vec<u8>> = (0..10u8).map(|i| vec![i + 1; 50]).collect();
+        let slices: Vec<&[u8]> = payloads.iter().map(Vec::as_slice).collect();
+        let (refs, head) = store.append_batch(&slices, true).expect("append");
+        assert!(head.segment_id >= 3, "expected multiple rolled segments");
+        store.commit_sealed_segments();
+
+        // Append extra uncommitted segment and ensure pruning protects it.
+        let (pending_refs, _) = store
+            .append_batch(&[&[0xabu8; 50], &[0xcdu8; 50], &[0xefu8; 50]], false)
+            .expect("pending append");
+        assert!(!store.writer.lock().pending_sealed_segments.is_empty());
+
+        let before_bytes = store.disk_usage_bytes();
+        let (removed, reclaimed) = store
+            .prune_sealed_segments_before(u32::MAX)
+            .expect("prune safe limit");
+        assert_eq!(removed, head.segment_id as usize);
+        assert!(reclaimed > 0);
+        assert_eq!(store.pruned_floor(), head.segment_id);
+        assert_eq!(store.disk_usage_bytes(), before_bytes - reclaimed);
+
+        // Pruned pointers fail closed; retained committed & pending pointers remain readable.
+        let pruned_err = store.read(refs[0]).expect_err("pruned segment gone");
+        assert!(matches!(pruned_err, StorageError::KeyNotFound { .. }));
+        for (ptr, expected) in refs.iter().zip(&payloads) {
+            if ptr.segment_id >= head.segment_id {
+                assert_eq!(&store.read(*ptr).expect("retained read"), expected);
+            }
+        }
+        for ptr in &pending_refs {
+            assert!(store.read(*ptr).is_ok());
+        }
+
+        // Checkpoint and reopen after pruning both honor `seg_floor.meta`.
+        store
+            .checkpoint(ckpt_dir.path(), head)
+            .expect("ckpt after prune");
+        drop(store);
+
+        let reopened = StaticFileStore::open(dir.path(), head, config, false).expect("reopen");
+        assert_eq!(reopened.pruned_floor(), head.segment_id);
+        assert!(reopened.read(refs[0]).is_err());
+        for (ptr, expected) in refs.iter().zip(&payloads) {
+            if ptr.segment_id >= head.segment_id {
+                assert_eq!(
+                    &reopened.read(*ptr).expect("reopen retained read"),
+                    expected
+                );
+            }
+        }
+        let ckpt = StaticFileStore::open(ckpt_dir.path(), head, config, true).expect("reopen ckpt");
+        assert_eq!(ckpt.pruned_floor(), head.segment_id);
+        assert!(ckpt.read(refs[0]).is_err());
+    }
+
+    #[test]
+    fn prune_sealed_segments_before_height_stops_at_unindexed_and_persists_index() {
+        let dir = tempfile::tempdir().expect("dir");
+        let config = StaticFileConfig {
+            segment_max_bytes: 120,
+            verify_checksums_on_read: true,
+        };
+        let store = StaticFileStore::open(dir.path(), StaticFileHead::default(), config, false)
+            .expect("open");
+        let payloads: Vec<Vec<u8>> = (0..8u8).map(|i| vec![i + 10; 50]).collect();
+        let slices: Vec<&[u8]> = payloads.iter().map(Vec::as_slice).collect();
+        let (refs, head) = store.append_batch(&slices, true).expect("append");
+        assert!(head.segment_id >= 3, "need >= 3 sealed segments");
+        store.commit_sealed_segments();
+
+        // Unindexed segments must refuse pruning.
+        let (removed, _) = store
+            .prune_sealed_segments_before_height(10_000)
+            .expect("unindexed noop");
+        assert_eq!(removed, 0);
+
+        // Index seg 0 (<= 100), leave seg 1 unindexed, index seg 2 (<= 150).
+        store.record_segment_max_height(0, 100).expect("rec 0");
+        store.record_segment_max_height(0, 50).expect("monotonic");
+        assert_eq!(store.segment_max_height(0), Some(100));
+        store.record_segment_max_height(2, 150).expect("rec 2");
+
+        // Must prune only seg 0 and stop before unindexed seg 1.
+        let (removed, reclaimed) = store
+            .prune_sealed_segments_before_height(200)
+            .expect("prune contiguously");
+        assert_eq!(removed, 1);
+        assert!(reclaimed > 0);
+        assert_eq!(store.pruned_floor(), 1);
+        assert!(store.segment_max_height(0).is_none());
+        assert_eq!(store.segment_max_height(2), Some(150));
+        assert!(store.read(refs[0]).is_err());
+
+        drop(store);
+        let reopened = StaticFileStore::open(dir.path(), head, config, false).expect("reopen");
+        assert_eq!(reopened.pruned_floor(), 1);
+        assert_eq!(reopened.segment_max_height(2), Some(150));
+
+        // Checkpoint must preserve both `seg_floor.meta` and `seg_heights.meta`.
+        let ckpt_dir = tempfile::tempdir().expect("ckpt");
+        reopened
+            .checkpoint(ckpt_dir.path(), head)
+            .expect("checkpoint");
+        let ckpt_reopened =
+            StaticFileStore::open(ckpt_dir.path(), head, config, false).expect("ckpt reopen");
+        assert_eq!(ckpt_reopened.pruned_floor(), 1);
+        assert_eq!(ckpt_reopened.segment_max_height(2), Some(150));
+        drop(ckpt_reopened);
+
+        // Now index seg 1 (<= 250): keep_from_height=200 must leave seg 1 intact.
+        reopened.record_segment_max_height(1, 250).expect("rec 1");
+        assert_eq!(
+            reopened
+                .prune_sealed_segments_before_height(200)
+                .expect("retain 1")
+                .0,
+            0
+        );
+        // keep_from_height=251 prunes seg 1 and seg 2.
+        assert_eq!(
+            reopened
+                .prune_sealed_segments_before_height(251)
+                .expect("prune 1..=2")
+                .0,
+            2
+        );
+        assert_eq!(reopened.pruned_floor(), 3);
     }
 }

@@ -6,7 +6,7 @@ pub mod detached_snapshot;
 pub mod hot_key_cache;
 /// Keyed multi-map index implementations (`BTreeIndex`, `HashIndex`).
 pub mod index;
-/// Storage backend providers (`MemoryStore`, `RocksDBStoreProvider`).
+/// Storage backend providers (`MemoryStore`, `MdbxStoreProvider`).
 pub mod providers;
 /// LRU read cache with negative-lookup bloom filter.
 pub mod read_cache;

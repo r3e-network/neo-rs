@@ -176,6 +176,79 @@ impl Secp256r1Crypto {
             .is_ok())
     }
 
+    /// Verifies a batch of `(message, signature, public_key)` tuples using the
+    /// fast `ring` P-256 verifier (~3x faster than `verify_batch_prehash` on
+    /// typical transaction/header payloads), parallelizing with `rayon` when
+    /// `items.len() >= 8`.
+    #[must_use]
+    pub fn verify_batch(items: &[(&[u8], [u8; 64], &[u8])]) -> Vec<CryptoResult<bool>> {
+        const PARALLEL_THRESHOLD: usize = 8;
+        if items.len() < PARALLEL_THRESHOLD {
+            return items
+                .iter()
+                .map(|(msg, sig, pk)| Self::verify(msg, sig, pk))
+                .collect();
+        }
+        use rayon::prelude::*;
+        items
+            .par_iter()
+            .map(|(msg, sig, pk)| Self::verify(msg, sig, pk))
+            .collect()
+    }
+
+    /// Returns `true` iff every `(message, signature, public_key)` tuple verifies
+    /// validly via `ring`, parallelizing with `rayon` when `items.len() >= 8`
+    /// and short-circuiting on the first failure.
+    #[must_use]
+    pub fn verify_all(items: &[(&[u8], [u8; 64], &[u8])]) -> bool {
+        const PARALLEL_THRESHOLD: usize = 8;
+        if items.len() < PARALLEL_THRESHOLD {
+            return items
+                .iter()
+                .all(|(msg, sig, pk)| matches!(Self::verify(msg, sig, pk), Ok(true)));
+        }
+        use rayon::prelude::*;
+        items
+            .par_iter()
+            .all(|(msg, sig, pk)| matches!(Self::verify(msg, sig, pk), Ok(true)))
+    }
+
+    /// Verifies a batch of `(digest, signature, public_key)` tuples in parallel
+    /// via `rayon` when `items.len() >= 8` (falling back to a tight serial loop
+    /// for smaller batches to avoid scheduling overhead).
+    #[must_use]
+    pub fn verify_batch_prehash(items: &[([u8; 32], [u8; 64], &[u8])]) -> Vec<CryptoResult<bool>> {
+        const PARALLEL_THRESHOLD: usize = 8;
+        if items.len() < PARALLEL_THRESHOLD {
+            return items
+                .iter()
+                .map(|(digest, sig, pk)| Self::verify_prehash(digest, sig, pk))
+                .collect();
+        }
+        use rayon::prelude::*;
+        items
+            .par_iter()
+            .map(|(digest, sig, pk)| Self::verify_prehash(digest, sig, pk))
+            .collect()
+    }
+
+    /// Returns `true` iff every `(digest, signature, public_key)` tuple verifies
+    /// validly, parallelizing with `rayon` for batches of `>= 8` entries and
+    /// short-circuiting on the first failure.
+    #[must_use]
+    pub fn verify_all_prehash(items: &[([u8; 32], [u8; 64], &[u8])]) -> bool {
+        const PARALLEL_THRESHOLD: usize = 8;
+        if items.len() < PARALLEL_THRESHOLD {
+            return items.iter().all(|(digest, sig, pk)| {
+                matches!(Self::verify_prehash(digest, sig, pk), Ok(true))
+            });
+        }
+        use rayon::prelude::*;
+        items
+            .par_iter()
+            .all(|(digest, sig, pk)| matches!(Self::verify_prehash(digest, sig, pk), Ok(true)))
+    }
+
     /// Signs NeoFS data using P-256 over a SHA-512 prehash.
     ///
     /// NeoFS serializes this signature as `0x04 || raw_ecdsa_signature`.
@@ -222,5 +295,72 @@ impl Secp256r1Crypto {
             .map_err(|e| CryptoError::invalid_signature(format!("Invalid signature: {e}")))?;
         let digest = Crypto::sha512(data);
         Ok(verifying_key.verify_prehash(&digest, &signature).is_ok())
+    }
+}
+
+#[cfg(test)]
+mod batch_tests {
+    use super::*;
+
+    #[test]
+    fn verify_batch_and_all_prehash_handle_serial_parallel_and_bad_entries() {
+        let mut keys = Vec::new();
+        let mut digests = Vec::new();
+        let mut sigs = Vec::new();
+        for i in 0u8..12 {
+            let mut priv_key = [0u8; 32];
+            priv_key[31] = i + 1;
+            let pub_key = Secp256r1Crypto::derive_public_key(&priv_key).expect("pubkey");
+            let digest = Crypto::sha256(&[i, 0xaa, 0xbb]);
+            let sig = Secp256r1Crypto::sign_prehash(&digest, &priv_key).expect("sign");
+            keys.push(pub_key);
+            digests.push(digest);
+            sigs.push(sig);
+        }
+
+        let all_valid: Vec<([u8; 32], [u8; 64], &[u8])> = (0..12)
+            .map(|i| (digests[i], sigs[i], keys[i].as_slice()))
+            .collect();
+        // Serial threshold (< 8)
+        assert!(Secp256r1Crypto::verify_all_prehash(&all_valid[..4]));
+        assert!(
+            Secp256r1Crypto::verify_batch_prehash(&all_valid[..4])
+                .into_iter()
+                .all(|r| matches!(r, Ok(true)))
+        );
+        // Parallel threshold (>= 8)
+        assert!(Secp256r1Crypto::verify_all_prehash(&all_valid));
+        assert!(
+            Secp256r1Crypto::verify_batch_prehash(&all_valid)
+                .into_iter()
+                .all(|r| matches!(r, Ok(true)))
+        );
+
+        let mut with_bad = all_valid.clone();
+        with_bad[9].1[0] ^= 0x01;
+        assert!(!Secp256r1Crypto::verify_all_prehash(&with_bad));
+        let results = Secp256r1Crypto::verify_batch_prehash(&with_bad);
+        assert!(matches!(results[0], Ok(true)));
+        assert!(matches!(results[9], Ok(false)));
+        assert!(matches!(results[11], Ok(true)));
+
+        let msgs: Vec<[u8; 3]> = (0u8..12).map(|i| [i, 0xaa, 0xbb]).collect();
+        let all_valid_msgs: Vec<(&[u8], [u8; 64], &[u8])> = (0..12)
+            .map(|i| (msgs[i].as_slice(), sigs[i], keys[i].as_slice()))
+            .collect();
+        assert!(Secp256r1Crypto::verify_all(&all_valid_msgs[..4]));
+        assert!(Secp256r1Crypto::verify_all(&all_valid_msgs));
+        assert!(
+            Secp256r1Crypto::verify_batch(&all_valid_msgs)
+                .into_iter()
+                .all(|r| matches!(r, Ok(true)))
+        );
+        let mut with_bad_msg = all_valid_msgs.clone();
+        with_bad_msg[9].1[0] ^= 0x01;
+        assert!(!Secp256r1Crypto::verify_all(&with_bad_msg));
+        let msg_results = Secp256r1Crypto::verify_batch(&with_bad_msg);
+        assert!(matches!(msg_results[0], Ok(true)));
+        assert!(matches!(msg_results[9], Ok(false)));
+        assert!(matches!(msg_results[11], Ok(true)));
     }
 }

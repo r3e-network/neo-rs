@@ -20,9 +20,9 @@ pub mod transaction;
 /// Tagged transaction attribute union.
 pub mod transaction_attribute;
 
-use neo_codec::{BinaryWriter, IoResult};
 use neo_cryptography::Crypto;
 use neo_primitives::UInt256;
+use neo_primitives::codec::{BinaryWriter, IoResult};
 use neo_primitives::error::{PrimitiveError, PrimitiveResult};
 
 /// The hash preimage a payload writes with `serialize_unsigned`, or the

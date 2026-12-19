@@ -36,7 +36,7 @@ impl PersistenceDataCache {
 
     #[inline]
     pub(super) fn prefetch_active(&self) -> bool {
-        self.config.prefetch.is_active() && self.read_cache.is_some() && self.store_seek.is_some()
+        self.config.prefetch.is_active() && self.read_cache.is_some() && self.has_backing_seek()
     }
 
     /// Removes `key` from the window, reporting whether prefetch put it there.
@@ -65,8 +65,18 @@ impl PersistenceDataCache {
     /// locally, and tags the batch with the read-cache generation captured
     /// before the scan so a concurrent refresh can reject it.
     pub(super) fn run_prefetch(&self, plan: PrefetchScanPlan) {
-        let (Some(cache), Some(seek)) = (self.read_cache.as_ref(), self.store_seek.as_ref()) else {
+        let Some(cache) = self.read_cache.as_ref() else {
             return;
+        };
+        if !self.has_backing_seek() {
+            return;
+        }
+        let seek = |prefix: Option<&StorageKey>,
+                    start: Option<&StorageKey>,
+                    direction: SeekDirection,
+                    limit: usize| {
+            self.backing_seek(prefix, start, direction, limit)
+                .unwrap_or_default()
         };
         let config = &self.config.prefetch;
         let admit_target = config.admit_target();

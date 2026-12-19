@@ -1,3 +1,4 @@
+#![deny(unsafe_code)]
 #![warn(missing_docs)]
 //! # Neo Crypto
 //!
@@ -67,7 +68,7 @@ pub mod signature;
 pub mod simd;
 
 // Re-exports
-pub use bip32::Bip32Crypto;
+pub use bip32::{Bip32Crypto, hmac_sha256};
 pub use bloom_filter::BloomFilter;
 pub use bls12381::Bls12381Crypto;
 pub use ecc::{ECCurve, ECPoint};

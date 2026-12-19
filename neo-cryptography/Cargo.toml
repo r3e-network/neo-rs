@@ -16,7 +16,6 @@ description = "Cryptographic utilities for Neo blockchain (hashing, ECC, signatu
 [dependencies]
 # Internal crates
 neo-primitives = { workspace = true }
-neo-codec = { workspace = true }
 
 # Hashing
 sha2 = { workspace = true }
@@ -37,7 +36,6 @@ ring = { workspace = true }
 k256 = { workspace = true }
 curve25519-dalek = { workspace = true }
 ed25519-dalek = { workspace = true }
-secp256k1 = { workspace = true }
 rand = { workspace = true }
 
 # Encoding
@@ -50,7 +48,6 @@ serde = { workspace = true }
 
 # Error handling
 thiserror = { workspace = true }
-lazy_static = { workspace = true }
 
 # Constant-time operations and secure memory handling
 subtle = { workspace = true }

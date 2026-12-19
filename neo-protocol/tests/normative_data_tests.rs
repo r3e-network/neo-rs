@@ -1,9 +1,8 @@
 //! Normative scenarios retained from core header, block, wire-parity, and
 //! transaction serialization tests, plus low-layer migration regressions.
-use neo_codec::{BinaryWriter, MemoryReader, Serializable};
 use neo_cryptography::{Crypto, Hex, MerkleTree};
+use neo_primitives::codec::{BinaryWriter, MemoryReader, Serializable};
 use neo_primitives::{OracleResponseCode, SerializablePayload, UInt160, UInt256, WitnessScope};
-use neo_protocol::execution::{BlockHeader, conversions};
 use neo_protocol::payloads::{
     Block, Conflicts, Header, NotaryAssisted, OracleResponse, Signer, Transaction,
     TransactionAttribute,
@@ -16,7 +15,7 @@ fn encode<T: Serializable>(value: &T) -> Vec<u8> {
     Serializable::serialize(value, &mut writer).unwrap();
     writer.into_bytes()
 }
-fn decode<T: Serializable>(bytes: &[u8]) -> neo_codec::IoResult<T> {
+fn decode<T: Serializable>(bytes: &[u8]) -> neo_primitives::codec::IoResult<T> {
     T::deserialize(&mut MemoryReader::new(bytes))
 }
 fn sample_witness() -> Witness {
@@ -61,29 +60,24 @@ fn sample_block() -> Block {
 
 // Existing core/tests/header_wire_parity.rs scenarios.
 #[test]
-fn p2p_header_and_block_header_encode_the_same_bytes() {
+fn header_wire_size_and_roundtrip_match_spec() {
     let payload = sample_header();
-    let execution = conversions::convert_payload_header(&payload);
     let bytes = encode(&payload);
-    assert_eq!(bytes, encode(&execution));
-    assert_eq!(payload.size(), execution.size());
+    assert_eq!(Header::UNSIGNED_WIRE_SIZE, 4 + 32 + 32 + 8 + 8 + 4 + 1 + 20);
     assert_eq!(
-        BlockHeader::UNSIGNED_WIRE_SIZE,
-        4 + 32 + 32 + 8 + 8 + 4 + 1 + 20
+        payload.size(),
+        Header::UNSIGNED_WIRE_SIZE + 1 + payload.witness.size()
     );
-    let from_payload: BlockHeader = decode(&bytes).unwrap();
-    let from_execution: Header = decode(&encode(&execution)).unwrap();
-    assert_eq!(encode(&from_payload), bytes);
-    assert_eq!(encode(&from_execution), bytes);
-    assert_eq!(from_payload.hash(), execution.hash());
+    let decoded: Header = decode(&bytes).unwrap();
+    assert_eq!(encode(&decoded), bytes);
+    assert_eq!(decoded.hash(), payload.hash());
 }
 #[test]
-fn either_type_rejects_a_second_witness() {
-    let mut bytes = encode(&conversions::convert_payload_header(&sample_header()));
-    let count_at = BlockHeader::UNSIGNED_WIRE_SIZE;
+fn header_rejects_a_second_witness() {
+    let mut bytes = encode(&sample_header());
+    let count_at = Header::UNSIGNED_WIRE_SIZE;
     assert_eq!(bytes[count_at], 1);
     bytes[count_at] = 2;
-    assert!(decode::<BlockHeader>(&bytes).is_err());
     assert!(decode::<Header>(&bytes).is_err());
 }
 
@@ -95,12 +89,11 @@ fn try_hash_matches_legacy_hash_for_valid_header() {
     assert_eq!(header.try_hash().unwrap(), Header::hash(&legacy));
 }
 #[test]
-fn try_get_hash_data_matches_serialize_unsigned() {
+fn try_get_hash_data_matches_unsigned_wire_layout() {
     let header = sample_header();
-    let execution = conversions::convert_payload_header(&header);
-    let mut writer = BinaryWriter::new();
-    execution.serialize_unsigned(&mut writer).unwrap();
-    assert_eq!(header.try_get_hash_data().unwrap(), writer.into_bytes());
+    let hash_data = header.try_get_hash_data().unwrap();
+    assert_eq!(hash_data.len(), Header::UNSIGNED_WIRE_SIZE);
+    assert_eq!(&hash_data, &encode(&header)[..Header::UNSIGNED_WIRE_SIZE]);
 }
 #[test]
 fn iverifiable_header_hash_uses_try_hash() {
@@ -324,7 +317,7 @@ fn transaction_hash_and_size_caches_keep_mutation_contract() {
 }
 #[test]
 fn signer_hash_order_and_rule_order_remain_normative() {
-    use neo_codec::witness_rule::{WitnessCondition, WitnessRule, WitnessRuleAction};
+    use neo_primitives::codec::witness_rule::{WitnessCondition, WitnessRule, WitnessRuleAction};
     use std::hash::{Hash, Hasher};
     let account = UInt160::from([9; 20]);
     let mut signer = Signer::new(
@@ -636,13 +629,10 @@ fn transaction_decode_retains_version_fee_script_and_witness_rejections() {
     );
 }
 #[test]
-fn execution_header_cache_is_cloned_and_not_exposed() {
-    let mut execution = conversions::convert_payload_header(&sample_header());
-    let hash = execution.hash();
-    // Preserve historical direct normative field mutation/cache behavior.
-    execution.nonce += 1;
-    assert_eq!(execution.hash(), hash);
-    assert_eq!(execution.clone().hash(), hash);
-    let fresh = conversions::convert_payload_header(&conversions::convert_ledger_header(execution));
-    assert_ne!(fresh.hash(), hash);
+fn header_hash_cache_invalidates_on_field_mutation() {
+    let mut header = sample_header();
+    let hash = header.hash();
+    let nonce = header.nonce();
+    header.set_nonce(nonce + 1);
+    assert_ne!(header.hash(), hash);
 }

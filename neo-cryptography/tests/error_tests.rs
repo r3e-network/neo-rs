@@ -92,13 +92,6 @@ fn test_crypto_result_err() {
 }
 
 #[test]
-fn test_from_secp256k1_error() {
-    let secp_err = secp256k1::Error::InvalidPublicKey;
-    let crypto_err: CryptoError = secp_err.into();
-    assert!(matches!(crypto_err, CryptoError::InvalidKey { .. }));
-}
-
-#[test]
 fn test_from_p256_ecdsa_error() {
     use p256::ecdsa::signature::Error as SignatureError;
     let sig_err = SignatureError::new();

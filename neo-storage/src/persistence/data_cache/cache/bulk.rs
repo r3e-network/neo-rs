@@ -68,7 +68,7 @@ impl PersistenceDataCache {
         !self.read_only
             && !self.has_on_update.load(Ordering::Acquire)
             && !self.has_access_observer.load(Ordering::Relaxed)
-            && (self.store_multi_get_raw.is_some()
+            && (self.has_backing_multi_get_raw()
                 || self
                     .commit_parent
                     .as_ref()
@@ -92,12 +92,13 @@ impl PersistenceDataCache {
     }
 
     /// Reads an uncommitted raw `STATE_ROOT_STORAGE_ID` (`i32::MIN`) write staged in
-    /// `singleton_raw_writes` or `bulk_raw_writes`.
+    /// `singleton_raw_writes` or `bulk_raw_writes`, passing its borrowed value bytes to `f`.
     #[inline]
-    pub(super) fn try_get_bulk_raw_state_root_entry(
+    pub(super) fn try_with_bulk_raw_state_root_entry<R>(
         &self,
         key: &StorageKey,
-    ) -> Option<StorageItem> {
+        f: impl FnOnce(&[u8]) -> R,
+    ) -> Option<R> {
         if key.id != i32::MIN {
             return None;
         }
@@ -122,14 +123,24 @@ impl PersistenceDataCache {
                     .rev()
                     .find(|(candidate, _)| candidate.as_slice() == raw_key)
             {
-                return Some(StorageItem::from_bytes(value.clone()));
+                return Some(f(value.as_slice()));
             }
             if bulk_maybe {
-                return state
-                    .lookup_bulk_or_owned_raw(raw_key)
-                    .map(|value| StorageItem::from_bytes(value.to_vec()));
+                return state.lookup_bulk_or_owned_raw(raw_key).map(f);
             }
             None
+        })
+    }
+
+    /// Reads an uncommitted raw `STATE_ROOT_STORAGE_ID` (`i32::MIN`) write staged in
+    /// `singleton_raw_writes` or `bulk_raw_writes`.
+    #[inline]
+    pub(super) fn try_get_bulk_raw_state_root_entry(
+        &self,
+        key: &StorageKey,
+    ) -> Option<StorageItem> {
+        self.try_with_bulk_raw_state_root_entry(key, |bytes| {
+            StorageItem::from_bytes(bytes.to_vec())
         })
     }
 
@@ -171,10 +182,9 @@ impl PersistenceDataCache {
             || (state.bulk_raw_writes.is_empty() && state.owned_raw_writes.is_empty()))
             && (!singleton_has_requested || state.singleton_raw_writes.is_empty())
         {
-            if let Some(store_multi_get_raw) = self.store_multi_get_raw.as_ref() {
-                let getter = Arc::clone(store_multi_get_raw);
+            if self.has_backing_multi_get_raw() {
                 drop(state);
-                return Some(getter(raw_keys));
+                return self.backing_multi_get_raw(raw_keys);
             }
             if let Some(parent) = self.commit_parent.as_ref() {
                 let parent = Arc::clone(parent);
@@ -183,7 +193,6 @@ impl PersistenceDataCache {
             }
             return None;
         }
-        let store_multi_get_raw = self.store_multi_get_raw.as_ref();
 
         // Lookup staged raw writes via lazy O(1) RawWriteIndex under a single lock.
         let mut results = vec![None; raw_keys.len()];
@@ -228,8 +237,8 @@ impl PersistenceDataCache {
         }
         drop(state);
         if !miss_keys.is_empty() {
-            let fetched = if let Some(getter) = store_multi_get_raw {
-                getter(&miss_keys)
+            let fetched = if let Some(values) = self.backing_multi_get_raw(&miss_keys) {
+                values
             } else {
                 self.commit_parent
                     .as_ref()?

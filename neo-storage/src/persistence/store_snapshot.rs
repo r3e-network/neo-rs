@@ -8,6 +8,11 @@ use std::sync::Arc;
 /// Result type for snapshot commit operations.
 pub type SnapshotCommitResult = Result<(), StorageError>;
 
+/// Default maximum age for a pinned backend read-only transaction (e.g., MDBX
+/// MVCC RO txn) backing an RPC snapshot before freelist-bloat protection
+/// recommends releasing its pin.
+pub const DEFAULT_RPC_MAX_RO_TXN_AGE: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// This interface provides methods for reading, writing, and committing from/to snapshot.
 pub trait StoreSnapshot:
     ReadOnlyStoreGeneric<Vec<u8>, Vec<u8>> + WriteStore<Vec<u8>, Vec<u8>> + Send + Sync
@@ -16,6 +21,22 @@ pub trait StoreSnapshot:
     /// requiring callers to allocate an owned `Vec<u8>`.
     fn try_get_bytes(&self, key: &[u8]) -> Option<Vec<u8>> {
         self.try_get(&key.to_vec())
+    }
+
+    /// Passes the raw value bytes for `key` directly to `visitor` without
+    /// allocating an owned `Vec<u8>` when the backend supports borrowed reads
+    /// (such as MDBX mmap pages, RocksDB pinned slices, or in-memory maps).
+    ///
+    /// Returns `true` when the key exists and `visitor` was invoked.
+    /// `visitor` must not re-enter this snapshot (neither reads nor writes), as
+    /// backends may hold non-reentrant transaction or lock guards across the callback.
+    fn with_raw_value_bytes(&self, key: &[u8], visitor: &mut dyn FnMut(&[u8])) -> bool {
+        if let Some(bytes) = self.try_get_bytes(key) {
+            visitor(&bytes);
+            true
+        } else {
+            false
+        }
     }
 
     /// Reads a batch of raw serialized keys in caller order, returning `None` for
@@ -98,6 +119,19 @@ pub trait StoreSnapshot:
     /// Backends without internal profiling support may keep this as a no-op.
     fn set_commit_profiler(&mut self, _profiler: Option<Arc<dyn StoreCommitProfiler>>) {}
 
+    /// Returns how long a pinned backend read transaction (e.g., MDBX MVCC RO txn)
+    /// has been held, or `None` when not applicable or already released.
+    fn ro_txn_age(&self) -> Option<std::time::Duration> {
+        None
+    }
+
+    /// Releases a pinned backend read transaction if it has been held for at
+    /// least `max_age`, preventing slow RPC snapshots from causing freelist bloat.
+    /// Returns `true` if a pinned transaction was released.
+    fn release_read_pin_if_older_than(&self, _max_age: std::time::Duration) -> bool {
+        false
+    }
+
     /// Commits with synchronous durability and WAL enabled.
     ///
     /// Backends must override this method explicitly; falling back to a normal
@@ -106,6 +140,23 @@ pub trait StoreSnapshot:
         Err(StorageError::InvalidOperation {
             message: "snapshot backend does not support durable commits".to_string(),
         })
+    }
+}
+
+impl dyn StoreSnapshot + '_ {
+    /// Ergonomic zero-copy wrapper around [`StoreSnapshot::with_raw_value_bytes`].
+    ///
+    /// `f` must not re-enter this snapshot for writes.
+    #[inline]
+    pub fn with_raw_value<R>(&self, key: &[u8], f: impl FnOnce(&[u8]) -> R) -> Option<R> {
+        let mut f = Some(f);
+        let mut out = None;
+        self.with_raw_value_bytes(key, &mut |bytes| {
+            if let Some(cb) = f.take() {
+                out = Some(cb(bytes));
+            }
+        });
+        out
     }
 }
 

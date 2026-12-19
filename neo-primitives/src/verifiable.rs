@@ -4,6 +4,8 @@
 //! Neo-core extends it with additional methods that depend on PersistenceDataCache,
 //! ProtocolSettings, and the smart contract execution engine.
 
+#[cfg(not(feature = "std"))]
+use crate::alloc_prelude::*;
 use crate::UInt256;
 use crate::error::PrimitiveResult;
 
@@ -18,7 +20,7 @@ use crate::error::PrimitiveResult;
 /// - `Transaction` (neo-core)
 /// - `Header` / `BlockHeader` (neo-core)
 /// - `ExtensiblePayload` (neo-core)
-pub trait Verifiable: std::any::Any + Send + Sync {
+pub trait Verifiable: core::any::Any + Send + Sync {
     /// Verifies the cryptographic validity of the object (state-independent checks only).
     fn verify(&self) -> bool;
 
@@ -29,5 +31,5 @@ pub trait Verifiable: std::any::Any + Send + Sync {
     fn hash_data(&self) -> Vec<u8>;
 
     /// Returns a reference to self as `Any` for downcasting.
-    fn as_any(&self) -> &dyn std::any::Any;
+    fn as_any(&self) -> &dyn core::any::Any;
 }

@@ -126,6 +126,30 @@ pub trait Store: ReadOnlyStore + WriteStore<Vec<u8>, Vec<u8>> + Send + Sync + An
     /// Creates a snapshot of the database.
     fn snapshot(&self) -> Arc<dyn StoreSnapshot>;
 
+    /// Passes the raw value bytes for `key` directly to `visitor` without
+    /// allocating an owned `Vec<u8>` when the backend supports borrowed reads
+    /// (such as MDBX mmap pages, RocksDB pinned slices, or in-memory maps).
+    ///
+    /// Returns `true` when the key exists and `visitor` was invoked.
+    /// `visitor` must not re-enter this store (neither reads nor writes), as
+    /// backends may hold non-reentrant transaction or lock guards across the callback.
+    fn with_raw_value_bytes(&self, key: &[u8], visitor: &mut dyn FnMut(&[u8])) -> bool {
+        let storage_key = StorageKey::from_bytes(key);
+        if let Some(item) = self.try_get(&storage_key) {
+            visitor(item.value_bytes().as_ref());
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Returns `true` when this store serves reads directly from memory-mapped
+    /// OS pages (such as `MdbxStore`), so layering a `ReadCache` LRU/Bloom filter
+    /// on top adds lock contention without avoiding disk reads.
+    fn is_memory_mapped(&self) -> bool {
+        false
+    }
+
     /// Event raised when a new snapshot is created
     fn on_new_snapshot(&self, handler: OnNewSnapshotDelegate);
 
@@ -209,6 +233,36 @@ pub trait Store: ReadOnlyStore + WriteStore<Vec<u8>, Vec<u8>> + Send + Sync + An
     /// cannot report a version fall back to `0`, which disables that check.
     fn state_generation(&self) -> u64 {
         0
+    }
+
+    /// Returns `(pruned_floor, active_segment_id)` for backends with cold segment
+    /// files (e.g. `MDBX` + `StaticFileStore`). Defaults to `None`.
+    fn cold_segment_watermark(&self) -> Option<(u32, u32)> {
+        None
+    }
+
+    /// Records the inclusive maximum block height contained in cold segment
+    /// `segment_id`. Backends without cold segments treat this as a no-op.
+    fn record_cold_segment_max_height(
+        &self,
+        _segment_id: u32,
+        _max_height: u32,
+    ) -> crate::error::StorageResult<()> {
+        Ok(())
+    }
+
+    /// Safely prunes cold historical segments strictly older than `keep_from_height`.
+    ///
+    /// Backends that do not guarantee cold segments contain only immutable Ledger
+    /// history return `InvalidOperation` rather than risking orphaned state pointers.
+    fn prune_cold_ledger_segments_before_height(
+        &self,
+        _keep_from_height: u32,
+    ) -> crate::error::StorageResult<(usize, u64)> {
+        Err(crate::error::StorageError::InvalidOperation {
+            message: "height-gated cold segment pruning requires an MDBX ColdLedgerOnly store"
+                .to_string(),
+        })
     }
 
     /// Commits tracked `(key, value)` entries directly to the backend without
@@ -330,5 +384,22 @@ pub trait Store: ReadOnlyStore + WriteStore<Vec<u8>, Vec<u8>> + Send + Sync + An
     /// not fabricate counters. Reading this never changes cache contents.
     fn cache_stats(&self) -> Option<StoreCacheStats> {
         None
+    }
+}
+
+impl dyn Store + '_ {
+    /// Ergonomic zero-copy wrapper around [`Store::with_raw_value_bytes`].
+    ///
+    /// `f` must not re-enter this store for writes.
+    #[inline]
+    pub fn with_raw_value<R>(&self, key: &[u8], f: impl FnOnce(&[u8]) -> R) -> Option<R> {
+        let mut f = Some(f);
+        let mut out = None;
+        self.with_raw_value_bytes(key, &mut |bytes| {
+            if let Some(cb) = f.take() {
+                out = Some(cb(bytes));
+            }
+        });
+        out
     }
 }

@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Neo protocol settings, hardfork activation, and signing data.
 
 pub mod builders;

@@ -132,6 +132,7 @@ impl Crypto {
         #[cfg(target_arch = "x86_64")]
         {
             if crate::sha256_ni::is_available() {
+                #[allow(unsafe_code)]
                 // SAFETY: `is_available` checks the required CPU features.
                 return unsafe { crate::sha256_ni::sha256(data) };
             }
@@ -333,6 +334,7 @@ impl Crypto {
         #[cfg(target_arch = "x86_64")]
         {
             if crate::sha256_ni::is_available() {
+                #[allow(unsafe_code)]
                 // SAFETY: `is_available` checks the required CPU features.
                 return unsafe { crate::sha256_ni::hash256(data) };
             }

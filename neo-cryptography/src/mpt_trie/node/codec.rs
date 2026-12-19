@@ -5,8 +5,8 @@ use super::{
     BRANCH_CHILD_COUNT, ExtensionKey, MAX_KEY_LENGTH, MAX_NODE_DESERIALIZE_DEPTH, MAX_VALUE_LENGTH,
     Node, NodeBody,
 };
-use neo_codec::serializable::helper::{get_var_size, get_var_size_bytes};
-use neo_codec::{BinaryWriter, IoError, IoResult, MemoryReader, Serializable};
+use neo_primitives::codec::serializable::helper::{get_var_size, get_var_size_bytes};
+use neo_primitives::codec::{BinaryWriter, IoError, IoResult, MemoryReader, Serializable};
 use neo_primitives::{UINT256_SIZE, UInt256};
 use std::sync::{Arc, OnceLock};
 
@@ -414,7 +414,7 @@ impl Serializable for Node {
 }
 
 fn push_var_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
-    neo_codec::var_int::write_var_int(bytes.len() as u64, out);
+    neo_primitives::codec::var_int::write_var_int(bytes.len() as u64, out);
     out.extend_from_slice(bytes);
 }
 
@@ -423,7 +423,7 @@ pub(crate) fn append_reference(mut body: Vec<u8>, node_type: NodeType, reference
         node_type,
         NodeType::BranchNode | NodeType::ExtensionNode | NodeType::LeafNode
     ) {
-        neo_codec::var_int::write_var_int(u64::from(reference), &mut body);
+        neo_primitives::codec::var_int::write_var_int(u64::from(reference), &mut body);
     }
     body
 }

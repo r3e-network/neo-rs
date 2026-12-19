@@ -12,12 +12,12 @@
 #[macro_export]
 macro_rules! impl_display_hex {
     ($type:ty, $field:ident) => {
-        impl ::std::fmt::Display for $type {
-            fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        impl ::core::fmt::Display for $type {
+            fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
                 for byte in &self.$field {
-                    ::std::write!(f, "{byte:02x}")?;
+                    ::core::write!(f, "{byte:02x}")?;
                 }
-                ::std::result::Result::Ok(())
+                ::core::result::Result::Ok(())
             }
         }
     };
@@ -36,20 +36,20 @@ macro_rules! impl_display_hex {
 macro_rules! impl_ord_by_fields {
     ($type:ty, $($field:ident),+ $(,)?) => {
         impl PartialOrd for $type {
-            fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+            fn partial_cmp(&self, other: &Self) -> Option<::core::cmp::Ordering> {
                 Some(self.cmp(other))
             }
         }
 
         impl Ord for $type {
-            fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+            fn cmp(&self, other: &Self) -> ::core::cmp::Ordering {
                 $(
                     match self.$field.cmp(&other.$field) {
-                        std::cmp::Ordering::Equal => {}
+                        ::core::cmp::Ordering::Equal => {}
                         ord => return ord,
                     }
                 )+
-                std::cmp::Ordering::Equal
+                ::core::cmp::Ordering::Equal
             }
         }
     };

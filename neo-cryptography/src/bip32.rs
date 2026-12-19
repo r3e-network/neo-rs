@@ -5,10 +5,25 @@ use hmac::{Hmac, Mac};
 use num_bigint::BigUint;
 use num_traits::Zero;
 use p256::elliptic_curve::{Curve, bigint::ArrayEncoding};
-use sha2::Sha512;
+use sha2::{Sha256, Sha512};
 use std::sync::LazyLock;
 
+type HmacSha256 = Hmac<Sha256>;
 type HmacSha512 = Hmac<Sha512>;
+
+/// Computes HMAC-SHA256 over `data` using `key` (RFC 2104).
+///
+/// # Errors
+/// Returns an error if the HMAC key is rejected by the underlying implementation.
+pub fn hmac_sha256(key: &[u8], data: &[u8]) -> CryptoResult<[u8; 32]> {
+    let mut mac = HmacSha256::new_from_slice(key)
+        .map_err(|_| CryptoError::invalid_argument("Invalid HMAC key length"))?;
+    mac.update(data);
+    let result = mac.finalize().into_bytes();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&result);
+    Ok(out)
+}
 
 static SECP256R1_ORDER: LazyLock<BigUint> =
     LazyLock::new(|| BigUint::from_bytes_be(&p256::NistP256::ORDER.to_be_byte_array()));

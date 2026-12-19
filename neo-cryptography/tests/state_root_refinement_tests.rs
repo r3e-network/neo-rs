@@ -580,12 +580,12 @@ mod integration_tests {
 
 #[test]
 fn stored_hash_node_cycle_is_rejected_without_stack_overflow() {
-    use neo_codec::{BinaryWriter, Serializable as _};
     use neo_cryptography::MptError;
     use neo_cryptography::mpt_trie::MptStoreSnapshot as _;
     use neo_cryptography::mpt_trie::cache::NODE_KEY_PREFIX;
     use neo_cryptography::mpt_trie::node::Node;
     use neo_primitives::UInt256;
+    use neo_primitives::codec::{BinaryWriter, Serializable as _};
 
     let store = create_memory_store();
     let loop_hash = UInt256::from([0xAB; 32]);

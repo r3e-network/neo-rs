@@ -32,6 +32,8 @@
 //! assert_eq!(CallFlags::READ_ONLY, flags);
 //! ```
 
+#[cfg(not(feature = "std"))]
+use crate::alloc_prelude::*;
 use bitflags::bitflags;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 

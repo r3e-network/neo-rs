@@ -1,7 +1,9 @@
 //! Re-export TriggerType from the VM crate so trigger semantics stay aligned.
 
+#[cfg(not(feature = "std"))]
+use crate::alloc_prelude::*;
 use bitflags::bitflags;
-use std::str::FromStr;
+use core::str::FromStr;
 
 bitflags! {
     /// Represents the triggers for running smart contracts (matches C# TriggerType)

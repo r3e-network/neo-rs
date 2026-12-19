@@ -1,8 +1,10 @@
 use super::ecdsa_compat::verify_ecdsa_raw64_with_hash;
-use super::secp256k1::{SECP256K1_ORDER, secp256k1_context};
+use super::secp256k1::SECP256K1_ORDER;
 use super::{ECDsa, Ed25519Crypto, NEOFS_ECDSA_SHA512_PREFIX, Secp256k1Crypto, Secp256r1Crypto};
 use crate::{Crypto, ECCurve, HashAlgorithm};
-use secp256k1::{Message, SecretKey as Secp256k1SecretKey};
+use k256::ecdsa::{
+    Signature as K256Signature, SigningKey as K256SigningKey, signature::hazmat::PrehashSigner,
+};
 
 /// Half of the secp256r1 group order; an ECDSA signature is low-S when
 /// its s component (last 32 bytes, big-endian) is <= this value.
@@ -269,9 +271,13 @@ fn p256_verify_uses_decompression_cache_and_matches_verify_prehash() {
 #[test]
 fn verify_ecdsa_supports_65_byte_secp256k1_and_rejects_unsupported_hash() {
     let priv_key = Secp256k1Crypto::generate_private_key().unwrap();
-    let secp = secp256k1::Secp256k1::new();
-    let sk = secp256k1::SecretKey::from_slice(&priv_key).unwrap();
-    let pk65 = secp256k1::PublicKey::from_secret_key(&secp, &sk).serialize_uncompressed();
+    let sk = K256SigningKey::from_slice(&priv_key).unwrap();
+    let pk65: [u8; 65] = sk
+        .verifying_key()
+        .to_sec1_point(false)
+        .as_bytes()
+        .try_into()
+        .unwrap();
     let message = b"secp256k1-uncompressed";
     let sig = Secp256k1Crypto::sign(message, &priv_key).unwrap();
 
@@ -325,13 +331,9 @@ fn secp256k1_verify_accepts_high_s_signatures_on_sha256_and_keccak256() {
     );
 
     let keccak_digest = Crypto::keccak256(message);
-    let msg = Message::from_digest_slice(&keccak_digest).unwrap();
-    let sk = Secp256k1SecretKey::from_slice(&priv_key).unwrap();
-    let keccak_sig = flip_high_s(
-        secp256k1_context()
-            .sign_ecdsa(&msg, &sk)
-            .serialize_compact(),
-    );
+    let sk = K256SigningKey::from_slice(&priv_key).unwrap();
+    let raw_keccak_sig: K256Signature = sk.sign_prehash(&keccak_digest).unwrap();
+    let keccak_sig = flip_high_s(raw_keccak_sig.to_bytes().into());
     assert!(
         verify_ecdsa_raw64_with_hash(
             message,

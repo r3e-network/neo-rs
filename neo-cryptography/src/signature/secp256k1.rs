@@ -1,6 +1,10 @@
 use crate::ecc::is_supported_sec1_point;
 use crate::error::CryptoError;
 use crate::{Crypto, CryptoResult};
+use k256::ecdsa::signature::hazmat::{PrehashSigner, PrehashVerifier};
+use k256::ecdsa::{
+    Signature as K256Signature, SigningKey as K256SigningKey, VerifyingKey as K256VerifyingKey,
+};
 use k256::elliptic_curve::PrimeField as K256PrimeField;
 use k256::elliptic_curve::{
     CurveAffine, sec1::FromSec1Point as K256FromSec1Point, sec1::ToSec1Point as _,
@@ -11,19 +15,7 @@ use k256::{
 use num_bigint::{BigInt, Sign};
 use num_traits::{One, Zero};
 use rand::{RngCore, rngs::OsRng};
-use secp256k1::{
-    All as Secp256k1All, Message, PublicKey as Secp256k1PublicKey, Secp256k1,
-    SecretKey as Secp256k1SecretKey,
-    ecdsa::{RecoverableSignature, RecoveryId},
-};
 use zeroize::Zeroizing;
-
-static SECP256K1_CTX: std::sync::OnceLock<Secp256k1<Secp256k1All>> = std::sync::OnceLock::new();
-
-#[inline]
-pub(super) fn secp256k1_context() -> &'static Secp256k1<Secp256k1All> {
-    SECP256K1_CTX.get_or_init(Secp256k1::new)
-}
 
 /// SEC1 encoding of a secp256k1 point.
 type K256Sec1Point = k256::elliptic_curve::sec1::Sec1Point<k256::Secp256k1>;
@@ -139,18 +131,14 @@ pub(super) fn verify_secp256k1_digest(
             "Invalid public key: unsupported secp256k1 SEC1 encoding",
         ));
     }
-    let mut sig = secp256k1::ecdsa::Signature::from_compact(signature)
+    let sig = K256Signature::from_slice(signature)
         .map_err(|e| CryptoError::invalid_signature(format!("Invalid signature: {e}")))?;
     // Neo N3 / C# BouncyCastle accepts non-malleable and high-S signatures alike;
-    // libsecp256k1 enforces low-S unless normalized first.
-    sig.normalize_s();
-    let pubkey = Secp256k1PublicKey::from_slice(public_key)
+    // k256 enforces low-S unless normalized first.
+    let sig = sig.normalize_s();
+    let pubkey = K256VerifyingKey::from_sec1_bytes(public_key)
         .map_err(|e| CryptoError::invalid_key(format!("Invalid public key: {e}")))?;
-    let msg = Message::from_digest_slice(digest)
-        .map_err(|e| CryptoError::invalid_argument(format!("Invalid message: {e}")))?;
-    Ok(secp256k1_context()
-        .verify_ecdsa(&msg, &sig, &pubkey)
-        .is_ok())
+    Ok(pubkey.verify_prehash(digest, &sig).is_ok())
 }
 
 impl Secp256k1Crypto {
@@ -164,8 +152,8 @@ impl Secp256k1Crypto {
         for _ in 0..MAX_KEY_GEN_ATTEMPTS {
             let mut candidate = Zeroizing::new([0u8; 32]);
             rng.fill_bytes(candidate.as_mut());
-            if let Ok(secret_key) = Secp256k1SecretKey::from_slice(candidate.as_ref()) {
-                return Ok(secret_key.secret_bytes());
+            if let Ok(secret_key) = K256SigningKey::from_slice(candidate.as_ref()) {
+                return Ok(secret_key.to_bytes().into());
             }
         }
         Err(CryptoError::key_generation_failed(format!(
@@ -175,26 +163,25 @@ impl Secp256k1Crypto {
 
     /// Derives public key from private key.
     pub fn derive_public_key(private_key: &[u8; 32]) -> CryptoResult<[u8; 33]> {
-        let secp = secp256k1_context();
-        let secret_key = Secp256k1SecretKey::from_slice(private_key)
+        let secret_key = K256SigningKey::from_slice(private_key)
             .map_err(|e| CryptoError::invalid_key(format!("Invalid private key: {e}")))?;
-        let public_key = Secp256k1PublicKey::from_secret_key(secp, &secret_key);
-        Ok(public_key.serialize())
+        let compressed = secret_key.verifying_key().to_sec1_point(true);
+        let mut out = [0u8; 33];
+        out.copy_from_slice(compressed.as_bytes());
+        Ok(out)
     }
 
     /// Signs a message with secp256k1.
     pub fn sign(message: &[u8], private_key: &[u8; 32]) -> CryptoResult<[u8; 64]> {
-        let secp = secp256k1_context();
-        let secret_key = Secp256k1SecretKey::from_slice(private_key)
+        let secret_key = K256SigningKey::from_slice(private_key)
             .map_err(|e| CryptoError::invalid_key(format!("Invalid private key: {e}")))?;
 
         let message_hash = Crypto::sha256(message);
-        let message = Message::from_digest_slice(&message_hash)
-            .map_err(|e| CryptoError::invalid_argument(format!("Invalid message: {e}")))?;
-
-        let mut signature = secp.sign_ecdsa(&message, &secret_key);
-        signature.normalize_s();
-        Ok(signature.serialize_compact())
+        let signature: K256Signature = secret_key
+            .sign_prehash(&message_hash)
+            .map_err(|e| CryptoError::invalid_argument(format!("Failed to sign message: {e}")))?;
+        let signature = signature.normalize_s();
+        Ok(signature.to_bytes().into())
     }
 
     /// Verifies a secp256k1 signature.
@@ -222,28 +209,9 @@ impl Secp256k1Crypto {
             ));
         }
 
-        let (r, s, rec_id) = parse_ec_recover_components(signature)?;
+        let (r, s, _rec_id) = parse_ec_recover_components(signature)?;
         check_rs(&r, &s)?;
-
-        let msg = Message::from_digest_slice(message_hash)
-            .map_err(|e| CryptoError::invalid_argument(format!("Invalid message hash: {e}")))?;
-
-        let mut sig_bytes = [0u8; 64];
-        sig_bytes[..32].copy_from_slice(&to_32_bytes_be(&r));
-        sig_bytes[32..].copy_from_slice(&to_32_bytes_be(&s));
-
-        let rec_id = RecoveryId::from_i32(i32::from(rec_id))
-            .map_err(|e| CryptoError::invalid_signature(format!("Invalid recovery id: {e}")))?;
-        let recoverable = RecoverableSignature::from_compact(&sig_bytes, rec_id).map_err(|e| {
-            CryptoError::invalid_signature(format!("Invalid recoverable signature: {e}"))
-        })?;
-
-        let secp = secp256k1_context();
-        let public_key = secp
-            .recover_ecdsa(&msg, &recoverable)
-            .map_err(|e| CryptoError::invalid_key(format!("Failed to recover public key: {e}")))?;
-
-        Ok(public_key.serialize().to_vec())
+        Self::recover_public_key_v0(message_hash, signature)
     }
 
     /// Recovers a compressed secp256k1 public key with the pre-Huyao
