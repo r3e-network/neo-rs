@@ -109,6 +109,7 @@ mod op {
     pub(super) const WITHIN: u8 = OpCode::WITHIN.byte();
     pub(super) const INVERT: u8 = OpCode::INVERT.byte();
     pub(super) const ISNULL: u8 = OpCode::ISNULL.byte();
+    pub(super) const INITSLOT: u8 = OpCode::INITSLOT.byte();
     pub(super) const PACK: u8 = OpCode::PACK.byte();
 }
 
@@ -142,14 +143,108 @@ const fn fast_i64(item: &StackItem) -> Option<i64> {
 }
 
 #[inline(always)]
-const fn fast_scalar_equals(lhs: &StackItem, rhs: &StackItem) -> Option<bool> {
+const fn fast_i128(item: &StackItem) -> Option<i128> {
+    match item {
+        StackItem::Integer(i) => i.to_i128(),
+        _ => None,
+    }
+}
+
+#[inline(always)]
+fn eval_unary_i128(op: u8, v: i128) -> Option<i128> {
+    match op {
+        op::INC => v.checked_add(1),
+        op::DEC => v.checked_sub(1),
+        op::NEGATE => v.checked_neg(),
+        op::ABS => v.checked_abs(),
+        op::SIGN => Some(v.signum()),
+        op::INVERT => Some(!v),
+        _ => None,
+    }
+}
+
+#[inline(always)]
+fn eval_binary_i128(op: u8, a: i128, b: i128, max_shift: i128) -> Option<i128> {
+    match op {
+        op::ADD => a.checked_add(b),
+        op::SUB => a.checked_sub(b),
+        op::MUL => a.checked_mul(b),
+        op::DIV => {
+            if b == 0 {
+                None
+            } else {
+                a.checked_div(b)
+            }
+        }
+        op::MOD => {
+            if b == 0 {
+                None
+            } else {
+                a.checked_rem(b)
+            }
+        }
+        op::AND => Some(a & b),
+        op::OR => Some(a | b),
+        op::XOR => Some(a ^ b),
+        op::SHL => {
+            if b > 0 && b <= 127 && b <= max_shift {
+                let s = b as u32;
+                let shifted = a.wrapping_shl(s);
+                if shifted.wrapping_shr(s) == a {
+                    Some(shifted)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
+        op::SHR => {
+            if b > 0 && b <= 127 && b <= max_shift {
+                Some(a.wrapping_shr(b as u32))
+            } else {
+                None
+            }
+        }
+        op::MIN => Some(a.min(b)),
+        op::MAX => Some(a.max(b)),
+        _ => None,
+    }
+}
+
+#[inline(always)]
+fn fast_scalar_equals(lhs: &StackItem, rhs: &StackItem, max_comparable_size: usize) -> Option<bool> {
     match (lhs, rhs) {
         (StackItem::Null, StackItem::Null) => Some(true),
         (StackItem::Boolean(a), StackItem::Boolean(b)) => Some(*a == *b),
-        (StackItem::Integer(a), StackItem::Integer(b)) => match (a.to_i64(), b.to_i64()) {
+        (StackItem::Integer(a), StackItem::Integer(b)) => match (a.to_i128(), b.to_i128()) {
             (Some(a), Some(b)) => Some(a == b),
             _ => None,
         },
+        (StackItem::ByteString(a), StackItem::ByteString(b)) => {
+            if max_comparable_size == 0
+                || a.len() > max_comparable_size
+                || b.len() > max_comparable_size
+            {
+                None
+            } else {
+                Some(a.content_eq(b))
+            }
+        }
+        (
+            StackItem::ByteString(a),
+            StackItem::Null | StackItem::Boolean(_) | StackItem::Integer(_),
+        ) => {
+            if max_comparable_size == 0 || a.len() > max_comparable_size {
+                None
+            } else {
+                Some(false)
+            }
+        }
+        (
+            StackItem::Null | StackItem::Boolean(_) | StackItem::Integer(_),
+            StackItem::ByteString(_),
+        ) => Some(false),
         (StackItem::Null, StackItem::Boolean(_) | StackItem::Integer(_))
         | (StackItem::Boolean(_) | StackItem::Integer(_), StackItem::Null)
         | (StackItem::Boolean(_), StackItem::Integer(_))
@@ -391,15 +486,18 @@ impl ExecutionEngine {
         let max_instructions = self.limits.max_instructions;
         let max_stack = self.limits.max_stack_size as isize;
         let max_item_size = self.limits.max_item_size as usize;
-        let can_equal = self.limits.max_comparable_size > 0 && self.limits.max_stack_size > 0;
+        let max_comparable_size = self.limits.max_comparable_size as usize;
+        let can_equal = max_comparable_size > 0 && self.limits.max_stack_size > 0;
         let initial_ref_count = self.reference_counter.signed_count();
         let mut ref_count = initial_ref_count;
+        let mut external_rc_delta: isize = 0;
         if ref_count > max_stack {
             return;
         }
         let max_shift = i64::from(self.limits.max_shift);
         let mut executed = self.instructions_executed;
         let mut spent_femto = 0u64;
+        let engine_rc = &self.reference_counter;
 
         let new_ip = {
             let (ip_ref, script, mut eval_stack, locals, arguments, shared_states) =
@@ -1556,12 +1654,55 @@ impl ExecutionEngine {
                         *top = StackItem::Boolean(matches!(top, StackItem::Null));
                         ip += step;
                     }
+                    op::INITSLOT => {
+                        if plan.is_some()
+                            || step != 3
+                            || locals.is_some()
+                            || arguments.is_some()
+                            || ip + 2 >= script_bytes.len()
+                        {
+                            break;
+                        }
+                        let local_count = script_bytes[ip + 1] as usize;
+                        let argument_count = script_bytes[ip + 2] as usize;
+                        if (local_count == 0 && argument_count == 0)
+                            || items.len() < argument_count
+                        {
+                            break;
+                        }
+                        let new_rc = ref_count + local_count as isize;
+                        if new_rc > max_stack {
+                            break;
+                        }
+                        if local_count > 0 {
+                            *locals =
+                                Some(crate::slot::Slot::new(local_count, engine_rc.clone()));
+                            // `Slot::new` already updated `self.reference_counter` directly.
+                            external_rc_delta += local_count as isize;
+                            ref_count = new_rc;
+                        }
+                        if argument_count > 0 {
+                            let mut arg_items = Vec::with_capacity(argument_count);
+                            for _ in 0..argument_count {
+                                arg_items.push(items.pop().expect("argument_count checked"));
+                            }
+                            *arguments = Some(crate::slot::Slot::from_popped_items(
+                                arg_items,
+                                engine_rc.clone(),
+                            ));
+                        }
+                        ip += step;
+                    }
                     op::EQUAL | op::NOTEQUAL => {
                         let len = items.len();
                         if !can_equal || len < 2 {
                             break;
                         }
-                        let Some(eq) = fast_scalar_equals(&items[len - 2], &items[len - 1]) else {
+                        let Some(eq) = fast_scalar_equals(
+                            &items[len - 2],
+                            &items[len - 1],
+                            max_comparable_size,
+                        ) else {
                             break;
                         };
                         let res = if op == op::EQUAL { eq } else { !eq };
@@ -1572,21 +1713,31 @@ impl ExecutionEngine {
                     }
                     op::INC | op::DEC | op::NEGATE | op::ABS | op::SIGN | op::INVERT => {
                         let len = items.len();
-                        let Some(v) = items.last().and_then(fast_i64) else {
+                        let Some(top) = items.last() else {
                             break;
                         };
-                        let Some(res) = (match op {
-                            op::INC => v.checked_add(1),
-                            op::DEC => v.checked_sub(1),
-                            op::NEGATE => v.checked_neg(),
-                            op::ABS => v.checked_abs(),
-                            op::SIGN => Some(v.signum()),
-                            op::INVERT => Some(!v),
-                            _ => unreachable!(),
-                        }) else {
+                        let res = if let Some(v) = fast_i64(top) {
+                            match op {
+                                op::INC => v.checked_add(1).map(VmInteger::small),
+                                op::DEC => v.checked_sub(1).map(VmInteger::small),
+                                op::NEGATE => v.checked_neg().map(VmInteger::small),
+                                op::ABS => v.checked_abs().map(VmInteger::small),
+                                op::SIGN => Some(VmInteger::small(v.signum())),
+                                op::INVERT => Some(VmInteger::small(!v)),
+                                _ => unreachable!(),
+                            }
+                            .or_else(|| {
+                                eval_unary_i128(op, i128::from(v)).map(VmInteger::from_i128)
+                            })
+                        } else if let Some(v) = fast_i128(top) {
+                            eval_unary_i128(op, v).map(VmInteger::from_i128)
+                        } else {
+                            None
+                        };
+                        let Some(res) = res else {
                             break;
                         };
-                        items[len - 1] = StackItem::Integer(VmInteger::small(res));
+                        items[len - 1] = StackItem::Integer(res);
                         ip += step;
                     }
                     op::NOT | op::NZ => {
@@ -1600,10 +1751,10 @@ impl ExecutionEngine {
                             };
                             !b
                         } else {
-                            let Some(v) = fast_i64(top) else {
-                                break;
-                            };
-                            v != 0
+                            match top {
+                                StackItem::Integer(i) => !i.is_zero(),
+                                _ => break,
+                            }
                         };
                         items[len - 1] = StackItem::Boolean(res);
                         ip += step;
@@ -1624,60 +1775,76 @@ impl ExecutionEngine {
                         if len < 2 {
                             break;
                         }
-                        let (Some(a), Some(b)) =
-                            (fast_i64(&items[len - 2]), fast_i64(&items[len - 1]))
-                        else {
-                            break;
-                        };
-                        let Some(res) = (match op {
-                            op::ADD => a.checked_add(b),
-                            op::SUB => a.checked_sub(b),
-                            op::MUL => a.checked_mul(b),
-                            op::DIV => {
-                                if b == 0 {
-                                    None
-                                } else {
-                                    a.checked_div(b)
-                                }
-                            }
-                            op::MOD => {
-                                if b == 0 {
-                                    None
-                                } else {
-                                    a.checked_rem(b)
-                                }
-                            }
-                            op::AND => Some(a & b),
-                            op::OR => Some(a | b),
-                            op::XOR => Some(a ^ b),
-                            op::SHL => {
-                                if b > 0 && b <= 63 && b <= max_shift {
-                                    let s = b as u32;
-                                    let shifted = a.wrapping_shl(s);
-                                    if shifted.wrapping_shr(s) == a {
-                                        Some(shifted)
-                                    } else {
-                                        None
+                        let res = match (fast_i64(&items[len - 2]), fast_i64(&items[len - 1])) {
+                            (Some(a), Some(b)) => {
+                                let i64_res = match op {
+                                    op::ADD => a.checked_add(b),
+                                    op::SUB => a.checked_sub(b),
+                                    op::MUL => a.checked_mul(b),
+                                    op::DIV => {
+                                        if b == 0 {
+                                            None
+                                        } else {
+                                            a.checked_div(b)
+                                        }
                                     }
-                                } else {
-                                    None
-                                }
+                                    op::MOD => {
+                                        if b == 0 {
+                                            None
+                                        } else {
+                                            a.checked_rem(b)
+                                        }
+                                    }
+                                    op::AND => Some(a & b),
+                                    op::OR => Some(a | b),
+                                    op::XOR => Some(a ^ b),
+                                    op::SHL => {
+                                        if b > 0 && b <= 63 && b <= max_shift {
+                                            let s = b as u32;
+                                            let shifted = a.wrapping_shl(s);
+                                            if shifted.wrapping_shr(s) == a {
+                                                Some(shifted)
+                                            } else {
+                                                None
+                                            }
+                                        } else {
+                                            None
+                                        }
+                                    }
+                                    op::SHR => {
+                                        if b > 0 && b <= 63 && b <= max_shift {
+                                            Some(a.wrapping_shr(b as u32))
+                                        } else {
+                                            None
+                                        }
+                                    }
+                                    op::MIN => Some(a.min(b)),
+                                    op::MAX => Some(a.max(b)),
+                                    _ => unreachable!(),
+                                };
+                                i64_res.map(VmInteger::small).or_else(|| {
+                                    eval_binary_i128(
+                                        op,
+                                        i128::from(a),
+                                        i128::from(b),
+                                        i128::from(max_shift),
+                                    )
+                                    .map(VmInteger::from_i128)
+                                })
                             }
-                            op::SHR => {
-                                if b > 0 && b <= 63 && b <= max_shift {
-                                    Some(a.wrapping_shr(b as u32))
-                                } else {
-                                    None
+                            _ => match (fast_i128(&items[len - 2]), fast_i128(&items[len - 1])) {
+                                (Some(a), Some(b)) => {
+                                    eval_binary_i128(op, a, b, i128::from(max_shift))
+                                        .map(VmInteger::from_i128)
                                 }
-                            }
-                            op::MIN => Some(a.min(b)),
-                            op::MAX => Some(a.max(b)),
-                            _ => unreachable!(),
-                        }) else {
+                                _ => None,
+                            },
+                        };
+                        let Some(res) = res else {
                             break;
                         };
                         items.pop();
-                        items[len - 2] = StackItem::Integer(VmInteger::small(res));
+                        items[len - 2] = StackItem::Integer(res);
                         ref_count -= 1;
                         ip += step;
                     }
@@ -1702,19 +1869,28 @@ impl ExecutionEngine {
                         if len < 2 {
                             break;
                         }
-                        let (Some(a), Some(b)) =
-                            (fast_i64(&items[len - 2]), fast_i64(&items[len - 1]))
-                        else {
-                            break;
-                        };
-                        let res = match op {
-                            op::NUMEQUAL => a == b,
-                            op::NUMNOTEQUAL => a != b,
-                            op::LT => a < b,
-                            op::LE => a <= b,
-                            op::GT => a > b,
-                            op::GE => a >= b,
-                            _ => unreachable!(),
+                        let res = match (fast_i64(&items[len - 2]), fast_i64(&items[len - 1])) {
+                            (Some(a), Some(b)) => match op {
+                                op::NUMEQUAL => a == b,
+                                op::NUMNOTEQUAL => a != b,
+                                op::LT => a < b,
+                                op::LE => a <= b,
+                                op::GT => a > b,
+                                op::GE => a >= b,
+                                _ => unreachable!(),
+                            },
+                            _ => match (fast_i128(&items[len - 2]), fast_i128(&items[len - 1])) {
+                                (Some(a), Some(b)) => match op {
+                                    op::NUMEQUAL => a == b,
+                                    op::NUMNOTEQUAL => a != b,
+                                    op::LT => a < b,
+                                    op::LE => a <= b,
+                                    op::GT => a > b,
+                                    op::GE => a >= b,
+                                    _ => unreachable!(),
+                                },
+                                _ => break,
+                            },
                         };
                         items.pop();
                         items[len - 2] = StackItem::Boolean(res);
@@ -1726,14 +1902,21 @@ impl ExecutionEngine {
                         if len < 3 {
                             break;
                         }
-                        let (Some(x), Some(lower), Some(upper)) = (
+                        let res = match (
                             fast_i64(&items[len - 3]),
                             fast_i64(&items[len - 2]),
                             fast_i64(&items[len - 1]),
-                        ) else {
-                            break;
+                        ) {
+                            (Some(x), Some(lower), Some(upper)) => lower <= x && x < upper,
+                            _ => match (
+                                fast_i128(&items[len - 3]),
+                                fast_i128(&items[len - 2]),
+                                fast_i128(&items[len - 1]),
+                            ) {
+                                (Some(x), Some(lower), Some(upper)) => lower <= x && x < upper,
+                                _ => break,
+                            },
                         };
-                        let res = lower <= x && x < upper;
                         items.truncate(len - 2);
                         items[len - 3] = StackItem::Boolean(res);
                         ref_count -= 2;
@@ -1776,7 +1959,7 @@ impl ExecutionEngine {
         }
         self.instructions_executed = executed;
         self.reference_counter
-            .add_signed(ref_count - initial_ref_count);
+            .add_signed(ref_count - initial_ref_count - external_rc_delta);
         if spent_femto != 0
             && let Some(h) = host
         {
@@ -2160,5 +2343,114 @@ mod tests {
         oob.emit_opcode(OpCode::PICK);
         oob.emit_opcode(OpCode::RET);
         assert_burst_matches_step_by_step(oob.to_array(), 1, ExecutionEngineLimits::default());
+    }
+
+    #[test]
+    fn fast_loop_i128_bytestring_equal_and_initslot_match_canonical_steps() {
+        // 1. DeFi 18-decimal i128 math + shifts + bitwise + comparisons + WITHIN + NZ.
+        let mut sb = ScriptBuilder::new();
+        sb.emit_instruction(OpCode::INITSLOT, &[2, 0]);
+        sb.emit_push_int(1_000_000_000_000_000_000); // 10^18
+        sb.emit_push_int(1_000_000_000_000_000_000); // 10^18
+        sb.emit_opcode(OpCode::MUL); // 10^36 (Medium i128, zero BigInt alloc)
+        sb.emit_opcode(OpCode::DUP);
+        sb.emit_opcode(OpCode::STLOC0);
+        sb.emit_opcode(OpCode::INC);
+        sb.emit_opcode(OpCode::DEC);
+        sb.emit_opcode(OpCode::DUP);
+        sb.emit_opcode(OpCode::NZ);
+        sb.emit_opcode(OpCode::DROP);
+        sb.emit_push_int(1000);
+        sb.emit_opcode(OpCode::DIV);
+        sb.emit_opcode(OpCode::LDLOC0);
+        sb.emit_opcode(OpCode::LT);
+        sb.emit_opcode(OpCode::DROP);
+        sb.emit_opcode(OpCode::LDLOC0);
+        sb.emit_opcode(OpCode::NEGATE);
+        sb.emit_opcode(OpCode::ABS);
+        sb.emit_opcode(OpCode::SIGN);
+        sb.emit_opcode(OpCode::DROP);
+        sb.emit_opcode(OpCode::LDLOC0);
+        sb.emit_opcode(OpCode::INVERT);
+        sb.emit_opcode(OpCode::LDLOC0);
+        sb.emit_opcode(OpCode::XOR);
+        sb.emit_opcode(OpCode::DROP);
+        sb.emit_push_int(-1);
+        sb.emit_push_int(127);
+        sb.emit_opcode(OpCode::SHL);
+        sb.emit_opcode(OpCode::DUP);
+        sb.emit_push_int(127);
+        sb.emit_opcode(OpCode::SHR);
+        sb.emit_opcode(OpCode::DROP);
+        sb.emit_opcode(OpCode::STLOC1);
+        sb.emit_opcode(OpCode::LDLOC1);
+        sb.emit_opcode(OpCode::LDLOC1);
+        sb.emit_opcode(OpCode::LDLOC0);
+        sb.emit_opcode(OpCode::WITHIN);
+        sb.emit_opcode(OpCode::DROP);
+        // ByteString EQUAL/NOTEQUAL (inline, shared >22B, mismatched types)
+        sb.emit_push_bytes(&[0xAA; 20]);
+        sb.emit_push_bytes(&[0xAA; 20]);
+        sb.emit_opcode(OpCode::EQUAL);
+        sb.emit_opcode(OpCode::DROP);
+        sb.emit_push_bytes(&[0xBB; 32]);
+        sb.emit_push_bytes(&[0xBC; 32]);
+        sb.emit_opcode(OpCode::NOTEQUAL);
+        sb.emit_opcode(OpCode::DROP);
+        sb.emit_push_bytes(&[0xCC; 8]);
+        sb.emit_push_int(1);
+        sb.emit_opcode(OpCode::EQUAL);
+        sb.emit_opcode(OpCode::DROP);
+        sb.emit_opcode(OpCode::LDLOC0);
+        sb.emit_opcode(OpCode::RET);
+        assert_burst_matches_step_by_step(sb.to_array(), 1, ExecutionEngineLimits::default());
+
+        // 2. Comparable size overflow and i128::MIN / -1 cleanly fall back.
+        let mut over = ScriptBuilder::new();
+        over.emit_push_bytes(&[0x01; 16]);
+        over.emit_push_bytes(&[0x01; 16]);
+        over.emit_opcode(OpCode::EQUAL);
+        over.emit_opcode(OpCode::RET);
+        let tight = ExecutionEngineLimits {
+            max_comparable_size: 8,
+            ..ExecutionEngineLimits::default()
+        };
+        assert_burst_matches_step_by_step(over.to_array(), 1, tight);
+
+        let mut div_overflow = ScriptBuilder::new();
+        div_overflow.emit_push_int(-1);
+        div_overflow.emit_push_int(127);
+        div_overflow.emit_opcode(OpCode::SHL); // i128::MIN
+        div_overflow.emit_push_int(-1);
+        div_overflow.emit_opcode(OpCode::DIV); // +2^127 (BigInt fallback)
+        div_overflow.emit_opcode(OpCode::RET);
+        assert_burst_matches_step_by_step(
+            div_overflow.to_array(),
+            1,
+            ExecutionEngineLimits::default(),
+        );
+
+        // 3. INITSLOT with args & locals, plus double INITSLOT and 0,0 fallbacks.
+        let mut with_args = ScriptBuilder::new();
+        with_args.emit_push_int(42);
+        with_args.emit_push_int(7);
+        with_args.emit_instruction(OpCode::INITSLOT, &[1, 2]);
+        with_args.emit_opcode(OpCode::LDARG0);
+        with_args.emit_opcode(OpCode::LDARG1);
+        with_args.emit_opcode(OpCode::ADD);
+        with_args.emit_opcode(OpCode::STLOC0);
+        with_args.emit_opcode(OpCode::LDLOC0);
+        with_args.emit_opcode(OpCode::RET);
+        assert_burst_matches_step_by_step(with_args.to_array(), 1, ExecutionEngineLimits::default());
+
+        let mut double_init = ScriptBuilder::new();
+        double_init.emit_instruction(OpCode::INITSLOT, &[1, 0]);
+        double_init.emit_instruction(OpCode::INITSLOT, &[1, 0]);
+        double_init.emit_opcode(OpCode::RET);
+        assert_burst_matches_step_by_step(
+            double_init.to_array(),
+            1,
+            ExecutionEngineLimits::default(),
+        );
     }
 }
