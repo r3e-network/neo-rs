@@ -12,7 +12,8 @@ use super::{
     payloads::VersionPayload, validate_peer_endpoint,
 };
 use if_addrs::get_if_addrs;
-use rand::{seq::IteratorRandom, thread_rng};
+use indexmap::IndexSet;
+use rand::{Rng, seq::IteratorRandom, thread_rng};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
@@ -57,10 +58,10 @@ pub struct PeerState {
     config: ChannelsConfig,
     listener_tcp_port: u16,
     connected_peers: HashMap<PeerId, ConnectedPeer>,
-    connected_endpoint_index: HashSet<SocketAddr>,
+    connected_endpoint_index: HashMap<SocketAddr, usize>,
     connected_addresses: HashMap<IpAddr, usize>,
     inbound_peers_count: usize,
-    unconnected_peers: HashSet<SocketAddr>,
+    unconnected_peers: IndexSet<SocketAddr>,
     unconnected_subnet_counts: HashMap<IpAddr, usize>,
     connecting_peers: HashSet<SocketAddr>,
     trusted_ip_addresses: HashSet<IpAddr>,
@@ -93,10 +94,10 @@ impl PeerState {
             config: ChannelsConfig::default(),
             listener_tcp_port: initial_port,
             connected_peers: HashMap::new(),
-            connected_endpoint_index: HashSet::new(),
+            connected_endpoint_index: HashMap::new(),
             connected_addresses: HashMap::new(),
             inbound_peers_count: 0,
-            unconnected_peers: HashSet::new(),
+            unconnected_peers: IndexSet::new(),
             unconnected_subnet_counts: HashMap::new(),
             connecting_peers: HashSet::new(),
             trusted_ip_addresses: HashSet::new(),
@@ -160,7 +161,7 @@ impl PeerState {
 
             if (endpoint.port() == self.listener_tcp_port
                 && self.local_addresses.contains(&endpoint.ip()))
-                || self.connected_endpoint_index.contains(&endpoint)
+                || self.connected_endpoint_index.contains_key(&endpoint)
                 || self.unconnected_peers.contains(&endpoint)
             {
                 continue;
@@ -180,10 +181,11 @@ impl PeerState {
             }
 
             if self.unconnected_peers.len() >= cap {
-                let Some(evicted) = self.unconnected_peers.iter().copied().choose(&mut rng) else {
+                let idx = rng.gen_range(0..self.unconnected_peers.len());
+                let Some(evicted) = self.unconnected_peers.swap_remove_index(idx) else {
                     break;
                 };
-                self.remove_unconnected_entry(&evicted);
+                self.decrement_unconnected_subnet(&evicted);
             }
 
             if self.unconnected_peers.insert(endpoint) && !is_loopback {
@@ -192,10 +194,8 @@ impl PeerState {
         }
     }
 
-    fn remove_unconnected_entry(&mut self, endpoint: &SocketAddr) {
-        if self.unconnected_peers.remove(endpoint)
-            && !normalize_ip_for_subnet(endpoint.ip()).is_loopback()
-        {
+    fn decrement_unconnected_subnet(&mut self, endpoint: &SocketAddr) {
+        if !normalize_ip_for_subnet(endpoint.ip()).is_loopback() {
             let bucket = subnet_bucket(endpoint.ip());
             if let Some(count) = self.unconnected_subnet_counts.get_mut(&bucket) {
                 if *count > 1 {
@@ -203,6 +203,26 @@ impl PeerState {
                 } else {
                     self.unconnected_subnet_counts.remove(&bucket);
                 }
+            }
+        }
+    }
+
+    fn remove_unconnected_entry(&mut self, endpoint: &SocketAddr) {
+        if self.unconnected_peers.swap_remove(endpoint) {
+            self.decrement_unconnected_subnet(endpoint);
+        }
+    }
+
+    fn add_connected_endpoint(&mut self, endpoint: SocketAddr) {
+        *self.connected_endpoint_index.entry(endpoint).or_insert(0) += 1;
+    }
+
+    fn remove_connected_endpoint(&mut self, endpoint: &SocketAddr) {
+        if let Some(count) = self.connected_endpoint_index.get_mut(endpoint) {
+            if *count > 1 {
+                *count -= 1;
+            } else {
+                self.connected_endpoint_index.remove(endpoint);
             }
         }
     }
@@ -258,7 +278,7 @@ impl PeerState {
             return false;
         }
 
-        if self.connected_endpoint_index.contains(&endpoint) {
+        if self.connected_endpoint_index.contains_key(&endpoint) {
             return false;
         }
 
@@ -351,8 +371,9 @@ impl PeerState {
                 peer.remote_endpoint == remote_endpoint
                     || peer.endpoint == remote_endpoint
                     || (snapshot.listen_tcp_port != 0
-                        && peer.endpoint.port() == snapshot.listen_tcp_port
-                        && peer.endpoint.ip() == remote_endpoint.ip())
+                        && peer.endpoint.ip() == remote_endpoint.ip()
+                        && (peer.endpoint.port() == snapshot.listen_tcp_port
+                            || peer.remote_endpoint.port() == snapshot.listen_tcp_port))
             })
             .cloned()
         {
@@ -392,8 +413,8 @@ impl PeerState {
         } else {
             remote_endpoint
         };
-        self.connected_endpoint_index.insert(advertised_endpoint);
-        self.connected_endpoint_index.insert(remote_endpoint);
+        self.add_connected_endpoint(advertised_endpoint);
+        self.add_connected_endpoint(remote_endpoint);
         self.connected_peers.insert(
             peer_id,
             ConnectedPeer {
@@ -415,8 +436,8 @@ impl PeerState {
     /// endpoints if it was tracked.
     pub fn unregister_connection(&mut self, peer_id: PeerId) -> Option<(SocketAddr, SocketAddr)> {
         if let Some(peer) = self.connected_peers.remove(&peer_id) {
-            self.connected_endpoint_index.remove(&peer.endpoint);
-            self.connected_endpoint_index.remove(&peer.remote_endpoint);
+            self.remove_connected_endpoint(&peer.endpoint);
+            self.remove_connected_endpoint(&peer.remote_endpoint);
             if peer.is_inbound {
                 self.inbound_peers_count = self.inbound_peers_count.saturating_sub(1);
             }
@@ -951,5 +972,46 @@ mod upnp_tests {
             .collect();
         fresh.add_unconnected_peers(refill);
         assert_eq!(fresh.unconnected_count(), MAX_UNCONNECTED_PER_SUBNET);
+    }
+
+    #[test]
+    fn spoofed_listen_port_cannot_bypass_dedup_or_drop_live_endpoint_index() {
+        let mut peer_state = PeerState::new(10333);
+        let mut cfg = ChannelsConfig::default();
+        cfg.max_connections_per_address = 4;
+        peer_state.configure(cfg);
+
+        let make_peer = |id: u64, addr: &str, listen_port: u16| {
+            let (tx, _rx) = tokio::sync::mpsc::channel(1);
+            let (rtx, _rrx) = tokio::sync::mpsc::channel(1);
+            let pref = PeerRef::new(PeerId(id), tx, rtx);
+            let remote_address: SocketAddr = addr.parse().unwrap();
+            let snap = RemoteNodeSnapshot {
+                remote_address,
+                remote_port: remote_address.port(),
+                listen_tcp_port: listen_port,
+                last_block_index: 0,
+                version: 0,
+                services: 0,
+                timestamp: 0,
+            };
+            (pref, snap)
+        };
+
+        let (peer_b, snap_b) = make_peer(101, "203.0.113.10:50002", 10333);
+        let (peer_a, snap_a) = make_peer(102, "203.0.113.10:50001", 50002);
+        let remote_b = snap_b.remote_address;
+        assert!(peer_state.register_connection(peer_b, &snap_b, false, false));
+
+        // Peer A connects from same IP and spoofs B's real remote port as listen_tcp_port.
+        assert!(!peer_state.register_connection(peer_a, &snap_a, false, false));
+        assert!(peer_state.connected_endpoint_index.contains_key(&remote_b));
+
+        // Even if another peer shares the same endpoint refcount, unregistering one keeps it.
+        peer_state.add_connected_endpoint(remote_b);
+        peer_state.unregister_connection(PeerId(101));
+        assert_eq!(peer_state.connected_endpoint_index.get(&remote_b), Some(&1));
+        peer_state.remove_connected_endpoint(&remote_b);
+        assert!(!peer_state.connected_endpoint_index.contains_key(&remote_b));
     }
 }
