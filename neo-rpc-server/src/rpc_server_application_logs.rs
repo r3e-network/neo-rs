@@ -106,21 +106,32 @@ impl RpcServerApplicationLogs {
                 .get_transaction_state(&store, &hash)
                 .map_err(internal_error)?
                 .ok_or_else(|| invalid_params("Unknown transaction hash"))?;
-            let tx = state.transaction();
+            let tx = state.transaction().clone();
             let block_index = state.block_index();
             let current_index = ledger.current_index(&store).unwrap_or(block_index);
-            let replay = crate::smart_contract::invocation::trace_script_with_diagnostic(
+            let persisting_block = ledger
+                .get_block_hash_by_index(&store, block_index)
+                .ok()
+                .flatten()
+                .and_then(|block_hash| ledger.get_trimmed_block(&store, &block_hash).ok().flatten())
+                .map(|trimmed| {
+                    let mut block = neo_protocol::payloads::block::Block::new();
+                    block.header = trimmed.header;
+                    block
+                });
+            let state_height_mismatch = current_index != block_index;
+            let replay = crate::smart_contract::invocation::trace_transaction_replay_with_diagnostic(
                 server,
-                tx.script().to_vec(),
-                Some(tx.signers().to_vec()),
-                Some(tx.witnesses().to_vec()),
+                tx,
+                persisting_block,
             )?;
-            return Ok(json!({
+            let mut obj = json!({
                 "format": if opts.neodbg { "neodbg-trace-v1" } else { "neo-rs-trace-v1" },
                 "txHash": hash.to_string(),
                 "blockIndex": block_index,
                 "currentHeight": current_index,
                 "exactHistoricalReplay": false,
+                "stateHeightMismatch": state_height_mismatch,
                 "replayStateBasis": "current_tip_snapshot",
                 "state": replay.get("state").cloned().unwrap_or(Value::Null),
                 "gasConsumed": replay.get("gasConsumed").cloned().unwrap_or(Value::Null),
@@ -131,7 +142,18 @@ impl RpcServerApplicationLogs {
                 "flamegraphAvailable": true,
                 "flamegraph": replay.get("flamegraph").cloned().unwrap_or(Value::Null),
                 "transfers": replay.get("transfers").cloned().unwrap_or_else(|| json!([])),
-            }));
+            });
+            if state_height_mismatch
+                && let Some(map) = obj.as_object_mut()
+            {
+                map.insert(
+                    "warning".to_string(),
+                    Value::String(format!(
+                        "Replayed original transaction and block header ({block_index}) against current tip state ({current_index}); storage reads may differ from historical execution."
+                    )),
+                );
+            }
+            return Ok(obj);
         }
         let service = server
             .system()

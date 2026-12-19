@@ -39,8 +39,41 @@ pub struct WebhookEnvelope {
     pub data: serde_json::Value,
 }
 
-/// Validates that a webhook destination URL uses `http://` or `https://` with a non-empty host.
-pub fn validate_webhook_url(raw_url: &str) -> Result<(), String> {
+/// Returns `true` when `ip` targets a loopback, private, link-local (including
+/// cloud metadata `169.254.169.254`), CGNAT, multicast, broadcast, or
+/// unspecified address that outbound webhooks must block by default.
+#[must_use]
+pub fn is_disallowed_webhook_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || v4.is_unspecified()
+                || o[0] == 0
+                || (o[0] == 100 && (64..=127).contains(&o[1]))
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_disallowed_webhook_ip(std::net::IpAddr::V4(mapped));
+            }
+            let seg0 = v6.segments()[0];
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (seg0 & 0xfe00) == 0xfc00
+                || (seg0 & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+/// Validates that a webhook destination URL uses `http://` or `https://` with a
+/// non-empty host, rejecting loopback, private, link-local/metadata, and
+/// `localhost` destinations unless `allow_private` is explicitly `true`.
+pub fn validate_webhook_url_with_policy(raw_url: &str, allow_private: bool) -> Result<(), String> {
     let trimmed = raw_url.trim();
     if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Err("webhook URL must not contain whitespace or control characters".to_string());
@@ -50,11 +83,46 @@ pub fn validate_webhook_url(raw_url: &str) -> Result<(), String> {
         .or_else(|| trimmed.strip_prefix("http://"))
         .ok_or_else(|| "webhook URL must start with https:// or http://".to_string())?;
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let host = authority.split('@').next_back().unwrap_or("");
-    if host.is_empty() || host.starts_with(':') {
+    let host_port = authority.split('@').next_back().unwrap_or("");
+    if host_port.is_empty() || host_port.starts_with(':') {
         return Err("webhook URL must include a non-empty host".to_string());
     }
+    let host = if let Some(after_bracket) = host_port.strip_prefix('[') {
+        let Some((ipv6, _)) = after_bracket.split_once(']') else {
+            return Err("webhook URL has unclosed IPv6 bracket".to_string());
+        };
+        ipv6
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    if host.is_empty() {
+        return Err("webhook URL must include a non-empty host".to_string());
+    }
+    if !allow_private {
+        let lower = host.to_ascii_lowercase();
+        if lower == "localhost"
+            || lower.ends_with(".localhost")
+            || lower.ends_with(".internal")
+            || lower == "metadata.google.internal"
+        {
+            return Err(format!(
+                "webhook URL host '{host}' is blocked by SSRF policy (set allow_private to override)"
+            ));
+        }
+        if let Ok(ip) = host.parse::<std::net::IpAddr>()
+            && is_disallowed_webhook_ip(ip)
+        {
+            return Err(format!(
+                "webhook URL IP '{ip}' is blocked by SSRF policy (set allow_private to override)"
+            ));
+        }
+    }
     Ok(())
+}
+
+/// Validates a webhook destination URL with SSRF protections enabled (`allow_private = false`).
+pub fn validate_webhook_url(raw_url: &str) -> Result<(), String> {
+    validate_webhook_url_with_policy(raw_url, false)
 }
 
 /// Builds the signed HMAC-SHA256 header value (`sha256=<hex>`) over
@@ -144,14 +212,25 @@ impl std::fmt::Debug for WebhookTarget {
 }
 
 impl WebhookTarget {
-    /// Creates a validated webhook target (`events` empty subscribes to all topics).
+    /// Creates a validated webhook target with SSRF protection enabled
+    /// (`events` empty subscribes to all topics).
     pub fn new(
         url: impl Into<String>,
         secret: Vec<u8>,
         events: Vec<String>,
     ) -> Result<Self, String> {
+        Self::new_with_policy(url, secret, events, false)
+    }
+
+    /// Creates a validated webhook target with explicit private-address policy.
+    pub fn new_with_policy(
+        url: impl Into<String>,
+        secret: Vec<u8>,
+        events: Vec<String>,
+        allow_private: bool,
+    ) -> Result<Self, String> {
         let url = url.into();
-        validate_webhook_url(&url)?;
+        validate_webhook_url_with_policy(&url, allow_private)?;
         if secret.is_empty() {
             return Err("webhook signing secret must not be empty".to_string());
         }
@@ -492,7 +571,14 @@ mod tests {
         );
 
         validate_webhook_url("https://hooks.example.com/neo").expect("https valid");
-        validate_webhook_url("http://127.0.0.1:8080/hook").expect("http valid");
+        validate_webhook_url_with_policy("http://127.0.0.1:8080/hook", true)
+            .expect("explicit allow_private permits loopback");
+        assert!(validate_webhook_url("http://127.0.0.1:8080/hook").is_err());
+        assert!(validate_webhook_url("http://169.254.169.254/latest/meta-data/").is_err());
+        assert!(validate_webhook_url("http://10.0.0.1/hook").is_err());
+        assert!(validate_webhook_url("http://[::1]:8080/hook").is_err());
+        assert!(validate_webhook_url("http://[::ffff:169.254.169.254]/hook").is_err());
+        assert!(validate_webhook_url("http://localhost:8080/hook").is_err());
         assert!(validate_webhook_url("ftp://hooks.example.com").is_err());
         assert!(validate_webhook_url("https:///missing-host").is_err());
     }
@@ -586,7 +672,12 @@ mod tests {
                 Ok(())
             })
         });
-        let target = WebhookTarget::new("http://127.0.0.1:9999/hook", b"k".to_vec(), Vec::new())
+        let target = WebhookTarget::new_with_policy(
+            "http://127.0.0.1:9999/hook",
+            b"k".to_vec(),
+            Vec::new(),
+            true,
+        )
             .expect("valid target");
         let (handle, worker) = WebhookDispatcher::spawn(
             WebhookConfig {

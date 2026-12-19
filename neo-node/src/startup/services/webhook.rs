@@ -229,12 +229,41 @@ fn parse_webhook_config_from(
         })
         .unwrap_or_default();
 
-    let target = WebhookTarget::new(raw_url, secret.as_bytes().to_vec(), events)
-        .map_err(|err| anyhow::anyhow!("invalid webhook configuration: {err}"))?;
+    let allow_private = neo_primitives::env::is_set("NEO_WEBHOOK_ALLOW_PRIVATE");
+    let target =
+        WebhookTarget::new_with_policy(raw_url, secret.as_bytes().to_vec(), events, allow_private)
+            .map_err(|err| anyhow::anyhow!("invalid webhook configuration: {err}"))?;
     Ok(Some(WebhookConfig {
         targets: vec![target],
         ..WebhookConfig::default()
     }))
+}
+
+struct SsrfGuardDnsResolver;
+
+impl reqwest::dns::Resolve for SsrfGuardDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+                .await
+                .map_err(|err| Box::new(err) as Box<dyn std::error::Error + Send + Sync>)?
+                .collect();
+            for addr in &addrs {
+                if neo_rpc_server::webhook::is_disallowed_webhook_ip(addr.ip()) {
+                    let err = std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!(
+                            "webhook target '{host}' resolved to disallowed IP {}",
+                            addr.ip()
+                        ),
+                    );
+                    return Err(Box::new(err) as Box<dyn std::error::Error + Send + Sync>);
+                }
+            }
+            Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
 }
 
 /// Builds a `reqwest`-backed HTTP POST transport that disables redirects to
@@ -298,9 +327,14 @@ pub(crate) fn start_ws_and_webhooks_if_enabled(
 
     if let Some(config) = webhook_config {
         let target_urls: Vec<String> = config.targets.iter().map(|t| t.url().to_string()).collect();
-        let client = reqwest::Client::builder()
+        let allow_private = neo_primitives::env::is_set("NEO_WEBHOOK_ALLOW_PRIVATE");
+        let mut client_builder = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
-            .timeout(config.request_timeout)
+            .timeout(config.request_timeout);
+        if !allow_private {
+            client_builder = client_builder.dns_resolver(Arc::new(SsrfGuardDnsResolver));
+        }
+        let client = client_builder
             .build()
             .context("failed to build webhook HTTP client")?;
         let transport = build_reqwest_webhook_transport(client);
@@ -384,8 +418,19 @@ mod tests {
             "cred-secret\r\n",
         )
         .expect("write cred");
+        assert!(
+            parse_webhook_config_from(
+                Some("http://127.0.0.1:9999/hook"),
+                None,
+                None,
+                None,
+                Some(&cred_dir),
+            )
+            .is_err(),
+            "loopback webhook URL must be rejected by default SSRF policy"
+        );
         let cred_cfg = parse_webhook_config_from(
-            Some("http://127.0.0.1:9999/hook"),
+            Some("https://hooks.example.com/hook"),
             None,
             None,
             None,

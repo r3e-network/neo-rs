@@ -124,7 +124,6 @@ impl Session {
         diagnostic: Option<Diagnostic>,
     ) -> Result<Self, String> {
         let store_cache = system.store_cache();
-        let snapshot_cache = Arc::new(store_cache.data_cache().clone());
         let ledger = LedgerContract::new();
         let settings = system.settings();
         let current_index = ledger.current_index(&store_cache).unwrap_or(0);
@@ -180,6 +179,50 @@ impl Session {
             Some(block)
         };
 
+        Self::new_inner(
+            system,
+            store_cache,
+            script,
+            tx_container,
+            dummy_block,
+            gas_limit,
+            diagnostic,
+        )
+    }
+
+    /// Executes an existing on-chain transaction preserving its real hash,
+    /// attributes, signers, witnesses, and persisting block header for replay tracing.
+    pub fn new_for_transaction_replay(
+        system: Arc<NeoSystem>,
+        tx: Transaction,
+        persisting_block: Option<Block>,
+        gas_limit: i64,
+        diagnostic: Option<Diagnostic>,
+    ) -> Result<Self, String> {
+        let store_cache = system.store_cache();
+        let script = tx.script().to_vec();
+        let tx_container = Some(Arc::new(tx) as Arc<dyn Verifiable>);
+        Self::new_inner(
+            system,
+            store_cache,
+            script,
+            tx_container,
+            persisting_block,
+            gas_limit,
+            diagnostic,
+        )
+    }
+
+    fn new_inner(
+        system: Arc<NeoSystem>,
+        store_cache: StoreCache,
+        script: Vec<u8>,
+        tx_container: Option<Arc<dyn Verifiable>>,
+        persisting_block: Option<Block>,
+        gas_limit: i64,
+        diagnostic: Option<Diagnostic>,
+    ) -> Result<Self, String> {
+        let snapshot_cache = Arc::new(store_cache.data_cache().clone());
         let diagnostic_box = diagnostic
             .clone()
             .map(|diag| Box::new(diag) as Box<dyn neo_execution::diagnostic::Diagnostic>);
@@ -188,7 +231,7 @@ impl Session {
             TriggerType::Application,
             tx_container,
             Arc::clone(&snapshot_cache),
-            dummy_block,
+            persisting_block,
             system.settings().clone(),
             gas_limit,
             diagnostic_box,

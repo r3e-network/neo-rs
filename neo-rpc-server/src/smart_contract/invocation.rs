@@ -118,6 +118,30 @@ pub(crate) fn trace_script_with_diagnostic(
         witnesses,
         Some(diagnostic.clone()),
     )?;
+    Ok(build_trace_envelope(invoked, &diagnostic))
+}
+
+/// Replays an existing on-chain transaction using its real container metadata
+/// and original persisting block header under full diagnostic capture.
+pub(crate) fn trace_transaction_replay_with_diagnostic(
+    server: &RpcServer,
+    tx: neo_protocol::payloads::transaction::Transaction,
+    persisting_block: Option<neo_protocol::payloads::block::Block>,
+) -> Result<Value, RpcException> {
+    let diagnostic = Diagnostic::new();
+    let session = Session::new_for_transaction_replay(
+        server.system(),
+        tx,
+        persisting_block,
+        server.settings().max_gas_invoke,
+        Some(diagnostic.clone()),
+    )
+    .map_err(internal_error)?;
+    let invoked = render_session_result(server, session)?;
+    Ok(build_trace_envelope(invoked, &diagnostic))
+}
+
+fn build_trace_envelope(invoked: Value, diagnostic: &Diagnostic) -> Value {
     let notifications = invoked
         .get("notifications")
         .and_then(Value::as_array)
@@ -133,7 +157,7 @@ pub(crate) fn trace_script_with_diagnostic(
         .and_then(|d| d.get("storagechanges"))
         .cloned()
         .unwrap_or_else(|| Value::Array(Vec::new()));
-    Ok(json!({
+    json!({
         "format": "neodbg-trace-v1",
         "state": invoked.get("state").cloned().unwrap_or(Value::Null),
         "gasConsumed": invoked.get("gasconsumed").cloned().unwrap_or(Value::Null),
@@ -143,7 +167,7 @@ pub(crate) fn trace_script_with_diagnostic(
         "flamegraph": diagnostic.flamegraph_json(),
         "transfers": transfers,
         "stack": invoked.get("stack").cloned().unwrap_or_else(|| Value::Array(Vec::new())),
-    }))
+    })
 }
 
 pub(super) fn debug_trace_script(
@@ -267,7 +291,7 @@ fn execute_script_with_diagnostic(
     witnesses: Option<Vec<Witness>>,
     diagnostic: Option<Diagnostic>,
 ) -> Result<Value, RpcException> {
-    let mut session = Session::new(
+    let session = Session::new(
         server.system(),
         script,
         signers,
@@ -276,6 +300,10 @@ fn execute_script_with_diagnostic(
         diagnostic,
     )
     .map_err(internal_error)?;
+    render_session_result(server, session)
+}
+
+fn render_session_result(server: &RpcServer, mut session: Session) -> Result<Value, RpcException> {
 
     let max_stack_size = Some(server.settings().max_stack_size);
     let (
