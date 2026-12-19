@@ -96,6 +96,7 @@ fn main() {
 fn handle_request(req: &Value, rt: &Runtime) -> Value {
     let op = req.get("op").and_then(Value::as_str).unwrap_or("");
     match op {
+        "capabilities" => handle_capabilities(),
         "native_surface" => handle_native_surface(req),
         "exec_script" => handle_exec_script(req),
         "exec_block" => handle_exec_block(req),
@@ -114,6 +115,24 @@ fn handle_request(req: &Value, rt: &Runtime) -> Value {
         "plugins_rpc_batch" => handle_plugins_rpc_batch(req, rt),
         _ => json!({ "harness_error": format!("unknown op: {op}") }),
     }
+}
+
+fn handle_capabilities() -> Value {
+    json!({
+        "client": "neo-rs",
+        "version": env!("CARGO_PKG_VERSION"),
+        "hardforks": [
+            "pre_aspidochelone", "aspidochelone", "basilisk", "cockatrice",
+            "domovoi", "echidna", "faun", "gorgon", "huyao", "iara"
+        ],
+        "ops": [
+            "capabilities", "native_surface", "exec_script", "exec_block", "exec_blocks",
+            "parse_manifest", "verify_signer", "verify_tx", "verify_header",
+            "p2p_decode", "dbft_decode", "consensus_fsm", "mempool_sim",
+            "oracle_filter", "oracle_policy", "rpc_batch", "state_rpc_batch",
+            "plugins_rpc_batch"
+        ],
+    })
 }
 
 pub(crate) fn build_settings(hardfork: &str) -> Result<(ProtocolSettings, bool), String> {

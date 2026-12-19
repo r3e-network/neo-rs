@@ -122,6 +122,8 @@ func handleRequestSafe(req map[string]any) (resp map[string]any) {
 	}()
 	op, _ := req["op"].(string)
 	switch op {
+	case "capabilities":
+		return handleCapabilities()
 	case "native_surface":
 		return handleNativeSurface(req)
 	case "exec_script":
@@ -132,6 +134,30 @@ func handleRequestSafe(req map[string]any) (resp map[string]any) {
 		return handleExecBlocks(req)
 	case "parse_manifest":
 		return handleParseManifest(req)
+	case "verify_signer":
+		return handleVerifySigner(req)
+	case "verify_tx":
+		return handleVerifyTx(req)
+	case "verify_header":
+		return handleVerifyHeader(req)
+	case "p2p_decode":
+		return handleP2PDecode(req)
+	case "dbft_decode":
+		return handleDbftDecode(req)
+	case "consensus_fsm":
+		return handleConsensusFsm(req)
+	case "mempool_sim":
+		return handleMempoolSim(req)
+	case "oracle_filter":
+		return handleOracleFilter(req)
+	case "oracle_policy":
+		return handleOraclePolicy(req)
+	case "rpc_batch":
+		return handleRpcBatch(req, false, false)
+	case "state_rpc_batch":
+		return handleRpcBatch(req, true, false)
+	case "plugins_rpc_batch":
+		return handleRpcBatch(req, false, true)
 	default:
 		return map[string]any{"harness_error": fmt.Sprintf("unsupported op in go-oracle: %s", op)}
 	}

@@ -88,6 +88,7 @@ internal static class Program
         var op = req.GetProperty("op").GetString() ?? "";
         return op switch
         {
+            "capabilities" => HandleCapabilities(),
             "native_surface" => HandleNativeSurface(req),
             "exec_script" => HandleExecScript(req),
             "exec_block" => HandleExecBlock(req),
@@ -109,6 +110,23 @@ internal static class Program
             _ => new JsonObject { ["harness_error"] = $"unknown op: {op}" },
         };
     }
+
+    private static JsonObject HandleCapabilities() => new()
+    {
+        ["client"] = "csharp-neo",
+        ["version"] = "3.11.3",
+        ["hardforks"] = new JsonArray(
+            "pre_aspidochelone", "aspidochelone", "basilisk", "cockatrice",
+            "domovoi", "echidna", "faun", "gorgon", "huyao", "iara"
+        ),
+        ["ops"] = new JsonArray(
+            "capabilities", "native_surface", "exec_script", "exec_block", "exec_blocks",
+            "parse_manifest", "verify_signer", "verify_tx", "verify_header",
+            "p2p_decode", "dbft_decode", "consensus_fsm", "mempool_sim",
+            "oracle_filter", "oracle_policy", "rpc_batch", "state_rpc_batch",
+            "plugins_rpc_batch"
+        ),
+    };
 
     internal static (ProtocolSettings settings, bool activateIara) BuildSettings(string hardfork)
     {
