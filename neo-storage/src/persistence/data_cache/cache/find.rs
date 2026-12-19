@@ -352,6 +352,124 @@ impl PersistenceDataCache {
         Box::new(result.into_iter())
     }
 
+    /// Returns `true` when this cache can stream prefix scans page-by-page directly
+    /// from its backing store via bounded `seek_limited` without materializing the full range.
+    #[inline]
+    pub fn can_stream_paged_seek(&self) -> bool {
+        self.has_backing_seek() && self.commit_parent.is_none()
+    }
+
+    /// Captures Seek-time dirty/tracked overlay cells matching `key_prefix` (and optional
+    /// inclusive `start_inclusive` lower/upper bound) sorted in `direction` order, so a
+    /// paged backing-store cursor preserves C# `DataCache.Seek` live-cell semantics while
+    /// fetching at most one page at a time from MDBX.
+    pub fn capture_live_overlay_snapshot(
+        &self,
+        key_prefix: Option<&StorageKey>,
+        start_inclusive: Option<&StorageKey>,
+        direction: SeekDirection,
+    ) -> Vec<(StorageKey, Option<LiveStorageItem>)> {
+        let prefix_bytes = key_prefix.map(|k| k.as_bytes().into_owned());
+        let mut overlays: Vec<(StorageKey, Option<LiveStorageItem>)> = {
+            let mut state = self.shared.inner.write();
+            let InnerState {
+                dictionary,
+                live_cells,
+                ..
+            } = &mut *state;
+            let mut out = Vec::new();
+            for (key, trackable) in dictionary.iter() {
+                if !key_matches_prefix(key, prefix_bytes.as_deref()) {
+                    continue;
+                }
+                if let Some(start) = start_inclusive {
+                    let in_bound = match direction {
+                        SeekDirection::Forward => {
+                            key.compare_serialized(start) != std::cmp::Ordering::Less
+                        }
+                        SeekDirection::Backward => {
+                            key.compare_serialized(start) != std::cmp::Ordering::Greater
+                        }
+                    };
+                    if !in_bound {
+                        continue;
+                    }
+                }
+                let entry = match trackable.state {
+                    TrackState::Added | TrackState::Changed | TrackState::None => {
+                        let cell = live_cells
+                            .entry(key.clone())
+                            .or_insert_with(|| live_storage_item(trackable.item.clone()))
+                            .clone();
+                        Some(cell)
+                    }
+                    TrackState::Deleted | TrackState::NotFound => None,
+                };
+                out.push((key.clone(), entry));
+            }
+            out
+        };
+        match direction {
+            SeekDirection::Forward => {
+                overlays.sort_unstable_by(|a, b| a.0.compare_serialized(&b.0));
+            }
+            SeekDirection::Backward => {
+                overlays.sort_unstable_by(|a, b| b.0.compare_serialized(&a.0));
+            }
+        }
+        overlays
+    }
+
+    /// Fetches up to `limit` raw backing-store rows matching `key_prefix` starting either
+    /// strictly after/before `start_exclusive` or inclusively at `start_inclusive` (via a
+    /// single `O(log N)` point lookup plus bounded `seek_limited`), returning `None` when
+    /// no bounded seek backing store is attached.
+    pub fn fetch_backing_page(
+        &self,
+        key_prefix: Option<&StorageKey>,
+        start_inclusive: Option<&StorageKey>,
+        start_exclusive: Option<&StorageKey>,
+        direction: SeekDirection,
+        limit: usize,
+    ) -> Option<Vec<(StorageKey, StorageItem)>> {
+        if !self.can_stream_paged_seek() || limit == 0 {
+            return None;
+        }
+        let prefix_bytes = key_prefix.map(|k| k.as_bytes().into_owned());
+        let mut rows = Vec::with_capacity(limit.min(64));
+        if let Some(exclusive) = start_exclusive {
+            rows.extend(
+                self.backing_seek(key_prefix, Some(exclusive), direction, limit)?
+                    .into_iter()
+                    .filter(|(k, _)| key_matches_prefix(k, prefix_bytes.as_deref())),
+            );
+        } else if let Some(inclusive) = start_inclusive {
+            if key_matches_prefix(inclusive, prefix_bytes.as_deref())
+                && let Some(exact) = self.backing_get(inclusive)
+            {
+                rows.push((inclusive.clone(), exact));
+            }
+            let remaining = limit.saturating_sub(rows.len());
+            if remaining > 0 {
+                rows.extend(
+                    self.backing_seek(key_prefix, Some(inclusive), direction, remaining)?
+                        .into_iter()
+                        .filter(|(k, _)| key_matches_prefix(k, prefix_bytes.as_deref())),
+                );
+            }
+        } else {
+            rows.extend(
+                self.backing_seek(key_prefix, None, direction, limit)?
+                    .into_iter()
+                    .filter(|(k, _)| key_matches_prefix(k, prefix_bytes.as_deref())),
+            );
+        }
+        if self.has_access_observer.load(Ordering::Relaxed) && !rows.is_empty() {
+            self.notify_observed_find(key_prefix, &rows);
+        }
+        Some(rows)
+    }
+
     /// Finds items by key prefix, skipping the first `skip` entries in seek
     /// order (C# v3.11.2 `DataCache.Find(keyPrefix, direction, skip)`).
     pub fn find_with_skip(

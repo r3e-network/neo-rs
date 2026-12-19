@@ -24,6 +24,10 @@ impl std::fmt::Debug for LazyTransform {
     }
 }
 
+/// Number of backing-store entries prefetched per MDBX/store seek page.
+/// Bounds per-iterator memory and I/O regardless of total contract prefix size.
+const STORAGE_ITERATOR_PAGE_SIZE: usize = 64;
+
 #[derive(Debug)]
 struct LazyFindQuery {
     context_id: i32,
@@ -33,6 +37,94 @@ struct LazyFindQuery {
     transform: Option<LazyTransform>,
 }
 
+/// Two-way streaming merge cursor combining Seek-time dirty overlay cells with
+/// bounded `STORAGE_ITERATOR_PAGE_SIZE`-entry backing-store pages.
+#[derive(Debug)]
+struct PagedLiveCursor {
+    prefix_key: StorageKey,
+    direction: SeekDirection,
+    overlay: Vec<(StorageKey, Option<LiveStorageItem>)>,
+    overlay_idx: usize,
+    store_page: Vec<(StorageKey, StorageItem)>,
+    store_idx: usize,
+    start_inclusive: Option<StorageKey>,
+    last_store_key: Option<StorageKey>,
+    store_exhausted: bool,
+}
+
+impl PagedLiveCursor {
+    fn refill_page(&mut self, snapshot: &PersistenceDataCache) {
+        if self.store_exhausted || self.store_idx < self.store_page.len() {
+            return;
+        }
+        let start_inc = self.start_inclusive.take();
+        let page = snapshot
+            .fetch_backing_page(
+                Some(&self.prefix_key),
+                start_inc.as_ref(),
+                self.last_store_key.as_ref(),
+                self.direction,
+                STORAGE_ITERATOR_PAGE_SIZE,
+            )
+            .unwrap_or_default();
+        self.store_exhausted = page.len() < STORAGE_ITERATOR_PAGE_SIZE;
+        self.last_store_key = page.last().map(|(k, _)| k.clone());
+        self.store_page = page;
+        self.store_idx = 0;
+    }
+
+    fn next_entry(&mut self, snapshot: &PersistenceDataCache) -> Option<(StorageKey, LiveStorageItem)> {
+        loop {
+            self.refill_page(snapshot);
+            let overlay_head = self.overlay.get(self.overlay_idx);
+            let store_head = self.store_page.get(self.store_idx);
+            match (store_head, overlay_head) {
+                (Some((sk, _)), Some((ok, _))) => {
+                    let ord = match self.direction {
+                        SeekDirection::Forward => sk.compare_serialized(ok),
+                        SeekDirection::Backward => ok.compare_serialized(sk),
+                    };
+                    match ord {
+                        std::cmp::Ordering::Less => {
+                            let (k, item) = self.store_page[self.store_idx].clone();
+                            self.store_idx += 1;
+                            return Some((k, live_storage_item(item)));
+                        }
+                        std::cmp::Ordering::Greater => {
+                            let (k, opt_cell) = self.overlay[self.overlay_idx].clone();
+                            self.overlay_idx += 1;
+                            if let Some(cell) = opt_cell {
+                                return Some((k, cell));
+                            }
+                        }
+                        std::cmp::Ordering::Equal => {
+                            self.store_idx += 1;
+                            let (k, opt_cell) = self.overlay[self.overlay_idx].clone();
+                            self.overlay_idx += 1;
+                            if let Some(cell) = opt_cell {
+                                return Some((k, cell));
+                            }
+                        }
+                    }
+                }
+                (Some(_), None) => {
+                    let (k, item) = self.store_page[self.store_idx].clone();
+                    self.store_idx += 1;
+                    return Some((k, live_storage_item(item)));
+                }
+                (None, Some(_)) => {
+                    let (k, opt_cell) = self.overlay[self.overlay_idx].clone();
+                    self.overlay_idx += 1;
+                    if let Some(cell) = opt_cell {
+                        return Some((k, cell));
+                    }
+                }
+                (None, None) => return None,
+            }
+        }
+    }
+}
+
 /// Storage iterator for iterating over storage items (matches C# StorageIterator)
 #[derive(Debug)]
 pub struct StorageIterator {
@@ -40,13 +132,19 @@ pub struct StorageIterator {
     items: Vec<(StorageKey, LiveStorageItem)>,
     /// Deferred query evaluated on first `next()` (C# lazy `IEnumerable` parity)
     lazy_query: Option<LazyFindQuery>,
-    /// Live snapshot backing deferred materialization
+    /// Bounded streaming cursor active on seek-capable backing stores (MDBX / MemoryStore)
+    paged: Option<PagedLiveCursor>,
+    /// Current entry yielded by `paged` streaming cursor
+    paged_current: Option<(StorageKey, LiveStorageItem)>,
+    /// Number of entries yielded so far by `paged`
+    paged_yielded: usize,
+    /// Live snapshot backing deferred materialization and paged streaming
     snapshot: Option<Arc<PersistenceDataCache>>,
     /// Per-step filter/projection evaluated during `try_next()` over live cells
     transform: Option<LazyTransform>,
     /// Current transformed entry produced by `try_next()` when `transform` is set
     current_mapped: Option<(StorageKey, StorageItem)>,
-    /// Current position
+    /// Current position (for materialized / fallback iteration)
     current: Option<usize>,
     /// Final yielded entry retained when `try_next()` reaches end-of-stream (C# `Current`).
     last_entry: Option<(StorageKey, LiveStorageItem)>,
@@ -72,6 +170,9 @@ impl StorageIterator {
         Self {
             items: live_items,
             lazy_query: None,
+            paged: None,
+            paged_current: None,
+            paged_yielded: 0,
             snapshot: None,
             transform: None,
             current_mapped: None,
@@ -103,6 +204,9 @@ impl StorageIterator {
                 direction,
                 transform: None,
             }),
+            paged: None,
+            paged_current: None,
+            paged_yielded: 0,
             snapshot: Some(snapshot),
             transform: None,
             current_mapped: None,
@@ -140,6 +244,9 @@ impl StorageIterator {
                 direction,
                 transform: Some(LazyTransform(Arc::new(transform))),
             }),
+            paged: None,
+            paged_current: None,
+            paged_yielded: 0,
             snapshot: Some(snapshot),
             transform: None,
             current_mapped: None,
@@ -151,8 +258,13 @@ impl StorageIterator {
         }
     }
 
-    /// Evaluates the deferred storage scan on first `next()`, returning the
-    /// scanned range & keys when RW instrumentation is active (`track_rw == true`).
+    /// Initializes the deferred storage scan on first `next()`.
+    ///
+    /// On seek-capable stores (MDBX / `MemoryStore`), installs a bounded
+    /// [`PagedLiveCursor`] (`STORAGE_ITERATOR_PAGE_SIZE = 64`) and pushes
+    /// `start_suffix` down to the backing cursor instead of eagerly collecting
+    /// the entire prefix. Falls back to `find_live_items` only for in-memory
+    /// mock caches or child overlays without bounded seek support.
     pub(crate) fn materialize_if_needed(
         &mut self,
         track_rw: bool,
@@ -163,8 +275,43 @@ impl StorageIterator {
         let Some(snapshot) = self.snapshot.as_ref() else {
             return Ok(None);
         };
-        let search_key = StorageKey::new(query.context_id, query.prefix.clone());
-        let iter = snapshot.find_live_items(Some(&search_key), query.direction);
+        let prefix_key = StorageKey::new(query.context_id, query.prefix.clone());
+        self.transform = query.transform;
+
+        if snapshot.can_stream_paged_seek() {
+            let start_inclusive = query.start_suffix.as_ref().map(|suffix| {
+                let mut full = Vec::with_capacity(query.prefix.len() + suffix.len());
+                full.extend_from_slice(&query.prefix);
+                full.extend_from_slice(suffix);
+                StorageKey::new(query.context_id, full)
+            });
+            let overlay = snapshot.capture_live_overlay_snapshot(
+                Some(&prefix_key),
+                start_inclusive.as_ref(),
+                query.direction,
+            );
+            self.paged = Some(PagedLiveCursor {
+                prefix_key,
+                direction: query.direction,
+                overlay,
+                overlay_idx: 0,
+                store_page: Vec::new(),
+                store_idx: 0,
+                start_inclusive,
+                last_store_key: None,
+                store_exhausted: false,
+            });
+            return if track_rw {
+                // Prefix read captures any concurrent write to this prefix in Block-STM;
+                // yielded keys are recorded incrementally per `next()` instead of cloning
+                // the entire backing range up front.
+                Ok(Some((query.context_id, query.prefix, Vec::new())))
+            } else {
+                Ok(None)
+            };
+        }
+
+        let iter = snapshot.find_live_items(Some(&prefix_key), query.direction);
         let entries: Vec<(StorageKey, LiveStorageItem)> = match &query.start_suffix {
             Some(start_suffix) => iter
                 .filter(|(key, _)| match query.direction {
@@ -175,7 +322,6 @@ impl StorageIterator {
             None => iter.collect(),
         };
         self.items = entries;
-        self.transform = query.transform;
         if track_rw {
             let keys = self.items.iter().map(|(key, _)| key.clone()).collect();
             Ok(Some((query.context_id, query.prefix, keys)))
@@ -184,7 +330,25 @@ impl StorageIterator {
         }
     }
 
+    /// Returns the storage key currently positioned under this iterator, if any.
+    #[inline]
+    pub(crate) fn current_storage_key(&self) -> Option<&StorageKey> {
+        if let Some((key, _)) = self.paged_current.as_ref() {
+            return Some(key);
+        }
+        self.current
+            .and_then(|idx| self.items.get(idx))
+            .map(|(key, _)| key)
+    }
+
     pub(crate) fn trace_position(&self) -> (Option<usize>, usize, Option<Vec<u8>>) {
+        if let Some((key, _)) = self.paged_current.as_ref() {
+            return (
+                Some(self.paged_yielded.saturating_sub(1)),
+                self.paged_yielded,
+                Some(key.suffix().to_vec()),
+            );
+        }
         (
             self.current,
             self.items.len(),
@@ -216,6 +380,10 @@ impl StorageIterator {
             } else {
                 return Err("Iterator has already ended".to_string());
             }
+        } else if let Some((mapped_key, mapped_item)) = &self.current_mapped {
+            (mapped_key, None, Some(mapped_item.value_bytes().to_vec()))
+        } else if let Some((item_key, item_cell)) = &self.paged_current {
+            (item_key, Some(item_cell), None)
         } else {
             let Some(idx) = self.current else {
                 return Err("Iterator is not positioned at a valid element".to_string());
@@ -223,11 +391,7 @@ impl StorageIterator {
             let Some((item_key, item_cell)) = self.items.get(idx) else {
                 return Err("Iterator is out of range".to_string());
             };
-            if let Some((mapped_key, mapped_item)) = &self.current_mapped {
-                (mapped_key, None, Some(mapped_item.value_bytes().to_vec()))
-            } else {
-                (item_key, Some(item_cell), None)
-            }
+            (item_key, Some(item_cell), None)
         };
         self.value_with_bytes_for_entry(key, cell, owned_raw, limits)
     }
@@ -336,6 +500,48 @@ impl StorageIterator {
             return Ok(false);
         }
         let _ = self.materialize_if_needed(false)?;
+        if let Some(mut cursor) = self.paged.take() {
+            let snapshot = self.snapshot.clone();
+            let result = if let Some(snapshot) = snapshot.as_deref() {
+                let mut found = None;
+                while let Some((key, cell)) = cursor.next_entry(snapshot) {
+                    if let Some(transform) = self.transform.as_ref() {
+                        let live_item = cell.read().clone();
+                        match (transform.0)(key.clone(), live_item) {
+                            Ok(Some((mapped_key, mapped_item))) => {
+                                found = Some((key, cell, Some((mapped_key, mapped_item))));
+                                break;
+                            }
+                            Ok(None) => continue,
+                            Err(err) => {
+                                self.paged = Some(cursor);
+                                return Err(err);
+                            }
+                        }
+                    } else {
+                        found = Some((key, cell, None));
+                        break;
+                    }
+                }
+                found
+            } else {
+                None
+            };
+            return if let Some((key, cell, mapped)) = result {
+                self.paged_current = Some((key, cell));
+                self.current_mapped = mapped;
+                self.paged_yielded += 1;
+                self.paged = Some(cursor);
+                Ok(true)
+            } else {
+                let last_entry = self.paged_current.take();
+                let last_mapped = self.current_mapped.take();
+                self.dispose();
+                self.last_entry = last_entry;
+                self.current_mapped = last_mapped;
+                Ok(false)
+            };
+        }
         if let Some(transform) = self.transform.as_ref() {
             let mut next_idx = self.current.map_or(0, |idx| idx + 1);
             while next_idx < self.items.len() {
@@ -393,6 +599,9 @@ impl Iter for StorageIterator {
         self.items.clear();
         self.items.shrink_to_fit();
         self.lazy_query = None;
+        self.paged = None;
+        self.paged_current = None;
+        self.paged_yielded = 0;
         self.snapshot = None;
         self.transform = None;
         self.current_mapped = None;
@@ -823,5 +1032,148 @@ mod tests {
                 .try_value_with_bytes(&ExecutionEngineLimits::default())
                 .is_err()
         );
+    }
+
+    #[test]
+    fn paged_lazy_iterator_fetches_bounded_page_and_pushes_down_start_suffix() {
+        use neo_storage::persistence::providers::MemoryStore;
+        use neo_storage::persistence::store::OnNewSnapshotDelegate;
+        use neo_storage::persistence::{
+            ReadOnlyStore, ReadOnlyStoreGeneric, Store, StoreCache, WriteStore,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingStore {
+            inner: MemoryStore,
+            seek_rows_returned: Arc<AtomicUsize>,
+        }
+
+        impl ReadOnlyStoreGeneric<StorageKey, StorageItem> for CountingStore {
+            fn try_get(&self, key: &StorageKey) -> Option<StorageItem> {
+                self.inner.try_get(key)
+            }
+
+            fn find(
+                &self,
+                prefix: Option<&StorageKey>,
+                dir: SeekDirection,
+            ) -> Box<dyn Iterator<Item = (StorageKey, StorageItem)> + '_> {
+                self.inner.find(prefix, dir)
+            }
+        }
+
+        impl ReadOnlyStore for CountingStore {
+            fn seek_limited(
+                &self,
+                prefix: Option<&StorageKey>,
+                start: Option<&StorageKey>,
+                dir: SeekDirection,
+                limit: usize,
+            ) -> Vec<(StorageKey, StorageItem)> {
+                let rows = self.inner.seek_limited(prefix, start, dir, limit);
+                self.seek_rows_returned
+                    .fetch_add(rows.len(), Ordering::Relaxed);
+                rows
+            }
+        }
+
+        impl WriteStore<Vec<u8>, Vec<u8>> for CountingStore {
+            fn put(&mut self, key: Vec<u8>, value: Vec<u8>) -> neo_storage::StorageResult<()> {
+                self.inner.put(key, value)
+            }
+
+            fn delete(&mut self, key: Vec<u8>) -> neo_storage::StorageResult<()> {
+                self.inner.delete(key)
+            }
+        }
+
+        impl Store for CountingStore {
+            fn snapshot(&self) -> Arc<dyn neo_storage::persistence::StoreSnapshot> {
+                self.inner.snapshot()
+            }
+
+            fn on_new_snapshot(&self, handler: OnNewSnapshotDelegate) {
+                self.inner.on_new_snapshot(handler)
+            }
+
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+        }
+
+        let mut inner = MemoryStore::new();
+        let seek_rows_returned = Arc::new(AtomicUsize::new(0));
+        for i in 0u32..500 {
+            let mut key = vec![0x01];
+            key.extend_from_slice(&i.to_be_bytes());
+            let mut raw = Vec::new();
+            StorageKey::new(7, key).with_serialized_bytes(|b| raw.extend_from_slice(b));
+            inner.put(raw, i.to_le_bytes().to_vec()).expect("put");
+        }
+        let counting: Arc<dyn Store> = Arc::new(CountingStore {
+            inner,
+            seek_rows_returned: Arc::clone(&seek_rows_returned),
+        });
+        let cache = StoreCache::new(counting);
+        let snapshot = cache.data_cache_arc();
+
+        // 1. Single `next()` fetches at most one page (64 rows), NOT all 500 keys.
+        let mut iter = StorageIterator::new_lazy(
+            Arc::clone(&snapshot),
+            7,
+            vec![0x01],
+            None,
+            SeekDirection::Forward,
+            FindOptions::ValuesOnly,
+        );
+        assert!(iter.next());
+        assert_eq!(iter.value(), StackItem::from_byte_string(0u32.to_le_bytes()));
+        assert!(
+            seek_rows_returned.load(Ordering::Relaxed) <= STORAGE_ITERATOR_PAGE_SIZE,
+            "expected bounded first page, fetched {}",
+            seek_rows_returned.load(Ordering::Relaxed)
+        );
+        iter.dispose();
+
+        // 2. `FindWithStart(450)` pushes down to the cursor (inclusive) in Forward mode.
+        seek_rows_returned.store(0, Ordering::Relaxed);
+        let mut fwd = StorageIterator::new_lazy(
+            Arc::clone(&snapshot),
+            7,
+            vec![0x01],
+            Some(450u32.to_be_bytes().to_vec()),
+            SeekDirection::Forward,
+            FindOptions::ValuesOnly,
+        );
+        assert!(fwd.next());
+        assert_eq!(
+            fwd.value(),
+            StackItem::from_byte_string(450u32.to_le_bytes())
+        );
+        let mut count = 1usize;
+        while fwd.next() {
+            count += 1;
+        }
+        assert_eq!(count, 50);
+        assert_eq!(seek_rows_returned.load(Ordering::Relaxed), 49);
+
+        // 3. `FindWithStart(10)` pushes down inclusively in Backward mode.
+        seek_rows_returned.store(0, Ordering::Relaxed);
+        let mut bwd = StorageIterator::new_lazy(
+            Arc::clone(&snapshot),
+            7,
+            vec![0x01],
+            Some(10u32.to_be_bytes().to_vec()),
+            SeekDirection::Backward,
+            FindOptions::ValuesOnly,
+        );
+        assert!(bwd.next());
+        assert_eq!(bwd.value(), StackItem::from_byte_string(10u32.to_le_bytes()));
+        let mut bwd_count = 1usize;
+        while bwd.next() {
+            bwd_count += 1;
+        }
+        assert_eq!(bwd_count, 11);
+        assert_eq!(seek_rows_returned.load(Ordering::Relaxed), 10);
     }
 }

@@ -141,8 +141,7 @@ impl BinarySerializer {
                         .read_var_bytes(max_size as usize)
                         .map_err(Self::io_error_to_string)?;
                     bytes_read = bytes_read.saturating_add(bytes.len());
-                    let buffer = bytes.clone();
-                    pending.push(PendingItem::Value(StackItem::from_buffer(buffer)));
+                    pending.push(PendingItem::Value(StackItem::from_buffer(bytes)));
                 }
                 StackItemType::Array | StackItemType::Struct => {
                     let count = reader

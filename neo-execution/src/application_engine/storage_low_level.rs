@@ -307,6 +307,11 @@ impl ApplicationEngine {
             .ok_or_else(|| format!("Iterator {iterator_id} not found"))?;
         let materialized = iterator.materialize_if_needed(track_rw)?;
         let has_next = iterator.try_next()?;
+        let yielded_key = if track_rw && has_next {
+            iterator.current_storage_key().cloned()
+        } else {
+            None
+        };
         if Self::should_trace_block(block_index) {
             let (position, len, key) = iterator.trace_position();
             eprintln!(
@@ -319,6 +324,9 @@ impl ApplicationEngine {
             for key in &keys {
                 self.record_rw_storage_read_key(key);
             }
+        }
+        if let Some(key) = yielded_key.as_ref() {
+            self.record_rw_storage_read_key(key);
         }
         Ok(has_next)
     }

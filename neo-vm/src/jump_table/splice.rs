@@ -98,8 +98,8 @@ fn memcpy(engine: &mut ExecutionEngine, _instruction: &Instruction) -> VmResult<
 /// Implements the CAT operation.
 ///
 /// # Security Note
-/// This operation enforces `MaxItemSize` limits after concatenation to prevent
-/// memory exhaustion attacks via incremental `ByteString` building.
+/// This operation enforces `MaxItemSize` limits before allocating the concatenated
+/// result to prevent memory exhaustion attacks via incremental `ByteString` building.
 fn cat(engine: &mut ExecutionEngine, _instruction: &Instruction) -> VmResult<()> {
     let max_item_size = engine.limits().max_item_size as usize;
     // v3.11.2 Cat collects the concatenated length (x1.Length + x2.Length).
