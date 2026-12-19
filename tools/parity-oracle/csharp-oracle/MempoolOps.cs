@@ -87,7 +87,16 @@ internal static class MempoolOps
                         {
                             res = tx.VerifyStateIndependent(settings);
                             if (res == VerifyResult.Succeed)
-                                res = (VerifyResult)MemPoolTryAddMethod.Invoke(system.MemPool, [tx, system.StoreView])!;
+                            {
+                                try
+                                {
+                                    res = (VerifyResult)MemPoolTryAddMethod.Invoke(system.MemPool, [tx, system.StoreView])!;
+                                }
+                                catch (TargetInvocationException tie) when (tie.InnerException is not null)
+                                {
+                                    return new JsonObject { ["harness_error"] = $"{tie.InnerException.GetType().Name}: {tie.InnerException.Message}\n{tie.InnerException.StackTrace}" };
+                                }
+                            }
                         }
                         results.Add(new JsonObject { ["action"] = "try_add", ["result"] = res.ToString() });
                         break;
@@ -108,7 +117,14 @@ internal static class MempoolOps
                         }
                         var block = Program.BuildBlock(settings, prevHash, nextIndex, timestamp, 0, txList.ToArray());
                         Program.PersistSingleBlock(store, settings, block, null, null, false);
-                        MemPoolUpdateMethod.Invoke(system.MemPool, [block, system.StoreView]);
+                        try
+                        {
+                            MemPoolUpdateMethod.Invoke(system.MemPool, [block, system.StoreView]);
+                        }
+                        catch (TargetInvocationException tie) when (tie.InnerException is not null)
+                        {
+                            return new JsonObject { ["harness_error"] = $"{tie.InnerException.GetType().Name}: {tie.InnerException.Message}\n{tie.InnerException.StackTrace}" };
+                        }
                         results.Add(new JsonObject { ["action"] = "persist_block", ["index"] = (int)nextIndex });
                         break;
                     }
