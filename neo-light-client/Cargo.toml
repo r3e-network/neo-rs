@@ -23,7 +23,6 @@ default = []
 neo-primitives = { workspace = true, default-features = false }
 neo-cryptography = { workspace = true }
 neo-protocol = { workspace = true }
-neo-vm = { workspace = true }
 neo-execution = { workspace = true, default-features = false }
 # Core wallet only: the remote-signer transport is not part of a light client.
 neo-wallets = { workspace = true, default-features = false }
@@ -34,6 +33,7 @@ thiserror = { workspace = true }
 
 [dev-dependencies]
 base64 = { workspace = true }
+neo-vm = { workspace = true }
 parking_lot = { workspace = true }
 serde_json = { workspace = true }
 

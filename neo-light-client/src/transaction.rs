@@ -5,9 +5,8 @@
 
 use neo_primitives::{UInt160, WitnessScope};
 use neo_protocol::payloads::{Signer, Transaction};
-use neo_vm::ScriptBuilder;
 use neo_wallets::signing::witness_from_signature;
-use neo_wallets::{Helper, KeyPair, emit_transfer};
+use neo_wallets::{Helper, KeyPair, build_transfer_script};
 use num_bigint::BigInt;
 
 use crate::error::TransactionError;
@@ -40,11 +39,10 @@ pub fn build_transfer(
     if fees.system_fee < 0 || fees.network_fee < 0 {
         return Err(TransactionError::InvalidFee);
     }
-    let mut builder = ScriptBuilder::new();
-    emit_transfer(&mut builder, asset, sender, recipient, amount, None)?;
+    let script = build_transfer_script(asset, sender, recipient, amount)?;
 
     let mut tx = Transaction::new();
-    tx.set_script(builder.to_array());
+    tx.set_script(script);
     tx.set_system_fee(fees.system_fee);
     tx.set_network_fee(fees.network_fee);
     tx.set_valid_until_block(valid_until_block);

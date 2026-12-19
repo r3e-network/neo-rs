@@ -17,7 +17,7 @@ mod transfer;
 
 pub use base58::Base58CheckDecode;
 pub use network_fee::AccountScriptResolver;
-pub use transfer::emit_transfer;
+pub use transfer::{build_transfer_script, emit_transfer};
 
 use crate::key_pair::KeyPair;
 use base58::map_address_error;

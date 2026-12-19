@@ -1,6 +1,20 @@
 use super::*;
 const DEFAULT_RECOVERY_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
 
+async fn run_with_timeout<F, T>(_timeout: Duration, fut: F) -> Result<T, ()>
+where
+    F: std::future::Future<Output = T>,
+{
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        tokio::time::timeout(_timeout, fut).await.map_err(|_| ())
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        Ok(fut.await)
+    }
+}
+
 /// Default fail-closed implementation of [`SignerService`].
 pub struct DefaultSignerService {
     providers: Arc<SignerProviderRegistry>,
@@ -343,8 +357,7 @@ impl DefaultSignerService {
         }
         let authorized =
             Self::authorized_request(&request, request_digest, request.policy_version.clone());
-        let queried =
-            match tokio::time::timeout(query_timeout, provider.query_authorized(&authorized)).await
+        let queried = match run_with_timeout(query_timeout, provider.query_authorized(&authorized)).await
             {
                 Ok(result) => {
                     result.map_err(|error| error.for_request(request.request_id.clone()))?
@@ -465,7 +478,7 @@ impl SignerService for DefaultSignerService {
                 )
                 .await);
         }
-        let key_info_result = tokio::time::timeout(
+        let key_info_result = run_with_timeout(
             self.remaining_timeout(&request)?,
             provider.key_info(&request.key_ref),
         )
@@ -575,7 +588,7 @@ impl SignerService for DefaultSignerService {
             }
         };
         let sign_result =
-            tokio::time::timeout(remaining_timeout, provider.sign_authorized(&authorized)).await;
+            run_with_timeout(remaining_timeout, provider.sign_authorized(&authorized)).await;
         let provider_signature = match sign_result {
             Ok(Ok(signature)) => signature,
             Ok(Err(error)) => {

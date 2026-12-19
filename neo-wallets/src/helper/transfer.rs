@@ -447,6 +447,19 @@ pub fn emit_transfer(
     Ok(())
 }
 
+/// Builds the complete NeoVM bytecode script for a single NEP-17 `transfer`
+/// call without exposing `neo_vm::ScriptBuilder` to lightweight callers.
+pub fn build_transfer_script(
+    asset_id: &UInt160,
+    from: &UInt160,
+    to: &UInt160,
+    amount: &BigInt,
+) -> Result<Vec<u8>, WalletError> {
+    let mut builder = ScriptBuilder::new();
+    emit_transfer(&mut builder, asset_id, from, to, amount, None)?;
+    Ok(builder.to_array())
+}
+
 fn reorder_signers(sender: UInt160, mut signers: Vec<Signer>) -> Vec<Signer> {
     if let Some(pos) = signers.iter().position(|s| s.account == sender) {
         if pos != 0 {
