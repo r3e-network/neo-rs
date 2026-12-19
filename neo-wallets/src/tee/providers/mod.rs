@@ -292,6 +292,13 @@ pub struct TeeMeasurement {
     pub crypto_chain_verified: bool,
     /// Optional attestation timestamp in Unix seconds.
     pub timestamp_secs: Option<u64>,
+    /// Raw vendor attestation evidence bytes (e.g. Quote/Report/COSE/JWT) retained
+    /// verbatim so remote verifiers can cryptographically re-verify them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_evidence: Option<Vec<u8>>,
+    /// Optional auxiliary certificate chain blob returned by `configfs-tsm` (`auxblob`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aux_blob: Option<Vec<u8>>,
     /// Non-binary platform metadata claims (issuer, compliance, OS protections, etc.).
     pub platform_claims: BTreeMap<String, String>,
 }

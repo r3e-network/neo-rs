@@ -232,6 +232,8 @@ impl TeeProvider for AmdSevSnpProvider {
             svn: Some(u64::from(parsed.guest_svn)),
             crypto_chain_verified,
             timestamp_secs: None,
+            raw_evidence: Some(evidence.to_vec()),
+            aux_blob: None,
             platform_claims: claims,
         };
         policy.check(&measurement)?;
@@ -243,11 +245,14 @@ impl TeeProvider for AmdSevSnpProvider {
         super::configfs_tsm::ensure_provider(&tsm, &["sev_guest"])?;
         let policy = TeeEvidencePolicy {
             allowed_backends: vec![TeeBackend::AmdSevSnp],
-            require_crypto_chain_verified: self.chain_verifier.is_some(),
+            // Fail closed: never downgrade cryptographic chain verification when no verifier is attached.
+            require_crypto_chain_verified: true,
             expected_report_data: Some(report_data.to_vec()),
             ..TeeEvidencePolicy::default()
         };
-        self.verify_evidence(&tsm.outblob, &policy)
+        let mut measurement = self.verify_evidence(&tsm.outblob, &policy)?;
+        measurement.aux_blob = tsm.auxblob;
+        Ok(measurement)
     }
 }
 

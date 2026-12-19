@@ -306,6 +306,8 @@ impl TeeProvider for SoftwareTeeProvider {
             // Software self-MAC is NEVER a hardware vendor certificate chain.
             crypto_chain_verified: false,
             timestamp_secs: Some(token.timestamp_secs),
+            raw_evidence: Some(evidence.to_vec()),
+            aux_blob: None,
             platform_claims: claims,
         };
         policy.check(&measurement)?;

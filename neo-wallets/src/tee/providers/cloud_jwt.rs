@@ -374,6 +374,8 @@ impl TeeProvider for AzureConfidentialProvider {
             svn,
             crypto_chain_verified,
             timestamp_secs: claims.iat,
+            raw_evidence: Some(evidence.to_vec()),
+            aux_blob: None,
             platform_claims,
         };
         policy.check(&measurement)?;
@@ -534,6 +536,8 @@ impl TeeProvider for GcpConfidentialProvider {
             svn: None,
             crypto_chain_verified,
             timestamp_secs: claims.iat,
+            raw_evidence: Some(evidence.to_vec()),
+            aux_blob: None,
             platform_claims,
         };
         policy.check(&measurement)?;

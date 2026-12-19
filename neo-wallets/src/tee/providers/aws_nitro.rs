@@ -460,6 +460,8 @@ impl TeeProvider for AwsNitroProvider {
             svn: None,
             crypto_chain_verified,
             timestamp_secs: Some(doc.timestamp_ms / 1000),
+            raw_evidence: Some(evidence.to_vec()),
+            aux_blob: None,
             platform_claims: claims,
         };
         policy.check(&measurement)?;

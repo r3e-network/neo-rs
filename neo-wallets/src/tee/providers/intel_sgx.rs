@@ -147,6 +147,8 @@ impl TeeProvider for IntelSgxProvider {
                 svn: Some(u64::from(u16::from_le_bytes([body[258], body[259]]))),
                 crypto_chain_verified: verified_chain,
                 timestamp_secs: None,
+                raw_evidence: Some(evidence.to_vec()),
+                aux_blob: None,
                 platform_claims: claims,
             };
             policy.check(&measurement)?;
@@ -199,6 +201,8 @@ impl TeeProvider for IntelSgxProvider {
                 svn: Some(u64::from(verified.isv_svn)),
                 crypto_chain_verified: true,
                 timestamp_secs: None,
+                raw_evidence: Some(evidence.to_vec()),
+                aux_blob: None,
                 platform_claims: claims,
             };
             policy.check(&measurement)?;

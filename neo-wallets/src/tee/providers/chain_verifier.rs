@@ -532,6 +532,7 @@ fn validate_validity(cert: &ParsedX509Cert<'_>, now_unix_secs: i64) -> TeeResult
 fn validate_ca_constraints(
     cert: &ParsedX509Cert<'_>,
     subordinate_intermediate_cas: usize,
+    is_pinned_root: bool,
 ) -> TeeResult<()> {
     if cert.version != 2 {
         return Err(TeeError::AttestationFailed(
@@ -555,7 +556,16 @@ fn validate_ca_constraints(
             "CA pathLenConstraint={path_len} violated by {subordinate_intermediate_cas} subordinate intermediate CA(s)"
         )));
     }
-    if cert.key_cert_sign != Some(true) {
+    // RFC 5280 allows self-signed trust anchors to omit KeyUsage; for a byte-pinned
+    // Root CA we reject only an explicit `keyCertSign = false`. Intermediate CAs
+    // must always explicitly assert `KeyUsage.keyCertSign = true`.
+    if is_pinned_root {
+        if cert.key_cert_sign == Some(false) {
+            return Err(TeeError::AttestationFailed(
+                "pinned Root CA KeyUsage explicitly forbids keyCertSign".to_string(),
+            ));
+        }
+    } else if cert.key_cert_sign != Some(true) {
         return Err(TeeError::AttestationFailed(
             "CA certificate missing KeyUsage keyCertSign permission".to_string(),
         ));
@@ -802,7 +812,7 @@ fn verify_ec_chain_pinned_at(
         ));
     }
     let intermediates = &cabundle_root_first[1..];
-    validate_ca_constraints(&root, intermediates.len())?;
+    validate_ca_constraints(&root, intermediates.len(), true)?;
     let root_pk = extract_ec_spki(root.spki_der, curve_oid, point_len, curve_label)?;
     verify_sig_by(&root, root_pk, alg)?;
 
@@ -818,7 +828,7 @@ fn verify_ec_chain_pinned_at(
             ));
         }
         let subordinate = intermediates.len() - 1 - idx;
-        validate_ca_constraints(&cert, subordinate)?;
+        validate_ca_constraints(&cert, subordinate, false)?;
         let cert_pk = extract_ec_spki(cert.spki_der, curve_oid, point_len, curve_label)?;
         verify_sig_by(&cert, parent_pk, alg)?;
         parent_pk = cert_pk;
@@ -898,7 +908,7 @@ pub fn verify_amd_sev_snp_chain_pinned_at(
             "AMD ARK root certificate issuer does not match subject".to_string(),
         ));
     }
-    validate_ca_constraints(&ark, 1)?;
+    validate_ca_constraints(&ark, 1, true)?;
     let ark_rsa_pk = extract_rsa_spki(ark.spki_der, MIN_AMD_RSA_MODULUS_BYTES)?;
     verify_sig_by(&ark, ark_rsa_pk, &RSA_PSS_2048_8192_SHA384)?;
 
@@ -910,7 +920,7 @@ pub fn verify_amd_sev_snp_chain_pinned_at(
             "AMD ASK certificate issuer does not match ARK subject".to_string(),
         ));
     }
-    validate_ca_constraints(&ask, 0)?;
+    validate_ca_constraints(&ask, 0, false)?;
     let ask_rsa_pk = extract_rsa_spki(ask.spki_der, MIN_AMD_RSA_MODULUS_BYTES)?;
     verify_sig_by(&ask, ark_rsa_pk, &RSA_PSS_2048_8192_SHA384)?;
 
@@ -1017,8 +1027,25 @@ fn verify_dcap_qecd_p256(
         .ok_or_else(|| TeeError::AttestationFailed("truncated DCAP PCK PEM chain".to_string()))?;
 
     let certs = decode_pem_certificates(pem_bytes)?;
-    let leaf_der = &certs[0];
-    let root_first: Vec<&[u8]> = certs[1..].iter().rev().map(Vec::as_slice).collect();
+    let (leaf_der, root_first): (&[u8], Vec<&[u8]>) =
+        if certs.last().map(Vec::as_slice) == Some(pinned_intel_root_ca_der) {
+            // Standard Intel DCAP order: `[Leaf, Intermediate..., Root]`.
+            (
+                &certs[0],
+                certs[1..].iter().rev().map(Vec::as_slice).collect(),
+            )
+        } else if certs.first().map(Vec::as_slice) == Some(pinned_intel_root_ca_der) {
+            // Forward PCCS order: `[Root, Intermediate..., Leaf]`.
+            let last_idx = certs.len() - 1;
+            (
+                &certs[last_idx],
+                certs[..last_idx].iter().map(Vec::as_slice).collect(),
+            )
+        } else {
+            return Err(TeeError::AttestationFailed(
+                "DCAP PEM chain root does not match pinned Root CA DER at either end".to_string(),
+            ));
+        };
     let pck_leaf_pk = verify_p256_chain_pinned(pinned_intel_root_ca_der, &root_first, leaf_der)?;
 
     UnparsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, &pck_leaf_pk)
@@ -1645,6 +1672,31 @@ mod tests {
             .verify_evidence(&quote, &TeeEvidencePolicy::default())
             .expect("real P-256 TDX DCAP Quote v4 verifies");
         assert!(m.crypto_chain_verified);
+        assert_eq!(m.raw_evidence.as_deref(), Some(quote.as_slice()));
+
+        // Forward PCCS ordering [Root, Intermediate, PCK Leaf] must also verify.
+        let fwd_pem_chain = format!("{root_pem}{int_pem}{pck_pem}");
+        let mut fwd_qecd = Vec::new();
+        fwd_qecd.extend_from_slice(&qe_report);
+        fwd_qecd.extend_from_slice(qe_sig.as_ref());
+        fwd_qecd.extend_from_slice(&(qe_auth_data.len() as u16).to_le_bytes());
+        fwd_qecd.extend_from_slice(qe_auth_data);
+        fwd_qecd.extend_from_slice(&5u16.to_le_bytes());
+        fwd_qecd.extend_from_slice(&(fwd_pem_chain.len() as u32).to_le_bytes());
+        fwd_qecd.extend_from_slice(fwd_pem_chain.as_bytes());
+        let mut fwd_sig_data = Vec::new();
+        fwd_sig_data.extend_from_slice(q_sig.as_ref());
+        fwd_sig_data.extend_from_slice(ak_xy);
+        fwd_sig_data.extend_from_slice(&6u16.to_le_bytes());
+        fwd_sig_data.extend_from_slice(&(fwd_qecd.len() as u32).to_le_bytes());
+        fwd_sig_data.extend_from_slice(&fwd_qecd);
+        let mut fwd_quote = quote[..TDX_SIGNED_PREFIX_LEN].to_vec();
+        fwd_quote.extend_from_slice(&(fwd_sig_data.len() as u32).to_le_bytes());
+        fwd_quote.extend_from_slice(&fwd_sig_data);
+        let fwd_m = provider
+            .verify_evidence(&fwd_quote, &TeeEvidencePolicy::default())
+            .expect("forward [Root, Intermediate, Leaf] PEM chain verifies");
+        assert!(fwd_m.crypto_chain_verified);
 
         // Tampering 1 byte inside TD10 MRTD fails closed.
         let mut bad_body = quote.clone();
@@ -1803,6 +1855,44 @@ mod tests {
         assert!(
             verify_p384_chain_pinned(&no_ku_root_der, &[&no_ku_root_der], &leaf_under_no_ku)
                 .is_err()
+        );
+
+        // Byte-pinned Root CA omitting KeyUsage entirely is accepted per RFC 5280 trust anchor rules.
+        let mut omitted_ku_root_params = CertificateParams::new(vec!["OmittedKU Root".into()]);
+        omitted_ku_root_params.alg = &PKCS_ECDSA_P384_SHA384;
+        omitted_ku_root_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        omitted_ku_root_params.key_usages = vec![];
+        let omitted_ku_root = Certificate::from_params(omitted_ku_root_params).unwrap();
+        let omitted_ku_root_der = omitted_ku_root.serialize_der().unwrap();
+        let leaf_under_omitted_ku_root =
+            leaf_cert.serialize_der_with_signer(&omitted_ku_root).unwrap();
+        assert!(
+            verify_p384_chain_pinned(
+                &omitted_ku_root_der,
+                &[&omitted_ku_root_der],
+                &leaf_under_omitted_ku_root,
+            )
+            .is_ok()
+        );
+
+        // Intermediate CA omitting KeyUsage must still be rejected.
+        let mut omitted_ku_int_params = CertificateParams::new(vec!["OmittedKU Int".into()]);
+        omitted_ku_int_params.alg = &PKCS_ECDSA_P384_SHA384;
+        omitted_ku_int_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        omitted_ku_int_params.key_usages = vec![];
+        let omitted_ku_int = Certificate::from_params(omitted_ku_int_params).unwrap();
+        let omitted_ku_int_der = omitted_ku_int
+            .serialize_der_with_signer(&omitted_ku_root)
+            .unwrap();
+        let leaf_under_omitted_ku_int =
+            leaf_cert.serialize_der_with_signer(&omitted_ku_int).unwrap();
+        assert!(
+            verify_p384_chain_pinned(
+                &omitted_ku_root_der,
+                &[&omitted_ku_root_der, &omitted_ku_int_der],
+                &leaf_under_omitted_ku_int,
+            )
+            .is_err()
         );
 
         // Direct leaf signed by valid root (pathLen=0 allows 0 intermediate CAs) succeeds.
