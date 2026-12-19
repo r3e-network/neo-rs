@@ -59,46 +59,13 @@ where
             .and_then(|entries| entries.peek(key).cloned())
     }
 
-    /// Returns the value under `key`, promoting it to most-recently-used.
-    pub(crate) fn get_cloned(&mut self, key: &TKey) -> Option<TValue>
-    where
-        TValue: Clone,
-    {
-        self.entries
-            .as_mut()
-            .and_then(|entries| entries.get(key).cloned())
-    }
-
-    /// Promotes `key` to most-recently-used; returns whether it is present.
-    pub(crate) fn touch(&mut self, key: &TKey) -> bool {
-        self.entries
-            .as_mut()
-            .is_some_and(|entries| entries.get(key).is_some())
-    }
-
     /// Adds `key` when absent and leaves a present entry where it is.
     pub(crate) fn insert_if_absent(&mut self, key: TKey, value: TValue) {
-        self.insert_when(key, value, false);
-    }
-
-    /// Adds `key` when absent and promotes a present entry.
-    pub(crate) fn insert_or_touch(&mut self, key: TKey, value: TValue) {
-        self.insert_when(key, value, true);
-    }
-
-    /// Adds `key` when absent; `promote` decides whether a present entry is
-    /// moved to most-recently-used.
-    fn insert_when(&mut self, key: TKey, value: TValue, promote: bool) {
         let Some(entries) = self.entries.as_mut() else {
             return;
         };
 
-        let present = if promote {
-            entries.get(&key).is_some()
-        } else {
-            entries.contains(&key)
-        };
-        if present {
+        if entries.contains(&key) {
             return;
         }
 

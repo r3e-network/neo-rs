@@ -57,8 +57,8 @@ where
     impl_cache_facade!();
 }
 
-/// Backwards-compatible alias matching the original `Cache<TKey, TValue>` name.
-pub type Cache<TKey, TValue> = IoCache<TKey, TValue>;
+/// Internal alias backing `FIFOCache`.
+pub(crate) type Cache<TKey, TValue> = IoCache<TKey, TValue>;
 
 #[cfg(test)]
 mod tests {

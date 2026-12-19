@@ -46,14 +46,12 @@ pub mod bloom_filter;
 /// BLS12-381 signature helpers for Neo (feature `bls`).
 #[cfg(feature = "bls")]
 pub mod bls12381;
-/// Compatibility re-exports for cryptographic utility types.
-pub mod crypto_utils;
 /// Elliptic curve point and curve helpers.
 pub mod ecc;
 /// Encoding helpers used by Neo cryptographic APIs.
 pub mod encoding;
 /// Common error handling utilities for encoding operations.
-pub mod encoding_utils;
+mod encoding_utils;
 pub mod error;
 pub mod hash;
 /// Merkle tree implementation for computing transaction and block payload roots.
@@ -67,9 +65,6 @@ pub mod named_curve_hash;
 mod sha256_ni;
 /// Signature and key helpers used by Neo cryptographic APIs.
 pub mod signature;
-/// SIMD-accelerated BLAKE2b hashing for high-throughput MPT operations.
-#[cfg(feature = "extra-hashes")]
-pub mod simd;
 
 // Re-exports
 pub use bip32::{Bip32Crypto, hmac_sha256};
@@ -94,24 +89,10 @@ pub use named_curve_hash::NamedCurveHash;
 pub use neo_primitives::hex::FromHexError;
 #[cfg(feature = "extra-curves")]
 pub use signature::{Ed25519Crypto, Secp256k1Crypto};
-pub use signature::{
-    ECC, ECDsa, NEOFS_ECDSA_SHA512_PREFIX, NEOFS_ECDSA_SHA512_SIGNATURE_LEN, Secp256r1Crypto,
-};
+pub use signature::{ECC, ECDsa, NEOFS_ECDSA_SHA512_SIGNATURE_LEN, Secp256r1Crypto};
 /// Constant-time comparison primitives, re-exported so crates comparing
 /// secrets never depend on `subtle` directly.
 pub use subtle::{Choice, ConstantTimeEq};
-
-/// Implements `Default` for a struct by calling `Self::new()`.
-#[macro_export]
-macro_rules! impl_default_via_new {
-    ($type:ty) => {
-        impl Default for $type {
-            fn default() -> Self {
-                Self::new()
-            }
-        }
-    };
-}
 
 #[cfg(test)]
 mod tests {

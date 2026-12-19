@@ -98,7 +98,11 @@ impl Sha256Hasher {
     }
 }
 
-crate::impl_default_via_new!(Sha256Hasher);
+impl Default for Sha256Hasher {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 #[cfg(feature = "extra-hashes")]
 fn blake2b_with_salt(data: &[u8], salt: &[u8], output_size: usize) -> CryptoResult<Vec<u8>> {

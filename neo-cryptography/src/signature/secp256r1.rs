@@ -19,7 +19,7 @@ use p256::{
 pub struct Secp256r1Crypto;
 
 /// Signature prefix used by NeoFS ECDSA_SHA512 signatures.
-pub const NEOFS_ECDSA_SHA512_PREFIX: u8 = 0x04;
+pub(super) const NEOFS_ECDSA_SHA512_PREFIX: u8 = 0x04;
 
 /// Serialized NeoFS ECDSA_SHA512 signature length: one prefix byte plus raw P-256 ECDSA.
 pub const NEOFS_ECDSA_SHA512_SIGNATURE_LEN: usize = 65;

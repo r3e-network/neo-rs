@@ -58,7 +58,6 @@ pub mod constants;
 pub mod contains_transaction_type;
 pub mod contract_basic_method;
 pub mod contract_parameter_type;
-pub mod contract_task;
 /// Crash-safe replacement of a file by its synchronized temporary sibling.
 #[cfg(feature = "std")]
 pub mod durable_fs;
@@ -146,7 +145,6 @@ pub use constants::*;
 pub use contains_transaction_type::ContainsTransactionType;
 pub use contract_basic_method::ContractBasicMethod;
 pub use contract_parameter_type::ContractParameterType;
-pub use contract_task::ContractTask;
 pub use error::{PrimitiveError, PrimitiveResult};
 pub use find_options::FindOptions;
 pub use hardfork::{Hardfork, HardforkParseError};

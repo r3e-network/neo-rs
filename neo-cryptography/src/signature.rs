@@ -14,7 +14,9 @@ pub use ecdsa_compat::{ECC, ECDsa};
 pub use ed25519::Ed25519Crypto;
 #[cfg(feature = "extra-curves")]
 pub use secp256k1::Secp256k1Crypto;
-pub use secp256r1::{NEOFS_ECDSA_SHA512_PREFIX, NEOFS_ECDSA_SHA512_SIGNATURE_LEN, Secp256r1Crypto};
+pub use secp256r1::{NEOFS_ECDSA_SHA512_SIGNATURE_LEN, Secp256r1Crypto};
+#[cfg(all(test, feature = "extra-curves", feature = "extra-hashes"))]
+use secp256r1::NEOFS_ECDSA_SHA512_PREFIX;
 
 #[cfg(feature = "extra-curves")]
 use crate::ecc::is_supported_sec1_point;

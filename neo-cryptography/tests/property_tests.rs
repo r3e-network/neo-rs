@@ -5,12 +5,9 @@
 //! - Crypto operations (sign then verify returns true)
 //! - Various hash algorithms
 
-use neo_cryptography::{
-    Crypto,
-    crypto_utils::{Base58, Hex, Secp256r1Crypto},
-};
 #[cfg(feature = "extra-curves")]
-use neo_cryptography::crypto_utils::Ed25519Crypto;
+use neo_cryptography::Ed25519Crypto;
+use neo_cryptography::{Base58, Crypto, Hex, Secp256r1Crypto};
 use proptest::prelude::*;
 
 proptest! {

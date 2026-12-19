@@ -59,12 +59,8 @@ pub use witness_rule::{WitnessCondition, WitnessConditionType, WitnessRule, Witn
 // Re-export caching types
 #[cfg(feature = "std")]
 pub use caching::{
-    cache::{Cache, IoCache},
     cache_stats::{CacheCounters, CacheCountersSnapshot},
-    ec_point_cache::{ECPointCache, EncodablePoint},
-    ecdsa_cache::{ECDsaCache, ECDsaCacheItem},
     fifo_cache::FIFOCache,
     hashset_cache::HashSetCache,
-    lru_cache::LRUCache,
     relay_cache::{InventoryHash, RelayCache},
 };

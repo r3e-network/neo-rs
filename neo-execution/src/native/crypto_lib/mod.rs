@@ -8,7 +8,7 @@ use crate::application_engine::ApplicationEngine;
 use crate::error::CoreError as Error;
 use crate::error::CoreResult as Result;
 use crate::impl_native_contract;
-use neo_cryptography::crypto_utils::murmur::murmur32;
+use neo_cryptography::murmur::murmur32;
 use neo_cryptography::{Crypto, Ed25519Crypto, HashAlgorithm, NamedCurveHash};
 use neo_primitives::UInt160;
 use neo_protocol::Hardfork;
