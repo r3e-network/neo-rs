@@ -105,7 +105,8 @@ impl ExecutionEngine {
             let Some(ir) = self
                 .invocation_stack
                 .first()
-                .and_then(|context| crate::register_ir::RegisterIrProgram::lower(context.script()))
+                .and_then(|context| context.script().cached_register_ir())
+                .cloned()
             else {
                 return false;
             };
