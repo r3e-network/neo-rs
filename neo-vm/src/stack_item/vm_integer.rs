@@ -5,36 +5,78 @@
 
 //! VM integer stack item implementation for the Neo Virtual Machine.
 //!
-//! Provides the `VmInteger` enum that avoids heap allocation for values fitting in `i64`.
+//! Provides a canonical three-tier `VmInteger` keeping `StackItem` strictly at
+//! 32 bytes (2 items per 64-byte cache line):
+//! - `Small(i64)`: register-width integers (0 heap allocations)
+//! - `Medium([u64; 2])`: 8-byte-aligned inline `i128` covering `10^18`-decimal
+//!   DeFi balances & AMM math (0 heap allocations, no `StackItem` bloat)
+//! - `Large(Box<BigInt>)`: rare 129..=256-bit integers.
 
 use crate::StackValue;
 use num_bigint::BigInt;
-use num_traits::{ToPrimitive, Zero};
+use num_traits::ToPrimitive;
 
-/// VM integer that avoids heap allocation for values fitting in i64.
+/// Converts an 8-byte-aligned `[u64; 2]` pair back to its signed `i128` value.
+#[inline]
+#[must_use]
+pub const fn medium_to_i128(words: [u64; 2]) -> i128 {
+    (words[0] as u128 | ((words[1] as u128) << 64)) as i128
+}
+
+/// Packs a signed `i128` into an 8-byte-aligned `[u64; 2]` pair so `VmInteger`
+/// stays 24 bytes (align 8) and `StackItem` stays 32 bytes on x86-64/aarch64.
+#[inline]
+#[must_use]
+pub const fn i128_to_medium(value: i128) -> [u64; 2] {
+    let raw = value as u128;
+    [raw as u64, (raw >> 64) as u64]
+}
+
+/// Canonical VM integer avoiding heap allocation for all values fitting in `i128`.
+///
+/// Invariant: values fitting in `i64` are always stored as `Small`; values
+/// fitting in `i128` (outside `i64`) are always stored as `Medium`; only values
+/// outside `i128` are stored as `Large`.
 #[derive(Debug, Clone)]
 pub enum VmInteger {
     /// A small integer stored inline as `i64`.
     Small(i64),
-    /// A large integer stored on the heap (boxed to keep `VmInteger` and `StackItem` compact).
+    /// A 128-bit signed integer stored inline without bumping `StackItem` alignment past 8.
+    Medium([u64; 2]),
+    /// A rare >128-bit integer stored on the heap (boxed to keep `VmInteger` and `StackItem` compact).
     Large(Box<BigInt>),
 }
 
 impl VmInteger {
-    /// Creates a `VmInteger` from a [`BigInt`], using the small inline form when possible.
+    /// Creates a canonical `VmInteger` from an `i128` without heap allocation.
     #[inline]
-    pub fn from_bigint(value: BigInt) -> Self {
-        match value.to_i64() {
-            Some(small) => Self::Small(small),
-            None => Self::Large(Box::new(value)),
+    #[must_use]
+    pub const fn from_i128(value: i128) -> Self {
+        if value >= i64::MIN as i128 && value <= i64::MAX as i128 {
+            Self::Small(value as i64)
+        } else {
+            Self::Medium(i128_to_medium(value))
         }
     }
 
-    /// Returns this value as a [`BigInt`], cloning if stored inline.
+    /// Creates a canonical `VmInteger` from a [`BigInt`], using inline `Small`/`Medium` when possible.
+    #[inline]
+    pub fn from_bigint(value: BigInt) -> Self {
+        if let Some(small) = value.to_i64() {
+            Self::Small(small)
+        } else if let Some(medium) = value.to_i128() {
+            Self::Medium(i128_to_medium(medium))
+        } else {
+            Self::Large(Box::new(value))
+        }
+    }
+
+    /// Returns this value as a [`BigInt`], allocating only for `Medium`/`Large`.
     #[inline]
     pub fn to_bigint(&self) -> BigInt {
         match self {
             Self::Small(v) => BigInt::from(*v),
+            Self::Medium(w) => BigInt::from(medium_to_i128(*w)),
             Self::Large(v) => (**v).clone(),
         }
     }
@@ -44,26 +86,21 @@ impl VmInteger {
     pub fn into_bigint(self) -> BigInt {
         match self {
             Self::Small(v) => BigInt::from(v),
+            Self::Medium(w) => BigInt::from(medium_to_i128(w)),
             Self::Large(v) => *v,
         }
     }
 
     /// Returns whether this integer is zero.
     #[inline]
-    pub fn is_zero(&self) -> bool {
-        match self {
-            Self::Small(v) => *v == 0,
-            Self::Large(v) => v.is_zero(),
-        }
+    pub const fn is_zero(&self) -> bool {
+        matches!(self, Self::Small(0))
     }
 
     /// Returns whether this integer is one.
     #[inline]
-    pub fn is_one(&self) -> bool {
-        match self {
-            Self::Small(v) => *v == 1,
-            Self::Large(v) => v.to_i64() == Some(1),
-        }
+    pub const fn is_one(&self) -> bool {
+        matches!(self, Self::Small(1))
     }
 
     /// Returns whether this integer is positive.
@@ -71,6 +108,7 @@ impl VmInteger {
     pub fn is_positive(&self) -> bool {
         match self {
             Self::Small(v) => *v > 0,
+            Self::Medium(w) => medium_to_i128(*w) > 0,
             Self::Large(v) => v.sign() == num_bigint::Sign::Plus,
         }
     }
@@ -80,6 +118,7 @@ impl VmInteger {
     pub fn is_negative(&self) -> bool {
         match self {
             Self::Small(v) => *v < 0,
+            Self::Medium(w) => medium_to_i128(*w) < 0,
             Self::Large(v) => v.sign() == num_bigint::Sign::Minus,
         }
     }
@@ -89,87 +128,131 @@ impl VmInteger {
         match self {
             Self::Small(v) => {
                 let le = v.to_le_bytes();
-                let mut len = le.len();
-                if *v >= 0 {
-                    while len > 1 && le[len - 1] == 0 && (le[len - 2] & 0x80) == 0 {
-                        len -= 1;
-                    }
-                } else {
-                    while len > 1 && le[len - 1] == 0xFF && (le[len - 2] & 0x80) != 0 {
-                        len -= 1;
-                    }
-                }
-                le[..len].to_vec()
+                trim_signed_le(&le, *v >= 0).to_vec()
+            }
+            Self::Medium(w) => {
+                let v = medium_to_i128(*w);
+                let le = v.to_le_bytes();
+                trim_signed_le(&le, v >= 0).to_vec()
             }
             Self::Large(v) => v.to_signed_bytes_le(),
         }
     }
 
     /// Returns this integer as an `i64` when it fits, otherwise `None`.
-    pub fn to_i64(&self) -> Option<i64> {
+    #[inline]
+    pub const fn to_i64(&self) -> Option<i64> {
         match self {
             Self::Small(v) => Some(*v),
-            Self::Large(v) => v.to_i64(),
+            Self::Medium(_) | Self::Large(_) => None,
+        }
+    }
+
+    /// Returns this integer as an `i128` when it fits, otherwise `None`.
+    #[inline]
+    pub const fn to_i128(&self) -> Option<i128> {
+        match self {
+            Self::Small(v) => Some(*v as i128),
+            Self::Medium(w) => Some(medium_to_i128(*w)),
+            Self::Large(_) => None,
         }
     }
 
     /// Returns the mathematical sign of this integer.
+    #[inline]
     pub fn sign(&self) -> num_bigint::Sign {
         match self {
             Self::Small(v) if *v > 0 => num_bigint::Sign::Plus,
             Self::Small(v) if *v < 0 => num_bigint::Sign::Minus,
             Self::Small(_) => num_bigint::Sign::NoSign,
+            Self::Medium(w) if medium_to_i128(*w) > 0 => num_bigint::Sign::Plus,
+            Self::Medium(_) => num_bigint::Sign::Minus,
             Self::Large(v) => v.sign(),
         }
     }
+}
+
+#[inline]
+fn trim_signed_le(le: &[u8], non_negative: bool) -> &[u8] {
+    let mut len = le.len();
+    if non_negative {
+        while len > 1 && le[len - 1] == 0 && (le[len - 2] & 0x80) == 0 {
+            len -= 1;
+        }
+    } else {
+        while len > 1 && le[len - 1] == 0xFF && (le[len - 2] & 0x80) != 0 {
+            len -= 1;
+        }
+    }
+    &le[..len]
 }
 
 impl std::fmt::Display for VmInteger {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Small(v) => write!(f, "{v}"),
+            Self::Medium(w) => write!(f, "{}", medium_to_i128(*w)),
             Self::Large(v) => write!(f, "{v}"),
         }
     }
 }
 
 impl PartialEq for VmInteger {
+    #[inline]
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Small(a), Self::Small(b)) => a == b,
+            (Self::Medium(a), Self::Medium(b)) => a == b,
             (Self::Large(a), Self::Large(b)) => a == b,
-            (Self::Small(a), Self::Large(b)) | (Self::Large(b), Self::Small(a)) => {
-                b.to_i64() == Some(*a)
-            }
+            // Canonical representation guarantees disjoint numeric ranges across tiers.
+            _ => false,
         }
     }
 }
 impl Eq for VmInteger {}
 
 impl PartialOrd for VmInteger {
+    #[inline]
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
         Some(self.cmp(other))
     }
 }
 impl Ord for VmInteger {
+    #[inline]
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
         match (self, other) {
             (Self::Small(a), Self::Small(b)) => a.cmp(b),
+            (Self::Medium(a), Self::Medium(b)) => medium_to_i128(*a).cmp(&medium_to_i128(*b)),
             (Self::Large(a), Self::Large(b)) => a.cmp(b),
-            (Self::Small(a), Self::Large(b)) => match b.to_i64() {
-                Some(bv) => a.cmp(&bv),
-                None => match b.sign() {
-                    num_bigint::Sign::Minus => std::cmp::Ordering::Greater,
-                    _ => std::cmp::Ordering::Less,
-                },
-            },
-            (Self::Large(a), Self::Small(b)) => match a.to_i64() {
-                Some(av) => av.cmp(b),
-                None => match a.sign() {
-                    num_bigint::Sign::Minus => std::cmp::Ordering::Less,
-                    _ => std::cmp::Ordering::Greater,
-                },
-            },
+            (Self::Small(_), Self::Medium(b)) => {
+                if medium_to_i128(*b) < 0 {
+                    Ordering::Greater
+                } else {
+                    Ordering::Less
+                }
+            }
+            (Self::Medium(a), Self::Small(_)) => {
+                if medium_to_i128(*a) < 0 {
+                    Ordering::Less
+                } else {
+                    Ordering::Greater
+                }
+            }
+            (Self::Small(_) | Self::Medium(_), Self::Large(b)) => {
+                if b.sign() == num_bigint::Sign::Minus {
+                    Ordering::Greater
+                } else {
+                    Ordering::Less
+                }
+            }
+            (Self::Large(a), Self::Small(_) | Self::Medium(_)) => {
+                if a.sign() == num_bigint::Sign::Minus {
+                    Ordering::Less
+                } else {
+                    Ordering::Greater
+                }
+            }
         }
     }
 }
@@ -178,6 +261,7 @@ impl PartialEq<BigInt> for VmInteger {
     fn eq(&self, other: &BigInt) -> bool {
         match self {
             Self::Small(a) => other.to_i64() == Some(*a),
+            Self::Medium(w) => other.to_i128() == Some(medium_to_i128(*w)),
             Self::Large(a) => **a == *other,
         }
     }
@@ -225,17 +309,18 @@ impl From<u32> for VmInteger {
 }
 impl From<u64> for VmInteger {
     fn from(v: u64) -> Self {
-        if let Ok(small) = i64::try_from(v) {
-            Self::Small(small)
-        } else {
-            Self::Large(Box::new(BigInt::from(v)))
-        }
+        Self::from_i128(i128::from(v))
     }
 }
 impl From<i128> for VmInteger {
     fn from(v: i128) -> Self {
-        if let Ok(small) = i64::try_from(v) {
-            Self::Small(small)
+        Self::from_i128(v)
+    }
+}
+impl From<u128> for VmInteger {
+    fn from(v: u128) -> Self {
+        if let Ok(med) = i128::try_from(v) {
+            Self::from_i128(med)
         } else {
             Self::Large(Box::new(BigInt::from(v)))
         }
@@ -251,7 +336,7 @@ mod tests {
     fn boxed_large_keeps_vm_integer_and_stack_item_compact() {
         let int_size = std::mem::size_of::<VmInteger>();
         let item_size = std::mem::size_of::<StackItem>();
-        assert!(int_size <= 16, "VmInteger size={int_size}");
+        assert!(int_size <= 24, "VmInteger size={int_size}");
         assert!(item_size <= 32, "StackItem size={item_size}");
     }
 
@@ -285,25 +370,55 @@ mod tests {
                 "mismatch for sample {sample}"
             );
         }
+        let medium_samples = [
+            i128::from(i64::MAX) + 1,
+            i128::from(i64::MIN) - 1,
+            i128::MAX,
+            i128::MIN,
+            1_000_000_000_000_000_000_000i128,
+            -1_000_000_000_000_000_000_000i128,
+        ];
+        for sample in medium_samples {
+            let vm_int = VmInteger::from_i128(sample);
+            assert!(matches!(vm_int, VmInteger::Medium(_)));
+            assert_eq!(vm_int.to_i128(), Some(sample));
+            assert_eq!(vm_int.to_i64(), None);
+            assert_eq!(
+                vm_int.to_signed_bytes_le(),
+                BigInt::from(sample).to_signed_bytes_le(),
+                "mismatch for medium sample {sample}"
+            );
+        }
     }
 
     #[test]
-    fn mixed_small_and_large_comparisons_avoid_allocation_and_stay_exact() {
-        let neg_huge = VmInteger::from_bigint(BigInt::from(i64::MIN) - 1);
-        let pos_huge = VmInteger::from_bigint(BigInt::from(i64::MAX) + 1);
+    fn mixed_small_medium_and_large_comparisons_stay_exact() {
+        let neg_huge = VmInteger::from_bigint(BigInt::from(i128::MIN) - 1);
+        let neg_med = VmInteger::from_bigint(BigInt::from(i64::MIN) - 1);
+        let pos_med = VmInteger::from_bigint(BigInt::from(i64::MAX) + 1);
+        let pos_huge = VmInteger::from_bigint(BigInt::from(i128::MAX) + 1);
         let min_small = VmInteger::Small(i64::MIN);
         let max_small = VmInteger::Small(i64::MAX);
         let one_small = VmInteger::Small(1);
 
-        assert!(neg_huge < min_small);
+        assert!(matches!(neg_huge, VmInteger::Large(_)));
+        assert!(matches!(neg_med, VmInteger::Medium(_)));
+        assert!(matches!(pos_med, VmInteger::Medium(_)));
+        assert!(matches!(pos_huge, VmInteger::Large(_)));
+        assert!(neg_huge < neg_med);
+        assert!(neg_med < min_small);
         assert!(min_small < max_small);
-        assert!(max_small < pos_huge);
-        assert!(pos_huge > one_small);
-        assert!(neg_huge != min_small);
-        assert!(pos_huge != max_small);
+        assert!(max_small < pos_med);
+        assert!(pos_med < pos_huge);
+        assert!(pos_med > one_small);
+        assert!(pos_huge > pos_med);
+        assert!(neg_med != min_small);
+        assert!(pos_med != max_small);
         assert!(one_small.is_one());
+        assert!(!pos_med.is_one());
         assert!(!pos_huge.is_one());
         assert_eq!(one_small, BigInt::from(1));
-        assert_eq!(pos_huge, BigInt::from(i64::MAX) + 1);
+        assert_eq!(pos_med, BigInt::from(i64::MAX) + 1);
+        assert_eq!(pos_huge, BigInt::from(i128::MAX) + 1);
     }
 }

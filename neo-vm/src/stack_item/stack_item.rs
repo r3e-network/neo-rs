@@ -239,6 +239,7 @@ impl StackItem {
             Self::Integer(VmInteger::Small(v)) => Ok(
                 crate::semantics::comparison::boolean_i128_value(i128::from(*v)),
             ),
+            Self::Integer(VmInteger::Medium(_)) => Ok(true),
             Self::Integer(VmInteger::Large(v)) => {
                 Ok(crate::semantics::comparison::boolean_bigint_value(v))
             }
@@ -273,6 +274,16 @@ impl StackItem {
             Self::Integer(i) => Ok(i.to_bigint()),
             Self::ByteString(b) => Self::bytestring_to_bigint(b),
             _ => Err(VmError::invalid_type_simple("Cannot convert to Integer")),
+        }
+    }
+
+    /// Fast path extracting an inline `i128` for `Small`/`Medium` integers and booleans without `BigInt` allocation.
+    #[inline]
+    pub const fn try_to_i128(&self) -> Option<i128> {
+        match self {
+            Self::Boolean(b) => Some(*b as i128),
+            Self::Integer(i) => i.to_i128(),
+            _ => None,
         }
     }
 

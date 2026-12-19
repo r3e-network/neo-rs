@@ -36,11 +36,13 @@ impl ExecutionEngine {
     /// covering every reachable opcode in the script, enforcing exact gas and
     /// instruction budgets and firing `commit_fast_gas` + `on_context_unloaded`
     /// identically to the canonical interpreter.
+    #[cfg(feature = "jit")]
     fn try_execute_register_ir_entry<'h>(
         &mut self,
         mut host: Option<&mut (dyn InteropHost + 'h)>,
     ) -> bool {
-        if self.invocation_stack.len() != 1
+        if self.jit_compiler.is_none()
+            || self.invocation_stack.len() != 1
             || self.instructions_executed != 0
             || !self.result_stack.is_empty()
             || self.reference_counter.count() != 0
@@ -185,6 +187,7 @@ impl ExecutionEngine {
             self.set_state(VMState::NONE);
         }
 
+        #[cfg(feature = "jit")]
         if self.try_execute_register_ir_entry(None) {
             return self.state;
         }
@@ -203,11 +206,14 @@ impl ExecutionEngine {
 
         let prev_post = self.host_needs_post_execute;
         self.host_needs_post_execute = host.needs_post_execute();
+        #[cfg(feature = "jit")]
         let state = if self.try_execute_register_ir_entry(Some(&mut *host)) {
             self.state
         } else {
             self.execute_loop(Some(host))
         };
+        #[cfg(not(feature = "jit"))]
+        let state = self.execute_loop(Some(host));
         self.host_needs_post_execute = prev_post;
         state
     }

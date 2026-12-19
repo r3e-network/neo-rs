@@ -23,6 +23,7 @@ const MAP_INDEX_THRESHOLD: usize = 8;
 enum PrimitiveMapKey {
     Bool(bool),
     IntSmall(i64),
+    IntMedium([u64; 2]),
     IntBig(Vec<u8>),
     ByteString(Vec<u8>),
 }
@@ -32,9 +33,12 @@ impl PrimitiveMapKey {
         match item {
             StackItem::Boolean(b) => Some(Self::Bool(*b)),
             StackItem::Integer(VmInteger::Small(v)) => Some(Self::IntSmall(*v)),
+            StackItem::Integer(VmInteger::Medium(w)) => Some(Self::IntMedium(*w)),
             StackItem::Integer(integer @ VmInteger::Large(_)) => {
                 if let Some(small) = integer.to_bigint().to_i64() {
                     Some(Self::IntSmall(small))
+                } else if let Some(med) = integer.to_bigint().to_i128() {
+                    Some(Self::IntMedium(crate::stack_item::vm_integer::i128_to_medium(med)))
                 } else {
                     Some(Self::IntBig(integer.to_signed_bytes_le()))
                 }
