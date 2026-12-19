@@ -251,9 +251,6 @@ pub mod messages;
 /// The [`ConsensusService`] is the main state machine implementing dBFT 2.0.
 pub mod service;
 
-/// Transaction memory pool, quarantine, and preverification router.
-pub mod mempool;
-
 /// Consensus signer for message signing.
 pub mod signer;
 

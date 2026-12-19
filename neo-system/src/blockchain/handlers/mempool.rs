@@ -16,7 +16,7 @@ impl Blockchain {
             pool.invalidate_all_transactions();
             for tx in fill.transactions {
                 pool.try_remove_unverified_tx(&tx.hash());
-                let _ = neo_consensus::mempool::admit_transaction_unobserved(
+                let _ = crate::mempool::admit_transaction_unobserved(
                     &mut pool, &tx, &chain, &settings,
                 );
             }

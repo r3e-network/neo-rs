@@ -25,10 +25,8 @@ pub mod events;
 /// Sandboxed fuel-metered WebAssembly ExEx plugin host (feature `exex-wasm`).
 #[cfg(feature = "exex-wasm")]
 pub mod exex_wasm;
-// Phase 1 S2: the mempool lives in the dedicated `neo-mempool` crate.
-// The re-export freezes every historical `crate::mempool::*` / `neo_system::mempool::*`
-// path (TypeId identity preserved: single definition, re-exported).
-pub use neo_consensus::mempool;
+/// Transaction memory pool, quarantine, and preverification router.
+pub mod mempool;
 // Phase 1 S1: the P2P actor layer lives in the dedicated `neo-p2p` crate.
 // The re-export freezes every historical `crate::network::*` / `neo_system::network::*`
 // path (TypeId identity preserved: single definition, re-exported).

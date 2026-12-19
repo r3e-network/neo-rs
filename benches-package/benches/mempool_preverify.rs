@@ -4,7 +4,7 @@ mod common;
 
 use common::{bench_chain_state, bench_runtime, empty_block};
 use criterion::{BatchSize, Criterion, black_box};
-use neo_consensus::mempool::{MemoryPool, TransactionRouter};
+use neo_system::mempool::{MemoryPool, TransactionRouter};
 use neo_execution::native::NativeHelpers;
 use neo_execution::{GasToken, NativeContract};
 use neo_primitives::{CallFlags, VerifyResult, WitnessScope};
@@ -42,7 +42,7 @@ fn signed_transaction(settings: &ProtocolSettings, nonce: u32) -> Transaction {
     transaction
 }
 
-fn assert_all_succeed(results: &[neo_consensus::mempool::PreverifyCompleted]) {
+fn assert_all_succeed(results: &[neo_system::mempool::PreverifyCompleted]) {
     assert_eq!(results.len(), 64);
     assert!(
         results

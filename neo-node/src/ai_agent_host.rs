@@ -2,7 +2,7 @@
 
 use crate::startup::BackgroundTasks;
 use async_trait::async_trait;
-use neo_consensus::mempool::{
+use neo_system::mempool::{
     QuarantineConfig as MempoolQuarantineConfig, QuarantineMetadata as MempoolQuarantineMetadata,
 };
 use neo_cryptography::{Crypto, Hex};

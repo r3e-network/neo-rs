@@ -13,7 +13,7 @@
 use super::wallet::read_labeled_secret_file;
 use crate::startup::tasks::BackgroundTasks;
 use anyhow::{Context, Result, bail};
-use neo_consensus::mempool::MemoryPool;
+use neo_system::mempool::MemoryPool;
 use neo_primitives::{UInt160, UInt256};
 use neo_execution::ledger::ApplicationExecuted;
 use neo_protocol::payloads::Block;
@@ -536,7 +536,7 @@ mod tests {
 
     #[test]
     fn attach_ws_mempool_hooks_chains_existing_handlers_and_forwards_events() {
-        use neo_consensus::mempool::TransactionRemovedEventArgs;
+        use neo_system::mempool::TransactionRemovedEventArgs;
         use neo_primitives::TransactionRemovalReason;
         use neo_protocol::payloads::Transaction;
         use neo_rpc_server::WsEvent;

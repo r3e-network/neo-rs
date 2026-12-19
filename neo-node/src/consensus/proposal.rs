@@ -86,7 +86,7 @@ impl MempoolCandidateSource {
     #[cfg(feature = "tee")]
     pub(super) fn tee_ordered_candidates(
         runtime: &crate::tee_integration::TeeRuntime,
-        pool: &std::sync::Arc<Mutex<neo_consensus::mempool::MemoryPool>>,
+        pool: &std::sync::Arc<Mutex<neo_system::mempool::MemoryPool>>,
         limit: usize,
     ) -> Vec<Arc<Transaction>> {
         let tee_hashes = runtime

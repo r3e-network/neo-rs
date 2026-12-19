@@ -2,7 +2,7 @@
 
 use crate::rpc_ops::build_blocks_from_req;
 use crate::{DEFAULT_TIMESTAMP_MS, build_settings};
-use neo_consensus::mempool::{
+use neo_system::mempool::{
     AdmissionChainPort, ChainQuery, ChainQueryError, ChainQueryResult, admit_transaction,
 };
 use neo_cryptography::MerkleTree;

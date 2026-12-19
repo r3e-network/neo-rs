@@ -19,8 +19,6 @@ neo-primitives = { workspace = true, features = ["random"] }
 neo-cryptography = { workspace = true }
 neo-vm = { workspace = true }
 neo-protocol = { workspace = true }
-neo-execution = { workspace = true }
-neo-storage = { workspace = true }
 
 # Async runtime
 tokio = { workspace = true }
@@ -28,7 +26,6 @@ async-trait = { workspace = true }
 
 # Concurrency
 parking_lot = { workspace = true }
-rayon = { workspace = true }
 
 # Serialization
 serde = { workspace = true }
