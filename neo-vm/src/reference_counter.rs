@@ -26,8 +26,8 @@ use crate::stack_item::StackItem;
 use crate::stack_item::compound::{CompoundInner, drop_compound_children};
 use crate::stack_item::map::MapInner;
 use parking_lot::Mutex;
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicIsize, Ordering};
+use rustc_hash::FxHashMap;
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Weak};
 
 /// The sub items of a compound item whose stack-reference state just changed.
@@ -151,17 +151,25 @@ impl TrackedCompounds {
 
 static NEXT_ENGINE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+#[derive(Debug)]
+struct ReferenceCounterInner {
+    /// Total number of stack references. Signed like the C# `int`, so that an
+    /// unbalanced release shows up as a negative value instead of wrapping.
+    references_count: AtomicIsize,
+    /// Set once any compound object has been registered, letting pure-primitive
+    /// runs skip locking `tracked_compounds` during reset and teardown.
+    has_tracked_compounds: AtomicBool,
+    /// Weak handles to compound objects touched by this counter so unreachable
+    /// `Arc` reference cycles can be broken when the engine tears down.
+    tracked_compounds: Mutex<TrackedCompounds>,
+    /// Unique identifier for this counter to avoid duplicate tracking on `UNPACK`.
+    engine_id: u64,
+}
+
 /// Tracks references to VM stack items.
 #[derive(Clone, Debug)]
 pub struct ReferenceCounter {
-    /// Total number of stack references. Signed like the C# `int`, so that an
-    /// unbalanced release shows up as a negative value instead of wrapping.
-    references_count: Arc<AtomicIsize>,
-    /// Weak handles to compound objects touched by this counter so unreachable
-    /// `Arc` reference cycles can be broken when the engine tears down.
-    tracked_compounds: Arc<Mutex<TrackedCompounds>>,
-    /// Unique identifier for this counter to avoid duplicate tracking on `UNPACK`.
-    engine_id: u64,
+    inner: Arc<ReferenceCounterInner>,
 }
 
 impl std::fmt::Debug for TrackedCompounds {
@@ -176,37 +184,44 @@ impl ReferenceCounter {
     /// Creates a new reference counter.
     pub fn new() -> Self {
         Self {
-            references_count: Arc::new(AtomicIsize::new(0)),
-            tracked_compounds: Arc::new(Mutex::new(TrackedCompounds::default())),
-            engine_id: NEXT_ENGINE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            inner: Arc::new(ReferenceCounterInner {
+                references_count: AtomicIsize::new(0),
+                has_tracked_compounds: AtomicBool::new(false),
+                tracked_compounds: Mutex::new(TrackedCompounds::default()),
+                engine_id: NEXT_ENGINE_ID.fetch_add(1, Ordering::Relaxed),
+            }),
         }
     }
 
     /// Registers a compound stack item for cycle breaking on engine teardown.
     #[inline(always)]
     pub(crate) fn track_compound(&self, item: &StackItem) {
+        let engine_id = self.inner.engine_id;
         let weak = match item {
             StackItem::Array(array) => {
-                if !array.mark_tracked_for_engine(self.engine_id) {
+                if !array.mark_tracked_for_engine(engine_id) {
                     return;
                 }
                 WeakCompound::Compound(array.downgrade())
             }
             StackItem::Struct(structure) => {
-                if !structure.mark_tracked_for_engine(self.engine_id) {
+                if !structure.mark_tracked_for_engine(engine_id) {
                     return;
                 }
                 WeakCompound::Compound(structure.downgrade())
             }
             StackItem::Map(map) => {
-                if !map.mark_tracked_for_engine(self.engine_id) {
+                if !map.mark_tracked_for_engine(engine_id) {
                     return;
                 }
                 WeakCompound::Map(map.downgrade())
             }
             _ => return,
         };
-        self.tracked_compounds.lock().push(weak);
+        self.inner.tracked_compounds.lock().push(weak);
+        self.inner
+            .has_tracked_compounds
+            .store(true, Ordering::Release);
     }
 
     /// Returns the total number of references currently tracked.
@@ -219,12 +234,13 @@ impl ReferenceCounter {
     /// negative value means more references were released than added.
     #[inline]
     pub fn signed_count(&self) -> isize {
-        self.references_count.load(Ordering::Relaxed)
+        self.inner.references_count.load(Ordering::Relaxed)
     }
 
     #[inline]
     fn increase(&self, count: usize) {
-        self.references_count
+        self.inner
+            .references_count
             .fetch_add(count as isize, Ordering::Relaxed);
     }
 
@@ -235,7 +251,7 @@ impl ReferenceCounter {
     /// handler pushes a compound item whose references it already accounted for.
     #[inline]
     pub fn inc(&self, count: i64) {
-        self.references_count.fetch_add(
+        self.inner.references_count.fetch_add(
             isize::try_from(count).unwrap_or(isize::MAX),
             Ordering::Relaxed,
         );
@@ -246,7 +262,7 @@ impl ReferenceCounter {
     /// neo-vm v3.11.2 `ReferenceCounter.Dec`.
     #[inline]
     pub fn dec(&self, count: i64) {
-        self.references_count.fetch_sub(
+        self.inner.references_count.fetch_sub(
             isize::try_from(count).unwrap_or(isize::MAX),
             Ordering::Relaxed,
         );
@@ -256,7 +272,9 @@ impl ReferenceCounter {
     #[inline(always)]
     pub(crate) fn add_signed(&self, delta: isize) {
         if delta != 0 {
-            self.references_count.fetch_add(delta, Ordering::Relaxed);
+            self.inner
+                .references_count
+                .fetch_add(delta, Ordering::Relaxed);
         }
     }
 
@@ -265,9 +283,17 @@ impl ReferenceCounter {
     /// across `ExecutionEngine::reset_for_reuse`.
     #[inline]
     pub(crate) fn try_reset_in_place(&self) -> bool {
-        if Arc::strong_count(&self.references_count) <= 2 {
-            self.references_count.store(0, Ordering::Relaxed);
-            self.tracked_compounds.lock().entries.clear();
+        if Arc::strong_count(&self.inner) <= 2 {
+            self.inner.references_count.store(0, Ordering::Relaxed);
+            if self
+                .inner
+                .has_tracked_compounds
+                .swap(false, Ordering::AcqRel)
+            {
+                let mut guard = self.inner.tracked_compounds.lock();
+                guard.next_compact_at = 0;
+                guard.entries.clear();
+            }
             true
         } else {
             false
@@ -333,8 +359,15 @@ impl ReferenceCounter {
             }
         }
 
+        if !self
+            .inner
+            .has_tracked_compounds
+            .swap(false, Ordering::AcqRel)
+        {
+            return;
+        }
         let tracked = {
-            let mut guard = self.tracked_compounds.lock();
+            let mut guard = self.inner.tracked_compounds.lock();
             guard.next_compact_at = 0;
             std::mem::take(&mut guard.entries)
         };
@@ -343,7 +376,7 @@ impl ReferenceCounter {
         }
 
         let mut live: Vec<LiveNode> = Vec::new();
-        let mut ptr_to_idx: HashMap<(u8, usize), usize> = HashMap::new();
+        let mut ptr_to_idx: FxHashMap<(u8, usize), usize> = FxHashMap::default();
 
         for weak in tracked {
             let node = match weak {
@@ -450,7 +483,8 @@ impl ReferenceCounter {
         // No underflow guard on purpose: neo-vm v3.11.2 makes counter-only
         // adjustments (`Inc`/`Dec`, `PushItemCounted`) part of the accounting,
         // and its `int` total may legitimately go negative.
-        self.references_count
+        self.inner
+            .references_count
             .fetch_sub(count as isize, Ordering::Relaxed);
     }
 
@@ -548,7 +582,7 @@ impl ReferenceCounter {
     /// Returns true when both handles refer to the same counter.
     #[must_use]
     pub fn ptr_eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.references_count, &other.references_count)
+        Arc::ptr_eq(&self.inner, &other.inner)
     }
 }
 
