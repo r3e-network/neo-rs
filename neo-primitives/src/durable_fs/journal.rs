@@ -282,19 +282,20 @@ fn open_append(path: &Path) -> io::Result<File> {
 /// file no longer has the `replayed_length` bytes that were read from it: the
 /// cut would then remove a record another writer appended meanwhile.
 fn truncate_tail(path: &Path, valid_length: u64, replayed_length: u64) -> io::Result<()> {
-    // The append handle cannot do this: on Windows `append` grants no right to
-    // change the file length.
-    let file = OpenOptions::new().write(true).open(path)?;
-    let current_length = file.metadata()?.len();
-    if current_length != replayed_length {
-        return Err(io::Error::other(format!(
-            "the journal {} changed while it was being replayed; refusing to truncate it",
-            path.display()
-        )));
+    {
+        // The append handle cannot do this: on Windows `append` grants no right to
+        // change the file length.
+        let file = OpenOptions::new().write(true).open(path)?;
+        let current_length = file.metadata()?.len();
+        if current_length != replayed_length {
+            return Err(io::Error::other(format!(
+                "the journal {} changed while it was being replayed; refusing to truncate it",
+                path.display()
+            )));
+        }
+        file.set_len(valid_length)?;
+        file.sync_all()?;
     }
-    file.set_len(valid_length)?;
-    file.sync_all()?;
-    drop(file);
     sync_parent_directory(path)
 }
 

@@ -295,11 +295,10 @@ impl Nep6Wallet {
             }
             match options.open(&candidate) {
                 Ok(mut handle) => {
-                    let write_res = (|| -> std::io::Result<()> {
+                    let write_res = (move || -> std::io::Result<()> {
                         std::io::Write::write_all(&mut handle, json.as_bytes())?;
                         handle.sync_all()
                     })();
-                    drop(handle);
                     if let Err(err) = write_res {
                         let _ = fs::remove_file(&candidate);
                         return Err(err.into());

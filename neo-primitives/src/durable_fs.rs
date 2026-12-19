@@ -66,10 +66,11 @@ pub fn write_file_durable(path: &Path, bytes: &[u8]) -> io::Result<()> {
     temp.push(".tmp");
     let temp_path = PathBuf::from(temp);
     let result = (|| -> io::Result<()> {
-        let mut file = File::create(&temp_path)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
+        {
+            let mut file = File::create(&temp_path)?;
+            file.write_all(bytes)?;
+            file.sync_all()?;
+        }
         replace_file_durable(&temp_path, path)
     })();
     if result.is_err() {
