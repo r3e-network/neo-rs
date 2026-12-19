@@ -268,7 +268,7 @@ fn compound_byte_sequence_reads_reuse_neo_vm_rs_collection_semantics() {
          local index validation"
     );
     assert!(
-        compound.contains("StackValue::ByteString(bytes.clone())")
+        compound.contains("StackValue::ByteString(bytes.to_vec())")
             && compound.contains("StackValue::Buffer(buffer.data())"),
         "byte-sequence collection adapters should preserve local ByteString/Buffer data"
     );

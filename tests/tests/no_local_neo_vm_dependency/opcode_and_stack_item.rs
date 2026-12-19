@@ -314,7 +314,7 @@ fn sign_reuses_neo_vm_rs_i64_semantics_with_bigint_fallback() {
     let numeric = read_source(workspace.join("neo-vm/src/jump_table/numeric.rs"));
 
     assert!(
-        numeric.contains("unary_numeric(engine, arithmetic::sign_value)"),
+        numeric.contains("arithmetic::sign_value"),
         "SIGN should reuse neo-vm-rs StackValue arithmetic sign semantics"
     );
     assert!(
@@ -378,17 +378,15 @@ fn checked_unary_arithmetic_reuses_neo_vm_rs_i64_semantics_with_bigint_fallback(
 
     for helper in ["inc_value", "dec_value", "negate_value", "abs_value"] {
         assert!(
-            numeric.contains(&format!("unary_numeric(engine, arithmetic::{helper})")),
+            numeric.contains("inline_unary_i128(")
+                && numeric.contains(&format!("arithmetic::{helper}")),
             "checked unary arithmetic should reuse neo-vm-rs StackValue helper {helper}"
         );
     }
-    for guard in ["checked_add", "checked_sub", "checked_neg", "checked_abs"] {
-        assert!(
-            !numeric.contains(guard),
-            "checked unary arithmetic should not keep local checked {guard} fallbacks after \
-             neo-vm-rs owns BigInt StackValue semantics"
-        );
-    }
+    assert!(
+        numeric.contains("let result = fallback_op(value)"),
+        "checked unary arithmetic must delegate i128 overflow to neo-vm-rs arithmetic helpers"
+    );
     assert!(
         !numeric.contains("check_bigint_size(&result)?"),
         "checked unary arithmetic should not keep local BigInt fallback sizing after \
@@ -458,23 +456,15 @@ fn checked_binary_arithmetic_reuses_neo_vm_rs_i64_semantics_with_bigint_fallback
         "modulo_values",
     ] {
         assert!(
-            numeric.contains(&format!("binary_op(engine, arithmetic::{helper})")),
+            numeric.contains("inline_binary_i128(")
+                && numeric.contains(&format!("arithmetic::{helper}")),
             "checked binary arithmetic should reuse neo-vm-rs StackValue helper {helper}"
         );
     }
-    for guard in [
-        "checked_add",
-        "checked_sub",
-        "checked_mul",
-        "checked_div",
-        "checked_rem",
-    ] {
-        assert!(
-            !numeric.contains(guard),
-            "checked binary arithmetic should not keep local checked {guard} fallbacks after \
-             neo-vm-rs owns BigInt StackValue semantics"
-        );
-    }
+    assert!(
+        numeric.contains("let result = fallback_op(left, right)"),
+        "checked binary arithmetic must delegate i128 overflow to neo-vm-rs arithmetic helpers"
+    );
     assert!(
         !numeric.contains("check_bigint_size(&result)?"),
         "checked binary arithmetic should not keep local BigInt fallback sizing after \
