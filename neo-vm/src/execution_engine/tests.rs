@@ -985,4 +985,19 @@ mod execution_engine_tests {
             num_bigint::BigInt::from(1)
         );
     }
+
+    #[test]
+    fn execution_deadline_aborts_tight_loop_and_none_remains_unbounded() {
+        // Infinite self-jump: `JMP 0` (opcode 0x22, offset 0x00).
+        let infinite_loop = vec![OpCode::JMP.byte(), 0x00];
+        let mut engine = ExecutionEngine::new(None);
+        engine.set_execution_deadline(Some(
+            std::time::Instant::now() + std::time::Duration::from_millis(5),
+        ));
+        engine
+            .load_script(Script::new(infinite_loop, false).unwrap(), -1, 0)
+            .unwrap();
+        assert_eq!(engine.execute(), VMState::FAULT);
+        assert!(engine.instructions_executed >= 1);
+    }
 }

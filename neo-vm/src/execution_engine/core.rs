@@ -58,6 +58,7 @@ impl ExecutionEngine {
             #[cfg(feature = "jit")]
             jit_compiler: None,
             arena: crate::arena::VmArena::new(0, crate::arena::DEFAULT_VM_ARENA_MAX_BYTES),
+            execution_deadline: None,
         }
     }
 
@@ -92,7 +93,38 @@ impl ExecutionEngine {
             #[cfg(feature = "jit")]
             jit_compiler: None,
             arena: crate::arena::VmArena::new(0, crate::arena::DEFAULT_VM_ARENA_MAX_BYTES),
+            execution_deadline: None,
         }
+    }
+
+    /// Sets or clears the optional wall-clock deadline for non-replay entry paths
+    /// (RPC trial invocation, MemPool witness verification). Must remain `None`
+    /// during deterministic block execution and replay.
+    #[inline]
+    pub fn set_execution_deadline(&mut self, deadline: Option<std::time::Instant>) {
+        self.execution_deadline = deadline;
+    }
+
+    /// Returns the active wall-clock execution deadline, if any.
+    #[inline]
+    #[must_use]
+    pub const fn execution_deadline(&self) -> Option<std::time::Instant> {
+        self.execution_deadline
+    }
+
+    /// Checks whether the non-replay execution deadline has elapsed.
+    #[inline]
+    pub(crate) fn check_execution_deadline(&self) -> Result<(), VmError> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(deadline) = self.execution_deadline {
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return Err(VmError::ExecutionTimeout {
+                    timeout_ms: now.saturating_duration_since(deadline).as_millis() as u64,
+                });
+            }
+        }
+        Ok(())
     }
 
     /// Returns a read-only reference to the engine's reusable bump arena.

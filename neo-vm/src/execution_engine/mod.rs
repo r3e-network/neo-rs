@@ -152,6 +152,10 @@ pub struct ExecutionEngine {
 
     /// Transaction-scoped reusable bump arena backing transient VM scratch data.
     pub(crate) arena: crate::arena::VmArena,
+
+    /// Optional wall-clock execution deadline for non-replay entry paths (RPC, MemPool).
+    /// Must remain `None` during deterministic block execution and replay.
+    pub(crate) execution_deadline: Option<std::time::Instant>,
 }
 
 impl std::fmt::Debug for ExecutionEngine {

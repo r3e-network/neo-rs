@@ -2,7 +2,7 @@ use super::attribute::{attribute_network_fee, verify_attribute_at_height};
 use super::transaction_context::TransactionVerificationContext;
 use super::transaction_witness::{
     StandardWitnessVerification, classify_standard_witness, verify_standard_witness,
-    verify_transaction_witness,
+    verify_transaction_witness_with_deadline,
 };
 use crate::error::{CoreError, CoreResult};
 use crate::helper::Helper;
@@ -143,6 +143,7 @@ impl SnapshotValidationCache {
             None,
             None,
             Some(self),
+            None,
         )
     }
 
@@ -171,6 +172,7 @@ impl SnapshotValidationCache {
             Some(classified),
             prefetched_presence,
             Some(self),
+            None,
         )
     }
 
@@ -195,6 +197,7 @@ impl SnapshotValidationCache {
             None,
             None,
             Some(self),
+            None,
         )
     }
 }
@@ -222,6 +225,7 @@ pub fn verify_transaction(
         conflicts_list.iter(),
         false,
         Some(&classified),
+        None,
         None,
         None,
     )
@@ -269,6 +273,7 @@ pub fn verify_transaction_state_dependent_preverified(
         None,
         None,
         None,
+        None,
     )
 }
 
@@ -302,15 +307,41 @@ pub fn verify_transaction_state_dependent_preverified_refs(
     context: Option<&TransactionVerificationContext>,
     conflicts_list: &[&Transaction],
 ) -> VerifyResult {
+    verify_transaction_state_dependent_preverified_refs_with_deadline(
+        transaction,
+        settings,
+        snapshot,
+        context,
+        conflicts_list,
+        None,
+    )
+}
+
+/// Variant of [`verify_transaction_state_dependent_preverified_refs`] imposing an
+/// optional wall-clock `witness_deadline` on custom-contract witness VM execution
+/// (for unconfirmed mempool admission; pass `None` for deterministic replay).
+pub fn verify_transaction_state_dependent_preverified_refs_with_deadline(
+    transaction: &Transaction,
+    settings: &ProtocolSettings,
+    snapshot: &PersistenceDataCache,
+    context: Option<&TransactionVerificationContext>,
+    conflicts_list: &[&Transaction],
+    witness_deadline: Option<std::time::Instant>,
+) -> VerifyResult {
     let height = LedgerContract::new().current_index(snapshot).unwrap_or(0);
-    verify_transaction_state_dependent_inner(
+    verify_transaction_state_dependent_core(
         transaction,
         settings,
         snapshot,
         height,
+        None,
         context,
         conflicts_list.iter().copied(),
         false,
+        None,
+        None,
+        None,
+        witness_deadline,
     )
 }
 
@@ -358,6 +389,7 @@ where
         None,
         None,
         None,
+        None,
     )
 }
 
@@ -374,6 +406,7 @@ fn verify_transaction_state_dependent_core<'a, I>(
     preclassified_witnesses: Option<&[StandardWitnessVerification]>,
     prefetched_presence: Option<TransactionPresence>,
     mut batch_cache: Option<&mut SnapshotValidationCache>,
+    witness_deadline: Option<std::time::Instant>,
 ) -> VerifyResult
 where
     I: IntoIterator<Item = &'a Transaction>,
@@ -550,7 +583,7 @@ where
             }
             Ok(StandardWitnessVerification::NonStandard) => {
                 let mut fee = 0i64;
-                if !verify_transaction_witness(
+                if !verify_transaction_witness_with_deadline(
                     transaction,
                     settings,
                     snapshot,
@@ -558,6 +591,7 @@ where
                     witness,
                     net_fee_datoshi,
                     &mut fee,
+                    witness_deadline,
                 ) {
                     return VerifyResult::Invalid;
                 }

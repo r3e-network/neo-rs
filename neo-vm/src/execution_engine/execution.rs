@@ -228,6 +228,10 @@ impl ExecutionEngine {
                 break;
             }
             self.run_fast_burst(host.as_deref_mut());
+            if let Err(err) = self.check_execution_deadline() {
+                self.on_fault(err);
+                break;
+            }
             if self.invocation_stack.is_empty() {
                 self.set_state(VMState::HALT);
                 break;
@@ -279,6 +283,10 @@ impl ExecutionEngine {
             && self.invocation_stack.len() > target_depth
         {
             self.run_fast_burst(host.as_deref_mut());
+            if let Err(err) = self.check_execution_deadline() {
+                self.on_fault(err);
+                return VMState::FAULT;
+            }
             if self.invocation_stack.len() <= target_depth
                 || self.state == VMState::HALT
                 || self.state == VMState::FAULT
@@ -427,6 +435,9 @@ impl ExecutionEngine {
         // When a scoped host is active, host-observable opcodes receive `host`
         // directly (preserving hardfork-specific handler variants).
         let opcode = instruction.opcode();
+        if self.execution_deadline.is_some() && opcode == OpCode::SYSCALL {
+            self.check_execution_deadline()?;
+        }
         let handler = self.jump_table.get_handler_by_u8(opcode.byte());
         let result = match handler {
             Some(h) => {

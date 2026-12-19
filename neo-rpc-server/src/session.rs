@@ -27,6 +27,9 @@ use uuid::Uuid;
 
 use crate::diagnostic::Diagnostic;
 
+/// Default wall-clock budget for non-replay RPC VM trial execution (`invoke*`, `/mcp`, `debugtrace`).
+pub(crate) const DEFAULT_RPC_VM_TIMEOUT: Duration = Duration::from_millis(200);
+
 /// Trait representing an iterator stored within an RPC session.
 pub(crate) trait SessionIterator: Send {
     fn next(&mut self) -> bool;
@@ -246,6 +249,8 @@ impl Session {
             .map_err(|err| {
                 crate::rpc_error::RpcError::internal_server_error().with_data(err.to_string())
             })?;
+        // Non-replay RPC trial execution cap: never applied to block persistence.
+        engine.set_execution_deadline(Some(Instant::now() + DEFAULT_RPC_VM_TIMEOUT));
         engine.execute_allow_fault();
 
         Ok(Self {

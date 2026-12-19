@@ -21,8 +21,7 @@ use crate::mempool::pool_item::PoolItem;
 use crate::mempool::pool_item::PriorityKey;
 use crate::mempool::transaction_removed_event_args::TransactionRemovedEventArgs;
 use neo_execution::ledger::validation::{
-    SnapshotValidationCache, TransactionVerificationContext,
-    verify_transaction_state_dependent_preverified_refs, verify_transaction_state_independent,
+    SnapshotValidationCache, TransactionVerificationContext, verify_transaction_state_independent,
 };
 use neo_execution::{LedgerContract, PolicyContract};
 use neo_execution::{NativeContract as _, Notary};
@@ -561,13 +560,20 @@ impl MemoryPool {
 
         // Standard-witness ECDSA signatures were already verified (either by
         // `verify_transaction_state_independent` above or by `TransactionRouter`).
-        let result = verify_transaction_state_dependent_preverified_refs(
-            &tx,
-            settings,
-            snapshot,
-            Some(&self.verification_context),
-            &conflict_transactions,
+        // Enforce a local wall-clock ceiling on unconfirmed custom-contract witnesses
+        // so slow scripts cannot stall mempool admission; committed block replay passes `None`.
+        let witness_deadline = Some(
+            std::time::Instant::now() + neo_execution::ledger::DEFAULT_MEMPOOL_WITNESS_TIMEOUT,
         );
+        let result =
+            neo_execution::ledger::verify_transaction_state_dependent_preverified_refs_with_deadline(
+                &tx,
+                settings,
+                snapshot,
+                Some(&self.verification_context),
+                &conflict_transactions,
+                witness_deadline,
+            );
         if result != VerifyResult::Succeed {
             return result;
         }

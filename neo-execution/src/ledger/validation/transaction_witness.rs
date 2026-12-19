@@ -139,6 +139,11 @@ fn evaluate_standard_witness(
     Ok(StandardWitnessVerification::MultiSignature(parameters))
 }
 
+/// Default wall-clock budget for custom-contract witness verification on unconfirmed
+/// mempool admission (never applied to committed block replay).
+pub const DEFAULT_MEMPOOL_WITNESS_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_millis(15);
+
 /// Verifies a non-standard transaction witness using the VM and records consumed GAS in `fee`.
 pub fn verify_transaction_witness(
     transaction: &Transaction,
@@ -148,6 +153,31 @@ pub fn verify_transaction_witness(
     witness: &Witness,
     gas: i64,
     fee: &mut i64,
+) -> bool {
+    verify_transaction_witness_with_deadline(
+        transaction,
+        settings,
+        snapshot,
+        hash,
+        witness,
+        gas,
+        fee,
+        None,
+    )
+}
+
+/// Variant of [`verify_transaction_witness`] enforcing an optional wall-clock
+/// `deadline` for unconfirmed admission paths (`None` for deterministic replay).
+#[allow(clippy::too_many_arguments)]
+pub fn verify_transaction_witness_with_deadline(
+    transaction: &Transaction,
+    settings: &ProtocolSettings,
+    snapshot: &PersistenceDataCache,
+    hash: &UInt160,
+    witness: &Witness,
+    gas: i64,
+    fee: &mut i64,
+    deadline: Option<std::time::Instant>,
 ) -> bool {
     *fee = 0;
     if gas < 0 {
@@ -171,6 +201,7 @@ pub fn verify_transaction_witness(
     ) else {
         return false;
     };
+    engine.set_execution_deadline(deadline);
     let verification_script = witness.verification_script().to_vec();
     if verification_script.is_empty() {
         if load_contract_verification(&mut engine, snapshot, hash).is_err() {

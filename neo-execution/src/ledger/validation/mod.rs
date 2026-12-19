@@ -50,13 +50,15 @@ pub use transaction::{
     SnapshotValidationCache, transaction_sign_data, verify_transaction,
     verify_transaction_state_dependent, verify_transaction_state_dependent_at_height,
     verify_transaction_state_dependent_preverified,
-    verify_transaction_state_dependent_preverified_refs, verify_transaction_state_dependent_refs,
-    verify_transaction_state_independent,
+    verify_transaction_state_dependent_preverified_refs,
+    verify_transaction_state_dependent_preverified_refs_with_deadline,
+    verify_transaction_state_dependent_refs, verify_transaction_state_independent,
 };
 pub use transaction_context::TransactionVerificationContext;
 pub use transaction_witness::{
-    StandardWitnessVerification, classify_standard_witness, parse_single_signature_contract,
-    parse_single_signature_invocation, verify_standard_witness, verify_transaction_witness,
+    DEFAULT_MEMPOOL_WITNESS_TIMEOUT, StandardWitnessVerification, classify_standard_witness,
+    parse_single_signature_contract, parse_single_signature_invocation, verify_standard_witness,
+    verify_transaction_witness, verify_transaction_witness_with_deadline,
 };
 pub use witness::{verify_witness, verify_witnesses};
 pub use witness_crypto::{verify_witness_multi_signature, verify_witness_signature};

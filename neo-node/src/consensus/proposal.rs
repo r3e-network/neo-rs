@@ -148,11 +148,65 @@ impl TransactionSummarySource for MempoolCandidateSource {
     }
 }
 
+/// Maximum wall-clock budget for assembling our own dBFT primary proposal block.
+/// Excess slow candidates are dropped from this round's proposal instead of risking `ChangeView`.
+const PROPOSAL_BUILD_TIME_BUDGET: std::time::Duration = std::time::Duration::from_millis(400);
+
 impl ProposalCandidateSource for MempoolCandidateSource {
     fn proposal_candidate_hashes(&mut self, limit: usize) -> Vec<UInt256> {
+        let deadline = std::time::Instant::now() + PROPOSAL_BUILD_TIME_BUDGET;
         let transactions = self.ordered_transactions(limit);
-        let hashes: Vec<UInt256> = transactions.iter().map(|tx| tx.hash()).collect();
-        self.by_hash = transactions.into_iter().map(|tx| (tx.hash(), tx)).collect();
+        let store_cache = self.system.store_cache();
+        let snapshot = store_cache.data_cache();
+        let settings = self.system.settings();
+        let mut kept = Vec::with_capacity(transactions.len());
+        let mut hashes = Vec::with_capacity(transactions.len());
+        let mut dropped_slow = 0usize;
+
+        for tx in transactions {
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                dropped_slow += 1;
+                continue;
+            }
+            let has_non_standard_witness =
+                tx.signers().iter().zip(tx.witnesses().iter()).any(|(s, w)| {
+                    matches!(
+                        neo_execution::ledger::validation::classify_standard_witness(&s.account, w),
+                        Ok(neo_execution::ledger::validation::StandardWitnessVerification::NonStandard)
+                            | Err(_)
+                    )
+                });
+            if has_non_standard_witness {
+                let tx_deadline =
+                    deadline.min(now + neo_execution::ledger::DEFAULT_MEMPOOL_WITNESS_TIMEOUT);
+                let res = neo_execution::ledger::verify_transaction_state_dependent_preverified_refs_with_deadline(
+                    tx.as_ref(),
+                    settings,
+                    snapshot,
+                    None,
+                    &[],
+                    Some(tx_deadline),
+                );
+                if res != VerifyResult::Succeed {
+                    dropped_slow += 1;
+                    continue;
+                }
+            }
+            hashes.push(tx.hash());
+            kept.push((tx.hash(), tx));
+        }
+
+        if dropped_slow > 0 {
+            warn!(
+                target: "neo::consensus",
+                dropped_slow,
+                kept = hashes.len(),
+                budget_ms = PROPOSAL_BUILD_TIME_BUDGET.as_millis() as u64,
+                "primary proposal budget guard evicted slow or timed-out candidate transactions"
+            );
+        }
+        self.by_hash = kept.into_iter().collect();
         hashes
     }
 }

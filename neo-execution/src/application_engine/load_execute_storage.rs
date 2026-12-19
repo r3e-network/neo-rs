@@ -104,6 +104,26 @@ impl ApplicationEngine {
         }
         Some(message)
     }
+    /// Sets or clears the optional wall-clock deadline for non-replay entry paths
+    /// (RPC trial invocation, MemPool custom-contract witness verification).
+    /// Must remain `None` during deterministic block execution and replay.
+    #[inline]
+    pub fn set_execution_deadline(&mut self, deadline: Option<std::time::Instant>) {
+        let mut vm = self.vm_engine.take();
+        vm.set_execution_deadline(deadline);
+        self.vm_engine.restore(vm);
+    }
+
+    /// Returns the active wall-clock execution deadline, if any.
+    #[inline]
+    #[must_use]
+    pub fn execution_deadline(&mut self) -> Option<std::time::Instant> {
+        let vm = self.vm_engine.take();
+        let deadline = vm.execution_deadline();
+        self.vm_engine.restore(vm);
+        deadline
+    }
+
     /// Executes the loaded scripts until the VM halts or faults, returning the resulting VM state.
     ///
     /// This mirrors the C# engine behaviour used by RPC invocation endpoints: callers can inspect

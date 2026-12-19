@@ -107,6 +107,9 @@ pub(super) fn invoke_contract_verify(
             .map_err(|err| internal_error(err.to_string()))?;
     }
 
+    engine.set_execution_deadline(Some(
+        std::time::Instant::now() + crate::session::DEFAULT_RPC_VM_TIMEOUT,
+    ));
     engine.execute_allow_fault();
 
     let state = final_rpc_vm_state_string(engine.state())?;

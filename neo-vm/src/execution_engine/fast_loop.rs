@@ -496,6 +496,10 @@ impl ExecutionEngine {
         }
         let max_shift = i64::from(self.limits.max_shift);
         let mut executed = self.instructions_executed;
+        let deadline_stop = self
+            .execution_deadline
+            .is_some()
+            .then(|| executed.saturating_add(1024));
         let mut spent_femto = 0u64;
         let engine_rc = &self.reference_counter;
 
@@ -513,6 +517,14 @@ impl ExecutionEngine {
             let mut ip = *ip_ref;
 
             'fast: while ip < packed.len() && executed < max_instructions {
+                if let Some(stop) = deadline_stop
+                    && executed >= stop
+                {
+                    // Return to the canonical loop after at most ~1024 instructions so the
+                    // clock is checked without branching on the replay hot path or being
+                    // skipped by fused multi-instruction steps.
+                    break;
+                }
                 let insn = packed[ip];
                 let op = insn.opcode;
                 let step = usize::from(insn.size);

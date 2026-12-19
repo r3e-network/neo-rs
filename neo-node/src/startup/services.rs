@@ -48,22 +48,25 @@ pub(crate) fn build_channels_config(node_config: &NodeConfig) -> ChannelsConfig 
 }
 
 pub(crate) fn apply_mempool_policy(node_config: &NodeConfig, system: &Arc<NeoSystem>) {
-    let sender_limit = node_config
+    let configured = node_config
         .mempool
         .as_ref()
         .and_then(|mempool| mempool.max_transactions_per_sender);
 
-    if let Some(limit) = sender_limit {
-        system
-            .mempool()
-            .lock()
-            .set_max_transactions_per_sender(Some(limit));
-        info!(
-            target: "neo",
-            limit,
-            "configured mempool max transactions per sender"
-        );
-    }
+    let effective = match configured {
+        Some(0) => None,
+        Some(limit) => Some(limit),
+        None => Some(neo_system::mempool::DEFAULT_MAX_TRANSACTIONS_PER_SENDER),
+    };
+    system
+        .mempool()
+        .lock()
+        .set_max_transactions_per_sender(effective);
+    info!(
+        target: "neo",
+        limit = ?effective,
+        "configured mempool max transactions per sender"
+    );
 }
 
 pub(crate) async fn start_rpc_server_if_enabled(
