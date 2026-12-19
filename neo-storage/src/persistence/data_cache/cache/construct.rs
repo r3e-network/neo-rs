@@ -596,6 +596,99 @@ impl PersistenceDataCache {
         self.clone_cache_with_parent(Arc::clone(self))
     }
 
+    /// Resets a recycled overlay cache (produced by [`Self::detach_child_for_reuse`])
+    /// so it acts as a fresh empty child overlay over `parent` while retaining
+    /// its backing hash-table and arena allocations.
+    ///
+    /// Returns `false` without mutating `self` if `self.shared` is still aliased.
+    pub fn reset_child_for_reuse(&mut self, parent: Arc<PersistenceDataCache>) -> bool {
+        let Some(shared) = Arc::get_mut(&mut self.shared) else {
+            return false;
+        };
+        shared.dictionary_non_empty.store(false, Ordering::Release);
+        shared.bulk_raw_prefix_mask.store(0, Ordering::Release);
+        shared.singleton_raw_prefix_mask.store(0, Ordering::Release);
+        shared.pending_native_writes_mask.store(0, Ordering::Release);
+        let state = shared.inner.get_mut();
+        state.dictionary.clear();
+        state.live_cells.clear();
+        state.bulk_raw_writes.clear();
+        state.owned_raw_writes.clear();
+        state.singleton_raw_writes.clear();
+        state.raw_write_index.get_mut().clear();
+        state.state_root_dict_prefix_mask = 0;
+
+        let observer = parent.current_access_observer();
+        let has_observer = observer.is_some();
+        self.read_only = false;
+        self.config = DataCacheConfig {
+            track_reads_in_write_cache: false,
+            enable_read_cache: false,
+            enable_hot_key_cache: false,
+            prefetch: PrefetchConfig::disabled(),
+            ..parent.config
+        };
+        self.commit_parent = Some(parent);
+        self.isolated_fork = false;
+        self.store_token = self
+            .commit_parent
+            .as_ref()
+            .map_or(0, |p| p.store_token);
+        self.benefits_from_prewarm = self
+            .commit_parent
+            .as_ref()
+            .is_some_and(|p| p.benefits_from_prewarm);
+        *self.access_observer.get_mut() = observer;
+        self.has_access_observer
+            .store(has_observer, Ordering::Release);
+        true
+    }
+
+    /// Clears any uncommitted child writes, drops `commit_parent`, and detaches
+    /// any access observer so the overlay can sit idle in a pool without
+    /// pinning the parent snapshot or leaking uncommitted state.
+    pub fn detach_child_for_reuse(&mut self) -> bool {
+        if self.has_on_read.load(Ordering::Acquire)
+            || self.has_on_update.load(Ordering::Acquire)
+            || self.isolated_fork
+            || self.read_cache.is_some()
+            || self.hot_key_cache.is_some()
+            || self.backing.is_some()
+            || self.commit_apply.is_some()
+            || self.generation_source.is_some()
+            || self.pattern_tracker.is_some()
+            || self.prefetch_window.is_some()
+            || self.prefetch_metrics.is_some()
+        {
+            return false;
+        }
+        let Some(shared) = Arc::get_mut(&mut self.shared) else {
+            return false;
+        };
+        if shared.dictionary_non_empty.load(Ordering::Relaxed)
+            || shared.bulk_raw_prefix_mask.load(Ordering::Relaxed) != 0
+            || shared.singleton_raw_prefix_mask.load(Ordering::Relaxed) != 0
+            || shared.pending_native_writes_mask.load(Ordering::Relaxed) != 0
+        {
+            let state = shared.inner.get_mut();
+            state.dictionary.clear();
+            state.live_cells.clear();
+            state.bulk_raw_writes.clear();
+            state.owned_raw_writes.clear();
+            state.singleton_raw_writes.clear();
+            state.raw_write_index.get_mut().clear();
+            state.state_root_dict_prefix_mask = 0;
+            shared.dictionary_non_empty.store(false, Ordering::Release);
+            shared.bulk_raw_prefix_mask.store(0, Ordering::Release);
+            shared.singleton_raw_prefix_mask.store(0, Ordering::Release);
+            shared.pending_native_writes_mask.store(0, Ordering::Release);
+        }
+        self.commit_parent = None;
+        *self.access_observer.get_mut() = None;
+        self.has_access_observer.store(false, Ordering::Release);
+        true
+    }
+
     fn clone_cache_with_parent(&self, parent: Arc<PersistenceDataCache>) -> Self {
         // Each overlay has an independent lifetime. A sibling may commit while this
         // overlay is still alive, so neither a private LRU nor TrackState::None read

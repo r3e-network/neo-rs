@@ -172,6 +172,7 @@ impl ApplicationEngine {
             ),
             snapshot_cache,
             original_snapshot_cache,
+            recycled_overlays: Vec::new(),
             notifications: Vec::new(),
             logs: Vec::new(),
             native_registry: native_services.registry,

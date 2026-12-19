@@ -201,8 +201,13 @@ impl InteropHost for ApplicationEngine {
         // push for void dynamic calls.
         let (snapshot_cache, owns_snapshot_overlay, notification_count, is_dynamic_call) = {
             let mut state = state_arc.lock();
-            let snapshot = state.snapshot_cache.clone();
             let owns_overlay = state.owns_snapshot_overlay;
+            let snapshot = if owns_overlay {
+                state.owns_snapshot_overlay = false;
+                state.snapshot_cache.take()
+            } else {
+                None
+            };
             let notif_count = state.notification_count;
             let dynamic_call = state.is_dynamic_call;
             if is_cross_contract_unload {
@@ -214,7 +219,7 @@ impl InteropHost for ApplicationEngine {
         // Phase 2: Commit snapshot and propagate state to caller.
         if is_cross_contract_unload {
             if engine.uncaught_exception().is_none() {
-                if owns_snapshot_overlay && let Some(snapshot) = snapshot_cache {
+                if owns_snapshot_overlay && let Some(mut snapshot) = snapshot_cache {
                     // Commit errors must not be swallowed: continuing as if
                     // the callee's state changes were persisted would make
                     // the engine's visible state diverge from storage. The
@@ -225,6 +230,12 @@ impl InteropHost for ApplicationEngine {
                             "cross-contract snapshot commit failed: {error}"
                         ))
                     })?;
+                    if self.recycled_overlays.len() < 8
+                        && let Some(overlay) = Arc::get_mut(&mut snapshot)
+                        && overlay.detach_child_for_reuse()
+                    {
+                        self.recycled_overlays.push(snapshot);
+                    }
                 }
                 if let Some(current_ctx) = engine.current_context() {
                     let current_state_arc = current_ctx
@@ -267,6 +278,14 @@ impl InteropHost for ApplicationEngine {
                 self.contract_query_results.clear();
                 self.native_fee_whitelist.clear();
                 self.native_blocked_accounts.clear();
+                if owns_snapshot_overlay
+                    && let Some(mut snapshot) = snapshot_cache
+                    && self.recycled_overlays.len() < 8
+                    && let Some(overlay) = Arc::get_mut(&mut snapshot)
+                    && overlay.detach_child_for_reuse()
+                {
+                    self.recycled_overlays.push(snapshot);
+                }
             }
         }
         self.refresh_context_tracking_with_vm(engine)

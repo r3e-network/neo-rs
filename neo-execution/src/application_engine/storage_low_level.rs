@@ -434,7 +434,16 @@ impl ApplicationEngine {
                 // Read-only calls cannot mutate storage, so they share the caller's
                 // snapshot directly instead of allocating a transient overlay cache.
                 let snapshot_cache = if owns_overlay {
-                    Arc::new(parent_snapshot.clone_cache_from_arc())
+                    let mut recycled = None;
+                    while let Some(mut candidate) = self.recycled_overlays.pop() {
+                        if let Some(overlay) = Arc::get_mut(&mut candidate)
+                            && overlay.reset_child_for_reuse(Arc::clone(&parent_snapshot))
+                        {
+                            recycled = Some(candidate);
+                            break;
+                        }
+                    }
+                    recycled.unwrap_or_else(|| Arc::new(parent_snapshot.clone_cache_from_arc()))
                 } else {
                     parent_snapshot
                 };

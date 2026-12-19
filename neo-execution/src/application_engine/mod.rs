@@ -392,6 +392,10 @@ pub struct ApplicationEngine {
     interop_handlers: Arc<InteropHandlerMap>,
     snapshot_cache: Arc<PersistenceDataCache>,
     original_snapshot_cache: Arc<PersistenceDataCache>,
+    /// Recycled empty child overlay caches reused across nested `WRITE_STATES`
+    /// cross-contract calls to avoid allocating a fresh `Arc<SharedCacheState>`
+    /// and `Arc<PersistenceDataCache>` on every call.
+    recycled_overlays: Vec<Arc<PersistenceDataCache>>,
     notifications: Vec<NotifyEventArgs>,
     logs: Vec<LogEventArgs>,
     native_registry: NativeRegistry,
