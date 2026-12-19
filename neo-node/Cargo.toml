@@ -104,7 +104,6 @@ zeroize = { workspace = true }
 clap = { workspace = true, features = ["derive"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
-serde_yaml = "0.9"
 reqwest = { workspace = true, features = ["rustls-tls"] }
 toml.workspace = true
 # Comment-preserving profile edits for the admin console's wallet/signer actions.

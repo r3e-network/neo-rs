@@ -128,26 +128,6 @@ pub(crate) fn validate_node_config_with_wallet(
         );
     }
 
-    // Validate betterstack telemetry limits against DoS-scale allocations
-    if let Some(betterstack) = config
-        .telemetry
-        .as_ref()
-        .and_then(|telemetry| telemetry.betterstack.as_ref())
-    {
-        if betterstack.batch_size > 10_000 {
-            anyhow::bail!(
-                "telemetry.betterstack.batch_size ({}) must not exceed 10000",
-                betterstack.batch_size
-            );
-        }
-        if betterstack.max_queue > 1_000_000 {
-            anyhow::bail!(
-                "telemetry.betterstack.max_queue ({}) must not exceed 1000000",
-                betterstack.max_queue
-            );
-        }
-    }
-
     // Validate max connections
     if let Some(max_conn) = rpc_config.max_connections {
         if max_conn == 0 {

@@ -51,7 +51,6 @@ async fn roles_monitoring_ai_agent_and_backup_reports_served_with_auth() {
     state.sources.monitoring = Some(Arc::new(|| {
         serde_json::json!({
             "metrics": { "enabled": true },
-            "betterstack": { "enabled": false, "sent_lines": 0 },
         })
     }));
     state.sources.ai_agent = Some(Arc::new(|| {
@@ -76,7 +75,7 @@ async fn roles_monitoring_ai_agent_and_backup_reports_served_with_auth() {
 
     for (path, needle) in [
         ("/api/roles", "\"oracle\""),
-        ("/api/monitoring", "betterstack"),
+        ("/api/monitoring", "\"metrics\""),
         ("/api/ai-agent", "\"observe_only\":true"),
         ("/api/backup", "\"state\":\"idle\""),
     ] {
@@ -530,7 +529,6 @@ fn ui_links_only_open_http_targets() {
     // Every `href="${...}"` must go through safeUrl so a `javascript:`
     // value stored in the profile cannot run in the console origin.
     let html = crate::admin::api::INDEX_HTML;
-    let mut hrefs = 0;
     let mut rest = html;
     while let Some(start) = rest.find("href=\"${") {
         let value = &rest[start + 6..];
@@ -539,13 +537,8 @@ fn ui_links_only_open_http_targets() {
             value.contains("safeUrl("),
             "dynamic href bypasses safeUrl: {value}"
         );
-        hrefs += 1;
         rest = &rest[start + 6..];
     }
-    assert!(
-        hrefs > 0,
-        "expected at least one dynamic link to be scanned"
-    );
     assert!(html.contains("p.protocol === 'http:' || p.protocol === 'https:'"));
 }
 

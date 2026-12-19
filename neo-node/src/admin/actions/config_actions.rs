@@ -164,9 +164,7 @@ pub(in super::super) fn configure_role_action(
     }))
 }
 
-/// Writes `[telemetry.metrics]` and the non-secret `[telemetry.betterstack]`
-/// fields. The ingestion token is deliberately not writable here: it lives
-/// only in the environment variable named by `source_token_env`.
+/// Writes `[telemetry.metrics]` fields into the node profile.
 pub(in super::super) fn configure_telemetry_action(
     params: JsonValue,
     profile: &Path,
@@ -190,41 +188,19 @@ pub(in super::super) fn configure_telemetry_action(
             &mut applied,
         )?;
     }
-    if let Some(betterstack) = params.get("betterstack") {
-        let telemetry = ensure_table(root, "telemetry")?;
-        let betterstack_table = ensure_table(telemetry, "betterstack")?;
-        apply_fields(
-            betterstack_table,
-            betterstack,
-            &[
-                "enabled",
-                "source_token_env",
-                "endpoint",
-                "level",
-                "batch_size",
-                "flush_interval_ms",
-                "max_queue",
-                "dashboard_url",
-            ],
-            "telemetry.betterstack",
-            &mut applied,
-        )?;
-    }
     if applied.is_empty() {
         return Err(
-            "no supported telemetry fields were provided; expected 'metrics' and/or 'betterstack' objects"
-                .to_string(),
+            "no supported telemetry fields were provided; expected a 'metrics' object".to_string(),
         );
     }
 
     let updated = document.to_string();
     load_profile_text(&updated)?;
     let report = persist_document(profile, &original, &updated, Some(validator))?;
-    info!(target: "neo::admin", "admin console updated the telemetry sections");
+    info!(target: "neo::admin", "admin console updated the telemetry section");
     Ok(json!({
         "applied": applied,
         "backup": report.backup,
         "restart_required": true,
-        "note": "the Better Stack source token stays in the environment variable named by source_token_env; it is never written to the profile",
     }))
 }

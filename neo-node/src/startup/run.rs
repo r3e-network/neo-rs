@@ -104,11 +104,8 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
 
     // Launch zero-config local in-memory Anvil-style dev sandbox directly.
     if let Some(rpc_port) = cli.dev_rpc_port {
-        let _log = crate::logging::init_tracing(
-            &crate::config::LoggingSection::default(),
-            None,
-            cli.daemon,
-        )?;
+        let _log =
+            crate::logging::init_tracing(&crate::config::LoggingSection::default(), cli.daemon)?;
         return crate::fork_sandbox::run_dev_server(
             &cli.dev_bind,
             rpc_port,
@@ -135,11 +132,7 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
     apply_cli_overrides(&cli, &mut node_config);
     apply_rpc_secret_files(&cli, &mut node_config)?;
 
-    let logging_handles = crate::logging::init_tracing(
-        &node_config.logging,
-        node_config.telemetry.as_ref(),
-        cli.daemon,
-    )?;
+    let logging_handles = crate::logging::init_tracing(&node_config.logging, cli.daemon)?;
     let raw_args: Vec<std::ffi::OsString> = std::env::args_os().collect();
     let deprecated_secret_replacements = detect_plaintext_cli_secret_flags(&raw_args);
     if !deprecated_secret_replacements.is_empty() {
@@ -163,9 +156,6 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
         );
     }
     let _log_guard = logging_handles.guard;
-    // Better Stack forwarding health; handed to the admin console adapter
-    // when it starts.
-    let _betterstack_status = logging_handles.betterstack;
 
     // Legacy import memtable hook (no-op under MDBX + StaticFiles).
     if let Some(memtable_mb) = apply_import_memtable_default(&cli, &mut node_config) {
@@ -547,7 +537,6 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
             signing.wallet_provider.clone(),
             signing.signer_runtime.clone(),
             ai_agent_runtime.clone(),
-            _betterstack_status.clone(),
             crate::admin::AdminNodeFacts {
                 tee_runtime_active,
                 tee_hardware_attested,

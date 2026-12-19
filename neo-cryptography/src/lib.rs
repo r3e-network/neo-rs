@@ -11,7 +11,7 @@
 //! - **SHA-512**: Used in key derivation
 //! - **RIPEMD-160**: Script hash computation (Hash160 = RIPEMD160(SHA256(data)))
 //! - **Keccak-256**: Ethereum compatibility
-//! - **Blake2b/Blake2s**: Alternative hash functions
+//! - **Blake2b**: Alternative hash function
 //!
 //! ## Elliptic Curve Cryptography
 //! - **secp256r1 (P-256/NIST)**: Primary curve for Neo N3 signatures

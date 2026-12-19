@@ -127,8 +127,7 @@ pub struct AdminActions {
     /// `{ "role": "oracle" | "consensus" | "state_service" | "rpc" |
     /// "signer_service" | "ai_agent", ...fields }`.
     pub configure_role: Option<AdminAction>,
-    /// Write `[telemetry.metrics]` and the non-secret Better Stack fields:
-    /// `{ "metrics": {...}?, "betterstack": {...}? }`.
+    /// Write `[telemetry.metrics]`: `{ "metrics": {...} }`.
     pub configure_telemetry: Option<AdminAction>,
     /// Run one deterministic on-demand AI diagnosis: `{}`. Returns the
     /// report; no restart is required.

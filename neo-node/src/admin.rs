@@ -19,7 +19,6 @@ use zeroize::Zeroizing;
 
 use crate::ai_agent::AiAgentRuntime;
 use crate::backup::BackupController;
-use crate::betterstack::BetterStackStatus;
 use crate::cli::NodeCli;
 use crate::config::NodeConfig;
 use crate::signing_provider::NodeSignerRuntime;
@@ -141,7 +140,6 @@ pub(crate) fn start_admin_console_if_enabled(
     wallet_provider: Option<Arc<NodeWalletProvider>>,
     signer_runtime: Option<Arc<NodeSignerRuntime>>,
     ai_agent_runtime: Arc<AiAgentRuntime>,
-    betterstack_status: Option<Arc<BetterStackStatus>>,
     facts: AdminNodeFacts,
 ) {
     let Some(port) = cli.admin_port else {
@@ -231,7 +229,7 @@ pub(crate) fn start_admin_console_if_enabled(
             protocol_settings.network,
             facts,
         )),
-        monitoring: Some(reports::monitoring_source(&config_path, betterstack_status)),
+        monitoring: Some(reports::monitoring_source(&config_path)),
         ai_agent: Some(reports::ai_agent_source(
             &config_path,
             ai_agent_runtime.clone(),

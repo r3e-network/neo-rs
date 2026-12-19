@@ -38,28 +38,40 @@ pub(crate) async fn migrate(config: &MigrationConfig) -> Result<MigrationResult>
     })
 }
 
-/// Parse neo-go config.yml
+/// Parse neo-go protocol configuration from `config.toml` or `config.json`.
+///
+/// YAML (`config.yml`/`config.yaml`) is no longer parsed directly (`serde_yaml`
+/// was removed); convert it to TOML or JSON first.
 fn parse_config_yml(source_dir: &Path) -> Result<ProtocolSettings> {
-    let config_path = if source_dir.join("config.yml").exists() {
-        source_dir.join("config.yml")
-    } else if source_dir.join("config.yaml").exists() {
-        source_dir.join("config.yaml")
-    } else {
+    if source_dir.join("config.toml").exists() {
+        let content = std::fs::read_to_string(source_dir.join("config.toml"))?;
+        let toml_value: toml::Value =
+            toml::from_str(&content).context("Failed to parse config.toml")?;
+        let value =
+            serde_json::to_value(toml_value).context("Failed to normalize config.toml")?;
+        return parse_protocol_value(value);
+    }
+    if source_dir.join("config.json").exists() {
+        let content = std::fs::read_to_string(source_dir.join("config.json"))?;
+        let value: serde_json::Value =
+            serde_json::from_str(&content).context("Failed to parse config.json")?;
+        return parse_protocol_value(value);
+    }
+    if source_dir.join("config.yml").exists() || source_dir.join("config.yaml").exists() {
         bail!(
-            "No config.yml or config.yaml found in {}",
+            "YAML config migration is no longer supported (serde_yaml removed); \
+             convert config.yml/config.yaml in {} to config.toml or config.json first",
             source_dir.display()
-        )
-    };
-
-    let content = std::fs::read_to_string(&config_path)?;
-    parse_yaml_config(&content)
+        );
+    }
+    bail!(
+        "No config.toml or config.json found in {}",
+        source_dir.display()
+    )
 }
 
-/// Parse YAML configuration into ProtocolSettings
-fn parse_yaml_config(yaml: &str) -> Result<ProtocolSettings> {
-    let yaml_value: serde_yaml::Value =
-        serde_yaml::from_str(yaml).context("Failed to parse config.yml")?;
-    let mut value = serde_json::to_value(yaml_value).context("Failed to normalize config.yml")?;
+/// Normalize neo-go `ProtocolConfiguration` JSON/TOML value into `ProtocolSettings`.
+fn parse_protocol_value(mut value: serde_json::Value) -> Result<ProtocolSettings> {
     let protocol = value
         .get_mut("ProtocolConfiguration")
         .and_then(serde_json::Value::as_object_mut)
@@ -170,21 +182,22 @@ mod tests {
     }
 
     #[test]
-    fn yaml_migration_preserves_consensus_critical_settings() {
-        let yaml = r#"
-ProtocolConfiguration:
-  Magic: 12345
-  AddressVersion: 53
-  StandbyCommittee:
-    - 03b209fd4f53a7170ea4444e0cb0a6bb6a53c2bd016926989cf85f9b0fba17a70c
-  ValidatorsCount: 1
-  SeedList: ["seed1.example.org:10333"]
-  TimePerBlock: 500ms
-  Hardforks:
-    HF_Aspidochelone: 0
-    HF_Basilisk: 12
+    fn toml_migration_preserves_consensus_critical_settings() {
+        let toml_text = r#"
+[ProtocolConfiguration]
+Magic = 12345
+AddressVersion = 53
+StandbyCommittee = ["03b209fd4f53a7170ea4444e0cb0a6bb6a53c2bd016926989cf85f9b0fba17a70c"]
+ValidatorsCount = 1
+SeedList = ["seed1.example.org:10333"]
+TimePerBlock = "500ms"
+
+[ProtocolConfiguration.Hardforks]
+HF_Aspidochelone = 0
+HF_Basilisk = 12
 "#;
-        let settings = parse_yaml_config(yaml).unwrap();
+        let toml_value: toml::Value = toml::from_str(toml_text).unwrap();
+        let settings = parse_protocol_value(serde_json::to_value(toml_value).unwrap()).unwrap();
         assert_eq!(settings.network, 12345);
         assert_eq!(settings.validators_count, 1);
         assert_eq!(settings.milliseconds_per_block, 500);
@@ -197,6 +210,11 @@ ProtocolConfiguration:
             15_000
         );
         assert!(parse_duration_milliseconds(&serde_json::json!("unknown")).is_err());
+
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("config.yml"), "ProtocolConfiguration: {}").unwrap();
+        let err = parse_config_yml(temp.path()).unwrap_err();
+        assert!(err.to_string().contains("serde_yaml removed"));
     }
 
     #[tokio::test]

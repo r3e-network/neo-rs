@@ -14,7 +14,6 @@ use super::AdminNodeFacts;
 use super::profile::load_profile;
 use crate::ai_agent::AiAgentRuntime;
 use crate::backup::network_name;
-use crate::betterstack::{BetterStackStatus, BetterStackStatusReport};
 use crate::config::{NodeConfig, SignerProviderKind};
 use crate::signing_provider::NodeSignerRuntime;
 use crate::wallet_provider::NodeWalletProvider;
@@ -397,13 +396,8 @@ pub(super) fn roles_report(config: &NodeConfig, network: &str, facts: AdminNodeF
     })
 }
 
-/// Monitoring report source: telemetry metrics configuration plus the
-/// Better Stack forwarding configuration and live health counters. Only the
-/// name of the environment variable holding the token is ever exposed.
-pub(super) fn monitoring_source(
-    profile: &Path,
-    betterstack_status: Option<Arc<BetterStackStatus>>,
-) -> JsonSource {
+/// Monitoring report source: telemetry metrics configuration.
+pub(super) fn monitoring_source(profile: &Path) -> JsonSource {
     let profile = profile.to_path_buf();
     Arc::new(move || {
         let telemetry = load_profile(&profile)
@@ -411,37 +405,11 @@ pub(super) fn monitoring_source(
             .and_then(|config| config.telemetry)
             .unwrap_or_default();
         let metrics = telemetry.metrics.clone().unwrap_or_default();
-        let betterstack = telemetry.betterstack.clone().unwrap_or_default();
-        let status = betterstack_status
-            .as_ref()
-            .map(|status| status.report())
-            .unwrap_or(BetterStackStatusReport {
-                enabled: false,
-                sent_lines: 0,
-                dropped_lines: 0,
-                send_errors: 0,
-                batches: 0,
-                last_success_unix_ms: 0,
-                last_error: None,
-            });
         json!({
             "metrics": {
                 "enabled": metrics.enabled,
                 "port": metrics.port,
                 "bind_address": metrics.bind_address,
-            },
-            "betterstack": {
-                "config": {
-                    "enabled": betterstack.enabled,
-                    "source_token_env": betterstack.source_token_env,
-                    "endpoint": betterstack.endpoint,
-                    "level": betterstack.level,
-                    "batch_size": betterstack.batch_size,
-                    "flush_interval_ms": betterstack.flush_interval_ms,
-                    "max_queue": betterstack.max_queue,
-                    "dashboard_url": betterstack.dashboard_url,
-                },
-                "status": serde_json::to_value(status).unwrap_or_default(),
             },
         })
     })

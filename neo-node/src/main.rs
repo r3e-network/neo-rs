@@ -14,8 +14,6 @@ mod ai_agent_host;
 // Web-based admin console (dashboard, config editing, key/signer posture).
 #[cfg(feature = "admin")]
 mod admin;
-// Better Stack log forwarding (feeds a second tracing fmt layer).
-mod betterstack;
 // Consistent storage backups (MDBX + StaticFiles checkpoints of every open store).
 mod backup;
 mod cli;

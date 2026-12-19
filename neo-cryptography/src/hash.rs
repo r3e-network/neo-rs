@@ -1,6 +1,6 @@
 //! Hash function implementations for Neo blockchain.
 //!
-//! Provides SHA-256, SHA-512, SHA3-256/512, RIPEMD-160, Keccak-256, Blake2b/s hash functions.
+//! Provides SHA-256, SHA-512, SHA3-256/512, RIPEMD-160, Keccak-256, and Blake2b hash functions.
 //!
 //! # Security
 //! - Hash comparisons should use `ct_eq()` or `subtle::ConstantTimeEq` to prevent timing attacks
@@ -8,8 +8,6 @@
 
 #[cfg(feature = "extra-hashes")]
 use crate::error::{CryptoError, CryptoResult};
-#[cfg(feature = "extra-hashes")]
-use blake2::Blake2s256;
 use ripemd::{Digest, Ripemd160};
 #[cfg(target_arch = "wasm32")]
 use sha2::{Sha256, Sha512};
@@ -30,8 +28,6 @@ pub enum HashAlgorithm {
     Ripemd160,
     /// Blake2b (64 bytes output)
     Blake2b,
-    /// Blake2s (32 bytes output)
-    Blake2s,
 }
 
 /// Cryptographic hash functions for Neo blockchain.
@@ -289,21 +285,6 @@ impl Crypto {
         Ok(out)
     }
 
-    /// Computes BLAKE2s hash of the input data.
-    ///
-    /// # Arguments
-    /// * `data` - Input bytes to hash
-    ///
-    /// # Returns
-    /// 32-byte BLAKE2s hash
-    #[cfg(feature = "extra-hashes")]
-    #[must_use]
-    pub fn blake2s(data: &[u8]) -> [u8; 32] {
-        let mut hasher = Blake2s256::new();
-        Digest::update(&mut hasher, data);
-        hasher.finalize().into()
-    }
-
     /// Computes Hash160 (RIPEMD-160 of SHA-256).
     ///
     /// This is commonly used for Neo script hashes and addresses.
@@ -380,10 +361,6 @@ impl Crypto {
             HashAlgorithm::Blake2b => Self::blake2b(data).to_vec(),
             #[cfg(not(feature = "extra-hashes"))]
             HashAlgorithm::Blake2b => panic!("HashAlgorithm::Blake2b requires extra-hashes feature"),
-            #[cfg(feature = "extra-hashes")]
-            HashAlgorithm::Blake2s => Self::blake2s(data).to_vec(),
-            #[cfg(not(feature = "extra-hashes"))]
-            HashAlgorithm::Blake2s => panic!("HashAlgorithm::Blake2s requires extra-hashes feature"),
         }
     }
 
@@ -447,14 +424,6 @@ pub fn ct_hash_eq<const N: usize>(a: &[u8; N], b: &[u8; N]) -> bool {
 /// `true` if the slices have the same length and content, `false` otherwise.
 #[must_use]
 pub fn ct_hash_slice_eq(a: &[u8], b: &[u8]) -> bool {
-    #[cfg(feature = "extra-hashes")]
-    fn digest_len_prefixed(slice: &[u8]) -> [u8; 32] {
-        let mut hasher = Blake2s256::new();
-        hasher.update((slice.len() as u64).to_le_bytes());
-        hasher.update(slice);
-        hasher.finalize().into()
-    }
-    #[cfg(not(feature = "extra-hashes"))]
     fn digest_len_prefixed(slice: &[u8]) -> [u8; 32] {
         let mut hasher = Sha256Hasher::new();
         hasher.update((slice.len() as u64).to_le_bytes());
@@ -608,13 +577,6 @@ mod tests {
 
     #[cfg(feature = "extra-hashes")]
     #[test]
-    fn test_blake2s() {
-        let hash = Crypto::blake2s(b"hello");
-        assert_eq!(hash.len(), 32);
-    }
-
-    #[cfg(feature = "extra-hashes")]
-    #[test]
     fn test_blake2b_512() {
         let hash = Crypto::blake2b_512(b"hello world", None).unwrap();
         let expected = hex::decode("021ced8799296ceca557832ab941a50b4a11f83478cf141f51f933f653ab9fbcc05a037cddbed06e309bf334942c4e58cdf1a46e237911ccd7fcf9787cbc7fd0")
@@ -662,7 +624,6 @@ mod tests {
         {
             assert_eq!(Crypto::hash(HashAlgorithm::Keccak256, data).len(), 32);
             assert_eq!(Crypto::hash(HashAlgorithm::Blake2b, data).len(), 64);
-            assert_eq!(Crypto::hash(HashAlgorithm::Blake2s, data).len(), 32);
         }
     }
 

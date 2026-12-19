@@ -1586,41 +1586,13 @@ function renderMonitoring() {
   if (!M) { $('#view').innerHTML = '<div class="empty">' + ICONS.stack + '<p>loading telemetry…</p></div>'; return; }
   if (M.error) { $('#view').innerHTML = '<div class="empty">' + ICONS.stack + '<p>' + esc(M.error) + '</p></div>'; return; }
   const metrics = M.metrics || {};
-  const bs = M.betterstack || {};
-  const cfg = bs.config || {};
-  const st = bs.status || {};
-  const lastOk = st.last_success_unix_ms ? ago(Math.floor(st.last_success_unix_ms / 1000)) : 'never';
   $('#view').innerHTML = `
     <div class="grid stats">
-      ${tile('Log forwarding', st.enabled ? '<span class="badge ok">enabled</span>' : '<span class="badge dim">off</span>', '')}
-      ${tile('Sent lines', fmtInt(st.sent_lines), '')}
-      ${tile('Dropped lines', fmtInt(st.dropped_lines), st.dropped_lines ? 'warn' : '')}
-      ${tile('Send errors', fmtInt(st.send_errors), st.send_errors ? 'err' : '')}
-      ${tile('Batches', fmtInt(st.batches), '')}
-      ${tile('Last success', esc(lastOk), '')}
+      ${tile('Prometheus metrics', metrics.enabled ? '<span class="badge ok">enabled</span>' : '<span class="badge dim">off</span>', '')}
+      ${tile('Metrics port', metrics.port == null ? '—' : esc(metrics.port), '')}
+      ${tile('Bind address', esc(metrics.bind_address || '—'), '')}
     </div>
     <div class="grid two">
-      <div class="card"><h2>${ICONS.stack} Better Stack forwarding</h2>
-        ${cfg.dashboard_url ? `<p style="font-size:12.5px;margin:2px 0 8px">${safeUrl(cfg.dashboard_url) ? `<a class="link" href="${esc(safeUrl(cfg.dashboard_url))}" target="_blank" rel="noopener noreferrer">${esc(cfg.dashboard_url)}</a>` : `<span class="link" title="not an http(s) URL — shown as text">${esc(cfg.dashboard_url)}</span>`}</p>` : ''}
-        <dl class="kv">
-          <dt>Last error</dt><dd class="mono">${st.last_error ? esc(st.last_error) : '<span class="dim">none</span>'}</dd>
-          <dt>Token env var</dt><dd class="mono">${esc(cfg.source_token_env || 'NEO_BETTERSTACK_TOKEN')}</dd>
-        </dl>
-        <p class="dim" style="font-size:11.5px;margin:8px 0 12px">The source token itself never appears here — it is read once at startup from the environment variable above. Fail-closed: with forwarding enabled and the variable missing or blank, the node refuses to boot.</p>
-        <div class="form-grid">
-          <label>Enabled</label>${boolSel('bs-enabled', cfg.enabled === true)}
-          <label>Token env var</label><input type="text" id="bs-token-env" class="mono" value="${esc(cfg.source_token_env || '')}">
-          <label>Endpoint</label><input type="text" id="bs-endpoint" class="mono" value="${esc(cfg.endpoint || '')}">
-          <label>Level</label><input type="text" id="bs-level" class="mono" value="${esc(cfg.level || '')}">
-          <label>Dashboard URL</label><input type="text" id="bs-dashboard" class="mono" value="${esc(cfg.dashboard_url || '')}">
-          <label>Batch size</label><input type="number" step="1" id="bs-batch" value="${cfg.batch_size == null ? '' : esc(cfg.batch_size)}">
-          <label>Flush (ms)</label><input type="number" step="1" id="bs-flush" value="${cfg.flush_interval_ms == null ? '' : esc(cfg.flush_interval_ms)}">
-          <label>Max queue</label><input type="number" step="1" id="bs-queue" value="${cfg.max_queue == null ? '' : esc(cfg.max_queue)}">
-        </div>
-        <div style="display:flex;justify-content:flex-end;margin-top:12px">
-          <button class="btn primary" id="bs-save">save forwarding config</button>
-        </div>
-      </div>
       <div class="card"><h2>${ICONS.metrics} Prometheus metrics</h2>
         <p class="dim" style="font-size:12px;margin:2px 0 10px">Writes <span class="mono">[telemetry.metrics]</span> — the exposition lives on the Metrics tab and its own port.</p>
         <div class="form-grid">
@@ -1633,40 +1605,21 @@ function renderMonitoring() {
         </div>
       </div>
     </div>`;
-  const bsBtn = $('#bs-save'); if (bsBtn) bsBtn.onclick = () => saveTelemetry('betterstack');
-  const tmBtn = $('#tm-save'); if (tmBtn) tmBtn.onclick = () => saveTelemetry('metrics');
+  const tmBtn = $('#tm-save'); if (tmBtn) tmBtn.onclick = () => saveTelemetry();
 }
 
-async function saveTelemetry(kind) {
+async function saveTelemetry() {
   const params = {};
-  if (kind === 'metrics') {
-    const metrics = { enabled: selVal('tm-enabled') === 'true' };
-    const port = document.getElementById('tm-port').value.trim();
-    if (port) {
-      const n = Number(port);
-      if (!Number.isInteger(n) || n < 1 || n > 65535) { toast('metrics port must be 1–65535', 'err'); return; }
-      metrics.port = n;
-    }
-    const bind = document.getElementById('tm-bind').value.trim();
-    if (bind) metrics.bind_address = bind;
-    params.metrics = metrics;
-  } else {
-    const bs = { enabled: selVal('bs-enabled') === 'true' };
-    [['bs-token-env', 'source_token_env'], ['bs-endpoint', 'endpoint'], ['bs-level', 'level'], ['bs-dashboard', 'dashboard_url']].forEach(([el, key]) => {
-      const v = document.getElementById(el).value.trim();
-      if (v) bs[key] = v;
-    });
-    const problems = [];
-    [['bs-batch', 'batch_size'], ['bs-flush', 'flush_interval_ms'], ['bs-queue', 'max_queue']].forEach(([el, key]) => {
-      const v = document.getElementById(el).value.trim();
-      if (!v) return;
-      const n = Number(v);
-      if (!Number.isInteger(n) || n <= 0) { problems.push(key + ' must be a positive integer'); return; }
-      bs[key] = n;
-    });
-    if (problems.length) { toast(problems[0], 'err'); return; }
-    params.betterstack = bs;
+  const metrics = { enabled: selVal('tm-enabled') === 'true' };
+  const port = document.getElementById('tm-port').value.trim();
+  if (port) {
+    const n = Number(port);
+    if (!Number.isInteger(n) || n < 1 || n > 65535) { toast('metrics port must be 1–65535', 'err'); return; }
+    metrics.port = n;
   }
+  const bind = document.getElementById('tm-bind').value.trim();
+  if (bind) metrics.bind_address = bind;
+  params.metrics = metrics;
   try {
     const report = await apiPost('/api/telemetry/configure', params);
     toast('saved: ' + (report.applied || []).join(', ') + ' — restart required', 'ok');

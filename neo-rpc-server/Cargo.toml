@@ -65,8 +65,6 @@ tower-service = { workspace = true }
 tokio-rustls = { workspace = true }
 rustls = { workspace = true }
 rustls-native-certs = "0.8"
-p12 = { version = "0.6" }
-sha1 = { version = "0.10" }
 
 # Rate limiting
 dashmap = { workspace = true }
@@ -103,7 +101,7 @@ tracing-subscriber = { workspace = true }
 # `tower::ServiceExt::oneshot` drives routes in-process; `tower::service_fn`
 # stands in for the routes where the gate is tested on its own.
 tower = { version = "0.5", features = ["util"] }
-# Test identity for the PKCS#12 TLS configuration.
+# Test identity for the PEM TLS configuration.
 rcgen = "0.12"
 mockito = "1.0"
 

@@ -21,7 +21,6 @@ neo-primitives = { workspace = true }
 sha2 = { workspace = true }
 sha3 = { workspace = true, optional = true }
 ripemd = { workspace = true }
-blake2 = { workspace = true, optional = true }
 blake2b_simd = { workspace = true, optional = true }
 blst = { workspace = true, optional = true }
 murmur3 = { workspace = true, optional = true }
@@ -92,7 +91,7 @@ default = ["bls", "parallel", "extra-curves", "extra-hashes"]
 bls = ["dep:blst"]
 parallel = ["dep:rayon"]
 extra-curves = ["dep:k256", "dep:ed25519-dalek", "dep:curve25519-dalek", "dep:rand"]
-extra-hashes = ["dep:blake2", "dep:blake2b_simd", "dep:sha3", "dep:murmur3", "dep:bitvec"]
+extra-hashes = ["dep:blake2b_simd", "dep:sha3", "dep:murmur3", "dep:bitvec"]
 
 [lints]
 workspace = true

@@ -73,15 +73,6 @@ proptest! {
         prop_assert_eq!(hash1, hash2);
     }
 
-    /// Test that Blake2s produces consistent hashes
-    #[cfg(feature = "extra-hashes")]
-    #[test]
-    fn test_blake2s_consistency(data in any::<Vec<u8>>()) {
-        let hash1 = Crypto::blake2s(&data);
-        let hash2 = Crypto::blake2s(&data);
-        prop_assert_eq!(hash1, hash2);
-    }
-
     // =========================================================================
     // Encoding Roundtrip Tests
     // =========================================================================

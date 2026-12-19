@@ -505,8 +505,6 @@ pub(crate) struct ConsensusSection {
 pub(crate) struct TelemetrySection {
     /// Metrics configuration
     pub metrics: Option<TelemetryMetricsSection>,
-    /// Better Stack log forwarding configuration
-    pub betterstack: Option<BetterStackSection>,
 }
 
 /// Telemetry metrics configuration
@@ -519,49 +517,6 @@ pub(crate) struct TelemetryMetricsSection {
     pub port: Option<u16>,
     /// Metrics bind address
     pub bind_address: Option<String>,
-}
-
-/// Better Stack log forwarding configuration (`[telemetry.betterstack]`).
-///
-/// The ingestion source token is deliberately absent from this section: it
-/// is read once at startup from the environment variable named by
-/// `source_token_env`, so no secret ever lands in the profile file.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub(crate) struct BetterStackSection {
-    /// Enables log forwarding to Better Stack. Off by default.
-    pub enabled: bool,
-    /// Environment variable holding the ingestion source token.
-    pub source_token_env: String,
-    /// Better Stack ingestion endpoint. Override only for mirrors or tests.
-    pub endpoint: String,
-    /// Minimum severity forwarded. The effective level is the intersection
-    /// with the global `logging.level` filter.
-    pub level: String,
-    /// Lines buffered before a flush is forced.
-    pub batch_size: usize,
-    /// Maximum delay before a partial batch is flushed.
-    pub flush_interval_ms: u64,
-    /// Bound of the in-memory line queue; overflow drops lines (counted).
-    pub max_queue: usize,
-    /// Better Stack dashboard URL surfaced in the admin console as a deep
-    /// link when set.
-    pub dashboard_url: Option<String>,
-}
-
-impl Default for BetterStackSection {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            source_token_env: "NEO_BETTERSTACK_TOKEN".to_string(),
-            endpoint: "https://in.logbetterstack.com/".to_string(),
-            level: "info".to_string(),
-            batch_size: 256,
-            flush_interval_ms: 2_000,
-            max_queue: 10_000,
-            dashboard_url: None,
-        }
-    }
 }
 
 /// Mempool configuration section

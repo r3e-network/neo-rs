@@ -4,8 +4,7 @@
 //! `[logging] max_file_size` it is moved aside, and at most `max_files` files
 //! are kept.
 
-use crate::betterstack::BetterStackStatus;
-use crate::config::{BetterStackSection, LoggingSection, TelemetrySection};
+use crate::config::LoggingSection;
 use anyhow::{Context, Result};
 use chrono::Local;
 #[cfg(feature = "admin")]
@@ -14,7 +13,6 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, Write},
     path::{Path, PathBuf},
-    sync::Arc,
     time::{Duration, Instant},
 };
 use tracing_appender::{non_blocking, non_blocking::WorkerGuard};
@@ -23,52 +21,15 @@ use tracing_subscriber::{EnvFilter, fmt};
 /// Handles for logging resources that need to be kept alive.
 pub(crate) struct LoggingHandles {
     pub guard: Option<WorkerGuard>,
-    /// Better Stack forwarding health counters, surfaced through the admin
-    /// console. `None` only when logging is inactive and forwarding disabled.
-    pub betterstack: Option<Arc<BetterStackStatus>>,
 }
 
 /// Initializes the tracing/logging subsystem.
-///
-/// The main formatter (console and/or file) is installed as one layer; when
-/// `[telemetry.betterstack]` is enabled a second JSON layer feeds the
-/// forwarding writer. Both layers share the global `logging.level` filter,
-/// intersected with the betterstack section's own `level` filter.
-pub(crate) fn init_tracing(
-    logging: &LoggingSection,
-    telemetry: Option<&TelemetrySection>,
-    daemon_mode: bool,
-) -> Result<LoggingHandles> {
+pub(crate) fn init_tracing(logging: &LoggingSection, daemon_mode: bool) -> Result<LoggingHandles> {
     use tracing_subscriber::fmt::writer::{BoxMakeWriter, MakeWriterExt};
     use tracing_subscriber::prelude::*;
 
-    let betterstack_section = telemetry
-        .and_then(|telemetry| telemetry.betterstack.clone())
-        .unwrap_or_default();
-    // Fail closed (missing token) before any subscriber is installed.
-    let (betterstack_writer, betterstack_status) =
-        crate::betterstack::start_forwarder(&betterstack_section)?;
-    let betterstack_status = Some(betterstack_status);
-
     if !logging.active {
-        if betterstack_section.enabled {
-            // Logging off but forwarding on: install only the forwarding layer
-            // so forwarded events still flow.
-            let filter = betterstack_filter(&betterstack_section);
-            let _ = tracing_subscriber::registry()
-                .with(
-                    fmt::layer()
-                        .json()
-                        .with_ansi(false)
-                        .with_writer(betterstack_writer)
-                        .with_filter(filter),
-                )
-                .try_init();
-        }
-        return Ok(LoggingHandles {
-            guard: None,
-            betterstack: betterstack_status,
-        });
+        return Ok(LoggingHandles { guard: None });
     }
     let level = logging.level.as_deref().unwrap_or("info");
     let filter_spec = format!("{level},neo={level}");
@@ -112,26 +73,9 @@ pub(crate) fn init_tracing(
     let layer = main_layer(&normalized, writer, ansi);
     let subscriber = tracing_subscriber::registry().with(layer);
 
-    if betterstack_section.enabled {
-        let filter = betterstack_filter(&betterstack_section);
-        let _ = subscriber
-            .with(
-                fmt::layer()
-                    .json()
-                    .with_ansi(false)
-                    .with_writer(betterstack_writer)
-                    .with_filter(filter),
-            )
-            .with(env_filter)
-            .try_init();
-    } else {
-        let _ = subscriber.with(env_filter).try_init();
-    }
+    let _ = subscriber.with(env_filter).try_init();
 
-    Ok(LoggingHandles {
-        guard,
-        betterstack: betterstack_status,
-    })
+    Ok(LoggingHandles { guard })
 }
 
 /// Which log sinks `init_tracing` opens: `(file, console)`.
@@ -161,13 +105,6 @@ fn main_layer(
         "pretty" => base.pretty().boxed(),
         _ => base.boxed(),
     }
-}
-
-/// Per-layer filter for the Better Stack forwarding layer.
-fn betterstack_filter(section: &BetterStackSection) -> EnvFilter {
-    let level = section.level.trim();
-    let level = if level.is_empty() { "info" } else { level };
-    EnvFilter::new(format!("{level},neo={level}"))
 }
 
 // How the file sink is kept within bounds.

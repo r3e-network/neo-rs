@@ -177,20 +177,13 @@ fn configure_role_action_ai_agent_model_provider_requires_core_fields() {
 }
 
 #[test]
-fn configure_telemetry_action_writes_metrics_and_betterstack() {
+fn configure_telemetry_action_writes_metrics() {
     let dir = tempfile::tempdir().expect("tempdir");
     let profile = write_profile(dir.path(), "[rpc]\nenabled = false\n");
 
     let result = configure_telemetry_action(
         json!({
             "metrics": { "enabled": true, "port": 4080, "bind_address": "127.0.0.1" },
-            "betterstack": {
-                "enabled": true,
-                "source_token_env": "NEO_BS_TOKEN",
-                "level": "debug",
-                "batch_size": 128,
-                "dashboard_url": "https://logs.betterstack.com",
-            },
         }),
         &profile,
         &test_validator(),
@@ -204,13 +197,6 @@ fn configure_telemetry_action_writes_metrics_and_betterstack() {
     let metrics = telemetry.metrics.expect("metrics section");
     assert!(metrics.enabled);
     assert_eq!(metrics.port, Some(4080));
-    let betterstack = telemetry.betterstack.expect("betterstack section");
-    assert!(betterstack.enabled);
-    assert_eq!(betterstack.source_token_env, "NEO_BS_TOKEN");
-    assert_eq!(betterstack.level, "debug");
-    assert_eq!(betterstack.batch_size, 128);
-    // Non-secret default fields the action did not touch stay default.
-    assert_eq!(betterstack.flush_interval_ms, 2_000);
 }
 
 #[test]

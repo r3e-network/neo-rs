@@ -17,11 +17,7 @@ pub(super) async fn run_migration(cli: &NodeCli) -> Result<()> {
             .unwrap_or_default(),
     };
     apply_cli_overrides(cli, &mut node_config);
-    let _logging_handles = crate::logging::init_tracing(
-        &node_config.logging,
-        node_config.telemetry.as_ref(),
-        cli.daemon,
-    )?;
+    let _logging_handles = crate::logging::init_tracing(&node_config.logging, cli.daemon)?;
 
     let migrate_from = cli.migrate_from.as_ref().unwrap();
 

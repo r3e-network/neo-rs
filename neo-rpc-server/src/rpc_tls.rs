@@ -1,10 +1,9 @@
 use super::rpc_server_settings::RpcServerConfig;
-use neo_cryptography::Hex;
-use p12::PFX;
+use neo_cryptography::{Crypto, Hex};
+use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::WebPkiClientVerifier;
 use rustls::{RootCertStore, ServerConfig};
-use sha1::{Digest, Sha1};
 use std::collections::HashSet;
 use std::sync::Arc;
 use tracing::warn;
@@ -28,36 +27,25 @@ async fn build_tls_config(settings: &RpcServerConfig) -> Result<Option<Arc<Serve
         return Ok(None);
     }
 
-    let cert_bytes = tokio::fs::read(cert_path)
+    if !settings.ssl_cert_password.is_empty() {
+        return Err(
+            "RPC TLS uses PEM certificates only (PKCS#12 removed); SslCertPassword is not supported"
+                .to_string(),
+        );
+    }
+
+    let pem_bytes = tokio::fs::read(cert_path)
         .await
         .map_err(|err| format!("failed to read TLS certificate {cert_path}: {err}"))?;
-    let pfx =
-        PFX::parse(&cert_bytes).map_err(|err| format!("invalid PKCS#12 {cert_path}: {err:?}"))?;
-    if !pfx.verify_mac(settings.ssl_cert_password.as_str()) {
-        return Err(format!("invalid TLS certificate password for {cert_path}"));
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&pem_bytes)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|err| format!("invalid PEM TLS certificate chain in {cert_path}: {err}"))?;
+    if certs.is_empty() {
+        return Err(format!("no PEM TLS certificates found in {cert_path}"));
     }
 
-    let certs_der = pfx
-        .cert_x509_bags(settings.ssl_cert_password.as_str())
-        .map_err(|err| format!("failed to read TLS certificate chain from {cert_path}: {err:?}"))?;
-    if certs_der.is_empty() {
-        return Err(format!("no TLS certificates found in {cert_path}"));
-    }
-    let certs = certs_der
-        .into_iter()
-        .map(CertificateDer::from)
-        .collect::<Vec<_>>();
-
-    let mut keys = pfx
-        .key_bags(settings.ssl_cert_password.as_str())
-        .map_err(|err| format!("failed to read TLS private key from {cert_path}: {err:?}"))?;
-    let key_der = keys
-        .pop()
-        .ok_or_else(|| format!("no TLS private key found in {cert_path}"))?;
-    // The bag holds PKCS#8 DER; a PKCS#1 or SEC1 key is still accepted the way
-    // rustls resolved it before.
-    let key = PrivateKeyDer::try_from(key_der)
-        .map_err(|err| format!("unsupported TLS private key in {cert_path}: {err}"))?;
+    let key = PrivateKeyDer::from_pem_slice(&pem_bytes)
+        .map_err(|err| format!("no supported PEM TLS private key found in {cert_path}: {err}"))?;
 
     let builder = ServerConfig::builder();
     let builder = if settings.trusted_authorities.is_empty() {
@@ -90,8 +78,7 @@ fn load_trusted_authorities(thumbprints: &[String]) -> Result<RootCertStore, Str
     let mut roots = RootCertStore::empty();
     let mut matched = 0usize;
     for cert in native.certs {
-        let cert_der = cert.as_ref();
-        let thumbprint = thumbprint_hex(cert_der);
+        let thumbprint = thumbprint_hex(cert.as_ref());
         if allowed.contains(&thumbprint) {
             roots
                 .add(cert)
@@ -111,10 +98,7 @@ fn load_trusted_authorities(thumbprints: &[String]) -> Result<RootCertStore, Str
 }
 
 fn thumbprint_hex(cert_der: &[u8]) -> String {
-    let mut hasher = Sha1::new();
-    hasher.update(cert_der);
-    let digest = hasher.finalize();
-    Hex::encode_upper(digest)
+    Hex::encode_upper(Crypto::sha256(cert_der))
 }
 
 fn normalize_thumbprint(value: &str) -> String {
@@ -130,23 +114,20 @@ mod tests {
     use super::*;
     use rcgen::{Certificate, CertificateParams, KeyPair};
 
-    const PASSWORD: &str = "rpc-tls-test";
-
-    /// Writes a PKCS#12 bundle holding one self-signed certificate and its
-    /// PKCS#8 key, the shape the C# RPC server ships as `SslCert`.
-    fn write_identity(directory: &std::path::Path) -> String {
+    /// Writes a combined PEM file holding one self-signed certificate and its
+    /// PKCS#8 private key.
+    fn write_identity(directory: &std::path::Path) -> (String, CertificateDer<'static>) {
         let key = KeyPair::generate(&rcgen::PKCS_ECDSA_P256_SHA256).expect("test key");
-        let key_der = key.serialize_der();
+        let key_pem = key.serialize_pem();
         let mut params = CertificateParams::new(vec!["localhost".to_string()]);
         params.key_pair = Some(key);
         let cert = Certificate::from_params(params).expect("test certificate");
-        let cert_der = cert.serialize_der().expect("test certificate DER");
-        let bundle = PFX::new(&cert_der, &key_der, None, PASSWORD, "neo-rpc-test")
-            .expect("PKCS#12 bundle")
-            .to_der();
-        let path = directory.join("rpc.pfx");
-        std::fs::write(&path, bundle).expect("write PKCS#12 bundle");
-        path.to_str().expect("ASCII path").to_string()
+        let cert_pem = cert.serialize_pem().expect("test certificate PEM");
+        let cert_der =
+            CertificateDer::from_pem_slice(cert_pem.as_bytes()).expect("test certificate DER");
+        let path = directory.join("rpc.pem");
+        std::fs::write(&path, format!("{cert_pem}{key_pem}")).expect("write PEM bundle");
+        (path.to_str().expect("ASCII path").to_string(), cert_der)
     }
 
     fn settings(
@@ -163,25 +144,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_pkcs12_identity_completes_a_tls_handshake() {
+    async fn a_pem_identity_completes_a_tls_handshake() {
         let directory = tempfile::tempdir().expect("temporary directory");
-        let identity = write_identity(directory.path());
-        let config = build_tls_config(&settings(identity.clone(), PASSWORD, Vec::new()))
+        let (identity, expected) = write_identity(directory.path());
+        let config = build_tls_config(&settings(identity, "", Vec::new()))
             .await
-            .expect("the bundle password unlocks the identity")
+            .expect("the PEM identity loads")
             .expect("TLS is enabled when SslCert is set");
 
-        // The chain presented on the wire is the one inside the bundle, so a
-        // client that trusts exactly that certificate completes a handshake.
-        let expected = PFX::parse(&std::fs::read(&identity).expect("read bundle"))
-            .expect("bundle")
-            .cert_x509_bags(PASSWORD)
-            .expect("certificate bags")[0]
-            .clone();
         let mut roots = RootCertStore::empty();
-        roots
-            .add(CertificateDer::from(expected.clone()))
-            .expect("test root");
+        roots.add(expected.clone()).expect("test root");
         let client = rustls::ClientConfig::builder()
             .with_root_certificates(roots)
             .with_no_client_auth();
@@ -199,35 +171,35 @@ mod tests {
             acceptor.accept(server_tcp),
             connector.connect(name, client_tcp),
         );
-        let tls_stream = handshake.expect("the bundled identity must complete a handshake");
+        let tls_stream = handshake.expect("the PEM identity must complete a handshake");
         let presented = tls_stream
             .get_ref()
             .1
             .peer_certificates()
             .expect("server certificate");
         assert_eq!(presented.len(), 1);
-        assert_eq!(presented[0].as_ref(), expected.as_slice());
+        assert_eq!(presented[0].as_ref(), expected.as_ref());
     }
 
     #[tokio::test]
-    async fn a_wrong_bundle_password_is_refused() {
+    async fn a_non_empty_password_is_refused_for_pem_tls() {
         let directory = tempfile::tempdir().expect("temporary directory");
-        let identity = write_identity(directory.path());
-        let error = build_tls_config(&settings(identity, "not-the-password", Vec::new()))
+        let (identity, _) = write_identity(directory.path());
+        let error = build_tls_config(&settings(identity, "not-supported", Vec::new()))
             .await
-            .expect_err("a wrong password must not yield a TLS identity");
-        assert!(error.contains("password"), "unexpected error: {error}");
+            .expect_err("PEM-only TLS must refuse SslCertPassword");
+        assert!(error.contains("PEM"), "unexpected error: {error}");
     }
 
     #[tokio::test]
     async fn trusted_authorities_matching_no_platform_certificate_are_refused() {
         let directory = tempfile::tempdir().expect("temporary directory");
-        let identity = write_identity(directory.path());
-        // A SHA-1 thumbprint of an all-zero certificate never names a real one.
+        let (identity, _) = write_identity(directory.path());
+        // SHA-256 of empty bytes never matches a real certificate DER.
         let error = build_tls_config(&settings(
             identity,
-            PASSWORD,
-            vec!["da39a3ee5e6b4b0d3255bfef95601890afd80709".to_string()],
+            "",
+            vec!["e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".to_string()],
         ))
         .await
         .expect_err("an authority list that matches nothing must be refused");
