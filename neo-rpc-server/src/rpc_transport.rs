@@ -1,12 +1,13 @@
-use parking_lot::{Condvar, Mutex};
+use parking_lot::Mutex;
 use socket2::{SockRef, TcpKeepalive};
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -26,52 +27,60 @@ pub(crate) const DEFAULT_MAX_CONCURRENT_HEAVY_RPCS: usize = 8;
 /// How long a heavy RPC waits for a concurrency slot before returning `-32000 Server busy`.
 pub(crate) const HEAVY_RPC_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Blocking concurrency limiter for CPU/I/O-heavy RPC methods shared across
-/// HTTP (`POST`/`GET`) and `/mcp` worker threads.
+/// Async concurrency limiter for CPU/I/O-heavy RPC methods shared across
+/// HTTP (`POST`/`GET`) and `/mcp` before entering Tokio's blocking thread pool.
 pub(crate) struct HeavyCallLimiter {
-    max_concurrent: usize,
-    state: Mutex<usize>,
-    cvar: Condvar,
+    semaphore: Arc<Semaphore>,
+}
+
+thread_local! {
+    static HEAVY_PERMIT_HELD: Cell<bool> = const { Cell::new(false) };
+}
+
+/// RAII marker recording that the current blocking RPC task already acquired a
+/// heavy-RPC semaphore permit asynchronously before entering `spawn_blocking`.
+pub(crate) struct HeavyPermitScope {
+    prev: bool,
+}
+
+impl Drop for HeavyPermitScope {
+    fn drop(&mut self) {
+        HEAVY_PERMIT_HELD.with(|flag| flag.set(self.prev));
+    }
+}
+
+pub(crate) fn enter_heavy_permit_held() -> HeavyPermitScope {
+    let prev = HEAVY_PERMIT_HELD.with(|flag| {
+        let old = flag.get();
+        flag.set(true);
+        old
+    });
+    HeavyPermitScope { prev }
+}
+
+pub(crate) fn heavy_permit_held() -> bool {
+    HEAVY_PERMIT_HELD.with(Cell::get)
 }
 
 impl HeavyCallLimiter {
     pub(crate) fn new(max_concurrent: usize) -> Self {
         Self {
-            max_concurrent: max_concurrent.max(1),
-            state: Mutex::new(0),
-            cvar: Condvar::new(),
+            semaphore: Arc::new(Semaphore::new(max_concurrent.max(1))),
         }
     }
 
-    pub(crate) fn acquire_timeout(&self, timeout: Duration) -> Option<HeavyCallGuard<'_>> {
-        let deadline = Instant::now() + timeout;
-        let mut active = self.state.lock();
-        while *active >= self.max_concurrent {
-            let now = Instant::now();
-            if now >= deadline {
-                return None;
-            }
-            let wait_res = self.cvar.wait_for(&mut active, deadline - now);
-            if wait_res.timed_out() && *active >= self.max_concurrent {
-                return None;
-            }
-        }
-        *active += 1;
-        Some(HeavyCallGuard { limiter: self })
+    /// Acquires a permit asynchronously with zero OS blocking thread occupancy.
+    pub(crate) async fn acquire_timeout(&self, timeout: Duration) -> Option<OwnedSemaphorePermit> {
+        tokio::time::timeout(timeout, Arc::clone(&self.semaphore).acquire_owned())
+            .await
+            .ok()
+            .and_then(Result::ok)
     }
-}
 
-/// RAII guard releasing one heavy-RPC concurrency slot on drop.
-pub(crate) struct HeavyCallGuard<'a> {
-    limiter: &'a HeavyCallLimiter,
-}
-
-impl Drop for HeavyCallGuard<'_> {
-    fn drop(&mut self) {
-        let mut active = self.limiter.state.lock();
-        *active = active.saturating_sub(1);
-        drop(active);
-        self.limiter.cvar.notify_one();
+    /// Non-blocking fallback permit check for synchronous callers that did not
+    /// pre-acquire asynchronously (never sleeps inside `spawn_blocking`).
+    pub(crate) fn try_acquire(&self) -> Option<OwnedSemaphorePermit> {
+        Arc::clone(&self.semaphore).try_acquire_owned().ok()
     }
 }
 

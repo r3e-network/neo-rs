@@ -378,12 +378,16 @@ async fn mcp_route_enforces_disabled_methods_and_batch_budget_halts_excess() {
         "expected disabled_methods denial in /mcp response, got: {resp_text}"
     );
 
-    // 2. HeavyCallLimiter returns None on timeout when saturated.
+    // 2. HeavyCallLimiter waits asynchronously without blocking OS threads and times out when saturated.
     let heavy = HeavyCallLimiter::new(1);
-    let guard = heavy.acquire_timeout(Duration::from_millis(50)).expect("slot");
-    assert!(heavy.acquire_timeout(Duration::from_millis(20)).is_none());
+    let guard = heavy
+        .acquire_timeout(Duration::from_millis(50))
+        .await
+        .expect("slot");
+    assert!(heavy.try_acquire().is_none());
+    assert!(heavy.acquire_timeout(Duration::from_millis(20)).await.is_none());
     drop(guard);
-    assert!(heavy.acquire_timeout(Duration::from_millis(50)).is_some());
+    assert!(heavy.acquire_timeout(Duration::from_millis(50)).await.is_some());
 
     // 3. Batch budget stops further entries once heavy-call cap or cumulative GAS is reached.
     let filters = RpcFilters {

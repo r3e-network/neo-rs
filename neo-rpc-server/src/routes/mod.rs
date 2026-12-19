@@ -327,21 +327,19 @@ pub(crate) fn build_discovery_and_mcp_routes(
             let Some(srv) = self.handle.upgrade() else {
                 return Err(RpcError::internal_server_error());
             };
-            let heavy_limiter = handlers::is_heavy_rpc_method(&method_key)
-                .then(|| srv.read().heavy_rpc_limiter());
-            let _heavy_guard = match heavy_limiter.as_ref() {
-                Some(limiter) => Some(
-                    limiter
-                        .acquire_timeout(super::rpc_transport::HEAVY_RPC_WAIT_TIMEOUT)
-                        .ok_or_else(|| {
-                            RpcError::new(
-                                -32000,
-                                "Server busy: heavy RPC concurrency limit reached",
-                                None,
-                            )
-                        })?,
-                ),
-                None => None,
+            let _heavy_guard = if handlers::is_heavy_rpc_method(&method_key)
+                && !super::rpc_transport::heavy_permit_held()
+            {
+                let limiter = srv.read().heavy_rpc_limiter();
+                Some(limiter.try_acquire().ok_or_else(|| {
+                    RpcError::new(
+                        -32000,
+                        "Server busy: heavy RPC concurrency limit reached",
+                        None,
+                    )
+                })?)
+            } else {
+                None
             };
             let guard = srv
                 .try_read()
@@ -530,6 +528,42 @@ pub(crate) fn build_discovery_and_mcp_routes(
                     let parsed = serde_json::from_slice::<crate::mcp::McpRequest>(&body);
                     let response_json = match parsed {
                         Ok(req) => {
+                            let heavy_permit = if req.method == "tools/call" {
+                                if let Some(srv) = handle.upgrade() {
+                                    let limiter = srv.read().heavy_rpc_limiter();
+                                    drop(srv);
+                                    match limiter
+                                        .acquire_timeout(
+                                            super::rpc_transport::HEAVY_RPC_WAIT_TIMEOUT,
+                                        )
+                                        .await
+                                    {
+                                        Some(permit) => Some(permit),
+                                        None => {
+                                            let err_body = error_response(
+                                                None,
+                                                RpcError::new(
+                                                    -32000,
+                                                    "Server busy: heavy RPC concurrency limit reached",
+                                                    None,
+                                                ),
+                                            );
+                                            let bytes = serde_json::to_vec(&err_body)
+                                                .unwrap_or_else(|_| b"{}".to_vec());
+                                            let mut resp = HttpResponse::new(bytes.into());
+                                            resp.headers_mut().insert(
+                                                CONTENT_TYPE,
+                                                HeaderValue::from_static("application/json"),
+                                            );
+                                            return resp;
+                                        }
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            };
                             let client_key = crate::client_identity::current_client_key();
                             let blocking_handle = handle.clone();
                             let blocking_disabled = Arc::clone(&disabled);
@@ -538,6 +572,9 @@ pub(crate) fn build_discovery_and_mcp_routes(
                             tokio::task::spawn_blocking(move || {
                                 let _client_key_guard =
                                     crate::client_identity::enter_blocking_client_key(client_key);
+                                let _heavy_scope = heavy_permit
+                                    .as_ref()
+                                    .map(|_| super::rpc_transport::enter_heavy_permit_held());
                                 let (block_count, mempool_counts, peer_count, state_heights) =
                                     blocking_handle
                                         .upgrade()

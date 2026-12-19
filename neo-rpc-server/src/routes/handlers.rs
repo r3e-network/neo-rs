@@ -95,6 +95,90 @@ fn extract_gas_consumed(response: &RpcResponseBody) -> Option<i64> {
     }
 }
 
+fn heavy_rpc_busy_error() -> RpcError {
+    RpcError::new(
+        -32000,
+        "Server busy: heavy RPC concurrency limit reached",
+        None,
+    )
+}
+
+/// Zero-`Value` JSON scanner that returns `true` if a POST body (single object
+/// or batch array) mentions any heavy RPC method name (handling JSON escapes).
+fn body_may_invoke_heavy_rpc(body: &[u8]) -> bool {
+    struct MethodPeek(bool);
+
+    impl<'de> serde::Deserialize<'de> for MethodPeek {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct PeekVisitor;
+            impl<'de> serde::de::Visitor<'de> for PeekVisitor {
+                type Value = MethodPeek;
+
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("JSON-RPC object or batch array")
+                }
+
+                fn visit_map<A: serde::de::MapAccess<'de>>(
+                    self,
+                    mut map: A,
+                ) -> Result<Self::Value, A::Error> {
+                    let mut heavy = false;
+                    while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                        if !heavy && key == "method" {
+                            if let Ok(method) = map.next_value::<std::borrow::Cow<'de, str>>() {
+                                heavy = is_heavy_rpc_method(&method.to_ascii_lowercase());
+                            }
+                        } else {
+                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                    Ok(MethodPeek(heavy))
+                }
+
+                fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                    self,
+                    mut seq: A,
+                ) -> Result<Self::Value, A::Error> {
+                    let mut heavy = false;
+                    while let Some(entry) = seq.next_element::<MethodPeek>()? {
+                        heavy |= entry.0;
+                    }
+                    Ok(MethodPeek(heavy))
+                }
+
+                fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                    Ok(MethodPeek(false))
+                }
+
+                fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                    Ok(MethodPeek(false))
+                }
+
+                fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                    Ok(MethodPeek(false))
+                }
+
+                fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                    Ok(MethodPeek(false))
+                }
+
+                fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                    Ok(MethodPeek(false))
+                }
+
+                fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                    Ok(MethodPeek(false))
+                }
+            }
+            deserializer.deserialize_any(PeekVisitor)
+        }
+    }
+
+    serde_json::from_slice::<MethodPeek>(body)
+        .map(|peek| peek.0)
+        .unwrap_or(false)
+}
+
 pub(super) async fn handle_post_request(
     filters: RpcFilters,
     remote: Option<SocketAddr>,
@@ -104,6 +188,37 @@ pub(super) async fn handle_post_request(
 ) -> HttpResponse {
     let client_ip = remote.map_or(IpAddr::V4(Ipv4Addr::LOCALHOST), |addr| addr.ip());
 
+    // Acquire heavy-RPC semaphore asynchronously BEFORE entering `spawn_blocking`
+    // so saturated callers wait with zero OS blocking thread occupancy.
+    let heavy_permit = if body_may_invoke_heavy_rpc(body.as_ref()) {
+        if let Some(srv) = filters.server.upgrade() {
+            let limiter = srv.read().heavy_rpc_limiter();
+            drop(srv);
+            match limiter
+                .acquire_timeout(crate::rpc_transport::HEAVY_RPC_WAIT_TIMEOUT)
+                .await
+            {
+                Some(permit) => Some(permit),
+                None => {
+                    let mut http_response = build_http_response_body(
+                        Some(RpcResponseBody::Value(error_response(
+                            None,
+                            heavy_rpc_busy_error(),
+                        ))),
+                        false,
+                        false,
+                    );
+                    apply_cors(&mut http_response, filters.cors.as_ref(), origin.as_ref());
+                    return http_response;
+                }
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     // A11: do not pre-charge Standard here — process_object charges the method tier once.
     // Offload synchronous RPC execution (VM, MDBX, MPT proofs, scrypt, batches)
     // so Tokio worker threads stay responsive for P2P, health, and timers.
@@ -112,6 +227,9 @@ pub(super) async fn handle_post_request(
     let client_key = crate::client_identity::current_client_key();
     let (response, unauthorized) = tokio::task::spawn_blocking(move || {
         let _client_key_guard = crate::client_identity::enter_blocking_client_key(client_key);
+        let _heavy_scope = heavy_permit
+            .as_ref()
+            .map(|_| crate::rpc_transport::enter_heavy_permit_held());
         process_body_raw(
             &blocking_filters,
             blocking_auth.as_deref(),
@@ -164,12 +282,49 @@ pub(super) async fn handle_get_request(
     let (response, unauthorized) = if raw_query.len() as u64 > max_query_len {
         rejected_request_raw(&filters, Some(client_ip), RpcError::bad_request())
     } else {
+        let parsed_query = query_to_request_value(&raw_query);
+        let query_is_heavy = parsed_query
+            .as_ref()
+            .and_then(|v| v.get("method"))
+            .and_then(Value::as_str)
+            .is_some_and(|m| is_heavy_rpc_method(&m.to_ascii_lowercase()));
+        let heavy_permit = if query_is_heavy {
+            if let Some(srv) = filters.server.upgrade() {
+                let limiter = srv.read().heavy_rpc_limiter();
+                drop(srv);
+                match limiter
+                    .acquire_timeout(crate::rpc_transport::HEAVY_RPC_WAIT_TIMEOUT)
+                    .await
+                {
+                    Some(permit) => Some(permit),
+                    None => {
+                        let mut http_response = build_http_response_body(
+                            Some(RpcResponseBody::Value(error_response(
+                                None,
+                                heavy_rpc_busy_error(),
+                            ))),
+                            false,
+                            false,
+                        );
+                        apply_cors(&mut http_response, filters.cors.as_ref(), origin.as_ref());
+                        return http_response;
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let blocking_filters = filters.clone();
         let blocking_auth = auth_header.clone();
         let client_key = crate::client_identity::current_client_key();
         tokio::task::spawn_blocking(move || {
             let _client_key_guard = crate::client_identity::enter_blocking_client_key(client_key);
-            match query_to_request_value(&raw_query) {
+            let _heavy_scope = heavy_permit
+                .as_ref()
+                .map(|_| crate::rpc_transport::enter_heavy_permit_held());
+            match parsed_query {
                 Some(value) if exceeds_max_depth(&value, MAX_PARAMS_DEPTH) => {
                     rejected_request_raw(&blocking_filters, Some(client_ip), RpcError::bad_request())
                 }
@@ -564,22 +719,13 @@ fn invoke_rpc_fn<T>(
     call: impl FnOnce() -> Result<T, crate::rpc_error::RpcError>,
 ) -> Result<T, RpcError> {
     let method_key = method.to_ascii_lowercase();
-    let heavy_limiter =
-        is_heavy_rpc_method(&method_key).then(|| server_arc.read().heavy_rpc_limiter());
-    let _heavy_guard = match heavy_limiter.as_ref() {
-        Some(limiter) => Some(
-            limiter
-                .acquire_timeout(crate::rpc_transport::HEAVY_RPC_WAIT_TIMEOUT)
-                .ok_or_else(|| {
-                    RpcError::new(
-                        -32000,
-                        "Server busy: heavy RPC concurrency limit reached",
-                        None,
-                    )
-                })?,
-        ),
-        None => None,
-    };
+    let _heavy_guard =
+        if is_heavy_rpc_method(&method_key) && !crate::rpc_transport::heavy_permit_held() {
+            let limiter = server_arc.read().heavy_rpc_limiter();
+            Some(limiter.try_acquire().ok_or_else(heavy_rpc_busy_error)?)
+        } else {
+            None
+        };
     let policy = RpcServerSettings::current().exception_policy();
     let call_result = panic::catch_unwind(AssertUnwindSafe(call));
 
