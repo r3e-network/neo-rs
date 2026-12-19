@@ -294,6 +294,7 @@ async fn rest_v1_routes_delegate_to_rpc_handlers_and_enforce_basic_auth() {
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 }
 
+#[cfg(feature = "mcp")]
 #[tokio::test]
 async fn mcp_route_enforces_shared_rate_limiter() {
     let settings = RpcServerConfig {
@@ -353,30 +354,35 @@ async fn mcp_route_enforces_disabled_methods_and_batch_budget_halts_excess() {
         Arc::new(|_srv, _params| Ok(json!({ "gasconsumed": "100" }))),
     ));
     let server = Arc::new(RwLock::new(rpc));
-    let mut disabled = HashSet::new();
-    disabled.insert("getcontractstate".to_string());
-    let router = build_discovery_and_mcp_routes(
-        Arc::downgrade(&server),
-        Arc::new(disabled),
-        Arc::new(None),
-        "0.26.0",
-        1024 * 1024,
-        None,
-    );
-    let body = br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"neo_get_contract_manifest","arguments":{"contract":"0xef4073a0f2b305a38ec4050e4d3d28bc40ea63f5"}}}"#;
-    let req = axum::http::Request::builder()
-        .method("POST")
-        .uri("/mcp")
-        .header(CONTENT_LENGTH, body.len().to_string())
-        .body(axum::body::Body::from(body.to_vec()))
-        .expect("req");
-    let (status, _, resp_body) = send_test_request(&router, req).await;
-    assert_eq!(status, StatusCode::OK);
-    let resp_text = String::from_utf8_lossy(&resp_body);
-    assert!(
-        resp_text.contains("Access denied") || resp_text.contains("-32602") || resp_text.contains("-32000"),
-        "expected disabled_methods denial in /mcp response, got: {resp_text}"
-    );
+    #[cfg(feature = "mcp")]
+    {
+        let mut disabled = HashSet::new();
+        disabled.insert("getcontractstate".to_string());
+        let router = build_discovery_and_mcp_routes(
+            Arc::downgrade(&server),
+            Arc::new(disabled),
+            Arc::new(None),
+            "0.26.0",
+            1024 * 1024,
+            None,
+        );
+        let body = br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"neo_get_contract_manifest","arguments":{"contract":"0xef4073a0f2b305a38ec4050e4d3d28bc40ea63f5"}}}"#;
+        let req = axum::http::Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header(CONTENT_LENGTH, body.len().to_string())
+            .body(axum::body::Body::from(body.to_vec()))
+            .expect("req");
+        let (status, _, resp_body) = send_test_request(&router, req).await;
+        assert_eq!(status, StatusCode::OK);
+        let resp_text = String::from_utf8_lossy(&resp_body);
+        assert!(
+            resp_text.contains("Access denied")
+                || resp_text.contains("-32602")
+                || resp_text.contains("-32000"),
+            "expected disabled_methods denial in /mcp response, got: {resp_text}"
+        );
+    }
 
     // 2. HeavyCallLimiter waits asynchronously without blocking OS threads and times out when saturated.
     let heavy = HeavyCallLimiter::new(1);

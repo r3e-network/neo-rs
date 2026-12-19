@@ -94,7 +94,15 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
 
     // Launch read-only MCP stdio bridge (`neo-node mcp --rpc <URL>`).
     if let Some(rpc_url) = cli.mcp_rpc.as_deref() {
-        return crate::mcp_stdio::run_mcp_stdio(rpc_url).await;
+        #[cfg(feature = "mcp")]
+        {
+            return crate::mcp_stdio::run_mcp_stdio(rpc_url).await;
+        }
+        #[cfg(not(feature = "mcp"))]
+        {
+            let _ = rpc_url;
+            bail!("MCP support requires building neo-node with --features mcp");
+        }
     }
 
     // Launch zero-config terminal dashboard (`neo-node tui`).

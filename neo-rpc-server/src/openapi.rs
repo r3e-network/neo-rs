@@ -6,7 +6,8 @@ use serde_json::{Value, json};
 /// HTTP/JSON-RPC, StateService proof, WebSocket, and read-only MCP surfaces.
 #[must_use]
 pub fn openapi_spec(node_version: &str) -> Value {
-    json!({
+    #[cfg_attr(feature = "mcp", allow(unused_mut))]
+    let mut spec = json!({
         "openapi": "3.1.0",
         "info": {
             "title": "neo-rs Node API",
@@ -124,12 +125,22 @@ pub fn openapi_spec(node_version: &str) -> Value {
                 }
             }
         }
-    })
+    });
+    #[cfg(not(feature = "mcp"))]
+    if let Some(paths) = spec.get_mut("paths").and_then(Value::as_object_mut) {
+        paths.remove("/mcp");
+    }
+    spec
 }
 
 /// Returns the plain-text `/llms.txt` capability guide for AI agents.
 #[must_use]
 pub fn llms_txt(node_version: &str) -> String {
+    let mcp_line = if cfg!(feature = "mcp") {
+        "- POST `/mcp` : Read-only Model Context Protocol server (`neo_get_block_count`, `neo_get_node_status`, `neo_wrap_untrusted_text`, `neo_format_nep17_amount`, `neo_decode_address_or_hash`; taint-isolated `untrusted_onchain_data` responses; zero signing tools; also available via `neo-node mcp --rpc <URL>` over `stdio`)\n"
+    } else {
+        ""
+    };
     format!(
         "# neo-rs ({node_version})\n\
          \n\
@@ -139,7 +150,7 @@ pub fn llms_txt(node_version: &str) -> String {
          - POST `/` : Neo N3 JSON-RPC 2.0 (`getblockcount`, `getblock`, `getstateheight`, `getproof`, `verifyproof`, `invokescript`, `getdeferredtransactioncount`, `senddeferredtransaction` [auth], `experimental_debugtracescript`, `experimental_debugtracetransaction`, `experimental_debugtraceblock`, `experimental_agentsimulatetransaction`, `experimental_getstoragewithproof`, `experimental_agentpolicyregister` [auth], `experimental_agentpolicyrevoke` [auth], `experimental_agentpolicyevaluate` [auth], `experimental_agentpolicyaudit` [auth])\n\
          - GET  `/api/v1/*` : Read-only RESTful gateway (`height`, `version`, `stateheight`, `mempool`, `peers`, `committee`, `validators`, `contracts/{{hash}}`, `blocks/{{id}}`, `transactions/{{hash}}`, `applicationlog/{{hash}}`)\n\
          - GET  `/ws` : WebSocket event stream (`block_added`, `transaction_added`, `transaction_removed`, `notification`)\n\
-         - POST `/mcp` : Read-only Model Context Protocol server (`neo_get_block_count`, `neo_get_node_status`, `neo_wrap_untrusted_text`, `neo_format_nep17_amount`, `neo_decode_address_or_hash`; taint-isolated `untrusted_onchain_data` responses; zero signing tools; also available via `neo-node mcp --rpc <URL>` over `stdio`)\n\
+         {mcp_line}\
          - GET  `/openapi.json` : OpenAPI v3.1 document\n\
          \n\
          ## Security Notice\n\
@@ -155,7 +166,7 @@ mod tests {
     fn openapi_and_llms_txt_describe_core_endpoints() {
         let spec = openapi_spec("0.26.0");
         assert_eq!(spec["openapi"], "3.1.0");
-        assert!(spec["paths"]["/mcp"].is_object());
+        assert_eq!(spec["paths"]["/mcp"].is_object(), cfg!(feature = "mcp"));
         assert!(spec["paths"]["/openapi.json"].is_object());
         assert!(spec["paths"]["/api/v1/height"].is_object());
         assert!(spec["paths"]["/api/v1/committee"].is_object());
@@ -164,9 +175,9 @@ mod tests {
         assert!(spec["paths"]["/api/v1/blocks/{id}"].is_object());
         let txt = llms_txt("0.26.0");
         assert!(txt.contains("untrusted_onchain_data"));
-        assert!(txt.contains("/mcp"));
-        assert!(txt.contains("neo-node mcp --rpc"));
-        assert!(txt.contains("neo_get_node_status"));
+        assert_eq!(txt.contains("/mcp"), cfg!(feature = "mcp"));
+        assert_eq!(txt.contains("neo-node mcp --rpc"), cfg!(feature = "mcp"));
+        assert_eq!(txt.contains("neo_get_node_status"), cfg!(feature = "mcp"));
         assert!(txt.contains("/api/v1/*"));
         assert!(txt.contains("committee"));
         assert!(txt.contains("validators"));

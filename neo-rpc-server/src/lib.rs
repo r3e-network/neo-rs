@@ -16,6 +16,7 @@ mod client_identity;
 pub mod debug_trace;
 mod diagnostic;
 /// Read-only Model Context Protocol (MCP) JSON-RPC 2.0 handler.
+#[cfg(feature = "mcp")]
 pub mod mcp;
 pub mod middleware;
 /// JSON-RPC parameter model types (`Address`, block identifiers, contract identifiers, signers/witnesses).

@@ -294,6 +294,7 @@ fn attach_rest_v1_routes(router: Router, filters: RpcFilters) -> Router {
         )
 }
 
+#[cfg_attr(not(feature = "mcp"), allow(unused_variables))]
 pub(crate) fn build_discovery_and_mcp_routes(
     handle: Weak<RwLock<RpcServer>>,
     disabled: Arc<HashSet<String>>,
@@ -302,6 +303,38 @@ pub(crate) fn build_discovery_and_mcp_routes(
     max_body_bytes: u64,
     rate_limiter: Option<Arc<GovernorRateLimiter>>,
 ) -> Router {
+    let router = Router::new()
+        .route(
+            "/openapi.json",
+            routing::get(move || async move {
+                let body = serde_json::to_vec(&crate::openapi::openapi_spec(node_version))
+                    .unwrap_or_else(|_| b"{}".to_vec());
+                let mut resp = HttpResponse::new(axum::body::Body::from(body));
+                resp.headers_mut()
+                    .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+                resp
+            }),
+        )
+        .route(
+            "/llms.txt",
+            routing::get(move || async move {
+                let body = crate::openapi::llms_txt(node_version).into_bytes();
+                let mut resp = HttpResponse::new(axum::body::Body::from(body));
+                resp.headers_mut().insert(
+                    CONTENT_TYPE,
+                    HeaderValue::from_static("text/plain; charset=utf-8"),
+                );
+                resp
+            }),
+        );
+
+    #[cfg(not(feature = "mcp"))]
+    {
+        router
+    }
+
+    #[cfg(feature = "mcp")]
+    {
     struct LiveMcpReader {
         block_count: u32,
         node_version: &'static str,
@@ -443,31 +476,7 @@ pub(crate) fn build_discovery_and_mcp_routes(
 
     let mcp_limit = max_body_bytes.min(1024 * 1024);
 
-    Router::new()
-        .route(
-            "/openapi.json",
-            routing::get(move || async move {
-                let body = serde_json::to_vec(&crate::openapi::openapi_spec(node_version))
-                    .unwrap_or_else(|_| b"{}".to_vec());
-                let mut resp = HttpResponse::new(axum::body::Body::from(body));
-                resp.headers_mut()
-                    .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-                resp
-            }),
-        )
-        .route(
-            "/llms.txt",
-            routing::get(move || async move {
-                let body = crate::openapi::llms_txt(node_version).into_bytes();
-                let mut resp = HttpResponse::new(axum::body::Body::from(body));
-                resp.headers_mut().insert(
-                    CONTENT_TYPE,
-                    HeaderValue::from_static("text/plain; charset=utf-8"),
-                );
-                resp
-            }),
-        )
-        .route(
+    router.route(
             "/mcp",
             routing::post(move |req: Request| {
                 let auth = Arc::clone(&auth);
@@ -658,6 +667,7 @@ pub(crate) fn build_discovery_and_mcp_routes(
                 }
             }),
         )
+    }
 }
 
 pub(crate) fn build_ws_route(

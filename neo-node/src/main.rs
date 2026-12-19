@@ -43,6 +43,7 @@ mod import_batching;
 mod import_telemetry;
 mod init_config;
 mod input_format;
+#[cfg(feature = "mcp")]
 mod mcp_stdio;
 mod memory_guard;
 mod migration;

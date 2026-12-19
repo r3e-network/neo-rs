@@ -37,6 +37,7 @@ jit = ["neo-vm/jit", "neo-execution/jit"]
 exex-wasm = ["neo-system/exex-wasm"]
 tss = ["neo-wallets/signer-server", "neo-wallets/tss"]
 admin = ["neo-rpc-server/admin"]
+mcp = ["neo-rpc-server/mcp"]
 # NeoFS archive block sync (`--neofs-sync` / `[neofs_sync]`): the ported
 # neo-go helper's gRPC client (object SEARCH/GET + container GET). tonic
 # and prost are optional dependencies of neo-fs, so this mirrors the

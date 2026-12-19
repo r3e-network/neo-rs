@@ -108,6 +108,7 @@ mockito = "1.0"
 [features]
 default = []
 admin = ["dep:toml", "dep:toml_edit", "dep:sha2", "dep:subtle", "dep:hex"]
+mcp = []
 
 [lints]
 workspace = true
