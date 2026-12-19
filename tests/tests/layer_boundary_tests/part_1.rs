@@ -108,7 +108,7 @@ fn test_optional_transports_and_extensions_are_feature_gated() {
     );
     assert_eq!(
         manifest_assignment("neo-wallets/Cargo.toml", "[features]", "tee"),
-        "[\"dep:sha2\", \"dep:hkdf\", \"dep:aes-gcm\", \"dep:libloading\"]"
+        "[\"dep:sha2\", \"dep:hkdf\", \"dep:aes-gcm\", \"dep:ring\"]"
     );
     for dependency in [
         "rpassword",
