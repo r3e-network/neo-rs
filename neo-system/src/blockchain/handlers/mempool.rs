@@ -100,6 +100,13 @@ impl Blockchain {
                     .await;
             }
             InventoryPayload::Transaction(tx) => {
+                if self
+                    .system_context
+                    .as_ref()
+                    .is_some_and(|context| self.is_deep_catchup(context))
+                {
+                    return;
+                }
                 let _ = self.on_new_transaction(&tx);
             }
             InventoryPayload::Extensible(payload) => {

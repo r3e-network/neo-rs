@@ -12,6 +12,47 @@ impl MemoryPool {
         settings: &ProtocolSettings,
         header_backlog_present: bool,
     ) {
+        self.update_pool_for_blocks_inner(
+            std::slice::from_ref(&block),
+            block.index(),
+            snapshot,
+            settings,
+            header_backlog_present,
+        );
+    }
+
+    /// Removes transactions committed across a contiguous persisted batch, evicts
+    /// conflicts in one pass, invalidates verified entries once, and triggers at
+    /// most one reverification pass at the end of the batch.
+    pub fn update_pool_for_block_batch_persisted(
+        &mut self,
+        blocks: &[Arc<neo_protocol::payloads::block::Block>],
+        snapshot: &PersistenceDataCache,
+        settings: &ProtocolSettings,
+        header_backlog_present: bool,
+    ) {
+        let Some(last) = blocks.last() else {
+            return;
+        };
+        let refs: Vec<&neo_protocol::payloads::block::Block> =
+            blocks.iter().map(Arc::as_ref).collect();
+        self.update_pool_for_blocks_inner(
+            &refs,
+            last.index(),
+            snapshot,
+            settings,
+            header_backlog_present,
+        );
+    }
+
+    fn update_pool_for_blocks_inner(
+        &mut self,
+        blocks: &[&neo_protocol::payloads::block::Block],
+        last_block_index: u32,
+        snapshot: &PersistenceDataCache,
+        settings: &ProtocolSettings,
+        header_backlog_present: bool,
+    ) {
         if self.verified.is_empty() && self.unverified.is_empty() {
             if !self.conflicts.is_empty() {
                 self.conflicts.clear();
@@ -20,10 +61,10 @@ impl MemoryPool {
         }
 
         let mut conflicting_items = Vec::new();
-        if !block.transactions.is_empty() {
-            let mut conflicts: HashMap<UInt256, HashSet<UInt160>> = HashMap::new();
-            let mut persisted: HashSet<UInt256> = HashSet::with_capacity(block.transactions.len());
+        let mut conflicts: HashMap<UInt256, HashSet<UInt160>> = HashMap::new();
+        let mut persisted: HashSet<UInt256> = HashSet::new();
 
+        for block in blocks {
             for tx in &block.transactions {
                 let tx_hash = tx.hash();
                 persisted.insert(tx_hash);
@@ -52,43 +93,43 @@ impl MemoryPool {
                     }
                 }
             }
+        }
 
-            if !conflicts.is_empty() || !persisted.is_empty() {
-                // Direct indexed lookup for verified + unverified conflicting txs:
-                // (1) pool txs whose hash appears in `conflicts` with a common signer, and
-                // (2) pool txs declaring `Conflicts { hash }` against a `persisted` tx.
-                let mut stale = HashSet::new();
-                for (target_hash, block_signers) in &conflicts {
-                    let item = self
-                        .verified
-                        .get(target_hash)
-                        .or_else(|| self.unverified.get(target_hash));
-                    if let Some(item) = item
-                        && item
-                            .transaction
-                            .signers()
-                            .iter()
-                            .any(|signer| block_signers.contains(&signer.account))
-                    {
-                        stale.insert(*target_hash);
-                    }
+        if !conflicts.is_empty() || !persisted.is_empty() {
+            // Direct indexed lookup for verified + unverified conflicting txs:
+            // (1) pool txs whose hash appears in `conflicts` with a common signer, and
+            // (2) pool txs declaring `Conflicts { hash }` against a `persisted` tx.
+            let mut stale = HashSet::new();
+            for (target_hash, block_signers) in &conflicts {
+                let item = self
+                    .verified
+                    .get(target_hash)
+                    .or_else(|| self.unverified.get(target_hash));
+                if let Some(item) = item
+                    && item
+                        .transaction
+                        .signers()
+                        .iter()
+                        .any(|signer| block_signers.contains(&signer.account))
+                {
+                    stale.insert(*target_hash);
                 }
-                for persisted_hash in &persisted {
-                    if let Some(tx_hashes) = self.conflicts.get(persisted_hash) {
-                        stale.extend(tx_hashes.iter().copied());
-                    }
-                    if let Some(tx_hashes) = self.unverified_conflicts.get(persisted_hash) {
-                        stale.extend(tx_hashes.iter().copied());
-                    }
+            }
+            for persisted_hash in &persisted {
+                if let Some(tx_hashes) = self.conflicts.get(persisted_hash) {
+                    stale.extend(tx_hashes.iter().copied());
                 }
+                if let Some(tx_hashes) = self.unverified_conflicts.get(persisted_hash) {
+                    stale.extend(tx_hashes.iter().copied());
+                }
+            }
 
-                for hash in stale {
-                    if let Some(removed) = self
-                        .try_remove_verified(hash)
-                        .or_else(|| self.try_remove_unverified(hash))
-                    {
-                        conflicting_items.push(Arc::unwrap_or_clone(removed.transaction));
-                    }
+            for hash in stale {
+                if let Some(removed) = self
+                    .try_remove_verified(hash)
+                    .or_else(|| self.try_remove_unverified(hash))
+                {
+                    conflicting_items.push(Arc::unwrap_or_clone(removed.transaction));
                 }
             }
         }
@@ -107,7 +148,7 @@ impl MemoryPool {
             );
         }
 
-        if block.index() > 0 && header_backlog_present {
+        if last_block_index > 0 && header_backlog_present {
             return;
         }
 

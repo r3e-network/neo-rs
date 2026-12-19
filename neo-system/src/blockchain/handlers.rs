@@ -33,6 +33,18 @@ impl Blockchain {
         context.header_cache().count() > 0 || self.ledger.has_future_headers()
     }
 
+    /// Returns `true` when header tip leads persisted height by more than 64 blocks
+    /// (deep catch-up), so remote relayed transactions would expire before sync finishes.
+    pub(in crate::blockchain) fn is_deep_catchup(&self, context: &NeoSystemContext) -> bool {
+        const CATCHUP_TX_DROP_THRESHOLD: u32 = 64;
+        let header_height = context
+            .header_cache()
+            .last()
+            .map_or(0, |h| h.index())
+            .max(self.ledger.highest_header_index());
+        header_height.saturating_sub(context.ledger().current_height()) > CATCHUP_TX_DROP_THRESHOLD
+    }
+
     pub(super) async fn handle_idle(&self, self_tx: &mpsc::Sender<BlockchainCommand>) {
         if let Some(system_context) = &self.system_context {
             let store_cache = system_context.store_cache();

@@ -151,12 +151,11 @@ impl Blockchain {
                 let snapshot = store_cache.data_cache();
                 let settings = context.settings();
                 let header_backlog_present = self.has_header_backlog(context);
-                let payload_block = block.as_ref().clone();
                 context
                     .memory_pool()
                     .lock()
                     .update_pool_for_block_persisted(
-                        &payload_block,
+                        block.as_ref(),
                         snapshot,
                         settings.as_ref(),
                         header_backlog_present,
@@ -239,15 +238,12 @@ impl Blockchain {
                 let header_backlog_present = self.has_header_backlog(context);
                 let mempool = context.memory_pool();
                 let mut pool = mempool.lock();
-                for block in blocks {
-                    let payload_block = block.as_ref().clone();
-                    pool.update_pool_for_block_persisted(
-                        &payload_block,
-                        snapshot,
-                        settings.as_ref(),
-                        header_backlog_present,
-                    );
-                }
+                pool.update_pool_for_block_batch_persisted(
+                    blocks,
+                    snapshot,
+                    settings.as_ref(),
+                    header_backlog_present,
+                );
             }
             context.forget_rejections();
             let bus = context.event_bus();
@@ -270,10 +266,10 @@ impl Blockchain {
         header_height: u32,
         allow_verified_cache: bool,
     ) -> Option<Vec<Arc<Block>>> {
-        if max_blocks < 2
-            || start_index >= header_height
-            || context.memory_pool().lock().count() > 0
-        {
+        // Non-empty mempool no longer disables coalesced sync write-back:
+        // `handle_persist_completed_batch` evicts committed/conflicting txs
+        // in one pass and triggers at most one trailing reverify.
+        if max_blocks < 2 || start_index >= header_height {
             return None;
         }
         let next_idx = start_index.saturating_add(1);

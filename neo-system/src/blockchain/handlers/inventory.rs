@@ -115,7 +115,9 @@ impl Blockchain {
             return;
         };
 
-        let result = if task.result == VerifyResult::Succeed {
+        let result = if self.is_deep_catchup(context) {
+            VerifyResult::UnableToVerify
+        } else if task.result == VerifyResult::Succeed {
             self.on_preverified_transaction(&task.transaction)
         } else {
             task.result
