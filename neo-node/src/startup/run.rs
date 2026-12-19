@@ -326,6 +326,12 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
     #[cfg(feature = "tee")]
     let tee_runtime = maybe_enable_tee_runtime(&cli, &node_config, &protocol_settings, &system)
         .context("failed to initialize TEE runtime")?;
+    #[cfg(not(feature = "tee"))]
+    if node_config.privacy.as_ref().is_some_and(|p| p.enabled) {
+        anyhow::bail!(
+            "privacy mode requested, but this neo-node binary was built without `--features tee`"
+        );
+    }
 
     // Like neo-cli, imported blocks pass through the plugins, so ApplicationLogs and
     // TokensTracker must be registered before the .acc import starts.

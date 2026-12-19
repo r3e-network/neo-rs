@@ -16,6 +16,7 @@ fn software_backend_never_reports_hardware_attested_even_in_release_config() {
         expected_mrenclave: None,
         expected_mrsigner: None,
         min_isv_svn: 0,
+        allow_ephemeral_cvm_key: false,
     };
     let enclave = Arc::new(TeeEnclave::new(cfg));
     enclave.initialize().expect("software TEE initializes");
