@@ -2732,6 +2732,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "neo-parity-fuzz"
+version = "0.1.0"
+dependencies = [
+ "arbitrary",
+ "clap",
+ "hex",
+ "neo-consensus",
+ "neo-cryptography",
+ "neo-execution",
+ "neo-p2p",
+ "neo-primitives",
+ "neo-protocol",
+ "neo-storage",
+ "neo-system",
+ "neo-vm",
+ "neo-wallets",
+ "num-bigint",
+ "rayon",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "neo-parity-oracle"
 version = "0.1.0"
 dependencies = [

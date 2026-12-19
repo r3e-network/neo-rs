@@ -60,7 +60,8 @@ fn classify(name: &str, relative_manifest: &Path, package: &Value) -> Result<Mem
         ("neo-tests", Some("tests/Cargo.toml")) => MemberKind::Tests,
         ("neo-benches", Some("benches-package/Cargo.toml")) => MemberKind::Bench,
         ("state-root-diff", Some("tools/state-root-diff/Cargo.toml"))
-        | ("neo-parity-oracle", Some("tools/parity-oracle/Cargo.toml")) => MemberKind::Tool,
+        | ("neo-parity-oracle", Some("tools/parity-oracle/Cargo.toml"))
+        | ("neo-parity-fuzz", Some("tools/parity-fuzz/Cargo.toml")) => MemberKind::Tool,
         ("neo-rs-fuzz", Some("fuzz/Cargo.toml")) if package["metadata"]["cargo-fuzz"] == true => {
             MemberKind::Fuzz
         }

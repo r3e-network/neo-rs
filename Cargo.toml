@@ -49,6 +49,7 @@ members = [
     # === Tools ===
     "tools/state-root-diff",
     "tools/parity-oracle",
+    "tools/parity-fuzz",
 ]
 # Bare `cargo build`/`cargo check`/`cargo test` at the workspace root operate on
 # the default members only (reth-style): the node daemon and its dependency
