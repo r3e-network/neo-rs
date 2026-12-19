@@ -10,7 +10,6 @@ use crate::p2p::payloads::transaction::{MAX_TRANSACTION_SIZE, Transaction};
 use crate::p2p::payloads::{block::Block, extensible_payload::ExtensiblePayload};
 use crate::p2p::task_manager::BLOCK_INDEX_LOOKAHEAD;
 use crate::p2p::{ChannelResult, PeerRef};
-use neo_execution::ledger::BlockchainCommand;
 use neo_primitives::ContainsTransactionType;
 use neo_primitives::UInt160;
 use neo_primitives::UInt256;
@@ -367,13 +366,12 @@ impl RemoteNode {
 
         if let Err(err) = self
             .system
-            .blockchain()
-            .send(BlockchainCommand::InventoryBlock {
+            .submit_inventory_block(
                 block,
-                relay: false,
-                sender_id: Some(self_ref.id().0),
-                reply: Some(self_ref.relay_reply()),
-            })
+                false,
+                Some(self_ref.id().0),
+                Some(self_ref.relay_reply()),
+            )
             .await
         {
             warn!(
@@ -399,12 +397,7 @@ impl RemoteNode {
         trace!(target: "neo", hash = %hash, "extensible payload received");
         if let Err(err) = self
             .system
-            .blockchain()
-            .send(BlockchainCommand::InventoryExtensible {
-                payload,
-                relay: true,
-                reply: Some(self_ref.relay_reply()),
-            })
+            .submit_inventory_extensible(payload, true, Some(self_ref.relay_reply()))
             .await
         {
             warn!(

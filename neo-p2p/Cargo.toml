@@ -24,10 +24,6 @@ neo-primitives = { workspace = true, features = ["time", "random"] }
 neo-cryptography = { workspace = true }
 neo-protocol = { workspace = true }
 
-# Internal crates (registered in workspace.dependencies)
-neo-execution = { workspace = true }
-# Shared caches (HashSetCache/RelayCache) used by the P2P actors.
-
 # Third-party
 async-trait = { workspace = true }
 bitvec = { workspace = true }

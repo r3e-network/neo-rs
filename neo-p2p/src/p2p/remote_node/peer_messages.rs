@@ -12,10 +12,8 @@ use crate::p2p::payloads::{
 };
 use crate::p2p::peer::{PeerCommand, is_intranet_address};
 use crate::p2p::{ChannelResult, LocalNodeHandle, PeerRef};
-use neo_execution::ledger::BlockchainCommand;
 use std::collections::HashSet;
 use std::net::SocketAddr;
-use std::sync::Arc;
 use tracing::warn;
 
 impl RemoteNode {
@@ -101,18 +99,7 @@ impl RemoteNode {
             if let Some(last) = payload.headers.last() {
                 self.update_last_block_index(last.index(), self_ref);
             }
-            if let Err(err) = self
-                .system
-                .blockchain()
-                .send(BlockchainCommand::Headers(
-                    payload
-                        .headers
-                        .into_iter()
-                        .map(|h| Arc::new(neo_protocol::payloads::Block::from_parts(h, Vec::new())))
-                        .collect(),
-                ))
-                .await
-            {
+            if let Err(err) = self.system.submit_headers(payload.headers).await {
                 warn!(target: "neo", error = %err, "failed to forward headers to blockchain");
             }
 

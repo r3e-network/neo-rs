@@ -5,10 +5,8 @@ use crate::p2p::payloads::{
     InventoryType, extensible_payload::ExtensiblePayload, header::Header, inv_payload::InvPayload,
     transaction::Transaction,
 };
+use crate::p2p::ports::{PersistCompleted, PersistFailed, RelayOutcome, RelayReply};
 use async_trait::async_trait;
-use neo_execution::ledger::{
-    BlockchainHandle, HeaderCache, LedgerContext, PersistCompleted, PersistFailed, RelayReply,
-};
 use neo_primitives::{UInt160, contains_transaction_type::ContainsTransactionType};
 use tokio::sync::{broadcast, mpsc};
 
@@ -22,7 +20,7 @@ pub(super) fn make_peer(
 ) -> (
     PeerRef,
     mpsc::Receiver<crate::p2p::RemoteNodeCommand>,
-    mpsc::Receiver<neo_execution::ledger::RelayOutcome>,
+    mpsc::Receiver<RelayOutcome>,
 ) {
     let _ = name;
     let (tx, rx) = mpsc::channel(32);
@@ -90,14 +88,8 @@ pub(super) fn fill_pipeline(manager: &mut TaskManager, peer_id: PeerId) {
     fill_pipelines(manager, &[peer_id]);
 }
 
-/// Minimal in-memory `P2PContext` for scheduling tests: empty store plus fresh
-/// ledger/header state. A full `NeoSystem` cannot be used here: the dev-dep
-/// cycle would compile two distinct `neo-p2p` instances, so the trait the
-/// system implements would not be this crate's `P2PContext`.
-pub(super) struct TestContext {
-    pub(super) ledger: Arc<LedgerContext>,
-    pub(super) header_cache: Arc<HeaderCache>,
-}
+/// Minimal in-memory `P2PContext` for scheduling tests.
+pub(super) struct TestContext;
 
 impl std::fmt::Debug for TestContext {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -107,21 +99,18 @@ impl std::fmt::Debug for TestContext {
 
 impl TestContext {
     pub(super) fn shared() -> Arc<dyn P2PContext> {
-        Arc::new(Self {
-            ledger: Arc::new(LedgerContext::default()),
-            header_cache: Arc::new(HeaderCache::new()),
-        })
+        Arc::new(Self)
     }
 }
 
 #[async_trait]
 impl P2PContext for TestContext {
     fn highest_header_index(&self) -> u32 {
-        self.ledger.highest_header_index()
+        0
     }
 
     fn header_tip_index(&self) -> Option<u32> {
-        self.header_cache.last().map(|header| header.index())
+        None
     }
 
     fn contains_block(&self, _hash: &UInt256) -> bool {
@@ -140,7 +129,26 @@ impl P2PContext for TestContext {
         unimplemented!("not exercised by scheduling tests")
     }
 
-    fn blockchain(&self) -> BlockchainHandle {
+    async fn submit_inventory_block(
+        &self,
+        _block: Arc<Block>,
+        _relay: bool,
+        _sender_id: Option<u64>,
+        _reply: Option<RelayReply>,
+    ) -> Result<(), String> {
+        unimplemented!("not exercised by scheduling tests")
+    }
+
+    async fn submit_inventory_extensible(
+        &self,
+        _payload: ExtensiblePayload,
+        _relay: bool,
+        _reply: Option<RelayReply>,
+    ) -> Result<(), String> {
+        unimplemented!("not exercised by scheduling tests")
+    }
+
+    async fn submit_headers(&self, _headers: Vec<Header>) -> Result<(), String> {
         unimplemented!("not exercised by scheduling tests")
     }
 
@@ -157,10 +165,10 @@ impl P2PContext for TestContext {
     }
 
     fn current_block_index(&self) -> u32 {
-        self.ledger.current_height()
+        0
     }
 
-    fn try_get_block(&self, _hash: &UInt256) -> Option<neo_execution::ledger::Block> {
+    fn try_get_block(&self, _hash: &UInt256) -> Option<Block> {
         None
     }
 

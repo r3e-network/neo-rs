@@ -412,8 +412,47 @@ impl P2PContext for NeoSystemContext {
         self.event_bus.subscribe_persist_failed()
     }
 
-    fn blockchain(&self) -> BlockchainHandle {
-        self.blockchain.clone()
+    async fn submit_inventory_block(
+        &self,
+        block: Arc<neo_protocol::payloads::Block>,
+        relay: bool,
+        sender_id: Option<u64>,
+        reply: Option<neo_p2p::p2p::ports::RelayReply>,
+    ) -> Result<(), String> {
+        self.blockchain
+            .send(neo_execution::ledger::BlockchainCommand::InventoryBlock {
+                block,
+                relay,
+                sender_id,
+                reply: reply.map(convert_relay_reply),
+            })
+            .await
+    }
+
+    async fn submit_inventory_extensible(
+        &self,
+        payload: ExtensiblePayload,
+        relay: bool,
+        reply: Option<neo_p2p::p2p::ports::RelayReply>,
+    ) -> Result<(), String> {
+        self.blockchain
+            .send(neo_execution::ledger::BlockchainCommand::InventoryExtensible {
+                payload,
+                relay,
+                reply: reply.map(convert_relay_reply),
+            })
+            .await
+    }
+
+    async fn submit_headers(&self, headers: Vec<Header>) -> Result<(), String> {
+        self.blockchain
+            .send(neo_execution::ledger::BlockchainCommand::Headers(
+                headers
+                    .into_iter()
+                    .map(|h| Arc::new(neo_protocol::payloads::Block::from_parts(h, Vec::new())))
+                    .collect(),
+            ))
+            .await
     }
 
     fn task_manager(&self) -> TaskManagerHandle {
@@ -509,11 +548,18 @@ impl P2PContext for NeoSystemContext {
         &self,
         transaction: Transaction,
         relay: bool,
-        reply: Option<RelayReply>,
+        reply: Option<neo_p2p::p2p::ports::RelayReply>,
     ) -> Result<(), String> {
         self.tx_router
-            .enqueue_preverify_from(transaction, relay, reply)
+            .enqueue_preverify_from(transaction, relay, reply.map(convert_relay_reply))
             .await
+    }
+}
+
+fn convert_relay_reply(reply: neo_p2p::p2p::ports::RelayReply) -> RelayReply {
+    match reply {
+        neo_p2p::p2p::ports::RelayReply::Channel(tx) => RelayReply::Channel(tx),
+        neo_p2p::p2p::ports::RelayReply::Oneshot(tx) => RelayReply::Oneshot(tx),
     }
 }
 

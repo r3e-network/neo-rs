@@ -54,11 +54,11 @@ mod remote_node_backpressure_and_dedup {
     use crate::p2p::payloads::{
         VersionPayload, block::Block, extensible_payload::ExtensiblePayload,
     };
+    use crate::p2p::ports::{PersistCompleted, PersistFailed, RelayReply};
     use crate::p2p::{
         ChannelsConfig, ContainsTransactionType, InventoryType, LocalNode, P2PContext,
     };
     use async_trait::async_trait;
-    use neo_execution::ledger::{BlockchainHandle, PersistCompleted, PersistFailed, RelayReply};
     use neo_primitives::{UInt160, UInt256};
     use neo_protocol::protocol_settings::ProtocolSettings;
     use std::collections::HashMap;
@@ -96,7 +96,27 @@ mod remote_node_backpressure_and_dedup {
         fn subscribe_persist_failed(&self) -> tokio::sync::broadcast::Receiver<PersistFailed> {
             unimplemented!()
         }
-        fn blockchain(&self) -> BlockchainHandle {
+        async fn submit_inventory_block(
+            &self,
+            _block: Arc<Block>,
+            _relay: bool,
+            _sender_id: Option<u64>,
+            _reply: Option<RelayReply>,
+        ) -> Result<(), String> {
+            unimplemented!()
+        }
+        async fn submit_inventory_extensible(
+            &self,
+            _payload: ExtensiblePayload,
+            _relay: bool,
+            _reply: Option<RelayReply>,
+        ) -> Result<(), String> {
+            unimplemented!()
+        }
+        async fn submit_headers(
+            &self,
+            _headers: Vec<crate::p2p::payloads::header::Header>,
+        ) -> Result<(), String> {
             unimplemented!()
         }
         fn task_manager(&self) -> TaskManagerHandle {

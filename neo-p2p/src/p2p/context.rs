@@ -12,10 +12,12 @@ use crate::p2p::TaskManagerHandle;
 use crate::p2p::payloads::{
     extensible_payload::ExtensiblePayload, header::Header, transaction::Transaction,
 };
+use crate::p2p::ports::{PersistCompleted, PersistFailed, RelayReply};
 use async_trait::async_trait;
-use neo_execution::ledger::{BlockchainHandle, PersistCompleted, PersistFailed, RelayReply};
 use neo_primitives::contains_transaction_type::ContainsTransactionType;
 use neo_primitives::{UInt160, UInt256};
+use neo_protocol::payloads::Block;
+use std::sync::Arc;
 use tokio::sync::broadcast;
 
 /// Read-only system facilities plus typed handles required by the P2P layer.
@@ -31,8 +33,25 @@ pub trait P2PContext: Send + Sync + std::fmt::Debug {
     /// Subscribes to block-persistence failure events.
     fn subscribe_persist_failed(&self) -> broadcast::Receiver<PersistFailed>;
 
-    /// Returns the blockchain actor handle (inventory/header forwarding).
-    fn blockchain(&self) -> BlockchainHandle;
+    /// Forwards a peer-delivered block to the blockchain loop for validation and persistence.
+    async fn submit_inventory_block(
+        &self,
+        block: Arc<Block>,
+        relay: bool,
+        sender_id: Option<u64>,
+        reply: Option<RelayReply>,
+    ) -> Result<(), String>;
+
+    /// Forwards a peer-delivered extensible payload to the blockchain loop.
+    async fn submit_inventory_extensible(
+        &self,
+        payload: ExtensiblePayload,
+        relay: bool,
+        reply: Option<RelayReply>,
+    ) -> Result<(), String>;
+
+    /// Forwards peer-delivered block headers to the blockchain loop.
+    async fn submit_headers(&self, headers: Vec<Header>) -> Result<(), String>;
 
     /// Returns the task manager actor handle (sync-task commands).
     fn task_manager(&self) -> TaskManagerHandle;
@@ -67,8 +86,8 @@ pub trait P2PContext: Send + Sync + std::fmt::Debug {
     /// task manager performs its own known-hash deduplication.
     fn contains_ledger_transaction(&self, hash: &UInt256) -> bool;
 
-    /// Returns the stored execution block for `hash`, if present.
-    fn try_get_block(&self, hash: &UInt256) -> Option<neo_execution::ledger::Block>;
+    /// Returns the stored block for `hash`, if present.
+    fn try_get_block(&self, hash: &UInt256) -> Option<Block>;
 
     /// Returns a persisted extensible payload for `hash`, if present.
     fn try_get_extensible(&self, hash: &UInt256) -> Option<ExtensiblePayload>;

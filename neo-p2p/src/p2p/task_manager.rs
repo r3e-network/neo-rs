@@ -30,8 +30,8 @@ use super::payloads::{
     inv_payload::{InvPayload, MAX_HASHES_COUNT},
 };
 use super::sessions::task_session::TaskSession;
+use crate::p2p::ports::{PersistCompleted, PersistFailed};
 use crate::p2p::{P2PContext, PeerId, PeerRef};
-use neo_execution::ledger::{PersistCompleted, PersistFailed};
 use neo_primitives::UInt256;
 use neo_primitives::codec::HashSetCache;
 use scheduling::TaskCounter;

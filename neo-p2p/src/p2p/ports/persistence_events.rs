@@ -36,7 +36,30 @@ pub struct PersistFailure {
     pub index: u32,
 }
 
-pub use neo_execution::ledger::RelayOutcome;
+pub use neo_protocol::chain_events::{PersistCompleted, PersistFailed, RelayOutcome};
+
+/// Typed reply sink for inventory/transaction relay outcomes.
+#[derive(Debug)]
+pub enum RelayReply {
+    /// Reusable bounded channel owned by a `RemoteNode` session loop.
+    Channel(tokio::sync::mpsc::Sender<RelayOutcome>),
+    /// Single-use channel owned by a synchronous/async RPC caller.
+    Oneshot(tokio::sync::oneshot::Sender<RelayOutcome>),
+}
+
+impl RelayReply {
+    /// Delivers `outcome` without blocking the blockchain event loop.
+    pub fn deliver(self, outcome: RelayOutcome) {
+        match self {
+            Self::Channel(tx) => {
+                let _ = tx.try_send(outcome);
+            }
+            Self::Oneshot(tx) => {
+                let _ = tx.send(outcome);
+            }
+        }
+    }
+}
 
 /// A persistence/relay notification delivered to the task manager.
 #[derive(Debug, Clone)]

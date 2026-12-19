@@ -2,6 +2,7 @@
 //! Neo protocol settings, hardfork activation, and signing data.
 
 pub mod builders;
+pub mod chain_events;
 mod config;
 pub mod hardfork;
 pub mod header_wire;

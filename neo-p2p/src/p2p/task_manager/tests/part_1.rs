@@ -8,7 +8,6 @@ use crate::p2p::payloads::{
     transaction::Transaction,
 };
 use async_trait::async_trait;
-use neo_execution::ledger::{BlockchainHandle, HeaderCache, LedgerContext};
 use neo_primitives::{UInt160, contains_transaction_type::ContainsTransactionType};
 use tokio::sync::mpsc;
 

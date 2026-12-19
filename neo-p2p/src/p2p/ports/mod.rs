@@ -53,7 +53,8 @@ pub use mempool::MempoolQueryPort;
 pub use peer_command::PeerCommandPort;
 pub use peer_handle::PeerHandle;
 pub use persistence_events::{
-    PersistFailure, PersistedBlock, PersistenceEvent, PersistenceEventPort, RelayOutcome,
+    PersistCompleted, PersistFailed, PersistFailure, PersistedBlock, PersistenceEvent,
+    PersistenceEventPort, RelayOutcome, RelayReply,
 };
 pub use task_manager::TaskManagerPort;
 

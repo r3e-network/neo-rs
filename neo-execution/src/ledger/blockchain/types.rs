@@ -1,28 +1,13 @@
 //! Blockchain command types and relay results.
 
-use neo_primitives::{InventoryType, UInt256, VerifyResult};
+use neo_primitives::{UInt256, VerifyResult};
 use neo_protocol::payloads::Block;
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot};
 
-// Re-export RelayResult from primitives
+// Re-export RelayResult from primitives and shared event structs from protocol.
 pub use neo_primitives::RelayResult;
-
-/// Outcome of relaying one inventory item.
-///
-/// Mirrors C# `RelayResult`. Delivered back directly via [`RelayReply`] to the
-/// submitting peer or RPC caller, and published on the system event bus.
-#[derive(Debug, Clone)]
-pub struct RelayOutcome {
-    /// Type of inventory that was relayed.
-    pub inventory_type: InventoryType,
-    /// Hash of the relayed inventory.
-    pub hash: UInt256,
-    /// Optional block index context.
-    pub block_index: Option<u32>,
-    /// Verification result of the relay.
-    pub result: VerifyResult,
-}
+pub use neo_protocol::chain_events::{PersistCompleted, PersistFailed, RelayOutcome};
 
 /// Typed reply sink for inventory/transaction relay outcomes.
 ///
@@ -74,22 +59,6 @@ pub fn classify_import_block(current_height: u32, block_index: u32) -> ImportDis
 
 /// List of unverified blocks pending import.
 pub type UnverifiedBlocksList = Vec<Arc<Block>>;
-
-/// Event emitted after a block has been persisted successfully.
-#[derive(Debug, Clone)]
-pub struct PersistCompleted {
-    /// Block that was committed.
-    pub block: Arc<Block>,
-}
-
-/// Event emitted when block persistence fails.
-#[derive(Debug, Clone)]
-pub struct PersistFailed {
-    /// Block whose persistence failed.
-    pub block: Arc<Block>,
-    /// Error message describing the persistence failure.
-    pub error: String,
-}
 
 /// Blockchain command sent to the blockchain loop.
 #[derive(Debug)]
