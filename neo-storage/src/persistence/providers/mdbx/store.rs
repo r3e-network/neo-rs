@@ -657,21 +657,11 @@ impl ReadOnlyStoreGeneric<Vec<u8>, Vec<u8>> for MdbxStore {
 
 impl ReadOnlyStoreGeneric<StorageKey, StorageItem> for MdbxStore {
     fn try_get(&self, key: &StorageKey) -> Option<StorageItem> {
-        let txn = Self::begin_ro_txn_resilient(&self.db).expect("MDBX begin_ro_txn");
-        let txn_raw = txn.txn().0;
-        let mut item = None;
-        key.with_serialized_bytes(|raw| {
-            let _ = with_logical_with_tables(
-                txn_raw,
-                self.tables,
-                raw,
-                &self.static_files,
-                |bytes| {
-                    item = Some(StorageItem::from_slice(bytes));
-                },
-            );
-        });
-        item
+        // FAIL-CLOSED: `ReadOnlyStoreGeneric` is infallible; returning `None` on
+        // an unrecoverable MDBX read-txn error (after 500 `ReadersFull` retries)
+        // would disguise an existing ledger key as absent and risk a state fork.
+        // Non-consensus callers may use `ReadOnlyStore::try_get_checked`.
+        self.try_get_checked(key).expect("MDBX begin_ro_txn")
     }
 
     fn try_multi_get(&self, keys: &[StorageKey]) -> Vec<Option<StorageItem>> {
@@ -747,6 +737,28 @@ impl ReadOnlyStoreGeneric<StorageKey, StorageItem> for MdbxStore {
 }
 
 impl ReadOnlyStore for MdbxStore {
+    fn try_get_checked(
+        &self,
+        key: &StorageKey,
+    ) -> StorageResult<Option<StorageItem>> {
+        let txn = Self::begin_ro_txn_resilient(&self.db)
+            .map_err(|err| Self::map_mdbx_err("begin_ro_txn(try_get)", err))?;
+        let txn_raw = txn.txn().0;
+        let mut item = None;
+        key.with_serialized_bytes(|raw| {
+            let _ = with_logical_with_tables(
+                txn_raw,
+                self.tables,
+                raw,
+                &self.static_files,
+                |bytes| {
+                    item = Some(StorageItem::from_slice(bytes));
+                },
+            );
+        });
+        Ok(item)
+    }
+
     fn seek_limited(
         &self,
         key_prefix: Option<&StorageKey>,
@@ -774,8 +786,14 @@ impl ReadOnlyStore for MdbxStore {
 
 impl Store for MdbxStore {
     fn snapshot(&self) -> Arc<dyn StoreSnapshot> {
+        // FAIL-CLOSED: non-consensus callers may use `Store::try_snapshot`.
+        self.try_snapshot()
+            .expect("failed to begin MDBX read-only transaction for snapshot")
+    }
+
+    fn try_snapshot(&self) -> StorageResult<Arc<dyn StoreSnapshot>> {
         let tx = Self::begin_ro_txn_resilient(&self.db)
-            .expect("failed to begin MDBX read-only transaction for snapshot");
+            .map_err(|err| Self::map_mdbx_err("begin_ro_txn(snapshot)", err))?;
         let store_arc = self
             .self_weak
             .get()
@@ -791,7 +809,7 @@ impl Store for MdbxStore {
         let trait_snapshot: Arc<dyn StoreSnapshot> = snapshot;
         self.snapshot_handlers
             .trigger(self, Arc::clone(&trait_snapshot));
-        trait_snapshot
+        Ok(trait_snapshot)
     }
 
     fn with_raw_value_bytes(&self, key: &[u8], visitor: &mut dyn FnMut(&[u8])) -> bool {

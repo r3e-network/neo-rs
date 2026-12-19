@@ -3,6 +3,16 @@ use crate::types::{StorageItem, StorageKey};
 
 /// This interface provides methods to read from the database.
 pub trait ReadOnlyStore: ReadOnlyStoreGeneric<StorageKey, StorageItem> {
+    /// Fallible counterpart of [`ReadOnlyStoreGeneric::try_get`] so callers
+    /// outside consensus execution can surface backend read-txn failures instead
+    /// of panicking.
+    fn try_get_checked(
+        &self,
+        key: &StorageKey,
+    ) -> crate::error::StorageResult<Option<StorageItem>> {
+        Ok(self.try_get(key))
+    }
+
     /// Scans at most `limit` entries inside one key namespace.
     ///
     /// `key_prefix` bounds the namespace: iteration stops as soon as a key stops

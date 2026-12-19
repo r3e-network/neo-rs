@@ -126,6 +126,13 @@ pub trait Store: ReadOnlyStore + WriteStore<Vec<u8>, Vec<u8>> + Send + Sync + An
     /// Creates a snapshot of the database.
     fn snapshot(&self) -> Arc<dyn StoreSnapshot>;
 
+    /// Fallible counterpart of [`Self::snapshot`] so callers outside consensus
+    /// execution (RPC, backup, diagnostics) can surface backend failures such as
+    /// exhausted MDBX reader slots instead of panicking.
+    fn try_snapshot(&self) -> crate::error::StorageResult<Arc<dyn StoreSnapshot>> {
+        Ok(self.snapshot())
+    }
+
     /// Passes the raw value bytes for `key` directly to `visitor` without
     /// allocating an owned `Vec<u8>` when the backend supports borrowed reads
     /// (such as MDBX mmap pages, RocksDB pinned slices, or in-memory maps).
