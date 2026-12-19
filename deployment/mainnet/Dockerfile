@@ -19,11 +19,9 @@ RUN apt-get update && apt-get install -y \
     llvm-14 \
     libclang-14-dev \
     clang-14 \
-    libsnappy-dev \
     liblz4-dev \
     libzstd-dev \
     zlib1g-dev \
-    libbz2-dev \
     libssl-dev \
     && rm -rf /var/lib/apt/lists/*
 
@@ -57,24 +55,20 @@ COPY tools/ tools/
 COPY scripts/ scripts/
 COPY config/config.example.toml ./config/config.example.toml
 
-# Build the node daemon. The container's default storage backend is RocksDB,
-# so the image MUST be built with the `full` feature set — without it the node
-# refuses to start with its own shipped configuration (R13).
-RUN cargo build --release --locked -p neo-node --features full
+# Build the node daemon with MDBX + full sync features and the opt-in admin console.
+RUN cargo build --release --locked -p neo-node --features full,admin
 
 # Runtime stage
 FROM debian:bookworm-slim
 
-# Install runtime dependencies (RocksDB is linked statically; only the
+# Install runtime dependencies (MDBX is linked statically; only the
 # compression libraries and OpenSSL are needed at run time).
 RUN apt-get update && apt-get install -y \
     ca-certificates \
     curl \
-    libsnappy1v5 \
     liblz4-1 \
     libzstd1 \
     zlib1g \
-    libbz2-1.0 \
     libssl3 \
     && rm -rf /var/lib/apt/lists/*
 

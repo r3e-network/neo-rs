@@ -559,9 +559,9 @@ pub fn bind_ephemeral_session_key(provider: &dyn TeeProvider) -> TeeResult<Ephem
             provider.backend()
         )));
     }
-    if measurement.report_data.len() < 32 || measurement.report_data[..32] != digest {
+    if measurement.report_data.as_slice() != report_data.as_slice() {
         return Err(TeeError::AttestationFailed(format!(
-            "attestation report_data did not bind ephemeral session key commitment for '{}'",
+            "attestation report_data did not match 64-byte session key commitment and nonce for '{}'",
             provider.backend()
         )));
     }
@@ -716,5 +716,81 @@ mod tests {
             assert_eq!(chosen.backend(), TeeBackend::Software);
             assert_eq!(chosen.security_tier(), SecurityTier::Software);
         }
+    }
+
+    #[test]
+    fn bind_ephemeral_session_key_rejects_nonce_tampering() {
+        #[derive(Debug)]
+        struct ReplayedNonceProvider {
+            zero_nonce: bool,
+        }
+
+        impl TeeProvider for ReplayedNonceProvider {
+            fn backend(&self) -> TeeBackend {
+                TeeBackend::IntelTdx
+            }
+
+            fn security_tier(&self) -> SecurityTier {
+                SecurityTier::HardwareConfidentialVm
+            }
+
+            fn capabilities(&self) -> TeeCapabilities {
+                TeeCapabilities {
+                    backend: TeeBackend::IntelTdx,
+                    security_tier: SecurityTier::HardwareConfidentialVm,
+                    supported_clouds: Vec::new(),
+                    hardware_attested_capable: true,
+                    device_detected: true,
+                    supports_fresh_quote: true,
+                    probed_paths: Vec::new(),
+                    notes: String::new(),
+                }
+            }
+
+            fn is_available(&self) -> bool {
+                true
+            }
+
+            fn attest(&self, report_data: &[u8; 64]) -> TeeResult<TeeMeasurement> {
+                let mut echoed = report_data.to_vec();
+                if self.zero_nonce {
+                    echoed[32..].fill(0);
+                }
+                Ok(TeeMeasurement {
+                    backend: TeeBackend::IntelTdx,
+                    security_tier: SecurityTier::HardwareConfidentialVm,
+                    primary_measurement: vec![0x11; 32],
+                    secondary_measurements: BTreeMap::new(),
+                    report_data: echoed,
+                    debug: false,
+                    svn: None,
+                    crypto_chain_verified: true,
+                    timestamp_secs: None,
+                    raw_evidence: None,
+                    aux_blob: None,
+                    platform_claims: BTreeMap::new(),
+                })
+            }
+
+            fn verify_evidence(
+                &self,
+                _evidence: &[u8],
+                _policy: &TeeEvidencePolicy,
+            ) -> TeeResult<TeeMeasurement> {
+                Err(TeeError::FeatureNotEnabled("unused".to_string()))
+            }
+
+            fn derive_sealing_key(&self, _sealed_data_path: &Path) -> TeeResult<Zeroizing<[u8; 32]>> {
+                Err(TeeError::FeatureNotEnabled("unused".to_string()))
+            }
+        }
+
+        let tampered = bind_ephemeral_session_key(&ReplayedNonceProvider { zero_nonce: true });
+        assert!(
+            matches!(tampered, Err(TeeError::AttestationFailed(_))),
+            "replayed/zeroed nonce in report_data[32..64] must be rejected"
+        );
+        let ok = bind_ephemeral_session_key(&ReplayedNonceProvider { zero_nonce: false });
+        assert!(ok.is_ok(), "exact 64-byte report_data match must succeed");
     }
 }

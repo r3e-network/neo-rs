@@ -506,6 +506,7 @@ pub fn parse_group_bytes(value: &str) -> Result<Vec<u8>, String> {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "std")]
     fn group() -> Vec<u8> {
         let mut bytes = vec![0x02];
         bytes.extend_from_slice(&[0x11; ECPOINT_COMPRESSED_SIZE - 1]);
@@ -530,6 +531,7 @@ mod tests {
         assert_eq!(rule.size(), 1 + 1 + 1 + 1 + 21);
     }
 
+    #[cfg(feature = "std")]
     #[test]
     fn json_round_trips_nested_conditions() {
         let rule = WitnessRule::new(

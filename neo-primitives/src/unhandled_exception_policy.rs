@@ -55,7 +55,7 @@ pub fn panic_message(payload: &(dyn Any + Send), fallback: &'static str) -> Stri
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "std"))]
 mod tests {
     use super::{UnhandledExceptionPolicy, panic_message};
     use std::sync::atomic::{AtomicBool, Ordering};

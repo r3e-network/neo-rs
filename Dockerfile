@@ -14,11 +14,9 @@ RUN apt-get update && apt-get install -y \
     llvm-14 \
     libclang-14-dev \
     clang-14 \
-    libsnappy-dev \
     liblz4-dev \
     libzstd-dev \
     zlib1g-dev \
-    libbz2-dev \
     libssl-dev \
     && rm -rf /var/lib/apt/lists/*
 
@@ -62,11 +60,9 @@ FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y \
     ca-certificates \
     bash \
-    libsnappy1v5 \
     liblz4-1 \
     libzstd1 \
     zlib1g \
-    libbz2-1.0 \
     libssl3 \
     curl \
     && rm -rf /var/lib/apt/lists/*
