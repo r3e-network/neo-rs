@@ -135,8 +135,7 @@ impl RpcServerBlockchain {
         let verbose = Self::parse_verbose(params.get(1))?;
         let store = server.system().store_cache();
         let ledger = LedgerContract::new();
-        let block = Self::fetch_payload_block(&ledger, &store, &identifier)?;
-        let header = &block.header;
+        let header = Self::fetch_header(&ledger, &store, &identifier)?;
         if verbose {
             let current_index = ledger.current_index(&store).map_err(internal_error)?;
             let next_hash = ledger
@@ -144,13 +143,13 @@ impl RpcServerBlockchain {
                 .map_err(internal_error)?;
             return Ok(Self::header_to_json(
                 server,
-                header,
+                &header,
                 current_index,
                 next_hash,
             ));
         }
 
-        Ok(Value::String(serialize_to_base64(header)?))
+        Ok(Value::String(serialize_to_base64(&header)?))
     }
 
     fn get_block_sys_fee(server: &RpcServer, params: &[Value]) -> Result<Value, RpcException> {
@@ -265,11 +264,11 @@ impl RpcServerBlockchain {
                     Value::String(block_hash.to_string()),
                 );
 
-                if let Some(block) = ledger
-                    .get_block(&store, HashOrIndex::Index(block_index))
+                if let Some(trimmed) = ledger
+                    .get_trimmed_block(&store, &block_hash)
                     .map_err(internal_error)?
                 {
-                    obj.insert("blocktime".to_string(), json!(block.header.timestamp()));
+                    obj.insert("blocktime".to_string(), json!(trimmed.header.timestamp()));
                 }
             }
         }
@@ -508,6 +507,25 @@ impl RpcServerBlockchain {
         }
     }
 
+    fn fetch_header(
+        ledger: &LedgerContract,
+        store: &neo_storage::persistence::StoreCache,
+        identifier: &RpcBlockHashOrIndex,
+    ) -> Result<Header, RpcException> {
+        let hash = match identifier {
+            RpcBlockHashOrIndex::Hash(hash) => *hash,
+            RpcBlockHashOrIndex::Index(index) => ledger
+                .get_block_hash_by_index(store, *index)
+                .map_err(internal_error)?
+                .ok_or_else(|| RpcException::from(RpcError::unknown_block()))?,
+        };
+        ledger
+            .get_trimmed_block(store, &hash)
+            .map_err(internal_error)?
+            .map(|trimmed| trimmed.header)
+            .ok_or_else(|| RpcException::from(RpcError::unknown_block()))
+    }
+
     fn fetch_payload_block(
         ledger: &LedgerContract,
         store: &neo_storage::persistence::StoreCache,
@@ -564,9 +582,8 @@ impl RpcServerBlockchain {
         current_index: u32,
         next_hash: Option<UInt256>,
     ) -> Map<String, Value> {
-        let header_clone = header.clone();
-        let hash = header_clone.hash();
-        let mut json = Map::new();
+        let hash = header.hash();
+        let mut json = Map::with_capacity(14);
         json.insert("hash".to_string(), Value::String(hash.to_string()));
         json.insert("size".to_string(), json!(header.size()));
         json.insert("version".to_string(), json!(header.version()));
