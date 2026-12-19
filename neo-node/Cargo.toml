@@ -82,7 +82,7 @@ neo-p2p = { workspace = true }
 # Phase 9 (F14): the assembly registers `MtlsRemoteSignerTransport` /
 # `RemoteSignerProvider`, so it activates the wallet's `remote` feature
 # explicitly instead of relying on that crate's default.
-neo-wallets = { workspace = true, features = ["remote", "tee"] }
+neo-wallets = { workspace = true, features = ["remote", "tee", "tx-builder"] }
 
 # TEMPORARILY DISABLED: neo-plugins being refactored
 # neo-plugins = { path = "../neo-plugins" }

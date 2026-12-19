@@ -17,7 +17,7 @@ neo-rpc-server.workspace = true
 neo-storage.workspace = true
 neo-system.workspace = true
 neo-vm.workspace = true
-neo-wallets.workspace = true
+neo-wallets = { workspace = true, features = ["tx-builder"] }
 num-bigint.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

@@ -71,9 +71,9 @@ pub use bip39::{get_mnemonic_code, get_mnemonic_code_with_language, mnemonic_to_
 pub use account::{Contract, StandardWalletAccount, UnlockState, WalletAccount, Witness};
 pub use bip32::{ExtendedKey, KeyPath};
 pub use external_key::{AccountIndex, ExternalKeyAccount, SigningBackend};
-pub use helper::{
-    AccountScriptResolver, Base58CheckDecode, Helper, build_transfer_script, emit_transfer,
-};
+#[cfg(feature = "tx-builder")]
+pub use helper::AccountScriptResolver;
+pub use helper::{Base58CheckDecode, Helper, build_transfer_script, emit_transfer};
 pub use key_pair::KeyPair;
 pub use memlock::LockedSecret;
 pub use multisig::{ContractSignatureContext, MultiSigWitnessBuilder, SignatureAddOutcome};

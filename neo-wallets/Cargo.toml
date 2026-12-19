@@ -33,6 +33,8 @@ default = ["remote"]
 # Disabling default features (`--no-default-features`) keeps the wallet core
 # usable without linking a TLS stack (used by neo-light-client / neo-web).
 remote = ["dep:reqwest"]
+# Snapshot-backed transaction construction & network-fee pricing (`helper::{network_fee,transfer}`).
+tx-builder = ["dep:neo-storage"]
 # Official Neo C# v3.11.3 SQLiteWallet (.db3) compatibility (non-wasm targets).
 sqlite = ["dep:rusqlite", "dep:cbc"]
 # Hardware Security Module signing (Ledger / PKCS#11), merged from neo-hsm.
@@ -70,7 +72,7 @@ neo-primitives = { workspace = true, features = ["time", "random"] }
 neo-protocol = { workspace = true }
 neo-cryptography = { workspace = true }
 neo-vm = { workspace = true }
-neo-storage = { workspace = true }
+neo-storage = { workspace = true, optional = true }
 neo-execution = { workspace = true, default-features = false }
 
 # Serialization / error handling
