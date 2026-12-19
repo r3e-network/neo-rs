@@ -210,6 +210,119 @@ impl Helper {
         crate::contract::Contract::try_create_multi_sig_redeem_script(m, &points)
     }
 
+    /// Streams the canonical multi-sig redeem script directly into `SHA-256 -> RIPEMD-160`
+    /// without allocating a script `Vec<u8>` or re-encoding compressed public keys.
+    ///
+    /// Matches `UInt160::from_script(&Helper::try_multi_sig_redeem_script(m, public_keys)?)`
+    /// identically, including C# `ECPoint.CompareTo` ordering and all bounds checks.
+    pub fn try_multi_sig_script_hash(m: usize, public_keys: &[Vec<u8>]) -> CoreResult<UInt160> {
+        let n = public_keys.len();
+        if n == 0 {
+            return Err(CoreError::invalid_operation(
+                "No public keys provided for multi-sig contract",
+            ));
+        }
+        if n > 1024 {
+            return Err(CoreError::invalid_operation(format!(
+                "Too many public keys: {n} (max 1024)"
+            )));
+        }
+        if !(1..=n).contains(&m) {
+            return Err(CoreError::invalid_operation(format!(
+                "Invalid multi-sig parameters: m={m}, n={n}"
+            )));
+        }
+
+        let mut hasher = neo_cryptography::Sha256Hasher::new();
+        let feed_push_int = |h: &mut neo_cryptography::Sha256Hasher, value: i64| {
+            if value == -1 {
+                h.update([OpCode::PUSHM1.byte()]);
+                return;
+            }
+            if (0..=16).contains(&value) {
+                h.update([OpCode::PUSH0.byte() + (value as u8)]);
+                return;
+            }
+            let (b, len) = neo_vm::encode_integer_fixed(value);
+            match len {
+                0 | 1 => h.update([OpCode::PUSHINT8.byte(), b[0]]),
+                2 => h.update([OpCode::PUSHINT16.byte(), b[0], b[1]]),
+                3 | 4 => h.update([OpCode::PUSHINT32.byte(), b[0], b[1], b[2], b[3]]),
+                _ => h.update([
+                    OpCode::PUSHINT64.byte(),
+                    b[0],
+                    b[1],
+                    b[2],
+                    b[3],
+                    b[4],
+                    b[5],
+                    b[6],
+                    b[7],
+                ]),
+            }
+        };
+
+        feed_push_int(&mut hasher, m as i64);
+
+        const MAX_STACK_KEYS: usize = 21;
+        if n <= MAX_STACK_KEYS {
+            let mut sorted: [Option<(ECPoint, &[u8])>; MAX_STACK_KEYS] = [const { None }; MAX_STACK_KEYS];
+            for (slot, key) in sorted.iter_mut().zip(public_keys.iter()) {
+                if key.len() != 33 {
+                    return Err(CoreError::invalid_operation(
+                        "Invalid public key: expected 33-byte compressed secp256r1 key".to_string(),
+                    ));
+                }
+                let point = ECPoint::decode_compressed_with_curve(
+                    neo_cryptography::ECCurve::Secp256r1,
+                    key,
+                )
+                .map_err(|e| CoreError::invalid_operation(format!("Invalid public key: {e}")))?;
+                *slot = Some((point, key.as_slice()));
+            }
+            let slice = &mut sorted[..n];
+            slice.sort_by(|a, b| a.as_ref().unwrap().0.cmp(&b.as_ref().unwrap().0));
+            for entry in slice {
+                let (_, key_bytes) = entry.as_ref().unwrap();
+                hasher.update([OpCode::PUSHDATA1.byte(), 33]);
+                hasher.update(key_bytes);
+            }
+        } else {
+            let mut sorted = Vec::with_capacity(n);
+            for key in public_keys {
+                if key.len() != 33 {
+                    return Err(CoreError::invalid_operation(
+                        "Invalid public key: expected 33-byte compressed secp256r1 key".to_string(),
+                    ));
+                }
+                let point = ECPoint::decode_compressed_with_curve(
+                    neo_cryptography::ECCurve::Secp256r1,
+                    key,
+                )
+                .map_err(|e| CoreError::invalid_operation(format!("Invalid public key: {e}")))?;
+                sorted.push((point, key.as_slice()));
+            }
+            sorted.sort_by(|a, b| a.0.cmp(&b.0));
+            for (_, key_bytes) in sorted {
+                hasher.update([OpCode::PUSHDATA1.byte(), 33]);
+                hasher.update(key_bytes);
+            }
+        }
+
+        feed_push_int(&mut hasher, n as i64);
+        let syscall_hash = Self::check_multisig_hash();
+        hasher.update([
+            OpCode::SYSCALL.byte(),
+            syscall_hash[0],
+            syscall_hash[1],
+            syscall_hash[2],
+            syscall_hash[3],
+        ]);
+        let sha = hasher.finalize();
+        let hash160 = neo_cryptography::Crypto::ripemd160(&sha);
+        Ok(UInt160::from_bytes(&hash160).unwrap_or_default())
+    }
+
     /// Creates a multi-sig redeem script (panics on invalid input).
     ///
     /// Prefer `try_multi_sig_redeem_script` for fallible construction.

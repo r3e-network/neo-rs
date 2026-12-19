@@ -3,10 +3,13 @@
 #![allow(unsafe_code)]
 
 use super::codec::{
-    DATA_TABLE_NAME, META_KEY_STATIC_HEAD, META_KEY_TIERING, META_KEY_VERSION, META_TABLE_NAME,
-    SCHEMA_VERSION, TAG_INLINE, TAG_STATIC_REF, TIERING_TAG_COLD_LEDGER_ONLY, TIERING_TAG_HYBRID,
-    TIERING_TAG_INLINE_ONLY, bounded_reverse_interval, decode_tagged_value, logical_value_len,
-    prefix_successor, with_decoded_tagged_value,
+    ALL_DATA_TABLES, DataTable, LEDGER_HASH_IDX_TABLE_NAME, LEDGER_TABLE_NAME,
+    META_KEY_STATIC_HEAD, META_KEY_TIERING, META_KEY_VERSION, META_TABLE_NAME, MPT_TABLE_NAME,
+    MdbxTables, OTHER_TABLE_NAME, SCHEMA_VERSION, STATE_TABLE_NAME, TAG_INLINE, TAG_STATIC_REF,
+    TIERING_TAG_COLD_LEDGER_ONLY, TIERING_TAG_HYBRID, TIERING_TAG_INLINE_ONLY,
+    bounded_reverse_interval, classify_data_key, decode_tagged_value, encode_physical_key,
+    hash_idx_lower_inclusive, hash_idx_upper_exclusive, logical_value_len, prefix_successor,
+    tables_for_prefix, with_decoded_tagged_value, with_logical_key,
 };
 use super::config::{MdbxConfig, MdbxSyncProfile, TieringPolicy};
 use super::snapshot::MdbxSnapshot;
@@ -77,8 +80,7 @@ unsafe impl Send for TrackedSpan {}
 pub struct MdbxStore {
     path: PathBuf,
     db: Arc<Database<NoWriteMap>>,
-    data_dbi: mdbx_sys::MDBX_dbi,
-    meta_dbi: mdbx_sys::MDBX_dbi,
+    tables: MdbxTables,
     static_files: Arc<StaticFileStore>,
     tiering: TieringPolicy,
     /// `true` only when `META_KEY_TIERING` on disk proves this DB was initialized
@@ -137,7 +139,7 @@ impl MdbxStore {
         };
 
         let options = DatabaseOptions {
-            max_tables: Some(4),
+            max_tables: Some(8),
             max_readers: Some(config.max_readers),
             page_size: config.page_size.map(PageSize::Set),
             no_rdahead: true,
@@ -157,7 +159,7 @@ impl MdbxStore {
             )?,
         );
 
-        let (data_dbi, meta_dbi, committed_head, persisted_tiering) =
+        let (tables, committed_head, persisted_tiering) =
             init_tables_and_head(&db, read_only, config.tiering)?;
         let cold_ledger_only_verified = persisted_tiering == Some(TIERING_TAG_COLD_LEDGER_ONLY)
             && matches!(config.tiering, TieringPolicy::ColdLedgerOnly { .. });
@@ -172,8 +174,7 @@ impl MdbxStore {
         Ok(Self {
             path: config.storage.path.clone(),
             db,
-            data_dbi,
-            meta_dbi,
+            tables,
             static_files,
             tiering: config.tiering,
             cold_ledger_only_verified,
@@ -382,37 +383,22 @@ impl MdbxStore {
                 .map_err(|err| Self::map_mdbx_err("begin_rw_txn", err))?;
             let txn_raw = txn.txn().0;
 
-            let cursor = WriteCursor::open(txn_raw, self.data_dbi)?;
-            let mut next_cold_pos = 0usize;
-            for (idx, (key, value)) in mutations.iter().enumerate() {
-                let is_cold = next_cold_pos < scratch.cold_indices.len()
-                    && scratch.cold_indices[next_cold_pos] == idx;
-                match value {
-                    Some(_) if is_cold => {
-                        let ptr = cold_refs[next_cold_pos];
-                        next_cold_pos += 1;
-                        let encoded_ptr = ptr.encode();
-                        let mut buf = [0u8; 1 + StaticFileRef::ENCODED_SIZE];
-                        buf[0] = TAG_STATIC_REF;
-                        buf[1..].copy_from_slice(&encoded_ptr);
-                        cursor.put(key, &buf)?;
-                    }
-                    Some(val) => {
-                        scratch.val_buf.clear();
-                        scratch.val_buf.reserve(1 + val.len());
-                        scratch.val_buf.push(TAG_INLINE);
-                        scratch.val_buf.extend_from_slice(val);
-                        cursor.put(key, &scratch.val_buf)?;
-                    }
-                    None => {
-                        del_raw_with_dbi(txn_raw, self.data_dbi, key)?;
-                    }
-                }
-            }
-            drop(cursor);
+            write_mutations_to_tables(
+                txn_raw,
+                self.tables,
+                mutations,
+                &scratch.cold_indices,
+                &cold_refs,
+                &mut scratch.val_buf,
+            )?;
 
             if let Some(head) = new_static_head {
-                put_raw_with_dbi(txn_raw, self.meta_dbi, META_KEY_STATIC_HEAD, &head.encode())?;
+                put_raw_with_dbi(
+                    txn_raw,
+                    self.tables.meta,
+                    META_KEY_STATIC_HEAD,
+                    &head.encode(),
+                )?;
             }
 
             txn.commit()
@@ -604,37 +590,22 @@ impl MdbxStore {
                 .map_err(|err| Self::map_mdbx_err("begin_rw_txn", err))?;
             let txn_raw = txn.txn().0;
 
-            let cursor = WriteCursor::open(txn_raw, self.data_dbi)?;
-            let mut next_cold_pos = 0usize;
-            for (idx, (key, value)) in mutations.iter().enumerate() {
-                let is_cold =
-                    next_cold_pos < cold_indices.len() && cold_indices[next_cold_pos] == idx;
-                match value {
-                    Some(_) if is_cold => {
-                        let ptr = cold_refs[next_cold_pos];
-                        next_cold_pos += 1;
-                        let encoded_ptr = ptr.encode();
-                        let mut buf = [0u8; 1 + StaticFileRef::ENCODED_SIZE];
-                        buf[0] = TAG_STATIC_REF;
-                        buf[1..].copy_from_slice(&encoded_ptr);
-                        cursor.put(key, &buf)?;
-                    }
-                    Some(val) => {
-                        val_buf.clear();
-                        val_buf.reserve(1 + val.len());
-                        val_buf.push(TAG_INLINE);
-                        val_buf.extend_from_slice(val);
-                        cursor.put(key, val_buf)?;
-                    }
-                    None => {
-                        del_raw_with_dbi(txn_raw, self.data_dbi, key)?;
-                    }
-                }
-            }
-            drop(cursor);
+            write_mutations_to_tables(
+                txn_raw,
+                self.tables,
+                &mutations,
+                cold_indices,
+                &cold_refs,
+                val_buf,
+            )?;
 
             if let Some(head) = new_static_head {
-                put_raw_with_dbi(txn_raw, self.meta_dbi, META_KEY_STATIC_HEAD, &head.encode())?;
+                put_raw_with_dbi(
+                    txn_raw,
+                    self.tables.meta,
+                    META_KEY_STATIC_HEAD,
+                    &head.encode(),
+                )?;
             }
 
             txn.commit()
@@ -692,7 +663,7 @@ impl WriteStore<Vec<u8>, Vec<u8>> for MdbxStore {
 impl ReadOnlyStoreGeneric<Vec<u8>, Vec<u8>> for MdbxStore {
     fn try_get(&self, key: &Vec<u8>) -> Option<Vec<u8>> {
         let txn = Self::begin_ro_txn_resilient(&self.db).expect("MDBX begin_ro_txn");
-        get_raw_with_dbi(txn.txn().0, self.data_dbi, key, &self.static_files)
+        get_logical_with_tables(txn.txn().0, self.tables, key, &self.static_files)
     }
 
     fn try_multi_get(&self, keys: &[Vec<u8>]) -> Vec<Option<Vec<u8>>> {
@@ -702,7 +673,7 @@ impl ReadOnlyStoreGeneric<Vec<u8>, Vec<u8>> for MdbxStore {
         let txn = Self::begin_ro_txn_resilient(&self.db).expect("MDBX begin_ro_txn");
         let txn_raw = txn.txn().0;
         keys.iter()
-            .map(|key| get_raw_with_dbi(txn_raw, self.data_dbi, key, &self.static_files))
+            .map(|key| get_logical_with_tables(txn_raw, self.tables, key, &self.static_files))
             .collect()
     }
 
@@ -713,7 +684,7 @@ impl ReadOnlyStoreGeneric<Vec<u8>, Vec<u8>> for MdbxStore {
     ) -> Box<dyn Iterator<Item = (Vec<u8>, Vec<u8>)> + '_> {
         Box::new(MdbxRangeIter::new(
             Arc::clone(&self.db),
-            self.data_dbi,
+            self.tables,
             Arc::clone(&self.static_files),
             key_prefix.map(Vec::as_slice),
             None,
@@ -733,7 +704,7 @@ impl ReadOnlyStoreGeneric<Vec<u8>, Vec<u8>> for MdbxStore {
         };
         Box::new(MdbxRangeIter::new(
             Arc::clone(&self.db),
-            self.data_dbi,
+            self.tables,
             Arc::clone(&self.static_files),
             (!lower.is_empty()).then_some(lower.as_slice()),
             upper.as_deref(),
@@ -747,7 +718,7 @@ impl ReadOnlyStoreGeneric<StorageKey, StorageItem> for MdbxStore {
         let txn = Self::begin_ro_txn_resilient(&self.db).expect("MDBX begin_ro_txn");
         let txn_raw = txn.txn().0;
         key.with_serialized_bytes(|raw| {
-            get_raw_with_dbi(txn_raw, self.data_dbi, raw, &self.static_files)
+            get_logical_with_tables(txn_raw, self.tables, raw, &self.static_files)
                 .map(StorageItem::from_bytes)
         })
     }
@@ -761,7 +732,7 @@ impl ReadOnlyStoreGeneric<StorageKey, StorageItem> for MdbxStore {
         keys.iter()
             .map(|key| {
                 key.with_serialized_bytes(|raw| {
-                    get_raw_with_dbi(txn_raw, self.data_dbi, raw, &self.static_files)
+                    get_logical_with_tables(txn_raw, self.tables, raw, &self.static_files)
                         .map(StorageItem::from_bytes)
                 })
             })
@@ -771,7 +742,7 @@ impl ReadOnlyStoreGeneric<StorageKey, StorageItem> for MdbxStore {
     fn contains(&self, key: &StorageKey) -> bool {
         let txn = Self::begin_ro_txn_resilient(&self.db).expect("MDBX begin_ro_txn");
         let txn_raw = txn.txn().0;
-        key.with_serialized_bytes(|raw| contains_raw_with_dbi(txn_raw, self.data_dbi, raw))
+        key.with_serialized_bytes(|raw| contains_logical_with_tables(txn_raw, self.tables, raw))
     }
 
     fn find(
@@ -782,7 +753,7 @@ impl ReadOnlyStoreGeneric<StorageKey, StorageItem> for MdbxStore {
         let prefix_bytes = key_prefix.map(StorageKey::to_array);
         let iter = MdbxRangeIter::new(
             Arc::clone(&self.db),
-            self.data_dbi,
+            self.tables,
             Arc::clone(&self.static_files),
             prefix_bytes.as_deref(),
             None,
@@ -805,7 +776,7 @@ impl ReadOnlyStoreGeneric<StorageKey, StorageItem> for MdbxStore {
         };
         let iter = MdbxRangeIter::new(
             Arc::clone(&self.db),
-            self.data_dbi,
+            self.tables,
             Arc::clone(&self.static_files),
             (!lower.is_empty()).then_some(lower.as_slice()),
             upper.as_deref(),
@@ -828,7 +799,7 @@ impl ReadOnlyStore for MdbxStore {
         let txn = Self::begin_ro_txn_resilient(&self.db).expect("MDBX begin_ro_txn");
         seek_limited_from_ro_txn(
             &txn,
-            self.data_dbi,
+            self.tables,
             &self.static_files,
             prefix_bytes.as_deref(),
             start_bytes.as_deref(),
@@ -848,7 +819,7 @@ impl Store for MdbxStore {
         let store_arc = Arc::new(self.clone_shared_handle());
         let snapshot = Arc::new(MdbxSnapshot::new(
             Arc::clone(&self.db),
-            self.data_dbi,
+            self.tables,
             store_arc,
             Arc::clone(&self.static_files),
             tx,
@@ -861,9 +832,9 @@ impl Store for MdbxStore {
 
     fn with_raw_value_bytes(&self, key: &[u8], visitor: &mut dyn FnMut(&[u8])) -> bool {
         let txn = Self::begin_ro_txn_resilient(&self.db).expect("MDBX begin_ro_txn");
-        with_raw_with_dbi(
+        with_logical_with_tables(
             txn.txn().0,
-            self.data_dbi,
+            self.tables,
             key,
             &self.static_files,
             |bytes| {
@@ -964,51 +935,40 @@ impl Store for MdbxStore {
             .db
             .begin_ro_txn()
             .map_err(|err| Self::map_mdbx_err("key_space_sizes begin_ro_txn", err))?;
-        let data_tbl = txn
-            .open_table(DATA_TABLE_NAME)
-            .map_err(|err| Self::map_mdbx_err("key_space_sizes open data", err))?;
-        let mut cursor = txn
-            .cursor(&data_tbl)
-            .map_err(|err| Self::map_mdbx_err("key_space_sizes cursor", err))?;
 
         let mut report = StoreKeySpaceReport::default();
-        let mut current: Option<StoreKeySpace> = None;
+        let mut grouped = std::collections::BTreeMap::<Vec<u8>, (u64, u64)>::new();
 
-        for row in cursor.iter_start::<Cow<'_, [u8]>, Cow<'_, [u8]>>() {
-            let (key, tagged) =
-                row.map_err(|err| Self::map_mdbx_err("key_space_sizes iter", err))?;
-            let val_len = logical_value_len(&tagged)?;
-            let entry_bytes = (key.len() as u64).saturating_add(val_len);
-            report.entries = report.entries.saturating_add(1);
-            report.bytes = report.bytes.saturating_add(entry_bytes);
-
-            let group_prefix = if prefix_len == 0 || key.len() <= prefix_len {
-                key.as_ref()
-            } else {
-                &key[..prefix_len]
-            };
-
-            match current.as_mut() {
-                Some(group) if group.prefix.as_slice() == group_prefix => {
-                    group.entries = group.entries.saturating_add(1);
-                    group.bytes = group.bytes.saturating_add(entry_bytes);
-                }
-                _ => {
-                    if let Some(finished) = current.take() {
-                        report.groups.push(finished);
-                    }
-                    current = Some(StoreKeySpace {
-                        prefix: group_prefix.to_vec(),
-                        entries: 1,
-                        bytes: entry_bytes,
-                    });
-                }
+        for table in ALL_DATA_TABLES {
+            let cursor = ReadCursor::open(txn.txn().0, self.tables.dbi(table));
+            let mut item = cursor.first();
+            while let Some((phys_key, tagged)) = item {
+                let val_len = logical_value_len(tagged)?;
+                with_logical_key(table, phys_key, |key| {
+                    let entry_bytes = (key.len() as u64).saturating_add(val_len);
+                    report.entries = report.entries.saturating_add(1);
+                    report.bytes = report.bytes.saturating_add(entry_bytes);
+                    let group_prefix = if prefix_len == 0 || key.len() <= prefix_len {
+                        key
+                    } else {
+                        &key[..prefix_len]
+                    };
+                    let slot = grouped.entry(group_prefix.to_vec()).or_insert((0, 0));
+                    slot.0 = slot.0.saturating_add(1);
+                    slot.1 = slot.1.saturating_add(entry_bytes);
+                });
+                item = cursor.next();
             }
         }
-        if let Some(finished) = current {
-            report.groups.push(finished);
-        }
 
+        report.groups = grouped
+            .into_iter()
+            .map(|(prefix, (entries, bytes))| StoreKeySpace {
+                prefix,
+                entries,
+                bytes,
+            })
+            .collect();
         report.groups.sort_by(|lhs, rhs| {
             rhs.bytes
                 .cmp(&lhs.bytes)
@@ -1085,8 +1045,7 @@ impl MdbxStore {
         Self {
             path: self.path.clone(),
             db: Arc::clone(&self.db),
-            data_dbi: self.data_dbi,
-            meta_dbi: self.meta_dbi,
+            tables: self.tables,
             static_files: Arc::clone(&self.static_files),
             tiering: self.tiering,
             cold_ledger_only_verified: self.cold_ledger_only_verified,
@@ -1145,19 +1104,11 @@ fn init_tables_and_head(
     db: &Database<NoWriteMap>,
     read_only: bool,
     opening_tiering: TieringPolicy,
-) -> StorageResult<(
-    mdbx_sys::MDBX_dbi,
-    mdbx_sys::MDBX_dbi,
-    StaticFileHead,
-    Option<u8>,
-)> {
+) -> StorageResult<(MdbxTables, StaticFileHead, Option<u8>)> {
     if read_only {
         let txn = db
             .begin_ro_txn()
             .map_err(|err| MdbxStore::map_mdbx_err("init begin_ro_txn", err))?;
-        let data_tbl = txn
-            .open_table(DATA_TABLE_NAME)
-            .map_err(|err| MdbxStore::map_mdbx_err("init open data table", err))?;
         let meta_tbl = txn
             .open_table(META_TABLE_NAME)
             .map_err(|err| MdbxStore::map_mdbx_err("init open meta table", err))?;
@@ -1167,22 +1118,55 @@ fn init_tables_and_head(
         {
             validate_schema_version_bytes(&version_bytes)?;
         }
-        let data_dbi = data_tbl.dbi();
-        let meta_dbi = meta_tbl.dbi();
+        let state_tbl = txn
+            .open_table(STATE_TABLE_NAME)
+            .map_err(|err| MdbxStore::map_mdbx_err("init open state table", err))?;
+        let ledger_hash_idx_tbl = txn
+            .open_table(LEDGER_HASH_IDX_TABLE_NAME)
+            .map_err(|err| MdbxStore::map_mdbx_err("init open ledger_hash_idx table", err))?;
+        let ledger_tbl = txn
+            .open_table(LEDGER_TABLE_NAME)
+            .map_err(|err| MdbxStore::map_mdbx_err("init open ledger table", err))?;
+        let mpt_tbl = txn
+            .open_table(MPT_TABLE_NAME)
+            .map_err(|err| MdbxStore::map_mdbx_err("init open mpt table", err))?;
+        let other_tbl = txn
+            .open_table(OTHER_TABLE_NAME)
+            .map_err(|err| MdbxStore::map_mdbx_err("init open other table", err))?;
+        let tables = MdbxTables {
+            state: state_tbl.dbi(),
+            ledger_hash_idx: ledger_hash_idx_tbl.dbi(),
+            ledger: ledger_tbl.dbi(),
+            mpt: mpt_tbl.dbi(),
+            other: other_tbl.dbi(),
+            meta: meta_tbl.dbi(),
+        };
         let head = read_static_head(&txn)?;
         let persisted_tiering = txn
             .get::<Cow<'_, [u8]>>(&meta_tbl, META_KEY_TIERING)
             .map_err(|err| MdbxStore::map_mdbx_err("init get tiering", err))?
             .and_then(|bytes| bytes.first().copied());
-        return Ok((data_dbi, meta_dbi, head, persisted_tiering));
+        return Ok((tables, head, persisted_tiering));
     }
 
     let txn = db
         .begin_rw_txn()
         .map_err(|err| MdbxStore::map_mdbx_err("init begin_rw_txn", err))?;
-    let data_tbl = txn
-        .create_table(DATA_TABLE_NAME, TableFlags::empty())
-        .map_err(|err| MdbxStore::map_mdbx_err("init create data table", err))?;
+    let state_tbl = txn
+        .create_table(STATE_TABLE_NAME, TableFlags::empty())
+        .map_err(|err| MdbxStore::map_mdbx_err("init create state table", err))?;
+    let ledger_hash_idx_tbl = txn
+        .create_table(LEDGER_HASH_IDX_TABLE_NAME, TableFlags::INTEGER_KEY)
+        .map_err(|err| MdbxStore::map_mdbx_err("init create ledger_hash_idx table", err))?;
+    let ledger_tbl = txn
+        .create_table(LEDGER_TABLE_NAME, TableFlags::empty())
+        .map_err(|err| MdbxStore::map_mdbx_err("init create ledger table", err))?;
+    let mpt_tbl = txn
+        .create_table(MPT_TABLE_NAME, TableFlags::empty())
+        .map_err(|err| MdbxStore::map_mdbx_err("init create mpt table", err))?;
+    let other_tbl = txn
+        .create_table(OTHER_TABLE_NAME, TableFlags::empty())
+        .map_err(|err| MdbxStore::map_mdbx_err("init create other table", err))?;
     let meta_tbl = txn
         .create_table(META_TABLE_NAME, TableFlags::empty())
         .map_err(|err| MdbxStore::map_mdbx_err("init create meta table", err))?;
@@ -1203,12 +1187,25 @@ fn init_tables_and_head(
                 .get::<Cow<'_, [u8]>>(&meta_tbl, META_KEY_STATIC_HEAD)
                 .map_err(|err| MdbxStore::map_mdbx_err("init check static_head", err))?
                 .is_some();
-            let has_data = txn
-                .cursor(&data_tbl)
-                .map_err(|err| MdbxStore::map_mdbx_err("init data cursor", err))?
-                .first::<Cow<'_, [u8]>, Cow<'_, [u8]>>()
-                .map_err(|err| MdbxStore::map_mdbx_err("init check data empty", err))?
-                .is_some();
+            let mut has_data = false;
+            for tbl in [
+                &state_tbl,
+                &ledger_hash_idx_tbl,
+                &ledger_tbl,
+                &mpt_tbl,
+                &other_tbl,
+            ] {
+                if txn
+                    .cursor(tbl)
+                    .map_err(|err| MdbxStore::map_mdbx_err("init data cursor", err))?
+                    .first::<Cow<'_, [u8]>, Cow<'_, [u8]>>()
+                    .map_err(|err| MdbxStore::map_mdbx_err("init check data empty", err))?
+                    .is_some()
+                {
+                    has_data = true;
+                    break;
+                }
+            }
             if has_tiering || has_head || has_data {
                 return Err(StorageError::serialization(
                     "existing MDBX database is missing schema version metadata",
@@ -1255,12 +1252,27 @@ fn init_tables_and_head(
         }
     };
 
-    txn.prime_for_permaopen(data_tbl);
+    txn.prime_for_permaopen(state_tbl);
+    txn.prime_for_permaopen(ledger_hash_idx_tbl);
+    txn.prime_for_permaopen(ledger_tbl);
+    txn.prime_for_permaopen(mpt_tbl);
+    txn.prime_for_permaopen(other_tbl);
     txn.prime_for_permaopen(meta_tbl);
     let (_, tables) = txn
         .commit_and_rebind_open_dbs()
         .map_err(|err| MdbxStore::map_mdbx_err("init commit", err))?;
-    Ok((tables[0].dbi(), tables[1].dbi(), head, persisted_tiering))
+    Ok((
+        MdbxTables {
+            state: tables[0].dbi(),
+            ledger_hash_idx: tables[1].dbi(),
+            ledger: tables[2].dbi(),
+            mpt: tables[3].dbi(),
+            other: tables[4].dbi(),
+            meta: tables[5].dbi(),
+        },
+        head,
+        persisted_tiering,
+    ))
 }
 
 fn read_static_head<K: libmdbx::TransactionKind>(
@@ -1334,7 +1346,45 @@ impl WriteCursor {
     }
 
     #[inline]
-    fn put(&self, key: &[u8], value: &[u8]) -> StorageResult<()> {
+    fn last_u32_key(&self) -> StorageResult<Option<u32>> {
+        let mut key_val = mdbx_sys::MDBX_val {
+            iov_len: 0,
+            iov_base: std::ptr::null_mut(),
+        };
+        let mut data_val = mdbx_sys::MDBX_val {
+            iov_len: 0,
+            iov_base: std::ptr::null_mut(),
+        };
+        // SAFETY: `self.raw` is open on an `MDBX_INTEGERKEY` table holding 4-byte `u32` keys.
+        let rc = unsafe {
+            mdbx_sys::mdbx_cursor_get(self.raw, &mut key_val, &mut data_val, mdbx_sys::MDBX_LAST)
+        };
+        match rc {
+            mdbx_sys::MDBX_SUCCESS if key_val.iov_len == 4 => {
+                // SAFETY: `iov_base` points to 4 valid bytes for the active RW txn.
+                let bytes = unsafe { std::slice::from_raw_parts(key_val.iov_base as *const u8, 4) };
+                Ok(Some(u32::from_ne_bytes([
+                    bytes[0], bytes[1], bytes[2], bytes[3],
+                ])))
+            }
+            mdbx_sys::MDBX_NOTFOUND => Ok(None),
+            mdbx_sys::MDBX_SUCCESS => Err(StorageError::serialization(format!(
+                "corrupt ledger_hash_idx key length {} (expected 4)",
+                key_val.iov_len
+            ))),
+            other => Err(StorageError::backend(format!(
+                "MDBX mdbx_cursor_get(MDBX_LAST) failed with rc={other}"
+            ))),
+        }
+    }
+
+    #[inline]
+    fn put_with_flags(
+        &self,
+        key: &[u8],
+        value: &[u8],
+        flags: mdbx_sys::MDBX_put_flags_t,
+    ) -> StorageResult<()> {
         let key_val = mdbx_sys::MDBX_val {
             iov_len: key.len(),
             iov_base: key.as_ptr() as *mut c_void,
@@ -1344,20 +1394,33 @@ impl WriteCursor {
             iov_base: value.as_ptr() as *mut c_void,
         };
         // SAFETY: `self.raw` is open for the enclosing RW txn, and `key`/`value` remain borrowed for the call.
-        let rc = unsafe {
-            mdbx_sys::mdbx_cursor_put(
-                self.raw,
-                &key_val,
-                &mut data_val,
-                mdbx_sys::MDBX_UPSERT as mdbx_sys::MDBX_put_flags_t,
-            )
-        };
+        let rc = unsafe { mdbx_sys::mdbx_cursor_put(self.raw, &key_val, &mut data_val, flags) };
         if rc != mdbx_sys::MDBX_SUCCESS {
             return Err(StorageError::backend(format!(
                 "MDBX mdbx_cursor_put failed with rc={rc}"
             )));
         }
         Ok(())
+    }
+
+    #[inline]
+    fn put(&self, key: &[u8], value: &[u8]) -> StorageResult<()> {
+        self.put_with_flags(
+            key,
+            value,
+            mdbx_sys::MDBX_UPSERT as mdbx_sys::MDBX_put_flags_t,
+        )
+    }
+
+    /// Rightmost-leaf append fast path; caller must prove `key` is strictly greater
+    /// than the table's current maximum key.
+    #[inline]
+    fn put_append(&self, key: &[u8], value: &[u8]) -> StorageResult<()> {
+        self.put_with_flags(
+            key,
+            value,
+            mdbx_sys::MDBX_APPEND as mdbx_sys::MDBX_put_flags_t,
+        )
     }
 }
 
@@ -1424,6 +1487,137 @@ fn del_raw_with_dbi(
     Ok(())
 }
 
+/// Writes a batch of sorted logical mutations across the 5 v2 data DBIs using
+/// lazily opened per-table RW cursors.
+fn write_mutations_to_tables(
+    txn_raw: *mut mdbx_sys::MDBX_txn,
+    tables: MdbxTables,
+    mutations: &[(&[u8], Option<&[u8]>)],
+    cold_indices: &[usize],
+    cold_refs: &[StaticFileRef],
+    val_buf: &mut Vec<u8>,
+) -> StorageResult<()> {
+    let mut cursors: [Option<WriteCursor>; 5] = [None, None, None, None, None];
+    let mut key_scratch = [0u8; 4];
+    let mut next_cold_pos = 0usize;
+    // Cached maximum height currently in `ledger_hash_idx` so monotonic block
+    // appends bypass B+Tree descent via `MDBX_APPEND`.
+    let mut hash_idx_max: Option<Option<u32>> = None;
+
+    for (idx, (key, value)) in mutations.iter().enumerate() {
+        let table = classify_data_key(key);
+        let dbi = tables.dbi(table);
+        let phys_key = encode_physical_key(table, key, &mut key_scratch);
+        let is_cold = next_cold_pos < cold_indices.len() && cold_indices[next_cold_pos] == idx;
+        match value {
+            Some(_) if is_cold => {
+                let ptr = cold_refs[next_cold_pos];
+                next_cold_pos += 1;
+                let encoded_ptr = ptr.encode();
+                let mut buf = [0u8; 1 + StaticFileRef::ENCODED_SIZE];
+                buf[0] = TAG_STATIC_REF;
+                buf[1..].copy_from_slice(&encoded_ptr);
+                put_table_entry(txn_raw, &mut cursors, &mut hash_idx_max, table, dbi, phys_key, &buf)?;
+            }
+            Some(val) => {
+                val_buf.clear();
+                val_buf.reserve(1 + val.len());
+                val_buf.push(TAG_INLINE);
+                val_buf.extend_from_slice(val);
+                put_table_entry(
+                    txn_raw,
+                    &mut cursors,
+                    &mut hash_idx_max,
+                    table,
+                    dbi,
+                    phys_key,
+                    val_buf,
+                )?;
+            }
+            None => {
+                del_raw_with_dbi(txn_raw, dbi, phys_key)?;
+                if table == DataTable::LedgerHashIdx {
+                    // Deleting may lower the table maximum; re-query before appending again.
+                    hash_idx_max = None;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[inline]
+fn put_table_entry(
+    txn_raw: *mut mdbx_sys::MDBX_txn,
+    cursors: &mut [Option<WriteCursor>; 5],
+    hash_idx_max: &mut Option<Option<u32>>,
+    table: DataTable,
+    dbi: mdbx_sys::MDBX_dbi,
+    phys_key: &[u8],
+    encoded_val: &[u8],
+) -> StorageResult<()> {
+    let slot = &mut cursors[table as usize];
+    if slot.is_none() {
+        *slot = Some(WriteCursor::open(txn_raw, dbi)?);
+    }
+    let cursor = slot.as_ref().unwrap();
+    if table == DataTable::LedgerHashIdx {
+        let h = u32::from_ne_bytes([phys_key[0], phys_key[1], phys_key[2], phys_key[3]]);
+        let current_max = match *hash_idx_max {
+            Some(m) => m,
+            None => {
+                let m = cursor.last_u32_key()?;
+                *hash_idx_max = Some(m);
+                m
+            }
+        };
+        if current_max.is_none_or(|prev| h > prev) {
+            cursor.put_append(phys_key, encoded_val)?;
+            *hash_idx_max = Some(Some(h));
+            return Ok(());
+        }
+    }
+    cursor.put(phys_key, encoded_val)
+}
+
+/// Direct zero-copy point lookup routed to the owning v2 `MDBX_dbi`.
+#[inline]
+pub(crate) fn with_logical_with_tables<R>(
+    txn: *mut mdbx_sys::MDBX_txn,
+    tables: MdbxTables,
+    logical_key: &[u8],
+    static_files: &StaticFileStore,
+    f: impl FnOnce(&[u8]) -> R,
+) -> Option<R> {
+    let table = classify_data_key(logical_key);
+    let mut key_scratch = [0u8; 4];
+    let phys_key = encode_physical_key(table, logical_key, &mut key_scratch);
+    with_raw_with_dbi(txn, tables.dbi(table), phys_key, static_files, f)
+}
+
+/// Direct point lookup routed to the owning v2 `MDBX_dbi`.
+#[inline]
+pub(crate) fn get_logical_with_tables(
+    txn: *mut mdbx_sys::MDBX_txn,
+    tables: MdbxTables,
+    logical_key: &[u8],
+    static_files: &StaticFileStore,
+) -> Option<Vec<u8>> {
+    with_logical_with_tables(txn, tables, logical_key, static_files, <[u8]>::to_vec)
+}
+
+#[inline]
+fn contains_logical_with_tables(
+    txn: *mut mdbx_sys::MDBX_txn,
+    tables: MdbxTables,
+    logical_key: &[u8],
+) -> bool {
+    let table = classify_data_key(logical_key);
+    let mut key_scratch = [0u8; 4];
+    let phys_key = encode_physical_key(table, logical_key, &mut key_scratch);
+    contains_raw_with_dbi(txn, tables.dbi(table), phys_key)
+}
+
 /// Direct zero-copy point lookup via cached `MDBX_dbi` bypassing `open_table` / `CString`.
 #[inline]
 pub(crate) fn with_raw_with_dbi<R>(
@@ -1459,17 +1653,6 @@ pub(crate) fn with_raw_with_dbi<R>(
         mdbx_sys::MDBX_NOTFOUND => None,
         other => panic!("MDBX mdbx_get failed with rc={other}"),
     }
-}
-
-/// Direct point lookup via cached `MDBX_dbi` bypassing `open_table` / `CString`.
-#[inline]
-pub(crate) fn get_raw_with_dbi(
-    txn: *mut mdbx_sys::MDBX_txn,
-    dbi: mdbx_sys::MDBX_dbi,
-    key: &[u8],
-    static_files: &StaticFileStore,
-) -> Option<Vec<u8>> {
-    with_raw_with_dbi(txn, dbi, key, static_files, <[u8]>::to_vec)
 }
 
 #[inline]
@@ -1612,9 +1795,195 @@ impl Drop for ReadCursor {
     }
 }
 
+fn seek_table_chunk(
+    txn: &Transaction<'_, RO, NoWriteMap>,
+    table: DataTable,
+    dbi: mdbx_sys::MDBX_dbi,
+    static_files: &StaticFileStore,
+    prefix: Option<&[u8]>,
+    upper_exclusive: Option<&[u8]>,
+    direction: SeekDirection,
+    excl_cursor_key: Option<&[u8]>,
+    limit: usize,
+) -> (Vec<(Vec<u8>, Vec<u8>)>, bool) {
+    if limit == 0 {
+        return (Vec::new(), true);
+    }
+    let prefix = prefix.filter(|p| !p.is_empty());
+    let cursor = ReadCursor::open(txn.txn().0, dbi);
+    let mut rows = Vec::with_capacity(limit.min(64));
+    let mut exhausted = false;
+
+    match direction {
+        SeekDirection::Forward => {
+            if let (Some(p), Some(s)) = (prefix, excl_cursor_key)
+                && prefix_successor(p).is_some_and(|u| s >= u.as_slice())
+            {
+                return (Vec::new(), true);
+            }
+            let seek_logical = match (prefix, excl_cursor_key) {
+                (Some(p), Some(s)) if s > p => Some(s),
+                (Some(p), _) => Some(p),
+                (None, Some(s)) => Some(s),
+                (None, None) => None,
+            };
+            let mut item = if table == DataTable::LedgerHashIdx {
+                match seek_logical {
+                    Some(b) => match hash_idx_lower_inclusive(b) {
+                        Some(h) => cursor.set_range(&h.to_ne_bytes()),
+                        None => return (Vec::new(), true),
+                    },
+                    None => cursor.first(),
+                }
+            } else {
+                match seek_logical {
+                    Some(b) => cursor.set_range(b),
+                    None => cursor.first(),
+                }
+            };
+
+            while let Some((phys_k, tagged)) = item {
+                let mut skip = false;
+                let mut stop = false;
+                let mut match_vec = None;
+                with_logical_key(table, phys_k, |k| {
+                    if let Some(s) = excl_cursor_key
+                        && k <= s
+                    {
+                        skip = true;
+                        return;
+                    }
+                    if let Some(p) = prefix
+                        && !k.starts_with(p)
+                    {
+                        stop = true;
+                        return;
+                    }
+                    if let Some(u) = upper_exclusive
+                        && k >= u
+                    {
+                        stop = true;
+                        return;
+                    }
+                    match_vec = Some(k.to_vec());
+                });
+                if stop {
+                    exhausted = true;
+                    break;
+                }
+                if skip {
+                    item = cursor.next();
+                    continue;
+                }
+                let v = decode_tagged_value(tagged, static_files).expect("decode value");
+                rows.push((match_vec.expect("matched key"), v));
+                if rows.len() == limit {
+                    break;
+                }
+                item = cursor.next();
+            }
+            if rows.len() < limit {
+                exhausted = true;
+            }
+        }
+        SeekDirection::Backward => {
+            if let (Some(p), Some(s)) = (prefix, excl_cursor_key)
+                && s <= p
+            {
+                return (Vec::new(), true);
+            }
+            let prefix_upper = prefix.and_then(prefix_successor);
+            let effective_upper: Option<&[u8]> =
+                match (prefix_upper.as_deref(), upper_exclusive, excl_cursor_key) {
+                    (Some(a), Some(b), Some(c)) => Some(a.min(b).min(c)),
+                    (Some(a), Some(b), None) => Some(a.min(b)),
+                    (Some(a), None, Some(c)) => Some(a.min(c)),
+                    (None, Some(b), Some(c)) => Some(b.min(c)),
+                    (Some(a), None, None) => Some(a),
+                    (None, Some(b), None) => Some(b),
+                    (None, None, Some(c)) => Some(c),
+                    (None, None, None) => None,
+                };
+            let mut item = if table == DataTable::LedgerHashIdx {
+                match effective_upper {
+                    Some(u) => match hash_idx_upper_exclusive(u) {
+                        None => return (Vec::new(), true),
+                        Some(None) => cursor.last(),
+                        Some(Some(uh)) => {
+                            if cursor.set_range(&uh.to_ne_bytes()).is_some() {
+                                cursor.prev()
+                            } else {
+                                cursor.last()
+                            }
+                        }
+                    },
+                    None => cursor.last(),
+                }
+            } else {
+                match effective_upper {
+                    Some(u) => {
+                        if cursor.set_range(u).is_some() {
+                            cursor.prev()
+                        } else {
+                            cursor.last()
+                        }
+                    }
+                    None => cursor.last(),
+                }
+            };
+
+            while let Some((phys_k, tagged)) = item {
+                let mut skip = false;
+                let mut stop = false;
+                let mut match_vec = None;
+                with_logical_key(table, phys_k, |k| {
+                    if let Some(s) = excl_cursor_key
+                        && k >= s
+                    {
+                        skip = true;
+                        return;
+                    }
+                    if let Some(u) = upper_exclusive
+                        && k >= u
+                    {
+                        skip = true;
+                        return;
+                    }
+                    if let Some(p) = prefix
+                        && !k.starts_with(p)
+                    {
+                        stop = true;
+                        return;
+                    }
+                    match_vec = Some(k.to_vec());
+                });
+                if stop {
+                    exhausted = true;
+                    break;
+                }
+                if skip {
+                    item = cursor.prev();
+                    continue;
+                }
+                let v = decode_tagged_value(tagged, static_files).expect("decode value");
+                rows.push((match_vec.expect("matched key"), v));
+                if rows.len() == limit {
+                    break;
+                }
+                item = cursor.prev();
+            }
+            if rows.len() < limit {
+                exhausted = true;
+            }
+        }
+    }
+
+    (rows, exhausted)
+}
+
 pub(crate) fn seek_limited_from_ro_txn(
     txn: &Transaction<'_, RO, NoWriteMap>,
-    data_dbi: mdbx_sys::MDBX_dbi,
+    tables: MdbxTables,
     static_files: &StaticFileStore,
     key_prefix: Option<&[u8]>,
     start: Option<&[u8]>,
@@ -1624,105 +1993,24 @@ pub(crate) fn seek_limited_from_ro_txn(
     if limit == 0 {
         return Vec::new();
     }
-
-    let cursor = ReadCursor::open(txn.txn().0, data_dbi);
-    let mut out = Vec::with_capacity(limit.min(64));
-
-    match direction {
-        SeekDirection::Forward => {
-            if let (Some(prefix), Some(cursor_key)) = (key_prefix, start)
-                && prefix_successor(prefix).is_some_and(|upper| cursor_key >= upper.as_slice())
-            {
-                return Vec::new();
-            }
-            let seek_key = match (key_prefix, start) {
-                (Some(p), Some(s)) if s > p => s,
-                (Some(p), _) => p,
-                (None, Some(s)) => s,
-                (None, None) => &[],
-            };
-            let mut item = if seek_key.is_empty() {
-                cursor.first()
-            } else {
-                cursor.set_range(seek_key)
-            };
-
-            while let Some((key, tagged)) = item {
-                if let Some(prefix) = key_prefix
-                    && !key.starts_with(prefix)
-                {
-                    break;
-                }
-                if let Some(cursor_key) = start
-                    && key <= cursor_key
-                {
-                    item = cursor.next();
-                    continue;
-                }
-                let value = decode_tagged_value(tagged, static_files).expect("decode value");
-                out.push((key.to_vec(), value));
-                if out.len() == limit {
-                    break;
-                }
-                item = cursor.next();
-            }
-        }
-        SeekDirection::Backward => {
-            if let (Some(prefix), Some(cursor_key)) = (key_prefix, start)
-                && cursor_key <= prefix
-            {
-                return Vec::new();
-            }
-            let prefix_upper =
-                key_prefix.and_then(|p| (!p.is_empty()).then(|| prefix_successor(p)).flatten());
-            let effective_upper: Option<&[u8]> = match (prefix_upper.as_deref(), start) {
-                (Some(u), Some(s)) => Some(u.min(s)),
-                (Some(u), None) => Some(u),
-                (None, Some(s)) => Some(s),
-                (None, None) => None,
-            };
-
-            let mut item = match effective_upper {
-                Some(upper) => {
-                    if cursor.set_range(upper).is_some() {
-                        cursor.prev()
-                    } else {
-                        cursor.last()
-                    }
-                }
-                None => cursor.last(),
-            };
-
-            while let Some((key, tagged)) = item {
-                if let Some(prefix) = key_prefix
-                    && !key.starts_with(prefix)
-                {
-                    break;
-                }
-                if let Some(cursor_key) = start
-                    && key >= cursor_key
-                {
-                    item = cursor.prev();
-                    continue;
-                }
-                let value = decode_tagged_value(tagged, static_files).expect("decode value");
-                out.push((key.to_vec(), value));
-                if out.len() == limit {
-                    break;
-                }
-                item = cursor.prev();
-            }
-        }
-    }
-
-    out
+    let (rows, _) = fetch_range_chunk(
+        txn,
+        tables,
+        static_files,
+        key_prefix,
+        None,
+        direction,
+        start,
+        limit,
+    );
+    rows
 }
 
-/// Fetches up to `chunk_limit` `(key, decoded_value)` pairs from a read-only transaction,
-/// returning `(rows, exhausted)`.
+/// Fetches up to `chunk_limit` `(logical_key, decoded_value)` pairs across the
+/// minimal matching subset of v2 `MDBX` tables, returning `(rows, exhausted)`.
 pub(crate) fn fetch_range_chunk(
     tx: &Transaction<'_, RO, NoWriteMap>,
-    data_dbi: mdbx_sys::MDBX_dbi,
+    tables: MdbxTables,
     static_files: &StaticFileStore,
     prefix: Option<&[u8]>,
     upper_exclusive: Option<&[u8]>,
@@ -1730,115 +2018,54 @@ pub(crate) fn fetch_range_chunk(
     last_yielded_key: Option<&[u8]>,
     chunk_limit: usize,
 ) -> (Vec<(Vec<u8>, Vec<u8>)>, bool) {
-    let cursor = ReadCursor::open(tx.txn().0, data_dbi);
-
-    let mut rows = Vec::with_capacity(chunk_limit);
-    let mut exhausted = false;
-
-    match direction {
-        SeekDirection::Forward => {
-            let mut item = match last_yielded_key {
-                Some(last) => cursor.set_range(last),
-                None => match prefix.filter(|p| !p.is_empty()) {
-                    Some(p) => cursor.set_range(p),
-                    None => cursor.first(),
-                },
-            };
-
-            while let Some((k, tagged)) = item {
-                if let Some(last) = last_yielded_key
-                    && k <= last
-                {
-                    item = cursor.next();
-                    continue;
-                }
-                if let Some(p) = prefix.filter(|p| !p.is_empty())
-                    && !k.starts_with(p)
-                {
-                    exhausted = true;
-                    break;
-                }
-                if let Some(u) = upper_exclusive
-                    && k >= u
-                {
-                    exhausted = true;
-                    break;
-                }
-                let v = decode_tagged_value(tagged, static_files).expect("decode");
-                rows.push((k.to_vec(), v));
-                if rows.len() == chunk_limit {
-                    break;
-                }
-                item = cursor.next();
-            }
-            if rows.len() < chunk_limit {
-                exhausted = true;
-            }
-        }
-        SeekDirection::Backward => {
-            let mut item = match last_yielded_key {
-                Some(last) => {
-                    if cursor.set_range(last).is_some() {
-                        cursor.prev()
-                    } else {
-                        cursor.last()
-                    }
-                }
-                None => {
-                    let prefix_upper = prefix.filter(|p| !p.is_empty()).and_then(prefix_successor);
-                    let effective_upper: Option<&[u8]> =
-                        match (prefix_upper.as_deref(), upper_exclusive) {
-                            (Some(a), Some(b)) => Some(a.min(b)),
-                            (Some(a), None) => Some(a),
-                            (None, Some(b)) => Some(b),
-                            (None, None) => None,
-                        };
-                    match effective_upper {
-                        Some(upper) => {
-                            if cursor.set_range(upper).is_some() {
-                                cursor.prev()
-                            } else {
-                                cursor.last()
-                            }
-                        }
-                        None => cursor.last(),
-                    }
-                }
-            };
-
-            while let Some((k, tagged)) = item {
-                if let Some(last) = last_yielded_key
-                    && k >= last
-                {
-                    item = cursor.prev();
-                    continue;
-                }
-                if let Some(u) = upper_exclusive
-                    && k >= u
-                {
-                    item = cursor.prev();
-                    continue;
-                }
-                if let Some(p) = prefix.filter(|p| !p.is_empty())
-                    && !k.starts_with(p)
-                {
-                    exhausted = true;
-                    break;
-                }
-                let v = decode_tagged_value(tagged, static_files).expect("decode");
-                rows.push((k.to_vec(), v));
-                if rows.len() == chunk_limit {
-                    break;
-                }
-                item = cursor.prev();
-            }
-            if rows.len() < chunk_limit {
-                exhausted = true;
-            }
-        }
+    if chunk_limit == 0 {
+        return (Vec::new(), true);
+    }
+    let selected = tables_for_prefix(prefix);
+    let slice = selected.as_slice();
+    if slice.len() == 1 {
+        let table = slice[0];
+        return seek_table_chunk(
+            tx,
+            table,
+            tables.dbi(table),
+            static_files,
+            prefix,
+            upper_exclusive,
+            direction,
+            last_yielded_key,
+            chunk_limit,
+        );
     }
 
-    (rows, exhausted)
+    let mut merged = Vec::new();
+    let mut all_exhausted = true;
+    for &table in slice {
+        let (mut part, part_exhausted) = seek_table_chunk(
+            tx,
+            table,
+            tables.dbi(table),
+            static_files,
+            prefix,
+            upper_exclusive,
+            direction,
+            last_yielded_key,
+            chunk_limit,
+        );
+        if !part_exhausted {
+            all_exhausted = false;
+        }
+        merged.append(&mut part);
+    }
+    match direction {
+        SeekDirection::Forward => merged.sort_by(|a, b| a.0.cmp(&b.0)),
+        SeekDirection::Backward => merged.sort_by(|a, b| b.0.cmp(&a.0)),
+    }
+    let truncated = merged.len() > chunk_limit;
+    if truncated {
+        merged.truncate(chunk_limit);
+    }
+    (merged, all_exhausted && !truncated)
 }
 
 /// Lazy chunked cursor iterator over short-lived `MDBX` read-only transactions.
@@ -1847,7 +2074,7 @@ pub(crate) fn fetch_range_chunk(
 /// unexhausted iterators never pin `max_readers` slots or MVCC pages.
 pub(crate) struct MdbxRangeIter {
     db: Arc<Database<NoWriteMap>>,
-    data_dbi: mdbx_sys::MDBX_dbi,
+    tables: MdbxTables,
     static_files: Arc<StaticFileStore>,
     prefix: Option<Vec<u8>>,
     upper_exclusive: Option<Vec<u8>>,
@@ -1861,7 +2088,7 @@ pub(crate) struct MdbxRangeIter {
 impl MdbxRangeIter {
     pub(crate) fn new(
         db: Arc<Database<NoWriteMap>>,
-        data_dbi: mdbx_sys::MDBX_dbi,
+        tables: MdbxTables,
         static_files: Arc<StaticFileStore>,
         prefix: Option<&[u8]>,
         upper_exclusive: Option<&[u8]>,
@@ -1869,7 +2096,7 @@ impl MdbxRangeIter {
     ) -> Self {
         Self {
             db,
-            data_dbi,
+            tables,
             static_files,
             prefix: prefix.filter(|p| !p.is_empty()).map(<[u8]>::to_vec),
             upper_exclusive: upper_exclusive.map(<[u8]>::to_vec),
@@ -1894,7 +2121,7 @@ impl MdbxRangeIter {
         let txn = MdbxStore::begin_ro_txn_resilient(&self.db).expect("MDBX begin_ro_txn");
         let (rows, exhausted) = fetch_range_chunk(
             &txn,
-            self.data_dbi,
+            self.tables,
             &self.static_files,
             self.prefix.as_deref(),
             self.upper_exclusive.as_deref(),

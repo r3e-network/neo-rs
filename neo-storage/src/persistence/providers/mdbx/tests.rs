@@ -786,3 +786,207 @@ fn store_cache_bypasses_read_cache_on_mdbx_and_memory_store() {
         "StoreCache must bypass HotKeyCache on in-memory MemoryStore"
     );
 }
+
+#[test]
+fn mdbx_v2_routes_multi_dbi_integer_key_and_matches_memory_store() {
+    use super::codec::{
+        LEDGER_HASH_IDX_TABLE_NAME, LEDGER_TABLE_NAME, META_KEY_VERSION, META_TABLE_NAME,
+        MPT_TABLE_NAME, OTHER_TABLE_NAME, SCHEMA_VERSION, STATE_TABLE_NAME,
+        hash_idx_lower_inclusive, hash_idx_upper_exclusive, tables_for_prefix,
+    };
+    use crate::persistence::providers::MemoryStore;
+    use crate::persistence::write_store::WriteStore;
+    use libmdbx::{Database, DatabaseOptions, Mode, NoWriteMap, WriteFlags};
+
+    // Pure range-bound boundary checks for `ledger_hash_idx`.
+    let h0 = StorageKey::new(-4, [vec![0x09u8], 0u32.to_be_bytes().to_vec()].concat()).to_array();
+    let h5 = StorageKey::new(-4, [vec![0x09u8], 5u32.to_be_bytes().to_vec()].concat()).to_array();
+    let hmax =
+        StorageKey::new(-4, [vec![0x09u8], u32::MAX.to_be_bytes().to_vec()].concat()).to_array();
+    assert_eq!(hash_idx_lower_inclusive(&h0[..5]), Some(0));
+    assert_eq!(hash_idx_lower_inclusive(&h5), Some(5));
+    assert_eq!(hash_idx_lower_inclusive(&[h5.as_slice(), &[1]].concat()), Some(6));
+    assert_eq!(hash_idx_lower_inclusive(&[hmax.as_slice(), &[1]].concat()), None);
+    assert_eq!(hash_idx_upper_exclusive(&h0[..5]), None);
+    assert_eq!(hash_idx_upper_exclusive(&h0), None);
+    assert_eq!(hash_idx_upper_exclusive(&h5), Some(Some(5)));
+    assert_eq!(
+        hash_idx_upper_exclusive(&[h5.as_slice(), &[1]].concat()),
+        Some(Some(6))
+    );
+    assert_eq!(
+        hash_idx_upper_exclusive(&[hmax.as_slice(), &[1]].concat()),
+        Some(None)
+    );
+    assert_eq!(
+        tables_for_prefix(Some(&StorageKey::new(-5, vec![0x14]).to_array())).as_slice(),
+        &[super::codec::DataTable::State]
+    );
+    assert_eq!(
+        tables_for_prefix(Some(&StorageKey::new(i32::MIN, vec![0xf0]).to_array())).as_slice(),
+        &[super::codec::DataTable::Mpt]
+    );
+    assert_eq!(
+        tables_for_prefix(Some(&StorageKey::new(-4, vec![0x05]).to_array())).as_slice(),
+        &[super::codec::DataTable::Ledger]
+    );
+
+    // Build identical datasets in `MdbxStore` (v2) and `MemoryStore`.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut mdbx = MdbxStore::open(&test_config(dir.path())).expect("open v2");
+    let mut mem = MemoryStore::new();
+
+    let mut entries: Vec<(Vec<u8>, Vec<u8>)> = vec![
+        (vec![0xAA, 0xBB], vec![1, 2]), // other
+        (StorageKey::new(1, vec![0x10]).to_array(), vec![10]), // state
+        (StorageKey::new(-5, vec![0x14, 0x01]).to_array(), vec![20]), // state (NeoToken)
+        (
+            StorageKey::new(-4, [vec![0x05u8], vec![0x11u8; 32]].concat()).to_array(),
+            vec![30; 64],
+        ), // ledger (block)
+        (
+            StorageKey::new(-4, vec![0x09, 0x01]).to_array(),
+            vec![31],
+        ), // malformed short 0x09 key -> ledger (lossless bijection)
+        (StorageKey::new(i32::MIN, vec![0xf0, 0, 0, 0, 1]).to_array(), vec![40]), // mpt
+    ];
+    for height in [0u32, 1, 255, 256, 70_000, u32::MAX] {
+        let mut suffix = Vec::with_capacity(5);
+        suffix.push(0x09);
+        suffix.extend_from_slice(&height.to_be_bytes());
+        entries.push((StorageKey::new(-4, suffix).to_array(), vec![height as u8; 32]));
+    }
+    for (k, v) in &entries {
+        mdbx.put(k.clone(), v.clone()).expect("mdbx put");
+        mem.put(k.clone(), v.clone()).expect("mem put");
+    }
+
+    // Verify full scan, Ledger prefix scan, block-hash prefix scan, backward scan, and seek_limited.
+    let ledger_prefix = (-4i32).to_le_bytes().to_vec();
+    let hash_prefix = [(-4i32).to_le_bytes().as_slice(), &[0x09]].concat();
+    for prefix in [None, Some(&ledger_prefix), Some(&hash_prefix)] {
+        for dir_mode in [SeekDirection::Forward, SeekDirection::Backward] {
+            let got: Vec<_> = mdbx.find(prefix, dir_mode).collect();
+            let expected: Vec<_> = mem.find(prefix, dir_mode).collect();
+            assert_eq!(got, expected, "mismatch for prefix={prefix:?} dir={dir_mode:?}");
+        }
+    }
+    let start_h256 =
+        StorageKey::new(-4, [vec![0x09u8], 256u32.to_be_bytes().to_vec()].concat());
+    let hash_prefix_sk = StorageKey::from_bytes(&hash_prefix);
+    assert_eq!(
+        mdbx.seek_limited(Some(&hash_prefix_sk), Some(&start_h256), SeekDirection::Forward, 3),
+        mem.seek_limited(Some(&hash_prefix_sk), Some(&start_h256), SeekDirection::Forward, 3),
+    );
+    assert_eq!(
+        mdbx.seek_limited(Some(&hash_prefix_sk), Some(&start_h256), SeekDirection::Backward, 3),
+        mem.seek_limited(Some(&hash_prefix_sk), Some(&start_h256), SeekDirection::Backward, 3),
+    );
+    let ks_mdbx = mdbx.key_space_sizes(4).expect("mdbx key_space_sizes");
+    assert_eq!(ks_mdbx.entries, entries.len() as u64);
+
+    // Inspect raw named DBIs on disk to prove physical routing and `MDBX_INTEGERKEY` encoding.
+    drop(mdbx);
+    {
+        let db = Database::<NoWriteMap>::open_with_options(
+            dir.path(),
+            DatabaseOptions {
+                max_tables: Some(8),
+                mode: Mode::ReadWrite(Default::default()),
+                ..Default::default()
+            },
+        )
+        .expect("raw open");
+        let txn = db.begin_rw_txn().expect("rw txn");
+        let meta = txn.open_table(META_TABLE_NAME).expect("meta");
+        let ver: std::borrow::Cow<'_, [u8]> = txn
+            .get(&meta, META_KEY_VERSION)
+            .expect("get ver")
+            .expect("ver present");
+        assert_eq!(ver.as_ref(), SCHEMA_VERSION.to_le_bytes());
+
+        let state = txn.open_table(STATE_TABLE_NAME).expect("state");
+        let hash_idx = txn
+            .open_table(LEDGER_HASH_IDX_TABLE_NAME)
+            .expect("ledger_hash_idx");
+        let ledger = txn.open_table(LEDGER_TABLE_NAME).expect("ledger");
+        let mpt = txn.open_table(MPT_TABLE_NAME).expect("mpt");
+        let other = txn.open_table(OTHER_TABLE_NAME).expect("other");
+        assert_eq!(txn.table_stat(&state).expect("stat").entries(), 2);
+        assert_eq!(txn.table_stat(&hash_idx).expect("stat").entries(), 6);
+        assert_eq!(txn.table_stat(&ledger).expect("stat").entries(), 2);
+        assert_eq!(txn.table_stat(&mpt).expect("stat").entries(), 1);
+        assert_eq!(txn.table_stat(&other).expect("stat").entries(), 1);
+
+        // Confirm physical key inside `ledger_hash_idx` is 4-byte native-endian `u32`.
+        let k_70k = 70_000u32.to_ne_bytes();
+        let val_70k: Option<std::borrow::Cow<'_, [u8]>> =
+            txn.get(&hash_idx, k_70k).expect("get integer key");
+        assert!(val_70k.is_some());
+
+        // Downgrade metadata version to 1 and verify both RW and RO opens fail closed.
+        txn.put(
+            &meta,
+            META_KEY_VERSION,
+            1u32.to_le_bytes(),
+            WriteFlags::UPSERT,
+        )
+        .expect("set v1");
+        txn.commit().expect("commit v1");
+    }
+    let err_rw = MdbxStore::open(&test_config(dir.path())).expect_err("reject v1 rw");
+    assert!(err_rw.to_string().contains("schema version 1"));
+    let mut ro_cfg = test_config(dir.path());
+    ro_cfg.storage.read_only = true;
+    let err_ro = MdbxStore::open(&ro_cfg).expect_err("reject v1 ro");
+    assert!(err_ro.to_string().contains("schema version 1"));
+}
+
+#[test]
+fn mdbx_ledger_hash_idx_append_handles_backfill_overwrite_and_delete() {
+    use crate::persistence::write_store::WriteStore;
+
+    let hash_key = |h: u32| -> Vec<u8> {
+        let mut suffix = Vec::with_capacity(5);
+        suffix.push(0x09);
+        suffix.extend_from_slice(&h.to_be_bytes());
+        StorageKey::new(-4, suffix).to_array()
+    };
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut store = MdbxStore::open(&test_config(dir.path())).expect("open");
+
+    // Monotonic append sequence (takes MDBX_APPEND path).
+    {
+        let mut snap = store.snapshot();
+        let s = Arc::get_mut(&mut snap).expect("exclusive");
+        for h in [0u32, 1, 2, 10] {
+            s.put(hash_key(h), vec![h as u8; 32]).expect("put");
+        }
+        s.try_commit().expect("commit monotonic");
+    }
+    // Mixed backfill + overwrite max + higher append in one batch.
+    {
+        let mut snap = store.snapshot();
+        let s = Arc::get_mut(&mut snap).expect("exclusive");
+        s.put(hash_key(5), vec![55; 32]).expect("backfill 5");
+        s.put(hash_key(10), vec![101; 32]).expect("overwrite max 10");
+        s.put(hash_key(12), vec![12; 32]).expect("append 12");
+        s.try_commit().expect("commit mixed");
+    }
+    // Delete current max (12), then insert 8 and 11 in the same batch (re-queries last key).
+    {
+        let mut snap = store.snapshot();
+        let s = Arc::get_mut(&mut snap).expect("exclusive");
+        s.delete(hash_key(12)).expect("delete 12");
+        s.put(hash_key(8), vec![8; 32]).expect("put 8");
+        s.put(hash_key(11), vec![11; 32]).expect("put 11");
+        s.try_commit().expect("commit after delete");
+    }
+    // Verify exact final state and clean single-key overwrite.
+    store.put(hash_key(5), vec![56; 32]).expect("overwrite 5");
+    let expected: Vec<(u32, u8)> = vec![(0, 0), (1, 1), (2, 2), (5, 56), (8, 8), (10, 101), (11, 11)];
+    for (h, tag) in expected {
+        assert_eq!(store.try_get(&hash_key(h)), Some(vec![tag; 32]), "height={h}");
+    }
+    assert_eq!(store.try_get(&hash_key(12)), None);
+}

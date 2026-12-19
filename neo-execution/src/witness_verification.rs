@@ -54,11 +54,12 @@ pub fn verify_witness_multi_signature(
         return Ok(false);
     }
 
-    let Ok(script) = Helper::try_multi_sig_redeem_script(required_signatures, public_keys) else {
+    let Ok(expected_account) = Helper::try_multi_sig_script_hash(required_signatures, public_keys)
+    else {
         return Ok(false);
     };
 
-    if UInt160::from_script(&script) != *account {
+    if expected_account != *account {
         return Ok(false);
     }
 
@@ -280,5 +281,29 @@ mod tests {
 
         let bad_ver = Witness::new_with_scripts(vec![neo_vm::OpCode::PUSHDATA1.byte(); 66], vec![]);
         assert!(verify_witness_signature(&bad_ver, message, &account).is_err());
+    }
+
+    #[test]
+    fn streaming_multi_sig_script_hash_matches_materialized_script() {
+        let keys: Vec<Vec<u8>> = (1u8..=130)
+            .map(|i| {
+                let mut sk = [0u8; 32];
+                sk[31] = i;
+                Secp256r1Crypto::derive_public_key(&sk).unwrap()
+            })
+            .collect();
+        // Cover stack fast path (n <= 21), heap path (n > 21), and PUSH16/PUSHINT8/PUSHINT16 boundaries.
+        for (m, n) in [(1, 1), (4, 7), (15, 21), (16, 21), (17, 25), (127, 130), (128, 130)] {
+            let mut rev_subset = keys[..n].to_vec();
+            rev_subset.reverse();
+            let materialized = Helper::try_multi_sig_redeem_script(m, &rev_subset).unwrap();
+            let expected = UInt160::from_script(&materialized);
+            let actual = Helper::try_multi_sig_script_hash(m, &rev_subset).unwrap();
+            assert_eq!(actual, expected, "mismatch for m={m}, n={n}");
+        }
+        assert!(Helper::try_multi_sig_script_hash(0, &keys[..1]).is_err());
+        assert!(Helper::try_multi_sig_script_hash(2, &keys[..1]).is_err());
+        assert!(Helper::try_multi_sig_script_hash(1, &[]).is_err());
+        assert!(Helper::try_multi_sig_script_hash(1, &[vec![0x02; 32]]).is_err());
     }
 }

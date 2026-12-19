@@ -2,10 +2,12 @@
 
 #![allow(unsafe_code)]
 
-use super::codec::{bounded_reverse_interval, decode_tagged_value};
+use super::codec::{
+    MdbxTables, bounded_reverse_interval, decode_tagged_value, tables_for_prefix, with_logical_key,
+};
 use super::store::{
-    MdbxStore, ReadCursor, fetch_range_chunk, get_raw_with_dbi, seek_limited_from_ro_txn,
-    with_raw_with_dbi,
+    MdbxStore, ReadCursor, fetch_range_chunk, get_logical_with_tables, seek_limited_from_ro_txn,
+    with_logical_with_tables,
 };
 use crate::error::StorageResult;
 use crate::persistence::{
@@ -29,7 +31,7 @@ use std::time::{Duration, Instant};
 /// Point-in-time writable MVCC snapshot over an [`MdbxStore`].
 pub struct MdbxSnapshot {
     tx: Mutex<Option<(Transaction<'static, RO, NoWriteMap>, Instant)>>,
-    data_dbi: mdbx_sys::MDBX_dbi,
+    tables: MdbxTables,
     pending_changes: Mutex<FastHashMap<Vec<u8>, Option<Vec<u8>>, FastStorageHashBuilder>>,
     has_pending_changes: AtomicBool,
     db: Arc<Database<NoWriteMap>>,
@@ -54,7 +56,7 @@ impl std::fmt::Debug for MdbxSnapshot {
 impl MdbxSnapshot {
     pub(crate) fn new(
         db: Arc<Database<NoWriteMap>>,
-        data_dbi: mdbx_sys::MDBX_dbi,
+        tables: MdbxTables,
         store: Arc<MdbxStore>,
         static_files: Arc<StaticFileStore>,
         tx: Transaction<'_, RO, NoWriteMap>,
@@ -65,7 +67,7 @@ impl MdbxSnapshot {
         let store_view: Arc<dyn Store> = Arc::clone(&store) as Arc<dyn Store>;
         Self {
             tx: Mutex::new(Some((tx_static, Instant::now()))),
-            data_dbi,
+            tables,
             pending_changes: Mutex::new(FastHashMap::with_hasher(FastStorageHashBuilder)),
             has_pending_changes: AtomicBool::new(false),
             db,
@@ -127,27 +129,49 @@ impl MdbxSnapshot {
     ) -> Vec<(Vec<u8>, Vec<u8>)> {
         let mut merged = BTreeMap::<Vec<u8>, Vec<u8>>::new();
         self.with_ro_txn(|tx_ref| {
-            let cursor = ReadCursor::open(tx_ref.txn().0, self.data_dbi);
-
-            let mut item = match key_prefix {
-                Some(p) if !p.is_empty() => cursor.set_range(p),
-                _ => cursor.first(),
-            };
-            while let Some((key, tagged)) = item {
-                if let Some(p) = key_prefix
-                    && !p.is_empty()
-                    && !key.starts_with(p)
-                {
-                    break;
+            let selected = tables_for_prefix(key_prefix);
+            for &table in selected.as_slice() {
+                let cursor = ReadCursor::open(tx_ref.txn().0, self.tables.dbi(table));
+                let mut item = if table == super::codec::DataTable::LedgerHashIdx {
+                    match key_prefix.filter(|p| !p.is_empty()) {
+                        Some(p) => match super::codec::hash_idx_lower_inclusive(p) {
+                            Some(h) => cursor.set_range(&h.to_ne_bytes()),
+                            None => None,
+                        },
+                        None => cursor.first(),
+                    }
+                } else {
+                    match key_prefix.filter(|p| !p.is_empty()) {
+                        Some(p) => cursor.set_range(p),
+                        None => cursor.first(),
+                    }
+                };
+                while let Some((phys_key, tagged)) = item {
+                    let mut stop = false;
+                    let mut key_out = None;
+                    with_logical_key(table, phys_key, |key| {
+                        if let Some(p) = key_prefix
+                            && !p.is_empty()
+                            && !key.starts_with(p)
+                        {
+                            stop = true;
+                            return;
+                        }
+                        if let Some(u) = upper_exclusive
+                            && key >= u
+                        {
+                            stop = true;
+                            return;
+                        }
+                        key_out = Some(key.to_vec());
+                    });
+                    if stop {
+                        break;
+                    }
+                    let val = decode_tagged_value(tagged, &self.static_files).expect("decode");
+                    merged.insert(key_out.expect("key"), val);
+                    item = cursor.next();
                 }
-                if let Some(u) = upper_exclusive
-                    && key >= u
-                {
-                    break;
-                }
-                let val = decode_tagged_value(tagged, &self.static_files).expect("decode");
-                merged.insert(key.to_vec(), val);
-                item = cursor.next();
             }
         });
 
@@ -322,7 +346,7 @@ impl<'a> MdbxBorrowedRangeIter<'a> {
         let (rows, exhausted) = if let Some(tx) = self.unpinned_tx.as_ref() {
             fetch_range_chunk(
                 tx,
-                self.snapshot.data_dbi,
+                self.snapshot.tables,
                 &self.snapshot.static_files,
                 self.prefix.as_deref(),
                 self.upper_exclusive.as_deref(),
@@ -335,7 +359,7 @@ impl<'a> MdbxBorrowedRangeIter<'a> {
             if let Some((tx, _opened_at)) = guard.as_ref() {
                 fetch_range_chunk(
                     tx,
-                    self.snapshot.data_dbi,
+                    self.snapshot.tables,
                     &self.snapshot.static_files,
                     self.prefix.as_deref(),
                     self.upper_exclusive.as_deref(),
@@ -354,7 +378,7 @@ impl<'a> MdbxBorrowedRangeIter<'a> {
                 let tx_ref = self.unpinned_tx.insert(tx_static);
                 fetch_range_chunk(
                     tx_ref,
-                    self.snapshot.data_dbi,
+                    self.snapshot.tables,
                     &self.snapshot.static_files,
                     self.prefix.as_deref(),
                     self.upper_exclusive.as_deref(),
@@ -413,7 +437,7 @@ impl StoreSnapshot for MdbxSnapshot {
             return pending;
         }
         self.with_ro_txn(|txn| {
-            get_raw_with_dbi(txn.txn().0, self.data_dbi, key, &self.static_files)
+            get_logical_with_tables(txn.txn().0, self.tables, key, &self.static_files)
         })
     }
 
@@ -431,9 +455,9 @@ impl StoreSnapshot for MdbxSnapshot {
             }
         }
         self.with_ro_txn(|txn| {
-            with_raw_with_dbi(
+            with_logical_with_tables(
                 txn.txn().0,
-                self.data_dbi,
+                self.tables,
                 key,
                 &self.static_files,
                 |bytes| {
@@ -453,7 +477,9 @@ impl StoreSnapshot for MdbxSnapshot {
             return self.with_ro_txn(|txn| {
                 let txn_raw = txn.txn().0;
                 keys.iter()
-                    .map(|key| get_raw_with_dbi(txn_raw, self.data_dbi, key, &self.static_files))
+                    .map(|key| {
+                        get_logical_with_tables(txn_raw, self.tables, key, &self.static_files)
+                    })
                     .collect()
             });
         }
@@ -466,7 +492,7 @@ impl StoreSnapshot for MdbxSnapshot {
                     if let Some(entry) = pending.get(key) {
                         return entry.clone();
                     }
-                    get_raw_with_dbi(txn_raw, self.data_dbi, key, &self.static_files)
+                    get_logical_with_tables(txn_raw, self.tables, key, &self.static_files)
                 })
                 .collect()
         })
@@ -502,7 +528,7 @@ impl StoreSnapshot for MdbxSnapshot {
             return self.with_ro_txn(|tx| {
                 seek_limited_from_ro_txn(
                     tx,
-                    self.data_dbi,
+                    self.tables,
                     &self.static_files,
                     key_prefix,
                     start,
@@ -549,7 +575,7 @@ impl StoreSnapshot for MdbxSnapshot {
         let committed = self.with_ro_txn(|tx| {
             seek_limited_from_ro_txn(
                 tx,
-                self.data_dbi,
+                self.tables,
                 &self.static_files,
                 key_prefix,
                 start,
