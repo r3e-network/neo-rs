@@ -1,0 +1,15 @@
+[package]
+name = "neo-zk-sp1-host"
+version = "0.1.0"
+edition = "2024"
+description = "SP1 zkVM host executor, prover, and verifier for zkNeo MPT transitions"
+license = "MIT"
+
+[dependencies]
+clap = { version = "4.5", features = ["derive"] }
+neo-primitives = { path = "../../../neo-primitives", default-features = false }
+neo-zk-guest = { path = "../../neo-zk-guest" }
+sp1-sdk = { version = "6.0.1", features = ["blocking"] }
+
+[build-dependencies]
+sp1-build = "6.0.1"

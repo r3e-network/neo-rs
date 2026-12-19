@@ -1,0 +1,35 @@
+[package]
+name = "neo-zk-guest"
+version = "0.1.0"
+edition = "2024"
+description = "Pure no_std + alloc zkNeo stateless MPT witness verifier and riscv32im zkVM guest"
+license = "MIT"
+
+# Standalone package so root `x86_64` workspace builds/tests stay decoupled from
+# bare-metal `riscv32im-unknown-none-elf` linker flags and `memory.x`.
+[workspace]
+
+[lib]
+name = "neo_zk_guest"
+path = "src/lib.rs"
+
+[[bin]]
+name = "neo-zk-guest"
+path = "src/main.rs"
+required-features = ["guest-bin"]
+
+[features]
+default = []
+guest-bin = []
+
+[dependencies]
+neo-primitives = { path = "../../neo-primitives", default-features = false }
+num-bigint = { version = "0.4", default-features = false }
+num-traits = { version = "0.2", default-features = false }
+sha2 = { version = "0.10", default-features = false }
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+panic = "abort"

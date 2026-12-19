@@ -1,0 +1,10 @@
+[package]
+name = "neo-zk-sp1-guest"
+version = "0.1.0"
+edition = "2024"
+description = "SP1 zkVM guest proving canonical Neo N3 NBSW stateless MPT state transitions"
+license = "MIT"
+
+[dependencies]
+neo-zk-guest = { path = "../../neo-zk-guest" }
+sp1-zkvm = "6.0.1"
