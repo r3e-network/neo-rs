@@ -311,7 +311,9 @@ impl Nep17Api {
             return Err(format!("Need at least {m} KeyPairs for signing!").into());
         }
 
-        let sender = Contract::try_create_multi_sig_contract(m, &public_keys)?.script_hash();
+        let sender = Contract::try_create_multi_sig_contract(m, &public_keys)
+            .map_err(RpcError::invalid_params)?
+            .script_hash();
         let script =
             self.build_transfer_script(script_hash, &sender, to, &amount, data, add_assert)?;
 

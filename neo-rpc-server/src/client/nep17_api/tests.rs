@@ -672,7 +672,7 @@ async fn create_transfer_tx_multi_sig_rejects_invalid_quorum_without_panic() {
         )
         .await
         .expect_err("invalid quorum must return Err rather than panic");
-    assert!(matches!(err, RpcError::Core(_)));
+    assert!(matches!(err, RpcError::InvalidParams { .. }));
 
     let mut mgr = crate::client::TransactionManager::new(
         neo_protocol::payloads::Transaction::new(),
@@ -682,11 +682,11 @@ async fn create_transfer_tx_multi_sig_rejects_invalid_quorum_without_panic() {
     let err = mgr
         .add_multi_sig(&key, 0, Vec::new())
         .expect_err("add_multi_sig must return Err cleanly");
-    assert!(matches!(err, RpcError::Core(_)));
+    assert!(matches!(err, RpcError::InvalidParams { .. }));
     let err2 = mgr
         .add_multi_sig_with_keys(vec![key], 2, Vec::new())
         .expect_err("add_multi_sig_with_keys must return Err cleanly");
-    assert!(matches!(err2, RpcError::Core(_)));
+    assert!(matches!(err2, RpcError::InvalidParams { .. }));
 }
 
 #[tokio::test]

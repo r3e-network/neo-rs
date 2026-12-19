@@ -251,7 +251,8 @@ impl TransactionManager {
         m: usize,
         public_keys: Vec<ECPoint>,
     ) -> Result<&mut Self, RpcError> {
-        let contract = Contract::try_create_multi_sig_contract(m, &public_keys)?;
+        let contract = Contract::try_create_multi_sig_contract(m, &public_keys)
+            .map_err(RpcError::invalid_params)?;
         self.add_sign_item(contract, key.clone())?;
         Ok(self)
     }
@@ -269,7 +270,8 @@ impl TransactionManager {
         m: usize,
         public_keys: Vec<ECPoint>,
     ) -> Result<&mut Self, RpcError> {
-        let contract = Contract::try_create_multi_sig_contract(m, &public_keys)?;
+        let contract = Contract::try_create_multi_sig_contract(m, &public_keys)
+            .map_err(RpcError::invalid_params)?;
 
         for key in keys {
             self.add_sign_item(contract.clone(), key)?;
