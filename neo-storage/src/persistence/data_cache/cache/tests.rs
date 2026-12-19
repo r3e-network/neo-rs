@@ -663,7 +663,9 @@ fn in_place_patch_updates_value_without_replacing_item_and_falls_back_when_unsaf
         true
     }));
 
-    cache.add(key.clone(), item(b"\x01\x00\x00\x00\x00\x00rest"));
+    let mut payload = b"\x01\x00\x00\x00\x00\x00rest".to_vec();
+    payload.resize(48, b'x');
+    cache.add(key.clone(), item(&payload));
     assert_eq!(state_of(&cache, &key), Some(TrackState::Added));
     let raw_ptr = cache
         .shared
@@ -677,10 +679,9 @@ fn in_place_patch_updates_value_without_replacing_item_and_falls_back_when_unsaf
         true
     }));
     assert_eq!(state_of(&cache, &key), Some(TrackState::Added));
-    assert_eq!(
-        cache.get(&key).unwrap().to_value(),
-        b"\x01\x00\x00\x00\x00\x41rest"
-    );
+    let mut expected = payload.clone();
+    expected[5] = 0x41;
+    assert_eq!(cache.get(&key).unwrap().to_value(), expected);
     assert_eq!(
         raw_ptr,
         cache
@@ -695,10 +696,7 @@ fn in_place_patch_updates_value_without_replacing_item_and_falls_back_when_unsaf
 
     // A patch closure that declines must leave the value untouched.
     assert!(!cache.try_patch_value_in_place(&key, |_| false));
-    assert_eq!(
-        cache.get(&key).unwrap().to_value(),
-        b"\x01\x00\x00\x00\x00Arest"
-    );
+    assert_eq!(cache.get(&key).unwrap().to_value(), expected);
 
     // After commit the entry state is None; patching transitions it to Changed.
     cache.commit();
@@ -709,15 +707,17 @@ fn in_place_patch_updates_value_without_replacing_item_and_falls_back_when_unsaf
     }));
     assert_eq!(state_of(&cache, &key), Some(TrackState::Changed));
 
-    // Shared value buffers, constant items, and read-only caches decline.
+    // Shared value buffers (>32B), constant items, and read-only caches decline.
     let shared_key = StorageKey::new(-5, b"shared".to_vec());
-    let shared_value = item(b"\x01\x00\x00\x00\x00\x00shared");
+    let mut shared_payload = b"\x01\x00\x00\x00\x00\x00shared".to_vec();
+    shared_payload.resize(48, b's');
+    let shared_value = item(&shared_payload);
     cache.add(shared_key.clone(), shared_value.clone());
     assert!(!cache.try_patch_value_in_place(&shared_key, |bytes| {
         bytes[5] = 0x41;
         true
     }));
-    assert_eq!(shared_value.to_value(), b"\x01\x00\x00\x00\x00\x00shared");
+    assert_eq!(shared_value.to_value(), shared_payload);
     drop(shared_value);
     assert!(cache.try_patch_value_in_place(&shared_key, |bytes| {
         bytes[5] = 0x41;

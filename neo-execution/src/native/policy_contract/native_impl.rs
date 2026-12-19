@@ -55,7 +55,7 @@ impl NativeContract for PolicyContract {
                     let context = engine.get_native_storage_context(&self.hash)?;
                     let key = Self::blocked_account_suffix(&account);
                     Ok(StackItem::Boolean(
-                        engine.get_storage_item(&context, &key).is_some(),
+                        engine.contains_storage_item(&context, &key),
                     ))
                 })())
             }

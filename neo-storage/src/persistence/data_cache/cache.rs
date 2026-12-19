@@ -71,12 +71,24 @@ pub trait StorageAccessObserver: Send + Sync {
     fn on_write(&self, key: &StorageKey);
 }
 
-/// Single shared backing store or MVCC snapshot handle, eliminating six
-/// redundant `Arc<dyn Fn(...)>` closures and handle clones per `StoreCache`.
+/// Legacy callback bundle for closure-backed caches (`new_with_store` / `set_store_*`).
+#[derive(Clone, Default)]
+pub(crate) struct CallbackBacking {
+    pub(crate) store_get: Option<Arc<StoreGetFn>>,
+    pub(crate) store_with_raw: Option<Arc<StoreWithRawFn>>,
+    pub(crate) store_multi_get: Option<Arc<StoreMultiGetFn>>,
+    pub(crate) store_multi_get_raw: Option<Arc<StoreMultiGetRawFn>>,
+    pub(crate) store_find: Option<Arc<StoreFindFn>>,
+    pub(crate) store_seek: Option<Arc<StoreSeekFn>>,
+}
+
+/// Single shared backing store, MVCC snapshot, or callback bundle, shrinking
+/// `PersistenceDataCache` by eliminating six inline `Option<Arc<dyn Fn>>` fields.
 #[derive(Clone)]
 pub(crate) enum StoreBacking {
     Store(Arc<dyn Store>),
     Snapshot(Arc<dyn StoreSnapshot>),
+    Callbacks(Arc<CallbackBacking>),
 }
 
 /// Represents a cache for the underlying storage of the NEO blockchain.
@@ -93,20 +105,8 @@ pub struct PersistenceDataCache {
     on_update: OnceLock<Arc<RwLock<Vec<OnEntryDelegate>>>>,
     /// Lock-free flag indicating at least one `on_update` callback is registered
     has_on_update: AtomicBool,
-    /// Single direct backing handle for store- or snapshot-backed caches.
+    /// Single direct backing handle for store-, snapshot-, or callback-backed caches.
     pub(crate) backing: Option<StoreBacking>,
-    /// Optional store getter for cache misses
-    store_get: Option<Arc<StoreGetFn>>,
-    /// Optional zero-copy raw-byte store reader bypassing `StorageItem`/`Vec<u8>` allocation
-    store_with_raw: Option<Arc<StoreWithRawFn>>,
-    /// Optional batched store getter for coalesced cache misses
-    store_multi_get: Option<Arc<StoreMultiGetFn>>,
-    /// Optional raw-byte batched getter bypassing `StorageKey`/`StorageItem` wrapping
-    store_multi_get_raw: Option<Arc<StoreMultiGetRawFn>>,
-    /// Optional store finder for prefix searches
-    store_find: Option<Arc<StoreFindFn>>,
-    /// Optional bounded store scan used by speculative prefetch
-    store_seek: Option<Arc<StoreSeekFn>>,
     /// Optional LRU read cache for frequently accessed keys
     read_cache: Option<Arc<ReadCache<StorageKey, StorageItem>>>,
     /// Optional sharded hot-key cache for committed reads
@@ -168,9 +168,9 @@ impl std::fmt::Debug for PersistenceDataCache {
                 &self.observed_generation.load(Ordering::Relaxed),
             )
             .field("has_backing", &self.backing.is_some())
-            .field("has_store_get", &self.store_get.is_some())
-            .field("has_store_find", &self.store_find.is_some())
-            .field("has_store_seek", &self.store_seek.is_some())
+            .field("has_store_get", &self.has_backing_get())
+            .field("has_store_find", &self.has_backing_find())
+            .field("has_store_seek", &self.has_backing_seek())
             .field("has_read_cache", &self.read_cache.is_some())
             .field("has_hot_key_cache", &self.hot_key_cache.is_some())
             .field("has_commit_apply", &self.commit_apply.is_some())
@@ -229,12 +229,6 @@ impl Clone for PersistenceDataCache {
             on_update,
             has_on_update: AtomicBool::new(self.has_on_update.load(Ordering::Acquire)),
             backing: self.backing.clone(),
-            store_get: self.store_get.as_ref().map(Arc::clone),
-            store_with_raw: self.store_with_raw.as_ref().map(Arc::clone),
-            store_multi_get: self.store_multi_get.as_ref().map(Arc::clone),
-            store_multi_get_raw: self.store_multi_get_raw.as_ref().map(Arc::clone),
-            store_find: self.store_find.as_ref().map(Arc::clone),
-            store_seek: self.store_seek.as_ref().map(Arc::clone),
             read_cache: self.read_cache.clone(),
             hot_key_cache: self.hot_key_cache.clone(),
             config: self.config,
@@ -374,38 +368,52 @@ impl PersistenceDataCache {
         f: impl FnOnce(&[u8]) -> R,
     ) -> Option<R> {
         if let Some(backing) = &self.backing {
-            let mut f = Some(f);
-            let mut out = None;
-            key.with_serialized_bytes(|raw_key| match backing {
+            match backing {
                 StoreBacking::Store(store) => {
-                    store.with_raw_value_bytes(raw_key, &mut |bytes| {
-                        if let Some(cb) = f.take() {
-                            out = Some(cb(bytes));
-                        }
+                    let mut f = Some(f);
+                    let mut out = None;
+                    key.with_serialized_bytes(|raw_key| {
+                        store.with_raw_value_bytes(raw_key, &mut |bytes| {
+                            if let Some(cb) = f.take() {
+                                out = Some(cb(bytes));
+                            }
+                        });
                     });
+                    out
                 }
                 StoreBacking::Snapshot(snapshot) => {
-                    snapshot.with_raw_value_bytes(raw_key, &mut |bytes| {
-                        if let Some(cb) = f.take() {
-                            out = Some(cb(bytes));
-                        }
+                    let mut f = Some(f);
+                    let mut out = None;
+                    key.with_serialized_bytes(|raw_key| {
+                        snapshot.with_raw_value_bytes(raw_key, &mut |bytes| {
+                            if let Some(cb) = f.take() {
+                                out = Some(cb(bytes));
+                            }
+                        });
                     });
+                    out
                 }
-            });
-            out
-        } else if let Some(with_raw) = &self.store_with_raw {
-            let mut f = Some(f);
-            let mut out = None;
-            key.with_serialized_bytes(|raw_key| {
-                with_raw(raw_key, &mut |bytes| {
-                    if let Some(cb) = f.take() {
-                        out = Some(cb(bytes));
+                StoreBacking::Callbacks(callbacks) => {
+                    if let Some(with_raw) = &callbacks.store_with_raw {
+                        let mut f = Some(f);
+                        let mut out = None;
+                        key.with_serialized_bytes(|raw_key| {
+                            with_raw(raw_key, &mut |bytes| {
+                                if let Some(cb) = f.take() {
+                                    out = Some(cb(bytes));
+                                }
+                            });
+                        });
+                        out
+                    } else if let Some(store_get) = &callbacks.store_get {
+                        store_get(key).map(|item| f(item.value_bytes().as_ref()))
+                    } else if let Some(ref parent) = self.commit_parent {
+                        parent.with_value_bytes_unobserved(key, f)
+                    } else {
+                        None
                     }
-                });
-            });
-            out
-        } else if let Some(store_get) = &self.store_get {
-            store_get(key).map(|item| f(item.value_bytes().as_ref()))
+                }
+            }
         } else if let Some(ref parent) = self.commit_parent {
             parent.with_value_bytes_unobserved(key, f)
         } else {
@@ -431,8 +439,7 @@ impl PersistenceDataCache {
         if let Some(item) = self.backing_get(key) {
             return Some(item);
         }
-        if self.backing.is_none()
-            && self.store_get.is_none()
+        if !self.has_backing_get()
             && let Some(ref parent) = self.commit_parent
         {
             parent.try_get_unobserved(key)
@@ -448,7 +455,7 @@ impl PersistenceDataCache {
     /// changesets even when a handler's own cache wraps an older snapshot.
     #[must_use]
     pub fn try_get_backing(&self, key: &StorageKey) -> Option<StorageItem> {
-        if self.backing.is_some() || self.store_get.is_some() {
+        if self.has_backing_get() {
             self.backing_get(key)
         } else if let Some(ref parent) = self.commit_parent {
             parent.try_get_unobserved(key)
@@ -685,7 +692,7 @@ impl PersistenceDataCache {
         // an exclusive write lock to insert `TrackState::None` mirrors, avoiding
         // cross-thread lock contention and preventing speculative misses from
         // polluting the parent dictionary.
-        let fetched = if self.backing.is_some() || self.store_get.is_some() {
+        let fetched = if self.has_backing_get() {
             self.backing_get(key)
         } else if let Some(ref parent) = self.commit_parent {
             if self.has_access_observer.load(Ordering::Relaxed) {

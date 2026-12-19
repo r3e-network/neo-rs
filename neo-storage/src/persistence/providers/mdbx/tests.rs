@@ -1132,3 +1132,32 @@ fn mdbx_open_shared_uses_self_weak_and_durable_tracked_commit_clears_dirty_flag(
     let snap = store.snapshot();
     assert_eq!(snap.try_get(&key_bytes), Some(val2));
 }
+
+#[test]
+fn mdbx_snapshot_mvcc_epoch_clears_on_mutation_and_pin_release() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = MdbxStore::open(&test_config(dir.path())).expect("open v2");
+    let snap = store.snapshot();
+    let epoch = snap.mvcc_epoch().expect("clean pinned snapshot has mvcc epoch");
+    assert_ne!(epoch, 0);
+
+    // Mutating the snapshot overlay invalidates its MVCC epoch immediately.
+    let mut dirty = store.snapshot();
+    assert_eq!(dirty.mvcc_epoch(), Some(epoch));
+    Arc::get_mut(&mut dirty)
+        .expect("unique snapshot handle")
+        .put(vec![1, 2, 3], vec![4])
+        .expect("put overlay");
+    assert_eq!(dirty.mvcc_epoch(), None);
+
+    // Releasing the read pin (both unconditional and age-based) clears the epoch.
+    let pinned_a = store.snapshot();
+    assert_eq!(pinned_a.mvcc_epoch(), Some(epoch));
+    pinned_a.release_read_pin();
+    assert_eq!(pinned_a.mvcc_epoch(), None);
+
+    let pinned_b = store.snapshot();
+    assert_eq!(pinned_b.mvcc_epoch(), Some(epoch));
+    assert!(pinned_b.release_read_pin_if_older_than(std::time::Duration::ZERO));
+    assert_eq!(pinned_b.mvcc_epoch(), None);
+}

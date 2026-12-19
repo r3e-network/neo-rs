@@ -125,7 +125,7 @@ impl RoleManagement {
 
         let context = engine.get_native_storage_context(&self.hash)?;
         let key_suffix = Self::role_key_suffix(role, designation_index);
-        if engine.get_storage_item(&context, &key_suffix).is_some() {
+        if engine.contains_storage_item(&context, &key_suffix) {
             return Err(Error::invalid_operation(
                 "Role already designated at this height".to_string(),
             ));

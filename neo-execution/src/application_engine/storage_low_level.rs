@@ -20,6 +20,17 @@ impl ApplicationEngine {
         self.get_storage_item_with_key(context, &StorageKey::new(context.id, key))
     }
 
+    /// Checks whether a value exists under `key` without materializing a `Vec<u8>`.
+    #[inline]
+    pub fn contains_storage_item(&self, context: &StorageContext, key: &[u8]) -> bool {
+        let storage_key = StorageKey::from_slice(context.id, key);
+        let present = self.snapshot_cache.get_tracked(&storage_key).is_some();
+        if !self.snapshot_cache.has_access_observer() {
+            self.record_rw_storage_read(context.id, storage_key.key(), present);
+        }
+        present
+    }
+
     #[inline]
     fn get_storage_item_with_key(
         &self,

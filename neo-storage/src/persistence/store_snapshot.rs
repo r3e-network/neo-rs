@@ -53,6 +53,16 @@ pub trait StoreSnapshot:
         false
     }
 
+    /// Returns a linearizable MVCC snapshot epoch identifier when the snapshot
+    /// is pinned to an immutable backend read view with no pending writes.
+    ///
+    /// Two snapshots from the same store return equal epochs only when they
+    /// observe the exact same committed database state. Callers must treat
+    /// `None` as unpinned / mutable and fall back to reading storage directly.
+    fn mvcc_epoch(&self) -> Option<u64> {
+        None
+    }
+
     /// Get the underlying store
     fn store(&self) -> Arc<dyn Store>;
 

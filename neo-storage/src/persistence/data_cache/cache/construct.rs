@@ -38,6 +38,14 @@ impl PersistenceDataCache {
         let prefetch_enabled = config.prefetch.enabled;
         let window_cap = prefetch_window_capacity(&config);
 
+        let backing = (store_get.is_some() || store_find.is_some()).then(|| {
+            StoreBacking::Callbacks(Arc::new(CallbackBacking {
+                store_get,
+                store_find,
+                ..CallbackBacking::default()
+            }))
+        });
+
         Self {
             shared: Arc::new(SharedCacheState::new()),
             read_only,
@@ -45,13 +53,7 @@ impl PersistenceDataCache {
             has_on_read: AtomicBool::new(false),
             on_update: OnceLock::new(),
             has_on_update: AtomicBool::new(false),
-            backing: None,
-            store_get,
-            store_with_raw: None,
-            store_multi_get: None,
-            store_multi_get_raw: None,
-            store_find,
-            store_seek: None,
+            backing,
             read_cache,
             hot_key_cache,
             prefetch_window: prefetch_enabled.then(|| RwLock::new(PrefetchWindow::new(window_cap))),
@@ -82,9 +84,16 @@ impl PersistenceDataCache {
         if config.prefetch.enabled {
             config.prefetch = config.prefetch.sanitized();
         }
-        let read_cache = config
-            .enable_read_cache
-            .then(|| Arc::new(ReadCache::new(config.read_cache_config)));
+        let bypass_read_cache = match &backing {
+            StoreBacking::Store(store) => store.is_in_memory() || store.is_memory_mapped(),
+            StoreBacking::Snapshot(snapshot) => {
+                snapshot.store().is_in_memory() || snapshot.store().is_memory_mapped()
+            }
+            StoreBacking::Callbacks(_) => false,
+        };
+        let enable_read_cache = !bypass_read_cache && config.enable_read_cache;
+        let read_cache =
+            enable_read_cache.then(|| Arc::new(ReadCache::new(config.read_cache_config)));
         let hot_key_cache = config.enable_hot_key_cache.then(|| {
             Arc::new(HotKeyCache::new(
                 config.hot_key_cache_capacity,
@@ -100,6 +109,7 @@ impl PersistenceDataCache {
                 snapshot.store_token(),
                 snapshot.benefits_from_prewarm(),
             ),
+            StoreBacking::Callbacks(_) => (0, 0, false),
         };
         Self {
             shared: Arc::new(SharedCacheState::new()),
@@ -109,16 +119,10 @@ impl PersistenceDataCache {
             on_update: OnceLock::new(),
             has_on_update: AtomicBool::new(false),
             backing: Some(backing),
-            store_get: None,
-            store_with_raw: None,
-            store_multi_get: None,
-            store_multi_get_raw: None,
-            store_find: None,
-            store_seek: None,
             read_cache,
             hot_key_cache,
             prefetch_window: prefetch_enabled.then(|| RwLock::new(PrefetchWindow::new(window_cap))),
-            prefetch_metrics: (prefetch_enabled || config.enable_read_cache)
+            prefetch_metrics: (prefetch_enabled || enable_read_cache)
                 .then(|| Arc::new(PrefetchMetrics::new())),
             config,
             pattern_tracker: prefetch_enabled.then(|| RwLock::new(AccessPatternTracker::new())),
@@ -151,20 +155,50 @@ impl PersistenceDataCache {
         }
     }
 
+    pub(super) fn callbacks_mut(&mut self) -> &mut CallbackBacking {
+        if !matches!(self.backing, Some(StoreBacking::Callbacks(_))) {
+            self.backing = Some(StoreBacking::Callbacks(Arc::new(CallbackBacking::default())));
+        }
+        match self.backing.as_mut() {
+            Some(StoreBacking::Callbacks(cb)) => Arc::make_mut(cb),
+            _ => unreachable!("Callbacks backing was just installed"),
+        }
+    }
+
+    #[inline]
+    pub(super) fn has_backing_get(&self) -> bool {
+        match &self.backing {
+            Some(StoreBacking::Store(_) | StoreBacking::Snapshot(_)) => true,
+            Some(StoreBacking::Callbacks(cb)) => cb.store_get.is_some(),
+            None => false,
+        }
+    }
+
     #[inline]
     pub(super) fn has_backing_find(&self) -> bool {
-        self.backing.is_some() || self.store_find.is_some()
+        match &self.backing {
+            Some(StoreBacking::Store(_) | StoreBacking::Snapshot(_)) => true,
+            Some(StoreBacking::Callbacks(cb)) => cb.store_find.is_some(),
+            None => false,
+        }
     }
 
     #[inline]
     pub(super) fn has_backing_seek(&self) -> bool {
-        self.backing.is_some() || self.store_seek.is_some()
+        match &self.backing {
+            Some(StoreBacking::Store(_) | StoreBacking::Snapshot(_)) => true,
+            Some(StoreBacking::Callbacks(cb)) => cb.store_seek.is_some(),
+            None => false,
+        }
     }
 
     #[inline]
     pub(super) fn has_backing_multi_get_raw(&self) -> bool {
-        matches!(self.backing, Some(StoreBacking::Snapshot(_)))
-            || self.store_multi_get_raw.is_some()
+        match &self.backing {
+            Some(StoreBacking::Snapshot(_)) => true,
+            Some(StoreBacking::Callbacks(cb)) => cb.store_multi_get_raw.is_some(),
+            Some(StoreBacking::Store(_)) | None => false,
+        }
     }
 
     #[inline]
@@ -172,11 +206,14 @@ impl PersistenceDataCache {
         match &self.backing {
             Some(StoreBacking::Store(store)) => store.try_get(key),
             Some(StoreBacking::Snapshot(snapshot)) => key.with_serialized_bytes(|key_bytes| {
-                snapshot
-                    .try_get_bytes(key_bytes)
-                    .map(StorageItem::from_bytes)
+                let mut item = None;
+                snapshot.with_raw_value_bytes(key_bytes, &mut |bytes| {
+                    item = Some(StorageItem::from_slice(bytes));
+                });
+                item
             }),
-            None => self.store_get.as_ref().and_then(|getter| getter(key)),
+            Some(StoreBacking::Callbacks(cb)) => cb.store_get.as_ref().and_then(|getter| getter(key)),
+            None => None,
         }
     }
 
@@ -206,24 +243,24 @@ impl PersistenceDataCache {
                         .collect(),
                 )
             }
-            None => {
-                if let Some(store_multi_get) = &self.store_multi_get {
+            Some(StoreBacking::Callbacks(cb)) => {
+                if let Some(store_multi_get) = &cb.store_multi_get {
                     Some(store_multi_get(keys))
                 } else {
-                    self.store_get
+                    cb.store_get
                         .as_ref()
                         .map(|getter| keys.iter().map(|key| getter(key)).collect())
                 }
             }
+            None => None,
         }
     }
 
     pub(super) fn backing_multi_get_raw(&self, raw_keys: &[&[u8]]) -> Option<Vec<Option<Vec<u8>>>> {
         match &self.backing {
             Some(StoreBacking::Snapshot(snapshot)) => Some(snapshot.try_multi_get_bytes(raw_keys)),
-            Some(StoreBacking::Store(_)) | None => {
-                self.store_multi_get_raw.as_ref().map(|g| g(raw_keys))
-            }
+            Some(StoreBacking::Callbacks(cb)) => cb.store_multi_get_raw.as_ref().map(|g| g(raw_keys)),
+            Some(StoreBacking::Store(_)) | None => None,
         }
     }
 
@@ -245,7 +282,8 @@ impl PersistenceDataCache {
                         .collect(),
                 )
             }
-            None => self.store_find.as_ref().map(|find| find(prefix, direction)),
+            Some(StoreBacking::Callbacks(cb)) => cb.store_find.as_ref().map(|find| find(prefix, direction)),
+            None => None,
         }
     }
 
@@ -278,10 +316,11 @@ impl PersistenceDataCache {
                         .collect(),
                 )
             }
-            None => self
+            Some(StoreBacking::Callbacks(cb)) => cb
                 .store_seek
                 .as_ref()
                 .map(|seek| seek(prefix, start, direction, limit)),
+            None => None,
         }
     }
 
@@ -322,7 +361,7 @@ impl PersistenceDataCache {
             + Sync
             + 'static,
     {
-        self.store_seek = Some(Arc::new(seek));
+        self.callbacks_mut().store_seek = Some(Arc::new(seek));
         if self.read_cache.is_none() && self.config.enable_read_cache {
             self.read_cache = Some(Arc::new(ReadCache::new(self.config.read_cache_config)));
         }
@@ -338,7 +377,7 @@ impl PersistenceDataCache {
     where
         F: Fn(&[u8], &mut dyn FnMut(&[u8])) -> bool + Send + Sync + 'static,
     {
-        self.store_with_raw = Some(Arc::new(with_raw));
+        self.callbacks_mut().store_with_raw = Some(Arc::new(with_raw));
     }
 
     /// Installs a batched lookup delegate used by `try_multi_get_uncached`.
@@ -346,7 +385,7 @@ impl PersistenceDataCache {
     where
         F: Fn(&[StorageKey]) -> Vec<Option<StorageItem>> + Send + Sync + 'static,
     {
-        self.store_multi_get = Some(Arc::new(multi_get));
+        self.callbacks_mut().store_multi_get = Some(Arc::new(multi_get));
     }
 
     /// Returns the prefetch counters as of this call.
@@ -498,13 +537,33 @@ impl PersistenceDataCache {
         self.read_only
     }
 
+    /// Returns `(store_token, mvcc_epoch)` when this cache reads through a
+    /// pinned, unmodified MVCC snapshot backing store.
+    #[inline]
+    #[must_use]
+    pub fn mvcc_epoch(&self) -> Option<(usize, u64)> {
+        if let Some(StoreBacking::Snapshot(snapshot)) = &self.backing {
+            return snapshot
+                .mvcc_epoch()
+                .filter(|_| self.store_token != 0)
+                .map(|epoch| (self.store_token, epoch));
+        }
+        if self.backing.is_none()
+            && !self.has_pending_changes()
+            && let Some(ref parent) = self.commit_parent
+        {
+            return parent.mvcc_epoch();
+        }
+        None
+    }
+
     /// Returns whether this cache has an authoritative persistent read view.
     ///
     /// A `None` result from [`Self::get`] is then a confirmed absence. Callers
     /// must retain a separate fallback only for detached caches without one.
     #[must_use]
     pub fn has_backing_store(&self) -> bool {
-        self.backing.is_some() || self.store_get.is_some() || self.commit_parent.is_some()
+        self.has_backing_get() || self.commit_parent.is_some()
     }
 
     /// Adds a handler for read events.
@@ -554,12 +613,6 @@ impl PersistenceDataCache {
             on_update: OnceLock::new(),
             has_on_update: AtomicBool::new(false),
             backing: None,
-            store_get: None,
-            store_with_raw: None,
-            store_multi_get: None,
-            store_multi_get_raw: None,
-            store_find: None,
-            store_seek: None,
             read_cache: None,
             hot_key_cache: None,
             config: DataCacheConfig {
@@ -982,12 +1035,6 @@ impl PersistenceDataCache {
             on_update,
             has_on_update: AtomicBool::new(self.has_on_update.load(Ordering::Acquire)),
             backing: self.backing.clone(),
-            store_get: self.store_get.as_ref().map(Arc::clone),
-            store_with_raw: self.store_with_raw.as_ref().map(Arc::clone),
-            store_multi_get: self.store_multi_get.as_ref().map(Arc::clone),
-            store_multi_get_raw: self.store_multi_get_raw.as_ref().map(Arc::clone),
-            store_find: self.store_find.as_ref().map(Arc::clone),
-            store_seek: self.store_seek.as_ref().map(Arc::clone),
             read_cache,
             hot_key_cache,
             // A fork owns a private, short-lived read cache: speculative fills

@@ -50,7 +50,7 @@ impl ExecutionEngine {
         {
             return false;
         }
-        let (ir, script_len, script_hash_input) = {
+        let (ir, script_sha256) = {
             let Some(context) = self.invocation_stack.first() else {
                 return false;
             };
@@ -64,12 +64,7 @@ impl ExecutionEngine {
             let Some(ir) = crate::register_ir::RegisterIrProgram::lower(context.script()) else {
                 return false;
             };
-            let bytes = if cfg!(feature = "jit") {
-                Some(context.script().as_bytes().to_vec())
-            } else {
-                None
-            };
-            (ir, context.script().len(), bytes)
+            (ir, context.script().sha256())
         };
         if ir.min_locals != 0
             || ir.min_args != 0
@@ -92,25 +87,13 @@ impl ExecutionEngine {
             None => (&crate::register_ir::ZERO_GAS_TABLE, u64::MAX),
         };
 
-        // Reset the reusable bump arena before recording transient bytecode /
-        // scalar scratch for this pure-primitive invocation.
-        self.arena.reset();
-        if let Some(ref bytes) = script_hash_input {
-            let _ = self.arena.alloc_bytes(bytes);
-        } else if let Some(context) = self.invocation_stack.first() {
-            let _ = self.arena.alloc_bytes(context.script().as_bytes());
-        }
-        let _ = script_len;
-
         let step_budget = self.limits.max_instructions;
         let (out_stack, insn_count, spent_gas) = {
             #[cfg(feature = "jit")]
             {
                 if let Some(jit) = self.jit_compiler.as_ref() {
-                    let bytes = script_hash_input.as_deref().unwrap_or(&[]);
-                    let hash = neo_cryptography::Crypto::sha256(bytes);
                     let key = crate::jit::JitCacheKey {
-                        script_hash: hash,
+                        script_hash: script_sha256,
                         hardfork_mask: 0,
                         limits_digest: u64::from(self.limits.max_stack_size),
                     };

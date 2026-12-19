@@ -659,10 +659,19 @@ impl ReadOnlyStoreGeneric<StorageKey, StorageItem> for MdbxStore {
     fn try_get(&self, key: &StorageKey) -> Option<StorageItem> {
         let txn = Self::begin_ro_txn_resilient(&self.db).expect("MDBX begin_ro_txn");
         let txn_raw = txn.txn().0;
+        let mut item = None;
         key.with_serialized_bytes(|raw| {
-            get_logical_with_tables(txn_raw, self.tables, raw, &self.static_files)
-                .map(StorageItem::from_bytes)
-        })
+            let _ = with_logical_with_tables(
+                txn_raw,
+                self.tables,
+                raw,
+                &self.static_files,
+                |bytes| {
+                    item = Some(StorageItem::from_slice(bytes));
+                },
+            );
+        });
+        item
     }
 
     fn try_multi_get(&self, keys: &[StorageKey]) -> Vec<Option<StorageItem>> {

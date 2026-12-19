@@ -133,12 +133,23 @@ impl ApplicationEngine {
         {
             return None;
         }
+        let cache = contract_metadata_cache();
+        let mvcc_epoch = self.snapshot_cache.mvcc_epoch();
+        if let Some((store_token, epoch)) = mvcc_epoch
+            && let Some(cached) = cache.get_by_epoch(store_token, epoch, hash)
+        {
+            return Some(cached);
+        }
         let (contract_id, update_counter) = self
             .native_state_reader
             .contract_id_and_update_counter(self.snapshot_cache.as_ref(), hash)
             .ok()
             .flatten()?;
-        contract_metadata_cache().get(contract_id, hash, update_counter)
+        let contract = cache.get(contract_id, hash, update_counter)?;
+        if let Some((store_token, epoch)) = mvcc_epoch {
+            cache.insert_epoch(store_token, epoch, Arc::clone(&contract));
+        }
+        Some(contract)
     }
 
     fn is_contract_blocked(&mut self, contract_hash: &UInt160) -> Result<bool> {
@@ -164,7 +175,11 @@ impl ApplicationEngine {
                 .cache_contract_state(hash, Arc::clone(&contract));
         }
         if contract.id >= 0 && contract_metadata_cache_enabled() {
-            contract_metadata_cache().insert(contract);
+            let cache = contract_metadata_cache();
+            if let Some((store_token, epoch)) = self.snapshot_cache.mvcc_epoch() {
+                cache.insert_epoch(store_token, epoch, Arc::clone(&contract));
+            }
+            cache.insert(contract);
         }
     }
 
@@ -334,17 +349,28 @@ impl ApplicationEngine {
         // name once during lookup and again while loading the context.
         let is_native = contract_for_state.id < 0;
         let return_type = method.return_type;
-        let (method_name, parameter_types) = if is_native {
-            (
-                Some(method.name.clone()),
-                method
-                    .parameters
-                    .iter()
-                    .map(|param| param.param_type)
-                    .collect(),
-            )
+        let (native_method_index, method_name, parameter_types) = if is_native {
+            if let Some(idx) = contract
+                .manifest
+                .abi
+                .methods
+                .iter()
+                .position(|candidate| std::ptr::eq(candidate, method))
+            {
+                (Some(idx), None, Vec::new())
+            } else {
+                (
+                    None,
+                    Some(method.name.clone()),
+                    method
+                        .parameters
+                        .iter()
+                        .map(|param| param.param_type)
+                        .collect(),
+                )
+            }
         } else {
-            (None, Vec::new())
+            (None, None, Vec::new())
         };
         let context = self.load_shared_script_with_state_and_vm(
             engine,
@@ -356,6 +382,7 @@ impl ApplicationEngine {
                 state.script_hash = Some(contract_for_state.hash);
                 state.contract = Some(contract_for_state);
                 state.method_name = method_name;
+                state.native_method_index = native_method_index;
                 state.argument_count = argument_count;
                 state.return_type = Some(return_type);
                 state.parameter_types = parameter_types;

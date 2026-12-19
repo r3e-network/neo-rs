@@ -20,19 +20,137 @@ pub trait CacheProvider: Send + Sync + fmt::Debug {
     fn as_any(&self) -> &dyn Any;
 }
 
+/// Maximum byte length stored inline in [`StorageItem`] without heap allocation.
+///
+/// Covers `UInt160` (20B), `UInt256` (32B), NEP-17/GAS/NEO balances, policy
+/// scalars, and contract ID/update-counter pointers.
+pub const STORAGE_BYTES_INLINE_CAP: usize = 32;
+
+/// Compact copy-on-share byte storage for [`StorageItem`].
+///
+/// Invariant (enforced by constructors):
+/// - `Inline`: `len <= STORAGE_BYTES_INLINE_CAP` (0 heap allocations).
+/// - `Shared`: `len > STORAGE_BYTES_INLINE_CAP` (1 heap allocation via `Arc<[u8]>`).
+/// - `Owned`: `len > STORAGE_BYTES_INLINE_CAP` (preserves zero-copy `Vec` moves
+///   and unique-owner in-place tail growth for `TransactionState` patches).
+#[derive(Clone)]
+enum StorageBytes {
+    Inline {
+        len: u8,
+        data: [u8; STORAGE_BYTES_INLINE_CAP],
+    },
+    Shared(Arc<[u8]>),
+    Owned(Arc<Vec<u8>>),
+}
+
+impl StorageBytes {
+    #[inline]
+    const fn empty() -> Self {
+        Self::Inline {
+            len: 0,
+            data: [0u8; STORAGE_BYTES_INLINE_CAP],
+        }
+    }
+
+    #[inline]
+    fn from_slice(bytes: &[u8]) -> Self {
+        let len = bytes.len();
+        if len <= STORAGE_BYTES_INLINE_CAP {
+            let mut data = [0u8; STORAGE_BYTES_INLINE_CAP];
+            data[..len].copy_from_slice(bytes);
+            Self::Inline {
+                len: len as u8,
+                data,
+            }
+        } else {
+            Self::Shared(Arc::from(bytes))
+        }
+    }
+
+    #[inline]
+    fn from_vec(bytes: Vec<u8>) -> Self {
+        let len = bytes.len();
+        if len <= STORAGE_BYTES_INLINE_CAP {
+            let mut data = [0u8; STORAGE_BYTES_INLINE_CAP];
+            data[..len].copy_from_slice(&bytes);
+            Self::Inline {
+                len: len as u8,
+                data,
+            }
+        } else {
+            Self::Owned(Arc::new(bytes))
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Inline { len, data } => &data[..usize::from(*len)],
+            Self::Shared(arc) => arc.as_ref(),
+            Self::Owned(arc) => arc.as_slice(),
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Self::Inline { len, .. } => usize::from(*len),
+            Self::Shared(arc) => arc.len(),
+            Self::Owned(arc) => arc.len(),
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    fn into_vec(self) -> Vec<u8> {
+        match self {
+            Self::Inline { len, data } => data[..usize::from(len)].to_vec(),
+            Self::Shared(arc) => arc.to_vec(),
+            Self::Owned(arc) => Arc::try_unwrap(arc).unwrap_or_else(|arc| (*arc).clone()),
+        }
+    }
+
+    #[inline]
+    fn try_vec_mut(&mut self) -> Option<&mut Vec<u8>> {
+        match self {
+            Self::Owned(arc) => Arc::get_mut(arc),
+            Self::Inline { .. } | Self::Shared(_) => None,
+        }
+    }
+}
+
+impl PartialEq for StorageBytes {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl Eq for StorageBytes {}
+
+impl fmt::Debug for StorageBytes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.as_slice().fmt(f)
+    }
+}
+
 /// Storage item for Neo blockchain.
 ///
 /// Represents a value stored in the contract storage, optionally backed by
 /// a typed cache (BigInteger / Interoperable) and a constant flag.
 #[derive(Serialize, Deserialize)]
 pub struct StorageItem {
-    /// The stored value bytes. Shared so cache hits clone the item without
-    /// copying the buffer. Mutations replace the `Arc`.
+    /// The stored value bytes: inline up to 32 bytes (0 heap allocations) or
+    /// reference-counted for larger buffers so cache hits clone in O(1).
     #[serde(
         serialize_with = "serialize_shared_bytes",
         deserialize_with = "deserialize_shared_bytes"
     )]
-    value: Arc<Vec<u8>>,
+    value: StorageBytes,
     /// Whether this item is constant (cannot be modified).
     is_constant: bool,
     /// Optional typed cache for lazy materialisation.
@@ -40,36 +158,48 @@ pub struct StorageItem {
     cache: Option<Box<dyn CacheProvider>>,
 }
 
-fn serialize_shared_bytes<S>(value: &Arc<Vec<u8>>, serializer: S) -> Result<S::Ok, S::Error>
+fn serialize_shared_bytes<S>(value: &StorageBytes, serializer: S) -> Result<S::Ok, S::Error>
 where
     S: serde::Serializer,
 {
-    value.as_ref().serialize(serializer)
+    value.as_slice().serialize(serializer)
 }
 
-fn deserialize_shared_bytes<'de, D>(deserializer: D) -> Result<Arc<Vec<u8>>, D::Error>
+fn deserialize_shared_bytes<'de, D>(deserializer: D) -> Result<StorageBytes, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    Vec::<u8>::deserialize(deserializer).map(Arc::new)
+    Vec::<u8>::deserialize(deserializer).map(StorageBytes::from_vec)
 }
 
 impl StorageItem {
     /// Creates a new empty storage item.
     #[must_use]
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
-            value: Arc::new(Vec::new()),
+            value: StorageBytes::empty(),
             is_constant: false,
             cache: None,
         }
     }
 
-    /// Creates a storage item from bytes.
+    /// Creates a storage item from bytes (inline for `<= 32` bytes).
     #[must_use]
     pub fn from_bytes(value: Vec<u8>) -> Self {
         Self {
-            value: Arc::new(value),
+            value: StorageBytes::from_vec(value),
+            is_constant: false,
+            cache: None,
+        }
+    }
+
+    /// Creates a storage item from a borrowed slice (0 heap allocations for
+    /// `<= 32` bytes, single `Arc<[u8]>` allocation for larger buffers).
+    #[must_use]
+    #[inline]
+    pub fn from_slice(value: &[u8]) -> Self {
+        Self {
+            value: StorageBytes::from_slice(value),
             is_constant: false,
             cache: None,
         }
@@ -79,7 +209,7 @@ impl StorageItem {
     #[must_use]
     pub fn constant(value: Vec<u8>) -> Self {
         Self {
-            value: Arc::new(value),
+            value: StorageBytes::from_vec(value),
             is_constant: true,
             cache: None,
         }
@@ -90,7 +220,7 @@ impl StorageItem {
     #[must_use]
     pub fn to_value(&self) -> Vec<u8> {
         if !self.value.is_empty() || self.cache.is_none() {
-            return self.value.as_ref().clone();
+            return self.value.as_slice().to_vec();
         }
         self.cache.as_ref().unwrap().to_bytes()
     }
@@ -98,6 +228,7 @@ impl StorageItem {
     /// Returns a reference to the raw stored bytes (may be empty even when a
     /// cache is populated).
     #[must_use]
+    #[inline]
     pub fn value(&self) -> &[u8] {
         self.value.as_slice()
     }
@@ -119,33 +250,33 @@ impl StorageItem {
     pub fn value_bytes(&self) -> Cow<'_, [u8]> {
         match self.cache.as_ref() {
             Some(cache) if self.value.is_empty() => Cow::Owned(cache.to_bytes()),
-            _ => Cow::Borrowed(&self.value),
+            _ => Cow::Borrowed(self.value.as_slice()),
         }
     }
 
     /// Consumes the item and returns the raw value bytes without cloning when
-    /// this item owns the sole `Arc` handle.
+    /// this item owns the sole `Arc<Vec<u8>>` handle.
     #[must_use]
     pub fn into_bytes(self) -> Vec<u8> {
         if !self.value.is_empty() || self.cache.is_none() {
-            return Arc::try_unwrap(self.value).unwrap_or_else(|arc| (*arc).clone());
+            return self.value.into_vec();
         }
         self.cache.as_ref().unwrap().to_bytes()
     }
 
     /// Returns a mutable reference to the raw value bytes when this item is
-    /// mutable, uncached, and the underlying buffer is uniquely owned.
+    /// mutable, uncached, and backed by a uniquely owned `Vec<u8>`.
     #[inline]
     pub(crate) fn try_value_mut_in_place(&mut self) -> Option<&mut Vec<u8>> {
         if self.is_constant || self.cache.is_some() {
             return None;
         }
-        Arc::get_mut(&mut self.value)
+        self.value.try_vec_mut()
     }
 
     /// Sets the stored value and clears the cache.
     pub fn set_value(&mut self, value: Vec<u8>) {
-        self.value = Arc::new(value);
+        self.value = StorageBytes::from_vec(value);
         self.cache = None;
     }
 
@@ -189,7 +320,7 @@ impl StorageItem {
     /// cache-backed value that should materialise lazily.
     pub fn clear_value(&mut self) {
         if !self.value.is_empty() {
-            self.value = Arc::new(Vec::new());
+            self.value = StorageBytes::empty();
         }
     }
 
@@ -197,13 +328,13 @@ impl StorageItem {
     /// already populated or no cache is present).
     pub fn seal(&mut self) {
         if self.value.is_empty() {
-            self.value = Arc::new(self.to_value());
+            self.value = StorageBytes::from_vec(self.to_value());
         }
     }
 
     /// Copies value, cache, and constant flag from another instance.
     pub fn from_replica(&mut self, replica: &StorageItem) {
-        self.value = Arc::clone(&replica.value);
+        self.value = replica.value.clone();
         self.is_constant = replica.is_constant;
         self.cache = replica.cache.as_ref().map(|c| c.clone_box());
     }
@@ -215,7 +346,7 @@ impl StorageItem {
 
     /// Convenience helper to populate the value from raw bytes.
     pub fn deserialize_from_bytes(&mut self, data: &[u8]) {
-        self.value = Arc::new(data.to_vec());
+        self.value = StorageBytes::from_slice(data);
         self.cache = None;
     }
 }
@@ -226,7 +357,7 @@ impl StorageItem {
 impl Clone for StorageItem {
     fn clone(&self) -> Self {
         Self {
-            value: Arc::clone(&self.value),
+            value: self.value.clone(),
             is_constant: self.is_constant,
             cache: self.cache.as_ref().map(|c| c.clone_box()),
         }
@@ -276,7 +407,7 @@ impl From<Vec<u8>> for StorageItem {
 
 impl From<&[u8]> for StorageItem {
     fn from(value: &[u8]) -> Self {
-        Self::from_bytes(value.to_vec())
+        Self::from_slice(value)
     }
 }
 
@@ -295,9 +426,10 @@ impl From<&[u8]> for StorageItem {
 /// This matches the expected format for neo-core compatibility.
 impl StorageValue for StorageItem {
     fn to_storage_bytes(&self) -> Vec<u8> {
-        let mut bytes = Vec::with_capacity(1 + self.value.len());
+        let raw = self.value.as_slice();
+        let mut bytes = Vec::with_capacity(1 + raw.len());
         bytes.push(u8::from(self.is_constant));
-        bytes.extend_from_slice(&self.value);
+        bytes.extend_from_slice(raw);
         bytes
     }
 
@@ -306,7 +438,7 @@ impl StorageValue for StorageItem {
             return Ok(Self::default());
         }
         let is_constant = data[0] != 0;
-        let value = Arc::new(data[1..].to_vec());
+        let value = StorageBytes::from_slice(&data[1..]);
         Ok(Self {
             value,
             is_constant,
@@ -568,5 +700,28 @@ mod tests {
         let mut item = StorageItem::new();
         item.deserialize_from_bytes(&[0xAA, 0xBB]);
         assert_eq!(item.value(), &[0xAA, 0xBB]);
+    }
+
+    #[test]
+    fn inline_and_shared_storage_bytes_tiers() {
+        let inline_32 = [0x42u8; STORAGE_BYTES_INLINE_CAP];
+        let mut item_inline = StorageItem::from_slice(&inline_32);
+        assert!(matches!(item_inline.value, StorageBytes::Inline { .. }));
+        assert_eq!(item_inline.value(), &inline_32);
+        assert!(item_inline.try_value_mut_in_place().is_none());
+
+        let shared_33 = [0x77u8; STORAGE_BYTES_INLINE_CAP + 1];
+        let mut item_shared = StorageItem::from_slice(&shared_33);
+        assert!(matches!(item_shared.value, StorageBytes::Shared(_)));
+        assert_eq!(item_shared.value(), &shared_33);
+        assert!(item_shared.try_value_mut_in_place().is_none());
+        let cloned_shared = item_shared.clone();
+        assert_eq!(item_shared.value().as_ptr(), cloned_shared.value().as_ptr());
+
+        let owned_33 = vec![0x99u8; STORAGE_BYTES_INLINE_CAP + 1];
+        let mut item_owned = StorageItem::from_bytes(owned_33.clone());
+        assert!(matches!(item_owned.value, StorageBytes::Owned(_)));
+        assert!(item_owned.try_value_mut_in_place().is_some());
+        assert_eq!(item_owned.into_bytes(), owned_33);
     }
 }

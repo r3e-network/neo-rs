@@ -89,6 +89,7 @@ impl ContractMetadataCacheStatsSnapshot {
 #[derive(Debug)]
 pub struct ContractMetadataCache {
     entries: DashMap<ContractMetadataKey, Arc<ContractState>>,
+    epoch_entries: DashMap<(usize, u64, UInt160), Arc<ContractState>>,
     stats: ContractMetadataCacheStats,
     capacity: usize,
 }
@@ -104,9 +105,41 @@ impl ContractMetadataCache {
     pub fn new(capacity: usize) -> Self {
         Self {
             entries: DashMap::new(),
+            epoch_entries: DashMap::new(),
             stats: ContractMetadataCacheStats::default(),
             capacity: capacity.max(1),
         }
+    }
+
+    /// Fast-path lookup bound to a linearizable `(store_token, mvcc_epoch)` snapshot.
+    #[inline]
+    pub fn get_by_epoch(
+        &self,
+        store_token: usize,
+        epoch: u64,
+        hash: &UInt160,
+    ) -> Option<Arc<ContractState>> {
+        let cached = self.epoch_entries.get(&(store_token, epoch, *hash))?;
+        let contract = Arc::clone(cached.value());
+        drop(cached);
+        self.stats.counters.record_hit();
+        Some(contract)
+    }
+
+    /// Records a committed non-native contract under a linearizable MVCC snapshot epoch.
+    pub fn insert_epoch(&self, store_token: usize, epoch: u64, contract: Arc<ContractState>) {
+        if contract.id < 0 || store_token == 0 || epoch == 0 {
+            return;
+        }
+        let key = (store_token, epoch, contract.hash);
+        if self.epoch_entries.contains_key(&key) {
+            return;
+        }
+        if self.epoch_entries.len() >= self.capacity {
+            // Drop stale epoch entries once the bounded table fills.
+            self.epoch_entries.clear();
+        }
+        let _ = self.epoch_entries.insert(key, contract);
     }
 
     /// Looks up a record by contract ID, hash, and update counter.
@@ -154,6 +187,15 @@ impl ContractMetadataCache {
     /// is destroyed and later redeployed at the same hash cannot observe the
     /// previous incarnation's metadata.
     pub fn invalidate(&self, hash: &UInt160) {
+        let stale_epochs: Vec<(usize, u64, UInt160)> = self
+            .epoch_entries
+            .iter()
+            .filter(|entry| entry.key().2 == *hash)
+            .map(|entry| *entry.key())
+            .collect();
+        for key in stale_epochs {
+            let _ = self.epoch_entries.remove(&key);
+        }
         let stale: Vec<ContractMetadataKey> = self
             .entries
             .iter()
@@ -174,6 +216,7 @@ impl ContractMetadataCache {
     pub fn clear(&self) {
         let retained = self.entries.len();
         self.entries.clear();
+        self.epoch_entries.clear();
         for _ in 0..retained {
             self.stats.invalidations.fetch_add(1, Ordering::Relaxed);
         }

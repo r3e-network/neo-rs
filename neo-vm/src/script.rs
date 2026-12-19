@@ -52,6 +52,7 @@ struct ScriptInner {
     strict_mode: bool,
     hash_code: OnceLock<u64>,
     script_hash: OnceLock<[u8; 20]>,
+    sha256: OnceLock<[u8; 32]>,
 }
 
 /// Represents a script in the Neo VM.
@@ -184,6 +185,7 @@ impl Script {
                 strict_mode,
                 hash_code: OnceLock::new(),
                 script_hash: OnceLock::new(),
+                sha256: OnceLock::new(),
             }),
         })
     }
@@ -207,6 +209,7 @@ impl Script {
                 strict_mode: false,
                 hash_code: OnceLock::new(),
                 script_hash: OnceLock::new(),
+                sha256: OnceLock::new(),
             }),
         }
     }
@@ -224,6 +227,7 @@ impl Script {
                 strict_mode: false,
                 hash_code: OnceLock::new(),
                 script_hash: OnceLock::new(),
+                sha256: OnceLock::new(),
             }),
         }
     }
@@ -240,6 +244,7 @@ impl Script {
                 strict_mode: false,
                 hash_code: OnceLock::new(),
                 script_hash: OnceLock::new(),
+                sha256: OnceLock::new(),
             }),
         }
     }
@@ -444,6 +449,16 @@ impl Script {
             .get_or_init(|| neo_cryptography::Crypto::hash160(&self.inner.script))
     }
 
+    /// Returns the cached `SHA-256` digest of the script bytecode (used as
+    /// the JIT cache key without re-hashing or cloning script bytes).
+    #[must_use]
+    pub fn sha256(&self) -> [u8; 32] {
+        *self
+            .inner
+            .sha256
+            .get_or_init(|| neo_cryptography::Crypto::sha256(&self.inner.script))
+    }
+
     /// Calculates the jump target for a jump instruction.
     ///
     /// # Arguments
@@ -615,6 +630,15 @@ mod tests {
             cloned.to_array(),
             vec![OpCode::PUSH1.byte(), OpCode::RET.byte()]
         );
+    }
+
+    #[test]
+    fn script_sha256_matches_crypto_and_caches() {
+        let bytes = vec![OpCode::PUSH1.byte(), OpCode::PUSH2.byte(), OpCode::ADD.byte(), OpCode::RET.byte()];
+        let script = Script::from(bytes.clone()).unwrap();
+        let expected = neo_cryptography::Crypto::sha256(&bytes);
+        assert_eq!(script.sha256(), expected);
+        assert_eq!(script.clone().sha256(), expected);
     }
 
     #[test]

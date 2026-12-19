@@ -54,6 +54,10 @@ pub struct ExecutionContextState {
     /// Name of the method currently executing
     pub method_name: Option<String>,
 
+    /// Zero-allocation index into `self.contract.manifest.abi.methods` for native
+    /// calls so `load_contract_context` avoids cloning `method_name` and `parameter_types`.
+    pub native_method_index: Option<usize>,
+
     /// Number of arguments supplied to the method
     pub argument_count: usize,
 
@@ -81,6 +85,7 @@ impl std::fmt::Debug for ExecutionContextState {
             .field("is_dynamic_call", &self.is_dynamic_call)
             .field("whitelisted", &self.whitelisted)
             .field("method_name", &self.method_name)
+            .field("native_method_index", &self.native_method_index)
             .field("argument_count", &self.argument_count)
             .field("return_type", &self.return_type)
             .field("parameter_types", &self.parameter_types)
@@ -105,6 +110,7 @@ impl ExecutionContextState {
             whitelisted: false,
             called_by_entry: true,
             method_name: None,
+            native_method_index: None,
             argument_count: 0,
             return_type: None,
             parameter_types: Vec::new(),

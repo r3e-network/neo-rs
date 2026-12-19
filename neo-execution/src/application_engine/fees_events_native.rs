@@ -530,7 +530,7 @@ impl ApplicationEngine {
         args: &[Vec<u8>],
     ) -> Result<Vec<u8>> {
         let prepared =
-            self.prepare_native_contract_call(contract_hash, method.to_string(), args.len())?;
+            self.prepare_native_contract_call(contract_hash, method, args.len())?;
         self.invoke_prepared_native_contract(prepared, args)
     }
 
@@ -543,7 +543,7 @@ impl ApplicationEngine {
         &mut self,
         vm: &ExecutionEngine,
         contract_hash: UInt160,
-        method: String,
+        method: &str,
         arg_count: usize,
     ) -> Result<PreparedNativeCall> {
         self.refresh_context_tracking_with_vm(vm)?;
@@ -553,7 +553,7 @@ impl ApplicationEngine {
     pub(super) fn prepare_native_contract_call(
         &mut self,
         contract_hash: UInt160,
-        method: String,
+        method: &str,
         arg_count: usize,
     ) -> Result<PreparedNativeCall> {
         self.refresh_context_tracking()?;
@@ -563,10 +563,9 @@ impl ApplicationEngine {
     fn prepare_native_contract_call_inner(
         &mut self,
         contract_hash: UInt160,
-        method: String,
+        method_ref: &str,
         arg_count: usize,
     ) -> Result<PreparedNativeCall> {
-        let method_ref = method.as_str();
         let native = self
             .native_registry
             .get(&contract_hash)
@@ -682,7 +681,7 @@ impl ApplicationEngine {
         Ok(PreparedNativeCall {
             native,
             contract_hash,
-            method,
+            method: method_ref.to_string(),
             nullable: method_meta.nullable,
             changes_policy_fees,
             changes_fee_whitelist,

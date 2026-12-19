@@ -10,7 +10,7 @@ impl PersistenceDataCache {
     where
         F: Fn(&[&[u8]]) -> Vec<Option<Vec<u8>>> + Send + Sync + 'static,
     {
-        self.store_multi_get_raw = Some(Arc::new(multi_get_raw));
+        self.callbacks_mut().store_multi_get_raw = Some(Arc::new(multi_get_raw));
     }
 
     /// Returns `true` when no other clone shares this cache's backing `SharedCacheState`.

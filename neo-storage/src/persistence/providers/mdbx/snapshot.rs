@@ -25,12 +25,13 @@ use libmdbx::{Database, NoWriteMap, RO, Transaction};
 use parking_lot::Mutex;
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// Point-in-time writable MVCC snapshot over an [`MdbxStore`].
 pub struct MdbxSnapshot {
     tx: Mutex<Option<(Transaction<'static, RO, NoWriteMap>, Instant)>>,
+    mvcc_id: AtomicU64,
     tables: MdbxTables,
     pending_changes: Mutex<FastHashMap<Vec<u8>, Option<Vec<u8>>, FastStorageHashBuilder>>,
     has_pending_changes: AtomicBool,
@@ -61,12 +62,14 @@ impl MdbxSnapshot {
         static_files: Arc<StaticFileStore>,
         tx: Transaction<'_, RO, NoWriteMap>,
     ) -> Self {
+        let mvcc_id = tx.id();
         // SAFETY: `self.db` outlives `self.tx` because `Drop` explicitly takes and drops
         // the `Transaction` inside `self.tx` before `self.db` is dropped.
         let tx_static: Transaction<'static, RO, NoWriteMap> = unsafe { std::mem::transmute(tx) };
         let store_view: Arc<dyn Store> = Arc::clone(&store) as Arc<dyn Store>;
         Self {
             tx: Mutex::new(Some((tx_static, Instant::now()))),
+            mvcc_id: AtomicU64::new(mvcc_id),
             tables,
             pending_changes: Mutex::new(FastHashMap::with_hasher(FastStorageHashBuilder)),
             has_pending_changes: AtomicBool::new(false),
@@ -109,6 +112,7 @@ impl MdbxSnapshot {
             && opened.elapsed() >= max_age
         {
             let _ = guard.take();
+            self.mvcc_id.store(0, Ordering::Release);
             return true;
         }
         false
@@ -432,6 +436,14 @@ impl WriteStore<Vec<u8>, Vec<u8>> for MdbxSnapshot {
 }
 
 impl StoreSnapshot for MdbxSnapshot {
+    fn mvcc_epoch(&self) -> Option<u64> {
+        if self.has_pending_changes.load(Ordering::Acquire) {
+            return None;
+        }
+        let id = self.mvcc_id.load(Ordering::Acquire);
+        (id != 0).then_some(id)
+    }
+
     fn try_get_bytes(&self, key: &[u8]) -> Option<Vec<u8>> {
         if let Some(pending) = self.pending_change(key) {
             return pending;
@@ -504,6 +516,7 @@ impl StoreSnapshot for MdbxSnapshot {
 
     fn release_read_pin(&self) {
         let _ = self.tx.lock().take();
+        self.mvcc_id.store(0, Ordering::Release);
     }
 
     fn ro_txn_age(&self) -> Option<Duration> {

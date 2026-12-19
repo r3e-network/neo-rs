@@ -271,32 +271,67 @@ fn contract_call_native_handler(
             let stack_len = context.evaluation_stack().len();
             (state_arc, stack_len)
         };
-        let (script_hash, method_name, arg_count, return_type, parameter_types) = {
+        let (
+            script_hash,
+            method_name_owned,
+            native_contract,
+            native_method_index,
+            arg_count,
+            return_type,
+            parameter_types_owned,
+        ) = {
             let mut state = state_arc.lock();
             let script_hash = state
                 .script_hash
                 .ok_or_else(|| "Native contract context missing script hash".to_string())?;
-            let method_name = state
-                .method_name
-                .take()
-                .ok_or_else(|| "Native contract context missing method name".to_string())?;
+            let native_method_index = state.native_method_index.take();
+            let native_contract = native_method_index.and_then(|_| state.contract.clone());
+            let method_name_owned = if native_contract.is_some() {
+                state.method_name.take()
+            } else {
+                Some(
+                    state
+                        .method_name
+                        .take()
+                        .ok_or_else(|| "Native contract context missing method name".to_string())?,
+                )
+            };
             let arg_count = state.argument_count;
             state.argument_count = 0;
             let return_type = state.return_type.take();
-            let parameter_types = std::mem::take(&mut state.parameter_types);
+            let parameter_types_owned = std::mem::take(&mut state.parameter_types);
             (
                 script_hash,
-                method_name,
+                method_name_owned,
+                native_contract,
+                native_method_index,
                 arg_count,
                 return_type,
-                parameter_types,
+                parameter_types_owned,
             )
+        };
+        let native_method = native_contract
+            .as_deref()
+            .zip(native_method_index)
+            .and_then(|(c, idx)| c.manifest.abi.methods.get(idx));
+        let method_name_ref = native_method
+            .map(|m| m.name.as_str())
+            .or(method_name_owned.as_deref())
+            .ok_or_else(|| "Native contract context missing method name".to_string())?;
+        let param_type_at = |index: usize| -> Option<ContractParameterType> {
+            match native_method {
+                Some(m) => m.parameters.get(index).map(|p| p.param_type),
+                None => parameter_types_owned.get(index).copied(),
+            }
         };
         if native_call_trace_enabled() {
             let caller_hash = app.get_calling_script_hash().unwrap_or_else(UInt160::zero);
             let current_hash = app.current_script_hash().unwrap_or_else(UInt160::zero);
+            let param_types_dbg: Vec<ContractParameterType> = (0..arg_count)
+                .filter_map(param_type_at)
+                .collect();
             eprintln!(
-                "call_native begin contract={script_hash} method={method_name} arg_count={arg_count} param_types={parameter_types:?} current={current_hash} caller={caller_hash}"
+                "call_native begin contract={script_hash} method={method_name_ref} arg_count={arg_count} param_types={param_types_dbg:?} current={current_hash} caller={caller_hash}"
             );
         }
         if arg_count > stack_len {
@@ -308,7 +343,7 @@ fn contract_call_native_handler(
         // upfront CpuFee/StorageFee BEFORE marshaling parameters (matches C#
         // NativeContract.Invoke).
         let prepared = app
-            .prepare_native_contract_call_with_vm(engine, script_hash, method_name, arg_count)
+            .prepare_native_contract_call_with_vm(engine, script_hash, method_name_ref, arg_count)
             .map_err(|e| e.to_string())?;
         let return_nullable = prepared.nullable;
         let huyao_enabled = app.is_hardfork_enabled(neo_protocol::hardfork::Hardfork::HfHuyao);
@@ -372,7 +407,7 @@ fn contract_call_native_handler(
                     if matches!(item, StackItem::Null) && index < 32 {
                         null_mask |= 1u32 << index;
                     }
-                    let bytes = match parameter_types.get(index) {
+                    let bytes = match param_type_at(index) {
                         Some(ContractParameterType::Any) => {
                             if matches!(item, StackItem::Null) && index < 32 {
                                 any_null_mask |= 1u32 << index;
@@ -385,7 +420,7 @@ fn contract_call_native_handler(
                         Some(ContractParameterType::InteropInterface) => {
                             stack_item_to_interop_bytes(item)?
                         }
-                        Some(&param_type) => {
+                        Some(param_type) => {
                             let is_nullable = is_native_param_nullable(
                                 prepared.native.name(),
                                 &prepared.method,
@@ -477,7 +512,7 @@ fn contract_call_native_handler(
                 eprintln!(
                     "call_native stack_item[{index}] vm_type={stack_type:?} as_bytes_len={bytes_len:?}"
                 );
-                let bytes = match parameter_types.get(index) {
+                let bytes = match param_type_at(index) {
                     Some(ContractParameterType::Any) => {
                         if matches!(item, StackItem::Null) && index < 32 {
                             any_null_mask |= 1u32 << index;
@@ -490,7 +525,7 @@ fn contract_call_native_handler(
                     Some(ContractParameterType::InteropInterface) => {
                         stack_item_to_interop_bytes(item)?
                     }
-                    Some(&param_type) => {
+                    Some(param_type) => {
                         let is_nullable = is_native_param_nullable(
                             prepared.native.name(),
                             &prepared.method,
@@ -512,7 +547,7 @@ fn contract_call_native_handler(
                 let preview_len = bytes.len().min(24);
                 eprintln!(
                     "call_native arg[{index}] type={:?} len={} preview=0x{}",
-                    parameter_types.get(index),
+                    param_type_at(index),
                     bytes.len(),
                     Hex::encode(&bytes[..preview_len])
                 );

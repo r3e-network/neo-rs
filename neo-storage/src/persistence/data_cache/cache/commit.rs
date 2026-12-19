@@ -783,7 +783,7 @@ impl PersistenceDataCache {
             }
         }
 
-        let store_item = if self.backing.is_some() || self.store_get.is_some() {
+        let store_item = if self.has_backing_get() {
             self.backing_get(key)
         } else if let Some(ref parent) = self.commit_parent {
             parent.get_unobserved(key)

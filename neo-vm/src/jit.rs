@@ -1670,8 +1670,8 @@ mod tests {
             .expect("load");
         assert_eq!(engine_cold.execute(), VMState::HALT);
         assert_eq!(engine_cold.instructions_executed, 6);
-        assert_eq!(engine_cold.arena_stats().resets, 1);
-        assert_eq!(engine_cold.arena_stats().peak_bytes, 6);
+        assert_eq!(engine_cold.arena_stats().resets, 0);
+        assert_eq!(engine_cold.arena_stats().peak_bytes, 0);
         assert_eq!(
             engine_cold
                 .result_stack()

@@ -31,7 +31,7 @@ impl PolicyContract {
         let account = UInt160::from_bytes(account_bytes)?;
         let context = engine.get_native_storage_context(&self.hash)?;
         let key = Self::blocked_account_suffix(&account);
-        let blocked = engine.get_storage_item(&context, &key).is_some();
+        let blocked = engine.contains_storage_item(&context, &key);
         Ok(vec![u8::from(blocked)])
     }
 
@@ -92,7 +92,7 @@ impl PolicyContract {
 
         let context = engine.get_native_storage_context(&self.hash)?;
         let key = Self::blocked_account_suffix(&account);
-        if engine.get_storage_item(&context, &key).is_none() {
+        if !engine.contains_storage_item(&context, &key) {
             return Ok(vec![0]);
         }
 
@@ -170,7 +170,7 @@ impl PolicyContract {
 
         // C# PolicyContract.BlockAccountInternal:
         // if (engine.SnapshotCache.Contains(key)) return false;
-        if engine.get_storage_item(&context, &key).is_some() {
+        if engine.contains_storage_item(&context, &key) {
             return Ok(false);
         }
 
@@ -187,7 +187,7 @@ impl PolicyContract {
         // which throws ArgumentException if a re-entrant `onNEP17Payment` callback during
         // `VoteInternal` (e.g. via `ContractManagement.destroy` or committee `blockAccount`)
         // already inserted the blocked-account entry.
-        if engine.get_storage_item(&context, &key).is_some() {
+        if engine.contains_storage_item(&context, &key) {
             return Err(Error::invalid_operation(
                 "An item with the same key has already been added.".to_string(),
             ));
