@@ -10,7 +10,7 @@ use neo_rpc_server::{
     RpcServerSettings, RpcServerSmartContract, RpcServerState, RpcServerUtilities, RpcServerWallet,
 };
 use neo_system::NeoSystem;
-use neo_system::oracle_service::OracleService;
+use neo_system::oracle::OracleService;
 use parking_lot::RwLock as ParkingRwLock;
 use serde_json::Value;
 use std::sync::Arc;

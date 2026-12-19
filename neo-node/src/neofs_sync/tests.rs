@@ -5,8 +5,8 @@ use crate::config::NeoFsSyncSection;
 use neo_primitives::codec::{BinaryWriter, Serializable};
 use neo_primitives::{UInt160, UInt256};
 use neo_protocol::payloads::block::Block;
-use neo_system::state_service::oracle::neofs_client::grpc::{NeoFsObject, SearchResultItem};
-use neo_system::state_service::oracle::neofs_client::{ContainerId, ObjectId};
+use neo_system::oracle::neofs_client::grpc::{NeoFsObject, SearchResultItem};
+use neo_system::oracle::neofs_client::{ContainerId, ObjectId};
 
 /// The SDK container vector (shared with the crate's identifier tests).
 const CONTAINER_ID: &str = "C3swfg8MiMJ9bXbeFG6dWJTCoHp9hAEZkHezvbSwK1Cc";

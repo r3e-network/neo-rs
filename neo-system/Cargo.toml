@@ -18,7 +18,7 @@ build = "build.rs"
 default = ["oracle"]
 # State-root verification service (`state_service::state_verification`).
 state-verifier = []
-# Oracle service engine and NeoFS client (`state_service::oracle`).
+# Oracle service runtime and NeoFS client (`neo_system::oracle`).
 oracle = [
     "dep:base64",
     "dep:percent-encoding",

@@ -42,11 +42,11 @@ use neo_protocol::payloads::block::Block;
 use neo_storage::persistence::Store;
 use neo_system::NeoSystem;
 #[cfg(any(feature = "full", feature = "mdbx"))]
-use neo_system::state_service::oracle::neofs_client::grpc::string_eq_filter;
-use neo_system::state_service::oracle::neofs_client::grpc::{
+use neo_system::oracle::neofs_client::grpc::string_eq_filter;
+use neo_system::oracle::neofs_client::grpc::{
     NeoFsClient, NeoFsObject, SearchResultItem, get_from_pool, number_ge_filter,
 };
-use neo_system::state_service::oracle::neofs_client::{
+use neo_system::oracle::neofs_client::{
     ContainerId, NeoFsError, NeoFsSigner, ObjectAddress, Pool,
 };
 #[cfg(any(test, feature = "full", feature = "mdbx"))]
@@ -171,7 +171,7 @@ pub(crate) async fn run_neofs_block_sync(
         .await?;
         let targets: Vec<(
             u32,
-            neo_system::state_service::oracle::neofs_client::ObjectId,
+            neo_system::oracle::neofs_client::ObjectId,
         )> = index_objects(page, start_height, settings.stop_at);
         if targets.is_empty() {
             // The archive has nothing above the local tip: bootstrap done.
@@ -239,11 +239,11 @@ fn index_objects(
     stop_at: u32,
 ) -> Vec<(
     u32,
-    neo_system::state_service::oracle::neofs_client::ObjectId,
+    neo_system::oracle::neofs_client::ObjectId,
 )> {
     let mut targets: Vec<(
         u32,
-        neo_system::state_service::oracle::neofs_client::ObjectId,
+        neo_system::oracle::neofs_client::ObjectId,
     )> = page
         .into_iter()
         .filter_map(|item| {
@@ -394,7 +394,7 @@ pub(crate) fn index_snapshot_chunk_objects(
 ) -> Result<
     Vec<(
         u32,
-        neo_system::state_service::oracle::neofs_client::ObjectId,
+        neo_system::oracle::neofs_client::ObjectId,
     )>,
 > {
     let mut by_index = std::collections::BTreeMap::new();

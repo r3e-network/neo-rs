@@ -15,7 +15,7 @@
 //!   an explicit error instead of being silently accepted.
 
 use neo_cryptography::{ECCurve, ECPoint};
-use neo_system::oracle_service::{OracleService, OracleServiceError};
+use neo_system::oracle::{OracleService, OracleServiceError};
 use serde_json::{Value, json};
 
 use super::rpc_error::RpcError;
@@ -128,7 +128,7 @@ mod tests {
     use crate::rpc_server_settings::RpcServerConfig;
     use crate::test_support::{find_handler, test_system};
     use neo_cryptography::Base64;
-    use neo_system::oracle_service::OracleServiceSettings;
+    use neo_system::oracle::OracleServiceSettings;
     use std::sync::Arc;
 
     /// Builds an RPC server whose system has a registered-but-unstarted oracle

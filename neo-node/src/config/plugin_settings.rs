@@ -2,7 +2,7 @@ use anyhow::{Context, Result, bail};
 use neo_primitives::constants::MAX_BLOCK_SIZE;
 use neo_rpc_server::application_logs::ApplicationLogsSettings;
 use neo_rpc_server::tokens_tracker::TokensTrackerSettings;
-use neo_system::oracle_service::OracleServiceSettings;
+use neo_system::oracle::OracleServiceSettings;
 use neo_system::state_service::{
     StateServiceSettings, UnhandledExceptionPolicy as StateExceptionPolicy,
 };

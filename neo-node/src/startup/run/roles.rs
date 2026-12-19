@@ -26,7 +26,7 @@ use neo_rpc_server::tokens_tracker::TokensTrackerService;
 use neo_rpc_server::{RpcServer, RpcSignerRuntime};
 use neo_system::NeoSystem;
 use neo_system::events::handlers::{CommittingHandler, WalletChangedHandler};
-use neo_system::oracle_service::OracleService;
+use neo_system::oracle::OracleService;
 use neo_system::state_service::StateServiceSettings;
 use neo_wallets::WalletProvider;
 use neo_wallets::signing::SecurityLevel;

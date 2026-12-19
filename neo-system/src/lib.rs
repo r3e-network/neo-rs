@@ -12,7 +12,7 @@
 //!   actors; the wire vocabulary they orchestrate is re-exported from
 //!   `neo-core::network::p2p` so historical paths keep resolving
 //! - [`events`]: `PluginEvent` plus event handler traits
-//! - [`oracle_service`]: oracle service shell over the `neo-oracle` engine
+//! - [`oracle`]: oracle service runtime, host binding, and NeoFS client
 //! - [`state_service`]: state-root commit handlers wired into block persistence
 //! - [`services`]: the authoritative `SystemContext` trait
 //! - [`adapters`]: dispatch adapters bridging canonical service ports
@@ -27,7 +27,9 @@ pub mod events;
 pub mod exex_wasm;
 /// Transaction memory pool, quarantine, and preverification router.
 pub mod mempool;
-pub mod oracle_service;
+/// Oracle service runtime, host binding, and NeoFS client (feature `oracle`).
+#[cfg(feature = "oracle")]
+pub mod oracle;
 pub mod services;
 // Phase 1 S3: the state-root service lives in the dedicated `neo-state-service`
 // crate. The re-export freezes every historical `crate::state_service::*` /

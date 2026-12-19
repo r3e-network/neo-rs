@@ -129,7 +129,7 @@ const ALLOWED_EDGES: &[(&str, &str)] = &[
     // daemon; the console itself has no internal dependencies.
     ("neo-node", "neo-consensus"),
     ("neo-node", "neo-cryptography"),
-    // Optional `neofs-sync` feature lives in neo-system::state_service::oracle.
+    // Optional `neofs-sync` feature lives in neo-system::oracle.
     ("neo-node", "neo-p2p"),
     ("neo-node", "neo-rpc-server"),
     ("neo-node", "neo-telemetry"),
@@ -174,7 +174,7 @@ const ALLOWED_EDGES: &[(&str, &str)] = &[
     ("neo-system", "neo-protocol"),
     // Task W3-C2: the P2P actors moved in and bind to the shared caches
     // (HashSetCache/RelayCache) exposed by the neutral codec crate.
-    // Task W3-C2: `oracle_service` composes neo_state_service::oracle.
+    // Task W3-C2: `oracle_service` composes neo_oracle.
     ("neo-system", "neo-p2p"),
     // Phase 1 S3: the state-service shim (`pub use neo_state_service as
     // state_service`) binds the extracted service; same-layer service edge,

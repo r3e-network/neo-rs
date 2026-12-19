@@ -13,9 +13,6 @@
 pub mod async_pipeline;
 pub mod commit_handlers;
 pub mod context;
-/// Oracle service engine and NeoFS client (feature `oracle`).
-#[cfg(feature = "oracle")]
-pub mod oracle;
 // Canonical key/value schema for out-of-process read-only auditors.
 pub mod record_schema;
 // State proofs (`getproof` / `verifyproof` / `getstate`) over the canonical trie.

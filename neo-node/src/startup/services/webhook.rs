@@ -306,7 +306,7 @@ pub(crate) fn start_ws_and_webhooks_if_enabled(
             .timeout(config.request_timeout);
         if !allow_private {
             client_builder = client_builder.dns_resolver(Arc::new(
-                neo_system::state_service::oracle::SsrfGuardDnsResolver,
+                neo_system::oracle::SsrfGuardDnsResolver,
             ));
         }
         let client = client_builder

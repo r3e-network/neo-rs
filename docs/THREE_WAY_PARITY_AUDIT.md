@@ -12,7 +12,7 @@
 
 - 三方共同硬分叉交集为 **9 个**（`pre_aspidochelone`..`huyao`）；`iara` 在三方结果中自动剥离为 `version_lag`。
 - 18 个对称 `ops`：`capabilities`, `native_surface`, `exec_script`, `exec_block`, `exec_blocks`, `parse_manifest`, `verify_signer`, `verify_tx`, `verify_header`, `p2p_decode`, `dbft_decode`, `consensus_fsm`, `mempool_sim`, `oracle_filter`, `oracle_policy`, `rpc_batch`, `state_rpc_batch`, `plugins_rpc_batch`。
-- 报告产物：`tools/parity-oracle/last_3way_report.json`（`seed=20261220`, `fuzz_count=5000`, `elapsed_seconds=35.14`）。
+- 报告产物：`tools/parity-oracle/last_3way_report.json`（`seed=20261220`, `fuzz_count=5000`, `elapsed_seconds=45.15`）。
 
 ## 2. 确定性三方五态三角裁决汇总
 
@@ -63,8 +63,7 @@
 
 ### 2.3 双端 C# `v3.11.3` 回归验证
 
-- 全量 28 套套件执行 `run_parity_suite.py --release --suite all --fuzz-count 5000`：`24,408 passed, 1 failed`（`28.15s`），唯一失败项为 `consensus-fsm` 中旧版预期分歧断言 `primary_equivocation_purged_gt_f`（实际 `c3` 与 `r3` 已完全一致）。
-- 同步更新 `tools/parity-oracle/parity_consensus_fsm.py:354-367` 为严格 `c == r` 断言后，重跑 `--suite consensus-fsm`：**`passed=7, failed=0`（`1.36s`）**。
+- 全量 28 套套件执行 `run_parity_suite.py --release --suite all --fuzz-count 5000`：**`24,409 passed, 0 failed`（`33.59s`）**。
 - 覆盖门禁（C# 动态执行统计）：`HALT` `opcodes=196/196, syscalls=43/43, natives=127/127`；`FAULT` `opcodes=116/196, syscalls=43/43, natives=127/127`；`JIT 4-way`: `ir_executed=314, jit_executed=314`（`jit-verify` `9,836/9,836`）。
 
 ## 3. 本轮已闭环的 `RS_OUTLIER` 与 Harness 修复
@@ -133,7 +132,7 @@
 ### 5.4 `THREE_WAY_SPLIT`（确定性 `3` / 模糊 `3` + `dbft_mixed_mesh` `139`）
 
 1. **`dbft_decode` `case_7725` / `case_7730`（簇 `4b675ebbe54e` ×2）**：`RecoveryMessage` 含两个 `ChangeViewPayloadCompact`（`validator_index` 为 `2`、`0`）且带尾随字节。C#（`D:\Git\neo-node-v3.11.3\plugins\DBFTPlugin\Messages\RecoveryMessage\RecoveryMessage.cs:42,114`）保留 `Dictionary` 插入顺序 `[2, 0]`；`neo-rs`（`neo-consensus/src/messages/recovery.rs:258-259`）解析出完全相同字段后按 `validator_index` 升序序列化为 `[0, 2]`；NeoGo 拒绝尾随字节（`trailing bytes in RecoveryMessage`）。**属重序列化顺序差异，非字段解析差异。**
-2. **`plugins_rpc_batch` `case_7968`（簇 `0684707f1e64` ×1）**：`getapplicationlog` 中 `ABORT` 异常文本：C# 为 `"ABORT is executed."`（含句点），`neo-rs`（`neo-vm/src/error.rs:313`）为 `"ABORT is executed"`（无句点），NeoGo 缺失 `exception`/`invocations` 字段。后续若需 100% RPC 文案字节对齐，可单独评估 `neo-vm/src/error.rs:313` 及相应单测。
+2. **`plugins_rpc_batch` `case_7968`（簇 `0684707f1e64` ×1）**：已修复 `neo-vm/src/error.rs:313` `"ABORT is executed."` 末尾句点，`responses[5]` 现已与 C# 完全一致；当前剩余差异前移至 `responses[6]`（循环引用数组触发 `System.Runtime.Notify` 时 C# 返回 `"Specified method is not supported."`，`neo-rs` 返回详细 `"Interop service error: ... Circular reference detected while serializing array"`，NeoGo 缺失 `exception`/`invocations` 字段）。
 3. **模糊 `wire_partition_and_rpc` `rpc_batch` `getstateheight`（×3）**：未挂载 `StateService` 插件的 `rpc_batch` 场景下，C# 返回 `-32601 Method not found`；NeoGo 返回 `validatedrootindex: 0`；`neo-rs` 返回 `validatedrootindex: null`。
 4. **模糊 `dbft_mixed_mesh`（`139`）**：均因本地节点作为 `primary`（如 `my_index=1`）时，`cs` 与 `rs` 初始未主动发 `PrepareRequest`，而 `go-oracle` 在初始化后直接触发了 `PrepareRequest` 与 `RecoveryRequest`（测试夹具驱动语义差）。
 
@@ -143,7 +142,7 @@
 - `rpc` `case_7963`（×1）：**NeoGo `rpcsrv` 运行时 panic** — `invalid memory address or nil pointer dereference`（C# 与 `neo-rs` 正常返回）。
 - `state-rpc` `case_7965`（×1）：**NeoGo `rpcsrv` 运行时 panic** — `slice bounds out of range [:-1]`（C# 与 `neo-rs` 正常返回）。
 
-## 6. Stage B 未完成项说明
+## 6. Stage B `M3` / `M5` 收尾落地记录
 
-- **`M3`（目录收拢与去泛型）**：`neo-system/src/state_service/oracle/` 与 `neo-system/src/oracle_service/` 仍并存，本轮未做 120+ 引用点跨模块搬迁以免引入无谓回归风险。
-- **`M5`（`mimalloc` + 两阶段 MPT 重建）**：`mimalloc`（`neo-node/src/main.rs:118`）与 `rebuild_mpt_from_plain_state`（`neo-system/src/state_service/sidecar.rs:616,682`、`neo-node/src/state_sync_sidecar.rs:154`、`neo-node/src/startup/run.rs:1480`）已就绪；追块期自动切换 `full_state=false` 的运行时策略尚未启用。
+- **`M3`（目录合流与去壳）已完成**：原 `neo-system/src/state_service/oracle/` 与 `neo-system/src/oracle_service/` 已合并为单一模块 `neo-system/src/oracle/`（`oracle::OracleService` 为非泛型宿主运行时，`oracle::OracleEngine` 保留 trait 参数化以支撑 `oracle::service::tests` 隔离单测；已删除旧 `oracle_service/` 目录与冗余 `neo-oracle` 过渡注释）。同步更新 41 个引用文件，`oracle::` `90/90`、`layer_boundary_tests` `35/35`、`oracle_response_tx_rules_are_owned_by_neo_oracle` `1/1` 全部通过。
+- **`M5`（`mimalloc` + 追块期自动延迟 MPT 与近链尖重建）已完成**：在 `mimalloc`（`neo-node/src/main.rs:118`）与 `rebuild_mpt_from_plain_state` 基础上，`StateServiceCommitHandlers` 新增仅限裁剪模式（`full_state = false`、无 async/flat-history/event/profile sink）生效的 `catchup_defer_mpt` 与 `rebuild_deferred_mpt_at_tip`；`neo-system/src/blockchain/handlers/persistence.rs` 在落后超过 `1024` 块时自动跳过逐块 MPT 写入，并在追至 `header_height - tip <= 256`（含批量与单块收尾，以及重启后 `current_root_index < tip` 场景）时自动底部向上重建 `PathTrie` 并恢复逐块提交。新增单测 `catchup_defer_mpt_skips_intermediate_writes_and_rebuilds_exact_root` 通过（`snap_sync::` `4/4`）。
