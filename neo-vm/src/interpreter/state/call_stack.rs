@@ -1,3 +1,4 @@
+#![allow(unsafe_code)]
 #[cfg(target_arch = "riscv32")]
 use super::super::helpers::{
     RETAINED_CALL_STACK_BUF, decode_retained_prefix_into, encode_retained_prefix_to_slice,
@@ -65,6 +66,8 @@ impl CallStack {
         }
 
         let retained_offset = self.retained_len;
+        // SAFETY: only compiled on the single-threaded riscv32 guest and no
+        // other borrow of `RETAINED_CALL_STACK_BUF` is active during push.
         let buf = unsafe { RETAINED_CALL_STACK_BUF.as_mut_slice() };
         let args_len = encode_retained_prefix_to_slice(args, &mut buf[retained_offset..])?;
         let locals_offset = retained_offset + args_len;
@@ -131,6 +134,9 @@ impl CallStack {
             let frame = unsafe { frame.assume_init_ref() };
             let locals_offset = frame.retained_offset + frame.args_len;
             let end = locals_offset + frame.locals_len;
+            // SAFETY: `end` was written by `push_frame_refs` into the single-
+            // threaded riscv32 `RETAINED_CALL_STACK_BUF` and no mutable borrow
+            // is live during `saved_values`.
             let bytes = unsafe { RETAINED_CALL_STACK_BUF.as_slice(end) };
 
             let mut args = Vec::new();
@@ -157,10 +163,14 @@ impl CallStack {
             }
 
             self.len -= 1;
-            // Safety: frames[self.len] was previously initialized by push_frame()
+            // SAFETY: `frames[self.len]` was initialized by `push_frame_refs`
+            // and decrementing `self.len` transfers ownership out once.
             let frame = unsafe { self.frames[self.len].assume_init_read() };
             let locals_offset = frame.retained_offset + frame.args_len;
             let end = locals_offset + frame.locals_len;
+            // SAFETY: `end` was written by `push_frame_refs` into the single-
+            // threaded riscv32 `RETAINED_CALL_STACK_BUF` and no mutable borrow
+            // is live during `pop_and_restore`.
             let bytes = unsafe { RETAINED_CALL_STACK_BUF.as_slice(end) };
 
             let mut args = Vec::new();

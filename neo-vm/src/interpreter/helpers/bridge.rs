@@ -1,3 +1,4 @@
+#![allow(unsafe_code)]
 use super::*;
 
 fn stabilize_allocator_after_host_call() {
@@ -117,6 +118,9 @@ fn retain_values(
     retain_empty: bool,
 ) -> Result<Option<usize>, String> {
     if cfg!(target_arch = "riscv32") && (retain_empty || !values.is_empty()) {
+        // SAFETY: guarded by `cfg!(target_arch = "riscv32")`, where execution
+        // is single-threaded and each `RetainedPrefixBuffer` is borrowed
+        // exclusively during its own encode call.
         let buf = unsafe { buf.as_mut_slice() };
         encode_retained_prefix_to_slice(values, buf).map(Some)
     } else {
@@ -320,6 +324,8 @@ pub(crate) fn retain_initializer_method_stack(
         if method_initial_stack.is_empty() {
             return Ok(None);
         }
+        // SAFETY: only compiled on the single-threaded riscv32 guest and no
+        // other borrow of `RETAINED_INITIAL_STACK_BUF` is active.
         let buf = unsafe { RETAINED_INITIAL_STACK_BUF.as_mut_slice() };
         return encode_retained_prefix_to_slice(method_initial_stack, buf).map(Some);
     }
@@ -363,6 +369,8 @@ fn restore_retained_values(
             discard_values(core::mem::take(values));
 
             let mut restored = Vec::with_capacity(min_capacity);
+            // SAFETY: only reached on the single-threaded riscv32 guest with
+            // `retained_len` previously returned by `encode_retained_prefix_to_slice`.
             decode_retained_prefix_into(unsafe { buf.as_slice(retained_len) }, &mut restored)?;
             *values = restored;
             Ok(())

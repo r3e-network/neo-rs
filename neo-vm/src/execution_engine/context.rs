@@ -2,12 +2,21 @@
 // context.rs - Context management (load, unload, remove, create)
 //
 
-use super::{ExecutionContext, ExecutionEngine, Script, VMState, VmError, VmResult};
+use super::{ExecutionContext, ExecutionEngine, InteropHost, Script, VMState, VmError, VmResult};
 use std::sync::Arc;
 
 impl ExecutionEngine {
-    /// Loads a context into the invocation stack.
+    /// Loads a context into the invocation stack without a scoped interop host.
     pub fn load_context(&mut self, context: ExecutionContext) -> VmResult<()> {
+        self.load_context_with_host(context, None)
+    }
+
+    /// Loads a context into the invocation stack, notifying `host` if supplied.
+    pub fn load_context_with_host<'h>(
+        &mut self,
+        context: ExecutionContext,
+        host: Option<&mut (dyn InteropHost + 'h)>,
+    ) -> VmResult<()> {
         if self.invocation_stack.len() >= self.limits.max_invocation_stack_size as usize {
             return Err(VmError::invalid_operation_msg(format!(
                 "MaxInvocationStackSize exceed: {}",
@@ -18,15 +27,24 @@ impl ExecutionEngine {
         // Push the context onto the invocation stack
         self.invocation_stack.push(context);
 
-        if let Some(host) = self.interop_host {
-            host.on_current_context_loaded(self)?;
+        if let Some(h) = host {
+            h.on_current_context_loaded(self)?;
         }
 
         Ok(())
     }
 
-    /// Unloads a context from the invocation stack.
+    /// Unloads a context from the invocation stack without a scoped interop host.
     pub fn unload_context(&mut self, context: &mut ExecutionContext) -> VmResult<()> {
+        self.unload_context_with_host(context, None)
+    }
+
+    /// Unloads a context from the invocation stack, notifying `host` if supplied.
+    pub fn unload_context_with_host<'h>(
+        &mut self,
+        context: &mut ExecutionContext,
+        host: Option<&mut (dyn InteropHost + 'h)>,
+    ) -> VmResult<()> {
         // Update current context
         if self.invocation_stack.is_empty() {
             // No more contexts
@@ -51,8 +69,8 @@ impl ExecutionEngine {
             arguments.clear_references();
         }
 
-        if let Some(host) = self.interop_host {
-            host.on_context_unloaded(self, context)?;
+        if let Some(h) = host {
+            h.on_context_unloaded(self, context)?;
         }
 
         Ok(())

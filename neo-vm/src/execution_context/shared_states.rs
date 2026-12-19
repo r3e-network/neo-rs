@@ -163,6 +163,14 @@ impl SharedStates {
         f(&mut guard)
     }
 
+    /// Attempts to lock the shared static fields without blocking (used lazily by `fast_loop`).
+    #[inline(always)]
+    pub(crate) fn try_lock_static_fields(
+        &self,
+    ) -> Option<parking_lot::MutexGuard<'_, Option<Slot>>> {
+        self.inner.static_fields.try_lock()
+    }
+
     /// Checks whether two shared state instances point to the same evaluation stack.
     #[must_use]
     pub fn evaluation_stack_ptr_eq(&self, other: &Self) -> bool {

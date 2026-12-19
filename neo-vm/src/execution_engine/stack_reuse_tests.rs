@@ -210,10 +210,13 @@ fn an_oversized_evaluation_stack_is_not_retained() {
     let mut engine = ExecutionEngine::new(None);
     engine.set_stack_allocator_limits(StackAllocatorLimits::new(8, 64, 64 * 1024));
 
-    // 200 pushes grow the backing buffer past 64 elements.
+    // 200 pushes grow the canonical backing buffer past 64 elements (step loop bypasses Register-IR).
     let script = Script::new_relaxed(vec![OpCode::PUSH1.byte(); 200]);
     engine.load_script(script, -1, 0).expect("load script");
-    assert_eq!(engine.execute(), VMState::HALT);
+    while engine.state() != VMState::HALT && engine.state() != VMState::FAULT {
+        engine.execute_next().expect("step");
+    }
+    assert_eq!(engine.state(), VMState::HALT);
 
     let stats = engine.stack_allocator_stats();
     assert_eq!(stats.rejected_oversized, 1);

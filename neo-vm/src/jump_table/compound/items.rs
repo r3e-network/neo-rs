@@ -425,6 +425,13 @@ pub(super) fn values(engine: &mut ExecutionEngine, _instruction: &Instruction) -
 }
 /// Implements the PICKITEM operation.
 pub(super) fn pick_item(engine: &mut ExecutionEngine, _instruction: &Instruction) -> VmResult<()> {
+    pick_item_with_host(engine, None)
+}
+
+pub(crate) fn pick_item_with_host(
+    engine: &mut ExecutionEngine,
+    host: Option<&mut dyn crate::interop_service::InteropHost>,
+) -> VmResult<()> {
     let r1 = engine.reference_count();
 
     let key = engine.pop()?;
@@ -458,6 +465,7 @@ pub(super) fn pick_item(engine: &mut ExecutionEngine, _instruction: &Instruction
                                 "The index of VMArray is out of range, {index}/[0, {count}).",
                                 count = array.len()
                             ),
+                            host,
                         )?;
                         return Ok(());
                     }
@@ -485,6 +493,7 @@ pub(super) fn pick_item(engine: &mut ExecutionEngine, _instruction: &Instruction
                                 "The index of VMArray is out of range, {index}/[0, {count}).",
                                 count = structure.len()
                             ),
+                            host,
                         )?;
                         return Ok(());
                     }
@@ -499,6 +508,7 @@ pub(super) fn pick_item(engine: &mut ExecutionEngine, _instruction: &Instruction
                     engine,
                     r1 - r3,
                     format!("Key {} not found in Map.", key_text(&key)),
+                    host,
                 )?;
                 return Ok(());
             }
@@ -526,6 +536,7 @@ pub(super) fn pick_item(engine: &mut ExecutionEngine, _instruction: &Instruction
                                 "The index of PrimitiveType is out of range, {index}/[0, {count}).",
                                 count = bytes.len()
                             ),
+                            host,
                         )?;
                         return Ok(());
                     }
@@ -551,6 +562,7 @@ pub(super) fn pick_item(engine: &mut ExecutionEngine, _instruction: &Instruction
                         format!(
                             "The index of PrimitiveType is out of range, {index}/[0, {length})."
                         ),
+                        host,
                     )?;
                     return Ok(());
                 }
@@ -579,6 +591,7 @@ pub(super) fn pick_item(engine: &mut ExecutionEngine, _instruction: &Instruction
                                 "The index of Buffer is out of range, {index}/[0, {count}).",
                                 count = buffer.len()
                             ),
+                            host,
                         )?;
                         return Ok(());
                     }

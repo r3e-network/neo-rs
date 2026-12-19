@@ -1,3 +1,4 @@
+#![allow(unsafe_code)]
 //! Jump table module for the Neo Virtual Machine.
 //!
 //! This module provides the jump table implementation used in the Neo VM.

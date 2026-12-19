@@ -1,3 +1,4 @@
+#![allow(unsafe_code)]
 pub(crate) use super::runtime_types::{
     CompoundIds, StackValue, discard_abi_values, discard_values, ensure_abi_nesting,
     into_abi_value, structurally_equal, to_abi_stack, to_abi_value,

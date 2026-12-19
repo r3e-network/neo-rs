@@ -3,6 +3,7 @@
 // Licensed under the MIT License
 // See LICENSE file for details
 
+#![deny(unsafe_code)]
 #![warn(missing_docs)]
 //! # Neo Virtual Machine (`NeoVM`)
 //!
@@ -234,8 +235,14 @@ pub mod stack_projection;
 // working via `neo_vm::*`.
 // ============================================================================
 
+/// Transaction-scoped bump/region arena for steady-state zero-allocation VM execution.
+pub mod arena;
+
 /// Object pools and pooled containers for high-performance VM execution.
 pub mod memory;
+
+/// Fixed-width register-based IR lowering and deterministic interpreter.
+pub mod register_ir;
 
 /// ABI encoding and stack value types.
 pub mod abi;
@@ -322,7 +329,7 @@ pub use stack_projection::{
 // ============================================================================
 
 /// Production I/O implementation.
-pub use neo_codec as io;
+pub use neo_primitives::codec as io;
 
 // ============================================================================
 // Fast Path Execution Vocabulary
@@ -338,3 +345,7 @@ pub use neo_codec as io;
 /// VM concerns. The VM declares no dependency on those crates, so no re-export
 /// shim exists here.
 pub mod fast_path;
+
+/// Optional background W^X Cranelift JIT compiler for [`register_ir::RegisterIrProgram`].
+#[cfg(feature = "jit")]
+pub mod jit;

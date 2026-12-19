@@ -1,3 +1,4 @@
+#![allow(unsafe_code)]
 use super::api::SyscallProvider;
 mod byte_ops;
 mod compound_ops;
@@ -141,9 +142,9 @@ pub(super) fn interpret_with_stack_and_syscalls_at_internal<H: SyscallProvider>(
             #[cfg(target_arch = "riscv32")]
             {
                 call_stack.push_frame_refs($return_ip, &locals, &args, saved_init)?;
-                // The frame has been encoded into RETAINED_CALL_STACK_BUF. Avoid
-                // moving or dropping active Vecs immediately after host calls on
-                // PolkaVM/riscv32; the VM allocator is reset per execution.
+                // SAFETY: only compiled on the single-threaded riscv32 guest
+                // after `push_frame_refs` copied the frame into
+                // `RETAINED_CALL_STACK_BUF`; the guest allocator resets per run.
                 unsafe {
                     core::ptr::write(&mut locals, Vec::new());
                     core::ptr::write(&mut args, Vec::new());

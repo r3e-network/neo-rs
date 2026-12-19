@@ -20,6 +20,7 @@ use build::{
     new_array, new_array_t, new_array0, new_map, new_struct, new_struct0, pack, pack_map,
     pack_struct, unpack,
 };
+pub(crate) use items::pick_item_with_host;
 use items::{
     append, clear_items, has_key, keys, pick_item, pop_item, remove, reverse, size, values,
 };
@@ -164,9 +165,10 @@ fn throw_counted(
     engine: &mut ExecutionEngine,
     refs_before_throw: i64,
     message: String,
+    host: Option<&mut dyn crate::interop_service::InteropHost>,
 ) -> VmResult<()> {
     let exception = StackItem::from_byte_string(message.into_bytes());
-    match engine.execute_throw_counted(Some(exception)) {
+    match engine.execute_throw_counted_with_host(Some(exception), host) {
         Ok(refs_delta) => {
             engine.collect_ref_delta(refs_before_throw + refs_delta);
             Ok(())
@@ -230,6 +232,14 @@ fn set_item_byte(value: &StackItem, opcode: OpCode, allow_signed: bool) -> VmRes
 
 /// Implements the SETITEM operation.
 fn set_item(engine: &mut ExecutionEngine, instruction: &Instruction) -> VmResult<()> {
+    set_item_with_host(engine, instruction, None)
+}
+
+pub(crate) fn set_item_with_host(
+    engine: &mut ExecutionEngine,
+    instruction: &Instruction,
+    host: Option<&mut dyn crate::interop_service::InteropHost>,
+) -> VmResult<()> {
     let limits = *engine.limits();
     let r1 = engine.reference_count();
 
@@ -281,6 +291,7 @@ fn set_item(engine: &mut ExecutionEngine, instruction: &Instruction) -> VmResult
                             "The index of VMArray is out of range, {index}/[0, {count}).",
                             count = array.len()
                         ),
+                        host,
                     )?;
                     engine.collect_cloned_items(cloned_items);
                     return Ok(());
@@ -309,6 +320,7 @@ fn set_item(engine: &mut ExecutionEngine, instruction: &Instruction) -> VmResult
                             "The index of VMArray is out of range, {index}/[0, {count}).",
                             count = structure.len()
                         ),
+                        host,
                     )?;
                     engine.collect_cloned_items(cloned_items);
                     return Ok(());
@@ -347,6 +359,7 @@ fn set_item(engine: &mut ExecutionEngine, instruction: &Instruction) -> VmResult
                             "The index of Buffer is out of range, {index}/[0, {count}).",
                             count = buffer.len()
                         ),
+                        host,
                     )?;
                     engine.collect_cloned_items(cloned_items);
                     return Ok(());
@@ -378,6 +391,14 @@ fn set_item(engine: &mut ExecutionEngine, instruction: &Instruction) -> VmResult
 pub(crate) fn set_item_before_606(
     engine: &mut ExecutionEngine,
     instruction: &Instruction,
+) -> VmResult<()> {
+    set_item_before_606_with_host(engine, instruction, None)
+}
+
+pub(crate) fn set_item_before_606_with_host(
+    engine: &mut ExecutionEngine,
+    instruction: &Instruction,
+    host: Option<&mut dyn crate::interop_service::InteropHost>,
 ) -> VmResult<()> {
     let limits = *engine.limits();
 
@@ -422,7 +443,9 @@ pub(crate) fn set_item_before_606(
                         .into_bytes(),
                     );
                     // C# discards the unwind's reference delta (`out int _`).
-                    return engine.execute_throw_counted(Some(exception)).map(|_| ());
+                    return engine
+                        .execute_throw_counted_with_host(Some(exception), host)
+                        .map(|_| ());
                 }
             }
         }
@@ -449,7 +472,9 @@ pub(crate) fn set_item_before_606(
                         )
                         .into_bytes(),
                     );
-                    return engine.execute_throw_counted(Some(exception)).map(|_| ());
+                    return engine
+                        .execute_throw_counted_with_host(Some(exception), host)
+                        .map(|_| ());
                 }
             }
         }
@@ -483,7 +508,9 @@ pub(crate) fn set_item_before_606(
                         )
                         .into_bytes(),
                     );
-                    return engine.execute_throw_counted(Some(exception)).map(|_| ());
+                    return engine
+                        .execute_throw_counted_with_host(Some(exception), host)
+                        .map(|_| ());
                 }
             }
         }

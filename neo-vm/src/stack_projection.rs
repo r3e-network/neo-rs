@@ -11,7 +11,7 @@
 //! Layout matches C# `WitnessCondition.ToStackItem` / `WitnessRule.ToStackItem`.
 
 use crate::{StackItem, StackValue};
-use neo_codec::witness_rule::{WitnessCondition, WitnessRule};
+use neo_primitives::codec::witness_rule::{WitnessCondition, WitnessRule};
 
 /// Projects Neo witness-rule types onto VM stack values.
 pub trait ToStackValue {
@@ -113,7 +113,7 @@ impl ToStackItem for WitnessRule {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use neo_codec::witness_rule::{WitnessConditionType, WitnessRuleAction};
+    use neo_primitives::codec::witness_rule::{WitnessConditionType, WitnessRuleAction};
     use neo_primitives::{UINT160_SIZE, UInt160};
 
     #[test]

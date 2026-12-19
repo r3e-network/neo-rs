@@ -1,0 +1,358 @@
+use super::*;
+use crate::Contract;
+use neo_cryptography::{ECC, ECPoint};
+use neo_primitives::{CallFlags, TriggerType, Verifiable, WitnessScope};
+use neo_protocol::ProtocolSettings;
+use neo_protocol::payloads::{signer::Signer, transaction::Transaction};
+use neo_storage::persistence::PersistenceDataCache;
+use neo_vm::{BinarySerializer, ExecutionEngineLimits, StackItem};
+use std::sync::Arc;
+
+#[test]
+fn on_nep17_payment_unwraps_binary_serialized_public_key_for_candidate_registration() {
+    let mut settings = ProtocolSettings::mainnet();
+    settings
+        .hardforks
+        .insert(neo_protocol::Hardfork::HfEchidna, 0);
+    let cache = Arc::new(PersistenceDataCache::new(false));
+    let neo = NeoToken::new();
+    let gas = GasToken::new();
+    let from = UInt160::from([0x11; 20]);
+    let pubkey: ECPoint =
+        ECC::generate_public_key(&[0x2a; 32], neo_cryptography::ECCurve::Secp256r1)
+            .expect("pubkey");
+    let candidate_account = Contract::create_signature_contract(pubkey.clone()).script_hash();
+    let mut tx = Transaction::new();
+    tx.set_signers(vec![Signer::new(candidate_account, WitnessScope::GLOBAL)]);
+
+    // Fund NeoToken's GAS balance so `onNEP17Payment` can burn the registration price.
+    let mut engine = ApplicationEngine::new(
+        TriggerType::Application,
+        Some(Arc::new(tx) as Arc<dyn Verifiable>),
+        cache,
+        None,
+        settings,
+        400_000_000,
+        None,
+        crate::native::composition::default_native_services(),
+    )
+    .expect("engine");
+    let gas_context = engine.get_native_storage_context(&gas.hash()).unwrap();
+    let account_state =
+        crate::native::AccountState::with_balance(BigInt::from(NeoToken::DEFAULT_REGISTER_PRICE));
+    let account_bytes = BinarySerializer::serialize_stack_value(
+        &account_state.to_stack_value(),
+        &ExecutionEngineLimits::default(),
+    )
+    .unwrap();
+    engine
+        .put_storage_item(
+            &gas_context,
+            &[crate::native::fungible_token::PREFIX_TOTAL_SUPPLY],
+            &encode_bigint(&BigInt::from(NeoToken::DEFAULT_REGISTER_PRICE)),
+        )
+        .unwrap();
+    engine
+        .put_storage_item(
+            &gas_context,
+            &[
+                &[crate::native::fungible_token::PREFIX_ACCOUNT][..],
+                gas.hash().as_bytes().as_slice(),
+            ]
+            .concat(),
+            &account_bytes,
+        )
+        .unwrap();
+    engine
+        .put_storage_item(
+            &gas_context,
+            &[
+                &[crate::native::fungible_token::PREFIX_ACCOUNT][..],
+                neo.hash().as_bytes().as_slice(),
+            ]
+            .concat(),
+            &account_bytes,
+        )
+        .unwrap();
+    engine
+        .load_script_with_state(vec![0x40], -1, 0, |state| {
+            state.call_flags = CallFlags::ALL;
+            state.script_hash = Some(gas.hash());
+            state.calling_script_hash = Some(gas.hash());
+        })
+        .expect("load gas caller");
+
+    let serialized_any = BinarySerializer::serialize(
+        &StackItem::from_byte_string(pubkey.to_bytes()),
+        &ExecutionEngineLimits::default(),
+    )
+    .expect("serialize pubkey Any arg");
+    assert_eq!(serialized_any.len(), 35);
+
+    neo.on_nep17_payment(
+        &mut engine,
+        &[
+            from.to_bytes(),
+            encode_bigint(&BigInt::from(NeoToken::DEFAULT_REGISTER_PRICE)),
+            serialized_any,
+        ],
+    )
+    .expect("Echidna+ BinarySerializer Any candidate registration must succeed");
+    let candidates = neo
+        .get_candidates_snapshot(engine.snapshot_cache().as_ref())
+        .expect("candidates");
+    assert!(candidates.iter().any(|(pk, _)| pk == &pubkey));
+}
+
+#[test]
+fn vote_emits_vote_notification_before_gas_transfer() {
+    let mut settings = ProtocolSettings::testnet();
+    settings.hardforks.insert(Hardfork::HfEchidna, 0);
+    let cache = Arc::new(PersistenceDataCache::new(false));
+    let genesis = crate::genesis::create_genesis_block(&settings);
+
+    let mut persist = ApplicationEngine::new(
+        TriggerType::OnPersist,
+        None,
+        Arc::clone(&cache),
+        Some(genesis.clone()),
+        settings.clone(),
+        50_000_000_000,
+        None,
+        crate::native::composition::default_native_services(),
+    )
+    .expect("persist");
+    persist.native_on_persist().expect("on persist");
+
+    let neo = NeoToken::new();
+    let gas = GasToken::new();
+    let bft = crate::native::NativeHelpers::get_bft_address(&settings.standby_validators());
+    let voter_pk =
+        ECC::generate_public_key(&[0x41; 32], neo_cryptography::ECCurve::Secp256r1).expect("voter");
+    let voter = Contract::create_signature_contract(voter_pk).script_hash();
+    let cand_pk =
+        ECC::generate_public_key(&[0x42; 32], neo_cryptography::ECCurve::Secp256r1).expect("cand");
+    let cand_acct = Contract::create_signature_contract(cand_pk.clone()).script_hash();
+
+    let mut tx = Transaction::new();
+    tx.set_signers(vec![
+        Signer::new(bft, WitnessScope::GLOBAL),
+        Signer::new(cand_acct, WitnessScope::GLOBAL),
+    ]);
+    let mut engine = ApplicationEngine::new(
+        TriggerType::Application,
+        Some(Arc::new(tx)),
+        Arc::clone(&cache),
+        Some(genesis.clone()),
+        settings.clone(),
+        200_000_000_000,
+        None,
+        crate::native::composition::default_native_services(),
+    )
+    .expect("engine");
+    engine
+        .load_script(vec![0x40], CallFlags::ALL, None)
+        .expect("script");
+    let null_data =
+        BinarySerializer::serialize(&StackItem::null(), engine.execution_limits()).unwrap();
+    engine
+        .call_native_contract(
+            gas.hash(),
+            "transfer",
+            &[
+                bft.to_bytes(),
+                cand_acct.to_bytes(),
+                encode_bigint(&BigInt::from(NeoToken::DEFAULT_REGISTER_PRICE)),
+                null_data.clone(),
+            ],
+        )
+        .expect("fund cand");
+    assert_eq!(
+        engine
+            .call_native_contract(neo.hash(), "registerCandidate", &[cand_pk.to_bytes()])
+            .expect("register"),
+        vec![1]
+    );
+    assert_eq!(
+        engine
+            .call_native_contract(
+                neo.hash(),
+                "transfer",
+                &[
+                    bft.to_bytes(),
+                    voter.to_bytes(),
+                    encode_bigint(&BigInt::from(1000)),
+                    null_data,
+                ],
+            )
+            .expect("seed voter"),
+        vec![1]
+    );
+    assert_eq!(engine.execute_allow_fault(), neo_vm::VmState::HALT);
+
+    let mut block2 = genesis;
+    block2.header.set_index(2);
+    block2
+        .header
+        .set_timestamp(block2.header.timestamp() + 15_000);
+    let mut tx2 = Transaction::new();
+    tx2.set_signers(vec![Signer::new(voter, WitnessScope::GLOBAL)]);
+    let mut engine2 = ApplicationEngine::new(
+        TriggerType::Application,
+        Some(Arc::new(tx2)),
+        Arc::clone(&cache),
+        Some(block2),
+        settings,
+        50_000_000_000,
+        None,
+        crate::native::composition::default_native_services(),
+    )
+    .expect("engine2");
+    engine2
+        .load_script(vec![0x40], CallFlags::ALL, None)
+        .expect("script");
+    assert!(
+        neo.get_account_state(engine2.snapshot_cache().as_ref(), &voter)
+            .unwrap()
+            .is_some(),
+        "voter account state missing before vote"
+    );
+    assert!(
+        neo.get_candidate_state(engine2.snapshot_cache().as_ref(), &cand_pk)
+            .unwrap()
+            .is_some_and(|c| c.registered),
+        "candidate state missing/unregistered before vote"
+    );
+    assert!(
+        engine2.check_witness_hash(&voter).unwrap(),
+        "voter witness missing before vote"
+    );
+    assert_eq!(
+        engine2
+            .call_native_contract(neo.hash(), "vote", &[voter.to_bytes(), cand_pk.to_bytes()],)
+            .expect("vote"),
+        vec![1]
+    );
+    // C# v3.11.2 NeoToken.VoteInternal emits Vote before minting accrued GAS.
+    let names: Vec<(&str, UInt160)> = engine2
+        .notifications()
+        .iter()
+        .map(|n| (n.event_name.as_str(), n.script_hash))
+        .collect();
+    assert_eq!(names, vec![("Vote", neo.hash()), ("Transfer", gas.hash())]);
+}
+
+#[test]
+fn vote_respects_native_arg_null_mask_over_empty_or_zero_bytestring() {
+    let neo = NeoToken::new();
+    let account = UInt160::from([0x61; 20]);
+    let snapshot = Arc::new(PersistenceDataCache::new(false));
+    let mut tx = Transaction::new();
+    tx.set_signers(vec![Signer::new(account, WitnessScope::GLOBAL)]);
+    let tx_arc: Arc<dyn neo_primitives::Verifiable> = Arc::new(tx);
+
+    let mut engine = ApplicationEngine::new(
+        TriggerType::Application,
+        Some(tx_arc),
+        snapshot,
+        None,
+        ProtocolSettings::default(),
+        400_000_000,
+        None,
+        crate::native::composition::default_native_services(),
+    )
+    .expect("engine");
+
+    // NativeArgNullMask(0): arg 1 (`voteTo`) is NOT Null, so b"" / [0x00] must fail ECPoint decode.
+    engine.set_state(crate::application_engine_contract::NativeArgNullMask(0));
+    assert!(
+        neo.vote(&mut engine, &[account.to_bytes(), Vec::new()])
+            .is_err()
+    );
+    assert!(
+        neo.vote(&mut engine, &[account.to_bytes(), vec![0x00]])
+            .is_err()
+    );
+
+    // NativeArgNullMask(1 << 1): arg 1 IS Null -> clears vote cleanly without ECPoint decode failure
+    // (`Ok([0])` since account has zero balance in empty snapshot).
+    engine.set_state(crate::application_engine_contract::NativeArgNullMask(
+        1 << 1,
+    ));
+    assert_eq!(
+        neo.vote(&mut engine, &[account.to_bytes(), Vec::new()])
+            .expect("null voteTo"),
+        vec![0]
+    );
+}
+
+#[test]
+fn get_all_candidates_iterator_reads_live_state_on_next() {
+    let neo = NeoToken::new();
+    let snapshot = Arc::new(PersistenceDataCache::new(false));
+    let mut engine = ApplicationEngine::new(
+        TriggerType::Application,
+        None,
+        Arc::clone(&snapshot),
+        None,
+        ProtocolSettings::default(),
+        10_0000_0000,
+        None,
+        crate::native::composition::default_native_services(),
+    )
+    .expect("engine");
+    engine
+        .load_script(vec![0x40], CallFlags::ALL, None)
+        .expect("script");
+
+    let cand_pk = ECPoint::from_bytes_with_curve(
+        neo_cryptography::ECCurve::Secp256r1,
+        &neo_cryptography::Secp256r1Crypto::derive_public_key(&[0x19u8; 32]).unwrap(),
+    )
+    .unwrap();
+    let cand_key = StorageKey::new(
+        neo.id(),
+        [
+            vec![NeoToken::PREFIX_CANDIDATE],
+            cand_pk.as_bytes().to_vec(),
+        ]
+        .concat(),
+    );
+    let initial = CandidateState {
+        registered: true,
+        votes: BigInt::from(100),
+    };
+    snapshot.add(
+        cand_key.clone(),
+        StorageItem::from_bytes(
+            crate::native::helpers::serialize_stack_value_native(&initial.to_stack_value())
+                .unwrap(),
+        ),
+    );
+
+    let iter_bytes = neo
+        .invoke(&mut engine, "getAllCandidates", &[])
+        .expect("getAllCandidates");
+    let iter_id = u32::from_le_bytes(iter_bytes.try_into().unwrap());
+
+    // Mutate registered candidate's vote count AFTER getAllCandidates() returned, BEFORE first next().
+    let updated = CandidateState {
+        registered: true,
+        votes: BigInt::from(777),
+    };
+    snapshot.update(
+        cand_key,
+        StorageItem::from_bytes(
+            crate::native::helpers::serialize_stack_value_native(&updated.to_stack_value())
+                .unwrap(),
+        ),
+    );
+
+    assert!(engine.iterator_next_internal(iter_id).unwrap());
+    let val = engine.iterator_value_internal(iter_id).unwrap();
+    let neo_vm::StackItem::Struct(fields) = val else {
+        panic!("expected Struct entry from getAllCandidates");
+    };
+    assert_eq!(fields.items().len(), 2);
+    assert_eq!(fields.items()[1].as_int().unwrap(), BigInt::from(777));
+}

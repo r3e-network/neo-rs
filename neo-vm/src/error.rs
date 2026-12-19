@@ -669,15 +669,15 @@ impl From<std::num::ParseFloatError> for VmError {
 }
 
 // Neo-specific error conversions
-impl From<neo_codec::IoError> for VmError {
-    fn from(error: neo_codec::IoError) -> Self {
+impl From<neo_primitives::codec::IoError> for VmError {
+    fn from(error: neo_primitives::codec::IoError) -> Self {
         match error {
-            neo_codec::IoError::Format => Self::parse("format error"),
-            neo_codec::IoError::InvalidUtf8 => Self::parse("invalid utf-8 data"),
-            neo_codec::IoError::InvalidData { context, value } => {
+            neo_primitives::codec::IoError::Format => Self::parse("format error"),
+            neo_primitives::codec::IoError::InvalidUtf8 => Self::parse("invalid utf-8 data"),
+            neo_primitives::codec::IoError::InvalidData { context, value } => {
                 Self::parse(format!("{context}: {value}"))
             }
-            neo_codec::IoError::Io(inner) => Self::io(inner.to_string()),
+            neo_primitives::codec::IoError::Io(inner) => Self::io(inner.to_string()),
             _ => Self::io("io error".to_string()),
         }
     }

@@ -1,3 +1,4 @@
+#![allow(unsafe_code)]
 use super::{MAX_TRY_NESTING, TryFrame, TryState};
 use alloc::string::{String, ToString};
 #[cfg(not(target_arch = "riscv32"))]
@@ -53,7 +54,7 @@ impl TryStack {
         {
             let depth_count = self.frames[..self.len]
                 .iter()
-                // Safety: frames[0..self.len] were initialized by push().
+                // SAFETY: `frames[0..self.len]` were initialized by `push()`.
                 .filter(|existing| unsafe { &*existing.as_ptr() }.call_depth == frame.call_depth)
                 .count();
             if depth_count >= MAX_TRY_NESTING || self.len >= MAX_TRY_NESTING {
@@ -86,7 +87,8 @@ impl TryStack {
                 return None;
             }
             self.len -= 1;
-            // Safety: frames[self.len] was previously initialized by push()
+            // SAFETY: `frames[self.len]` was initialized by `push()` and
+            // decrementing `self.len` transfers ownership out once.
             Some(unsafe { self.frames[self.len].assume_init_read() })
         }
         #[cfg(not(target_arch = "riscv32"))]
@@ -102,7 +104,8 @@ impl TryStack {
             if self.len == 0 {
                 return None;
             }
-            // Safety: frames[self.len - 1] was previously initialized by push()
+            // SAFETY: `frames[self.len - 1]` was initialized by `push()` and
+            // `&mut self` guarantees exclusive access.
             Some(unsafe { self.frames[self.len - 1].assume_init_mut() })
         }
         #[cfg(not(target_arch = "riscv32"))]
@@ -116,7 +119,7 @@ impl TryStack {
     pub(in crate::interpreter) fn find_handler_index(&self) -> Option<usize> {
         for i in (0..self.len()).rev() {
             #[cfg(target_arch = "riscv32")]
-            // Safety: frames[i] was previously initialized by push()
+            // SAFETY: `i < self.len`, so `frames[i]` was initialized by `push()`.
             let frame = unsafe { &*self.frames[i].as_ptr() };
             #[cfg(not(target_arch = "riscv32"))]
             let frame = &self.frames[i];
@@ -136,7 +139,8 @@ impl TryStack {
             if index >= self.len {
                 return None;
             }
-            // Safety: frames[index] was previously initialized by push()
+            // SAFETY: `index < self.len`, so `frames[index]` was initialized by
+            // `push()` and `&mut self` guarantees exclusive access.
             Some(unsafe { self.frames[index].assume_init_mut() })
         }
         #[cfg(not(target_arch = "riscv32"))]

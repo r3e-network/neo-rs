@@ -1,0 +1,68 @@
+//! TokenManagement identifier derivation (NFT unique ids and asset ids).
+//!
+//! Migrated from `neo-core/src/smart_contract/native/token_management/ids.rs`.
+//!
+//! Import adaptation:
+//! - `crate::UInt160` -> `neo_primitives::UInt160`
+//! - `crate::cryptography::Crypto` -> `neo_cryptography::Crypto`
+//! - `crate::error::{CoreError, CoreResult}`
+//!   -> `crate::error::{CoreError, CoreResult}`
+//! - `crate::smart_contract::StorageKey` -> `neo_storage::StorageKey`
+//! - `crate::smart_contract::application_engine::ApplicationEngine`
+//!   -> `crate::application_engine::ApplicationEngine`
+//! - `crate::smart_contract::native::NativeContract` -> `crate::native::NativeContract`
+
+use super::{ID, PREFIX_NFT_UNIQUE_ID_SEED, TokenManagement};
+use crate::application_engine::ApplicationEngine;
+use crate::error::{CoreError, CoreResult};
+use crate::native::NativeContract;
+use crate::native::helpers::encode_bigint;
+use neo_cryptography::Crypto;
+use neo_primitives::UInt160;
+use neo_storage::StorageKey;
+use num_bigint::BigInt;
+
+impl TokenManagement {
+    pub(super) fn get_next_nft_unique_id(
+        &self,
+        engine: &mut ApplicationEngine,
+    ) -> CoreResult<UInt160> {
+        let context = engine.get_native_storage_context(&self.hash())?;
+        let seed_key = StorageKey::create(ID, PREFIX_NFT_UNIQUE_ID_SEED)
+            .suffix()
+            .to_vec();
+
+        let seed = match engine.get_storage_item(&context, &seed_key) {
+            Some(data) => BigInt::from_signed_bytes_be(&data),
+            None => BigInt::from(0),
+        };
+
+        let new_seed = seed + 1;
+        let seed_bytes = encode_bigint(&new_seed);
+        engine.put_storage_item(&context, &seed_key, &seed_bytes)?;
+
+        let Some(block) = engine.persisting_block() else {
+            return Err(CoreError::native_contract(
+                "TokenManagement.getNextNFTUniqueId: no persisting block",
+            ));
+        };
+        let block_hash = block.clone().hash();
+
+        let mut buffer = Vec::with_capacity(32 + seed_bytes.len());
+        buffer.extend_from_slice(&block_hash.as_bytes());
+        buffer.extend_from_slice(&seed_bytes);
+        let hash = Crypto::hash160(&buffer);
+        let unique_id = UInt160::from_bytes(&hash).unwrap_or_default();
+        Ok(unique_id)
+    }
+
+    /// Derives a deterministic NFT asset identifier as `HASH160(owner || name)`.
+    pub fn get_asset_id(owner: &UInt160, name: &str) -> UInt160 {
+        let name_bytes = name.as_bytes();
+        let mut buffer = Vec::with_capacity(20 + name_bytes.len());
+        buffer.extend_from_slice(&owner.as_bytes());
+        buffer.extend_from_slice(name_bytes);
+        let hash = Crypto::hash160(&buffer);
+        UInt160::from_bytes(&hash).unwrap_or_default()
+    }
+}

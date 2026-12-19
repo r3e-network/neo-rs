@@ -1,0 +1,567 @@
+//! Application engine core implementation aligned with Neo C# version.
+//! This module implements the Neo N3 smart contract execution engine, providing
+//! the runtime environment for executing NeoVM scripts with blockchain context.
+//!
+//! # Architecture
+//!
+//! ```text
+//! +-------------------------------------------------------------+
+//! |                    ApplicationEngine                         |
+//! |  +---------------------------------------------------------+|
+//! |  |                   ExecutionEngine (VM)                   ||
+//! |  |  +----------+  +----------+  +----------------------+  ||
+//! |  |  | Script   |  | Stack    |  | Execution Contexts   |  ||
+//! |  |  | Loader   |  | Manager  |  | (call stack)         |  ||
+//! |  |  +----------+  +----------+  +----------------------+  ||
+//! |  +---------------------------------------------------------+|
+//! |  +---------------------------------------------------------+|
+//! |  |                  Interop Services                        ||
+//! |  |  +----------+  +----------+  +----------+  +---------+ ||
+//! |  |  | Runtime  |  | Storage  |  | Crypto   |  | Contract| ||
+//! |  |  | Interops |  | Interops |  | Interops |  | Interops| ||
+//! |  |  +----------+  +----------+  +----------+  +---------+ ||
+//! |  +---------------------------------------------------------+|
+//! |  +---------------------------------------------------------+|
+//! |  |                  Blockchain Context                      ||
+//! |  |  +----------+  +----------+  +----------------------+  ||
+//! |  |  | PersistenceDataCache|  | Settings |  | Native Contracts     |  ||
+//! |  |  | (state)  |  | (proto)  |  | (NEO, GAS, Policy)   |  ||
+//! |  |  +----------+  +----------+  +----------------------+  ||
+//! |  +---------------------------------------------------------+|
+//! +-------------------------------------------------------------+
+//! ```
+//!
+//! # Key Components
+//!
+//! - [`ApplicationEngine`]: Main execution engine wrapping the NeoVM
+//! - [`TriggerType`]: Execution trigger (OnPersist, Application, PostPersist, Verification)
+//! - [`CallFlags`]: Permission flags for contract calls
+//! - [`NotifyEventArgs`]: Smart contract notification events
+//! - [`LogEventArgs`]: Smart contract log events
+//!
+//! # Interop Services
+//!
+//! The engine provides system call (interop) services organized by category:
+//! - **Runtime**: Block/transaction info, notifications, logging, gas management
+//! - **Storage**: Contract storage read/write/delete/find operations
+//! - **Crypto**: Hash functions, signature verification
+//! - **Contract**: Contract deployment, updates, calls, native contract access
+//! - **Iterator**: Storage iterator traversal
+//!
+//! # Execution Flow
+//!
+//! 1. Create engine with trigger type and blockchain snapshot
+//! 2. Load script and set entry point
+//! 3. Execute until completion or fault
+//! 4. Collect notifications, logs, and gas consumption
+//! 5. Commit or rollback state changes based on result
+//!
+//! # Gas Metering
+//!
+//! All operations consume GAS based on computational cost. The engine tracks:
+//! - `gas_consumed`: Total GAS used during execution
+//! - `fee_per_byte`: Network fee per transaction byte
+//! - Execution limits prevent infinite loops and resource exhaustion
+//!
+//! The `ApplicationEngine` implementation is split across multiple files in this
+//! directory to keep individual methods readable while preserving a single Rust
+//! module boundary (matching the C# layout).
+pub mod contract;
+pub mod crypto;
+pub mod helper;
+pub mod iterator;
+pub mod op_code_prices;
+pub mod op_code_prices_v1;
+pub mod runtime;
+pub mod storage;
+use crate::error::{CoreError as Error, Result};
+use neo_cryptography::{Crypto, murmur128};
+use neo_primitives::constants::HASH_SIZE;
+use neo_protocol::Hardfork;
+use neo_protocol::block::Block;
+use neo_vm::evaluation_stack::EvaluationStack;
+use neo_vm::execution_context::ExecutionContext;
+use neo_vm::interop_service::{InteropHost, InteropService};
+use neo_vm::jump_table::JumpTable;
+use neo_vm::script::Script;
+// InteropInterface trait removed - StackValue::Interop(u64) is used instead
+// VerifiableInterop is now stored via the interop host registry, not inline in the VM stack
+use self::contract::register_contract_interops;
+use self::crypto::register_crypto_interops;
+use self::iterator::register_iterator_interops;
+use self::runtime::register_runtime_interops;
+use self::storage::register_storage_interops;
+use self::storage_context::StorageContext;
+use crate::contract_state::ContractState;
+use crate::diagnostic::Diagnostic;
+use crate::execution_context_state::ExecutionContextState;
+use crate::helper::Helper;
+use crate::iterators::StorageIterator;
+use crate::iterators::iterator::StorageIterator as _;
+use crate::manifest::ContractMethodDescriptor;
+use contract::NativeArgNullMask;
+pub use contract::{NativeAnyArgs, NativeStackItemOverride};
+pub use contract_metadata_cache::{
+    CONTRACT_METADATA_CACHE_CAPACITY, ContractMetadataCache, ContractMetadataCacheStatsSnapshot,
+    ContractMetadataKey, contract_metadata_cache_stats, invalidate_global_contract_metadata_cache,
+};
+pub use contract_script_cache::{
+    CONTRACT_SCRIPT_CACHE_CAPACITY, CONTRACT_SCRIPT_CACHE_MAX_BYTES,
+    ContractScriptCacheStatsSnapshot, contract_script_cache_stats,
+};
+pub use direct_nep17::{
+    DirectTransferDeclineReason, NATIVE_METHOD_ENTRY_INSTRUCTIONS, compute_nep17_transfer_femto,
+    compute_trivial_ret_femto,
+};
+pub use execution_state::{LedgerTransactionStates, PersistedTransactionState};
+pub use execution_strategy::{
+    CanonicalVerificationSource, ExecutionFingerprint, ExecutionMode, ExecutionReport,
+    ExecutionRequest, ExecutionStrategy, ExecutionStrategyObserver, TransferParams,
+    TrivialRetParams, execute_application_script, parse_fast_path_candidate,
+    parse_trivial_ret_script,
+};
+pub use fast_path::Nep17Parser;
+pub use hardfork_activable::HardforkActivable;
+pub use native_contract::{
+    NativeContract, NativeContractsCache, NativeContractsCacheEntry, NativeMethod,
+};
+pub use native_services::{
+    EngineEventObserver, EngineNativeServices, NativeChainQueries, NativeRegistry,
+    NativeStateReader, WitnessHashResolver,
+};
+use neo_primitives::Verifiable;
+use neo_primitives::{CallFlags, ContractParameterType, FindOptions, LogEventArgs, TriggerType};
+use neo_primitives::{UInt160, UInt256};
+use neo_protocol::ProtocolSettings;
+use neo_protocol::transaction::Transaction;
+use neo_protocol::transaction_attribute::TransactionAttribute;
+use neo_protocol::witness_condition::WitnessCondition;
+use neo_protocol::witness_rule_action::WitnessRuleAction;
+use neo_storage::SeekDirection;
+use neo_storage::persistence::PersistenceDataCache;
+use neo_storage::{StorageItem, StorageKey};
+use neo_vm::ExecutionEngineLimits;
+use neo_vm::Instruction;
+use neo_vm::InterpreterSemantics;
+use neo_vm::NotifyEventArgs;
+use neo_vm::OpCode;
+use neo_vm::RwSetTracker;
+use neo_vm::StackValue as VmStackValue;
+use neo_vm::SyscallProvider;
+use neo_vm::VmState as VMState;
+use neo_vm::interpret_with_stack_and_syscalls_at;
+use neo_vm::interpret_with_stack_and_syscalls_at_with_result_limit;
+use neo_vm::{ExecutionEngine, StackItem, VmError, VmResult};
+use num_traits::ToPrimitive;
+use parking_lot::Mutex;
+use std::any::{Any, TypeId};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+/// Opt-in wall-clock observation for host syscalls. Implementations must not
+/// mutate execution state; nested calls are included in their caller's elapsed time.
+pub trait ApplicationEngineProfiler: Send + Sync {
+    /// Records the elapsed wall-clock duration of a host syscall identified by `hash`.
+    fn record_syscall(&self, hash: u32, elapsed: Duration);
+
+    /// Counts executed opcodes without adding clock reads or allocation to the
+    /// instruction loop. The callback is only reached with a profiler attached.
+    fn record_opcode(&self, _opcode: u8) {}
+
+    /// Counts instructions actually executed by the fast interpreter rather
+    /// than merely contexts that were eligible for it.
+    fn record_external_instruction(&self) {}
+
+    /// Records one inclusive dynamic contract-call boundary. Implementations
+    /// receive the raw hash and borrow the method name so the production path
+    /// performs no formatting; this callback is only reached with a profiler.
+    fn record_contract_call(
+        &self,
+        _contract_hash: UInt160,
+        _method: &str,
+        _argument_count: usize,
+        _elapsed: Duration,
+    ) {
+    }
+}
+
+/// Maximum GAS (in datoshi) available to an engine created for testing/invoke (C# `TestModeGas`).
+pub const TEST_MODE_GAS: i64 = 20_000_000_000;
+/// Maximum length (in bytes) of an event name.
+pub const MAX_EVENT_NAME: usize = 32;
+/// Maximum serialized size (in bytes) of a single notification.
+pub const MAX_NOTIFICATION_SIZE: usize = 1024;
+/// Maximum number of notifications a single execution may emit (C# `MaxNotificationCounter`).
+pub const MAX_NOTIFICATION_COUNT: usize = 512;
+/// Fee units charged to verify one signature (C# `CheckSigPrice`).
+pub const CHECK_SIG_PRICE: i64 = 1 << 15;
+/// Scaling factor between raw internal fee counters and datoshi GAS amounts.
+pub const FEE_FACTOR: i64 = 10000;
+/// Scaling factor between picoGAS and the femtoGAS unit the fee counters use
+/// since neo v3.11.2 (C# `ApplicationEngine.OpcodePriceMultiplier`).
+///
+/// 1 femtoGAS = 1e-15 GAS, so one datoshi is `FEE_FACTOR * OPCODE_PRICE_MULTIPLIER`
+/// femtoGAS and one picoGAS is `OPCODE_PRICE_MULTIPLIER` femtoGAS.
+pub const OPCODE_PRICE_MULTIPLIER: i64 = 1000;
+
+/// Number of femtoGAS units in one datoshi (`FEE_FACTOR * OPCODE_PRICE_MULTIPLIER`).
+pub const FEMTO_PER_DATOSHI: i128 = (FEE_FACTOR as i128) * (OPCODE_PRICE_MULTIPLIER as i128);
+
+/// Converts a femtoGAS fee counter into datoshi, rounding up to the nearest
+/// integer datoshi (matching C# `ApplicationEngine.FeeConsumed` scaling).
+#[inline]
+#[must_use]
+pub fn femto_to_datoshi_ceil(femto: i128) -> i64 {
+    let consumed = femto.saturating_add(FEMTO_PER_DATOSHI - 1) / FEMTO_PER_DATOSHI;
+    consumed.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
+}
+pub(crate) type InteropHandler = fn(&mut ApplicationEngine, &mut ExecutionEngine) -> VmResult<()>;
+type StdResult<T> = std::result::Result<T, String>;
+#[derive(Clone, Copy)]
+struct HostInteropHandler {
+    price: i64,
+    /// Fixed price in 1e-11 GAS units once `HF_Huyao` is active
+    /// (C# `InteropPriceAttribute.Coefficient`), if the service has one.
+    huyao_price: Option<i64>,
+    required_call_flags: CallFlags,
+    handler: InteropHandler,
+}
+fn map_core_error_to_vm_error(error: Error) -> VmError {
+    match error {
+        Error::InsufficientGas {
+            required,
+            available,
+        } => VmError::gas_exhausted(required, available),
+        other => VmError::invalid_operation_msg(other.to_string()),
+    }
+}
+/// VM fault raised by a failed interop syscall, attributed to `service`.
+fn interop_service_error(service: &str, error: String) -> VmError {
+    VmError::InteropService {
+        service: service.to_string(),
+        error,
+    }
+}
+/// Maps the result of an engine method serving the interop `service`.
+fn interop_service_result(service: &str, result: StdResult<()>) -> VmResult<()> {
+    result.map_err(|error| interop_service_error(service, error))
+}
+/// Pre-hashed 32-bit syscall IDs already carry cryptographic SHA-256 entropy.
+/// Spreading the `u32` via a single Fibonacci multiplication populates both low
+/// bucket bits and SwissTable top-7-bit control tags without SipHash overhead
+/// on every VM `SYSCALL` dispatch.
+#[derive(Clone, Copy, Default)]
+struct SyscallHashBuilder;
+
+#[derive(Default)]
+struct SyscallHasher {
+    hash: u64,
+}
+
+impl std::hash::Hasher for SyscallHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.hash
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.hash = self
+                .hash
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                .wrapping_add(u64::from(b));
+        }
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.hash = u64::from(i).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+}
+
+impl std::hash::BuildHasher for SyscallHashBuilder {
+    type Hasher = SyscallHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        SyscallHasher::default()
+    }
+}
+
+type InteropHandlerMap = HashMap<u32, HostInteropHandler, SyscallHashBuilder>;
+
+struct VmEngineHost {
+    engine: Option<ExecutionEngine>,
+}
+impl VmEngineHost {
+    fn new(engine: ExecutionEngine) -> Self {
+        Self {
+            engine: Some(engine),
+        }
+    }
+    fn take(&mut self) -> ExecutionEngine {
+        self.engine
+            .take()
+            .expect("ExecutionEngine is already borrowed by an active execute_with_host frame")
+    }
+    fn restore(&mut self, engine: ExecutionEngine) {
+        self.engine = Some(engine);
+    }
+    fn engine(&self) -> &ExecutionEngine {
+        self.engine
+            .as_ref()
+            .expect("ExecutionEngine is currently borrowed by an active execute_with_host frame")
+    }
+    fn engine_mut(&mut self) -> &mut ExecutionEngine {
+        self.engine
+            .as_mut()
+            .expect("ExecutionEngine is currently borrowed by an active execute_with_host frame")
+    }
+    fn try_engine(&self) -> Option<&ExecutionEngine> {
+        self.engine.as_ref()
+    }
+    fn try_engine_mut(&mut self) -> Option<&mut ExecutionEngine> {
+        self.engine.as_mut()
+    }
+    fn current_context(&self) -> Option<&ExecutionContext> {
+        self.engine().current_context()
+    }
+}
+/// Represents a contract call queued by a native contract.
+///
+/// Native contracts sometimes need to invoke a user contract (e.g., NEP-17
+/// `onNEP17Payment`) but cannot safely switch the current VM context while the
+/// native syscall is still executing. Instead, we queue the call and let the
+/// `System.Contract.CallNative` handler load it after the native method has
+/// returned its value.
+#[derive(Clone, Debug)]
+struct PendingNativeCall {
+    calling_script_hash: UInt160,
+    contract_hash: UInt160,
+    method: String,
+    has_return_value: bool,
+    args: Vec<StackItem>,
+}
+/// Deferred argument cleanup and return-value push for a native contract call
+/// that loaded one or more VM callbacks (C# `NativeContract.Invoke` pops args
+/// and pushes the return value after `await task` resolves).
+#[derive(Clone, Debug)]
+struct PendingNativeCompletion {
+    native_frame_depth: usize,
+    arg_count: usize,
+    return_item: Option<StackItem>,
+}
+/// The Neo N3 application engine: executes smart contracts on the VM,
+/// charging GAS for syscalls and collecting notifications and logs.
+pub struct ApplicationEngine {
+    trigger: TriggerType,
+    script_container: Option<Arc<dyn Verifiable>>,
+    persisting_block: Option<Arc<Block>>,
+    protocol_settings: Arc<ProtocolSettings>,
+    gas_limit: i64,
+    gas_consumed: i128,
+    fee_amount: i128,
+    fee_consumed: i128,
+    exec_fee_factor: u32,
+    /// Per-opcode dynamic price calculators used since `HF_Huyao`
+    /// (C# `ApplicationEngine.DynamicPriceTable`).
+    dynamic_price_table: &'static op_code_prices_v1::DynamicPriceTable,
+    /// `true` once `HF_Huyao` is active at the persisting index: instruction
+    /// prices are then charged after execution from the opcode's `RunStats`
+    /// (C# `_postExecuteInstruction`) instead of up front from the static
+    /// table (C# `_preExecuteInstruction`).
+    use_dynamic_pricing: bool,
+    /// Per-engine fast-path cache for the static 256-entry femtoGAS opcode table.
+    fast_gas_cache: Option<((u32, bool), &'static [u64; 256])>,
+    /// `ExecutionContext::context_id` whose whitelist flag is cached. Zero means
+    /// the cache is empty. Context ids start at 1 and are never reused.
+    fee_whitelist_context: u64,
+    fee_whitelist_flag: bool,
+    /// Whether the instruction currently executing runs in a whitelisted
+    /// context. Captured before each instruction (C# `_whitelisted`), so a
+    /// charge made later in the same instruction observes the state the
+    /// instruction started with rather than one it may have just changed.
+    whitelisted: bool,
+    storage_price: u32,
+    call_flags: CallFlags,
+    vm_engine: VmEngineHost,
+    interop_handlers: Arc<InteropHandlerMap>,
+    snapshot_cache: Arc<PersistenceDataCache>,
+    original_snapshot_cache: Arc<PersistenceDataCache>,
+    notifications: Vec<NotifyEventArgs>,
+    logs: Vec<LogEventArgs>,
+    native_registry: NativeRegistry,
+    native_state_reader: Arc<dyn NativeStateReader>,
+    witness_hash_resolver: Arc<dyn WitnessHashResolver>,
+    chain_queries: Option<Arc<dyn NativeChainQueries>>,
+    policy_hash: UInt160,
+    /// Storage contract id of the Policy native contract (normally `-7`),
+    /// resolved once from the registry to make write invalidation a cheap compare.
+    policy_contract_id: i32,
+    /// Hardfork activation heights from `ProtocolSettings`, indexed by
+    /// [`Hardfork::index`], precomputed once to avoid repeated settings map
+    /// lookups on every hardfork resolution and activation scan.
+    configured_hardfork_heights: [Option<u32>; Hardfork::COUNT],
+    /// On-chain Policy hardfork activation heights, indexed by
+    /// [`Hardfork::index`] and resolved at most once per engine.
+    ///
+    /// The table is only built when a hardfork check actually needs Policy
+    /// storage (i.e. from the block that enables `LastConfigManagedHardfork`
+    /// onwards, or for later Policy-only hardforks), so pre-Huyao execution
+    /// pays nothing for it.
+    policy_hardfork_heights: OnceLock<[Option<u32>; Hardfork::COUNT]>,
+    /// Bitmask of active hardforks for `persisting_index()` when `persisting_block`
+    /// is fixed, reducing `is_hardfork_enabled` to a single bit test.
+    cached_hardfork_mask: OnceLock<u32>,
+    /// Active `(HfFaun, HfHuyao, cfg_HfHuyao)` triple matching the installed VM jump
+    /// table and default interop registry, used to validate safe cross-block pooling.
+    configured_hardfork_surface: (bool, bool, bool),
+    native_contract_cache: Arc<Mutex<NativeContractsCache>>,
+    /// Contract states are shared via `Arc` so the per-transaction engines in a
+    /// block can clone the native-contract map without copying NEF scripts and
+    /// manifests. Mutations replace the `Arc` in that engine's map only.
+    contracts: HashMap<UInt160, Arc<ContractState>>,
+    /// Tracks whether `contracts` has been mutated since the last seeded reset,
+    /// avoiding repeated per-transaction key verification scans.
+    contracts_dirty: bool,
+    /// Set by persistence hosts when execution receipts, event streams, and
+    /// verification are all inactive, allowing terminal native paths (where no
+    /// subsequent VM code can inspect notifications) to skip allocating unused
+    /// `NotifyEventArgs` payloads.
+    suppress_unobserved_notifications: bool,
+    /// Serialized ContractManagement.getContract results for this transaction.
+    /// Bytes are immutable, so repeated calls never share mutable VM arrays.
+    contract_query_results: HashMap<UInt160, Option<Vec<u8>>>,
+    /// Faun native-fee decisions for this transaction, including negative results.
+    /// The outer key avoids allocating a method string on every cache hit.
+    native_fee_whitelist: HashMap<(UInt160, u32), HashMap<String, Option<i64>>>,
+    /// Per-transaction blocked-account decisions populated once policy state mutates.
+    native_blocked_accounts: HashMap<UInt160, bool>,
+    /// Once contract or policy state changes, this engine must not publish
+    /// speculative contract metadata or fee decisions into the block-wide cache.
+    native_fee_cache_dirty: bool,
+    /// Exact last successful femtoGAS total for the parsed NEP-17 entry template,
+    /// reused only while every pricing, fee, and hardfork input matches.
+    direct_transfer_fee_cache: Option<direct_nep17::DirectTransferFeeCache>,
+    /// Per-transaction parsed script cache preserving `Arc<Script>` reference
+    /// identity per `(contract_hash, caller_context_scope)`: pre-`HF_Huyao`,
+    /// calls from the same caller context share one `Arc<Script>` while nested
+    /// calls receive distinct `Arc<Script>` wrappers (matching C# `ClonedCache`
+    /// + `IInteroperable.Clone()`). Post-`HF_Huyao`, scope `0` is shared.
+    parsed_contract_scripts: HashMap<(UInt160, u64), (std::sync::Weak<ContractState>, Arc<Script>)>,
+    storage_iterators: HashMap<u32, StorageIterator>,
+    iterator_tokens: HashMap<u32, std::sync::Weak<()>>,
+    next_iterator_id: u32,
+    current_script_hash: Option<UInt160>,
+    calling_script_hash: Option<UInt160>,
+    /// Cached `WitnessCondition::CalledByEntry` truth for the active execution context.
+    current_called_by_entry: bool,
+    /// Explicitly set calling script hash override that persists across
+    /// `refresh_context_tracking` when no execution context exists.
+    native_calling_override: Option<UInt160>,
+    entry_script_hash: Option<UInt160>,
+    invocation_counter: HashMap<UInt160, u32>,
+    pending_native_calls: Vec<PendingNativeCall>,
+    /// Native call completions deferred until all queued callbacks return to `native_frame_depth`.
+    pending_native_completions: Vec<PendingNativeCompletion>,
+    /// Stack depths (caller depth after pop) of active `CallFromNativeContract*` frames
+    /// (mirrors C# `ApplicationEngine.contractTasks` keyed by loaded context).
+    native_callback_depths: Vec<usize>,
+    nonce_data: [u8; 16],
+    random_times: u32,
+    diagnostic: Option<Box<dyn Diagnostic>>,
+    fault_exception: Option<String>,
+    /// Set only when the native dispatch itself raised the unknown-hardfork
+    /// error (C# v3.11.2 `UnknownHardforkException`). Contract `THROW` text
+    /// never reaches it, so a random contract cannot forge the node-halt
+    /// signal the ledger derives from this field.
+    unknown_hardfork_fault: Option<String>,
+    native_arg_null_mask: Option<contract::NativeArgNullMask>,
+    native_any_args: Option<contract::NativeAnyArgs>,
+    /// Bitmask of `ContractParameterType::Any` argument positions whose value is
+    /// `StackItem::Null`, avoiding heap-allocating `Vec<Option<StackItem>>` on the
+    /// common `PUSHNULL` data parameter of NEP-17 transfers.
+    native_any_null_mask: u32,
+    native_stack_item_override: Option<contract::NativeStackItemOverride>,
+    states: HashMap<TypeId, Box<dyn Any + Send + Sync>>,
+    event_observer: Option<Arc<dyn EngineEventObserver>>,
+    profiler: Option<Arc<dyn ApplicationEngineProfiler>>,
+    /// Opt-in read/write set recording for speculative parallel execution.
+    ///
+    /// `None` (the default) means instrumentation is off and storage access
+    /// performs no allocation and no bookkeeping at all. The mutex is only
+    /// needed because read-only storage paths must record too; it is never
+    /// contended, since one engine is owned by one execution thread.
+    rw_set_tracker: Option<Arc<Mutex<Option<RwSetTracker>>>>,
+    /// Lock-free gate every recording site checks before touching
+    /// `rw_set_tracker`, so the disabled path costs one relaxed load and never
+    /// enters the mutex. It mirrors `rw_set_tracker.is_some()`, is only written
+    /// by the engine's owning thread, and is therefore `Relaxed`.
+    rw_set_tracking: AtomicBool,
+    /// Opt-in dev/fork-sandbox witness override (`None` on every production/consensus engine).
+    witness_override: Option<Arc<dyn Fn(&UInt160) -> bool + Send + Sync>>,
+    /// Cached copy of VM limits readable while `vm_engine` is temporarily extracted.
+    cached_limits: neo_vm::ExecutionEngineLimits,
+    /// Cached invocation-stack depth synced on context load/unload/reset.
+    cached_invocation_depth: usize,
+    /// Cached presence of an active execution context while `vm_engine` is extracted.
+    has_current_context: bool,
+    /// Cached `ExecutionContextState` handle for the active execution context.
+    active_context_state: Option<Arc<Mutex<ExecutionContextState>>>,
+    /// Cached `Arc`-backed reference counter handle for deserialization during native calls.
+    cached_ref_counter: neo_vm::ReferenceCounter,
+}
+
+impl std::fmt::Debug for ApplicationEngine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ApplicationEngine")
+            .field("trigger", &self.trigger)
+            .field("gas_limit", &self.gas_limit)
+            .field("gas_consumed", &self.gas_consumed)
+            .field("fee_amount", &self.fee_amount)
+            .field("fee_consumed", &self.fee_consumed)
+            .field("exec_fee_factor", &self.exec_fee_factor)
+            .field("storage_price", &self.storage_price)
+            .field("call_flags", &self.call_flags)
+            .field("use_dynamic_pricing", &self.use_dynamic_pricing)
+            .field("whitelisted", &self.whitelisted)
+            .field("current_script_hash", &self.current_script_hash)
+            .field("calling_script_hash", &self.calling_script_hash)
+            .field("entry_script_hash", &self.entry_script_hash)
+            .field("contracts_loaded", &self.contracts.len())
+            .field("notifications_count", &self.notifications.len())
+            .field("logs_count", &self.logs.len())
+            .field("fault_exception", &self.fault_exception)
+            .field(
+                "rw_set_tracking",
+                &self.rw_set_tracking.load(Ordering::Relaxed),
+            )
+            .finish_non_exhaustive()
+    }
+}
+mod contract_metadata_cache;
+mod contract_script_cache;
+mod contracts;
+mod direct_nep17;
+mod drop;
+pub mod execution_state;
+pub mod execution_strategy;
+mod external_vm;
+mod fast_gas;
+pub mod fast_path;
+mod fees_events_native;
+mod hardfork_activable;
+mod interop_host;
+mod load_execute_storage;
+pub mod native_contract;
+mod native_contract_cache;
+pub mod native_interop;
+pub mod native_services;
+mod rw_set_instrumentation;
+mod state;
+pub mod storage_context;
+mod storage_low_level;
+mod witness_and_misc;

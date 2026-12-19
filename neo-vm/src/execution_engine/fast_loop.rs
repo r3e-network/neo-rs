@@ -24,6 +24,7 @@ mod op {
     pub(super) const PUSHF: u8 = OpCode::PUSHF.byte();
     pub(super) const PUSHNULL: u8 = OpCode::PUSHNULL.byte();
     pub(super) const PUSHDATA1: u8 = OpCode::PUSHDATA1.byte();
+    pub(super) const PUSHDATA2: u8 = OpCode::PUSHDATA2.byte();
     pub(super) const PUSHM1: u8 = OpCode::PUSHM1.byte();
     pub(super) const PUSH0: u8 = OpCode::PUSH0.byte();
     pub(super) const PUSH16: u8 = OpCode::PUSH16.byte();
@@ -51,12 +52,19 @@ mod op {
     pub(super) const DROP: u8 = OpCode::DROP.byte();
     pub(super) const NIP: u8 = OpCode::NIP.byte();
     pub(super) const DUP: u8 = OpCode::DUP.byte();
+    pub(super) const PICK: u8 = OpCode::PICK.byte();
     pub(super) const OVER: u8 = OpCode::OVER.byte();
     pub(super) const TUCK: u8 = OpCode::TUCK.byte();
     pub(super) const SWAP: u8 = OpCode::SWAP.byte();
     pub(super) const ROT: u8 = OpCode::ROT.byte();
     pub(super) const REVERSE3: u8 = OpCode::REVERSE3.byte();
     pub(super) const REVERSE4: u8 = OpCode::REVERSE4.byte();
+    pub(super) const LDSFLD0: u8 = OpCode::LDSFLD0.byte();
+    pub(super) const LDSFLD6: u8 = OpCode::LDSFLD6.byte();
+    pub(super) const LDSFLD: u8 = OpCode::LDSFLD.byte();
+    pub(super) const STSFLD0: u8 = OpCode::STSFLD0.byte();
+    pub(super) const STSFLD6: u8 = OpCode::STSFLD6.byte();
+    pub(super) const STSFLD: u8 = OpCode::STSFLD.byte();
     pub(super) const LDLOC0: u8 = OpCode::LDLOC0.byte();
     pub(super) const LDLOC6: u8 = OpCode::LDLOC6.byte();
     pub(super) const LDLOC: u8 = OpCode::LDLOC.byte();
@@ -352,7 +360,10 @@ impl ExecutionEngine {
     /// Executes as many consecutive fast-path instructions as possible in the
     /// active execution context without returning to host callbacks or dynamic
     /// jump-table dispatch.
-    pub(crate) fn run_fast_burst(&mut self) {
+    pub(crate) fn run_fast_burst<'h>(
+        &mut self,
+        mut host: Option<&mut (dyn crate::interop_service::InteropHost + 'h)>,
+    ) {
         if self.state == VMState::HALT || self.state == VMState::FAULT {
             return;
         }
@@ -361,8 +372,8 @@ impl ExecutionEngine {
             return;
         }
 
-        let plan: Option<FastGasPlan> = match self.interop_host {
-            Some(host) => match host.prepare_fast_gas(self) {
+        let plan: Option<FastGasPlan> = match host.as_deref_mut() {
+            Some(h) => match h.prepare_fast_gas(self) {
                 Some(plan) => Some(plan),
                 None => return,
             },
@@ -387,7 +398,10 @@ impl ExecutionEngine {
         let mut spent_femto = 0u64;
 
         let new_ip = {
-            let (ip_ref, script, mut eval_stack, locals, arguments) = context.split_fast_mut();
+            let (ip_ref, script, mut eval_stack, locals, arguments, shared_states) =
+                context.split_fast_mut();
+            let mut static_guard: Option<parking_lot::MutexGuard<'_, Option<crate::slot::Slot>>> =
+                None;
             let Some(packed) = script.packed_instructions() else {
                 return;
             };
@@ -597,6 +611,25 @@ impl ExecutionEngine {
                             step,
                         );
                     }
+                    op::PUSHDATA2 => {
+                        if ref_count >= max_stack || step < 3 || ip + step > script_bytes.len() {
+                            break;
+                        }
+                        let data_len = usize::from(u16::from_le_bytes([
+                            script_bytes[ip + 1],
+                            script_bytes[ip + 2],
+                        ]));
+                        if step != 3 + data_len || data_len > max_item_size {
+                            break;
+                        }
+                        push_scalar(
+                            items,
+                            StackItem::from_byte_string(script_bytes[ip + 3..ip + step].to_vec()),
+                            &mut ref_count,
+                            &mut ip,
+                            step,
+                        );
+                    }
                     op::PUSHM1 => {
                         if ref_count >= max_stack {
                             break;
@@ -695,6 +728,62 @@ impl ExecutionEngine {
                             break;
                         };
                         items.pop();
+                        ref_count -= 1;
+                        ip += step;
+                    }
+                    op::LDSFLD0..=op::LDSFLD6 | op::LDSFLD => {
+                        if ref_count >= max_stack {
+                            break;
+                        }
+                        let idx = if op == op::LDSFLD {
+                            insn.imm as usize
+                        } else {
+                            usize::from(op - op::LDSFLD0)
+                        };
+                        let guard = match static_guard.as_mut() {
+                            Some(g) => g,
+                            None => match shared_states.try_lock_static_fields() {
+                                Some(g) => static_guard.insert(g),
+                                None => break,
+                            },
+                        };
+                        let Some(slot) = guard.as_mut() else {
+                            break;
+                        };
+                        let Some(val) = slot.items_mut().get(idx) else {
+                            break;
+                        };
+                        if is_compound(val) {
+                            break;
+                        }
+                        push_scalar(items, val.clone(), &mut ref_count, &mut ip, step);
+                    }
+                    op::STSFLD0..=op::STSFLD6 | op::STSFLD => {
+                        let idx = if op == op::STSFLD {
+                            insn.imm as usize
+                        } else {
+                            usize::from(op - op::STSFLD0)
+                        };
+                        let guard = match static_guard.as_mut() {
+                            Some(g) => g,
+                            None => match shared_states.try_lock_static_fields() {
+                                Some(g) => static_guard.insert(g),
+                                None => break,
+                            },
+                        };
+                        let Some(slot) = guard.as_mut() else {
+                            break;
+                        };
+                        let Some(slot_ref) = slot.items_mut().get_mut(idx) else {
+                            break;
+                        };
+                        let Some(top) = items.last() else {
+                            break;
+                        };
+                        if is_compound(top) || is_compound(slot_ref) {
+                            break;
+                        }
+                        *slot_ref = items.pop().expect("checked non-empty");
                         ref_count -= 1;
                         ip += step;
                     }
@@ -1370,6 +1459,33 @@ impl ExecutionEngine {
                         let dup_item = top.clone();
                         push_scalar(items, dup_item, &mut ref_count, &mut ip, step);
                     }
+                    op::PICK => {
+                        let len = items.len();
+                        if len < 2 {
+                            break;
+                        }
+                        let Some(raw_idx) = fast_i64(&items[len - 1]) else {
+                            break;
+                        };
+                        if raw_idx < 0 {
+                            break;
+                        }
+                        let Ok(n) = usize::try_from(raw_idx) else {
+                            break;
+                        };
+                        let remaining = len - 1;
+                        if n >= remaining {
+                            break;
+                        }
+                        let target = &items[remaining - 1 - n];
+                        if is_compound(target) {
+                            break;
+                        }
+                        // Pop index (-1 ref) and push cloned scalar (+1 ref): net delta 0.
+                        let cloned = target.clone();
+                        items[len - 1] = cloned;
+                        ip += step;
+                    }
                     op::OVER => {
                         let len = items.len();
                         if len < 2 || ref_count >= max_stack || is_compound(&items[len - 2]) {
@@ -1652,9 +1768,9 @@ impl ExecutionEngine {
         self.reference_counter
             .add_signed(ref_count - initial_ref_count);
         if spent_femto != 0
-            && let Some(host) = self.interop_host
+            && let Some(h) = host
         {
-            host.commit_fast_gas(spent_femto);
+            h.commit_fast_gas(spent_femto);
         }
     }
 }
@@ -1959,5 +2075,80 @@ mod tests {
         let mut tight = ExecutionEngineLimits::default();
         tight.max_stack_size = 5;
         assert_burst_matches_step_by_step(bytes, 1, tight);
+    }
+
+    #[test]
+    fn fast_loop_static_fields_match_canonical_steps() {
+        // Basic scalar round-trip across LDSFLD0..6, STSFLD0..6, LDSFLD, STSFLD.
+        let mut sb = ScriptBuilder::new();
+        sb.emit_instruction(OpCode::INITSSLOT, &[9]);
+        sb.emit_push_int(11);
+        sb.emit_opcode(OpCode::STSFLD0);
+        sb.emit_push_int(22);
+        sb.emit_opcode(OpCode::STSFLD6);
+        sb.emit_push_int(33);
+        sb.emit_instruction(OpCode::STSFLD, &[8]);
+        sb.emit_opcode(OpCode::LDSFLD0);
+        sb.emit_opcode(OpCode::LDSFLD6);
+        sb.emit_opcode(OpCode::ADD);
+        sb.emit_instruction(OpCode::LDSFLD, &[8]);
+        sb.emit_opcode(OpCode::ADD);
+        sb.emit_opcode(OpCode::RET);
+        assert_burst_matches_step_by_step(sb.to_array(), 1, ExecutionEngineLimits::default());
+
+        // Compound fallback preserves reference counting exactly.
+        let mut compound = ScriptBuilder::new();
+        compound.emit_instruction(OpCode::INITSSLOT, &[2]);
+        compound.emit_opcode(OpCode::PUSH0);
+        compound.emit_opcode(OpCode::PACK);
+        compound.emit_opcode(OpCode::STSFLD0);
+        compound.emit_opcode(OpCode::LDSFLD0);
+        compound.emit_opcode(OpCode::PUSH1);
+        compound.emit_opcode(OpCode::STSFLD1);
+        compound.emit_opcode(OpCode::LDSFLD1);
+        compound.emit_opcode(OpCode::RET);
+        assert_burst_matches_step_by_step(compound.to_array(), 1, ExecutionEngineLimits::default());
+
+        // Out-of-range static slot faults identically.
+        let mut oob = ScriptBuilder::new();
+        oob.emit_instruction(OpCode::INITSSLOT, &[1]);
+        oob.emit_opcode(OpCode::LDSFLD1);
+        oob.emit_opcode(OpCode::RET);
+        assert_burst_matches_step_by_step(oob.to_array(), 1, ExecutionEngineLimits::default());
+    }
+
+    #[test]
+    fn fast_loop_pushdata2_and_pick_match_canonical_steps() {
+        let mut sb = ScriptBuilder::new();
+        let mut payload = Vec::with_capacity(2 + 40);
+        payload.extend_from_slice(&40u16.to_le_bytes());
+        payload.extend_from_slice(&[0x5A; 40]);
+        sb.emit_instruction(OpCode::PUSHDATA2, &payload);
+        sb.emit_push_int(10);
+        sb.emit_push_int(20);
+        sb.emit_push_int(30);
+        sb.emit_push_int(0);
+        sb.emit_opcode(OpCode::PICK); // 30
+        sb.emit_push_int(3);
+        sb.emit_opcode(OpCode::PICK); // 10
+        sb.emit_opcode(OpCode::ADD);
+        sb.emit_opcode(OpCode::RET);
+        assert_burst_matches_step_by_step(sb.to_array(), 1, ExecutionEngineLimits::default());
+
+        // Compound target and negative/oob index fall back identically.
+        let mut compound = ScriptBuilder::new();
+        compound.emit_opcode(OpCode::PUSH0);
+        compound.emit_opcode(OpCode::PACK);
+        compound.emit_push_int(0);
+        compound.emit_opcode(OpCode::PICK);
+        compound.emit_opcode(OpCode::RET);
+        assert_burst_matches_step_by_step(compound.to_array(), 1, ExecutionEngineLimits::default());
+
+        let mut oob = ScriptBuilder::new();
+        oob.emit_push_int(1);
+        oob.emit_push_int(2);
+        oob.emit_opcode(OpCode::PICK);
+        oob.emit_opcode(OpCode::RET);
+        assert_burst_matches_step_by_step(oob.to_array(), 1, ExecutionEngineLimits::default());
     }
 }

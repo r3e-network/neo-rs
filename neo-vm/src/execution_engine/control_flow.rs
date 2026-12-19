@@ -2,7 +2,7 @@
 // control_flow.rs - Jump, call, and syscall operations
 //
 
-use super::{ExecutionEngine, VmError, VmResult};
+use super::{ExecutionEngine, InteropHost, VmError, VmResult};
 
 impl ExecutionEngine {
     /// Executes a jump to the specified absolute position in the current script.
@@ -64,6 +64,15 @@ impl ExecutionEngine {
     /// # Errors
     /// Returns an error if the position is out of bounds or no context exists.
     pub fn execute_call(&mut self, position: usize) -> VmResult<()> {
+        self.execute_call_with_host(position, None)
+    }
+
+    /// Executes a call to `position`, notifying `host` when the callee context loads.
+    pub fn execute_call_with_host<'h>(
+        &mut self,
+        position: usize,
+        host: Option<&mut (dyn InteropHost + 'h)>,
+    ) -> VmResult<()> {
         let context = self
             .current_context()
             .ok_or_else(|| VmError::invalid_operation_msg("No current context"))?;
@@ -74,7 +83,7 @@ impl ExecutionEngine {
         }
 
         let new_context = context.clone_with_position(position);
-        self.load_context(new_context)?;
+        self.load_context_with_host(new_context, host)?;
 
         Ok(())
     }
@@ -92,6 +101,15 @@ impl ExecutionEngine {
     /// on the interop service, so `ApplicationEngine` stays the single owner of
     /// host-service metadata.
     pub fn on_syscall(&mut self, descriptor: u32) -> VmResult<()> {
+        self.on_syscall_with_host(descriptor, None)
+    }
+
+    /// Handles system calls using an explicit scoped interop host.
+    pub fn on_syscall_with_host<'h>(
+        &mut self,
+        descriptor: u32,
+        mut host: Option<&mut (dyn InteropHost + 'h)>,
+    ) -> VmResult<()> {
         let Some(service) = self.interop_service.as_ref() else {
             return Err(VmError::invalid_operation_msg(format!(
                 "Syscall {descriptor} not supported"
@@ -99,8 +117,8 @@ impl ExecutionEngine {
         };
 
         if !service.has_vm_callbacks()
-            && let Some(host) = self.interop_host
-            && let Some(result) = host.try_invoke_fast_syscall(self, descriptor)
+            && let Some(h) = host.as_deref_mut()
+            && let Some(result) = h.try_invoke_fast_syscall(self, descriptor)
         {
             return result;
         }
@@ -120,7 +138,7 @@ impl ExecutionEngine {
         // enforces both. Re-checking them here would recreate the duplicated
         // policy this design removes.
         if prepared.host_owned {
-            return match self.invoke_host_syscall(descriptor) {
+            return match self.invoke_host_syscall_with_host(descriptor, host) {
                 Some(result) => result,
                 None => {
                     let name = self

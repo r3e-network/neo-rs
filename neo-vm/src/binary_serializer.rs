@@ -8,8 +8,8 @@ use crate::StackItem;
 use crate::StackItemType;
 use crate::StackValue;
 use crate::reference_counter::ReferenceCounter;
-use neo_codec::var_int;
-use neo_codec::{IoError, MemoryReader};
+use neo_primitives::codec::var_int;
+use neo_primitives::codec::{IoError, MemoryReader};
 use num_bigint::BigInt;
 use std::collections::{HashSet, VecDeque};
 

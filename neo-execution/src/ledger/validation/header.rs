@@ -1,0 +1,520 @@
+use super::header_cache::{HeaderCache, HeaderCacheTip};
+use super::resolver::LedgerWitnessHashResolver;
+use super::rules::{BlockValidationError, validate_primary_index, validate_timestamp_progression};
+use super::transaction_witness::{StandardWitnessVerification, verify_standard_witness};
+use super::witness::load_contract_verification;
+use crate::application_engine::ApplicationEngine;
+use crate::helper::{Helper, MultiSigContractParameters};
+use crate::{LedgerContract, PolicyContract, composition::standard_native_services};
+use neo_primitives::codec::IoResult;
+use neo_primitives::{CallFlags, TriggerType, UInt160, UInt256, Verifiable};
+use neo_protocol::payloads::Header;
+use neo_protocol::protocol_settings::ProtocolSettings;
+use neo_protocol::signing_data;
+use neo_protocol::witness::Witness;
+use neo_storage::persistence::{PersistenceDataCache, StoreCache};
+use std::sync::Arc;
+use tracing::debug;
+
+/// Default GAS limit allocated to block header witness verification.
+pub const HEADER_VERIFY_GAS: i64 = 300_000_000;
+
+#[derive(Debug)]
+enum HeaderSelfValidationFailure {
+    PrimaryIndex(BlockValidationError),
+}
+
+impl HeaderSelfValidationFailure {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::PrimaryIndex(_) => "primary_index",
+        }
+    }
+
+    fn error(&self) -> &BlockValidationError {
+        match self {
+            Self::PrimaryIndex(error) => error,
+        }
+    }
+}
+
+#[inline]
+fn header_multisig_uses_high_pushint8(parameters: &MultiSigContractParameters) -> bool {
+    let pushint8 = neo_vm::OpCode::PUSHINT8.byte();
+    (parameters.m >= 128 && parameters.m_opcode == pushint8)
+        || (parameters.n >= 128 && parameters.n_opcode == pushint8)
+}
+
+/// Validates `header` primary index, height, previous hash, and timestamp progression against its predecessor.
+pub fn validate_header_against_previous(
+    header: &Header,
+    settings: &ProtocolSettings,
+    prev_index: u32,
+    prev_hash: &UInt256,
+    prev_timestamp: u64,
+) -> Result<(), &'static str> {
+    if header.primary_index() as i32 >= settings.validators_count {
+        return Err("primary index exceeds validators count");
+    }
+    let Some(expected_index) = prev_index.checked_add(1) else {
+        return Err("previous index overflow");
+    };
+    if expected_index != header.index() {
+        return Err("inconsistent block index");
+    }
+    if prev_hash != header.prev_hash() {
+        return Err("previous hash mismatch");
+    }
+    if let Err(e) = validate_timestamp_progression(header.timestamp(), prev_timestamp) {
+        tracing::debug!(
+            target: "neo::header",
+            index = header.index(),
+            timestamp = header.timestamp(),
+            prev_timestamp,
+            error = %e,
+            "Timestamp progression validation failed"
+        );
+        return Err("non-increasing timestamp");
+    }
+    Ok(())
+}
+
+fn validate_self(
+    header: &Header,
+    settings: &ProtocolSettings,
+) -> Result<(), HeaderSelfValidationFailure> {
+    // Header.Verify applies no wall-clock or structural witness-script checks.
+    validate_primary_index(header.primary_index(), settings.validators_count)
+        .map_err(HeaderSelfValidationFailure::PrimaryIndex)?;
+    Ok(())
+}
+
+fn log_self_validation_failure(
+    header: &Header,
+    settings: &ProtocolSettings,
+    failure: &HeaderSelfValidationFailure,
+    cached: bool,
+) {
+    let validation = failure.name();
+    let error = failure.error();
+    if cached {
+        tracing::warn!(
+            target: "neo",
+            index = header.index(),
+            timestamp = header.timestamp(),
+            primary_index = header.primary_index(),
+            validators_count = settings.validators_count,
+            validation,
+            error = %error,
+            "Header self validation failed (cached)"
+        );
+    } else {
+        debug!(
+            target: "neo",
+            index = header.index(),
+            timestamp = header.timestamp(),
+            primary_index = header.primary_index(),
+            validators_count = settings.validators_count,
+            validation,
+            error = %error,
+            "Header self validation failed"
+        );
+    }
+}
+
+/// Reads `(current_height, exec_fee_factor)` once for header witness fee calculation.
+///
+/// C# `Header.Verify` delegates to `VerifyWitnesses` -> `ApplicationEngine.Create(Verification)`,
+/// which reads `Policy.GetExecPicoFeeFactor` at `persistingIndex = CurrentIndex + 1`.
+pub fn header_witness_fee_params(
+    snapshot: &PersistenceDataCache,
+    settings: &ProtocolSettings,
+) -> (u32, i64) {
+    let height = LedgerContract::new().current_index(snapshot).unwrap_or(0);
+    let verify_height = height.saturating_add(1);
+    let exec_fee_factor = PolicyContract::new()
+        .get_exec_fee_factor_with_decimals_snapshot(snapshot, settings, verify_height)
+        .unwrap_or(
+            (PolicyContract::DEFAULT_EXEC_FEE_FACTOR * crate::application_engine::FEE_FACTOR as u32)
+                as i64,
+        );
+    (height, exec_fee_factor)
+}
+
+/// Verifies a header's witness against `script_hash` using the VM verification trigger and `gas_limit`.
+pub fn verify_header_witness_against_hash(
+    header: &Header,
+    settings: &ProtocolSettings,
+    snapshot: &PersistenceDataCache,
+    script_hash: &UInt160,
+    witness: &Witness,
+    gas_limit: i64,
+) -> bool {
+    verify_header_witness_against_hash_with_fee(
+        header,
+        settings,
+        snapshot,
+        script_hash,
+        witness,
+        gas_limit,
+        None,
+    )
+}
+
+fn verify_header_witness_against_hash_with_fee(
+    header: &Header,
+    settings: &ProtocolSettings,
+    snapshot: &PersistenceDataCache,
+    script_hash: &UInt160,
+    witness: &Witness,
+    gas_limit: i64,
+    fee_params: Option<(u32, i64)>,
+) -> bool {
+    debug!(target: "neo", %script_hash, gas_limit, "verifying witness against script hash");
+    if gas_limit < 0 {
+        debug!(target: "neo", %script_hash, gas_limit, "gas limit below zero");
+        return false;
+    }
+    // C# v3.11.2 `Header.Verify` calls `VerifyWitnesses(..., 3_00000000L, capGas: false)`:
+    // the caller-provided budget is applied verbatim and must NOT be capped to
+    // `Helper.MaxVerificationGas` (1.5 GAS) the way transaction verification is.
+    let verification_gas = gas_limit;
+    let sign_result = signing_data::get_sign_data(header, settings.network);
+    if let Ok(sign_data) = sign_result {
+        let sw = verify_standard_witness(script_hash, witness, &sign_data);
+        match sw {
+            Ok(StandardWitnessVerification::Signature) => {
+                let (height, exec_fee_factor) =
+                    fee_params.unwrap_or_else(|| header_witness_fee_params(snapshot, settings));
+                let verify_height = height.saturating_add(1);
+                let cost =
+                    Helper::signature_contract_cost(settings, verify_height, exec_fee_factor);
+                return cost <= verification_gas;
+            }
+            Ok(StandardWitnessVerification::MultiSignature(parameters))
+                if !header_multisig_uses_high_pushint8(&parameters) =>
+            {
+                let (height, exec_fee_factor) =
+                    fee_params.unwrap_or_else(|| header_witness_fee_params(snapshot, settings));
+                let verify_height = height.saturating_add(1);
+                let cost = Helper::multi_signature_contract_cost(
+                    settings,
+                    verify_height,
+                    exec_fee_factor,
+                    &parameters,
+                );
+                return cost <= verification_gas;
+            }
+            Ok(StandardWitnessVerification::MultiSignature(_))
+            | Ok(StandardWitnessVerification::NonStandard) => {}
+            Err(_) => return false,
+        }
+    }
+    if let Err(e) = neo_vm::validate_strict_script(witness.invocation_script()) {
+        tracing::warn!(target: "neo", %script_hash, error = %e, invocation_len = witness.invocation_script().len(), "invocation script is invalid");
+        return false;
+    }
+    let container: Arc<dyn Verifiable> = Arc::new(header.clone());
+    let snapshot_arc = Arc::new(snapshot.clone());
+    let mut engine = match ApplicationEngine::new(
+        TriggerType::Verification,
+        Some(container),
+        snapshot_arc,
+        None,
+        settings.clone(),
+        verification_gas,
+        None,
+        standard_native_services(Arc::new(LedgerWitnessHashResolver)),
+    ) {
+        Ok(engine) => engine,
+        Err(e) => {
+            tracing::warn!(target: "neo", %script_hash, error = %e, "failed to create application engine");
+            return false;
+        }
+    };
+    let verification_script = witness.verification_script().to_vec();
+    if verification_script.is_empty() {
+        if let Err(error) = load_contract_verification(&mut engine, snapshot, script_hash) {
+            debug!(target: "neo", %script_hash, error = %error, "contract verification could not be loaded");
+            return false;
+        }
+    } else {
+        if standard_native_services(Arc::new(LedgerWitnessHashResolver))
+            .registry
+            .is_native(script_hash)
+        {
+            tracing::warn!(target: "neo", %script_hash, "native contract witness must use empty verification script");
+            return false;
+        }
+        let witness_script_hash = witness.script_hash();
+        debug!(target: "neo", %witness_script_hash, %script_hash, "comparing witness script hash with expected script hash");
+        if witness_script_hash != *script_hash {
+            tracing::warn!(target: "neo", %witness_script_hash, %script_hash, "witness script hash mismatch");
+            return false;
+        }
+        if let Err(e) = neo_vm::validate_strict_script(&verification_script) {
+            tracing::warn!(target: "neo", %script_hash, error = %e, verification_len = verification_script.len(), "verification script is invalid");
+            return false;
+        }
+        if engine
+            .load_script_with_state(verification_script, -1, 0, |state| {
+                state.call_flags = CallFlags::READ_ONLY;
+                state.script_hash = Some(*script_hash);
+            })
+            .is_err()
+        {
+            debug!(target: "neo", %script_hash, "failed to load verification script with state");
+            return false;
+        }
+    }
+    if engine
+        .load_script_with_state(witness.invocation_script().to_vec(), -1, 0, |state| {
+            state.call_flags = CallFlags::NONE;
+        })
+        .is_err()
+    {
+        debug!(target: "neo", %script_hash, "failed to load invocation script with state");
+        return false;
+    }
+    if let Err(e) = engine.execute() {
+        tracing::warn!(target: "neo", %script_hash, error = %e, "engine execution failed");
+        return false;
+    }
+    let result_item = if engine.result_stack().len() == 1 {
+        engine.result_stack().peek(0).ok().cloned()
+    } else {
+        None
+    };
+    match result_item {
+        Some(item) => match item.as_bool() {
+            Ok(result) => {
+                debug!(target: "neo", %script_hash, result, "witness verification result from stack");
+                result
+            }
+            Err(err) => {
+                debug!(target: "neo", %script_hash, ?err, "failed to read boolean result from stack");
+                false
+            }
+        },
+        None => {
+            debug!(target: "neo", %script_hash, "result stack item missing");
+            false
+        }
+    }
+}
+
+/// Validates `header` and verifies its witness against the previous trimmed block in `store_cache`.
+pub fn verify_header(
+    header: &Header,
+    settings: &ProtocolSettings,
+    store_cache: &StoreCache,
+) -> bool {
+    if let Err(error) = validate_self(header, settings) {
+        log_self_validation_failure(header, settings, &error, false);
+        return false;
+    }
+    let prev_trimmed = match LedgerContract::new()
+        .get_trimmed_block(store_cache, header.prev_hash())
+    {
+        Ok(Some(block)) => block,
+        Ok(None) => {
+            debug!(target: "neo", index = header.index(), prev_hash = %header.prev_hash(), "verify: get_trimmed_block returned None for prev_hash");
+            return false;
+        }
+        Err(err) => {
+            debug!(target: "neo", index = header.index(), prev_hash = %header.prev_hash(), error = %err, "verify: get_trimmed_block failed");
+            return false;
+        }
+    };
+    let prev_index = prev_trimmed.index();
+    let prev_hash = match prev_trimmed.try_hash() {
+        Ok(hash) => hash,
+        Err(error) => {
+            debug!(target: "neo", index = header.index(), error = %error, "verify: failed to hash previous trimmed block");
+            return false;
+        }
+    };
+    let prev_header = &prev_trimmed.header;
+    let prev_timestamp = prev_header.timestamp();
+    let script_hash = *prev_header.next_consensus();
+    if let Err(reason) =
+        validate_header_against_previous(header, settings, prev_index, &prev_hash, prev_timestamp)
+    {
+        debug!(target: "neo", index = header.index(), %prev_hash, prev_index, %reason, "header failed validation against previous block");
+        return false;
+    }
+    let verified = verify_header_witness_against_hash(
+        header,
+        settings,
+        store_cache.data_cache(),
+        &script_hash,
+        &header.witness,
+        HEADER_VERIFY_GAS,
+    );
+    if !verified {
+        debug!(target: "neo", index = header.index(), %script_hash, prev_index, %prev_hash, "header witness verification failed against previous block");
+    }
+    verified
+}
+
+/// Verifies `header` against the tail of `header_cache`, falling back to `store_cache` when empty
+/// or when the cached tip does not link to `header`.
+///
+/// Matching C# `Header.Verify(settings, snapshot, headerCache)`, this function does not mutate
+/// `header_cache` — callers explicitly insert only future headers (`index > current_height + 1`).
+pub fn verify_header_with_cache(
+    header: &Header,
+    settings: &ProtocolSettings,
+    store_cache: &StoreCache,
+    header_cache: &HeaderCache,
+) -> bool {
+    let cached_prev = header_cache.last_tip();
+    if cached_prev.is_none() {
+        debug!(
+            target: "neo",
+            index = header.index(),
+            "header_cache empty, falling back to full verification"
+        );
+    }
+    match cached_prev {
+        Some(tip) => {
+            let extends_tip = header.index() == tip.index.saturating_add(1)
+                && tip
+                    .hash
+                    .as_ref()
+                    .is_ok_and(|prev_hash| prev_hash == header.prev_hash());
+            if extends_tip {
+                verify_header_after_tip(tip, header, settings, store_cache)
+            } else {
+                debug!(
+                    target: "neo",
+                    index = header.index(),
+                    cached_index = tip.index,
+                    "cached header does not link to header, falling back to full verification"
+                );
+                verify_header(header, settings, store_cache)
+            }
+        }
+        None => verify_header(header, settings, store_cache),
+    }
+}
+
+/// Verifies `header` as the successor of `prev_header`.
+///
+/// This is the cached branch of [`verify_header_with_cache`] with the previous
+/// header supplied by the caller, so a run of headers can be checked as a
+/// chain without going through the shared cache: inside a run each header is
+/// the predecessor of the next. Only pass a header that is already known to be
+/// verified, or one that precedes `header` in a run whose first header is
+/// checked against the cache or the store.
+///
+/// Takes only shared references, so the headers of one run can be checked on
+/// several threads at once.
+pub fn verify_header_after(
+    prev_header: &Header,
+    header: &Header,
+    settings: &ProtocolSettings,
+    store_cache: &StoreCache,
+) -> bool {
+    verify_header_after_inner(prev_header, header, settings, store_cache, None)
+}
+
+/// Verifies `header` as the successor of `prev_header` using pre-fetched `(current_height, exec_fee_factor)`.
+pub fn verify_header_after_with_fee(
+    prev_header: &Header,
+    header: &Header,
+    settings: &ProtocolSettings,
+    store_cache: &StoreCache,
+    current_height: u32,
+    exec_fee_factor: i64,
+) -> bool {
+    verify_header_after_inner(
+        prev_header,
+        header,
+        settings,
+        store_cache,
+        Some((current_height, exec_fee_factor)),
+    )
+}
+
+fn verify_header_after_inner(
+    prev_header: &Header,
+    header: &Header,
+    settings: &ProtocolSettings,
+    store_cache: &StoreCache,
+    fee_params: Option<(u32, i64)>,
+) -> bool {
+    verify_header_after_fields(
+        header,
+        settings,
+        store_cache,
+        fee_params,
+        prev_header.try_hash(),
+        prev_header.index(),
+        prev_header.timestamp(),
+        *prev_header.next_consensus(),
+    )
+}
+
+fn verify_header_after_tip(
+    tip: HeaderCacheTip,
+    header: &Header,
+    settings: &ProtocolSettings,
+    store_cache: &StoreCache,
+) -> bool {
+    verify_header_after_fields(
+        header,
+        settings,
+        store_cache,
+        None,
+        tip.hash,
+        tip.index,
+        tip.timestamp,
+        tip.next_consensus,
+    )
+}
+
+fn verify_header_after_fields(
+    header: &Header,
+    settings: &ProtocolSettings,
+    store_cache: &StoreCache,
+    fee_params: Option<(u32, i64)>,
+    prev_hash: IoResult<UInt256>,
+    prev_index: u32,
+    prev_timestamp: u64,
+    script_hash: UInt160,
+) -> bool {
+    if let Err(error) = validate_self(header, settings) {
+        log_self_validation_failure(header, settings, &error, true);
+        return false;
+    }
+    let prev_hash = match prev_hash {
+        Ok(hash) => hash,
+        Err(error) => {
+            tracing::warn!(target: "neo", index = header.index(), error = %error, "failed to hash cached previous header");
+            return false;
+        }
+    };
+    debug!(target: "neo", index = header.index(), prev_index, %prev_hash, "verifying header index {} against previous index {prev_index}", header.index());
+    debug!(target: "neo", index = header.index(), prev_index, %prev_hash, "attempting validate_against_previous");
+    if let Err(reason) =
+        validate_header_against_previous(header, settings, prev_index, &prev_hash, prev_timestamp)
+    {
+        tracing::warn!(target: "neo", index = header.index(), %prev_hash, prev_index, %reason, "header failed validation against cached previous");
+        return false;
+    }
+    debug!(target: "neo", index = header.index(), prev_index, %prev_hash, %script_hash, "verifying witness against script_hash: {script_hash}");
+    let verified = verify_header_witness_against_hash_with_fee(
+        header,
+        settings,
+        store_cache.data_cache(),
+        &script_hash,
+        &header.witness,
+        HEADER_VERIFY_GAS,
+        fee_params,
+    );
+    if !verified {
+        tracing::warn!(target: "neo", index = header.index(), %script_hash, prev_index, %prev_hash, failed_check = "verify_witness_against_hash", "header witness verification failed against cached previous");
+    }
+    verified
+}

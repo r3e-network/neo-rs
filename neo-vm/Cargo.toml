@@ -15,7 +15,6 @@ description = "Neo Virtual Machine (NeoVM) runtime for neo-rs"
 
 [dependencies]
 neo-primitives = { workspace = true }
-neo-codec = { workspace = true }
 neo-cryptography = { workspace = true }
 num-bigint = { workspace = true }
 num-traits = { workspace = true }
@@ -26,12 +25,27 @@ serde_json = { workspace = true }
 bitflags = { workspace = true }
 tracing = { workspace = true }
 
+# Optional background W^X Cranelift JIT over RegisterIrProgram (feature `jit`).
+cranelift-codegen = { version = "0.138", optional = true }
+cranelift-frontend = { version = "0.138", optional = true }
+cranelift-jit = { version = "0.138", optional = true }
+cranelift-module = { version = "0.138", optional = true }
+cranelift-native = { version = "0.138", optional = true }
+
 [dev-dependencies]
 sha2 = { workspace = true }
 proptest = { workspace = true }
 
 [features]
 default = []
+# Opt-in background W^X native JIT compiler for RegisterIrProgram basic blocks.
+jit = [
+    "dep:cranelift-codegen",
+    "dep:cranelift-frontend",
+    "dep:cranelift-jit",
+    "dep:cranelift-module",
+    "dep:cranelift-native",
+]
 
 [lints]
 workspace = true

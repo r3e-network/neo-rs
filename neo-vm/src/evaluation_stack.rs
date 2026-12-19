@@ -1,3 +1,4 @@
+#![allow(unsafe_code)]
 //! Evaluation stack module for the Neo Virtual Machine.
 //!
 //! This module represents a stack used by the Neo VM for executing scripts.

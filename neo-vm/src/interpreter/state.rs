@@ -1,3 +1,4 @@
+#![allow(unsafe_code)]
 mod call_frame;
 mod call_stack;
 mod try_frame;
@@ -161,8 +162,9 @@ pub(super) fn commit_collection_update(
 #[inline]
 pub(super) fn reset_consumed_mutations(consumed_mutations: &mut Vec<StackValue>) {
     if cfg!(target_arch = "riscv32") {
-        // Avoid walking and dropping potentially large alias-tracking values on
-        // the PolkaVM/riscv32 path. The guest allocator is reset per execution.
+        // SAFETY: only reached on the single-threaded riscv32 guest where the
+        // bump allocator is reset per execution; overwriting avoids walking and
+        // dropping alias-tracking allocations during reset.
         unsafe {
             core::ptr::write(consumed_mutations, Vec::new());
         }

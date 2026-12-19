@@ -404,6 +404,16 @@ impl InteropService {
     /// names, prices or permission bits; it only routes a hash to the
     /// descriptor the host registered for this engine.
     pub fn invoke_by_hash(&mut self, engine: &mut ExecutionEngine, hash: u32) -> VmResult<()> {
+        self.invoke_by_hash_with_host(engine, hash, None)
+    }
+
+    /// Invokes a syscall by its 32-bit hash identifier using an explicit scoped host.
+    pub fn invoke_by_hash_with_host(
+        &mut self,
+        engine: &mut ExecutionEngine,
+        hash: u32,
+        host: Option<&mut dyn InteropHost>,
+    ) -> VmResult<()> {
         let Some(prepared) = self.dynamic_dispatch(hash) else {
             return Err(VmError::invalid_operation_msg(format!(
                 "Syscall 0x{hash:08x} not registered"
@@ -415,7 +425,7 @@ impl InteropService {
         // enforces both in `invoke_syscall`), so the VM must not keep a second
         // copy of that policy.
         if prepared.host_owned {
-            return match engine.invoke_host_syscall(hash) {
+            return match engine.invoke_host_syscall_with_host(hash, host) {
                 Some(result) => result,
                 None => Err(VmError::invalid_operation_msg(format!(
                     "Syscall {} requires an interop host",

@@ -115,8 +115,16 @@ impl ExecutionEngine {
         Ok(())
     }
 
-    /// Executes an end finally operation
+    /// Executes an end finally operation without a scoped interop host.
     pub fn execute_end_finally(&mut self) -> VmResult<()> {
+        self.execute_end_finally_with_host(None)
+    }
+
+    /// Executes an end finally operation, notifying `host` on any unwound contexts.
+    pub fn execute_end_finally_with_host<'h>(
+        &mut self,
+        host: Option<&mut (dyn crate::interop_service::InteropHost + 'h)>,
+    ) -> VmResult<()> {
         let end_pointer = {
             let context = self
                 .current_context_mut()
@@ -137,7 +145,7 @@ impl ExecutionEngine {
 
         if self.uncaught_exception.is_some() {
             let exception = self.uncaught_exception.take();
-            let refs_delta = self.execute_throw_counted(exception)?;
+            let refs_delta = self.execute_throw_counted_with_host(exception, host)?;
             self.collect_ref_delta(refs_delta);
         } else {
             let end_position =
@@ -167,10 +175,23 @@ impl ExecutionEngine {
     /// exception it pushes into a catch block; the delta feeds
     /// `RunStats.CollectRefDelta` for dynamic pricing.
     pub fn execute_throw_counted(&mut self, ex: Option<StackItem>) -> VmResult<i64> {
-        self.execute_throw_inner(ex)
+        self.execute_throw_inner(ex, None)
     }
 
-    fn execute_throw_inner(&mut self, ex: Option<StackItem>) -> VmResult<i64> {
+    /// Executes a throw operation with an explicit scoped interop host.
+    pub fn execute_throw_counted_with_host<'h>(
+        &mut self,
+        ex: Option<StackItem>,
+        host: Option<&mut (dyn crate::interop_service::InteropHost + 'h)>,
+    ) -> VmResult<i64> {
+        self.execute_throw_inner(ex, host)
+    }
+
+    fn execute_throw_inner<'h>(
+        &mut self,
+        ex: Option<StackItem>,
+        mut host: Option<&mut (dyn crate::interop_service::InteropHost + 'h)>,
+    ) -> VmResult<i64> {
         use crate::ExceptionHandlingState;
 
         self.uncaught_exception = ex;
@@ -236,7 +257,7 @@ impl ExecutionEngine {
         // Phase 2: Handler located `pop` frames down — unload all inner frames first.
         for _ in 0..pop {
             if let Some(mut ctx) = self.invocation_stack.pop() {
-                self.unload_context(&mut ctx)?;
+                self.unload_context_with_host(&mut ctx, host.as_deref_mut())?;
                 self.recycle_context_stack(&mut ctx);
             }
         }

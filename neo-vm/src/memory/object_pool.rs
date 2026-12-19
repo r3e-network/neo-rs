@@ -1,3 +1,4 @@
+#![allow(unsafe_code)]
 //! VM Object Pool for Memory Optimization (Wave 3 - Ivy's implementation)
 //! Eliminates per-transaction heap allocations through RAII-managed pooling
 

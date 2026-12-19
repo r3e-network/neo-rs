@@ -43,7 +43,6 @@ impl ExecutionEngine {
             jump_table,
             limits: ExecutionEngineLimits::DEFAULT,
             interop_service: None,
-            interop_host: None,
             host_needs_post_execute: false,
             call_flags: CallFlags::ALL,
             invocation_stack: Vec::new(),
@@ -56,6 +55,9 @@ impl ExecutionEngine {
             instructions_executed: 0,
             gas_consumed: 0,
             gas_limit: DEFAULT_GAS_LIMIT,
+            #[cfg(feature = "jit")]
+            jit_compiler: None,
+            arena: crate::arena::VmArena::new(0, crate::arena::DEFAULT_VM_ARENA_MAX_BYTES),
         }
     }
 
@@ -75,7 +77,6 @@ impl ExecutionEngine {
                 .map_or_else(|| Cow::Borrowed(JumpTable::static_default()), Cow::Owned),
             limits,
             interop_service: Some(InteropService::new()),
-            interop_host: None,
             host_needs_post_execute: false,
             call_flags: CallFlags::ALL,
             invocation_stack: Vec::new(),
@@ -88,7 +89,40 @@ impl ExecutionEngine {
             instructions_executed: 0,
             gas_consumed: 0,
             gas_limit: DEFAULT_GAS_LIMIT,
+            #[cfg(feature = "jit")]
+            jit_compiler: None,
+            arena: crate::arena::VmArena::new(0, crate::arena::DEFAULT_VM_ARENA_MAX_BYTES),
         }
+    }
+
+    /// Returns a read-only reference to the engine's reusable bump arena.
+    #[inline]
+    #[must_use]
+    pub const fn arena(&self) -> &crate::arena::VmArena {
+        &self.arena
+    }
+
+    /// Returns a mutable reference to the engine's reusable bump arena.
+    #[inline]
+    pub fn arena_mut(&mut self) -> &mut crate::arena::VmArena {
+        &mut self.arena
+    }
+
+    /// Returns point-in-time telemetry for the engine's reusable bump arena.
+    #[inline]
+    #[must_use]
+    pub fn arena_stats(&self) -> crate::arena::VmArenaStats {
+        self.arena.stats()
+    }
+
+    /// Attaches an optional background W^X Cranelift JIT compiler for pure
+    /// straight-line basic blocks when executing without a per-opcode host hook.
+    #[cfg(feature = "jit")]
+    pub fn set_jit_compiler(
+        &mut self,
+        compiler: Option<std::sync::Arc<crate::jit::BackgroundJitCompiler>>,
+    ) {
+        self.jit_compiler = compiler;
     }
 
     /// Returns the current state of the VM.
@@ -376,7 +410,6 @@ impl ExecutionEngine {
         self.state = VMState::BREAK;
         self.is_jumping = false;
         self.limits = ExecutionEngineLimits::DEFAULT;
-        self.interop_host = None;
         self.host_needs_post_execute = false;
         self.call_flags = CallFlags::ALL;
         self.invocation_stack.clear();

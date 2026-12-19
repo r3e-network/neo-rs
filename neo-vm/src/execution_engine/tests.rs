@@ -1,3 +1,4 @@
+#![allow(unsafe_code)]
 //
 // tests.rs - Unit tests for ExecutionEngine
 //
@@ -314,7 +315,7 @@ mod execution_engine_tests {
         impl InteropHost for Host {
             fn invoke_syscall(&mut self, engine: &mut ExecutionEngine, hash: u32) -> VmResult<()> {
                 if hash == self.outer {
-                    engine.on_syscall(self.inner)
+                    engine.on_syscall_with_host(self.inner, Some(self))
                 } else if hash == self.inner {
                     self.inner_calls = self.inner_calls.saturating_add(1);
                     Ok(())
@@ -342,18 +343,13 @@ mod execution_engine_tests {
             inner,
             inner_calls: 0,
         };
-        let host_ptr = &mut host as *mut Host as *mut dyn InteropHost;
-        unsafe {
-            engine.set_interop_host(host_ptr);
-        }
         let mut script_bytes = vec![OpCode::SYSCALL.byte()];
         script_bytes.extend_from_slice(&outer.to_le_bytes());
         script_bytes.push(OpCode::RET.byte());
         engine
             .load_script(Script::new_relaxed(script_bytes), -1, 0)
             .expect("load script");
-        assert_eq!(engine.execute(), VMState::HALT);
-        engine.clear_interop_host();
+        assert_eq!(engine.execute_with_host(&mut host), VMState::HALT);
         assert_eq!(host.inner_calls, 1);
     }
 
@@ -507,8 +503,6 @@ mod execution_engine_tests {
             pre_calls: 0,
             post_calls: Arc::clone(&post_calls),
         };
-        let host_ptr: *mut dyn InteropHost = &mut host;
-
         let script_bytes = vec![
             OpCode::PUSH1.byte(),
             OpCode::PUSH2.byte(),
@@ -516,25 +510,21 @@ mod execution_engine_tests {
             OpCode::RET.byte(),
         ];
         let mut engine = ExecutionEngine::new(None);
-        // SAFETY: `host` lives for the entire scope of this test and is not aliased.
-        unsafe { engine.set_interop_host(host_ptr) };
         engine
             .load_script(Script::new(script_bytes, false).unwrap(), -1, 0)
             .unwrap();
-        assert_eq!(engine.execute(), VMState::HALT);
+        assert_eq!(engine.execute_with_host(&mut host), VMState::HALT);
         assert_eq!(host.pre_calls, 4);
         assert_eq!(post_calls.load(Ordering::Relaxed), 0);
 
-        // Re-enabling dynamic post hook and calling `refresh_host_flags` restores post callbacks.
+        // Re-enabling dynamic post hook queries `needs_post_execute` at execution entry.
         needs_post.store(true, Ordering::Relaxed);
         let second_script = vec![OpCode::PUSH4.byte(), OpCode::RET.byte()];
         let mut engine2 = ExecutionEngine::new(None);
-        unsafe { engine2.set_interop_host(host_ptr) };
-        engine2.refresh_host_flags();
         engine2
             .load_script(Script::new(second_script, false).unwrap(), -1, 0)
             .unwrap();
-        assert_eq!(engine2.execute(), VMState::HALT);
+        assert_eq!(engine2.execute_with_host(&mut host), VMState::HALT);
         assert_eq!(post_calls.load(Ordering::Relaxed), 2);
     }
 

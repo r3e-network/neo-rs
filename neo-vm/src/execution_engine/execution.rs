@@ -2,12 +2,15 @@
 // execution.rs - Main execution loop and instruction execution
 //
 
-use super::{ExecutionEngine, RunStats, VMState, VmError, VmResult};
-use crate::Instruction;
+use super::{ExecutionEngine, InteropHost, RunStats, VMState, VmError, VmResult};
+use crate::{Instruction, OpCode};
 
 impl ExecutionEngine {
     #[inline]
-    fn execute_cached_step(&mut self) -> VmResult<()> {
+    fn execute_cached_step<'h>(
+        &mut self,
+        host: Option<&mut (dyn InteropHost + 'h)>,
+    ) -> VmResult<()> {
         let Some(context) = self.invocation_stack.last() else {
             self.set_state(VMState::HALT);
             return Ok(());
@@ -17,30 +20,211 @@ impl ExecutionEngine {
 
         if ip >= script.len() {
             self.is_jumping = false;
-            return self.execute_instruction(&Instruction::ret(), None, None);
+            return self.execute_instruction(&Instruction::ret(), None, None, host);
         }
 
-        self.execute_next()
+        self.execute_next_with_host(host)
     }
 
-    /// Starts execution of the VM.
+    /// Attempts to execute a single self-contained pure-primitive entry script
+    /// (straight-line or structured branches/loops) through
+    /// [`crate::register_ir::RegisterIrProgram`] and the attached background W^X
+    /// Cranelift JIT compiler when `feature = "jit"` is active.
+    ///
+    /// For host-attached executions (such as `ApplicationEngine`), runs only
+    /// when `host.prepare_fast_gas()` provides a static per-opcode femtoGAS plan
+    /// covering every reachable opcode in the script, enforcing exact gas and
+    /// instruction budgets and firing `commit_fast_gas` + `on_context_unloaded`
+    /// identically to the canonical interpreter.
+    fn try_execute_register_ir_entry<'h>(
+        &mut self,
+        mut host: Option<&mut (dyn InteropHost + 'h)>,
+    ) -> bool {
+        if self.invocation_stack.len() != 1
+            || self.instructions_executed != 0
+            || !self.result_stack.is_empty()
+            || self.reference_counter.count() != 0
+            || self.is_jumping
+        {
+            return false;
+        }
+        let (ir, script_len, script_hash_input) = {
+            let Some(context) = self.invocation_stack.first() else {
+                return false;
+            };
+            if context.rvcount() != -1
+                || context.instruction_pointer() != 0
+                || !context.evaluation_stack().is_empty()
+                || context.script().is_empty()
+            {
+                return false;
+            }
+            let Some(ir) = crate::register_ir::RegisterIrProgram::lower(context.script()) else {
+                return false;
+            };
+            let bytes = if cfg!(feature = "jit") {
+                Some(context.script().as_bytes().to_vec())
+            } else {
+                None
+            };
+            (ir, context.script().len(), bytes)
+        };
+        if ir.min_locals != 0
+            || ir.min_args != 0
+            || (!ir.has_branches && ir.neovm_instruction_count > self.limits.max_instructions)
+            || ir.reg_count > self.limits.max_stack_size as usize
+        {
+            return false;
+        }
+
+        let (opcode_femto, gas_budget) = match host.as_deref_mut() {
+            Some(h) => {
+                let Some(plan) = h.prepare_fast_gas(self) else {
+                    return false;
+                };
+                if !ir.all_opcodes_fast_priced(plan.opcode_femto) {
+                    return false;
+                }
+                (plan.opcode_femto, plan.budget_femto)
+            }
+            None => (&crate::register_ir::ZERO_GAS_TABLE, u64::MAX),
+        };
+
+        // Reset the reusable bump arena before recording transient bytecode /
+        // scalar scratch for this pure-primitive invocation.
+        self.arena.reset();
+        if let Some(ref bytes) = script_hash_input {
+            let _ = self.arena.alloc_bytes(bytes);
+        } else if let Some(context) = self.invocation_stack.first() {
+            let _ = self.arena.alloc_bytes(context.script().as_bytes());
+        }
+        let _ = script_len;
+
+        let step_budget = self.limits.max_instructions;
+        let (out_stack, insn_count, spent_gas) = {
+            #[cfg(feature = "jit")]
+            {
+                if let Some(jit) = self.jit_compiler.as_ref() {
+                    let bytes = script_hash_input.as_deref().unwrap_or(&[]);
+                    let hash = neo_cryptography::Crypto::sha256(bytes);
+                    let key = crate::jit::JitCacheKey {
+                        script_hash: hash,
+                        hardfork_mask: 0,
+                        limits_digest: u64::from(self.limits.max_stack_size),
+                    };
+                    let mut buf = Vec::with_capacity(ir.live_stack.len());
+                    let Some((count, gas)) = jit.execute_into_with_jit_or_ir_and_gas(
+                        key,
+                        &ir,
+                        &mut [],
+                        &mut [],
+                        step_budget,
+                        opcode_femto,
+                        gas_budget,
+                        &mut buf,
+                    ) else {
+                        return false;
+                    };
+                    (buf, count, gas)
+                } else {
+                    let Some((res, gas)) = ir.execute_with_budget_and_gas(
+                        &mut [],
+                        &mut [],
+                        step_budget,
+                        opcode_femto,
+                        gas_budget,
+                    ) else {
+                        return false;
+                    };
+                    (res.stack, res.neovm_instruction_count, gas)
+                }
+            }
+            #[cfg(not(feature = "jit"))]
+            {
+                let Some((res, gas)) = ir.execute_with_budget_and_gas(
+                    &mut [],
+                    &mut [],
+                    step_budget,
+                    opcode_femto,
+                    gas_budget,
+                ) else {
+                    return false;
+                };
+                (res.stack, res.neovm_instruction_count, gas)
+            }
+        };
+
+        // Commit stack items, exact instruction count, and exact femtoGAS atomically.
+        let Some(mut ctx) = self.invocation_stack.pop() else {
+            return false;
+        };
+        for val in out_stack {
+            let item = match val {
+                crate::register_ir::RegVal::Int(v) => crate::StackItem::from_int(v),
+                crate::register_ir::RegVal::Bool(b) => crate::StackItem::from_bool(b),
+            };
+            let _ = self.result_stack.push(item);
+        }
+        self.instructions_executed = insn_count;
+        if let Some(h) = host {
+            h.commit_fast_gas(spent_gas);
+            if let Err(err) = h.on_context_unloaded(self, &ctx) {
+                self.recycle_context_stack(&mut ctx);
+                self.on_fault(err);
+                return true;
+            }
+        }
+        self.recycle_context_stack(&mut ctx);
+        self.set_state(VMState::HALT);
+        true
+    }
+
+    /// Starts execution of the VM without an interop host.
     pub fn execute(&mut self) -> VMState {
         if self.state == VMState::BREAK {
             self.set_state(VMState::NONE);
         }
 
+        if self.try_execute_register_ir_entry(None) {
+            return self.state;
+        }
+
+        self.execute_loop(None)
+    }
+
+    /// Starts execution of the VM with an explicit scoped [`InteropHost`].
+    ///
+    /// Passing `host` as an explicit mutable reference removes all self-referential
+    /// raw pointers and aliasing `&mut` hazards.
+    pub fn execute_with_host<'h>(&mut self, host: &mut (dyn InteropHost + 'h)) -> VMState {
+        if self.state == VMState::BREAK {
+            self.set_state(VMState::NONE);
+        }
+
+        let prev_post = self.host_needs_post_execute;
+        self.host_needs_post_execute = host.needs_post_execute();
+        let state = if self.try_execute_register_ir_entry(Some(&mut *host)) {
+            self.state
+        } else {
+            self.execute_loop(Some(host))
+        };
+        self.host_needs_post_execute = prev_post;
+        state
+    }
+
+    fn execute_loop<'h>(&mut self, mut host: Option<&mut (dyn InteropHost + 'h)>) -> VMState {
         // Execute until HALT or FAULT
         while self.state != VMState::HALT && self.state != VMState::FAULT {
             if self.invocation_stack.is_empty() {
                 self.set_state(VMState::HALT);
                 break;
             }
-            self.run_fast_burst();
+            self.run_fast_burst(host.as_deref_mut());
             if self.invocation_stack.is_empty() {
                 self.set_state(VMState::HALT);
                 break;
             }
-            if let Err(err) = self.execute_cached_step() {
+            if let Err(err) = self.execute_cached_step(host.as_deref_mut()) {
                 self.on_fault(err);
             }
         }
@@ -60,18 +244,40 @@ impl ExecutionEngine {
     /// Executes instructions until `HALT`, `FAULT`,
     /// or `invocation_stack().len() <= target_depth`.
     pub fn execute_until_invocation_stack_depth(&mut self, target_depth: usize) -> VMState {
+        self.execute_until_depth_loop(target_depth, None)
+    }
+
+    /// Executes instructions with a scoped [`InteropHost`] until `HALT`, `FAULT`,
+    /// or `invocation_stack().len() <= target_depth`.
+    pub fn execute_until_invocation_stack_depth_with_host<'h>(
+        &mut self,
+        host: &mut (dyn InteropHost + 'h),
+        target_depth: usize,
+    ) -> VMState {
+        let prev_post = self.host_needs_post_execute;
+        self.host_needs_post_execute = host.needs_post_execute();
+        let state = self.execute_until_depth_loop(target_depth, Some(host));
+        self.host_needs_post_execute = prev_post;
+        state
+    }
+
+    fn execute_until_depth_loop<'h>(
+        &mut self,
+        target_depth: usize,
+        mut host: Option<&mut (dyn InteropHost + 'h)>,
+    ) -> VMState {
         while self.state != VMState::HALT
             && self.state != VMState::FAULT
             && self.invocation_stack.len() > target_depth
         {
-            self.run_fast_burst();
+            self.run_fast_burst(host.as_deref_mut());
             if self.invocation_stack.len() <= target_depth
                 || self.state == VMState::HALT
                 || self.state == VMState::FAULT
             {
                 break;
             }
-            if let Err(err) = self.execute_cached_step() {
+            if let Err(err) = self.execute_cached_step(host.as_deref_mut()) {
                 self.on_fault(err);
                 return VMState::FAULT;
             }
@@ -80,8 +286,16 @@ impl ExecutionEngine {
         self.state
     }
 
-    /// Executes the next instruction.
+    /// Executes the next instruction without an interop host.
     pub fn execute_next(&mut self) -> VmResult<()> {
+        self.execute_next_with_host(None)
+    }
+
+    /// Executes the next instruction with an explicit scoped [`InteropHost`].
+    pub fn execute_next_with_host<'h>(
+        &mut self,
+        host: Option<&mut (dyn InteropHost + 'h)>,
+    ) -> VmResult<()> {
         if self.state == VMState::HALT || self.state == VMState::FAULT {
             return Ok(());
         }
@@ -105,10 +319,10 @@ impl ExecutionEngine {
             // instruction, without moving the instruction pointer. The post
             // hook receives `null` as the current instruction so the host
             // charges nothing for it.
-            return self.execute_instruction(&Instruction::ret(), None, None);
+            return self.execute_instruction(&Instruction::ret(), None, None, host);
         }
 
-        self.execute_next_internal()
+        self.execute_next_internal(host)
     }
 
     /// Executes the next instruction - C# API compatibility
@@ -143,7 +357,10 @@ impl ExecutionEngine {
 
     /// Internal implementation of `execute_next`.
     #[inline(always)]
-    fn execute_next_internal(&mut self) -> VmResult<()> {
+    fn execute_next_internal<'h>(
+        &mut self,
+        host: Option<&mut (dyn InteropHost + 'h)>,
+    ) -> VmResult<()> {
         // Check instruction limit before executing
         let max_instructions = self.limits.max_instructions;
         if self.instructions_executed >= max_instructions {
@@ -167,7 +384,7 @@ impl ExecutionEngine {
                 .decode_instruction_stack(context.instruction_pointer())?
         };
 
-        self.execute_instruction(&instruction, Some(&instruction), Some(context_index))
+        self.execute_instruction(&instruction, Some(&instruction), Some(context_index), host)
     }
 
     /// Runs one instruction through the pre hook, its handler and the post
@@ -184,24 +401,97 @@ impl ExecutionEngine {
     /// a script, and `context_index` is the context whose instruction pointer is
     /// advanced when the instruction did not jump.
     #[inline(always)]
-    fn execute_instruction(
+    fn execute_instruction<'h>(
         &mut self,
         instruction: &Instruction,
         current_instruction: Option<&Instruction>,
         context_index: Option<usize>,
+        mut host: Option<&mut (dyn InteropHost + 'h)>,
     ) -> VmResult<()> {
         self.run_stats = RunStats::default();
         self.pre_execute_instruction(instruction)?;
 
-        if let Some(host) = self.interop_host {
-            host.pre_execute_instruction(self, instruction)?;
+        if let Some(h) = host.as_deref_mut() {
+            h.pre_execute_instruction(self, instruction)?;
         }
 
-        // Execute the instruction - direct array access for optimal dispatch
+        // Execute the instruction - direct array access for optimal dispatch.
+        // When a scoped host is active, host-observable opcodes receive `host`
+        // directly (preserving hardfork-specific handler variants).
         let opcode = instruction.opcode();
         let handler = self.jump_table.get_handler_by_u8(opcode.byte());
         let result = match handler {
-            Some(h) => h(self, instruction),
+            Some(h) => {
+                if let Some(active_host) = host.as_deref_mut() {
+                    match opcode {
+                        OpCode::SYSCALL => {
+                            self.on_syscall_with_host(instruction.token_u32(), Some(active_host))
+                        }
+                        OpCode::CALLT => {
+                            self.invoke_callt_with_host(instruction.token_u16(), Some(active_host))
+                        }
+                        OpCode::RET => {
+                            crate::jump_table::control::ret_with_host(self, Some(active_host))
+                        }
+                        OpCode::CALL => crate::jump_table::control::call_with_host(
+                            self,
+                            instruction,
+                            Some(active_host),
+                        ),
+                        OpCode::CALL_L => crate::jump_table::control::call_l_with_host(
+                            self,
+                            instruction,
+                            Some(active_host),
+                        ),
+                        OpCode::CALLA => {
+                            let pre_huyao = std::ptr::fn_addr_eq(
+                                h,
+                                crate::jump_table::control::calla_before_huyao
+                                    as crate::jump_table::InstructionHandler,
+                            );
+                            if pre_huyao {
+                                crate::jump_table::control::calla_before_huyao_with_host(
+                                    self,
+                                    Some(active_host),
+                                )
+                            } else {
+                                crate::jump_table::control::calla_with_host(self, Some(active_host))
+                            }
+                        }
+                        OpCode::THROW => {
+                            crate::jump_table::control::throw_with_host(self, Some(active_host))
+                        }
+                        OpCode::ENDFINALLY => self.execute_end_finally_with_host(Some(active_host)),
+                        OpCode::PICKITEM => crate::jump_table::compound::pick_item_with_host(
+                            self,
+                            Some(active_host),
+                        ),
+                        OpCode::SETITEM => {
+                            let before_606 = std::ptr::fn_addr_eq(
+                                h,
+                                crate::jump_table::compound::set_item_before_606
+                                    as crate::jump_table::InstructionHandler,
+                            );
+                            if before_606 {
+                                crate::jump_table::compound::set_item_before_606_with_host(
+                                    self,
+                                    instruction,
+                                    Some(active_host),
+                                )
+                            } else {
+                                crate::jump_table::compound::set_item_with_host(
+                                    self,
+                                    instruction,
+                                    Some(active_host),
+                                )
+                            }
+                        }
+                        _ => h(self, instruction),
+                    }
+                } else {
+                    h(self, instruction)
+                }
+            }
             None => Err(VmError::unsupported_operation(format!(
                 "Unsupported opcode: {opcode:?}"
             ))),
@@ -211,7 +501,7 @@ impl ExecutionEngine {
         // faulted; an error raised here replaces the handler's error, exactly
         // like an exception thrown from a `finally` block.
         let run_stats = self.run_stats;
-        self.post_execute_instruction(current_instruction, &run_stats)?;
+        self.post_execute_instruction(current_instruction, &run_stats, host)?;
 
         // neo-vm v3.11.2 runs the post hook in a `finally` block and no longer
         // catches `CatchableException` in `ExecuteNext`: every handler error
@@ -248,18 +538,19 @@ impl ExecutionEngine {
     /// when the reference count is above `MaxStackSize`; the host then gets a
     /// chance to charge the instruction price and notify its diagnostic.
     #[inline(always)]
-    fn post_execute_instruction(
+    fn post_execute_instruction<'h>(
         &mut self,
         instruction: Option<&Instruction>,
         run_stats: &RunStats,
+        host: Option<&mut (dyn InteropHost + 'h)>,
     ) -> VmResult<()> {
         self.reference_counter
             .post_execute_instruction(self.limits.max_stack_size)?;
 
         if self.host_needs_post_execute
-            && let Some(host) = self.interop_host
+            && let Some(h) = host
         {
-            host.post_execute_instruction(self, instruction, run_stats)?;
+            h.post_execute_instruction(self, instruction, run_stats)?;
         }
 
         Ok(())

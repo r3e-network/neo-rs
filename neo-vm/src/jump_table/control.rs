@@ -295,7 +295,11 @@ pub fn jmple_l(engine: &mut ExecutionEngine, instruction: &Instruction) -> VmRes
 }
 
 /// Calls the function at `ip + offset` (C# `Call`/`Call_L`).
-fn call_at(engine: &mut ExecutionEngine, offset: isize) -> VmResult<()> {
+fn call_at(
+    engine: &mut ExecutionEngine,
+    offset: isize,
+    host: Option<&mut dyn crate::interop_service::InteropHost>,
+) -> VmResult<()> {
     let context = engine
         .current_context()
         .ok_or_else(|| VmError::invalid_operation_msg("No current context"))?;
@@ -303,21 +307,44 @@ fn call_at(engine: &mut ExecutionEngine, offset: isize) -> VmResult<()> {
         .instruction_pointer()
         .checked_add_signed(offset)
         .ok_or_else(|| VmError::InvalidJump(offset as i32))?;
-    engine.execute_call(position)
+    engine.execute_call_with_host(position, host)
 }
 
 /// CALL - Call function
 pub fn call(engine: &mut ExecutionEngine, instruction: &Instruction) -> VmResult<()> {
-    call_at(engine, isize::from(instruction.token_i8()))
+    call_at(engine, isize::from(instruction.token_i8()), None)
+}
+
+pub(crate) fn call_with_host(
+    engine: &mut ExecutionEngine,
+    instruction: &Instruction,
+    host: Option<&mut dyn crate::interop_service::InteropHost>,
+) -> VmResult<()> {
+    call_at(engine, isize::from(instruction.token_i8()), host)
 }
 
 /// `CALL_L` - Call function (32-bit)
 pub fn call_l(engine: &mut ExecutionEngine, instruction: &Instruction) -> VmResult<()> {
-    call_at(engine, instruction.token_i32() as isize)
+    call_at(engine, instruction.token_i32() as isize, None)
+}
+
+pub(crate) fn call_l_with_host(
+    engine: &mut ExecutionEngine,
+    instruction: &Instruction,
+    host: Option<&mut dyn crate::interop_service::InteropHost>,
+) -> VmResult<()> {
+    call_at(engine, instruction.token_i32() as isize, host)
 }
 
 /// CALLA - Call function at address from stack
 pub fn calla(engine: &mut ExecutionEngine, _instruction: &Instruction) -> VmResult<()> {
+    calla_with_host(engine, None)
+}
+
+pub(crate) fn calla_with_host(
+    engine: &mut ExecutionEngine,
+    host: Option<&mut dyn crate::interop_service::InteropHost>,
+) -> VmResult<()> {
     let pointer = engine.pop()?.get_pointer()?;
     let current_context = engine
         .current_context()
@@ -335,7 +362,7 @@ pub fn calla(engine: &mut ExecutionEngine, _instruction: &Instruction) -> VmResu
             "Pointers can't be shared between scripts".to_string(),
         ));
     }
-    engine.execute_call(pointer.position())
+    engine.execute_call_with_host(pointer.position(), host)
 }
 
 /// Pre-`HF_Huyao` `CALLA` — requires exact `Arc::ptr_eq` script reference
@@ -344,6 +371,13 @@ pub fn calla(engine: &mut ExecutionEngine, _instruction: &Instruction) -> VmResu
 pub fn calla_before_huyao(
     engine: &mut ExecutionEngine,
     _instruction: &Instruction,
+) -> VmResult<()> {
+    calla_before_huyao_with_host(engine, None)
+}
+
+pub(crate) fn calla_before_huyao_with_host(
+    engine: &mut ExecutionEngine,
+    host: Option<&mut dyn crate::interop_service::InteropHost>,
 ) -> VmResult<()> {
     let pointer = engine.pop()?.get_pointer()?;
     let current_context = engine
@@ -356,7 +390,7 @@ pub fn calla_before_huyao(
             "Pointers can't be shared between scripts".to_string(),
         ));
     }
-    engine.execute_call(pointer.position())
+    engine.execute_call_with_host(pointer.position(), host)
 }
 
 /// CALLT - Call function with token
@@ -440,12 +474,19 @@ fn message_text(item: &StackItem) -> VmResult<(usize, String)> {
 
 /// THROW - Throw exception
 pub fn throw(engine: &mut ExecutionEngine, _instruction: &Instruction) -> VmResult<()> {
+    throw_with_host(engine, None)
+}
+
+pub(crate) fn throw_with_host(
+    engine: &mut ExecutionEngine,
+    host: Option<&mut dyn crate::interop_service::InteropHost>,
+) -> VmResult<()> {
     // v3.11.2 Throw: r1 = Count; item = Pop(); r2 = Count;
     // ExecuteThrow(engine, item, out refsDelta); CollectRefDelta(r1 - r2 + refsDelta)
     let r1 = engine.reference_count();
     let ex = engine.pop()?;
     let r2 = engine.reference_count();
-    let refs_delta = engine.execute_throw_counted(Some(ex))?;
+    let refs_delta = engine.execute_throw_counted_with_host(Some(ex), host)?;
     engine.collect_ref_delta(r1 - r2 + refs_delta);
     Ok(())
 }
@@ -483,6 +524,14 @@ pub fn endfinally(engine: &mut ExecutionEngine, _instruction: &Instruction) -> V
 
 /// RET - Return from function
 pub fn ret(engine: &mut ExecutionEngine, _instruction: &Instruction) -> VmResult<()> {
+    ret_with_host(engine, None)
+}
+
+/// RET - Return from function, notifying an optional scoped interop host.
+pub fn ret_with_host(
+    engine: &mut ExecutionEngine,
+    host: Option<&mut dyn crate::interop_service::InteropHost>,
+) -> VmResult<()> {
     if engine.invocation_stack().is_empty() {
         engine.set_state(VMState::HALT);
         return Ok(());
@@ -529,7 +578,7 @@ pub fn ret(engine: &mut ExecutionEngine, _instruction: &Instruction) -> VmResult
     if engine.invocation_stack().is_empty() {
         engine.set_state(VMState::HALT);
     }
-    engine.unload_context(&mut context)?;
+    engine.unload_context_with_host(&mut context, host)?;
     // The context is gone for good: recycle its evaluation-stack allocation
     // when nothing else aliases it. A context that shared the caller's stack
     // (CALL) reports no exclusive ownership and is left untouched.

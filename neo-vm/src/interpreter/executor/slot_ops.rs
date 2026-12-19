@@ -1,3 +1,4 @@
+#![allow(unsafe_code)]
 use super::super::helpers::{
     RETAINED_ARGS_BUF, decode_retained_prefix_into, encode_retained_value_to_slice,
     ensure_retained_capacity, pop_item,
@@ -69,6 +70,9 @@ pub(super) fn execute(
             // NeoVM keeps arguments and locals in separate slot arrays. Arguments
             // are consumed from the evaluation stack before local slots are created.
             let new_args = if cfg!(target_arch = "riscv32") && arg_count > 0 {
+                // SAFETY: guarded by `cfg!(target_arch = "riscv32")`, where VM
+                // execution is single-threaded and no other borrow of
+                // `RETAINED_ARGS_BUF` is live across this INITSLOT decode.
                 let buf = unsafe { RETAINED_ARGS_BUF.as_mut_slice() };
                 ensure_retained_capacity(buf, 0, 4)?;
                 buf[0..4].copy_from_slice(&(arg_count as u32).to_le_bytes());
