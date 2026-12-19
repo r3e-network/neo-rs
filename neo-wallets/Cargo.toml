@@ -34,7 +34,7 @@ default = ["remote"]
 # usable without linking a TLS stack (used by neo-light-client / neo-web).
 remote = ["dep:reqwest"]
 # Snapshot-backed transaction construction & network-fee pricing (`helper::{network_fee,transfer}`).
-tx-builder = ["dep:neo-storage"]
+tx-builder = ["dep:neo-storage", "dep:neo-execution"]
 # Official Neo C# v3.11.3 SQLiteWallet (.db3) compatibility (non-wasm targets).
 sqlite = ["dep:rusqlite", "dep:cbc"]
 # Hardware Security Module signing (Ledger / PKCS#11), merged from neo-hsm.
@@ -70,10 +70,10 @@ windows-tpm = ["dep:windows-sys", "dep:p256"]
 # Internal crates (registered in workspace.dependencies)
 neo-primitives = { workspace = true, features = ["time", "random"] }
 neo-protocol = { workspace = true }
-neo-cryptography = { workspace = true }
+neo-cryptography = { workspace = true, default-features = false }
 neo-vm = { workspace = true }
 neo-storage = { workspace = true, optional = true }
-neo-execution = { workspace = true, default-features = false }
+neo-execution = { workspace = true, default-features = false, optional = true }
 
 # Serialization / error handling
 serde = { workspace = true }

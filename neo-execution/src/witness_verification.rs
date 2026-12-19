@@ -11,12 +11,8 @@
 //! preserving the historical `witness.verify_*()` call syntax.
 
 use crate::error::{CoreError, CoreResult};
-use crate::helper::Helper;
-use neo_cryptography::Secp256r1Crypto;
 use neo_primitives::UInt160;
 use neo_protocol::payloads::Witness;
-use neo_vm::script::parse_single_signature_invocation;
-use std::convert::TryInto;
 
 /// Verifies the witness signature (production-ready implementation).
 pub fn verify_witness_signature(
@@ -24,18 +20,14 @@ pub fn verify_witness_signature(
     hash_data: &[u8],
     account: &UInt160,
 ) -> CoreResult<bool> {
-    // 1. Extract public key and signature slices without heap allocation.
-    let public_key = extract_public_key_slice(witness)?;
-    let signature = extract_signature_slice(witness)?;
-
-    // 2. Reject wrong-account witnesses before expensive ECDSA curve math;
-    //    `is_signature_contract` already verified the exact redeem-script layout.
-    if UInt160::from_script(witness.verification_script()) != *account {
-        return Ok(false);
-    }
-
-    // 3. Verify signature against hash_data using the public key.
-    verify_ecdsa_signature(hash_data, signature, public_key)
+    neo_protocol::contract_scripts::verify_witness_signature(witness, hash_data, account)
+        .map_err(|msg| {
+            if msg.starts_with("ECDSA") {
+                CoreError::Cryptographic { message: msg }
+            } else {
+                CoreError::Invalid { message: msg }
+            }
+        })
 }
 
 /// Verifies a multi-signature witness against the provided message.
@@ -46,110 +38,18 @@ pub fn verify_witness_multi_signature(
     public_keys: &[Vec<u8>],
     signatures: &[Vec<u8>],
 ) -> CoreResult<bool> {
-    if required_signatures == 0
-        || public_keys.is_empty()
-        || required_signatures > public_keys.len()
-        || signatures.len() != required_signatures
-    {
-        return Ok(false);
-    }
-
-    let Ok(expected_account) = Helper::try_multi_sig_script_hash(required_signatures, public_keys)
-    else {
-        return Ok(false);
-    };
-
-    if expected_account != *account {
-        return Ok(false);
-    }
-
-    // CheckMultisig consumes public keys in verification-script order. Contract
-    // construction sorts ECPoints by X then Y (C# ECPoint.CompareTo), which is
-    // not necessarily the same as lexicographic compressed-key ordering. Keep
-    // the caller's script order so each signature stays aligned with its slot.
-    // Intentionally use `Secp256r1Crypto::verify` (`ring` assembly P-256) rather
-    // than `verify_prehash` (`p256` pure Rust): measured ~3x faster even at 1 KiB.
-    let total_keys = public_keys.len();
-    let mut sig_index = 0usize;
-    let mut key_index = 0usize;
-
-    while sig_index < required_signatures && key_index < total_keys {
-        let signature = &signatures[sig_index];
-        if signature.len() != 64 {
-            return Ok(false);
-        }
-
-        let signature_bytes: [u8; 64] = signature
-            .as_slice()
-            .try_into()
-            .map_err(|_| CoreError::invalid_data("Invalid signature length"))?;
-
-        let verified = Secp256r1Crypto::verify(message, &signature_bytes, &public_keys[key_index])
-            .map_err(|e| CoreError::Cryptographic {
-                message: format!("ECDSA verification failed: {e}"),
-            })?;
-
-        if verified {
-            sig_index += 1;
-        }
-
-        key_index += 1;
-
-        if required_signatures - sig_index > total_keys - key_index {
-            return Ok(false);
-        }
-    }
-
-    Ok(sig_index == required_signatures)
-}
-
-/// Extracts the compressed public key slice from a single-signature verification script.
-fn extract_public_key_slice(witness: &Witness) -> Result<&[u8], CoreError> {
-    if !Helper::is_signature_contract(witness.verification_script()) {
-        return Err(CoreError::Invalid {
-            message: "Unsupported verification script format".to_string(),
-        });
-    }
-
-    let public_key = &witness.verification_script()[2..35];
-
-    if public_key[0] != 0x02 && public_key[0] != 0x03 {
-        return Err(CoreError::Invalid {
-            message: "Invalid compressed public key format".to_string(),
-        });
-    }
-
-    Ok(public_key)
-}
-
-/// Extracts the 64-byte signature slice from a single-signature invocation script.
-///
-/// The `PUSHDATA1`/length layout is owned by `neo-vm`'s
-/// [`parse_single_signature_invocation`]; this only maps the absent case onto
-/// this crate's error type so the layout cannot drift from the canonical one.
-fn extract_signature_slice(witness: &Witness) -> Result<&[u8], CoreError> {
-    parse_single_signature_invocation(witness.invocation_script()).ok_or_else(|| {
-        CoreError::Invalid {
-            message: "Invalid invocation script format".to_string(),
-        }
-    })
-}
-
-/// Verifies ECDSA signature (matches C# ECDsa.VerifyData exactly).
-fn verify_ecdsa_signature(
-    hash_data: &[u8],
-    signature: &[u8],
-    public_key: &[u8],
-) -> CoreResult<bool> {
-    // Real C# Neo N3 implementation: ECDsa.VerifyData
-
-    let signature_bytes: [u8; 64] = signature
-        .try_into()
-        .map_err(|_| CoreError::invalid_data("Invalid signature length"))?;
-
-    Secp256r1Crypto::verify(hash_data, &signature_bytes, public_key).map_err(|e| {
-        CoreError::Cryptographic {
-            message: format!("ECDSA verification failed: {e}"),
+    neo_protocol::contract_scripts::verify_witness_multi_signature(
+        message,
+        account,
+        required_signatures,
+        public_keys,
+        signatures,
+    )
+    .map_err(|msg| {
+        if msg.starts_with("ECDSA") {
+            CoreError::Cryptographic { message: msg }
+        } else {
+            CoreError::Invalid { message: msg }
         }
     })
 }
@@ -196,7 +96,8 @@ impl WitnessExt for Witness {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use neo_cryptography::{Crypto, ECPoint};
+    use crate::helper::Helper;
+    use neo_cryptography::{Crypto, ECPoint, Secp256r1Crypto};
 
     #[test]
     fn test_witness_verify_multi_signature() {

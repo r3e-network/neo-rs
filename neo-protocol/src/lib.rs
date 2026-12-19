@@ -4,6 +4,7 @@
 pub mod builders;
 pub mod chain_events;
 mod config;
+pub mod contract_scripts;
 pub mod hardfork;
 pub mod header_wire;
 pub mod oracle_request;

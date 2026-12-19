@@ -1,6 +1,6 @@
 use super::*;
 use crate::key_pair::KeyPair;
-use neo_execution::helper::Helper as ContractHelper;
+use neo_protocol::contract_scripts as ContractHelper;
 use neo_primitives::WitnessScope;
 use neo_protocol::payloads::Signer;
 

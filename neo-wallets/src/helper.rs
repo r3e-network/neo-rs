@@ -25,7 +25,7 @@ pub use transfer_script::{build_transfer_script, emit_transfer};
 
 use crate::key_pair::KeyPair;
 use base58::map_address_error;
-use neo_execution::helper::Helper as ContractHelper;
+use neo_protocol::contract_scripts as ContractHelper;
 use neo_primitives::{UInt160, Verifiable};
 use neo_protocol::get_sign_data_vec;
 

@@ -650,7 +650,8 @@ impl ApplicationEngine {
         }
         // The keys go into the script sorted (C# `Contract.CreateMultiSigRedeemScript`).
         let script =
-            crate::contract::Contract::try_create_multi_sig_redeem_script(m, &public_keys)?;
+            crate::contract::Contract::try_create_multi_sig_redeem_script(m, &public_keys)
+                .map_err(Error::invalid_operation)?;
         let hash = UInt160::from_bytes(&Crypto::hash160(&script))
             .map_err(|e| Error::invalid_operation(format!("Invalid script hash: {e}")))?;
         Ok(hash)

@@ -424,10 +424,11 @@ fn oracle_response_tx_rules_are_owned_by_neo_oracle() {
 
 /// The quick-format single-signature invocation layout (`PUSHDATA1 0x40
 /// <signature>`) is parsed once, by
-/// `neo_vm::script::parse_single_signature_invocation`. Ledger witness
-/// validation, consensus commit-signature recovery and the smart-contract
-/// witness verifier must delegate to it instead of repeating the opcode and
-/// length checks.
+/// `neo_protocol::contract_scripts::parse_single_signature_invocation`. Ledger
+/// witness validation, consensus commit-signature recovery, and the
+/// smart-contract witness verifier must delegate to it (directly or via
+/// `neo_protocol::contract_scripts::verify_witness_signature`) instead of
+/// repeating the opcode and length checks.
 ///
 /// The audit only inspects production code: a `#[cfg(test)]` fixture that
 /// builds a witness byte-by-byte is constructing test input, not a second
@@ -436,29 +437,44 @@ fn oracle_response_tx_rules_are_owned_by_neo_oracle() {
 fn single_signature_invocation_layout_is_parsed_once() {
     let workspace = workspace_root();
 
-    let canonical = read_source(workspace.join("neo-vm/src/script.rs"));
+    let canonical = read_source(workspace.join("neo-protocol/src/contract_scripts.rs"));
     assert!(
         canonical.contains(
             "pub fn parse_single_signature_invocation(invocation: &[u8]) -> Option<&[u8]> {"
         ),
-        "neo-vm should own the single-signature invocation layout"
+        "neo-protocol should own the single-signature invocation layout"
+    );
+    assert!(
+        !read_source(workspace.join("neo-vm/src/script.rs"))
+            .contains("pub fn parse_single_signature_invocation("),
+        "neo-vm must not keep a duplicate parse_single_signature_invocation definition"
     );
 
     for relative in [
         "neo-execution/src/ledger/validation/transaction_witness.rs",
         "neo-consensus/src/service/helpers/signatures.rs",
-        "neo-execution/src/witness_verification.rs",
     ] {
         let source = production_source(&read_source(workspace.join(relative)));
         assert!(
             source.contains("parse_single_signature_invocation("),
-            "{relative} should delegate the invocation layout to neo-vm"
+            "{relative} should delegate the invocation layout to neo-protocol"
         );
         assert!(
             !source.contains("PUSHDATA1.byte()"),
             "{relative} must not re-implement the PUSHDATA1 invocation layout in production code"
         );
     }
+
+    let witness_verification =
+        production_source(&read_source(workspace.join("neo-execution/src/witness_verification.rs")));
+    assert!(
+        witness_verification.contains("neo_protocol::contract_scripts::verify_witness_signature("),
+        "neo-execution/src/witness_verification.rs should delegate to neo-protocol"
+    );
+    assert!(
+        !witness_verification.contains("PUSHDATA1.byte()"),
+        "neo-execution/src/witness_verification.rs must not re-implement the PUSHDATA1 invocation layout in production code"
+    );
 }
 
 /// The production-only view keeps everything outside `#[cfg(test)]` items, so a

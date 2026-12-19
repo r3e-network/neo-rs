@@ -70,8 +70,8 @@ pub enum ChainError {
     #[error(transparent)]
     Primitive(#[from] neo_primitives::PrimitiveError),
     /// A cryptographic primitive rejected the witness.
-    #[error(transparent)]
-    Crypto(#[from] neo_execution::error::CoreError),
+    #[error("{0}")]
+    Crypto(String),
 }
 
 /// A state proof was rejected.
@@ -88,8 +88,8 @@ pub enum StateError {
     #[error(transparent)]
     Trie(#[from] neo_cryptography::mpt_trie::MptError),
     /// The proven value is not a fungible token account.
-    #[error(transparent)]
-    Account(#[from] neo_execution::error::CoreError),
+    #[error("{0}")]
+    Account(String),
 }
 
 /// A transaction could not be built or signed.

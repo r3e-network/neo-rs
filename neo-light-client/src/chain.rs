@@ -11,13 +11,13 @@
 //! [`HeaderChain::set_state_validators`].
 
 use neo_cryptography::ECPoint;
-use neo_execution::contract::Contract;
-use neo_execution::create_genesis_block;
-use neo_execution::helper::Helper;
-use neo_execution::witness_verification::{WitnessExt, verify_witness_multi_signature};
 use neo_primitives::codec::{MemoryReader, Serializable};
 use neo_primitives::consensus::required_signatures;
 use neo_primitives::{UInt160, UInt256, Verifiable};
+use neo_protocol::contract_scripts::{
+    Contract, create_genesis_block, parse_multi_sig_contract_full, parse_multi_sig_invocation,
+    verify_witness_multi_signature, verify_witness_signature,
+};
 use neo_protocol::get_sign_data_vec;
 use neo_protocol::payloads::{Header, Witness};
 use neo_protocol::protocol_settings::ProtocolSettings;
@@ -201,7 +201,8 @@ impl HeaderChain {
             return Err(ChainError::MissingStateValidators);
         }
         let script =
-            Contract::try_create_multi_sig_redeem_script(required_signatures(n), public_keys)?;
+            Contract::try_create_multi_sig_redeem_script(required_signatures(n), public_keys)
+                .map_err(ChainError::Crypto)?;
         self.state_validator_account = Some(UInt160::from_script(&script));
         Ok(())
     }
@@ -297,11 +298,11 @@ fn verify_witness(
         return Err(ChainError::UnexpectedWitnessAccount);
     }
     if let Some((parameters, public_keys)) =
-        Helper::parse_multi_sig_contract_full(witness.verification_script())
+        parse_multi_sig_contract_full(witness.verification_script())
     {
         let required = parameters.m as usize;
         let Some(signatures) =
-            Helper::parse_multi_sig_invocation(witness.invocation_script(), required)
+            parse_multi_sig_invocation(witness.invocation_script(), required)
         else {
             return Err(ChainError::InvalidSignature);
         };
@@ -311,13 +312,15 @@ fn verify_witness(
             required,
             &public_keys,
             &signatures,
-        )? {
+        )
+        .map_err(ChainError::Crypto)?
+        {
             Ok(())
         } else {
             Err(ChainError::InvalidSignature)
         };
     }
-    match witness.verify_signature(sign_data, account) {
+    match verify_witness_signature(witness, sign_data, account) {
         Ok(true) => Ok(()),
         Ok(false) => Err(ChainError::InvalidSignature),
         Err(_) => Err(ChainError::UnsupportedWitness),

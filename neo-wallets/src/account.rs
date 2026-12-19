@@ -42,7 +42,7 @@ use crate::nep2::ScryptParameters;
 use crate::signing::witness_from_signature;
 use crate::wallet::{WalletError, WalletResult};
 use async_trait::async_trait;
-use neo_execution::helper::Helper as ContractHelper;
+use neo_protocol::contract_scripts as ContractHelper;
 use neo_primitives::UInt160;
 use neo_protocol::ProtocolSettings;
 use parking_lot::RwLock;
@@ -50,7 +50,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 // Re-export types from their canonical locations
-pub use neo_execution::contract::Contract;
+pub use neo_protocol::contract_scripts::Contract;
 pub use neo_protocol::witness::Witness;
 
 /// `PUSHDATA1` opcode byte (matches `neo_vm::OpCode::PUSHDATA1`).

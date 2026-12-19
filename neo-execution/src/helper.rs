@@ -208,6 +208,7 @@ impl Helper {
         }
 
         crate::contract::Contract::try_create_multi_sig_redeem_script(m, &points)
+            .map_err(CoreError::invalid_operation)
     }
 
     /// Streams the canonical multi-sig redeem script directly into `SHA-256 -> RIPEMD-160`
@@ -216,111 +217,8 @@ impl Helper {
     /// Matches `UInt160::from_script(&Helper::try_multi_sig_redeem_script(m, public_keys)?)`
     /// identically, including C# `ECPoint.CompareTo` ordering and all bounds checks.
     pub fn try_multi_sig_script_hash(m: usize, public_keys: &[Vec<u8>]) -> CoreResult<UInt160> {
-        let n = public_keys.len();
-        if n == 0 {
-            return Err(CoreError::invalid_operation(
-                "No public keys provided for multi-sig contract",
-            ));
-        }
-        if n > 1024 {
-            return Err(CoreError::invalid_operation(format!(
-                "Too many public keys: {n} (max 1024)"
-            )));
-        }
-        if !(1..=n).contains(&m) {
-            return Err(CoreError::invalid_operation(format!(
-                "Invalid multi-sig parameters: m={m}, n={n}"
-            )));
-        }
-
-        let mut hasher = neo_cryptography::Sha256Hasher::new();
-        let feed_push_int = |h: &mut neo_cryptography::Sha256Hasher, value: i64| {
-            if value == -1 {
-                h.update([OpCode::PUSHM1.byte()]);
-                return;
-            }
-            if (0..=16).contains(&value) {
-                h.update([OpCode::PUSH0.byte() + (value as u8)]);
-                return;
-            }
-            let (b, len) = neo_vm::encode_integer_fixed(value);
-            match len {
-                0 | 1 => h.update([OpCode::PUSHINT8.byte(), b[0]]),
-                2 => h.update([OpCode::PUSHINT16.byte(), b[0], b[1]]),
-                3 | 4 => h.update([OpCode::PUSHINT32.byte(), b[0], b[1], b[2], b[3]]),
-                _ => h.update([
-                    OpCode::PUSHINT64.byte(),
-                    b[0],
-                    b[1],
-                    b[2],
-                    b[3],
-                    b[4],
-                    b[5],
-                    b[6],
-                    b[7],
-                ]),
-            }
-        };
-
-        feed_push_int(&mut hasher, m as i64);
-
-        const MAX_STACK_KEYS: usize = 21;
-        if n <= MAX_STACK_KEYS {
-            let mut sorted: [Option<(ECPoint, &[u8])>; MAX_STACK_KEYS] = [const { None }; MAX_STACK_KEYS];
-            for (slot, key) in sorted.iter_mut().zip(public_keys.iter()) {
-                if key.len() != 33 {
-                    return Err(CoreError::invalid_operation(
-                        "Invalid public key: expected 33-byte compressed secp256r1 key".to_string(),
-                    ));
-                }
-                let point = ECPoint::decode_compressed_with_curve(
-                    neo_cryptography::ECCurve::Secp256r1,
-                    key,
-                )
-                .map_err(|e| CoreError::invalid_operation(format!("Invalid public key: {e}")))?;
-                *slot = Some((point, key.as_slice()));
-            }
-            let slice = &mut sorted[..n];
-            slice.sort_by(|a, b| a.as_ref().unwrap().0.cmp(&b.as_ref().unwrap().0));
-            for entry in slice {
-                let (_, key_bytes) = entry.as_ref().unwrap();
-                hasher.update([OpCode::PUSHDATA1.byte(), 33]);
-                hasher.update(key_bytes);
-            }
-        } else {
-            let mut sorted = Vec::with_capacity(n);
-            for key in public_keys {
-                if key.len() != 33 {
-                    return Err(CoreError::invalid_operation(
-                        "Invalid public key: expected 33-byte compressed secp256r1 key".to_string(),
-                    ));
-                }
-                let point = ECPoint::decode_compressed_with_curve(
-                    neo_cryptography::ECCurve::Secp256r1,
-                    key,
-                )
-                .map_err(|e| CoreError::invalid_operation(format!("Invalid public key: {e}")))?;
-                sorted.push((point, key.as_slice()));
-            }
-            sorted.sort_by(|a, b| a.0.cmp(&b.0));
-            for (_, key_bytes) in sorted {
-                hasher.update([OpCode::PUSHDATA1.byte(), 33]);
-                hasher.update(key_bytes);
-            }
-        }
-
-        feed_push_int(&mut hasher, n as i64);
-        let syscall_hash = Self::check_multisig_hash();
-        hasher.update([
-            OpCode::SYSCALL.byte(),
-            syscall_hash[0],
-            syscall_hash[1],
-            syscall_hash[2],
-            syscall_hash[3],
-        ]);
-        let sha = hasher.finalize();
-        let hash160 = neo_cryptography::Crypto::ripemd160(&sha);
-        Ok(UInt160::from_bytes(&hash160).unwrap_or_default())
+        neo_protocol::contract_scripts::try_multi_sig_script_hash(m, public_keys)
+            .map_err(CoreError::invalid_operation)
     }
 
     /// Creates a multi-sig redeem script (panics on invalid input).
@@ -376,74 +274,17 @@ impl Helper {
     pub fn parse_multi_sig_contract_full(
         script: &[u8],
     ) -> Option<(MultiSigContractParameters, Vec<Vec<u8>>)> {
-        use neo_vm::OpCode;
-
-        let max_keys = Self::MAX_PUBLIC_KEYS_PER_MULTISIG;
-
-        if script.len() < 42 {
-            return None;
-        }
-
-        let (m, mut offset) = Self::read_multisig_push(script, 0)?;
-        if !(1..=max_keys).contains(&m) {
-            return None;
-        }
-        // C# captures the raw opcode before validating the push; for a valid
-        // script it is always one of the accepted push opcodes.
-        let m_opcode = script[0];
-
-        let mut public_keys = Vec::new();
-        let mut n = 0usize;
-        while offset < script.len() && script[offset] == OpCode::PUSHDATA1.byte() {
-            if n >= max_keys {
-                return None;
-            }
-            // C# requires one byte beyond this push so the next opcode read stays in bounds.
-            if script.len() <= offset + 35 {
-                return None;
-            }
-            if script[offset + 1] != 33 {
-                return None;
-            }
-            let key = &script[offset + 2..offset + 35];
-            // C# decodes each point on Secp256r1; arbitrary data rejects the script.
-            Secp256r1Crypto::decompress_uncompressed(key).ok()?;
-            public_keys.push(key.to_vec());
-            offset += 35;
-            n += 1;
-        }
-
-        if n < m || n > max_keys {
-            return None;
-        }
-
-        // The opcode that encodes `n`, captured right after the key loop.
-        let n_opcode = script[offset];
-        let (pushed_n, offset_after_n) = Self::read_multisig_push(script, offset)?;
-        if pushed_n != n {
-            return None;
-        }
-        offset = offset_after_n;
-
-        if script.len() != offset + 5 {
-            return None;
-        }
-        if script[offset] != OpCode::SYSCALL.byte() {
-            return None;
-        }
-        if script[offset + 1..offset + 5] != Self::check_multisig_hash() {
-            return None;
-        }
-
-        Some((
-            MultiSigContractParameters {
-                m: m as i32,
-                n: n as i32,
-                m_opcode,
-                n_opcode,
-            },
-            public_keys,
-        ))
+        neo_protocol::contract_scripts::parse_multi_sig_contract_full(script).map(|(p, keys)| {
+            (
+                MultiSigContractParameters {
+                    m: p.m,
+                    n: p.n,
+                    m_opcode: p.m_opcode,
+                    n_opcode: p.n_opcode,
+                },
+                keys,
+            )
+        })
     }
 
     /// Zero-allocation multi-signature contract parser returning validated
@@ -587,36 +428,7 @@ impl Helper {
         invocation: &[u8],
         required_signatures: usize,
     ) -> Option<Vec<Vec<u8>>> {
-        use neo_vm::OpCode;
-
-        if required_signatures == 0 || invocation.len() != required_signatures.saturating_mul(66) {
-            return None;
-        }
-
-        let mut signatures = Vec::with_capacity(required_signatures);
-        let mut offset = 0usize;
-        while offset < invocation.len() {
-            if invocation[offset] != OpCode::PUSHDATA1.byte() {
-                return None;
-            }
-            offset += 1;
-            if offset >= invocation.len() {
-                return None;
-            }
-            let len = invocation[offset] as usize;
-            offset += 1;
-            if len != 64 || offset + len > invocation.len() {
-                return None;
-            }
-            signatures.push(invocation[offset..offset + len].to_vec());
-            offset += len;
-        }
-
-        if signatures.len() == required_signatures {
-            Some(signatures)
-        } else {
-            None
-        }
+        neo_protocol::contract_scripts::parse_multi_sig_invocation(invocation, required_signatures)
     }
 }
 

@@ -4,7 +4,7 @@ use crate::external_key::{AccountIndex, ExternalKeyAccount, SigningBackend};
 use crate::tee::runtime::TeeRuntime;
 use crate::tee::{SealedKey, TeeError, TeeWallet as EnclaveWallet};
 use crate::{KeyPair, Version, Wallet, WalletAccount, WalletError, WalletResult};
-use neo_execution::contract::Contract;
+use neo_protocol::contract_scripts::Contract;
 use neo_primitives::UInt160;
 use neo_protocol::ProtocolSettings;
 use neo_protocol::payloads::transaction::Transaction;
@@ -380,7 +380,7 @@ fn map_tee_error(err: TeeError) -> WalletError {
 mod tests {
     use super::*;
     use neo_cryptography::{Crypto, Secp256r1Crypto};
-    use neo_execution::helper::Helper as ContractHelper;
+    use neo_protocol::contract_scripts as ContractHelper;
     use neo_primitives::WitnessScope;
     use neo_protocol::get_sign_data_vec;
     use neo_protocol::payloads::Signer;

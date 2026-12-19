@@ -19,42 +19,18 @@
 //! - `crate::wallets::helper::Helper` (tests) → `neo_primitives::base58_check`
 //!   address decoding (no wallet dependency in tests)
 
-use crate::native::helpers::NativeHelpers;
-use neo_primitives::constants::GENESIS_TIMESTAMP_MS;
-use neo_primitives::{UInt160, UInt256};
 use neo_protocol::ProtocolSettings;
-use neo_protocol::payloads::{Block, Header, Witness};
+use neo_protocol::payloads::Block;
+#[cfg(test)]
+use neo_primitives::constants::GENESIS_TIMESTAMP_MS;
+#[cfg(test)]
+use neo_primitives::{UInt160, UInt256};
+#[cfg(test)]
 use neo_vm::OpCode;
-
-/// The fixed consensus nonce of the Neo N3 genesis block (C# `GenesisBlock.Nonce`).
-const GENESIS_NONCE: u64 = 2_083_236_893;
 
 /// Creates the genesis block for the given protocol settings.
 pub fn create_genesis_block(settings: &ProtocolSettings) -> Block {
-    let validators = settings.standby_validators();
-    let next_consensus = if validators.is_empty() {
-        UInt160::zero()
-    } else {
-        NativeHelpers::get_bft_address(&validators)
-    };
-
-    let mut header = Header::new();
-    header.set_version(0);
-    header.set_prev_hash(UInt256::zero());
-    header.set_merkle_root(UInt256::zero());
-    header.set_timestamp(GENESIS_TIMESTAMP_MS);
-    header.set_nonce(GENESIS_NONCE);
-    header.set_index(0);
-    header.set_primary_index(0);
-    header.set_next_consensus(next_consensus);
-    // Genesis carries a single trivially-true witness: an empty invocation
-    // script against a `PUSH1` verification script.
-    header.witness = Witness::new_with_scripts(Vec::new(), vec![OpCode::PUSH1.byte()]);
-
-    Block {
-        header,
-        transactions: Vec::new(),
-    }
+    neo_protocol::contract_scripts::create_genesis_block(settings)
 }
 
 #[cfg(test)]

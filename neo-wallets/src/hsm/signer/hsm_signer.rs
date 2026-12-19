@@ -4,7 +4,7 @@ use crate::hsm::device::HsmDeviceInfo;
 use crate::hsm::error::{HsmError, HsmResult};
 use async_trait::async_trait;
 use neo_cryptography::{Base58, Crypto};
-use neo_execution::helper::Helper as ContractHelper;
+use neo_protocol::contract_scripts as ContractHelper;
 #[cfg(any(feature = "hsm-ledger", feature = "hsm-pkcs11"))]
 pub(crate) use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};

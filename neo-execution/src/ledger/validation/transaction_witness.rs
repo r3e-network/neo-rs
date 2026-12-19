@@ -228,9 +228,9 @@ pub fn parse_single_signature_contract(script: &[u8]) -> Option<&[u8]> {
 
 /// Extracts the 64-byte signature from a single-signature invocation script.
 ///
-/// The layout is owned by `neo-vm`; this stays as the public ledger path.
+/// The layout is owned by `neo-protocol`; this stays as the public ledger path.
 pub fn parse_single_signature_invocation(invocation: &[u8]) -> Option<&[u8]> {
-    neo_vm::script::parse_single_signature_invocation(invocation)
+    neo_protocol::contract_scripts::parse_single_signature_invocation(invocation)
 }
 
 #[cfg(test)]

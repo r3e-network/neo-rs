@@ -26,7 +26,7 @@
 
 use crate::account::Witness;
 use crate::multisig::{ContractSignatureContext, SignatureAddOutcome};
-use neo_execution::contract::Contract;
+use neo_protocol::contract_scripts::Contract;
 use neo_primitives::UInt160;
 use neo_protocol::get_sign_data_vec;
 use neo_protocol::payloads::{Transaction, TransactionAttribute};

@@ -7,7 +7,7 @@ use crate::external_key::{AccountIndex, ExternalKeyAccount, SigningBackend};
 use crate::hsm::runtime::{HsmRuntime, run_hardware_operation};
 use crate::hsm::{HsmError, HsmSigner};
 use crate::{KeyPair, Version, Wallet, WalletAccount, WalletError, WalletResult};
-use neo_execution::contract::Contract;
+use neo_protocol::contract_scripts::Contract;
 use neo_primitives::UInt160;
 use neo_protocol::ProtocolSettings;
 use neo_protocol::payloads::transaction::Transaction;

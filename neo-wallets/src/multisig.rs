@@ -30,8 +30,7 @@ use crate::account::Witness;
 use crate::key_pair::KeyPair;
 use crate::signing::witness_from_signature;
 use crate::wallet::{WalletError, WalletResult};
-use neo_execution::contract::Contract;
-use neo_execution::helper::Helper as ContractHelper;
+use neo_protocol::contract_scripts::{self as ContractHelper, Contract};
 
 /// `PUSHDATA1` opcode byte (matches `neo_vm::OpCode::PUSHDATA1`).
 const OP_PUSHDATA1: u8 = 0x0C;
