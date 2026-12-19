@@ -164,17 +164,21 @@ impl MemoryPool {
 
     /// Invalidates all verified transactions by moving them back into the
     /// unverified set and resetting the verification context, matching C#
-    /// `MemoryPool.InvalidateAllTransactions`, and clears quarantine state.
+    /// `MemoryPool.InvalidateAllTransactions`, and clears quarantine state when
+    /// `feature = "quarantine"` is enabled.
     pub fn invalidate_all_transactions(&mut self) {
         self.invalidate_verified_transactions();
+        #[cfg(feature = "quarantine")]
         self.clear_quarantine_state();
     }
 
+    #[cfg(feature = "quarantine")]
     fn remove_quarantine_state(&mut self, hash: &UInt256) {
         self.quarantine.remove(hash);
         self.quarantine_history.remove(hash);
     }
 
+    #[cfg(feature = "quarantine")]
     pub(super) fn clear_quarantine_state(&mut self) {
         self.quarantine.clear();
         self.quarantine_history.clear();
@@ -425,6 +429,7 @@ impl MemoryPool {
         self.verification_context
             .remove_transaction(&item.transaction);
         self.unregister_conflicts(&hash, &item.transaction);
+        #[cfg(feature = "quarantine")]
         self.remove_quarantine_state(&hash);
         Some(item)
     }
@@ -438,6 +443,7 @@ impl MemoryPool {
         let item = self.unverified.remove(&hash)?;
         self.sub_sender_count(&item.transaction);
         self.unregister_unverified_conflicts(&hash, &item.transaction);
+        #[cfg(feature = "quarantine")]
         self.remove_quarantine_state(&hash);
         Some(item)
     }

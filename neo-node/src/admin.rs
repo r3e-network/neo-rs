@@ -17,6 +17,7 @@ use neo_system::NeoSystem;
 use tracing::{error, info};
 use zeroize::Zeroizing;
 
+#[cfg(feature = "ai-diagnostics")]
 use crate::ai_agent::AiAgentRuntime;
 use crate::backup::BackupController;
 use crate::cli::NodeCli;
@@ -139,6 +140,7 @@ pub(crate) fn start_admin_console_if_enabled(
     backend_name: Option<String>,
     wallet_provider: Option<Arc<NodeWalletProvider>>,
     signer_runtime: Option<Arc<NodeSignerRuntime>>,
+    #[cfg(feature = "ai-diagnostics")]
     ai_agent_runtime: Arc<AiAgentRuntime>,
     facts: AdminNodeFacts,
 ) {
@@ -230,10 +232,13 @@ pub(crate) fn start_admin_console_if_enabled(
             facts,
         )),
         monitoring: Some(reports::monitoring_source(&config_path)),
+        #[cfg(feature = "ai-diagnostics")]
         ai_agent: Some(reports::ai_agent_source(
             &config_path,
             ai_agent_runtime.clone(),
         )),
+        #[cfg(not(feature = "ai-diagnostics"))]
+        ai_agent: None,
         backup: Some({
             let backup = Arc::clone(&backup);
             Arc::new(move || backup.status())
@@ -246,6 +251,7 @@ pub(crate) fn start_admin_console_if_enabled(
             cli,
             protocol_settings,
             validator,
+            #[cfg(feature = "ai-diagnostics")]
             &ai_agent_runtime,
             backup,
             store_stat,

@@ -24,7 +24,9 @@ use super::services::{
 };
 use super::signal::parse_live_stop_height;
 use super::tasks::BackgroundTasks;
+#[cfg(feature = "ai-diagnostics")]
 use crate::ai_agent::AiAgentRuntime;
+#[cfg(feature = "ai-diagnostics")]
 use crate::ai_agent_host::runtime_host;
 use crate::cli::NodeCli;
 use crate::config::NodeConfig;
@@ -319,7 +321,9 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
     // down cooperatively; it has to exist before the first service starts.
     let background_tasks = BackgroundTasks::new();
 
+    #[cfg(feature = "ai-diagnostics")]
     let diagnostics_config = node_config.diagnostics.clone().unwrap_or_default();
+    #[cfg(feature = "ai-diagnostics")]
     let ai_agent_runtime = Arc::new(
         AiAgentRuntime::new_with_host(
             &diagnostics_config,
@@ -327,9 +331,16 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
         )
         .context("failed to initialize AI diagnostics runtime")?,
     );
+    #[cfg(feature = "ai-diagnostics")]
     ai_agent_runtime
         .configure_mempool(&diagnostics_config)
         .context("failed to configure diagnostics quarantine")?;
+    #[cfg(not(feature = "ai-diagnostics"))]
+    if node_config.diagnostics.as_ref().is_some_and(|d| d.enabled) {
+        anyhow::bail!(
+            "AI diagnostics requested, but this neo-node binary was built without `--features ai-diagnostics`"
+        );
+    }
 
     #[cfg(feature = "tee")]
     let tee_runtime = maybe_enable_tee_runtime(&cli, &node_config, &protocol_settings, &system)
@@ -551,6 +562,7 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
             backend_name.clone(),
             signing.wallet_provider.clone(),
             signing.signer_runtime.clone(),
+            #[cfg(feature = "ai-diagnostics")]
             ai_agent_runtime.clone(),
             crate::admin::AdminNodeFacts {
                 tee_runtime_active,
@@ -563,7 +575,10 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
                 consensus_enabled: dbft_settings.is_some(),
                 rpc_live: rpc_server.is_some(),
                 signer_live: signing.signer_runtime.is_some(),
+                #[cfg(feature = "ai-diagnostics")]
                 ai_agent_enabled: diagnostics_config.enabled,
+                #[cfg(not(feature = "ai-diagnostics"))]
+                ai_agent_enabled: false,
             },
         );
     }

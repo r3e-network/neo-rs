@@ -2,6 +2,7 @@ use crate::mempool::pool_item::{PoolItem, PriorityKey};
 use neo_primitives::UInt256;
 use neo_protocol::payloads::Transaction;
 use std::collections::{BTreeSet, HashMap};
+#[cfg(feature = "quarantine")]
 use std::ops::Bound::{Excluded, Included, Unbounded};
 use std::sync::Arc;
 
@@ -64,6 +65,7 @@ impl PoolIndex {
             .filter_map(|key| self.transactions.get(&key.hash))
     }
 
+    #[cfg(feature = "quarantine")]
     pub(super) fn by_priority_descending_before<'a>(
         &'a self,
         cursor: &'a PriorityKey,
@@ -74,6 +76,7 @@ impl PoolIndex {
             .filter_map(|key| self.transactions.get(&key.hash))
     }
 
+    #[cfg(feature = "quarantine")]
     pub(super) fn by_priority_descending_from<'a>(
         &'a self,
         cursor: &'a PriorityKey,

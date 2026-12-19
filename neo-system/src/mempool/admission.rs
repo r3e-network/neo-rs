@@ -274,6 +274,7 @@ fn admit_transaction_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "quarantine")]
     use crate::mempool::memory_pool::QuarantineConfig;
     use neo_execution::AccountState;
     use neo_execution::fungible_token::PREFIX_ACCOUNT;
@@ -600,6 +601,7 @@ mod tests {
         assert_eq!(seen.lock().expect("observer lock").len(), 1);
     }
 
+    #[cfg(feature = "quarantine")]
     #[test]
     fn sender_quarantine_labels_only_that_senders_verified_transactions() {
         let now = 1_000;

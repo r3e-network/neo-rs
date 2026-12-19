@@ -726,19 +726,25 @@ fn invalidate_all_clears_pool() {
 
     add_succeed(&mut pool, tx1.clone(), &snapshot, &settings);
     add_succeed(&mut pool, tx2.clone(), &snapshot, &settings);
-    enable_quarantine(&mut pool, 4, 2_048);
-    pool.quarantine_transaction(quarantine_metadata(tx1.hash(), 1_000), 1_000)
-        .expect("quarantine");
+    #[cfg(feature = "quarantine")]
+    {
+        enable_quarantine(&mut pool, 4, 2_048);
+        pool.quarantine_transaction(quarantine_metadata(tx1.hash(), 1_000), 1_000)
+            .expect("quarantine");
+    }
 
     pool.invalidate_all_transactions();
     assert_eq!(pool.verified_count(), 0);
     assert_eq!(pool.unverified_count(), 2);
     assert!(pool.contains_key(&tx1.hash()));
     assert!(pool.contains_key(&tx2.hash()));
-    assert!(pool.quarantine.is_empty());
-    assert!(pool.quarantine_history.is_empty());
-    assert!(pool.quarantine_expiry_reviews.is_empty());
-    assert!(pool.proposal_scan_cursor.is_none());
+    #[cfg(feature = "quarantine")]
+    {
+        assert!(pool.quarantine.is_empty());
+        assert!(pool.quarantine_history.is_empty());
+        assert!(pool.quarantine_expiry_reviews.is_empty());
+        assert!(pool.proposal_scan_cursor.is_none());
+    }
 }
 
 #[test]

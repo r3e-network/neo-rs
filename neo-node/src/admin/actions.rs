@@ -23,6 +23,7 @@ use super::profile::{
     required_str, toml_str_array, wallet_paths_match,
 };
 use super::reports::ACCOUNT_LISTING_CAP;
+#[cfg(feature = "ai-diagnostics")]
 use crate::ai_agent::AiAgentRuntime;
 use crate::backup::BackupController;
 use crate::cli::NodeCli;
@@ -55,6 +56,7 @@ pub(super) fn admin_actions(
     cli: &NodeCli,
     protocol_settings: &ProtocolSettings,
     validator: ConfigValidator,
+    #[cfg(feature = "ai-diagnostics")]
     ai_agent_runtime: &Arc<AiAgentRuntime>,
     backup: Arc<BackupController>,
     store_stat: Arc<StoreStatController>,
@@ -105,6 +107,7 @@ pub(super) fn admin_actions(
                 configure_telemetry_action(params, &profile, &telemetry_validator)
             }
         })),
+        #[cfg(feature = "ai-diagnostics")]
         diagnose_ai_agent: Some(Arc::new({
             let runtime = ai_agent_runtime.clone();
             // Captured while `run` is inside the runtime: the action body
@@ -118,6 +121,8 @@ pub(super) fn admin_actions(
                     .map_err(|err| format!("failed to serialize the diagnosis report: {err}"))
             }
         })),
+        #[cfg(not(feature = "ai-diagnostics"))]
+        diagnose_ai_agent: None,
         start_backup: Some(Arc::new(move |params: JsonValue| {
             backup.start(&required_str(&params, "target")?)
         })),

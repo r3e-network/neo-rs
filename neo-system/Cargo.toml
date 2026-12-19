@@ -33,7 +33,9 @@ neofs-grpc = ["oracle", "dep:tonic", "dep:prost"]
 upnp = ["neo-p2p/upnp"]
 # Sandboxed pure-Rust WebAssembly ExEx plugin host (no FS/net/clock capabilities).
 exex-wasm = ["dep:wasmi"]
-full = ["state-verifier", "oracle", "neofs-grpc", "upnp", "exex-wasm"]
+# Opt-in node-local mempool sender quarantine (consumed by `neo-node/ai-diagnostics`).
+quarantine = []
+full = ["state-verifier", "oracle", "neofs-grpc", "upnp", "exex-wasm", "quarantine"]
 
 [dependencies]
 # Internal crates (registered in workspace.dependencies)

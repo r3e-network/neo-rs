@@ -600,6 +600,7 @@ fn arc_transaction_returns_correct_data() {
     assert!(Arc::ptr_eq(&arc_tx, &arc_tx2) || arc_tx.hash() == arc_tx2.hash());
 }
 
+#[cfg(feature = "quarantine")]
 #[test]
 fn automatic_quarantine_is_disabled_by_default() {
     let settings = ProtocolSettings::default();
@@ -616,6 +617,7 @@ fn automatic_quarantine_is_disabled_by_default() {
     assert_eq!(pool.quarantine_count(1_000), 0);
 }
 
+#[cfg(feature = "quarantine")]
 #[test]
 fn disabled_quarantine_keeps_canonical_proposal_order_and_limit() {
     let settings = ProtocolSettings::default();
@@ -651,6 +653,7 @@ fn disabled_quarantine_keeps_canonical_proposal_order_and_limit() {
     assert_eq!(selected[0].hash(), high.hash());
 }
 
+#[cfg(feature = "quarantine")]
 #[test]
 fn quarantine_metadata_does_not_replace_transaction_state() {
     let settings = ProtocolSettings::default();
@@ -671,6 +674,7 @@ fn quarantine_metadata_does_not_replace_transaction_state() {
     assert_eq!(pool.quarantine_count(1_100), 1);
 }
 
+#[cfg(feature = "quarantine")]
 #[test]
 fn capacity_eviction_releases_quarantine_state() {
     let settings = ProtocolSettings {
@@ -704,6 +708,7 @@ fn capacity_eviction_releases_quarantine_state() {
     assert!(!pool.quarantine_history.contains_key(&evicted_hash));
 }
 
+#[cfg(feature = "quarantine")]
 #[test]
 fn local_proposal_filter_backfills_but_external_views_ignore_labels() {
     let settings = ProtocolSettings::default();
@@ -751,6 +756,7 @@ fn local_proposal_filter_backfills_but_external_views_ignore_labels() {
     );
 }
 
+#[cfg(feature = "quarantine")]
 #[test]
 fn quarantine_ttl_expires_automatically_for_local_selection() {
     let settings = ProtocolSettings::default();
@@ -779,6 +785,7 @@ fn quarantine_ttl_expires_automatically_for_local_selection() {
     assert_eq!(pool.quarantine_count(31_000), 0);
 }
 
+#[cfg(feature = "quarantine")]
 #[test]
 fn active_quarantine_label_cannot_renew() {
     let settings = ProtocolSettings::default();

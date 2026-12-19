@@ -28,6 +28,7 @@ use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
+#[cfg(feature = "quarantine")]
 #[test]
 fn quarantine_episode_cap_is_two() {
     let settings = ProtocolSettings::default();
@@ -53,6 +54,7 @@ fn quarantine_episode_cap_is_two() {
     );
 }
 
+#[cfg(feature = "quarantine")]
 #[test]
 fn quarantine_cumulative_lifetime_is_capped_at_sixty_seconds() {
     let settings = ProtocolSettings::default();
@@ -77,6 +79,7 @@ fn quarantine_cumulative_lifetime_is_capped_at_sixty_seconds() {
     );
 }
 
+#[cfg(feature = "quarantine")]
 #[test]
 fn context_and_rule_changes_do_not_reset_quarantine_history() {
     let settings = ProtocolSettings::default();
@@ -103,6 +106,7 @@ fn context_and_rule_changes_do_not_reset_quarantine_history() {
     assert_eq!(metadata.cumulative_active_ms, 60_000);
 }
 
+#[cfg(feature = "quarantine")]
 #[test]
 fn expiry_restores_eligibility_and_schedules_bounded_review() {
     let settings = ProtocolSettings::default();
@@ -134,6 +138,7 @@ fn expiry_restores_eligibility_and_schedules_bounded_review() {
     assert!(pool.take_quarantine_expiry_reviews(31_000, 8).is_empty());
 }
 
+#[cfg(feature = "quarantine")]
 #[test]
 fn expiry_review_queue_evicts_oldest_at_its_bound() {
     let settings = ProtocolSettings::default();
@@ -161,6 +166,7 @@ fn expiry_review_queue_evicts_oldest_at_its_bound() {
     assert_eq!(reviews[0].transaction_hash, hashes[2]);
 }
 
+#[cfg(feature = "quarantine")]
 #[test]
 fn small_pool_cannot_be_fully_quarantined() {
     let settings = ProtocolSettings::default();
@@ -178,6 +184,7 @@ fn small_pool_cannot_be_fully_quarantined() {
     assert_eq!(pool.local_proposal_transactions(1, 1_000)[0].hash(), hash);
 }
 
+#[cfg(feature = "quarantine")]
 #[test]
 fn quarantine_impact_is_limited_to_one_percent_of_pool() {
     let settings = ProtocolSettings {
@@ -207,6 +214,7 @@ fn quarantine_impact_is_limited_to_one_percent_of_pool() {
     );
 }
 
+#[cfg(feature = "quarantine")]
 #[test]
 fn quarantine_ttl_is_clamped_to_thirty_seconds() {
     let settings = ProtocolSettings::default();
@@ -228,6 +236,7 @@ fn quarantine_ttl_is_clamped_to_thirty_seconds() {
     assert_eq!(stored.cumulative_active_ms, 30_000);
 }
 
+#[cfg(feature = "quarantine")]
 #[test]
 fn local_proposal_scan_is_strictly_budgeted_and_advances_by_inspected_count() {
     let settings = ProtocolSettings {
@@ -277,6 +286,7 @@ fn local_proposal_scan_is_strictly_budgeted_and_advances_by_inspected_count() {
     );
 }
 
+#[cfg(feature = "quarantine")]
 #[test]
 fn large_pool_rotation_eventually_selects_every_interval() {
     let settings = ProtocolSettings {

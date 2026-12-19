@@ -131,6 +131,7 @@ pub(super) fn add_succeed(
     assert_add_result(pool, tx, snapshot, settings, VerifyResult::Succeed);
 }
 
+#[cfg(feature = "quarantine")]
 pub(super) fn quarantine_metadata(hash: UInt256, now: u64) -> QuarantineMetadata {
     QuarantineMetadata {
         transaction_hash: hash,
@@ -144,6 +145,7 @@ pub(super) fn quarantine_metadata(hash: UInt256, now: u64) -> QuarantineMetadata
     }
 }
 
+#[cfg(feature = "quarantine")]
 pub(super) fn enable_quarantine(pool: &mut MemoryPool, max_entries: usize, scan_budget: usize) {
     pool.configure_quarantine(
         QuarantineConfig {
@@ -167,6 +169,7 @@ pub(super) fn quarantine_tx(
     build_signed_transaction(settings, private_key, network_fee, 0, Vec::new())
 }
 
+#[cfg(feature = "quarantine")]
 pub(super) fn add_quarantine_support(
     pool: &mut MemoryPool,
     snapshot: &PersistenceDataCache,

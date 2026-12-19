@@ -16,7 +16,9 @@
 // using System.Threading;
 
 use crate::mempool::new_transaction_event_args::NewTransactionEventArgs;
-use crate::mempool::pool_item::{PoolItem, PriorityKey};
+use crate::mempool::pool_item::PoolItem;
+#[cfg(feature = "quarantine")]
+use crate::mempool::pool_item::PriorityKey;
 use crate::mempool::transaction_removed_event_args::TransactionRemovedEventArgs;
 use neo_execution::ledger::validation::{
     SnapshotValidationCache, TransactionVerificationContext,
@@ -31,17 +33,22 @@ use neo_protocol::payloads::{Signer, Transaction, conflicts::Conflicts};
 use neo_protocol::protocol_settings::ProtocolSettings;
 use neo_storage::persistence::PersistenceDataCache;
 use rayon::prelude::*;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
+#[cfg(feature = "quarantine")]
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 mod index;
+#[cfg(feature = "quarantine")]
 mod quarantine;
 mod views;
 
 mod maintenance;
 use index::PoolIndex;
+#[cfg(feature = "quarantine")]
 use quarantine::QuarantineHistory;
+#[cfg(feature = "quarantine")]
 pub use quarantine::{
     QuarantineConfig, QuarantineError, QuarantineExpiryReview, QuarantineMetadata,
 };
@@ -124,12 +131,17 @@ pub struct MemoryPool {
     sender_counts: HashMap<UInt160, usize>,
 
     pub(crate) verification_context: TransactionVerificationContext,
+    #[cfg(feature = "quarantine")]
     pub(crate) quarantine: HashMap<UInt256, QuarantineMetadata>,
+    #[cfg(feature = "quarantine")]
     quarantine_history: HashMap<UInt256, QuarantineHistory>,
+    #[cfg(feature = "quarantine")]
     pub(crate) quarantine_expiry_reviews: VecDeque<QuarantineExpiryReview>,
+    #[cfg(feature = "quarantine")]
     pub(crate) quarantine_config: QuarantineConfig,
+    #[cfg(feature = "quarantine")]
     pub(crate) proposal_scan_cursor: Option<PriorityKey>,
-    #[cfg(test)]
+    #[cfg(all(test, feature = "quarantine"))]
     pub(crate) proposal_last_scan_count: usize,
 
     /// Maximum number of transactions the pool accepts at once.
@@ -140,12 +152,13 @@ pub struct MemoryPool {
 
 impl std::fmt::Debug for MemoryPool {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("MemoryPool")
-            .field("verified", &self.verified.len())
+        let mut s = f.debug_struct("MemoryPool");
+        s.field("verified", &self.verified.len())
             .field("unverified", &self.unverified.len())
-            .field("capacity", &self.capacity)
-            .field("quarantined", &self.quarantine.len())
-            .finish_non_exhaustive()
+            .field("capacity", &self.capacity);
+        #[cfg(feature = "quarantine")]
+        s.field("quarantined", &self.quarantine.len());
+        s.finish_non_exhaustive()
     }
 }
 
@@ -177,12 +190,17 @@ impl MemoryPool {
             unverified_conflicts: HashMap::with_capacity((capacity / 8).min(64)),
             sender_counts: HashMap::with_capacity((capacity / 2).min(128)),
             verification_context: TransactionVerificationContext::new(),
+            #[cfg(feature = "quarantine")]
             quarantine: HashMap::new(),
+            #[cfg(feature = "quarantine")]
             quarantine_history: HashMap::new(),
+            #[cfg(feature = "quarantine")]
             quarantine_expiry_reviews: VecDeque::new(),
+            #[cfg(feature = "quarantine")]
             quarantine_config: QuarantineConfig::default(),
+            #[cfg(feature = "quarantine")]
             proposal_scan_cursor: None,
-            #[cfg(test)]
+            #[cfg(all(test, feature = "quarantine"))]
             proposal_last_scan_count: 0,
             capacity,
             max_transactions_per_sender: None,

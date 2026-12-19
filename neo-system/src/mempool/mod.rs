@@ -28,10 +28,11 @@ pub use admission::{
     admit_preverified_transaction, admit_preverified_transaction_unobserved, admit_transaction,
     admit_transaction_unobserved,
 };
+pub use memory_pool::DEFAULT_MAX_TRANSACTIONS_PER_SENDER;
 pub use memory_pool::MemoryPool;
+#[cfg(feature = "quarantine")]
 pub use memory_pool::{
-    DEFAULT_MAX_TRANSACTIONS_PER_SENDER, QuarantineConfig, QuarantineError, QuarantineExpiryReview,
-    QuarantineMetadata,
+    QuarantineConfig, QuarantineError, QuarantineExpiryReview, QuarantineMetadata,
 };
 pub use new_transaction_event_args::NewTransactionEventArgs;
 pub use pool_item::PoolItem;

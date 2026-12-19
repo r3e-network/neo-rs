@@ -9,7 +9,9 @@
 // intentionally unreachable there. Integration tests exercise that graph.
 #![cfg_attr(test, allow(dead_code, unused_imports, unused_variables, unused_mut))]
 
+#[cfg(feature = "ai-diagnostics")]
 mod ai_agent;
+#[cfg(feature = "ai-diagnostics")]
 mod ai_agent_host;
 // Web-based admin console (dashboard, config editing, key/signer posture).
 #[cfg(feature = "admin")]
