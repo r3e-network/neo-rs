@@ -237,11 +237,11 @@ impl Blockchain {
         };
 
         let started = std::time::Instant::now();
-        let exec_block = (**block).clone();
+        let exec_block = Arc::clone(block);
         let outcome = if exec_block.transactions.is_empty() {
-            system.persist_block(exec_block)
+            system.persist_block_arc(exec_block)
         } else {
-            match tokio::task::spawn_blocking(move || system.persist_block(exec_block)).await {
+            match tokio::task::spawn_blocking(move || system.persist_block_arc(exec_block)).await {
                 Ok(result) => result,
                 Err(join_err) => Err(format!("block persistence task failed: {join_err}")),
             }

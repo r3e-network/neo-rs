@@ -76,7 +76,10 @@ pub use evidence::{
     EvidenceSink, FaultCategory, FaultObservation, MAX_PENDING_FAULT_OBSERVATIONS_PER_BLOCK,
 };
 pub use participant::{CommitContext, CommitParticipant, StageContext};
-pub use persist::{persist_block, persist_block_profiled, persist_block_with_loop_strategy};
+pub use persist::{
+    persist_block, persist_block_profiled, persist_block_with_loop_strategy,
+    persist_block_with_loop_strategy_arc,
+};
 pub use profile::{PersistenceProfiler, PersistenceStage};
 pub use receipt::{ExecutionReceipt, PersistReceipt};
 pub use transaction_loop::{
@@ -100,6 +103,9 @@ pub struct PersistOptions {
     /// When `true`, the runtime caches are updated with the block (online sync); when
     /// `false`, only the tip height advances (offline import).
     pub update_runtime_cache: bool,
+    /// Explicit override for whether full `ApplicationExecuted` / `ExecutionReceipt`
+    /// payloads are materialized. `None` keeps legacy `!fast_sync` behavior.
+    pub capture_receipts: Option<bool>,
 }
 
 impl PersistOptions {
@@ -108,6 +114,7 @@ impl PersistOptions {
         Self {
             fast_sync: false,
             update_runtime_cache: true,
+            capture_receipts: None,
         }
     }
 
@@ -116,6 +123,7 @@ impl PersistOptions {
         Self {
             fast_sync: false,
             update_runtime_cache: false,
+            capture_receipts: None,
         }
     }
 
@@ -124,6 +132,7 @@ impl PersistOptions {
         Self {
             fast_sync: true,
             update_runtime_cache: true,
+            capture_receipts: None,
         }
     }
 }

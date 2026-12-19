@@ -392,11 +392,11 @@ impl Blockchain {
 
         let persisted_arcs: Vec<Arc<Block>> =
             accepted.iter().map(|r| Arc::clone(&r.block)).collect();
-        let exec_blocks: Vec<Block> = persisted_arcs.iter().map(|b| (**b).clone()).collect();
+        let exec_blocks = persisted_arcs.clone();
         let started = std::time::Instant::now();
         let system_for_batch = Arc::clone(&system);
         let batch_result = match tokio::task::spawn_blocking(move || {
-            system_for_batch.persist_block_batch(exec_blocks)
+            system_for_batch.persist_block_batch_arcs(exec_blocks)
         })
         .await
         {

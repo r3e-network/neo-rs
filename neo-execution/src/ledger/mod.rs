@@ -50,6 +50,7 @@ pub use persistence::{
     SnapshotStore, SpeculativeExecution, StageContext, StoreTransactionPort,
     TransactionLoopContext, TransactionLoopOutcome, TransactionLoopStrategy, execute_serially,
     persist_block, persist_block_profiled, persist_block_with_loop_strategy,
+    persist_block_with_loop_strategy_arc,
 };
 
 // Re-export validation types

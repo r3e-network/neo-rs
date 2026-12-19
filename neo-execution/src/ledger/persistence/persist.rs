@@ -55,6 +55,7 @@ pub fn persist_block_profiled(
 /// what [`persist_block`] and [`persist_block_profiled`] always use. A supplied
 /// strategy only replaces *where* the transactions execute; the surrounding fourteen
 /// steps, including the store commit and the participant ordering, are untouched.
+#[allow(clippy::too_many_arguments)]
 pub fn persist_block_with_loop_strategy(
     block: Block,
     store: &dyn SnapshotStore,
@@ -66,17 +67,52 @@ pub fn persist_block_with_loop_strategy(
     profiler: Option<&dyn PersistenceProfiler>,
     strategy: Option<&dyn TransactionLoopStrategy>,
 ) -> LedgerResult<PersistReceipt> {
+    persist_block_with_loop_strategy_arc(
+        Arc::new(block),
+        store,
+        engines,
+        runtime_cache,
+        evidence,
+        participants,
+        options,
+        profiler,
+        strategy,
+    )
+}
+
+/// Zero-clone `Arc<Block>` entry point for [`persist_block_with_loop_strategy`].
+#[allow(clippy::too_many_arguments)]
+pub fn persist_block_with_loop_strategy_arc(
+    persisting_block: Arc<Block>,
+    store: &dyn SnapshotStore,
+    engines: &dyn EngineFactory,
+    runtime_cache: &dyn RuntimeCacheSink,
+    evidence: &dyn EvidenceSink,
+    participants: &[Arc<dyn CommitParticipant>],
+    options: &PersistOptions,
+    profiler: Option<&dyn PersistenceProfiler>,
+    strategy: Option<&dyn TransactionLoopStrategy>,
+) -> LedgerResult<PersistReceipt> {
     // Step 1 — resolve options and detailed-execution gating.
     let fast_sync = options.fast_sync;
-    let detailed = !fast_sync
-        || participants
-            .iter()
-            .any(|p| p.run_during_fast_sync() && p.needs_execution_receipts());
+    let detailed = match options.capture_receipts {
+        Some(explicit) => {
+            explicit
+                || participants.iter().any(|p| {
+                    (!fast_sync || p.run_during_fast_sync()) && p.needs_execution_receipts()
+                })
+        }
+        None => {
+            !fast_sync
+                || participants
+                    .iter()
+                    .any(|p| p.run_during_fast_sync() && p.needs_execution_receipts())
+        }
+    };
 
     // Step 2 — canonical block identity + bounded fault-evidence buffer.
-    let block_hash = block.hash();
-    let block_height = block.index();
-    let persisting_block = Arc::new(block);
+    let block_hash = persisting_block.hash();
+    let block_height = persisting_block.index();
     let fault_capacity = evidence.available_capacity();
     let mut fault_buffer = FaultObservationBuffer::for_available_capacity(fault_capacity);
 
@@ -307,8 +343,8 @@ pub fn persist_block_with_loop_strategy(
         }
         evidence.record_dropped(dropped);
 
-        // Step 15c — plugin BlockReceived broadcast (detailed only, never fails).
-        if detailed {
+        // Step 15c — plugin BlockReceived broadcast (online mode or detailed opt-in, never fails).
+        if !fast_sync || detailed {
             runtime_cache.broadcast_block_received(block_hash.to_string(), block_height);
         }
         (staged_fault_observations, dropped)

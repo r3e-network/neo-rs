@@ -35,10 +35,20 @@ impl Drop for PhysicalBatchGuard {
     }
 }
 
+#[inline]
+fn unwrap_or_clone_block(block: Arc<Block>) -> Block {
+    Arc::try_unwrap(block).unwrap_or_else(|arc| (*arc).clone())
+}
+
 impl NeoSystem {
     /// Persists a block through the configured execution and commit pipeline.
     pub fn persist_block(&self, block: Block) -> Result<(), String> {
-        self.persist_block_internal(block, true, self.execution_mode(), false)
+        self.persist_block_arc(Arc::new(block))
+    }
+
+    /// Zero-clone `Arc<Block>` entry point for [`Self::persist_block`].
+    pub fn persist_block_arc(&self, block: Arc<Block>) -> Result<(), String> {
+        self.persist_block_internal_arc(block, true, self.execution_mode(), false)
             .map(|_| ())
     }
 
@@ -149,12 +159,17 @@ impl NeoSystem {
     /// On any failure mid-batch, this instance is poisoned (because logical
     /// runtime state or callbacks from earlier heights may have fired even
     /// though the physical batch commit did not execute).
-    pub fn persist_block_batch(&self, mut blocks: Vec<Block>) -> Result<usize, String> {
+    pub fn persist_block_batch(&self, blocks: Vec<Block>) -> Result<usize, String> {
+        self.persist_block_batch_arcs(blocks.into_iter().map(Arc::new).collect())
+    }
+
+    /// Zero-clone `Arc<Block>` entry point for [`Self::persist_block_batch`].
+    pub fn persist_block_batch_arcs(&self, blocks: Vec<Arc<Block>>) -> Result<usize, String> {
         if blocks.is_empty() {
             return Ok(0);
         }
         if blocks.len() == 1 {
-            self.persist_block(blocks.into_iter().next().expect("non-empty batch"))?;
+            self.persist_block_arc(blocks.into_iter().next().expect("non-empty batch"))?;
             return Ok(1);
         }
         if blocks.len() > Self::MAX_SYNC_WRITE_BACK_BLOCKS {
@@ -169,7 +184,7 @@ impl NeoSystem {
         let cached_simple_tx = self.simple_tx_fast_cache.lock().take();
         let mut previous: Option<(u32, neo_primitives::UInt256)> = None;
         let mut all_empty_fast_candidate = true;
-        for block in &mut blocks {
+        for block in &blocks {
             let hash = block.hash();
             if let Some((previous_index, previous_hash)) = previous
                 && (block.index() != previous_index.saturating_add(1)
@@ -194,7 +209,7 @@ impl NeoSystem {
         let commit_profiler = profiling_enabled
             .then(|| Arc::clone(&self.execution_stats) as Arc<dyn StoreCommitProfiler>);
         let count = blocks.len();
-        let max_height = blocks.last().map_or(0, Block::index);
+        let max_height = blocks.last().map_or(0, |b| b.index());
         let store = SystemSnapshotStore::for_block_batch(self.store(), commit_profiler, count);
         let initial_store_generation = self.store().state_generation();
         let execution_mode = self.execution_mode();
@@ -306,7 +321,8 @@ impl NeoSystem {
                                         self.execution_stats.record_serial_fallback();
                                     }
                                     let block_idx = block.index();
-                                    deferred_runtime_blocks.push((block_hash, block));
+                                    deferred_runtime_blocks
+                                        .push((block_hash, unwrap_or_clone_block(block)));
                                     last_empty_fast_block = Some((block_idx, block_hash));
                                     continue;
                                 }
@@ -333,7 +349,8 @@ impl NeoSystem {
                                             self.execution_stats.record_serial_fallback();
                                         }
                                         let block_idx = block.index();
-                                        deferred_runtime_blocks.push((block_hash, block));
+                                        deferred_runtime_blocks
+                                            .push((block_hash, unwrap_or_clone_block(block)));
                                         last_empty_fast_block = Some((block_idx, block_hash));
                                         continue;
                                     }
@@ -364,7 +381,7 @@ impl NeoSystem {
                                         &context,
                                         batch.as_ref(),
                                         &block_snapshot,
-                                        block,
+                                        unwrap_or_clone_block(block),
                                         block_hash,
                                         &batch_participants,
                                         &mut staged,
@@ -400,7 +417,7 @@ impl NeoSystem {
                                         &context,
                                         batch.as_ref(),
                                         &block_snapshot,
-                                        block,
+                                        unwrap_or_clone_block(block),
                                         block_hash,
                                         &batch_participants,
                                         &mut staged,
@@ -465,7 +482,8 @@ impl NeoSystem {
                                             started.elapsed(),
                                         );
                                     }
-                                    deferred_runtime_blocks.push((block_hash, block));
+                                    deferred_runtime_blocks
+                                        .push((block_hash, unwrap_or_clone_block(block)));
                                     last_simple_fast_block = Some((
                                         deferred_runtime_blocks.last().expect("pushed").1.index(),
                                         block_hash,
@@ -492,7 +510,7 @@ impl NeoSystem {
                                         &context,
                                         batch.as_ref(),
                                         &block_snapshot,
-                                        block,
+                                        unwrap_or_clone_block(block),
                                         block_hash,
                                         &batch_participants,
                                         &mut staged,
@@ -539,7 +557,7 @@ impl NeoSystem {
                         context.record_blocks_batch(std::mem::take(&mut deferred_runtime_blocks));
                     }
                     batch_recorder.reset_for_next_block();
-                    self.persist_block_with_store_and_resources(
+                    self.persist_block_with_store_and_resources_arc(
                         block,
                         true,
                         execution_mode,
@@ -725,7 +743,22 @@ impl NeoSystem {
 
     fn persist_block_internal(
         &self,
-        mut block: Block,
+        block: Block,
+        update_runtime_cache: bool,
+        execution_mode: ExecutionMode,
+        capture_receipts: bool,
+    ) -> Result<Vec<ApplicationExecuted>, String> {
+        self.persist_block_internal_arc(
+            Arc::new(block),
+            update_runtime_cache,
+            execution_mode,
+            capture_receipts,
+        )
+    }
+
+    fn persist_block_internal_arc(
+        &self,
+        mut block: Arc<Block>,
         update_runtime_cache: bool,
         execution_mode: ExecutionMode,
         capture_receipts: bool,
@@ -741,13 +774,13 @@ impl NeoSystem {
             && block.index() > 0
         {
             match self.try_persist_single_empty_fast(
-                block,
+                unwrap_or_clone_block(block),
                 update_runtime_cache,
                 capture_receipts,
             )? {
                 Ok(receipts) => return Ok(receipts),
                 Err(returned_block) => {
-                    block = returned_block;
+                    block = Arc::new(returned_block);
                 }
             }
         } else if !profiling_enabled
@@ -756,13 +789,13 @@ impl NeoSystem {
             && block.index() > 0
         {
             match self.try_persist_single_simple_tx_fast(
-                block,
+                unwrap_or_clone_block(block),
                 update_runtime_cache,
                 capture_receipts,
             )? {
                 Ok(receipts) => return Ok(receipts),
                 Err(returned_block) => {
-                    block = returned_block;
+                    block = Arc::new(returned_block);
                 }
             }
         }
@@ -770,12 +803,15 @@ impl NeoSystem {
         let commit_profiler = profiling_enabled
             .then(|| Arc::clone(&self.execution_stats) as Arc<dyn StoreCommitProfiler>);
         let store = SystemSnapshotStore::new(self.store(), commit_profiler);
-        self.persist_block_with_store(
+        self.persist_block_with_store_and_resources_arc(
             block,
             update_runtime_cache,
             execution_mode,
             &store,
             capture_receipts,
+            None,
+            None,
+            Some(&self.native_engine_pool),
         )
     }
 
@@ -1172,30 +1208,34 @@ impl NeoSystem {
         Ok(Ok(receipts))
     }
 
-    fn persist_block_with_store(
+    #[allow(clippy::too_many_arguments)]
+    fn persist_block_with_store_and_resources(
         &self,
         block: Block,
         update_runtime_cache: bool,
         execution_mode: ExecutionMode,
         store: &SystemSnapshotStore,
         capture_receipts: bool,
+        shared_recorder: Option<&Arc<ExecutionRecorder>>,
+        shared_participants: Option<&[Arc<dyn CommitParticipant>]>,
+        native_engine_pool: Option<&NativeEnginePool>,
     ) -> Result<Vec<ApplicationExecuted>, String> {
-        self.persist_block_with_store_and_resources(
-            block,
+        self.persist_block_with_store_and_resources_arc(
+            Arc::new(block),
             update_runtime_cache,
             execution_mode,
             store,
             capture_receipts,
-            None,
-            None,
-            Some(&self.native_engine_pool),
+            shared_recorder,
+            shared_participants,
+            native_engine_pool,
         )
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn persist_block_with_store_and_resources(
+    fn persist_block_with_store_and_resources_arc(
         &self,
-        block: Block,
+        block: Arc<Block>,
         update_runtime_cache: bool,
         execution_mode: ExecutionMode,
         store: &SystemSnapshotStore,
@@ -1239,15 +1279,17 @@ impl NeoSystem {
                 &owned_participants
             }
         };
-        let options = PersistOptions {
-            fast_sync: context.is_fast_sync_mode(),
-            update_runtime_cache,
-        };
+        let fast_sync = context.is_fast_sync_mode();
         let needs_executed = capture_receipts
             || recorder.has_event_subscribers()
             || participants.iter().any(|p| {
-                (!options.fast_sync || p.run_during_fast_sync()) && p.needs_execution_receipts()
+                (!fast_sync || p.run_during_fast_sync()) && p.needs_execution_receipts()
             });
+        let options = PersistOptions {
+            fast_sync,
+            update_runtime_cache,
+            capture_receipts: Some(needs_executed),
+        };
         recorder.set_materialize_executed(needs_executed);
         if needs_executed {
             recorder.reserve_executions(block.transactions.len().saturating_add(2));
@@ -1267,7 +1309,7 @@ impl NeoSystem {
         let loop_strategy: Option<&dyn TransactionLoopStrategy> = block_stm_loop
             .as_ref()
             .map(|s| s as &dyn TransactionLoopStrategy);
-        neo_execution::ledger::persist_block_with_loop_strategy(
+        neo_execution::ledger::persist_block_with_loop_strategy_arc(
             block,
             store,
             &engines,
