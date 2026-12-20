@@ -507,6 +507,47 @@ fn full_pool_low_fee_tx_rejects_with_out_of_memory_before_state_dependent_check(
 }
 
 #[test]
+fn full_pool_expired_low_fee_tx_returns_expired_instead_of_out_of_memory() {
+    let mut settings = ProtocolSettings::default();
+    settings.memory_pool_max_transactions = 2;
+    let snapshot = PersistenceDataCache::new(false);
+    let mut pool = test_balance_pool(&settings);
+
+    // Seed current ledger height = 10 using NeoVM-serialized HashIndexState Struct(hash, index).
+    let mut idx_bytes = vec![0x41, 0x02, 0x28, 0x20];
+    idx_bytes.extend_from_slice(&[0u8; 32]);
+    idx_bytes.extend_from_slice(&[0x21, 0x01, 10]);
+    snapshot.add(
+        neo_storage::StorageKey::new(neo_execution::LedgerContract::ID, vec![12]),
+        neo_storage::StorageItem::from_bytes(idx_bytes),
+    );
+
+    let tx1 =
+        build_signed_transaction_with_valid_until(&settings, [1u8; 32], 50_000_000, 0, Vec::new(), 50);
+    add_succeed(&mut pool, tx1, &snapshot, &settings);
+    let tx2 =
+        build_signed_transaction_with_valid_until(&settings, [2u8; 32], 50_000_000, 0, Vec::new(), 50);
+    add_succeed(&mut pool, tx2, &snapshot, &settings);
+
+    let expired_low_fee = build_signed_transaction_with_valid_until(
+        &settings,
+        [3u8; 32],
+        1_000_000,
+        100_000,
+        Vec::new(),
+        10,
+    );
+    assert_add_result(
+        &mut pool,
+        expired_low_fee,
+        &snapshot,
+        &settings,
+        VerifyResult::Expired,
+    );
+    assert_eq!(pool.count(), 2);
+}
+
+#[test]
 fn sender_counts_and_try_get_with_verified_stay_consistent() {
     let mut settings = ProtocolSettings::default();
     settings.memory_pool_max_transactions = 2;

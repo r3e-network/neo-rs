@@ -544,6 +544,15 @@ impl MemoryPool {
             }
         }
 
+        // Reject expired transactions BEFORE the capacity/fee gate so full pools
+        // match C# v3.11.3 and NeoGo by returning `Expired` rather than `OutOfMemory`
+        // (single O(1) height lookup, zero witness/script cost).
+        if let Ok(height) = LedgerContract::new().current_index(snapshot)
+            && tx.valid_until_block() <= height
+        {
+            return VerifyResult::Expired;
+        }
+
         // Fee-per-byte eviction gate BEFORE expensive witness/state-dependent work:
         // when the pool is full (after conflict replacements) and this tx
         // cannot beat the lowest-priority item, reject immediately.
