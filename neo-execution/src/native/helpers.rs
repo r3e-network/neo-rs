@@ -126,11 +126,9 @@ impl NativeHelpers {
     }
 
     /// Computes the BFT multi-signature address (C# Contract.GetBFTAddress equivalent).
+    #[inline]
     pub fn get_bft_address(validators: &[ECPoint]) -> UInt160 {
-        let m = validators
-            .len()
-            .saturating_sub((validators.len().saturating_sub(1)) / 3);
-        Contract::create_multi_sig_contract(m, validators).script_hash()
+        neo_protocol::contract_scripts::get_bft_address(validators)
     }
 
     /// Computes the multi-signature committee address from the current committee list.

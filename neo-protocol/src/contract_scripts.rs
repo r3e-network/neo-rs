@@ -393,6 +393,119 @@ pub fn parse_multi_sig_contract_full(
     ))
 }
 
+/// Zero-allocation multi-signature contract parser returning validated
+/// 65-byte uncompressed secp256r1 keys (or skipping key collection when
+/// `collect_uncompressed` is `false`).
+///
+/// Validates the exact same grammar and curve membership as
+/// [`parse_multi_sig_contract_full`] while avoiding per-key `Vec<u8>`
+/// allocations and `ECPoint` zeroization.
+#[must_use]
+pub fn parse_multi_sig_contract_uncompressed(
+    script: &[u8],
+    collect_uncompressed: bool,
+) -> Option<(MultiSigContractParameters, Vec<[u8; 65]>)> {
+    let max_keys = MAX_PUBLIC_KEYS_PER_MULTISIG;
+    if script.len() < 42 {
+        return None;
+    }
+
+    let (m, mut offset) = read_multisig_push(script, 0)?;
+    if !(1..=max_keys).contains(&m) {
+        return None;
+    }
+    let m_opcode = script[0];
+
+    let mut uncompressed_keys = if collect_uncompressed {
+        Vec::with_capacity(m)
+    } else {
+        Vec::new()
+    };
+    let mut n = 0usize;
+    while offset < script.len() && script[offset] == OP_PUSHDATA1 {
+        if n >= max_keys || script.len() <= offset + 35 || script[offset + 1] != 33 {
+            return None;
+        }
+        let key = &script[offset + 2..offset + 35];
+        let uncompressed = Secp256r1Crypto::decompress_uncompressed(key).ok()?;
+        if collect_uncompressed {
+            uncompressed_keys.push(uncompressed);
+        }
+        offset += 35;
+        n += 1;
+    }
+
+    if n < m || n > max_keys {
+        return None;
+    }
+
+    let n_opcode = script[offset];
+    let (pushed_n, offset_after_n) = read_multisig_push(script, offset)?;
+    if pushed_n != n {
+        return None;
+    }
+    offset = offset_after_n;
+
+    if script.len() != offset + 5
+        || script[offset] != OP_SYSCALL
+        || script[offset + 1..offset + 5] != check_multisig_hash()
+    {
+        return None;
+    }
+
+    Some((
+        MultiSigContractParameters {
+            m: m as i32,
+            n: n as i32,
+            m_opcode,
+            n_opcode,
+        },
+        uncompressed_keys,
+    ))
+}
+
+/// Validates a multi-signature invocation script without heap allocation.
+///
+/// Returns `true` iff `invocation` consists of exactly `required_signatures`
+/// consecutive `PUSHDATA1(64)` signature pushes. Each 64-byte signature
+/// slice starts at `i * 66 + 2`.
+#[inline]
+#[must_use]
+pub fn is_valid_multi_sig_invocation(invocation: &[u8], required_signatures: usize) -> bool {
+    let Some(expected_len) = required_signatures.checked_mul(66) else {
+        return false;
+    };
+    if required_signatures == 0 || invocation.len() != expected_len {
+        return false;
+    }
+    for chunk in invocation.as_chunks::<66>().0 {
+        if chunk[0] != OP_PUSHDATA1 || chunk[1] != 64 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Builds a canonical multi-sig redeem script from raw 33-byte compressed
+/// secp256r1 public keys, sorted by `ECPoint::cmp`.
+pub fn try_multi_sig_redeem_script_bytes(
+    m: usize,
+    public_keys: &[Vec<u8>],
+) -> Result<Vec<u8>, String> {
+    let mut points = Vec::with_capacity(public_keys.len());
+    for key in public_keys {
+        if key.len() != 33 {
+            return Err(
+                "Invalid public key: expected 33-byte compressed secp256r1 key".to_string(),
+            );
+        }
+        let point = ECPoint::decode_compressed_with_curve(ECCurve::Secp256r1, key)
+            .map_err(|e| format!("Invalid public key: {e}"))?;
+        points.push(point);
+    }
+    try_create_multi_sig_redeem_script(m, &points)
+}
+
 /// Parses a multi-signature invocation script pushing exactly
 /// `required_signatures` 64-byte signatures via `PUSHDATA1`.
 #[must_use]

@@ -336,15 +336,7 @@ impl TeeWallet {
 
     /// Compute Neo N3 script hash for a signature contract from compressed public key.
     fn compute_script_hash(&self, public_key: &[u8]) -> TeeResult<[u8; 20]> {
-        // Script: PUSHDATA(public_key) + SYSCALL(CheckSig)
-        let mut script = Vec::new();
-        script.push(0x0c); // PUSHDATA1
-        script.push(public_key.len() as u8);
-        script.extend_from_slice(public_key);
-        script.push(0x41); // SYSCALL
-        let syscall_hash = Crypto::sha256(b"System.Crypto.CheckSig");
-        script.extend_from_slice(&syscall_hash[..4]);
-
+        let script = neo_protocol::contract_scripts::signature_redeem_script(public_key);
         Ok(Crypto::hash160(&script))
     }
 

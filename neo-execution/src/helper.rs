@@ -24,38 +24,17 @@
 
 use crate::application_engine::ApplicationEngine;
 use crate::error::{CoreError, CoreResult};
-use neo_cryptography::{ECPoint, Secp256r1Crypto};
 use neo_primitives::UInt160;
 use neo_protocol::hardfork::Hardfork;
 use neo_protocol::protocol_settings::ProtocolSettings;
 use neo_vm::OpCode;
 use neo_vm::ScriptBuilder;
-use std::sync::LazyLock;
-
-static CHECK_SIG_SYSCALL_HASH: LazyLock<[u8; 4]> =
-    LazyLock::new(|| neo_vm::interop_hash("System.Crypto.CheckSig").to_le_bytes());
-static CHECK_MULTISIG_SYSCALL_HASH: LazyLock<[u8; 4]> =
-    LazyLock::new(|| neo_vm::interop_hash("System.Crypto.CheckMultisig").to_le_bytes());
 
 /// Helper functions for smart contracts (matches C# Helper)
 #[derive(Debug)]
 pub struct Helper;
 
-/// The parameters captured while parsing a multi-signature verification script
-/// (C# `Helper.MultiSigContractParameters`, v3.11.2). `m_opcode`/`n_opcode` are
-/// the raw push opcodes that encode the required and provided signature counts;
-/// the v3.11.2 fee functions price exactly the opcodes found in the script.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct MultiSigContractParameters {
-    /// The number of required signatures (`m`).
-    pub m: i32,
-    /// The number of public keys in the contract (`n`).
-    pub n: i32,
-    /// The push opcode that encodes `m`.
-    pub m_opcode: u8,
-    /// The push opcode that encodes `n`.
-    pub n_opcode: u8,
-}
+pub use neo_protocol::contract_scripts::MultiSigContractParameters;
 
 impl Helper {
     /// The maximum GAS that can be consumed when verifying witnesses (in datoshi).
@@ -144,104 +123,50 @@ impl Helper {
     }
 
     /// Checks if a script is a signature contract
+    #[inline]
     pub fn is_signature_contract(script: &[u8]) -> bool {
-        if script.len() != 40 {
-            return false;
-        }
-
-        // Check pattern: PUSHDATA1 (33 bytes pubkey) SYSCALL (CheckSig)
-        script[0] == OpCode::PUSHDATA1.byte() &&
-        script[1] == 33 &&   // 33 bytes
-        script[35] == OpCode::SYSCALL.byte() &&
-        script[36..40] == Self::check_sig_hash()
+        neo_protocol::contract_scripts::is_signature_contract(script)
     }
 
     /// Maximum number of public keys allowed in a multi-sig contract (C# neo v3.10.2).
-    pub const MAX_PUBLIC_KEYS_PER_MULTISIG: usize = 1024;
+    pub const MAX_PUBLIC_KEYS_PER_MULTISIG: usize =
+        neo_protocol::contract_scripts::MAX_PUBLIC_KEYS_PER_MULTISIG;
 
     /// Checks if a script is a multi-sig contract.
-    ///
-    /// This is the only classification path. C# v3.10.2 decodes every public key
-    /// before any `IsMultiSigContract` overload returns true; a shape-only check
-    /// let a malformed key through the `bool` overload.
+    #[inline]
     pub fn is_multi_sig_contract(script: &[u8]) -> bool {
-        Self::parse_multi_sig_contract(script).is_some()
+        neo_protocol::contract_scripts::is_multi_sig_contract(script)
     }
 
     /// Creates a signature redeem script
+    #[inline]
     pub fn signature_redeem_script(public_key: &[u8]) -> Vec<u8> {
-        let mut script = Vec::new();
-        script.push(OpCode::PUSHDATA1.byte());
-        script.push(public_key.len() as u8);
-        script.extend_from_slice(public_key);
-        script.push(OpCode::SYSCALL.byte());
-        script.extend_from_slice(&Self::check_sig_hash());
-        script
+        neo_protocol::contract_scripts::signature_redeem_script(public_key)
     }
 
     /// Creates a multi-sig redeem script.
-    ///
-    /// # Errors
-    ///
-    /// Returns `CoreError` if:
-    /// - `m` is not in range `1..=1024`
-    /// - `public_keys.len()` exceeds 1024
-    /// - `m` exceeds `public_keys.len()`
-    /// - any key is not a valid secp256r1 point
-    ///
-    /// Like C# `Contract.CreateMultiSigRedeemScript`, the keys are sorted before
-    /// they are embedded, so the account hash does not depend on their order.
     pub fn try_multi_sig_redeem_script(m: usize, public_keys: &[Vec<u8>]) -> CoreResult<Vec<u8>> {
-        let mut points = Vec::with_capacity(public_keys.len());
-        for key in public_keys {
-            if key.len() != 33 {
-                return Err(CoreError::invalid_operation(
-                    "Invalid public key: expected 33-byte compressed secp256r1 key".to_string(),
-                ));
-            }
-            let point =
-                ECPoint::decode_compressed_with_curve(neo_cryptography::ECCurve::Secp256r1, key)
-                    .map_err(|e| {
-                        CoreError::invalid_operation(format!("Invalid public key: {e}"))
-                    })?;
-            points.push(point);
-        }
-
-        crate::contract::Contract::try_create_multi_sig_redeem_script(m, &points)
+        neo_protocol::contract_scripts::try_multi_sig_redeem_script_bytes(m, public_keys)
             .map_err(CoreError::invalid_operation)
     }
 
     /// Streams the canonical multi-sig redeem script directly into `SHA-256 -> RIPEMD-160`
     /// without allocating a script `Vec<u8>` or re-encoding compressed public keys.
-    ///
-    /// Matches `UInt160::from_script(&Helper::try_multi_sig_redeem_script(m, public_keys)?)`
-    /// identically, including C# `ECPoint.CompareTo` ordering and all bounds checks.
     pub fn try_multi_sig_script_hash(m: usize, public_keys: &[Vec<u8>]) -> CoreResult<UInt160> {
         neo_protocol::contract_scripts::try_multi_sig_script_hash(m, public_keys)
             .map_err(CoreError::invalid_operation)
     }
 
     /// Creates a multi-sig redeem script (panics on invalid input).
-    ///
-    /// Prefer `try_multi_sig_redeem_script` for fallible construction.
     #[inline]
     pub fn multi_sig_redeem_script(m: usize, public_keys: &[Vec<u8>]) -> Vec<u8> {
         Self::try_multi_sig_redeem_script(m, public_keys).expect("Invalid multi-sig parameters")
     }
 
     /// Gets the 4-byte interop hash of `System.Crypto.CheckSig`.
-    ///
-    /// This is the canonical CheckSig syscall hash; wallet and HSM script
-    /// builders delegate here instead of recomputing `SHA256(name)` themselves.
     #[inline]
     pub fn check_sig_hash() -> [u8; 4] {
-        *CHECK_SIG_SYSCALL_HASH
-    }
-
-    /// Gets the CheckMultisig syscall hash
-    #[inline]
-    fn check_multisig_hash() -> [u8; 4] {
-        *CHECK_MULTISIG_SYSCALL_HASH
+        neo_protocol::contract_scripts::check_sig_hash()
     }
 
     /// Computes the hash of a deployed contract.
@@ -255,175 +180,44 @@ impl Helper {
         UInt160::from_script(&script)
     }
 
-    /// Parses a multi-signature contract script, returning the required signature count and
-    /// the ordered public keys when the script matches the canonical Neo multi-sig format.
-    ///
-    /// Mirrors C# `Helper.IsMultiSigContract` (v3.10.2): m/n accept `PUSHINT8`/`PUSHINT16`
-    /// as well as `PUSH1..PUSH16`, both are bounded by 1..=1024, every 33-byte key must
-    /// decode as a secp256r1 point, and the tail must be `n`-push, `SYSCALL`, `CheckMultisig`.
-    /// Decoding runs even when the caller only needs a boolean.
+    /// Parses a multi-signature contract script, returning `(m, public_keys)`.
+    #[inline]
     pub fn parse_multi_sig_contract(script: &[u8]) -> Option<(usize, Vec<Vec<u8>>)> {
-        Self::parse_multi_sig_contract_full(script)
-            .map(|(parameters, public_keys)| (parameters.m as usize, public_keys))
+        neo_protocol::contract_scripts::parse_multi_sig_contract(script)
     }
 
-    /// Parses a multi-signature contract script, returning the captured
-    /// [`MultiSigContractParameters`] and the ordered public keys when the
-    /// script matches the canonical Neo multi-sig format (C#
-    /// `IsMultiSigContract(script, out MultiSigContractParameters)`, v3.11.2).
+    /// Parses a multi-signature contract script, returning captured parameters and ordered keys.
+    #[inline]
     pub fn parse_multi_sig_contract_full(
         script: &[u8],
     ) -> Option<(MultiSigContractParameters, Vec<Vec<u8>>)> {
-        neo_protocol::contract_scripts::parse_multi_sig_contract_full(script).map(|(p, keys)| {
-            (
-                MultiSigContractParameters {
-                    m: p.m,
-                    n: p.n,
-                    m_opcode: p.m_opcode,
-                    n_opcode: p.n_opcode,
-                },
-                keys,
-            )
-        })
+        neo_protocol::contract_scripts::parse_multi_sig_contract_full(script)
     }
 
-    /// Zero-allocation multi-signature contract parser returning validated
-    /// 65-byte uncompressed secp256r1 keys (or skipping key collection when
-    /// `collect_uncompressed` is `false`).
-    ///
-    /// Validates the exact same grammar and curve membership as
-    /// [`Self::parse_multi_sig_contract_full`] while avoiding per-key `Vec<u8>`
-    /// allocations and `ECPoint` zeroization.
+    /// Zero-allocation multi-signature contract parser returning validated 65-byte uncompressed keys.
+    #[inline]
     pub fn parse_multi_sig_contract_uncompressed(
         script: &[u8],
         collect_uncompressed: bool,
     ) -> Option<(MultiSigContractParameters, Vec<[u8; 65]>)> {
-        use neo_vm::OpCode;
-
-        let max_keys = Self::MAX_PUBLIC_KEYS_PER_MULTISIG;
-        if script.len() < 42 {
-            return None;
-        }
-
-        let (m, mut offset) = Self::read_multisig_push(script, 0)?;
-        if !(1..=max_keys).contains(&m) {
-            return None;
-        }
-        let m_opcode = script[0];
-
-        let mut uncompressed_keys = if collect_uncompressed {
-            Vec::with_capacity(m)
-        } else {
-            Vec::new()
-        };
-        let mut n = 0usize;
-        while offset < script.len() && script[offset] == OpCode::PUSHDATA1.byte() {
-            if n >= max_keys {
-                return None;
-            }
-            if script.len() <= offset + 35 {
-                return None;
-            }
-            if script[offset + 1] != 33 {
-                return None;
-            }
-            let key = &script[offset + 2..offset + 35];
-            let uncompressed = Secp256r1Crypto::decompress_uncompressed(key).ok()?;
-            if collect_uncompressed {
-                uncompressed_keys.push(uncompressed);
-            }
-            offset += 35;
-            n += 1;
-        }
-
-        if n < m || n > max_keys {
-            return None;
-        }
-
-        let n_opcode = script[offset];
-        let (pushed_n, offset_after_n) = Self::read_multisig_push(script, offset)?;
-        if pushed_n != n {
-            return None;
-        }
-        offset = offset_after_n;
-
-        if script.len() != offset + 5
-            || script[offset] != OpCode::SYSCALL.byte()
-            || script[offset + 1..offset + 5] != Self::check_multisig_hash()
-        {
-            return None;
-        }
-
-        Some((
-            MultiSigContractParameters {
-                m: m as i32,
-                n: n as i32,
-                m_opcode,
-                n_opcode,
-            },
-            uncompressed_keys,
-        ))
+        neo_protocol::contract_scripts::parse_multi_sig_contract_uncompressed(
+            script,
+            collect_uncompressed,
+        )
     }
 
     /// Validates a multi-signature invocation script without heap allocation.
-    ///
-    /// Returns `true` iff `invocation` consists of exactly `required_signatures`
-    /// consecutive `PUSHDATA1(64)` signature pushes. Each 64-byte signature
-    /// slice starts at `i * 66 + 2`.
     #[inline]
     pub fn is_valid_multi_sig_invocation(invocation: &[u8], required_signatures: usize) -> bool {
-        use neo_vm::OpCode;
-
-        let Some(expected_len) = required_signatures.checked_mul(66) else {
-            return false;
-        };
-        if required_signatures == 0 || invocation.len() != expected_len {
-            return false;
-        }
-        let pushdata1 = OpCode::PUSHDATA1.byte();
-        for chunk in invocation.as_chunks::<66>().0 {
-            if chunk[0] != pushdata1 || chunk[1] != 64 {
-                return false;
-            }
-        }
-        true
-    }
-
-    /// Reads the `m`/`n` push value of a multi-sig script at `offset`.
-    ///
-    /// Accepts `PUSHINT8`, `PUSHINT16` (little-endian), and `PUSH1..PUSH16`, mirroring
-    /// the C# opcode switch in `Helper.IsMultiSigContract`. Returns the value and the
-    /// offset just past the push.
-    fn read_multisig_push(script: &[u8], offset: usize) -> Option<(usize, usize)> {
-        use neo_vm::OpCode;
-
-        match script.get(offset).copied()? {
-            b if b == OpCode::PUSHINT8.byte() => {
-                let value = *script.get(offset + 1)?;
-                if value == 0 {
-                    return None;
-                }
-                Some((usize::from(value), offset + 2))
-            }
-            b if b == OpCode::PUSHINT16.byte() => {
-                if script.len() < offset + 3 {
-                    return None;
-                }
-                let value = u16::from_le_bytes([script[offset + 1], script[offset + 2]]);
-                if value == 0 {
-                    return None;
-                }
-                Some((usize::from(value), offset + 3))
-            }
-            b if (OpCode::PUSH1.byte()..=OpCode::PUSH16.byte()).contains(&b) => {
-                Some(((b - OpCode::PUSH0.byte()) as usize, offset + 1))
-            }
-            _ => None,
-        }
+        neo_protocol::contract_scripts::is_valid_multi_sig_invocation(
+            invocation,
+            required_signatures,
+        )
     }
 
     /// Parses a multi-signature invocation script, returning the list of signatures when the
     /// script pushes the expected number of signatures encoded with `PUSHDATA1` opcodes.
+    #[inline]
     pub fn parse_multi_sig_invocation(
         invocation: &[u8],
         required_signatures: usize,
@@ -711,21 +505,20 @@ mod tests {
 
     #[test]
     fn read_multisig_push_decodes_unsigned_int8_and_int16_like_csharp() {
+        use neo_protocol::contract_scripts::{check_multisig_hash, read_multisig_push};
+
         // C# Helper.IsMultiSigContract reads PUSHINT8/PUSHINT16 operands unsigned.
         let int8_128 = [OpCode::PUSHINT8.byte(), 0x80];
-        assert_eq!(Helper::read_multisig_push(&int8_128, 0), Some((128, 2)));
+        assert_eq!(read_multisig_push(&int8_128, 0), Some((128, 2)));
         let zero_int8 = [OpCode::PUSHINT8.byte(), 0x00];
-        assert_eq!(Helper::read_multisig_push(&zero_int8, 0), None);
+        assert_eq!(read_multisig_push(&zero_int8, 0), None);
         let pos_int8 = [OpCode::PUSHINT8.byte(), 0x7F];
-        assert_eq!(Helper::read_multisig_push(&pos_int8, 0), Some((127, 2)));
+        assert_eq!(read_multisig_push(&pos_int8, 0), Some((127, 2)));
 
         let int16_32768 = [OpCode::PUSHINT16.byte(), 0x00, 0x80];
-        assert_eq!(
-            Helper::read_multisig_push(&int16_32768, 0),
-            Some((32768, 3))
-        );
+        assert_eq!(read_multisig_push(&int16_32768, 0), Some((32768, 3)));
         let pos_int16 = [OpCode::PUSHINT16.byte(), 0x00, 0x04];
-        assert_eq!(Helper::read_multisig_push(&pos_int16, 0), Some((1024, 3)));
+        assert_eq!(read_multisig_push(&pos_int16, 0), Some((1024, 3)));
 
         // Verify a full 128-key multisig verification script using PUSHINT8(0x80) parses cleanly.
         let pubkey = test_pubkey();
@@ -738,7 +531,7 @@ mod tests {
         script.push(OpCode::PUSHINT8.byte());
         script.push(0x80);
         script.push(OpCode::SYSCALL.byte());
-        script.extend_from_slice(&Helper::check_multisig_hash());
+        script.extend_from_slice(&check_multisig_hash());
         let (params, keys) =
             Helper::parse_multi_sig_contract_full(&script).expect("128-key PUSHINT8 multisig");
         assert_eq!((params.m, params.n), (1, 128));
