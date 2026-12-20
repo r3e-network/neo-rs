@@ -42,7 +42,7 @@ impl StackItem {
         fn clone_leaf(
             item: &StackItem,
             set_read_only: bool,
-            buffer_refs: &mut std::collections::HashMap<usize, StackItem>,
+            buffer_refs: &mut rustc_hash::FxHashMap<usize, StackItem>,
         ) -> Option<StackItem> {
             match item {
                 StackItem::Null => Some(StackItem::Null),
@@ -74,7 +74,7 @@ impl StackItem {
         /// child is visited.
         fn open(
             item: &StackItem,
-            refs: &mut std::collections::HashMap<CompoundIdentity, StackItem>,
+            refs: &mut rustc_hash::FxHashMap<CompoundIdentity, StackItem>,
         ) -> Frame {
             match item {
                 StackItem::Array(array) => {
@@ -169,10 +169,10 @@ impl StackItem {
             target
         }
 
-        let mut refs: std::collections::HashMap<CompoundIdentity, StackItem> =
-            std::collections::HashMap::new();
-        let mut buffer_refs: std::collections::HashMap<usize, StackItem> =
-            std::collections::HashMap::new();
+        let mut refs: rustc_hash::FxHashMap<CompoundIdentity, StackItem> =
+            rustc_hash::FxHashMap::default();
+        let mut buffer_refs: rustc_hash::FxHashMap<usize, StackItem> =
+            rustc_hash::FxHashMap::default();
         let mut frames: Vec<Frame> = Vec::new();
         let mut pending = Some(self.clone());
         let mut cloned = StackItem::Null;

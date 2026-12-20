@@ -338,7 +338,7 @@ impl<'de> serde::de::Visitor<'de> for StrictStackItemVisitor<'_> {
                 .unwrap_or(0)
                 .min((*self.remaining_items).min(1024)),
         );
-        let mut seen_keys = HashSet::new();
+        let mut seen_keys = std::collections::HashSet::new();
         while let Some(key) = map.next_key::<String>()? {
             consume_deserialized_item(self.remaining_items)?;
             if key.len() > 64 {

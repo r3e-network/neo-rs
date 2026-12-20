@@ -9,8 +9,8 @@ use crate::script::Script;
 use crate::slot::Slot;
 use crate::stack_item::StackItem;
 use parking_lot::{Mutex, RwLock};
+use rustc_hash::FxHashMap;
 use std::any::{Any, TypeId};
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
@@ -29,7 +29,7 @@ struct SharedStatesInner {
     /// Set if `set_state` ever overrides a type so `get_state_with_factory` checks `extra_states` first.
     has_override_states: AtomicBool,
     /// Fallback state map for additional types or `set_state` overrides (allocated lazily).
-    extra_states: OnceLock<RwLock<HashMap<TypeId, Arc<dyn Any + Send + Sync>>>>,
+    extra_states: OnceLock<RwLock<FxHashMap<TypeId, Arc<dyn Any + Send + Sync>>>>,
 }
 
 /// Shared states for execution contexts that can be cloned and shared.
@@ -235,7 +235,7 @@ impl SharedStates {
                     let map = self
                         .inner
                         .extra_states
-                        .get_or_init(|| RwLock::new(HashMap::new()));
+                        .get_or_init(|| RwLock::new(FxHashMap::default()));
                     let mut states = map.write();
                     if let Some(existing) = states.get(&type_id)
                         && let Ok(arc) = Arc::clone(existing).downcast::<Mutex<T>>()
@@ -254,7 +254,7 @@ impl SharedStates {
         let map = self
             .inner
             .extra_states
-            .get_or_init(|| RwLock::new(HashMap::new()));
+            .get_or_init(|| RwLock::new(FxHashMap::default()));
         if let Some(existing) = map.read().get(&type_id)
             && let Ok(arc) = Arc::clone(existing).downcast::<Mutex<T>>()
         {
@@ -288,7 +288,7 @@ impl SharedStates {
         let map = self
             .inner
             .extra_states
-            .get_or_init(|| RwLock::new(HashMap::new()));
+            .get_or_init(|| RwLock::new(FxHashMap::default()));
         map.write().insert(type_id, state);
         self.inner
             .has_override_states

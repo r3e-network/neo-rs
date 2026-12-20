@@ -295,7 +295,7 @@ impl NativeContract for NeoToken {
                 let old_array = StackItem::from_array(
                     old_keys
                         .iter()
-                        .map(|pk| StackItem::from_byte_string(pk.as_bytes().to_vec()))
+                        .map(|pk| StackItem::from_byte_string(pk.as_bytes()))
                         .collect::<Vec<_>>(),
                 );
                 let new_array = StackItem::from_array(

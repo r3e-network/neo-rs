@@ -208,7 +208,7 @@ impl ApplicationEngine {
     pub fn emit_notification(
         &mut self,
         script_hash: &UInt160,
-        event_name: &str,
+        event_name: impl Into<std::borrow::Cow<'static, str>>,
         state: &[Vec<u8>],
     ) -> Result<()> {
         let state_items = state
@@ -216,7 +216,7 @@ impl ApplicationEngine {
             .cloned()
             .map(StackItem::from_byte_string)
             .collect::<Vec<_>>();
-        self.send_notification(*script_hash, event_name.to_string(), state_items)
+        self.send_notification(*script_hash, event_name, state_items)
             .map_err(Error::invalid_operation)
     }
     /// Check if committee witness is present

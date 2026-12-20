@@ -73,7 +73,7 @@ impl PersistedTransactionState {
 enum LedgerTransactionStatesInner {
     Full {
         states: Arc<Vec<PersistedTransactionState>>,
-        index: Option<Arc<std::collections::HashMap<UInt256, usize>>>,
+        index: Option<Arc<rustc_hash::FxHashMap<UInt256, usize>>>,
     },
     HashOnly {
         /// `(tx_hash, vm_state_raw, already_persisted_in_snapshot)` triples in block order.
@@ -81,7 +81,7 @@ enum LedgerTransactionStatesInner {
         /// Count of entries whose VM state has not yet been written to the outer snapshot.
         unpersisted_count: usize,
         next_hint: usize,
-        index: Option<Arc<std::collections::HashMap<UInt256, usize>>>,
+        index: Option<Arc<rustc_hash::FxHashMap<UInt256, usize>>>,
     },
 }
 
@@ -141,7 +141,10 @@ impl LedgerTransactionStates {
                 if index.is_some() {
                     return;
                 }
-                let mut built = std::collections::HashMap::with_capacity(states.len());
+                let mut built = rustc_hash::FxHashMap::with_capacity_and_hasher(
+                    states.len(),
+                    Default::default(),
+                );
                 for (position, state) in states.iter().enumerate() {
                     match state.try_transaction_hash() {
                         Ok(hash) => {
@@ -163,7 +166,10 @@ impl LedgerTransactionStates {
                 if index.is_some() {
                     return;
                 }
-                let mut built = std::collections::HashMap::with_capacity(entries.len());
+                let mut built = rustc_hash::FxHashMap::with_capacity_and_hasher(
+                    entries.len(),
+                    Default::default(),
+                );
                 for (position, &(hash, _, _)) in entries.iter().enumerate() {
                     built.entry(hash).or_insert(position);
                 }
@@ -233,7 +239,10 @@ impl LedgerTransactionStates {
                     };
                     pos
                 } else {
-                    let mut built = std::collections::HashMap::with_capacity(entries.len());
+                    let mut built = rustc_hash::FxHashMap::with_capacity_and_hasher(
+                    entries.len(),
+                    Default::default(),
+                );
                     for (pos, &(entry_hash, _, _)) in entries.iter().enumerate() {
                         built.entry(entry_hash).or_insert(pos);
                     }

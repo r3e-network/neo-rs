@@ -219,14 +219,14 @@ impl DiagnosticState {
 
     fn clone_bounded_item(&mut self, item: &StackItem) -> StackItem {
         if self.trace_truncated {
-            return StackItem::from_byte_string(b"<truncated>".to_vec());
+            return StackItem::from_byte_string(b"<truncated>".as_slice());
         }
         let est = Self::estimate_item_bytes(item, MAX_DIAGNOSTIC_ITEM_BYTES);
         if est > MAX_DIAGNOSTIC_ITEM_BYTES
             || self.captured_bytes.saturating_add(est) > MAX_DIAGNOSTIC_TOTAL_BYTES
         {
             self.trace_truncated = true;
-            return StackItem::from_byte_string(b"<truncated>".to_vec());
+            return StackItem::from_byte_string(b"<truncated>".as_slice());
         }
         self.captured_bytes = self.captured_bytes.saturating_add(est);
         item.deep_clone()

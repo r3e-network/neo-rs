@@ -11,7 +11,8 @@ use crate::reference_counter::ReferenceCounter;
 use neo_primitives::codec::var_int;
 use neo_primitives::codec::{IoError, MemoryReader};
 use num_bigint::BigInt;
-use std::collections::{HashSet, VecDeque};
+use rustc_hash::FxHashSet;
+use std::collections::VecDeque;
 
 /// Binary serializer helpers for VM stack items.
 #[derive(Debug, Clone, Copy)]
@@ -431,7 +432,7 @@ impl BinarySerializer {
         max_size: usize,
         max_items: usize,
     ) -> Result<(), String> {
-        let mut processed: HashSet<(usize, StackItemType)> = HashSet::new();
+        let mut processed: FxHashSet<(usize, StackItemType)> = FxHashSet::default();
         let mut queue: VecDeque<StackItem> = VecDeque::new();
         queue.push_back(item.clone());
         let mut remaining = max_items as isize;

@@ -108,7 +108,7 @@ pub(crate) fn store_contract_state(store: &mut StoreCache, contract: &ContractSt
         StorageItem::from_bytes(writer.into_bytes()),
     );
 
-    let hash_bytes = contract.hash.to_bytes().clone();
+    let hash_bytes = contract.hash.to_bytes();
     for id_bytes in [contract.id.to_be_bytes(), contract.id.to_le_bytes()] {
         let mut index_bytes = Vec::with_capacity(1 + 4);
         index_bytes.push(PREFIX_CONTRACT_HASH);

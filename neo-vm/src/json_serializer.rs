@@ -7,8 +7,8 @@ use crate::StackItem;
 use crate::StackItemType;
 use num_bigint::BigInt;
 use num_traits::{FromPrimitive, ToPrimitive};
+use rustc_hash::FxHashSet;
 use serde_json::{Map as JsonMap, Number as JsonNumber, Value as JsonValue};
-use std::collections::HashSet;
 
 mod deserialize;
 /// JSON serialization utilities for VM stack items.
@@ -31,7 +31,7 @@ impl JsonSerializer {
     pub fn serialize_to_byte_array(item: &StackItem, max_size: u32) -> Result<Vec<u8>, String> {
         let max_len = max_size as usize;
         let mut out = Vec::new();
-        let mut seen = HashSet::new();
+        let mut seen = FxHashSet::default();
 
         enum WriteTask {
             Item(StackItem),
@@ -271,7 +271,7 @@ impl JsonSerializer {
 
     /// Serializes a stack item to a [`JsonValue`].
     pub fn serialize_to_json(item: &StackItem) -> Result<JsonValue, String> {
-        let mut seen = HashSet::new();
+        let mut seen = FxHashSet::default();
         Self::serialize_internal(item, &mut seen)
     }
 
@@ -282,7 +282,7 @@ impl JsonSerializer {
     /// serializes without consuming native stack.
     fn serialize_internal(
         item: &StackItem,
-        seen: &mut HashSet<(usize, StackItemType)>,
+        seen: &mut FxHashSet<(usize, StackItemType)>,
     ) -> Result<JsonValue, String> {
         /// A compound whose elements are being serialized.
         enum Frame {
@@ -341,7 +341,7 @@ impl JsonSerializer {
         /// Opens the frame of a compound, marking it as being serialized.
         fn open(
             item: &StackItem,
-            seen: &mut HashSet<(usize, StackItemType)>,
+            seen: &mut FxHashSet<(usize, StackItemType)>,
         ) -> Result<Frame, String> {
             match item {
                 StackItem::Array(array) => {
@@ -426,7 +426,7 @@ impl JsonSerializer {
             }
         }
 
-        fn close(frame: Frame, seen: &mut HashSet<(usize, StackItemType)>) -> JsonValue {
+        fn close(frame: Frame, seen: &mut FxHashSet<(usize, StackItemType)>) -> JsonValue {
             match frame {
                 Frame::List {
                     identity, values, ..
