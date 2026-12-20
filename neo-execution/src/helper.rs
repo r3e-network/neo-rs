@@ -248,7 +248,7 @@ impl Helper {
     pub fn get_contract_hash(sender: &UInt160, nef_checksum: u32, name: &str) -> UInt160 {
         let mut builder = ScriptBuilder::new();
         builder.emit_opcode(OpCode::ABORT);
-        builder.emit_push(&sender.to_bytes());
+        builder.emit_push(sender.as_byte_slice());
         builder.emit_push_int(nef_checksum as i64);
         builder.emit_push_string(name);
         let script = builder.to_array();

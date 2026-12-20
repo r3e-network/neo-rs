@@ -269,7 +269,7 @@ impl TrackerBase {
             builder.emit_opcode(OpCode::PACK);
             builder.emit_push_int(CallFlags::READ_ONLY.bits() as i64);
             builder.emit_push(call.method.as_bytes());
-            builder.emit_push(&asset.to_bytes());
+            builder.emit_push(asset.as_byte_slice());
             builder.emit_syscall("System.Contract.Call").ok()?;
         }
         Some(builder.to_array())

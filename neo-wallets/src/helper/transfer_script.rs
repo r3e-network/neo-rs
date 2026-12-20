@@ -115,8 +115,8 @@ pub fn emit_transfer_bytes(
     }
 
     emit_push_bigint(out, amount)?;
-    emit_push_bytes(out, &to.to_bytes());
-    emit_push_bytes(out, &from.to_bytes());
+    emit_push_bytes(out, to.as_byte_slice());
+    emit_push_bytes(out, from.as_byte_slice());
 
     // Packed argument array: data, amount, to, from.
     feed_push_int(4, |bytes| out.extend_from_slice(bytes));
@@ -126,7 +126,7 @@ pub fn emit_transfer_bytes(
         out.extend_from_slice(bytes)
     });
     emit_push_bytes(out, b"transfer");
-    emit_push_bytes(out, &asset_id.to_bytes());
+    emit_push_bytes(out, asset_id.as_byte_slice());
     out.push(OP_SYSCALL);
     out.extend_from_slice(&system_contract_call_hash());
     out.push(OP_ASSERT);
@@ -193,13 +193,13 @@ mod tests {
             let mut builder = ScriptBuilder::new();
             builder.emit_opcode(OpCode::PUSHNULL);
             builder.emit_push_bigint(amount.clone()).expect("bigint");
-            builder.emit_push(&to.to_bytes());
-            builder.emit_push(&from.to_bytes());
+            builder.emit_push(to.as_byte_slice());
+            builder.emit_push(from.as_byte_slice());
             builder.emit_push_int(4);
             builder.emit_opcode(OpCode::PACK);
             builder.emit_push_int(CallFlags::ALL.bits() as i64);
             builder.emit_push(b"transfer");
-            builder.emit_push(&asset.to_bytes());
+            builder.emit_push(asset.as_byte_slice());
             builder.emit_syscall("System.Contract.Call").expect("syscall");
             builder.emit_opcode(OpCode::ASSERT);
             assert_eq!(pure, builder.to_array(), "mismatch for amount={amount}");

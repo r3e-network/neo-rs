@@ -135,13 +135,13 @@ impl KeyBuilder {
     /// Adds a `UInt160` to the key.
     #[inline]
     pub fn add_uint160(&mut self, key: &UInt160) -> &mut Self {
-        self.add(&key.to_bytes())
+        self.add(key.as_byte_slice())
     }
 
     /// Adds a `UInt256` to the key.
     #[inline]
     pub fn add_uint256(&mut self, key: &UInt256) -> &mut Self {
-        self.add(&key.to_bytes())
+        self.add(key.as_byte_slice())
     }
 
     /// Adds an i32 in big-endian format.

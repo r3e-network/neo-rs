@@ -101,7 +101,7 @@ where
 {
     let mut prefix_bytes = Vec::with_capacity(1 + UInt160::LENGTH);
     prefix_bytes.push(prefix);
-    prefix_bytes.extend_from_slice(&script_hash.to_bytes());
+    prefix_bytes.extend_from_slice(script_hash.as_byte_slice());
 
     let start_key = [prefix_bytes.as_slice(), &start.to_be_bytes()].concat();
     let end_key = [prefix_bytes.as_slice(), &end.to_be_bytes()].concat();
@@ -345,7 +345,7 @@ pub(super) fn asset_balances<K: BalanceKey>(
     let (balance_prefix, _, _) = (standard.prefixes)();
     let mut prefix = Vec::with_capacity(1 + UInt160::LENGTH);
     prefix.push(balance_prefix);
-    prefix.extend_from_slice(&script_hash.to_bytes());
+    prefix.extend_from_slice(script_hash.as_byte_slice());
     let balances = find_prefix::<K, TokenBalance>(service.store().as_ref(), &prefix, max_results)?;
 
     let store_cache = server.system().store_cache();

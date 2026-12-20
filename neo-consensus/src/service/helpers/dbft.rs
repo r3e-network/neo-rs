@@ -32,7 +32,7 @@ impl ConsensusService {
             .write_u32(payload.block_index)
             .map_err(|e| ConsensusError::state_error(e.to_string()))?;
         writer
-            .write_bytes(&sender.to_bytes())
+            .write_bytes(sender.as_byte_slice())
             .map_err(|e| ConsensusError::state_error(e.to_string()))?;
         writer
             .write_var_bytes(&message_bytes)

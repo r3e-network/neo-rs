@@ -273,7 +273,7 @@ impl RecoveryMessage {
             );
             let _ = writer.write_bytes(&bytes);
         } else if let Some(hash) = self.preparation_hash {
-            let _ = writer.write_var_bytes(&hash.to_bytes());
+            let _ = writer.write_var_bytes(hash.as_byte_slice());
         } else {
             let _ = writer.write_var_int(0);
         }

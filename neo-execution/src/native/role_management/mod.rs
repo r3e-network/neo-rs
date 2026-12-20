@@ -362,7 +362,7 @@ mod tests {
         sb.emit_opcode(OpCode::PACK);
         sb.emit_push_int(CallFlags::ALL.bits() as i64);
         sb.emit_push_string(method);
-        sb.emit_push_byte_array(&contract_hash.to_bytes());
+        sb.emit_push_byte_array(contract_hash.as_byte_slice());
         sb.emit_syscall("System.Contract.Call")
             .expect("System.Contract.Call syscall");
     }

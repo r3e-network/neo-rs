@@ -504,7 +504,7 @@ impl ApplicationLogsService {
     fn write_log(&self, prefix: u8, hash: &UInt256, value: Value) -> Result<(), String> {
         let mut key = Vec::with_capacity(1 + 32);
         key.push(prefix);
-        key.extend_from_slice(&hash.to_bytes());
+        key.extend_from_slice(hash.as_byte_slice());
         let bytes = serde_json::to_vec(&value)
             .map_err(|err| format!("failed to serialize application log: {err}"))?;
 
@@ -530,7 +530,7 @@ impl ApplicationLogsService {
     fn read_log(&self, prefix: u8, hash: &UInt256) -> Option<Value> {
         let mut key = Vec::with_capacity(1 + 32);
         key.push(prefix);
-        key.extend_from_slice(&hash.to_bytes());
+        key.extend_from_slice(hash.as_byte_slice());
         let snapshot = self.store.snapshot();
         let raw = snapshot.try_get(&key)?;
         serde_json::from_slice(&raw).ok()

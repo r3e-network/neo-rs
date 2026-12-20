@@ -286,7 +286,7 @@ mod tests {
         script.emit_opcode(OpCode::ABORT);
 
         // If owner == alice -> return alice_bal else return bob_bal.
-        script.emit_push(&alice.to_bytes());
+        script.emit_push(alice.as_byte_slice());
         script.emit_opcode(OpCode::EQUAL);
         let else_jump = 4i32;
         script.emit_jump(OpCode::JMPIFNOT, else_jump).expect("jump");
@@ -327,7 +327,7 @@ mod tests {
     ) -> Option<BigInt> {
         let mut prefix = Vec::with_capacity(1 + UInt160::LENGTH);
         prefix.push(NEP11_BALANCE_PREFIX);
-        prefix.extend_from_slice(&user.to_bytes());
+        prefix.extend_from_slice(user.as_byte_slice());
         find_prefix::<Nep11BalanceKey, TokenBalance>(store.as_ref(), &prefix, 100)
             .expect("find prefix")
             .into_iter()

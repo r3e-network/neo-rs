@@ -69,7 +69,7 @@ impl ContractManagement {
         contract_hash: &UInt160,
     ) -> Result<()> {
         for group in &manifest.groups {
-            let ok = group.verify_signature(&contract_hash.to_bytes())?;
+            let ok = group.verify_signature(contract_hash.as_byte_slice())?;
             if !ok {
                 return Err(Error::invalid_data(
                     "Invalid group signature for contract".to_string(),

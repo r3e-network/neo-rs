@@ -51,12 +51,12 @@ impl Helper {
             let mut balances: Vec<(UInt160, BigInt)> = Vec::new();
             for account in &accounts {
                 let mut inner = ScriptBuilder::new();
-                inner.emit_push(&account.to_bytes());
+                inner.emit_push(account.as_byte_slice());
                 inner.emit_push_int(1);
                 inner.emit_opcode(OpCode::PACK);
                 inner.emit_push_int(CallFlags::READ_ONLY.bits() as i64);
                 inner.emit_push("balanceOf".as_bytes());
-                inner.emit_push(&asset_id.to_bytes());
+                inner.emit_push(asset_id.as_byte_slice());
                 inner
                     .emit_syscall("System.Contract.Call")
                     .map_err(|e| WalletError::Other(e.to_string()))?;

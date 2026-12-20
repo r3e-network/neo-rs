@@ -238,7 +238,7 @@ fn decode_address_or_hash(raw: &str, address_version: u8) -> Result<Value, Strin
     };
     let mut addr_payload = [0u8; 21];
     addr_payload[0] = address_version;
-    addr_payload[1..].copy_from_slice(&hash.to_bytes());
+    addr_payload[1..].copy_from_slice(hash.as_byte_slice());
     let address = neo_cryptography::Base58::encode_check(&addr_payload);
     let base64_le = neo_cryptography::Base64::encode(hash.to_bytes());
     Ok(json!({
