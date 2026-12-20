@@ -991,7 +991,10 @@ fn verify_dcap_qecd_p256(
         )));
     }
     let outer_cert_size = u32::from_le_bytes(sig_data[130..134].try_into().unwrap()) as usize;
-    let qecd = sig_data.get(134..134 + outer_cert_size).ok_or_else(|| {
+    let qecd_end = 134usize
+        .checked_add(outer_cert_size)
+        .ok_or_else(|| TeeError::AttestationFailed("DCAP outer_cert_size overflow".to_string()))?;
+    let qecd = sig_data.get(134..qecd_end).ok_or_else(|| {
         TeeError::AttestationFailed("truncated DCAP QEReportCertificationData".to_string())
     })?;
     if qecd.len() < QE_REPORT_LEN + 64 + 2 {
@@ -1022,8 +1025,14 @@ fn verify_dcap_qecd_p256(
         )));
     }
     let pck_len = u32::from_le_bytes(qecd[auth_end + 2..auth_end + 6].try_into().unwrap()) as usize;
+    let pem_start = auth_end
+        .checked_add(6)
+        .ok_or_else(|| TeeError::AttestationFailed("DCAP PCK header offset overflow".to_string()))?;
+    let pem_end = pem_start
+        .checked_add(pck_len)
+        .ok_or_else(|| TeeError::AttestationFailed("DCAP PCK length overflow".to_string()))?;
     let pem_bytes = qecd
-        .get(auth_end + 6..auth_end + 6 + pck_len)
+        .get(pem_start..pem_end)
         .ok_or_else(|| TeeError::AttestationFailed("truncated DCAP PCK PEM chain".to_string()))?;
 
     let certs = decode_pem_certificates(pem_bytes)?;
