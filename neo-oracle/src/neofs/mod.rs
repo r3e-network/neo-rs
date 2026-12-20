@@ -3,11 +3,13 @@
 mod auth;
 #[cfg(feature = "neofs-grpc")]
 mod grpc;
+#[cfg(feature = "neofs-grpc")]
+mod grpc_requests;
 mod http;
 mod json;
-mod parse;
 #[cfg(feature = "neofs-grpc")]
-mod proto;
+mod json_session;
+mod parse;
 
 #[cfg(test)]
 mod tests;
@@ -15,9 +17,13 @@ mod tests;
 use crate::settings::OracleServiceSettings;
 use auth::build_neofs_auth;
 use http::normalize_neofs_endpoint;
+use neo_neofs::{ContainerId, ObjectId};
 use neo_primitives::OracleResponseCode;
 use neo_wallets::KeyPair;
 use parse::{parse_neofs_request, parse_neofs_request_neogo};
+
+#[cfg(feature = "neofs-grpc")]
+pub(super) use neo_neofs::grpc::proto::neo::fs::v2 as neofs_v2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct NeoFsRange {
@@ -35,8 +41,8 @@ enum NeoFsCommand {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct NeoFsRequest {
-    container: String,
-    object: String,
+    container: ContainerId,
+    object: ObjectId,
     command: NeoFsCommand,
 }
 
@@ -46,14 +52,6 @@ struct NeoFsAuth {
     signature: Option<String>,
     signature_key: Option<String>,
     wallet_connect: bool,
-}
-
-fn decode_raw_base58(value: &str, expected_len: Option<usize>) -> Option<Vec<u8>> {
-    let decoded = neo_cryptography::Base58::decode(value).ok()?;
-    if expected_len.is_some_and(|len| decoded.len() != len) {
-        return None;
-    }
-    Some(decoded)
 }
 
 /// Client for the NeoFS oracle protocol (REST, plus gRPC under `neofs-grpc`).
@@ -88,7 +86,7 @@ impl OracleNeoFsProtocol {
         Self::try_new().expect("failed to build neofs http client")
     }
 
-    /// Resolves a `neofs://` oracle request against the configured endpoint.
+    /// Resolves a `neofs:` oracle request against the configured endpoint.
     pub async fn process(
         &self,
         settings: &OracleServiceSettings,

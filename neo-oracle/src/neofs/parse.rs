@@ -1,4 +1,7 @@
-use super::{NeoFsCommand, NeoFsRange, NeoFsRequest, decode_raw_base58};
+//! NeoFS oracle URI parsing, delegating ID and range validation to `neo-neofs`.
+
+use super::{NeoFsCommand, NeoFsRange, NeoFsRequest};
+use neo_neofs::{ContainerId, ObjectId, UriCommand, parse_neofs_uri, range::parse_range, resolve_command};
 
 pub(super) fn parse_neofs_request(url: &str) -> Result<NeoFsRequest, String> {
     let (_, suffix) = url
@@ -12,17 +15,14 @@ pub(super) fn parse_neofs_request(url: &str) -> Result<NeoFsRequest, String> {
         path = before;
     }
     let segments: Vec<&str> = path.split('/').collect();
-    if segments.len() < 2 {
+    if segments.len() < 2 || segments[0].is_empty() || segments[1].is_empty() {
         return Err("Invalid neofs url".to_string());
     }
 
-    let container = segments[0].to_string();
-    let object = segments[1].to_string();
-    if container.is_empty() || object.is_empty() {
-        return Err("Invalid neofs url".to_string());
-    }
-    validate_neofs_id(&container, "container")?;
-    validate_neofs_id(&object, "object")?;
+    let container = ContainerId::from_base58(segments[0])
+        .map_err(|_| "invalid neofs container id".to_string())?;
+    let object =
+        ObjectId::from_base58(segments[1]).map_err(|_| "invalid neofs object id".to_string())?;
 
     if segments.len() == 2 {
         return Ok(NeoFsRequest {
@@ -32,8 +32,7 @@ pub(super) fn parse_neofs_request(url: &str) -> Result<NeoFsRequest, String> {
         });
     }
 
-    let command = segments[2];
-    let command = match command {
+    let command = match segments[2] {
         "range" => {
             let range_raw = segments
                 .get(3)
@@ -62,51 +61,26 @@ pub(super) fn parse_neofs_range(raw: &str) -> Result<NeoFsRange, String> {
     let decoded = percent_encoding::percent_decode_str(raw)
         .decode_utf8()
         .map_err(|_| "object range is invalid (expected 'Offset|Length')".to_string())?;
-    let (offset_str, length_str) = decoded
-        .split_once('|')
-        .ok_or_else(|| "object range is invalid (expected 'Offset|Length')".to_string())?;
-    let offset = offset_str
-        .parse::<u64>()
-        .map_err(|_| "object range is invalid (expected 'Offset|Length')".to_string())?;
-    let length = length_str
-        .parse::<u64>()
+    let (offset, length) = parse_range(&decoded)
         .map_err(|_| "object range is invalid (expected 'Offset|Length')".to_string())?;
     Ok(NeoFsRange { offset, length })
 }
 
-fn validate_neofs_id(value: &str, kind: &str) -> Result<(), String> {
-    if decode_raw_base58(value, Some(32)).is_none() {
-        return Err(format!("invalid neofs {kind} id"));
-    }
-    Ok(())
-}
-
-/// Fallback for the neo-go `neofs:` URI dialect, served by the ported
-/// `neo-fs` crate (`parseNeoFSURL` plus the `GetWithClient` command
-/// dispatch). The C#-parity parser above covers the URLs C# oracle nodes
-/// produce; neo-go additionally accepts a few forms (e.g. the
-/// trailing-slash payload request `neofs:<cid>/<oid>/`), treats the
-/// opaque part raw (no percent-decoding of ranges) and applies full
-/// `net/url` handling to query and fragment, so requests produced by
-/// neo-go nodes must resolve through its dialect too.
+/// Fallback for the neo-go `neofs:` URI dialect, served by `neo-neofs`
+/// (`parseNeoFSURL` plus `GetWithClient` command dispatch).
 pub(super) fn parse_neofs_request_neogo(url: &str) -> Result<NeoFsRequest, String> {
-    let parsed = neo_neofs::parse_neofs_uri(url)
-        .map_err(|err| err.to_string())?;
-    let command = match neo_neofs::resolve_command(&parsed.rest)
-        .map_err(|err| err.to_string())?
-    {
-        neo_neofs::UriCommand::Payload => NeoFsCommand::Payload,
-        neo_neofs::UriCommand::Header => NeoFsCommand::Header,
-        neo_neofs::UriCommand::Range { offset, length } => {
-            NeoFsCommand::Range(NeoFsRange { offset, length })
-        }
-        neo_neofs::UriCommand::Hash { range } => {
+    let parsed = parse_neofs_uri(url).map_err(|err| err.to_string())?;
+    let command = match resolve_command(&parsed.rest).map_err(|err| err.to_string())? {
+        UriCommand::Payload => NeoFsCommand::Payload,
+        UriCommand::Header => NeoFsCommand::Header,
+        UriCommand::Range { offset, length } => NeoFsCommand::Range(NeoFsRange { offset, length }),
+        UriCommand::Hash { range } => {
             NeoFsCommand::Hash(range.map(|(offset, length)| NeoFsRange { offset, length }))
         }
     };
     Ok(NeoFsRequest {
-        container: parsed.address.container.to_base58(),
-        object: parsed.address.object.to_base58(),
+        container: parsed.address.container,
+        object: parsed.address.object,
         command,
     })
 }

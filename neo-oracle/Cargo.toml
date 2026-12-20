@@ -32,7 +32,6 @@ neo-neofs = { workspace = true }
 neo-system = { workspace = true }
 
 async-trait = { workspace = true }
-base64 = { workspace = true }
 futures = { workspace = true }
 parking_lot = { workspace = true }
 percent-encoding = { workspace = true }
