@@ -12,7 +12,6 @@ mod tests {
     use neo_storage::persistence::PersistenceDataCache;
     use neo_vm::VmState;
     use parking_lot::Mutex;
-    use std::collections::HashMap;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -92,7 +91,7 @@ mod tests {
         }
 
         fn seed_native_contracts(&self) -> SeededNativeContracts {
-            HashMap::new()
+            SeededNativeContracts::default()
         }
 
         fn native_cache_handle(&self) -> NativeCacheHandle {

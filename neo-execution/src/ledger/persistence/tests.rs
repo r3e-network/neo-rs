@@ -13,7 +13,7 @@ use neo_primitives::{TriggerType, UInt256, Verifiable};
 use neo_protocol::payloads::Transaction;
 use neo_vm::VmState;
 use parking_lot::Mutex;
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 type Log = Arc<Mutex<Vec<String>>>;
@@ -66,7 +66,7 @@ impl NativeEnginePort for MockNative {
         std::mem::take(&mut self.states)
     }
     fn seed_native_contracts(&self) -> SeededNativeContracts {
-        HashMap::new()
+        SeededNativeContracts::default()
     }
     fn native_cache_handle(&self) -> NativeCacheHandle {
         Arc::new(Mutex::new(NativeContractsCache::default()))

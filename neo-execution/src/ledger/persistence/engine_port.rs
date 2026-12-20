@@ -30,19 +30,17 @@
 use super::error::LedgerError;
 use super::receipt::ExecutionReceipt;
 use crate::application_engine::{LedgerTransactionStates, NativeContractsCache};
-use crate::contract_state::ContractState;
-use neo_primitives::{UInt160, UInt256, Verifiable};
+use neo_primitives::{UInt256, Verifiable};
 use neo_protocol::payloads::Block;
 use neo_storage::persistence::PersistenceDataCache;
 use neo_vm::{RwSetTracker, VmState};
 use parking_lot::Mutex;
-use std::collections::HashMap;
 use std::sync::Arc;
 
 /// Native contract states seeded from the `OnPersist` engine into child engines
-/// (step 8). Contains *only* native contract hashes; the filtering that the legacy core
-/// performed with `retain(native_hashes)` is the port implementation's responsibility.
-pub type SeededNativeContracts = HashMap<UInt160, Arc<ContractState>>;
+/// (step 8). Backed by an immutable `Arc<FxHashMap>` so cloning per transaction
+/// is a single atomic refcount increment.
+pub type SeededNativeContracts = crate::application_engine::SharedContractMap;
 
 /// Opaque handle to the shared native-contracts cache threaded from the `OnPersist`
 /// engine into every child engine (step 8).

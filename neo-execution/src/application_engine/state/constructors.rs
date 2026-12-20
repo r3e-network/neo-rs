@@ -46,7 +46,7 @@ impl ApplicationEngine {
             persisting_block,
             protocol_settings.into(),
             gas_limit,
-            HashMap::new(),
+            SharedContractMap::default(),
             native_contract_cache,
             diagnostic,
             native_services,
@@ -91,7 +91,7 @@ impl ApplicationEngine {
         persisting_block: Option<Arc<Block>>,
         protocol_settings: Arc<ProtocolSettings>,
         gas_limit: i64,
-        contracts: HashMap<UInt160, Arc<ContractState>>,
+        contracts: SharedContractMap,
         native_contract_cache: Arc<Mutex<NativeContractsCache>>,
         diagnostic: Option<Box<dyn Diagnostic>>,
         native_services: EngineNativeServices,
@@ -174,7 +174,7 @@ impl ApplicationEngine {
             cached_hardfork_mask: OnceLock::new(),
             configured_hardfork_surface: (false, false, false),
             native_contract_cache,
-            contracts,
+            contracts: ContractCache::from_shared_base(contracts),
             contracts_dirty: false,
             suppress_unobserved_notifications: false,
             contract_query_results: rustc_hash::FxHashMap::default(),
@@ -246,7 +246,7 @@ impl ApplicationEngine {
         diagnostic: Option<Box<dyn Diagnostic>>,
         native_services: EngineNativeServices,
     ) -> CoreResult<Self> {
-        let contracts = contracts
+        let contracts: rustc_hash::FxHashMap<UInt160, Arc<ContractState>> = contracts
             .into_iter()
             .map(|(hash, state)| (hash, Arc::new(state)))
             .collect();
@@ -257,7 +257,7 @@ impl ApplicationEngine {
             persisting_block,
             protocol_settings,
             gas_limit,
-            contracts,
+            Arc::new(contracts),
             native_contract_cache,
             diagnostic,
             native_services,
@@ -275,7 +275,7 @@ impl ApplicationEngine {
         persisting_block: Option<Arc<Block>>,
         protocol_settings: impl Into<Arc<ProtocolSettings>>,
         gas_limit: i64,
-        contracts: HashMap<UInt160, Arc<ContractState>>,
+        contracts: SharedContractMap,
         native_contract_cache: Arc<Mutex<NativeContractsCache>>,
         diagnostic: Option<Box<dyn Diagnostic>>,
         native_services: EngineNativeServices,
@@ -294,19 +294,22 @@ impl ApplicationEngine {
             false,
         )
     }
-    /// Collects shared `Arc<ContractState>` handles for registered native contracts without
-    /// building temporary `Vec`/`HashSet` filters.
-    pub fn seeded_native_contracts_snapshot(&self) -> HashMap<UInt160, Arc<ContractState>> {
+    /// Collects shared `Arc<ContractState>` handles for registered native contracts into
+    /// an immutable `Arc<FxHashMap>` so child transactions seed in O(1).
+    pub fn seeded_native_contracts_snapshot(&self) -> SharedContractMap {
         if self.contracts.is_empty() {
-            return HashMap::new();
+            return SharedContractMap::default();
         }
-        let mut seeded = HashMap::with_capacity(self.native_registry.len());
+        let mut seeded = rustc_hash::FxHashMap::with_capacity_and_hasher(
+            self.native_registry.len(),
+            Default::default(),
+        );
         for hash in self.native_registry.hashes_iter() {
             if let Some(state) = self.contracts.get(hash) {
                 seeded.insert(*hash, Arc::clone(state));
             }
         }
-        seeded
+        Arc::new(seeded)
     }
 
     fn reset_reusable_execution_fields(
@@ -314,7 +317,7 @@ impl ApplicationEngine {
         trigger: TriggerType,
         script_container: Option<Arc<dyn Verifiable>>,
         gas_limit: i64,
-        seeded: &HashMap<UInt160, Arc<ContractState>>,
+        seeded: &SharedContractMap,
         keep_transaction_states: bool,
         clear_profiler: bool,
     ) {
@@ -344,20 +347,8 @@ impl ApplicationEngine {
         self.notifications.clear();
         self.logs.clear();
         self.chain_queries = None;
-        let contracts_match = !self.contracts_dirty
-            && self.contracts.len() == seeded.len()
-            && seeded.iter().all(|(k, v)| {
-                self.contracts
-                    .get(k)
-                    .is_some_and(|existing| Arc::ptr_eq(existing, v))
-            });
-        if !contracts_match {
-            self.contracts.clear();
-            for (hash, state) in seeded {
-                self.contracts.insert(*hash, Arc::clone(state));
-            }
-            self.contracts_dirty = false;
-        }
+        self.contracts.reset_to_seeded(seeded);
+        self.contracts_dirty = false;
         self.contract_query_results.clear();
         self.native_fee_whitelist.clear();
         self.native_blocked_accounts.clear();
@@ -426,7 +417,7 @@ impl ApplicationEngine {
         snapshot_cache: Arc<PersistenceDataCache>,
         persisting_block: Arc<Block>,
         gas_limit: i64,
-        seeded: &HashMap<UInt160, Arc<ContractState>>,
+        seeded: &SharedContractMap,
         cache: Arc<Mutex<NativeContractsCache>>,
     ) -> bool {
         if !self.can_reuse_for_next_block() {
@@ -475,7 +466,7 @@ impl ApplicationEngine {
         &mut self,
         script_container: Option<Arc<dyn Verifiable>>,
         gas_limit: i64,
-        seeded: &HashMap<UInt160, Arc<ContractState>>,
+        seeded: &SharedContractMap,
     ) -> bool {
         if !self.can_reuse_for_next_block() || self.trigger != TriggerType::Application {
             return false;
@@ -530,7 +521,7 @@ impl ApplicationEngine {
         script_container: Option<Arc<dyn Verifiable>>,
         snapshot_cache: Arc<PersistenceDataCache>,
         gas_limit: i64,
-        seeded: &HashMap<UInt160, Arc<ContractState>>,
+        seeded: &SharedContractMap,
     ) -> bool {
         self.try_reset_for_next_speculation_inner(
             script_container,
@@ -549,7 +540,7 @@ impl ApplicationEngine {
         script_container: Option<Arc<dyn Verifiable>>,
         snapshot_cache: Arc<PersistenceDataCache>,
         gas_limit: i64,
-        seeded: &HashMap<UInt160, Arc<ContractState>>,
+        seeded: &SharedContractMap,
         cache: Arc<Mutex<NativeContractsCache>>,
     ) -> bool {
         self.try_reset_for_next_speculation_inner(
@@ -566,7 +557,7 @@ impl ApplicationEngine {
         script_container: Option<Arc<dyn Verifiable>>,
         snapshot_cache: Arc<PersistenceDataCache>,
         gas_limit: i64,
-        seeded: &HashMap<UInt160, Arc<ContractState>>,
+        seeded: &SharedContractMap,
         next_cache: Option<Arc<Mutex<NativeContractsCache>>>,
     ) -> bool {
         if !self.can_reuse_for_next_block()
@@ -767,7 +758,10 @@ mod reset_pool_tests {
         .expect("engine");
 
         let (h1, c1_v0) = dummy_contract(-1, "v0");
-        let seeded_v0 = HashMap::from([(h1, Arc::clone(&c1_v0))]);
+        let seeded_v0: SharedContractMap = Arc::new(rustc_hash::FxHashMap::from_iter([(
+            h1,
+            Arc::clone(&c1_v0),
+        )]));
         engine.reset_reusable_execution_fields(
             TriggerType::Application,
             None,
@@ -781,7 +775,10 @@ mod reset_pool_tests {
         // Same keys & map len, but new post-hardfork Arc<ContractState>:
         // must refresh even when contracts_dirty is false AND when true.
         let (_, c1_v1) = dummy_contract(-1, "v1");
-        let seeded_v1 = HashMap::from([(h1, Arc::clone(&c1_v1))]);
+        let seeded_v1: SharedContractMap = Arc::new(rustc_hash::FxHashMap::from_iter([(
+            h1,
+            Arc::clone(&c1_v1),
+        )]));
         engine.contracts_dirty = false;
         engine.reset_reusable_execution_fields(
             TriggerType::Application,
@@ -794,7 +791,10 @@ mod reset_pool_tests {
         assert!(Arc::ptr_eq(engine.contracts.get(&h1).unwrap(), &c1_v1));
 
         let (_, c1_v2) = dummy_contract(-1, "v2");
-        let seeded_v2 = HashMap::from([(h1, Arc::clone(&c1_v2))]);
+        let seeded_v2: SharedContractMap = Arc::new(rustc_hash::FxHashMap::from_iter([(
+            h1,
+            Arc::clone(&c1_v2),
+        )]));
         engine.contracts_dirty = true;
         engine.reset_reusable_execution_fields(
             TriggerType::Application,

@@ -763,17 +763,14 @@ impl ApplicationEngine {
     }
     /// Returns a snapshot (clone) of the deployed contract states known to this engine.
     pub fn contracts_snapshot(&self) -> HashMap<UInt160, ContractState> {
-        self.contracts
-            .iter()
-            .map(|(hash, state)| (*hash, (**state).clone()))
-            .collect()
+        self.contracts.to_cloned_state_map()
     }
     /// Returns a cheap snapshot with shared contract states.
     ///
     /// Public for profiling; normal callers should use [`Self::contracts_snapshot`].
     #[doc(hidden)]
     pub fn contracts_shared_snapshot(&self) -> HashMap<UInt160, Arc<ContractState>> {
-        self.contracts.clone()
+        self.contracts.to_shared_hash_map()
     }
     /// Returns a clone of the current snapshot cache.
     pub fn snapshot_cache(&self) -> Arc<PersistenceDataCache> {

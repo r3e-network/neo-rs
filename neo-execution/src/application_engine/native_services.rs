@@ -353,7 +353,6 @@ mod tests {
     use neo_primitives::{UInt256, Verifiable};
     use neo_protocol::ProtocolSettings;
     use parking_lot::Mutex;
-    use std::collections::HashMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct SnapshotReader {
@@ -680,7 +679,10 @@ mod tests {
             None,
             ProtocolSettings::default(),
             TEST_MODE_GAS,
-            HashMap::from([(native.hash, Arc::clone(&state))]),
+            Arc::new(rustc_hash::FxHashMap::from_iter([(
+                native.hash,
+                Arc::clone(&state),
+            )])),
             Arc::clone(&cache),
             None,
             services(registry, reader, resolver),

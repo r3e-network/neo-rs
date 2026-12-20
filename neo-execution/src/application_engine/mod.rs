@@ -435,6 +435,163 @@ struct PendingNativeCompletion {
     arg_count: usize,
     return_item: Option<StackItem>,
 }
+/// Immutable shared map of preloaded contract states (typically native contracts)
+/// passed into per-transaction engines with O(1) atomic clone instead of cloning
+/// a `HashMap`.
+pub type SharedContractMap = Arc<rustc_hash::FxHashMap<UInt160, Arc<ContractState>>>;
+
+/// Two-level copy-on-write contract state table: shares the immutable seeded
+/// native-contract map across transactions and allocates the small `FxHashMap`
+/// overlay lazily on first mutation or user-contract load.
+#[derive(Clone, Default)]
+pub(super) struct ContractCache {
+    base: Option<SharedContractMap>,
+    overlay: rustc_hash::FxHashMap<UInt160, Option<Arc<ContractState>>>,
+    base_cleared: bool,
+}
+
+impl ContractCache {
+    #[inline]
+    pub(super) fn from_shared_base(base: SharedContractMap) -> Self {
+        Self {
+            base: (!base.is_empty()).then_some(base),
+            overlay: rustc_hash::FxHashMap::default(),
+            base_cleared: false,
+        }
+    }
+
+    #[inline]
+    pub(super) fn get(&self, hash: &UInt160) -> Option<&Arc<ContractState>> {
+        if !self.overlay.is_empty()
+            && let Some(entry) = self.overlay.get(hash)
+        {
+            return entry.as_ref();
+        }
+        if self.base_cleared {
+            return None;
+        }
+        self.base.as_ref()?.get(hash)
+    }
+
+    #[inline]
+    pub(super) fn contains_key(&self, hash: &UInt160) -> bool {
+        self.get(hash).is_some()
+    }
+
+    #[inline]
+    pub(super) fn insert(&mut self, hash: UInt160, state: Arc<ContractState>) {
+        self.overlay.insert(hash, Some(state));
+    }
+
+    #[inline]
+    pub(super) fn remove(&mut self, hash: &UInt160) {
+        if self.base_cleared {
+            self.overlay.remove(hash);
+        } else {
+            self.overlay.insert(*hash, None);
+        }
+    }
+
+    #[inline]
+    pub(super) fn clear(&mut self) {
+        self.overlay.clear();
+        self.base_cleared = true;
+    }
+
+    pub(super) fn retain(&mut self, mut keep: impl FnMut(&UInt160) -> bool) {
+        self.overlay.retain(|hash, entry| match entry {
+            Some(_) => keep(hash),
+            None => !self.base_cleared,
+        });
+        if !self.base_cleared
+            && let Some(base) = self.base.as_ref()
+        {
+            for hash in base.keys() {
+                if !keep(hash) {
+                    self.overlay.insert(*hash, None);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn reset_to_seeded(&mut self, seeded: &SharedContractMap) {
+        self.overlay.clear();
+        self.base_cleared = false;
+        self.base = (!seeded.is_empty()).then(|| Arc::clone(seeded));
+    }
+
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub(super) fn len(&self) -> usize {
+        if self.base_cleared {
+            return self.overlay.values().filter(|v| v.is_some()).count();
+        }
+        let Some(base) = self.base.as_ref() else {
+            return self.overlay.values().filter(|v| v.is_some()).count();
+        };
+        if self.overlay.is_empty() {
+            return base.len();
+        }
+        let mut count = base.len();
+        for (hash, entry) in &self.overlay {
+            match (base.contains_key(hash), entry.is_some()) {
+                (false, true) => count += 1,
+                (true, false) => count = count.saturating_sub(1),
+                _ => {}
+            }
+        }
+        count
+    }
+
+    pub(super) fn to_cloned_state_map(&self) -> HashMap<UInt160, ContractState> {
+        let mut out = HashMap::with_capacity(self.len());
+        if !self.base_cleared
+            && let Some(base) = self.base.as_ref()
+        {
+            for (hash, state) in base.iter() {
+                out.insert(*hash, (**state).clone());
+            }
+        }
+        for (hash, entry) in &self.overlay {
+            match entry {
+                Some(state) => {
+                    out.insert(*hash, (**state).clone());
+                }
+                None => {
+                    out.remove(hash);
+                }
+            }
+        }
+        out
+    }
+
+    pub(super) fn to_shared_hash_map(&self) -> HashMap<UInt160, Arc<ContractState>> {
+        let mut out = HashMap::with_capacity(self.len());
+        if !self.base_cleared
+            && let Some(base) = self.base.as_ref()
+        {
+            for (hash, state) in base.iter() {
+                out.insert(*hash, Arc::clone(state));
+            }
+        }
+        for (hash, entry) in &self.overlay {
+            match entry {
+                Some(state) => {
+                    out.insert(*hash, Arc::clone(state));
+                }
+                None => {
+                    out.remove(hash);
+                }
+            }
+        }
+        out
+    }
+}
+
 /// The Neo N3 application engine: executes smart contracts on the VM,
 /// charging GAS for syscalls and collecting notifications and logs.
 pub struct ApplicationEngine {
@@ -505,10 +662,9 @@ pub struct ApplicationEngine {
     /// table and default interop registry, used to validate safe cross-block pooling.
     configured_hardfork_surface: (bool, bool, bool),
     native_contract_cache: Arc<Mutex<NativeContractsCache>>,
-    /// Contract states are shared via `Arc` so the per-transaction engines in a
-    /// block can clone the native-contract map without copying NEF scripts and
-    /// manifests. Mutations replace the `Arc` in that engine's map only.
-    contracts: HashMap<UInt160, Arc<ContractState>>,
+    /// Copy-on-write contract states sharing the immutable seeded native map via
+    /// `Arc<FxHashMap>`. Mutations allocate only in the per-engine overlay.
+    contracts: ContractCache,
     /// Tracks whether `contracts` has been mutated since the last seeded reset,
     /// avoiding repeated per-transaction key verification scans.
     contracts_dirty: bool,

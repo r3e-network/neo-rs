@@ -274,7 +274,7 @@ impl InteropHost for ApplicationEngine {
                     }
                 }
                 self.contracts
-                    .retain(|hash, _| self.native_registry.is_native(hash));
+                    .retain(|hash| self.native_registry.is_native(hash));
                 self.contract_query_results.clear();
                 self.native_fee_whitelist.clear();
                 self.native_blocked_accounts.clear();
