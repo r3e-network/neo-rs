@@ -82,7 +82,7 @@ pub trait NativeContract: Any + Send + Sync {
         }
 
         hardforks.extend(self.activations());
-        hardforks.sort();
+        hardforks.sort_unstable();
         hardforks.dedup();
         hardforks
     }

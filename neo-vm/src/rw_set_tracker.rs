@@ -802,7 +802,7 @@ impl RwSetTracker {
                 }
             }
         }
-        stale.sort();
+        stale.sort_unstable();
         stale.dedup();
         stale
     }

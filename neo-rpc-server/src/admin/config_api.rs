@@ -269,9 +269,7 @@ pub fn apply_config_changes(
                 ))
             })?;
 
-        if is_secret_key(&change.key)
-            && change.value == serde_json::Value::String(SECRET_MASK.to_string())
-        {
+        if is_secret_key(&change.key) && change.value.as_str() == Some(SECRET_MASK) {
             return Err(
                 crate::rpc_error::RpcError::invalid_params().with_data(format!(
                     "'{}.{}': refusing to write the masked placeholder; type a real value",
