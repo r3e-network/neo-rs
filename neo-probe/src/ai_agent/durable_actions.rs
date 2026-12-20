@@ -38,7 +38,7 @@ pub struct ActionCatalogEntry {
 }
 
 /// Fixed catalog of supported operational actions and their resource caps.
-pub const OPERATIONAL_ACTION_CATALOG: [ActionCatalogEntry; 6] = [
+pub const OPERATIONAL_ACTION_CATALOG: [ActionCatalogEntry; 12] = [
     ActionCatalogEntry {
         action: OperationalAction::IncreaseSampling,
         maximum_reservation: ActionResourceReservation {
@@ -90,6 +90,60 @@ pub const OPERATIONAL_ACTION_CATALOG: [ActionCatalogEntry; 6] = [
             slots: 1,
             memory_bytes: 131_072,
             max_runtime_ms: 10_000,
+        },
+        target_required: false,
+    },
+    ActionCatalogEntry {
+        action: OperationalAction::QuarantinePeerIp,
+        maximum_reservation: ActionResourceReservation {
+            slots: 1,
+            memory_bytes: 65_536,
+            max_runtime_ms: 2_000,
+        },
+        target_required: true,
+    },
+    ActionCatalogEntry {
+        action: OperationalAction::ReleasePeerIp,
+        maximum_reservation: ActionResourceReservation {
+            slots: 1,
+            memory_bytes: 65_536,
+            max_runtime_ms: 2_000,
+        },
+        target_required: true,
+    },
+    ActionCatalogEntry {
+        action: OperationalAction::TightenRpcShield,
+        maximum_reservation: ActionResourceReservation {
+            slots: 1,
+            memory_bytes: 32_768,
+            max_runtime_ms: 1_000,
+        },
+        target_required: false,
+    },
+    ActionCatalogEntry {
+        action: OperationalAction::RelaxRpcShield,
+        maximum_reservation: ActionResourceReservation {
+            slots: 1,
+            memory_bytes: 32_768,
+            max_runtime_ms: 1_000,
+        },
+        target_required: false,
+    },
+    ActionCatalogEntry {
+        action: OperationalAction::RaiseMempoolFeeFloor,
+        maximum_reservation: ActionResourceReservation {
+            slots: 1,
+            memory_bytes: 32_768,
+            max_runtime_ms: 1_000,
+        },
+        target_required: false,
+    },
+    ActionCatalogEntry {
+        action: OperationalAction::ResetMempoolFeeFloor,
+        maximum_reservation: ActionResourceReservation {
+            slots: 1,
+            memory_bytes: 32_768,
+            max_runtime_ms: 1_000,
         },
         target_required: false,
     },

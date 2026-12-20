@@ -179,19 +179,21 @@ pub(super) fn host_with(
         mempool,
         execution: Arc::new(MockExecution),
         probe: Arc::new(MockProbe),
+        network_defense: Arc::new(crate::ai_agent::NoopNetworkDefenseHost),
+        rpc_shield: Arc::new(crate::ai_agent::NoopRpcShieldHost),
     }
 }
 
-pub(super) fn host(height: u32, peers: Option<PeerObservation>) -> RuntimeHost {
+pub(crate) fn host(height: u32, peers: Option<PeerObservation>) -> RuntimeHost {
     host_with(Arc::new(MockMempool), height, peers)
 }
 
-pub(super) fn runtime(section: &DiagnosticsSection, host: RuntimeHost) -> AiAgentRuntime {
+pub(crate) fn runtime(section: &DiagnosticsSection, host: RuntimeHost) -> AiAgentRuntime {
     AiAgentRuntime::initialize_with_host(section, host, Arc::new(MemoryAuditLog::default()), None)
         .expect("runtime initializes")
 }
 
-pub(super) fn enabled_section() -> DiagnosticsSection {
+pub(crate) fn enabled_section() -> DiagnosticsSection {
     DiagnosticsSection {
         enabled: true,
         ..DiagnosticsSection::default()

@@ -229,7 +229,7 @@ impl AiAgentRuntime {
 
     /// Latest (view, active, expected validator) triple carried by an
     /// accepted `ConsensusState` evidence record, when one exists.
-    fn latest_consensus_context(&self) -> Option<(u32, u16, u16)> {
+    pub(crate) fn latest_consensus_context(&self) -> Option<(u32, u16, u16)> {
         let registry = self.inner.registry.lock();
         let field_u16 = |fields: &BTreeMap<String, Value>, name: &str| {
             u16::try_from(fields.get(name).and_then(Value::as_u64)?).ok()

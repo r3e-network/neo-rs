@@ -148,6 +148,7 @@ async fn all_llm_http_clients_reject_redirects_without_forwarding_credentials() 
         ),
         (ProviderKind::Anthropic, "NEO_TEST_ANTHROPIC_REDIRECT_KEY"),
         (ProviderKind::Ollama, "NEO_TEST_OLLAMA_REDIRECT_KEY"),
+        (ProviderKind::Hermes, "NEO_TEST_HERMES_REDIRECT_KEY"),
     ];
 
     for (kind, credential_env) in cases {
@@ -175,6 +176,9 @@ async fn all_llm_http_clients_reject_redirects_without_forwarding_credentials() 
                 Box::new(AnthropicProvider::new(config).expect("Anthropic provider"))
             }
             ProviderKind::Ollama => Box::new(OllamaProvider::new(config).expect("Ollama provider")),
+            ProviderKind::Hermes => {
+                Box::new(crate::ai_agent::HermesProvider::new(config).expect("Hermes provider"))
+            }
         };
 
         let result = provider.complete(request()).await;
@@ -233,4 +237,22 @@ fn endpoint_is_allowed_handles_ipv6_loopback_and_rejects_remote_http() {
     assert!(!endpoint_is_allowed(
         &Url::parse("http://[::ffff:192.0.2.1]:11434/api/chat").unwrap()
     ));
+}
+
+#[test]
+fn hermes_json_payload_strips_think_blocks_and_unwraps_tool_calls() {
+    let raw = "<think>analyzing telemetry\nchecking peer scores</think>\n{\"summary\":\"ok\",\"severity\":\"low\"}";
+    assert_eq!(
+        extract_hermes_json_payload(raw),
+        "{\"summary\":\"ok\",\"severity\":\"low\"}"
+    );
+
+    let tool_wrapped = "<think>reasoning</think>\n<tool_call>\n{\"name\":\"diagnose\",\"arguments\":{\"summary\":\"peer flood\"}}\n</tool_call>";
+    assert_eq!(
+        extract_hermes_json_payload(tool_wrapped),
+        "{\"name\":\"diagnose\",\"arguments\":{\"summary\":\"peer flood\"}}"
+    );
+
+    let plain = "  {\"status\":\"healthy\"}  ";
+    assert_eq!(extract_hermes_json_payload(plain), "{\"status\":\"healthy\"}");
 }

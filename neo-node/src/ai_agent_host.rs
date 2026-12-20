@@ -40,6 +40,8 @@ pub(crate) fn runtime_host(system: Arc<NeoSystem>, tasks: BackgroundTasks) -> Ru
         mempool: host.clone(),
         execution: host.clone(),
         probe: host,
+        network_defense: Arc::new(neo_probe::ai_agent::NoopNetworkDefenseHost),
+        rpc_shield: Arc::new(neo_probe::ai_agent::NoopRpcShieldHost),
     }
 }
 

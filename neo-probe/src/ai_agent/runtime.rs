@@ -358,6 +358,10 @@ fn decision_code(decision: OperationalDecision) -> &'static str {
         OperationalDecision::ModelInfluencedQuarantine => "model_influenced_quarantine",
         OperationalDecision::ConsensusRestartDisabled => "consensus_restart_disabled",
         OperationalDecision::UnpersistedCommit => "unpersisted_commit",
+        OperationalDecision::PeerQuarantineDisabled => "peer_quarantine_disabled",
+        OperationalDecision::RpcShieldDisabled => "rpc_shield_disabled",
+        OperationalDecision::MempoolFeeTuningDisabled => "mempool_fee_tuning_disabled",
+        OperationalDecision::PromptInjectionTainted => "prompt_injection_tainted",
     }
 }
 
@@ -368,14 +372,15 @@ mod hosts;
 mod probe;
 mod status;
 #[cfg(test)]
-mod test_support;
+pub(super) mod test_support;
 mod validation;
 mod worker;
 mod workers;
 
 pub use evidence::{EvidenceRegistry, QuarantineConfig, QuarantineMetadata};
 pub use hosts::{
-    ChainHost, ExecutionObservationHost, MempoolHost, ProbeHost, RuntimeConfig, RuntimeHost,
+    ChainHost, ExecutionObservationHost, MempoolHost, NetworkDefenseHost, NoopNetworkDefenseHost,
+    NoopRpcShieldHost, ProbeHost, RpcShieldHost, RuntimeConfig, RuntimeHost,
 };
 pub use status::{AiAgentStatusSnapshot, DiagnoseNowReport, EvidenceQueueStats};
 pub use worker::{

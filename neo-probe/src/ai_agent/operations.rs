@@ -126,6 +126,18 @@ pub enum OperationalAction {
     RestartAiWorker,
     /// Restart consensus after explicit enablement and safety checks.
     RestartConsensus,
+    /// Place a misbehaving peer IP into a TTL-bounded ban lease.
+    QuarantinePeerIp,
+    /// Release an active peer IP ban lease.
+    ReleasePeerIp,
+    /// Temporarily lower the heavy-RPC effective concurrency cap under saturation.
+    TightenRpcShield,
+    /// Restore the heavy-RPC effective concurrency cap to configured baseline.
+    RelaxRpcShield,
+    /// Temporarily raise the local unconfirmed mempool fee-per-byte floor during spam.
+    RaiseMempoolFeeFloor,
+    /// Restore the local unconfirmed mempool fee-per-byte floor to baseline (`1.0x`).
+    ResetMempoolFeeFloor,
 }
 
 /// Evidence reference used by the operational policy gate.
@@ -165,6 +177,12 @@ pub struct OperationalPolicyConfig {
     pub allow_transaction_quarantine: bool,
     /// Explicitly enables the otherwise disabled consensus restart action.
     pub allow_consensus_restart: bool,
+    /// Explicitly enables TTL-leased P2P peer IP quarantine.
+    pub allow_peer_quarantine: bool,
+    /// Explicitly enables adaptive heavy-RPC load shedding.
+    pub allow_rpc_shield: bool,
+    /// Explicitly enables bounded local mempool fee-floor boosts.
+    pub allow_mempool_fee_tuning: bool,
 }
 
 impl Default for OperationalPolicyConfig {
@@ -175,6 +193,9 @@ impl Default for OperationalPolicyConfig {
             observe_only: true,
             allow_transaction_quarantine: false,
             allow_consensus_restart: false,
+            allow_peer_quarantine: false,
+            allow_rpc_shield: false,
+            allow_mempool_fee_tuning: false,
         }
     }
 }
@@ -219,6 +240,14 @@ pub enum OperationalDecision {
     ConsensusRestartDisabled,
     /// Consensus restart is unsafe while a Commit is not durable.
     UnpersistedCommit,
+    /// Peer IP quarantine was not explicitly enabled.
+    PeerQuarantineDisabled,
+    /// Adaptive RPC shield tuning was not explicitly enabled.
+    RpcShieldDisabled,
+    /// Adaptive local mempool fee-floor tuning was not explicitly enabled.
+    MempoolFeeTuningDisabled,
+    /// Model/external recommendation cited only prompt-injection tainted evidence.
+    PromptInjectionTainted,
 }
 
 /// Deterministic operational policy gate. It performs no action itself.
@@ -267,6 +296,13 @@ impl OperationalPolicy {
         if !deterministic {
             return OperationalDecision::MissingDeterministicEvidence;
         }
+        if request.model_recommended
+            && records
+                .iter()
+                .all(|record| record.item.contains_prompt_injection())
+        {
+            return OperationalDecision::PromptInjectionTainted;
+        }
         if request.action != OperationalAction::QuarantineTransaction
             && records
                 .iter()
@@ -313,6 +349,29 @@ impl OperationalPolicy {
             if safety.has_unpersisted_commit {
                 return OperationalDecision::UnpersistedCommit;
             }
+        }
+        if request.action == OperationalAction::QuarantinePeerIp {
+            if !self.config.allow_peer_quarantine {
+                return OperationalDecision::PeerQuarantineDisabled;
+            }
+            if request.target.as_deref().is_none_or(str::is_empty) {
+                return OperationalDecision::MissingTarget;
+            }
+        }
+        if request.action == OperationalAction::ReleasePeerIp
+            && request.target.as_deref().is_none_or(str::is_empty)
+        {
+            return OperationalDecision::MissingTarget;
+        }
+        if request.action == OperationalAction::TightenRpcShield
+            && !self.config.allow_rpc_shield
+        {
+            return OperationalDecision::RpcShieldDisabled;
+        }
+        if request.action == OperationalAction::RaiseMempoolFeeFloor
+            && !self.config.allow_mempool_fee_tuning
+        {
+            return OperationalDecision::MempoolFeeTuningDisabled;
         }
         if self.config.observe_only {
             OperationalDecision::ObserveOnly

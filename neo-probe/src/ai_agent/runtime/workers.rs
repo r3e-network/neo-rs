@@ -178,8 +178,9 @@ impl AiAgentRuntime {
                                 diagnosis_permits.clone().try_acquire_owned(),
                                 new_agent(provider.clone(), Arc::clone(&audit)),
                             ) {
+                                let diag_weak = Arc::downgrade(&runtime.inner);
                                 tokio::spawn(async move {
-                                    let _ = agent
+                                    if let Ok(report) = agent
                                         .diagnose(
                                             &observation,
                                             &bundle,
@@ -187,7 +188,16 @@ impl AiAgentRuntime {
                                             evidence_refs,
                                             evidence_hashes,
                                         )
-                                        .await;
+                                        .await
+                                        && let Some(diagnosis) = report.diagnosis
+                                        && let Some(inner) = diag_weak.upgrade()
+                                    {
+                                        let mut ring = inner.recent_diagnoses.lock();
+                                        if ring.len() >= crate::ai_agent::decision::MAX_RECENT_DIAGNOSES {
+                                            ring.pop_front();
+                                        }
+                                        ring.push_back(diagnosis);
+                                    }
                                     drop(permit);
                                 });
                             }
@@ -417,7 +427,7 @@ impl AiAgentRuntime {
         self.inner.worker.lock().sampler = Some(task);
     }
 
-    pub(super) async fn audit_action(
+    pub(crate) async fn audit_action(
         &self,
         request: &OperationalActionRequest,
         records: &[EvidenceRecord],

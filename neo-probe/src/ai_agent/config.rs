@@ -66,6 +66,18 @@ pub struct DiagnosticsSection {
     pub rule_version: String,
     /// Enables otherwise disabled consensus restart policy evaluation.
     pub allow_consensus_restart: bool,
+    /// Enables bounded, TTL-leased P2P peer IP quarantine for misbehaving peers.
+    pub allow_peer_quarantine: bool,
+    /// Enables bounded adaptive heavy-RPC concurrency shedding during saturation.
+    pub allow_rpc_shield: bool,
+    /// Enables bounded local mempool fee-floor boost during spam floods.
+    pub allow_mempool_fee_tuning: bool,
+    /// Enables constitutionally clamped autonomous threshold self-tuning.
+    pub allow_autonomous_tuning: bool,
+    /// Optional jailed directory for distilled Hermes-compatible `SKILL.md` playbooks.
+    pub skills_dir: Option<String>,
+    /// Optional env var name storing the SHA-256-compared MCP defender capability token.
+    pub agent_capability_token_env: Option<CredentialEnv>,
     /// Enables the restricted probe interface. It remains fail-closed without containment.
     pub restricted_probe_enabled: bool,
     /// Absolute path to the fixed `neo-probe` worker executable.
@@ -105,6 +117,12 @@ impl Default for DiagnosticsSection {
             proposal_scan_budget: 2_048,
             rule_version: "node-diagnostics-v1".to_string(),
             allow_consensus_restart: false,
+            allow_peer_quarantine: false,
+            allow_rpc_shield: false,
+            allow_mempool_fee_tuning: false,
+            allow_autonomous_tuning: false,
+            skills_dir: None,
+            agent_capability_token_env: None,
             restricted_probe_enabled: false,
             restricted_probe_worker_path: "neo-probe".to_string(),
             restricted_probe_queue_capacity: 16,

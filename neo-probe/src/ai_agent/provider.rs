@@ -21,6 +21,8 @@ pub enum ProviderKind {
     Anthropic,
     /// Local or remote Ollama `/api/chat` API.
     Ollama,
+    /// Nous Research Hermes (OpenAI-compatible endpoint with `<think>`/`<tool_call>` JSON parsing).
+    Hermes,
 }
 
 /// Validated environment variable name holding a provider credential.
@@ -438,7 +440,7 @@ impl HttpTransport {
         if let Some(reference) = &self.config.credential_env {
             let credential = reference.resolve()?;
             match self.kind {
-                ProviderKind::OpenAiCompatible | ProviderKind::Ollama => {
+                ProviderKind::OpenAiCompatible | ProviderKind::Ollama | ProviderKind::Hermes => {
                     let mut value = HeaderValue::from_str(&format!("Bearer {credential}"))
                         .map_err(|_| {
                             ProviderError::InvalidConfig(
@@ -465,7 +467,7 @@ impl HttpTransport {
 
     fn payload(&self, request: &ModelRequest) -> Value {
         match self.kind {
-            ProviderKind::OpenAiCompatible => json!({
+            ProviderKind::OpenAiCompatible | ProviderKind::Hermes => json!({
                 "model": self.config.model,
                 "temperature": 0,
                 "max_tokens": request.max_output_tokens,
@@ -501,6 +503,18 @@ impl HttpTransport {
                 value
                     .pointer("/choices/0/message/content")
                     .and_then(Value::as_str),
+                value
+                    .pointer("/usage/prompt_tokens")
+                    .and_then(Value::as_u64),
+                value
+                    .pointer("/usage/completion_tokens")
+                    .and_then(Value::as_u64),
+            ),
+            ProviderKind::Hermes => (
+                value
+                    .pointer("/choices/0/message/content")
+                    .and_then(Value::as_str)
+                    .map(extract_hermes_json_payload),
                 value
                     .pointer("/usage/prompt_tokens")
                     .and_then(Value::as_u64),
@@ -636,10 +650,39 @@ http_provider!(
     ProviderKind::Anthropic,
     "Governed Anthropic HTTP advisory model provider."
 );
+/// Strips optional `<think>...</think>` reasoning blocks and unwraps
+/// `<tool_call>...</tool_call>` JSON payloads emitted by Nous Hermes models.
+#[must_use]
+pub fn extract_hermes_json_payload(raw: &str) -> &str {
+    let mut trimmed = raw.trim();
+    while let Some(start) = trimmed.find("<think>") {
+        if let Some(end_rel) = trimmed[start..].find("</think>") {
+            let after = start + end_rel + "</think>".len();
+            if start == 0 {
+                trimmed = trimmed[after..].trim();
+                continue;
+            }
+        }
+        break;
+    }
+    if let Some(tc_start) = trimmed.find("<tool_call>")
+        && let Some(tc_end_rel) = trimmed[tc_start..].find("</tool_call>")
+    {
+        let inner = &trimmed[tc_start + "<tool_call>".len()..tc_start + tc_end_rel];
+        return inner.trim();
+    }
+    trimmed
+}
+
 http_provider!(
     OllamaProvider,
     ProviderKind::Ollama,
     "Governed Ollama HTTP advisory model provider."
+);
+http_provider!(
+    HermesProvider,
+    ProviderKind::Hermes,
+    "Governed Nous Research Hermes HTTP advisory model provider."
 );
 
 #[cfg(test)]

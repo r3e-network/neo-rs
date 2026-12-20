@@ -55,6 +55,14 @@ pub struct RuntimeInner {
     /// provider. Purely informational for operator status reporting; the
     /// provider itself stays on the scheduled worker path.
     pub model_provider_configured: bool,
+    /// Latest five-plane autonomous perception snapshot.
+    pub latest_perception: Mutex<Option<crate::ai_agent::NodePerceptionSnapshot>>,
+    /// Reversible TTL-bounded defense lease manager.
+    pub defense_leases: Mutex<crate::ai_agent::DefenseLeaseManager>,
+    /// Constitutionally clamped adaptive anomaly thresholds.
+    pub adaptive_thresholds: Mutex<crate::ai_agent::AdaptiveThresholds>,
+    /// Bounded ring of recent validated advisory model diagnoses.
+    pub recent_diagnoses: Mutex<VecDeque<crate::ai_agent::diagnosis::Diagnosis>>,
 }
 
 impl std::fmt::Debug for RuntimeInner {
@@ -77,6 +85,7 @@ pub enum NodeModelProvider {
     OpenAiCompatible(OpenAiCompatibleProvider),
     Anthropic(AnthropicProvider),
     Ollama(OllamaProvider),
+    Hermes(crate::ai_agent::HermesProvider),
 }
 
 #[async_trait]
@@ -89,6 +98,7 @@ impl ModelProvider for NodeModelProvider {
             Self::OpenAiCompatible(provider) => provider.complete(request).await,
             Self::Anthropic(provider) => provider.complete(request).await,
             Self::Ollama(provider) => provider.complete(request).await,
+            Self::Hermes(provider) => provider.complete(request).await,
         }
     }
 }
@@ -122,6 +132,9 @@ pub fn build_model_provider(
         }
         ProviderKind::Anthropic => AnthropicProvider::new(config).map(NodeModelProvider::Anthropic),
         ProviderKind::Ollama => OllamaProvider::new(config).map(NodeModelProvider::Ollama),
+        ProviderKind::Hermes => {
+            crate::ai_agent::HermesProvider::new(config).map(NodeModelProvider::Hermes)
+        }
     }
 }
 
@@ -222,6 +235,10 @@ impl AiAgentRuntime {
                 sampling_interval_ms: AtomicU64::new(section.sampling_interval_ms),
                 base_sampling_interval_ms: section.sampling_interval_ms,
                 model_provider_configured: config.enabled && section.model_provider.is_some(),
+                latest_perception: Mutex::new(None),
+                defense_leases: Mutex::new(crate::ai_agent::DefenseLeaseManager::default()),
+                adaptive_thresholds: Mutex::new(crate::ai_agent::AdaptiveThresholds::default()),
+                recent_diagnoses: Mutex::new(VecDeque::new()),
                 config,
                 host,
                 evidence_ingress,

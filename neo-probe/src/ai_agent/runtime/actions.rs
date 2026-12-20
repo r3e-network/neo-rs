@@ -141,9 +141,14 @@ impl AiAgentRuntime {
                 self.request_worker_restart();
                 ActionResult::Executed
             }
-            OperationalAction::StartProbeRequest | OperationalAction::RestartConsensus => {
-                ActionResult::Unsupported
-            }
+            OperationalAction::StartProbeRequest
+            | OperationalAction::RestartConsensus
+            | OperationalAction::QuarantinePeerIp
+            | OperationalAction::ReleasePeerIp
+            | OperationalAction::TightenRpcShield
+            | OperationalAction::RelaxRpcShield
+            | OperationalAction::RaiseMempoolFeeFloor
+            | OperationalAction::ResetMempoolFeeFloor => ActionResult::Unsupported,
         };
         let effect_applied = result == ActionResult::Executed;
         let outcome = if effect_applied { "executed" } else { "failed" };

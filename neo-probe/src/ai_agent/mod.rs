@@ -13,10 +13,16 @@ mod chain_journal;
 mod config;
 /// Immutable compile-time AI safety constitution and operational ceilings.
 pub mod constitution;
+/// Autonomous OODA loop and governed external defense proposals.
+pub mod decision;
+/// Reversible TTL-bounded defense lease manager enforcing [`AiConstitution`].
+pub mod defense;
 mod diagnosis;
 mod durable_actions;
 mod evidence;
 mod operations;
+/// Five-plane autonomous perception snapshots, SLI scoring, and anomaly detectors.
+pub mod perception;
 mod probe;
 mod provider;
 mod runtime;
@@ -44,6 +50,19 @@ pub use audit::{
 };
 pub use config::{DiagnosticsSection, ModelProviderSection};
 pub use constitution::{AiConstitution, CONSTITUTION_VERSION};
+pub use decision::{
+    DefenseProposal, DefenseProposalReceipt, DefenseProposalRejection, MAX_RECENT_DIAGNOSES,
+    PerceptionTickReport,
+};
+pub use defense::{
+    DecisionOrigin, DefenseLease, DefenseLeaseManager, DefenseRejection, LeaseRollback,
+    RollbackReason, inverse_action,
+};
+pub use perception::{
+    AdaptiveThresholds, AnomalyDetectorSuite, AnomalyKind, ChainConsensusPlane, DetectedAnomaly,
+    MempoolExecutionPlane, NodePerceptionSnapshot, NodeSliScore, P2pThreatPlane,
+    PERCEPTION_RULE_VERSION, PeerThreatSample, ResourceHealthPlane, RpcPressurePlane, compute_sli,
+};
 pub use diagnosis::{
     ACTION_CATALOG, ActionId, ActionPolicy, ActionRecommendation, Diagnosis, DiagnosisError,
     DiagnosisValidator,
@@ -74,16 +93,18 @@ pub use probe::{
     TrustedLocalDiagnosticsIdentity, ValidatedProbeResult,
 };
 pub use provider::{
-    AnthropicProvider, CircuitBreakerConfig, CredentialEnv, GovernedProvider, HttpProviderConfig,
-    ModelProvider, ModelRequest, ModelResponse, OllamaProvider, OpenAiCompatibleProvider,
-    ProviderError, ProviderKind, RuntimeLimits,
+    AnthropicProvider, CircuitBreakerConfig, CredentialEnv, GovernedProvider, HermesProvider,
+    HttpProviderConfig, ModelProvider, ModelRequest, ModelResponse, OllamaProvider,
+    OpenAiCompatibleProvider, ProviderError, ProviderKind, RuntimeLimits,
+    extract_hermes_json_payload,
 };
 pub use runtime::{
     ActionResult, AdmissionVerdict, AiAgentRuntime, AiAgentStatusSnapshot, ChainBlockHash,
     ChainHost, DiagnoseNowReport, EvidenceQueueStats, EvidenceSubmitResult, ExecutionObservation,
-    ExecutionObservationHost, MempoolHost, PeerObservation, ProbeCompletion, ProbeControl,
-    ProbeHost, ProbeSession, ProbeSessionConfig, ProbeSubmissionError, QuarantineConfig,
-    QuarantineExpiryReview, QuarantineMetadata, RuntimeHost, SenderQuarantine,
+    ExecutionObservationHost, MempoolHost, NetworkDefenseHost, NoopNetworkDefenseHost,
+    NoopRpcShieldHost, PeerObservation, ProbeCompletion, ProbeControl, ProbeHost, ProbeSession,
+    ProbeSessionConfig, ProbeSubmissionError, QuarantineConfig, QuarantineExpiryReview,
+    QuarantineMetadata, RpcShieldHost, RuntimeHost, SenderQuarantine,
     TRANSACTION_EXECUTION_OBSERVATION_RULE_VERSION,
     TRANSACTION_EXECUTION_OBSERVATION_SCHEMA_VERSION, UnsignedTransaction,
 };

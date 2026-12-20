@@ -45,7 +45,75 @@ pub trait MempoolHost: Send + Sync {
         now_unix_ms: u64,
         limit: usize,
     ) -> Vec<QuarantineExpiryReview>;
+    /// Returns `(verified_count, unverified_count, capacity)` if available.
+    fn pool_counts(&self) -> Option<(usize, usize, usize)> {
+        None
+    }
+    /// Returns the active local AI fee floor multiplier in basis points (`10_000` = `1.0x`).
+    fn ai_fee_floor_bps(&self) -> u32 {
+        10_000
+    }
+    /// Sets the local unconfirmed mempool fee floor multiplier (clamped `10_000..=50_000`).
+    fn set_ai_fee_floor_bps(&self, _bps: u32) -> Result<u32, String> {
+        Ok(10_000)
+    }
 }
+
+/// P2P threat observation and TTL-leased peer IP quarantine capability.
+pub trait NetworkDefenseHost: Send + Sync {
+    /// Returns the current P2P connectivity and misbehaving-peer threat plane.
+    fn peer_threat_snapshot(
+        &self,
+        _misbehavior_threshold: i32,
+    ) -> crate::ai_agent::perception::P2pThreatPlane {
+        crate::ai_agent::perception::P2pThreatPlane::default()
+    }
+    /// Returns IPs constitutionally protected from AI-initiated bans (seed/trusted peers).
+    fn protected_peers(&self) -> Vec<std::net::IpAddr> {
+        Vec::new()
+    }
+    /// Temporarily bans a misbehaving peer IP for `ttl_ms` milliseconds.
+    fn quarantine_peer_ip(
+        &self,
+        _ip: std::net::IpAddr,
+        _ttl_ms: u64,
+        _reason: &str,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+    /// Releases a previously banned peer IP.
+    fn release_peer_ip(&self, _ip: std::net::IpAddr) -> bool {
+        false
+    }
+}
+
+/// Default no-op [`NetworkDefenseHost`] for tests and standalone runtimes.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoopNetworkDefenseHost;
+
+impl NetworkDefenseHost for NoopNetworkDefenseHost {}
+
+/// RPC pressure telemetry and bounded heavy-call concurrency shield capability.
+pub trait RpcShieldHost: Send + Sync {
+    /// Returns the current RPC pressure plane snapshot.
+    fn rpc_pressure_snapshot(&self) -> crate::ai_agent::perception::RpcPressurePlane {
+        crate::ai_agent::perception::RpcPressurePlane::default()
+    }
+    /// Adjusts the effective heavy-RPC concurrency cap (clamped `1..=configured_max`).
+    fn set_heavy_rpc_cap(&self, cap: usize) -> Result<usize, String> {
+        Ok(cap)
+    }
+    /// Restores the effective heavy-RPC concurrency cap to its configured maximum.
+    fn restore_heavy_rpc_cap(&self) -> Result<usize, String> {
+        Ok(1)
+    }
+}
+
+/// Default no-op [`RpcShieldHost`] for tests and standalone runtimes.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoopRpcShieldHost;
+
+impl RpcShieldHost for NoopRpcShieldHost {}
 
 /// Host capability for registering the node's deterministic execution-observation sink.
 pub trait ExecutionObservationHost: Send + Sync {
@@ -75,6 +143,26 @@ pub struct RuntimeHost {
     pub execution: Arc<dyn ExecutionObservationHost>,
     /// Restricted probe worker launcher host.
     pub probe: Arc<dyn ProbeHost>,
+    /// P2P threat observation and TTL-leased peer IP quarantine host.
+    pub network_defense: Arc<dyn NetworkDefenseHost>,
+    /// RPC pressure telemetry and adaptive concurrency shield host.
+    pub rpc_shield: Arc<dyn RpcShieldHost>,
+}
+
+impl RuntimeHost {
+    /// Replaces the network defense host capability on this bundle.
+    #[must_use]
+    pub fn with_network_defense(mut self, host: Arc<dyn NetworkDefenseHost>) -> Self {
+        self.network_defense = host;
+        self
+    }
+
+    /// Replaces the RPC shield host capability on this bundle.
+    #[must_use]
+    pub fn with_rpc_shield(mut self, host: Arc<dyn RpcShieldHost>) -> Self {
+        self.rpc_shield = host;
+        self
+    }
 }
 
 impl std::fmt::Debug for RuntimeHost {
@@ -114,6 +202,9 @@ impl From<&DiagnosticsSection> for RuntimeConfig {
                 observe_only: value.observe_only,
                 allow_transaction_quarantine: value.allow_transaction_quarantine,
                 allow_consensus_restart: false,
+                allow_peer_quarantine: value.allow_peer_quarantine,
+                allow_rpc_shield: value.allow_rpc_shield,
+                allow_mempool_fee_tuning: value.allow_mempool_fee_tuning,
             },
         }
     }
