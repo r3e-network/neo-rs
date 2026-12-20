@@ -284,6 +284,45 @@ impl Blockchain {
         header_height: u32,
         allow_verified_cache: bool,
     ) -> Option<Vec<Arc<Block>>> {
+        self.try_persist_cached_batch_inner(
+            None,
+            start_index,
+            max_blocks,
+            context,
+            header_height,
+            allow_verified_cache,
+        )
+        .await
+    }
+
+    pub(in crate::blockchain) async fn try_persist_cached_batch_with_head(
+        &self,
+        head: Arc<Block>,
+        max_blocks: usize,
+        context: &Arc<NeoSystemContext>,
+        header_height: u32,
+    ) -> Option<Vec<Arc<Block>>> {
+        let start_index = head.index();
+        self.try_persist_cached_batch_inner(
+            Some(head),
+            start_index,
+            max_blocks,
+            context,
+            header_height,
+            false,
+        )
+        .await
+    }
+
+    async fn try_persist_cached_batch_inner(
+        &self,
+        head: Option<Arc<Block>>,
+        start_index: u32,
+        max_blocks: usize,
+        context: &Arc<NeoSystemContext>,
+        header_height: u32,
+        allow_verified_cache: bool,
+    ) -> Option<Vec<Arc<Block>>> {
         // Non-empty mempool no longer disables coalesced sync write-back:
         // `handle_persist_completed_batch` evicts committed/conflicting txs
         // in one pass and triggers at most one trailing reverify.
@@ -291,7 +330,8 @@ impl Blockchain {
             return None;
         }
         let next_idx = start_index.saturating_add(1);
-        if !self.cache.contains_unverified_height(start_index)
+        let has_head = head.is_some();
+        if (!has_head && !self.cache.contains_unverified_height(start_index))
             || (!allow_verified_cache && !self.cache.contains_unverified_height(next_idx))
         {
             return None;
@@ -300,8 +340,9 @@ impl Blockchain {
 
         let limit = max_blocks.min(MAX_SYNC_WRITE_BACK_BLOCKS);
         let mut popped = Vec::with_capacity(limit.min(64));
-        let mut tx_total = 0usize;
-        for offset in 0..limit {
+        let mut tx_total = head.as_ref().map_or(0, |b| b.transactions.len());
+        let first_pop_offset = usize::from(has_head);
+        for offset in first_pop_offset..limit {
             let height = start_index.saturating_add(offset as u32);
             if height > header_height {
                 break;
@@ -315,7 +356,9 @@ impl Blockchain {
                 break;
             };
             let next_txs = retained.block.transactions.len();
-            if !popped.is_empty() && tx_total.saturating_add(next_txs) > MAX_SYNC_WRITE_BACK_TXS {
+            if (has_head || !popped.is_empty())
+                && tx_total.saturating_add(next_txs) > MAX_SYNC_WRITE_BACK_TXS
+            {
                 self.cache.admit_unverified(
                     retained.block.clone(),
                     retained.hash,
@@ -331,7 +374,7 @@ impl Blockchain {
         if popped.is_empty() {
             return None;
         }
-        if popped.len() == 1 {
+        if !has_head && popped.len() == 1 {
             let retained = popped.into_iter().next().expect("len 1");
             self.cache.admit_unverified(
                 retained.block.clone(),
@@ -343,12 +386,13 @@ impl Blockchain {
         }
 
         let context_for_verify = Arc::clone(context);
+        let verify_base = start_index.saturating_add(first_pop_offset as u32);
         let Ok((popped, verdicts)) = tokio::task::spawn_blocking(move || {
             let verdicts: Vec<PersistenceAdmission> = popped
                 .par_iter()
                 .enumerate()
                 .map(|(offset, retained)| {
-                    let expected = start_index.saturating_add(offset as u32);
+                    let expected = verify_base.saturating_add(offset as u32);
                     neo_execution::ledger::admit_contiguous_cached_block(
                         &retained.block,
                         expected,
@@ -395,9 +439,9 @@ impl Blockchain {
         }
 
         if accepted.is_empty() {
-            return Some(Vec::new());
+            return if has_head { None } else { Some(Vec::new()) };
         }
-        if accepted.len() == 1 {
+        if !has_head && accepted.len() == 1 {
             let retained = accepted.into_iter().next().expect("len 1");
             self.cache.admit_unverified(
                 retained.block.clone(),
@@ -408,8 +452,14 @@ impl Blockchain {
             return None;
         }
 
-        let persisted_arcs: Vec<Arc<Block>> =
-            accepted.iter().map(|r| Arc::clone(&r.block)).collect();
+        let mut persisted_arcs: Vec<Arc<Block>> =
+            Vec::with_capacity(usize::from(has_head) + accepted.len());
+        if let Some(head_block) = head {
+            persisted_arcs.push(head_block);
+        }
+        for retained in &accepted {
+            persisted_arcs.push(Arc::clone(&retained.block));
+        }
         let batch_end_height = persisted_arcs.last().map_or(start_index, |b| b.index());
         let catchup_lag = header_height.saturating_sub(batch_end_height);
         let mpt_defer_eligible = !context.event_bus().has_post_persist_subscribers()

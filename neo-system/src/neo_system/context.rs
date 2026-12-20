@@ -431,6 +431,10 @@ impl P2PContext for NeoSystemContext {
         self.header_cache.last().map(|header| header.index())
     }
 
+    fn can_accept_header_batch(&self) -> bool {
+        neo_execution::ledger::MAX_HEADERS.saturating_sub(self.header_cache.count()) >= 2_000
+    }
+
     fn contains_block(&self, hash: &UInt256) -> bool {
         LedgerContract::new().contains_block(&self.store_cache(), hash)
     }

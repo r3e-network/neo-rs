@@ -91,7 +91,7 @@ pub fn admit_block_for_persistence(
     // is defence in depth for the fast path below: a header hash commits to the
     // merkle root, not to the transactions actually supplied, so a matching
     // hash alone says nothing about the body.
-    let Ok(payload_block) = crate::ledger::verify_execution_block_integrity(block) else {
+    let Ok(()) = crate::ledger::verify_block_integrity(block) else {
         return PersistenceAdmission::BodyIntegrityFailed;
     };
 
@@ -107,9 +107,9 @@ pub fn admit_block_for_persistence(
 
     let header_height = port.last_header_height().unwrap_or(current_height);
     let verified = if block.index() == header_height.saturating_add(1) {
-        port.verify_against_cached_headers(&payload_block)
+        port.verify_against_cached_headers(block)
     } else {
-        port.verify_against_store(&payload_block)
+        port.verify_against_store(block)
     };
 
     if verified {
@@ -137,7 +137,7 @@ pub fn admit_contiguous_cached_block(
     }
 
     let block_hash = block.hash();
-    if crate::ledger::verify_execution_block_integrity(block).is_err() {
+    if crate::ledger::verify_block_integrity(block).is_err() {
         return PersistenceAdmission::BodyIntegrityFailed;
     }
 

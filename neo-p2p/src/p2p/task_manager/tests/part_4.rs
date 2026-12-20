@@ -159,7 +159,7 @@ fn unsolicited_and_duplicate_blocks_do_not_cancel_honest_peers() {
 
     let fake_block = block_with_index_and_nonce(9, 999);
     let fake_hash = block_hash(&fake_block);
-    manager.complete_inventory(&attacker, fake_hash, Some(fake_block), Some(9));
+    manager.complete_inventory(&attacker, fake_hash, Some(Arc::new(fake_block)), Some(9));
 
     let attacker_session = &manager
         .sessions

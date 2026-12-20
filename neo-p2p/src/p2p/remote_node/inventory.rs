@@ -129,7 +129,7 @@ impl RemoteNode {
     pub(super) fn notify_inventory_completed(
         &self,
         hash: UInt256,
-        block: Option<Block>,
+        block: Option<Arc<Block>>,
         block_index: Option<u32>,
         self_ref: &PeerRef,
     ) {
@@ -359,10 +359,13 @@ impl RemoteNode {
         }
         self.pending_known_hashes.remove(&hash);
         self.update_last_block_index(block.index(), self_ref);
-        let block_clone = block.clone();
-        self.notify_inventory_completed(hash, Some(block_clone), Some(block.index()), self_ref);
-
         let block = Arc::new(block);
+        self.notify_inventory_completed(
+            hash,
+            Some(Arc::clone(&block)),
+            Some(block.index()),
+            self_ref,
+        );
 
         if let Err(err) = self
             .system

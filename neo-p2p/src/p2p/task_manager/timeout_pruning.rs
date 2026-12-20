@@ -269,27 +269,40 @@ impl TaskManager {
             "recovering stalled persistence frontier"
         );
         self.last_persisted_at = Instant::now();
-        for &peer_id in ordered {
-            self.with_session_mut(peer_id, |entry, this| {
-                // Only peers that can actually receive the direct retry may
-                // drop a cached copy: once the global redundancy limit is
-                // reached, the copies in flight are all the chain can get.
-                if !this.global_index_tasks.has_capacity_for(&frontier) {
+        let recover_end = frontier.saturating_add(BLOCK_INDEX_REQUEST_BATCH);
+        let mut recovered_heights = Vec::new();
+        for h in frontier..recover_end {
+            if !self.global_index_tasks.has_capacity_for(&h) {
+                if h == frontier {
                     return;
                 }
-                if entry.session.remove_received_block(frontier).is_some() {
-                    tracing::debug!(
-                        target: "neo::task_manager",
-                        peer = %entry.peer.id(),
-                        height = frontier,
-                        "dropping frontier block the blockchain did not persist"
-                    );
-                }
-                if entry.session.complete_index_task(frontier) {
-                    this.decrement_index_task(frontier);
-                }
-            });
+                break;
+            }
+            let mut touched = false;
+            for &peer_id in ordered {
+                self.with_session_mut(peer_id, |entry, this| {
+                    if entry.session.remove_received_block(h).is_some() {
+                        touched = true;
+                        tracing::debug!(
+                            target: "neo::task_manager",
+                            peer = %entry.peer.id(),
+                            height = h,
+                            "dropping frontier block the blockchain did not persist"
+                        );
+                    }
+                    if entry.session.complete_index_task(h) {
+                        touched = true;
+                        this.decrement_index_task(h);
+                    }
+                });
+            }
+            if h == frontier || touched {
+                recovered_heights.push(h);
+            } else {
+                break;
+            }
         }
+        let recover_count = recovered_heights.len().clamp(1, BLOCK_INDEX_REQUEST_BATCH as usize) as u32;
         for &peer_id in ordered {
             if !self.global_index_tasks.has_capacity_for(&frontier) {
                 break;
@@ -302,21 +315,41 @@ impl TaskManager {
                 {
                     return;
                 }
-                session.reserve_received_block_slot_for(frontier);
-                Self::release_evicted_received(session, this);
-                if !this.increment_index_task(frontier) {
+                let available = session
+                    .last_block_index
+                    .saturating_sub(frontier)
+                    .saturating_add(1);
+                let count = recover_count.min(available);
+                let mut granted = 0u32;
+                for offset in 0..count {
+                    let h = frontier.saturating_add(offset);
+                    if session.index_tasks.contains_key(&h)
+                        || !this.global_index_tasks.has_capacity_for(&h)
+                    {
+                        break;
+                    }
+                    session.reserve_received_block_slot_for(h);
+                    Self::release_evicted_received(session, this);
+                    if !this.increment_index_task(h) {
+                        break;
+                    }
+                    session.register_index_task(h);
+                    granted += 1;
+                }
+                if granted == 0 {
                     return;
                 }
-                session.register_index_task(frontier);
-                match send_get_blocks_by_index(&entry.peer, frontier, 1) {
+                let granted_i16 = i16::try_from(granted).unwrap_or(i16::MAX);
+                match send_get_blocks_by_index(&entry.peer, frontier, granted_i16) {
                     Ok(()) => {
-                        session.note_index_request(frontier, 1);
+                        session.note_index_request(frontier, granted);
                         this.tick.requests += 1;
-                        this.tick.requested_heights += 1;
+                        this.tick.requested_heights += granted;
                         tracing::debug!(
                             target: "neo::task_manager",
                             peer = %entry.peer.id(),
                             height = frontier,
+                            count = granted,
                             "asking for the stalled persistence frontier"
                         );
                     }
@@ -325,11 +358,15 @@ impl TaskManager {
                             target: "neo",
                             peer = %entry.peer.id(),
                             retry_height = frontier,
+                            count = granted,
                             %error,
                             "failed to directly retry persistence frontier"
                         );
-                        this.decrement_index_task(frontier);
-                        session.complete_index_task(frontier);
+                        for offset in 0..granted {
+                            let h = frontier.saturating_add(offset);
+                            this.decrement_index_task(h);
+                            session.complete_index_task(h);
+                        }
                     }
                 }
             });

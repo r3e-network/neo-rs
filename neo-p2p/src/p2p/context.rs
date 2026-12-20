@@ -75,6 +75,12 @@ pub trait P2PContext: Send + Sync + std::fmt::Debug {
     /// request window.
     fn header_tip_index(&self) -> Option<u32>;
 
+    /// Returns whether the header cache has room for another full `GetHeaders`
+    /// batch (prevents re-fetching and discarding 2,000-header batches when full).
+    fn can_accept_header_batch(&self) -> bool {
+        true
+    }
+
     /// Returns true when `hash` identifies an already-persisted block.
     fn contains_block(&self, hash: &UInt256) -> bool;
 

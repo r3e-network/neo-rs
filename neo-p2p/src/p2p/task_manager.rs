@@ -174,7 +174,7 @@ const BLOCK_INDEX_REDUNDANT_SPAN: u32 = 128;
 /// at the back of another queue, and once every queue was deeper than the
 /// timeout the frontier could not be answered at all while the re-requests
 /// piled up on the peers.
-const FRONTIER_REDUNDANT_DELAY: Duration = Duration::from_millis(1500);
+const FRONTIER_REDUNDANT_DELAY: Duration = Duration::from_millis(500);
 /// How long both sources of a height behind the frontier may have had it
 /// before it gets a third.
 ///
@@ -321,7 +321,10 @@ impl TaskManager {
                 block,
                 block_index,
             } => {
-                self.complete_inventory(&peer, hash, *block, block_index);
+                self.complete_inventory(&peer, hash, block, block_index);
+            }
+            TaskManagerCommand::ReleaseBlockHeights { heights } => {
+                self.release_block_heights(&heights);
             }
             TaskManagerCommand::InventoryDuplicate {
                 peer,
@@ -372,10 +375,20 @@ async fn run_task_manager(
                 }
             } => match evt {
                 Ok(persist) => {
-                    state.on_persist_completed(&persist.block);
+                    let mut batch = vec![persist.block];
+                    if let Some(rx) = persist_completed_rx.as_mut() {
+                        while batch.len() < 512 {
+                            match rx.try_recv() {
+                                Ok(more) => batch.push(more.block),
+                                Err(_) => break,
+                            }
+                        }
+                    }
+                    state.on_persist_completed_batch(&batch);
                 }
                 Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                    warn!(target: "neo", skipped, "task manager persist_completed receiver lagged");
+                    warn!(target: "neo", skipped, "task manager persist_completed receiver lagged; resyncing from ledger tip");
+                    state.on_persist_lagged();
                 }
                 Err(broadcast::error::RecvError::Closed) => {
                     persist_completed_rx = None;
@@ -452,9 +465,15 @@ pub enum TaskManagerCommand {
         /// The item's hash.
         hash: UInt256,
         /// The fetched block, if the inventory was a block.
-        block: Box<Option<Block>>,
+        block: Option<Arc<Block>>,
         /// The block index, when known.
         block_index: Option<u32>,
+    },
+    /// Releases heights dropped or evicted by the blockchain's unverified cache
+    /// so they are re-requested immediately instead of stalling the frontier.
+    ReleaseBlockHeights {
+        /// Heights to release from every session's received-block cache.
+        heights: Vec<u32>,
     },
     /// Releases a single peer's duplicate block task without cancelling other
     /// sessions' tasks for that height.

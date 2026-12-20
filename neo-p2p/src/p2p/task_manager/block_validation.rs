@@ -50,7 +50,7 @@ pub(super) enum PersistedBlockMatch {
 }
 
 pub(super) fn validate_incoming_block(
-    block: Block,
+    block: &Block,
     existing_hash: Option<&UInt256>,
 ) -> IncomingBlockOutcome {
     let index = block.index();
@@ -108,7 +108,7 @@ mod tests {
         let block = block_with_index_and_nonce(7, 1);
         let expected_hash = block_hash(&block);
 
-        let outcome = validate_incoming_block(block, None);
+        let outcome = validate_incoming_block(&block, None);
 
         assert!(matches!(
             outcome,
@@ -121,7 +121,7 @@ mod tests {
         let block = block_with_index_and_nonce(7, 1);
         let cached_hash = block_hash(&block);
 
-        let outcome = validate_incoming_block(block, Some(&cached_hash));
+        let outcome = validate_incoming_block(&block, Some(&cached_hash));
 
         assert!(matches!(outcome, IncomingBlockOutcome::KeepExisting));
     }
@@ -131,7 +131,7 @@ mod tests {
         let block = block_with_index_and_nonce(7, 1);
         let cached_hash = block_hash(&block_with_index_and_nonce(7, 2));
 
-        let outcome = validate_incoming_block(block, Some(&cached_hash));
+        let outcome = validate_incoming_block(&block, Some(&cached_hash));
 
         assert!(matches!(
             outcome,

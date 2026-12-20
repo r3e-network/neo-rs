@@ -178,7 +178,7 @@ fn complete_inventory_stores_hashable_block() {
     let block = block_with_index_and_nonce(7, 1);
     let hash = block_hash(&block);
 
-    manager.complete_inventory(&actor, hash, Some(block), Some(7));
+    manager.complete_inventory(&actor, hash, Some(Arc::new(block)), Some(7));
 
     let session = &manager.sessions.get(&path).expect("session").session;
     assert!(session.received_block.contains_key(&7));
@@ -205,7 +205,7 @@ fn complete_inventory_disconnects_conflicting_block() {
     let incoming = block_with_index_and_nonce(7, 2);
     let incoming_hash = block_hash(&incoming);
 
-    manager.complete_inventory(&actor, incoming_hash, Some(incoming), Some(7));
+    manager.complete_inventory(&actor, incoming_hash, Some(Arc::new(incoming)), Some(7));
 
     assert!(rx.try_recv().is_ok());
 }
@@ -341,7 +341,12 @@ fn requested_and_received_heights_share_the_peer_pipeline() {
     // occupies a pipeline slot: no height is free, no other peer is asked
     // for it and the peer is not given a replacement range.
     let block = block_with_index_and_nonce(1, 1);
-    manager.complete_inventory(&actor, block_hash(&block), Some(block.clone()), Some(1));
+    manager.complete_inventory(
+        &actor,
+        block_hash(&block),
+        Some(Arc::new(block.clone())),
+        Some(1),
+    );
 
     let session = &manager.sessions.get(&path).expect("session").session;
     assert!(session.received_block.contains_key(&1));
@@ -392,7 +397,7 @@ fn peer_keeps_at_most_two_block_requests_waiting() {
     );
 
     let block = block_with_index_and_nonce(1, 1);
-    manager.complete_inventory(&actor, block_hash(&block), Some(block), Some(1));
+    manager.complete_inventory(&actor, block_hash(&block), Some(Arc::new(block)), Some(1));
 
     assert_eq!(
         manager.tick.requests, 3,
@@ -421,7 +426,7 @@ fn streaming_peer_keeps_the_requests_waiting_behind_its_answer() {
     // behind that stream at the peer.
     for index in [1, 2, BLOCK_INDEX_REQUEST_BATCH] {
         let block = block_with_index_and_nonce(index, index as u64);
-        manager.complete_inventory(&actor, block_hash(&block), Some(block), Some(index));
+        manager.complete_inventory(&actor, block_hash(&block), Some(Arc::new(block)), Some(index));
     }
     manager.answer_timeout = Duration::from_secs(5);
     manager.with_session_mut(path, |entry, _| {
@@ -558,7 +563,7 @@ fn peer_going_silent_after_first_block_times_out_and_releases_queued_requests() 
     // than the queued second request's `sent_at`, then simulate the peer going silent.
     for index in [1, BLOCK_INDEX_REQUEST_BATCH] {
         let block = block_with_index_and_nonce(index, index as u64);
-        manager.complete_inventory(&actor, block_hash(&block), Some(block), Some(index));
+        manager.complete_inventory(&actor, block_hash(&block), Some(Arc::new(block)), Some(index));
     }
     manager.answer_timeout = Duration::from_secs(5);
     manager.with_session_mut(path, |entry, _| {

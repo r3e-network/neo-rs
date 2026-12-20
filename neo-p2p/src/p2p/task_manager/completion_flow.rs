@@ -6,6 +6,7 @@ use super::peer_commands::disconnect as disconnect_peer;
 use super::{HEADER_TASK_HASH, TaskManager};
 use crate::p2p::{PeerFault, PeerRef, payloads::block::Block};
 use neo_primitives::UInt256;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tracing::{trace, warn};
 
@@ -46,7 +47,7 @@ impl TaskManager {
         &mut self,
         peer: &PeerRef,
         hash: UInt256,
-        block: Option<Block>,
+        block: Option<Arc<Block>>,
         block_index: Option<u32>,
     ) {
         self.complete_inventory_inner(peer, hash, block, block_index, true);
@@ -68,12 +69,12 @@ impl TaskManager {
         &mut self,
         peer: &PeerRef,
         hash: UInt256,
-        block: Option<Block>,
+        block: Option<Arc<Block>>,
         block_index: Option<u32>,
         allow_empty_block_supply: bool,
     ) {
         let peer_id = peer.id();
-        let index = block.as_ref().map(Block::index).or(block_index);
+        let index = block.as_deref().map(Block::index).or(block_index);
 
         trace!(
             target: "neo",
@@ -160,7 +161,10 @@ impl TaskManager {
             // Keep the fast-sync request pipeline full after each delivered block;
             // persistence may lag behind block download by many blocks.
             let index = block_payload.index();
-            match validate_incoming_block(block_payload, entry.session.received_block.get(&index)) {
+            match validate_incoming_block(
+                block_payload.as_ref(),
+                entry.session.received_block.get(&index),
+            ) {
                 IncomingBlockOutcome::Store { index, hash } => {
                     if entry.session.store_received_block(index, hash) {
                         supplied = true;
@@ -346,14 +350,125 @@ impl TaskManager {
     }
 
     pub(super) fn on_persist_failed(&mut self, index: u32) {
+        self.release_block_heights(&[index]);
+    }
+
+    /// Releases heights dropped or evicted by the blockchain unverified cache
+    /// so `TaskManager` re-requests them immediately without waiting for timeout.
+    pub(super) fn release_block_heights(&mut self, heights: &[u32]) {
+        if heights.is_empty() {
+            return;
+        }
         let session_ids: Vec<crate::p2p::PeerId> = self.sessions.keys().copied().collect();
-        for peer_id in session_ids {
-            self.with_session_mut(peer_id, |entry, this| {
-                entry.session.remove_received_block(index);
-                if entry.session.complete_index_task(index) {
-                    this.decrement_index_task(index);
+        for &index in heights {
+            for &peer_id in &session_ids {
+                self.with_session_mut(peer_id, |entry, this| {
+                    entry.session.remove_received_block(index);
+                    if entry.session.complete_index_task(index) {
+                        this.decrement_index_task(index);
+                    }
+                });
+            }
+        }
+        self.request_tasks_all();
+    }
+
+    /// Processes a coalesced burst of persisted blocks and runs `request_tasks`
+    /// once per affected peer instead of once per block.
+    pub(super) fn on_persist_completed_batch(&mut self, blocks: &[Arc<Block>]) {
+        if blocks.len() == 1 {
+            self.on_persist_completed(blocks[0].as_ref());
+            return;
+        }
+        let mut to_disconnect = Vec::new();
+        let mut dirty_peers = std::collections::HashSet::new();
+
+        for block in blocks {
+            let index = block.index();
+            let previous_index = self.last_seen_persisted_index;
+            if index > self.last_seen_persisted_index {
+                self.last_seen_persisted_index = index;
+                self.last_persisted_at = std::time::Instant::now();
+            }
+            let Ok(hash) = persisted_block_hash(block.as_ref()) else {
+                continue;
+            };
+            let sequential = index == previous_index.saturating_add(1);
+            if sequential {
+                self.global_index_tasks.remove(&index);
+            } else {
+                self.global_index_tasks.retain_tracked(|idx| *idx > index);
+            }
+            for (peer_id, entry) in &mut self.sessions {
+                let mut released = false;
+                if let Some(stored) = entry.session.remove_received_block(index) {
+                    match match_persisted_block(stored, &hash) {
+                        PersistedBlockMatch::Matches => {
+                            released = true;
+                        }
+                        PersistedBlockMatch::Mismatch => {
+                            to_disconnect.push((entry.peer.clone(), Some(PeerFault::InvalidBlock)));
+                        }
+                    }
                 }
-            });
+                if sequential {
+                    released |= entry.session.index_tasks.remove(&index).is_some();
+                    entry.session.note_height_supplied(index);
+                } else {
+                    entry.session.index_tasks.retain(|&idx, _| idx > index);
+                    entry.session.prune_unanswered_up_to(index);
+                }
+                if released || !sequential {
+                    dirty_peers.insert(*peer_id);
+                }
+            }
+        }
+
+        for (peer, fault) in to_disconnect {
+            if let Err(error) =
+                disconnect_peer(&peer, "persisted block hash mismatch".to_string(), fault)
+            {
+                warn!(
+                    target: "neo",
+                    peer = %peer.id(),
+                    %error,
+                    "failed to disconnect peer after mismatched block persistence"
+                );
+            }
+        }
+        for peer_id in dirty_peers {
+            self.request_tasks_for_peer(peer_id);
+        }
+    }
+
+    /// Recovers cleanly when the `PersistCompleted` broadcast channel lagged by
+    /// pruning every task at or below the live ledger height.
+    pub(super) fn on_persist_lagged(&mut self) {
+        let Some(current_height) = self.system.as_ref().map(|sys| sys.current_block_index()) else {
+            return;
+        };
+        if current_height > self.last_seen_persisted_index {
+            self.last_seen_persisted_index = current_height;
+            self.last_persisted_at = std::time::Instant::now();
+        }
+        self.global_index_tasks
+            .retain_tracked(|idx| *idx > current_height);
+        for entry in self.sessions.values_mut() {
+            let stale: Vec<u32> = entry
+                .session
+                .received_block
+                .keys()
+                .copied()
+                .filter(|&h| h <= current_height)
+                .collect();
+            for h in stale {
+                entry.session.remove_received_block(h);
+            }
+            entry
+                .session
+                .index_tasks
+                .retain(|&idx, _| idx > current_height);
+            entry.session.prune_unanswered_up_to(current_height);
         }
         self.request_tasks_all();
     }

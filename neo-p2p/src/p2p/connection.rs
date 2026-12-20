@@ -363,12 +363,25 @@ impl PeerConnection {
             .read_from_stream(&mut self.stream, &self.frame_config, handshake_complete)
             .await?;
 
-        let message =
-            NetworkMessage::from_bytes_with_handshake(&message_bytes, handshake_complete)?;
+        let message_len = message_bytes.len();
+        let message = if message_len > 64 * 1024 {
+            let owned = message_bytes.to_vec();
+            tokio::task::spawn_blocking(move || {
+                NetworkMessage::from_bytes_with_handshake(&owned, handshake_complete)
+            })
+            .await
+            .map_err(|err| {
+                NetworkError::ProtocolError {
+                    message: format!("message decode task failed: {err}"),
+                }
+            })??
+        } else {
+            NetworkMessage::from_bytes_with_handshake(&message_bytes, handshake_complete)?
+        };
 
         // Update statistics
         self.stats.messages_received += 1;
-        self.stats.bytes_received += message_bytes.len() as u64;
+        self.stats.bytes_received += message_len as u64;
 
         self.update_activity();
 
@@ -405,10 +418,22 @@ impl PeerConnection {
             .await?
         {
             FrameReadStep::Frame(bytes) => {
-                let message =
-                    NetworkMessage::from_bytes_with_handshake(&bytes, handshake_complete)?;
+                let bytes_len = bytes.len();
+                let message = if bytes_len > 64 * 1024 {
+                    tokio::task::spawn_blocking(move || {
+                        NetworkMessage::from_bytes_with_handshake(&bytes, handshake_complete)
+                    })
+                    .await
+                    .map_err(|err| {
+                        NetworkError::ProtocolError {
+                    message: format!("message decode task failed: {err}"),
+                }
+                    })??
+                } else {
+                    NetworkMessage::from_bytes_with_handshake(&bytes, handshake_complete)?
+                };
                 self.stats.messages_received += 1;
-                self.stats.bytes_received += bytes.len() as u64;
+                self.stats.bytes_received += bytes_len as u64;
                 self.update_activity();
                 let now = std::time::Instant::now();
                 self.read_progress = now;
@@ -615,8 +640,20 @@ impl PeerReader {
             .read_from_stream(&mut self.reader, &self.frame_config, handshake_complete)
             .await?;
 
-        let message =
-            NetworkMessage::from_bytes_with_handshake(&message_bytes, handshake_complete)?;
+        let message = if message_bytes.len() > 64 * 1024 {
+            let owned = message_bytes.to_vec();
+            tokio::task::spawn_blocking(move || {
+                NetworkMessage::from_bytes_with_handshake(&owned, handshake_complete)
+            })
+            .await
+            .map_err(|err| {
+                NetworkError::ProtocolError {
+                    message: format!("message decode task failed: {err}"),
+                }
+            })??
+        } else {
+            NetworkMessage::from_bytes_with_handshake(&message_bytes, handshake_complete)?
+        };
         tracing::debug!(
             "Received message from {}: {} bytes, command: {:?}",
             self.address,

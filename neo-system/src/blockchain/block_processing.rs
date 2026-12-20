@@ -276,6 +276,14 @@ impl Blockchain {
         let admitted =
             self.cache
                 .admit_unverified(block.clone(), block_hash, None, self.ledger.as_ref());
+        if !admitted {
+            let height = block.index();
+            if !self.cache.contains_unverified_height(height)
+                && let Some(context) = self.system_context.as_ref()
+            {
+                let _ = context.task_manager.release_block_heights(vec![height]);
+            }
+        }
         if admitted && let Some(sender) = sender_id {
             let height = block.index();
             let mut senders = self.unverified_senders.lock();
@@ -336,19 +344,44 @@ impl Blockchain {
         let Some(context) = self.system_context.as_ref() else {
             return false;
         };
-        let mut next_index = block.index().saturating_add(1);
-        let mut persisted_count = 1usize; // count the first block
+        let first_height = block.index();
+        let mut next_index = first_height.saturating_add(1);
+        let mut persisted_count = 0usize;
         let mut persisted_blocks = Vec::new();
 
-        // Process the first block. It was verified by `on_new_block` immediately
-        // before this call when it was the next height.
-        let first_succeeded = self.persist_block_via_system(&block).await;
-        if first_succeeded {
-            persisted_blocks.push(Arc::clone(&block));
-            self.handle_persist_completed(PersistCompleted { block })
-                .await;
-        } else {
-            return false;
+        // When successor blocks are already staged in `cache.unverified`, coalesce
+        // `first_height..=first_height + K` into one atomic MDBX write-back batch
+        // without parking `block` in `cache.unverified` (which could evict `first_height + 1`
+        // under a tight cache budget).
+        let mut coalesced_first = false;
+        if self.cache.contains_unverified_height(next_index)
+            && let Some(batch) = self
+                .try_persist_cached_batch_with_head(
+                    Arc::clone(&block),
+                    DRAIN_BATCH_SIZE,
+                    context,
+                    header_height,
+                )
+                .await
+            && !batch.is_empty()
+        {
+            let count = batch.len();
+            persisted_count = count;
+            next_index = first_height.saturating_add(count as u32);
+            persisted_blocks.extend(batch);
+            coalesced_first = true;
+        }
+
+        if !coalesced_first {
+            let first_succeeded = self.persist_block_via_system(&block).await;
+            if first_succeeded {
+                persisted_blocks.push(Arc::clone(&block));
+                self.handle_persist_completed(PersistCompleted { block })
+                    .await;
+                persisted_count = 1;
+            } else {
+                return false;
+            }
         }
 
         // Process subsequent blocks from the unverified cache

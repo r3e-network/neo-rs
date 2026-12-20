@@ -65,18 +65,28 @@ impl TaskManagerHandle {
         self.tell(TaskManagerCommand::BroadcastRestartTasks { payload })
     }
 
+    /// Releases heights that the blockchain rejected or evicted from its
+    /// unverified cache so `TaskManager` can re-request them immediately
+    /// instead of waiting for `PERSISTENCE_FRONTIER_TIMEOUT`.
+    pub fn release_block_heights(&self, heights: Vec<u32>) -> ChannelResult<()> {
+        if heights.is_empty() {
+            return Ok(());
+        }
+        self.tell(TaskManagerCommand::ReleaseBlockHeights { heights })
+    }
+
     /// Marks a peer-delivered inventory item as completed.
     pub fn inventory_completed(
         &self,
         peer: PeerRef,
         hash: UInt256,
-        block: Option<Block>,
+        block: Option<Arc<Block>>,
         block_index: Option<u32>,
     ) -> ChannelResult<()> {
         self.tell(TaskManagerCommand::InventoryCompleted {
             peer,
             hash,
-            block: Box::new(block),
+            block,
             block_index,
         })
     }

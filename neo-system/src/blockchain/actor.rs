@@ -8,6 +8,12 @@ use super::*;
 /// blocks that are ready to persist.
 const DRAIN_TIMER_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 
+use std::collections::VecDeque;
+
+/// Maximum commands coalesced from the mailbox per wake-up so in-order P2P
+/// block bursts commit in 512-block MDBX batches instead of 1 txn/block.
+const MAX_COALESCED_COMMANDS: usize = 256;
+
 pub(super) async fn run_blockchain(
     mut state: Blockchain,
     self_tx: mpsc::Sender<BlockchainCommand>,
@@ -20,31 +26,80 @@ pub(super) async fn run_blockchain(
         DRAIN_TIMER_INTERVAL,
     );
     drain_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut deferred: VecDeque<BlockchainCommand> = VecDeque::new();
 
     loop {
-        tokio::select! {
-            biased;
-            () = shutdown.cancelled() => break,
-            cmd = rx.recv() => {
-                let Some(cmd) = cmd else { break };
-                if state.system_context.is_none() {
-                    state.system_context = shared_ctx.get().cloned();
+        let next_cmd = if let Some(cmd) = deferred.pop_front() {
+            cmd
+        } else {
+            tokio::select! {
+                biased;
+                () = shutdown.cancelled() => break,
+                cmd = rx.recv() => {
+                    let Some(cmd) = cmd else { break };
+                    cmd
                 }
-                let started = std::time::Instant::now();
-                state.dispatch(cmd, &self_tx).await;
-                state.pipeline_perf.handled(started.elapsed());
-                state.pipeline_perf.report_due(state.ledger.current_height());
-            }
-            _ = drain_timer.tick() => {
-                if state.system_context.is_none() {
-                    state.system_context = shared_ctx.get().cloned();
+                _ = drain_timer.tick() => {
+                    if state.system_context.is_none() {
+                        state.system_context = shared_ctx.get().cloned();
+                    }
+                    let started = std::time::Instant::now();
+                    state.handle_drain_unverified(&self_tx).await;
+                    state.pipeline_perf.handled(started.elapsed());
+                    state.pipeline_perf.report_due(state.ledger.current_height());
+                    continue;
                 }
-                let started = std::time::Instant::now();
-                state.handle_drain_unverified(&self_tx).await;
-                state.pipeline_perf.handled(started.elapsed());
-                state.pipeline_perf.report_due(state.ledger.current_height());
             }
+        };
+
+        if state.system_context.is_none() {
+            state.system_context = shared_ctx.get().cloned();
         }
+        let started = std::time::Instant::now();
+        if matches!(
+            next_cmd,
+            BlockchainCommand::Headers(_) | BlockchainCommand::InventoryBlock { .. }
+        ) {
+            let mut headers_cmds = Vec::new();
+            let mut block_cmds = Vec::new();
+            let mut others = Vec::new();
+            match next_cmd {
+                BlockchainCommand::Headers(_) => headers_cmds.push(next_cmd),
+                BlockchainCommand::InventoryBlock { .. } => block_cmds.push(next_cmd),
+                other => others.push(other),
+            }
+            for _ in 1..MAX_COALESCED_COMMANDS {
+                match rx.try_recv() {
+                    Ok(cmd @ BlockchainCommand::Headers(_)) => headers_cmds.push(cmd),
+                    Ok(cmd @ BlockchainCommand::InventoryBlock { .. }) => block_cmds.push(cmd),
+                    Ok(other) => others.push(other),
+                    Err(_) => break,
+                }
+            }
+            // Process Headers first so header_cache advances before blocks arrive.
+            for cmd in headers_cmds {
+                state.dispatch(cmd, &self_tx).await;
+            }
+            // When multiple blocks arrived in one burst, process higher heights
+            // first so they stage into `cache.unverified` and the frontier block
+            // immediately coalesces the whole run into one MDBX batch commit.
+            if block_cmds.len() >= 2 {
+                block_cmds.sort_by_key(|cmd| match cmd {
+                    BlockchainCommand::InventoryBlock { block, .. } => {
+                        std::cmp::Reverse(block.index())
+                    }
+                    _ => std::cmp::Reverse(0),
+                });
+            }
+            for cmd in block_cmds {
+                state.dispatch(cmd, &self_tx).await;
+            }
+            deferred.extend(others);
+        } else {
+            state.dispatch(next_cmd, &self_tx).await;
+        }
+        state.pipeline_perf.handled(started.elapsed());
+        state.pipeline_perf.report_due(state.ledger.current_height());
     }
 }
 

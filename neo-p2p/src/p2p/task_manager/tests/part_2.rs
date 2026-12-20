@@ -90,7 +90,7 @@ fn duplicate_of_a_held_block_keeps_its_height_tracked() {
         .session
         .register_index_task(1);
     assert!(manager.increment_index_task(1));
-    manager.complete_inventory(&holder, hash, Some(block.clone()), Some(1));
+    manager.complete_inventory(&holder, hash, Some(Arc::new(block.clone())), Some(1));
     assert!(manager.global_index_tasks.is_tracked(&1));
 
     // A second peer had asked for the same height. Its copy is dropped as a
@@ -385,7 +385,7 @@ fn slow_frontier_source_gets_a_second_peer() {
 #[test]
 fn fresh_frontier_request_keeps_its_single_source() {
     let mut manager = TaskManager::new();
-    let (_, fast_path, _receivers) = frontier_sources(&mut manager, Duration::from_millis(500));
+    let (_, fast_path, _receivers) = frontier_sources(&mut manager, Duration::from_millis(200));
 
     manager.prune_timeouts();
 
@@ -688,7 +688,7 @@ fn late_copy_of_a_tracked_height_is_kept_and_ends_the_other_requests() {
         .record_timed_out_height(9);
     let block = block_with_index_and_nonce(9, 1);
 
-    manager.complete_inventory(&late, block_hash(&block), Some(block), Some(9));
+    manager.complete_inventory(&late, block_hash(&block), Some(Arc::new(block)), Some(9));
 
     let late_session = &manager.sessions.get(&late_path).expect("session").session;
     assert!(
@@ -720,7 +720,12 @@ fn unsolicited_block_drops_nothing_and_requests_nothing() {
     let stranger_path = insert_session(&mut manager, &stranger);
     let block = block_with_index_and_nonce(40_000, 1);
 
-    manager.complete_inventory(&stranger, block_hash(&block), Some(block), Some(40_000));
+    manager.complete_inventory(
+        &stranger,
+        block_hash(&block),
+        Some(Arc::new(block)),
+        Some(40_000),
+    );
 
     let session = &manager
         .sessions

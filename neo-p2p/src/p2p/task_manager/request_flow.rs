@@ -150,12 +150,17 @@ impl TaskManager {
             effective_header_height(system.header_tip_index(), system.highest_header_index());
         let header_request_start = header_height.saturating_add(1);
         let header_task_count = self.global_inv_tasks.count(&HEADER_TASK_HASH);
-        let header_request = plan_header_request(
-            header_height,
-            session.last_block_index,
-            header_task_count,
-            session.should_request_headers(header_request_start, self.task_timeout),
-        );
+        let header_request = system
+            .can_accept_header_batch()
+            .then(|| {
+                plan_header_request(
+                    header_height,
+                    session.last_block_index,
+                    header_task_count,
+                    session.should_request_headers(header_request_start, self.task_timeout),
+                )
+            })
+            .flatten();
         // C# v3.11.2: `!session.InvTasks.ContainsKey(HeaderTaskHash)` — a
         // session never re-requests headers while its own request is pending.
         if let Some(header_request) = header_request
@@ -184,7 +189,11 @@ impl TaskManager {
         if session.is_unresponsive()
             || session.queued_request_count() >= BLOCK_INDEX_MAX_QUEUED_REQUESTS
         {
-            request_mempool_once(&peer, session);
+            if !system.is_fast_sync_mode()
+                && session.last_block_index <= current_height.saturating_add(64)
+            {
+                request_mempool_once(&peer, session);
+            }
             return;
         }
 
@@ -356,7 +365,11 @@ impl TaskManager {
             }
         }
 
-        request_mempool_once(&peer, session);
+        if !system.is_fast_sync_mode()
+            && session.last_block_index <= current_height.saturating_add(64)
+        {
+            request_mempool_once(&peer, session);
+        }
     }
 
     pub(super) fn with_session_mut<F>(&mut self, peer_id: PeerId, mut f: F)
