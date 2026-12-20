@@ -490,13 +490,6 @@ impl Blockchain {
         if header_height.saturating_sub(tip_height) > CATCHUP_REBUILD_MPT_WITHIN_BLOCKS {
             return;
         }
-        if context.event_bus().has_post_persist_subscribers()
-            || context
-                .event_bus()
-                .has_validated_root_persisted_subscribers()
-        {
-            return;
-        }
         let Some(system) = context.neo_system() else {
             return;
         };

@@ -495,6 +495,7 @@ impl StateServiceCommitHandlers {
             mut scratch,
             reusable_changes,
             (horizon_initialized, highest_persisted),
+            committed_index,
         ) = {
             let mut trie_state = self.trie_state.lock();
             let horizon = if need_horizon {
@@ -510,6 +511,7 @@ impl StateServiceCommitHandlers {
             } else {
                 (false, None)
             };
+            let committed_index = trie_state.current_root_index;
             let node_cache = cache_enabled
                 .then(|| trie_state.node_cache.as_ref().map(Arc::clone))
                 .flatten();
@@ -524,8 +526,19 @@ impl StateServiceCommitHandlers {
                     std::mem::take(&mut trie_state.changes_scratch)
                 },
                 horizon,
+                committed_index,
             )
         };
+        let effective_committed_index = if !self.full_state && committed_index.is_none() {
+            self.recoverable_local_root_index().ok().flatten()
+        } else {
+            committed_index
+        };
+        let pruned_height_gap = !self.full_state
+            && (self.catchup_deferred_dirty.load(Ordering::Acquire)
+                || (height > 0
+                    && effective_committed_index
+                        .is_some_and(|cur| cur.saturating_add(1) != height)));
 
         // Capture contract changes before adding state-service entries to the snapshot.
         // Neo's MPT commits contract storage only. LedgerContract indexes (-4)
@@ -548,7 +561,7 @@ impl StateServiceCommitHandlers {
             changes.sort_unstable_by(|left, right| left.0.cmp(&right.0));
         }
         let change_count = changes.len();
-        let staged_undo = if !self.full_state {
+        let staged_undo = if !self.full_state && !pruned_height_gap {
             let prev_root = previous_root.unwrap_or_else(UInt256::zero);
             let reverse_changes = capture_reverse_changes(snapshot, &changes);
             Some((height, prev_root, reverse_changes))
@@ -558,7 +571,38 @@ impl StateServiceCommitHandlers {
         let change_extraction = extraction_started.map(|started| started.elapsed());
         let mpt_started = profile_sink.as_ref().map(|_| Instant::now());
         let (staged_changes_for_commit, root_hash, root_node, returned_changes) =
-            if retain_pending_changes {
+            if pruned_height_gap {
+                warn!(
+                    target: "neo::state_service",
+                    height,
+                    committed_index = ?effective_committed_index,
+                    dirty = self.catchup_deferred_dirty.load(Ordering::Acquire),
+                    "pruned PathTrie height gap detected; rebuilding exact state root atomically from snapshot"
+                );
+                let rebuilt_hash =
+                    match crate::state_service::snap_sync::rebuild_pruned_path_trie_in_snapshot(
+                        snapshot,
+                    ) {
+                        Ok(h) => h,
+                        Err(err) => {
+                            let mut trie_state = self.trie_state.lock();
+                            trie_state.scratch = scratch;
+                            if !retain_pending_changes {
+                                changes.clear();
+                                trie_state.changes_scratch = changes;
+                            }
+                            return Err(err);
+                        }
+                    };
+                let staged = retain_pending_changes.then(|| Arc::new(changes));
+                let empty_hash = Trie::<BlockTrieNodeStore<'_>>::empty_root_hash();
+                let rebuilt_node = if rebuilt_hash.is_zero() || rebuilt_hash == empty_hash {
+                    neo_cryptography::mpt_trie::Node::new()
+                } else {
+                    neo_cryptography::mpt_trie::Node::new_hash(rebuilt_hash)
+                };
+                (staged, rebuilt_hash, rebuilt_node, None)
+            } else if retain_pending_changes {
                 let changes = Arc::new(changes);
                 let res = self.compute_state_root_from_state(
                     snapshot,

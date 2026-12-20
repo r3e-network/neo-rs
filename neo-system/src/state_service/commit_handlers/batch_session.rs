@@ -140,11 +140,26 @@ impl StateServiceCommitHandlers {
     {
         if !self.state_root_enabled
             || self.is_catchup_mpt_deferred()
+            || (!self.full_state && self.catchup_deferred_dirty.load(Ordering::Acquire))
             || self.has_async_pipeline.load(Ordering::Acquire)
             || self.profile_sink_registered()
             || self.event_sink.is_some()
         {
             return None;
+        }
+        // In pruned mode (`full_state = false`), reject batch sessions across a height
+        // gap (e.g. restart after deferred catch-up) before touching `current_root_node`,
+        // forcing fallback to single-block atomic PathTrie rebuild.
+        if !self.full_state && first_height > 0 {
+            let cur = self.trie_state.lock().current_root_index;
+            let effective = if cur.is_some() {
+                cur
+            } else {
+                self.recoverable_local_root_index().ok().flatten()
+            };
+            if effective.is_some_and(|idx| idx.saturating_add(1) != first_height) {
+                return None;
+            }
         }
         if let Some(ref store) = state_store
             && store
@@ -168,6 +183,14 @@ impl StateServiceCommitHandlers {
             if trie_state
                 .highest_persisted_root_index
                 .is_some_and(|max| first_height <= max)
+            {
+                return None;
+            }
+            if !self.full_state
+                && first_height > 0
+                && trie_state
+                    .current_root_index
+                    .is_some_and(|idx| idx.saturating_add(1) != first_height)
             {
                 return None;
             }

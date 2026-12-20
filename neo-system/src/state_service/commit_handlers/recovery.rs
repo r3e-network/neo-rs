@@ -146,7 +146,7 @@ impl StateServiceCommitHandlers {
     /// The local cursor wins unconditionally: it is the only durable proof that
     /// the block backing the root was committed here. The legacy scan uses bounded
     /// backward seeks and considers unsigned records only.
-    fn recoverable_local_root_index(&self) -> Result<Option<u32>, StateServiceError> {
+    pub(super) fn recoverable_local_root_index(&self) -> Result<Option<u32>, StateServiceError> {
         if let Some(index) = read_local_root_cursor(&self.store_cache)? {
             return Ok(Some(index));
         }
@@ -396,6 +396,10 @@ impl StateServiceCommitHandlers {
             "committed state root finalized"
         );
 
+        if !self.full_state {
+            self.catchup_deferred_dirty.store(false, Ordering::Release);
+            self.catchup_defer_mpt.store(false, Ordering::Release);
+        }
         Ok(Some(state_root))
     }
 

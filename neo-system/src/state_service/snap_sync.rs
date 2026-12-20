@@ -129,6 +129,47 @@ impl MptStoreSnapshot for SnapshotMptWriter<'_> {
     }
 }
 
+/// Rebuilds the pruned path-addressed MPT (`0xf1`) directly inside an open block
+/// `snapshot` from its live contract storage (excluding `LedgerContract` and
+/// `StateService` bookkeeping), removing any stale `0xf1` nodes first.
+///
+/// Used when a pruned node encounters a height gap (after restart or when a
+/// subscriber attaches mid-catchup) so incremental diffs are never overlaid onto
+/// a stale `PathTrie`.
+pub(crate) fn rebuild_pruned_path_trie_in_snapshot(
+    snapshot: &PersistenceDataCache,
+) -> Result<UInt256, StateServiceError> {
+    let mut entries: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    for (key, item) in snapshot.find(None, SeekDirection::Forward) {
+        if key.id == LEDGER_CONTRACT_ID || key.id == STATE_ROOT_STORAGE_ID {
+            continue;
+        }
+        entries.push((key.to_array(), item.value_bytes().into_owned()));
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let path_prefix = StorageKey::from_prefix_and_suffix(
+        STATE_ROOT_STORAGE_ID,
+        PREFIX_TRIE_NODE,
+        &[PATH_NODE_KEY_PREFIX],
+    );
+    let stale_path_keys: Vec<StorageKey> = snapshot
+        .find(Some(&path_prefix), SeekDirection::Forward)
+        .map(|(k, _)| k)
+        .collect();
+    for sk in stale_path_keys {
+        snapshot
+            .try_delete(&sk)
+            .map_err(|e| StateServiceError::new(format!("delete stale path node: {e}")))?;
+    }
+
+    let empty_hash = Trie::<SnapshotMptWriter<'_>>::empty_root_hash();
+    let writer = SnapshotMptWriter { snapshot };
+    let stats = build_path_trie_bottom_up(&writer, &entries)
+        .map_err(|e| StateServiceError::new(format!("bottom-up PathTrie rebuild failed: {e}")))?;
+    Ok(stats.root_hash.unwrap_or(empty_hash))
+}
+
 /// Rebuilds the canonical MPT directly from the store's plain contract state
 /// in a single bottom-up pass (Staged Sync Stage 4 -> Stage 5) and atomically
 /// commits `StateRoot(tip_height)` and `PREFIX_LOCAL_ROOT_INDEX`.
@@ -1191,6 +1232,119 @@ mod tests {
         assert_eq!(handlers.current_root_index(), Some(10));
         assert!(!handlers.needs_mpt_rebuild());
         assert!(!handlers.is_catchup_mpt_deferred());
+    }
+
+    #[test]
+    fn pruned_commit_rebuilds_exact_root_across_restart_gap_instead_of_corrupting() {
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        let cache = Arc::new(StoreCache::new(Arc::clone(&store)));
+        let handlers =
+            StateServiceCommitHandlers::new_with_full_state(cache, true, false).expect("handlers");
+
+        // Commit block 1 normally (disk cursor = 1).
+        let mut sc1 = StoreCache::new_from_snapshot(store.snapshot());
+        sc1.try_add(
+            StorageKey::new(42, vec![0x01]),
+            StorageItem::from_bytes(vec![0xAA]),
+        )
+        .expect("add b1");
+        let mut b1 = neo_protocol::payloads::Block::new();
+        b1.header.set_index(1);
+        handlers
+            .try_blockchain_committing_handler(None, &b1, sc1.data_cache(), &[])
+            .expect("commit b1");
+        sc1.try_commit().expect("store b1");
+        handlers.blockchain_committed_handler(None, &b1);
+
+        // Simulate blocks 2..=9 persisted while deferred, then crash & restart (flags lost!).
+        let mut sc_gap = StoreCache::new_from_snapshot(store.snapshot());
+        sc_gap
+            .try_add(
+                StorageKey::new(42, vec![0x02]),
+                StorageItem::from_bytes(vec![0xBB]),
+            )
+            .expect("add gap");
+        sc_gap.try_commit().expect("store gap");
+        let reopened = StateServiceCommitHandlers::new_with_full_state(
+            Arc::new(StoreCache::new(Arc::clone(&store))),
+            true,
+            false,
+        )
+        .expect("reopened");
+        assert_eq!(reopened.recover_from_storage().expect("recover"), Some(1));
+
+        // Next block is 10 (height gap 1 -> 10). Batch session MUST refuse to overlay onto
+        // stale block-1 PathTrie; single-block commit must rebuild atomically from snapshot.
+        let mut sc10 = StoreCache::new_from_snapshot(store.snapshot());
+        sc10.try_add(
+            StorageKey::new(42, vec![0x03]),
+            StorageItem::from_bytes(vec![0xCC]),
+        )
+        .expect("add b10");
+        assert!(
+            reopened
+                .try_begin_batch_session(sc10.data_cache(), None, 10)
+                .is_none(),
+            "batch session must refuse pruned height gap across restart"
+        );
+        let mut b10 = neo_protocol::payloads::Block::new();
+        b10.header.set_index(10);
+        reopened
+            .try_blockchain_committing_handler(None, &b10, sc10.data_cache(), &[])
+            .expect("commit b10");
+        sc10.try_commit().expect("store b10");
+        reopened.blockchain_committed_handler(None, &b10);
+
+        let (expected10, _) = rebuild_mpt_from_plain_state(&store, 10, false).expect("expected10");
+        assert_eq!(reopened.current_root_hash(), Some(expected10.root_hash));
+        assert_eq!(reopened.current_root_index(), Some(10));
+
+        // Block 11 (empty) must carry forward the exact rebuilt root.
+        let mut sc11 = StoreCache::new_from_snapshot(store.snapshot());
+        let mut b11 = neo_protocol::payloads::Block::new();
+        b11.header.set_index(11);
+        reopened
+            .try_blockchain_committing_handler(None, &b11, sc11.data_cache(), &[])
+            .expect("commit b11");
+        sc11.try_commit().expect("store b11");
+        reopened.blockchain_committed_handler(None, &b11);
+        assert_eq!(reopened.current_root_hash(), Some(expected10.root_hash));
+        assert_eq!(reopened.current_root_index(), Some(11));
+
+        // Block 12 (add, update, delete) must advance cleanly atop the rebuilt PathTrie.
+        let mut sc12 = StoreCache::new_from_snapshot(store.snapshot());
+        sc12.try_add(
+            StorageKey::new(42, vec![0x04]),
+            StorageItem::from_bytes(vec![0xDD]),
+        )
+        .expect("add b12");
+        sc12.try_update(
+            StorageKey::new(42, vec![0x01]),
+            StorageItem::from_bytes(vec![0xEE]),
+        )
+        .expect("upd b12");
+        sc12.try_delete(StorageKey::new(42, vec![0x02]))
+            .expect("del b12");
+        let mut b12 = neo_protocol::payloads::Block::new();
+        b12.header.set_index(12);
+        reopened
+            .try_blockchain_committing_handler(None, &b12, sc12.data_cache(), &[])
+            .expect("commit b12");
+        sc12.try_commit().expect("store b12");
+        reopened.blockchain_committed_handler(None, &b12);
+
+        let (expected12, _) = rebuild_mpt_from_plain_state(&store, 12, false).expect("expected12");
+        assert_eq!(reopened.current_root_hash(), Some(expected12.root_hash));
+        assert_eq!(reopened.current_root_index(), Some(12));
+
+        // Once height is contiguous again, batch session opening at 13 is allowed.
+        let sc13 = StoreCache::new_from_snapshot(store.snapshot());
+        assert!(
+            reopened
+                .try_begin_batch_session(sc13.data_cache(), None, 13)
+                .is_some(),
+            "contiguous height after rebuild must reopen batch session"
+        );
     }
 
     #[test]
