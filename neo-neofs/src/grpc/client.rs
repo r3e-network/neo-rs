@@ -17,9 +17,7 @@ use crate::error::NeoFsError;
 use crate::ids::{ContainerId, ObjectId};
 use crate::pool::{DEFAULT_STREAM_TIMEOUT, DEFAULT_TIMEOUT};
 use crate::retry;
-use crate::signer::{
-    NeoFsSigner, SCHEME_ECDSA_RFC6979_SHA256, UserId,
-};
+use crate::signer::{NeoFsSigner, SCHEME_ECDSA_RFC6979_SHA256, UserId};
 use neo_cryptography::ecc::ECPoint;
 use neo_cryptography::{Crypto, Hex, Secp256r1Crypto};
 use prost::Message;

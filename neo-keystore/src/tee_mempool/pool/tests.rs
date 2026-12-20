@@ -266,10 +266,7 @@ fn test_committee_mode_host_sees_only_ciphertext_then_orders_after_decrypt() {
         );
 
         let decoded = MempoolCiphertext::decode(&stored).unwrap();
-        assert_eq!(
-            decoded.mode,
-            crate::tee_mempool::crypto::MODE_COMMITTEE_KEY
-        );
+        assert_eq!(decoded.mode, crate::tee_mempool::crypto::MODE_COMMITTEE_KEY);
         assert_eq!(decoded.epoch_id, 7);
 
         assert_eq!(mempool.content_state(hash), Some(ContentState::Encrypted));

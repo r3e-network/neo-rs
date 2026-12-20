@@ -233,9 +233,7 @@ fn compute_response_vub(
 #[cfg(test)]
 mod tests {
     use super::{OracleServiceError, compute_response_vub, create_response_tx};
-    use crate::ports::{
-        OracleSnapshot, ResponseTxHost, VerificationOutcome,
-    };
+    use crate::ports::{OracleSnapshot, ResponseTxHost, VerificationOutcome};
     use crate::request::OracleRequest;
     use neo_cryptography::ECPoint;
     use neo_execution::{

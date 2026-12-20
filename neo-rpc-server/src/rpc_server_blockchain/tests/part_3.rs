@@ -156,8 +156,8 @@ async fn zero_dom_raw_callbacks_match_dom_json_byte_for_byte() {
         let raw_cb = handler
             .raw_callback()
             .unwrap_or_else(|| panic!("{name} missing raw_callback"));
-        let actual = (raw_cb)(&server, params)
-            .unwrap_or_else(|e| panic!("{name} raw failed: {e:?}"));
+        let actual =
+            (raw_cb)(&server, params).unwrap_or_else(|e| panic!("{name} raw failed: {e:?}"));
         assert_eq!(
             String::from_utf8(actual).expect("utf8 raw"),
             String::from_utf8(expected).expect("utf8 dom"),

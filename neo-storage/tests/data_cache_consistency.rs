@@ -12,12 +12,7 @@ fn cached_parent(key: &StorageKey, initial: &[u8]) -> PersistenceDataCache {
         let initial = initial.clone();
         Arc::new(move |requested: &StorageKey| (requested == &key).then(|| initial.clone()))
     };
-    PersistenceDataCache::new_with_config(
-        false,
-        Some(store_get),
-        None,
-        DataCacheConfig::default(),
-    )
+    PersistenceDataCache::new_with_config(false, Some(store_get), None, DataCacheConfig::default())
 }
 
 #[test]

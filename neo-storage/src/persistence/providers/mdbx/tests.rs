@@ -800,8 +800,14 @@ fn mdbx_v2_routes_multi_dbi_integer_key_and_matches_memory_store() {
         StorageKey::new(-4, [vec![0x09u8], u32::MAX.to_be_bytes().to_vec()].concat()).to_array();
     assert_eq!(hash_idx_lower_inclusive(&h0[..5]), Some(0));
     assert_eq!(hash_idx_lower_inclusive(&h5), Some(5));
-    assert_eq!(hash_idx_lower_inclusive(&[h5.as_slice(), &[1]].concat()), Some(6));
-    assert_eq!(hash_idx_lower_inclusive(&[hmax.as_slice(), &[1]].concat()), None);
+    assert_eq!(
+        hash_idx_lower_inclusive(&[h5.as_slice(), &[1]].concat()),
+        Some(6)
+    );
+    assert_eq!(
+        hash_idx_lower_inclusive(&[hmax.as_slice(), &[1]].concat()),
+        None
+    );
     assert_eq!(hash_idx_upper_exclusive(&h0[..5]), None);
     assert_eq!(hash_idx_upper_exclusive(&h0), None);
     assert_eq!(hash_idx_upper_exclusive(&h5), Some(Some(5)));
@@ -832,24 +838,27 @@ fn mdbx_v2_routes_multi_dbi_integer_key_and_matches_memory_store() {
     let mut mem = MemoryStore::new();
 
     let mut entries: Vec<(Vec<u8>, Vec<u8>)> = vec![
-        (vec![0xAA, 0xBB], vec![1, 2]), // other
-        (StorageKey::new(1, vec![0x10]).to_array(), vec![10]), // state
+        (vec![0xAA, 0xBB], vec![1, 2]),                               // other
+        (StorageKey::new(1, vec![0x10]).to_array(), vec![10]),        // state
         (StorageKey::new(-5, vec![0x14, 0x01]).to_array(), vec![20]), // state (NeoToken)
         (
             StorageKey::new(-4, [vec![0x05u8], vec![0x11u8; 32]].concat()).to_array(),
             vec![30; 64],
         ), // ledger (block)
+        (StorageKey::new(-4, vec![0x09, 0x01]).to_array(), vec![31]), // malformed short 0x09 key -> ledger (lossless bijection)
         (
-            StorageKey::new(-4, vec![0x09, 0x01]).to_array(),
-            vec![31],
-        ), // malformed short 0x09 key -> ledger (lossless bijection)
-        (StorageKey::new(i32::MIN, vec![0xf0, 0, 0, 0, 1]).to_array(), vec![40]), // mpt
+            StorageKey::new(i32::MIN, vec![0xf0, 0, 0, 0, 1]).to_array(),
+            vec![40],
+        ), // mpt
     ];
     for height in [0u32, 1, 255, 256, 70_000, u32::MAX] {
         let mut suffix = Vec::with_capacity(5);
         suffix.push(0x09);
         suffix.extend_from_slice(&height.to_be_bytes());
-        entries.push((StorageKey::new(-4, suffix).to_array(), vec![height as u8; 32]));
+        entries.push((
+            StorageKey::new(-4, suffix).to_array(),
+            vec![height as u8; 32],
+        ));
     }
     for (k, v) in &entries {
         mdbx.put(k.clone(), v.clone()).expect("mdbx put");
@@ -863,19 +872,41 @@ fn mdbx_v2_routes_multi_dbi_integer_key_and_matches_memory_store() {
         for dir_mode in [SeekDirection::Forward, SeekDirection::Backward] {
             let got: Vec<_> = mdbx.find(prefix, dir_mode).collect();
             let expected: Vec<_> = mem.find(prefix, dir_mode).collect();
-            assert_eq!(got, expected, "mismatch for prefix={prefix:?} dir={dir_mode:?}");
+            assert_eq!(
+                got, expected,
+                "mismatch for prefix={prefix:?} dir={dir_mode:?}"
+            );
         }
     }
-    let start_h256 =
-        StorageKey::new(-4, [vec![0x09u8], 256u32.to_be_bytes().to_vec()].concat());
+    let start_h256 = StorageKey::new(-4, [vec![0x09u8], 256u32.to_be_bytes().to_vec()].concat());
     let hash_prefix_sk = StorageKey::from_bytes(&hash_prefix);
     assert_eq!(
-        mdbx.seek_limited(Some(&hash_prefix_sk), Some(&start_h256), SeekDirection::Forward, 3),
-        mem.seek_limited(Some(&hash_prefix_sk), Some(&start_h256), SeekDirection::Forward, 3),
+        mdbx.seek_limited(
+            Some(&hash_prefix_sk),
+            Some(&start_h256),
+            SeekDirection::Forward,
+            3
+        ),
+        mem.seek_limited(
+            Some(&hash_prefix_sk),
+            Some(&start_h256),
+            SeekDirection::Forward,
+            3
+        ),
     );
     assert_eq!(
-        mdbx.seek_limited(Some(&hash_prefix_sk), Some(&start_h256), SeekDirection::Backward, 3),
-        mem.seek_limited(Some(&hash_prefix_sk), Some(&start_h256), SeekDirection::Backward, 3),
+        mdbx.seek_limited(
+            Some(&hash_prefix_sk),
+            Some(&start_h256),
+            SeekDirection::Backward,
+            3
+        ),
+        mem.seek_limited(
+            Some(&hash_prefix_sk),
+            Some(&start_h256),
+            SeekDirection::Backward,
+            3
+        ),
     );
     let ks_mdbx = mdbx.key_space_sizes(4).expect("mdbx key_space_sizes");
     assert_eq!(ks_mdbx.entries, entries.len() as u64);
@@ -964,7 +995,8 @@ fn mdbx_ledger_hash_idx_append_handles_backfill_overwrite_and_delete() {
         let mut snap = store.snapshot();
         let s = Arc::get_mut(&mut snap).expect("exclusive");
         s.put(hash_key(5), vec![55; 32]).expect("backfill 5");
-        s.put(hash_key(10), vec![101; 32]).expect("overwrite max 10");
+        s.put(hash_key(10), vec![101; 32])
+            .expect("overwrite max 10");
         s.put(hash_key(12), vec![12; 32]).expect("append 12");
         s.try_commit().expect("commit mixed");
     }
@@ -979,9 +1011,14 @@ fn mdbx_ledger_hash_idx_append_handles_backfill_overwrite_and_delete() {
     }
     // Verify exact final state and clean single-key overwrite.
     store.put(hash_key(5), vec![56; 32]).expect("overwrite 5");
-    let expected: Vec<(u32, u8)> = vec![(0, 0), (1, 1), (2, 2), (5, 56), (8, 8), (10, 101), (11, 11)];
+    let expected: Vec<(u32, u8)> =
+        vec![(0, 0), (1, 1), (2, 2), (5, 56), (8, 8), (10, 101), (11, 11)];
     for (h, tag) in expected {
-        assert_eq!(store.try_get(&hash_key(h)), Some(vec![tag; 32]), "height={h}");
+        assert_eq!(
+            store.try_get(&hash_key(h)),
+            Some(vec![tag; 32]),
+            "height={h}"
+        );
     }
     assert_eq!(store.try_get(&hash_key(12)), None);
 }
@@ -1063,7 +1100,11 @@ fn mdbx_checkpoint_runs_lock_free_alongside_concurrent_writes() {
     let mut highest_seen = 0u32;
     for h in 0u32..200 {
         if let Some(val) = snap.try_get(&block_key(h)) {
-            assert_eq!(val, vec![(h & 0xFF) as u8; 128], "corrupt cold value at {h}");
+            assert_eq!(
+                val,
+                vec![(h & 0xFF) as u8; 128],
+                "corrupt cold value at {h}"
+            );
             assert_eq!(h, highest_seen, "gap in checkpointed blocks at {h}");
             highest_seen = h + 1;
         } else {
@@ -1134,7 +1175,9 @@ fn mdbx_snapshot_mvcc_epoch_clears_on_mutation_and_pin_release() {
     let dir = tempfile::tempdir().expect("tempdir");
     let store = MdbxStore::open(&test_config(dir.path())).expect("open v2");
     let snap = store.snapshot();
-    let epoch = snap.mvcc_epoch().expect("clean pinned snapshot has mvcc epoch");
+    let epoch = snap
+        .mvcc_epoch()
+        .expect("clean pinned snapshot has mvcc epoch");
     assert_ne!(epoch, 0);
 
     // Mutating the snapshot overlay invalidates its MVCC epoch immediately.
@@ -1309,7 +1352,10 @@ fn mdbx_snapshot_seek_limited_bytes_bounds_large_dirty_range() {
         cursor = Some(page.last().expect("non-empty page").0.clone());
         forward_collected.extend(page);
     }
-    let expected_fwd: Vec<_> = expected.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+    let expected_fwd: Vec<_> = expected
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
     assert_eq!(forward_collected, expected_fwd);
 
     let mut bwd_cursor: Option<Vec<u8>> = None;
@@ -1330,7 +1376,10 @@ fn mdbx_snapshot_seek_limited_bytes_bounds_large_dirty_range() {
     }
     let expected_bwd: Vec<_> = expected_fwd.into_iter().rev().collect();
     assert_eq!(backward_collected, expected_bwd);
-    assert!(snap.seek_limited_bytes(Some(&prefix), None, SeekDirection::Forward, 0).is_empty());
+    assert!(
+        snap.seek_limited_bytes(Some(&prefix), None, SeekDirection::Forward, 0)
+            .is_empty()
+    );
 }
 
 #[test]
@@ -1355,7 +1404,9 @@ fn mdbx_pruned_cold_segment_returns_none_and_skips_in_scans_without_panicking() 
     for h in 0u32..16 {
         let mut snap = store.snapshot();
         let writer = Arc::get_mut(&mut snap).expect("unique snapshot");
-        writer.put(block_key(h), vec![(h + 1) as u8; 128]).expect("put block");
+        writer
+            .put(block_key(h), vec![(h + 1) as u8; 128])
+            .expect("put block");
         writer.commit();
         let (_, active_seg) = store.cold_segment_watermark();
         store
@@ -1366,10 +1417,16 @@ fn mdbx_pruned_cold_segment_returns_none_and_skips_in_scans_without_panicking() 
     let (pruned, _) = store
         .prune_cold_ledger_segments_before_height(10)
         .expect("prune old cold segments");
-    assert!(pruned >= 1, "expected at least one sealed cold segment pruned");
+    assert!(
+        pruned >= 1,
+        "expected at least one sealed cold segment pruned"
+    );
 
     // Point lookup for pruned block 0 must return None instead of panicking.
-    assert_eq!(ReadOnlyStoreGeneric::<Vec<u8>, Vec<u8>>::try_get(&store, &block_key(0)), None);
+    assert_eq!(
+        ReadOnlyStoreGeneric::<Vec<u8>, Vec<u8>>::try_get(&store, &block_key(0)),
+        None
+    );
 
     // Forward and backward range scans must skip pruned entries cleanly.
     let prefix_vec = ledger_prefix.to_vec();

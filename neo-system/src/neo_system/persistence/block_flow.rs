@@ -903,8 +903,8 @@ impl NeoSystem {
         if committing.is_empty() && committed.is_empty() {
             transaction.commit().map_err(|error| error.to_string())?;
             let block_height = block.index();
-            let block_hash =
-                tracing::enabled!(target: "neo::events", tracing::Level::DEBUG).then(|| block.hash());
+            let block_hash = tracing::enabled!(target: "neo::events", tracing::Level::DEBUG)
+                .then(|| block.hash());
             if update_runtime_cache {
                 context
                     .record_block(block)
@@ -950,8 +950,8 @@ impl NeoSystem {
                 return Err(error.to_string());
             }
             let block_height = block.index();
-            let block_hash =
-                tracing::enabled!(target: "neo::events", tracing::Level::DEBUG).then(|| block.hash());
+            let block_hash = tracing::enabled!(target: "neo::events", tracing::Level::DEBUG)
+                .then(|| block.hash());
             if update_runtime_cache {
                 context
                     .record_block(block.clone())
@@ -1282,9 +1282,9 @@ impl NeoSystem {
         let fast_sync = context.is_fast_sync_mode();
         let needs_executed = capture_receipts
             || recorder.has_event_subscribers()
-            || participants.iter().any(|p| {
-                (!fast_sync || p.run_during_fast_sync()) && p.needs_execution_receipts()
-            });
+            || participants
+                .iter()
+                .any(|p| (!fast_sync || p.run_during_fast_sync()) && p.needs_execution_receipts());
         let options = PersistOptions {
             fast_sync,
             update_runtime_cache,

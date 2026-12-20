@@ -409,6 +409,9 @@ mod ban_list_tests {
         bans.ban(a, Duration::from_secs(120), "ipv6 flood");
         assert!(bans.is_banned(&a));
         assert!(bans.is_banned(&b), "same /64 must share ban entry");
-        assert!(!bans.is_banned(&other), "different /64 must remain unbanned");
+        assert!(
+            !bans.is_banned(&other),
+            "different /64 must remain unbanned"
+        );
     }
 }

@@ -224,8 +224,10 @@ impl NativeHelpers {
             }
         };
         if state == neo_vm::VmState::FAULT {
-            let message = engine
-                .fault_exception().map_or_else(|| format!("VM execution faulted during {method}"), ToString::to_string);
+            let message = engine.fault_exception().map_or_else(
+                || format!("VM execution faulted during {method}"),
+                ToString::to_string,
+            );
             return Err(CoreError::invalid_operation(message));
         }
         Ok(())

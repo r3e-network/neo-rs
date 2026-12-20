@@ -1,8 +1,8 @@
 use super::*;
-use neo_wallets::key_pair::KeyPair;
-use neo_protocol::contract_scripts as ContractHelper;
 use neo_primitives::WitnessScope;
+use neo_protocol::contract_scripts as ContractHelper;
 use neo_protocol::payloads::Signer;
+use neo_wallets::key_pair::KeyPair;
 
 const NETWORK: u32 = 0x334F_454E;
 

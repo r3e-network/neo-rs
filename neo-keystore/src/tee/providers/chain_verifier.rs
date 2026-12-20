@@ -1025,9 +1025,9 @@ fn verify_dcap_qecd_p256(
         )));
     }
     let pck_len = u32::from_le_bytes(qecd[auth_end + 2..auth_end + 6].try_into().unwrap()) as usize;
-    let pem_start = auth_end
-        .checked_add(6)
-        .ok_or_else(|| TeeError::AttestationFailed("DCAP PCK header offset overflow".to_string()))?;
+    let pem_start = auth_end.checked_add(6).ok_or_else(|| {
+        TeeError::AttestationFailed("DCAP PCK header offset overflow".to_string())
+    })?;
     let pem_end = pem_start
         .checked_add(pck_len)
         .ok_or_else(|| TeeError::AttestationFailed("DCAP PCK length overflow".to_string()))?;
@@ -1873,8 +1873,9 @@ mod tests {
         omitted_ku_root_params.key_usages = vec![];
         let omitted_ku_root = Certificate::from_params(omitted_ku_root_params).unwrap();
         let omitted_ku_root_der = omitted_ku_root.serialize_der().unwrap();
-        let leaf_under_omitted_ku_root =
-            leaf_cert.serialize_der_with_signer(&omitted_ku_root).unwrap();
+        let leaf_under_omitted_ku_root = leaf_cert
+            .serialize_der_with_signer(&omitted_ku_root)
+            .unwrap();
         assert!(
             verify_p384_chain_pinned(
                 &omitted_ku_root_der,
@@ -1893,8 +1894,9 @@ mod tests {
         let omitted_ku_int_der = omitted_ku_int
             .serialize_der_with_signer(&omitted_ku_root)
             .unwrap();
-        let leaf_under_omitted_ku_int =
-            leaf_cert.serialize_der_with_signer(&omitted_ku_int).unwrap();
+        let leaf_under_omitted_ku_int = leaf_cert
+            .serialize_der_with_signer(&omitted_ku_int)
+            .unwrap();
         assert!(
             verify_p384_chain_pinned(
                 &omitted_ku_root_der,

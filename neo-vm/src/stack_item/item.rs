@@ -238,9 +238,9 @@ impl StackItem {
             Self::Null => Ok(false),
             Self::Boolean(b) => Ok(*b),
             Self::Integer(i) => match i.view() {
-                VmIntegerView::Small(v) => Ok(
-                    crate::semantics::comparison::boolean_i128_value(i128::from(v)),
-                ),
+                VmIntegerView::Small(v) => Ok(crate::semantics::comparison::boolean_i128_value(
+                    i128::from(v),
+                )),
                 VmIntegerView::Medium(_) => Ok(true),
                 VmIntegerView::Large(v) => {
                     Ok(crate::semantics::comparison::boolean_bigint_value(v))

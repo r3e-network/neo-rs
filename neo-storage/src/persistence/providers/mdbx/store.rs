@@ -38,8 +38,8 @@ use std::borrow::Cow;
 use std::ffi::{c_int, c_void};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock, Weak};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock, Weak};
 
 /// Runtime statistics describing hot/cold tier distribution for [`MdbxStore`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -547,7 +547,10 @@ impl MdbxStore {
         singletons: &[(Vec<u8>, Vec<u8>)],
         profiler: Option<&dyn StoreCommitProfiler>,
     ) -> StorageResult<()> {
-        let arena_len = raw_arena.map_or(0, crate::persistence::data_cache::trackable::RawWriteArena::len);
+        let arena_len = raw_arena.map_or(
+            0,
+            crate::persistence::data_cache::trackable::RawWriteArena::len,
+        );
         let total_len = entries.len() + arena_len + owned_puts.len() + singletons.len();
         if total_len == 0 {
             return Ok(());
@@ -802,24 +805,16 @@ impl ReadOnlyStoreGeneric<StorageKey, StorageItem> for MdbxStore {
 }
 
 impl ReadOnlyStore for MdbxStore {
-    fn try_get_checked(
-        &self,
-        key: &StorageKey,
-    ) -> StorageResult<Option<StorageItem>> {
+    fn try_get_checked(&self, key: &StorageKey) -> StorageResult<Option<StorageItem>> {
         let txn = Self::begin_ro_txn_resilient(&self.db)
             .map_err(|err| Self::map_mdbx_err("begin_ro_txn(try_get)", err))?;
         let txn_raw = txn.txn().0;
         let mut item = None;
         key.with_serialized_bytes(|raw| {
-            let _ = with_logical_with_tables(
-                txn_raw,
-                self.tables,
-                raw,
-                &self.static_files,
-                |bytes| {
+            let _ =
+                with_logical_with_tables(txn_raw, self.tables, raw, &self.static_files, |bytes| {
                     item = Some(StorageItem::from_slice(bytes));
-                },
-            );
+                });
         });
         Ok(item)
     }
@@ -879,15 +874,9 @@ impl Store for MdbxStore {
 
     fn with_raw_value_bytes(&self, key: &[u8], visitor: &mut dyn FnMut(&[u8])) -> bool {
         let txn = Self::begin_ro_txn_resilient(&self.db).expect("MDBX begin_ro_txn");
-        with_logical_with_tables(
-            txn.txn().0,
-            self.tables,
-            key,
-            &self.static_files,
-            |bytes| {
-                visitor(bytes);
-            },
-        )
+        with_logical_with_tables(txn.txn().0, self.tables, key, &self.static_files, |bytes| {
+            visitor(bytes);
+        })
         .is_some()
     }
 
@@ -1632,7 +1621,15 @@ fn write_mutations_to_tables(
                 let mut buf = [0u8; 1 + StaticFileRef::ENCODED_SIZE];
                 buf[0] = TAG_STATIC_REF;
                 buf[1..].copy_from_slice(&encoded_ptr);
-                put_table_entry(txn_raw, &mut cursors, &mut hash_idx_max, table, dbi, phys_key, &buf)?;
+                put_table_entry(
+                    txn_raw,
+                    &mut cursors,
+                    &mut hash_idx_max,
+                    table,
+                    dbi,
+                    phys_key,
+                    &buf,
+                )?;
             }
             Some(val) => {
                 val_buf.clear();

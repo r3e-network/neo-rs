@@ -506,8 +506,7 @@ impl PersistenceDataCache {
             }
         }
 
-        let mut overlays: Vec<(StorageKey, Option<LiveStorageItem>)> =
-            merged.into_iter().collect();
+        let mut overlays: Vec<(StorageKey, Option<LiveStorageItem>)> = merged.into_iter().collect();
         match direction {
             SeekDirection::Forward => {
                 overlays.sort_unstable_by(|a, b| a.0.compare_serialized(&b.0));

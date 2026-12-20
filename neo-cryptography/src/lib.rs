@@ -78,9 +78,9 @@ pub use murmur::{murmur32, murmur128};
 pub use named_curve_hash::NamedCurveHash;
 /// Decoder error behind [`Hex::try_decode`], so callers never name the codec crate.
 pub use neo_primitives::hex::FromHexError;
+pub use signature::{ECC, ECDsa, NEOFS_ECDSA_SHA512_SIGNATURE_LEN, Secp256r1Crypto};
 #[cfg(feature = "extra-curves")]
 pub use signature::{Ed25519Crypto, Secp256k1Crypto};
-pub use signature::{ECC, ECDsa, NEOFS_ECDSA_SHA512_SIGNATURE_LEN, Secp256r1Crypto};
 /// Constant-time comparison primitives, re-exported so crates comparing
 /// secrets never depend on `subtle` directly.
 pub use subtle::{Choice, ConstantTimeEq};

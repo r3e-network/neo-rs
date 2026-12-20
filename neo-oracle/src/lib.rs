@@ -42,8 +42,7 @@ pub use request::OracleRequest;
 pub use response_tx::{HEADER_SIZE, create_response_tx};
 pub use security::{
     SsrfBlockedError, SsrfGuardDnsResolver, ValidatedHostAddresses, is_internal_ip,
-    is_localhost_name, is_ssrf_blocked_error, validate_url_for_ssrf,
-    validated_external_addresses,
+    is_localhost_name, is_ssrf_blocked_error, validate_url_for_ssrf, validated_external_addresses,
 };
 pub use service::{
     MAX_PENDING_QUEUE_SIZE, MAX_TASK_PENDING_TIME, OracleService as OracleEngine, OracleStatus,

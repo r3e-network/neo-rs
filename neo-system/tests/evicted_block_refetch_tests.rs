@@ -7,17 +7,17 @@
 //! blockchain actors.
 
 use neo_execution::ledger::{BlockCacheReservation, execution_block_cache_cost};
-use neo_primitives::{UInt160, UInt256};
-use neo_protocol::payloads::Block;
-use neo_protocol::protocol_settings::ProtocolSettings;
-use neo_protocol::witness::Witness;
-use neo_system::neo_system::NeoSystem;
 use neo_p2p::p2p::capabilities::NodeCapability;
 use neo_p2p::p2p::connection::ReceiveStep;
 use neo_p2p::p2p::payloads::VersionPayload;
 use neo_p2p::p2p::{
     ChannelsConfig, FrameConfig, NetworkMessage, PeerCommand, PeerConnection, ProtocolMessage,
 };
+use neo_primitives::{UInt160, UInt256};
+use neo_protocol::payloads::Block;
+use neo_protocol::protocol_settings::ProtocolSettings;
+use neo_protocol::witness::Witness;
+use neo_system::neo_system::NeoSystem;
 use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio::time::{Duration, Instant, timeout};

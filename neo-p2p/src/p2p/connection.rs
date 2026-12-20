@@ -721,7 +721,10 @@ impl PeerWriter {
             buffers.push(bytes);
         }
 
-        let buffer_refs: Vec<&[u8]> = buffers.iter().map(super::protocol_message::EncodedWireFrame::as_slice).collect();
+        let buffer_refs: Vec<&[u8]> = buffers
+            .iter()
+            .map(super::protocol_message::EncodedWireFrame::as_slice)
+            .collect();
         write_frame_vectored(&mut self.writer, &self.frame_config, &buffer_refs).await?;
 
         self.stats.messages_sent += messages.len() as u64;

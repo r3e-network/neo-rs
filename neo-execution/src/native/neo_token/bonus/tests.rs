@@ -1,12 +1,12 @@
 use super::*;
 use crate::application_engine::ApplicationEngine;
-use neo_vm::binary_serializer::BinarySerializer;
 use crate::native::NativeContract;
 use crate::native::helpers::encode_bigint;
 use neo_primitives::TriggerType;
 use neo_primitives::UInt256;
 use neo_storage::persistence::PersistenceDataCache;
 use neo_vm::ExecutionEngineLimits;
+use neo_vm::binary_serializer::BinarySerializer;
 use std::sync::Arc;
 
 use super::super::governance::GAS_PER_BLOCK_MEMO_HITS;

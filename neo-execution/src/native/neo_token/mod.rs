@@ -21,7 +21,6 @@ use super::{
     policy_contract::PolicyContract,
 };
 use crate::application_engine::ApplicationEngine;
-use neo_vm::binary_serializer::BinarySerializer;
 use crate::contract::Contract;
 use crate::error::{CoreError, CoreResult, ToNativeError};
 use crate::helper::Helper;
@@ -34,11 +33,10 @@ use neo_protocol::Hardfork;
 use neo_protocol::ProtocolSettings;
 use neo_storage::StorageItem;
 use neo_storage::StorageKey;
-use neo_storage::persistence::{
-    read_only_store::ReadOnlyStoreGeneric, SeekDirection,
-};
+use neo_storage::persistence::{SeekDirection, read_only_store::ReadOnlyStoreGeneric};
 use neo_vm::StackItem;
 use neo_vm::StackValue;
+use neo_vm::binary_serializer::BinarySerializer;
 use num_bigint::BigInt;
 use num_traits::{Signed, ToPrimitive, Zero};
 use std::sync::LazyLock;

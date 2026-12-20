@@ -213,7 +213,11 @@ fn eval_binary_i128(op: u8, a: i128, b: i128, max_shift: i128) -> Option<i128> {
 }
 
 #[inline(always)]
-fn fast_scalar_equals(lhs: &StackItem, rhs: &StackItem, max_comparable_size: usize) -> Option<bool> {
+fn fast_scalar_equals(
+    lhs: &StackItem,
+    rhs: &StackItem,
+    max_comparable_size: usize,
+) -> Option<bool> {
     match (lhs, rhs) {
         (StackItem::Null, StackItem::Null) => Some(true),
         (StackItem::Boolean(a), StackItem::Boolean(b)) => Some(*a == *b),
@@ -1677,8 +1681,7 @@ impl ExecutionEngine {
                         }
                         let local_count = script_bytes[ip + 1] as usize;
                         let argument_count = script_bytes[ip + 2] as usize;
-                        if (local_count == 0 && argument_count == 0)
-                            || items.len() < argument_count
+                        if (local_count == 0 && argument_count == 0) || items.len() < argument_count
                         {
                             break;
                         }
@@ -1687,8 +1690,7 @@ impl ExecutionEngine {
                             break;
                         }
                         if local_count > 0 {
-                            *locals =
-                                Some(crate::slot::Slot::new(local_count, engine_rc.clone()));
+                            *locals = Some(crate::slot::Slot::new(local_count, engine_rc.clone()));
                             // `Slot::new` already updated `self.reference_counter` directly.
                             external_rc_delta += local_count as isize;
                             ref_count = new_rc;
@@ -2473,7 +2475,11 @@ mod tests {
         with_args.emit_opcode(OpCode::STLOC0);
         with_args.emit_opcode(OpCode::LDLOC0);
         with_args.emit_opcode(OpCode::RET);
-        assert_burst_matches_step_by_step(with_args.to_array(), 1, ExecutionEngineLimits::default());
+        assert_burst_matches_step_by_step(
+            with_args.to_array(),
+            1,
+            ExecutionEngineLimits::default(),
+        );
 
         let mut double_init = ScriptBuilder::new();
         double_init.emit_instruction(OpCode::INITSLOT, &[1, 0]);

@@ -9,13 +9,13 @@ use crate::nep2::ScryptParameters;
 use crate::wallet::{Version, Wallet, WalletError, WalletResult};
 use neo_primitives::{UInt160, durable_fs};
 use neo_protocol::ProtocolSettings;
+use parking_lot::RwLock;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fmt;
 use std::fs;
 use std::io::Read as _;
 use std::path::Path;
-use parking_lot::RwLock;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use zeroize::Zeroizing;
@@ -230,10 +230,7 @@ impl Nep6Wallet {
                 .any(|account| account.inner.nep2_key().is_some());
             if has_encrypted {
                 if let Some(expected) = self.stored_password() {
-                    if !neo_cryptography::ct_hash_slice_eq(
-                        expected.as_bytes(),
-                        pw.as_bytes(),
-                    ) {
+                    if !neo_cryptography::ct_hash_slice_eq(expected.as_bytes(), pw.as_bytes()) {
                         return Err(WalletError::InvalidPassword);
                     }
                 } else {

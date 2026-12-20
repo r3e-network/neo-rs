@@ -24,10 +24,6 @@
 //! that sent it.
 
 use crate::neo_system::NeoSystemContext;
-use neo_p2p::p2p::{
-    local_node::RelayInventory,
-    payloads::{InventoryType, extensible_payload::ExtensiblePayload, transaction::Transaction},
-};
 use crate::state_service::{STATE_SERVICE_CATEGORY, StateRoot};
 use lru::LruCache;
 use neo_execution::LedgerContract;
@@ -36,6 +32,10 @@ use neo_execution::error::CoreResult;
 use neo_execution::ledger::{
     BlockAdmissionPort, BlockCachePolicy, LedgerContext, MAX_BLOCK_CACHE_SIZE,
     MAX_UNVERIFIED_CACHE_BYTES, PersistenceAdmission, RelayReply,
+};
+use neo_p2p::p2p::{
+    local_node::RelayInventory,
+    payloads::{InventoryType, extensible_payload::ExtensiblePayload, transaction::Transaction},
 };
 use neo_primitives::codec::{MemoryReader, Serializable};
 use neo_primitives::{UInt160, UInt256};

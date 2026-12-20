@@ -72,15 +72,15 @@ use super::relay::{RELAY_CACHE_CAPACITY, RelayExtensibleCache};
 
 use crate::blockchain::{Blockchain, BlockchainCommand, BlockchainHandle};
 use crate::mempool::MemoryPool;
-use neo_p2p::p2p::{
-    LocalNode, LocalNodeActor, LocalNodeHandle, TaskManager, TaskManagerHandle, timeouts,
-};
 use crate::services::StateStoreService as StateStore;
 use crate::services::{MempoolService, PeerManagerService, StateStoreService};
 use neo_execution::PolicyContract;
 use neo_execution::error::{CoreError, CoreResult};
 use neo_execution::ledger::{HeaderCache, LedgerContext};
 use neo_execution::ledger_contract::LedgerContract;
+use neo_p2p::p2p::{
+    LocalNode, LocalNodeActor, LocalNodeHandle, TaskManager, TaskManagerHandle, timeouts,
+};
 use neo_primitives::UInt256;
 use neo_primitives::codec::HashSetCache;
 use neo_protocol::hardfork::Hardfork;

@@ -16,7 +16,6 @@ use super::{
     DEFAULT_PRICE, MAX_PENDING_PER_URL, OracleContract, PREFIX_ID_LIST, PREFIX_PRICE,
     PREFIX_REQUEST, PREFIX_REQUEST_ID, PendingRequest,
 };
-use neo_vm::binary_serializer::BinarySerializer;
 use crate::error::{CoreError as Error, CoreResult as Result};
 use crate::native::oracle_request::{OracleRequest, OracleRequestStackProjection};
 use neo_cryptography::Crypto;
@@ -27,6 +26,7 @@ use neo_storage::persistence::{PersistenceDataCache, read_only_store::ReadOnlySt
 use neo_vm::ExecutionEngineLimits;
 use neo_vm::StackItem;
 use neo_vm::StackValue;
+use neo_vm::binary_serializer::BinarySerializer;
 use num_bigint::BigInt;
 use num_traits::ToPrimitive;
 
@@ -36,8 +36,10 @@ impl OracleContract {
         // not a fixed 8-byte i64. Empty bytes => 0; parse via BigInt::from_signed_bytes_le.
         // The price is returned as a BigInteger so prices above i64::MAX survive intact.
         let key = self.price_key();
-        snapshot
-            .try_get(&key).map_or_else(|| BigInt::from(DEFAULT_PRICE), |item| BigInt::from_signed_bytes_le(&item.value_bytes()))
+        snapshot.try_get(&key).map_or_else(
+            || BigInt::from(DEFAULT_PRICE),
+            |item| BigInt::from_signed_bytes_le(&item.value_bytes()),
+        )
     }
 
     pub(super) fn next_request_id(&self, snapshot: &PersistenceDataCache) -> Result<u64> {

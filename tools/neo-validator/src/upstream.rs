@@ -263,7 +263,11 @@ impl NodeRpc for HttpNode {
             let block_executions = parse_executions(&log, "application log executions missing")?;
 
             // Bound per-block transaction receipt fanout to 8 concurrent RPCs while preserving order.
-            let tx_hashes: Vec<UInt256> = block.transactions.iter().map(neo_protocol::payloads::Transaction::hash).collect();
+            let tx_hashes: Vec<UInt256> = block
+                .transactions
+                .iter()
+                .map(neo_protocol::payloads::Transaction::hash)
+                .collect();
             let mut tx_results =
                 futures::stream::iter(tx_hashes.into_iter().map(|tx_hash| async move {
                     let tx_log = self

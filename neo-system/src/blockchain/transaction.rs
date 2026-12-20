@@ -102,12 +102,7 @@ impl Blockchain {
         let memory_pool = context.memory_pool_handle();
         let mut pool = memory_pool.lock();
         if preverified {
-            crate::mempool::admit_preverified_transaction(
-                &mut pool,
-                transaction,
-                &chain,
-                &settings,
-            )
+            crate::mempool::admit_preverified_transaction(&mut pool, transaction, &chain, &settings)
         } else {
             crate::mempool::admit_transaction(&mut pool, transaction, &chain, &settings)
         }

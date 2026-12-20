@@ -908,10 +908,7 @@ impl<B: SignClientBackend> SignClientGrpcService<B> {
 
     /// Restricts gRPC RPCs to mTLS clients whose leaf certificate CN is in `allowed`.
     #[must_use]
-    pub fn with_allowed_client_cns(
-        mut self,
-        allowed: std::collections::BTreeSet<String>,
-    ) -> Self {
+    pub fn with_allowed_client_cns(mut self, allowed: std::collections::BTreeSet<String>) -> Self {
         self.allowed_client_cns = Some(Arc::new(allowed));
         self
     }
@@ -1604,7 +1601,7 @@ mod tests {
                 &dir.path().join("signer.key"),
                 "test-label",
             )
-                .expect("generate sealed key"),
+            .expect("generate sealed key"),
         );
         // Authorize StateService only — dBFT MUST be rejected.
         let backend = Arc::new(

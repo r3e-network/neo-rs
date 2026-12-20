@@ -57,9 +57,9 @@
 //! the enclave boundary. Phase A deliberately covers only the
 //! "encrypted intake -> TEE decrypt -> ordered hash table" link.
 
-use crate::tee::enclave::{KeyDerivationParams, SealedData, TeeEnclave, derive_key_hkdf};
 #[cfg(test)]
 use crate::tee::enclave::rollback_floor;
+use crate::tee::enclave::{KeyDerivationParams, SealedData, TeeEnclave, derive_key_hkdf};
 use crate::tee::error::{TeeError, TeeResult};
 use aes_gcm::{
     Aes256Gcm, Nonce,

@@ -374,10 +374,7 @@ fn handle_subscribe(
     subscription_mgr: &SubscriptionManager,
     current_subscription: &mut Option<ConnectionSubscription>,
 ) -> (WsResponse, Option<u32>) {
-    let event_types = req
-        .params
-        .as_deref()
-        .map_or_default(parse_event_types);
+    let event_types = req.params.as_deref().map_or_default(parse_event_types);
     let from_block = req.params.as_deref().and_then(parse_from_block);
 
     if event_types.is_empty() {
@@ -805,7 +802,11 @@ mod tests {
             if done.load(Ordering::Acquire) {
                 break;
             }
-            let _ = tx.send(WsEvent::notification(&contract, "Spam", big_payload.clone()));
+            let _ = tx.send(WsEvent::notification(
+                &contract,
+                "Spam",
+                big_payload.clone(),
+            ));
             tokio::task::yield_now().await;
         }
 

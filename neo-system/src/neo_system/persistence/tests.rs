@@ -522,12 +522,14 @@ async fn consecutive_empty_blocks_keep_height_dependent_transitions() {
         // NEO committee state across the committee-size boundary. Genesis
         // initialises it and every refresh height rewrites it, so on an empty
         // chain it must stay present, non-empty and drift-free.
-        let committee_now = neo
-            .committee_from_snapshot(&store_cache).map_or_else(|| panic!("committee missing at height {index}"), |keys| {
+        let committee_now = neo.committee_from_snapshot(&store_cache).map_or_else(
+            || panic!("committee missing at height {index}"),
+            |keys| {
                 keys.iter()
                     .map(|key| key.as_bytes().to_vec())
                     .collect::<Vec<_>>()
-            });
+            },
+        );
         assert!(
             !committee_now.is_empty(),
             "committee empty at height {index}"
@@ -1276,10 +1278,10 @@ async fn state_root_batch_session_matches_single_block_roots_and_proofs_across_b
                 batch_val, single_val,
                 "MPT proven value mismatch at height {h}"
             );
-            let mut batch_decoded = neo_mpt::StateProof::decode(&batch_proof)
-                .expect("decode batch proof");
-            let mut single_decoded = neo_mpt::StateProof::decode(&single_proof)
-                .expect("decode single proof");
+            let mut batch_decoded =
+                neo_mpt::StateProof::decode(&batch_proof).expect("decode batch proof");
+            let mut single_decoded =
+                neo_mpt::StateProof::decode(&single_proof).expect("decode single proof");
             batch_decoded.nodes.sort();
             single_decoded.nodes.sort();
             assert_eq!(
@@ -1799,14 +1801,9 @@ async fn pruned_path_state_service_matches_archive_roots_proofs_and_recovers_aft
         let p = crate::state_service::record_schema::trie_node_key(&[prefix]);
         store.find(Some(&p), SeekDirection::Forward).count()
     };
-    let archive_hash_nodes =
-        count_prefix(&archive_store, neo_mpt::NODE_KEY_PREFIX);
-    let pruned_hash_nodes =
-        count_prefix(&pruned_store, neo_mpt::NODE_KEY_PREFIX);
-    let pruned_path_nodes = count_prefix(
-        &pruned_store,
-        neo_mpt::PATH_NODE_KEY_PREFIX,
-    );
+    let archive_hash_nodes = count_prefix(&archive_store, neo_mpt::NODE_KEY_PREFIX);
+    let pruned_hash_nodes = count_prefix(&pruned_store, neo_mpt::NODE_KEY_PREFIX);
+    let pruned_path_nodes = count_prefix(&pruned_store, neo_mpt::PATH_NODE_KEY_PREFIX);
     assert_eq!(
         pruned_hash_nodes, 0,
         "pruned mode must not emit 0xf0 hash nodes"

@@ -275,10 +275,7 @@ pub(crate) fn run_soak(repo_root: &Path, cfg: &SoakConfig) -> Result<(), String>
                                     st.shrunk_count.fetch_add(1, Ordering::Relaxed);
                                     println!("[SHRUNK] {}", shrunk_path.display());
                                 }
-                                Err(e) => eprintln!(
-                                    "[shrink] skipped {}: {e}",
-                                    poc_path.display()
-                                ),
+                                Err(e) => eprintln!("[shrink] skipped {}: {e}", poc_path.display()),
                             }
                         }
                     }
@@ -357,9 +354,13 @@ pub(crate) fn run_soak(repo_root: &Path, cfg: &SoakConfig) -> Result<(), String>
                                             }
                                             _ => {}
                                         }
-                                        let (cluster_key, is_new, should_save) = st
-                                            .ledger
-                                            .lock().map_or_else(|_| (String::new(), false, false), |mut l| l.record(t_name, cls, &req, &r_cs, &r_go, &r_rs));
+                                        let (cluster_key, is_new, should_save) =
+                                            st.ledger.lock().map_or_else(
+                                                |_| (String::new(), false, false),
+                                                |mut l| {
+                                                    l.record(t_name, cls, &req, &r_cs, &r_go, &r_rs)
+                                                },
+                                            );
                                         if should_save
                                             && let Ok(saved_path) = save_divergence(
                                                 &od, t_name, cls, &req, &r_cs, &r_go, &r_rs,
@@ -454,7 +455,8 @@ pub(crate) fn run_soak(repo_root: &Path, cfg: &SoakConfig) -> Result<(), String>
                         let bug_dir = od.join("internal_bugs");
                         let _ = std::fs::create_dir_all(&bug_dir);
                         let digest = neo_cryptography::Crypto::sha256(bug.as_bytes());
-                        let p = bug_dir.join(format!("{t_name}_{}.json", hex::encode(&digest[..6])));
+                        let p =
+                            bug_dir.join(format!("{t_name}_{}.json", hex::encode(&digest[..6])));
                         if !p.exists() {
                             let _ = std::fs::write(
                                 p,
@@ -479,9 +481,7 @@ pub(crate) fn run_soak(repo_root: &Path, cfg: &SoakConfig) -> Result<(), String>
                                 list[idx] = buf.clone();
                             }
                         }
-                        if !no_oracle
-                            && let Some(req) = outcome.oracle_req
-                        {
+                        if !no_oracle && let Some(req) = outcome.oracle_req {
                             let _ = tx.try_send((t_name, req));
                         }
                     } else if !no_oracle

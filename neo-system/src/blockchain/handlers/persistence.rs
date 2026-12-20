@@ -410,9 +410,7 @@ impl Blockchain {
 
         let persisted_arcs: Vec<Arc<Block>> =
             accepted.iter().map(|r| Arc::clone(&r.block)).collect();
-        let batch_end_height = persisted_arcs
-            .last()
-            .map_or(start_index, |b| b.index());
+        let batch_end_height = persisted_arcs.last().map_or(start_index, |b| b.index());
         let catchup_lag = header_height.saturating_sub(batch_end_height);
         let mpt_defer_eligible = !context.event_bus().has_post_persist_subscribers()
             && !context

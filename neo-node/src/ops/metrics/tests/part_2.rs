@@ -271,7 +271,8 @@ fn monitoring_stacks_are_wired_together() {
             .find(|path| read_workspace_file(path).contains("providers:"))
             .unwrap_or_else(|| panic!("{dir}: no Grafana dashboard provider"));
         let served_from = yaml_value(&read_workspace_file(&provider), "path:")
-            .unwrap_or_else(|| panic!("{provider}: no path:")).clone();
+            .unwrap_or_else(|| panic!("{provider}: no path:"))
+            .clone();
         let serves_dashboards = mounts.iter().any(|(source, target)| {
             if *target != served_from && !target.starts_with(&format!("{served_from}/")) {
                 return false;
@@ -295,7 +296,11 @@ fn monitoring_stacks_are_wired_together() {
         assert_eq!(prometheus_config.len(), 1, "{dir}: one Prometheus config");
         let node_job = read_workspace_file(&prometheus_config[0])
             .split("job_name:")
-            .find(|section| section.contains("neo-node")).map_or_else(|| panic!("{}: no neo-node job", prometheus_config[0]), str::to_string);
+            .find(|section| section.contains("neo-node"))
+            .map_or_else(
+                || panic!("{}: no neo-node job", prometheus_config[0]),
+                str::to_string,
+            );
         assert!(
             !node_job.contains("localhost"),
             "{}: the neo-node job scrapes localhost inside the Prometheus container",

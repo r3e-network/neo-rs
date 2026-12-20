@@ -415,8 +415,7 @@ pub(super) fn count_heavy_rpc_invocations(body: &[u8]) -> usize {
         }
     }
 
-    serde_json::from_slice::<MethodPeek>(body)
-        .map_or(0, |peek| peek.0)
+    serde_json::from_slice::<MethodPeek>(body).map_or(0, |peek| peek.0)
 }
 
 pub(super) fn body_may_invoke_heavy_rpc(body: &[u8]) -> bool {
@@ -586,10 +585,7 @@ pub(super) async fn handle_post_request(
     // Fast path for small non-batch light RPCs: parse once and run inline on the
     // async worker thread when the handler is verified `inline_safe`. Non-inline
     // parsed objects move straight into `spawn_blocking` without re-parsing.
-    let trimmed_first = body
-        .iter()
-        .copied()
-        .find(|b| !b.is_ascii_whitespace());
+    let trimmed_first = body.iter().copied().find(|b| !b.is_ascii_whitespace());
     let (response, unauthorized) = if heavy_permit.is_none()
         && body.len() <= INLINE_POST_MAX_BYTES
         && trimmed_first != Some(b'[')
@@ -881,7 +877,10 @@ fn rejected_request_raw(
     if let Some(outcome) = charge_standard_rate_limit(filters, client_ip) {
         (outcome.response, outcome.unauthorized)
     } else {
-        (Some(RpcResponseBody::Value(error_response(None, error))), false)
+        (
+            Some(RpcResponseBody::Value(error_response(None, error))),
+            false,
+        )
     }
 }
 
@@ -1035,7 +1034,10 @@ pub(super) fn process_array_with_budget(
                 RpcResponseBody::Raw(_) => None,
             })
             .collect();
-        (Some(RpcResponseBody::Value(Value::Array(values))), unauthorized)
+        (
+            Some(RpcResponseBody::Value(Value::Array(values))),
+            unauthorized,
+        )
     }
 }
 

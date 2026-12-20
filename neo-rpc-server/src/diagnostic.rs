@@ -146,8 +146,7 @@ fn stack_item_trace_json_budgeted(
         Ok(value) => value,
         Err(err) => Value::String(format!("error: {err}")),
     };
-    let rendered_len = serde_json::to_string(&value)
-        .map_or(usize::MAX, |s| s.len());
+    let rendered_len = serde_json::to_string(&value).map_or(usize::MAX, |s| s.len());
     if rendered_len > *remaining_budget {
         *remaining_budget = 0;
         return Err("diagnostic response size budget exhausted".to_string());

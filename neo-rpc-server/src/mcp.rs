@@ -577,7 +577,9 @@ pub fn handle_mcp_request(req: &McpRequest, reader: &dyn McpChainReader) -> McpR
                 }
                 "neo_simulate_transaction" => {
                     let script_b64 = args["script_base64"].as_str().unwrap_or("");
-                    let max_fee = args.get("max_fee_datoshi").and_then(serde_json::Value::as_i64);
+                    let max_fee = args
+                        .get("max_fee_datoshi")
+                        .and_then(serde_json::Value::as_i64);
                     if script_b64.trim().is_empty() {
                         Err("script_base64 is required".to_string())
                     } else {

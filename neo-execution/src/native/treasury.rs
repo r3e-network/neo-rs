@@ -112,11 +112,9 @@ impl NativeContract for TreasuryContract {
     ) -> Option<CoreResult<neo_vm::StackItem>> {
         use neo_vm::StackItem;
         match method {
-            "verify" if args.is_empty() => Some(
-                engine
-                    .check_committee_witness()
-                    .map(StackItem::Boolean),
-            ),
+            "verify" if args.is_empty() => {
+                Some(engine.check_committee_witness().map(StackItem::Boolean))
+            }
             "onNEP17Payment" if args.len() == 3 => {
                 let valid_from = match &args[0] {
                     StackItem::Null => huyao_enabled,

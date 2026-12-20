@@ -6,9 +6,6 @@ use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use neo_cryptography::Hex;
 use neo_execution::helper::Helper as ContractHelper;
-use neo_primitives::UInt160;
-#[cfg(test)]
-use neo_primitives::time_provider::unix_millis;
 use neo_keystore::signing::{
     ALGORITHM_ECDSA_P256_SHA256, AuthenticatedContext, AuthorizedSignRequest, DefaultSignerService,
     DoubleSignGuard, DurableSigningStore, KeyInfo, KeyRef, MtlsRemoteSignerTransport, PolicyLimits,
@@ -18,6 +15,9 @@ use neo_keystore::signing::{
     SigningKeyBinding, SigningKeyResolver, SigningPolicy, SigningStore, TrustedSignerClient,
     WatermarkSlot, validate_remote_provider_config,
 };
+use neo_primitives::UInt160;
+#[cfg(test)]
+use neo_primitives::time_provider::unix_millis;
 use neo_wallets::{Wallet, WalletProvider};
 use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
@@ -760,8 +760,12 @@ fn build_remote_tss_provider(
         canonical_encodings: provider.canonical_encodings.iter().cloned().collect(),
         normalize_low_s: tss.normalize_low_s,
     };
-    neo_keystore::RemoteTssSigningProvider::new(cfg, client)
-        .map_err(|e| anyhow::anyhow!("failed to construct remote_tss provider '{}': {e}", provider.id))
+    neo_keystore::RemoteTssSigningProvider::new(cfg, client).map_err(|e| {
+        anyhow::anyhow!(
+            "failed to construct remote_tss provider '{}': {e}",
+            provider.id
+        )
+    })
 }
 
 /// Binds `provider` to the loaded local wallet. The caller has already
@@ -900,7 +904,12 @@ pub(crate) fn initialize_signer_service(
                     None
                 };
                 Arc::new(GuardedSignerProvider::new(
-                    RemoteSignerProvider::new(provider, &config.policy_version, transport, verifier)?,
+                    RemoteSignerProvider::new(
+                        provider,
+                        &config.policy_version,
+                        transport,
+                        verifier,
+                    )?,
                     watermark_guard.clone(),
                     shadow_canary.clone(),
                 ))
@@ -1147,12 +1156,15 @@ impl neo_keystore::signing::RemoteAttestationVerifier for MultiPlatformRemoteAtt
         // 2. Cryptographic chain verification across supported hardware TEE formats.
         let policy = TeeEvidencePolicy::default();
         let raw = &evidence.evidence;
-        let sgx = IntelSgxProvider::new()
-            .with_chain_verifier(Arc::new(IntelSgxDcapVerifier::new(self.root_ca_der.clone())));
-        let tdx = IntelTdxProvider::new()
-            .with_chain_verifier(Arc::new(IntelTdxDcapVerifier::new(self.root_ca_der.clone())));
-        let nitro = AwsNitroProvider::new()
-            .with_chain_verifier(Arc::new(AwsNitroChainVerifier::new(self.root_ca_der.clone())));
+        let sgx = IntelSgxProvider::new().with_chain_verifier(Arc::new(IntelSgxDcapVerifier::new(
+            self.root_ca_der.clone(),
+        )));
+        let tdx = IntelTdxProvider::new().with_chain_verifier(Arc::new(IntelTdxDcapVerifier::new(
+            self.root_ca_der.clone(),
+        )));
+        let nitro = AwsNitroProvider::new().with_chain_verifier(Arc::new(
+            AwsNitroChainVerifier::new(self.root_ca_der.clone()),
+        ));
 
         let mut last_err = String::from("no hardware TEE verifier matched remote evidence");
         let verified_measurement = if let Ok(m) = sgx.verify_evidence(raw, &policy) {
@@ -1200,7 +1212,8 @@ impl neo_keystore::signing::RemoteAttestationVerifier for MultiPlatformRemoteAtt
                 "remote TEE report_data does not bind session challenge and public key",
             ));
         }
-        if !expected.measurement.is_empty() && measurement.primary_measurement != expected.measurement
+        if !expected.measurement.is_empty()
+            && measurement.primary_measurement != expected.measurement
         {
             return Err(SignError::new(
                 SignErrorCode::VerificationFailed,

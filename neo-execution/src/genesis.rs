@@ -19,12 +19,12 @@
 //! - `crate::wallets::helper::Helper` (tests) → `neo_primitives::base58_check`
 //!   address decoding (no wallet dependency in tests)
 
-use neo_protocol::ProtocolSettings;
-use neo_protocol::payloads::Block;
 #[cfg(test)]
 use neo_primitives::constants::GENESIS_TIMESTAMP_MS;
 #[cfg(test)]
 use neo_primitives::{UInt160, UInt256};
+use neo_protocol::ProtocolSettings;
+use neo_protocol::payloads::Block;
 #[cfg(test)]
 use neo_vm::OpCode;
 

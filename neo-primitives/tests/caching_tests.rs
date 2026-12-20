@@ -1,4 +1,4 @@
-﻿//! Integration tests for Neo codec caching data structures.
+//! Integration tests for Neo codec caching data structures.
 
 use neo_primitives::codec::{FIFOCache, HashSetCache, InventoryHash, RelayCache};
 use std::hash::{Hash, Hasher};

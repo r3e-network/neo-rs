@@ -40,7 +40,9 @@ impl PrimitiveMapKey {
                     if let Some(small) = big.to_i64() {
                         Some(Self::IntSmall(small))
                     } else if let Some(med) = big.to_i128() {
-                        Some(Self::IntMedium(crate::stack_item::vm_integer::i128_to_medium(med)))
+                        Some(Self::IntMedium(
+                            crate::stack_item::vm_integer::i128_to_medium(med),
+                        ))
                     } else {
                         Some(Self::IntBig(integer.to_signed_bytes_le()))
                     }

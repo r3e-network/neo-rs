@@ -137,8 +137,9 @@ pub fn is_blocked_ipv4_mapped_literal(host: &str) -> bool {
 /// Returns `true` when any dot-separated label uses leading-zero octal digits.
 #[must_use]
 pub fn is_octal_ipv4_notation(host: &str) -> bool {
-    host.split('.')
-        .any(|part| part.len() > 1 && part.starts_with('0') && part.chars().all(|c| c.is_ascii_digit()))
+    host.split('.').any(|part| {
+        part.len() > 1 && part.starts_with('0') && part.chars().all(|c| c.is_ascii_digit())
+    })
 }
 
 #[cfg(test)]

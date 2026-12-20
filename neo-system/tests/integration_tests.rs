@@ -14,7 +14,6 @@ use neo_protocol::hardfork::{Hardfork, HardforkManager};
 use neo_system::neo_system::SystemEventBus;
 use num_bigint::BigInt;
 
-
 fn to_hex(bytes: &[u8], little_endian: bool) -> String {
     let mut data = bytes.to_vec();
     if little_endian {

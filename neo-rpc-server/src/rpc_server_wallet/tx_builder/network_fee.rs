@@ -1,4 +1,3 @@
-use neo_wallets::{Helper, Wallet};
 use neo_execution::application_engine::{ApplicationEngine, FEE_FACTOR};
 use neo_execution::helper::Helper as ContractHelper;
 use neo_execution::{
@@ -15,6 +14,7 @@ use neo_protocol::payloads::Transaction;
 use neo_protocol::transaction::HEADER_SIZE;
 use neo_storage::persistence::PersistenceDataCache;
 use neo_vm::{OpCode, ScriptBuilder, VmState};
+use neo_wallets::{Helper, Wallet};
 use std::sync::Arc;
 
 const SIGNATURE_INVOCATION_SCRIPT_LENGTH: usize = 2 + 64;

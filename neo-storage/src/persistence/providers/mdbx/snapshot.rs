@@ -294,7 +294,8 @@ impl ReadOnlyStoreGeneric<Vec<u8>, Vec<u8>> for MdbxSnapshot {
         let lower_opt = (!lower.is_empty()).then_some(lower.as_slice());
         let db_iter =
             MdbxBorrowedRangeIter::new(self, lower_opt, upper.as_deref(), SeekDirection::Backward);
-        let dirty = self.pending_range_entries(lower_opt, upper.as_deref(), SeekDirection::Backward);
+        let dirty =
+            self.pending_range_entries(lower_opt, upper.as_deref(), SeekDirection::Backward);
         if dirty.is_empty() {
             return Box::new(db_iter);
         }
@@ -517,15 +518,9 @@ impl StoreSnapshot for MdbxSnapshot {
             }
         }
         self.with_ro_txn(|txn| {
-            with_logical_with_tables(
-                txn.txn().0,
-                self.tables,
-                key,
-                &self.static_files,
-                |bytes| {
-                    visitor(bytes);
-                },
-            )
+            with_logical_with_tables(txn.txn().0, self.tables, key, &self.static_files, |bytes| {
+                visitor(bytes);
+            })
             .is_some()
         })
     }

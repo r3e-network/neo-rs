@@ -1,7 +1,6 @@
 use super::network_fee::build_placeholder_verify_invocation;
 use super::transfer::{find_paying_accounts, signing_accounts};
 use super::*;
-use neo_wallets::{Helper, KeyPair, WalletError, build_transfer_script};
 use neo_execution::application_engine::FEE_FACTOR;
 use neo_execution::helper::Helper as ContractHelper;
 use neo_execution::{ContractManagement, NativeContract, PolicyContract};
@@ -11,6 +10,7 @@ use neo_protocol::payloads::Transaction;
 use neo_protocol::signer::Signer;
 use neo_storage::persistence::PersistenceDataCache;
 use neo_vm::OpCode;
+use neo_wallets::{Helper, KeyPair, WalletError, build_transfer_script};
 use num_bigint::BigInt;
 
 #[test]
@@ -116,11 +116,9 @@ fn calculate_network_fee_tracks_remaining_execution_cost_for_signature_and_multi
     )]);
 
     let at_multi_budget =
-        calculate_network_fee(&multi_tx, &snapshot, &settings, None, multisig_cost)
-            .unwrap();
+        calculate_network_fee(&multi_tx, &snapshot, &settings, None, multisig_cost).unwrap();
     let below_multi_budget =
-        calculate_network_fee(&multi_tx, &snapshot, &settings, None, multisig_cost - 1)
-            .unwrap();
+        calculate_network_fee(&multi_tx, &snapshot, &settings, None, multisig_cost - 1).unwrap();
     assert_eq!(below_multi_budget, at_multi_budget);
 }
 
@@ -129,7 +127,8 @@ fn calculate_network_fee_empty_wallet_script_falls_back_to_witness() {
     let snapshot = PersistenceDataCache::new(false);
     let settings = ProtocolSettings::default();
     let key = KeyPair::from_private_key(&[0x44u8; 32]).unwrap();
-    let contract = neo_execution::Contract::create_signature_contract(key.get_public_key_point().unwrap());
+    let contract =
+        neo_execution::Contract::create_signature_contract(key.get_public_key_point().unwrap());
 
     let mut tx = Transaction::new();
     tx.set_script(vec![OpCode::RET.byte()]);
@@ -146,8 +145,7 @@ fn calculate_network_fee_empty_wallet_script_falls_back_to_witness() {
         calculate_network_fee(&tx, &snapshot, &settings, None, i64::MAX).unwrap();
     let empty_resolver: Box<AccountScriptResolver<'_>> = Box::new(|_| Some(Vec::new()));
     let fee_with_empty_script =
-        calculate_network_fee(&tx, &snapshot, &settings, Some(empty_resolver), i64::MAX)
-            .unwrap();
+        calculate_network_fee(&tx, &snapshot, &settings, Some(empty_resolver), i64::MAX).unwrap();
 
     assert_eq!(fee_with_empty_script, fee_without_resolver);
 }
@@ -341,8 +339,8 @@ fn find_paying_accounts_breaks_descending_loop_and_removes_exact_remainder() {
 
 #[test]
 fn signing_accounts_includes_unlocked_multisig_contract_accounts() {
-    use neo_wallets::{KeyPair, Nep6Wallet, Wallet};
     use neo_execution::Contract;
+    use neo_wallets::{KeyPair, Nep6Wallet, Wallet};
     use std::sync::Arc;
 
     let settings = Arc::new(ProtocolSettings::default());
@@ -384,10 +382,10 @@ fn signing_accounts_includes_unlocked_multisig_contract_accounts() {
 
 #[test]
 fn calculate_network_fee_allows_non_standard_inline_scripts_and_skips_budget_cap_on_standard() {
-    use neo_wallets::KeyPair;
     use neo_execution::Contract;
     use neo_protocol::payloads::{Transaction, Witness};
     use neo_storage::persistence::PersistenceDataCache;
+    use neo_wallets::KeyPair;
 
     let settings = ProtocolSettings::default();
     let snapshot = PersistenceDataCache::new(false);
@@ -405,9 +403,8 @@ fn calculate_network_fee_allows_non_standard_inline_scripts_and_skips_budget_cap
         neo_primitives::WitnessScope::CALLED_BY_ENTRY,
     )]);
     tx_custom.set_witnesses(vec![custom_witness]);
-    let custom_fee =
-        calculate_network_fee(&tx_custom, &snapshot, &settings, None, 2_000_000_000)
-            .expect("non-standard inline script must not error");
+    let custom_fee = calculate_network_fee(&tx_custom, &snapshot, &settings, None, 2_000_000_000)
+        .expect("non-standard inline script must not error");
     assert!(custom_fee > 0);
 
     // Even with a tiny `max_execution_cost` (below sig_cost), standard signature contracts
@@ -460,7 +457,9 @@ fn pure_transfer_script_matches_script_builder_byte_for_byte() {
         builder.emit_push_int(CallFlags::ALL.bits() as i64);
         builder.emit_push(b"transfer");
         builder.emit_push(asset.as_byte_slice());
-        builder.emit_syscall("System.Contract.Call").expect("syscall");
+        builder
+            .emit_syscall("System.Contract.Call")
+            .expect("syscall");
         builder.emit_opcode(OpCode::ASSERT);
         assert_eq!(pure, builder.to_array(), "mismatch for amount={amount}");
     }

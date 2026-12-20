@@ -223,8 +223,9 @@ pub(super) fn relay(server: &RpcServer, params: &[Value]) -> Result<Value, RpcEr
 
     let transaction = parse_context_object(obj, server.system().settings().network)?;
     if transaction.size() > MAX_TRANSACTION_SIZE {
-        return Err(RpcError::invalid_size()
-            .with_data("Transaction size exceeds the maximum allowed."));
+        return Err(
+            RpcError::invalid_size().with_data("Transaction size exceeds the maximum allowed.")
+        );
     }
 
     let relay_result = rpc_relay::with_relay_responder(server, move |reply| {

@@ -13,7 +13,8 @@ fn workspace_root() -> PathBuf {
 
 fn read_root_file(rel: &str) -> String {
     let path = workspace_root().join(rel);
-    fs::read_to_string(&path).unwrap_or_else(|err| panic!("failed to read {}: {err}", path.display()))
+    fs::read_to_string(&path)
+        .unwrap_or_else(|err| panic!("failed to read {}: {err}", path.display()))
 }
 
 fn parse_toml_string_array(text: &str, key: &str) -> BTreeSet<String> {

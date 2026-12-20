@@ -633,7 +633,12 @@ mod tests {
 
     #[test]
     fn script_sha256_matches_crypto_and_caches() {
-        let bytes = vec![OpCode::PUSH1.byte(), OpCode::PUSH2.byte(), OpCode::ADD.byte(), OpCode::RET.byte()];
+        let bytes = vec![
+            OpCode::PUSH1.byte(),
+            OpCode::PUSH2.byte(),
+            OpCode::ADD.byte(),
+            OpCode::RET.byte(),
+        ];
         let script = Script::from(bytes.clone()).unwrap();
         let expected = neo_cryptography::Crypto::sha256(&bytes);
         assert_eq!(script.sha256(), expected);

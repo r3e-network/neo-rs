@@ -7,8 +7,8 @@
 
 use neo_cryptography::Crypto;
 use neo_mpt::StateProof;
-use neo_protocol::contract_scripts::{PREFIX_ACCOUNT, decode_account_balance};
 use neo_primitives::{UInt160, UInt256};
+use neo_protocol::contract_scripts::{PREFIX_ACCOUNT, decode_account_balance};
 use neo_protocol::payloads::Witness;
 use num_bigint::BigInt;
 

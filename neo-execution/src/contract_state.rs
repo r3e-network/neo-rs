@@ -244,9 +244,9 @@ impl ContractState {
             ContractPermissionDescriptor::Hash(h) => {
                 StackItem::from_byte_string(h.as_byte_slice().as_slice())
             }
-            ContractPermissionDescriptor::Group(g) => StackItem::from_byte_string(
-                g.encode_point(true).unwrap_or_else(|_| g.to_bytes()),
-            ),
+            ContractPermissionDescriptor::Group(g) => {
+                StackItem::from_byte_string(g.encode_point(true).unwrap_or_else(|_| g.to_bytes()))
+            }
         };
 
         let permissions = StackItem::from_array(

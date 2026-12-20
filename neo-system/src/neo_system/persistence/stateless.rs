@@ -325,19 +325,20 @@ mod tests {
             tx.set_witnesses(vec![Witness::empty()]);
             tx
         };
-        let make_block = |index: u32, prev_hash: neo_primitives::UInt256, ts: u64, tx: Transaction| {
-            let mut header = Header::new();
-            header.set_index(index);
-            header.set_prev_hash(prev_hash);
-            header.set_merkle_root(tx.hash());
-            header.set_next_consensus(UInt160::zero());
-            header.set_timestamp(ts);
-            header.witness = Witness::new();
-            Block {
-                header,
-                transactions: vec![tx],
-            }
-        };
+        let make_block =
+            |index: u32, prev_hash: neo_primitives::UInt256, ts: u64, tx: Transaction| {
+                let mut header = Header::new();
+                header.set_index(index);
+                header.set_prev_hash(prev_hash);
+                header.set_merkle_root(tx.hash());
+                header.set_next_consensus(UInt160::zero());
+                header.set_timestamp(ts);
+                header.witness = Witness::new();
+                Block {
+                    header,
+                    transactions: vec![tx],
+                }
+            };
 
         let script1 = vec![
             OpCode::PUSH1 as u8,

@@ -1,8 +1,8 @@
 //! Response-transaction fee/witness parity test for the neo-core
 //! [`CoreResponseTxBuilder`] adapter (pins the C# fee math).
 
-use crate::host_adapters::{CoreResponseTxBuilder, CoreSnapshot};
 use crate::OracleRequest;
+use crate::host_adapters::{CoreResponseTxBuilder, CoreSnapshot};
 use crate::ports::ResponseTxBuilder;
 use neo_cryptography::{ECCurve, ECPoint, Secp256r1Crypto};
 use neo_execution::LedgerContract;
@@ -69,8 +69,7 @@ fn create_response_tx_matches_csharp_fee_math() {
         .build()
         .expect("tokio runtime");
     let _guard = runtime.enter();
-    let system =
-        neo_system::NeoSystem::new(settings.clone(), None, None).expect("neo system");
+    let system = neo_system::NeoSystem::new(settings.clone(), None, None).expect("neo system");
     // Same snapshot dance as the old `snapshot_cache` helper.
     let store_snapshot = system.store().snapshot();
     let store_cache = StoreCache::new_from_snapshot(store_snapshot);

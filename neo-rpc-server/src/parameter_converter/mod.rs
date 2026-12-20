@@ -274,10 +274,7 @@ pub(super) fn expect_object(token: &Value) -> Result<&Map<String, Value>, RpcErr
         .ok_or_else(|| invalid_params("Expected JSON object"))
 }
 
-pub(super) fn expect_string(
-    token: &Value,
-    context: impl Into<String>,
-) -> Result<String, RpcError> {
+pub(super) fn expect_string(token: &Value, context: impl Into<String>) -> Result<String, RpcError> {
     token
         .as_str()
         .map(str::to_string)

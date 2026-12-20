@@ -8,7 +8,6 @@ use super::nep11_transfer_key::Nep11TransferKey;
 use neo_execution::ledger::ApplicationExecuted;
 use neo_execution::native::contract_management::ContractManagement;
 use neo_primitives::UInt160;
-use tracing::warn;
 use neo_storage::persistence::PersistenceDataCache;
 use neo_system::NeoSystem;
 use neo_vm::VmState as VMState;
@@ -17,6 +16,7 @@ use num_traits::{One, Zero};
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::sync::Arc;
+use tracing::warn;
 
 const NEP11_BALANCE_PREFIX: u8 = 0xf8;
 const NEP11_TRANSFER_SENT_PREFIX: u8 = 0xf9;

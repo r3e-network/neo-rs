@@ -536,13 +536,8 @@ where
                                     if puts.is_empty() {
                                         return Ok((nibble, None));
                                     }
-                                    let child = build_from_sorted_puts(
-                                        arena,
-                                        puts,
-                                        depth + 1,
-                                        false,
-                                        0,
-                                    )?;
+                                    let child =
+                                        build_from_sorted_puts(arena, puts, depth + 1, false, 0)?;
                                     Ok((nibble, Some(child)))
                                 })
                                 .collect()

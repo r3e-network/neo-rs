@@ -252,10 +252,7 @@ impl RpcServerState {
     /// state root, returning `{ rootIndex, rootHash, validated, value, proof }`.
     ///
     /// Parameters: script hash (`UInt160`), key (base64), optional `rootIndex` (`u32`).
-    pub fn get_storage_with_proof(
-        server: &RpcServer,
-        params: &[Value],
-    ) -> Result<Value, RpcError> {
+    pub fn get_storage_with_proof(server: &RpcServer, params: &[Value]) -> Result<Value, RpcError> {
         let state_store = Self::ensure_state_service(server)?;
         if !(2..=3).contains(&params.len()) {
             return Err(invalid_params(
@@ -348,14 +345,11 @@ impl RpcServerState {
 
     /// Maps a proof failure to the StateService RPC error with the same meaning.
     fn proof_error(error: StateProofError) -> RpcError {
-        
         match error {
             StateProofError::UnknownStateRoot => RpcError::unknown_state_root(),
             StateProofError::UnknownContract => RpcError::unknown_contract(),
             StateProofError::UnknownStorageItem => RpcError::unknown_storage_item(),
-            StateProofError::InvalidKey => {
-                invalid_params("Invalid key")
-            }
+            StateProofError::InvalidKey => invalid_params("Invalid key"),
             StateProofError::MalformedProof => RpcError::invalid_proof(),
             StateProofError::InvalidProof => RpcError::invalid_proof(),
             StateProofError::Storage(detail) => internal_error(detail),
@@ -408,9 +402,7 @@ impl RpcServerState {
             .system()
             .state_store_typed()
             .map_err(internal_error)?
-            .ok_or_else(|| {
-                RpcError::method_not_found().with_data("State service not available")
-            })
+            .ok_or_else(|| RpcError::method_not_found().with_data("State service not available"))
     }
 
     fn state_root_to_json(state_root: &StateRoot) -> Value {

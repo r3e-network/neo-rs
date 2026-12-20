@@ -123,9 +123,7 @@ pub(crate) fn parse_nonce_token(token: &JsonValue) -> Result<u64, String> {
 }
 
 /// Parses an oracle response code supporting string, hex, or numeric values.
-pub(crate) fn parse_oracle_response_code(
-    token: &JsonValue,
-) -> Result<OracleResponseCode, String> {
+pub(crate) fn parse_oracle_response_code(token: &JsonValue) -> Result<OracleResponseCode, String> {
     if let Some(text) = token.as_str().map(str::to_owned) {
         match text.as_str() {
             "Success" => Ok(OracleResponseCode::Success),

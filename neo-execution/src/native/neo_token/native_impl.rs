@@ -305,11 +305,7 @@ impl NativeContract for NeoToken {
                         .collect::<Vec<_>>(),
                 );
                 engine
-                    .send_notification(
-                        self.hash(),
-                        "CommitteeChanged",
-                        vec![old_array, new_array],
-                    )
+                    .send_notification(self.hash(), "CommitteeChanged", vec![old_array, new_array])
                     .native_err()?;
             }
         }

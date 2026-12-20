@@ -7,6 +7,8 @@ pub(crate) use crate::ai_agent_host::{canonical_block_hash, probe_session_config
 #[cfg(test)]
 pub(crate) use async_trait::async_trait;
 #[cfg(test)]
+pub(crate) use neo_primitives::UInt256;
+#[cfg(test)]
 pub(crate) use neo_probe::ai_agent::{
     ActionBinding, ActionResult, ActionState, AdmitOutcome, AnthropicProvider, AuditEventKind,
     AuditInput, AuditLog, AuthorizerMetadata, DiagnosisValidator, DiagnosticAgent,
@@ -25,8 +27,6 @@ pub(crate) use neo_probe::ai_agent::{
 };
 #[cfg(test)]
 pub(crate) use neo_probe::controller::ProbeControllerConfig;
-#[cfg(test)]
-pub(crate) use neo_primitives::UInt256;
 #[cfg(test)]
 pub(crate) use neo_system::{
     NeoSystem, TransactionExecutionObservation as SystemTransactionExecutionObservation,

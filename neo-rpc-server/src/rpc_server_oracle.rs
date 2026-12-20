@@ -61,8 +61,7 @@ impl RpcServerOracle {
         const PARAM_COUNT: usize = 4;
 
         let submitter = server.oracle_submitter().ok_or_else(|| {
-            RpcError::oracle_disabled()
-                .with_data("Oracle service is not enabled on this node")
+            RpcError::oracle_disabled().with_data("Oracle service is not enabled on this node")
         })?;
 
         if params.len() < PARAM_COUNT {

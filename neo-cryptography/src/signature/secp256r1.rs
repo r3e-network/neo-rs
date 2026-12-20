@@ -286,9 +286,9 @@ impl Secp256r1Crypto {
         }
         #[cfg(not(feature = "parallel"))]
         {
-            items.iter().all(|(digest, sig, pk)| {
-                matches!(Self::verify_prehash(digest, sig, pk), Ok(true))
-            })
+            items
+                .iter()
+                .all(|(digest, sig, pk)| matches!(Self::verify_prehash(digest, sig, pk), Ok(true)))
         }
         #[cfg(feature = "parallel")]
         {

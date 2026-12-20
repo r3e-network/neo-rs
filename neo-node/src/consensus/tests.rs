@@ -101,7 +101,8 @@ fn wallet_consensus_signer_watermark_blocks_equivocation_and_survives_restart() 
     );
 
     drop(signer);
-    let reopened = Arc::new(neo_keystore::signing::DoubleSignGuard::open(&wm_path).expect("reopen"));
+    let reopened =
+        Arc::new(neo_keystore::signing::DoubleSignGuard::open(&wm_path).expect("reopen"));
     let signer2 = WalletConsensusSigner::with_watermark(wallet_trait, network, reopened);
     let err = signer2
         .sign(b"block-hash-CONFLICT", &account, &commit_block_ctx)

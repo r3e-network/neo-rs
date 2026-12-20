@@ -73,7 +73,8 @@ async fn shut_down(system: Arc<NeoSystem>, tail: &'static str) -> Result<()> {
 pub(crate) async fn run(cli: NodeCli) -> Result<()> {
     // Offline backup checksum verification (`neo-node db verify-backup <DIR>`).
     if let Some(backup_dir) = cli.verify_backup_dir.as_deref() {
-        let verified = crate::sync::backup::verify_backup(backup_dir).map_err(anyhow::Error::msg)?;
+        let verified =
+            crate::sync::backup::verify_backup(backup_dir).map_err(anyhow::Error::msg)?;
         println!(
             "OK: verified backup {} ({verified} file checksum(s))",
             backup_dir.display()
@@ -268,7 +269,8 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
         .is_some_and(|s| s.auto_verify);
     let dbft_settings = node_config.dbft_settings(&protocol_settings)?;
 
-    let rpc_plugin_config_json = node_config.build_rpc_server_plugin_config_value(&protocol_settings)?;
+    let rpc_plugin_config_json =
+        node_config.build_rpc_server_plugin_config_value(&protocol_settings)?;
     if rpc_plugin_config_json.is_some() {
         info!(
             target: "neo",
@@ -387,9 +389,9 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
 
     maybe_enable_cold_segment_height_tracker(&system)
         .context("failed to initialise cold segment height tracker")?;
-    let hardfork_sentinel = Arc::new(crate::ops::hardfork_sentinel::HardforkSentinel::from_settings(
-        &protocol_settings,
-    ));
+    let hardfork_sentinel = Arc::new(
+        crate::ops::hardfork_sentinel::HardforkSentinel::from_settings(&protocol_settings),
+    );
     let _ = hardfork_sentinel.observe_height(system.context().ledger().current_height());
     system
         .register_committed_handler(hardfork_sentinel)
@@ -570,7 +572,9 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
         #[cfg(not(feature = "tee"))]
         let tee_runtime_active = false;
         #[cfg(feature = "tee")]
-        let tee_backend_name = tee_runtime.as_ref().map(|runtime| runtime.backend().as_str());
+        let tee_backend_name = tee_runtime
+            .as_ref()
+            .map(|runtime| runtime.backend().as_str());
         #[cfg(not(feature = "tee"))]
         let tee_backend_name = None;
         #[cfg(feature = "tee")]
@@ -579,28 +583,32 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
             .is_some_and(|runtime| runtime.hardware_attested());
         #[cfg(not(feature = "tee"))]
         let tee_hardware_attested = false;
-        let signer_backend_label = signing.signer_runtime.as_ref().map(|rt| {
-            match rt.default_provider_kind() {
-                crate::config::SignerProviderKind::Nep6 => "nep6",
-                crate::config::SignerProviderKind::Hsm => "hsm",
-                crate::config::SignerProviderKind::Tpm2Cng => "tpm2-cng",
-                crate::config::SignerProviderKind::HostSealedTee => "tee",
-                crate::config::SignerProviderKind::HardwareTee => "tee",
-                crate::config::SignerProviderKind::Remote => "remote",
-                crate::config::SignerProviderKind::RemoteTee => "remote-tee",
-                crate::config::SignerProviderKind::RemoteTss => "remote-tss",
-            }
-        });
-        let signer_security_level = signing.signer_runtime.as_ref().map(|rt| {
-            match rt.default_security_level() {
-                neo_keystore::signing::SecurityLevel::Hsm => "hsm",
-                neo_keystore::signing::SecurityLevel::HardwareTee
-                | neo_keystore::signing::SecurityLevel::RemoteHardwareTee => "hardware",
-                neo_keystore::signing::SecurityLevel::HostSealed => "host-sealed",
-                neo_keystore::signing::SecurityLevel::Software => "software",
-                neo_keystore::signing::SecurityLevel::Offline => "offline",
-            }
-        });
+        let signer_backend_label =
+            signing
+                .signer_runtime
+                .as_ref()
+                .map(|rt| match rt.default_provider_kind() {
+                    crate::config::SignerProviderKind::Nep6 => "nep6",
+                    crate::config::SignerProviderKind::Hsm => "hsm",
+                    crate::config::SignerProviderKind::Tpm2Cng => "tpm2-cng",
+                    crate::config::SignerProviderKind::HostSealedTee => "tee",
+                    crate::config::SignerProviderKind::HardwareTee => "tee",
+                    crate::config::SignerProviderKind::Remote => "remote",
+                    crate::config::SignerProviderKind::RemoteTee => "remote-tee",
+                    crate::config::SignerProviderKind::RemoteTss => "remote-tss",
+                });
+        let signer_security_level =
+            signing
+                .signer_runtime
+                .as_ref()
+                .map(|rt| match rt.default_security_level() {
+                    neo_keystore::signing::SecurityLevel::Hsm => "hsm",
+                    neo_keystore::signing::SecurityLevel::HardwareTee
+                    | neo_keystore::signing::SecurityLevel::RemoteHardwareTee => "hardware",
+                    neo_keystore::signing::SecurityLevel::HostSealed => "host-sealed",
+                    neo_keystore::signing::SecurityLevel::Software => "software",
+                    neo_keystore::signing::SecurityLevel::Offline => "offline",
+                });
         crate::admin::start_admin_console_if_enabled(
             &background_tasks,
             &cli,
@@ -726,8 +734,10 @@ fn handle_early_cli_checks(
 
     if cli.doctor {
         let backend = backend_name.unwrap_or("memory");
-        let checks =
-            crate::ops::doctor::run_local_diagnostics(storage_path.map(std::path::Path::new), backend);
+        let checks = crate::ops::doctor::run_local_diagnostics(
+            storage_path.map(std::path::Path::new),
+            backend,
+        );
         print!("{}", crate::ops::doctor::format_doctor_report(&checks));
         if checks
             .iter()
@@ -924,15 +934,16 @@ fn handle_early_cli_checks(
                 ..Default::default()
             };
             let network = cli.snapshot_network_magic;
-            let (entries, chunks, digest) =
-                neo_rpc_server::block_on_send(crate::sync::neofs_sync::run_neofs_state_snapshot_sync(
+            let (entries, chunks, digest) = neo_rpc_server::block_on_send(
+                crate::sync::neofs_sync::run_neofs_state_snapshot_sync(
                     &store,
                     &section,
                     network,
                     root_index,
                     trusted_root,
-                ))
-                .map_err(|e| anyhow::anyhow!("neofs-snap-sync runtime failed: {e}"))??;
+                ),
+            )
+            .map_err(|e| anyhow::anyhow!("neofs-snap-sync runtime failed: {e}"))??;
             println!(
                 "NeoFS snap-synced height {root_index} ({entries} entries, {chunks} chunk(s), digest={digest})."
             );
@@ -1082,7 +1093,8 @@ fn handle_early_cli_checks(
             let start: u32 = start_s.trim().parse().context("invalid start height")?;
             let end: u32 = end_s.trim().parse().context("invalid end height")?;
             let store = open_read_only_store(path)?;
-            let report = crate::sync::export_acc::export_acc_range(store.as_ref(), start, end, out_path)?;
+            let report =
+                crate::sync::export_acc::export_acc_range(store.as_ref(), start, end, out_path)?;
             println!(
                 "Exported {} blocks ({}..={}) ({} bytes) to {}.",
                 report.block_count,
@@ -1115,7 +1127,8 @@ fn handle_early_cli_checks(
                     "--db-stat requires a persistent storage backend (mdbx; configured '{backend}')"
                 );
             }
-            let report = crate::ops::store_stat::measure_read_only(path).map_err(anyhow::Error::msg)?;
+            let report =
+                crate::ops::store_stat::measure_read_only(path).map_err(anyhow::Error::msg)?;
             print!("{}", crate::ops::store_stat::format_report(&report));
             return Ok(true);
         }
@@ -1421,16 +1434,17 @@ async fn handle_post_genesis_maintenance(
     }
 
     if let Some(backup_dir) = cli.backup_dir.as_ref() {
-        let backup = crate::sync::backup::create_backup(system, storage_path, backup_dir).map(|report| {
-            info!(
-                target: "neo",
-                backup = %report.target.display(),
-                stores = report.stores.len(),
-                block_height_at_start = report.block_height_at_start,
-                block_height_at_end = report.block_height_at_end,
-                "storage backup written; shutting down"
-            );
-        });
+        let backup =
+            crate::sync::backup::create_backup(system, storage_path, backup_dir).map(|report| {
+                info!(
+                    target: "neo",
+                    backup = %report.target.display(),
+                    stores = report.stores.len(),
+                    block_height_at_start = report.block_height_at_start,
+                    block_height_at_end = report.block_height_at_end,
+                    "storage backup written; shutting down"
+                );
+            });
         shut_down(Arc::clone(system), "after storage backup").await?;
         backup.map_err(anyhow::Error::msg)?;
         return Ok(true);
@@ -1462,9 +1476,14 @@ async fn run_pre_p2p_bootstrap_syncs(
     neofs_sync_requested: bool,
 ) -> Result<()> {
     if fast_sync_requested {
-        crate::sync::fast_sync::run_ngd_fast_sync(system, &node_config.fast_sync, network, storage_path)
-            .await
-            .context("NGD data-package fast sync failed")?;
+        crate::sync::fast_sync::run_ngd_fast_sync(
+            system,
+            &node_config.fast_sync,
+            network,
+            storage_path,
+        )
+        .await
+        .context("NGD data-package fast sync failed")?;
         info!(
             target: "neo",
             "fast sync bootstrap complete; joining the network for the tail sync"
@@ -1539,8 +1558,8 @@ fn verify_audit_log_file(path: &std::path::Path) -> Result<usize> {
         if trimmed.is_empty() {
             continue;
         }
-        let event: neo_probe::ai_agent::AuditEvent = serde_json::from_str(trimmed)
-            .with_context(|| {
+        let event: neo_probe::ai_agent::AuditEvent =
+            serde_json::from_str(trimmed).with_context(|| {
                 format!(
                     "invalid JSON audit event at line {} in {}",
                     idx + 1,
@@ -1684,9 +1703,9 @@ fn prune_storage_history_with_static_cfg(
 fn configure_library_runtime_flags() {
     use neo_execution::env_flags::ExecutionRuntimeFlags;
 
-    neo_mpt::cache::set_full_state_fast_commit_enabled(
-        !crate::env::is_set("NEO_RS_DISABLE_FULL_STATE_FAST_COMMIT"),
-    );
+    neo_mpt::cache::set_full_state_fast_commit_enabled(!crate::env::is_set(
+        "NEO_RS_DISABLE_FULL_STATE_FAST_COMMIT",
+    ));
 
     let trace_block_range = crate::env::value("NEO_TRACE_BLOCK").and_then(|raw| {
         if let Some((start, end)) = raw.split_once('-') {
@@ -1735,10 +1754,7 @@ fn configure_library_runtime_flags() {
             "fixture" | "fixtures" | "legacy"
         )
     });
-    neo_rpc_server::configure_list_plugins(
-        fixture_compat,
-        crate::env::value("NEO_PLUGIN_VERSION"),
-    );
+    neo_rpc_server::configure_list_plugins(fixture_compat, crate::env::value("NEO_PLUGIN_VERSION"));
 
     #[cfg(feature = "tee-sgx")]
     neo_keystore::tee::sgx_env::configure_sgx_env(neo_keystore::tee::sgx_env::SgxRuntimeEnv {
@@ -1759,9 +1775,9 @@ fn configure_library_runtime_flags() {
 
 #[cfg(test)]
 mod sentinel_decode_tests {
-    use super::{decode_signed_le_u32, inspect_wallet_offline};
     #[cfg(feature = "ai-diagnostics")]
     use super::verify_audit_log_file;
+    use super::{decode_signed_le_u32, inspect_wallet_offline};
 
     #[cfg(feature = "sqlite-wallet")]
     #[test]

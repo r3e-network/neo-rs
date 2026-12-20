@@ -318,9 +318,9 @@ mod tests {
     use crate::RpcServerSmartContract;
     use crate::test_support::test_system;
     use base64::Engine as _;
+    use neo_keystore::signing::build_approval_challenge;
     use neo_vm::OpCode;
     use neo_wallets::KeyPair;
-    use neo_keystore::signing::build_approval_challenge;
 
     fn call(server: &RpcServer, method: &str, params: Value) -> Value {
         let handler = server
@@ -408,7 +408,10 @@ mod tests {
                 "nowMs": 0,
             })],
         );
-        assert!(now_ms_err.is_err(), "caller-supplied nowMs must be rejected");
+        assert!(
+            now_ms_err.is_err(),
+            "caller-supplied nowMs must be rejected"
+        );
 
         // 3. Missing ticket is denied unconditionally.
         server.set_policy_vault_now_ms_for_test(1_000);

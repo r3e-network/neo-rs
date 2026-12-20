@@ -3,11 +3,11 @@
 use super::super::*;
 use super::*;
 use crate::NeoSystem;
-use neo_p2p::p2p::payloads::{block::Block as PayloadBlock, transaction::Transaction};
 use neo_execution::ledger::{
     BlockCacheBudget, BlockCacheReservation, MAX_UNVERIFIED_CACHE_BYTES, MAX_UNVERIFIED_CACHE_SIZE,
     MAX_UNVERIFIED_CANDIDATES_PER_HEIGHT, RetainedBlock, execution_block_cache_cost,
 };
+use neo_p2p::p2p::payloads::{block::Block as PayloadBlock, transaction::Transaction};
 use neo_protocol::witness::Witness;
 use neo_vm::OpCode;
 use std::collections::{BTreeMap, HashSet};
@@ -44,8 +44,7 @@ async fn every_way_out_of_the_actor_caches_returns_the_bytes() {
     );
 
     // A duplicate is not charged a second time.
-    blockchain
-        .add_unverified_block(Arc::clone(&candidates[3]));
+    blockchain.add_unverified_block(Arc::clone(&candidates[3]));
     assert_eq!(
         blockchain.cache.unverified_block_count(),
         MAX_UNVERIFIED_CANDIDATES_PER_HEIGHT
@@ -227,8 +226,7 @@ async fn refused_block_does_not_displace_a_candidate_at_its_own_height() {
     // candidate and may displace the block at height 20. One byte more than
     // those two and the free room together: nothing is touched.
     let room = budget.available() + cost(&candidates[0]) + block_cost;
-    blockchain
-        .add_unverified_block(block_costing(10, room + 1));
+    blockchain.add_unverified_block(block_costing(10, room + 1));
     assert_eq!(cache_contents(&blockchain), before);
 
     // Exactly that much: the oldest candidate and the higher block go.
@@ -258,14 +256,12 @@ async fn block_the_unverified_byte_cap_cannot_take_evicts_nothing() {
     // The unverified cache holds a block above height 20 and, below it, all
     // the bytes it may hold less the cost of one block.
     park_stand_in(&blockchain, 10, MAX_UNVERIFIED_CACHE_BYTES - block_cost);
-    blockchain
-        .add_unverified_block(sized_block(30, FAR_SCRIPT_LEN / 2));
+    blockchain.add_unverified_block(sized_block(30, FAR_SCRIPT_LEN / 2));
     assert_eq!(unverified_heights(&blockchain), [10, 30]);
     let before = cache_contents(&blockchain);
 
     // One byte too large for the cap even without the block above it.
-    blockchain
-        .add_unverified_block(block_costing(20, block_cost + 1));
+    blockchain.add_unverified_block(block_costing(20, block_cost + 1));
     assert_eq!(cache_contents(&blockchain), before);
 
     // A block the cap can take once the block above it is gone.
@@ -339,8 +335,7 @@ async fn stream_of_large_blocks_at_one_height_displaces_no_more_than_it_brings()
     let small_heights: Vec<u32> = std::iter::once(5).chain(20..40).collect();
     let blockchain = actor_with_budget(small_heights.len() * small_cost + small_cost / 2);
     for height in &small_heights {
-        blockchain
-            .add_unverified_block(sized_block(*height, SMALL_SCRIPT_LEN));
+        blockchain.add_unverified_block(sized_block(*height, SMALL_SCRIPT_LEN));
     }
     assert_eq!(unverified_heights(&blockchain), small_heights);
 

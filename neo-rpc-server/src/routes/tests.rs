@@ -3,8 +3,8 @@ use super::cors::verify_basic_auth;
 use super::handlers::process_body;
 use super::*;
 use crate::middleware::{RateLimitCheckResult, RateLimitTier};
-use crate::rpc_server::RpcMethodDescriptor;
 use crate::rpc_server::RpcHandler;
+use crate::rpc_server::RpcMethodDescriptor;
 use crate::rpc_server_blockchain::RpcServerBlockchain;
 use crate::rpc_server_node::RpcServerNode;
 use crate::rpc_server_settings::RpcServerConfig;
@@ -391,9 +391,19 @@ async fn mcp_route_enforces_disabled_methods_and_batch_budget_halts_excess() {
         .await
         .expect("slot");
     assert!(heavy.try_acquire().is_none());
-    assert!(heavy.acquire_timeout(Duration::from_millis(20)).await.is_none());
+    assert!(
+        heavy
+            .acquire_timeout(Duration::from_millis(20))
+            .await
+            .is_none()
+    );
     drop(guard);
-    assert!(heavy.acquire_timeout(Duration::from_millis(50)).await.is_some());
+    assert!(
+        heavy
+            .acquire_timeout(Duration::from_millis(50))
+            .await
+            .is_some()
+    );
 
     // 3. Batch budget stops further entries once heavy-call cap or cumulative GAS is reached.
     let filters = RpcFilters {
@@ -559,5 +569,8 @@ async fn inline_safe_read_rpcs_rest_v1_and_blocking_getpeers_work_in_tokio_runti
     let (status, _, body) = send_test_request(&routes, req).await;
     assert_eq!(status, StatusCode::OK);
     let parsed: Value = serde_json::from_slice(&body).expect("json body");
-    assert!(parsed["result"]["connected"].is_array(), "getpeers -> {parsed}");
+    assert!(
+        parsed["result"]["connected"].is_array(),
+        "getpeers -> {parsed}"
+    );
 }

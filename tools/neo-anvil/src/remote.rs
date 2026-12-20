@@ -48,7 +48,11 @@ impl RemoteForkState {
         self.storage_cache.insert(key, value);
     }
 
-    pub(super) fn insert_find_cached(&mut self, key: (String, String), entries: Vec<(Vec<u8>, Vec<u8>)>) {
+    pub(super) fn insert_find_cached(
+        &mut self,
+        key: (String, String),
+        entries: Vec<(Vec<u8>, Vec<u8>)>,
+    ) {
         if let Some(existing) = self.find_cache.get_mut(&key) {
             *existing = entries;
             return;
@@ -163,7 +167,11 @@ impl RemoteForkSource {
         })
     }
 
-    pub(super) fn call_blocking(&self, method: &str, params: serde_json::Value) -> Result<serde_json::Value> {
+    pub(super) fn call_blocking(
+        &self,
+        method: &str,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value> {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         let job = ForkRpcJob {
             method: method.to_string(),
@@ -276,7 +284,10 @@ impl RemoteForkSource {
         self.state.lock().contract_ids.get(&contract_id).cloned()
     }
 
-    pub(super) fn fetch_contract_state_sync(&self, contract_hash_hex: &str) -> Result<Option<(i32, Vec<u8>)>> {
+    pub(super) fn fetch_contract_state_sync(
+        &self,
+        contract_hash_hex: &str,
+    ) -> Result<Option<(i32, Vec<u8>)>> {
         if let Some(root_hash) = self.ensure_pinned_state_root()? {
             use std::str::FromStr;
             let requested_hash = UInt160::from_str(contract_hash_hex)
@@ -477,7 +488,11 @@ impl RemoteForkSource {
         Ok(collected)
     }
 
-    pub(super) fn fetch_storage_lazy_sync(&self, contract: &str, key_b64: &str) -> Result<Option<String>> {
+    pub(super) fn fetch_storage_lazy_sync(
+        &self,
+        contract: &str,
+        key_b64: &str,
+    ) -> Result<Option<String>> {
         if contract.len() > 128 {
             bail!("contract identifier exceeds 128 bytes");
         }
@@ -508,7 +523,11 @@ impl RemoteForkSource {
         Ok(fetched)
     }
 
-    pub(super) async fn fetch_storage_lazy(&self, contract: &str, key_b64: &str) -> Result<Option<String>> {
+    pub(super) async fn fetch_storage_lazy(
+        &self,
+        contract: &str,
+        key_b64: &str,
+    ) -> Result<Option<String>> {
         if contract.len() > 128 {
             bail!("contract identifier exceeds 128 bytes");
         }

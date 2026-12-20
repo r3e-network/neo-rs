@@ -3,14 +3,14 @@
 //! Private keys never enter this process. Unsupported key import/export and
 //! software-account creation operations fail explicitly.
 
-use neo_wallets::external_key::{AccountIndex, ExternalKeyAccount, SigningBackend};
 use crate::hsm::runtime::{HsmRuntime, run_hardware_operation};
 use crate::hsm::{HsmError, HsmSigner};
-use neo_wallets::{KeyPair, Version, Wallet, WalletAccount, WalletError, WalletResult};
-use neo_protocol::contract_scripts::Contract;
 use neo_primitives::UInt160;
 use neo_protocol::ProtocolSettings;
+use neo_protocol::contract_scripts::Contract;
 use neo_protocol::payloads::transaction::Transaction;
+use neo_wallets::external_key::{AccountIndex, ExternalKeyAccount, SigningBackend};
+use neo_wallets::{KeyPair, Version, Wallet, WalletAccount, WalletError, WalletResult};
 use std::collections::HashMap;
 use std::sync::Arc;
 

@@ -12,6 +12,9 @@ use crate::test_support::{
 use neo_cryptography::{Base64, ECPoint, Secp256r1Crypto};
 use neo_execution::helper::Helper as ContractHelper;
 use neo_execution::native::LedgerContract;
+use neo_keystore::signing::{
+    AuthenticatedContext, KeyRef, SignRequest, SignerService, SigningKeyBinding, SigningKeyResolver,
+};
 use neo_primitives::UInt256;
 use neo_primitives::VerifyResult;
 use neo_protocol::ProtocolSettings;
@@ -22,9 +25,6 @@ use neo_protocol::payloads::transaction_attribute::TransactionAttribute;
 use neo_protocol::witness::Witness;
 use neo_storage::{StorageItem, StorageKey};
 use neo_wallets::SignatureAddOutcome;
-use neo_keystore::signing::{
-    AuthenticatedContext, KeyRef, SignRequest, SignerService, SigningKeyBinding, SigningKeyResolver,
-};
 use num_bigint::BigInt;
 use std::fs;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -373,8 +373,8 @@ async fn sign_rpc_completes_single_and_multisig_context_for_relay() {
 
     let mut wrong_net = initial_context.clone();
     wrong_net["network"] = json!(settings.network.wrapping_add(1));
-    let net_err: RpcError = (sign_handler.callback())(&server, &[wrong_net])
-        .expect_err("network mismatch");
+    let net_err: RpcError =
+        (sign_handler.callback())(&server, &[wrong_net]).expect_err("network mismatch");
     assert_eq!(net_err.code(), RpcError::invalid_params().code());
 
     // 2. Wallet 1 signs (1 of 2 signatures collected; parameters remain unset).

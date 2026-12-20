@@ -150,9 +150,7 @@ fn parse_signer(token: &Value, ctx: &ConversionContext) -> Result<Signer, RpcErr
     Ok(signer)
 }
 
-fn normalize_witness_condition_groups(
-    condition: &mut WitnessCondition,
-) -> Result<(), RpcError> {
+fn normalize_witness_condition_groups(condition: &mut WitnessCondition) -> Result<(), RpcError> {
     let mut stack = vec![condition];
     while let Some(current) = stack.pop() {
         match current {

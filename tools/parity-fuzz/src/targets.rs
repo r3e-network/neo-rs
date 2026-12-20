@@ -3,14 +3,12 @@
 
 use crate::coverage::CoverageBitmap;
 use arbitrary::Unstructured;
-use neo_mpt::{
-    MemorySnapshot, Trie, build_hash_trie_bottom_up, build_path_trie_bottom_up,
-};
 use neo_cryptography::{Crypto, ECCurve, ECPoint, Secp256k1Crypto, Secp256r1Crypto};
 use neo_execution::contract_state::NefFile;
 use neo_execution::genesis::create_genesis_block;
 use neo_execution::native::{NativeContract, NativeHelpers};
 use neo_execution::{ContractManagement, CryptoLib, GasToken, NeoToken, StdLib};
+use neo_mpt::{MemorySnapshot, Trie, build_hash_trie_bottom_up, build_path_trie_bottom_up};
 use neo_primitives::codec::{BinaryWriter, Serializable};
 use neo_primitives::{CallFlags, UInt160, UInt256};
 use neo_protocol::payloads::transaction_attribute::TransactionAttribute;
@@ -114,7 +112,9 @@ pub(crate) fn run_target(target: &str, data: &[u8], bitmap: &CoverageBitmap) -> 
 }
 
 fn pick_hardfork(u: &mut Unstructured<'_>) -> &'static str {
-    COMMON_HARDFORKS[u.int_in_range(0usize..=(COMMON_HARDFORKS.len() - 1)).unwrap_or(8)]
+    COMMON_HARDFORKS[u
+        .int_in_range(0usize..=(COMMON_HARDFORKS.len() - 1))
+        .unwrap_or(8)]
 }
 
 pub(crate) fn oracle_bft_account() -> UInt160 {
@@ -184,15 +184,8 @@ pub(crate) fn build_pusht_tx(
     attrs: &[TransactionAttribute],
     script: &[u8],
 ) -> Vec<u8> {
-    let (mut buf, _) = serialize_unsigned_tx(
-        nonce,
-        sys_fee,
-        net_fee,
-        valid_until,
-        signers,
-        attrs,
-        script,
-    );
+    let (mut buf, _) =
+        serialize_unsigned_tx(nonce, sys_fee, net_fee, valid_until, signers, attrs, script);
     let mut w = BinaryWriter::new();
     let _ = w.write_var_int(signers.len() as u64);
     for _ in signers {
@@ -341,7 +334,10 @@ fn build_probe_contract_deploy_tx(bft: &UInt160, nonce: u32) -> (Vec<u8>, UInt16
     (tx, contract_hash)
 }
 
-fn target_vm_cfg_and_compounds(u: &mut Unstructured<'_>, bitmap: &CoverageBitmap) -> FuzzExecOutcome {
+fn target_vm_cfg_and_compounds(
+    u: &mut Unstructured<'_>,
+    bitmap: &CoverageBitmap,
+) -> FuzzExecOutcome {
     const ARITH_AND_STACK: &[OpCode] = &[
         OpCode::PUSHM1,
         OpCode::PUSH0,
@@ -458,7 +454,13 @@ fn target_vm_cfg_and_compounds(u: &mut Unstructured<'_>, bitmap: &CoverageBitmap
                 inner.push(OpCode::ENDFINALLY.byte());
             }
             let outer_catch = (5 + inner.len()) as u8;
-            script_bytes.extend_from_slice(&[OpCode::INITSLOT.byte(), 1, 0, OpCode::PUSH0.byte(), OpCode::STLOC0.byte()]);
+            script_bytes.extend_from_slice(&[
+                OpCode::INITSLOT.byte(),
+                1,
+                0,
+                OpCode::PUSH0.byte(),
+                OpCode::STLOC0.byte(),
+            ]);
             script_bytes.push(OpCode::TRY.byte());
             script_bytes.push(outer_catch);
             script_bytes.push(0);
@@ -619,10 +621,18 @@ fn build_random_body(
         let special = u.int_in_range(0u8..=15).unwrap_or(15);
         if special == 0 {
             out.push(OpCode::CONVERT.byte());
-            out.push(stack_types[u.int_in_range(0usize..=(stack_types.len() - 1)).unwrap_or(0)]);
+            out.push(
+                stack_types[u
+                    .int_in_range(0usize..=(stack_types.len() - 1))
+                    .unwrap_or(0)],
+            );
         } else if special == 1 {
             out.push(OpCode::ISTYPE.byte());
-            out.push(stack_types[u.int_in_range(0usize..=(stack_types.len() - 1)).unwrap_or(0)]);
+            out.push(
+                stack_types[u
+                    .int_in_range(0usize..=(stack_types.len() - 1))
+                    .unwrap_or(0)],
+            );
         } else {
             out.push(ops[u.int_in_range(0usize..=(ops.len() - 1)).unwrap_or(0)].byte());
         }
@@ -743,13 +753,21 @@ fn target_stdlib_crypto_json(u: &mut Unstructured<'_>, bitmap: &CoverageBitmap) 
                 (stdlib_hash, "deserialize", 1)
             }
             4 => {
-                let base = if u.arbitrary::<bool>().unwrap_or(false) { 16 } else { 10 };
+                let base = if u.arbitrary::<bool>().unwrap_or(false) {
+                    16
+                } else {
+                    10
+                };
                 sb.emit_push_int(base);
                 sb.emit_push_int(u.arbitrary::<i64>().unwrap_or(-42));
                 (stdlib_hash, "itoa", 2)
             }
             5 => {
-                let base = if u.arbitrary::<bool>().unwrap_or(false) { 16 } else { 10 };
+                let base = if u.arbitrary::<bool>().unwrap_or(false) {
+                    16
+                } else {
+                    10
+                };
                 sb.emit_push_int(base);
                 let num = if base == 16 { "7fff" } else { "-12345" };
                 sb.emit_push_byte_array(num.as_bytes());
@@ -820,13 +838,17 @@ fn target_stdlib_crypto_json(u: &mut Unstructured<'_>, bitmap: &CoverageBitmap) 
                 let priv_k = [0x33u8; 32];
                 let (pub_k, mut sig, curve) = if choice == 4 {
                     let p = Secp256r1Crypto::derive_public_key(&priv_k).expect("r1 pub");
-                    let sg = Secp256r1Crypto::sign(&msg, &priv_k).expect("r1 sig").to_vec();
+                    let sg = Secp256r1Crypto::sign(&msg, &priv_k)
+                        .expect("r1 sig")
+                        .to_vec();
                     (p, sg, 23i64)
                 } else {
                     let p = Secp256k1Crypto::derive_public_key(&priv_k)
                         .expect("k1 pub")
                         .to_vec();
-                    let sg = Secp256k1Crypto::sign(&msg, &priv_k).expect("k1 sig").to_vec();
+                    let sg = Secp256k1Crypto::sign(&msg, &priv_k)
+                        .expect("k1 sig")
+                        .to_vec();
                     (p, sg, 22i64)
                 };
                 if u.arbitrary::<bool>().unwrap_or(false) && !sig.is_empty() {
@@ -872,7 +894,10 @@ fn target_stdlib_crypto_json(u: &mut Unstructured<'_>, bitmap: &CoverageBitmap) 
     }
 }
 
-fn target_stateful_multiblock(u: &mut Unstructured<'_>, bitmap: &CoverageBitmap) -> FuzzExecOutcome {
+fn target_stateful_multiblock(
+    u: &mut Unstructured<'_>,
+    bitmap: &CoverageBitmap,
+) -> FuzzExecOutcome {
     let bft = oracle_bft_account();
     let gas_hash = GasToken::contract_hash();
     let neo_hash = NeoToken::contract_hash();
@@ -1013,13 +1038,18 @@ fn target_stateful_multiblock(u: &mut Unstructured<'_>, bitmap: &CoverageBitmap)
     }
 }
 
-fn target_mpt_trie_and_proofs(u: &mut Unstructured<'_>, bitmap: &CoverageBitmap) -> FuzzExecOutcome {
+fn target_mpt_trie_and_proofs(
+    u: &mut Unstructured<'_>,
+    bitmap: &CoverageBitmap,
+) -> FuzzExecOutcome {
     let op_count = u.int_in_range(4usize..=24).unwrap_or(10);
     let mut entries: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
     let mut new_cov = false;
     let shared_prefixes: &[&[u8]] = &[&[0xAA], &[0xAA, 0x10], &[0xAA, 0x1F], &[0xAB], &[0x00]];
     for i in 0..op_count {
-        let p = shared_prefixes[u.int_in_range(0usize..=(shared_prefixes.len() - 1)).unwrap_or(0)];
+        let p = shared_prefixes[u
+            .int_in_range(0usize..=(shared_prefixes.len() - 1))
+            .unwrap_or(0)];
         let mut key = p.to_vec();
         let tail_len = u.int_in_range(0usize..=4).unwrap_or(1);
         for _ in 0..tail_len {
@@ -1094,7 +1124,8 @@ fn target_mpt_trie_and_proofs(u: &mut Unstructured<'_>, bitmap: &CoverageBitmap)
             }
         }
         if !roundtrip_ok {
-            internal_bug = Some("MDBX put/get roundtrip mismatch in mpt_trie_and_proofs".to_string());
+            internal_bug =
+                Some("MDBX put/get roundtrip mismatch in mpt_trie_and_proofs".to_string());
         }
     }
 
@@ -1284,7 +1315,9 @@ fn target_dbft_mixed_mesh(u: &mut Unstructured<'_>, bitmap: &CoverageBitmap) -> 
             }
             7 if !cached_payloads.is_empty() => {
                 // Duplicate replay of an earlier signed dBFT message.
-                let idx = u.int_in_range(0usize..=(cached_payloads.len() - 1)).unwrap_or(0);
+                let idx = u
+                    .int_in_range(0usize..=(cached_payloads.len() - 1))
+                    .unwrap_or(0);
                 steps.push(json!({ "action": "message", "payload_hex": cached_payloads[idx] }));
             }
             _ => steps.push(json!({ "action": "snapshot" })),
@@ -1383,7 +1416,9 @@ fn target_mempool_and_fees(u: &mut Unstructured<'_>, bitmap: &CoverageBitmap) ->
                     net_fee,
                     50,
                     WitnessScope::CALLED_BY_ENTRY,
-                    &[TransactionAttribute::Conflicts(Conflicts::new(conflict_hash))],
+                    &[TransactionAttribute::Conflicts(Conflicts::new(
+                        conflict_hash,
+                    ))],
                     &[OpCode::RET.byte()],
                 );
                 let hx = hex::encode(raw);
@@ -1398,7 +1433,11 @@ fn target_mempool_and_fees(u: &mut Unstructured<'_>, bitmap: &CoverageBitmap) ->
             }
             4 => {
                 // Expired or zero-fee or HighPriority policy rejection.
-                let valid_until = if u.arbitrary::<bool>().unwrap_or(false) { 1 } else { 50 };
+                let valid_until = if u.arbitrary::<bool>().unwrap_or(false) {
+                    1
+                } else {
+                    50
+                };
                 let net_fee = if valid_until == 1 { 500_000 } else { 0 };
                 let attrs = if u.arbitrary::<bool>().unwrap_or(false) {
                     vec![TransactionAttribute::high_priority()]
@@ -1423,11 +1462,12 @@ fn target_mempool_and_fees(u: &mut Unstructured<'_>, bitmap: &CoverageBitmap) ->
             6 if !block_candidates.is_empty() => {
                 // Pop confirmed tx and drop any conflicting counterpart so subsequent blocks
                 // never replay an already-confirmed or conflicting tx.
-                let idx = u.int_in_range(0usize..=(block_candidates.len() - 1)).unwrap_or(0);
+                let idx = u
+                    .int_in_range(0usize..=(block_candidates.len() - 1))
+                    .unwrap_or(0);
                 let (hx, tx_h, conflict_opt) = block_candidates.swap_remove(idx);
-                block_candidates.retain(|(_, h, c)| {
-                    *h != tx_h && Some(*h) != conflict_opt && *c != Some(tx_h)
-                });
+                block_candidates
+                    .retain(|(_, h, c)| *h != tx_h && Some(*h) != conflict_opt && *c != Some(tx_h));
                 steps.push(json!({ "action": "persist_block", "txs": [hx] }));
             }
             _ => {
@@ -1450,7 +1490,10 @@ fn target_mempool_and_fees(u: &mut Unstructured<'_>, bitmap: &CoverageBitmap) ->
     }
 }
 
-fn target_wire_partition_and_rpc(u: &mut Unstructured<'_>, bitmap: &CoverageBitmap) -> FuzzExecOutcome {
+fn target_wire_partition_and_rpc(
+    u: &mut Unstructured<'_>,
+    bitmap: &CoverageBitmap,
+) -> FuzzExecOutcome {
     let sub = u.int_in_range(0u8..=2).unwrap_or(0);
     let mut new_cov = bitmap.record_edge(0x700, u64::from(sub), 1);
     match sub {
@@ -1476,9 +1519,19 @@ fn target_wire_partition_and_rpc(u: &mut Unstructured<'_>, bitmap: &CoverageBitm
         1 => {
             // Oracle policy edge cases (SSRF / scheme / content-type).
             const IPS: &[&str] = &[
-                "127.0.0.1", "169.254.169.254", "10.0.0.1", "100.64.0.1", "172.16.0.1",
-                "192.168.1.1", "198.18.0.1", "8.8.8.8", "::1", "fe80::1", "fc00::1",
-                "2002:7f00:0001::", "::ffff:127.0.0.1",
+                "127.0.0.1",
+                "169.254.169.254",
+                "10.0.0.1",
+                "100.64.0.1",
+                "172.16.0.1",
+                "192.168.1.1",
+                "198.18.0.1",
+                "8.8.8.8",
+                "::1",
+                "fe80::1",
+                "fc00::1",
+                "2002:7f00:0001::",
+                "::ffff:127.0.0.1",
             ];
             let ip = IPS[u.int_in_range(0usize..=(IPS.len() - 1)).unwrap_or(0)];
             new_cov |= bitmap.record_edge(0x702, ip.len() as u64, 1);

@@ -21,8 +21,8 @@ use windows_sys::Win32::Security::Cryptography::{
     NCryptSetProperty, NCryptSignHash,
 };
 
-use crate::signing::{SignError, SignErrorCode, SignResult};
 use crate::hardware_key::{HardwareKeyCapabilities, HardwareKeyKind, HardwareKeyProvider};
+use crate::signing::{SignError, SignErrorCode, SignResult};
 
 const BCRYPT_ECDSA_PUBLIC_P256_MAGIC: u32 = 0x3153_4345; // "ECS1"
 const P256_ECCPUBLIC_BLOB_LEN: usize = 8 + 32 + 32;
@@ -224,7 +224,10 @@ impl WindowsCngTpmProvider {
                 )
             };
             if policy_status != 0 {
-                return Err(ncrypt_err("NCryptSetProperty(Export Policy)", policy_status));
+                return Err(ncrypt_err(
+                    "NCryptSetProperty(Export Policy)",
+                    policy_status,
+                ));
             }
             // SAFETY: `handle.0` is a freshly created unfinalized persisted key handle.
             let finalize_status = unsafe { NCryptFinalizeKey(handle.0, 0) };

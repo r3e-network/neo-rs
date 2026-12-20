@@ -11,6 +11,9 @@ use crate::test_support::{
 use neo_cryptography::{Base64, ECPoint, Secp256r1Crypto};
 use neo_execution::helper::Helper as ContractHelper;
 use neo_execution::native::LedgerContract;
+use neo_keystore::signing::{
+    AuthenticatedContext, KeyRef, SignRequest, SignerService, SigningKeyBinding, SigningKeyResolver,
+};
 use neo_primitives::UInt256;
 use neo_primitives::VerifyResult;
 use neo_protocol::ProtocolSettings;
@@ -21,9 +24,6 @@ use neo_protocol::payloads::transaction_attribute::TransactionAttribute;
 use neo_protocol::witness::Witness;
 use neo_storage::{StorageItem, StorageKey};
 use neo_wallets::SignatureAddOutcome;
-use neo_keystore::signing::{
-    AuthenticatedContext, KeyRef, SignRequest, SignerService, SigningKeyBinding, SigningKeyResolver,
-};
 use num_bigint::BigInt;
 use std::fs;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};

@@ -282,10 +282,9 @@ where
 
     /// Prunes expired entries from the finished-request cache.
     pub fn cleanup_finished_cache(&self, now: SystemTime) {
-        self.finished_cache.lock().prune_expired(
-            now,
-            crate::dedup::ExpiryBoundary::Inclusive,
-        );
+        self.finished_cache
+            .lock()
+            .prune_expired(now, crate::dedup::ExpiryBoundary::Inclusive);
     }
 
     /// Fetches `url` and returns the oracle response code and body.

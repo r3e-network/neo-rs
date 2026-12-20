@@ -70,15 +70,19 @@ pub(crate) async fn maybe_enable_hsm_wallet(
             );
         }
 
-        let runtime =
-            crate::keystore::hsm_integration::initialize_hsm(cli, system.settings().address_version)
-                .await
-                .context("failed to initialize HSM")?;
+        let runtime = crate::keystore::hsm_integration::initialize_hsm(
+            cli,
+            system.settings().address_version,
+        )
+        .await
+        .context("failed to initialize HSM")?;
         crate::keystore::hsm_integration::print_hsm_status(&runtime);
-        let wallet =
-            neo_keystore::hsm::HsmWallet::from_runtime(runtime, Arc::new(system.settings().clone()))
-                .await
-                .context("failed to build HSM wallet")?;
+        let wallet = neo_keystore::hsm::HsmWallet::from_runtime(
+            runtime,
+            Arc::new(system.settings().clone()),
+        )
+        .await
+        .context("failed to build HSM wallet")?;
         let wallet_arc: Arc<dyn CoreWallet> = Arc::new(wallet);
         if let Some(provider) = wallet_provider {
             provider.set_wallet(Some(wallet_arc.clone()));
@@ -315,7 +319,10 @@ mod tests {
 
         let crlf = dir.path().join("pw_crlf");
         std::fs::write(&crlf, "s3cr3t!\r\n").expect("write");
-        assert_eq!(read_secret_file(&crlf).expect("read crlf").as_str(), "s3cr3t!");
+        assert_eq!(
+            read_secret_file(&crlf).expect("read crlf").as_str(),
+            "s3cr3t!"
+        );
 
         let empty = dir.path().join("pw_empty");
         std::fs::write(&empty, "\n").expect("write");

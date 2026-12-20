@@ -3,9 +3,7 @@
 //! Handles fetching URLs with SSRF protection, redirect validation,
 //! content-type checking, and response size limits.
 
-use crate::security::{
-    SsrfGuardDnsResolver, is_ssrf_blocked_error, validate_url_for_ssrf,
-};
+use crate::security::{SsrfGuardDnsResolver, is_ssrf_blocked_error, validate_url_for_ssrf};
 use crate::settings::OracleServiceSettings;
 use futures::StreamExt;
 use neo_primitives::OracleResponseCode;
@@ -155,10 +153,8 @@ impl OracleHttpsProtocol {
                         // Check redirect URL against whitelist/blacklist and SSRF policy
                         if !settings.is_url_allowed(next_uri.as_str())
                             || (!settings.allow_private_host
-                                && crate::security::validate_url_for_ssrf(
-                                    next_uri.as_str(),
-                                )
-                                .is_err())
+                                && crate::security::validate_url_for_ssrf(next_uri.as_str())
+                                    .is_err())
                         {
                             tracing::warn!(
                                 target: "neo::oracle",

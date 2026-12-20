@@ -21,20 +21,20 @@ use super::system::ReadinessStatus;
 use crate::blockchain::BlockchainHandle;
 use crate::events::handlers::{CommittedHandler, CommittingHandler, WalletChangedHandler};
 use crate::mempool::MemoryPool;
-use neo_p2p::p2p::{
-    LocalNode, LocalNodeHandle, P2PContext, TaskManagerHandle,
-    payloads::{extensible_payload::ExtensiblePayload, header::Header, transaction::Transaction},
-};
 use crate::services::StateStoreService as StateStore;
 use crate::services::SystemContext;
 use crate::services::{MempoolService, PeerManagerService, StateStoreService};
+use neo_execution::LogEventArgs;
 use neo_execution::application_engine::ApplicationEngine;
 use neo_execution::error::CoreResult;
 use neo_execution::ledger::{
     HeaderCache, LedgerContext, PersistCompleted, PersistFailed, RelayReply,
 };
 use neo_execution::ledger_contract::LedgerContract;
-use neo_execution::LogEventArgs;
+use neo_p2p::p2p::{
+    LocalNode, LocalNodeHandle, P2PContext, TaskManagerHandle,
+    payloads::{extensible_payload::ExtensiblePayload, header::Header, transaction::Transaction},
+};
 use neo_primitives::codec::HashSetCache;
 use neo_primitives::contains_transaction_type::ContainsTransactionType;
 use neo_primitives::{UInt160, UInt256};
@@ -386,11 +386,13 @@ impl P2PContext for NeoSystemContext {
         reply: Option<neo_p2p::p2p::ports::RelayReply>,
     ) -> Result<(), String> {
         self.blockchain
-            .send(neo_execution::ledger::BlockchainCommand::InventoryExtensible {
-                payload,
-                relay,
-                reply: reply.map(convert_relay_reply),
-            })
+            .send(
+                neo_execution::ledger::BlockchainCommand::InventoryExtensible {
+                    payload,
+                    relay,
+                    reply: reply.map(convert_relay_reply),
+                },
+            )
             .await
     }
 

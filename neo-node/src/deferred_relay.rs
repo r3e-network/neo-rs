@@ -460,9 +460,7 @@ impl RpcServerDeferredRelay {
         server
             .system()
             .get_service::<DeferredRelayService>()
-            .map_err(|e| {
-                ServerRpcError::internal_server_error().with_data(e.to_string())
-            })?
+            .map_err(|e| ServerRpcError::internal_server_error().with_data(e.to_string()))?
             .ok_or_else(|| {
                 ServerRpcError::invalid_params().with_data("DeferredRelay service not enabled")
             })
@@ -477,18 +475,18 @@ impl RpcServerDeferredRelay {
         let svc = Self::service(server)?;
         let Some(raw_b64) = params.first().and_then(Value::as_str) else {
             return Err(ServerRpcError::invalid_params()
-                    .with_data("senddeferredtransaction expects base64 transaction string"));
+                .with_data("senddeferredtransaction expects base64 transaction string"));
         };
         if raw_b64.len() > neo_protocol::payloads::transaction::MAX_TRANSACTION_SIZE * 2 {
             return Err(ServerRpcError::invalid_size()
-                    .with_data("deferred transaction payload exceeds maximum allowed size"));
+                .with_data("deferred transaction payload exceeds maximum allowed size"));
         }
         let bytes = Base64::decode(raw_b64).map_err(|e| {
             ServerRpcError::invalid_params().with_data(format!("invalid base64: {e}"))
         })?;
         if bytes.len() > neo_protocol::payloads::transaction::MAX_TRANSACTION_SIZE {
             return Err(ServerRpcError::invalid_size()
-                    .with_data("deferred transaction exceeds maximum allowed size"));
+                .with_data("deferred transaction exceeds maximum allowed size"));
         }
         let mut reader = MemoryReader::new(&bytes);
         let tx = <Transaction as Serializable>::deserialize(&mut reader).map_err(|e| {
@@ -496,11 +494,11 @@ impl RpcServerDeferredRelay {
         })?;
         if reader.position() != bytes.len() {
             return Err(ServerRpcError::invalid_params()
-                    .with_data("trailing bytes in deferred transaction payload"));
+                .with_data("trailing bytes in deferred transaction payload"));
         }
-        let added = svc.escrow(&tx).map_err(|e| {
-            ServerRpcError::invalid_params().with_data(e.to_string())
-        })?;
+        let added = svc
+            .escrow(&tx)
+            .map_err(|e| ServerRpcError::invalid_params().with_data(e.to_string()))?;
         Ok(json!({ "hash": tx.hash().to_string(), "added": added }))
     }
 }

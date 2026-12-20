@@ -758,10 +758,8 @@ mod reset_pool_tests {
         .expect("engine");
 
         let (h1, c1_v0) = dummy_contract(-1, "v0");
-        let seeded_v0: SharedContractMap = Arc::new(rustc_hash::FxHashMap::from_iter([(
-            h1,
-            Arc::clone(&c1_v0),
-        )]));
+        let seeded_v0: SharedContractMap =
+            Arc::new(rustc_hash::FxHashMap::from_iter([(h1, Arc::clone(&c1_v0))]));
         engine.reset_reusable_execution_fields(
             TriggerType::Application,
             None,
@@ -775,10 +773,8 @@ mod reset_pool_tests {
         // Same keys & map len, but new post-hardfork Arc<ContractState>:
         // must refresh even when contracts_dirty is false AND when true.
         let (_, c1_v1) = dummy_contract(-1, "v1");
-        let seeded_v1: SharedContractMap = Arc::new(rustc_hash::FxHashMap::from_iter([(
-            h1,
-            Arc::clone(&c1_v1),
-        )]));
+        let seeded_v1: SharedContractMap =
+            Arc::new(rustc_hash::FxHashMap::from_iter([(h1, Arc::clone(&c1_v1))]));
         engine.contracts_dirty = false;
         engine.reset_reusable_execution_fields(
             TriggerType::Application,
@@ -791,10 +787,8 @@ mod reset_pool_tests {
         assert!(Arc::ptr_eq(engine.contracts.get(&h1).unwrap(), &c1_v1));
 
         let (_, c1_v2) = dummy_contract(-1, "v2");
-        let seeded_v2: SharedContractMap = Arc::new(rustc_hash::FxHashMap::from_iter([(
-            h1,
-            Arc::clone(&c1_v2),
-        )]));
+        let seeded_v2: SharedContractMap =
+            Arc::new(rustc_hash::FxHashMap::from_iter([(h1, Arc::clone(&c1_v2))]));
         engine.contracts_dirty = true;
         engine.reset_reusable_execution_fields(
             TriggerType::Application,

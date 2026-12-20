@@ -1,25 +1,21 @@
 use super::*;
 impl RpcServerWallet {
-    pub(super) fn close_wallet(
-        server: &RpcServer,
-        _params: &[Value],
-    ) -> Result<Value, RpcError> {
+    pub(super) fn close_wallet(server: &RpcServer, _params: &[Value]) -> Result<Value, RpcError> {
         server.set_wallet(None);
         Ok(Value::Bool(true))
     }
 
-    pub(super) fn dump_priv_key(
-        server: &RpcServer,
-        params: &[Value],
-    ) -> Result<Value, RpcError> {
+    pub(super) fn dump_priv_key(server: &RpcServer, params: &[Value]) -> Result<Value, RpcError> {
         let address = expect_string_param(params, 0, "dumpprivkey")?;
         let script_hash = Self::parse_script_hash(server, &address)?;
         let wallet = Self::require_wallet(server)?;
-        let account = wallet.get_account(&script_hash).ok_or_else(|| {
-            RpcError::unknown_account().with_data(script_hash.to_string())
-        })?;
+        let account = wallet
+            .get_account(&script_hash)
+            .ok_or_else(|| RpcError::unknown_account().with_data(script_hash.to_string()))?;
         if !account.has_key() {
-            return Err(RpcError::unknown_account().with_data(format!("{script_hash} is watch-only")),);
+            return Err(
+                RpcError::unknown_account().with_data(format!("{script_hash} is watch-only"))
+            );
         }
         let wif = account
             .export_wif()
@@ -43,10 +39,7 @@ impl RpcServerWallet {
         Ok(Value::String(account.address()))
     }
 
-    pub(super) fn import_priv_key(
-        server: &RpcServer,
-        params: &[Value],
-    ) -> Result<Value, RpcError> {
+    pub(super) fn import_priv_key(server: &RpcServer, params: &[Value]) -> Result<Value, RpcError> {
         let privkey = expect_string_param(params, 0, "importprivkey")?;
         KeyPair::from_wif(&privkey).map_err(|err| invalid_params(format!("invalid WIF: {err}")))?;
         let wallet = Self::require_wallet(server)?;
@@ -66,16 +59,14 @@ impl RpcServerWallet {
         let system = server.system();
         let settings = Arc::new(system.settings().clone());
         let wallet = Nep6Wallet::open(
-            resolved
-                .to_str()
-                .ok_or_else(RpcError::wallet_not_found)?,
+            resolved.to_str().ok_or_else(RpcError::wallet_not_found)?,
             &password,
             settings,
         );
         let wallet = match wallet {
             Ok(wallet) => wallet,
             Err(WalletError::InvalidPassword) => {
-                return Err(RpcError::wallet_not_supported().with_data("Invalid password."),);
+                return Err(RpcError::wallet_not_supported().with_data("Invalid password."));
             }
             Err(WalletError::WalletFileNotFound(_)) => {
                 return Err(RpcError::wallet_not_found());

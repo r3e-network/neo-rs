@@ -764,10 +764,7 @@ impl RpcServer {
     }
 
     /// Installs the host-side oracle response submitter used by `submitoracleresponse`.
-    pub fn set_oracle_submitter(
-        &mut self,
-        submitter: Option<Arc<dyn OracleResponseSubmitter>>,
-    ) {
+    pub fn set_oracle_submitter(&mut self, submitter: Option<Arc<dyn OracleResponseSubmitter>>) {
         self.oracle_submitter = submitter;
     }
 

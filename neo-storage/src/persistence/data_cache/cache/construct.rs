@@ -133,7 +133,9 @@ impl PersistenceDataCache {
 
     pub(super) fn callbacks_mut(&mut self) -> &mut CallbackBacking {
         if !matches!(self.backing, Some(StoreBacking::Callbacks(_))) {
-            self.backing = Some(StoreBacking::Callbacks(Arc::new(CallbackBacking::default())));
+            self.backing = Some(StoreBacking::Callbacks(
+                Arc::new(CallbackBacking::default()),
+            ));
         }
         match self.backing.as_mut() {
             Some(StoreBacking::Callbacks(cb)) => Arc::make_mut(cb),
@@ -188,7 +190,9 @@ impl PersistenceDataCache {
                 });
                 item
             }),
-            Some(StoreBacking::Callbacks(cb)) => cb.store_get.as_ref().and_then(|getter| getter(key)),
+            Some(StoreBacking::Callbacks(cb)) => {
+                cb.store_get.as_ref().and_then(|getter| getter(key))
+            }
             None => None,
         }
     }
@@ -235,7 +239,9 @@ impl PersistenceDataCache {
     pub(super) fn backing_multi_get_raw(&self, raw_keys: &[&[u8]]) -> Option<Vec<Option<Vec<u8>>>> {
         match &self.backing {
             Some(StoreBacking::Snapshot(snapshot)) => Some(snapshot.try_multi_get_bytes(raw_keys)),
-            Some(StoreBacking::Callbacks(cb)) => cb.store_multi_get_raw.as_ref().map(|g| g(raw_keys)),
+            Some(StoreBacking::Callbacks(cb)) => {
+                cb.store_multi_get_raw.as_ref().map(|g| g(raw_keys))
+            }
             Some(StoreBacking::Store(_)) | None => None,
         }
     }
@@ -258,7 +264,9 @@ impl PersistenceDataCache {
                         .collect(),
                 )
             }
-            Some(StoreBacking::Callbacks(cb)) => cb.store_find.as_ref().map(|find| find(prefix, direction)),
+            Some(StoreBacking::Callbacks(cb)) => {
+                cb.store_find.as_ref().map(|find| find(prefix, direction))
+            }
             None => None,
         }
     }
@@ -557,7 +565,9 @@ impl PersistenceDataCache {
         shared.dictionary_non_empty.store(false, Ordering::Release);
         shared.bulk_raw_prefix_mask.store(0, Ordering::Release);
         shared.singleton_raw_prefix_mask.store(0, Ordering::Release);
-        shared.pending_native_writes_mask.store(0, Ordering::Release);
+        shared
+            .pending_native_writes_mask
+            .store(0, Ordering::Release);
         let state = shared.inner.get_mut();
         state.dictionary.clear();
         state.live_cells.clear();
@@ -577,10 +587,7 @@ impl PersistenceDataCache {
         };
         self.commit_parent = Some(parent);
         self.isolated_fork = false;
-        self.store_token = self
-            .commit_parent
-            .as_ref()
-            .map_or(0, |p| p.store_token);
+        self.store_token = self.commit_parent.as_ref().map_or(0, |p| p.store_token);
         self.benefits_from_prewarm = self
             .commit_parent
             .as_ref()
@@ -624,7 +631,9 @@ impl PersistenceDataCache {
             shared.dictionary_non_empty.store(false, Ordering::Release);
             shared.bulk_raw_prefix_mask.store(0, Ordering::Release);
             shared.singleton_raw_prefix_mask.store(0, Ordering::Release);
-            shared.pending_native_writes_mask.store(0, Ordering::Release);
+            shared
+                .pending_native_writes_mask
+                .store(0, Ordering::Release);
         }
         self.commit_parent = None;
         *self.access_observer.get_mut() = None;

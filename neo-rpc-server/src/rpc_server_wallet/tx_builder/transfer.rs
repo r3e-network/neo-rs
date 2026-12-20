@@ -1,5 +1,4 @@
 use super::emit_transfer;
-use neo_wallets::{TransferOutput, Wallet, WalletError};
 use neo_execution::application_engine::ApplicationEngine;
 use neo_execution::{
     GasToken, LedgerContract, NativeContract, PolicyContract, composition::default_native_services,
@@ -10,6 +9,7 @@ use neo_protocol::payloads::{Transaction, TransactionAttribute};
 use neo_protocol::signer::Signer;
 use neo_storage::persistence::PersistenceDataCache;
 use neo_vm::{OpCode, ScriptBuilder, VmState};
+use neo_wallets::{TransferOutput, Wallet, WalletError};
 use num_bigint::{BigInt, Sign};
 use std::sync::Arc;
 
@@ -20,208 +20,207 @@ use std::sync::Arc;
 /// Returns [`WalletError`] when accounts lack funds or the transaction cannot
 /// be assembled / priced.
 pub fn make_transfer_transaction(
-        wallet: &dyn Wallet,
-        snapshot: &PersistenceDataCache,
-        outputs: &[TransferOutput],
-        from: Option<UInt160>,
-        cosigners: Option<&[Signer]>,
-        settings: &ProtocolSettings,
-        persisting_block: Option<&neo_protocol::block::Block>,
-        max_gas: i64,
-    ) -> Result<Transaction, WalletError> {
-        let accounts = signing_accounts(wallet, from)?;
+    wallet: &dyn Wallet,
+    snapshot: &PersistenceDataCache,
+    outputs: &[TransferOutput],
+    from: Option<UInt160>,
+    cosigners: Option<&[Signer]>,
+    settings: &ProtocolSettings,
+    persisting_block: Option<&neo_protocol::block::Block>,
+    max_gas: i64,
+) -> Result<Transaction, WalletError> {
+    let accounts = signing_accounts(wallet, from)?;
 
-        let mut cosigner_map: std::collections::HashMap<UInt160, Signer> = cosigners
-            .map_or_default(|list| list.iter().cloned().map(|s| (s.account, s)).collect());
+    let mut cosigner_map: std::collections::HashMap<UInt160, Signer> =
+        cosigners.map_or_default(|list| list.iter().cloned().map(|s| (s.account, s)).collect());
 
-        let mut script_builder = ScriptBuilder::new();
-        let mut balances_gas: Option<Vec<(UInt160, BigInt)>> = None;
+    let mut script_builder = ScriptBuilder::new();
+    let mut balances_gas: Option<Vec<(UInt160, BigInt)>> = None;
 
-        // Group outputs by asset id
-        let mut grouped: std::collections::HashMap<UInt160, Vec<&TransferOutput>> =
-            std::collections::HashMap::new();
-        for output in outputs {
-            grouped.entry(output.asset_id).or_default().push(output);
-        }
+    // Group outputs by asset id
+    let mut grouped: std::collections::HashMap<UInt160, Vec<&TransferOutput>> =
+        std::collections::HashMap::new();
+    for output in outputs {
+        grouped.entry(output.asset_id).or_default().push(output);
+    }
 
-        for (asset_id, group) in grouped {
-            let mut balances: Vec<(UInt160, BigInt)> = Vec::new();
-            for account in &accounts {
-                let mut inner = ScriptBuilder::new();
-                inner.emit_push(account.as_byte_slice());
-                inner.emit_push_int(1);
-                inner.emit_opcode(OpCode::PACK);
-                inner.emit_push_int(CallFlags::READ_ONLY.bits() as i64);
-                inner.emit_push("balanceOf".as_bytes());
-                inner.emit_push(asset_id.as_byte_slice());
-                inner
-                    .emit_syscall("System.Contract.Call")
-                    .map_err(|e| WalletError::Other(e.to_string()))?;
-
-                let mut engine = ApplicationEngine::new(
-                    TriggerType::Application,
-                    None,
-                    Arc::new(snapshot.clone()),
-                    persisting_block.cloned(),
-                    settings.clone(),
-                    max_gas,
-                    None,
-                    default_native_services(),
-                )
+    for (asset_id, group) in grouped {
+        let mut balances: Vec<(UInt160, BigInt)> = Vec::new();
+        for account in &accounts {
+            let mut inner = ScriptBuilder::new();
+            inner.emit_push(account.as_byte_slice());
+            inner.emit_push_int(1);
+            inner.emit_opcode(OpCode::PACK);
+            inner.emit_push_int(CallFlags::READ_ONLY.bits() as i64);
+            inner.emit_push("balanceOf".as_bytes());
+            inner.emit_push(asset_id.as_byte_slice());
+            inner
+                .emit_syscall("System.Contract.Call")
                 .map_err(|e| WalletError::Other(e.to_string()))?;
-                engine
-                    .load_script(inner.to_array(), CallFlags::READ_ONLY, None)
-                    .map_err(|e| WalletError::Other(e.to_string()))?;
-                engine
-                    .execute()
-                    .map_err(|e| WalletError::Other(e.to_string()))?;
-                if let Ok(value) = engine
-                    .result_stack()
-                    .peek(0)
-                    .map_err(|e| WalletError::Other(e.to_string()))
-                    .and_then(|item| item.as_int().map_err(|e| WalletError::Other(e.to_string())))
-                    && value.sign() == Sign::Plus
-                {
-                    balances.push((*account, value));
-                }
-            }
 
-            let required: BigInt = group
-                .iter()
-                .map(|o| o.value.value().clone())
-                .fold(BigInt::from(0), |acc, v| acc + v);
-            let available: BigInt = balances
-                .iter()
-                .map(|(_, v)| v.clone())
-                .fold(BigInt::from(0), |acc, v| acc + v);
-            if available < required {
-                return Err(WalletError::InsufficientFunds);
+            let mut engine = ApplicationEngine::new(
+                TriggerType::Application,
+                None,
+                Arc::new(snapshot.clone()),
+                persisting_block.cloned(),
+                settings.clone(),
+                max_gas,
+                None,
+                default_native_services(),
+            )
+            .map_err(|e| WalletError::Other(e.to_string()))?;
+            engine
+                .load_script(inner.to_array(), CallFlags::READ_ONLY, None)
+                .map_err(|e| WalletError::Other(e.to_string()))?;
+            engine
+                .execute()
+                .map_err(|e| WalletError::Other(e.to_string()))?;
+            if let Ok(value) = engine
+                .result_stack()
+                .peek(0)
+                .map_err(|e| WalletError::Other(e.to_string()))
+                .and_then(|item| item.as_int().map_err(|e| WalletError::Other(e.to_string())))
+                && value.sign() == Sign::Plus
+            {
+                balances.push((*account, value));
             }
+        }
 
-            for output in group {
-                balances.sort_by(|a, b| a.1.cmp(&b.1));
-                let payments = find_paying_accounts(&mut balances, output.value.value());
-                for (account, value) in payments {
-                    if let Some(signer) = cosigner_map.get_mut(&account) {
-                        if signer.scopes != WitnessScope::GLOBAL {
-                            signer.scopes |= WitnessScope::CALLED_BY_ENTRY;
-                        }
-                    } else {
-                        cosigner_map
-                            .insert(account, Signer::new(account, WitnessScope::CALLED_BY_ENTRY));
+        let required: BigInt = group
+            .iter()
+            .map(|o| o.value.value().clone())
+            .fold(BigInt::from(0), |acc, v| acc + v);
+        let available: BigInt = balances
+            .iter()
+            .map(|(_, v)| v.clone())
+            .fold(BigInt::from(0), |acc, v| acc + v);
+        if available < required {
+            return Err(WalletError::InsufficientFunds);
+        }
+
+        for output in group {
+            balances.sort_by(|a, b| a.1.cmp(&b.1));
+            let payments = find_paying_accounts(&mut balances, output.value.value());
+            for (account, value) in payments {
+                if let Some(signer) = cosigner_map.get_mut(&account) {
+                    if signer.scopes != WitnessScope::GLOBAL {
+                        signer.scopes |= WitnessScope::CALLED_BY_ENTRY;
                     }
-                    emit_transfer(
-                        &mut script_builder,
-                        &output.asset_id,
-                        &account,
-                        &output.script_hash,
-                        &value,
-                        output.data.as_deref(),
-                    )?;
+                } else {
+                    cosigner_map
+                        .insert(account, Signer::new(account, WitnessScope::CALLED_BY_ENTRY));
                 }
-            }
-
-            if asset_id == GasToken::new().hash() {
-                balances_gas = Some(balances);
-            }
-        }
-
-        let balances_gas =
-            balances_gas.unwrap_or_else(|| positive_gas_balances(snapshot, &accounts));
-        let candidates: Vec<_> = match from {
-            Some(sender_hash) => {
-                let Some(entry) = balances_gas.into_iter().find(|(a, _)| *a == sender_hash) else {
-                    return Err(WalletError::InsufficientFunds);
-                };
-                vec![entry]
-            }
-            None => balances_gas,
-        };
-        if candidates.is_empty() {
-            return Err(WalletError::InsufficientFunds);
-        }
-
-        let valid_until = max_valid_until_block(snapshot, settings)?;
-        let script = script_builder.to_array();
-        let cosigners: Vec<Signer> = cosigner_map.into_values().collect();
-
-        for (fee_payer, gas_balance) in candidates {
-            let mut tx = Transaction::new();
-            tx.set_nonce(neo_primitives::random::random_u32());
-            tx.set_script(script.clone());
-            tx.set_valid_until_block(valid_until);
-            tx.set_signers(reorder_signers(fee_payer, cosigners.clone()));
-
-            price_transaction(
-                &mut tx,
-                wallet,
-                snapshot,
-                settings,
-                persisting_block,
-                max_gas,
-            )?;
-
-            if covers_fees(&gas_balance, &tx) {
-                return Ok(tx);
+                emit_transfer(
+                    &mut script_builder,
+                    &output.asset_id,
+                    &account,
+                    &output.script_hash,
+                    &value,
+                    output.data.as_deref(),
+                )?;
             }
         }
 
-        Err(WalletError::InsufficientFunds)
+        if asset_id == GasToken::new().hash() {
+            balances_gas = Some(balances);
+        }
     }
 
-    /// Builds a smart-contract invocation transaction matching the C# wallet implementation.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`WalletError`] when accounts lack funds or the transaction cannot
-    /// be assembled / priced.
-    pub fn make_transaction(
-        wallet: &dyn Wallet,
-        snapshot: &PersistenceDataCache,
-        script: &[u8],
-        sender: Option<UInt160>,
-        cosigners: Option<&[Signer]>,
-        attributes: Option<&[TransactionAttribute]>,
-        settings: &ProtocolSettings,
-        persisting_block: Option<&neo_protocol::block::Block>,
-        max_gas: i64,
-    ) -> Result<Transaction, WalletError> {
-        let accounts = signing_accounts(wallet, sender)?;
-        let balances_gas = positive_gas_balances(snapshot, &accounts);
-
-        if balances_gas.is_empty() {
-            return Err(WalletError::InsufficientFunds);
+    let balances_gas = balances_gas.unwrap_or_else(|| positive_gas_balances(snapshot, &accounts));
+    let candidates: Vec<_> = match from {
+        Some(sender_hash) => {
+            let Some(entry) = balances_gas.into_iter().find(|(a, _)| *a == sender_hash) else {
+                return Err(WalletError::InsufficientFunds);
+            };
+            vec![entry]
         }
-
-        let valid_until = max_valid_until_block(snapshot, settings)?;
-
-        let attributes = attributes.unwrap_or(&[]);
-        let cosigners = cosigners.unwrap_or(&[]);
-
-        for (account, balance) in balances_gas {
-            let mut tx = Transaction::new();
-            tx.set_nonce(neo_primitives::random::random_u32());
-            tx.set_script(script.to_vec());
-            tx.set_valid_until_block(valid_until);
-            tx.set_signers(reorder_signers(account, cosigners.to_vec()));
-            tx.set_attributes(attributes.to_vec());
-
-            price_transaction(
-                &mut tx,
-                wallet,
-                snapshot,
-                settings,
-                persisting_block,
-                max_gas,
-            )?;
-
-            if covers_fees(&balance, &tx) {
-                return Ok(tx);
-            }
-        }
-
-        Err(WalletError::InsufficientFunds)
+        None => balances_gas,
+    };
+    if candidates.is_empty() {
+        return Err(WalletError::InsufficientFunds);
     }
+
+    let valid_until = max_valid_until_block(snapshot, settings)?;
+    let script = script_builder.to_array();
+    let cosigners: Vec<Signer> = cosigner_map.into_values().collect();
+
+    for (fee_payer, gas_balance) in candidates {
+        let mut tx = Transaction::new();
+        tx.set_nonce(neo_primitives::random::random_u32());
+        tx.set_script(script.clone());
+        tx.set_valid_until_block(valid_until);
+        tx.set_signers(reorder_signers(fee_payer, cosigners.clone()));
+
+        price_transaction(
+            &mut tx,
+            wallet,
+            snapshot,
+            settings,
+            persisting_block,
+            max_gas,
+        )?;
+
+        if covers_fees(&gas_balance, &tx) {
+            return Ok(tx);
+        }
+    }
+
+    Err(WalletError::InsufficientFunds)
+}
+
+/// Builds a smart-contract invocation transaction matching the C# wallet implementation.
+///
+/// # Errors
+///
+/// Returns [`WalletError`] when accounts lack funds or the transaction cannot
+/// be assembled / priced.
+pub fn make_transaction(
+    wallet: &dyn Wallet,
+    snapshot: &PersistenceDataCache,
+    script: &[u8],
+    sender: Option<UInt160>,
+    cosigners: Option<&[Signer]>,
+    attributes: Option<&[TransactionAttribute]>,
+    settings: &ProtocolSettings,
+    persisting_block: Option<&neo_protocol::block::Block>,
+    max_gas: i64,
+) -> Result<Transaction, WalletError> {
+    let accounts = signing_accounts(wallet, sender)?;
+    let balances_gas = positive_gas_balances(snapshot, &accounts);
+
+    if balances_gas.is_empty() {
+        return Err(WalletError::InsufficientFunds);
+    }
+
+    let valid_until = max_valid_until_block(snapshot, settings)?;
+
+    let attributes = attributes.unwrap_or(&[]);
+    let cosigners = cosigners.unwrap_or(&[]);
+
+    for (account, balance) in balances_gas {
+        let mut tx = Transaction::new();
+        tx.set_nonce(neo_primitives::random::random_u32());
+        tx.set_script(script.to_vec());
+        tx.set_valid_until_block(valid_until);
+        tx.set_signers(reorder_signers(account, cosigners.to_vec()));
+        tx.set_attributes(attributes.to_vec());
+
+        price_transaction(
+            &mut tx,
+            wallet,
+            snapshot,
+            settings,
+            persisting_block,
+            max_gas,
+        )?;
+
+        if covers_fees(&balance, &tx) {
+            return Ok(tx);
+        }
+    }
+
+    Err(WalletError::InsufficientFunds)
+}
 
 /// Accounts allowed to sign and pay for a new transaction: the explicit sender,
 /// or every unlocked non-watch-only account (C# `GetAccounts().Where(p => !p.Lock && !p.WatchOnly)`).
@@ -311,14 +310,9 @@ fn price_transaction(
     }
     tx.set_system_fee(engine.fee_consumed());
 
-    let network_fee = super::calculate_network_fee_with_wallet(
-        tx,
-        snapshot,
-        settings,
-        Some(wallet),
-        max_gas,
-    )
-    .map_err(WalletError::TransactionCreationFailed)?;
+    let network_fee =
+        super::calculate_network_fee_with_wallet(tx, snapshot, settings, Some(wallet), max_gas)
+            .map_err(WalletError::TransactionCreationFailed)?;
     tx.set_network_fee(network_fee);
     Ok(())
 }

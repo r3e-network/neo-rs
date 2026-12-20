@@ -370,7 +370,8 @@ fn smart_contract_helper_hashes_syscalls_with_neo_vm_rs_directly() {
 
     assert!(
         helper.contains("neo_protocol::contract_scripts::check_sig_hash()")
-            && helper.contains("neo_protocol::contract_scripts::try_multi_sig_redeem_script_bytes("),
+            && helper
+                .contains("neo_protocol::contract_scripts::try_multi_sig_redeem_script_bytes("),
         "smart_contract::Helper should delegate canonical check-sig/multisig scripts to neo_protocol::contract_scripts"
     );
     assert!(

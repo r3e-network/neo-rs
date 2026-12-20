@@ -474,8 +474,7 @@ impl StateStoreService for StateRootStore {
                     }
                 }
             }
-            highest
-                .map_or_default(|max_idx| staged.drain_ready_future_roots(max_idx))
+            highest.map_or_default(|max_idx| staged.drain_ready_future_roots(max_idx))
         };
         if !ready.is_empty() {
             self.promote_ready_future_roots(ready);

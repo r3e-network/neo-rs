@@ -13,9 +13,9 @@ use tokio_util::sync::CancellationToken;
 
 use super::AdminNodeFacts;
 use super::actions::ban_infos;
-use crate::sync::backup::network_name;
 use crate::config::NodeConfig;
 use crate::startup::BackgroundTasks;
+use crate::sync::backup::network_name;
 
 /// How often the status pump refreshes the console snapshot.
 const SNAPSHOT_POLL: Duration = Duration::from_secs(1);

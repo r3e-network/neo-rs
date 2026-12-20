@@ -1,7 +1,7 @@
 //! Typed Tokio channel handles replacing the retired `neo-actors` runtime in `neo-p2p`.
 
-use crate::p2p::remote_node::RemoteNodeCommand;
 use crate::p2p::ports::{RelayOutcome, RelayReply};
+use crate::p2p::remote_node::RemoteNodeCommand;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};

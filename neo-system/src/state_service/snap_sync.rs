@@ -1536,11 +1536,7 @@ mod tests {
             rsc.try_commit().expect("commit res");
         }
         let res_raw_k = StorageKey::new(-4, vec![0x09]).to_array();
-        let mut res_ref = Trie::new(
-            Arc::new(neo_mpt::MemorySnapshot::new()),
-            None,
-            true,
-        );
+        let mut res_ref = Trie::new(Arc::new(neo_mpt::MemorySnapshot::new()), None, true);
         res_ref.put(&res_raw_k, &[1]).expect("put");
         res_ref.commit().expect("commit");
         let res_root = res_ref.root_hash().expect("root");

@@ -1,8 +1,8 @@
-#[cfg(not(feature = "std"))]
-use crate::alloc_prelude::*;
 use super::helpers::{ECPOINT_COMPRESSED_SIZE, ECPOINT_UNCOMPRESSED_SIZE, read_group_bytes};
 use super::{WitnessCondition, WitnessConditionType, WitnessRule, WitnessRuleAction};
 use crate::UInt160;
+#[cfg(not(feature = "std"))]
+use crate::alloc_prelude::*;
 use crate::codec::serializable::helper::deserialize_array_with;
 use crate::codec::{BinaryWriter, IoError, IoResult, MemoryReader, Serializable};
 

@@ -125,9 +125,9 @@ impl RpcServerWallet {
             ));
         }
         neo_vm::validate_strict_script(authorizer.tx().script()).map_err(|err| {
-            Self::authorization_failure(TransactionAuthorizationError::InvalidTransaction(
-                format!("Invalid transaction script: {err}"),
-            ))
+            Self::authorization_failure(TransactionAuthorizationError::InvalidTransaction(format!(
+                "Invalid transaction script: {err}"
+            )))
         })?;
         let chain = LedgerChainQuery::new(snapshot.clone());
         Self::drive(authorizer.ensure_valid_until_window(&chain))
@@ -152,9 +152,7 @@ impl RpcServerWallet {
     /// Maps an authorization failure onto the RPC error vocabulary.
     fn authorization_failure(error: TransactionAuthorizationError) -> RpcError {
         match error {
-            TransactionAuthorizationError::FeeLimitExceeded { .. } => {
-                RpcError::wallet_fee_limit()
-            }
+            TransactionAuthorizationError::FeeLimitExceeded { .. } => RpcError::wallet_fee_limit(),
             TransactionAuthorizationError::InsufficientFunds { .. } => {
                 RpcError::insufficient_funds_wallet()
             }

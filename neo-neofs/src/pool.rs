@@ -56,20 +56,16 @@ impl Pool {
     /// Creates a pool from endpoint addresses (neo-go
     /// `pool.New(NewFlatNodeParams(...))`; rejects an empty list the way the
     /// SDK rejects a nil node list).
-    pub fn new(
-        addresses: Vec<String>,
-    ) -> Result<Self, crate::error::NeoFsError> {
+    pub fn new(addresses: Vec<String>) -> Result<Self, crate::error::NeoFsError> {
         let trimmed: Vec<String> = addresses
             .into_iter()
             .map(|a| a.trim().to_string())
             .filter(|a| !a.is_empty())
             .collect();
         if trimmed.is_empty() {
-            return Err(
-                crate::error::NeoFsError::Client(
-                    "address is empty".to_string(),
-                ),
-            );
+            return Err(crate::error::NeoFsError::Client(
+                "address is empty".to_string(),
+            ));
         }
         Ok(Self {
             config: Arc::new(PoolConfig {

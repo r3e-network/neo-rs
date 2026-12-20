@@ -16,6 +16,7 @@
 //! order before committing any state, so a dynamic contract touching a token
 //! balance or mutating `PolicyContract` can never cause a missed conflict.
 
+use hashbrown::HashMap;
 use neo_execution::application_engine::execution_strategy::{
     parse_fast_path_candidate, parse_trivial_ret_script,
 };
@@ -23,7 +24,6 @@ use neo_execution::{GasToken, NeoToken};
 use neo_primitives::UInt160;
 use neo_protocol::contract_scripts::{OP_PUSHDATA1, OP_SYSCALL, contract_call_hash};
 use neo_protocol::payloads::Transaction;
-use hashbrown::HashMap;
 
 /// Predicted storage footprint class derived purely from static script bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

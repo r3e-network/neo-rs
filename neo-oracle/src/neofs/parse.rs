@@ -1,7 +1,9 @@
 //! NeoFS oracle URI parsing, delegating ID and range validation to `neo-neofs`.
 
 use super::{NeoFsCommand, NeoFsRange, NeoFsRequest};
-use neo_neofs::{ContainerId, ObjectId, UriCommand, parse_neofs_uri, range::parse_range, resolve_command};
+use neo_neofs::{
+    ContainerId, ObjectId, UriCommand, parse_neofs_uri, range::parse_range, resolve_command,
+};
 
 pub(super) fn parse_neofs_request(url: &str) -> Result<NeoFsRequest, String> {
     let (_, suffix) = url

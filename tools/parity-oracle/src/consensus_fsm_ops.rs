@@ -2,9 +2,7 @@
 
 use crate::rpc_ops::build_blocks_from_req;
 use crate::{DEFAULT_TIMESTAMP_MS, build_settings, open_oracle_system};
-use neo_consensus::messages::{
-    ChangeViewMessage, ConsensusPayload, PrepareRequestMessage,
-};
+use neo_consensus::messages::{ChangeViewMessage, ConsensusPayload, PrepareRequestMessage};
 use neo_consensus::{
     ConsensusEvent, ConsensusMessageType, ConsensusResult, ConsensusService, ConsensusSignContext,
     ConsensusSigner, ValidatorInfo,
@@ -15,8 +13,8 @@ use neo_primitives::codec::MemoryReader;
 use neo_primitives::{UInt160, UInt256};
 use neo_system::ExecutionMode;
 use serde_json::{Value, json};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
 
@@ -67,9 +65,7 @@ pub(crate) fn handle_consensus_fsm(req: &Value, rt: &Runtime) -> Value {
         .and_then(Value::as_u64)
         .unwrap_or(DEFAULT_TIMESTAMP_MS);
 
-    let priv_keys: Vec<[u8; 32]> = match req
-        .get("validator_privkeys_hex")
-        .and_then(Value::as_array)
+    let priv_keys: Vec<[u8; 32]> = match req.get("validator_privkeys_hex").and_then(Value::as_array)
     {
         Some(arr) => {
             let mut out = Vec::with_capacity(arr.len());
@@ -132,7 +128,9 @@ pub(crate) fn handle_consensus_fsm(req: &Value, rt: &Runtime) -> Value {
     let snap = system.store_cache();
     let ledger = LedgerContract::new();
     let current_height = ledger.current_index(&snap).unwrap_or(0);
-    let prev_hash = ledger.current_hash(&snap).unwrap_or_else(|_| UInt256::zero());
+    let prev_hash = ledger
+        .current_hash(&snap)
+        .unwrap_or_else(|_| UInt256::zero());
     let prev_timestamp = ledger
         .get_trimmed_block(&snap, &prev_hash)
         .ok()
@@ -141,7 +139,8 @@ pub(crate) fn handle_consensus_fsm(req: &Value, rt: &Runtime) -> Value {
     let next_validators = NeoToken::new()
         .get_next_block_validators_snapshot(&snap, settings.validators_count as usize, &settings)
         .unwrap_or_else(|_| settings.standby_validators());
-    let next_consensus_val = neo_execution::native::NativeHelpers::get_bft_address(&next_validators);
+    let next_consensus_val =
+        neo_execution::native::NativeHelpers::get_bft_address(&next_validators);
 
     let validators: Vec<ValidatorInfo> = next_validators
         .iter()
@@ -189,16 +188,25 @@ pub(crate) fn handle_consensus_fsm(req: &Value, rt: &Runtime) -> Value {
 
             match action {
                 "set_time" => {
-                    let ts = step.get("timestamp").and_then(Value::as_u64).unwrap_or(start_ts);
+                    let ts = step
+                        .get("timestamp")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(start_ts);
                     clock_ms.store(ts, Ordering::Relaxed);
                 }
                 "timer" => {
-                    let ts = step.get("timestamp").and_then(Value::as_u64).unwrap_or(start_ts);
+                    let ts = step
+                        .get("timestamp")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(start_ts);
                     clock_ms.store(ts, Ordering::Relaxed);
                     let _ = service.on_timer_tick(ts);
                 }
                 "message" => {
-                    let payload_hex = step.get("payload_hex").and_then(Value::as_str).unwrap_or("");
+                    let payload_hex = step
+                        .get("payload_hex")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
                     let raw = match hex::decode(payload_hex) {
                         Ok(b) => b,
                         Err(e) => {

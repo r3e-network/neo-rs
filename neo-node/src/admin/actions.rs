@@ -7,12 +7,12 @@ use std::time::Duration;
 
 use neo_cryptography::Hex;
 use neo_execution::helper::Helper as ContractHelper;
+use neo_keystore::signing::ALGORITHM_ECDSA_P256_SHA256;
 use neo_p2p::p2p::{BanEntry, DEFAULT_BAN_DURATION};
 use neo_protocol::ProtocolSettings;
 use neo_rpc_server::admin::config_api::{ConfigChange, apply_config_changes, persist_document};
 use neo_rpc_server::admin::{AdminActions, BanInfo, ConfigValidator, JsonValue};
 use neo_system::NeoSystem;
-use neo_keystore::signing::ALGORITHM_ECDSA_P256_SHA256;
 use neo_wallets::{KeyPair, Nep6Wallet, Wallet as _};
 use serde_json::json;
 use tracing::info;
@@ -25,11 +25,11 @@ use super::profile::{
 use super::reports::ACCOUNT_LISTING_CAP;
 #[cfg(feature = "ai-diagnostics")]
 use crate::ai_agent::AiAgentRuntime;
-use crate::sync::backup::BackupController;
 use crate::cli::NodeCli;
 use crate::config::NodeConfig;
-use crate::startup::ban_list_store::write_ban_list;
 use crate::ops::store_stat::StoreStatController;
+use crate::startup::ban_list_store::write_ban_list;
+use crate::sync::backup::BackupController;
 
 mod config_actions;
 pub(super) use config_actions::{configure_role_action, configure_telemetry_action};
@@ -56,8 +56,7 @@ pub(super) fn admin_actions(
     cli: &NodeCli,
     protocol_settings: &ProtocolSettings,
     validator: ConfigValidator,
-    #[cfg(feature = "ai-diagnostics")]
-    ai_agent_runtime: &Arc<AiAgentRuntime>,
+    #[cfg(feature = "ai-diagnostics")] ai_agent_runtime: &Arc<AiAgentRuntime>,
     backup: Arc<BackupController>,
     store_stat: Arc<StoreStatController>,
     system: &Arc<NeoSystem>,
@@ -277,10 +276,16 @@ fn create_wallet_action(
     }
     let name = params
         .get("name")
-        .and_then(serde_json::Value::as_str).map_or_else(|| {
-            path_buf
-                .file_stem().map_or_else(|| "wallet".to_string(), |stem| stem.to_string_lossy().into_owned())
-        }, str::to_string);
+        .and_then(serde_json::Value::as_str)
+        .map_or_else(
+            || {
+                path_buf.file_stem().map_or_else(
+                    || "wallet".to_string(),
+                    |stem| stem.to_string_lossy().into_owned(),
+                )
+            },
+            str::to_string,
+        );
 
     let wallet = Nep6Wallet::create(Some(name.clone()), Some(path.clone()), settings.clone());
     let key = KeyPair::generate().map_err(|err| format!("key generation failed: {err}"))?;
@@ -478,7 +483,8 @@ fn configure_signer_service_action(
         .get("state_path")
         .and_then(serde_json::Value::as_str)
         .map(str::trim)
-        .filter(|value| !value.is_empty()).map_or_else(|| DEFAULT_SIGNER_STATE_PATH.to_string(), str::to_string);
+        .filter(|value| !value.is_empty())
+        .map_or_else(|| DEFAULT_SIGNER_STATE_PATH.to_string(), str::to_string);
 
     let wallet = Nep6Wallet::open(&path, password.as_str(), settings.clone())
         .map_err(|err| format!("failed to open wallet: {err}"))?;
@@ -609,13 +615,17 @@ fn configure_signer_service_action(
 fn parse_purposes(params: &JsonValue) -> Result<Vec<String>, String> {
     let requested: Vec<String> = params
         .get("purposes")
-        .and_then(serde_json::Value::as_array).map_or_else(|| vec!["transaction".to_string()], |values| {
-            values
-                .iter()
-                .filter_map(serde_json::Value::as_str)
-                .map(str::to_string)
-                .collect()
-        });
+        .and_then(serde_json::Value::as_array)
+        .map_or_else(
+            || vec!["transaction".to_string()],
+            |values| {
+                values
+                    .iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            },
+        );
     if requested.is_empty() {
         return Err("at least one signing purpose is required".to_string());
     }

@@ -32,8 +32,10 @@ impl NeoToken {
         vm: Option<&mut neo_vm::ExecutionEngine>,
         args: &[Vec<u8>],
     ) -> CoreResult<Vec<u8>> {
-        let (from, to, amount, data_item) =
-            Self::ft_parse_transfer_args(args, "transfer expects from, to, amount, data arguments")?;
+        let (from, to, amount, data_item) = Self::ft_parse_transfer_args(
+            args,
+            "transfer expects from, to, amount, data arguments",
+        )?;
         Ok(vec![u8::from(self.transfer_with_vm_typed(
             engine, vm, from, to, amount, data_item,
         )?)])

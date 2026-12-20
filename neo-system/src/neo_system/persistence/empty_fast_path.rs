@@ -5,11 +5,11 @@
 //! committee refresh, hardfork activation, receipt capture, profiling, or
 //! pending temporary-storage expiration sweep.
 
+use neo_execution::ledger::ApplicationExecuted;
 use neo_execution::{
     ContractManagement, GasToken, LedgerContract, NativeContract as _, NeoToken, TemporaryStorage,
 };
 use neo_primitives::{TriggerType, UInt160, UInt256};
-use neo_execution::ledger::ApplicationExecuted;
 use neo_protocol::payloads::Block;
 use neo_protocol::{Hardfork, ProtocolSettings};
 use neo_storage::persistence::data_cache::RawWriteArena;

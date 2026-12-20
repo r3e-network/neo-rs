@@ -2,11 +2,11 @@
 
 use super::{decode_block_object, index_objects, validate_config};
 use crate::config::NeoFsSyncSection;
+use neo_neofs::grpc::{NeoFsObject, SearchResultItem};
+use neo_neofs::{ContainerId, ObjectId};
 use neo_primitives::codec::{BinaryWriter, Serializable};
 use neo_primitives::{UInt160, UInt256};
 use neo_protocol::payloads::block::Block;
-use neo_neofs::grpc::{NeoFsObject, SearchResultItem};
-use neo_neofs::{ContainerId, ObjectId};
 
 /// The SDK container vector (shared with the crate's identifier tests).
 const CONTAINER_ID: &str = "C3swfg8MiMJ9bXbeFG6dWJTCoHp9hAEZkHezvbSwK1Cc";

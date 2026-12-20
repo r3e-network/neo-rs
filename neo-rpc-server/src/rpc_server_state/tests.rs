@@ -1,7 +1,7 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use neo_mpt::{MptResult, MptStoreSnapshot, Trie};
 use neo_execution::contract_management::ContractManagement;
 use neo_execution::{ContractState, NefFile, manifest::ContractManifest};
+use neo_mpt::{MptResult, MptStoreSnapshot, Trie};
 use neo_primitives::{UInt160, UInt256};
 use neo_protocol::ProtocolSettings;
 use neo_protocol::witness::Witness;

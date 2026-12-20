@@ -397,11 +397,7 @@ fn compare_remote(
     height: u32,
     cli: &BlockEvidence,
     go: &BlockEvidence,
-) -> Result<(
-    Block,
-    UInt256,
-    Vec<crate::upstream::ExecutionReceipt>,
-)> {
+) -> Result<(Block, UInt256, Vec<crate::upstream::ExecutionReceipt>)> {
     if cli.raw_block != go.raw_block {
         bail!("neo-cli and neo-go raw block bytes differ");
     }

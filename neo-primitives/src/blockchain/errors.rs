@@ -1,6 +1,6 @@
+use crate::UInt256;
 #[cfg(not(feature = "std"))]
 use crate::alloc_prelude::*;
-use crate::UInt256;
 use thiserror::Error;
 
 // ============ Error Types ============

@@ -3,11 +3,11 @@
 use super::super::*;
 use super::*;
 use crate::NeoSystem;
-use neo_p2p::p2p::payloads::{block::Block as PayloadBlock, transaction::Transaction};
 use neo_execution::ledger::{
     BlockCacheBudget, BlockCacheReservation, MAX_UNVERIFIED_CACHE_BYTES, MAX_UNVERIFIED_CACHE_SIZE,
     MAX_UNVERIFIED_CANDIDATES_PER_HEIGHT, RetainedBlock, execution_block_cache_cost,
 };
+use neo_p2p::p2p::payloads::{block::Block as PayloadBlock, transaction::Transaction};
 use neo_protocol::witness::Witness;
 use neo_vm::OpCode;
 use std::collections::{BTreeMap, HashSet};
@@ -290,8 +290,7 @@ async fn higher_blocks_never_displace_lower_ones() {
     assert_eq!(unverified_heights(&blockchain), [5, 10, 15]);
 
     // A second candidate at a cached height does not displace that height.
-    blockchain
-        .add_unverified_block(sized_block(15, FAR_SCRIPT_LEN + 1));
+    blockchain.add_unverified_block(sized_block(15, FAR_SCRIPT_LEN + 1));
     assert_eq!(unverified_heights(&blockchain), [5, 10, 15]);
     assert_eq!(
         blockchain
@@ -326,14 +325,12 @@ async fn full_unverified_cache_gives_up_higher_blocks_only() {
     );
 
     // Above every cached block: refused, nothing is given up.
-    blockchain
-        .add_unverified_block(empty_block(highest + 1));
+    blockchain.add_unverified_block(empty_block(highest + 1));
     assert!(!blockchain.cache.contains_unverified_height(highest + 1));
     assert!(blockchain.cache.contains_unverified_height(highest));
 
     // Below a cached block: the highest one gives way.
-    blockchain
-        .add_unverified_block(empty_block(lowest - 1));
+    blockchain.add_unverified_block(empty_block(lowest - 1));
     assert!(blockchain.cache.contains_unverified_height(lowest - 1));
     assert!(!blockchain.cache.contains_unverified_height(highest));
     assert!(blockchain.cache.contains_unverified_height(highest - 1));

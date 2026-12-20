@@ -50,10 +50,7 @@ impl RpcServerWallet {
         .map_err(Self::send_from_transfer_error)
     }
 
-    pub(super) fn send_to_address(
-        server: &RpcServer,
-        params: &[Value],
-    ) -> Result<Value, RpcError> {
+    pub(super) fn send_to_address(server: &RpcServer, params: &[Value]) -> Result<Value, RpcError> {
         let _ = Self::require_wallet(server)?;
         let asset = parse_uint160(params, 0, "sendtoaddress")?;
         let to_hash =
@@ -123,7 +120,7 @@ impl RpcServerWallet {
             .as_array()
             .ok_or_else(|| invalid_params("canceltransaction signers must be an array"))?;
         if signers_array.is_empty() {
-            return Err(RpcError::bad_request().with_data("No signer."),);
+            return Err(RpcError::bad_request().with_data("No signer."));
         }
 
         let mut signers = Vec::with_capacity(signers_array.len());
@@ -145,7 +142,7 @@ impl RpcServerWallet {
             .is_some()
         {
             return Err(RpcError::already_exists()
-                    .with_data("This tx is already confirmed, can't be cancelled."),);
+                .with_data("This tx is already confirmed, can't be cancelled."));
         }
 
         let conflict_attr = TransactionAttribute::Conflicts(Conflicts::new(txid));
@@ -186,12 +183,8 @@ impl RpcServerWallet {
             tx.set_network_fee(tx.network_fee().saturating_add(fee_amount));
         }
 
-        Self::sign_and_relay(server, &wallet, tx, snapshot_arc).map_err(|err| {
-            Self::map_insufficient_funds(
-                err,
-                |_| RpcError::insufficient_funds(),
-            )
-        })
+        Self::sign_and_relay(server, &wallet, tx, snapshot_arc)
+            .map_err(|err| Self::map_insufficient_funds(err, |_| RpcError::insufficient_funds()))
     }
 
     fn parse_send_many_output(

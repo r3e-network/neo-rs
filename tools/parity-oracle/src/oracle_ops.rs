@@ -1,14 +1,12 @@
 //! Off-chain `OracleService` JSONPath filter, scheme, MIME/charset, redirect,
 //! and SSRF `is_internal_ip` differential handlers.
 
-use neo_primitives::OracleResponseCode;
-use neo_protocol::payloads::oracle_response::MAX_RESULT_SIZE;
-use neo_oracle::https::{
-    is_allowed_redirect_scheme, parse_content_type_charset,
-};
+use neo_oracle::https::{is_allowed_redirect_scheme, parse_content_type_charset};
 use neo_oracle::{
     OracleHttpsProtocol, OracleServiceError, OracleServiceSettings, filter_json, is_internal_ip,
 };
+use neo_primitives::OracleResponseCode;
+use neo_protocol::payloads::oracle_response::MAX_RESULT_SIZE;
 use serde_json::{Value, json};
 use std::net::IpAddr;
 use tokio::runtime::Runtime;

@@ -116,8 +116,16 @@ async fn get_peers_roundtrips_into_client_model() {
 
     let result = (peers_handler.callback())(&server, &[]).expect("get peers");
     let parsed = parse_object(&result);
-    assert_eq!(parsed["unconnected"].as_array().expect("unconnected").len(), 1);
-    assert!(parsed["connected"].as_array().expect("connected").is_empty());
+    assert_eq!(
+        parsed["unconnected"].as_array().expect("unconnected").len(),
+        1
+    );
+    assert!(
+        parsed["connected"]
+            .as_array()
+            .expect("connected")
+            .is_empty()
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

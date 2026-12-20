@@ -12,7 +12,6 @@
 
 use super::OracleContract;
 use crate::application_engine::ApplicationEngine;
-use neo_vm::binary_serializer::BinarySerializer;
 use crate::error::{CoreError as Error, CoreResult as Result};
 use neo_protocol::payloads::{
     oracle_response::OracleResponse as TxOracleResponse,
@@ -20,6 +19,7 @@ use neo_protocol::payloads::{
 };
 use neo_storage::persistence::PersistenceDataCache;
 use neo_vm::StackItem;
+use neo_vm::binary_serializer::BinarySerializer;
 
 impl OracleContract {
     pub(super) fn finish(&self, engine: &mut ApplicationEngine) -> Result<Vec<u8>> {

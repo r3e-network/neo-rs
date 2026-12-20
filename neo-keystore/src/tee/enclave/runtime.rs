@@ -329,7 +329,9 @@ impl TeeEnclave {
     }
 
     /// Returns the configured custom provider, if any.
-    pub fn custom_provider(&self) -> Option<std::sync::Arc<dyn crate::tee::providers::TeeProvider>> {
+    pub fn custom_provider(
+        &self,
+    ) -> Option<std::sync::Arc<dyn crate::tee::providers::TeeProvider>> {
         self.custom_provider.clone()
     }
 

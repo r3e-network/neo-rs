@@ -110,9 +110,8 @@ impl NativeContract for ContractManagement {
                 }
                 let hash = UInt160::from_bytes(bytes).ok()?;
                 Some(
-                    Self::get_contract_from_snapshot(engine.snapshot_cache().as_ref(), &hash).map(
-                        |opt| opt.map_or(StackItem::Null, |c| c.to_stack_item_direct()),
-                    ),
+                    Self::get_contract_from_snapshot(engine.snapshot_cache().as_ref(), &hash)
+                        .map(|opt| opt.map_or(StackItem::Null, |c| c.to_stack_item_direct())),
                 )
             }
             "getContractById" if args.len() == 1 => {
@@ -125,10 +124,11 @@ impl NativeContract for ContractManagement {
                         .map(|opt| opt.map_or(StackItem::Null, |c| c.to_stack_item_direct())),
                 )
             }
-            "getContractHashes" if args.is_empty() => Some(
-                self.get_contract_hashes_iterator(engine)
-                    .map(|id| StackItem::from_interface(crate::iterators::IteratorInterop::new(id))),
-            ),
+            "getContractHashes" if args.is_empty() => {
+                Some(self.get_contract_hashes_iterator(engine).map(|id| {
+                    StackItem::from_interface(crate::iterators::IteratorInterop::new(id))
+                }))
+            }
             "setMinimumDeploymentFee" if args.len() == 1 => {
                 let StackItem::Integer(fee_val) = &args[0] else {
                     return None;

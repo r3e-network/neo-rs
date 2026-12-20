@@ -4,13 +4,13 @@
 //! it exercises; `BlockchainCommand`/`Import` still come from `neo-core`.
 
 use neo_execution::ledger::{BlockchainCommand, Import};
+use neo_p2p::p2p::get_sign_data_vec;
+use neo_p2p::p2p::payloads::{block::Block, header::Header};
 use neo_primitives::{UInt160, UInt256, WitnessScope};
 use neo_protocol::payloads::{Signer, Transaction};
 use neo_protocol::protocol_settings::ProtocolSettings;
 use neo_protocol::witness::Witness;
 use neo_system::NeoSystem;
-use neo_p2p::p2p::get_sign_data_vec;
-use neo_p2p::p2p::payloads::{block::Block, header::Header};
 use neo_wallets::KeyPair;
 use std::sync::Arc;
 use tokio::time::{Duration, sleep};

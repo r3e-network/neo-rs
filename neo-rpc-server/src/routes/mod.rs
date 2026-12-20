@@ -206,10 +206,7 @@ fn resolve_request_id(headers: &axum::http::HeaderMap) -> String {
     )
 }
 
-async fn request_id_middleware(
-    req: Request,
-    next: axum::middleware::Next,
-) -> HttpResponse {
+async fn request_id_middleware(req: Request, next: axum::middleware::Next) -> HttpResponse {
     let req_id = resolve_request_id(req.headers());
     let span = tracing::debug_span!("rpc_http", request_id = %req_id, method = %req.method(), path = %req.uri().path());
     let _enter = span.enter();
@@ -301,36 +298,58 @@ fn attach_rest_v1_routes(router: Router, filters: RpcFilters) -> Router {
         )
         .route(
             "/api/v1/contracts/{hash}",
-            routing::get(move |axum::extract::Path(hash): axum::extract::Path<String>, req: Request| {
-                let f = f_contract.clone();
-                async move { dispatch_rest_rpc(f, req, "getcontractstate", vec![Value::String(hash)]).await }
-            }),
+            routing::get(
+                move |axum::extract::Path(hash): axum::extract::Path<String>, req: Request| {
+                    let f = f_contract.clone();
+                    async move {
+                        dispatch_rest_rpc(f, req, "getcontractstate", vec![Value::String(hash)])
+                            .await
+                    }
+                },
+            ),
         )
         .route(
             "/api/v1/blocks/{id}",
-            routing::get(move |axum::extract::Path(id): axum::extract::Path<String>, req: Request| {
-                let f = f_block.clone();
-                async move {
-                    let block_id = id
-                        .parse::<u32>()
-                        .map_or_else(|_| Value::String(id), |h| json!(h));
-                    dispatch_rest_rpc(f, req, "getblock", vec![block_id, Value::from(1)]).await
-                }
-            }),
+            routing::get(
+                move |axum::extract::Path(id): axum::extract::Path<String>, req: Request| {
+                    let f = f_block.clone();
+                    async move {
+                        let block_id = id
+                            .parse::<u32>()
+                            .map_or_else(|_| Value::String(id), |h| json!(h));
+                        dispatch_rest_rpc(f, req, "getblock", vec![block_id, Value::from(1)]).await
+                    }
+                },
+            ),
         )
         .route(
             "/api/v1/transactions/{hash}",
-            routing::get(move |axum::extract::Path(hash): axum::extract::Path<String>, req: Request| {
-                let f = f_tx.clone();
-                async move { dispatch_rest_rpc(f, req, "getrawtransaction", vec![Value::String(hash), Value::from(1)]).await }
-            }),
+            routing::get(
+                move |axum::extract::Path(hash): axum::extract::Path<String>, req: Request| {
+                    let f = f_tx.clone();
+                    async move {
+                        dispatch_rest_rpc(
+                            f,
+                            req,
+                            "getrawtransaction",
+                            vec![Value::String(hash), Value::from(1)],
+                        )
+                        .await
+                    }
+                },
+            ),
         )
         .route(
             "/api/v1/applicationlog/{hash}",
-            routing::get(move |axum::extract::Path(hash): axum::extract::Path<String>, req: Request| {
-                let f = f_log.clone();
-                async move { dispatch_rest_rpc(f, req, "getapplicationlog", vec![Value::String(hash)]).await }
-            }),
+            routing::get(
+                move |axum::extract::Path(hash): axum::extract::Path<String>, req: Request| {
+                    let f = f_log.clone();
+                    async move {
+                        dispatch_rest_rpc(f, req, "getapplicationlog", vec![Value::String(hash)])
+                            .await
+                    }
+                },
+            ),
         )
 }
 
@@ -404,148 +423,148 @@ pub(crate) fn build_discovery_and_mcp_routes(
 
     #[cfg(feature = "mcp")]
     {
-    struct LiveMcpReader {
-        block_count: u32,
-        node_version: &'static str,
-        mempool_counts: Option<(usize, usize)>,
-        peer_count: Option<usize>,
-        state_heights: Option<(Option<u32>, Option<u32>)>,
-        handle: Weak<RwLock<RpcServer>>,
-        disabled: Arc<HashSet<String>>,
-        rate_limiter: Option<Arc<GovernorRateLimiter>>,
-        client_ip: Option<std::net::IpAddr>,
-    }
-    impl LiveMcpReader {
-        fn call_rpc(&self, method: &str, params: &[Value]) -> Result<Value, RpcError> {
-            let method_key = method.to_ascii_lowercase();
-            if self.disabled.contains(&method_key) {
-                return Err(RpcError::access_denied());
+        struct LiveMcpReader {
+            block_count: u32,
+            node_version: &'static str,
+            mempool_counts: Option<(usize, usize)>,
+            peer_count: Option<usize>,
+            state_heights: Option<(Option<u32>, Option<u32>)>,
+            handle: Weak<RwLock<RpcServer>>,
+            disabled: Arc<HashSet<String>>,
+            rate_limiter: Option<Arc<GovernorRateLimiter>>,
+            client_ip: Option<std::net::IpAddr>,
+        }
+        impl LiveMcpReader {
+            fn call_rpc(&self, method: &str, params: &[Value]) -> Result<Value, RpcError> {
+                let method_key = method.to_ascii_lowercase();
+                if self.disabled.contains(&method_key) {
+                    return Err(RpcError::access_denied());
+                }
+                if let (Some(limiter), Some(ip)) = (self.rate_limiter.as_ref(), self.client_ip)
+                    && limiter.check_for_method(ip, method).is_blocked()
+                {
+                    return Err(RpcError::too_many_requests());
+                }
+                let Some(srv) = self.handle.upgrade() else {
+                    return Err(RpcError::internal_server_error());
+                };
+                let _heavy_guard = if handlers::is_heavy_rpc_method(&method_key)
+                    && !super::rpc_transport::heavy_permit_held()
+                {
+                    let limiter = srv.read().heavy_rpc_limiter();
+                    Some(limiter.try_acquire().ok_or_else(|| {
+                        RpcError::new(
+                            -32000,
+                            "Server busy: heavy RPC concurrency limit reached",
+                            None,
+                        )
+                    })?)
+                } else {
+                    None
+                };
+                let guard = srv
+                    .try_read()
+                    .ok_or_else(|| RpcError::new(-32000, "RPC server busy; retry", None))?;
+                let resp = guard.dispatch_jsonrpc_call(Some(json!(1)), method, params);
+                if let Some(err) = resp.get("error") {
+                    let code = err.get("code").and_then(Value::as_i64).unwrap_or(-32603) as i32;
+                    let message = err
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("RPC error")
+                        .to_string();
+                    let data = err.get("data").and_then(Value::as_str).map(str::to_owned);
+                    return Err(RpcError::new(code, message, data));
+                }
+                resp.get("result")
+                    .cloned()
+                    .ok_or_else(RpcError::internal_server_error)
             }
-            if let (Some(limiter), Some(ip)) = (self.rate_limiter.as_ref(), self.client_ip)
-                && limiter.check_for_method(ip, method).is_blocked()
-            {
-                return Err(RpcError::too_many_requests());
+        }
+        impl crate::mcp::McpChainReader for LiveMcpReader {
+            fn block_count(&self) -> u32 {
+                self.block_count
             }
-            let Some(srv) = self.handle.upgrade() else {
-                return Err(RpcError::internal_server_error());
-            };
-            let _heavy_guard = if handlers::is_heavy_rpc_method(&method_key)
-                && !super::rpc_transport::heavy_permit_held()
-            {
-                let limiter = srv.read().heavy_rpc_limiter();
-                Some(limiter.try_acquire().ok_or_else(|| {
-                    RpcError::new(
-                        -32000,
-                        "Server busy: heavy RPC concurrency limit reached",
-                        None,
-                    )
-                })?)
-            } else {
-                None
-            };
-            let guard = srv
-                .try_read()
-                .ok_or_else(|| RpcError::new(-32000, "RPC server busy; retry", None))?;
-            let resp = guard.dispatch_jsonrpc_call(Some(json!(1)), method, params);
-            if let Some(err) = resp.get("error") {
-                let code = err.get("code").and_then(Value::as_i64).unwrap_or(-32603) as i32;
-                let message = err
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .unwrap_or("RPC error")
-                    .to_string();
-                let data = err.get("data").and_then(Value::as_str).map(str::to_owned);
-                return Err(RpcError::new(code, message, data));
+            fn node_version(&self) -> &str {
+                self.node_version
             }
-            resp.get("result")
-                .cloned()
-                .ok_or_else(RpcError::internal_server_error)
-        }
-    }
-    impl crate::mcp::McpChainReader for LiveMcpReader {
-        fn block_count(&self) -> u32 {
-            self.block_count
-        }
-        fn node_version(&self) -> &str {
-            self.node_version
-        }
-        fn mempool_counts(&self) -> Option<(usize, usize)> {
-            self.mempool_counts
-        }
-        fn peer_count(&self) -> Option<usize> {
-            self.peer_count
-        }
-        fn state_heights(&self) -> Option<(Option<u32>, Option<u32>)> {
-            self.state_heights
-        }
-        fn get_account_portfolio(&self, address_or_hash: &str) -> Result<Value, String> {
-            match self.call_rpc("getnep17balances", &[json!(address_or_hash)]) {
-                Ok(tracked) => return Ok(tracked),
-                // Only fall back when TokensTracker is unavailable (-32601 MethodNotFound);
-                // never bypass disabled_methods, rate limiting, or server-busy rejections.
-                Err(err) if err.code() == RpcError::method_not_found().code() => {}
-                Err(err) => return Err(format!("{}: {}", err.code(), err.error_message())),
+            fn mempool_counts(&self) -> Option<(usize, usize)> {
+                self.mempool_counts
             }
-            // Fallback when TokensTracker is disabled: read native NEO + GAS directly.
-            let Some(srv) = self.handle.upgrade() else {
-                return Err("RPC server unavailable".to_string());
-            };
-            let guard = srv
-                .try_read()
-                .ok_or_else(|| "RPC server busy; retry".to_string())?;
-            let addr_ver = guard.system().settings().address_version;
-            let account = crate::mcp::parse_account_hash(address_or_hash, addr_ver)?;
-            let cache = guard.system().store_cache();
-            let neo_bal = neo_execution::NeoToken::new()
-                .balance_of_snapshot(cache.data_cache(), &account)
-                .unwrap_or_default();
-            let gas_bal = neo_execution::GasToken::new()
-                .balance_of_i128_snapshot(cache.data_cache(), &account)
-                .unwrap_or(0);
-            Ok(json!({
-                "address": address_or_hash,
-                "trackerFallback": true,
-                "balance": [
-                    {
-                        "assethash": neo_execution::NeoToken::contract_hash().to_string(),
-                        "symbol": "NEO",
-                        "decimals": "0",
-                        "amount": neo_bal.to_string(),
-                    },
-                    {
-                        "assethash": neo_execution::GasToken::contract_hash().to_string(),
-                        "symbol": "GAS",
-                        "decimals": "8",
-                        "amount": gas_bal.to_string(),
-                    }
-                ]
-            }))
-        }
-        fn get_contract_manifest(&self, contract: &str) -> Result<Value, String> {
-            self.call_rpc("getcontractstate", &[json!(contract)])
-                .map_err(|err| format!("{}: {}", err.code(), err.error_message()))
-        }
-        fn get_application_log(&self, tx_hash: &str) -> Result<Value, String> {
-            self.call_rpc("getapplicationlog", &[json!(tx_hash)])
-                .map_err(|err| format!("{}: {}", err.code(), err.error_message()))
-        }
-        fn simulate_transaction(
-            &self,
-            script_b64: &str,
-            max_fee_datoshi: Option<i64>,
-        ) -> Result<Value, String> {
-            let mut params = vec![json!(script_b64), json!([])];
-            if let Some(limit) = max_fee_datoshi {
-                params.push(json!(limit));
+            fn peer_count(&self) -> Option<usize> {
+                self.peer_count
             }
-            self.call_rpc("experimental_agentsimulatetransaction", &params)
-                .map_err(|err| format!("{}: {}", err.code(), err.error_message()))
+            fn state_heights(&self) -> Option<(Option<u32>, Option<u32>)> {
+                self.state_heights
+            }
+            fn get_account_portfolio(&self, address_or_hash: &str) -> Result<Value, String> {
+                match self.call_rpc("getnep17balances", &[json!(address_or_hash)]) {
+                    Ok(tracked) => return Ok(tracked),
+                    // Only fall back when TokensTracker is unavailable (-32601 MethodNotFound);
+                    // never bypass disabled_methods, rate limiting, or server-busy rejections.
+                    Err(err) if err.code() == RpcError::method_not_found().code() => {}
+                    Err(err) => return Err(format!("{}: {}", err.code(), err.error_message())),
+                }
+                // Fallback when TokensTracker is disabled: read native NEO + GAS directly.
+                let Some(srv) = self.handle.upgrade() else {
+                    return Err("RPC server unavailable".to_string());
+                };
+                let guard = srv
+                    .try_read()
+                    .ok_or_else(|| "RPC server busy; retry".to_string())?;
+                let addr_ver = guard.system().settings().address_version;
+                let account = crate::mcp::parse_account_hash(address_or_hash, addr_ver)?;
+                let cache = guard.system().store_cache();
+                let neo_bal = neo_execution::NeoToken::new()
+                    .balance_of_snapshot(cache.data_cache(), &account)
+                    .unwrap_or_default();
+                let gas_bal = neo_execution::GasToken::new()
+                    .balance_of_i128_snapshot(cache.data_cache(), &account)
+                    .unwrap_or(0);
+                Ok(json!({
+                    "address": address_or_hash,
+                    "trackerFallback": true,
+                    "balance": [
+                        {
+                            "assethash": neo_execution::NeoToken::contract_hash().to_string(),
+                            "symbol": "NEO",
+                            "decimals": "0",
+                            "amount": neo_bal.to_string(),
+                        },
+                        {
+                            "assethash": neo_execution::GasToken::contract_hash().to_string(),
+                            "symbol": "GAS",
+                            "decimals": "8",
+                            "amount": gas_bal.to_string(),
+                        }
+                    ]
+                }))
+            }
+            fn get_contract_manifest(&self, contract: &str) -> Result<Value, String> {
+                self.call_rpc("getcontractstate", &[json!(contract)])
+                    .map_err(|err| format!("{}: {}", err.code(), err.error_message()))
+            }
+            fn get_application_log(&self, tx_hash: &str) -> Result<Value, String> {
+                self.call_rpc("getapplicationlog", &[json!(tx_hash)])
+                    .map_err(|err| format!("{}: {}", err.code(), err.error_message()))
+            }
+            fn simulate_transaction(
+                &self,
+                script_b64: &str,
+                max_fee_datoshi: Option<i64>,
+            ) -> Result<Value, String> {
+                let mut params = vec![json!(script_b64), json!([])];
+                if let Some(limit) = max_fee_datoshi {
+                    params.push(json!(limit));
+                }
+                self.call_rpc("experimental_agentsimulatetransaction", &params)
+                    .map_err(|err| format!("{}: {}", err.code(), err.error_message()))
+            }
         }
-    }
 
-    let mcp_limit = max_body_bytes.min(1024 * 1024);
+        let mcp_limit = max_body_bytes.min(1024 * 1024);
 
-    router.route(
+        router.route(
             "/mcp",
             routing::post(move |req: Request| {
                 let auth = Arc::clone(&auth);
@@ -773,17 +792,13 @@ pub(crate) fn build_ws_route(
 
                 // Block Cross-Site WebSocket Hijacking (CSWSH): if a browser sends
                 // an Origin header, its host:port must match the Host header.
-                if let Some(origin_val) = parts
-                    .headers
-                    .get(ORIGIN)
-                    .and_then(|v| v.to_str().ok())
-                {
-                    let origin_authority = url::Url::parse(origin_val)
-                        .ok()
-                        .and_then(|u| u.host_str().map(|h| match u.port() {
+                if let Some(origin_val) = parts.headers.get(ORIGIN).and_then(|v| v.to_str().ok()) {
+                    let origin_authority = url::Url::parse(origin_val).ok().and_then(|u| {
+                        u.host_str().map(|h| match u.port() {
                             Some(p) => format!("{h}:{p}"),
                             None => h.to_string(),
-                        }));
+                        })
+                    });
                     let host_hdr = parts
                         .headers
                         .get(axum::http::header::HOST)
@@ -808,10 +823,10 @@ pub(crate) fn build_ws_route(
                     Ok(ws) => ws,
                     Err(rejection) => return rejection.into_response(),
                 };
-                let remote_ip = parts
-                    .extensions
-                    .get::<SocketAddr>()
-                    .map_or(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), SocketAddr::ip);
+                let remote_ip = parts.extensions.get::<SocketAddr>().map_or(
+                    std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+                    SocketAddr::ip,
+                );
                 let Some(ws_guard) = ws_limiter.try_acquire(remote_ip) else {
                     return StatusCode::SERVICE_UNAVAILABLE.into_response();
                 };

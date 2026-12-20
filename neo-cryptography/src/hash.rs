@@ -339,12 +339,16 @@ impl Crypto {
             #[cfg(feature = "extra-hashes")]
             HashAlgorithm::Keccak256 => Self::keccak256(data).to_vec(),
             #[cfg(not(feature = "extra-hashes"))]
-            HashAlgorithm::Keccak256 => panic!("HashAlgorithm::Keccak256 requires extra-hashes feature"),
+            HashAlgorithm::Keccak256 => {
+                panic!("HashAlgorithm::Keccak256 requires extra-hashes feature")
+            }
             HashAlgorithm::Ripemd160 => Self::ripemd160(data).to_vec(),
             #[cfg(feature = "extra-hashes")]
             HashAlgorithm::Blake2b => Self::blake2b(data).to_vec(),
             #[cfg(not(feature = "extra-hashes"))]
-            HashAlgorithm::Blake2b => panic!("HashAlgorithm::Blake2b requires extra-hashes feature"),
+            HashAlgorithm::Blake2b => {
+                panic!("HashAlgorithm::Blake2b requires extra-hashes feature")
+            }
         }
     }
 

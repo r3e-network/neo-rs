@@ -205,8 +205,10 @@ fn verify_header_witness_against_hash_with_fee(
                 );
                 return cost <= verification_gas;
             }
-            Ok(StandardWitnessVerification::MultiSignature(_) |
-StandardWitnessVerification::NonStandard) => {}
+            Ok(
+                StandardWitnessVerification::MultiSignature(_)
+                | StandardWitnessVerification::NonStandard,
+            ) => {}
             Err(_) => return false,
         }
     }

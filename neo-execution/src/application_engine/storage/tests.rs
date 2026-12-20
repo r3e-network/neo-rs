@@ -335,11 +335,8 @@ fn reset_for_next_tx_evicts_pre_huyao_per_context_parsed_scripts() {
         (Arc::downgrade(&contract_state), parsed),
     );
 
-    let seeded: crate::application_engine::SharedContractMap = Arc::new(
-        seeded
-            .into_iter()
-            .collect::<rustc_hash::FxHashMap<_, _>>(),
-    );
+    let seeded: crate::application_engine::SharedContractMap =
+        Arc::new(seeded.into_iter().collect::<rustc_hash::FxHashMap<_, _>>());
     assert!(engine.try_reset_for_next_transaction_in_block(None, 10_0000_0000, &seeded));
     assert_eq!(
         engine.parsed_contract_scripts.len(),

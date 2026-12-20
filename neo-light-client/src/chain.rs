@@ -301,8 +301,7 @@ fn verify_witness(
         parse_multi_sig_contract_full(witness.verification_script())
     {
         let required = parameters.m as usize;
-        let Some(signatures) =
-            parse_multi_sig_invocation(witness.invocation_script(), required)
+        let Some(signatures) = parse_multi_sig_invocation(witness.invocation_script(), required)
         else {
             return Err(ChainError::InvalidSignature);
         };

@@ -253,37 +253,36 @@ fn contract_call_native_handler(
             arg_count,
             return_type,
             parameter_types_owned,
-        ) = {
-            let mut state = state_arc.lock();
-            let script_hash = state
-                .script_hash
-                .ok_or_else(|| "Native contract context missing script hash".to_string())?;
-            let native_method_index = state.native_method_index.take();
-            let native_contract = native_method_index.and_then(|_| state.contract.clone());
-            let method_name_owned = if native_contract.is_some() {
-                state.method_name.take()
-            } else {
-                Some(
-                    state
-                        .method_name
-                        .take()
-                        .ok_or_else(|| "Native contract context missing method name".to_string())?,
+        ) =
+            {
+                let mut state = state_arc.lock();
+                let script_hash = state
+                    .script_hash
+                    .ok_or_else(|| "Native contract context missing script hash".to_string())?;
+                let native_method_index = state.native_method_index.take();
+                let native_contract = native_method_index.and_then(|_| state.contract.clone());
+                let method_name_owned =
+                    if native_contract.is_some() {
+                        state.method_name.take()
+                    } else {
+                        Some(state.method_name.take().ok_or_else(|| {
+                            "Native contract context missing method name".to_string()
+                        })?)
+                    };
+                let arg_count = state.argument_count;
+                state.argument_count = 0;
+                let return_type = state.return_type.take();
+                let parameter_types_owned = std::mem::take(&mut state.parameter_types);
+                (
+                    script_hash,
+                    method_name_owned,
+                    native_contract,
+                    native_method_index,
+                    arg_count,
+                    return_type,
+                    parameter_types_owned,
                 )
             };
-            let arg_count = state.argument_count;
-            state.argument_count = 0;
-            let return_type = state.return_type.take();
-            let parameter_types_owned = std::mem::take(&mut state.parameter_types);
-            (
-                script_hash,
-                method_name_owned,
-                native_contract,
-                native_method_index,
-                arg_count,
-                return_type,
-                parameter_types_owned,
-            )
-        };
         let native_method = native_contract
             .as_deref()
             .zip(native_method_index)
@@ -301,9 +300,8 @@ fn contract_call_native_handler(
         if native_call_trace_enabled() {
             let caller_hash = app.get_calling_script_hash().unwrap_or_else(UInt160::zero);
             let current_hash = app.current_script_hash().unwrap_or_else(UInt160::zero);
-            let param_types_dbg: Vec<ContractParameterType> = (0..arg_count)
-                .filter_map(param_type_at)
-                .collect();
+            let param_types_dbg: Vec<ContractParameterType> =
+                (0..arg_count).filter_map(param_type_at).collect();
             eprintln!(
                 "call_native begin contract={script_hash} method={method_name_ref} arg_count={arg_count} param_types={param_types_dbg:?} current={current_hash} caller={caller_hash}"
             );
@@ -626,9 +624,7 @@ fn marshal_native_argument(
                     Err("The argument can't be null.".to_string())
                 }
             }
-            StackItem::Map(_) => {
-                BinarySerializer::serialize(&item, limits).map_err(|e| e.clone())
-            }
+            StackItem::Map(_) => BinarySerializer::serialize(&item, limits).map_err(|e| e.clone()),
             _ => Err("Specified cast is not valid.".to_string()),
         },
         ContractParameterType::Void => Err("Void is not a valid native parameter type".to_string()),

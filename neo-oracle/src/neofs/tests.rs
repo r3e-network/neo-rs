@@ -3,11 +3,11 @@
 use super::NeoFsCommand;
 use super::auth::{salt_message_wallet_connect, strip_bearer_prefix};
 use super::http::{map_neofs_status, normalize_neofs_endpoint};
-use super::json::{build_neofs_header_payload, normalize_neofs_hex_header};
 #[cfg(feature = "neofs-grpc")]
 use super::json::{
     build_neofs_grpc_header_json, neofs_json_header, neofs_json_object_id, neofs_json_version,
 };
+use super::json::{build_neofs_header_payload, normalize_neofs_hex_header};
 #[cfg(feature = "neofs-grpc")]
 use super::json_session::neofs_json_session_token;
 #[cfg(feature = "neofs-grpc")]
@@ -254,9 +254,10 @@ fn parses_neogo_uri_dialect_and_rejects_malformed() {
         assert!(matches!(request.command, NeoFsCommand::Payload));
     }
 
-    let range_req =
-        parse_neofs_request_neogo(&format!("neofs:{GO_REF_CONTAINER}/{GO_REF_OBJECT}/range/13|87"))
-            .expect("parse range");
+    let range_req = parse_neofs_request_neogo(&format!(
+        "neofs:{GO_REF_CONTAINER}/{GO_REF_OBJECT}/range/13|87"
+    ))
+    .expect("parse range");
     assert!(matches!(
         range_req.command,
         NeoFsCommand::Range(r) if r.offset == 13 && r.length == 87
@@ -411,7 +412,10 @@ fn neofs_grpc_header_json_escapes_attributes_and_wraps_object_id() {
 
     let json = build_neofs_grpc_header_json(Some(&object_id), Some(&signature), &header);
     let parsed: serde_json::Value = serde_json::from_str(&json).expect("valid wrapper JSON");
-    assert_eq!(parsed["objectID"]["value"], Base64::encode(&object_id.value));
+    assert_eq!(
+        parsed["objectID"]["value"],
+        Base64::encode(&object_id.value)
+    );
     assert_eq!(parsed["signature"]["scheme"], "ECDSA_RFC6979_SHA256");
     assert!(parsed["header"].get("objectType").is_none());
     assert_eq!(parsed["header"]["creationEpoch"], "1");

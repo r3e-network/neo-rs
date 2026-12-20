@@ -15,7 +15,6 @@ use oracle_ops::{handle_oracle_filter, handle_oracle_policy};
 use plugins_rpc_ops::handle_plugins_rpc_batch;
 use rpc_ops::{build_blocks_from_req, handle_rpc_batch};
 
-use neo_mpt::{MemorySnapshot, Trie};
 use neo_cryptography::{ECCurve, ECPoint, MerkleTree};
 use neo_execution::ContractState;
 use neo_execution::application_engine::ApplicationEngine;
@@ -28,6 +27,7 @@ use neo_execution::manifest::ContractManifest;
 use neo_execution::native::composition::standard_native_services;
 use neo_execution::native::{NativeContract, NativeHelpers};
 use neo_execution::{ContractManagement, GasToken, LedgerContract, NeoToken, PolicyContract};
+use neo_mpt::{MemorySnapshot, Trie};
 use neo_primitives::codec::{MemoryReader, Serializable, SerializableExtensions};
 use neo_primitives::trigger_type::TriggerType;
 use neo_primitives::{CallFlags, UInt160, UInt256, Verifiable, VerifyResult, WitnessScope};
@@ -534,24 +534,24 @@ fn handle_exec_script(req: &Value) -> Value {
         .unwrap_or("auto");
     let use_noop_diag = exec_mode == "interpreter";
     let diagnostic: Option<Box<dyn neo_execution::diagnostic::Diagnostic>> = if use_noop_diag {
-            struct NoopDiagnostic;
-            impl std::fmt::Debug for NoopDiagnostic {
-                fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                    f.write_str("NoopDiagnostic")
-                }
+        struct NoopDiagnostic;
+        impl std::fmt::Debug for NoopDiagnostic {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("NoopDiagnostic")
             }
-            impl neo_execution::diagnostic::Diagnostic for NoopDiagnostic {
-                fn initialized(&mut self, _engine: &mut ApplicationEngine) {}
-                fn disposed(&mut self) {}
-                fn context_loaded(&mut self, _context: &neo_vm::ExecutionContext) {}
-                fn context_unloaded(&mut self, _context: &neo_vm::ExecutionContext) {}
-                fn pre_execute_instruction(&mut self, _instruction: &neo_vm::Instruction) {}
-                fn post_execute_instruction(&mut self, _instruction: &neo_vm::Instruction) {}
-            }
-            Some(Box::new(NoopDiagnostic))
-        } else {
-            None
-        };
+        }
+        impl neo_execution::diagnostic::Diagnostic for NoopDiagnostic {
+            fn initialized(&mut self, _engine: &mut ApplicationEngine) {}
+            fn disposed(&mut self) {}
+            fn context_loaded(&mut self, _context: &neo_vm::ExecutionContext) {}
+            fn context_unloaded(&mut self, _context: &neo_vm::ExecutionContext) {}
+            fn pre_execute_instruction(&mut self, _instruction: &neo_vm::Instruction) {}
+            fn post_execute_instruction(&mut self, _instruction: &neo_vm::Instruction) {}
+        }
+        Some(Box::new(NoopDiagnostic))
+    } else {
+        None
+    };
 
     let block = build_persisting_block(&settings, genesis.hash(), block_index, timestamp);
     let exec_cache = Arc::new(base_cache.clone_cache_from_arc());
@@ -828,12 +828,16 @@ fn handle_verify_tx(req: &Value) -> Value {
         independent
     };
 
-    let network_fee =
-        match neo_rpc_server::tx_builder::calculate_network_fee(&tx, &cache, &settings, None, 20_00000000)
-        {
-            Ok(fee) => json!(fee),
-            Err(_) => json!("error"),
-        };
+    let network_fee = match neo_rpc_server::tx_builder::calculate_network_fee(
+        &tx,
+        &cache,
+        &settings,
+        None,
+        20_00000000,
+    ) {
+        Ok(fee) => json!(fee),
+        Err(_) => json!("error"),
+    };
 
     json!({
         "deserialize_ok": true,
@@ -869,8 +873,10 @@ fn adjust_total_supply(
         return Ok(());
     }
     let total_key = StorageKey::new(contract_id, vec![11u8]);
-    let cur = cache
-        .try_get(&total_key).map_or_else(|| BigInt::from(0), |item| decode_bigint_storage(&item.value_bytes()));
+    let cur = cache.try_get(&total_key).map_or_else(
+        || BigInt::from(0),
+        |item| decode_bigint_storage(&item.value_bytes()),
+    );
     let next = cur + delta;
     let encoded = encode_bigint_storage(&next);
     if cache.contains(&total_key) {
@@ -1020,8 +1026,10 @@ fn handle_exec_block(req: &Value) -> Value {
                 key_bytes.push(20);
                 key_bytes.extend_from_slice(&acct);
                 let sk = StorageKey::new(GasToken::new().id(), key_bytes);
-                let old_amt = seed_cache
-                    .try_get(&sk).map_or_else(|| BigInt::from(0), |prev| decode_balance_from_account_item(&prev.value_bytes()));
+                let old_amt = seed_cache.try_get(&sk).map_or_else(
+                    || BigInt::from(0),
+                    |prev| decode_balance_from_account_item(&prev.value_bytes()),
+                );
                 let val = match BinarySerializer::serialize(
                     &StackItem::from_struct(vec![StackItem::from_int(amount.clone())]),
                     &ExecutionEngineLimits::default(),
@@ -1065,8 +1073,10 @@ fn handle_exec_block(req: &Value) -> Value {
                 key_bytes.push(20);
                 key_bytes.extend_from_slice(&acct);
                 let sk = StorageKey::new(NeoToken::ID, key_bytes);
-                let old_amt = seed_cache
-                    .try_get(&sk).map_or_else(|| BigInt::from(0), |prev| decode_balance_from_account_item(&prev.value_bytes()));
+                let old_amt = seed_cache.try_get(&sk).map_or_else(
+                    || BigInt::from(0),
+                    |prev| decode_balance_from_account_item(&prev.value_bytes()),
+                );
                 let state_struct = StackItem::from_struct(vec![
                     StackItem::from_int(amount.clone()),
                     StackItem::from_int(0),

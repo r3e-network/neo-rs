@@ -1,8 +1,8 @@
 //! Helper utilities mirroring C# Neo serialization helpers.
 
+use super::Serializable;
 #[cfg(not(feature = "std"))]
 use crate::alloc_prelude::*;
-use super::Serializable;
 use crate::codec::{BinaryWriter, IoError, IoResult, MemoryReader, var_int};
 
 /// Returns the number of bytes required to encode `value` using Neo variable-length encoding.

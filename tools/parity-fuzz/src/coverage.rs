@@ -43,9 +43,7 @@ impl CoverageBitmap {
     /// Returns `true` if this call illuminated a previously unseen `(edge, bucket)` pair.
     #[inline]
     pub(crate) fn record_edge(&self, prev: u64, curr: u64, local_hits: u32) -> bool {
-        let mixed = prev
-            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-            .rotate_left(17)
+        let mixed = prev.wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(17)
             ^ curr.wrapping_mul(0xBF58_476D_1CE4_E5B9);
         let idx = (mixed as usize) & (BITMAP_SIZE - 1);
         let bucket = hit_bucket(local_hits);

@@ -34,6 +34,12 @@ use std::time::Instant;
 use anyhow::{Context, Result, anyhow, bail};
 use futures::StreamExt;
 use futures::stream;
+#[cfg(any(feature = "full", feature = "mdbx"))]
+use neo_neofs::grpc::string_eq_filter;
+use neo_neofs::grpc::{
+    NeoFsClient, NeoFsObject, SearchResultItem, get_from_pool, number_ge_filter,
+};
+use neo_neofs::{ContainerId, NeoFsError, NeoFsSigner, ObjectAddress, Pool};
 #[cfg(any(test, feature = "full", feature = "mdbx"))]
 use neo_primitives::UInt256;
 use neo_primitives::codec::{MemoryReader, Serializable};
@@ -41,14 +47,6 @@ use neo_protocol::payloads::block::Block;
 #[cfg(any(feature = "full", feature = "mdbx"))]
 use neo_storage::persistence::Store;
 use neo_system::NeoSystem;
-#[cfg(any(feature = "full", feature = "mdbx"))]
-use neo_neofs::grpc::string_eq_filter;
-use neo_neofs::grpc::{
-    NeoFsClient, NeoFsObject, SearchResultItem, get_from_pool, number_ge_filter,
-};
-use neo_neofs::{
-    ContainerId, NeoFsError, NeoFsSigner, ObjectAddress, Pool,
-};
 #[cfg(any(test, feature = "full", feature = "mdbx"))]
 use neo_system::state_service::snapshot_manifest::StateSnapshotManifest;
 #[cfg(any(feature = "full", feature = "mdbx"))]
@@ -169,10 +167,8 @@ pub(crate) async fn run_neofs_block_sync(
             }
         })
         .await?;
-        let targets: Vec<(
-            u32,
-            neo_neofs::ObjectId,
-        )> = index_objects(page, start_height, settings.stop_at);
+        let targets: Vec<(u32, neo_neofs::ObjectId)> =
+            index_objects(page, start_height, settings.stop_at);
         if targets.is_empty() {
             // The archive has nothing above the local tip: bootstrap done.
             break;
@@ -237,14 +233,8 @@ fn index_objects(
     page: Vec<SearchResultItem>,
     start_height: u32,
     stop_at: u32,
-) -> Vec<(
-    u32,
-    neo_neofs::ObjectId,
-)> {
-    let mut targets: Vec<(
-        u32,
-        neo_neofs::ObjectId,
-    )> = page
+) -> Vec<(u32, neo_neofs::ObjectId)> {
+    let mut targets: Vec<(u32, neo_neofs::ObjectId)> = page
         .into_iter()
         .filter_map(|item| {
             let index: u32 = item.attributes.first()?.parse().ok()?;
@@ -391,12 +381,7 @@ pub(crate) fn decode_and_validate_manifest_object(
 pub(crate) fn index_snapshot_chunk_objects(
     page: Vec<SearchResultItem>,
     expected_chunk_count: usize,
-) -> Result<
-    Vec<(
-        u32,
-        neo_neofs::ObjectId,
-    )>,
-> {
+) -> Result<Vec<(u32, neo_neofs::ObjectId)>> {
     let mut by_index = std::collections::BTreeMap::new();
     for item in page {
         let Some(raw_idx) = item.attributes.first() else {

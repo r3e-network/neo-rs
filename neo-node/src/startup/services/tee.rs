@@ -67,7 +67,9 @@ pub(crate) fn maybe_enable_tee_runtime(
             .or_else(|| tee_section.and_then(|s| s.backend.clone())),
         allow_simulation: crate::env::flag(
             "NEO_TEE_ALLOW_SIMULATION",
-            tee_section.and_then(|s| s.allow_simulation).unwrap_or(false),
+            tee_section
+                .and_then(|s| s.allow_simulation)
+                .unwrap_or(false),
         ),
         expected_mrenclave: crate::env::value("NEO_TEE_SGX_EXPECTED_MRENCLAVE")
             .or_else(|| tee_section.and_then(|s| s.expected_mrenclave.clone())),

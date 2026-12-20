@@ -11,13 +11,13 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use neo_protocol::ProtocolSettings;
-use neo_storage::persistence::StoreProvider;
 use crate::state_service::{
     AsyncStateRootConfig, FlatHistoryStore, StateServiceSettings, StaticFileConfig,
     UnhandledExceptionPolicy,
 };
 use crate::{ExecutionMode, NeoSystem, NeoSystemBuilder};
+use neo_protocol::ProtocolSettings;
+use neo_storage::persistence::StoreProvider;
 
 /// Error returned by [`NeoNodeBuilder::build`].
 #[derive(Debug, thiserror::Error)]
@@ -222,7 +222,11 @@ impl NeoNodeBuilder {
                 storage_path_str,
                 Some(state_settings),
             )
-            .map_err(|e| NeoNodeBuilderError::msg(format!("failed to initialize NeoSystem with state service: {e}")))?;
+            .map_err(|e| {
+                NeoNodeBuilderError::msg(format!(
+                    "failed to initialize NeoSystem with state service: {e}"
+                ))
+            })?;
             sys.set_execution_mode(self.execution_mode);
             sys.set_block_stm_execution(self.block_stm);
             sys.set_execution_profiling(self.profiling);
@@ -250,8 +254,9 @@ impl NeoNodeBuilder {
                         ))
                     })?;
             }
-            sys.persist_genesis_if_absent()
-                .map_err(|e| NeoNodeBuilderError::msg(format!("failed to persist genesis block: {e}")))?;
+            sys.persist_genesis_if_absent().map_err(|e| {
+                NeoNodeBuilderError::msg(format!("failed to persist genesis block: {e}"))
+            })?;
             sys
         } else {
             let mut builder = NeoSystemBuilder::new()

@@ -8,17 +8,17 @@
 #[cfg(test)]
 mod response_tx_tests;
 
-pub(super) use crate::OracleServiceSettings;
 use super::host_adapters::{
     CoreOracleSigner, CoreOracleWallet, CoreResponseTxBuilder, CoreSignatureVerifier, CoreSnapshot,
     CoreSnapshotFactory, CoreTxRelay,
 };
-use neo_system::NeoSystem;
-pub use crate::OracleServiceError;
 use crate::OracleEngine as EngineService;
+pub use crate::OracleServiceError;
+pub(super) use crate::OracleServiceSettings;
 use neo_cryptography::ECPoint;
-use neo_wallets::Wallet;
 use neo_keystore::signing::TrustedSignerClient;
+use neo_system::NeoSystem;
+use neo_wallets::Wallet;
 #[cfg(test)]
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -170,14 +170,14 @@ impl neo_system::events::handlers::WalletChangedHandler for OracleService {
 mod task34_signing_tests {
     use super::{OracleService, OracleServiceError, OracleServiceSettings};
     use async_trait::async_trait;
-    use neo_protocol::protocol_settings::ProtocolSettings;
-    use neo_wallets::KeyPair;
     use neo_keystore::signing::{
         AuthenticatedContext, FrozenSignIntent, IdempotencyInfo, KeyRef, ProtocolContext,
         SIGNING_SCHEMA_VERSION, SignError, SignErrorCode, SignPayload, SignPurpose, SignRequest,
         SignResponse, SignResult, SignerService, SigningKeyBinding, SigningKeyResolver,
         TrustedSignerClient,
     };
+    use neo_protocol::protocol_settings::ProtocolSettings;
+    use neo_wallets::KeyPair;
     use std::collections::{BTreeMap, BTreeSet};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
@@ -483,15 +483,9 @@ mod task34_signing_tests {
     async fn oracle_service_stop_transitions_to_stopped() {
         let registered = KeyRef::new("oracle-hsm-34", "oracle-key-34-v7", 1);
         let harness = signing_harness(registered.clone(), registered, 0x54);
-        assert_eq!(
-            harness.service.status(),
-            crate::OracleStatus::Unstarted
-        );
+        assert_eq!(harness.service.status(), crate::OracleStatus::Unstarted);
         harness.service.on_wallet_changed(None);
         harness.service.stop();
-        assert_eq!(
-            harness.service.status(),
-            crate::OracleStatus::Stopped
-        );
+        assert_eq!(harness.service.status(), crate::OracleStatus::Stopped);
     }
 }

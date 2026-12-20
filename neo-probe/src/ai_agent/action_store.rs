@@ -1,9 +1,7 @@
 //! Durable append-only state for bounded diagnostic actions.
 
 use crate::ai_agent::chain_journal::ChainJournal;
-use crate::ai_agent::store_files::{
-    StoreFileError, hash_json_value, unix_time_ms, valid_hash,
-};
+use crate::ai_agent::store_files::{StoreFileError, hash_json_value, unix_time_ms, valid_hash};
 use crate::ai_agent::{OperationId, OperationalAction};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};

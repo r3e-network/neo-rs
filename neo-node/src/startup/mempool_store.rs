@@ -8,11 +8,11 @@
 //! verification work only, which the pool's capacity bounds.
 
 use crate::config::NodeConfig;
-use neo_system::mempool::MemoryPool;
 use neo_cryptography::Hex;
 use neo_primitives::codec::{BinaryWriter, Serializable};
 use neo_protocol::payloads::transaction::Transaction;
 use neo_system::NeoSystem;
+use neo_system::mempool::MemoryPool;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

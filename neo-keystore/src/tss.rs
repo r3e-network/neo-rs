@@ -321,7 +321,8 @@ mod tests {
         assert_eq!(dkg.neo3_address.len(), 34);
 
         // Verify DKLs23 Neo3Address matches neo-wallets canonical Helper derivation.
-        let verify_script = neo_wallets::helper::Helper::signature_redeem_script(&dkg.compressed_pubkey);
+        let verify_script =
+            neo_wallets::helper::Helper::signature_redeem_script(&dkg.compressed_pubkey);
         let script_hash = neo_primitives::UInt160::from(Crypto::hash160(&verify_script));
         let expected_addr = neo_wallets::helper::Helper::to_address(&script_hash, 0x35);
         assert_eq!(dkg.neo3_address, expected_addr);

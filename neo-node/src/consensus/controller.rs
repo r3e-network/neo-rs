@@ -2,12 +2,12 @@ use super::*;
 
 use neo_consensus::{ConsensusMessageType, ConsensusSigner};
 use neo_cryptography::Crypto;
+use neo_keystore::signing::{DoubleSignGuard, WatermarkSlot};
 use neo_p2p::p2p::{
     MessageCommand, MessageHandlerSubscription,
     events::{MessageReceivedHandler, NetworkMessageRef},
 };
 use neo_primitives::UInt160;
-use neo_keystore::signing::{DoubleSignGuard, WatermarkSlot};
 use parking_lot::Mutex;
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
@@ -83,7 +83,8 @@ impl DbftConsensusController {
             return false;
         }
 
-        let actor = ConsensusActor::new_with_source(self.system.clone(), self.settings.clone(), source);
+        let actor =
+            ConsensusActor::new_with_source(self.system.clone(), self.settings.clone(), source);
         let cancel = CancellationToken::new();
         let manual_start = !self.settings.auto_start;
         let task = tokio::spawn(actor.run(cancel.child_token(), manual_start));
@@ -108,7 +109,10 @@ impl DbftConsensusController {
             return false;
         };
         running.cancel.cancel();
-        if tokio::time::timeout(timeout, &mut running.task).await.is_err() {
+        if tokio::time::timeout(timeout, &mut running.task)
+            .await
+            .is_err()
+        {
             warn!(target: "neo", "dBFT consensus loop did not exit within grace window; aborting");
             running.task.abort();
         }

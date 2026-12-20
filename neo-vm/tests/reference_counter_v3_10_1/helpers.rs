@@ -412,9 +412,10 @@ pub(super) fn engine_trace(program: &[Instr], with_stacks: bool) -> (Trace, Exec
             }
             Ok(()) => {
                 if with_stacks {
-                    let stack: Vec<StackItem> = engine
-                        .current_context()
-                        .map_or_default(|context| context.evaluation_stack().iter().cloned().collect());
+                    let stack: Vec<StackItem> =
+                        engine.current_context().map_or_default(|context| {
+                            context.evaluation_stack().iter().cloned().collect()
+                        });
                     trace.stacks.push(engine_fingerprint(&stack));
                 }
             }

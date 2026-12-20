@@ -229,11 +229,9 @@ impl ConsensusActor {
             }
         };
         let signer: Arc<dyn neo_consensus::ConsensusSigner> = match &self.signer_source {
-            ConsensusSignerSource::Wallet(wallet) => Arc::new(WalletConsensusSigner::with_watermark(
-                wallet.clone(),
-                network,
-                guard,
-            )),
+            ConsensusSignerSource::Wallet(wallet) => Arc::new(
+                WalletConsensusSigner::with_watermark(wallet.clone(), network, guard),
+            ),
             ConsensusSignerSource::Unified(unified) => {
                 Arc::clone(unified) as Arc<dyn neo_consensus::ConsensusSigner>
             }
@@ -379,15 +377,15 @@ impl ConsensusActor {
     fn on_persist_completed(&mut self, block: Block) {
         let next_index = block.index().saturating_add(1);
         let hash = block.hash();
-        let _ = self
-            .flight_recorder
-            .record(crate::ops::flight_recorder::FlightEvent::BlockPersist {
-                timestamp_ms: Self::current_time_ms(),
-                height: block.index(),
-                tx_count: block.transactions.len(),
-                duration_us: 0,
-                conflicts: 0,
-            });
+        let _ =
+            self.flight_recorder
+                .record(crate::ops::flight_recorder::FlightEvent::BlockPersist {
+                    timestamp_ms: Self::current_time_ms(),
+                    height: block.index(),
+                    tx_count: block.transactions.len(),
+                    duration_us: 0,
+                    conflicts: 0,
+                });
         debug!(
             target: "neo::consensus",
             block_index = block.index(),

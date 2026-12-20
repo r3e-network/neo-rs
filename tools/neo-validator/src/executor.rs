@@ -2,10 +2,10 @@
 
 use crate::upstream::ExecutionReceipt;
 use anyhow::{Context, Result, bail};
+use neo_execution::ledger::ApplicationExecuted;
 use neo_execution::ledger_contract::{HashOrIndex, LedgerContract};
 use neo_primitives::{TriggerType, UInt256};
 use neo_protocol::ProtocolSettings;
-use neo_execution::ledger::ApplicationExecuted;
 use neo_protocol::payloads::Block;
 use neo_storage::persistence::store_provider::StoreProvider;
 use neo_system::state_service::{
@@ -348,10 +348,7 @@ impl NeoExecutor {
     pub fn native_contract_storage(&self) -> Vec<(i32, Vec<u8>, Vec<u8>)> {
         self.system
             .store_cache()
-            .find(
-                None,
-                neo_storage::types::SeekDirection::Forward,
-            )
+            .find(None, neo_storage::types::SeekDirection::Forward)
             .filter(|(key, _)| (-100..0).contains(&key.id) && key.id != -4)
             .map(|(key, item)| (key.id, key.key().to_vec(), item.value_bytes().into_owned()))
             .collect()

@@ -357,8 +357,8 @@ mod tests {
 
     #[test]
     fn verify_proof_rejects_deep_hash_chain_and_inline_nested_wire_nodes_without_stack_overflow() {
-        use neo_cryptography::Crypto;
         use crate::node::BRANCH_VALUE_INDEX;
+        use neo_cryptography::Crypto;
         use neo_primitives::codec::{MemoryReader, Serializable};
 
         // 1. Direct HashNode->HashNode indirection must return Err cleanly.

@@ -12,11 +12,11 @@ use crate::rpc_server::{RpcHandler, RpcServer};
 use neo_cryptography::Base64;
 use neo_cryptography::Hex;
 use neo_execution::contract_state::{ContractState, NefFile};
-use neo_primitives::CallFlags;
 use neo_execution::native::{
     contract_management::ContractManagement,
     ledger_contract::{HashOrIndex, LedgerContract},
 };
+use neo_primitives::CallFlags;
 use neo_primitives::codec::Serializable;
 use neo_primitives::{UInt160, UInt256};
 use neo_protocol::payloads::{block::Block, header::Header};
@@ -959,11 +959,13 @@ fn contract_state_to_json(contract: &ContractState) -> Value {
         Ok(value) => value,
         Err(err) => return json!({ "error": err.to_string() }),
     };
-    let manifest_jtoken =
-        match neo_primitives::codec::json::parse_strict_str(&manifest_json_value.to_string(), 128) {
-            Ok(token) => token,
-            Err(err) => return json!({ "error": err.to_string() }),
-        };
+    let manifest_jtoken = match neo_primitives::codec::json::parse_strict_str(
+        &manifest_json_value.to_string(),
+        128,
+    ) {
+        Ok(token) => token,
+        Err(err) => return json!({ "error": err.to_string() }),
+    };
     let tokens = Value::Array(
         contract
             .nef

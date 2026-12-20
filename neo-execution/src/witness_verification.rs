@@ -20,14 +20,15 @@ pub fn verify_witness_signature(
     hash_data: &[u8],
     account: &UInt160,
 ) -> CoreResult<bool> {
-    neo_protocol::contract_scripts::verify_witness_signature(witness, hash_data, account)
-        .map_err(|msg| {
+    neo_protocol::contract_scripts::verify_witness_signature(witness, hash_data, account).map_err(
+        |msg| {
             if msg.starts_with("ECDSA") {
                 CoreError::Cryptographic { message: msg }
             } else {
                 CoreError::Invalid { message: msg }
             }
-        })
+        },
+    )
 }
 
 /// Verifies a multi-signature witness against the provided message.
@@ -194,7 +195,15 @@ mod tests {
             })
             .collect();
         // Cover stack fast path (n <= 21), heap path (n > 21), and PUSH16/PUSHINT8/PUSHINT16 boundaries.
-        for (m, n) in [(1, 1), (4, 7), (15, 21), (16, 21), (17, 25), (127, 130), (128, 130)] {
+        for (m, n) in [
+            (1, 1),
+            (4, 7),
+            (15, 21),
+            (16, 21),
+            (17, 25),
+            (127, 130),
+            (128, 130),
+        ] {
             let mut rev_subset = keys[..n].to_vec();
             rev_subset.reverse();
             let materialized = Helper::try_multi_sig_redeem_script(m, &rev_subset).unwrap();

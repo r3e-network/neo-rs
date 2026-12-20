@@ -2,12 +2,12 @@
 //!
 //! This module contains all config struct definitions used by the Neo N3 node.
 
+use neo_keystore::signing::SignerServiceSection;
+use neo_primitives::UnhandledExceptionPolicy;
 #[cfg(feature = "ai-diagnostics")]
 pub(crate) use neo_probe::ai_agent::DiagnosticsSection;
 #[cfg(all(test, feature = "ai-diagnostics"))]
 pub(crate) use neo_probe::ai_agent::ModelProviderSection;
-use neo_primitives::UnhandledExceptionPolicy;
-use neo_keystore::signing::SignerServiceSection;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use zeroize::Zeroizing;

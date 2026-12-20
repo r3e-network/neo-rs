@@ -407,7 +407,9 @@ impl NetworkMessage {
     /// when enabled via [`Self::with_shared_wire_cache`].
     pub fn to_wire_frame(&self, allow_compression: bool) -> P2PResult<EncodedWireFrame> {
         let Some(cache) = &self.encoded_cache else {
-            return self.to_bytes(allow_compression).map(EncodedWireFrame::Owned);
+            return self
+                .to_bytes(allow_compression)
+                .map(EncodedWireFrame::Owned);
         };
         let may_compress = allow_compression
             && self.payload.should_try_compress()

@@ -155,9 +155,10 @@ async fn main() -> Result<()> {
     }
 
     let tee_backend = match args.tee_backend.as_deref() {
-        Some(raw) => Some(raw.parse::<neo_keystore::tee::TeeBackend>().map_err(|msg| {
-            anyhow::anyhow!("invalid --tee-backend '{raw}': {msg}")
-        })?),
+        Some(raw) => Some(
+            raw.parse::<neo_keystore::tee::TeeBackend>()
+                .map_err(|msg| anyhow::anyhow!("invalid --tee-backend '{raw}': {msg}"))?,
+        ),
         None => None,
     };
 
@@ -236,18 +237,24 @@ async fn main() -> Result<()> {
         })?;
         let allow_consensus = cfg.is_purpose_authorized(&SignPurpose::Consensus);
         let allow_stateroot = cfg.is_purpose_authorized(&SignPurpose::StateRoot);
-        let backend = neo_keystore::signer_server::signclient_grpc::SealedKeySignClientBackend::new(
-            service_ref.sealed_key(),
-            network,
-        )
-        .with_block_guard(&cfg.sealed_data_dir)
-        .context("failed to initialize SignClient gRPC anti-double-sign journal")?
-        .with_split_purpose_flags(allow_consensus, allow_consensus, allow_stateroot);
-        let grpc_service = neo_keystore::signer_server::signclient_grpc::SignClientGrpcService::new(
-            std::sync::Arc::new(backend),
-        )
-        .with_extensible_guard(&cfg.sealed_data_dir)
-        .context("failed to initialize SignClient extensible anti-double-sign journal")?;
+        let backend =
+            neo_keystore::signer_server::signclient_grpc::SealedKeySignClientBackend::new(
+                service_ref.sealed_key(),
+                network,
+            )
+            .with_block_guard(&cfg.sealed_data_dir)
+            .context("failed to initialize SignClient gRPC anti-double-sign journal")?
+            .with_split_purpose_flags(
+                allow_consensus,
+                allow_consensus,
+                allow_stateroot,
+            );
+        let grpc_service =
+            neo_keystore::signer_server::signclient_grpc::SignClientGrpcService::new(
+                std::sync::Arc::new(backend),
+            )
+            .with_extensible_guard(&cfg.sealed_data_dir)
+            .context("failed to initialize SignClient extensible anti-double-sign journal")?;
         let scheme = if tls_config.is_some() {
             "https"
         } else {

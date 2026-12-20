@@ -104,7 +104,9 @@ impl NativeContract for OracleContract {
             }
             "getPrice" if args.is_empty() => {
                 let snapshot = engine.snapshot_cache();
-                Some(Ok(StackItem::from_int(self.get_price_value(snapshot.as_ref()))))
+                Some(Ok(StackItem::from_int(
+                    self.get_price_value(snapshot.as_ref()),
+                )))
             }
             "setPrice" if args.len() == 1 => {
                 let StackItem::Integer(price_int) = &args[0] else {

@@ -87,10 +87,7 @@ impl RpcServerApplicationLogs {
         })
     }
 
-    fn debug_trace_transaction(
-        server: &RpcServer,
-        params: &[Value],
-    ) -> Result<Value, RpcError> {
+    fn debug_trace_transaction(server: &RpcServer, params: &[Value]) -> Result<Value, RpcError> {
         let hash = expect_hex_hash_param(params, 0, "experimental_debugtracetransaction")?;
         let opts = Self::parse_trace_options(params)?;
         if opts.replay {
@@ -119,11 +116,12 @@ impl RpcServerApplicationLogs {
                     block
                 });
             let state_height_mismatch = current_index != block_index;
-            let replay = crate::smart_contract::invocation::trace_transaction_replay_with_diagnostic(
-                server,
-                tx,
-                persisting_block,
-            )?;
+            let replay =
+                crate::smart_contract::invocation::trace_transaction_replay_with_diagnostic(
+                    server,
+                    tx,
+                    persisting_block,
+                )?;
             let mut obj = json!({
                 "format": if opts.neodbg { "neodbg-trace-v1" } else { "neo-rs-trace-v1" },
                 "txHash": hash.to_string(),
@@ -142,9 +140,7 @@ impl RpcServerApplicationLogs {
                 "flamegraph": replay.get("flamegraph").cloned().unwrap_or(Value::Null),
                 "transfers": replay.get("transfers").cloned().unwrap_or_else(|| json!([])),
             });
-            if state_height_mismatch
-                && let Some(map) = obj.as_object_mut()
-            {
+            if state_height_mismatch && let Some(map) = obj.as_object_mut() {
                 map.insert(
                     "warning".to_string(),
                     Value::String(format!(

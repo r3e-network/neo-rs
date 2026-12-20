@@ -409,7 +409,11 @@ fn cvm_ephemeral_session_key_binds_to_verified_quote_and_fails_closed() {
         corrupt_report_data: false,
         tier: SecurityTier::HardwareConfidentialVm,
     });
-    assert!(TeeEnclave::new_with_provider(cfg(false), p_ok.clone()).initialize().is_err());
+    assert!(
+        TeeEnclave::new_with_provider(cfg(false), p_ok.clone())
+            .initialize()
+            .is_err()
+    );
 
     // 2. Opt-in happy path binds a CSPRNG key into verified quote report_data.
     let enclave = TeeEnclave::new_with_provider(cfg(true), p_ok);

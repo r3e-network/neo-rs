@@ -269,7 +269,13 @@ pub(crate) fn validate_node_config_with_wallet(
             .rpc
             .bind_address
             .as_deref()
-            .and_then(|s| s.trim().trim_start_matches('[').trim_end_matches(']').parse().ok())
+            .and_then(|s| {
+                s.trim()
+                    .trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .parse()
+                    .ok()
+            })
             .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
         listeners.push(("rpc.port", ip, port));
     }

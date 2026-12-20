@@ -429,8 +429,10 @@ fn extract_acc(zip_path: &Path, cache_dir: &Path) -> Result<PathBuf> {
         .find(|name| name.to_ascii_lowercase().ends_with(".acc"))
         .map(std::borrow::Cow::into_owned)
         .with_context(|| format!("no .acc entry in {}", zip_path.display()))?;
-    let file_name = Path::new(&entry_name)
-        .file_name().map_or_else(|| "package.acc".to_string(), |name| name.to_string_lossy().into_owned());
+    let file_name = Path::new(&entry_name).file_name().map_or_else(
+        || "package.acc".to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    );
     let out_path = cache_dir.join(file_name);
     let mut entry = archive.by_name(&entry_name)?;
     if entry.size() > MAX_ACC_EXTRACT_BYTES {

@@ -294,20 +294,14 @@ impl Ord for VmInteger {
                     Ordering::Greater
                 }
             }
-            (
-                VmIntegerRepr::Small(_) | VmIntegerRepr::Medium(_),
-                VmIntegerRepr::Large(b),
-            ) => {
+            (VmIntegerRepr::Small(_) | VmIntegerRepr::Medium(_), VmIntegerRepr::Large(b)) => {
                 if b.sign() == num_bigint::Sign::Minus {
                     Ordering::Greater
                 } else {
                     Ordering::Less
                 }
             }
-            (
-                VmIntegerRepr::Large(a),
-                VmIntegerRepr::Small(_) | VmIntegerRepr::Medium(_),
-            ) => {
+            (VmIntegerRepr::Large(a), VmIntegerRepr::Small(_) | VmIntegerRepr::Medium(_)) => {
                 if a.sign() == num_bigint::Sign::Minus {
                     Ordering::Less
                 } else {

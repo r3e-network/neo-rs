@@ -361,16 +361,13 @@ impl ConsensusActor {
             return;
         }
 
-        let rejected: HashSet<UInt256> = self
-            .service
-            .as_ref()
-            .map_or_default(|service| {
-                service
-                    .context()
-                    .rejected_hashes_above_f()
-                    .into_iter()
-                    .collect()
-            });
+        let rejected: HashSet<UInt256> = self.service.as_ref().map_or_default(|service| {
+            service
+                .context()
+                .rejected_hashes_above_f()
+                .into_iter()
+                .collect()
+        });
 
         let (hashes, transactions) = self.select_or_reuse_candidate_template(max_count, &rejected);
         self.proposal_transactions = transactions;

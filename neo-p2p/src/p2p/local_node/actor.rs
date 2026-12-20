@@ -356,8 +356,8 @@ impl LocalNodeActor {
                 local,
                 is_trusted,
             } => {
-                if let Err(error) = self
-                    .spawn_remote(self_handle, stream, endpoint, local, is_trusted, false)
+                if let Err(error) =
+                    self.spawn_remote(self_handle, stream, endpoint, local, is_trusted, false)
                 {
                     warn!(
                         target: "neo",
@@ -662,9 +662,9 @@ impl LocalNodeActor {
         let shared_direct_msg = if relay_target.is_none() {
             match inventory {
                 RelayInventory::Block(block) => Some(
-                    crate::p2p::messages::NetworkMessage::new(
-                        crate::p2p::ProtocolMessage::Block(block.clone()),
-                    )
+                    crate::p2p::messages::NetworkMessage::new(crate::p2p::ProtocolMessage::Block(
+                        block.clone(),
+                    ))
                     .with_shared_wire_cache(),
                 ),
                 RelayInventory::Extensible(payload) => Some(

@@ -219,7 +219,12 @@ impl ProbeController {
             Err(mpsc::error::TrySendError::Full(())) => return Err(ProbeSubmitError::Full),
             Err(mpsc::error::TrySendError::Closed(())) => return Err(ProbeSubmitError::Closed),
         };
-        match self.inner.admission.lock().admit(&request.job, unix_time_ms()) {
+        match self
+            .inner
+            .admission
+            .lock()
+            .admit(&request.job, unix_time_ms())
+        {
             Ok(()) => {}
             Err(ProbeAdmissionError::GlobalRateLimited) => {
                 return Err(ProbeSubmitError::GlobalRateLimited);

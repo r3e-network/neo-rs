@@ -13,8 +13,8 @@ use neo_rpc_server::{
     RpcServer, RpcServerBlockchain, RpcServerConfig, RpcServerNode, RpcServerSmartContract,
     RpcServerState, RpcServerUtilities, RpcServerWallet,
 };
-use neo_system::state_service::{StateServiceSettings, UnhandledExceptionPolicy};
 use neo_system::ExecutionMode;
+use neo_system::state_service::{StateServiceSettings, UnhandledExceptionPolicy};
 use neo_vm::OpCode;
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -160,7 +160,8 @@ pub(crate) fn handle_rpc_batch(req: &Value, rt: &Runtime) -> Value {
                     .get("result")
                     .and_then(|r| r.get("roothash"))
                     .and_then(Value::as_str)
-                    .and_then(|s| s.parse::<UInt256>().ok()).map_or_else(|| "00".repeat(32), |u| hex::encode(u.to_array()));
+                    .and_then(|s| s.parse::<UInt256>().ok())
+                    .map_or_else(|| "00".repeat(32), |u| hex::encode(u.to_array()));
                 entry["state_root"] = json!(root_le);
             }
             entry
@@ -171,17 +172,17 @@ pub(crate) fn handle_rpc_batch(req: &Value, rt: &Runtime) -> Value {
     if let Some(calls) = req.get("calls").and_then(Value::as_array) {
         for (idx, call) in calls.iter().enumerate() {
             let method = call.get("method").and_then(Value::as_str).unwrap_or("");
-            let params: Vec<Value> = call
-                .get("params")
-                .and_then(Value::as_array)
-                .map_or_default(|arr| {
-                    arr.iter()
-                        .map(|v| match v.as_str() {
-                            Some(s) => Value::String(resolve_placeholder(s, &responses)),
-                            None => v.clone(),
-                        })
-                        .collect()
-                });
+            let params: Vec<Value> =
+                call.get("params")
+                    .and_then(Value::as_array)
+                    .map_or_default(|arr| {
+                        arr.iter()
+                            .map(|v| match v.as_str() {
+                                Some(s) => Value::String(resolve_placeholder(s, &responses)),
+                                None => v.clone(),
+                            })
+                            .collect()
+                    });
             let id = json!(idx + 1);
             responses.push(server.dispatch_jsonrpc_call(Some(id), method, &params));
         }

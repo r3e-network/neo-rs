@@ -2,7 +2,9 @@
 
 use super::{
     commit_profile::{StoreCommitProfiler, StoreCommitStage, StoreCommitTimer},
-    data_cache::{DataCacheConfig, DataCacheError, DataCacheResult, PersistenceDataCache, cache::StoreBacking},
+    data_cache::{
+        DataCacheConfig, DataCacheError, DataCacheResult, PersistenceDataCache, cache::StoreBacking,
+    },
     read_only_store::{ReadOnlyStore, ReadOnlyStoreGeneric},
     store::Store,
     store_snapshot::StoreSnapshot,

@@ -25,6 +25,8 @@ pub mod transaction;
 /// Write-only storage trait.
 pub mod write_store;
 
+pub use crate::types::SeekDirection;
+pub use crate::types::TrackState;
 pub use commit_profile::{StoreCommitProfiler, StoreCommitStage};
 pub use data_cache::{
     LiveStorageItem, PersistenceDataCache, StorageAccessObserver, Trackable, live_storage_item,
@@ -38,7 +40,6 @@ pub use hot_key_cache::{
     HotKeyCacheStatsSnapshot,
 };
 pub use read_only_store::{ReadOnlyStore, ReadOnlyStoreGeneric};
-pub use crate::types::SeekDirection;
 pub use store::{
     CacheUsageStats, MdbxEnvStats, Store, StoreAccelerationStats, StoreCacheStats, StoreKeySpace,
     StoreKeySpaceReport, WriteBatchStatsSnapshot,
@@ -47,6 +48,5 @@ pub use store_cache::StoreCache;
 pub use store_factory::StoreFactory;
 pub use store_provider::{StoreCheckpoint, StoreProvider, StoreSizes};
 pub use store_snapshot::{StoreSnapshot, commit_snapshot, with_exclusive_snapshot};
-pub use crate::types::TrackState;
 pub use transaction::StoreTransaction;
 pub use write_store::WriteStore;

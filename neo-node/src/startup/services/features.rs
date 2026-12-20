@@ -9,16 +9,16 @@ use crate::consensus::{
 use crate::keystore::wallet_provider::NodeWalletProvider;
 use anyhow::{Context, Result, bail};
 use neo_execution::native::ContractManagement;
+use neo_keystore::signing::TrustedSignerClient;
+use neo_oracle::OracleService;
 use neo_protocol::ProtocolSettings;
 use neo_rpc_server::application_logs::ApplicationLogsService;
 use neo_rpc_server::tokens_tracker::{TokensTracker, TokensTrackerService};
 use neo_storage::persistence::Store;
 use neo_system::events::handlers::{CommittedHandler, CommittingHandler, WalletChangedHandler};
-use neo_oracle::OracleService;
 use neo_system::state_service::StateServiceSettings;
 use neo_system::{NeoSystem, StateServiceVerification};
 use neo_wallets::WalletProvider;
-use neo_keystore::signing::TrustedSignerClient;
 use std::{any::Any, fs, path::Path, sync::Arc};
 use tracing::{info, warn};
 
@@ -104,8 +104,8 @@ pub(crate) fn maybe_enable_dbft_consensus(
         );
     }
 
-    let consensus_runtime = signer_runtime
-        .filter(|rt| rt.has_purpose(&neo_keystore::signing::SignPurpose::Consensus));
+    let consensus_runtime =
+        signer_runtime.filter(|rt| rt.has_purpose(&neo_keystore::signing::SignPurpose::Consensus));
     let controller = if let Some(runtime) = consensus_runtime {
         let unified = Arc::new(
             UnifiedConsensusSigner::new(protocol_settings.network, runtime)

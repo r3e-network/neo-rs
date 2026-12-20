@@ -201,7 +201,10 @@ fn test_strict_l0_l1_l3_production_invariants() {
         "neo-consensus production deps must not pull in neo-vm/neo-wallets/neo-execution/neo-storage"
     );
     assert_eq!(
-        graph.dependencies("neo-wallets").into_iter().collect::<BTreeSet<_>>(),
+        graph
+            .dependencies("neo-wallets")
+            .into_iter()
+            .collect::<BTreeSet<_>>(),
         BTreeSet::from(["neo-primitives", "neo-cryptography", "neo-protocol"]),
         "neo-wallets must stay completely free of neo-execution/neo-storage/neo-vm (even dev/optional)"
     );

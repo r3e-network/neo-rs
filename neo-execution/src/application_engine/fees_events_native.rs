@@ -529,8 +529,7 @@ impl ApplicationEngine {
         method: &str,
         args: &[Vec<u8>],
     ) -> Result<Vec<u8>> {
-        let prepared =
-            self.prepare_native_contract_call(contract_hash, method, args.len())?;
+        let prepared = self.prepare_native_contract_call(contract_hash, method, args.len())?;
         self.invoke_prepared_native_contract(prepared, args)
     }
 

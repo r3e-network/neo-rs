@@ -19,14 +19,14 @@ use zeroize::Zeroizing;
 
 #[cfg(feature = "ai-diagnostics")]
 use crate::ai_agent::AiAgentRuntime;
-use crate::sync::backup::BackupController;
 use crate::cli::NodeCli;
 use crate::config::NodeConfig;
 use crate::keystore::signing_provider::NodeSignerRuntime;
+use crate::keystore::wallet_provider::NodeWalletProvider;
+use crate::ops::store_stat::StoreStatController;
 use crate::startup::BackgroundTasks;
 use crate::startup::ban_list_store::configured_path;
-use crate::ops::store_stat::StoreStatController;
-use crate::keystore::wallet_provider::NodeWalletProvider;
+use crate::sync::backup::BackupController;
 
 mod actions;
 mod profile;
@@ -151,8 +151,7 @@ pub(crate) fn start_admin_console_if_enabled(
     backend_name: Option<String>,
     wallet_provider: Option<Arc<NodeWalletProvider>>,
     signer_runtime: Option<Arc<NodeSignerRuntime>>,
-    #[cfg(feature = "ai-diagnostics")]
-    ai_agent_runtime: Arc<AiAgentRuntime>,
+    #[cfg(feature = "ai-diagnostics")] ai_agent_runtime: Arc<AiAgentRuntime>,
     facts: AdminNodeFacts,
 ) {
     let Some(port) = cli.admin_port else {

@@ -622,7 +622,10 @@ fn binary_persisted_state_roundtrips_and_rejects_bad_magic_or_trailing_bytes() {
     assert_eq!(restored.proposed_block_hash, Some(message_hash(7)));
     assert_eq!(restored.proposed_tx_hashes.len(), 2);
     assert_eq!(restored.nonce, 0xDEAD_BEEF);
-    assert_eq!(restored.commits.get(&1).map(Vec::as_slice), Some(&[0xBB; 64][..]));
+    assert_eq!(
+        restored.commits.get(&1).map(Vec::as_slice),
+        Some(&[0xBB; 64][..])
+    );
     assert!(restored.local_commit_persistence.is_some());
 
     // Deterministic re-encode.

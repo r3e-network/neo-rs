@@ -2,9 +2,7 @@ use crate::ai_agent::chain_journal::{
     ChainJournal, ChainedRecord, DEFAULT_ROTATE_GENERATIONS, DEFAULT_ROTATE_MAX_BYTES,
     DEFAULT_ROTATE_MAX_ENTRIES, GENESIS_HASH, RotationPolicy,
 };
-use crate::ai_agent::store_files::{
-    StoreFileError, hash_json_value, unix_time_ms, valid_hash,
-};
+use crate::ai_agent::store_files::{StoreFileError, hash_json_value, unix_time_ms, valid_hash};
 use parking_lot::Mutex;
 use std::collections::VecDeque;
 use std::path::Path;

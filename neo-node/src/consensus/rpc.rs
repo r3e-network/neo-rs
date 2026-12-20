@@ -21,18 +21,16 @@ impl RpcServerConsensus {
 
     fn start_consensus(server: &RpcServer, params: &[Value]) -> Result<Value, ServerRpcError> {
         if !params.is_empty() {
-            return Err(ServerRpcError::invalid_params().with_data("startconsensus expects no parameters"));
+            return Err(
+                ServerRpcError::invalid_params().with_data("startconsensus expects no parameters")
+            );
         }
 
         let controller = server
             .system()
             .get_service::<DbftConsensusController>()
-            .map_err(|error| {
-                ServerRpcError::internal_server_error().with_data(error.to_string())
-            })?
-            .ok_or_else(|| {
-                ServerRpcError::invalid_params().with_data("Consensus not enabled")
-            })?;
+            .map_err(|error| ServerRpcError::internal_server_error().with_data(error.to_string()))?
+            .ok_or_else(|| ServerRpcError::invalid_params().with_data("Consensus not enabled"))?;
 
         let wallet = server
             .wallet()

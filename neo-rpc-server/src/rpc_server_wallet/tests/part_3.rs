@@ -12,6 +12,9 @@ use crate::test_support::{
 use neo_cryptography::{Base64, ECPoint, Secp256r1Crypto};
 use neo_execution::helper::Helper as ContractHelper;
 use neo_execution::native::LedgerContract;
+use neo_keystore::signing::{
+    AuthenticatedContext, KeyRef, SignRequest, SignerService, SigningKeyBinding, SigningKeyResolver,
+};
 use neo_primitives::UInt256;
 use neo_primitives::VerifyResult;
 use neo_protocol::ProtocolSettings;
@@ -22,9 +25,6 @@ use neo_protocol::payloads::transaction_attribute::TransactionAttribute;
 use neo_protocol::witness::Witness;
 use neo_storage::{StorageItem, StorageKey};
 use neo_wallets::SignatureAddOutcome;
-use neo_keystore::signing::{
-    AuthenticatedContext, KeyRef, SignRequest, SignerService, SigningKeyBinding, SigningKeyResolver,
-};
 use num_bigint::BigInt;
 use std::fs;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -698,10 +698,7 @@ async fn wallet_transfers_reject_fractional_decimal_amounts() {
         ],
     )
     .expect_err("sendfrom fractional amount");
-    assert_eq!(
-        err.code(),
-        RpcError::invalid_params().code()
-    );
+    assert_eq!(err.code(), RpcError::invalid_params().code());
 
     let err = (sendtoaddress_handler.callback())(
         &server,
@@ -712,10 +709,7 @@ async fn wallet_transfers_reject_fractional_decimal_amounts() {
         ],
     )
     .expect_err("sendtoaddress fractional amount");
-    assert_eq!(
-        err.code(),
-        RpcError::invalid_params().code()
-    );
+    assert_eq!(err.code(), RpcError::invalid_params().code());
 
     let err = (sendmany_handler.callback())(
         &server,
@@ -725,10 +719,7 @@ async fn wallet_transfers_reject_fractional_decimal_amounts() {
         ],
     )
     .expect_err("sendmany fractional amount");
-    assert_eq!(
-        err.code(),
-        RpcError::invalid_params().code()
-    );
+    assert_eq!(err.code(), RpcError::invalid_params().code());
 
     let result = (close_handler.callback())(&server, &[]).expect("close wallet");
     assert_eq!(result.as_bool(), Some(true));

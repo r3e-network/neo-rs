@@ -438,10 +438,7 @@ impl PolicyContract {
         let entries: Vec<(StorageKey, Vec<u8>)> = {
             let snapshot = engine.snapshot_cache();
             snapshot
-                .find(
-                    Some(&prefix),
-                    neo_storage::types::SeekDirection::Forward,
-                )
+                .find(Some(&prefix), neo_storage::types::SeekDirection::Forward)
                 .map(|(key, item)| (key, item.value_bytes().to_vec()))
                 .collect()
         };

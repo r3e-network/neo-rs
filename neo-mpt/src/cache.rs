@@ -86,8 +86,7 @@ impl MptTrackable {
 pub struct MptScratch {
     pub(in crate::cache) entries: HashMap<UInt256, MptTrackable, UInt256HashBuilder>,
     pub(in crate::cache) fast_commit_nodes: HashMap<UInt256, Vec<u8>, UInt256HashBuilder>,
-    pub(in crate::cache) prefetch_seen:
-        std::collections::HashSet<UInt256, UInt256HashBuilder>,
+    pub(in crate::cache) prefetch_seen: std::collections::HashSet<UInt256, UInt256HashBuilder>,
     pub(in crate::cache) prefetch_candidates: Vec<UInt256>,
     pub(in crate::cache) prefetch_cold: Vec<UInt256>,
     pub(crate) nibble_arena: Vec<u8>,
@@ -465,7 +464,8 @@ where
                         .map(|(hash, bytes_opt)| match bytes_opt {
                             Some(bytes) => {
                                 let mut reader = MemoryReader::new(&bytes);
-                                let node = Node::deserialize(&mut reader).map_err(MptError::from)?;
+                                let node =
+                                    Node::deserialize(&mut reader).map_err(MptError::from)?;
                                 if node.node_type == NodeType::HashNode {
                                     return Err(MptError::invalid(
                                         "stored MPT node cannot be a hash node",

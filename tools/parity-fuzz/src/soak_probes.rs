@@ -9,8 +9,8 @@
 
 use crate::coverage::CoverageBitmap;
 use crate::targets::{
-    FuzzExecOutcome, build_pusht_tx, build_transfer_script, oracle_bft_account,
-    DEFAULT_TIMESTAMP_MS,
+    DEFAULT_TIMESTAMP_MS, FuzzExecOutcome, build_pusht_tx, build_transfer_script,
+    oracle_bft_account,
 };
 use arbitrary::Unstructured;
 use neo_cryptography::MerkleTree;
@@ -410,7 +410,9 @@ pub(crate) fn target_internal_4way_self_diff(
     bitmap: &CoverageBitmap,
 ) -> FuzzExecOutcome {
     let raw_blocks = build_lifecycle_tx_matrix(u);
-    let defer_until = u.int_in_range(0usize..=(raw_blocks.len().saturating_sub(2))).unwrap_or(0);
+    let defer_until = u
+        .int_in_range(0usize..=(raw_blocks.len().saturating_sub(2)))
+        .unwrap_or(0);
     let settings = build_settings_dynamic_hardforks();
     let mut new_cov = bitmap.record_edge(0x900, raw_blocks.len() as u64, 1);
     new_cov |= bitmap.record_edge(0x901, defer_until as u64, 1);
@@ -438,7 +440,8 @@ pub(crate) fn target_internal_4way_self_diff(
         max_find_result_items: 100,
         exception_policy: UnhandledExceptionPolicy::StopPlugin,
     };
-    let sys_a = match NeoSystem::new_with_state_service(settings.clone(), None, None, Some(state_a)) {
+    let sys_a = match NeoSystem::new_with_state_service(settings.clone(), None, None, Some(state_a))
+    {
         Ok(s) => s,
         Err(e) => {
             return FuzzExecOutcome {
@@ -510,21 +513,25 @@ pub(crate) fn target_internal_4way_self_diff(
     let tip = blocks.len() as u32;
     for (idx, block) in blocks.iter().enumerate() {
         let h = block.index();
-        if let Err(e) = sys_a.persist_block_with_execution_mode(block.clone(), ExecutionMode::Canonical)
+        if let Err(e) =
+            sys_a.persist_block_with_execution_mode(block.clone(), ExecutionMode::Canonical)
         {
             internal_bug = Some(format!("sys_a persist block {h}: {e}"));
             break;
         }
-        if defer_until > 0 && idx == 0
+        if defer_until > 0
+            && idx == 0
             && let Some(handlers) = sys_b.state_commit_handlers()
         {
             handlers.set_catchup_defer_mpt(true);
         }
-        if let Err(e) = sys_b.persist_block_with_execution_mode(block.clone(), ExecutionMode::Auto) {
+        if let Err(e) = sys_b.persist_block_with_execution_mode(block.clone(), ExecutionMode::Auto)
+        {
             internal_bug = Some(format!("sys_b persist block {h}: {e}"));
             break;
         }
-        if defer_until > 0 && idx + 1 == defer_until
+        if defer_until > 0
+            && idx + 1 == defer_until
             && let Some(handlers) = sys_b.state_commit_handlers()
         {
             let _ = handlers.rebuild_deferred_mpt_at_tip(&sys_b.store(), None, h);

@@ -285,36 +285,39 @@ where
                         (split_budget / dirty_count).max(1)
                     };
                     #[cfg(feature = "parallel")]
-                    let worker_results: Vec<MptResult<(Option<UInt256>, MptEncodedNodes)>> =
-                        children
-                            .par_iter_mut()
-                            .map(|slot| {
-                                let Some(child_arc) = slot.as_mut() else {
-                                    return Ok((None, MptEncodedNodes::new()));
+                    let worker_results: Vec<
+                        MptResult<(Option<UInt256>, MptEncodedNodes)>,
+                    > = children
+                        .par_iter_mut()
+                        .map(|slot| {
+                            let Some(child_arc) = slot.as_mut() else {
+                                return Ok((None, MptEncodedNodes::new()));
+                            };
+                            if child_arc.is_dirty() {
+                                let child = Arc::make_mut(child_arc);
+                                let mut local_out = MptEncodedNodes::with_capacity(64);
+                                let h = Self::flush_fast_node(
+                                    child,
+                                    child_budget,
+                                    profile,
+                                    &mut local_out,
+                                )?;
+                                Ok((Some(h), local_out))
+                            } else if child_arc.is_empty() {
+                                Ok((None, MptEncodedNodes::new()))
+                            } else {
+                                let h = match child_arc.node_type {
+                                    NodeType::HashNode => child_arc.hash(),
+                                    _ => child_arc.try_hash_profiled(profile)?,
                                 };
-                                if child_arc.is_dirty() {
-                                    let child = Arc::make_mut(child_arc);
-                                    let mut local_out = MptEncodedNodes::with_capacity(64);
-                                    let h = Self::flush_fast_node(
-                                        child,
-                                        child_budget,
-                                        profile,
-                                        &mut local_out,
-                                    )?;
-                                    Ok((Some(h), local_out))
-                                } else if child_arc.is_empty() {
-                                    Ok((None, MptEncodedNodes::new()))
-                                } else {
-                                    let h = match child_arc.node_type {
-                                        NodeType::HashNode => child_arc.hash(),
-                                        _ => child_arc.try_hash_profiled(profile)?,
-                                    };
-                                    Ok((Some(h), MptEncodedNodes::new()))
-                                }
-                            })
-                            .collect();
+                                Ok((Some(h), MptEncodedNodes::new()))
+                            }
+                        })
+                        .collect();
                     #[cfg(not(feature = "parallel"))]
-                    let worker_results: Vec<MptResult<(Option<UInt256>, MptEncodedNodes)>> = {
+                    let worker_results: Vec<
+                        MptResult<(Option<UInt256>, MptEncodedNodes)>,
+                    > = {
                         let _ = child_budget;
                         Vec::new()
                     };

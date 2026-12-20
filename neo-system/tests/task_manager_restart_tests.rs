@@ -1,12 +1,10 @@
 //! Integration tests for [`TaskManager`](neo_p2p::p2p::TaskManager) restart behavior.
 
-use neo_primitives::UInt256;
-use neo_system::neo_system::NeoSystem;
 use neo_p2p::p2p::messages::ProtocolMessage;
 use neo_p2p::p2p::payloads::{InvPayload, InventoryType, VersionPayload};
-use neo_p2p::p2p::{
-    MessageCommand, PeerRef, RemoteNodeCommand, TaskManager, allocate_peer_id,
-};
+use neo_p2p::p2p::{MessageCommand, PeerRef, RemoteNodeCommand, TaskManager, allocate_peer_id};
+use neo_primitives::UInt256;
+use neo_system::neo_system::NeoSystem;
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},

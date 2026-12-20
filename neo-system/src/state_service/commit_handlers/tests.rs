@@ -2,8 +2,8 @@
 use super::trie_stores::{BlockTrieNodeStore, STATE_ROOT_NODE_CACHE_CAPACITY};
 use super::*;
 use crate::state_service::services::StateStoreService;
-use neo_mpt::{ProofCache, ProofCacheNamespace};
 use neo_execution::ledger::ApplicationExecuted;
+use neo_mpt::{ProofCache, ProofCacheNamespace};
 use neo_protocol::payloads::{Block, Header};
 use neo_storage::persistence::providers::memory_store::MemoryStore;
 use neo_storage::persistence::store::Store;

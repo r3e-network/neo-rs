@@ -4,7 +4,6 @@ mod common;
 
 use common::{bench_chain_state, bench_runtime, empty_block};
 use criterion::{BatchSize, Criterion, black_box};
-use neo_system::mempool::{MemoryPool, TransactionRouter};
 use neo_execution::native::NativeHelpers;
 use neo_execution::{GasToken, NativeContract};
 use neo_primitives::{CallFlags, VerifyResult, WitnessScope};
@@ -13,6 +12,7 @@ use neo_protocol::payloads::{Signer, Transaction};
 use neo_protocol::protocol_settings::ProtocolSettings;
 use neo_protocol::witness::Witness;
 use neo_system::NeoSystem;
+use neo_system::mempool::{MemoryPool, TransactionRouter};
 use neo_vm::{OpCode, ScriptBuilder};
 use neo_wallets::KeyPair;
 

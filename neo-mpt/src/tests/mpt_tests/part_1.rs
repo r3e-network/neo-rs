@@ -567,11 +567,8 @@ fn test_max_value_length() {
 
     assert!(trie.put(b"key70k", &vec![0u8; 70_000]).is_ok());
     assert!(
-        trie.put(
-            b"keymax",
-            &vec![0u8; crate::node::MAX_VALUE_LENGTH]
-        )
-        .is_ok()
+        trie.put(b"keymax", &vec![0u8; crate::node::MAX_VALUE_LENGTH])
+            .is_ok()
     );
 
     let large_value = vec![0u8; crate::node::MAX_VALUE_LENGTH + 1];

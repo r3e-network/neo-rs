@@ -17,8 +17,6 @@ pub mod hardware_key;
 /// Native Windows CNG TPM 2.0 / Microsoft Pluton P-256 hardware key provider.
 #[cfg(all(windows, feature = "windows-tpm"))]
 pub mod hardware_key_windows;
-/// Unified external signer client, policy, double-sign watermark, and routing services.
-pub mod signing;
 /// Hardware Security Module signing (Ledger / PKCS#11) (feature `hsm`).
 #[cfg(feature = "hsm")]
 pub mod hsm;
@@ -26,6 +24,8 @@ pub mod hsm;
 #[cfg(feature = "signer-server")]
 #[forbid(unsafe_code)]
 pub mod signer_server;
+/// Unified external signer client, policy, double-sign watermark, and routing services.
+pub mod signing;
 /// TEE sealing, attestation, wallet and fair-ordering support (feature `tee`).
 #[cfg(feature = "tee")]
 pub mod tee;

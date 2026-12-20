@@ -240,9 +240,9 @@ impl LedgerTransactionStates {
                     pos
                 } else {
                     let mut built = rustc_hash::FxHashMap::with_capacity_and_hasher(
-                    entries.len(),
-                    Default::default(),
-                );
+                        entries.len(),
+                        Default::default(),
+                    );
                     for (pos, &(entry_hash, _, _)) in entries.iter().enumerate() {
                         built.entry(entry_hash).or_insert(pos);
                     }

@@ -5,14 +5,14 @@
 //! rpc-free. Gated behind the `integration` feature (default on since Phase 9,
 //! F14), which also activates the wallet/protocol/contract edges it needs.
 
-use crate::tee_mempool::{
-    CommitteeEpochKey, ContentEncryptionConfig, EncryptionMode, FairOrderingPolicy,
-    KeyEncapsulation, TeeMempool, TeeMempoolConfig,
-};
 use crate::tee::{
     attestation::AttestationService,
     enclave::{EnclaveConfig, TeeEnclave},
     wallet::TeeWalletProvider,
+};
+use crate::tee_mempool::{
+    CommitteeEpochKey, ContentEncryptionConfig, EncryptionMode, FairOrderingPolicy,
+    KeyEncapsulation, TeeMempool, TeeMempoolConfig,
 };
 use neo_cryptography::Hex;
 use parking_lot::RwLock;
@@ -187,13 +187,11 @@ impl PrivacyEncryption {
                         "using plaintext committee_epoch_key_hex from config (prefer EpochKeyGrant for production TEEs)"
                     );
                 }
-                let hex_text = committee_epoch_key_hex
-                    .map(str::trim)
-                    .ok_or_else(|| {
-                        "privacy: encryption_mode = \"committee_key\" requires \
+                let hex_text = committee_epoch_key_hex.map(str::trim).ok_or_else(|| {
+                    "privacy: encryption_mode = \"committee_key\" requires \
                          committee_epoch_key_hex (64 hex chars)"
-                            .to_string()
-                    })?;
+                        .to_string()
+                })?;
                 let bytes = Hex::try_decode(hex_text).map_err(|err| {
                     format!("privacy: committee_epoch_key_hex is not valid hex: {err}")
                 })?;
@@ -677,13 +675,16 @@ fn build_verified_tee_provider(
 
     match backend {
         TeeBackend::IntelSgx => Ok(Some(Arc::new(
-            IntelSgxProvider::new().with_chain_verifier(Arc::new(IntelSgxDcapVerifier::new(root_der))),
+            IntelSgxProvider::new()
+                .with_chain_verifier(Arc::new(IntelSgxDcapVerifier::new(root_der))),
         ))),
         TeeBackend::IntelTdx => Ok(Some(Arc::new(
-            IntelTdxProvider::new().with_chain_verifier(Arc::new(IntelTdxDcapVerifier::new(root_der))),
+            IntelTdxProvider::new()
+                .with_chain_verifier(Arc::new(IntelTdxDcapVerifier::new(root_der))),
         ))),
         TeeBackend::AwsNitro => Ok(Some(Arc::new(
-            AwsNitroProvider::new().with_chain_verifier(Arc::new(AwsNitroChainVerifier::new(root_der))),
+            AwsNitroProvider::new()
+                .with_chain_verifier(Arc::new(AwsNitroChainVerifier::new(root_der))),
         ))),
         TeeBackend::AmdSevSnp => {
             let ask_path = env.amd_ask_der_path.as_deref().ok_or_else(|| {

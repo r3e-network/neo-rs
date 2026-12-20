@@ -20,16 +20,16 @@ use crate::keystore::signing_provider::{
 };
 use crate::keystore::wallet_provider::NodeWalletProvider;
 use anyhow::{Context, Result};
+use neo_keystore::signing::SecurityLevel;
+use neo_oracle::OracleService;
 use neo_protocol::ProtocolSettings;
 use neo_rpc_server::application_logs::ApplicationLogsService;
 use neo_rpc_server::tokens_tracker::TokensTrackerService;
 use neo_rpc_server::{RpcServer, RpcSignerRuntime};
 use neo_system::NeoSystem;
 use neo_system::events::handlers::{CommittingHandler, WalletChangedHandler};
-use neo_oracle::OracleService;
 use neo_system::state_service::StateServiceSettings;
 use neo_wallets::WalletProvider;
-use neo_keystore::signing::SecurityLevel;
 use parking_lot::RwLock as ParkingRwLock;
 use std::sync::Arc;
 #[cfg(feature = "tee")]
@@ -296,7 +296,9 @@ pub(super) async fn wait_and_shutdown(ctx: ShutdownContext<'_>) -> Result<()> {
         .context()
         .get_service::<crate::consensus::DbftConsensusController>()
     {
-        controller.stop_async(std::time::Duration::from_secs(5)).await;
+        controller
+            .stop_async(std::time::Duration::from_secs(5))
+            .await;
     }
     if let Some(oracle) = ctx.oracle_service {
         oracle.stop();

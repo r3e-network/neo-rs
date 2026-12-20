@@ -186,8 +186,14 @@ impl MemoryPool {
             // as the logical upper bound.
             verified: PoolIndex::with_capacity(capacity.min(256)),
             unverified: PoolIndex::with_capacity((capacity / 4).min(64)),
-            conflicts: FxHashMap::with_capacity_and_hasher((capacity / 2).min(128), Default::default()),
-            unverified_conflicts: FxHashMap::with_capacity_and_hasher((capacity / 8).min(64), Default::default()),
+            conflicts: FxHashMap::with_capacity_and_hasher(
+                (capacity / 2).min(128),
+                Default::default(),
+            ),
+            unverified_conflicts: FxHashMap::with_capacity_and_hasher(
+                (capacity / 8).min(64),
+                Default::default(),
+            ),
             sender_counts: HashMap::with_capacity((capacity / 2).min(128)),
             verification_context: TransactionVerificationContext::new(),
             #[cfg(feature = "quarantine")]

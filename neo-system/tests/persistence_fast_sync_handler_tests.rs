@@ -2,9 +2,12 @@
 //! its fast-sync handler / fault-observation behavior.
 
 use neo_execution::error::CoreError;
-use neo_execution::ledger_contract::{HashOrIndex, LedgerContract};
-use neo_primitives::{UInt160, UInt256, WitnessScope};
 use neo_execution::ledger::ApplicationExecuted;
+use neo_execution::ledger_contract::{HashOrIndex, LedgerContract};
+use neo_p2p::p2p::payloads::block::Block as PayloadBlock;
+use neo_p2p::p2p::payloads::header::Header;
+use neo_p2p::p2p::payloads::transaction::Transaction;
+use neo_primitives::{UInt160, UInt256, WitnessScope};
 use neo_protocol::payloads::Block as LedgerBlock;
 use neo_protocol::payloads::signer::Signer;
 use neo_protocol::protocol_settings::ProtocolSettings;
@@ -17,9 +20,6 @@ use neo_system::neo_system::{
     TRANSACTION_EXECUTION_OBSERVATION_SCHEMA_VERSION, TransactionExecutionExceptionCategory,
     TransactionExecutionObservation, TransactionExecutionStage,
 };
-use neo_p2p::p2p::payloads::block::Block as PayloadBlock;
-use neo_p2p::p2p::payloads::header::Header;
-use neo_p2p::p2p::payloads::transaction::Transaction;
 use neo_vm::{OpCode, VmState};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};

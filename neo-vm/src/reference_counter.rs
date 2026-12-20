@@ -298,9 +298,10 @@ impl ReferenceCounter {
                 guard.next_compact_at = 0;
                 guard.entries.clear();
             }
-            self.inner
-                .engine_id
-                .store(NEXT_ENGINE_ID.fetch_add(1, Ordering::Relaxed), Ordering::Relaxed);
+            self.inner.engine_id.store(
+                NEXT_ENGINE_ID.fetch_add(1, Ordering::Relaxed),
+                Ordering::Relaxed,
+            );
             true
         } else {
             false

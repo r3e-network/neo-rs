@@ -54,15 +54,15 @@ pub(super) async fn get_keys(state: Arc<AdminState>) -> Response {
     spawn_json_report(move || keys()).await
 }
 
-    #[allow(clippy::unused_async)]
-    pub(super) async fn get_signers(state: Arc<AdminState>) -> Response {
-        json_report(&state.sources.signers)
-    }
+#[allow(clippy::unused_async)]
+pub(super) async fn get_signers(state: Arc<AdminState>) -> Response {
+    json_report(&state.sources.signers)
+}
 
-    #[allow(clippy::unused_async)]
-    pub(super) async fn get_tee(state: Arc<AdminState>) -> Response {
-        json_report(&state.sources.tee)
-    }
+#[allow(clippy::unused_async)]
+pub(super) async fn get_tee(state: Arc<AdminState>) -> Response {
+    json_report(&state.sources.tee)
+}
 
 /// Pure deterministic security-posture scorecard computed from live node state.
 pub(super) fn compute_security_scorecard(

@@ -37,14 +37,14 @@
 //!   created from a raw private key has no NEP-2 payload to fall back on).
 
 use crate::helper::Helper;
+use crate::helper::witness_from_signature;
 use crate::key_pair::KeyPair;
 use crate::nep2::ScryptParameters;
-use crate::helper::witness_from_signature;
 use crate::wallet::{WalletError, WalletResult};
 use async_trait::async_trait;
-use neo_protocol::contract_scripts as ContractHelper;
 use neo_primitives::UInt160;
 use neo_protocol::ProtocolSettings;
+use neo_protocol::contract_scripts as ContractHelper;
 use parking_lot::RwLock;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};

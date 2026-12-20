@@ -12,13 +12,8 @@ use super::{
     classify_import_block,
 };
 use crate::NeoSystem;
-use crate::events::handlers::CoreResult;
 use crate::events::handlers::CommittingHandler;
-use neo_p2p::p2p::get_sign_data_vec;
-use neo_p2p::p2p::payloads::extensible_payload::ExtensiblePayload;
-use neo_p2p::p2p::payloads::{
-    InventoryType, block::Block as PayloadBlock, header::Header, transaction::Transaction,
-};
+use crate::events::handlers::CoreResult;
 use crate::state_service::StateServiceSettings;
 use neo_execution::Contract;
 use neo_execution::error::CoreError;
@@ -26,6 +21,11 @@ use neo_execution::fungible_token::{PREFIX_ACCOUNT, PREFIX_TOTAL_SUPPLY};
 use neo_execution::gas_token::GasToken;
 use neo_execution::ledger::{LedgerContext, MAX_UNVERIFIED_CANDIDATES_PER_HEIGHT};
 use neo_execution::{AccountState, NativeContract, Role, role_management::RoleManagement};
+use neo_p2p::p2p::get_sign_data_vec;
+use neo_p2p::p2p::payloads::extensible_payload::ExtensiblePayload;
+use neo_p2p::p2p::payloads::{
+    InventoryType, block::Block as PayloadBlock, header::Header, transaction::Transaction,
+};
 use neo_primitives::WitnessScope;
 use neo_primitives::codec::BinaryWriter;
 use neo_primitives::codec::Serializable;

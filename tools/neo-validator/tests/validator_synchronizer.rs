@@ -2,15 +2,15 @@
 
 use anyhow::Result;
 use async_trait::async_trait;
+use neo_primitives::codec::SerializableExtensions;
+use neo_primitives::{Hardfork, UInt256};
+use neo_protocol::ProtocolSettings;
+use neo_protocol::payloads::Block;
 use neo_validator::audit::AuditLog;
 use neo_validator::executor::{BlockExecutor, ExecutionOutcome};
 use neo_validator::state::{GateRegistry, ValidationPhase, VerifiedPoint};
 use neo_validator::synchronizer::{LoopOutcome, Synchronizer};
 use neo_validator::upstream::{BlockEvidence, ExecutionReceipt, NodeKind, NodeRpc};
-use neo_primitives::codec::SerializableExtensions;
-use neo_primitives::{Hardfork, UInt256};
-use neo_protocol::ProtocolSettings;
-use neo_protocol::payloads::Block;
 use parking_lot::RwLock;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;

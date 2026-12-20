@@ -91,7 +91,9 @@ pub(crate) fn start_health_endpoint_if_enabled(
                     .bind_address
                     .clone()
                     .unwrap_or_else(|| crate::ops::health::DEFAULT_BIND.to_string()),
-                metrics.port.unwrap_or(crate::ops::health::DEFAULT_METRICS_PORT),
+                metrics
+                    .port
+                    .unwrap_or(crate::ops::health::DEFAULT_METRICS_PORT),
             )
         });
     let cli_listener = cli.health_port.map(|port| (cli.health_bind.clone(), port));

@@ -8,13 +8,8 @@ use super::super::{
 };
 use super::*;
 use crate::NeoSystem;
-use crate::events::handlers::CoreResult;
 use crate::events::handlers::CommittingHandler;
-use neo_p2p::p2p::get_sign_data_vec;
-use neo_p2p::p2p::payloads::extensible_payload::ExtensiblePayload;
-use neo_p2p::p2p::payloads::{
-    InventoryType, block::Block as PayloadBlock, header::Header, transaction::Transaction,
-};
+use crate::events::handlers::CoreResult;
 use crate::state_service::StateServiceSettings;
 use neo_execution::Contract;
 use neo_execution::error::CoreError;
@@ -22,6 +17,11 @@ use neo_execution::fungible_token::{PREFIX_ACCOUNT, PREFIX_TOTAL_SUPPLY};
 use neo_execution::gas_token::GasToken;
 use neo_execution::ledger::{LedgerContext, MAX_UNVERIFIED_CANDIDATES_PER_HEIGHT};
 use neo_execution::{AccountState, NativeContract, Role, role_management::RoleManagement};
+use neo_p2p::p2p::get_sign_data_vec;
+use neo_p2p::p2p::payloads::extensible_payload::ExtensiblePayload;
+use neo_p2p::p2p::payloads::{
+    InventoryType, block::Block as PayloadBlock, header::Header, transaction::Transaction,
+};
 use neo_primitives::WitnessScope;
 use neo_primitives::codec::BinaryWriter;
 use neo_primitives::codec::Serializable;
@@ -640,18 +640,15 @@ async fn add_unverified_block_from_sender_deduplicates_per_height_and_prunes() {
     block_b1.header.set_index(10);
     block_b1.header.set_nonce(3);
 
-    blockchain
-        .add_unverified_block_from_sender(Arc::new(block_a1), Some("peer-a"));
-    blockchain
-        .add_unverified_block_from_sender(Arc::new(block_a2), Some("peer-a"));
+    blockchain.add_unverified_block_from_sender(Arc::new(block_a1), Some("peer-a"));
+    blockchain.add_unverified_block_from_sender(Arc::new(block_a2), Some("peer-a"));
     assert_eq!(
         blockchain.cache.unverified_block_count(),
         1,
         "same sender must be limited to one unverified candidate per height"
     );
 
-    blockchain
-        .add_unverified_block_from_sender(Arc::new(block_b1), Some("peer-b"));
+    blockchain.add_unverified_block_from_sender(Arc::new(block_b1), Some("peer-b"));
     assert_eq!(
         blockchain.cache.unverified_block_count(),
         2,

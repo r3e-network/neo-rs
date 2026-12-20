@@ -831,7 +831,10 @@ async fn pre_proposal_self_commit_locks_commit_sent_and_responds_with_recovery_m
                 if p.message_type == ConsensusMessageType::ChangeView
         )
     });
-    assert!(!emitted_cv, "pre-proposal self Commit must block ChangeView");
+    assert!(
+        !emitted_cv,
+        "pre-proposal self Commit must block ChangeView"
+    );
 
     // RecoveryRequest from validator 0 must return RecoveryMessage containing validator 0's commit.
     let mut rec_req = ConsensusPayload::new(

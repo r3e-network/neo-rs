@@ -250,17 +250,7 @@ pub fn feed_push_int(value: i64, mut emit: impl FnMut(&[u8])) {
         emit(&[OP_PUSHINT32, b[0], b[1], b[2], b[3]]);
     } else {
         let b = value.to_le_bytes();
-        emit(&[
-            OP_PUSHINT64,
-            b[0],
-            b[1],
-            b[2],
-            b[3],
-            b[4],
-            b[5],
-            b[6],
-            b[7],
-        ]);
+        emit(&[OP_PUSHINT64, b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
     }
 }
 
@@ -613,7 +603,8 @@ pub fn try_multi_sig_script_hash(m: usize, public_keys: &[Vec<u8>]) -> Result<UI
 
     const MAX_STACK_KEYS: usize = 21;
     if n <= MAX_STACK_KEYS {
-        let mut sorted: [Option<(ECPoint, &[u8])>; MAX_STACK_KEYS] = [const { None }; MAX_STACK_KEYS];
+        let mut sorted: [Option<(ECPoint, &[u8])>; MAX_STACK_KEYS] =
+            [const { None }; MAX_STACK_KEYS];
         for (slot, key) in sorted.iter_mut().zip(public_keys.iter()) {
             if key.len() != 33 {
                 return Err(
@@ -719,7 +710,13 @@ pub fn verify_witness_multi_signature(
     if expected_account != *account {
         return Ok(false);
     }
-    let cache_key = multi_sig_cache_key(message, account, required_signatures, public_keys, signatures);
+    let cache_key = multi_sig_cache_key(
+        message,
+        account,
+        required_signatures,
+        public_keys,
+        signatures,
+    );
     let cache = VerifiedWitnessCache::global();
     if cache.contains(&cache_key) {
         return Ok(true);

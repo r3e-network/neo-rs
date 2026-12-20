@@ -156,11 +156,23 @@ fn protocol_correctness_boolean_conversion() {
 
     // All-zero bytestring is false
     assert!(!StackItem::from_byte_string([0x00u8]).as_bool().unwrap());
-    assert!(!StackItem::from_byte_string([0x00u8, 0x00]).as_bool().unwrap());
+    assert!(
+        !StackItem::from_byte_string([0x00u8, 0x00])
+            .as_bool()
+            .unwrap()
+    );
 
     // Any non-zero byte makes it true
-    assert!(StackItem::from_byte_string([0x00u8, 0x01]).as_bool().unwrap());
-    assert!(StackItem::from_byte_string([0x01u8, 0x00]).as_bool().unwrap());
+    assert!(
+        StackItem::from_byte_string([0x00u8, 0x01])
+            .as_bool()
+            .unwrap()
+    );
+    assert!(
+        StackItem::from_byte_string([0x01u8, 0x00])
+            .as_bool()
+            .unwrap()
+    );
 
     // Compound types are always true (even empty)
     assert!(

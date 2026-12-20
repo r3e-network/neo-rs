@@ -194,7 +194,7 @@ impl RpcServerWallet {
         }
 
         if !any_signed {
-            return Err(RpcError::bad_request().with_data("Non-existent private key in wallet."),);
+            return Err(RpcError::bad_request().with_data("Non-existent private key in wallet."));
         }
 
         Ok(context.to_json())

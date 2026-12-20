@@ -1,6 +1,6 @@
 use super::{
-    commit_profile::StoreCommitProfiler, read_only_store::ReadOnlyStoreGeneric,
-    store::Store, write_store::WriteStore,
+    commit_profile::StoreCommitProfiler, read_only_store::ReadOnlyStoreGeneric, store::Store,
+    write_store::WriteStore,
 };
 use crate::error::StorageError;
 use crate::types::SeekDirection;

@@ -131,9 +131,7 @@ fn neofs_json_container_session_context(
     Some(out)
 }
 
-fn neofs_json_session_token_body(
-    body: &neofs_v2::session::session_token::Body,
-) -> Option<String> {
+fn neofs_json_session_token_body(body: &neofs_v2::session::session_token::Body) -> Option<String> {
     let mut out = String::from("{ ");
     let mut first = true;
 

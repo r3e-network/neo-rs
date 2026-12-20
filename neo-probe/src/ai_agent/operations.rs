@@ -1,6 +1,4 @@
-use crate::ai_agent::evidence::{
-    EvidenceAuthority, EvidenceKind, EvidenceRecord, EvidenceSource,
-};
+use crate::ai_agent::evidence::{EvidenceAuthority, EvidenceKind, EvidenceRecord, EvidenceSource};
 use crate::ai_agent::probe::PROBE_DETERMINISTIC_RULE_VERSION;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;

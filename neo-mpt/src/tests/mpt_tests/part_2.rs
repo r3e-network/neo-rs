@@ -27,11 +27,7 @@ fn test_cache_reference2() {
     cache.delete_node(hash).unwrap();
 
     let resolved = cache.resolve(&hash).unwrap();
-    assert!(
-        resolved
-            .as_ref()
-            .is_none_or(crate::node::Node::is_empty)
-    );
+    assert!(resolved.as_ref().is_none_or(crate::node::Node::is_empty));
 }
 
 #[test]

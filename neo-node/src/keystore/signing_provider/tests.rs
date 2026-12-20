@@ -1,8 +1,8 @@
 use super::*;
 use crate::config::{SignerKeySection, SignerProviderSection};
 use neo_cryptography::Secp256r1Crypto;
-use neo_protocol::ProtocolSettings;
 use neo_keystore::signing::{IdempotencyInfo, ProtocolContext, SignRequest};
+use neo_protocol::ProtocolSettings;
 use neo_wallets::{KeyPair, Nep6Wallet};
 
 fn service_section(provider: SignerProviderSection, state_path: &str) -> SignerServiceSection {
@@ -275,7 +275,8 @@ async fn state_root_shadow_canary_fails_closed_before_consuming_watermark() {
             .await;
     });
     let canary = Arc::new(
-        crate::ops::shadow_canary::ShadowCanaryGuard::new(format!("http://{addr}/")).expect("canary"),
+        crate::ops::shadow_canary::ShadowCanaryGuard::new(format!("http://{addr}/"))
+            .expect("canary"),
     );
 
     let mut section = provider_section(&public_key, &account_hash);
@@ -608,8 +609,7 @@ fn remote_tss_provider_fails_closed_on_misconfiguration() {
 
     // 2. Non-HTTPS party endpoint must fail closed.
     let mut bad_scheme = base_provider();
-    bad_scheme.tss.as_mut().unwrap().party_endpoints[0].endpoint =
-        "http://p1.example/".to_string();
+    bad_scheme.tss.as_mut().unwrap().party_endpoints[0].endpoint = "http://p1.example/".to_string();
     assert!(
         build_remote_tss_provider(&bad_scheme, 860_833_102)
             .unwrap_err()

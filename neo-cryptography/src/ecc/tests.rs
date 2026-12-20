@@ -1,14 +1,14 @@
 use super::ordering::compare_compressed_short_weierstrass;
 use super::point::{VALIDATED_P256_POINT_CAP, validated_p256_points};
+use super::{ECCurve, ECPoint, generate_keypair, verify_signature, verify_signature_secp256r1};
 #[cfg(feature = "extra-curves")]
 use super::{verify_ed25519, verify_signature_secp256k1};
-use super::{ECCurve, ECPoint, generate_keypair, verify_signature, verify_signature_secp256r1};
 #[cfg(feature = "extra-curves")]
 use ed25519_dalek::SigningKey as Ed25519SigningKey;
 #[cfg(feature = "extra-curves")]
 use k256::ecdsa::{Signature as K256Signature, SigningKey as K256SigningKey};
-use p256::ecdsa::{Signature as P256Signature, SigningKey as P256SigningKey};
 use p256::ecdsa::signature::Signer as _;
+use p256::ecdsa::{Signature as P256Signature, SigningKey as P256SigningKey};
 use p256::elliptic_curve::sec1::ToSec1Point as _;
 use std::cmp::Ordering;
 

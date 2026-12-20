@@ -86,7 +86,6 @@ struct SandboxSnapshot {
     timestamp_override_ms: Option<u64>,
 }
 
-
 /// In-memory Neo N3 development sandbox for local replay, simulation, and fuzzing.
 pub(crate) struct ForkSandbox {
     settings: ProtocolSettings,

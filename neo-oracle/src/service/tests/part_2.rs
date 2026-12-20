@@ -129,10 +129,8 @@ fn add_response_tx_sign_short_circuits_backup_when_primary_relays() {
 
     let relay = Arc::new(TestRelay::default());
     let svc = service(test_settings(true), snapshot.clone(), Arc::clone(&relay));
-    svc.status.store(
-        crate::OracleStatus::Running.as_u8(),
-        Ordering::SeqCst,
-    );
+    svc.status
+        .store(crate::OracleStatus::Running.as_u8(), Ordering::SeqCst);
 
     let tx = build_oracle_tx(&snapshot.oracles, 10, 1);
     let backup_tx = build_oracle_tx(&snapshot.oracles, 10, 2);
@@ -178,10 +176,8 @@ fn add_response_tx_sign_stores_expired_primary_and_relays_backup_tx() {
 
     let relay = Arc::new(TestRelay::default());
     let svc = service(test_settings(true), snapshot.clone(), Arc::clone(&relay));
-    svc.status.store(
-        crate::OracleStatus::Running.as_u8(),
-        Ordering::SeqCst,
-    );
+    svc.status
+        .store(crate::OracleStatus::Running.as_u8(), Ordering::SeqCst);
 
     // Primary tx already expired at height 10 (`valid_until_block = 5 <= 10`),
     // while backup_tx has a valid future `valid_until_block = 20`.
@@ -403,26 +399,20 @@ fn enable_pending_journal_recovers_unresolved_transaction_across_restart() {
     let tx = build_oracle_tx(&[sample_point(1)], 100, 7);
     let mut trailing_tx_bytes = tx.to_bytes();
     trailing_tx_bytes.push(0x99);
-    let journal =
-        crate::service::pending_journal::PendingOracleJournal::open(&path)
-            .expect("open");
+    let journal = crate::service::pending_journal::PendingOracleJournal::open(&path).expect("open");
     journal
-        .record(
-            crate::service::pending_journal::PendingOracleRecord {
-                request_id: 42,
-                url: "https://example.com/data".to_string(),
-                tx_bytes: tx.to_bytes(),
-            },
-        )
+        .record(crate::service::pending_journal::PendingOracleRecord {
+            request_id: 42,
+            url: "https://example.com/data".to_string(),
+            tx_bytes: tx.to_bytes(),
+        })
         .expect("record");
     journal
-        .record(
-            crate::service::pending_journal::PendingOracleRecord {
-                request_id: 43,
-                url: "https://example.com/corrupt".to_string(),
-                tx_bytes: trailing_tx_bytes,
-            },
-        )
+        .record(crate::service::pending_journal::PendingOracleRecord {
+            request_id: 43,
+            url: "https://example.com/corrupt".to_string(),
+            tx_bytes: trailing_tx_bytes,
+        })
         .expect("record corrupt");
     drop(journal);
 
@@ -444,8 +434,7 @@ fn enable_pending_journal_recovers_unresolved_transaction_across_restart() {
     drop(svc);
 
     let reopened =
-        crate::service::pending_journal::PendingOracleJournal::open(&path)
-            .expect("reopen");
+        crate::service::pending_journal::PendingOracleJournal::open(&path).expect("reopen");
     assert!(reopened.pending_records().is_empty());
     drop(reopened);
 

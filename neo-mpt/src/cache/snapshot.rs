@@ -182,22 +182,32 @@ impl MptEncodedPathNodes {
         self.bytes.push(key_prefix);
         self.bytes.extend_from_slice(path);
         let to_u32 = |v: usize| {
-            u32::try_from(v)
-                .map_err(|_| super::super::error::MptError::invalid("path node arena exceeds 4 GiB"))
+            u32::try_from(v).map_err(|_| {
+                super::super::error::MptError::invalid("path node arena exceeds 4 GiB")
+            })
         };
-        self.entries
-            .push((to_u32(key_start)?, to_u32(key_len)?, to_u32(val_start)?, to_u32(val_end)?));
+        self.entries.push((
+            to_u32(key_start)?,
+            to_u32(key_len)?,
+            to_u32(val_start)?,
+            to_u32(val_end)?,
+        ));
         Ok(())
     }
 
     /// Iterates borrowed `(key_bytes, encoded_value_bytes)` pairs.
     #[inline]
     pub fn iter(&self) -> impl ExactSizeIterator<Item = (&[u8], &[u8])> + '_ {
-        self.entries.iter().map(|&(k_start, k_len, v_start, v_end)| {
-            let ks = k_start as usize;
-            let ke = ks + k_len as usize;
-            (&self.bytes[ks..ke], &self.bytes[v_start as usize..v_end as usize])
-        })
+        self.entries
+            .iter()
+            .map(|&(k_start, k_len, v_start, v_end)| {
+                let ks = k_start as usize;
+                let ke = ks + k_len as usize;
+                (
+                    &self.bytes[ks..ke],
+                    &self.bytes[v_start as usize..v_end as usize],
+                )
+            })
     }
 }
 

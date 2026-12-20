@@ -290,10 +290,7 @@ async fn find_storage_rejects_invalid_and_non_prefix_start() {
         ],
     )
     .expect_err("non-prefix start");
-    assert_eq!(
-        err.code(),
-        RpcError::invalid_params().code()
-    );
+    assert_eq!(err.code(), RpcError::invalid_params().code());
 
     // Integer offset instead of Base64 start key must fail with -32602.
     let err = (handler.callback())(
@@ -305,10 +302,7 @@ async fn find_storage_rejects_invalid_and_non_prefix_start() {
         ],
     )
     .expect_err("numeric start");
-    assert_eq!(
-        err.code(),
-        RpcError::invalid_params().code()
-    );
+    assert_eq!(err.code(), RpcError::invalid_params().code());
 
     // Invalid base64 cursor must fail with -32602.
     let err = (handler.callback())(
@@ -320,10 +314,7 @@ async fn find_storage_rejects_invalid_and_non_prefix_start() {
         ],
     )
     .expect_err("bad base64 start");
-    assert_eq!(
-        err.code(),
-        RpcError::invalid_params().code()
-    );
+    assert_eq!(err.code(), RpcError::invalid_params().code());
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -4,9 +4,9 @@
 //! Neo-core extends it with additional methods that depend on PersistenceDataCache,
 //! ProtocolSettings, and the smart contract execution engine.
 
+use crate::UInt256;
 #[cfg(not(feature = "std"))]
 use crate::alloc_prelude::*;
-use crate::UInt256;
 use crate::error::PrimitiveResult;
 
 /// Base trait for verifiable blockchain objects.

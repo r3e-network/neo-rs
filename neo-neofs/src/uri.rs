@@ -104,8 +104,7 @@ pub fn resolve_command(rest: &str) -> Result<UriCommand, NeoFsError> {
     match command {
         "" => Ok(UriCommand::Payload),
         "range" => {
-            let (offset, length) =
-                crate::range::parse_range(params)?;
+            let (offset, length) = crate::range::parse_range(params)?;
             Ok(UriCommand::Range { offset, length })
         }
         "header" => Ok(UriCommand::Header),

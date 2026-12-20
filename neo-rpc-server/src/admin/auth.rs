@@ -494,11 +494,17 @@ mod tests {
         // Simulate 32 distinct wrong-token probes tripping the global breaker.
         for i in 0..GLOBAL_SOURCE_LIMIT {
             let ip = IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 100, (i + 1) as u8));
-            assert_ne!(auth.authorize("wrong-token", Some(ip)), AuthDecision::Authorized);
+            assert_ne!(
+                auth.authorize("wrong-token", Some(ip)),
+                AuthDecision::Authorized
+            );
         }
         // A valid operator token from an unthrottled remote IP MUST still succeed.
         let operator: IpAddr = "203.0.113.42".parse().unwrap();
-        assert_eq!(auth.authorize(TOKEN, Some(operator)), AuthDecision::Authorized);
+        assert_eq!(
+            auth.authorize(TOKEN, Some(operator)),
+            AuthDecision::Authorized
+        );
 
         // Two IPv6 addresses in the same /64 share one per-source backoff bucket.
         let v6_a: IpAddr = "2001:db8:1:2::1".parse().unwrap();

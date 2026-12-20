@@ -269,7 +269,9 @@ impl LocalNodeActor {
     }
 }
 
-pub(in crate::p2p::local_node) fn bind_p2p_listener(endpoint: SocketAddr) -> std::io::Result<StdTcpListener> {
+pub(in crate::p2p::local_node) fn bind_p2p_listener(
+    endpoint: SocketAddr,
+) -> std::io::Result<StdTcpListener> {
     if !endpoint.is_ipv6() {
         return StdTcpListener::bind(endpoint);
     }

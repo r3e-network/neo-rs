@@ -6,10 +6,13 @@
 //! 3. P2P inventory message exchange, block payloads, and Merkle root determinism
 //! 4. Cross-node ledger snapshot consistency after fast-sync completion
 
+use neo_execution::ledger::ApplicationExecuted;
+use neo_p2p::p2p::message::Message;
+use neo_p2p::p2p::message_command::MessageCommand;
+use neo_p2p::p2p::payloads::{InvPayload, PingPayload};
 use neo_primitives::codec::{BinaryWriter, MemoryReader, Serializable};
 use neo_primitives::{InventoryType, UInt160, UInt256, WitnessScope};
 use neo_protocol::ProtocolSettings;
-use neo_execution::ledger::ApplicationExecuted;
 use neo_protocol::payloads::Block as ExecBlock;
 use neo_protocol::payloads::Signer;
 use neo_protocol::payloads::block::Block as PayloadBlock;
@@ -19,9 +22,6 @@ use neo_protocol::witness::Witness;
 use neo_storage::persistence::PersistenceDataCache;
 use neo_system::NeoSystem;
 use neo_system::events::handlers::CommittingHandler;
-use neo_p2p::p2p::message::Message;
-use neo_p2p::p2p::message_command::MessageCommand;
-use neo_p2p::p2p::payloads::{InvPayload, PingPayload};
 use neo_vm::OpCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};

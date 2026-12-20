@@ -333,7 +333,12 @@ pub(super) fn neofs_json_header(header: &neofs_v2::object::Header) -> Option<Str
     match neofs_v2::object::ObjectType::try_from(header.object_type) {
         Ok(neofs_v2::object::ObjectType::Regular) => {}
         Ok(neofs_v2::object::ObjectType::Tombstone) => {
-            push_json_field(&mut out, &mut first, "objectType", &json_string("TOMBSTONE"));
+            push_json_field(
+                &mut out,
+                &mut first,
+                "objectType",
+                &json_string("TOMBSTONE"),
+            );
         }
         Ok(neofs_v2::object::ObjectType::StorageGroup) => {
             push_json_field(

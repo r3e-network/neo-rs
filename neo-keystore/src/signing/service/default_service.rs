@@ -357,30 +357,29 @@ impl DefaultSignerService {
         }
         let authorized =
             Self::authorized_request(&request, request_digest, request.policy_version.clone());
-        let queried = match run_with_timeout(query_timeout, provider.query_authorized(&authorized)).await
-            {
-                Ok(result) => {
-                    result.map_err(|error| error.for_request(request.request_id.clone()))?
-                }
-                Err(_) => {
-                    let error = SignError::new(
-                        SignErrorCode::ResultUnknown,
-                        "provider status query timed out; the original operation remains pending",
+        let queried = match run_with_timeout(query_timeout, provider.query_authorized(&authorized))
+            .await
+        {
+            Ok(result) => result.map_err(|error| error.for_request(request.request_id.clone()))?,
+            Err(_) => {
+                let error = SignError::new(
+                    SignErrorCode::ResultUnknown,
+                    "provider status query timed out; the original operation remains pending",
+                )
+                .for_request(request.request_id.clone())
+                .retryable(true);
+                return Err(self
+                    .reject(
+                        &request,
+                        context,
+                        Some(request_digest),
+                        AuditOutcome::ResultUnknown,
+                        "recovery_query_timeout",
+                        error,
                     )
-                    .for_request(request.request_id.clone())
-                    .retryable(true);
-                    return Err(self
-                        .reject(
-                            &request,
-                            context,
-                            Some(request_digest),
-                            AuditOutcome::ResultUnknown,
-                            "recovery_query_timeout",
-                            error,
-                        )
-                        .await);
-                }
-            };
+                    .await);
+            }
+        };
         match queried {
             ProviderOperationStatus::Pending | ProviderOperationStatus::NotFound => {
                 Ok(SigningRequestStatus::Pending)

@@ -2,9 +2,7 @@ use crate::ai_agent::OperationalAction;
 use crate::ai_agent::chain_journal::ChainJournal;
 use crate::ai_agent::evidence::EvidenceAuthority;
 use crate::ai_agent::probe::{OperationId, ProbeAuthorizerMetadata};
-use crate::ai_agent::store_files::{
-    StoreFileError, hash_json_value, unix_time_ms, valid_hash,
-};
+use crate::ai_agent::store_files::{StoreFileError, hash_json_value, unix_time_ms, valid_hash};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;

@@ -154,15 +154,18 @@ pub(crate) fn run_local_diagnostics(
                 checks.push(DoctorCheck {
                     name: "schema_metadata",
                     severity: if schema_ver
-                        == Some(u64::from(crate::ops::schema_version::STORAGE_SCHEMA_VERSION))
-                    {
+                        == Some(u64::from(
+                            crate::ops::schema_version::STORAGE_SCHEMA_VERSION,
+                        )) {
                         CheckSeverity::Ok
                     } else {
                         CheckSeverity::Warn
                     },
                     detail: format!("version={schema_ver:?} backend={schema_backend}"),
                     hint: (schema_ver
-                        != Some(u64::from(crate::ops::schema_version::STORAGE_SCHEMA_VERSION)))
+                        != Some(u64::from(
+                            crate::ops::schema_version::STORAGE_SCHEMA_VERSION,
+                        )))
                     .then(|| {
                         "check neo-node release notes for storage schema compatibility".to_string()
                     }),
@@ -178,7 +181,10 @@ pub(crate) fn run_local_diagnostics(
             }
             let oracle_journal = path.join("oracle_pending.jsonl");
             if oracle_journal.exists() {
-                checks.push(validate_jsonl_file("oracle_pending_journal", &oracle_journal));
+                checks.push(validate_jsonl_file(
+                    "oracle_pending_journal",
+                    &oracle_journal,
+                ));
             }
             let floor_path = path.join("static").join("seg_floor.meta");
             if floor_path.exists() {

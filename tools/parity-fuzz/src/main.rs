@@ -26,7 +26,10 @@ mod parking_lot_stub {
 }
 
 #[derive(Debug, Parser)]
-#[command(name = "neo-parity-fuzz", about = "Coverage-guided 3-way Neo N3 differential fuzzer")]
+#[command(
+    name = "neo-parity-fuzz",
+    about = "Coverage-guided 3-way Neo N3 differential fuzzer"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
@@ -100,7 +103,8 @@ fn main() {
     let cli = Cli::parse();
     let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
-        .and_then(|p| p.parent()).map_or_else(|| PathBuf::from("."), PathBuf::from);
+        .and_then(|p| p.parent())
+        .map_or_else(|| PathBuf::from("."), PathBuf::from);
 
     match cli.command {
         Commands::ListTargets => {
@@ -173,7 +177,9 @@ fn main() {
                 match ThreeWayTrio::spawn_from_repo(&repo_root) {
                     Ok(t) => Some(t),
                     Err(e) => {
-                        eprintln!("warning: could not start 3-way oracle trio ({e}); running in-process only");
+                        eprintln!(
+                            "warning: could not start 3-way oracle trio ({e}); running in-process only"
+                        );
                         None
                     }
                 }
@@ -190,7 +196,8 @@ fn main() {
                 let target_seed = seed.wrapping_add((t_idx as u64).wrapping_mul(0x9E37_79B9));
 
                 (0..worker_count).into_par_iter().for_each(|w_id| {
-                    let mut rng = FuzzRng::new(target_seed ^ ((w_id as u64 + 1).wrapping_mul(0xBF58_476D)));
+                    let mut rng =
+                        FuzzRng::new(target_seed ^ ((w_id as u64 + 1).wrapping_mul(0xBF58_476D)));
                     let mut buf = vec![0u8; 64];
                     for i in 0..per_worker {
                         if i == 0 || rng.range(4) == 0 {
@@ -198,10 +205,8 @@ fn main() {
                             buf.resize(len, 0);
                             rng.fill_bytes(&mut buf);
                         } else {
-                            let (snap, splice_snap) = corpus
-                                .lock()
-                                .ok()
-                                .map_or((None, Vec::new()), |c| {
+                            let (snap, splice_snap) =
+                                corpus.lock().ok().map_or((None, Vec::new()), |c| {
                                     if c.is_empty() {
                                         (None, Vec::new())
                                     } else {
@@ -263,19 +268,27 @@ fn main() {
                                 TriState::AllMatch => match_n += 1,
                                 TriState::RsOutlier => {
                                     rs_n += 1;
-                                    let _ = save_divergence(&out_dir, t_name, st, req, &r_cs, &r_go, &r_rs);
+                                    let _ = save_divergence(
+                                        &out_dir, t_name, st, req, &r_cs, &r_go, &r_rs,
+                                    );
                                 }
                                 TriState::GoOutlier => {
                                     go_n += 1;
-                                    let _ = save_divergence(&out_dir, t_name, st, req, &r_cs, &r_go, &r_rs);
+                                    let _ = save_divergence(
+                                        &out_dir, t_name, st, req, &r_cs, &r_go, &r_rs,
+                                    );
                                 }
                                 TriState::CsOutlier => {
                                     cs_n += 1;
-                                    let _ = save_divergence(&out_dir, t_name, st, req, &r_cs, &r_go, &r_rs);
+                                    let _ = save_divergence(
+                                        &out_dir, t_name, st, req, &r_cs, &r_go, &r_rs,
+                                    );
                                 }
                                 TriState::ThreeWaySplit => {
                                     split_n += 1;
-                                    let _ = save_divergence(&out_dir, t_name, st, req, &r_cs, &r_go, &r_rs);
+                                    let _ = save_divergence(
+                                        &out_dir, t_name, st, req, &r_cs, &r_go, &r_rs,
+                                    );
                                 }
                                 TriState::HarnessError => herr_n += 1,
                             },

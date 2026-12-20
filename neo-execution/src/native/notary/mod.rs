@@ -449,9 +449,9 @@ impl Notary {
         // Direct Rust `invoke` callers pass empty / `[0x00]` as null sentinels;
         // `CallNative` enters via `try_invoke_stack_items_with_vm` with exact `StackItem::Null`.
         let to_bytes = (!args[1].is_empty() && args[1] != [0x00]).then_some(args[1].as_slice());
-        Ok(vec![u8::from(self.withdraw_with_vm_typed(
-            engine, vm, &args[0], to_bytes,
-        )?)])
+        Ok(vec![u8::from(
+            self.withdraw_with_vm_typed(engine, vm, &args[0], to_bytes)?,
+        )])
     }
 
     pub(super) fn withdraw_with_vm_typed(
@@ -556,8 +556,10 @@ impl Notary {
                 }
             };
             if state == neo_vm::VmState::FAULT {
-                let message = engine
-                    .fault_exception().map_or_else(|| "VM execution faulted during GAS.transfer".to_string(), ToString::to_string);
+                let message = engine.fault_exception().map_or_else(
+                    || "VM execution faulted during GAS.transfer".to_string(),
+                    ToString::to_string,
+                );
                 return Err(Error::invalid_operation(message));
             }
             result_item
@@ -649,7 +651,8 @@ impl Notary {
                 "verify requires signature argument".to_string(),
             ));
         }
-        self.verify_bytes(engine, &args[0]).map(|ok| vec![u8::from(ok)])
+        self.verify_bytes(engine, &args[0])
+            .map(|ok| vec![u8::from(ok)])
     }
 
     pub(super) fn verify_bytes(

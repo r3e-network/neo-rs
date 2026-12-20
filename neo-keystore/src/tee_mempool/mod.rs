@@ -32,6 +32,6 @@ pub use crypto::{
 };
 pub use crypto::{CommitteeEpochKey, ContentCipher, KeyEncapsulation, MempoolCiphertext};
 pub use fair_ordering::FairOrderingPolicy;
+pub use pool::{ContentEncryptionConfig, EncryptionMode, TeeMempool, TeeMempoolConfig};
 #[cfg(test)]
 pub use pool::{ContentState, ResolveSummary};
-pub use pool::{ContentEncryptionConfig, EncryptionMode, TeeMempool, TeeMempoolConfig};

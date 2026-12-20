@@ -304,7 +304,9 @@ impl PolicyContract {
             &account,
             &token,
             "balanceOf",
-            vec![StackItem::from_byte_string(account.as_byte_slice().as_slice())],
+            vec![StackItem::from_byte_string(
+                account.as_byte_slice().as_slice(),
+            )],
         )?;
 
         let balance = balance_item
@@ -346,7 +348,9 @@ impl PolicyContract {
                 .send_notification(
                     self.hash,
                     "RecoveredFund",
-                    vec![StackItem::from_byte_string(account.as_byte_slice().as_slice())],
+                    vec![StackItem::from_byte_string(
+                        account.as_byte_slice().as_slice(),
+                    )],
                 )
                 .native_err()?;
 

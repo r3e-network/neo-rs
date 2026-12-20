@@ -228,7 +228,8 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<usize, String> {
     let entries = fs::read_dir(src)
         .map_err(|err| format!("failed to read directory {}: {err}", src.display()))?;
     for entry in entries {
-        let entry = entry.map_err(|err| format!("failed to read entry in {}: {err}", src.display()))?;
+        let entry =
+            entry.map_err(|err| format!("failed to read entry in {}: {err}", src.display()))?;
         let file_type = entry
             .file_type()
             .map_err(|err| format!("failed to inspect {}: {err}", entry.path().display()))?;
@@ -537,8 +538,12 @@ pub(crate) fn verify_backup(backup_dir: &Path) -> Result<usize, String> {
 /// pre-existing watermark records, ensuring a restore never rolls back a
 /// higher local dBFT/StateRoot double-sign watermark.
 fn preserve_higher_watermark_file(existing_wm: &Path, restored_wm: &Path) -> Result<(), String> {
-    let existing = fs::read_to_string(existing_wm)
-        .map_err(|err| format!("failed to read existing watermark {}: {err}", existing_wm.display()))?;
+    let existing = fs::read_to_string(existing_wm).map_err(|err| {
+        format!(
+            "failed to read existing watermark {}: {err}",
+            existing_wm.display()
+        )
+    })?;
     let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let mut merged = Vec::new();
     if restored_wm.is_file() {
@@ -626,7 +631,10 @@ pub(crate) fn restore_backup(
     for (name, src, dst) in plan {
         if let Some(parent) = dst.parent() {
             fs::create_dir_all(parent).map_err(|err| {
-                format!("failed to create parent directory {}: {err}", parent.display())
+                format!(
+                    "failed to create parent directory {}: {err}",
+                    parent.display()
+                )
             })?;
         }
         let backup_existing = if dst.exists() {
@@ -1115,8 +1123,8 @@ mod drill {
 
         // Live measurement uses the open StoreProvider (MDBX forbids opening
         // the same environment twice in one process).
-        let live_stat =
-            crate::ops::store_stat::measure(&system, Some(&path_text(&live))).expect("live mdbx stat");
+        let live_stat = crate::ops::store_stat::measure(&system, Some(&path_text(&live)))
+            .expect("live mdbx stat");
         assert_eq!(live_stat.stores.len(), 1);
         assert!(live_stat.stores[0].entries > 0);
 
@@ -1127,8 +1135,8 @@ mod drill {
 
         let chain_copy = report.stores[0].checkpoint_path.clone();
         // Verify offline read-only `--db-stat` auto-detects the hybrid MDBX checkpoint.
-        let offline_stat =
-            crate::ops::store_stat::measure_read_only(&path_text(&chain_copy)).expect("offline db-stat");
+        let offline_stat = crate::ops::store_stat::measure_read_only(&path_text(&chain_copy))
+            .expect("offline db-stat");
         assert_eq!(offline_stat.stores.len(), 1);
         assert_eq!(offline_stat.stores[0].entries, live_stat.stores[0].entries);
 

@@ -29,9 +29,7 @@ use crate::state_service::services::StateStoreService;
 use crate::state_service::state_root::{CURRENT_VERSION, StateRoot};
 use crate::state_service::store::{PREFIX_LOCAL_ROOT_INDEX, lightweight_store_cache};
 use crate::state_service::undo_ring::StateUndoRing;
-use neo_mpt::{
-    GlobalNodeCache, MptScratch, MptStoreSnapshot, Node, PathTrie, Trie, node_key,
-};
+use neo_mpt::{GlobalNodeCache, MptScratch, MptStoreSnapshot, Node, PathTrie, Trie, node_key};
 use neo_primitives::UInt256;
 use neo_storage::persistence::{PersistenceDataCache, SeekDirection, Store, StoreCache};
 use neo_storage::types::{StorageItem, StorageKey};
@@ -421,11 +419,7 @@ impl MptStoreSnapshot for WorkerTrieStore<'_> {
             .map(StorageItem::into_bytes))
     }
 
-    fn try_get_node(
-        &self,
-        prefix: u8,
-        hash: &UInt256,
-    ) -> neo_mpt::MptResult<Option<Vec<u8>>> {
+    fn try_get_node(&self, prefix: u8, hash: &UInt256) -> neo_mpt::MptResult<Option<Vec<u8>>> {
         let storage_key = TrieNodeStore::namespaced_node_key(prefix, hash);
         Ok(self
             .snapshot
@@ -487,7 +481,10 @@ impl MptStoreSnapshot for WorkerTrieStore<'_> {
             .map_err(|e| neo_mpt::MptError::storage(e.to_string()))
     }
 
-    fn put_path_nodes_encoded(&self, nodes: &neo_mpt::MptEncodedPathNodes) -> neo_mpt::MptResult<()> {
+    fn put_path_nodes_encoded(
+        &self,
+        nodes: &neo_mpt::MptEncodedPathNodes,
+    ) -> neo_mpt::MptResult<()> {
         if nodes.is_empty() {
             return Ok(());
         }
@@ -1632,8 +1629,7 @@ mod tests {
         let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
 
         // Simulate Stage A committing heights 0..5 with journals, then crashing before Stage B runs.
-        let mut expected_trie =
-            PathTrie::new(Arc::new(neo_mpt::MemorySnapshot::new()));
+        let mut expected_trie = PathTrie::new(Arc::new(neo_mpt::MemorySnapshot::new()));
         for h in 0..5u32 {
             let changes = sample_changes(h);
             expected_trie.apply_batch(&changes).expect("ref apply");
@@ -1673,8 +1669,7 @@ mod tests {
     #[test]
     fn async_pipeline_catch_up_folding_matches_tip_root_and_eliminates_redundant_writes() {
         let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
-        let mut ref_trie =
-            PathTrie::new(Arc::new(neo_mpt::MemorySnapshot::new()));
+        let mut ref_trie = PathTrie::new(Arc::new(neo_mpt::MemorySnapshot::new()));
         let mut works = Vec::new();
         for h in 0..20u32 {
             let changes = sample_changes(h);
@@ -1798,8 +1793,7 @@ mod tests {
         let actual_root = pipeline
             .wait_until_height(0, Duration::from_secs(5))
             .expect("height 0 root");
-        let mut ref_trie =
-            PathTrie::new(Arc::new(neo_mpt::MemorySnapshot::new()));
+        let mut ref_trie = PathTrie::new(Arc::new(neo_mpt::MemorySnapshot::new()));
         ref_trie.put(&dup_key, &[2u8; 4]).expect("ref put");
         ref_trie.commit().expect("ref commit");
         assert_eq!(actual_root, ref_trie.root_hash().expect("ref root"));
@@ -1948,19 +1942,11 @@ mod tests {
                 // and verify the hot key holds its height-1 value (1u32 LE), not tip's value (4u32 LE).
                 struct StoreTrieReader(Arc<dyn Store>);
                 impl MptStoreSnapshot for StoreTrieReader {
-                    fn try_get(
-                        &self,
-                        key: &[u8],
-                    ) -> neo_mpt::MptResult<Option<Vec<u8>>>
-                    {
+                    fn try_get(&self, key: &[u8]) -> neo_mpt::MptResult<Option<Vec<u8>>> {
                         let sk = TrieNodeStore::namespaced_key(key);
                         Ok(self.0.try_get(&sk).map(StorageItem::into_bytes))
                     }
-                    fn put(
-                        &self,
-                        _key: Vec<u8>,
-                        _value: Vec<u8>,
-                    ) -> neo_mpt::MptResult<()> {
+                    fn put(&self, _key: Vec<u8>, _value: Vec<u8>) -> neo_mpt::MptResult<()> {
                         Err(neo_mpt::MptError::invalid("read-only"))
                     }
                     fn delete(&self, _key: Vec<u8>) -> neo_mpt::MptResult<()> {

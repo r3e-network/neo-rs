@@ -10,9 +10,7 @@ use crate::ai_agent::{
     AuthorizerMetadata, EvidenceAuthority, ProbeAction, ProbeBudget, ProbeBuild, ProbeContext,
     ProbeTransaction,
 };
-use crate::containment::{
-    ContainmentProperty, FixedProbeContainment, ProbeContainmentEvidence,
-};
+use crate::containment::{ContainmentProperty, FixedProbeContainment, ProbeContainmentEvidence};
 use crate::{SnapshotEntry, SnapshotInput};
 use serde_json::json;
 use sha2::{Digest, Sha256};

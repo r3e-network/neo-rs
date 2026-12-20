@@ -823,7 +823,9 @@ pub async fn route_tss_request(
         Ok(b) => b,
         Err(rej) => return rej.into_response(),
     };
-    let caller_cn = identity.as_ref().map(super::identity::ClientIdentity::common_name);
+    let caller_cn = identity
+        .as_ref()
+        .map(super::identity::ClientIdentity::common_name);
     match path.as_str() {
         "/v1/tss/sign/phase1" => match serde_json::from_slice::<TssPhase1Request>(&body) {
             Ok(req) => match service
@@ -1204,9 +1206,8 @@ mod tests {
     #[tokio::test]
     async fn tss_party_rejects_transaction_purpose_wrong_network_and_mismatched_owner() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let wm = Arc::new(
-            DoubleSignGuard::open(&dir.path().join("wm.jsonl")).expect("open watermark"),
-        );
+        let wm =
+            Arc::new(DoubleSignGuard::open(&dir.path().join("wm.jsonl")).expect("open watermark"));
         let dkg = crate::tss::run_local_dkg(2, 3, b"neo-rs-tss-sec-test").expect("keygen");
         let svc = TssPartyService::new(
             dkg.parties[0].clone(),
@@ -1251,7 +1252,11 @@ mod tests {
                 .is_err(),
             "wrong network must be rejected"
         );
-        assert_eq!(wm.tracked_slots(), 0, "denied calls must not touch watermark");
+        assert_eq!(
+            wm.tracked_slots(),
+            0,
+            "denied calls must not touch watermark"
+        );
 
         // Start valid session owned by "alice".
         let ok_req = TssPhase1Request {

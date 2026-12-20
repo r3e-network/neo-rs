@@ -61,8 +61,12 @@ impl QuoteServiceConfig {
         Self {
             request_path: sealed_data_path.join(QUOTE_REQUEST_FILE),
             quote_path,
-            timeout: Duration::from_millis(cfg.quote_timeout_ms.unwrap_or(DEFAULT_QUOTE_TIMEOUT_MS)),
-            poll_interval: Duration::from_millis(cfg.quote_poll_ms.unwrap_or(DEFAULT_QUOTE_POLL_MS)),
+            timeout: Duration::from_millis(
+                cfg.quote_timeout_ms.unwrap_or(DEFAULT_QUOTE_TIMEOUT_MS),
+            ),
+            poll_interval: Duration::from_millis(
+                cfg.quote_poll_ms.unwrap_or(DEFAULT_QUOTE_POLL_MS),
+            ),
         }
     }
 }

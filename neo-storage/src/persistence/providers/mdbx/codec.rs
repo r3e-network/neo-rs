@@ -181,11 +181,7 @@ pub(crate) fn decode_hash_idx_logical_key(phys: &[u8]) -> [u8; LEDGER_HASH_KEY_L
 
 /// Borrows the logical key bytes for any `(DataTable, physical_key)` pair without allocating.
 #[inline]
-pub(crate) fn with_logical_key<R>(
-    table: DataTable,
-    phys: &[u8],
-    f: impl FnOnce(&[u8]) -> R,
-) -> R {
+pub(crate) fn with_logical_key<R>(table: DataTable, phys: &[u8], f: impl FnOnce(&[u8]) -> R) -> R {
     if table == DataTable::LedgerHashIdx {
         let buf = decode_hash_idx_logical_key(phys);
         f(&buf)

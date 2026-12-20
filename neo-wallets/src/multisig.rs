@@ -27,8 +27,8 @@
 //! `System.Crypto.CheckMultisig` syscall implementation.
 
 use crate::account::Witness;
-use crate::key_pair::KeyPair;
 use crate::helper::witness_from_signature;
+use crate::key_pair::KeyPair;
 use crate::wallet::{WalletError, WalletResult};
 use neo_protocol::contract_scripts::{self as ContractHelper, Contract};
 

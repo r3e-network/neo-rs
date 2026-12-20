@@ -73,7 +73,10 @@ impl PagedLiveCursor {
         self.store_idx = 0;
     }
 
-    fn next_entry(&mut self, snapshot: &PersistenceDataCache) -> Option<(StorageKey, LiveStorageItem)> {
+    fn next_entry(
+        &mut self,
+        snapshot: &PersistenceDataCache,
+    ) -> Option<(StorageKey, LiveStorageItem)> {
         loop {
             self.refill_page(snapshot);
             let overlay_head = self.overlay.get(self.overlay_idx);
@@ -1128,7 +1131,10 @@ mod tests {
             FindOptions::ValuesOnly,
         );
         assert!(iter.next());
-        assert_eq!(iter.value(), StackItem::from_byte_string(0u32.to_le_bytes()));
+        assert_eq!(
+            iter.value(),
+            StackItem::from_byte_string(0u32.to_le_bytes())
+        );
         assert!(
             seek_rows_returned.load(Ordering::Relaxed) <= STORAGE_ITERATOR_PAGE_SIZE,
             "expected bounded first page, fetched {}",
@@ -1169,7 +1175,10 @@ mod tests {
             FindOptions::ValuesOnly,
         );
         assert!(bwd.next());
-        assert_eq!(bwd.value(), StackItem::from_byte_string(10u32.to_le_bytes()));
+        assert_eq!(
+            bwd.value(),
+            StackItem::from_byte_string(10u32.to_le_bytes())
+        );
         let mut bwd_count = 1usize;
         while bwd.next() {
             bwd_count += 1;

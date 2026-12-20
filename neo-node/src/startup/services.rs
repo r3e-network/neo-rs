@@ -2,14 +2,14 @@
 
 use crate::config::NodeConfig;
 use anyhow::{Context, Result};
-use neo_p2p::p2p::ChannelsConfig;
 use neo_oracle::{OracleService, OracleServiceError};
+use neo_p2p::p2p::ChannelsConfig;
 use neo_rpc_server::application_logs::ApplicationLogsService;
 use neo_rpc_server::tokens_tracker::TokensTrackerService;
 use neo_rpc_server::{
     OracleResponseSubmitter, OracleSubmissionError, RpcServer, RpcServerApplicationLogs,
-    RpcServerBlockchain, RpcServerNode, RpcServerOracle, RpcServerSettings,
-    RpcServerSmartContract, RpcServerState, RpcServerUtilities, RpcServerWallet,
+    RpcServerBlockchain, RpcServerNode, RpcServerOracle, RpcServerSettings, RpcServerSmartContract,
+    RpcServerState, RpcServerUtilities, RpcServerWallet,
 };
 use neo_system::NeoSystem;
 use parking_lot::RwLock as ParkingRwLock;

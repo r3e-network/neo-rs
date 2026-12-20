@@ -1,10 +1,12 @@
 //! `ApplicationLogs` + `TokensTracker` plugin RPC differential handler.
 
-use crate::rpc_ops::build_blocks_from_req;
 use crate::build_settings;
+use crate::rpc_ops::build_blocks_from_req;
 use neo_rpc_server::application_logs::{ApplicationLogsService, ApplicationLogsSettings};
 use neo_rpc_server::tokens_tracker::{TokensTracker, TokensTrackerService, TokensTrackerSettings};
-use neo_rpc_server::{RpcServer, RpcServerApplicationLogs, RpcServerConfig, RpcServerTokensTracker};
+use neo_rpc_server::{
+    RpcServer, RpcServerApplicationLogs, RpcServerConfig, RpcServerTokensTracker,
+};
 use neo_storage::persistence::Store;
 use neo_storage::persistence::providers::MemoryStore;
 use neo_system::ExecutionMode;
@@ -45,12 +47,10 @@ pub(crate) fn handle_plugins_rpc_batch(req: &Value, rt: &Runtime) -> Value {
         let _ = rt.block_on(system.shutdown());
         return json!({ "harness_error": format!("add ApplicationLogsService: {e}") });
     }
-    let _ = system.register_committing_handler(
-        Arc::clone(&logs_service) as Arc<dyn neo_system::events::handlers::CommittingHandler + Send + Sync>,
-    );
-    let _ = system.register_committed_handler(
-        Arc::clone(&logs_service) as Arc<dyn neo_system::events::handlers::CommittedHandler + Send + Sync>,
-    );
+    let _ = system.register_committing_handler(Arc::clone(&logs_service)
+        as Arc<dyn neo_system::events::handlers::CommittingHandler + Send + Sync>);
+    let _ = system.register_committed_handler(Arc::clone(&logs_service)
+        as Arc<dyn neo_system::events::handlers::CommittedHandler + Send + Sync>);
 
     let tokens_store: Arc<dyn Store> = Arc::new(MemoryStore::new());
     let tokens_settings = TokensTrackerSettings {
@@ -65,12 +65,10 @@ pub(crate) fn handle_plugins_rpc_batch(req: &Value, rt: &Runtime) -> Value {
         Arc::clone(&tokens_store),
         Arc::clone(&system),
     ));
-    let _ = system.register_committing_handler(
-        Arc::clone(&tracker) as Arc<dyn neo_system::events::handlers::CommittingHandler + Send + Sync>,
-    );
-    let _ = system.register_committed_handler(
-        Arc::clone(&tracker) as Arc<dyn neo_system::events::handlers::CommittedHandler + Send + Sync>,
-    );
+    let _ = system.register_committing_handler(Arc::clone(&tracker)
+        as Arc<dyn neo_system::events::handlers::CommittingHandler + Send + Sync>);
+    let _ = system.register_committed_handler(Arc::clone(&tracker)
+        as Arc<dyn neo_system::events::handlers::CommittedHandler + Send + Sync>);
     let tokens_service = Arc::new(TokensTrackerService::new(tokens_settings, tokens_store));
     if let Err(e) = system.add_service::<TokensTrackerService, _>(Arc::clone(&tokens_service)) {
         let _ = rt.block_on(system.shutdown());

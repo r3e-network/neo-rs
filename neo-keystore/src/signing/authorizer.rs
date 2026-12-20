@@ -24,12 +24,12 @@
 //! already encodes the canonical `CheckSig`/`CheckMultisig` invocation-script
 //! layouts.
 
-use neo_wallets::account::Witness;
-use neo_wallets::multisig::{ContractSignatureContext, SignatureAddOutcome};
-use neo_protocol::contract_scripts::Contract;
 use neo_primitives::UInt160;
+use neo_protocol::contract_scripts::Contract;
 use neo_protocol::get_sign_data_vec;
 use neo_protocol::payloads::{Transaction, TransactionAttribute};
+use neo_wallets::account::Witness;
+use neo_wallets::multisig::{ContractSignatureContext, SignatureAddOutcome};
 use num_bigint::BigInt;
 use std::fmt;
 

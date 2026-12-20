@@ -1,12 +1,12 @@
 //! TEE-backed wallet implementation for RPC and local signing.
 
-use neo_wallets::external_key::{AccountIndex, ExternalKeyAccount, SigningBackend};
 use crate::tee::{SealedKey, TeeError, TeeWallet as EnclaveWallet, TeeWalletProvider};
-use neo_wallets::{KeyPair, Version, Wallet, WalletAccount, WalletError, WalletResult};
-use neo_protocol::contract_scripts::Contract;
 use neo_primitives::UInt160;
 use neo_protocol::ProtocolSettings;
+use neo_protocol::contract_scripts::Contract;
 use neo_protocol::payloads::transaction::Transaction;
+use neo_wallets::external_key::{AccountIndex, ExternalKeyAccount, SigningBackend};
+use neo_wallets::{KeyPair, Version, Wallet, WalletAccount, WalletError, WalletResult};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -379,8 +379,8 @@ fn map_tee_error(err: TeeError) -> WalletError {
 mod tests {
     use super::*;
     use neo_cryptography::{Crypto, Secp256r1Crypto};
-    use neo_protocol::contract_scripts as ContractHelper;
     use neo_primitives::WitnessScope;
+    use neo_protocol::contract_scripts as ContractHelper;
     use neo_protocol::get_sign_data_vec;
     use neo_protocol::payloads::Signer;
     use tempfile::tempdir;

@@ -28,10 +28,7 @@ impl RpcServerUtilities {
         Ok(server.list_plugins())
     }
 
-    fn validate_address_handler(
-        server: &RpcServer,
-        params: &[Value],
-    ) -> Result<Value, RpcError> {
+    fn validate_address_handler(server: &RpcServer, params: &[Value]) -> Result<Value, RpcError> {
         let address = params
             .first()
             .and_then(|v| v.as_str())

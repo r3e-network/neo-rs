@@ -144,10 +144,7 @@ impl<'a> ImportRun<'a> {
                 .next()
                 .expect("a run of one block holds one block");
             persist_single_block(self.system, self.chain_parent, decoded).with_context(|| {
-                format!(
-                    "failed to persist the decoded block ({})",
-                    trigger.as_str()
-                )
+                format!("failed to persist the decoded block ({})", trigger.as_str())
             })?
         } else {
             persist_empty_run(self.system, self.chain_parent, run, trigger).with_context(|| {

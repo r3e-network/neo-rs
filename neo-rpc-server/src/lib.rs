@@ -62,9 +62,7 @@ pub use rpc_server::{
 pub use rpc_server_application_logs::RpcServerApplicationLogs;
 pub use rpc_server_blockchain::RpcServerBlockchain;
 pub use rpc_server_node::RpcServerNode;
-pub use rpc_server_oracle::{
-    OracleResponseSubmitter, OracleSubmissionError, RpcServerOracle,
-};
+pub use rpc_server_oracle::{OracleResponseSubmitter, OracleSubmissionError, RpcServerOracle};
 pub use rpc_server_privacy::{EncryptedTransactionSubmitter, MempoolCiphertext, RpcServerPrivacy};
 pub use rpc_server_settings::{RpcServerConfig, RpcServerSettings};
 pub use rpc_server_state::RpcServerState;

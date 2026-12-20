@@ -369,7 +369,8 @@ fn run_chaos_seed(seed: u64, byzantine_primary: bool) -> SimResult {
                 },
                 s.context().has_sent_commit(),
                 s.context()
-                    .proposed_block_hash.map_or_else(|| "-".to_string(), |h| format!("{h}")[2..10].to_string()),
+                    .proposed_block_hash
+                    .map_or_else(|| "-".to_string(), |h| format!("{h}")[2..10].to_string()),
             )
         })
         .collect();

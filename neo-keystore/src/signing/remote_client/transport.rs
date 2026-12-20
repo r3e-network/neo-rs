@@ -22,10 +22,10 @@ pub fn build_pinned_mtls_client(
     let client_cert = fs::read(client_certificate_path).with_context(|| {
         format!("failed to read remote signer client certificate for '{provider_id}'")
     })?;
-    let client_key = Zeroizing::new(
-        fs::read(client_private_key_path)
-            .with_context(|| format!("failed to read remote signer client key for '{provider_id}'"))?,
-    );
+    let client_key =
+        Zeroizing::new(fs::read(client_private_key_path).with_context(|| {
+            format!("failed to read remote signer client key for '{provider_id}'")
+        })?);
     let ca = Certificate::from_pem(&ca_pem)
         .context("remote signer CA is not a valid PEM certificate")?;
     let mut identity_pem = Zeroizing::new(client_cert);

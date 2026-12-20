@@ -5,15 +5,13 @@
 //! a future height, differs from the expected hash, or carries an invalid
 //! validator witness.
 
-use neo_mpt::{
-    MAX_PROOF_KEY_BYTES, MAX_PROOF_NODE_BYTES, MAX_PROOF_NODES, MemorySnapshot, Trie,
-};
+use neo_keystore::signing::TrustedSignerClient;
+use neo_mpt::{MAX_PROOF_KEY_BYTES, MAX_PROOF_NODE_BYTES, MAX_PROOF_NODES, MemorySnapshot, Trie};
 use neo_primitives::UInt256;
 use neo_protocol::protocol_settings::ProtocolSettings;
 use neo_storage::persistence::store::Store;
 use neo_storage::persistence::{PersistenceDataCache, SeekDirection};
 use neo_storage::types::StorageKey;
-use neo_keystore::signing::TrustedSignerClient;
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -314,15 +312,15 @@ mod tests {
     use crate::state_service::commit_handlers::serialize_state_root_record;
     use neo_execution::Contract;
     use neo_execution::{NativeContract, Role, role_management::RoleManagement};
+    use neo_keystore::signing::{
+        AuthenticatedContext, FrozenSignIntent, SIGNING_SCHEMA_VERSION, SignRequest, SignResponse,
+        SignResult, SignerService, SigningKeyResolver,
+    };
     use neo_protocol::witness::Witness;
     use neo_storage::StorageItem;
     use neo_storage::persistence::providers::memory_store::MemoryStore;
     use neo_storage::persistence::store_cache::StoreCache;
     use neo_vm::OpCode;
-    use neo_keystore::signing::{
-        AuthenticatedContext, FrozenSignIntent, SIGNING_SCHEMA_VERSION, SignRequest, SignResponse,
-        SignResult, SignerService, SigningKeyResolver,
-    };
     use neo_wallets::{KeyPair, Nep6Wallet};
     use std::collections::{BTreeMap, BTreeSet};
     use std::time::Duration;

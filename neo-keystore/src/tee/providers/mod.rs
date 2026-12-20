@@ -529,7 +529,9 @@ impl fmt::Debug for EphemeralSessionBinding {
 /// a 32-byte CSPRNG nonce in `[32..64]`, calls [`TeeProvider::attest`], and
 /// verifies that the returned measurement is hardware-backed, chain-verified,
 /// and carries the exact `report_data` prefix.
-pub fn bind_ephemeral_session_key(provider: &dyn TeeProvider) -> TeeResult<EphemeralSessionBinding> {
+pub fn bind_ephemeral_session_key(
+    provider: &dyn TeeProvider,
+) -> TeeResult<EphemeralSessionBinding> {
     if !provider.is_available() {
         return Err(TeeError::FeatureNotEnabled(format!(
             "TEE hardware device for '{}' is not available on this host",
@@ -780,7 +782,10 @@ mod tests {
                 Err(TeeError::FeatureNotEnabled("unused".to_string()))
             }
 
-            fn derive_sealing_key(&self, _sealed_data_path: &Path) -> TeeResult<Zeroizing<[u8; 32]>> {
+            fn derive_sealing_key(
+                &self,
+                _sealed_data_path: &Path,
+            ) -> TeeResult<Zeroizing<[u8; 32]>> {
                 Err(TeeError::FeatureNotEnabled("unused".to_string()))
             }
         }

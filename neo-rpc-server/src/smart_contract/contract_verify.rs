@@ -59,7 +59,7 @@ pub(super) fn invoke_contract_verify(
 
     if verify_method.return_type != ContractParameterType::Boolean {
         return Err(RpcError::invalid_contract_verification()
-                .with_data("The verify method doesn't return boolean value."),);
+            .with_data("The verify method doesn't return boolean value."));
     }
 
     let signers = signers

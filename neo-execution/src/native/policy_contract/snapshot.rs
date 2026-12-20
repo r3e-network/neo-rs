@@ -172,10 +172,7 @@ impl PolicyContract {
     {
         let mut blocked = std::collections::HashSet::new();
         let prefix = StorageKey::create(Self::ID, Self::PREFIX_BLOCKED_ACCOUNT);
-        for (key, _) in snapshot.find(
-            Some(&prefix),
-            neo_storage::types::SeekDirection::Forward,
-        ) {
+        for (key, _) in snapshot.find(Some(&prefix), neo_storage::types::SeekDirection::Forward) {
             if key.id != Self::ID {
                 continue;
             }
@@ -310,10 +307,7 @@ impl PolicyContract {
     {
         let prefix = Self::whitelist_fee_contract_prefix_key(contract_hash);
         snapshot
-            .find(
-                Some(&prefix),
-                neo_storage::types::SeekDirection::Forward,
-            )
+            .find(Some(&prefix), neo_storage::types::SeekDirection::Forward)
             .next()
             .is_some()
     }

@@ -18,11 +18,9 @@ use std::collections::HashSet;
 use std::fmt;
 use std::sync::Arc;
 
-use neo_mpt::{
-    MptResult, MptStoreSnapshot, PathTrie, StateProof, Trie, TrieEntry, node_key,
-};
 use neo_execution::NativeContract;
 use neo_execution::contract_management::ContractManagement;
+use neo_mpt::{MptResult, MptStoreSnapshot, PathTrie, StateProof, Trie, TrieEntry, node_key};
 use neo_primitives::{UInt160, UInt256};
 use neo_storage::persistence::StoreCache;
 use neo_storage::types::StorageKey;
@@ -532,8 +530,8 @@ fn resolve_storage_key_in_trie(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use neo_mpt::{MAX_PROOF_KEY_BYTES, MptError, Node};
     use neo_execution::{ContractState, NefFile, manifest::ContractManifest};
+    use neo_mpt::{MAX_PROOF_KEY_BYTES, MptError, Node};
     use neo_primitives::UInt160;
     use neo_storage::persistence::providers::memory_store::MemoryStore;
     use neo_storage::persistence::store::Store;

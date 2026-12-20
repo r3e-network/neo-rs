@@ -97,7 +97,8 @@ pub(crate) fn check_storage_access(
                 }
                 if !read_only
                     && let Some(probe_dir) = path.ancestors().find(|a| a.exists())
-                    && let Some(free_bytes) = crate::ops::doctor::probe_storage_free_bytes(probe_dir)
+                    && let Some(free_bytes) =
+                        crate::ops::doctor::probe_storage_free_bytes(probe_dir)
                 {
                     const ONE_GIB: u64 = 1024 * 1024 * 1024;
                     const TEN_GIB: u64 = 10 * ONE_GIB;

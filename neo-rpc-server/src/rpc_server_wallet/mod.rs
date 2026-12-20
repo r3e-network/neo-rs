@@ -18,12 +18,12 @@ use neo_vm::OpCode;
 use neo_vm::ScriptBuilder;
 use neo_vm::VmState as VMState;
 pub mod tx_builder;
-use neo_wallets::helper::Helper as WalletHelper;
 use neo_keystore::signing::{
     AccountSignature, AuthorizationLimits, FrozenSignIntent, ProtocolContext,
     SIGNING_SCHEMA_VERSION, SignPayload, SignPurpose, SignResponse, SignResult,
     TransactionAuthorizationError, TransactionAuthorizer, TransactionChainQuery,
 };
+use neo_wallets::helper::Helper as WalletHelper;
 use neo_wallets::{
     ContractSignatureContext, KeyPair, Nep6Wallet, TransferOutput, Wallet as CoreWallet,
     WalletAccount, WalletError, WalletResult,
@@ -172,9 +172,7 @@ impl RpcServerWallet {
             WalletError::AccountNotFound(hash) => {
                 RpcError::unknown_account().with_data(format!("{hash}"))
             }
-            WalletError::InsufficientFunds => {
-                RpcError::insufficient_funds_wallet()
-            }
+            WalletError::InsufficientFunds => RpcError::insufficient_funds_wallet(),
             WalletError::Io(err) => {
                 tracing::warn!(target: "neo::rpc::wallet", error = %err, "wallet I/O error");
                 internal_error("Wallet I/O failure.")
@@ -183,9 +181,7 @@ impl RpcServerWallet {
         }
     }
     fn require_wallet(server: &RpcServer) -> Result<Arc<dyn CoreWallet>, RpcError> {
-        server
-            .wallet()
-            .ok_or_else(RpcError::no_opened_wallet)
+        server.wallet().ok_or_else(RpcError::no_opened_wallet)
     }
 
     /// Drives an authorizer chain-port future to completion.

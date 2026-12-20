@@ -20,7 +20,8 @@ impl reqwest::dns::Resolve for SsrfGuardDnsResolver {
             if is_localhost_name(&host) {
                 return Err(Box::new(SsrfBlockedError(format!(
                     "target host '{host}' is blocked by SSRF policy"
-                ))) as Box<dyn std::error::Error + Send + Sync>);
+                )))
+                    as Box<dyn std::error::Error + Send + Sync>);
             }
             let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
                 .await
@@ -30,14 +31,16 @@ impl reqwest::dns::Resolve for SsrfGuardDnsResolver {
                 return Err(Box::new(std::io::Error::new(
                     std::io::ErrorKind::AddrNotAvailable,
                     "DNS lookup returned no addresses",
-                )) as Box<dyn std::error::Error + Send + Sync>);
+                ))
+                    as Box<dyn std::error::Error + Send + Sync>);
             }
             for addr in &addrs {
                 if is_internal_ip(addr.ip()) {
                     return Err(Box::new(SsrfBlockedError(format!(
                         "target '{host}' resolved to disallowed IP {}",
                         addr.ip()
-                    ))) as Box<dyn std::error::Error + Send + Sync>);
+                    )))
+                        as Box<dyn std::error::Error + Send + Sync>);
                 }
             }
             Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)

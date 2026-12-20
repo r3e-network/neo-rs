@@ -14,23 +14,33 @@ pub(super) fn map_relay_result(result: RelayOutcome) -> Result<Value, RpcError> 
         VerifyResult::Succeed => Ok(json!({ "hash": result.hash.to_string() })),
         // C# `RpcServer.Node.cs:87-109`: every non-Succeed branch attaches
         // `reason.ToString()` via `.WithData(...)`.
-        VerifyResult::AlreadyExists => Err(RpcError::already_exists().with_data("AlreadyExists"),),
-        VerifyResult::AlreadyInPool => Err(RpcError::already_in_pool().with_data("AlreadyInPool"),),
-        VerifyResult::OutOfMemory => Err(RpcError::mempool_cap_reached().with_data("OutOfMemory"),),
-        VerifyResult::InvalidScript => Err(RpcError::invalid_script().with_data("InvalidScript"),),
-        VerifyResult::InvalidAttribute => Err(RpcError::invalid_attribute().with_data("InvalidAttribute"),),
-        VerifyResult::InvalidSignature => Err(RpcError::invalid_signature().with_data("InvalidSignature"),),
-        VerifyResult::OverSize => Err(RpcError::invalid_size().with_data("OverSize"),),
-        VerifyResult::Expired => Err(RpcError::expired_transaction().with_data("Expired"),),
+        VerifyResult::AlreadyExists => Err(RpcError::already_exists().with_data("AlreadyExists")),
+        VerifyResult::AlreadyInPool => Err(RpcError::already_in_pool().with_data("AlreadyInPool")),
+        VerifyResult::OutOfMemory => Err(RpcError::mempool_cap_reached().with_data("OutOfMemory")),
+        VerifyResult::InvalidScript => Err(RpcError::invalid_script().with_data("InvalidScript")),
+        VerifyResult::InvalidAttribute => {
+            Err(RpcError::invalid_attribute().with_data("InvalidAttribute"))
+        }
+        VerifyResult::InvalidSignature => {
+            Err(RpcError::invalid_signature().with_data("InvalidSignature"))
+        }
+        VerifyResult::OverSize => Err(RpcError::invalid_size().with_data("OverSize")),
+        VerifyResult::Expired => Err(RpcError::expired_transaction().with_data("Expired")),
         // C# `RpcServer.Node.cs:102-103`: both `Expired` and `NotYetValid` map
         // to `RpcError.ExpiredTransaction` (-510), carrying `"NotYetValid"` in data.
-        VerifyResult::NotYetValid => Err(RpcError::expired_transaction().with_data("NotYetValid"),),
-        VerifyResult::InsufficientFunds => Err(RpcError::insufficient_funds().with_data("InsufficientFunds"),),
-        VerifyResult::PolicyFail => Err(RpcError::policy_failed().with_data("PolicyFail"),),
-        VerifyResult::UnableToVerify => Err(RpcError::verification_failed().with_data("UnableToVerify"),),
-        VerifyResult::Invalid => Err(RpcError::verification_failed().with_data("Invalid"),),
-        VerifyResult::HasConflicts => Err(RpcError::verification_failed().with_data("HasConflicts"),),
-        VerifyResult::Unknown => Err(RpcError::verification_failed().with_data("Unknown"),),
+        VerifyResult::NotYetValid => Err(RpcError::expired_transaction().with_data("NotYetValid")),
+        VerifyResult::InsufficientFunds => {
+            Err(RpcError::insufficient_funds().with_data("InsufficientFunds"))
+        }
+        VerifyResult::PolicyFail => Err(RpcError::policy_failed().with_data("PolicyFail")),
+        VerifyResult::UnableToVerify => {
+            Err(RpcError::verification_failed().with_data("UnableToVerify"))
+        }
+        VerifyResult::Invalid => Err(RpcError::verification_failed().with_data("Invalid")),
+        VerifyResult::HasConflicts => {
+            Err(RpcError::verification_failed().with_data("HasConflicts"))
+        }
+        VerifyResult::Unknown => Err(RpcError::verification_failed().with_data("Unknown")),
         // The node could not process the inventory for a local reason. The
         // inventory was not judged, so this is an internal error rather than a
         // verification failure attributed to the caller's payload.
@@ -56,9 +66,7 @@ where
 {
     let (tx, rx) = oneshot::channel::<RelayOutcome>();
     send(RelayReply::Oneshot(tx))?;
-    match block_on_rpc(
-        async move { Ok::<_, RpcError>(tokio::time::timeout(timeout, rx).await) },
-    ) {
+    match block_on_rpc(async move { Ok::<_, RpcError>(tokio::time::timeout(timeout, rx).await) }) {
         Ok(Ok(Ok(outcome))) => Ok(outcome),
         Ok(Ok(Err(_))) => Err(internal_error("relay result channel closed")),
         Ok(Err(_)) => Err(internal_error("relay result timed out")),

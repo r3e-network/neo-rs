@@ -11,10 +11,7 @@ use crate::rpc_server::RpcServer;
 
 use super::helpers::{expect_string_param, internal_error, invalid_params};
 
-pub(super) fn get_unclaimed_gas(
-    server: &RpcServer,
-    params: &[Value],
-) -> Result<Value, RpcError> {
+pub(super) fn get_unclaimed_gas(server: &RpcServer, params: &[Value]) -> Result<Value, RpcError> {
     let address_text = expect_string_param(params, 0, "getunclaimedgas")?;
     let version = server.system().settings().address_version;
     let script_hash = if let Ok(hash) = UInt160::from_str(&address_text) {

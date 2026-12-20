@@ -11,10 +11,10 @@
 
 use super::{BlockchainCommand, Import, ImportError, ImportResult};
 use crate::NeoSystem;
+use neo_execution::LedgerContract;
 use neo_p2p::p2p::payloads::{
     block::Block as PayloadBlock, header::Header, transaction::Transaction,
 };
-use neo_execution::LedgerContract;
 use neo_primitives::{UInt160, UInt256};
 use neo_protocol::payloads::Block;
 use neo_protocol::protocol_settings::ProtocolSettings;

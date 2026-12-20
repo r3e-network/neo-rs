@@ -89,9 +89,8 @@ impl LocalNodeHandle {
     /// the background actor loop silently.
     pub fn configure(&self, mut config: ChannelsConfig) -> ChannelResult<()> {
         let prebound_listener = if let Some(endpoint) = config.tcp {
-            let listener = super::actor::bind_p2p_listener(endpoint).map_err(|err| {
-                format!("failed to bind P2P TCP listener on {endpoint}: {err}")
-            })?;
+            let listener = super::actor::bind_p2p_listener(endpoint)
+                .map_err(|err| format!("failed to bind P2P TCP listener on {endpoint}: {err}"))?;
             listener
                 .set_nonblocking(true)
                 .map_err(|err| format!("failed to set P2P listener non-blocking: {err}"))?;

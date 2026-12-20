@@ -574,7 +574,10 @@ mod tests {
             StackItem::from_i64(-1),
         ]);
         div(&mut div_min, &instruction(OpCode::DIV)).unwrap();
-        assert_eq!(pop(&mut div_min).as_int().unwrap(), -BigInt::from(i128::MIN));
+        assert_eq!(
+            pop(&mut div_min).as_int().unwrap(),
+            -BigInt::from(i128::MIN)
+        );
 
         assert!(run_bool(
             StackItem::Integer(VmInteger::from_i128(i128::MIN)),

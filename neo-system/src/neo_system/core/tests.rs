@@ -1,8 +1,8 @@
 use super::*;
 use crate::events::handlers::{CommittingHandler, WalletChangedHandler};
-use neo_p2p::p2p::ChannelsConfig;
 use neo_execution::contract::Contract;
 use neo_execution::ledger_contract::LedgerContract;
+use neo_p2p::p2p::ChannelsConfig;
 use neo_primitives::{UInt160, UInt256};
 use neo_protocol::payloads::Block as LedgerBlock;
 use neo_protocol::payloads::Header as LedgerBlockHeader;

@@ -234,8 +234,9 @@ impl RpcServerNode {
         // MaxTransactionSize *before* deserialization and rejects oversize
         // payloads with the -509 invalid-size error.
         if raw.len() > MAX_TRANSACTION_SIZE {
-            return Err(RpcError::invalid_size()
-                .with_data("Transaction size exceeds the maximum allowed."));
+            return Err(
+                RpcError::invalid_size().with_data("Transaction size exceeds the maximum allowed.")
+            );
         }
         let transaction = Transaction::from_bytes(&raw)
             .map_err(|err| invalid_params(format!("Invalid transaction: {err}")))?;

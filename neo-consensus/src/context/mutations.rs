@@ -708,21 +708,20 @@ impl ConsensusContext {
                     Ok(None)
                 }
             };
-            let read_u8_bytes_map =
-                |r: &mut MemoryReader<'_>| -> IoResult<HashMap<u8, Vec<u8>>> {
-                    let len = read_count(r, MAX_VALIDATOR_ENTRIES)?;
-                    let mut map = HashMap::with_capacity(len);
-                    for _ in 0..len {
-                        let k = r.read_u8()?;
-                        let v = r.read_var_bytes(MAX_BLOB_BYTES)?;
-                        if map.insert(k, v).is_some() {
-                            return Err(IoError::invalid_data(
-                                "duplicate validator index in persisted consensus state",
-                            ));
-                        }
+            let read_u8_bytes_map = |r: &mut MemoryReader<'_>| -> IoResult<HashMap<u8, Vec<u8>>> {
+                let len = read_count(r, MAX_VALIDATOR_ENTRIES)?;
+                let mut map = HashMap::with_capacity(len);
+                for _ in 0..len {
+                    let k = r.read_u8()?;
+                    let v = r.read_var_bytes(MAX_BLOB_BYTES)?;
+                    if map.insert(k, v).is_some() {
+                        return Err(IoError::invalid_data(
+                            "duplicate validator index in persisted consensus state",
+                        ));
                     }
-                    Ok(map)
-                };
+                }
+                Ok(map)
+            };
 
             let block_index = reader.read_u32()?;
             let view_number = reader.read_u8()?;

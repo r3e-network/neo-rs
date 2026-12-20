@@ -136,10 +136,9 @@ impl StateServiceCommitHandlers {
         if !self.state_root_enabled || self.full_state {
             return Ok(None);
         }
-        let (rebuilt_root, stats) =
-            crate::state_service::snap_sync::rebuild_mpt_from_plain_state(
-                store, tip_height, false,
-            )?;
+        let (rebuilt_root, stats) = crate::state_service::snap_sync::rebuild_mpt_from_plain_state(
+            store, tip_height, false,
+        )?;
         {
             let mut trie_state = self.trie_state.lock();
             trie_state.current_root = Some(rebuilt_root.root_hash);
@@ -743,9 +742,7 @@ impl StateServiceCommitHandlers {
             sink(StateRootCommitProfile {
                 change_extraction,
                 mpt,
-                mpt_detail: mpt_profile
-                    .as_deref()
-                    .map_or_default(MptProfile::snapshot),
+                mpt_detail: mpt_profile.as_deref().map_or_default(MptProfile::snapshot),
             });
         }
 

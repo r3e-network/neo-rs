@@ -69,12 +69,12 @@ mod tests {
     use super::*;
     use tempfile::tempdir;
 
+    use neo_keystore::tee::attestation::AttestationReport;
     use neo_primitives::UInt256;
     use neo_protocol::ProtocolSettings;
     use neo_protocol::payloads::transaction::Transaction;
     use neo_rpc_server::EncryptedTransactionSubmitter;
     use neo_wallets::KeyPair;
-    use neo_keystore::tee::attestation::AttestationReport;
 
     fn build_privacy_test_transaction(keypair: &KeyPair) -> Transaction {
         use neo_primitives::WitnessScope;

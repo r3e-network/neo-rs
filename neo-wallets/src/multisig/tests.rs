@@ -1,8 +1,6 @@
 use super::*;
-use neo_protocol::contract_scripts::{
-    verify_witness_multi_signature, verify_witness_signature,
-};
 use neo_primitives::{ContractParameterType, UInt160};
+use neo_protocol::contract_scripts::{verify_witness_multi_signature, verify_witness_signature};
 
 const MESSAGE: &[u8] = b"task-18 multisig witness round trip";
 

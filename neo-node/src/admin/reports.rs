@@ -14,10 +14,10 @@ use super::AdminNodeFacts;
 use super::profile::load_profile;
 #[cfg(feature = "ai-diagnostics")]
 use crate::ai_agent::AiAgentRuntime;
-use crate::sync::backup::network_name;
 use crate::config::{NodeConfig, SignerProviderKind};
 use crate::keystore::signing_provider::NodeSignerRuntime;
 use crate::keystore::wallet_provider::NodeWalletProvider;
+use crate::sync::backup::network_name;
 use neo_wallets::WalletProvider;
 
 /// Account listing cap: the console never enumerates unbounded account sets.
@@ -197,26 +197,24 @@ pub(super) fn signers_report(
     };
 
     let section = node_config.signer_service.as_ref();
-    let required_purposes = section
-        .map_or_default(|section| {
-            section
-                .required_purposes
-                .iter()
-                .map(|purpose| format!("{purpose:?}"))
-                .collect()
-        });
-    let providers = section
-        .map_or_default(|section| {
-            section
-                .providers
-                .iter()
-                .map(|provider| SignerProviderInfo {
-                    name: provider.id.clone(),
-                    kind: provider_kind_label(provider.kind).to_string(),
-                    endpoint: provider.endpoint.clone(),
-                })
-                .collect()
-        });
+    let required_purposes = section.map_or_default(|section| {
+        section
+            .required_purposes
+            .iter()
+            .map(|purpose| format!("{purpose:?}"))
+            .collect()
+    });
+    let providers = section.map_or_default(|section| {
+        section
+            .providers
+            .iter()
+            .map(|provider| SignerProviderInfo {
+                name: provider.id.clone(),
+                kind: provider_kind_label(provider.kind).to_string(),
+                endpoint: provider.endpoint.clone(),
+            })
+            .collect()
+    });
 
     SignersReport {
         enabled,
@@ -318,8 +316,7 @@ pub(super) fn tee_report(node_config: &NodeConfig, facts: &AdminNodeFacts) -> Te
         available: cfg!(feature = "tee"),
         mode: mode.to_string(),
         privacy_enabled: privacy.is_some_and(|privacy| privacy.enabled),
-        encryption_mode: privacy
-            .map_or_default(|privacy| privacy.encryption_mode.clone()),
+        encryption_mode: privacy.map_or_default(|privacy| privacy.encryption_mode.clone()),
         allow_simulation: crate::env::flag("NEO_TEE_ALLOW_SIMULATION", false),
         attestation_verified: facts.tee_hardware_attested,
         wallet_sealed: facts.tee_wallet_enabled,

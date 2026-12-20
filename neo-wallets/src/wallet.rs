@@ -8,9 +8,9 @@
 
 use crate::account::WalletAccount;
 use crate::key_pair::KeyPair;
-use neo_protocol::contract_scripts::Contract;
 use neo_primitives::{UInt160, UInt256};
 use neo_protocol::ProtocolSettings;
+use neo_protocol::contract_scripts::Contract;
 use std::fmt;
 use std::sync::Arc;
 

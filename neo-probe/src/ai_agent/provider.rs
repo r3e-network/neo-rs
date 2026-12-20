@@ -546,8 +546,10 @@ impl ModelProvider for HttpTransport {
         let status = response.status();
         let body = read_body_limited(response).await;
         if !status.is_success() {
-            let message = body
-                .as_ref().map_or_else(|_| "unreadable response".to_owned(), |body| String::from_utf8_lossy(body).into_owned());
+            let message = body.as_ref().map_or_else(
+                |_| "unreadable response".to_owned(),
+                |body| String::from_utf8_lossy(body).into_owned(),
+            );
             return Err(ProviderError::Http {
                 status: status.as_u16(),
                 message: message.chars().take(512).collect(),

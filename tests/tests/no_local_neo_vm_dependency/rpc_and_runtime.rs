@@ -385,8 +385,9 @@ fn single_signature_invocation_layout_is_parsed_once() {
         );
     }
 
-    let witness_verification =
-        production_source(&read_source(workspace.join("neo-execution/src/witness_verification.rs")));
+    let witness_verification = production_source(&read_source(
+        workspace.join("neo-execution/src/witness_verification.rs"),
+    ));
     assert!(
         witness_verification.contains("neo_protocol::contract_scripts::verify_witness_signature("),
         "neo-execution/src/witness_verification.rs should delegate to neo-protocol"

@@ -161,8 +161,7 @@ where
                 } else {
                     indexes[0]
                 };
-                let Some(last_child_arc) = node.children()[last_index as usize].clone()
-                else {
+                let Some(last_child_arc) = node.children()[last_index as usize].clone() else {
                     *node = Node::new();
                     return Ok(true);
                 };

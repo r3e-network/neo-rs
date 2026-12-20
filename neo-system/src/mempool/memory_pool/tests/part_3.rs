@@ -526,11 +526,23 @@ fn full_pool_expired_low_fee_tx_returns_expired_instead_of_out_of_memory() {
         neo_storage::StorageItem::from_bytes(idx_bytes),
     );
 
-    let tx1 =
-        build_signed_transaction_with_valid_until(&settings, [1u8; 32], 50_000_000, 0, Vec::new(), 50);
+    let tx1 = build_signed_transaction_with_valid_until(
+        &settings,
+        [1u8; 32],
+        50_000_000,
+        0,
+        Vec::new(),
+        50,
+    );
     add_succeed(&mut pool, tx1, &snapshot, &settings);
-    let tx2 =
-        build_signed_transaction_with_valid_until(&settings, [2u8; 32], 50_000_000, 0, Vec::new(), 50);
+    let tx2 = build_signed_transaction_with_valid_until(
+        &settings,
+        [2u8; 32],
+        50_000_000,
+        0,
+        Vec::new(),
+        50,
+    );
     add_succeed(&mut pool, tx2, &snapshot, &settings);
 
     let expired_low_fee = build_signed_transaction_with_valid_until(

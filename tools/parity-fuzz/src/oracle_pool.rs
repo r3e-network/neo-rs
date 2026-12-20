@@ -61,7 +61,14 @@ impl OracleWorker {
         program: &str,
         args: &[String],
         name: &str,
-    ) -> Result<(Child, BufWriter<ChildStdin>, Receiver<Result<String, String>>), String> {
+    ) -> Result<
+        (
+            Child,
+            BufWriter<ChildStdin>,
+            Receiver<Result<String, String>>,
+        ),
+        String,
+    > {
         let mut child = Command::new(program)
             .args(args)
             .stdin(Stdio::piped())
@@ -231,7 +238,10 @@ impl ThreeWayTrio {
     }
 
     /// Evaluates one request on all three oracles and returns `(classification, cs, go, rs)`.
-    pub(crate) fn evaluate(&mut self, req: &Value) -> Result<(TriState, Value, Value, Value), String> {
+    pub(crate) fn evaluate(
+        &mut self,
+        req: &Value,
+    ) -> Result<(TriState, Value, Value, Value), String> {
         let op = req.get("op").and_then(Value::as_str).unwrap_or("");
         let r_cs = self.cs.call(req)?;
         let r_go = self.go.call(req)?;
@@ -434,7 +444,12 @@ impl ClusterLedger {
             .unwrap_or_else(|| "$".to_string());
         let fp_raw = format!("{target}|{}|{op}|{diff_path}", state.label());
         let digest = neo_cryptography::Crypto::sha256(fp_raw.as_bytes());
-        let key = format!("{target}:{}:{}:{}", state.label(), op, hex::encode(&digest[..5]));
+        let key = format!(
+            "{target}:{}:{}:{}",
+            state.label(),
+            op,
+            hex::encode(&digest[..5])
+        );
         let entry = self.counts.entry(key.clone()).or_insert(0);
         let is_new = *entry == 0;
         *entry += 1;
@@ -525,9 +540,8 @@ pub(crate) fn save_divergence(
 ) -> Result<PathBuf, String> {
     let dir = base_dir.join(state.bucket_dir());
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let digest = neo_cryptography::Crypto::sha256(
-        serde_json::to_string(req).unwrap_or_default().as_bytes(),
-    );
+    let digest =
+        neo_cryptography::Crypto::sha256(serde_json::to_string(req).unwrap_or_default().as_bytes());
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()

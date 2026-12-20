@@ -38,8 +38,8 @@ use zeroize::Zeroizing;
 use super::{
     SecurityTier, TeeBackend, TeeCapabilities, TeeEvidencePolicy, TeeMeasurement, TeeProvider,
 };
-use neo_wallets::memlock::LockedSecret;
 use crate::tee::error::{TeeError, TeeResult};
+use neo_wallets::memlock::LockedSecret;
 
 const SOFTWARE_ROOT_KEY_FILE: &str = "software_root.key";
 const SOFTWARE_HKDF_SALT: &[u8] = b"neo-rs-software-tee-hkdf-salt-v1";
@@ -274,9 +274,10 @@ impl TeeProvider for SoftwareTeeProvider {
 
         let mac_verified = match self.root_key.lock().as_ref() {
             Some(root) => {
-                let expected = hmac_sha256(root.as_bytes(), &token.signing_bytes()).map_err(|e| {
-                    TeeError::CryptoError(format!("software TEE HMAC-SHA256 failed: {e}"))
-                })?;
+                let expected =
+                    hmac_sha256(root.as_bytes(), &token.signing_bytes()).map_err(|e| {
+                        TeeError::CryptoError(format!("software TEE HMAC-SHA256 failed: {e}"))
+                    })?;
                 if !ct_hash_eq(&expected, &mac) {
                     return Err(TeeError::AttestationFailed(
                         "software TEE token HMAC verification failed".to_string(),

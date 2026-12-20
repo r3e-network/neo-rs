@@ -372,8 +372,6 @@ mod tests {
         assert!(limiter.try_acquire(ip_c).is_none(), "global cap reached");
 
         drop(g1);
-        let _g4 = limiter
-            .try_acquire(ip_a)
-            .expect("slot freed after drop");
+        let _g4 = limiter.try_acquire(ip_a).expect("slot freed after drop");
     }
 }

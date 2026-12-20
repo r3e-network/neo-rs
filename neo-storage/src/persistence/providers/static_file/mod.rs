@@ -882,7 +882,10 @@ impl StaticFileStore {
     /// and rejecting rollbacks below `committed_head` while allowing concurrent
     /// appends past `committed_head`.
     #[must_use]
-    pub fn pin_committed_head(&self, committed_head: StaticFileHead) -> StaticFileCheckpointPin<'_> {
+    pub fn pin_committed_head(
+        &self,
+        committed_head: StaticFileHead,
+    ) -> StaticFileCheckpointPin<'_> {
         let prune_guard = self.prune_gate.read();
         let pin_id = self.next_pin_id.fetch_add(1, Ordering::Relaxed);
         self.pinned_heads.lock().push((pin_id, committed_head));

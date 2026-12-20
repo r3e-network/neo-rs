@@ -4,9 +4,9 @@
 //! compression) and `NetworkMessage::from_bytes` for a 500-transaction block.
 
 use criterion::{Criterion, black_box};
+use neo_p2p::p2p::{Message, NetworkMessage, ProtocolMessage};
 use neo_primitives::UInt160;
 use neo_primitives::WitnessScope;
-use neo_p2p::p2p::{Message, NetworkMessage, ProtocolMessage};
 use neo_primitives::codec::{MemoryReader, Serializable};
 use neo_protocol::payloads::Signer;
 use neo_protocol::payloads::{block::Block, transaction::Transaction};

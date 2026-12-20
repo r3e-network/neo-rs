@@ -1,7 +1,7 @@
 use super::curve::ECCurve;
+use super::point::ECPoint;
 #[cfg(feature = "extra-curves")]
 use super::point::is_supported_sec1_point;
-use super::point::ECPoint;
 use crate::error::{CryptoError, CryptoResult};
 use crate::signature::Secp256r1Crypto;
 #[cfg(feature = "extra-curves")]

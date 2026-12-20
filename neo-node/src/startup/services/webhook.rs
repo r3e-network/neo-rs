@@ -13,9 +13,8 @@
 use super::wallet::read_labeled_secret_file;
 use crate::startup::tasks::BackgroundTasks;
 use anyhow::{Context, Result, bail};
-use neo_system::mempool::MemoryPool;
-use neo_primitives::{UInt160, UInt256};
 use neo_execution::ledger::ApplicationExecuted;
+use neo_primitives::{UInt160, UInt256};
 use neo_protocol::payloads::Block;
 use neo_rpc_server::webhook::{
     WEBHOOK_SIGNATURE_HEADER, WEBHOOK_TIMESTAMP_HEADER, WebhookConfig, WebhookDelivery,
@@ -25,6 +24,7 @@ use neo_rpc_server::{RpcServer, WsEventBridge, stack_item_to_ws_json};
 use neo_storage::persistence::PersistenceDataCache;
 use neo_system::NeoSystem;
 use neo_system::events::handlers::{CommittedHandler, CommittingHandler};
+use neo_system::mempool::MemoryPool;
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -162,7 +162,11 @@ fn attach_ws_mempool_hooks(pool: &mut MemoryPool, bridge: &Arc<WsEventBridge>) {
             handler(mempool, args);
         }
         if !args.transactions.is_empty() {
-            let hashes: Vec<UInt256> = args.transactions.iter().map(neo_protocol::payloads::Transaction::hash).collect();
+            let hashes: Vec<UInt256> = args
+                .transactions
+                .iter()
+                .map(neo_protocol::payloads::Transaction::hash)
+                .collect();
             let reason = format!("{:?}", args.reason);
             bridge_for_removed.notify_transaction_removed(&hashes, &reason);
         }
@@ -218,14 +222,13 @@ fn parse_webhook_config_from(
         );
     };
 
-    let events: Vec<String> = events_env
-        .map_or_default(|raw| {
-            raw.split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .collect()
-        });
+    let events: Vec<String> = events_env.map_or_default(|raw| {
+        raw.split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect()
+    });
 
     let allow_private = crate::env::is_set("NEO_WEBHOOK_ALLOW_PRIVATE");
     let target =
@@ -303,9 +306,8 @@ pub(crate) fn start_ws_and_webhooks_if_enabled(
             .redirect(reqwest::redirect::Policy::none())
             .timeout(config.request_timeout);
         if !allow_private {
-            client_builder = client_builder.dns_resolver(Arc::new(
-                neo_oracle::SsrfGuardDnsResolver,
-            ));
+            client_builder =
+                client_builder.dns_resolver(Arc::new(neo_oracle::SsrfGuardDnsResolver));
         }
         let client = client_builder
             .build()
@@ -509,10 +511,10 @@ mod tests {
 
     #[test]
     fn attach_ws_mempool_hooks_chains_existing_handlers_and_forwards_events() {
-        use neo_system::mempool::TransactionRemovedEventArgs;
         use neo_primitives::TransactionRemovalReason;
         use neo_protocol::payloads::Transaction;
         use neo_rpc_server::WsEvent;
+        use neo_system::mempool::TransactionRemovedEventArgs;
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         let mut pool = MemoryPool::new(&neo_protocol::ProtocolSettings::default());
