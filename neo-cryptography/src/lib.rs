@@ -60,8 +60,6 @@ pub mod merkle_tree;
 #[cfg(feature = "extra-hashes")]
 pub mod murmur;
 pub mod named_curve_hash;
-#[cfg(target_arch = "x86_64")]
-mod sha256_ni;
 /// Signature and key helpers used by Neo cryptographic APIs.
 pub mod signature;
 
