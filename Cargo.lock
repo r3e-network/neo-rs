@@ -2433,6 +2433,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "neo-neofs"
+version = "0.26.0"
+dependencies = [
+ "neo-cryptography",
+ "prost",
+ "protoc-bin-vendored",
+ "thiserror 2.0.21",
+ "tokio",
+ "tonic",
+ "tonic-build",
+ "zeroize",
+]
+
+[[package]]
 name = "neo-node"
 version = "0.26.0"
 dependencies = [
@@ -2455,6 +2469,8 @@ dependencies = [
  "neo-cryptography",
  "neo-execution",
  "neo-mpt",
+ "neo-neofs",
+ "neo-oracle",
  "neo-p2p",
  "neo-primitives",
  "neo-protocol",
@@ -2488,6 +2504,36 @@ dependencies = [
  "windows-sys 0.61.2",
  "zeroize",
  "zip",
+]
+
+[[package]]
+name = "neo-oracle"
+version = "0.26.0"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "futures",
+ "neo-cryptography",
+ "neo-execution",
+ "neo-neofs",
+ "neo-p2p",
+ "neo-primitives",
+ "neo-protocol",
+ "neo-vm",
+ "neo-wallets",
+ "parking_lot",
+ "percent-encoding",
+ "prost",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tonic",
+ "tracing",
+ "url",
+ "zeroize",
 ]
 
 [[package]]
@@ -2554,6 +2600,7 @@ dependencies = [
  "neo-cryptography",
  "neo-execution",
  "neo-mpt",
+ "neo-oracle",
  "neo-p2p",
  "neo-primitives",
  "neo-protocol",
@@ -2632,6 +2679,7 @@ dependencies = [
  "neo-cryptography",
  "neo-execution",
  "neo-mpt",
+ "neo-oracle",
  "neo-p2p",
  "neo-primitives",
  "neo-protocol",
@@ -2696,7 +2744,6 @@ name = "neo-system"
 version = "0.26.0"
 dependencies = [
  "async-trait",
- "base64 0.22.1",
  "bytes",
  "dashmap",
  "futures",
@@ -2708,6 +2755,7 @@ dependencies = [
  "neo-cryptography",
  "neo-execution",
  "neo-mpt",
+ "neo-oracle",
  "neo-p2p",
  "neo-primitives",
  "neo-protocol",
@@ -2716,25 +2764,17 @@ dependencies = [
  "neo-wallets",
  "num-bigint",
  "parking_lot",
- "percent-encoding",
- "prost",
- "protoc-bin-vendored",
  "rayon",
- "reqwest",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
- "tonic",
- "tonic-build",
  "tracing",
  "tracing-subscriber",
- "url",
  "uuid",
  "wasmi",
- "zeroize",
 ]
 
 [[package]]

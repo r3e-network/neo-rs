@@ -1,0 +1,35 @@
+[package]
+name = "neo-neofs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+homepage.workspace = true
+repository.workspace = true
+documentation.workspace = true
+license.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme.workspace = true
+description = "NeoFS storage-network URI, ID, signer, pool, and optional gRPC client for neo-rs"
+build = "build.rs"
+
+[features]
+default = []
+# NeoFS gRPC client transport (tonic/prost + compiled neo.fs.v2 protos).
+neofs-grpc = ["dep:tonic", "dep:prost"]
+
+[dependencies]
+neo-cryptography = { workspace = true, default-features = false }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+zeroize = { workspace = true }
+tonic = { workspace = true, optional = true }
+prost = { workspace = true, optional = true }
+
+[build-dependencies]
+tonic-build = { workspace = true }
+protoc-bin-vendored = { workspace = true }
+
+[lints]
+workspace = true

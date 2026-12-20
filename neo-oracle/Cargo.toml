@@ -1,0 +1,52 @@
+[package]
+name = "neo-oracle"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+homepage.workspace = true
+repository.workspace = true
+documentation.workspace = true
+license.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme.workspace = true
+description = "Host-agnostic Oracle service engine, HTTPS/NeoFS protocol clients, and JSONPath filter for neo-rs"
+
+[features]
+default = []
+# NeoFS gRPC transport for OracleNeoFsProtocol.
+neofs-grpc = ["neo-neofs/neofs-grpc", "dep:tonic", "dep:prost"]
+
+[dependencies]
+neo-primitives = { workspace = true, features = ["time", "random"] }
+neo-cryptography = { workspace = true }
+neo-protocol = { workspace = true }
+neo-vm = { workspace = true }
+neo-execution = { workspace = true }
+neo-p2p = { workspace = true }
+neo-wallets = { workspace = true }
+neo-neofs = { workspace = true }
+
+async-trait = { workspace = true }
+base64 = { workspace = true }
+futures = { workspace = true }
+parking_lot = { workspace = true }
+percent-encoding = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+url = { workspace = true }
+zeroize = { workspace = true }
+tonic = { workspace = true, optional = true }
+prost = { workspace = true, optional = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["full", "test-util"] }
+
+[lints]
+workspace = true

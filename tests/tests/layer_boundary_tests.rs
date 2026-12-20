@@ -42,7 +42,7 @@ fn classify(name: &str, relative_manifest: &Path, package: &Value) -> Result<Mem
         | "neo-protocol"
         | "neo-execution" => Some(ProtocolExecution),
         "neo-p2p" | "neo-consensus" | "neo-rpc-server"
-        | "neo-telemetry"
+        | "neo-telemetry" | "neo-neofs" | "neo-oracle"
         | "neo-wallets" | "neo-system"
         // Browser light client and its WebAssembly shell: header chain, state
         // proofs and transaction signing over the execution vocabulary and the
@@ -101,6 +101,15 @@ const ALLOWED_EDGES: &[(&str, &str)] = &[
     ("neo-p2p", "neo-protocol"),
     // Test-only edge (kind dev): remote_node/bloom_filter unit tests use OpCode.
     ("neo-p2p", "neo-vm"),
+    ("neo-neofs", "neo-cryptography"),
+    ("neo-oracle", "neo-cryptography"),
+    ("neo-oracle", "neo-execution"),
+    ("neo-oracle", "neo-neofs"),
+    ("neo-oracle", "neo-p2p"),
+    ("neo-oracle", "neo-primitives"),
+    ("neo-oracle", "neo-protocol"),
+    ("neo-oracle", "neo-vm"),
+    ("neo-oracle", "neo-wallets"),
     ("neo-consensus", "neo-cryptography"),
     ("neo-consensus", "neo-primitives"),
     ("neo-consensus", "neo-protocol"),
@@ -122,6 +131,7 @@ const ALLOWED_EDGES: &[(&str, &str)] = &[
     ("neo-rpc-server", "neo-system"),
     // Phase 1 S1: RPC server relay/session bind the extracted P2P surface.
     ("neo-rpc-server", "neo-p2p"),
+    ("neo-rpc-server", "neo-oracle"),
     // Phase 1 S3: RPC server state endpoints bind the extracted state service.
     // neo-tee, neo-hsm, and neo-signer-server merged into neo-wallets.
     // neo-probe merged into neo-node; neo-validator extracted to tools/neo-validator.
@@ -132,6 +142,8 @@ const ALLOWED_EDGES: &[(&str, &str)] = &[
     ("neo-node", "neo-mpt"),
     // Optional `neofs-sync` feature lives in neo-system::oracle.
     ("neo-node", "neo-p2p"),
+    ("neo-node", "neo-neofs"),
+    ("neo-node", "neo-oracle"),
     ("neo-node", "neo-rpc-server"),
     ("neo-node", "neo-telemetry"),
     ("neo-node", "neo-vm"),
@@ -172,6 +184,7 @@ const ALLOWED_EDGES: &[(&str, &str)] = &[
     // (HashSetCache/RelayCache) exposed by the neutral codec crate.
     // Task W3-C2: `oracle_service` composes neo_oracle.
     ("neo-system", "neo-p2p"),
+    ("neo-system", "neo-oracle"),
     // Phase 1 S3: the state-service shim (`pub use neo_state_service as
     // state_service`) binds the extracted service; same-layer service edge,
     // same pattern as neo-p2p/neo-mempool.

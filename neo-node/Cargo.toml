@@ -39,7 +39,7 @@ ai-diagnostics = ["neo-system/quarantine"]
 # neo-go helper's gRPC client (object SEARCH/GET + container GET). tonic
 # and prost are optional dependencies of neo-fs, so this mirrors the
 # oracle's `neofs-grpc` gate by activating `neo-fs/grpc`.
-neofs-sync = ["neo-system/neofs-grpc"]
+neofs-sync = ["dep:neo-neofs", "neo-neofs/neofs-grpc", "neo-oracle/neofs-grpc"]
 # Profiling support: metrics are always available; `profiling-full` adds the
 # tracing layers below.
 profiling = []
@@ -76,6 +76,8 @@ neo-rpc-server = { workspace = true }
 neo-system = { workspace = true, features = ["state-verifier"] }
 # Phase 1 S1: P2P surface bound directly from the extracted crate.
 neo-p2p = { workspace = true }
+neo-neofs = { workspace = true, optional = true }
+neo-oracle = { workspace = true }
 # Phase 1 S3: state-service surface bound directly from the extracted crate.
 # Wallet primitives (task D4): consumers bind to neo-wallets directly.
 # Phase 9 (F14): the assembly registers `MtlsRemoteSignerTransport` /

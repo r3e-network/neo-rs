@@ -12,6 +12,7 @@ neo-cryptography.workspace = true
 neo-mpt.workspace = true
 neo-execution.workspace = true
 neo-p2p.workspace = true
+neo-oracle.workspace = true
 neo-primitives.workspace = true
 neo-protocol.workspace = true
 neo-rpc-server.workspace = true

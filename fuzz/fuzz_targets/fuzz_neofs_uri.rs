@@ -4,7 +4,7 @@
 
 //! Fuzz target for `neofs:` URI parsing.
 //!
-//! This fuzzer targets `neo_system::oracle::neofs_client::parse_neofs_uri` (a port of neo-go's
+//! This fuzzer targets `neo_neofs::parse_neofs_uri` (a port of neo-go's
 //! `parseNeoFSURL` plus the `net/url.Parse` parity layer) to find crash or
 //! panic inputs in the scheme/opaque/authority branches, Base58 ID decoding,
 //! and fragment validation. Malformed oracle `neofs:` URIs must always
@@ -13,7 +13,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use neo_system::oracle::neofs_client::uri::{parse_neofs_uri, resolve_command};
+use neo_neofs::uri::{parse_neofs_uri, resolve_command};
 
 fuzz_target!(|data: &[u8]| {
     // The parser operates on UTF-8 strings; invalid UTF-8 cannot reach it,

@@ -27,6 +27,10 @@ members = [
     # === Application Layer ===
     # P2P networking actors and wire protocol (Phase 1 S1 extraction)
     "neo-p2p",
+    # NeoFS storage-network URI, ID, signer, pool, and optional gRPC client
+    "neo-neofs",
+    # Host-agnostic Oracle service engine and protocol clients
+    "neo-oracle",
     # Header chain, state proofs and signing without a node (browser core)
     "neo-light-client",
     # WebAssembly light client for the browser, over neo-light-client
@@ -142,6 +146,8 @@ neo-execution = { path = "neo-execution", version = "0.26.0" }
 
 # Application layer crates (task 89).
 neo-p2p = { path = "neo-p2p", version = "0.26.0" }
+neo-neofs = { path = "neo-neofs", version = "0.26.0" }
+neo-oracle = { path = "neo-oracle", version = "0.26.0" }
 neo-system = { path = "neo-system", version = "0.26.0" }
 neo-wallets = { path = "neo-wallets", version = "0.26.0", default-features = false }
 neo-consensus = { path = "neo-consensus", version = "0.26.0" }

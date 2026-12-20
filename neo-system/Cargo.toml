@@ -11,24 +11,16 @@ license.workspace = true
 keywords.workspace = true
 categories.workspace = true
 readme.workspace = true
-description = "System runtime, state-root service, oracle service, and NeoFS client for neo-rs"
-build = "build.rs"
+description = "System runtime, blockchain persistence, mempool, state-root service, and oracle host binding for neo-rs"
 
 [features]
 default = ["oracle"]
 # State-root verification service (`state_service::state_verification`).
 state-verifier = []
-# Oracle service runtime and NeoFS client (`neo_system::oracle`).
-oracle = [
-    "dep:base64",
-    "dep:percent-encoding",
-    "dep:reqwest",
-    "dep:serde_json",
-    "dep:url",
-    "dep:zeroize",
-]
-# NeoFS gRPC client transport (activates oracle + tonic/prost).
-neofs-grpc = ["oracle", "dep:tonic", "dep:prost"]
+# Host-node Oracle service binding (`neo_system::oracle::OracleService` over `neo-oracle`).
+oracle = ["dep:neo-oracle"]
+# NeoFS gRPC client transport through `neo-oracle`.
+neofs-grpc = ["oracle", "neo-oracle/neofs-grpc"]
 # P2P peer discovery UPnP transport support.
 upnp = ["neo-p2p/upnp"]
 # Sandboxed pure-Rust WebAssembly ExEx plugin host (no FS/net/clock capabilities).
@@ -50,6 +42,7 @@ neo-mpt = { workspace = true }
 neo-wallets = { workspace = true }
 neo-execution = { workspace = true }
 neo-protocol = { workspace = true }
+neo-oracle = { workspace = true, optional = true }
 
 # Third-party
 async-trait = { workspace = true }
@@ -69,21 +62,7 @@ tokio = { workspace = true, features = ["full"] }
 tokio-util = { workspace = true, features = ["codec", "rt"] }
 tracing = { workspace = true }
 uuid = { workspace = true }
-
-# Oracle service / NeoFS client dependencies (optional, `oracle` / `neofs-grpc` features)
-base64 = { workspace = true, optional = true }
-percent-encoding = { workspace = true, optional = true }
-reqwest = { workspace = true, optional = true }
-serde_json = { workspace = true, optional = true }
-url = { workspace = true, optional = true }
-zeroize = { workspace = true, optional = true }
-tonic = { workspace = true, optional = true }
-prost = { workspace = true, optional = true }
 wasmi = { version = "2.0.6", optional = true }
-
-[build-dependencies]
-tonic-build = { workspace = true }
-protoc-bin-vendored = { workspace = true }
 
 [dev-dependencies]
 num-bigint = { workspace = true }

@@ -10,7 +10,7 @@ use neo_protocol::ProtocolSettings;
 use neo_rpc_server::application_logs::ApplicationLogsSettings;
 use neo_rpc_server::tokens_tracker::TokensTrackerSettings;
 use neo_storage::persistence::storage::{CompressionAlgorithm, StorageConfig};
-use neo_system::oracle::OracleServiceSettings;
+use neo_oracle::OracleServiceSettings;
 use neo_system::state_service::StateServiceSettings;
 use serde_json::{Value, json};
 use std::{

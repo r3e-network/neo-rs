@@ -1,7 +1,7 @@
 //! Production adapters bridging the `neo-oracle` engine ports to neo-core.
 //!
 //! The generic Oracle service engine lives in the `neo-oracle` crate and is
-//! generic over the seven port traits in `crate::oracle::ports`. The adapters in
+//! generic over the seven port traits in `neo_oracle::ports`. The adapters in
 //! this module are the concrete host-node implementations: they wrap
 //! [`NeoSystem`], the native contracts, the `ApplicationEngine`, the trusted
 //! signer client and the transaction router. They live in neo-core because
@@ -14,7 +14,7 @@
 //!   against the unified signing service.
 //! - [`CoreResponseTxBuilder`]: host side of the reference `create_response_tx`;
 //!   the quorum/witness/fee/verification domain rules live in
-//!   `crate::oracle::create_response_tx` and this adapter only supplies the
+//!   `neo_oracle::create_response_tx` and this adapter only supplies the
 //!   snapshot, native contract and engine ports. Verification runs on the
 //!   canonical production native composition
 //!   (`neo_execution::native::composition::default_native_services`),
@@ -23,11 +23,11 @@
 //! - [`CoreSignatureVerifier`]: delegates to `ECPoint::verify_signature`.
 
 use crate::neo_system::NeoSystem;
-use crate::oracle::ports::{
+use neo_oracle::ports::{
     OracleSigner, OracleSnapshot, OracleWallet, ResponseTxBuilder, ResponseTxHost,
     SignatureVerifier, SnapshotFactory, TxRelay, VerificationOutcome,
 };
-use crate::oracle::{OracleRequest, OracleServiceError};
+use neo_oracle::{OracleRequest, OracleServiceError};
 use async_trait::async_trait;
 use neo_cryptography::ECPoint;
 use neo_execution::application_engine::ApplicationEngine;
@@ -291,7 +291,7 @@ fn core_snapshot(snapshot: &dyn OracleSnapshot) -> Result<&CoreSnapshot, OracleS
 
 /// Response transaction builder adapter: the host side of the reference
 /// `create_response_tx`. Quorum, witness ordering, fee math and budget
-/// downgrades are implemented once in `crate::oracle::create_response_tx`; this
+/// downgrades are implemented once in `neo_oracle::create_response_tx`; this
 /// adapter only supplies the snapshot, native-contract and engine ports.
 pub(crate) struct CoreResponseTxBuilder {
     system: Arc<NeoSystem>,
@@ -375,7 +375,7 @@ impl ResponseTxBuilder for CoreResponseTxBuilder {
         use_current_height: bool,
     ) -> Result<(Transaction, OracleResponseCode), OracleServiceError> {
         let mut response = OracleResponse::new(response_id, response_code, response_result);
-        let tx = crate::oracle::create_response_tx(
+        let tx = neo_oracle::create_response_tx(
             self,
             snapshot,
             request,

@@ -8,14 +8,14 @@
 #[cfg(test)]
 mod response_tx_tests;
 
-pub(super) use super::OracleServiceSettings;
+pub(super) use neo_oracle::OracleServiceSettings;
 use super::host_adapters::{
     CoreOracleSigner, CoreOracleWallet, CoreResponseTxBuilder, CoreSignatureVerifier, CoreSnapshot,
     CoreSnapshotFactory, CoreTxRelay,
 };
 use crate::neo_system::NeoSystem;
-pub use crate::oracle::OracleServiceError;
-use crate::oracle::service::OracleService as EngineService;
+pub use neo_oracle::OracleServiceError;
+use neo_oracle::OracleEngine as EngineService;
 use neo_cryptography::ECPoint;
 use neo_wallets::Wallet;
 use neo_wallets::signing::TrustedSignerClient;
@@ -104,7 +104,7 @@ impl OracleService {
 
     /// Returns the current lifecycle status of the underlying Oracle engine.
     #[cfg(test)]
-    pub(crate) fn status(&self) -> crate::oracle::OracleStatus {
+    pub(crate) fn status(&self) -> neo_oracle::OracleStatus {
         self.inner.status()
     }
 
@@ -485,13 +485,13 @@ mod task34_signing_tests {
         let harness = signing_harness(registered.clone(), registered, 0x54);
         assert_eq!(
             harness.service.status(),
-            crate::oracle::OracleStatus::Unstarted
+            neo_oracle::OracleStatus::Unstarted
         );
         harness.service.on_wallet_changed(None);
         harness.service.stop();
         assert_eq!(
             harness.service.status(),
-            crate::oracle::OracleStatus::Stopped
+            neo_oracle::OracleStatus::Stopped
         );
     }
 }

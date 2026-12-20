@@ -3,10 +3,10 @@
 
 use neo_primitives::OracleResponseCode;
 use neo_protocol::payloads::oracle_response::MAX_RESULT_SIZE;
-use neo_system::oracle::https::{
+use neo_oracle::https::{
     is_allowed_redirect_scheme, parse_content_type_charset,
 };
-use neo_system::oracle::{
+use neo_oracle::{
     OracleHttpsProtocol, OracleServiceError, OracleServiceSettings, filter_json, is_internal_ip,
 };
 use serde_json::{Value, json};
