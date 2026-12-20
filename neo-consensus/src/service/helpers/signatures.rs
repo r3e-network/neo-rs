@@ -4,13 +4,10 @@ use crate::{ConsensusError, ConsensusMessageType, ConsensusResult, ConsensusSign
 #[cfg(test)]
 use neo_cryptography::Crypto;
 use neo_primitives::{UInt160, UInt256};
-use neo_vm::ScriptBuilder;
 use tracing::{debug, info, warn};
 
 pub(in crate::service) fn invocation_script_from_signature(signature: &[u8]) -> Vec<u8> {
-    let mut builder = ScriptBuilder::new();
-    builder.emit_push(signature);
-    builder.to_array()
+    neo_protocol::contract_scripts::push_data_script(signature)
 }
 
 /// Extracts signature from invocation script.

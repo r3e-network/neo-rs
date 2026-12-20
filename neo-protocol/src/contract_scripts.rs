@@ -29,6 +29,10 @@ pub const OP_PUSHINT32: u8 = 0x02;
 pub const OP_PUSHINT64: u8 = 0x03;
 /// NeoVM `PUSHDATA1` opcode byte.
 pub const OP_PUSHDATA1: u8 = 0x0C;
+/// NeoVM `PUSHDATA2` opcode byte.
+pub const OP_PUSHDATA2: u8 = 0x0D;
+/// NeoVM `PUSHDATA4` opcode byte.
+pub const OP_PUSHDATA4: u8 = 0x0E;
 /// NeoVM `PUSHM1` opcode byte.
 pub const OP_PUSHM1: u8 = 0x0F;
 /// NeoVM `PUSH0` opcode byte.
@@ -258,6 +262,32 @@ pub fn signature_redeem_script(public_key: &[u8]) -> Vec<u8> {
     script.push(OP_SYSCALL);
     script.extend_from_slice(&check_sig_hash());
     script
+}
+
+/// Encodes `data` as a NeoVM `PUSHDATA1`/`PUSHDATA2`/`PUSHDATA4` push script,
+/// matching `ScriptBuilder::emit_push`.
+#[must_use]
+pub fn push_data_script(data: &[u8]) -> Vec<u8> {
+    let len = data.len();
+    if len <= 0xFF {
+        let mut script = Vec::with_capacity(2 + len);
+        script.push(OP_PUSHDATA1);
+        script.push(len as u8);
+        script.extend_from_slice(data);
+        script
+    } else if len <= 0xFFFF {
+        let mut script = Vec::with_capacity(3 + len);
+        script.push(OP_PUSHDATA2);
+        script.extend_from_slice(&(len as u16).to_le_bytes());
+        script.extend_from_slice(data);
+        script
+    } else {
+        let mut script = Vec::with_capacity(5 + len);
+        script.push(OP_PUSHDATA4);
+        script.extend_from_slice(&(len as u32).to_le_bytes());
+        script.extend_from_slice(data);
+        script
+    }
 }
 
 /// Extracts the 64-byte signature slice from a canonical single-signature

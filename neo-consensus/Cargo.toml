@@ -17,7 +17,6 @@ description = "dBFT consensus for Neo blockchain"
 # Internal crates
 neo-primitives = { workspace = true, features = ["random"] }
 neo-cryptography = { workspace = true }
-neo-vm = { workspace = true }
 neo-protocol = { workspace = true }
 
 # Async runtime
@@ -42,6 +41,7 @@ thiserror = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+neo-vm = { workspace = true }
 proptest = { workspace = true }
 neo-wallets = { workspace = true }
 num-bigint = { workspace = true }

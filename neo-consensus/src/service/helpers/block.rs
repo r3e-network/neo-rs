@@ -6,29 +6,16 @@ pub(in crate::service) fn compute_merkle_root(hashes: &[UInt256]) -> UInt256 {
 }
 
 pub(crate) fn compute_next_consensus_address(validators: &[ValidatorInfo]) -> UInt160 {
-    use neo_cryptography::ECPoint;
-    use neo_vm::ScriptBuilder;
-
     if validators.is_empty() {
         return UInt160::zero();
     }
 
     let n = validators.len();
     let m = crate::context::required_signatures(n);
-
-    let mut keys: Vec<ECPoint> = validators.iter().map(|v| v.public_key.clone()).collect();
-    keys.sort();
-
-    let mut builder = ScriptBuilder::new();
-    builder.emit_push_int(m as i64);
-    for key in &keys {
-        builder.emit_push(key.as_bytes());
-    }
-    builder.emit_push_int(n as i64);
-    builder
-        .emit_syscall("System.Crypto.CheckMultisig")
-        .expect("infallible: in-memory emit");
-    UInt160::from_script(&builder.to_array())
+    let keys: Vec<_> = validators.iter().map(|v| v.public_key.clone()).collect();
+    let script = neo_protocol::contract_scripts::try_create_multi_sig_redeem_script(m, &keys)
+        .expect("validator set must produce a valid multi-sig redeem script");
+    UInt160::from_script(&script)
 }
 
 pub(in crate::service) fn compute_header_hash(
