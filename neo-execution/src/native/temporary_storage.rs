@@ -594,18 +594,27 @@ impl NativeContract for TemporaryStorage {
     /// record that is still alive; at most `MAX_CLEANUP_BATCH_SIZE` records are
     /// removed per block.
     fn post_persist(&self, engine: &mut ApplicationEngine) -> CoreResult<()> {
+        static EMPTY_TEMP_STORAGE_EPOCH: parking_lot::RwLock<Option<(usize, u64)>> =
+            parking_lot::RwLock::new(None);
+
         let Some(block) = engine.persisting_block() else {
             return Ok(());
         };
         let timestamp = block.header.timestamp();
+        let snapshot = engine.snapshot_cache();
+        let epoch = snapshot.mvcc_epoch_for_contract(Self::ID);
+        if let Some(ep) = epoch
+            && *EMPTY_TEMP_STORAGE_EPOCH.read() == Some(ep)
+        {
+            return Ok(());
+        }
         let context = engine.get_native_storage_context(&self.hash)?;
         let prefix_key = StorageKey::create(context.id, PREFIX_VALID_TILL);
 
+        let mut saw_any_record = false;
         let mut expired_suffixes = Vec::new();
-        for (key, _) in engine
-            .snapshot_cache()
-            .find(Some(&prefix_key), SeekDirection::Forward)
-        {
+        for (key, _) in snapshot.find(Some(&prefix_key), SeekDirection::Forward) {
+            saw_any_record = true;
             let suffix = key.suffix().to_vec();
             if suffix.len() < 9 {
                 continue;
@@ -622,6 +631,12 @@ impl NativeContract for TemporaryStorage {
             if expired_suffixes.len() >= MAX_CLEANUP_BATCH_SIZE {
                 break;
             }
+        }
+
+        if !saw_any_record
+            && let Some(ep) = epoch
+        {
+            *EMPTY_TEMP_STORAGE_EPOCH.write() = Some(ep);
         }
 
         for suffix in expired_suffixes {

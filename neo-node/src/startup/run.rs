@@ -323,7 +323,9 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
         }
     }
 
-    if cli.state_root_async
+    let auto_async_bootstrap =
+        fast_sync_requested || neofs_sync_requested || cli.import_acc.is_some();
+    if (cli.state_root_async || auto_async_bootstrap)
         && !cli.state_root_sync
         && let Some(settings) = state_service_settings.as_ref()
     {

@@ -1136,3 +1136,289 @@ pub fn compute_trivial_ret_femto(
         .saturating_mul(i128::from(params.nop_count))
         .saturating_add(ret_femto)
 }
+
+/// Computes the exact femtoGAS fee consumed by a successful relaxed zero-VM NEP-17 transfer.
+pub fn compute_relaxed_nep17_transfer_femto(
+    params: &RelaxedTransferParams,
+    cpu_fee: i64,
+    storage_fee: i64,
+    exec_fee_factor: u32,
+    storage_price: u32,
+    huyao_enabled: bool,
+    use_dynamic_pricing: bool,
+) -> Option<i128> {
+    if cpu_fee < 0 || storage_fee < 0 {
+        return None;
+    }
+    let exec_factor = i128::from(exec_fee_factor);
+    let mut total_femto = 0i128;
+    for instruction in params.entry_instructions() {
+        if matches!(instruction.opcode, OpCode::ASSERT | OpCode::RET) {
+            break;
+        }
+        let mut stats = RunStats::new();
+        if instruction.opcode == OpCode::PACK {
+            stats.collect_op_length(TEMPLATE_PACKED_ITEMS);
+        }
+        total_femto = total_femto.checked_add(instruction_femto_gas_for(
+            exec_fee_factor,
+            use_dynamic_pricing,
+            instruction.opcode,
+            &stats,
+        ))?;
+        if instruction.opcode == OpCode::SYSCALL {
+            let call_femto = if huyao_enabled {
+                i128::from(op_code_prices_v1::CONTRACT_CALL_PRICE).checked_mul(exec_factor)?
+            } else {
+                i128::from(SYSTEM_CONTRACT_CALL_PRICE)
+                    .checked_mul(exec_factor)?
+                    .checked_mul(i128::from(OPCODE_PRICE_MULTIPLIER))?
+            };
+            total_femto = total_femto.checked_add(call_femto)?;
+        }
+    }
+
+    let default_stats = RunStats::new();
+    total_femto = total_femto.checked_add(instruction_femto_gas_for(
+        exec_fee_factor,
+        use_dynamic_pricing,
+        OpCode::PUSH0,
+        &default_stats,
+    ))?;
+    total_femto = total_femto.checked_add(instruction_femto_gas_for(
+        exec_fee_factor,
+        use_dynamic_pricing,
+        OpCode::SYSCALL,
+        &default_stats,
+    ))?;
+    if huyao_enabled {
+        let call_native =
+            i128::from(op_code_prices_v1::CALL_NATIVE_PRICE).checked_mul(exec_factor)?;
+        total_femto = total_femto.checked_add(call_native)?;
+    }
+
+    if cpu_fee != 0 || storage_fee != 0 {
+        let cpu_pico = i128::from(cpu_fee).checked_mul(exec_factor)?;
+        let storage_pico = i128::from(storage_fee)
+            .checked_mul(i128::from(storage_price))?
+            .checked_mul(i128::from(FEE_FACTOR))?;
+        let native_femto = cpu_pico
+            .checked_add(storage_pico)?
+            .checked_mul(i128::from(OPCODE_PRICE_MULTIPLIER))?;
+        total_femto = total_femto.checked_add(native_femto)?;
+    }
+
+    total_femto = total_femto.checked_add(instruction_femto_gas_for(
+        exec_fee_factor,
+        use_dynamic_pricing,
+        OpCode::RET,
+        &default_stats,
+    ))?;
+
+    if params.tail.has_assert() {
+        let mut assert_stats = RunStats::new();
+        assert_stats.collect_ref_delta(1);
+        total_femto = total_femto.checked_add(instruction_femto_gas_for(
+            exec_fee_factor,
+            use_dynamic_pricing,
+            OpCode::ASSERT,
+            &assert_stats,
+        ))?;
+    }
+    if params.tail.has_ret() {
+        total_femto = total_femto.checked_add(instruction_femto_gas_for(
+            exec_fee_factor,
+            use_dynamic_pricing,
+            OpCode::RET,
+            &default_stats,
+        ))?;
+    }
+
+    Some(total_femto)
+}
+
+#[cfg(test)]
+mod relaxed_nep17_tests {
+    use super::*;
+    use crate::native::{GasToken, NativeContract, PolicyContract};
+    use neo_primitives::WitnessScope;
+    use neo_protocol::payloads::{Block, Header, Signer, Witness};
+    use neo_protocol::ProtocolSettings;
+    use neo_vm::ScriptBuilder;
+
+    fn build_relaxed_script(
+        data_kind: u8,
+        from: &UInt160,
+        to: &UInt160,
+        amount: i64,
+        contract: &UInt160,
+        tail: TransferTail,
+    ) -> Vec<u8> {
+        let mut builder = ScriptBuilder::new();
+        match data_kind {
+            0 => {
+                builder.emit_opcode(OpCode::PUSHNULL);
+            }
+            1 => {
+                builder.emit_opcode(OpCode::PUSH0);
+            }
+            _ => {
+                builder.emit_push(&[]);
+            }
+        }
+        builder.emit_push_int(amount);
+        builder.emit_push(&to.to_bytes());
+        builder.emit_push(&from.to_bytes());
+        builder.emit_push_int(4);
+        builder.emit_opcode(OpCode::PACK);
+        builder.emit_push_int(15);
+        builder.emit_push(b"transfer");
+        builder.emit_push(&contract.to_bytes());
+        builder
+            .emit_syscall("System.Contract.Call")
+            .expect("syscall");
+        if tail.has_assert() {
+            builder.emit_opcode(OpCode::ASSERT);
+        }
+        if tail.has_ret() {
+            builder.emit_opcode(OpCode::RET);
+        }
+        builder.to_array()
+    }
+
+    #[test]
+    fn relaxed_nep17_fee_and_instructions_match_canonical_across_hardforks() {
+        let gas = GasToken::new();
+        let gas_hash = gas.hash();
+        let policy = PolicyContract::new();
+        let sender = UInt160::from([0x11; 20]);
+        let recipient = UInt160::from([0x22; 20]);
+
+        for (label, faun_active, huyao_active) in [
+            ("pre_faun", false, false),
+            ("faun", true, false),
+            ("huyao", true, true),
+        ] {
+            let mut settings = ProtocolSettings::testnet();
+            settings.hardforks.clear();
+            if faun_active {
+                settings.hardforks.insert(Hardfork::HfFaun, 0);
+            }
+            if huyao_active {
+                settings.hardforks.insert(Hardfork::HfHuyao, 0);
+            }
+            let block_index = 10u32;
+            let mut header = Header::new();
+            header.set_index(block_index);
+            header.witness = Witness::new();
+            let block = Arc::new(Block::from_parts(header, Vec::new()));
+
+            for tail in [
+                TransferTail::None,
+                TransferTail::Ret,
+                TransferTail::Assert,
+                TransferTail::AssertRet,
+            ] {
+                for data_kind in [0u8, 1u8, 2u8] {
+                    let snapshot = Arc::new(PersistenceDataCache::new(false));
+                    if huyao_active {
+                        for hf in [Hardfork::HfFaun, Hardfork::HfHuyao] {
+                            snapshot.add(
+                                neo_storage::StorageKey::from_prefix_and_suffix(
+                                    PolicyContract::ID,
+                                    PolicyContract::PREFIX_HARDFORK,
+                                    hf.raw_name().as_bytes(),
+                                ),
+                                neo_storage::StorageItem::from_bytes(Vec::new()),
+                            );
+                        }
+                    }
+                    let (acct_key, acct_item) =
+                        GasToken::encode_account_entry_i128(&sender, 1_000_000_000);
+                    snapshot.add(acct_key, acct_item);
+                    snapshot.add(
+                        GasToken::encode_total_supply_entry_i128(1_000_000_000).0,
+                        GasToken::encode_total_supply_entry_i128(1_000_000_000).1,
+                    );
+                    let script =
+                        build_relaxed_script(data_kind, &sender, &recipient, 100, &gas_hash, tail);
+                    let params = Nep17Parser::parse_relaxed_transfer_script(&script)
+                        .expect("parse relaxed");
+                    assert_eq!(params.tail, tail);
+
+                    let mut tx = Transaction::new();
+                    tx.set_system_fee(100_000_000);
+                    tx.set_valid_until_block(100);
+                    tx.set_signers(vec![Signer::new(sender, WitnessScope::CALLED_BY_ENTRY)]);
+                    tx.set_witnesses(vec![Witness::new()]);
+                    tx.set_script(script.clone());
+
+                    let mut engine = ApplicationEngine::new_with_shared_block(
+                        TriggerType::Application,
+                        Some(Arc::new(tx) as Arc<dyn Verifiable>),
+                        Arc::clone(&snapshot),
+                        Some(Arc::clone(&block)),
+                        Arc::new(settings.clone()),
+                        100_000_000,
+                        None,
+                        crate::default_native_services(),
+                    )
+                    .expect("engine");
+                    assert_eq!(engine.is_hardfork_enabled(Hardfork::HfFaun), faun_active);
+                    assert_eq!(engine.is_hardfork_enabled(Hardfork::HfHuyao), huyao_active);
+                    engine
+                        .load_script(script, CallFlags::ALL, None)
+                        .expect("load");
+                    assert_eq!(
+                        engine.execute_allow_fault(),
+                        VMState::HALT,
+                        "{label} tail={tail:?} data_kind={data_kind}"
+                    );
+                    if tail.has_assert() {
+                        assert!(engine.result_stack().is_empty());
+                    } else {
+                        assert_eq!(engine.result_stack().len(), 1);
+                        assert!(engine.result_stack().peek(0).unwrap().as_bool().unwrap());
+                    }
+
+                    let (exec_fee_factor, storage_price) = policy
+                        .get_fee_settings_snapshot(snapshot.as_ref(), faun_active)
+                        .expect("fee settings");
+                    let method_meta = NativeContractsCache::default()
+                        .get_or_build(&gas)
+                        .get_method_shared_with(
+                            "transfer",
+                            4,
+                            |hf, _| {
+                                (hf == Hardfork::HfFaun && faun_active)
+                                    || (hf == Hardfork::HfHuyao && huyao_active)
+                            },
+                            block_index,
+                        )
+                        .expect("method lookup")
+                        .expect("transfer method");
+                    let expected_femto = compute_relaxed_nep17_transfer_femto(
+                        &params,
+                        method_meta.cpu_fee,
+                        method_meta.storage_fee,
+                        exec_fee_factor,
+                        storage_price,
+                        huyao_active,
+                        huyao_active,
+                    )
+                    .expect("compute fee");
+                    assert_eq!(
+                        expected_femto,
+                        engine.fee_consumed_femto(),
+                        "femtoGAS mismatch for {label} tail={tail:?} data_kind={data_kind}"
+                    );
+                    assert_eq!(
+                        params.entry_instruction_count as u64 + NATIVE_METHOD_ENTRY_INSTRUCTIONS,
+                        engine.vm_engine.engine().instructions_executed,
+                        "instruction count mismatch for {label} tail={tail:?} data_kind={data_kind}"
+                    );
+                }
+            }
+        }
+    }
+}

@@ -70,6 +70,8 @@ impl StateServiceCommitHandlers {
             pending_batch_flat_history: Arc::new(Mutex::new(Vec::new())),
             async_pipeline: Arc::new(Mutex::new(None)),
             has_async_pipeline: Arc::new(AtomicBool::new(false)),
+            async_folds_batch_roots: Arc::new(AtomicBool::new(false)),
+            async_journals_changesets: Arc::new(AtomicBool::new(false)),
             pending_async_work: Arc::new(Mutex::new(None)),
             async_batch_depth: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             pending_batch_async_work: Arc::new(Mutex::new(Vec::new())),
@@ -294,6 +296,8 @@ impl StateServiceCommitHandlers {
             ));
         }
         config.full_state = self.full_state;
+        let fold_batch_roots = config.fold_batch_roots;
+        let journal_changesets = config.journal_changesets;
         let pipeline = Arc::new(
             crate::state_service::async_pipeline::AsyncStateRootPipeline::start_with_history(
                 store,
@@ -303,6 +307,10 @@ impl StateServiceCommitHandlers {
                 (!self.full_state).then(|| self.flat_history()).flatten(),
             )?,
         );
+        self.async_folds_batch_roots
+            .store(fold_batch_roots, Ordering::Release);
+        self.async_journals_changesets
+            .store(journal_changesets, Ordering::Release);
         *self.async_pipeline.lock() = Some(pipeline);
         self.has_async_pipeline.store(true, Ordering::Release);
         Ok(())
@@ -372,6 +380,48 @@ impl StateServiceCommitHandlers {
         self.has_async_pipeline.load(Ordering::Acquire)
     }
 
+    /// Returns whether Stage-B async work requires per-block `reverse_changes`.
+    #[inline]
+    #[must_use]
+    pub(crate) fn async_needs_reverse_changes(&self) -> bool {
+        !self.full_state
+            && (self.has_flat_history.load(Ordering::Acquire)
+                || !self.async_folds_batch_roots.load(Ordering::Acquire))
+    }
+
+    /// Stages a direct zero-overlay block changeset (and optional `0xf5` recovery
+    /// journal written via commit-only raw staging) for the Stage-B async pipeline.
+    pub(crate) fn stage_direct_async_block(
+        &self,
+        height: u32,
+        block_hash: UInt256,
+        cumulative_snapshot: &PersistenceDataCache,
+        changes: Vec<(Vec<u8>, Option<Vec<u8>>)>,
+        reverse_changes: Option<Vec<(Vec<u8>, Option<Vec<u8>>)>>,
+    ) -> Result<(), StateServiceError> {
+        if self.async_journals_changesets.load(Ordering::Acquire) {
+            let payload =
+                crate::state_service::async_pipeline::encode_changeset_journal(&changes)?;
+            let raw_key = crate::state_service::async_pipeline::pending_changeset_raw_key(height);
+            cumulative_snapshot
+                .stage_bulk_raw_slice(&raw_key, &payload)
+                .map_err(|e| {
+                    StateServiceError::new(format!(
+                        "failed to stage async changeset journal at height {height}: {e}"
+                    ))
+                })?;
+        }
+        self.submit_or_stage_async_work(
+            crate::state_service::async_pipeline::AsyncBlockWork {
+                height,
+                block_hash,
+                changeset: changes,
+                reverse_changes,
+            },
+            true,
+        )
+    }
+
     /// Blocks until the Stage-B MPT worker has committed at least `target_height`.
     ///
     /// Returns `Ok(None)` when running in synchronous commit mode.
@@ -424,13 +474,7 @@ impl StateServiceCommitHandlers {
             *self.pending_changes.lock() = Some(Arc::new(changes.clone()));
             self.has_pending_changes.store(true, Ordering::Release);
         }
-        let need_reverse = !self.full_state
-            && (self.has_flat_history.load(Ordering::Acquire)
-                || self
-                    .async_pipeline
-                    .lock()
-                    .as_ref()
-                    .is_some_and(|p| !p.folds_batch_roots()));
+        let need_reverse = self.async_needs_reverse_changes();
         let reverse_changes = need_reverse.then(|| capture_reverse_changes(snapshot, &changes));
         *self.pending_async_work.lock() =
             Some(crate::state_service::async_pipeline::AsyncBlockWork {

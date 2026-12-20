@@ -24,10 +24,10 @@ use super::fast_path_kernel::{
 };
 use super::*;
 use neo_execution::application_engine::execution_strategy::{
-    TrivialRetParams, parse_trivial_ret_script,
+    TrivialRetParams, parse_relaxed_fast_path_candidate, parse_trivial_ret_script,
 };
 use neo_execution::application_engine::{
-    FEMTO_PER_DATOSHI, NATIVE_METHOD_ENTRY_INSTRUCTIONS, compute_nep17_transfer_femto,
+    FEMTO_PER_DATOSHI, NATIVE_METHOD_ENTRY_INSTRUCTIONS, compute_relaxed_nep17_transfer_femto,
     compute_trivial_ret_femto, femto_to_datoshi_ceil,
 };
 use neo_execution::native::contract_management::PREFIX_CONTRACT;
@@ -215,7 +215,7 @@ pub(super) fn try_execute_direct_fast_op(
     let script = tx.script();
     let trivial_ret: Option<TrivialRetParams> = parse_trivial_ret_script(script);
     let transfer_params = if trivial_ret.is_none() {
-        parse_fast_path_candidate(script)
+        parse_relaxed_fast_path_candidate(script)
     } else {
         None
     };
@@ -283,6 +283,7 @@ pub(super) fn try_execute_direct_fast_op(
             tx,
             gas_consumed,
             Vec::new(),
+            Vec::new(),
         );
         return Ok(Some(DirectFastOpOutcome {
             vm_state: VmState::HALT,
@@ -292,8 +293,9 @@ pub(super) fn try_execute_direct_fast_op(
         }));
     }
 
-    // Case 2: Strict `GasToken.transfer(from, to, amount, null)` template
-    // (`parse_fast_path_candidate` enforces `PUSHNULL` data and `CallFlags::ALL`).
+    // Case 2: Relaxed single-call `GasToken.transfer(from, to, amount, data)` template
+    // (accepts `PUSHNULL`/`PUSHM1`/`PUSH0..=PUSH16`/empty `PUSHDATA1` data and
+    // `{[], [RET], [ASSERT], [ASSERT, RET]}` tails; `CallFlags::ALL`).
     let params = transfer_params.expect("transfer params checked above");
     let Ok(contract_hash) = UInt160::from_bytes(params.contract_hash_bytes()) else {
         return Ok(None);
@@ -322,11 +324,11 @@ pub(super) fn try_execute_direct_fast_op(
     }
 
     let required_instructions =
-        params.entry_instructions.len() as u64 + NATIVE_METHOD_ENTRY_INSTRUCTIONS;
+        params.entry_instruction_count as u64 + NATIVE_METHOD_ENTRY_INSTRUCTIONS;
     if required_instructions > ctx.max_instructions {
         return Ok(None);
     }
-    let Some(total_femto) = compute_nep17_transfer_femto(
+    let Some(total_femto) = compute_relaxed_nep17_transfer_femto(
         &params,
         ctx.gas_transfer_cpu_fee,
         ctx.gas_transfer_storage_fee,
@@ -488,12 +490,18 @@ pub(super) fn try_execute_direct_fast_op(
     } else {
         Vec::new()
     };
+    let result_stack = if materialize && !params.tail.has_assert() {
+        vec![neo_vm::StackItem::from_bool(true)]
+    } else {
+        Vec::new()
+    };
     let pending_publish = emit_or_defer_executed(
         &factory.recorder,
         detailed,
         defer_publish,
         tx,
         gas_consumed,
+        result_stack,
         notifications,
     );
 
@@ -511,6 +519,7 @@ fn emit_or_defer_executed(
     defer_publish: bool,
     tx: &Transaction,
     gas_consumed: i64,
+    result_stack: Vec<neo_vm::StackItem>,
     notifications: Vec<NotifyEventArgs>,
 ) -> Option<Box<dyn FnOnce() + Send>> {
     if !detailed || !recorder.should_materialize_executed() {
@@ -522,7 +531,7 @@ fn emit_or_defer_executed(
         VmState::HALT,
         None,
         gas_consumed,
-        Vec::new(),
+        result_stack,
         notifications,
         Vec::new(),
     );

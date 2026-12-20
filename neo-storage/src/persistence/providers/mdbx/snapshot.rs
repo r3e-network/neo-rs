@@ -36,6 +36,7 @@ pub struct MdbxSnapshot {
     store: Arc<MdbxStore>,
     static_files: Arc<StaticFileStore>,
     store_view: Arc<dyn Store>,
+    store_token: usize,
     commit_profiler: Option<Arc<dyn StoreCommitProfiler>>,
 }
 
@@ -58,6 +59,7 @@ impl MdbxSnapshot {
         store: Arc<MdbxStore>,
         static_files: Arc<StaticFileStore>,
         tx: Transaction<'_, RO, NoWriteMap>,
+        store_token: usize,
     ) -> Self {
         let mvcc_id = tx.id();
         // SAFETY: `self.db` outlives `self.tx` because `Drop` explicitly takes and drops
@@ -74,6 +76,7 @@ impl MdbxSnapshot {
             store,
             static_files,
             store_view,
+            store_token,
             commit_profiler: None,
         }
     }
@@ -254,6 +257,11 @@ fn compute_seek_bounds(
 }
 
 impl ReadOnlyStoreGeneric<Vec<u8>, Vec<u8>> for MdbxSnapshot {
+    #[inline]
+    fn store_token(&self) -> usize {
+        self.store_token
+    }
+
     fn try_get(&self, key: &Vec<u8>) -> Option<Vec<u8>> {
         self.try_get_bytes(key.as_slice())
     }

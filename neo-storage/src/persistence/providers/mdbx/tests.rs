@@ -1452,3 +1452,62 @@ fn mdbx_pruned_cold_segment_returns_none_and_skips_in_scans_without_panicking() 
     assert!(stats.map_used_bytes > 0);
     assert!(stats.readers_max > 0);
 }
+
+#[test]
+fn mdbx_store_token_and_mvcc_epoch_for_contract() {
+    use crate::persistence::data_cache::{DataCacheConfig, PersistenceDataCache};
+
+    let dir1 = tempfile::tempdir().expect("tempdir1");
+    let dir2 = tempfile::tempdir().expect("tempdir2");
+    let s1 = MdbxStoreProvider::new(test_config(dir1.path()))
+        .open_mdbx_store("")
+        .expect("open s1");
+    let s2 = MdbxStoreProvider::new(test_config(dir2.path()))
+        .open_mdbx_store("")
+        .expect("open s2");
+
+    let tok1 = ReadOnlyStoreGeneric::<Vec<u8>, Vec<u8>>::store_token(s1.as_ref());
+    let tok2 = ReadOnlyStoreGeneric::<Vec<u8>, Vec<u8>>::store_token(s2.as_ref());
+    assert_ne!(tok1, 0);
+    assert_ne!(tok2, 0);
+    assert_ne!(tok1, tok2);
+    assert_eq!(
+        ReadOnlyStoreGeneric::<StorageKey, StorageItem>::store_token(s1.as_ref()),
+        tok1
+    );
+
+    let snap = s1.snapshot();
+    assert_eq!(snap.store_token(), tok1);
+
+    let parent = Arc::new(PersistenceDataCache::new_with_backing(
+        false,
+        crate::persistence::data_cache::cache::StoreBacking::Snapshot(snap),
+        DataCacheConfig::default(),
+    ));
+    let ep_cm = parent
+        .mvcc_epoch_for_contract(-1)
+        .expect("contract management epoch");
+    assert_eq!(ep_cm.0, tok1);
+    assert_eq!(parent.contract_metadata_epoch(), Some(ep_cm));
+    assert_eq!(parent.mvcc_epoch_for_contract(-5), Some(ep_cm));
+    assert_eq!(parent.mvcc_epoch_for_contract(-12), Some(ep_cm));
+
+    // Mutating Ledger (-4) in a child and merging into parent preserves -1, -5, and -12 epochs.
+    let child_ledger = parent.clone_cache_from_arc();
+    child_ledger.add(StorageKey::new(-4, vec![0x01]), StorageItem::from_bytes(vec![1]));
+    parent.merge_from_child(&child_ledger);
+    assert_eq!(parent.mvcc_epoch_for_contract(-1), Some(ep_cm));
+    assert_eq!(parent.mvcc_epoch_for_contract(-5), Some(ep_cm));
+    assert_eq!(parent.mvcc_epoch_for_contract(-12), Some(ep_cm));
+    assert_eq!(parent.mvcc_epoch_for_contract(-4), None);
+
+    // Mutating NeoToken (-5) directly invalidates only -5, leaving -1 and -12 valid.
+    let child_neo = parent.clone_cache_from_arc();
+    child_neo.add(StorageKey::new(-5, vec![0x14]), StorageItem::from_bytes(vec![2]));
+    assert_eq!(child_neo.mvcc_epoch_for_contract(-5), None);
+    assert_eq!(child_neo.mvcc_epoch_for_contract(-1), Some(ep_cm));
+    parent.merge_from_child(&child_neo);
+    assert_eq!(parent.mvcc_epoch_for_contract(-5), None);
+    assert_eq!(parent.mvcc_epoch_for_contract(-1), Some(ep_cm));
+    assert_eq!(parent.mvcc_epoch_for_contract(-12), Some(ep_cm));
+}

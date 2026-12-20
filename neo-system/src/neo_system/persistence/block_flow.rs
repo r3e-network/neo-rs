@@ -420,6 +420,11 @@ impl NeoSystem {
                 } else {
                     None
                 };
+                let sole_async_handlers = sole_state_handlers
+                    .as_ref()
+                    .filter(|h| state_root_session.is_none() && h.is_async_pipeline_enabled());
+                let sole_async_need_reverse =
+                    sole_async_handlers.is_some_and(|h| h.async_needs_reverse_changes());
                 for (idx, block) in blocks.into_iter().enumerate() {
                     if allow_empty_fast_path
                         && block.transactions.is_empty()
@@ -532,6 +537,34 @@ impl NeoSystem {
                                             .map_err(|error| error.to_string())?;
                                         state_advanced = true;
                                     }
+                                } else if let Some(handlers) = sole_async_handlers {
+                                    if state.apply_block_for_async_pipeline(
+                                        cumulative,
+                                        handlers,
+                                        sole_async_need_reverse,
+                                        &block,
+                                        &block_hash,
+                                        count - idx,
+                                    )? {
+                                        batch.record_direct_committed_block();
+                                        if parallel_enabled {
+                                            self.execution_stats.record_serial_fallback();
+                                        }
+                                        let block_idx = block.index();
+                                        if !sole_state_post_observers.is_empty() {
+                                            deferred_sole_state_blocks.push(Arc::clone(&block));
+                                        }
+                                        if defer_runtime_cache {
+                                            deferred_runtime_blocks
+                                                .push((block_hash, unwrap_or_clone_block(block)));
+                                        }
+                                        last_empty_fast_block = Some((block_idx, block_hash));
+                                        last_simple_fast_block = None;
+                                        empty_ran_since_simple = true;
+                                        state_advanced = true;
+                                        continue;
+                                    }
+                                    state.flush_deferred_writes(cumulative, false)?;
                                 }
                                 let block_snapshot = batch.open_logical_snapshot();
                                 if state
@@ -705,6 +738,37 @@ impl NeoSystem {
                                 // Keep `state_root_session` open for the fallback contract block below
                                 // if this tx only declined SimpleTxFastState eligibility.
                                 state.flush_deferred_writes(&cumulative, false)?;
+                            } else if let Some(handlers) = sole_async_handlers {
+                                if state.apply_block_for_async_pipeline(
+                                    &cumulative,
+                                    &self.native_services,
+                                    handlers,
+                                    sole_async_need_reverse,
+                                    &block,
+                                    &block_hash,
+                                    self.execution_stats.as_ref(),
+                                )? {
+                                    batch.record_direct_committed_block();
+                                    if let Some(started) = parallel_started {
+                                        self.record_fast_parallel_stats(
+                                            tx_count,
+                                            state.last_block_parallel_conflicts(),
+                                            started.elapsed(),
+                                        );
+                                    }
+                                    if !sole_state_post_observers.is_empty() {
+                                        deferred_sole_state_blocks.push(Arc::clone(&block));
+                                    }
+                                    if defer_runtime_cache {
+                                        deferred_runtime_blocks
+                                            .push((block_hash, unwrap_or_clone_block(block)));
+                                    }
+                                    last_simple_fast_block = Some((block_idx, block_hash));
+                                    simple_ran_since_empty = true;
+                                    state_advanced = true;
+                                    continue;
+                                }
+                                state.flush_deferred_writes(&cumulative, false)?;
                             } else {
                                 let block_snapshot = batch.open_logical_snapshot();
                                 if state
@@ -853,7 +917,10 @@ impl NeoSystem {
                 if let Some(mut state) = fast_state.take()
                     && let Some(batch) = store.block_batch()
                 {
-                    if state_root_session.is_some() || !has_active_committing {
+                    if state_root_session.is_some()
+                        || sole_async_handlers.is_some()
+                        || !has_active_committing
+                    {
                         state.flush_deferred_writes(&batch.cumulative_snapshot(), true)?;
                     } else if raw_ledger_for_empty_batch {
                         state.flush_deferred_current_block(&batch.cumulative_snapshot())?;
@@ -1569,6 +1636,7 @@ impl NeoSystem {
             native_services: self.native_services.clone(),
             native_method_cache: self.native_method_cache_handle(),
             native_engine_pool: native_engine_pool.cloned().or(owned_pool),
+            tx_overlay_pool: Some(Arc::clone(&self.tx_overlay_pool)),
             recorder: Arc::clone(&recorder),
             execution_mode,
             stats: Arc::clone(&self.execution_stats),

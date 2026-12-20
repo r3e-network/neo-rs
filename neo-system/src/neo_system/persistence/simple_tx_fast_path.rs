@@ -5,12 +5,12 @@ use super::fast_path_kernel::{
 use super::{ExecutionStats, is_hardfork_enabled_precomputed};
 use hashbrown::{HashMap, HashSet};
 use neo_execution::application_engine::execution_strategy::{
-    ExecutionStrategyObserver, TransferParams, TrivialRetParams, parse_fast_path_candidate,
-    parse_trivial_ret_script,
+    ExecutionStrategyObserver, RelaxedTransferParams, TrivialRetParams,
+    parse_relaxed_fast_path_candidate, parse_trivial_ret_script,
 };
 use neo_execution::application_engine::{
     EngineNativeServices, FEMTO_PER_DATOSHI, NATIVE_METHOD_ENTRY_INSTRUCTIONS,
-    NativeContractsCache, compute_nep17_transfer_femto, compute_trivial_ret_femto,
+    NativeContractsCache, compute_relaxed_nep17_transfer_femto, compute_trivial_ret_femto,
     femto_to_datoshi_ceil,
 };
 use neo_execution::contract::Contract;
@@ -22,7 +22,7 @@ use neo_execution::{
 use neo_primitives::{CallFlags, TriggerType, UInt160, UInt256, Verifiable};
 use neo_protocol::payloads::Block;
 use neo_protocol::{Hardfork, ProtocolSettings};
-use neo_storage::persistence::PersistenceDataCache;
+use neo_storage::persistence::{PersistenceDataCache, ReadOnlyStoreGeneric};
 use neo_storage::{StorageItem, StorageKey};
 use neo_vm::{ExecutionEngineLimits, OpCode, VmState};
 use parking_lot::Mutex;
@@ -35,6 +35,23 @@ struct AccountEntry {
     dirty: bool,
 }
 
+enum FastBlockStateRootTarget<'a, 'b, 'c> {
+    None,
+    SyncSession(&'a mut crate::state_service::StateRootBatchSession<'b, 'c>),
+    Async {
+        handlers: &'a crate::state_service::StateServiceCommitHandlers,
+        need_reverse: bool,
+        block_hash: UInt256,
+    },
+}
+
+enum PrevRawSlot {
+    Account(UInt160),
+    TotalSupply,
+    Committee,
+    Voter(StorageKey),
+}
+
 #[derive(Clone)]
 enum ParsedTxAction {
     TrivialRet {
@@ -45,6 +62,7 @@ enum ParsedTxAction {
         to: UInt160,
         amount: i128,
         required_femto: i128,
+        has_assert: bool,
     },
 }
 
@@ -183,12 +201,16 @@ pub(super) struct SimpleTxFastState {
     ret_only_femto: i128,
     max_instructions: u64,
     accounts: HashMap<UInt160, AccountEntry>,
+    account_prev_raw: HashMap<UInt160, Option<Vec<u8>>>,
     dirty_account_addrs: Vec<UInt160>,
     total_supply: i128,
+    total_supply_prev_raw: Option<Option<Vec<u8>>>,
     dirty_total_supply: bool,
     plain_accounts: HashMap<UInt160, bool>,
     voter_rewards: HashMap<StorageKey, i128>,
+    voter_prev_raw: HashMap<StorageKey, Option<Vec<u8>>>,
     dirty_voter_rewards: HashSet<StorageKey>,
+    committee_prev_raw: Option<Option<Vec<u8>>>,
     dirty_committee_refresh: Option<(StorageKey, Vec<u8>)>,
     pending_raw_ledger_writes: neo_storage::persistence::data_cache::RawWriteArena,
     seen_tx_hashes: HashSet<UInt256>,
@@ -217,7 +239,7 @@ impl SimpleTxFastState {
                 && tx.signers().len() == 1
                 && tx.witnesses().len() == 1
                 && (parse_trivial_ret_script(tx.script()).is_some()
-                    || parse_fast_path_candidate(tx.script())
+                    || parse_relaxed_fast_path_candidate(tx.script())
                         .is_some_and(|p| p.contract_hash_bytes() == gas_hash.as_byte_slice()))
         })
     }
@@ -408,12 +430,16 @@ impl SimpleTxFastState {
             ret_only_femto,
             max_instructions: ExecutionEngineLimits::default().max_instructions,
             accounts: HashMap::with_capacity(64),
+            account_prev_raw: HashMap::with_capacity(64),
             dirty_account_addrs: Vec::with_capacity(64),
             total_supply,
+            total_supply_prev_raw: None,
             dirty_total_supply: false,
             plain_accounts: HashMap::with_capacity(64),
             voter_rewards: HashMap::with_capacity(committee_count),
+            voter_prev_raw: HashMap::with_capacity(committee_count),
             dirty_voter_rewards: HashSet::with_capacity(committee_count),
+            committee_prev_raw: None,
             dirty_committee_refresh: None,
             pending_raw_ledger_writes: neo_storage::persistence::data_cache::RawWriteArena::new(),
             seen_tx_hashes: HashSet::with_capacity(256),
@@ -474,10 +500,14 @@ impl SimpleTxFastState {
     ) -> bool {
         debug_assert!(!self.has_deferred_writes());
         self.accounts.clear();
+        self.account_prev_raw.clear();
         self.dirty_account_addrs.clear();
         self.voter_rewards.clear();
+        self.voter_prev_raw.clear();
         self.dirty_voter_rewards.clear();
+        self.committee_prev_raw = None;
         self.dirty_committee_refresh = None;
+        self.total_supply_prev_raw = None;
         self.dirty_total_supply = false;
         self.seen_tx_hashes.clear();
         let Some(supply) = self.gas.total_supply_i128_snapshot(snapshot) else {
@@ -548,7 +578,7 @@ impl SimpleTxFastState {
         block: &Block,
         capture_receipts: bool,
         check_seen_tx_hashes: bool,
-        state_root_session: Option<&mut crate::state_service::StateRootBatchSession<'_, '_>>,
+        state_root_target: FastBlockStateRootTarget<'_, '_, '_>,
     ) -> Result<bool, String> {
         let block_index = block.index();
         let has_activation = block_index <= self.max_activation_height
@@ -678,7 +708,7 @@ impl SimpleTxFastState {
                     return Ok(false);
                 }
                 ParsedTxAction::TrivialRet { required_femto }
-            } else if let Some(params) = parse_fast_path_candidate(script) {
+            } else if let Some(params) = parse_relaxed_fast_path_candidate(script) {
                 if !self.validate_gas_transfer_tx(tx, &params, fee_amount, capture_receipts)? {
                     return Ok(false);
                 }
@@ -699,7 +729,7 @@ impl SimpleTxFastState {
                 {
                     return Ok(false);
                 }
-                let required_femto = compute_nep17_transfer_femto(
+                let required_femto = compute_relaxed_nep17_transfer_femto(
                     &params,
                     self.gas_transfer_cpu_fee,
                     self.gas_transfer_storage_fee,
@@ -719,6 +749,7 @@ impl SimpleTxFastState {
                     to,
                     amount,
                     required_femto,
+                    has_assert: params.tail.has_assert(),
                 }
             } else {
                 return Ok(false);
@@ -860,50 +891,219 @@ impl SimpleTxFastState {
             scratch_supply = next_sup;
         }
 
-        if let Some(session) = state_root_session {
-            let mut changes: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::with_capacity(
-                self.scratch_accounts.len() + 2 + self.scratch_voter_deltas.len(),
-            );
-            for (addr, entry) in &self.scratch_accounts {
-                if !entry.dirty {
-                    continue;
+        let mut pending_prev_updates: Vec<(PrevRawSlot, Option<Vec<u8>>)> = Vec::new();
+        let preserve_prev_raw = matches!(state_root_target, FastBlockStateRootTarget::Async { .. });
+        match state_root_target {
+            FastBlockStateRootTarget::None => {}
+            FastBlockStateRootTarget::SyncSession(session) => {
+                let mut changes: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::with_capacity(
+                    self.scratch_accounts.len() + 2 + self.scratch_voter_deltas.len(),
+                );
+                for (addr, entry) in &self.scratch_accounts {
+                    if !entry.dirty {
+                        continue;
+                    }
+                    let prev_balance = self.accounts.get(addr).map_or(0, |slot| slot.balance);
+                    if entry.balance == prev_balance {
+                        continue;
+                    }
+                    if entry.balance == 0 {
+                        changes.push((GasToken::raw_account_key(addr).to_vec(), None));
+                    } else {
+                        let (buf, len) = GasToken::encode_account_state_i128_fast(entry.balance);
+                        changes.push((
+                            GasToken::raw_account_key(addr).to_vec(),
+                            Some(buf[..len].to_vec()),
+                        ));
+                    }
                 }
-                let prev_balance = self.accounts.get(addr).map_or(0, |slot| slot.balance);
-                if entry.balance == prev_balance {
-                    continue;
-                }
-                if entry.balance == 0 {
-                    changes.push((GasToken::raw_account_key(addr).to_vec(), None));
-                } else {
-                    let (buf, len) = GasToken::encode_account_state_i128_fast(entry.balance);
+                if scratch_supply != self.total_supply {
+                    let (buf, len) = GasToken::encode_i128_signed_le(scratch_supply);
                     changes.push((
-                        GasToken::raw_account_key(addr).to_vec(),
+                        GasToken::raw_total_supply_key().to_vec(),
                         Some(buf[..len].to_vec()),
                     ));
                 }
+                if let Some((ref committee_key, ref encoded_committee)) = new_committee_write {
+                    changes.push((committee_key.to_array(), Some(encoded_committee.clone())));
+                }
+                for (reward_key, updated) in &self.scratch_voter_deltas {
+                    let (buf, len) = GasToken::encode_i128_signed_le(*updated);
+                    changes.push((reward_key.to_array(), Some(buf[..len].to_vec())));
+                }
+                if changes.len() > 1 {
+                    changes.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+                }
+                if !session
+                    .advance_block_changes(block_index, &changes, false)
+                    .map_err(|error| error.to_string())?
+                {
+                    return Ok(false);
+                }
+            }
+            FastBlockStateRootTarget::Async {
+                handlers,
+                need_reverse,
+                block_hash,
+            } => {
+                let mut entries: Vec<(Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>)> =
+                    Vec::with_capacity(
+                        self.scratch_accounts.len() + 2 + self.scratch_voter_deltas.len(),
+                    );
+                for (addr, entry) in &self.scratch_accounts {
+                    if !entry.dirty {
+                        continue;
+                    }
+                    let prev_balance = self.accounts.get(addr).map_or(0, |slot| slot.balance);
+                    if entry.balance == prev_balance {
+                        continue;
+                    }
+                    let new_val = if entry.balance == 0 {
+                        None
+                    } else {
+                        let (buf, len) = GasToken::encode_account_state_i128_fast(entry.balance);
+                        Some(buf[..len].to_vec())
+                    };
+                    let prev_val = if need_reverse {
+                        if let Some(cached) = self.account_prev_raw.get(addr) {
+                            cached.clone()
+                        } else {
+                            let loaded = snapshot
+                                .try_get(&GasToken::account_key(addr))
+                                .map(|i| i.value_bytes().into_owned());
+                            self.account_prev_raw.insert(*addr, loaded.clone());
+                            loaded
+                        }
+                    } else {
+                        None
+                    };
+                    if need_reverse {
+                        pending_prev_updates.push((PrevRawSlot::Account(*addr), new_val.clone()));
+                    }
+                    entries.push((GasToken::raw_account_key(addr).to_vec(), new_val, prev_val));
+                }
+                if scratch_supply != self.total_supply {
+                    let (buf, len) = GasToken::encode_i128_signed_le(scratch_supply);
+                    let new_val = Some(buf[..len].to_vec());
+                    let prev_val = if need_reverse {
+                        if let Some(cached) = &self.total_supply_prev_raw {
+                            cached.clone()
+                        } else {
+                            let key = StorageKey::from_bytes(&GasToken::raw_total_supply_key());
+                            let loaded = snapshot
+                                .try_get(&key)
+                                .map(|i| i.value_bytes().into_owned());
+                            self.total_supply_prev_raw = Some(loaded.clone());
+                            loaded
+                        }
+                    } else {
+                        None
+                    };
+                    if need_reverse {
+                        pending_prev_updates.push((PrevRawSlot::TotalSupply, new_val.clone()));
+                    }
+                    entries.push((GasToken::raw_total_supply_key().to_vec(), new_val, prev_val));
+                }
+                if let Some((ref committee_key, ref encoded_committee)) = new_committee_write {
+                    let new_val = Some(encoded_committee.clone());
+                    let prev_val = if need_reverse {
+                        if let Some(cached) = &self.committee_prev_raw {
+                            cached.clone()
+                        } else {
+                            let loaded = snapshot
+                                .try_get(committee_key)
+                                .map(|i| i.value_bytes().into_owned());
+                            self.committee_prev_raw = Some(loaded.clone());
+                            loaded
+                        }
+                    } else {
+                        None
+                    };
+                    if need_reverse {
+                        pending_prev_updates.push((PrevRawSlot::Committee, new_val.clone()));
+                    }
+                    entries.push((committee_key.to_array(), new_val, prev_val));
+                }
+                for (reward_key, updated) in &self.scratch_voter_deltas {
+                    let (buf, len) = GasToken::encode_i128_signed_le(*updated);
+                    let new_val = Some(buf[..len].to_vec());
+                    let prev_val = if need_reverse {
+                        if let Some(cached) = self.voter_prev_raw.get(reward_key) {
+                            cached.clone()
+                        } else {
+                            let loaded = snapshot
+                                .try_get(reward_key)
+                                .map(|i| i.value_bytes().into_owned());
+                            self.voter_prev_raw.insert(reward_key.clone(), loaded.clone());
+                            loaded
+                        }
+                    } else {
+                        None
+                    };
+                    if need_reverse {
+                        pending_prev_updates
+                            .push((PrevRawSlot::Voter(reward_key.clone()), new_val.clone()));
+                    }
+                    entries.push((reward_key.to_array(), new_val, prev_val));
+                }
+                if entries.len() > 1 {
+                    entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+                }
+                let (changes, reverse_changes) = if need_reverse {
+                    let mut ch = Vec::with_capacity(entries.len());
+                    let mut rev = Vec::with_capacity(entries.len());
+                    for (k, new_v, prev_v) in entries {
+                        rev.push((k.clone(), prev_v));
+                        ch.push((k, new_v));
+                    }
+                    (ch, Some(rev))
+                } else {
+                    let ch = entries.into_iter().map(|(k, new_v, _)| (k, new_v)).collect();
+                    (ch, None)
+                };
+                handlers
+                    .stage_direct_async_block(
+                        block_index,
+                        block_hash,
+                        snapshot,
+                        changes,
+                        reverse_changes,
+                    )
+                    .map_err(|error| error.to_string())?;
+            }
+        }
+
+        if preserve_prev_raw {
+            for (slot, val) in pending_prev_updates {
+                match slot {
+                    PrevRawSlot::Account(addr) => {
+                        self.account_prev_raw.insert(addr, val);
+                    }
+                    PrevRawSlot::TotalSupply => {
+                        self.total_supply_prev_raw = Some(val);
+                    }
+                    PrevRawSlot::Committee => {
+                        self.committee_prev_raw = Some(val);
+                    }
+                    PrevRawSlot::Voter(key) => {
+                        self.voter_prev_raw.insert(key, val);
+                    }
+                }
+            }
+        } else {
+            for (addr, entry) in &self.scratch_accounts {
+                if entry.dirty {
+                    self.account_prev_raw.remove(addr);
+                }
             }
             if scratch_supply != self.total_supply {
-                let (buf, len) = GasToken::encode_i128_signed_le(scratch_supply);
-                changes.push((
-                    GasToken::raw_total_supply_key().to_vec(),
-                    Some(buf[..len].to_vec()),
-                ));
+                self.total_supply_prev_raw = None;
             }
-            if let Some((ref committee_key, ref encoded_committee)) = new_committee_write {
-                changes.push((committee_key.to_array(), Some(encoded_committee.clone())));
+            if new_committee_write.is_some() {
+                self.committee_prev_raw = None;
             }
-            for (reward_key, updated) in &self.scratch_voter_deltas {
-                let (buf, len) = GasToken::encode_i128_signed_le(*updated);
-                changes.push((reward_key.to_array(), Some(buf[..len].to_vec())));
-            }
-            if changes.len() > 1 {
-                changes.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-            }
-            if !session
-                .advance_block_changes(block_index, &changes, false)
-                .map_err(|error| error.to_string())?
-            {
-                return Ok(false);
+            for (key, _) in &self.scratch_voter_deltas {
+                self.voter_prev_raw.remove(key);
             }
         }
 
@@ -945,7 +1145,7 @@ impl SimpleTxFastState {
     fn validate_gas_transfer_tx(
         &self,
         tx: &neo_protocol::payloads::Transaction,
-        params: &TransferParams,
+        params: &RelaxedTransferParams,
         _fee_amount: i128,
         _capture_receipts: bool,
     ) -> Result<bool, String> {
@@ -965,7 +1165,7 @@ impl SimpleTxFastState {
             return Ok(false);
         }
         let required_instructions =
-            params.entry_instructions.len() as u64 + NATIVE_METHOD_ENTRY_INSTRUCTIONS;
+            params.entry_instruction_count as u64 + NATIVE_METHOD_ENTRY_INSTRUCTIONS;
         Ok(required_instructions <= self.max_instructions)
     }
 
@@ -996,6 +1196,39 @@ impl SimpleTxFastState {
         Ok(())
     }
 
+    pub(super) fn apply_block_for_async_pipeline(
+        &mut self,
+        snapshot: &PersistenceDataCache,
+        native_services: &EngineNativeServices,
+        handlers: &crate::state_service::StateServiceCommitHandlers,
+        need_reverse: bool,
+        block: &Block,
+        block_hash: &UInt256,
+        execution_stats: &ExecutionStats,
+    ) -> Result<bool, String> {
+        if !self.prepare_and_simulate_block(
+            snapshot,
+            native_services,
+            block,
+            false,
+            true,
+            FastBlockStateRootTarget::Async {
+                handlers,
+                need_reverse,
+                block_hash: *block_hash,
+            },
+        )? {
+            return Ok(false);
+        }
+        self.stage_deferred_ledger_writes(block, block_hash)?;
+        for (_, _, _, action) in &self.scratch_actions {
+            if matches!(action, ParsedTxAction::SimpleGasTransfer { .. }) {
+                execution_stats.record_direct_transfer_attempt();
+            }
+        }
+        Ok(true)
+    }
+
     pub(super) fn apply_block_for_state_root_session(
         &mut self,
         snapshot: &PersistenceDataCache,
@@ -1011,7 +1244,7 @@ impl SimpleTxFastState {
             block,
             false,
             true,
-            Some(session),
+            FastBlockStateRootTarget::SyncSession(session),
         )? {
             return Ok(false);
         }
@@ -1032,7 +1265,14 @@ impl SimpleTxFastState {
         block_hash: &UInt256,
         execution_stats: &ExecutionStats,
     ) -> Result<bool, String> {
-        if !self.prepare_and_simulate_block(snapshot, native_services, block, false, true, None)? {
+        if !self.prepare_and_simulate_block(
+            snapshot,
+            native_services,
+            block,
+            false,
+            true,
+            FastBlockStateRootTarget::None,
+        )? {
             return Ok(false);
         }
         self.stage_deferred_ledger_writes(block, block_hash)?;
@@ -1060,7 +1300,7 @@ impl SimpleTxFastState {
             block,
             capture_receipts,
             false,
-            None,
+            FastBlockStateRootTarget::None,
         )? {
             return Ok(None);
         }
@@ -1220,7 +1460,6 @@ impl SimpleTxFastState {
             }
         }
         if let Some((block_hash, index)) = last_block_for_memo {
-            use neo_storage::persistence::ReadOnlyStoreGeneric;
             NeoToken::advance_gas_per_block_memo(
                 snapshot.store_token(),
                 block_hash,
@@ -1322,19 +1561,25 @@ impl SimpleTxFastState {
 
         for (idx, tx) in block.transactions.iter().enumerate() {
             let mut shared_tx: Option<Arc<neo_protocol::payloads::Transaction>> = None;
-            let (gas_consumed, notifications) = match &self.scratch_actions[idx].3 {
+            let (gas_consumed, result_stack, notifications) = match &self.scratch_actions[idx].3 {
                 ParsedTxAction::TrivialRet { required_femto } => {
-                    (femto_to_datoshi_ceil(*required_femto), Vec::new())
+                    (femto_to_datoshi_ceil(*required_femto), Vec::new(), Vec::new())
                 }
                 ParsedTxAction::SimpleGasTransfer {
                     from,
                     to,
                     amount,
                     required_femto,
+                    has_assert,
                 } => {
                     let tx_arc = Arc::new(tx.clone());
                     let tx_container: Arc<dyn Verifiable> = tx_arc.clone();
                     shared_tx = Some(tx_arc);
+                    let stack = if *has_assert {
+                        Vec::new()
+                    } else {
+                        vec![neo_vm::StackItem::from_bool(true)]
+                    };
                     let notifications = make_gas_transfer_notification(
                         Some(&tx_container),
                         self.gas_hash,
@@ -1344,7 +1589,7 @@ impl SimpleTxFastState {
                     )
                     .into_iter()
                     .collect();
-                    (femto_to_datoshi_ceil(*required_femto), notifications)
+                    (femto_to_datoshi_ceil(*required_femto), stack, notifications)
                 }
             };
             receipts.push(ApplicationExecuted::new(
@@ -1353,7 +1598,7 @@ impl SimpleTxFastState {
                 VmState::HALT,
                 None,
                 gas_consumed,
-                Vec::new(),
+                result_stack,
                 notifications,
                 Vec::new(),
             ));

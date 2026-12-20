@@ -31,7 +31,9 @@ use neo_vm::VmState;
 use std::fmt;
 use std::str::FromStr;
 
-pub use super::fast_path::{TransferParams, TrivialRetParams, parse_trivial_ret_script};
+pub use super::fast_path::{
+    RelaxedTransferParams, TransferParams, TransferTail, TrivialRetParams, parse_trivial_ret_script,
+};
 
 /// Parses the strict NEP-17 transfer template out of `script`.
 ///
@@ -40,6 +42,11 @@ pub use super::fast_path::{TransferParams, TrivialRetParams, parse_trivial_ret_s
 /// dispatch for it.
 pub fn parse_fast_path_candidate(script: &[u8]) -> Option<TransferParams> {
     Nep17Parser::parse_transfer_script(script).ok()
+}
+
+/// Parses a single-call NEP-17 transfer allowing relaxed `data` push and tail shapes.
+pub fn parse_relaxed_fast_path_candidate(script: &[u8]) -> Option<RelaxedTransferParams> {
+    Nep17Parser::parse_relaxed_transfer_script(script).ok()
 }
 
 /// Selects the transaction execution engine used by block persistence.

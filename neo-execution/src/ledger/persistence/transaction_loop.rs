@@ -236,7 +236,7 @@ pub fn execute_serially(
             continue;
         }
         let tx_overlay = tx_overlay
-            .get_or_insert_with(|| Arc::new(context.base_snapshot.clone_cache_from_arc()));
+            .get_or_insert_with(|| engines.acquire_child_overlay(context.base_snapshot));
         let reused = app_slot.as_mut().is_some_and(|app| {
             app.try_reset_for_next_transaction(
                 Arc::clone(&container),
@@ -335,6 +335,9 @@ pub fn execute_serially(
     outcome.faults = fault_buffer.observations;
     outcome.dropped_faults = fault_buffer.dropped;
     drop(app_slot);
+    if let Some(overlay) = tx_overlay {
+        engines.recycle_child_overlay(overlay);
+    }
     Ok(outcome)
 }
 

@@ -96,6 +96,7 @@ impl ApplicationEngine {
         self.trigger = TriggerType::PostPersist;
         self.gas_consumed = 0;
         self.fee_consumed = 0;
+        self.fast_gas_cache = None;
         self.notifications.clear();
         self.logs.clear();
         self.fault_exception = None;
@@ -112,6 +113,22 @@ impl ApplicationEngine {
             self.script_container.as_ref(),
             self.persisting_block.as_deref(),
         );
+        if self.snapshot_cache.has_pending_contract_writes(-1) {
+            self.contracts.clear();
+            self.contracts_dirty = true;
+            self.contract_query_results.clear();
+            self.parsed_contract_scripts.clear();
+        }
+        if self.snapshot_cache.has_pending_contract_writes(-7) {
+            self.policy_hardfork_heights = OnceLock::new();
+            self.cached_hardfork_mask = OnceLock::new();
+            self.native_fee_whitelist.clear();
+            self.native_blocked_accounts.clear();
+            self.native_fee_cache_dirty = false;
+            self.refresh_policy_settings();
+            self.fee_consumed = 0;
+            self.gas_consumed = 0;
+        }
         self.vm_engine.engine_mut().set_state(VMState::BREAK);
     }
 

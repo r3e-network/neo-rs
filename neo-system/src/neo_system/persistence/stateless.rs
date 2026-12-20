@@ -30,6 +30,7 @@ fn build_system_engines(settings: &ProtocolSettings) -> SystemEngineFactory {
         native_services: default_native_services(),
         native_method_cache: Arc::new(Mutex::new(NativeContractsCache::default())),
         native_engine_pool: None,
+        tx_overlay_pool: None,
         recorder,
         execution_mode: ExecutionMode::Canonical,
         stats: Arc::new(ExecutionStats::default()),

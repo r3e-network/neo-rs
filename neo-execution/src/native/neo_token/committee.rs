@@ -23,6 +23,7 @@ struct CommitteeDecodeCache {
     encoded: Vec<u8>,
     committee: Vec<(ECPoint, BigInt)>,
     script_hashes: Vec<UInt160>,
+    verified_epoch: Option<(usize, u64)>,
 }
 
 /// Serializes cache inspection under test only: the test threads share the
@@ -156,6 +157,7 @@ impl NeoToken {
                     encoded: bytes.into_owned(),
                     committee: values.clone(),
                     script_hashes,
+                    verified_epoch: None,
                 });
                 return Ok(values);
             }
@@ -165,24 +167,45 @@ impl NeoToken {
 
     /// Resolves the active committee block-reward `UInt160` script hash without
     /// cloning all committee `ECPoint`/`BigInt` entries or re-hashing the pubkey.
-    pub(super) fn committee_reward_account_from_cache<S>(
+    pub(super) fn committee_reward_account_from_cache_with_epoch<S>(
         &self,
         snapshot: &S,
         settings: &ProtocolSettings,
         reward_index: usize,
+        verified_epoch: Option<(usize, u64)>,
     ) -> CoreResult<Option<UInt160>>
     where
         S: ReadOnlyStoreGeneric<StorageKey, StorageItem>,
     {
-        let key = StorageKey::create(Self::ID, Self::PREFIX_COMMITTEE);
         #[cfg(test)]
         let _test_guard = COMMITTEE_DECODE_CACHE_TEST_LOCK.lock();
+        if let Some(ep) = verified_epoch
+            && let Some(cache) = COMMITTEE_DECODE_CACHE.read().as_ref()
+            && cache.verified_epoch == Some(ep)
+        {
+            return Ok(cache.script_hashes.get(reward_index).copied());
+        }
+        let key = StorageKey::create(Self::ID, Self::PREFIX_COMMITTEE);
         if let Some(item) = snapshot.try_get(&key) {
             let bytes = item.value_bytes();
-            if let Some(cache) = COMMITTEE_DECODE_CACHE.read().as_ref()
-                && cache.encoded.as_slice() == bytes.as_ref()
-            {
-                return Ok(cache.script_hashes.get(reward_index).copied());
+            let cached_hit = {
+                let guard = COMMITTEE_DECODE_CACHE.read();
+                guard.as_ref().and_then(|cache| {
+                    (cache.encoded.as_slice() == bytes.as_ref()).then_some((
+                        cache.script_hashes.get(reward_index).copied(),
+                        cache.verified_epoch == verified_epoch,
+                    ))
+                })
+            };
+            if let Some((target, epoch_matches)) = cached_hit {
+                if !epoch_matches
+                    && let Some(ep) = verified_epoch
+                    && let Some(cache) = COMMITTEE_DECODE_CACHE.write().as_mut()
+                    && cache.encoded.as_slice() == bytes.as_ref()
+                {
+                    cache.verified_epoch = Some(ep);
+                }
+                return Ok(target);
             }
             if !bytes.is_empty()
                 && let Ok(stack_value) = BinarySerializer::deserialize_stack_value(&bytes)
@@ -199,6 +222,7 @@ impl NeoToken {
                     encoded: bytes.into_owned(),
                     committee: values,
                     script_hashes,
+                    verified_epoch,
                 });
                 return Ok(target);
             }
@@ -212,27 +236,54 @@ impl NeoToken {
     /// Resolves the decoded committee and the active block-reward `UInt160`
     /// script hash together, reusing the decode cache script hashes instead of
     /// re-hashing a public key on every refresh height.
-    pub(super) fn committee_and_reward_account_from_cache<S>(
+    pub(super) fn committee_and_reward_account_from_cache_with_epoch<S>(
         &self,
         snapshot: &S,
         settings: &ProtocolSettings,
         reward_index: usize,
+        verified_epoch: Option<(usize, u64)>,
     ) -> CoreResult<Option<(Vec<(ECPoint, BigInt)>, UInt160)>>
     where
         S: ReadOnlyStoreGeneric<StorageKey, StorageItem>,
     {
-        let key = StorageKey::create(Self::ID, Self::PREFIX_COMMITTEE);
         #[cfg(test)]
         let _test_guard = COMMITTEE_DECODE_CACHE_TEST_LOCK.lock();
+        if let Some(ep) = verified_epoch
+            && let Some(cache) = COMMITTEE_DECODE_CACHE.read().as_ref()
+            && cache.verified_epoch == Some(ep)
+        {
+            let Some(account) = cache.script_hashes.get(reward_index).copied() else {
+                return Ok(None);
+            };
+            return Ok(Some((cache.committee.clone(), account)));
+        }
+        let key = StorageKey::create(Self::ID, Self::PREFIX_COMMITTEE);
         if let Some(item) = snapshot.try_get(&key) {
             let bytes = item.value_bytes();
-            if let Some(cache) = COMMITTEE_DECODE_CACHE.read().as_ref()
-                && cache.encoded.as_slice() == bytes.as_ref()
-            {
-                let Some(account) = cache.script_hashes.get(reward_index).copied() else {
-                    return Ok(None);
-                };
-                return Ok(Some((cache.committee.clone(), account)));
+            let cached_hit = {
+                let guard = COMMITTEE_DECODE_CACHE.read();
+                guard.as_ref().and_then(|cache| {
+                    (cache.encoded.as_slice() == bytes.as_ref()).then(|| {
+                        (
+                            cache
+                                .script_hashes
+                                .get(reward_index)
+                                .copied()
+                                .map(|account| (cache.committee.clone(), account)),
+                            cache.verified_epoch == verified_epoch,
+                        )
+                    })
+                })
+            };
+            if let Some((result, epoch_matches)) = cached_hit {
+                if !epoch_matches
+                    && let Some(ep) = verified_epoch
+                    && let Some(cache) = COMMITTEE_DECODE_CACHE.write().as_mut()
+                    && cache.encoded.as_slice() == bytes.as_ref()
+                {
+                    cache.verified_epoch = Some(ep);
+                }
+                return Ok(result);
             }
             if !bytes.is_empty()
                 && let Ok(stack_value) = BinarySerializer::deserialize_stack_value(&bytes)
@@ -249,6 +300,7 @@ impl NeoToken {
                     encoded: bytes.into_owned(),
                     committee: values.clone(),
                     script_hashes,
+                    verified_epoch,
                 });
                 return Ok(account.map(|account| (values, account)));
             }
@@ -297,6 +349,7 @@ impl NeoToken {
                     encoded: bytes.into_owned(),
                     committee: values,
                     script_hashes: script_hashes.clone(),
+                    verified_epoch: None,
                 });
                 return Ok(script_hashes);
             }
@@ -701,6 +754,7 @@ impl NeoToken {
                     encoded: bytes.into_owned(),
                     committee: values,
                     script_hashes,
+                    verified_epoch: None,
                 });
                 return Ok(validators);
             }

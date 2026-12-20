@@ -366,4 +366,15 @@ pub trait EngineFactory: Send + Sync {
     ) -> Result<Option<DirectFastOpOutcome>, LedgerError> {
         Ok(None)
     }
+
+    /// Acquires a fresh or recycled child overlay over `parent` for step 10.
+    fn acquire_child_overlay(
+        &self,
+        parent: &Arc<PersistenceDataCache>,
+    ) -> Arc<PersistenceDataCache> {
+        Arc::new(parent.clone_cache_from_arc())
+    }
+
+    /// Returns a clean child overlay to the factory's pool after step 10 finishes.
+    fn recycle_child_overlay(&self, _overlay: Arc<PersistenceDataCache>) {}
 }

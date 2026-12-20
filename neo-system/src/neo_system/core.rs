@@ -149,6 +149,8 @@ pub struct NeoSystem {
         Arc<Mutex<neo_execution::application_engine::NativeContractsCache>>,
     pub(crate) native_engine_pool:
         Arc<Mutex<Vec<neo_execution::application_engine::ApplicationEngine>>>,
+    pub(crate) tx_overlay_pool:
+        Arc<Mutex<Vec<neo_storage::persistence::PersistenceDataCache>>>,
     pub(crate) empty_fast_cache: Mutex<Option<super::persistence::SingleEmptyFastCache>>,
     pub(crate) simple_tx_fast_cache: Mutex<Option<super::persistence::SingleSimpleTxFastCache>>,
     pub(crate) self_ref: Mutex<Weak<NeoSystem>>,
@@ -707,6 +709,7 @@ impl NeoSystem {
             execution_stats: Arc::new(super::ExecutionStats::default()),
             native_method_cache: Arc::new(Mutex::new(Default::default())),
             native_engine_pool: Arc::new(Mutex::new(Vec::with_capacity(32))),
+            tx_overlay_pool: Arc::new(Mutex::new(Vec::with_capacity(16))),
             empty_fast_cache: Mutex::new(None),
             simple_tx_fast_cache: Mutex::new(None),
             self_ref: Mutex::new(Weak::new()),

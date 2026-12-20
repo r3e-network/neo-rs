@@ -164,6 +164,22 @@ pub fn pending_changeset_key(height: u32) -> StorageKey {
     StorageKey::create_with_uint32(STATE_ROOT_STORAGE_ID, PREFIX_PENDING_CHANGESET, height)
 }
 
+/// Builds the fixed 9-byte raw serialized key `[i32::MIN_LE, 0xf5, height_be]` for a
+/// pending changeset journal record without heap allocation.
+#[inline]
+#[must_use]
+pub fn pending_changeset_raw_key(height: u32) -> [u8; 9] {
+    let mut raw = [0u8; 9];
+    raw[..4].copy_from_slice(&STATE_ROOT_STORAGE_ID.to_le_bytes());
+    raw[4] = PREFIX_PENDING_CHANGESET;
+    raw[5..9].copy_from_slice(&height.to_be_bytes());
+    debug_assert_eq!(
+        &raw[..],
+        pending_changeset_key(height).to_array().as_slice()
+    );
+    raw
+}
+
 /// Encodes a changeset into the compact journal wire format.
 ///
 /// Rejects payloads whose count or element sizes exceed `u32::MAX` or the
@@ -1344,6 +1360,13 @@ impl AsyncStateRootPipeline {
     #[must_use]
     pub const fn folds_batch_roots(&self) -> bool {
         self.config.fold_batch_roots
+    }
+
+    /// Returns `true` when this pipeline writes crash-recovery changeset journals.
+    #[inline]
+    #[must_use]
+    pub const fn journals_changesets(&self) -> bool {
+        self.config.journal_changesets
     }
 
     /// Stages a crash-recovery changeset journal entry inside Stage A's block

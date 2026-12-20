@@ -38,8 +38,20 @@ use std::borrow::Cow;
 use std::ffi::{c_int, c_void};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
+
+static NEXT_MDBX_STORE_TOKEN: AtomicUsize = AtomicUsize::new(1);
+
+#[inline]
+fn next_mdbx_store_token() -> usize {
+    loop {
+        let token = NEXT_MDBX_STORE_TOKEN.fetch_add(1, Ordering::Relaxed);
+        if token != 0 {
+            return token;
+        }
+    }
+}
 
 /// Runtime statistics describing hot/cold tier distribution for [`MdbxStore`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -100,6 +112,7 @@ pub struct MdbxStore {
     read_only: bool,
     inline_entries_written: Arc<AtomicU64>,
     cold_entries_written: Arc<AtomicU64>,
+    store_token: usize,
     self_weak: OnceLock<Weak<Self>>,
 }
 
@@ -218,6 +231,7 @@ impl MdbxStore {
             read_only,
             inline_entries_written: Arc::new(AtomicU64::new(0)),
             cold_entries_written: Arc::new(AtomicU64::new(0)),
+            store_token: next_mdbx_store_token(),
             self_weak: OnceLock::new(),
         })
     }
@@ -684,6 +698,11 @@ impl WriteStore<Vec<u8>, Vec<u8>> for MdbxStore {
 }
 
 impl ReadOnlyStoreGeneric<Vec<u8>, Vec<u8>> for MdbxStore {
+    #[inline]
+    fn store_token(&self) -> usize {
+        self.store_token
+    }
+
     fn try_get(&self, key: &Vec<u8>) -> Option<Vec<u8>> {
         let txn = Self::begin_ro_txn_resilient(&self.db).expect("MDBX begin_ro_txn");
         get_logical_with_tables(txn.txn().0, self.tables, key, &self.static_files)
@@ -737,6 +756,11 @@ impl ReadOnlyStoreGeneric<Vec<u8>, Vec<u8>> for MdbxStore {
 }
 
 impl ReadOnlyStoreGeneric<StorageKey, StorageItem> for MdbxStore {
+    #[inline]
+    fn store_token(&self) -> usize {
+        self.store_token
+    }
+
     fn try_get(&self, key: &StorageKey) -> Option<StorageItem> {
         // FAIL-CLOSED: `ReadOnlyStoreGeneric` is infallible; returning `None` on
         // an unrecoverable MDBX read-txn error (after 500 `ReadersFull` retries)
@@ -878,6 +902,7 @@ impl Store for MdbxStore {
             store_arc,
             Arc::clone(&self.static_files),
             tx,
+            self.store_token,
         ));
         let trait_snapshot: Arc<dyn StoreSnapshot> = snapshot;
         self.snapshot_handlers
@@ -1159,6 +1184,7 @@ impl MdbxStore {
             read_only: self.read_only,
             inline_entries_written: Arc::clone(&self.inline_entries_written),
             cold_entries_written: Arc::clone(&self.cold_entries_written),
+            store_token: self.store_token,
             self_weak,
         }
     }

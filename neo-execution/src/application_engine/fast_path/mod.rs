@@ -19,4 +19,7 @@
 
 pub mod nep17_parser;
 
-pub use nep17_parser::{Nep17Parser, TransferParams, TrivialRetParams, parse_trivial_ret_script};
+pub use nep17_parser::{
+    Nep17Parser, RelaxedTransferParams, TransferParams, TransferTail, TrivialRetParams,
+    parse_trivial_ret_script,
+};

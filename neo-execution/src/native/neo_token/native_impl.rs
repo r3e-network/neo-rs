@@ -338,22 +338,26 @@ impl NativeContract for NeoToken {
         let reward_index = (block.index() % committee_count_u32) as usize;
         let refresh_committee = Self::should_refresh_committee(block.index(), committee_count);
 
+        let committee_epoch = snapshot.mvcc_epoch_for_contract(Self::ID);
         let committee_started = profiling.then(std::time::Instant::now);
         let (committee_opt, reward_account) = if refresh_committee {
-            let Some((committee, account)) = self.committee_and_reward_account_from_cache(
-                snapshot.as_ref(),
-                engine.protocol_settings(),
-                reward_index,
-            )?
+            let Some((committee, account)) = self
+                .committee_and_reward_account_from_cache_with_epoch(
+                    snapshot.as_ref(),
+                    engine.protocol_settings(),
+                    reward_index,
+                    committee_epoch,
+                )?
             else {
                 return Ok(());
             };
             (Some(committee), account)
         } else {
-            let Some(account) = self.committee_reward_account_from_cache(
+            let Some(account) = self.committee_reward_account_from_cache_with_epoch(
                 snapshot.as_ref(),
                 engine.protocol_settings(),
                 reward_index,
+                committee_epoch,
             )?
             else {
                 return Ok(());

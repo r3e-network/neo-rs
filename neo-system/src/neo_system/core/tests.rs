@@ -1205,3 +1205,189 @@ async fn simple_tx_fast_path_single_and_batch_match_canonical_byte_for_byte() {
     run_matrix(true, false);
     run_matrix(true, true);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn persist_block_batch_async_direct_fast_path_matches_sync_roots_and_undo() {
+    use neo_execution::{GasToken, NativeContract};
+    use neo_primitives::{UInt160, WitnessScope};
+    use neo_protocol::payloads::{Block as PayloadBlock, Header as PayloadHeader, Signer, Transaction, Witness};
+    use neo_vm::{OpCode, ScriptBuilder};
+
+    fn run_case(full_state: bool) {
+        let mut settings = ProtocolSettings::testnet();
+        settings.hardforks.insert(neo_protocol::Hardfork::HfAspidochelone, 0);
+        settings.hardforks.insert(neo_protocol::Hardfork::HfBasilisk, 0);
+        settings.hardforks.insert(neo_protocol::Hardfork::HfCockatrice, 0);
+        settings.hardforks.insert(neo_protocol::Hardfork::HfDomovoi, 0);
+        settings.hardforks.insert(neo_protocol::Hardfork::HfEchidna, 0);
+        settings.hardforks.insert(neo_protocol::Hardfork::HfFaun, 0);
+
+        let state_settings = crate::state_service::StateServiceSettings {
+            full_state,
+            path: String::new(),
+            network: settings.network,
+            auto_verify: false,
+            max_find_result_items: 100,
+            exception_policy: crate::state_service::UnhandledExceptionPolicy::StopPlugin,
+        };
+        let sync_sys = NeoSystem::new_with_state_service(
+            settings.clone(),
+            None,
+            None,
+            Some(state_settings.clone()),
+        )
+        .expect("sync system");
+        let async_sys = NeoSystem::new_with_state_service(
+            settings.clone(),
+            None,
+            None,
+            Some(state_settings),
+        )
+        .expect("async system");
+        sync_sys.set_execution_mode(crate::ExecutionMode::Auto);
+        async_sys.set_execution_mode(crate::ExecutionMode::Auto);
+        async_sys
+            .enable_async_state_root_pipeline(crate::state_service::AsyncStateRootConfig {
+                full_state,
+                queue_capacity: 128,
+                max_batch_size: 32,
+                fold_batch_roots: false,
+                journal_changesets: true,
+                ..Default::default()
+            })
+            .expect("enable async pipeline");
+
+        let genesis = sync_sys.genesis_block();
+        sync_sys.persist_genesis_if_absent().expect("sync genesis");
+        async_sys
+            .persist_genesis_if_absent()
+            .expect("async genesis");
+        async_sys
+            .state_commit_handlers()
+            .unwrap()
+            .wait_until_height(0, std::time::Duration::from_secs(10))
+            .expect("wait genesis");
+
+        let bft_hash = neo_execution::NativeHelpers::get_bft_address(&settings.standby_validators());
+        let recipient = UInt160::from([0x55; 20]);
+        let gas_hash = GasToken::new().hash();
+
+        let block_count = 32u32;
+        let mut prev_hash = genesis.hash();
+        let mut blocks = Vec::with_capacity(block_count as usize);
+        for height in 1..=block_count {
+            let mut txs = Vec::new();
+            // Mix Empty blocks, SimpleTx GasToken.transfer blocks, and Contract-fallback blocks.
+            if matches!(height, 4 | 9 | 15 | 24) {
+                let mut builder = ScriptBuilder::new();
+                builder.emit_opcode(OpCode::PUSHNULL);
+                builder.emit_push_int(1_000_000);
+                builder.emit_push(&recipient.to_bytes());
+                builder.emit_push(&bft_hash.to_bytes());
+                builder.emit_push_int(4);
+                builder.emit_opcode(OpCode::PACK);
+                builder.emit_push_int(15);
+                builder.emit_push(b"transfer");
+                builder.emit_push(&gas_hash.to_bytes());
+                builder.emit_syscall("System.Contract.Call").expect("syscall");
+                builder.emit_opcode(OpCode::ASSERT);
+                let mut tx = Transaction::new();
+                tx.set_nonce(height);
+                tx.set_system_fee(50_000_000);
+                tx.set_network_fee(0);
+                tx.set_valid_until_block(100);
+                tx.set_signers(vec![Signer::new(bft_hash, WitnessScope::CALLED_BY_ENTRY)]);
+                tx.set_witnesses(vec![Witness::new()]);
+                tx.set_script(builder.to_array());
+                txs.push(tx);
+            } else if height == 18 {
+                let mut builder = ScriptBuilder::new();
+                builder.emit_push_int(1);
+                builder.emit_push_int(2);
+                builder.emit_opcode(OpCode::ADD);
+                builder.emit_opcode(OpCode::DROP);
+                let mut tx = Transaction::new();
+                tx.set_nonce(height);
+                tx.set_system_fee(10_000_000);
+                tx.set_network_fee(0);
+                tx.set_valid_until_block(100);
+                tx.set_signers(vec![Signer::new(bft_hash, WitnessScope::NONE)]);
+                tx.set_witnesses(vec![Witness::new()]);
+                tx.set_script(builder.to_array());
+                txs.push(tx);
+            }
+            let mut header = PayloadHeader::new();
+            header.set_index(height);
+            header.set_prev_hash(prev_hash);
+            header.set_timestamp(1_700_000_000_000 + u64::from(height) * 15_000);
+            header.witness = Witness::new();
+            let mut block = PayloadBlock {
+                header,
+                transactions: txs,
+            };
+            block.rebuild_merkle_root();
+            prev_hash = block.hash();
+            blocks.push(block);
+        }
+
+        sync_sys
+            .persist_block_batch(blocks.clone())
+            .expect("sync batch");
+        async_sys
+            .persist_block_batch(blocks)
+            .expect("async batch");
+
+        let sync_handlers = sync_sys.state_commit_handlers().unwrap();
+        let async_handlers = async_sys.state_commit_handlers().unwrap();
+        async_handlers
+            .wait_until_height(block_count, std::time::Duration::from_secs(15))
+            .expect("wait async tip");
+
+        for h in 0..=block_count {
+            let sync_root = sync_handlers.get_state_root(h).unwrap().root_hash;
+            let async_root = async_handlers.get_state_root(h).unwrap().root_hash;
+            assert_eq!(
+                async_root, sync_root,
+                "async direct fast-path root mismatch at height {h} (full_state={full_state})"
+            );
+        }
+
+        if !full_state {
+            let sync_tip = sync_handlers.current_root_hash().unwrap();
+            let sync_h5 = sync_handlers.get_state_root(5).unwrap().root_hash;
+            let async_tip = async_handlers.current_root_hash().unwrap();
+            let async_h5 = async_handlers.get_state_root(5).unwrap().root_hash;
+            let sync_ops = sync_handlers
+                .undo_ring()
+                .rollback_ops_for_root(sync_tip, sync_h5)
+                .expect("sync undo ops");
+            let async_ops = async_handlers
+                .undo_ring()
+                .rollback_ops_for_root(async_tip, async_h5)
+                .expect("async undo ops");
+            // Collapse rollback ops in replay order (last write wins per key) so
+            // intra-block ordering differences between sorted direct-async staging
+            // and PathTrie pre-image capture cannot mask any real value divergence.
+            let collapse = |ops: &[(Vec<u8>, Option<Vec<u8>>)]| {
+                let mut map = std::collections::BTreeMap::new();
+                for (k, v) in ops {
+                    map.insert(k.clone(), v.clone());
+                }
+                map
+            };
+            assert_eq!(
+                collapse(&async_ops),
+                collapse(&sync_ops),
+                "async direct fast-path undo ops must restore the exact same pre-image per key"
+            );
+            assert_eq!(
+                async_ops.len(),
+                sync_ops.len(),
+                "async direct fast-path undo ops must have identical entry count"
+            );
+        }
+    }
+
+    run_case(false);
+    run_case(true);
+}

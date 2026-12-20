@@ -185,11 +185,6 @@ pub fn persist_block_with_loop_strategy_arc(
         // Step 8 — seed native-only contract states + shared native cache handle.
         let seeded = on_persist.seed_native_contracts();
         let native_cache = on_persist.native_cache_handle();
-        // The OnPersist engine is no longer needed for non-empty blocks: release
-        // it before the transaction loop so its pooled instance can be reused
-        // immediately and no handle keeps the shared payload block Arc alive
-        // until the runtime cache records the block.
-        drop(on_persist);
 
         // Step 10 — per-transaction application loop.
         //
@@ -221,19 +216,30 @@ pub fn persist_block_with_loop_strategy_arc(
         }
 
         // Step 11 — PostPersist native execution over the merged base snapshot.
+        // Reuse the OnPersist engine in-place when supported by the port.
         {
             let _stage = StageTimer::new(profiler, PersistenceStage::PostPersist);
-            let mut post_persist = engines.open_post_persist(
-                Arc::clone(&base_snapshot),
-                Arc::clone(&persisting_block),
-                &seeded,
-                &native_cache,
-            )?;
-            post_persist.set_transaction_states(tx_states);
-            post_persist.native_post_persist()?;
-            post_persist.record_native_persist_success();
-            if detailed {
-                receipts.push(post_persist.execution_receipt());
+            if let Some(remaining_states) = on_persist.try_transition_to_post_persist(tx_states) {
+                drop(on_persist);
+                let mut post_persist = engines.open_post_persist(
+                    Arc::clone(&base_snapshot),
+                    Arc::clone(&persisting_block),
+                    &seeded,
+                    &native_cache,
+                )?;
+                post_persist.set_transaction_states(remaining_states);
+                post_persist.native_post_persist()?;
+                post_persist.record_native_persist_success();
+                if detailed {
+                    receipts.push(post_persist.execution_receipt());
+                }
+            } else {
+                on_persist.native_post_persist()?;
+                on_persist.record_native_persist_success();
+                if detailed {
+                    receipts.push(on_persist.execution_receipt());
+                }
+                drop(on_persist);
             }
         }
     } else {

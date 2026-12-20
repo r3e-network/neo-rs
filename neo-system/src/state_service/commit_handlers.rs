@@ -385,6 +385,10 @@ pub struct StateServiceCommitHandlers {
         Arc<Mutex<Option<Arc<crate::state_service::async_pipeline::AsyncStateRootPipeline>>>>,
     /// Lock-free gate tracking whether `async_pipeline` is enabled.
     has_async_pipeline: Arc<AtomicBool>,
+    /// Lock-free mirror of `AsyncStateRootConfig::fold_batch_roots`.
+    async_folds_batch_roots: Arc<AtomicBool>,
+    /// Lock-free mirror of `AsyncStateRootConfig::journal_changesets`.
+    async_journals_changesets: Arc<AtomicBool>,
     /// Block changeset staged during committing while `async_pipeline` is enabled.
     pending_async_work: Arc<Mutex<Option<crate::state_service::async_pipeline::AsyncBlockWork>>>,
     /// Active physical write-back batch nesting depth for deferring async MPT submission

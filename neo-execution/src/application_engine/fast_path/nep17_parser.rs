@@ -15,6 +15,105 @@ use num_bigint::BigInt;
 /// Exact entry instruction count in a strictly parsed NEP-17 transfer script.
 pub const NEP17_ENTRY_INSTRUCTION_COUNT: usize = 11;
 
+/// Maximum entry instruction count in a relaxed NEP-17 transfer script (`ASSERT` + `RET`).
+pub const MAX_RELAXED_NEP17_ENTRY_INSTRUCTION_COUNT: usize = 12;
+
+/// Tail instructions accepted after `SYSCALL System.Contract.Call` in a relaxed transfer script.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransferTail {
+    /// Script ends immediately after `SYSCALL System.Contract.Call` (implicit `RET`).
+    None,
+    /// Script ends with an explicit `RET`.
+    Ret,
+    /// Script ends with `ASSERT` followed by implicit `RET`.
+    Assert,
+    /// Script ends with `ASSERT` followed by an explicit `RET`.
+    AssertRet,
+}
+
+impl TransferTail {
+    /// Returns whether the tail executes `OpCode::ASSERT`.
+    #[inline]
+    #[must_use]
+    pub const fn has_assert(self) -> bool {
+        matches!(self, Self::Assert | Self::AssertRet)
+    }
+
+    /// Returns whether the tail executes an explicit `OpCode::RET`.
+    #[inline]
+    #[must_use]
+    pub const fn has_ret(self) -> bool {
+        matches!(self, Self::Ret | Self::AssertRet)
+    }
+
+    /// Returns the number of explicit tail instructions executed.
+    #[inline]
+    #[must_use]
+    pub const fn extra_instructions(self) -> u64 {
+        (self.has_assert() as u64) + (self.has_ret() as u64)
+    }
+}
+
+/// Parsed single-call NEP-17 transfer supporting relaxed `data` push and tail shapes.
+#[derive(Debug, Clone)]
+pub struct RelaxedTransferParams {
+    /// Sender address, in Neo's 20-byte script-hash byte order.
+    pub from: [u8; 20],
+    /// Recipient address, in Neo's 20-byte script-hash byte order.
+    pub to: [u8; 20],
+    /// NEP-17 contract hash, in Neo's 20-byte script-hash byte order.
+    pub contract_hash: [u8; 20],
+    /// Inline signed `i128` value when `amount` fits in 16 bytes.
+    pub amount_i128: Option<i128>,
+    /// Opcode used to push the `data` argument.
+    pub data_opcode: OpCode,
+    /// Opcode used to push the `amount` argument.
+    pub amount_opcode: OpCode,
+    /// Tail sequence after `SYSCALL System.Contract.Call`.
+    pub tail: TransferTail,
+    /// Exact entry instructions present in the script, including any tail opcodes.
+    pub entry_instructions: [EntryInstruction; MAX_RELAXED_NEP17_ENTRY_INSTRUCTION_COUNT],
+    /// Number of valid entries in `entry_instructions` (`10..=12`).
+    pub entry_instruction_count: usize,
+}
+
+impl RelaxedTransferParams {
+    /// Returns the sender hash bytes.
+    #[inline]
+    #[must_use]
+    pub fn from_bytes(&self) -> &[u8] {
+        &self.from
+    }
+
+    /// Returns the recipient hash bytes.
+    #[inline]
+    #[must_use]
+    pub fn to_bytes(&self) -> &[u8] {
+        &self.to
+    }
+
+    /// Returns the contract hash bytes.
+    #[inline]
+    #[must_use]
+    pub fn contract_hash_bytes(&self) -> &[u8] {
+        &self.contract_hash
+    }
+
+    /// Returns the amount as `i128` when it fits without heap allocation.
+    #[inline]
+    #[must_use]
+    pub const fn amount_i128(&self) -> Option<i128> {
+        self.amount_i128
+    }
+
+    /// Returns the entry instruction slice in execution order.
+    #[inline]
+    #[must_use]
+    pub fn entry_instructions(&self) -> &[EntryInstruction] {
+        &self.entry_instructions[..self.entry_instruction_count]
+    }
+}
+
 /// Maximum leading `NOP` instructions handled by [`parse_trivial_ret_script`].
 pub const MAX_TRIVIAL_RET_NOPS: usize = 64;
 
@@ -378,6 +477,211 @@ impl Nep17Parser {
             amount_i128,
             entry_instructions: cursor.instructions,
             entry_end_offset,
+        })
+    }
+
+    /// Parses a single-call NEP-17 transfer allowing relaxed `data` pushes
+    /// (`PUSHNULL`, `PUSHM1`, `PUSH0..=PUSH16`, or empty `PUSHDATA1`) and any
+    /// canonical tail in `{[], [RET], [ASSERT], [ASSERT, RET]}`.
+    pub fn parse_relaxed_transfer_script(script: &[u8]) -> FastPathResult<RelaxedTransferParams> {
+        let placeholder = EntryInstruction {
+            opcode: OpCode::NOP,
+            offset: 0,
+        };
+        let mut instructions = [placeholder; MAX_RELAXED_NEP17_ENTRY_INSTRUCTION_COUNT];
+        let mut count = 0usize;
+        let mut offset = 0usize;
+
+        macro_rules! read_byte {
+            () => {{
+                let byte = script.get(offset).copied().ok_or_else(|| {
+                    parse_error(format!("Unexpected end of script at offset {offset}"))
+                })?;
+                offset += 1;
+                byte
+            }};
+        }
+        macro_rules! read_op {
+            () => {{
+                let op_off = offset;
+                let byte = read_byte!();
+                let op = OpCode::try_from(byte).map_err(|_| {
+                    parse_error(format!("Invalid opcode 0x{byte:02x} at offset {op_off}"))
+                })?;
+                debug_assert!(count < MAX_RELAXED_NEP17_ENTRY_INSTRUCTION_COUNT);
+                instructions[count] = EntryInstruction {
+                    opcode: op,
+                    offset: op_off,
+                };
+                count += 1;
+                (op, op_off)
+            }};
+        }
+        macro_rules! expect_op {
+            ($expected:expr) => {{
+                let (op, op_off) = read_op!();
+                if op != $expected {
+                    return Err(parse_error(format!(
+                        "Expected opcode {:?} at offset {op_off}, got {op:?}",
+                        $expected
+                    )));
+                }
+            }};
+        }
+        macro_rules! read_pushdata1 {
+            ($field:expr) => {{
+                let (op, op_off) = read_op!();
+                if op != OpCode::PUSHDATA1 {
+                    return Err(parse_error(format!(
+                        "Expected PUSHDATA1 for {} at offset {op_off}, got {op:?}",
+                        $field
+                    )));
+                }
+                let len = usize::from(read_byte!());
+                let end = offset
+                    .checked_add(len)
+                    .ok_or_else(|| parse_error(format!("PUSHDATA1 overflow for {}", $field)))?;
+                let slice = script.get(offset..end).ok_or_else(|| {
+                    parse_error(format!("PUSHDATA1 length {len} exceeds bounds for {}", $field))
+                })?;
+                offset = end;
+                slice
+            }};
+        }
+
+        // data: PUSHNULL, PUSHM1, PUSH0..=PUSH16, or empty PUSHDATA1 (0x0c 0x00)
+        let (data_opcode, data_off) = read_op!();
+        match data_opcode {
+            OpCode::PUSHNULL | OpCode::PUSHM1 => {}
+            op if op.byte() >= OpCode::PUSH0.byte() && op.byte() <= OpCode::PUSH16.byte() => {}
+            OpCode::PUSHDATA1 => {
+                let len = read_byte!();
+                if len != 0 {
+                    return Err(parse_error(format!(
+                        "Relaxed transfer only accepts empty PUSHDATA1 data, got {len} bytes"
+                    )));
+                }
+            }
+            other => {
+                return Err(parse_error(format!(
+                    "Unsupported data opcode {other:?} at offset {data_off}"
+                )));
+            }
+        }
+
+        // amount: inline integer push
+        let (amount_opcode, amt_off) = read_op!();
+        let amount_i128 = match amount_opcode {
+            OpCode::PUSHM1 => Some(-1),
+            OpCode::PUSH0 => Some(0),
+            op if op.byte() >= OpCode::PUSH1.byte() && op.byte() <= OpCode::PUSH16.byte() => {
+                Some(i128::from(op.byte() - OpCode::PUSH0.byte()))
+            }
+            op if op.byte() >= OpCode::PUSHINT8.byte()
+                && op.byte() <= OpCode::PUSHINT256.byte() =>
+            {
+                let length = 1usize << (op.byte() - OpCode::PUSHINT8.byte());
+                let end = offset
+                    .checked_add(length)
+                    .ok_or_else(|| parse_error("PUSHINT length overflow".to_string()))?;
+                let raw = script.get(offset..end).ok_or_else(|| {
+                    parse_error(format!(
+                        "PUSHINT length {length} at offset {amt_off} exceeds script bounds"
+                    ))
+                })?;
+                offset = end;
+                canonicalize_signed_le(raw).2
+            }
+            other => {
+                return Err(parse_error(format!(
+                    "Expected integer push at offset {amt_off}, got {other:?}"
+                )));
+            }
+        };
+
+        let to_slice = read_pushdata1!("to");
+        let to: [u8; 20] = to_slice
+            .try_into()
+            .map_err(|_| parse_error("Invalid 'to' address length".to_string()))?;
+        let from_slice = read_pushdata1!("from");
+        let from: [u8; 20] = from_slice
+            .try_into()
+            .map_err(|_| parse_error("Invalid 'from' address length".to_string()))?;
+        expect_op!(OpCode::PUSH4);
+        expect_op!(OpCode::PACK);
+        expect_op!(OpCode::PUSH15);
+        let method = read_pushdata1!("method");
+        if method != b"transfer" {
+            return Err(parse_error("Expected 'transfer' method".to_string()));
+        }
+        let contract_slice = read_pushdata1!("contract hash");
+        let contract_hash: [u8; 20] = contract_slice
+            .try_into()
+            .map_err(|_| parse_error("Invalid contract hash length".to_string()))?;
+        expect_op!(OpCode::SYSCALL);
+        let end = offset
+            .checked_add(4)
+            .ok_or_else(|| parse_error("u32 operand overflow".to_string()))?;
+        let syscall_bytes: [u8; 4] = script
+            .get(offset..end)
+            .ok_or_else(|| parse_error("Truncated u32 operand".to_string()))?
+            .try_into()
+            .expect("four bytes");
+        offset = end;
+        let expected_hash = interop_hash("System.Contract.Call");
+        if u32::from_le_bytes(syscall_bytes) != expected_hash {
+            return Err(parse_error("Expected System.Contract.Call".to_string()));
+        }
+
+        let tail_slice = &script[offset..];
+        let tail = match tail_slice {
+            [] => TransferTail::None,
+            [b] if *b == OpCode::RET.byte() => {
+                instructions[count] = EntryInstruction {
+                    opcode: OpCode::RET,
+                    offset,
+                };
+                count += 1;
+                TransferTail::Ret
+            }
+            [b] if *b == OpCode::ASSERT.byte() => {
+                instructions[count] = EntryInstruction {
+                    opcode: OpCode::ASSERT,
+                    offset,
+                };
+                count += 1;
+                TransferTail::Assert
+            }
+            [a, r] if *a == OpCode::ASSERT.byte() && *r == OpCode::RET.byte() => {
+                instructions[count] = EntryInstruction {
+                    opcode: OpCode::ASSERT,
+                    offset,
+                };
+                count += 1;
+                instructions[count] = EntryInstruction {
+                    opcode: OpCode::RET,
+                    offset: offset + 1,
+                };
+                count += 1;
+                TransferTail::AssertRet
+            }
+            _ => {
+                return Err(parse_error(format!(
+                    "Unsupported trailing bytes at offset {offset}"
+                )));
+            }
+        };
+
+        Ok(RelaxedTransferParams {
+            from,
+            to,
+            contract_hash,
+            amount_i128,
+            data_opcode,
+            amount_opcode,
+            tail,
+            entry_instructions: instructions,
+            entry_instruction_count: count,
         })
     }
 }

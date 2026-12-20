@@ -110,14 +110,14 @@ pub use contract_script_cache::{
 };
 pub use direct_nep17::{
     DirectTransferDeclineReason, NATIVE_METHOD_ENTRY_INSTRUCTIONS, compute_nep17_transfer_femto,
-    compute_trivial_ret_femto,
+    compute_relaxed_nep17_transfer_femto, compute_trivial_ret_femto,
 };
 pub use execution_state::{LedgerTransactionStates, PersistedTransactionState};
 pub use execution_strategy::{
     CanonicalVerificationSource, ExecutionFingerprint, ExecutionMode, ExecutionReport,
-    ExecutionRequest, ExecutionStrategy, ExecutionStrategyObserver, TransferParams,
-    TrivialRetParams, execute_application_script, parse_fast_path_candidate,
-    parse_trivial_ret_script,
+    ExecutionRequest, ExecutionStrategy, ExecutionStrategyObserver, RelaxedTransferParams,
+    TransferParams, TransferTail, TrivialRetParams, execute_application_script,
+    parse_fast_path_candidate, parse_relaxed_fast_path_candidate, parse_trivial_ret_script,
 };
 pub use fast_path::Nep17Parser;
 pub use hardfork_activable::HardforkActivable;

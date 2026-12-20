@@ -1,13 +1,16 @@
 use super::*;
 
 const MAX_POOLED_ENGINES: usize = 32;
+const MAX_POOLED_TX_OVERLAYS: usize = 16;
 pub(super) type NativeEnginePool = Arc<Mutex<Vec<ApplicationEngine>>>;
+pub(super) type TxOverlayPool = Arc<Mutex<Vec<PersistenceDataCache>>>;
 
 pub(super) struct SystemEngineFactory {
     pub(super) settings: Arc<neo_protocol::ProtocolSettings>,
     pub(super) native_services: EngineNativeServices,
     pub(super) native_method_cache: NativeCacheHandle,
     pub(super) native_engine_pool: Option<NativeEnginePool>,
+    pub(super) tx_overlay_pool: Option<TxOverlayPool>,
     pub(super) recorder: Arc<ExecutionRecorder>,
     pub(super) execution_mode: ExecutionMode,
     pub(super) stats: Arc<ExecutionStats>,
@@ -223,6 +226,31 @@ impl EngineFactory for SystemEngineFactory {
             defer_publish,
             rw_set,
         )
+    }
+
+    fn acquire_child_overlay(
+        &self,
+        parent: &Arc<PersistenceDataCache>,
+    ) -> Arc<PersistenceDataCache> {
+        if let Some(pool) = &self.tx_overlay_pool
+            && let Some(mut overlay) = pool.lock().pop()
+            && overlay.reset_child_for_reuse(Arc::clone(parent))
+        {
+            return Arc::new(overlay);
+        }
+        Arc::new(parent.clone_cache_from_arc())
+    }
+
+    fn recycle_child_overlay(&self, overlay: Arc<PersistenceDataCache>) {
+        if let Some(pool) = &self.tx_overlay_pool
+            && let Ok(mut overlay) = Arc::try_unwrap(overlay)
+            && overlay.detach_child_for_reuse()
+        {
+            let mut guard = pool.lock();
+            if guard.len() < MAX_POOLED_TX_OVERLAYS {
+                guard.push(overlay);
+            }
+        }
     }
 }
 
