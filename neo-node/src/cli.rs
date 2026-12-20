@@ -805,8 +805,8 @@ pub(crate) struct NodeCli {
     )]
     pub import_acc: Option<PathBuf>,
 
-    /// Exit after finishing `--import-acc` instead of starting the node.
-    #[arg(long, requires = "import_acc", help_heading = "Sync & Maintenance")]
+    /// Exit after finishing `--import-acc`, `--fast-sync`, `--fast-sync-url`, or `--neofs-sync` instead of starting the node.
+    #[arg(long, help_heading = "Sync & Maintenance")]
     pub import_only: bool,
 
     /// Copy every open store into a consistent backup directory, then exit.
@@ -959,15 +959,56 @@ pub(crate) struct NodeCli {
     )]
     pub dump_contract: Option<i32>,
 
-    /// Bootstrap the chain from an NGD data package before networking.
+    /// Bootstrap the chain from an NGD data package (or `--fast-sync-url`) before networking.
     ///
-    /// Equivalent to `[fast_sync] enabled = true` in the profile: the node
-    /// downloads the smallest matching package from the NGD sync catalog
-    /// (MD5-verified, resumable), imports it with the accelerated importer,
-    /// and then joins the network for the tail sync. An explicit
-    /// `--import-acc` path takes precedence.
+    /// Equivalent to `[fast_sync] enabled = true` in the profile: when
+    /// `--fast-sync-url` is omitted, downloads the smallest matching package
+    /// (`chain.0.acc.zip` or tail increment) from the official NGD sync
+    /// catalog using multi-connection HTTP `Range` requests with resume and
+    /// MD5 verification, imports it through the accelerated importer, and then
+    /// joins the network for the tail sync. An explicit `--import-acc` path
+    /// takes precedence.
     #[arg(long, env = "NEO_FAST_SYNC", help_heading = "Sync & Maintenance")]
     pub fast_sync: bool,
+
+    /// Optional custom download URL for fast sync (`.acc.zip`, `.acc`, or NGD-compatible `.json` catalog).
+    ///
+    /// Passing this flag automatically enables fast sync. Leave unset to
+    /// download the official package from NGD (`https://sync.ngd.network/config.json`).
+    #[arg(
+        long,
+        value_name = "URL",
+        alias = "fast-sync-package-url",
+        env = "NEO_FAST_SYNC_URL",
+        help_heading = "Sync & Maintenance"
+    )]
+    pub fast_sync_url: Option<String>,
+
+    /// Optional expected 32-character hex MD5 checksum for `--fast-sync-url`.
+    #[arg(
+        long,
+        value_name = "HEX",
+        env = "NEO_FAST_SYNC_MD5",
+        help_heading = "Sync & Maintenance"
+    )]
+    pub fast_sync_md5: Option<String>,
+
+    /// Concurrent HTTP `Range` connections used by fast sync downloads (clamped to `1..=64`).
+    #[arg(
+        long,
+        value_name = "N",
+        env = "NEO_FAST_SYNC_CONNECTIONS",
+        help_heading = "Sync & Maintenance"
+    )]
+    pub fast_sync_connections: Option<usize>,
+
+    /// Keep the downloaded fast-sync package archive after import completes.
+    #[arg(
+        long,
+        env = "NEO_FAST_SYNC_KEEP_PACKAGE",
+        help_heading = "Sync & Maintenance"
+    )]
+    pub fast_sync_keep_package: bool,
 
     /// Bootstrap the chain from a NeoFS archive container before networking.
     ///
@@ -1967,5 +2008,33 @@ mod tests {
             cli.exex_wasm_plugins,
             vec![PathBuf::from("a.wasm"), PathBuf::from("b.wat")]
         );
+    }
+
+    #[test]
+    fn parses_fast_sync_custom_url_and_import_only_flags() {
+        let cli = NodeCli::parse_from([
+            "neo-node",
+            "--network",
+            "mainnet",
+            "--fast-sync-url",
+            "https://mirror.example.com/chain.0.acc.zip",
+            "--fast-sync-md5",
+            "C3739A405016741BFBB0F042554027A3",
+            "--fast-sync-connections",
+            "24",
+            "--fast-sync-keep-package",
+            "--import-only",
+        ]);
+        assert_eq!(
+            cli.fast_sync_url.as_deref(),
+            Some("https://mirror.example.com/chain.0.acc.zip")
+        );
+        assert_eq!(
+            cli.fast_sync_md5.as_deref(),
+            Some("C3739A405016741BFBB0F042554027A3")
+        );
+        assert_eq!(cli.fast_sync_connections, Some(24));
+        assert!(cli.fast_sync_keep_package);
+        assert!(cli.import_only);
     }
 }

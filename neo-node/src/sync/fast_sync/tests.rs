@@ -10,32 +10,38 @@ use std::{
 };
 
 use super::{
-    NgdCatalog, NgdNetworkPackages, download_attempt, download_package, extract_acc, file_md5_hex,
-    ngd_network_key, remove_package_files,
+    DownloadOptions, DownloadTarget, NgdCatalog, NgdNetworkPackages, download_attempt,
+    download_package, download_package_with_options, extract_acc, file_md5_hex, ngd_network_key,
+    parse_content_range_total, remove_package_files, resolve_download_target,
 };
+use crate::config::FastSyncSection;
 use md5::{Digest, Md5};
 use neo_cryptography::Hex;
 use neo_primitives::constants::{MAINNET_MAGIC, TESTNET_MAGIC};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tempfile::TempDir;
 
-/// A minimal single-shot HTTP server speaking just enough of the protocol for
-/// the download tests: GET, optional `Range`, then 200/206/416 with
-/// `Content-Length`.
+/// A minimal HTTP server speaking just enough of the protocol for the download
+/// tests: GET, open (`bytes=N-`) and closed (`bytes=N-M`) `Range`, then
+/// 200/206/416 with `Content-Length` and `Content-Range`.
 ///
 /// The thread serves `requests` connections and exits, so the tests never need
 /// to tear it down.
 struct TestHttpServer {
     url: String,
+    request_count: Arc<AtomicUsize>,
 }
 
 impl TestHttpServer {
-    /// Serves `body`; a `Range: bytes=N-` request gets a 206 tail when
-    /// satisfiable and 416 otherwise.
+    /// Serves `body`; handles both `Range: bytes=N-` and `Range: bytes=N-M`.
     fn serve(body: Arc<Vec<u8>>, requests: usize) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind test listener");
         let port = listener.local_addr().expect("listener addr").port();
+        let request_count = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&request_count);
         thread::spawn(move || {
             for stream in listener.incoming().flatten().take(requests) {
+                counter.fetch_add(1, Ordering::Relaxed);
                 let mut stream = stream;
                 let mut raw = Vec::new();
                 let mut chunk = [0u8; 4096];
@@ -51,35 +57,56 @@ impl TestHttpServer {
                     }
                 }
                 let head = String::from_utf8_lossy(&raw).to_ascii_lowercase();
-                let range_start = head
+                let range = head
                     .lines()
                     .find_map(|line| line.strip_prefix("range: bytes="))
-                    .and_then(|value| value.split('-').next())
-                    .and_then(|value| value.trim().parse::<u64>().ok());
+                    .and_then(|value| {
+                        let (start_s, end_s) = value.trim().split_once('-')?;
+                        let start = start_s.trim().parse::<u64>().ok()?;
+                        let end = if end_s.trim().is_empty() {
+                            None
+                        } else {
+                            Some(end_s.trim().parse::<u64>().ok()?)
+                        };
+                        Some((start, end))
+                    });
 
-                let (status, served_from) = match range_start {
-                    Some(start) if start >= body.len() as u64 => ("416 Range Not Satisfiable", 0),
-                    Some(start) => ("206 Partial Content", start as usize),
-                    None => ("200 OK", 0),
+                let (status, served_from, served_end_inclusive) = match range {
+                    Some((start, _)) if start >= body.len() as u64 => {
+                        ("416 Range Not Satisfiable", 0usize, 0usize)
+                    }
+                    Some((start, Some(end))) => {
+                        let s = start as usize;
+                        let e = (end as usize).min(body.len().saturating_sub(1));
+                        ("206 Partial Content", s, e)
+                    }
+                    Some((start, None)) => {
+                        ("206 Partial Content", start as usize, body.len().saturating_sub(1))
+                    }
+                    None => ("200 OK", 0usize, body.len().saturating_sub(1)),
                 };
-                let served = &body[served_from..];
+                let served = if status.starts_with("416") {
+                    &[][..]
+                } else {
+                    &body[served_from..=served_end_inclusive]
+                };
                 let headers = format!(
                     "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\
                      Content-Range: bytes {}-{}/{}\r\n\r\n",
                     served.len(),
                     served_from,
-                    body.len().saturating_sub(1),
+                    served_end_inclusive,
                     body.len()
                 );
                 let _ = stream.write_all(headers.as_bytes());
                 let _ = stream.write_all(served);
                 let _ = stream.flush();
-                // Give the client a moment to read before the socket closes.
-                thread::sleep(Duration::from_millis(50));
+                thread::sleep(Duration::from_millis(10));
             }
         });
         Self {
             url: format!("http://127.0.0.1:{port}/package.zip"),
+            request_count,
         }
     }
 }
@@ -398,4 +425,162 @@ fn copy_bounded_accepts_exact_limit_and_rejects_oversized_stream() {
     let err =
         super::copy_bounded(&mut oversized, &mut out2, 8).expect_err("stream over limit must fail");
     assert!(err.to_string().contains("exceeds 8 byte extraction limit"));
+}
+
+#[test]
+fn parse_content_range_total_parses_valid_and_rejects_unknown() {
+    assert_eq!(parse_content_range_total("bytes 0-0/7121838240"), Some(7_121_838_240));
+    assert_eq!(parse_content_range_total("bytes 0-10/11"), Some(11));
+    assert_eq!(parse_content_range_total("bytes 0-0/*"), None);
+    assert_eq!(parse_content_range_total("items 0-0/10"), None);
+}
+
+#[test]
+fn resolve_download_target_defaults_to_ngd_catalog_and_supports_custom_urls() {
+    let default_cfg = FastSyncSection::default();
+    assert_eq!(
+        resolve_download_target(&default_cfg).expect("default target"),
+        DownloadTarget::Catalog {
+            catalog_url: "https://sync.ngd.network/config.json".to_string()
+        }
+    );
+
+    let custom_catalog = FastSyncSection {
+        url: Some("https://mirror.example.com/custom-config.json".to_string()),
+        ..FastSyncSection::default()
+    };
+    assert_eq!(
+        resolve_download_target(&custom_catalog).expect("custom catalog"),
+        DownloadTarget::Catalog {
+            catalog_url: "https://mirror.example.com/custom-config.json".to_string()
+        }
+    );
+
+    let custom_direct_no_md5 = FastSyncSection {
+        url: Some("https://mirror.example.com/chain.0.acc.zip".to_string()),
+        ..FastSyncSection::default()
+    };
+    match resolve_download_target(&custom_direct_no_md5).expect("custom zip") {
+        DownloadTarget::DirectPackage {
+            url,
+            expected_md5,
+            file_name,
+        } => {
+            assert_eq!(url, "https://mirror.example.com/chain.0.acc.zip");
+            assert_eq!(expected_md5, None);
+            assert!(file_name.starts_with("custom-"));
+            assert!(file_name.ends_with(".zip"));
+        }
+        other => panic!("unexpected target: {other:?}"),
+    }
+
+    let custom_direct_with_md5 = FastSyncSection {
+        url: Some("https://mirror.example.com/chain.0.acc".to_string()),
+        md5: Some("C3739A405016741BFBB0F042554027A3".to_string()),
+        ..FastSyncSection::default()
+    };
+    assert_eq!(
+        resolve_download_target(&custom_direct_with_md5).expect("custom acc with md5"),
+        DownloadTarget::DirectPackage {
+            url: "https://mirror.example.com/chain.0.acc".to_string(),
+            expected_md5: Some("c3739a405016741bfbb0f042554027a3".to_string()),
+            file_name: "c3739a405016741bfbb0f042554027a3.acc".to_string(),
+        }
+    );
+
+    let bad_scheme = FastSyncSection {
+        url: Some("file:///etc/passwd".to_string()),
+        ..FastSyncSection::default()
+    };
+    assert!(resolve_download_target(&bad_scheme).is_err());
+
+    let bad_md5 = FastSyncSection {
+        url: Some("https://mirror.example.com/chain.0.acc.zip".to_string()),
+        md5: Some("not-an-md5".to_string()),
+        ..FastSyncSection::default()
+    };
+    assert!(resolve_download_target(&bad_md5).is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn download_parallel_ranges_reassembles_segments_and_verifies_md5() {
+    let dir = TempDir::new().expect("temp dir");
+    let body: Vec<u8> = (0..5500usize).map(|i| ((i * 31 + 7) & 0xff) as u8).collect();
+    let digest = md5_hex(&body);
+    // 1 probe + 6 segments (segment_bytes = 1024 for 5500 bytes)
+    let server = TestHttpServer::serve(Arc::new(body.clone()), 10);
+    let dest = dir.path().join("parallel.zip");
+    let opts = DownloadOptions {
+        connections: 4,
+        segment_bytes: 1024,
+        min_parallel_bytes: 2048,
+    };
+
+    download_package_with_options(&server.url, &dest, Some(&digest), opts)
+        .await
+        .expect("parallel download succeeds");
+    assert_eq!(std::fs::read(&dest).expect("read downloaded"), body);
+    assert_eq!(server.request_count.load(Ordering::Relaxed), 7);
+    assert!(!super::part_data_path(&dest).exists());
+    assert!(!super::part_meta_path(&dest).exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn download_parallel_ranges_resumes_only_missing_segments() {
+    let dir = TempDir::new().expect("temp dir");
+    let body: Vec<u8> = (0..4096usize).map(|i| ((i * 17 + 3) & 0xff) as u8).collect();
+    let digest = md5_hex(&body);
+    // 1 probe + 2 missing segments (indices 1 and 3)
+    let server = TestHttpServer::serve(Arc::new(body.clone()), 5);
+    let dest = dir.path().join("resumed.zip");
+    let opts = DownloadOptions {
+        connections: 2,
+        segment_bytes: 1024,
+        min_parallel_bytes: 2048,
+    };
+
+    let mut partial = vec![0u8; body.len()];
+    partial[0..1024].copy_from_slice(&body[0..1024]);
+    partial[2048..3072].copy_from_slice(&body[2048..3072]);
+    std::fs::write(super::part_data_path(&dest), &partial).expect("write partial data");
+    let meta = super::PartMeta {
+        url: server.url.clone(),
+        total_len: body.len() as u64,
+        segment_bytes: 1024,
+        completed: vec![true, false, true, false],
+    };
+    super::save_part_meta(&super::part_meta_path(&dest), &meta).expect("write partial meta");
+
+    download_package_with_options(&server.url, &dest, Some(&digest), opts)
+        .await
+        .expect("resumed parallel download succeeds");
+    assert_eq!(std::fs::read(&dest).expect("read downloaded"), body);
+    assert_eq!(server.request_count.load(Ordering::Relaxed), 3);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn download_custom_url_without_md5_validates_zip_and_caches_marker() {
+    let dir = TempDir::new().expect("temp dir");
+    let zip_fixture = write_package_zip(dir.path(), &vec![0x42u8; 4096]);
+    let body = std::fs::read(&zip_fixture).expect("read zip fixture");
+    let requests = (body.len().div_ceil(1024)) + 4;
+    let server = TestHttpServer::serve(Arc::new(body.clone()), requests);
+    let dest = dir.path().join("custom.zip");
+    let opts = DownloadOptions {
+        connections: 4,
+        segment_bytes: 1024,
+        min_parallel_bytes: 512,
+    };
+
+    download_package_with_options(&server.url, &dest, None, opts)
+        .await
+        .expect("custom zip download succeeds");
+    assert_eq!(std::fs::read(&dest).expect("read downloaded"), body);
+    assert!(super::verified_marker_path(&dest).exists());
+
+    let before = server.request_count.load(Ordering::Relaxed);
+    download_package_with_options(&server.url, &dest, None, opts)
+        .await
+        .expect("cached custom zip reused");
+    assert_eq!(server.request_count.load(Ordering::Relaxed), before);
 }

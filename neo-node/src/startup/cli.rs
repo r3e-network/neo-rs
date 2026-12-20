@@ -140,6 +140,28 @@ pub(crate) fn apply_cli_overrides(cli: &NodeCli, node_config: &mut NodeConfig) {
         }
         node_config.rpc.disabled_methods = disabled;
     }
+    if cli.fast_sync {
+        node_config.fast_sync.enabled = true;
+    }
+    if let Some(url) = cli.fast_sync_url.as_deref() {
+        let trimmed = url.trim();
+        if !trimmed.is_empty() {
+            node_config.fast_sync.url = Some(trimmed.to_string());
+            node_config.fast_sync.enabled = true;
+        }
+    }
+    if let Some(md5) = cli.fast_sync_md5.as_deref() {
+        let trimmed = md5.trim();
+        if !trimmed.is_empty() {
+            node_config.fast_sync.md5 = Some(trimmed.to_string());
+        }
+    }
+    if let Some(connections) = cli.fast_sync_connections {
+        node_config.fast_sync.connections = connections;
+    }
+    if cli.fast_sync_keep_package {
+        node_config.fast_sync.keep_package = true;
+    }
 }
 
 fn resolve_secret_from_file_or_cred(

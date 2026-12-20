@@ -57,6 +57,7 @@ use tokio::sync::RwLock;
 use tracing::{info, warn};
 
 mod import_summary;
+pub(crate) use import_summary::log_acc_import_summary;
 
 /// Shuts the node's system down, failing with the shared
 /// "failed to shut down NeoSystem" context plus the caller's tail phrase.
@@ -527,6 +528,16 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
         neofs_sync_requested,
     )
     .await?;
+
+    if cli.import_only && (fast_sync_requested || neofs_sync_requested) {
+        info!(
+            target: "neo",
+            "bootstrap sync completed and --import-only is set; shutting down"
+        );
+        background_tasks.shutdown(std::time::Duration::from_secs(5)).await;
+        shut_down(Arc::clone(&system), "after bootstrap import").await?;
+        return Ok(());
+    }
 
     let oracle_service = maybe_enable_oracle_service(&node_config, &protocol_settings, &system)
         .context("failed to initialise OracleService")?;
@@ -1288,8 +1299,15 @@ fn resolve_bootstrap_sync_modes(
     // an automatic fetch → verify → import bootstrap that runs before P2P
     // starts. An explicit `--import-acc` path takes precedence (the operator
     // already supplied a package).
-    let fast_sync_requested =
-        (cli.fast_sync || node_config.fast_sync.enabled) && cli.import_acc.is_none();
+    let custom_fast_sync_url = node_config
+        .fast_sync
+        .url
+        .as_deref()
+        .is_some_and(|u| !u.trim().is_empty());
+    let fast_sync_requested = (cli.fast_sync
+        || node_config.fast_sync.enabled
+        || custom_fast_sync_url)
+        && cli.import_acc.is_none();
     if fast_sync_requested {
         let backend = backend_name.unwrap_or("memory");
         if backend.eq_ignore_ascii_case("memory") {
@@ -1315,6 +1333,11 @@ fn resolve_bootstrap_sync_modes(
         if storage_path.is_none() {
             bail!("NeoFS sync requires a storage path (--storage or [storage.path])");
         }
+    }
+
+    if cli.import_only && cli.import_acc.is_none() && !fast_sync_requested && !neofs_sync_requested
+    {
+        bail!("--import-only requires --import-acc, --fast-sync, --fast-sync-url, or --neofs-sync");
     }
 
     Ok((fast_sync_requested, neofs_sync_requested))

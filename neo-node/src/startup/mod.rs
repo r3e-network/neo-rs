@@ -26,6 +26,7 @@ pub(crate) use config::validate_node_config;
 pub(crate) use config::validate_node_config_with_wallet;
 #[cfg(feature = "admin")]
 pub(crate) use run::cli_supplies_wallet;
+pub(crate) use run::log_acc_import_summary;
 pub(crate) use signal::parse_watchdog_interval;
 pub(crate) use tasks::BackgroundTasks;
 

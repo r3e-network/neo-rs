@@ -669,30 +669,50 @@ pub(crate) struct MempoolSection {
     pub persistence_path: Option<String>,
 }
 
-/// One-shot chain bootstrap from an NGD data package.
+/// One-shot chain bootstrap from an NGD data package or custom package URL.
 ///
-/// When enabled, the node fetches the NGD sync catalog, picks the smallest
-/// package its local chain can resume from, downloads it with resume + MD5
-/// verification, imports it through the (already accelerated) `.acc`
-/// importer, and then joins the network normally for the tail sync.
+/// When enabled, the node downloads either:
+/// - a user-specified direct package URL (`.acc.zip` / `.acc`) via `url`,
+/// - a custom NGD-compatible catalog JSON when `url` ends with `.json`, or
+/// - by default (when `url` is unset), the official NGD sync catalog at
+///   `source_url` (`https://sync.ngd.network/config.json`).
+///
+/// Downloads use concurrent HTTP `Range` segments with crash-safe resumption
+/// and MD5 verification (or archive-header validation for custom URLs without
+/// an explicit `md5`), then stream directly into the accelerated `.acc`
+/// importer before joining the P2P network for tail sync.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct FastSyncSection {
     /// Enables the automatic package bootstrap. Off by default.
     pub enabled: bool,
-    /// NGD sync catalog URL. Override only for mirrors or testing.
+    /// Optional user-specified package URL (`.acc.zip` / `.acc`) or custom
+    /// NGD-compatible catalog URL (`.json`). Defaults to `source_url` (NGD).
+    #[serde(alias = "package_url")]
+    pub url: Option<String>,
+    /// Optional expected 32-character hex MD5 digest when `url` points directly
+    /// to a package archive.
+    pub md5: Option<String>,
+    /// Concurrent HTTP `Range` connections for fast download (clamped to `1..=64`).
+    pub connections: usize,
+    /// NGD sync catalog URL. Used when `url` is unset.
     pub source_url: String,
-    /// Directory the package archive and extracted `.acc` land in.
+    /// Directory the package archive lands in.
     pub cache_dir: String,
     /// Keep the package archive after a successful import instead of
     /// deleting it. The full mainnet package is several GiB.
     pub keep_package: bool,
 }
 
+pub(crate) const DEFAULT_FAST_SYNC_CONNECTIONS: usize = 16;
+
 impl Default for FastSyncSection {
     fn default() -> Self {
         Self {
             enabled: false,
+            url: None,
+            md5: None,
+            connections: DEFAULT_FAST_SYNC_CONNECTIONS,
             source_url: "https://sync.ngd.network/config.json".to_string(),
             cache_dir: "./data/bootstrap".to_string(),
             keep_package: false,

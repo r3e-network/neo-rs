@@ -74,6 +74,20 @@ disabled_methods = ["openwallet", "closewallet", "sendfrom", "sendtoaddress", "s
 enabled = false
 auto_start = false
 
+# Optional pre-P2P fast sync bootstrap (downloads NGD `chain.0.acc.zip` by
+# default using multi-connection HTTP Range segments, or a custom URL).
+[fast_sync]
+enabled = false
+# Optional custom `.acc.zip`/`.acc` download URL (or `.json` catalog URL).
+# Leave unset to download automatically from NGD (`source_url`).
+# url = "https://example.com/chain.0.acc.zip"
+# Optional expected 32-char hex MD5 checksum for direct custom `url`:
+# md5 = "..."
+connections = 16
+source_url = "https://sync.ngd.network/config.json"
+cache_dir = "./data/bootstrap"
+keep_package = false
+
 [telemetry.metrics]
 enabled = false
 bind_address = "127.0.0.1"
