@@ -170,6 +170,36 @@ fn test_crypto_only_depends_on_layer_0() {
 }
 
 #[test]
+fn test_strict_l0_l1_l3_production_invariants() {
+    let graph = workspace_graph();
+    assert_eq!(
+        graph.production_dependencies("neo-protocol"),
+        BTreeSet::from(["neo-primitives", "neo-cryptography"]),
+        "neo-protocol production deps must stay strictly L0"
+    );
+    assert_eq!(
+        graph.production_dependencies("neo-p2p"),
+        BTreeSet::from(["neo-primitives", "neo-cryptography", "neo-protocol"]),
+        "neo-p2p production deps must not pull in neo-vm/neo-execution/neo-storage/neo-wallets"
+    );
+    assert_eq!(
+        graph.production_dependencies("neo-consensus"),
+        BTreeSet::from(["neo-primitives", "neo-cryptography", "neo-protocol"]),
+        "neo-consensus production deps must not pull in neo-vm/neo-wallets/neo-execution/neo-storage"
+    );
+    assert_eq!(
+        graph.production_dependencies("neo-light-client"),
+        BTreeSet::from([
+            "neo-primitives",
+            "neo-cryptography",
+            "neo-protocol",
+            "neo-wallets"
+        ]),
+        "neo-light-client production deps must stay free of neo-execution/neo-storage/neo-vm"
+    );
+}
+
+#[test]
 fn test_no_upward_dependencies() {
     // Preserves the original guard's intent, strengthened to explicit edges,
     // exact member classification, all declarations, and no missing-crate skips.

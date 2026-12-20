@@ -97,20 +97,15 @@ const ALLOWED_EDGES: &[(&str, &str)] = &[
     ("neo-p2p", "neo-cryptography"),
     ("neo-p2p", "neo-primitives"),
     ("neo-p2p", "neo-protocol"),
-    // Phase 1 S1: neo-p2p extracted from neo-system::network. Reviewed
-    // downward edges: generic actor runtime + L1 ledger vocabulary
-    // (BlockchainCommand/handles, Block) consumed by the moved actors.
-    // Chain-state reads go through the narrow `P2PContext` capabilities
-    // implemented by the system adapter, so the storage and native-contract
-    // edges are gone. Task 26 phase 7 also dropped the host-runtime edge:
-    // payload hash failures are reported with the P2P-owned
-    // `HashComputationError` instead of the host `CoreError`.
-    ("neo-p2p", "neo-execution"),
     // Test-only edge (kind dev): remote_node/bloom_filter unit tests use OpCode.
     ("neo-p2p", "neo-vm"),
     ("neo-consensus", "neo-cryptography"),
     ("neo-consensus", "neo-primitives"),
+    ("neo-consensus", "neo-protocol"),
+    // Test-only edge (kind dev): recovery tests use ScriptBuilder.
     ("neo-consensus", "neo-vm"),
+    // Test-only edge (kind dev): mempool/consensus tests use wallet fixtures.
+    ("neo-consensus", "neo-wallets"),
     // Phase 2 S5: neo-rpc-client merged into neo-rpc-server::client;
     // neo-rpc-server keeps the shared client + server surface.
     ("neo-rpc-server", "neo-primitives"),
@@ -148,19 +143,12 @@ const ALLOWED_EDGES: &[(&str, &str)] = &[
     // Native implementations may use the engine, never the reverse direction.
     // Decomposed protocol/execution crates (Phase 2), verified one by one
     // against locked `cargo metadata` declarations; downward edges only.
-    ("neo-protocol", "neo-vm"),
     ("neo-execution", "neo-cryptography"),
     ("neo-execution", "neo-primitives"),
     ("neo-execution", "neo-protocol"),
     ("neo-execution", "neo-storage"),
     ("neo-execution", "neo-vm"),
     ("neo-execution", "neo-config"),
-    // Mempool merged into neo-consensus::mempool; reviewed downward edges.
-    ("neo-consensus", "neo-execution"),
-    ("neo-consensus", "neo-protocol"),
-    ("neo-consensus", "neo-storage"),
-    // Test-only edge (kind dev): mempool tests use wallet fixtures.
-    ("neo-consensus", "neo-wallets"),
     ("neo-wallets", "neo-cryptography"),
     ("neo-wallets", "neo-primitives"),
     ("neo-wallets", "neo-protocol"),
@@ -217,6 +205,10 @@ const ALLOWED_EDGES: &[(&str, &str)] = &[
 // metadata graph (e.g. neo-mempool <-> neo-wallets).
 const DEV_ONLY_EDGES: &[(&str, &str)] = &[
     ("neo-consensus", "neo-wallets"),
+    ("neo-consensus", "neo-vm"),
+    ("neo-light-client", "neo-execution"),
+    ("neo-light-client", "neo-vm"),
+    ("neo-web", "neo-execution"),
     // Phase 1 S1: OpCode is used only by remote_node/bloom_filter unit tests.
     // Scheduling tests use a local in-memory P2PContext stub, so no dev edge
     // back to neo-system exists (a dev cycle would duplicate the trait).
@@ -414,6 +406,22 @@ impl WorkspaceGraph {
             .collect()
     }
 
+    fn production_dependencies(&self, name: &str) -> BTreeSet<&str> {
+        let id = self
+            .members
+            .iter()
+            .find(|(_, member)| member.name == name)
+            .map_or_else(
+                || panic!("Required workspace member missing: {name}"),
+                |(id, _)| id,
+            );
+        self.edges
+            .iter()
+            .filter(|edge| &edge.from == id && edge.kind != "dev")
+            .map(|edge| self.members[&edge.to].name.as_str())
+            .collect()
+    }
+
     fn validate_edges(&self, allowed: &[(&str, &str)]) -> Result<(), String> {
         for edge in &self.edges {
             let from = &self.members[&edge.from];
@@ -423,6 +431,12 @@ impl WorkspaceGraph {
                 return Err(format!(
                     "Forbidden dependency {} -> {} (alias {}, kind {}, optional {}, target {:?})",
                     from.name, to.name, edge.alias, edge.kind, edge.optional, edge.target
+                ));
+            }
+            if from.kind.is_production() && edge.kind != "dev" && DEV_ONLY_EDGES.contains(&pair) {
+                return Err(format!(
+                    "Dev-only edge promoted to production: {} -> {} (kind {})",
+                    from.name, to.name, edge.kind
                 ));
             }
         }
