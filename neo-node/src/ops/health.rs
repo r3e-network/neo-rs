@@ -70,6 +70,8 @@ pub(crate) struct HealthState {
     pub peer_count: u32,
     pub mempool_size: u32,
     pub is_syncing: bool,
+    pub is_shutting_down: bool,
+    pub fatal_error: bool,
 }
 
 use std::future::Future;
@@ -228,7 +230,7 @@ struct HealthRouteCtx {
 async fn health_handler(State(ctx): State<HealthRouteCtx>) -> impl IntoResponse {
     let state = ctx.state.read().await;
     let lag = state.header_height.saturating_sub(state.current_height);
-    let healthy = lag <= ctx.max_header_lag;
+    let healthy = !state.is_shutting_down && !state.fatal_error && lag <= ctx.max_header_lag;
 
     let status = if healthy {
         StatusCode::OK
@@ -240,6 +242,8 @@ async fn health_handler(State(ctx): State<HealthRouteCtx>) -> impl IntoResponse 
     // details on an unauthenticated endpoint.
     let response = serde_json::json!({
         "healthy": healthy,
+        "shutting_down": state.is_shutting_down,
+        "fatal_error": state.fatal_error,
         "current_height": state.current_height,
         "header_height": state.header_height,
         "lag": lag,
@@ -249,14 +253,22 @@ async fn health_handler(State(ctx): State<HealthRouteCtx>) -> impl IntoResponse 
     (status, Json(response))
 }
 
-async fn metrics_handler() -> impl IntoResponse {
-    (
-        [(
-            header::CONTENT_TYPE,
-            "text/plain; version=0.0.4; charset=utf-8",
-        )],
-        crate::ops::metrics::gather_prometheus(),
-    )
+async fn metrics_handler(headers: axum::http::HeaderMap) -> impl IntoResponse {
+    let openmetrics = headers
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|accept| accept.contains("application/openmetrics-text"));
+    let mut body = crate::ops::metrics::gather_prometheus();
+    let content_type = if openmetrics {
+        if !body.ends_with(b"\n") {
+            body.push(b'\n');
+        }
+        body.extend_from_slice(b"# EOF\n");
+        "application/openmetrics-text; version=1.0.0; charset=utf-8"
+    } else {
+        "text/plain; version=0.0.4; charset=utf-8"
+    };
+    ([(header::CONTENT_TYPE, content_type)], body)
 }
 
 async fn live_handler() -> Json<serde_json::Value> {
@@ -264,7 +276,7 @@ async fn live_handler() -> Json<serde_json::Value> {
 }
 
 /// Health (`/health`, `/healthz`, `/ready`, `/readyz`), metrics (`/metrics`)
-/// and liveness (`/live`) routes, GET only.
+/// and liveness (`/live`, `/livez`) routes, GET only.
 fn routes(
     health_state: Arc<RwLock<HealthState>>,
     max_header_lag: u32,
@@ -284,6 +296,7 @@ fn routes(
         .route("/readyz", get(health_handler))
         .route("/metrics", get(metrics_handler))
         .route("/live", get(live_handler))
+        .route("/livez", get(live_handler))
         .with_state(ctx)
 }
 

@@ -102,6 +102,19 @@ impl DbftConsensusController {
         false
     }
 
+    pub(crate) async fn stop_async(&self, timeout: std::time::Duration) -> bool {
+        let running = self.running.lock().take();
+        let Some(mut running) = running else {
+            return false;
+        };
+        running.cancel.cancel();
+        if tokio::time::timeout(timeout, &mut running.task).await.is_err() {
+            warn!(target: "neo", "dBFT consensus loop did not exit within grace window; aborting");
+            running.task.abort();
+        }
+        true
+    }
+
     pub(crate) fn is_running(&self) -> bool {
         self.running.lock().is_some()
     }

@@ -645,6 +645,7 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
         system,
         background_tasks,
         rpc_server,
+        health_state: Some(health_state),
         application_logs_service: application_logs_service.as_deref(),
         tokens_tracker_service: tokens_tracker_service.as_deref(),
         oracle_service: oracle_service.as_ref(),

@@ -51,7 +51,9 @@ pub(crate) struct NodeSignerRuntime {
     request_timeout: Duration,
     key_resolver: Arc<SigningKeyResolver>,
     purposes: BTreeSet<SignPurpose>,
+    #[cfg_attr(not(feature = "admin"), allow(dead_code))]
     default_provider_kind: SignerProviderKind,
+    #[cfg_attr(not(feature = "admin"), allow(dead_code))]
     default_security_level: SecurityLevel,
 }
 
@@ -100,10 +102,12 @@ impl NodeSignerRuntime {
         self.purposes.contains(purpose)
     }
 
+    #[cfg(feature = "admin")]
     pub(crate) fn default_security_level(&self) -> SecurityLevel {
         self.default_security_level
     }
 
+    #[cfg(feature = "admin")]
     pub(crate) fn default_provider_kind(&self) -> SignerProviderKind {
         self.default_provider_kind
     }

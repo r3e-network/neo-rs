@@ -194,7 +194,11 @@ impl LocalNodeActor {
         });
     }
 
-    pub(super) fn start_listener(&mut self, self_handle: &LocalNodeHandle) {
+    pub(super) fn start_listener(
+        &mut self,
+        self_handle: &LocalNodeHandle,
+        prebound_listener: Option<StdTcpListener>,
+    ) {
         if let Some(cancel) = self.listener_cancellation.take() {
             cancel.cancel();
         }
@@ -203,16 +207,18 @@ impl LocalNodeActor {
             return;
         };
 
-        // Bind synchronously to detect errors early and avoid silent listener failures.
-        // For IPv6 listeners, request dual-stack (`IPV6_V6ONLY = false`) via safe
-        // `socket2` APIs so IPv4-mapped and native IPv6 peers share one socket.
-        let std_listener = match bind_p2p_listener(endpoint) {
-            Ok(listener) => listener,
-            Err(error) => {
-                error!(target: "neo", endpoint = %endpoint, %error, "failed to bind TCP listener; local node will stop");
-                self.stop_requested = true;
-                return;
-            }
+        // Prefer the listener pre-bound synchronously in `LocalNodeHandle::configure`
+        // so bind failures surface immediately to startup.
+        let std_listener = match prebound_listener {
+            Some(listener) => listener,
+            None => match bind_p2p_listener(endpoint) {
+                Ok(listener) => listener,
+                Err(error) => {
+                    error!(target: "neo", endpoint = %endpoint, %error, "failed to bind TCP listener; local node will stop");
+                    self.stop_requested = true;
+                    return;
+                }
+            },
         };
         std_listener.set_nonblocking(true).unwrap_or_else(
             |err| warn!(target: "neo", error = %err, "failed to set listener non-blocking"),
@@ -263,7 +269,7 @@ impl LocalNodeActor {
     }
 }
 
-fn bind_p2p_listener(endpoint: SocketAddr) -> std::io::Result<StdTcpListener> {
+pub(in crate::p2p::local_node) fn bind_p2p_listener(endpoint: SocketAddr) -> std::io::Result<StdTcpListener> {
     if !endpoint.is_ipv6() {
         return StdTcpListener::bind(endpoint);
     }
@@ -294,5 +300,21 @@ mod listener_tests {
         if let Ok(l6) = bind_p2p_listener(v6) {
             assert!(l6.local_addr().expect("local v6").is_ipv6());
         }
+    }
+
+    #[tokio::test]
+    async fn local_node_configure_fails_fast_when_tcp_port_is_occupied() {
+        let occupied = StdTcpListener::bind("127.0.0.1:0").expect("occupy port");
+        let addr = occupied.local_addr().expect("local addr");
+        let (tx, _rx) = tokio::sync::mpsc::channel(4);
+        let handle = LocalNodeHandle::new(tx);
+        let cfg = ChannelsConfig {
+            tcp: Some(addr),
+            ..Default::default()
+        };
+        let err = handle
+            .configure(cfg)
+            .expect_err("occupied port must fail synchronously");
+        assert!(err.contains("failed to bind P2P TCP listener"), "{err}");
     }
 }

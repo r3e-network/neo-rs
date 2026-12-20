@@ -463,7 +463,7 @@ pub(crate) fn check_storage_free_bytes(free_bytes: u64) -> DoctorCheck {
     }
 }
 
-fn probe_storage_free_bytes(path: &Path) -> Option<u64> {
+pub(crate) fn probe_storage_free_bytes(path: &Path) -> Option<u64> {
     use sysinfo::{DiskExt, System, SystemExt};
     let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let mut system = System::new();

@@ -76,6 +76,7 @@ exclude = [
     "examples",
     "neo_csharp",
     "fuzz",
+    "zkvm",
 ]
 
 [workspace.package]

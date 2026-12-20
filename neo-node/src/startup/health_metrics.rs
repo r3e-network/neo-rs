@@ -241,6 +241,9 @@ pub(crate) fn spawn_metrics_pump(
                 {
                     crate::ops::metrics::update_storage_metrics(available, total);
                 }
+                if let Some(mdbx_stats) = metrics_system.store().mdbx_stats() {
+                    crate::ops::metrics::update_mdbx_metrics(&mdbx_stats);
+                }
                 last_storage_sample = Some(Instant::now());
             }
 

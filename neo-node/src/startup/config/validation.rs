@@ -243,6 +243,63 @@ pub(crate) fn validate_node_config_with_wallet(
         }
     }
 
+    // Validate logging.format if explicitly configured.
+    if let Some(ref fmt_name) = config.logging.format {
+        let lower = fmt_name.trim().to_ascii_lowercase();
+        if !lower.is_empty() && !matches!(lower.as_str(), "plain" | "text" | "pretty" | "json") {
+            anyhow::bail!(
+                "Invalid logging.format '{fmt_name}': expected one of 'plain', 'text', 'pretty', or 'json'"
+            );
+        }
+    }
+
+    // Reject overlapping TCP listener ports across enabled node listeners.
+    let mut listeners: Vec<(&'static str, std::net::IpAddr, u16)> = Vec::new();
+    if let Some(port) = config.p2p.listen_port.filter(|&p| p > 0) {
+        listeners.push((
+            "p2p.listen_port",
+            std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+            port,
+        ));
+    }
+    if config.rpc.enabled
+        && let Some(port) = config.rpc.port.filter(|&p| p > 0)
+    {
+        let ip = config
+            .rpc
+            .bind_address
+            .as_deref()
+            .and_then(|s| s.trim().trim_start_matches('[').trim_end_matches(']').parse().ok())
+            .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+        listeners.push(("rpc.port", ip, port));
+    }
+    if let Some(metrics) = config
+        .telemetry
+        .as_ref()
+        .and_then(|t| t.metrics.as_ref())
+        .filter(|m| m.enabled)
+        && let Some(port) = metrics.port.filter(|&p| p > 0)
+    {
+        let ip = metrics
+            .bind_address
+            .as_deref()
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+        listeners.push(("telemetry.metrics.port", ip, port));
+    }
+    for i in 0..listeners.len() {
+        for j in (i + 1)..listeners.len() {
+            let (name_a, ip_a, port_a) = listeners[i];
+            let (name_b, ip_b, port_b) = listeners[j];
+            let overlaps = ip_a == ip_b || ip_a.is_unspecified() || ip_b.is_unspecified();
+            if port_a == port_b && overlaps {
+                anyhow::bail!(
+                    "Listener port collision: {name_a} and {name_b} both bind port {port_a} on overlapping addresses"
+                );
+            }
+        }
+    }
+
     info!("Node configuration validated successfully");
     Ok(())
 }

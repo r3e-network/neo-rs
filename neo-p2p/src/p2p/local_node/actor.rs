@@ -9,6 +9,7 @@ use std::future::Future;
 use tokio::time::timeout;
 
 mod network;
+pub(super) use network::bind_p2p_listener;
 
 /// Task responsible for orchestrating peer management, mirroring C# `LocalNode` behaviour.
 #[derive(Debug)]
@@ -50,12 +51,15 @@ impl LocalNodeActor {
         self_handle: &LocalNodeHandle,
     ) -> ChannelResult<()> {
         match command {
-            PeerCommand::Configure { config } => {
+            PeerCommand::Configure {
+                config,
+                prebound_listener,
+            } => {
                 self.peer.configure(config);
                 #[cfg(feature = "upnp")]
                 self.start_upnp(self_handle);
                 self.state.apply_channels_config(self.peer.config());
-                self.start_listener(self_handle);
+                self.start_listener(self_handle, prebound_listener);
                 // Process any connect requests that arrived before Configure.
                 let deferred = std::mem::take(&mut self.deferred_connects);
                 for (endpoint, is_trusted) in deferred {

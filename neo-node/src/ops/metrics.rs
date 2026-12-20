@@ -77,3 +77,13 @@ pub(crate) fn update_state_and_deferred_metrics(
 ) {
     telemetry().update_state_and_deferred(local_root_index, validated_root_index, deferred_pending);
 }
+
+/// Updates MDBX geometry and reader-slot utilization gauges when available.
+pub(crate) fn update_mdbx_metrics(stats: &neo_storage::persistence::MdbxEnvStats) {
+    telemetry().update_mdbx_stats(
+        stats.map_max_bytes,
+        stats.map_used_bytes,
+        u64::from(stats.readers_max),
+        u64::from(stats.readers_used),
+    );
+}

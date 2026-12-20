@@ -83,8 +83,29 @@ impl LocalNodeHandle {
     }
 
     /// Starts or reconfigures local node networking.
-    pub fn configure(&self, config: ChannelsConfig) -> ChannelResult<()> {
-        self.try_peer(PeerCommand::Configure { config })
+    ///
+    /// When `config.tcp` is set, the listener socket is bound synchronously so
+    /// bind errors (`EADDRINUSE`, `EACCES`) fail fast instead of terminating
+    /// the background actor loop silently.
+    pub fn configure(&self, mut config: ChannelsConfig) -> ChannelResult<()> {
+        let prebound_listener = if let Some(endpoint) = config.tcp {
+            let listener = super::actor::bind_p2p_listener(endpoint).map_err(|err| {
+                format!("failed to bind P2P TCP listener on {endpoint}: {err}")
+            })?;
+            listener
+                .set_nonblocking(true)
+                .map_err(|err| format!("failed to set P2P listener non-blocking: {err}"))?;
+            if let Ok(local_addr) = listener.local_addr() {
+                config.tcp = Some(local_addr);
+            }
+            Some(listener)
+        } else {
+            None
+        };
+        self.try_peer(PeerCommand::Configure {
+            config,
+            prebound_listener,
+        })
     }
 
     /// Records a connected peer snapshot.

@@ -32,17 +32,22 @@ WORKDIR /app
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY neo-primitives/ neo-primitives/
 COPY neo-cryptography/ neo-cryptography/
+COPY neo-mpt/ neo-mpt/
 COPY neo-storage/ neo-storage/
 COPY neo-vm/ neo-vm/
 COPY neo-protocol/ neo-protocol/
 COPY neo-execution/ neo-execution/
 COPY neo-p2p/ neo-p2p/
+COPY neo-neofs/ neo-neofs/
+COPY neo-oracle/ neo-oracle/
 COPY neo-light-client/ neo-light-client/
 COPY neo-web/ neo-web/
 COPY neo-rpc-server/ neo-rpc-server/
 COPY neo-system/ neo-system/
 COPY neo-wallets/ neo-wallets/
+COPY neo-keystore/ neo-keystore/
 COPY neo-consensus/ neo-consensus/
+COPY neo-probe/ neo-probe/
 COPY neo-node/ neo-node/
 COPY tests/ tests/
 COPY benches-package/ benches-package/
@@ -115,7 +120,7 @@ HEALTHCHECK --interval=30s --timeout=10s --start-period=60s --retries=3 \
 
 # Environment variables
 ENV NEO_NETWORK=testnet \
-    NEO_BACKEND=rocksdb \
+    NEO_BACKEND=mdbx \
     NEO_PLUGINS_DIR=/data/Plugins \
     RUST_LOG=info
 

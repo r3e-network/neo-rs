@@ -113,8 +113,16 @@ pub(crate) async fn wait_for_live_stop_height(system: Arc<NeoSystem>, stop_heigh
 pub(crate) async fn wait_for_shutdown_signal() {
     #[cfg(unix)]
     {
-        let mut sigterm = tokio::signal::unix::signal(SignalKind::terminate())
-            .expect("failed to install SIGTERM handler");
+        let sigterm = tokio::signal::unix::signal(SignalKind::terminate());
+        if let Err(ref err) = sigterm {
+            tracing::warn!(target: "neo", error = %err, "failed to install SIGTERM handler");
+        }
+        let sigquit = tokio::signal::unix::signal(SignalKind::quit());
+        if let Err(ref err) = sigquit {
+            tracing::warn!(target: "neo", error = %err, "failed to install SIGQUIT handler");
+        }
+        let mut sigterm = sigterm.ok();
+        let mut sigquit = sigquit.ok();
         tokio::select! {
             result = signal::ctrl_c() => {
                 match result {
@@ -122,12 +130,59 @@ pub(crate) async fn wait_for_shutdown_signal() {
                     Err(err) => error!(target: "neo", error = %err, "failed to wait for SIGINT"),
                 }
             }
-            _ = sigterm.recv() => {
+            _ = async {
+                match sigterm.as_mut() {
+                    Some(s) => { s.recv().await; }
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
                 info!(target: "neo", "received SIGTERM, shutting down");
+            }
+            _ = async {
+                match sigquit.as_mut() {
+                    Some(s) => { s.recv().await; }
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                info!(target: "neo", "received SIGQUIT, shutting down");
             }
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use tokio::signal::windows;
+        let mut ctrl_c = windows::ctrl_c().ok();
+        let mut ctrl_break = windows::ctrl_break().ok();
+        let mut ctrl_close = windows::ctrl_close().ok();
+        let mut ctrl_shutdown = windows::ctrl_shutdown().ok();
+        if ctrl_c.is_none()
+            && ctrl_break.is_none()
+            && ctrl_close.is_none()
+            && ctrl_shutdown.is_none()
+        {
+            if let Err(err) = signal::ctrl_c().await {
+                error!(target: "neo", error = %err, "failed to wait for shutdown signal");
+            } else {
+                info!(target: "neo", "shutdown signal received (Ctrl+C)");
+            }
+            return;
+        }
+        tokio::select! {
+            _ = async { match ctrl_c.as_mut() { Some(s) => { s.recv().await; } None => std::future::pending::<()>().await } } => {
+                info!(target: "neo", "shutdown signal received (CTRL_C_EVENT)");
+            }
+            _ = async { match ctrl_break.as_mut() { Some(s) => { s.recv().await; } None => std::future::pending::<()>().await } } => {
+                info!(target: "neo", "shutdown signal received (CTRL_BREAK_EVENT)");
+            }
+            _ = async { match ctrl_close.as_mut() { Some(s) => { s.recv().await; } None => std::future::pending::<()>().await } } => {
+                info!(target: "neo", "shutdown signal received (CTRL_CLOSE_EVENT)");
+            }
+            _ = async { match ctrl_shutdown.as_mut() { Some(s) => { s.recv().await; } None => std::future::pending::<()>().await } } => {
+                info!(target: "neo", "shutdown signal received (CTRL_SHUTDOWN_EVENT)");
+            }
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         if let Err(err) = signal::ctrl_c().await {
             error!(target: "neo", error = %err, "failed to wait for shutdown signal");

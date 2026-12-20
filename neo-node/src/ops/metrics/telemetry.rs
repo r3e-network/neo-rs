@@ -14,8 +14,14 @@ pub(crate) struct Telemetry {
     storage_free_bytes: AtomicU64,
     storage_total_bytes: AtomicU64,
     state_enabled: std::sync::atomic::AtomicBool,
+    state_local_enabled: std::sync::atomic::AtomicBool,
     state_local_root_index: AtomicU64,
     state_validated_root_index: AtomicU64,
+    mdbx_enabled: std::sync::atomic::AtomicBool,
+    mdbx_map_size_bytes: AtomicU64,
+    mdbx_used_bytes: AtomicU64,
+    mdbx_max_readers: AtomicU64,
+    mdbx_num_readers: AtomicU64,
     deferred_relay_enabled: std::sync::atomic::AtomicBool,
     deferred_relay_pending: AtomicU64,
 }
@@ -35,8 +41,14 @@ impl Telemetry {
             storage_free_bytes: AtomicU64::new(0),
             storage_total_bytes: AtomicU64::new(0),
             state_enabled: std::sync::atomic::AtomicBool::new(false),
+            state_local_enabled: std::sync::atomic::AtomicBool::new(false),
             state_local_root_index: AtomicU64::new(0),
             state_validated_root_index: AtomicU64::new(0),
+            mdbx_enabled: std::sync::atomic::AtomicBool::new(false),
+            mdbx_map_size_bytes: AtomicU64::new(0),
+            mdbx_used_bytes: AtomicU64::new(0),
+            mdbx_max_readers: AtomicU64::new(0),
+            mdbx_num_readers: AtomicU64::new(0),
             deferred_relay_enabled: std::sync::atomic::AtomicBool::new(false),
             deferred_relay_pending: AtomicU64::new(0),
         }
@@ -73,6 +85,12 @@ impl Telemetry {
         validated_root_index: Option<u64>,
         deferred_pending: Option<u64>,
     ) {
+        if let Some(local) = local_root_index {
+            self.state_local_root_index.store(local, Ordering::Relaxed);
+            self.state_local_enabled.store(true, Ordering::Release);
+        } else {
+            self.state_local_enabled.store(false, Ordering::Release);
+        }
         match (local_root_index, validated_root_index) {
             (Some(local), Some(validated)) => {
                 self.state_local_root_index.store(local, Ordering::Relaxed);
@@ -93,6 +111,21 @@ impl Telemetry {
                 self.deferred_relay_enabled.store(false, Ordering::Release);
             }
         }
+    }
+
+    pub(crate) fn update_mdbx_stats(
+        &self,
+        map_size_bytes: u64,
+        used_bytes: u64,
+        max_readers: u64,
+        num_readers: u64,
+    ) {
+        self.mdbx_map_size_bytes
+            .store(map_size_bytes, Ordering::Relaxed);
+        self.mdbx_used_bytes.store(used_bytes, Ordering::Relaxed);
+        self.mdbx_max_readers.store(max_readers, Ordering::Relaxed);
+        self.mdbx_num_readers.store(num_readers, Ordering::Relaxed);
+        self.mdbx_enabled.store(true, Ordering::Release);
     }
 
     pub(crate) fn export_prometheus(&self) -> String {
@@ -147,8 +180,8 @@ neo_storage_free_bytes {}
 # TYPE neo_storage_total_bytes gauge
 neo_storage_total_bytes {}
 "#,
-            self.name,
-            self.version,
+            escape_prometheus_label(&self.name),
+            escape_prometheus_label(&self.version),
             block,
             header,
             verified,
@@ -159,20 +192,49 @@ neo_storage_total_bytes {}
             free,
             total
         );
+        if self.state_local_enabled.load(Ordering::Acquire) {
+            let local = self.state_local_root_index.load(Ordering::Relaxed);
+            let tip_lag = u64::from(block).saturating_sub(local);
+            text.push_str(&format!(
+                "\n# HELP neo_state_local_root_index Local StateService root index\n\
+# TYPE neo_state_local_root_index gauge\n\
+neo_state_local_root_index {local}\n\
+\n# HELP neo_state_tip_lag_blocks Lag between block height and local StateService root index\n\
+# TYPE neo_state_tip_lag_blocks gauge\n\
+neo_state_tip_lag_blocks {tip_lag}\n"
+            ));
+        }
         if self.state_enabled.load(Ordering::Acquire) {
             let local = self.state_local_root_index.load(Ordering::Relaxed);
             let validated = self.state_validated_root_index.load(Ordering::Relaxed);
             let lag = local.saturating_sub(validated);
             text.push_str(&format!(
-                "\n# HELP neo_state_local_root_index Local StateService root index\n\
-# TYPE neo_state_local_root_index gauge\n\
-neo_state_local_root_index {local}\n\
-\n# HELP neo_state_validated_root_index Quorum-validated StateService root index\n\
+                "\n# HELP neo_state_validated_root_index Quorum-validated StateService root index\n\
 # TYPE neo_state_validated_root_index gauge\n\
 neo_state_validated_root_index {validated}\n\
 \n# HELP neo_state_lag Lag between local and quorum-validated StateService root indices\n\
 # TYPE neo_state_lag gauge\n\
 neo_state_lag {lag}\n"
+            ));
+        }
+        if self.mdbx_enabled.load(Ordering::Acquire) {
+            let map_size = self.mdbx_map_size_bytes.load(Ordering::Relaxed);
+            let used = self.mdbx_used_bytes.load(Ordering::Relaxed);
+            let max_r = self.mdbx_max_readers.load(Ordering::Relaxed);
+            let num_r = self.mdbx_num_readers.load(Ordering::Relaxed);
+            text.push_str(&format!(
+                "\n# HELP neo_mdbx_map_size_bytes Configured MDBX memory map ceiling in bytes\n\
+# TYPE neo_mdbx_map_size_bytes gauge\n\
+neo_mdbx_map_size_bytes {map_size}\n\
+\n# HELP neo_mdbx_used_bytes Current MDBX allocated database bytes\n\
+# TYPE neo_mdbx_used_bytes gauge\n\
+neo_mdbx_used_bytes {used}\n\
+\n# HELP neo_mdbx_max_readers Configured MDBX maximum reader slots\n\
+# TYPE neo_mdbx_max_readers gauge\n\
+neo_mdbx_max_readers {max_r}\n\
+\n# HELP neo_mdbx_num_readers Currently occupied MDBX reader slots\n\
+# TYPE neo_mdbx_num_readers gauge\n\
+neo_mdbx_num_readers {num_r}\n"
             ));
         }
         if self.deferred_relay_enabled.load(Ordering::Acquire) {
@@ -185,6 +247,19 @@ neo_deferred_relay_pending {pending}\n"
         }
         text
     }
+}
+
+fn escape_prometheus_label(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 #[cfg(test)]

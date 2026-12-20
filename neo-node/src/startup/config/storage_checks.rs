@@ -95,6 +95,28 @@ pub(crate) fn check_storage_access(
                         lock_file.display()
                     );
                 }
+                if !read_only
+                    && let Some(probe_dir) = path.ancestors().find(|a| a.exists())
+                    && let Some(free_bytes) = crate::ops::doctor::probe_storage_free_bytes(probe_dir)
+                {
+                    const ONE_GIB: u64 = 1024 * 1024 * 1024;
+                    const TEN_GIB: u64 = 10 * ONE_GIB;
+                    if free_bytes < ONE_GIB {
+                        anyhow::bail!(
+                            "insufficient free disk space for persistent MDBX storage at {} ({} MiB free < 1 GiB minimum)",
+                            path.display(),
+                            free_bytes / (1024 * 1024)
+                        );
+                    }
+                    if free_bytes < TEN_GIB {
+                        warn!(
+                            target: "neo",
+                            path = %path.display(),
+                            free_gib = free_bytes / ONE_GIB,
+                            "low free disk space (< 10 GiB) on storage volume"
+                        );
+                    }
+                }
             }
             "memory" => {
                 // Memory backend doesn't persist to disk

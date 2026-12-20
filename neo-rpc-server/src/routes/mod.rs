@@ -164,6 +164,60 @@ pub(crate) fn build_rpc_routes(
     );
 
     attach_rest_v1_routes(router, rest_filters)
+        .route(
+            "/livez",
+            routing::get(|| async {
+                let mut resp = HttpResponse::new(axum::body::Body::from(r#"{"live":true}"#));
+                resp.headers_mut()
+                    .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+                resp
+            }),
+        )
+        .route(
+            "/readyz",
+            routing::get(|| async {
+                let mut resp = HttpResponse::new(axum::body::Body::from(r#"{"ready":true}"#));
+                resp.headers_mut()
+                    .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+                resp
+            }),
+        )
+        .layer(axum::middleware::from_fn(request_id_middleware))
+}
+
+fn resolve_request_id(headers: &axum::http::HeaderMap) -> String {
+    static NEXT_REQ_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    if let Some(raw) = headers
+        .get("x-request-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| {
+            !s.is_empty()
+                && s.len() <= 128
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        })
+    {
+        return raw.to_string();
+    }
+    format!(
+        "neo-{:016x}",
+        NEXT_REQ_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    )
+}
+
+async fn request_id_middleware(
+    req: Request,
+    next: axum::middleware::Next,
+) -> HttpResponse {
+    let req_id = resolve_request_id(req.headers());
+    let span = tracing::debug_span!("rpc_http", request_id = %req_id, method = %req.method(), path = %req.uri().path());
+    let _enter = span.enter();
+    let mut resp = next.run(req).await;
+    if let Ok(value) = HeaderValue::from_str(&req_id) {
+        resp.headers_mut().insert("x-request-id", value);
+    }
+    resp
 }
 
 async fn dispatch_rest_rpc(

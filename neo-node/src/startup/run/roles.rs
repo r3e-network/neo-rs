@@ -266,6 +266,7 @@ pub(super) struct ShutdownContext<'a> {
     pub(super) system: Arc<NeoSystem>,
     pub(super) background_tasks: BackgroundTasks,
     pub(super) rpc_server: Option<Arc<ParkingRwLock<RpcServer>>>,
+    pub(super) health_state: Option<Arc<tokio::sync::RwLock<crate::ops::health::HealthState>>>,
     pub(super) application_logs_service: Option<&'a ApplicationLogsService>,
     pub(super) tokens_tracker_service: Option<&'a TokensTrackerService>,
     pub(super) oracle_service: Option<&'a Arc<OracleService>>,
@@ -283,20 +284,34 @@ pub(super) async fn wait_and_shutdown(ctx: ShutdownContext<'_>) -> Result<()> {
         wait_for_shutdown_signal().await;
     }
 
-    super::super::signal::notify_systemd("STOPPING=1");
+    // 1. Flip readiness to 503 immediately and extend systemd watchdog grace.
+    if let Some(health) = ctx.health_state.as_ref() {
+        health.write().await.is_shutting_down = true;
+    }
+    super::super::signal::notify_systemd("STOPPING=1\nEXTEND_TIMEOUT_USEC=90000000");
 
-    if !ctx
-        .background_tasks
-        .shutdown(DEFAULT_BACKGROUND_TASK_SHUTDOWN)
-        .await
+    // 2. Stop consensus and oracle producers before draining external listeners.
+    if let Ok(Some(controller)) = ctx
+        .system
+        .context()
+        .get_service::<crate::consensus::DbftConsensusController>()
     {
-        warn!(target: "neo", "background task shutdown timed out");
+        controller.stop_async(std::time::Duration::from_secs(5)).await;
+    }
+    if let Some(oracle) = ctx.oracle_service {
+        oracle.stop();
     }
 
+    // 3. Drain RPC & WebSocket server cleanly.
     if let Some(server) = ctx.rpc_server {
         match tokio::task::spawn_blocking(move || {
             if let Some(mut guard) = server.try_write_for(std::time::Duration::from_secs(5)) {
-                guard.stop_rpc_server();
+                let handle = tokio::runtime::Handle::try_current().ok();
+                if let Some(rt) = handle {
+                    rt.block_on(guard.stop_rpc_server_async(std::time::Duration::from_secs(5)));
+                } else {
+                    guard.stop_rpc_server();
+                }
                 true
             } else {
                 false
@@ -314,7 +329,7 @@ pub(super) async fn wait_and_shutdown(ctx: ShutdownContext<'_>) -> Result<()> {
         }
     }
 
-    // While the system still owns the pool and nothing can add to it.
+    // 4. Persist live pool/bans/anchors while NeoSystem still owns state, then tear down TEE.
     persist_mempool(ctx.node_config, &ctx.system);
     persist_ban_list(ctx.node_config, &ctx.system);
     persist_anchors_from_system(ctx.node_config, &ctx.system).await;
@@ -327,25 +342,16 @@ pub(super) async fn wait_and_shutdown(ctx: ShutdownContext<'_>) -> Result<()> {
         }
     }
 
-    if let Some(oracle) = ctx.oracle_service {
-        oracle.stop();
-    }
-
+    // 5. Shut down NeoSystem actors and drain async MPT pipeline.
     let store = ctx.system.store();
     let state_store = ctx.system.state_store().ok().flatten();
     let system_for_tip = Arc::clone(&ctx.system);
-    // `NeoSystem::shutdown` drains the async Stage-B MPT pipeline after all
-    // actors have stopped, eliminating the race where a block commits mid-drain.
     let shutdown_result =
         tokio::time::timeout(std::time::Duration::from_secs(60), ctx.system.shutdown()).await;
 
-    // Flush only after actors have stopped (or the shutdown attempt has ended),
-    // so no block can be persisted between the final flush and process exit.
+    // 6. Flush storage, state store, application logs, and token tracker.
     info!(target: "neo", "flushing storage after actor shutdown");
     store.flush();
-    // The state service uses a store separate from the chain store; flush it too
-    // so computed state roots survive the restart when the WAL is disabled by the
-    // high-throughput batch profile.
     if let Some(state_store) = state_store {
         state_store.flush();
         let final_ledger_tip = system_for_tip.current_block_index();
@@ -375,6 +381,15 @@ pub(super) async fn wait_and_shutdown(ctx: ShutdownContext<'_>) -> Result<()> {
         tracker.flush();
     }
     info!(target: "neo", "storage flush complete");
+
+    // 7. Stop background tasks (including systemd watchdog) only after flushes finish.
+    if !ctx
+        .background_tasks
+        .shutdown(DEFAULT_BACKGROUND_TASK_SHUTDOWN)
+        .await
+    {
+        warn!(target: "neo", "background task shutdown timed out");
+    }
 
     match shutdown_result {
         Ok(Ok(())) => info!(target: "neo", "system shutdown complete"),

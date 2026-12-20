@@ -590,6 +590,46 @@ impl RpcServer {
         self.session_purge_task = Some(purge_task);
     }
 
+    /// Stops the RPC listener, awaits background server and session-purge tasks
+    /// up to `timeout`, clears active sessions, and detaches the wallet.
+    pub async fn stop_rpc_server_async(&mut self, timeout: std::time::Duration) {
+        if !self.started {
+            return;
+        }
+        if let Some(tx) = self.shutdown_signal.take() {
+            let _ = tx.send(());
+        }
+        let server_task = self.server_task.take();
+        if let Some(tx) = self.session_purge_shutdown.take() {
+            let _ = tx.send(());
+        }
+        let purge_task = self.session_purge_task.take();
+
+        self.sessions.clear();
+        self.set_wallet(None);
+        info!("Stopping RPC server for network {}", self.settings.network);
+        self.local_addr = None;
+        self.started = false;
+
+        let deadline = tokio::time::Instant::now() + timeout;
+        if let Some(mut handle) = server_task {
+            match tokio::time::timeout_at(deadline, &mut handle).await {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => log_join_error(err),
+                Err(_) => {
+                    warn!("RPC server listener shutdown timed out; aborting task");
+                    handle.abort();
+                }
+            }
+        }
+        if let Some(mut handle) = purge_task {
+            match tokio::time::timeout_at(deadline, &mut handle).await {
+                Ok(_) => {}
+                Err(_) => handle.abort(),
+            }
+        }
+    }
+
     /// Stops the RPC listener, clears active sessions, and detaches the wallet.
     pub fn stop_rpc_server(&mut self) {
         if !self.started {

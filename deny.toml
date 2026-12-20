@@ -2,13 +2,13 @@
 # https://embarkstudios.github.io/cargo-deny/
 
 [graph]
-all-features = false
+all-features = true
 # Include path-only workspace members so license checks see neo-benches / neo-tests.
 exclude-dev = false
 
 [advisories]
 version = 2
-yanked = "warn"
+yanked = "deny"
 # Tracked advisory-notice ignores. Anything with a fixed release is upgraded,
 # not ignored (the advisories check is a hard gate since the rustls 0.23 and
 # cryptoki 0.10 migrations); an ignore that no longer matches anything is

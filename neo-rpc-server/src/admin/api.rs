@@ -350,6 +350,14 @@ pub(crate) fn routes(state: Arc<AdminState>) -> Router {
             "/healthz",
             routing::get(|| async { json_ok(json!({"ok": true})) }),
         )
+        .route(
+            "/livez",
+            routing::get(|| async { json_ok(json!({"live": true})) }),
+        )
+        .route(
+            "/readyz",
+            routing::get(|| async { json_ok(json!({"ready": true})) }),
+        )
         .merge(api)
         .fallback(|| async { json_error(StatusCode::NOT_FOUND, "not found".to_string()) })
         .method_not_allowed_fallback(|| async {
@@ -360,7 +368,37 @@ pub(crate) fn routes(state: Arc<AdminState>) -> Router {
         })
         // Security headers apply to every response, including errors and
         // fallbacks. `no-store` keeps node data out of any intermediary cache.
+        .layer(middleware::from_fn(admin_request_id_middleware))
         .layer(middleware::map_response(security_headers))
+}
+
+async fn admin_request_id_middleware(req: Request, next: Next) -> Response {
+    static NEXT_ADMIN_REQ_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let req_id = req
+        .headers()
+        .get("x-request-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| {
+            !s.is_empty()
+                && s.len() <= 128
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        })
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            format!(
+                "adm-{:016x}",
+                NEXT_ADMIN_REQ_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            )
+        });
+    let span = tracing::debug_span!(target: "neo::admin", "admin_http", request_id = %req_id, method = %req.method(), path = %req.uri().path());
+    let _enter = span.enter();
+    let mut resp = next.run(req).await;
+    if let Ok(value) = HeaderValue::from_str(&req_id) {
+        resp.headers_mut().insert("x-request-id", value);
+    }
+    resp
 }
 
 async fn security_headers(mut response: Response) -> Response {

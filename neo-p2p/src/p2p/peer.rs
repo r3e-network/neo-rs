@@ -576,6 +576,10 @@ pub enum PeerCommand {
     Configure {
         /// Channel/timeout configuration to install.
         config: ChannelsConfig,
+        /// Optional pre-bound TCP listener created synchronously by the caller
+        /// so bind errors (`EADDRINUSE`, `EACCES`) fail fast instead of dying
+        /// inside the background actor loop.
+        prebound_listener: Option<std::net::TcpListener>,
     },
     /// Adds more endpoints to the unconnected pool.
     AddPeers {
