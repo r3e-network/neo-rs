@@ -881,3 +881,238 @@ async fn hermes_mcp_governed_defense_proposal_enforces_zero_trust() {
     );
     assert_eq!(runtime.active_defense_leases().len(), 1);
 }
+
+#[tokio::test]
+async fn ooda_defends_mempool_fee_escalation_dos_and_restores_baseline() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let section = DiagnosticsSection {
+        enabled: true,
+        observe_only: false,
+        kill_switch: false,
+        allow_mempool_fee_tuning: true,
+        allow_tx_blacklist: true,
+        audit_enabled: true,
+        audit_path: dir.path().join("diagnostics.jsonl").display().to_string(),
+        ..DiagnosticsSection::default()
+    };
+    let system = NeoSystem::new(ProtocolSettings::default(), None, None).expect("neo system");
+    let runtime = AiAgentRuntime::new(&section, Arc::clone(&system)).expect("ai runtime");
+
+    let attacker = neo_primitives::UInt160::from([0x99u8; 20]);
+    let snap = neo_probe::ai_agent::NodePerceptionSnapshot {
+        captured_at_unix_ms: unix_time_ms(),
+        chain: neo_probe::ai_agent::ChainConsensusPlane {
+            local_height: 50,
+            max_peer_height: 50,
+            ..Default::default()
+        },
+        p2p: neo_probe::ai_agent::P2pThreatPlane {
+            connected_peers: 8,
+            inbound_peers: 4,
+            outbound_peers: 4,
+            ..Default::default()
+        },
+        rpc: neo_probe::ai_agent::RpcPressurePlane::default(),
+        mempool: neo_probe::ai_agent::MempoolExecutionPlane {
+            verified_count: 10,
+            capacity: 1_000,
+            fill_ratio_bps: 100,
+            ai_fee_floor_bps: 10_000,
+            micro_bump_events_delta: 20,
+            conflict_replacements_delta: 6,
+            fee_escalation_senders: vec![attacker.to_string()],
+            ..Default::default()
+        },
+        resources: neo_probe::ai_agent::ResourceHealthPlane::default(),
+        sli: neo_probe::ai_agent::NodeSliScore::default(),
+    };
+
+    let report = runtime.process_perception_snapshot(snap).await;
+    assert_eq!(report.granted_leases.len(), 2);
+    assert_eq!(system.mempool().lock().ai_anti_churn_bump_bps(), 1_000);
+    assert!(
+        !system
+            .tx_firewall()
+            .snapshot_active(unix_time_ms())
+            .is_empty(),
+        "offending fee-escalation sender must be blacklisted"
+    );
+
+    // Rollback cleanly restores C# +1 datoshi baseline.
+    let rolled = runtime.revoke_all_defense_leases();
+    assert_eq!(rolled, 2);
+    assert_eq!(system.mempool().lock().ai_anti_churn_bump_bps(), 0);
+    assert!(
+        system
+            .tx_firewall()
+            .snapshot_active(unix_time_ms())
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn ooda_throttles_rpc_flood_protects_loopback_and_handles_sre_chaos() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let section = DiagnosticsSection {
+        enabled: true,
+        observe_only: false,
+        kill_switch: false,
+        allow_rpc_shield: true,
+        allow_tx_blacklist: true,
+        audit_enabled: true,
+        audit_path: dir.path().join("diagnostics.jsonl").display().to_string(),
+        ..DiagnosticsSection::default()
+    };
+    let system = NeoSystem::new(ProtocolSettings::default(), None, None).expect("neo system");
+    let rpc_cfg = neo_rpc_server::RpcServerConfig {
+        max_requests_per_second: 100,
+        ..Default::default()
+    };
+    let rpc_server = Arc::new(parking_lot::RwLock::new(neo_rpc_server::RpcServer::new(
+        Arc::clone(&system),
+        rpc_cfg,
+    )));
+    let (host, shield) = crate::ai_agent_host::runtime_host_with_defense(
+        Arc::clone(&system),
+        crate::startup::BackgroundTasks::new(),
+        Vec::new(),
+    );
+    shield.bind(&rpc_server);
+    let runtime = AiAgentRuntime::new_with_host(&section, host).expect("ai runtime");
+
+    // 1. Direct MCP throttle refuses protected loopback IP.
+    assert!(
+        runtime
+            .throttle_traffic_direct(Some("127.0.0.1"), None, 30_000, "test")
+            .is_err()
+    );
+
+    // 2. RPC flood detection emits RpcIpFloodDos and DistributedRpcDos leases.
+    let flood_snap = neo_probe::ai_agent::NodePerceptionSnapshot {
+        captured_at_unix_ms: unix_time_ms(),
+        chain: neo_probe::ai_agent::ChainConsensusPlane {
+            local_height: 100,
+            max_peer_height: 100,
+            ..Default::default()
+        },
+        p2p: neo_probe::ai_agent::P2pThreatPlane {
+            connected_peers: 8,
+            inbound_peers: 4,
+            outbound_peers: 4,
+            ..Default::default()
+        },
+        rpc: neo_probe::ai_agent::RpcPressurePlane {
+            requests_per_sec: 120,
+            errors_per_sec: 50,
+            rate_limited_delta: 30,
+            offending_ips: vec![neo_probe::ai_agent::RpcOffenderSample {
+                ip: "198.51.100.77".to_owned(),
+                blocked_requests: 25,
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let report = runtime.process_perception_snapshot(flood_snap).await;
+    let actions: Vec<OperationalAction> = report.granted_leases.iter().map(|l| l.action).collect();
+    assert!(actions.contains(&OperationalAction::ThrottleRpcClientIp));
+    assert!(actions.contains(&OperationalAction::TightenRpcRateLimits));
+    let attacker_ip: std::net::IpAddr = "198.51.100.77".parse().unwrap();
+    let rl = rpc_server.read().rate_limiter().expect("rate limiter");
+    assert!(rl.is_ip_throttled(&attacker_ip));
+    assert_eq!(rl.cost_multiplier(), 4);
+    assert_eq!(runtime.revoke_all_defense_leases(), 2);
+    assert!(!rl.is_ip_throttled(&attacker_ip));
+    assert_eq!(rl.cost_multiplier(), 1);
+
+    // 3. DefenseLeaseManager::abort_grant isolates a failed grant without wiping sibling leases.
+    let mut mgr = neo_probe::ai_agent::DefenseLeaseManager::new();
+    let sli = neo_probe::ai_agent::NodeSliScore::default();
+    let l1 = mgr
+        .try_grant(
+            OperationalAction::TightenRpcShield,
+            None,
+            neo_probe::ai_agent::DecisionOrigin::DeterministicDetector,
+            neo_probe::ai_agent::AnomalyKind::RpcHeavySaturation,
+            vec!["ev1".to_owned()],
+            30_000,
+            1_000,
+            sli,
+            8,
+            &[],
+        )
+        .expect("l1");
+    let l2 = mgr
+        .try_grant(
+            OperationalAction::RaiseMempoolFeeFloor,
+            None,
+            neo_probe::ai_agent::DecisionOrigin::DeterministicDetector,
+            neo_probe::ai_agent::AnomalyKind::MempoolSpamFlood,
+            vec!["ev2".to_owned()],
+            30_000,
+            1_000,
+            sli,
+            8,
+            &[],
+        )
+        .expect("l2");
+    assert!(mgr.abort_grant(&l2.lease_id).is_some());
+    assert_eq!(mgr.active_leases(), vec![l1]);
+
+    // 4. doctor::repair_torn_jsonl_tail repairs deferred_relay.jsonl and refuses consensus-watermark-*.jsonl.
+    let deferred = dir.path().join("deferred_relay.jsonl");
+    std::fs::write(&deferred, "{\"ok\":true}\n{\"broken\":").expect("write deferred");
+    assert!(crate::ops::doctor::repair_torn_jsonl_tail(&deferred).expect("repair"));
+    assert_eq!(
+        std::fs::read_to_string(&deferred).expect("read repaired"),
+        "{\"ok\":true}\n"
+    );
+    let watermark = dir.path().join("consensus-watermark-00000000.jsonl");
+    std::fs::write(&watermark, "{\"ok\":true}\n{\"broken\":").expect("write watermark");
+    assert!(!crate::ops::doctor::repair_torn_jsonl_tail(&watermark).expect("refuse watermark"));
+    assert!(
+        std::fs::read_to_string(&watermark)
+            .expect("read watermark")
+            .contains("{\"broken\":")
+    );
+
+    // 5. mempool_store quarantines leftover .restoring poison pill instead of crash-looping.
+    let snapshot_path = dir.path().join("mempool.snapshot");
+    let restoring_path = dir.path().join("mempool.snapshot.restoring");
+    std::fs::write(&restoring_path, b"corrupt-in-flight").expect("write restoring");
+    let cfg = crate::config::NodeConfig {
+        mempool: Some(crate::config::MempoolSection {
+            persistence_path: Some(snapshot_path.display().to_string()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    crate::startup::mempool_store::restore_mempool(&cfg, &system);
+    assert!(!restoring_path.exists());
+    assert!(dir.path().join("mempool.snapshot.quarantined").exists());
+
+    // 6. TxAnomalyFirewall prunes committed tx hash cleanly after canonical inclusion.
+    let committed_hash = neo_primitives::UInt256::from([0xCC; 32]);
+    system.tx_firewall().blacklist(
+        neo_system::mempool::BlacklistDimension::TxHash(committed_hash),
+        30_000,
+        "pre_consensus_ban",
+        "test",
+        false,
+        unix_time_ms(),
+    );
+    assert!(
+        system
+            .tx_firewall()
+            .is_tx_hash_blacklisted(&committed_hash, unix_time_ms())
+    );
+    assert_eq!(
+        system.tx_firewall().prune_committed_hashes([&committed_hash]),
+        1
+    );
+    assert!(
+        !system
+            .tx_firewall()
+            .is_tx_hash_blacklisted(&committed_hash, unix_time_ms())
+    );
+}

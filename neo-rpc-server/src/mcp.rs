@@ -1431,6 +1431,24 @@ mod tests {
         fn propose_defense(&self, proposal: Value) -> Result<Value, String> {
             Ok(json!({ "executed": true, "echo": proposal["action"] }))
         }
+        fn block_target(&self, target: &str, ttl_ms: u64, reason: &str) -> Result<Value, String> {
+            Ok(json!({ "blocked": true, "target": target, "ttl_ms": ttl_ms, "reason": reason }))
+        }
+        fn throttle_traffic(
+            &self,
+            ip: Option<&str>,
+            cost_multiplier: Option<u32>,
+            ttl_ms: u64,
+            reason: &str,
+        ) -> Result<Value, String> {
+            Ok(json!({
+                "applied": true,
+                "ip": ip,
+                "cost_multiplier": cost_multiplier,
+                "ttl_ms": ttl_ms,
+                "reason": reason
+            }))
+        }
     }
 
     #[test]
@@ -1547,5 +1565,71 @@ mod tests {
             .unwrap()
             .to_string();
         assert!(body.contains("tighten_rpc_shield"));
+
+        // Unauthorized neo_ai_block_target and neo_ai_throttle_traffic return -32001.
+        let unauth_block = handle_mcp_request_with_ai(
+            &McpRequest {
+                jsonrpc: "2.0".to_string(),
+                id: Some(json!(6)),
+                method: "tools/call".to_string(),
+                params: json!({
+                    "name": "neo_ai_block_target",
+                    "arguments": { "target": "sender:0x0000000000000000000000000000000000000001", "reason": "spam" }
+                }),
+            },
+            &StubReader,
+            Some(&bridge),
+            false,
+        );
+        assert_eq!(unauth_block.error.unwrap()["code"], -32001);
+
+        let unauth_throttle = handle_mcp_request_with_ai(
+            &McpRequest {
+                jsonrpc: "2.0".to_string(),
+                id: Some(json!(7)),
+                method: "tools/call".to_string(),
+                params: json!({
+                    "name": "neo_ai_throttle_traffic",
+                    "arguments": { "ip": "198.51.100.99", "reason": "flood" }
+                }),
+            },
+            &StubReader,
+            Some(&bridge),
+            false,
+        );
+        assert_eq!(unauth_throttle.error.unwrap()["code"], -32001);
+
+        // Authorized calls succeed.
+        let ok_block = handle_mcp_request_with_ai(
+            &McpRequest {
+                jsonrpc: "2.0".to_string(),
+                id: Some(json!(8)),
+                method: "tools/call".to_string(),
+                params: json!({
+                    "name": "neo_ai_block_target",
+                    "arguments": { "target": "sender:0x0000000000000000000000000000000000000001", "ttl_ms": 30000, "reason": "spam" }
+                }),
+            },
+            &StubReader,
+            Some(&bridge),
+            true,
+        );
+        assert!(ok_block.error.is_none());
+
+        let ok_throttle = handle_mcp_request_with_ai(
+            &McpRequest {
+                jsonrpc: "2.0".to_string(),
+                id: Some(json!(9)),
+                method: "tools/call".to_string(),
+                params: json!({
+                    "name": "neo_ai_throttle_traffic",
+                    "arguments": { "ip": "198.51.100.99", "cost_multiplier": 4, "mempool_min_bump_bps": 1000, "reason": "ddos" }
+                }),
+            },
+            &StubReader,
+            Some(&bridge),
+            true,
+        );
+        assert!(ok_throttle.error.is_none());
     }
 }

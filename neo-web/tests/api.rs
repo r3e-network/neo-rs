@@ -26,7 +26,7 @@ static HANDLE_TABLE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 fn lock_handle_table() -> std::sync::MutexGuard<'static, ()> {
     HANDLE_TABLE
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Sends a request through the C ABI, the way the page does.

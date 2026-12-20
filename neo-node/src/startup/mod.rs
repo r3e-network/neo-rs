@@ -9,7 +9,7 @@ pub(crate) mod ban_list_store;
 pub(crate) mod cli;
 mod config;
 mod health_metrics;
-mod mempool_store;
+pub(crate) mod mempool_store;
 mod reference_roots;
 mod run;
 pub(crate) mod services;

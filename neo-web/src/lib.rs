@@ -168,23 +168,30 @@ mod ffi_tests {
         // SAFETY: `neo_web_alloc` returns a writable buffer of `req.len()` bytes.
         let in_ptr = unsafe { neo_web_alloc(req.len()) };
         assert!(!in_ptr.is_null());
+        // SAFETY: `in_ptr` is non-null and writable for `req.len()` bytes.
         unsafe {
             core::ptr::copy_nonoverlapping(req.as_ptr(), in_ptr, req.len());
         }
         // SAFETY: `in_ptr` holds `req.len()` initialized bytes.
         let out_ptr = unsafe { neo_web_call(in_ptr, req.len()) };
         assert!(!out_ptr.is_null());
+        // SAFETY: `in_ptr` was allocated with `neo_web_alloc(req.len())`.
         unsafe { neo_web_free(in_ptr, req.len()) };
 
+        // SAFETY: `neo_web_call` returns a buffer starting with a 4-byte LE length prefix.
         let len_bytes = unsafe { slice::from_raw_parts(out_ptr, 4) };
         let body_len =
             u32::from_le_bytes([len_bytes[0], len_bytes[1], len_bytes[2], len_bytes[3]]) as usize;
+        // SAFETY: `neo_web_call` initialized `4 + body_len` bytes starting at `out_ptr`.
         let body = unsafe { slice::from_raw_parts(out_ptr.add(4), body_len) };
         assert!(body.starts_with(br#"{"error":"#));
+        // SAFETY: `out_ptr` has the exact boxed-slice layout of length `4 + body_len`.
         unsafe { neo_web_free(out_ptr, 4 + body_len) };
 
         // Zero-length allocation/free must remain sound.
+        // SAFETY: `neo_web_alloc(0)` returns a valid dangling pointer for zero-sized slice.
         let empty = unsafe { neo_web_alloc(0) };
+        // SAFETY: `empty` was returned by `neo_web_alloc(0)`.
         unsafe { neo_web_free(empty, 0) };
     }
 }

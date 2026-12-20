@@ -864,3 +864,129 @@ fn snapshot_validation_cache_matches_mixed_reverify_outcomes() {
     assert!(pool.contains_key(&valid_2.hash()));
     assert!(!pool.contains_key(&over_budget.hash()));
 }
+
+#[test]
+fn anti_churn_hysteresis_blocks_penny_bump_rbf_and_restores_csharp_baseline() {
+    let settings = ProtocolSettings {
+        memory_pool_max_transactions: 100,
+        ..Default::default()
+    };
+    let snapshot = PersistenceDataCache::new(false);
+    let mut pool = test_balance_pool(&settings);
+    let priv_key = [0x44u8; 32];
+
+    // Seed original tx with fee 500_000.
+    let base = build_signed_transaction_with_valid_until(&settings, priv_key, 500_000, 0, vec![], 20);
+    let base_hash = base.hash();
+    add_succeed(&mut pool, base, &snapshot, &settings);
+
+    // Enable +10% (1000 bps) anti-churn hysteresis.
+    pool.set_ai_anti_churn_policy(1_000, Some(32));
+    assert_eq!(pool.ai_anti_churn_bump_bps(), 1_000);
+
+    // +1 datoshi RBF conflict replacement must be rejected immediately with PolicyFail.
+    let penny = build_signed_transaction_with_valid_until(
+        &settings,
+        priv_key,
+        500_001,
+        0,
+        vec![TransactionAttribute::Conflicts(
+            neo_protocol::payloads::conflicts::Conflicts::new(base_hash),
+        )],
+        20,
+    );
+    assert_eq!(
+        pool.try_add(penny.clone(), &snapshot, &settings),
+        VerifyResult::PolicyFail
+    );
+
+    // +15% replacement (575_000) succeeds.
+    let genuine = build_signed_transaction_with_valid_until(
+        &settings,
+        priv_key,
+        575_000,
+        0,
+        vec![TransactionAttribute::Conflicts(
+            neo_protocol::payloads::conflicts::Conflicts::new(base_hash),
+        )],
+        20,
+    );
+    let genuine_hash = genuine.hash();
+    add_succeed(&mut pool, genuine, &snapshot, &settings);
+    assert!(pool.contains_key(&genuine_hash));
+
+    // Clearing restores exact C# v3.11.3 +1 datoshi replacement parity.
+    pool.clear_ai_anti_churn_policy();
+    assert_eq!(pool.ai_anti_churn_bump_bps(), 0);
+    let penny_after_clear = build_signed_transaction_with_valid_until(
+        &settings,
+        priv_key,
+        575_001,
+        0,
+        vec![TransactionAttribute::Conflicts(
+            neo_protocol::payloads::conflicts::Conflicts::new(genuine_hash),
+        )],
+        20,
+    );
+    add_succeed(&mut pool, penny_after_clear, &snapshot, &settings);
+}
+
+#[test]
+fn invalidate_verified_small_into_large_preserves_counts_and_conflicts() {
+    let settings = ProtocolSettings {
+        memory_pool_max_transactions: 100,
+        ..Default::default()
+    };
+    let snapshot = PersistenceDataCache::new(false);
+    let mut pool = test_balance_pool(&settings);
+    let target_hash = UInt256::from([0x77; 32]);
+
+    // 5 verified txs (larger set) including one declaring a Conflicts attribute.
+    for i in 0..5u8 {
+        let attrs = if i == 0 {
+            vec![TransactionAttribute::Conflicts(
+                neo_protocol::payloads::conflicts::Conflicts::new(target_hash),
+            )]
+        } else {
+            vec![]
+        };
+        let tx = build_signed_transaction_with_valid_until(
+            &settings,
+            [0x50 + i; 32],
+            500_000 + i64::from(i) * 10_000,
+            0,
+            attrs,
+            50,
+        );
+        add_succeed(&mut pool, tx, &snapshot, &settings);
+    }
+    // 2 unverified txs (smaller set).
+    for i in 0..2u8 {
+        let tx = build_signed_transaction_with_valid_until(
+            &settings,
+            [0x60 + i; 32],
+            600_000 + i64::from(i) * 10_000,
+            0,
+            vec![TransactionAttribute::Conflicts(
+                neo_protocol::payloads::conflicts::Conflicts::new(target_hash),
+            )],
+            50,
+        );
+        assert!(pool.insert_unverified(tx));
+    }
+    assert_eq!(pool.verified_count(), 5);
+    assert_eq!(pool.unverified_count(), 2);
+
+    pool.invalidate_verified_transactions();
+
+    assert_eq!(pool.verified_count(), 0);
+    assert_eq!(pool.unverified_count(), 7);
+    assert_eq!(pool.unverified_sorted_tx_count(), 7);
+    assert!(pool.conflicts.is_empty());
+    assert_eq!(
+        pool.unverified_conflicts
+            .get(&target_hash)
+            .map(std::collections::HashSet::len),
+        Some(3)
+    );
+}

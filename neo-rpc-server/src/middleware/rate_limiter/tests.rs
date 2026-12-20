@@ -332,3 +332,37 @@ fn test_builder_pattern() {
     assert_eq!(expensive_config.max_rps, 5);
     assert_eq!(expensive_config.burst, 10);
 }
+
+#[test]
+fn dynamic_cost_multiplier_throttle_ip_and_top_flooders() {
+    let limiter = GovernorRateLimiter::new(RateLimitConfig {
+        max_rps: 100,
+        burst: 10,
+    });
+    let attacker: IpAddr = "198.51.100.77".parse().unwrap();
+    let bystander: IpAddr = "203.0.113.5".parse().unwrap();
+
+    // Raising cost multiplier to 5 consumes 5 tokens per Standard call (2 calls drain burst 10).
+    assert_eq!(limiter.set_cost_multiplier(99), 10); // clamped to 10
+    assert_eq!(limiter.set_cost_multiplier(5), 5);
+    assert!(limiter.check_with_tier(attacker, RateLimitTier::Standard).is_allowed());
+    assert!(limiter.check_with_tier(attacker, RateLimitTier::Standard).is_allowed());
+    assert!(limiter.check_with_tier(attacker, RateLimitTier::Standard).is_blocked());
+
+    // Cheap tier remains exempt from multiplier inflation.
+    assert!(limiter.check_with_tier(bystander, RateLimitTier::Cheap).is_allowed());
+
+    // Explicit per-IP throttle blocks even Cheap tier immediately and releases cleanly.
+    let _ = limiter.throttle_ip(attacker, 60_000);
+    assert!(limiter.is_ip_throttled(&attacker));
+    assert_eq!(limiter.active_throttled_ip_count(), 1);
+    assert!(limiter.check_with_tier(attacker, RateLimitTier::Cheap).is_blocked());
+    assert!(limiter.blocked_total() >= 2);
+    let top = limiter.top_flooding_ips(5);
+    assert_eq!(top[0].0, attacker);
+    assert!(top[0].1 >= 2);
+
+    assert!(limiter.release_ip(&attacker));
+    assert!(!limiter.is_ip_throttled(&attacker));
+    assert_eq!(limiter.active_throttled_ip_count(), 0);
+}
