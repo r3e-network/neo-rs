@@ -106,6 +106,41 @@ impl NativeContract for ContractManagement {
         }
     }
 
+    fn try_invoke_stack_items_with_vm(
+        &self,
+        engine: &mut ApplicationEngine,
+        vm: &mut neo_vm::ExecutionEngine,
+        method: &str,
+        args: &[neo_vm::StackItem],
+        huyao_enabled: bool,
+    ) -> Option<CoreResult<neo_vm::StackItem>> {
+        use neo_vm::StackItem;
+        if method == "update" && (args.len() == 2 || args.len() == 3) {
+            let nef_bytes = match &args[0] {
+                StackItem::Null => None,
+                StackItem::ByteString(bytes) => Some(bytes.to_vec()),
+                _ => return None,
+            };
+            let manifest_bytes = match &args[1] {
+                StackItem::Null => None,
+                StackItem::ByteString(bytes) => Some(bytes.to_vec()),
+                _ => return None,
+            };
+            return Some(
+                self.update_with_vm_and_data_item(
+                    engine,
+                    Some(vm),
+                    nef_bytes,
+                    manifest_bytes,
+                    Vec::new(),
+                    args.get(2),
+                )
+                .map(|()| StackItem::Null),
+            );
+        }
+        self.try_invoke_stack_items(engine, method, args, huyao_enabled)
+    }
+
     fn initialize(&self, _engine: &mut ApplicationEngine) -> CoreResult<()> {
         // Stateless handle over MVCC snapshots: no startup shadow-cache hydration.
         Ok(())
@@ -334,27 +369,11 @@ impl ContractManagement {
                     ));
                 }
 
-                // Native callers distinguish `Null` (omit/preserve) from empty
-                // `ByteString("")` (explicit invalid zero-length payload) via
-                // `ApplicationEngine::native_arg_null_mask`; direct Rust calls
-                // without the mask fall back to emptiness checks.
-                let null_mask = engine.native_arg_null_mask();
-                let nef_is_null =
-                    null_mask.map_or_else(|| args[0].is_empty(), |mask| (mask & (1 << 0)) != 0);
-                let manifest_is_null =
-                    null_mask.map_or_else(|| args[1].is_empty(), |mask| (mask & (1 << 1)) != 0);
-
-                let nef_bytes = if nef_is_null {
-                    None
-                } else {
-                    Some(args[0].clone())
-                };
-
-                let manifest_bytes = if manifest_is_null {
-                    None
-                } else {
-                    Some(args[1].clone())
-                };
+                // Direct Rust `invoke` callers pass raw bytes where emptiness
+                // stands in for omitted parameters; `CallNative` enters via
+                // `try_invoke_stack_items_with_vm` with exact `StackItem::Null`.
+                let nef_bytes = (!args[0].is_empty()).then(|| args[0].clone());
+                let manifest_bytes = (!args[1].is_empty()).then(|| args[1].clone());
 
                 let data = if args.len() == 3 {
                     args[2].clone()

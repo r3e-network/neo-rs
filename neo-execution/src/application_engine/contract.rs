@@ -373,14 +373,10 @@ fn contract_call_native_handler(
                 )
             } else {
                 let mut args = Vec::with_capacity(arg_count);
-                let mut null_mask: u32 = 0;
                 let mut any_null_mask: u32 = 0;
                 let mut any_items: Option<Vec<Option<StackItem>>> = None;
                 let mut extra_pops: usize = 0;
                 let mut marshal_one = |index: usize, item: StackItem| -> Result<(), String> {
-                    if matches!(item, StackItem::Null) && index < 32 {
-                        null_mask |= 1u32 << index;
-                    }
                     let bytes = match param_type_at(index) {
                         Some(ContractParameterType::Any) => {
                             if matches!(item, StackItem::Null) && index < 32 {
@@ -426,7 +422,6 @@ fn contract_call_native_handler(
                         marshal_one(index, item)?;
                     }
                 }
-                let prev_null_mask = app.native_arg_null_mask.replace(null_mask);
                 let prev_any_args = std::mem::replace(&mut app.native_any_args, any_items);
                 let prev_any_null_mask =
                     std::mem::replace(&mut app.native_any_null_mask, any_null_mask);
@@ -447,7 +442,6 @@ fn contract_call_native_handler(
                         started.elapsed(),
                     );
                 }
-                app.native_arg_null_mask = prev_null_mask;
                 app.native_any_args = prev_any_args;
                 app.native_any_null_mask = prev_any_null_mask;
                 let result_bytes = call_result.map_err(|e| e.to_string())?;
@@ -465,14 +459,10 @@ fn contract_call_native_handler(
                 heap_peeked
             };
             let mut args = Vec::with_capacity(arg_count);
-            let mut null_mask: u32 = 0;
             let mut any_null_mask: u32 = 0;
             let mut any_items: Option<Vec<Option<StackItem>>> = None;
             let mut extra_pops: usize = 0;
             for (index, item) in peeked.into_iter().enumerate() {
-                if matches!(item, StackItem::Null) && index < 32 {
-                    null_mask |= 1u32 << index;
-                }
                 let stack_type = item.stack_item_type();
                 let bytes_len = item.as_bytes().map(|value| value.len());
                 eprintln!(
@@ -519,7 +509,6 @@ fn contract_call_native_handler(
                 );
                 args.push(bytes);
             }
-            let prev_null_mask = app.native_arg_null_mask.replace(null_mask);
             let prev_any_args = std::mem::replace(&mut app.native_any_args, any_items);
             let prev_any_null_mask =
                 std::mem::replace(&mut app.native_any_null_mask, any_null_mask);
@@ -535,7 +524,6 @@ fn contract_call_native_handler(
                     started.elapsed(),
                 );
             }
-            app.native_arg_null_mask = prev_null_mask;
             app.native_any_args = prev_any_args;
             app.native_any_null_mask = prev_any_null_mask;
             let result_bytes = call_result.map_err(|e| e.to_string())?;

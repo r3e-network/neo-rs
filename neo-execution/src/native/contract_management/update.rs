@@ -38,6 +38,18 @@ impl ContractManagement {
         manifest_bytes: Option<Vec<u8>>,
         data: Vec<u8>,
     ) -> Result<()> {
+        self.update_with_vm_and_data_item(engine, vm, nef_file, manifest_bytes, data, None)
+    }
+
+    pub(super) fn update_with_vm_and_data_item(
+        &self,
+        engine: &mut ApplicationEngine,
+        vm: Option<&mut neo_vm::ExecutionEngine>,
+        nef_file: Option<Vec<u8>>,
+        manifest_bytes: Option<Vec<u8>>,
+        data: Vec<u8>,
+        data_override: Option<&StackItem>,
+    ) -> Result<()> {
         // C# v3.11.3: metadata requires States | AllowNotify; post-Aspidochelone requires CallFlags.All.
         if engine.is_hardfork_enabled(Hardfork::HfAspidochelone)
             && let Ok(flags) = engine.get_current_call_flags()
@@ -157,7 +169,14 @@ impl ContractManagement {
             )
             .is_some()
         {
-            self.invoke_deploy_hook_with_vm(engine, vm, &contract_hash, &data, true)?;
+            self.invoke_deploy_hook_with_vm(
+                engine,
+                vm,
+                &contract_hash,
+                &data,
+                data_override,
+                true,
+            )?;
         }
 
         // Emit Update event

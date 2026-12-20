@@ -583,26 +583,36 @@ impl NeoToken {
         }
 
         let account = Self::ft_read_account(&args[0])?;
-        // A Null StackItem carries bit 1 set in `native_arg_null_mask` when invoked
-        // via `CallNative`; direct Rust callers fall back to raw null sentinels.
-        let null_mask = engine.native_arg_null_mask();
-        let vote_to_is_null = null_mask.map_or_else(
-            || args[1].is_empty() || args[1] == [0x00],
-            |mask| (mask & (1 << 1)) != 0,
-        );
-        let vote_to = if vote_to_is_null {
-            None
-        } else {
-            Some(self.read_public_key(&args[1])?)
+        // Direct Rust `invoke` callers pass empty / `[0x00]` as null sentinels;
+        // `CallNative` enters via `try_invoke_stack_items_with_vm` with exact `StackItem::Null`.
+        let vote_to_bytes =
+            (!args[1].is_empty() && args[1] != [0x00]).then_some(args[1].as_slice());
+        Ok(vec![u8::from(self.vote_with_vm_typed(
+            engine,
+            vm,
+            account.as_byte_slice(),
+            vote_to_bytes,
+        )?)])
+    }
+
+    pub(super) fn vote_with_vm_typed(
+        &self,
+        engine: &mut ApplicationEngine,
+        vm: Option<&mut neo_vm::ExecutionEngine>,
+        account_bytes: &[u8],
+        vote_to_bytes: Option<&[u8]>,
+    ) -> CoreResult<bool> {
+        let account = Self::ft_read_account(account_bytes)?;
+        let vote_to = match vote_to_bytes {
+            None => None,
+            Some(bytes) => Some(self.read_public_key(bytes)?),
         };
 
         if !engine.check_witness_hash(&account)? {
-            return Ok(vec![0]);
+            return Ok(false);
         }
 
-        Ok(vec![u8::from(self.vote_internal_with_vm(
-            engine, vm, &account, vote_to, None,
-        )?)])
+        self.vote_internal_with_vm(engine, vm, &account, vote_to, None)
     }
 
     /// Variant of `vote_internal` accepting the active scoped

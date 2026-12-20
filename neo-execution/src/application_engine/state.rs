@@ -80,17 +80,6 @@ impl ApplicationEngine {
             .and_then(|boxed| boxed.downcast::<T>().ok())
             .map(|boxed| *boxed)
     }
-    /// Returns the bitmask of `CallNative` argument indices that originated as `StackItem::Null`.
-    #[inline]
-    pub(crate) fn native_arg_null_mask(&self) -> Option<u32> {
-        self.native_arg_null_mask
-    }
-    /// Sets the bitmask of `CallNative` argument indices that originated as `StackItem::Null`.
-    #[cfg(test)]
-    #[inline]
-    pub(crate) fn set_native_arg_null_mask(&mut self, mask: u32) {
-        self.native_arg_null_mask = Some(mask);
-    }
     /// Stores raw `StackItem` arguments for `ContractParameterType::Any` parameters.
     #[cfg(test)]
     #[inline]
@@ -136,7 +125,6 @@ impl ApplicationEngine {
         self.logs.clear();
         self.fault_exception = None;
         self.unknown_hardfork_fault = None;
-        self.native_arg_null_mask = None;
         self.native_any_args = None;
         self.native_any_null_mask = 0;
         self.storage_iterators.clear();
@@ -256,7 +244,6 @@ impl ApplicationEngine {
         self.random_times = 0;
         self.fault_exception = None;
         self.unknown_hardfork_fault = None;
-        self.native_arg_null_mask = None;
         self.native_any_args = None;
         self.native_any_null_mask = 0;
         self.states.clear();

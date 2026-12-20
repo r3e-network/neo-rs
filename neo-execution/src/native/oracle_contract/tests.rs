@@ -386,19 +386,20 @@ fn request_inside_oracle_response_inherits_original_tx_id() {
         })
         .expect("load caller script");
 
-    engine.set_native_arg_null_mask(1 << 1);
-    engine
-        .call_native_contract(
-            oracle.hash(),
+    oracle
+        .try_invoke_stack_items(
+            &mut engine,
             "request",
             &[
-                b"https://example.com/chained".to_vec(),
-                vec![0x00],
-                b"cb2".to_vec(),
-                Vec::new(),
-                100_000_000i64.to_le_bytes().to_vec(),
+                neo_vm::StackItem::from_byte_string(b"https://example.com/chained".as_slice()),
+                neo_vm::StackItem::Null,
+                neo_vm::StackItem::from_byte_string(b"cb2".as_slice()),
+                neo_vm::StackItem::from_byte_string(Vec::new()),
+                neo_vm::StackItem::from_i64(100_000_000),
             ],
+            true,
         )
+        .expect("request must dispatch via StackItem")
         .expect("chained request");
 
     let chained = oracle

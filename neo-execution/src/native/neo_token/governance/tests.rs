@@ -263,25 +263,40 @@ fn vote_respects_native_arg_null_mask_over_empty_or_zero_bytestring() {
     )
     .expect("engine");
 
-    // Null mask 0: arg 1 (`voteTo`) is NOT Null, so b"" / [0x00] must fail ECPoint decode.
-    engine.set_native_arg_null_mask(0);
-    assert!(
-        neo.vote(&mut engine, &[account.to_bytes(), Vec::new()])
-            .is_err()
-    );
-    assert!(
-        neo.vote(&mut engine, &[account.to_bytes(), vec![0x00]])
-            .is_err()
-    );
+    let mut vm = neo_vm::ExecutionEngine::new(None);
+    let account_item = neo_vm::StackItem::from_byte_string(account.as_byte_slice().as_slice());
 
-    // Null mask (1 << 1): arg 1 IS Null -> clears vote cleanly without ECPoint decode failure
-    // (`Ok([0])` since account has zero balance in empty snapshot).
-    engine.set_native_arg_null_mask(1 << 1);
-    assert_eq!(
-        neo.vote(&mut engine, &[account.to_bytes(), Vec::new()])
-            .expect("null voteTo"),
-        vec![0]
-    );
+    // Non-null empty or [0x00] `voteTo` must fail ECPoint decode on the real CallNative path.
+    for bad in [
+        neo_vm::StackItem::from_byte_string(Vec::new()),
+        neo_vm::StackItem::from_byte_string(vec![0x00]),
+    ] {
+        assert!(
+            neo.try_invoke_stack_items_with_vm(
+                &mut engine,
+                &mut vm,
+                "vote",
+                &[account_item.clone(), bad],
+                true,
+            )
+            .expect("vote must dispatch via StackItem")
+            .is_err()
+        );
+    }
+
+    // StackItem::Null clears vote cleanly without ECPoint decode failure
+    // (`false` since account has zero balance in empty snapshot).
+    let res = neo
+        .try_invoke_stack_items_with_vm(
+            &mut engine,
+            &mut vm,
+            "vote",
+            &[account_item, neo_vm::StackItem::Null],
+            true,
+        )
+        .expect("vote must dispatch via StackItem")
+        .expect("null voteTo");
+    assert_eq!(res, neo_vm::StackItem::Boolean(false));
 }
 
 #[test]

@@ -66,6 +66,35 @@ impl NativeContract for Notary {
         Ok(())
     }
 
+    fn try_invoke_stack_items_with_vm(
+        &self,
+        engine: &mut ApplicationEngine,
+        vm: &mut neo_vm::ExecutionEngine,
+        method: &str,
+        args: &[neo_vm::StackItem],
+        huyao_enabled: bool,
+    ) -> Option<CoreResult<neo_vm::StackItem>> {
+        use neo_vm::StackItem;
+        if method == "withdraw" && args.len() == 2 {
+            let StackItem::ByteString(from_bytes) = &args[0] else {
+                return None;
+            };
+            if from_bytes.len() != neo_primitives::UINT160_SIZE {
+                return None;
+            }
+            let to_bytes = match &args[1] {
+                StackItem::Null => None,
+                StackItem::ByteString(bytes) => Some(bytes.as_slice()),
+                _ => return None,
+            };
+            return Some(
+                self.withdraw_with_vm_typed(engine, Some(vm), from_bytes, to_bytes)
+                    .map(StackItem::Boolean),
+            );
+        }
+        self.try_invoke_stack_items(engine, method, args, huyao_enabled)
+    }
+
     fn invoke_with_vm(
         &self,
         engine: &mut ApplicationEngine,

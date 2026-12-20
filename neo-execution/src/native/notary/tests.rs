@@ -132,13 +132,20 @@ fn withdraw_treats_null_arg_and_null_mask_as_self_withdrawal() {
     )
     .expect("engine");
 
-    // Serialized StackItem::Null arrives as [0x00] with bit 1 set in native_arg_null_mask.
-    engine.set_native_arg_null_mask(1 << 1);
-    // Without witness for `account`, withdraw returns Ok([0]) after cleanly parsing `to = from`.
+    let mut vm = neo_vm::ExecutionEngine::new(None);
+    let account_item = StackItem::from_byte_string(account.as_byte_slice().as_slice());
+    // Without witness for `account`, withdraw(from, Null) returns false after cleanly parsing `to = from`.
     let result = notary
-        .withdraw(&mut engine, &[account.to_bytes(), vec![0x00]])
-        .expect("withdraw(from, null) must not reject [0x00] as invalid address");
-    assert_eq!(result, vec![0]);
+        .try_invoke_stack_items_with_vm(
+            &mut engine,
+            &mut vm,
+            "withdraw",
+            &[account_item, StackItem::Null],
+            true,
+        )
+        .expect("withdraw must dispatch via StackItem")
+        .expect("withdraw(from, null) must succeed");
+    assert_eq!(result, StackItem::Boolean(false));
 }
 
 #[test]
@@ -406,27 +413,40 @@ fn withdraw_respects_native_arg_null_mask_over_empty_or_zero_bytestring() {
     )
     .expect("engine");
 
-    // Null mask 0: arg 1 (`receive`) is NOT Null, so b"" / [0x00] must fail UInt160 decode.
-    engine.set_native_arg_null_mask(0);
-    assert!(
-        notary
-            .withdraw(&mut engine, &[account.to_bytes(), Vec::new()])
-            .is_err()
-    );
-    assert!(
-        notary
-            .withdraw(&mut engine, &[account.to_bytes(), vec![0x00]])
-            .is_err()
-    );
+    let mut vm = neo_vm::ExecutionEngine::new(None);
+    let account_item = StackItem::from_byte_string(account.as_byte_slice().as_slice());
 
-    // Null mask (1 << 1): arg 1 IS Null -> defaults to `from` and returns Ok([0]) cleanly (no deposit).
-    engine.set_native_arg_null_mask(1 << 1);
-    assert_eq!(
-        notary
-            .withdraw(&mut engine, &[account.to_bytes(), Vec::new()])
-            .expect("null receive"),
-        vec![0]
-    );
+    // Non-null empty or [0x00] `receive` must fail UInt160 decode on the real CallNative path.
+    for bad in [
+        StackItem::from_byte_string(Vec::new()),
+        StackItem::from_byte_string(vec![0x00]),
+    ] {
+        assert!(
+            notary
+                .try_invoke_stack_items_with_vm(
+                    &mut engine,
+                    &mut vm,
+                    "withdraw",
+                    &[account_item.clone(), bad],
+                    true,
+                )
+                .expect("withdraw must dispatch via StackItem")
+                .is_err()
+        );
+    }
+
+    // StackItem::Null defaults to `from` and returns false cleanly (no deposit).
+    let res = notary
+        .try_invoke_stack_items_with_vm(
+            &mut engine,
+            &mut vm,
+            "withdraw",
+            &[account_item, StackItem::Null],
+            true,
+        )
+        .expect("withdraw must dispatch via StackItem")
+        .expect("null receive");
+    assert_eq!(res, StackItem::Boolean(false));
 }
 
 #[test]

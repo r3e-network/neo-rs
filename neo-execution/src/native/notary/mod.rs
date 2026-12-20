@@ -430,30 +430,39 @@ impl Notary {
             ));
         }
 
-        let from = UInt160::from_bytes(&args[0])
+        // Direct Rust `invoke` callers pass empty / `[0x00]` as null sentinels;
+        // `CallNative` enters via `try_invoke_stack_items_with_vm` with exact `StackItem::Null`.
+        let to_bytes = (!args[1].is_empty() && args[1] != [0x00]).then_some(args[1].as_slice());
+        Ok(vec![u8::from(self.withdraw_with_vm_typed(
+            engine, vm, &args[0], to_bytes,
+        )?)])
+    }
+
+    pub(super) fn withdraw_with_vm_typed(
+        &self,
+        engine: &mut ApplicationEngine,
+        vm: Option<&mut neo_vm::ExecutionEngine>,
+        from_bytes: &[u8],
+        to_bytes: Option<&[u8]>,
+    ) -> Result<bool> {
+        let from = UInt160::from_bytes(from_bytes)
             .map_err(|_| Error::native_contract("Invalid from address"))?;
-        let null_mask = engine.native_arg_null_mask();
-        let to_is_null = null_mask.map_or_else(
-            || args[1].is_empty() || args[1] == [0x00],
-            |mask| (mask & (1 << 1)) != 0,
-        );
-        let to = if to_is_null {
-            from
-        } else {
-            UInt160::from_bytes(&args[1])
-                .map_err(|_| Error::native_contract("Invalid to address"))?
+        let to = match to_bytes {
+            None => from,
+            Some(bytes) => UInt160::from_bytes(bytes)
+                .map_err(|_| Error::native_contract("Invalid to address"))?,
         };
 
         // Verify witness for from account
         if !engine.check_witness_hash(&from)? {
-            return Ok(vec![0]);
+            return Ok(false);
         }
 
         let snapshot = engine.snapshot_cache();
         let key = Self::deposit_key(&from);
 
         let Some(item) = snapshot.as_ref().try_get(&key) else {
-            return Ok(vec![0]);
+            return Ok(false);
         };
         let deposit = deserialize_deposit(&item.value_bytes())?;
 
@@ -463,7 +472,7 @@ impl Notary {
             .current_index(snapshot.as_ref())
             .unwrap_or_else(|_| NativeHelpers::current_index(engine.chain_queries().as_deref()));
         if deposit.till > current_height {
-            return Ok(vec![0]);
+            return Ok(false);
         }
 
         // Delete deposit
@@ -548,7 +557,7 @@ impl Notary {
             )));
         }
 
-        Ok(vec![1]) // true
+        Ok(true) // true
     }
 
     /// Set maximum NotValidBefore delta (committee only)

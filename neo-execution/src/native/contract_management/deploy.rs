@@ -187,7 +187,7 @@ impl ContractManagement {
             )
             .is_some()
         {
-            self.invoke_deploy_hook_with_vm(engine, vm, &contract_hash, &data, false)?;
+            self.invoke_deploy_hook_with_vm(engine, vm, &contract_hash, &data, None, false)?;
         }
 
         // Emit Deploy event

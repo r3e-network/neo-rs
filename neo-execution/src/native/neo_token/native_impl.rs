@@ -69,6 +69,35 @@ impl NativeContract for NeoToken {
         }
     }
 
+    fn try_invoke_stack_items_with_vm(
+        &self,
+        engine: &mut ApplicationEngine,
+        vm: &mut neo_vm::ExecutionEngine,
+        method: &str,
+        args: &[neo_vm::StackItem],
+        huyao_enabled: bool,
+    ) -> Option<CoreResult<neo_vm::StackItem>> {
+        use neo_vm::StackItem;
+        if method == "vote" && args.len() == 2 {
+            let StackItem::ByteString(account_bytes) = &args[0] else {
+                return None;
+            };
+            if account_bytes.len() != neo_primitives::UINT160_SIZE {
+                return None;
+            }
+            let vote_to_bytes = match &args[1] {
+                StackItem::Null => None,
+                StackItem::ByteString(bytes) => Some(bytes.as_slice()),
+                _ => return None,
+            };
+            return Some(
+                self.vote_with_vm_typed(engine, Some(vm), account_bytes, vote_to_bytes)
+                    .map(StackItem::Boolean),
+            );
+        }
+        self.try_invoke_stack_items(engine, method, args, huyao_enabled)
+    }
+
     fn is_active_with(
         &self,
         _hf_checker: &dyn Fn(Hardfork, u32) -> bool,

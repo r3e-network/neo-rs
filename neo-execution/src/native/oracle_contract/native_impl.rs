@@ -63,6 +63,46 @@ impl NativeContract for OracleContract {
         Ok(())
     }
 
+    fn try_invoke_stack_items(
+        &self,
+        engine: &mut ApplicationEngine,
+        method: &str,
+        args: &[neo_vm::StackItem],
+        _huyao_enabled: bool,
+    ) -> Option<CoreResult<neo_vm::StackItem>> {
+        use neo_vm::StackItem;
+        if method == "request" && args.len() == 5 {
+            let StackItem::ByteString(url_bytes) = &args[0] else {
+                return None;
+            };
+            let filter_bytes = match &args[1] {
+                StackItem::Null => None,
+                StackItem::ByteString(bytes) => Some(bytes.as_slice()),
+                _ => return None,
+            };
+            let StackItem::ByteString(callback_bytes) = &args[2] else {
+                return None;
+            };
+            let StackItem::Integer(gas_int) = &args[4] else {
+                return None;
+            };
+            let gas_for_response = gas_int.to_i64()?;
+            return Some(
+                self.request_typed(
+                    engine,
+                    url_bytes,
+                    filter_bytes,
+                    callback_bytes,
+                    Some(&args[3]),
+                    None,
+                    gas_for_response,
+                )
+                .map(|()| StackItem::Null),
+            );
+        }
+        None
+    }
+
     fn invoke_with_vm(
         &self,
         engine: &mut ApplicationEngine,

@@ -478,7 +478,6 @@ pub struct ApplicationEngine {
     /// never reaches it, so a random contract cannot forge the node-halt
     /// signal the ledger derives from this field.
     unknown_hardfork_fault: Option<String>,
-    native_arg_null_mask: Option<u32>,
     native_any_args: Option<Vec<Option<StackItem>>>,
     /// Bitmask of `ContractParameterType::Any` argument positions whose value is
     /// `StackItem::Null`, avoiding heap-allocating `Vec<Option<StackItem>>` on the

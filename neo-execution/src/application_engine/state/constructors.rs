@@ -201,7 +201,6 @@ impl ApplicationEngine {
             diagnostic,
             fault_exception: None,
             unknown_hardfork_fault: None,
-            native_arg_null_mask: None,
             native_any_args: None,
             native_any_null_mask: 0,
             states: rustc_hash::FxHashMap::default(),
@@ -390,7 +389,6 @@ impl ApplicationEngine {
         self.random_times = 0;
         self.fault_exception = None;
         self.unknown_hardfork_fault = None;
-        self.native_arg_null_mask = None;
         self.native_any_args = None;
         self.native_any_null_mask = 0;
         if keep_transaction_states {

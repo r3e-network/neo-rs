@@ -161,10 +161,11 @@ impl ContractManagement {
         vm: Option<&mut neo_vm::ExecutionEngine>,
         contract_hash: &UInt160,
         data: &[u8],
+        data_override: Option<&StackItem>,
         is_update: bool,
     ) -> Result<()> {
-        let data_item = engine
-            .native_any_arg(2)
+        let data_item = data_override
+            .or_else(|| engine.native_any_arg(2))
             .cloned()
             .unwrap_or_else(|| stack_item_from_payload(data));
         let args = vec![data_item, StackItem::from_bool(is_update)];
