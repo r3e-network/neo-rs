@@ -23,8 +23,6 @@ pub mod crypto_lib;
 pub mod fungible_token;
 /// GAS token native contract.
 pub mod gas_token;
-/// Hardfork activation trait for native metadata.
-pub mod hardfork_activable;
 /// Hash index state for ledger.
 pub mod hash_index_state;
 /// Helper functions for native contracts.
@@ -72,8 +70,6 @@ pub use contract_management::ContractManagement;
 pub use crypto_lib::CryptoLib;
 pub use fungible_token::{FungibleToken, PREFIX_ACCOUNT, decode_account_balance};
 pub use gas_token::GasToken;
-pub use hardfork_activable::HardforkActivable;
-pub use hardfork_activable::HardforkActivable as IHardforkActivable;
 pub use helpers::NativeHelpers;
 pub use ledger_contract::{LedgerContract, LedgerTransactionStates, TransactionPresence};
 pub use native_contract::{NativeContract, NativeContractsCache, NativeMethod, is_active_for};
