@@ -18,7 +18,7 @@ pub use neo_oracle::OracleServiceError;
 use neo_oracle::OracleEngine as EngineService;
 use neo_cryptography::ECPoint;
 use neo_wallets::Wallet;
-use neo_wallets::signing::TrustedSignerClient;
+use neo_keystore::signing::TrustedSignerClient;
 #[cfg(test)]
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -172,7 +172,7 @@ mod task34_signing_tests {
     use async_trait::async_trait;
     use neo_protocol::protocol_settings::ProtocolSettings;
     use neo_wallets::KeyPair;
-    use neo_wallets::signing::{
+    use neo_keystore::signing::{
         AuthenticatedContext, FrozenSignIntent, IdempotencyInfo, KeyRef, ProtocolContext,
         SIGNING_SCHEMA_VERSION, SignError, SignErrorCode, SignPayload, SignPurpose, SignRequest,
         SignResponse, SignResult, SignerService, SigningKeyBinding, SigningKeyResolver,
@@ -213,7 +213,7 @@ mod task34_signing_tests {
                 schema_version: SIGNING_SCHEMA_VERSION,
                 request_id: request.request_id.clone(),
                 key_ref: request.key_ref.clone(),
-                algorithm: neo_wallets::signing::ALGORITHM_ECDSA_P256_SHA256.to_string(),
+                algorithm: neo_keystore::signing::ALGORITHM_ECDSA_P256_SHA256.to_string(),
                 signature: vec![0x34; 64],
                 signed_digest: request.payload.signing_digest(),
                 request_digest,

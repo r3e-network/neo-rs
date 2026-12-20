@@ -1,4 +1,4 @@
-use neo_wallets::signing::{
+use neo_keystore::signing::{
     AuthenticatedContext, FrozenSignIntent, KeyRef, SIGNING_SCHEMA_VERSION, SignPurpose,
     SignerService, SigningKeyResolver, TrustedSignerClient,
 };
@@ -42,7 +42,7 @@ impl RpcSignerRuntime {
         &self,
         operation_id: &str,
         frozen_intent: FrozenSignIntent,
-    ) -> neo_wallets::signing::SignResult<neo_wallets::signing::SignResponse> {
+    ) -> neo_keystore::signing::SignResult<neo_keystore::signing::SignResponse> {
         let client = TrustedSignerClient::new(
             Arc::clone(&self.service),
             self.default_provider.clone(),
@@ -66,7 +66,7 @@ impl RpcSignerRuntime {
         &self,
         account: &str,
         purpose: &SignPurpose,
-    ) -> neo_wallets::signing::SignResult<KeyRef> {
+    ) -> neo_keystore::signing::SignResult<KeyRef> {
         self.key_resolver.resolve(account, purpose)
     }
 }

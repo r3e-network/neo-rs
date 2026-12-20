@@ -245,7 +245,7 @@ async fn route(
     };
     match path.as_str() {
         "/v1/signer/key-info" => {
-            match serde_json::from_slice::<neo_wallets::signing::KeyRef>(&body_bytes) {
+            match serde_json::from_slice::<crate::signing::KeyRef>(&body_bytes) {
                 Ok(key_ref) => {
                     if let Err(error) = service.authorize(identity.as_ref(), &key_ref, None) {
                         return forbidden(error);
@@ -267,7 +267,7 @@ async fn route(
             }
         }
         "/v1/signer/attest" => {
-            match serde_json::from_slice::<neo_wallets::signing::AttestationChallenge>(&body_bytes) {
+            match serde_json::from_slice::<crate::signing::AttestationChallenge>(&body_bytes) {
                 Ok(challenge) => {
                     if let Err(error) =
                         service.authorize(identity.as_ref(), &challenge.key_ref, None)
@@ -295,7 +295,7 @@ async fn route(
         }
         "/v1/signer/sign" => {
             let Ok(sign_request) =
-                serde_json::from_slice::<neo_wallets::signing::RemoteSignRequest>(&body_bytes)
+                serde_json::from_slice::<crate::signing::RemoteSignRequest>(&body_bytes)
             else {
                 return error_response(StatusCode::BAD_REQUEST, "invalid sign request");
             };
@@ -333,7 +333,7 @@ async fn route(
         }
         "/v1/signer/query" => {
             let Ok(query) =
-                serde_json::from_slice::<neo_wallets::signing::RemoteOperationQuery>(&body_bytes)
+                serde_json::from_slice::<crate::signing::RemoteOperationQuery>(&body_bytes)
             else {
                 return error_response(StatusCode::BAD_REQUEST, "invalid query request");
             };

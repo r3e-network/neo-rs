@@ -140,7 +140,7 @@ struct ConsensusActor {
     recovery_path: PathBuf,
     recovery_store: Option<Arc<dyn Store>>,
     recovery_requested: bool,
-    watermark_guard: Result<Arc<neo_wallets::signing::DoubleSignGuard>, String>,
+    watermark_guard: Result<Arc<neo_keystore::signing::DoubleSignGuard>, String>,
     shadow_canary: Result<Option<Arc<crate::shadow_canary::ShadowCanaryGuard>>, String>,
     flight_recorder: crate::flight_recorder::FlightRecorder,
 }

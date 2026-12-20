@@ -7,7 +7,7 @@ use neo_p2p::p2p::{
     events::{MessageReceivedHandler, NetworkMessageRef},
 };
 use neo_primitives::UInt160;
-use neo_wallets::signing::{DoubleSignGuard, WatermarkSlot};
+use neo_keystore::signing::{DoubleSignGuard, WatermarkSlot};
 use parking_lot::Mutex;
 use std::any::Any;
 use tokio_util::sync::CancellationToken;

@@ -41,8 +41,8 @@ pub mod multisig;
 pub mod nep2;
 /// NEP-6 wallet container format and JSON types.
 pub mod nep6;
-/// Unified external signer client, policy, and routing services.
-pub mod signing;
+/// Unified external signer client, policy, routing services, HSM, TEE, TPM,
+/// MPC-TSS, and remote signer server live in the dedicated `neo-keystore` crate.
 /// Official Neo C# `v3.11.3` `SQLiteWallet` (`.db3`) format support.
 #[cfg(feature = "sqlite")]
 pub mod sqlite_wallet;
@@ -60,7 +60,10 @@ pub use bip39::{get_mnemonic_code, get_mnemonic_code_with_language, mnemonic_to_
 pub use account::{Contract, StandardWalletAccount, UnlockState, WalletAccount, Witness};
 pub use bip32::{ExtendedKey, KeyPath};
 pub use external_key::{AccountIndex, ExternalKeyAccount, SigningBackend};
-pub use helper::{Base58CheckDecode, Helper, build_transfer_script, emit_transfer_bytes};
+pub use helper::{
+    Base58CheckDecode, Helper, build_transfer_script, emit_transfer_bytes, signature_invocation,
+    witness_from_signature,
+};
 pub use key_pair::KeyPair;
 pub use memlock::LockedSecret;
 pub use multisig::{ContractSignatureContext, MultiSigWitnessBuilder, SignatureAddOutcome};
@@ -74,18 +77,3 @@ pub use sqlite_wallet::{SqliteWallet, SqliteWalletAccount, SqliteWalletFactory};
 pub use transfer_output::TransferOutput;
 pub use wallet::{Version, Wallet, WalletError, WalletFactory, WalletManager, WalletResult};
 pub use wallet_provider::WalletProvider;
-
-// Signing service types re-exported at the crate root.
-pub use signing::{
-    ALGORITHM_ECDSA_P256_SHA256, AccountSignature, AuthenticatedContext, AuthorizationLimits,
-    AuthorizedSignRequest, BeginSigningOutcome, BeginSigningRequest, DefaultSignerService,
-    DigestAlgorithm, DurableSigningStore, FrozenSignIntent, IdempotencyInfo, KeyInfo, KeyRef,
-    PersistedSigningOperation, PolicyDecision, PolicyLimits, PolicySelector, ProtocolContext,
-    ProviderCapabilities, ProviderOperationStatus, ProviderOutcomeProvenance, ProviderSignature,
-    QuotaReservation, SIGNING_SCHEMA_VERSION, SecurityLevel, SignError, SignErrorCode, SignPayload,
-    SignPurpose, SignRequest, SignResponse, SignResult, SignerProvider, SignerProviderRegistry,
-    SignerRequest, SignerService, SigningAuditEvent, SigningDeadlineRegistry, SigningKeyBinding,
-    SigningKeyResolver, SigningPolicy, SigningRequestState, SigningRequestStatus, SigningStore,
-    TransactionAuthorizationError, TransactionAuthorizer, TransactionChainQuery, TransactionSigner,
-    TrustedSignerClient,
-};

@@ -35,7 +35,7 @@ impl ConsensusActor {
         let watermark_guard = std::fs::create_dir_all(base_dir)
             .map_err(|err| format!("create watermark dir '{}': {err}", base_dir.display()))
             .and_then(|()| {
-                neo_wallets::signing::DoubleSignGuard::open(&watermark_path)
+                neo_keystore::signing::DoubleSignGuard::open(&watermark_path)
                     .map(Arc::new)
                     .map_err(|err| format!("open '{}': {err}", watermark_path.display()))
             });

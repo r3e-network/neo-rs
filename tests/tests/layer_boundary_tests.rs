@@ -110,6 +110,7 @@ const ALLOWED_EDGES: &[(&str, &str)] = &[
     ("neo-oracle", "neo-protocol"),
     ("neo-oracle", "neo-vm"),
     ("neo-oracle", "neo-wallets"),
+    ("neo-oracle", "neo-keystore"),
     ("neo-consensus", "neo-cryptography"),
     ("neo-consensus", "neo-primitives"),
     ("neo-consensus", "neo-protocol"),
@@ -128,6 +129,7 @@ const ALLOWED_EDGES: &[(&str, &str)] = &[
     ("neo-rpc-server", "neo-execution"),
     // Same-layer service edges exercised by RPC request handlers.
     ("neo-rpc-server", "neo-wallets"),
+    ("neo-rpc-server", "neo-keystore"),
     ("neo-rpc-server", "neo-system"),
     // Phase 1 S1: RPC server relay/session bind the extracted P2P surface.
     ("neo-rpc-server", "neo-p2p"),
@@ -200,6 +202,7 @@ const ALLOWED_EDGES: &[(&str, &str)] = &[
     // neo-system; it binds directly to the unified signing service (now in
     // neo-wallets) and builds witness invocation scripts with VM opcodes.
     ("neo-system", "neo-wallets"),
+    ("neo-system", "neo-keystore"),
     ("neo-system", "neo-vm"),
     // Task 230 (D2 phase 1): authoritative CoreError/CoreResult live in
     // neo-smart-contract; neo-system binds them directly instead of the

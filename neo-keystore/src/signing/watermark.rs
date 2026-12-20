@@ -663,7 +663,7 @@ mod tests {
 
     #[test]
     fn quorum_state_anchor_blocks_rollback_double_signing_below_finalized_height() {
-        use crate::KeyPair;
+        use neo_wallets::KeyPair;
 
         let dir = tempfile::tempdir().expect("tempdir");
         // Simulate a cold-start empty watermark file restored by a rollback attack.

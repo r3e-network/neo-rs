@@ -7,7 +7,7 @@
 
 use crate::account::{Contract, WalletAccount, Witness};
 use crate::helper::Helper;
-use crate::signing::witness_from_signature;
+use crate::helper::witness_from_signature;
 use crate::wallet::{WalletError, WalletResult};
 use neo_cryptography::{ECCurve, ECPoint};
 use neo_primitives::UInt160;

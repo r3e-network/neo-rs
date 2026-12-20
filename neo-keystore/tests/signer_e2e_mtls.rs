@@ -24,7 +24,7 @@ mod signer_common;
 
 use neo_cryptography::Secp256r1Crypto;
 use neo_keystore::signer_server::FaultPolicy;
-use neo_wallets::signing::{
+use neo_keystore::signing::{
     REMOTE_SIGNER_PROTOCOL_VERSION, RemoteOperationStatus, RemoteSignDispatchResult, SignErrorCode,
     SignPurpose,
 };
@@ -35,7 +35,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 const NETWORK: u32 = 860_833_102;
 
 /// Extracts a 64-byte provider signature from a sign response.
-fn signature_bytes(response: &neo_wallets::signing::RemoteSignResponse) -> [u8; 64] {
+fn signature_bytes(response: &neo_keystore::signing::RemoteSignResponse) -> [u8; 64] {
     response
         .provider_signature
         .signature
@@ -46,7 +46,7 @@ fn signature_bytes(response: &neo_wallets::signing::RemoteSignResponse) -> [u8; 
 
 /// Verifies a consensus digest signature against the server's sealed key.
 fn verify_provider_signature(
-    response: &neo_wallets::signing::RemoteSignResponse,
+    response: &neo_keystore::signing::RemoteSignResponse,
     digest: [u8; 32],
     public_key: &[u8],
 ) -> bool {

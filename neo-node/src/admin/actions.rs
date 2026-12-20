@@ -12,7 +12,7 @@ use neo_protocol::ProtocolSettings;
 use neo_rpc_server::admin::config_api::{ConfigChange, apply_config_changes, persist_document};
 use neo_rpc_server::admin::{AdminActions, BanInfo, ConfigValidator, JsonValue};
 use neo_system::NeoSystem;
-use neo_wallets::signing::ALGORITHM_ECDSA_P256_SHA256;
+use neo_keystore::signing::ALGORITHM_ECDSA_P256_SHA256;
 use neo_wallets::{KeyPair, Nep6Wallet, Wallet as _};
 use serde_json::json;
 use tracing::info;

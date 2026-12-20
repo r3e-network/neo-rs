@@ -18,7 +18,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use neo_wallets::signing::{SecurityLevel, SignError, SignErrorCode, SignResult};
+use crate::signing::{SecurityLevel, SignError, SignErrorCode, SignResult};
 
 /// Cross-OS hardware key backend families supporting native NIST P-256.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

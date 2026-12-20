@@ -59,7 +59,7 @@ fn wallet_consensus_signer_watermark_blocks_equivocation_and_survives_restart() 
     wallet.create_account(&[0x55; 32]).expect("create account");
     let wallet_trait: Arc<dyn Wallet> = wallet;
 
-    let guard = Arc::new(neo_wallets::signing::DoubleSignGuard::open(&wm_path).expect("open"));
+    let guard = Arc::new(neo_keystore::signing::DoubleSignGuard::open(&wm_path).expect("open"));
     let signer = WalletConsensusSigner::with_watermark(Arc::clone(&wallet_trait), network, guard);
 
     let commit_block_ctx = neo_consensus::ConsensusSignContext {
@@ -101,7 +101,7 @@ fn wallet_consensus_signer_watermark_blocks_equivocation_and_survives_restart() 
     );
 
     drop(signer);
-    let reopened = Arc::new(neo_wallets::signing::DoubleSignGuard::open(&wm_path).expect("reopen"));
+    let reopened = Arc::new(neo_keystore::signing::DoubleSignGuard::open(&wm_path).expect("reopen"));
     let signer2 = WalletConsensusSigner::with_watermark(wallet_trait, network, reopened);
     let err = signer2
         .sign(b"block-hash-CONFLICT", &account, &commit_block_ctx)

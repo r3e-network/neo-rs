@@ -22,7 +22,7 @@ mod stall;
 mod store_files;
 /// Prompt-injection taint isolation helpers.
 ///
-/// The canonical live `PolicyVault` resides in `neo_wallets::signing::PolicyVault`,
+/// The canonical live `PolicyVault` resides in `neo_keystore::signing::PolicyVault`,
 /// and the live pre-simulation transfer firewall resides in
 /// `neo_rpc_server::smart_contract::invocation`.
 pub mod taint;

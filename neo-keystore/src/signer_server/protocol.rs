@@ -25,7 +25,7 @@ use crate::signer_server::config::{ClientAuthorizationPolicy, SignerServerConfig
 use crate::signer_server::identity::ClientIdentity;
 use crate::signer_server::journal::{ConsensusSlot, Journal, JournalState};
 use crate::signer_server::keys::SealedSigningKey;
-use neo_wallets::signing::{
+use crate::signing::{
     ALGORITHM_ECDSA_P256_SHA256, AttestationChallenge, AttestationEvidence, KeyInfo, KeyRef,
     ProviderSignature, REMOTE_SIGNER_PROTOCOL_VERSION, RemoteKeyInfoResponse, RemoteOperationQuery,
     RemoteOperationStatus, RemoteSignRejection, RemoteSignRequest, RemoteSignResponse,

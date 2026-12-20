@@ -2,7 +2,7 @@ use super::*;
 use crate::signer_server::config::{
     ClientAuthorizationPolicy, ClientGrant, FaultPolicy, TlsPaths, key_selector,
 };
-use neo_wallets::signing::{DigestAlgorithm, SignPayload, SignPurpose};
+use crate::signing::{DigestAlgorithm, SignPayload, SignPurpose};
 
 fn service_dir(tag: &str) -> (tempfile::TempDir, SignerServerConfig) {
     let dir = tempfile::tempdir().expect("tempdir");

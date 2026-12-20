@@ -14,7 +14,7 @@ use neo_keystore::signer_server::{
     ClientAuthorizationPolicy, FaultPolicy, SignerServerConfig, TlsPaths, spawn_signer_server,
     spawn_signer_server_with,
 };
-use neo_wallets::signing::{KeyRef, SignPurpose};
+use neo_keystore::signing::{KeyRef, SignPurpose};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 

@@ -19,14 +19,14 @@ use neo_vm::ScriptBuilder;
 use neo_vm::VmState as VMState;
 pub mod tx_builder;
 use neo_wallets::helper::Helper as WalletHelper;
-use neo_wallets::signing::{
-    FrozenSignIntent, ProtocolContext, SIGNING_SCHEMA_VERSION, SignPayload, SignPurpose,
-    SignResponse, SignResult,
+use neo_keystore::signing::{
+    AccountSignature, AuthorizationLimits, FrozenSignIntent, ProtocolContext,
+    SIGNING_SCHEMA_VERSION, SignPayload, SignPurpose, SignResponse, SignResult,
+    TransactionAuthorizationError, TransactionAuthorizer, TransactionChainQuery,
 };
 use neo_wallets::{
-    AccountSignature, AuthorizationLimits, ContractSignatureContext, KeyPair, Nep6Wallet,
-    TransactionAuthorizationError, TransactionAuthorizer, TransactionChainQuery, TransferOutput,
-    Wallet as CoreWallet, WalletAccount, WalletError, WalletResult,
+    ContractSignatureContext, KeyPair, Nep6Wallet, TransferOutput, Wallet as CoreWallet,
+    WalletAccount, WalletError, WalletResult,
 };
 use num_bigint::BigInt;
 use num_traits::{ToPrimitive, Zero};

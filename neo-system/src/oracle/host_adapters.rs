@@ -44,7 +44,7 @@ use neo_protocol::payloads::Transaction;
 use neo_protocol::protocol_settings::ProtocolSettings;
 use neo_storage::persistence::{PersistenceDataCache, StoreCache};
 use neo_wallets::Wallet;
-use neo_wallets::signing::{
+use neo_keystore::signing::{
     FrozenSignIntent, ProtocolContext, SIGNING_SCHEMA_VERSION, SignPayload, SignPurpose,
     TrustedSignerClient,
 };

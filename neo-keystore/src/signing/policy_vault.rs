@@ -399,7 +399,7 @@ pub fn verify_audit_records(records: &[VaultAuditRecord]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::KeyPair;
+    use neo_wallets::KeyPair;
 
     #[test]
     fn policy_vault_enforces_caps_passkey_escalation_replay_protection_and_audit_chain() {

@@ -20,7 +20,7 @@ use windows_sys::Win32::Security::Cryptography::{
     NCryptFinalizeKey, NCryptFreeObject, NCryptOpenKey, NCryptOpenStorageProvider, NCryptSignHash,
 };
 
-use neo_wallets::signing::{SignError, SignErrorCode, SignResult};
+use crate::signing::{SignError, SignErrorCode, SignResult};
 use crate::hardware_key::{HardwareKeyCapabilities, HardwareKeyKind, HardwareKeyProvider};
 
 const BCRYPT_ECDSA_PUBLIC_P256_MAGIC: u32 = 0x3153_4345; // "ECS1"

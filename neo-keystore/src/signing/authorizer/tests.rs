@@ -1,5 +1,5 @@
 use super::*;
-use crate::key_pair::KeyPair;
+use neo_wallets::key_pair::KeyPair;
 use neo_protocol::contract_scripts as ContractHelper;
 use neo_primitives::WitnessScope;
 use neo_protocol::payloads::Signer;

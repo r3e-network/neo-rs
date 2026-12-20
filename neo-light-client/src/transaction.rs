@@ -5,7 +5,7 @@
 
 use neo_primitives::{UInt160, WitnessScope};
 use neo_protocol::payloads::{Signer, Transaction};
-use neo_wallets::signing::witness_from_signature;
+use neo_wallets::witness_from_signature;
 use neo_wallets::{Helper, KeyPair, build_transfer_script};
 use num_bigint::BigInt;
 

@@ -92,14 +92,14 @@ fn test_rocksdb_is_removed_and_mdbx_is_opt_in_at_the_storage_owner() {
 fn test_optional_transports_and_extensions_are_feature_gated() {
     assert_eq!(
         manifest_assignment("neo-wallets/Cargo.toml", "[features]", "default"),
-        "[\"remote\", \"bip39-all-languages\"]"
+        "[\"bip39-all-languages\"]"
     );
     assert_eq!(
-        manifest_assignment("neo-wallets/Cargo.toml", "[features]", "remote"),
+        manifest_assignment("neo-keystore/Cargo.toml", "[features]", "remote"),
         "[\"dep:reqwest\"]"
     );
     assert_eq!(
-        manifest_assignment("neo-wallets/Cargo.toml", "[dependencies]", "reqwest"),
+        manifest_assignment("neo-keystore/Cargo.toml", "[dependencies]", "reqwest"),
         "{ workspace = true, features = [\"rustls-tls\"], optional = true }"
     );
     assert_eq!(

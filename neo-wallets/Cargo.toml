@@ -11,50 +11,29 @@ license.workspace = true
 keywords.workspace = true
 categories.workspace = true
 readme.workspace = true
-description = "Wallet primitives, NEP-2/NEP-6/SQLite wallets, and signing service contracts for neo-rs"
+description = "Standard wallet primitives (BIP-32/39, KeyPair, NEP-2/NEP-6, SQLiteWallet, multisig) for neo-rs"
 
 [features]
-default = ["remote", "bip39-all-languages"]
+default = ["bip39-all-languages"]
 # Include all 10 BIP-39 mnemonic wordlists (English is always compiled).
 # Lightweight consumers (`neo-light-client` / `neo-web`) pass `default-features = false`
 # to avoid bundling 9 non-English wordlists into WASM.
 bip39-all-languages = ["bip39/all-languages"]
-# Outbound HTTP/TLS remote-signer transport (`signing::remote_client`).
-# Disabling default features (`--no-default-features`) keeps the wallet core
-# usable without linking a TLS stack (used by neo-light-client / neo-web).
-remote = ["dep:reqwest"]
-# Snapshot-backed transaction construction, network-fee pricing, and script
-# validation live in `neo-rpc-server::tx_builder` so `neo-wallets` stays free
-# of `neo-execution`, `neo-storage`, and `neo-vm` under every feature set.
 # Official Neo C# v3.11.3 SQLiteWallet (.db3) compatibility (non-wasm targets).
 sqlite = ["dep:rusqlite", "dep:cbc"]
 
 [dependencies]
-# Internal crates (registered in workspace.dependencies)
 neo-primitives = { workspace = true, features = ["time", "random"] }
 neo-protocol = { workspace = true }
 neo-cryptography = { workspace = true, default-features = false }
 
-# Serialization / error handling
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
-anyhow = { workspace = true }
-
-# Async support
 async-trait = { workspace = true }
-
-# Remote signer transport (`remote` feature)
-reqwest = { workspace = true, features = ["rustls-tls"], optional = true }
-
-# Transaction / fee construction helpers
 num-bigint = { workspace = true }
-
-# BIP-39 mnemonics and secret zeroization
 bip39 = { workspace = true }
 zeroize = { workspace = true }
-
-# Utilities
 parking_lot = { workspace = true }
 tracing = { workspace = true }
 
@@ -64,8 +43,6 @@ scrypt = "0.11"
 cbc = { version = "0.1", optional = true }
 rusqlite = { version = "0.37", optional = true, features = ["bundled"] }
 
-# The workspace spec enables tokio's `net` and `fs` features, which do not build
-# for wasm32 (the browser light client links this crate).
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 tokio = { workspace = true, features = ["signal"] }
 
@@ -73,11 +50,7 @@ tokio = { workspace = true, features = ["signal"] }
 libc = "0.2"
 
 [dev-dependencies]
-bytes = { workspace = true }
 chrono = { workspace = true }
-http-body-util = { workspace = true }
-hyper = { workspace = true }
-hyper-util = { workspace = true }
 tempfile = { workspace = true }
 
 [lints]

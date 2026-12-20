@@ -11,7 +11,7 @@ use neo_primitives::UnhandledExceptionPolicy;
 // Phase 3 S6c: PrivacySection sank into neo-tee::config; re-exported here
 // (used intra-file by NodeConfig and re-exported via `pub use sections::*`) so
 // the historical `crate::config::PrivacySection` path stays valid.
-use neo_wallets::signing::SignerServiceSection;
+use neo_keystore::signing::SignerServiceSection;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use zeroize::Zeroizing;

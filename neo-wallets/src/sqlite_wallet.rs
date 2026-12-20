@@ -21,7 +21,7 @@ use crate::account::{Contract, UnlockState, WalletAccount, Witness};
 use crate::helper::Helper;
 use crate::key_pair::KeyPair;
 use crate::nep2::{self, ScryptParameters};
-use crate::signing::witness_from_signature;
+use crate::helper::witness_from_signature;
 use crate::wallet::{Version, Wallet, WalletError, WalletFactory, WalletResult};
 use aes::Aes256;
 use aes::cipher::block_padding::NoPadding;

@@ -24,8 +24,8 @@
 //! already encodes the canonical `CheckSig`/`CheckMultisig` invocation-script
 //! layouts.
 
-use crate::account::Witness;
-use crate::multisig::{ContractSignatureContext, SignatureAddOutcome};
+use neo_wallets::account::Witness;
+use neo_wallets::multisig::{ContractSignatureContext, SignatureAddOutcome};
 use neo_protocol::contract_scripts::Contract;
 use neo_primitives::UInt160;
 use neo_protocol::get_sign_data_vec;

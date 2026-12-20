@@ -13,7 +13,7 @@ use neo_protocol::protocol_settings::ProtocolSettings;
 use neo_storage::persistence::store::Store;
 use neo_storage::persistence::{PersistenceDataCache, SeekDirection};
 use neo_storage::types::StorageKey;
-use neo_wallets::signing::TrustedSignerClient;
+use neo_keystore::signing::TrustedSignerClient;
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -319,7 +319,7 @@ mod tests {
     use neo_storage::persistence::providers::memory_store::MemoryStore;
     use neo_storage::persistence::store_cache::StoreCache;
     use neo_vm::OpCode;
-    use neo_wallets::signing::{
+    use neo_keystore::signing::{
         AuthenticatedContext, FrozenSignIntent, SIGNING_SCHEMA_VERSION, SignRequest, SignResponse,
         SignResult, SignerService, SigningKeyResolver,
     };

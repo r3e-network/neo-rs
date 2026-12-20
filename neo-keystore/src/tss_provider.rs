@@ -1,8 +1,8 @@
 //! Distributed single-share-per-node DKLs23 P-256 MPC-TSS [`SignerProvider`].
 //!
-//! Connects the unified policy-enforcing [`neo_wallets::signing::SignerProvider`]
+//! Connects the unified policy-enforcing [`crate::signing::SignerProvider`]
 //! contract directly to [`crate::signer_server::tss_session::coordinate_remote_tss_sign`]
-//! so `neo-node` and [`neo_wallets::signing::SignerService`] can obtain Neo N3 ECDSA
+//! so `neo-node` and [`crate::signing::SignerService`] can obtain Neo N3 ECDSA
 //! P-256 signatures from `t-of-n` isolated mTLS signer servers without any single
 //! node ever holding the complete private key.
 
@@ -15,7 +15,7 @@ use p256::ecdsa::signature::hazmat::PrehashVerifier;
 use p256::ecdsa::{Signature as P256Signature, VerifyingKey as P256VerifyingKey};
 
 use crate::signer_server::tss_session::coordinate_remote_tss_sign;
-use neo_wallets::signing::{
+use crate::signing::{
     ALGORITHM_ECDSA_P256_SHA256, AuthorizedSignRequest, KeyInfo, KeyRef, ProviderCapabilities,
     ProviderOutcomeProvenance, ProviderSignature, SIGNING_SCHEMA_VERSION, SecurityLevel, SignError,
     SignErrorCode, SignPurpose, SignResult, SignerProvider,

@@ -26,6 +26,7 @@ neo-vm = { workspace = true }
 neo-execution = { workspace = true }
 neo-p2p = { workspace = true }
 neo-wallets = { workspace = true }
+neo-keystore = { workspace = true }
 neo-neofs = { workspace = true }
 
 async-trait = { workspace = true }

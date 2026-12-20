@@ -17,6 +17,8 @@ pub mod hardware_key;
 /// Native Windows CNG TPM 2.0 / Microsoft Pluton P-256 hardware key provider.
 #[cfg(all(windows, feature = "windows-tpm"))]
 pub mod hardware_key_windows;
+/// Unified external signer client, policy, double-sign watermark, and routing services.
+pub mod signing;
 /// Hardware Security Module signing (Ledger / PKCS#11) (feature `hsm`).
 #[cfg(feature = "hsm")]
 pub mod hsm;
@@ -46,5 +48,18 @@ pub use hardware_key::{
 };
 #[cfg(all(windows, feature = "windows-tpm"))]
 pub use hardware_key_windows::WindowsCngTpmProvider;
+pub use signing::{
+    ALGORITHM_ECDSA_P256_SHA256, AccountSignature, AuthenticatedContext, AuthorizationLimits,
+    AuthorizedSignRequest, BeginSigningOutcome, BeginSigningRequest, DefaultSignerService,
+    DigestAlgorithm, DurableSigningStore, FrozenSignIntent, IdempotencyInfo, KeyInfo, KeyRef,
+    PersistedSigningOperation, PolicyDecision, PolicyLimits, PolicySelector, ProtocolContext,
+    ProviderCapabilities, ProviderOperationStatus, ProviderOutcomeProvenance, ProviderSignature,
+    QuotaReservation, SIGNING_SCHEMA_VERSION, SecurityLevel, SignError, SignErrorCode, SignPayload,
+    SignPurpose, SignRequest, SignResponse, SignResult, SignerProvider, SignerProviderRegistry,
+    SignerRequest, SignerService, SigningAuditEvent, SigningDeadlineRegistry, SigningKeyBinding,
+    SigningKeyResolver, SigningPolicy, SigningRequestState, SigningRequestStatus, SigningStore,
+    TransactionAuthorizationError, TransactionAuthorizer, TransactionChainQuery, TransactionSigner,
+    TrustedSignerClient,
+};
 #[cfg(all(feature = "signer-server", feature = "tss", feature = "remote"))]
 pub use tss_provider::{RemoteTssProviderConfig, RemoteTssSigningProvider};

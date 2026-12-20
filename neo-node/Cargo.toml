@@ -79,8 +79,8 @@ neo-oracle = { workspace = true }
 # Phase 9 (F14): the assembly registers `MtlsRemoteSignerTransport` /
 # `RemoteSignerProvider`, so it activates the wallet's `remote` feature
 # explicitly instead of relying on that crate's default.
-neo-wallets = { workspace = true, features = ["remote"] }
-neo-keystore = { workspace = true }
+neo-wallets = { workspace = true }
+neo-keystore = { workspace = true, features = ["remote"] }
 neo-probe = { workspace = true }
 
 # TEMPORARILY DISABLED: neo-plugins being refactored

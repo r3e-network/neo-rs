@@ -15,7 +15,7 @@ use neo_system::oracle::OracleService;
 use neo_system::state_service::StateServiceSettings;
 use neo_system::{NeoSystem, StateServiceVerification};
 use neo_wallets::WalletProvider;
-use neo_wallets::signing::TrustedSignerClient;
+use neo_keystore::signing::TrustedSignerClient;
 use std::{any::Any, fs, path::Path, sync::Arc};
 use tracing::{info, warn};
 

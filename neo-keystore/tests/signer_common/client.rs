@@ -16,7 +16,7 @@
 
 use super::Pki;
 use neo_cryptography::{Crypto, Secp256r1Crypto};
-use neo_wallets::signing::{
+use neo_keystore::signing::{
     ALGORITHM_ECDSA_P256_SHA256, AttestationChallenge, AttestationEvidence,
     AttestationExpectations, CollateralStatus, DigestAlgorithm, KeyRef,
     REMOTE_SIGNER_PROTOCOL_VERSION, RemoteAttestationVerifier, RemoteKeyInfoResponse,

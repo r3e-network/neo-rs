@@ -1,7 +1,7 @@
 //! Deterministic prompt-injection taint isolation helpers for AI diagnostics.
 //!
 //! For live transaction signing policy enforcement, use
-//! `neo_wallets::signing::PolicyVault` (wired into `neo-rpc-server`'s
+//! `neo_keystore::signing::PolicyVault` (wired into `neo-rpc-server`'s
 //! `experimental_agentpolicy*` endpoints). For live pre-execution transfer
 //! firewall checks, use `experimental_agentsimulatetransaction` / MCP
 //! `neo_simulate_transaction`.

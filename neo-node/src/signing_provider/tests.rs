@@ -2,7 +2,7 @@ use super::*;
 use crate::config::{SignerKeySection, SignerProviderSection};
 use neo_cryptography::Secp256r1Crypto;
 use neo_protocol::ProtocolSettings;
-use neo_wallets::signing::{IdempotencyInfo, ProtocolContext, SignRequest};
+use neo_keystore::signing::{IdempotencyInfo, ProtocolContext, SignRequest};
 use neo_wallets::{KeyPair, Nep6Wallet};
 
 fn service_section(provider: SignerProviderSection, state_path: &str) -> SignerServiceSection {
@@ -389,7 +389,7 @@ async fn state_root_shadow_canary_fails_closed_before_consuming_watermark() {
 
 #[tokio::test]
 async fn guarded_remote_provider_blocks_equivocation_across_reopen() {
-    use neo_wallets::signing::ProviderOutcomeProvenance;
+    use neo_keystore::signing::ProviderOutcomeProvenance;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct StubRemoteProvider {
@@ -568,7 +568,7 @@ async fn guarded_remote_provider_blocks_equivocation_across_reopen() {
 #[cfg(feature = "tss")]
 #[test]
 fn remote_tss_provider_fails_closed_on_misconfiguration() {
-    use neo_wallets::signing::{RemoteTssSection, TssPartyEndpointSection};
+    use neo_keystore::signing::{RemoteTssSection, TssPartyEndpointSection};
 
     let base_provider = || {
         let mut p = provider_section(&[2; 33], &UInt160::zero().to_string());

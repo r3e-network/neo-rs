@@ -196,7 +196,7 @@ pub struct RpcServer {
     /// WebSocket subscription manager
     ws_subscription_mgr: Option<Arc<super::ws::SubscriptionManager>>,
     /// AI-Agent session-key policy vault (deny-all until sessions are registered).
-    policy_vault: Arc<neo_wallets::signing::PolicyVault>,
+    policy_vault: Arc<neo_keystore::signing::PolicyVault>,
     /// Shared heavy-RPC concurrency limiter protecting CPU/MDBX across HTTP and `/mcp`.
     heavy_rpc_limiter: Arc<HeavyCallLimiter>,
 }
@@ -233,7 +233,7 @@ impl RpcServer {
             self_handle: None,
             ws_bridge: None,
             ws_subscription_mgr: None,
-            policy_vault: Arc::new(neo_wallets::signing::PolicyVault::new()),
+            policy_vault: Arc::new(neo_keystore::signing::PolicyVault::new()),
             heavy_rpc_limiter: Arc::new(HeavyCallLimiter::new(DEFAULT_MAX_CONCURRENT_HEAVY_RPCS)),
         }
     }
@@ -259,14 +259,14 @@ impl RpcServer {
         Arc::clone(&self.system)
     }
 
-    /// Returns the server's AI-Agent [`PolicyVault`](neo_wallets::signing::PolicyVault).
+    /// Returns the server's AI-Agent [`PolicyVault`](neo_keystore::signing::PolicyVault).
     #[must_use]
-    pub fn policy_vault(&self) -> Arc<neo_wallets::signing::PolicyVault> {
+    pub fn policy_vault(&self) -> Arc<neo_keystore::signing::PolicyVault> {
         Arc::clone(&self.policy_vault)
     }
 
-    /// Replaces the server's AI-Agent [`PolicyVault`](neo_wallets::signing::PolicyVault).
-    pub fn set_policy_vault(&mut self, vault: Arc<neo_wallets::signing::PolicyVault>) {
+    /// Replaces the server's AI-Agent [`PolicyVault`](neo_keystore::signing::PolicyVault).
+    pub fn set_policy_vault(&mut self, vault: Arc<neo_keystore::signing::PolicyVault>) {
         self.policy_vault = vault;
     }
 

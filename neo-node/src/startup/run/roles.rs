@@ -29,7 +29,7 @@ use neo_system::events::handlers::{CommittingHandler, WalletChangedHandler};
 use neo_system::oracle::OracleService;
 use neo_system::state_service::StateServiceSettings;
 use neo_wallets::WalletProvider;
-use neo_wallets::signing::SecurityLevel;
+use neo_keystore::signing::SecurityLevel;
 use parking_lot::RwLock as ParkingRwLock;
 use std::sync::Arc;
 #[cfg(feature = "tee")]
@@ -185,7 +185,7 @@ pub(super) async fn initialize_signing_and_roles(ctx: RoleInitContext<'_>) -> Re
         let runtime = signer_runtime
             .as_ref()
             .context("state root verification requires the unified signer service")?;
-        runtime.ensure_purpose(&neo_wallets::signing::SignPurpose::StateRoot)?;
+        runtime.ensure_purpose(&neo_keystore::signing::SignPurpose::StateRoot)?;
         Some(
             runtime
                 .trusted_client(
@@ -210,7 +210,7 @@ pub(super) async fn initialize_signing_and_roles(ctx: RoleInitContext<'_>) -> Re
         let runtime = signer_runtime
             .as_ref()
             .context("OracleService requires the unified signer service")?;
-        runtime.ensure_purpose(&neo_wallets::signing::SignPurpose::OracleResponse)?;
+        runtime.ensure_purpose(&neo_keystore::signing::SignPurpose::OracleResponse)?;
         let client = runtime
             .trusted_client(
                 ORACLE_SIGNING_PRINCIPAL,

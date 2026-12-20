@@ -50,7 +50,7 @@ use crate::signer_server::journal::{
     CONSENSUS_POSITION_BYTES, STATE_ROOT_ENCODING_PREFIX, STATE_ROOT_POSITION_BYTES,
     consensus_phase,
 };
-use neo_wallets::signing::{DoubleSignGuard, SignPayload, SignPurpose, WatermarkSlot, now_unix_ms};
+use crate::signing::{DoubleSignGuard, SignPayload, SignPurpose, WatermarkSlot, now_unix_ms};
 use crate::tss::TssError;
 use neo_cryptography::Crypto;
 
@@ -1048,7 +1048,7 @@ mod tests {
         // Blind SignPayload::Digest MUST be rejected unconditionally.
         let sign_id3 = make_tss_sign_id(b"ceremony-3");
         let blind = SignPayload::Digest {
-            algorithm: neo_wallets::signing::DigestAlgorithm::Sha256,
+            algorithm: crate::signing::DigestAlgorithm::Sha256,
             digest: Crypto::sha256(&msg1),
         };
         assert!(

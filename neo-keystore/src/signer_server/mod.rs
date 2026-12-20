@@ -7,22 +7,22 @@
 //! `neo-node` remote signer transport and provider expect it:
 //!
 //! * `POST /v1/signer/key-info` — authenticated key metadata
-//!   ([`neo_wallets::signing::RemoteKeyInfoResponse`]).
+//!   ([`crate::signing::RemoteKeyInfoResponse`]).
 //! * `POST /v1/signer/attest` — challenge-bound attestation evidence
-//!   ([`neo_wallets::signing::AttestationEvidence`]) generated with the
+//!   ([`crate::signing::AttestationEvidence`]) generated with the
 //!   [`neo_tee`] `AttestationService` in **simulation** mode, binding the
 //!   challenge nonce, the per-session P-256 public key, the service identity,
-//!   the policy version and the [`neo_wallets::signing::KeyRef`] via
-//!   [`neo_wallets::signing::AttestationEvidence::binding_digest`].
+//!   the policy version and the [`crate::signing::KeyRef`] via
+//!   [`crate::signing::AttestationEvidence::binding_digest`].
 //! * `POST /v1/signer/sign` — authorized signing. Success responds `200` with
-//!   an authenticated [`neo_wallets::signing::RemoteSignResponse`]; a permanent
+//!   an authenticated [`crate::signing::RemoteSignResponse`]; a permanent
 //!   policy denial responds with a 4xx status carrying an authenticated
-//!   [`neo_wallets::signing::RemoteSignRejection`]; anything ambiguous (the
+//!   [`crate::signing::RemoteSignRejection`]; anything ambiguous (the
 //!   operation may or may not have completed) responds with a 5xx/429 status
 //!   so the node classifies it as `ResultUnknown` and recovers through the
 //!   query endpoint.
 //! * `POST /v1/signer/query` — idempotent recovery of a previously dispatched
-//!   operation ([`neo_wallets::signing::RemoteOperationStatus`]). Requests are
+//!   operation ([`crate::signing::RemoteOperationStatus`]). Requests are
 //!   journaled by request id: a completed request is replayed byte-for-byte
 //!   and is never re-signed.
 //!

@@ -39,7 +39,7 @@
 use crate::helper::Helper;
 use crate::key_pair::KeyPair;
 use crate::nep2::ScryptParameters;
-use crate::signing::witness_from_signature;
+use crate::helper::witness_from_signature;
 use crate::wallet::{WalletError, WalletResult};
 use async_trait::async_trait;
 use neo_protocol::contract_scripts as ContractHelper;

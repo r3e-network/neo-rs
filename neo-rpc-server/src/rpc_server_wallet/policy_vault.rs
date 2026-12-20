@@ -8,7 +8,7 @@
 use std::collections::BTreeSet;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use neo_wallets::signing::{PasskeyApproval, SessionPolicy, VaultDecision, VaultRequest};
+use neo_keystore::signing::{PasskeyApproval, SessionPolicy, VaultDecision, VaultRequest};
 use serde_json::{Value, json};
 
 use super::RpcServerWallet;
@@ -288,7 +288,7 @@ impl RpcServerWallet {
             .and_then(Value::as_u64)
             .map_or(MAX_AUDIT_PAGE, |n| (n as usize).min(MAX_AUDIT_PAGE));
         let records = server.policy_vault().audit_log();
-        let chain_valid = neo_wallets::signing::verify_audit_records(&records);
+        let chain_valid = neo_keystore::signing::verify_audit_records(&records);
         let total = records.len();
         let entries: Vec<Value> = records
             .into_iter()
@@ -327,7 +327,7 @@ mod tests {
     use base64::Engine as _;
     use neo_vm::OpCode;
     use neo_wallets::KeyPair;
-    use neo_wallets::signing::build_approval_challenge;
+    use neo_keystore::signing::build_approval_challenge;
 
     fn call(server: &RpcServer, method: &str, params: Value) -> Value {
         let handler = server

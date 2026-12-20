@@ -10,9 +10,11 @@
 //! keeps a full `Helper` surface without depending on the `neo-core` monolith.
 
 mod base58;
+mod scripts;
 mod transfer_script;
 
 pub use base58::Base58CheckDecode;
+pub use scripts::{signature_invocation, witness_from_signature};
 pub use transfer_script::{build_transfer_script, emit_transfer_bytes};
 
 use crate::key_pair::KeyPair;

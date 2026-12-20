@@ -40,6 +40,7 @@ neo-storage = { workspace = true, features = ["static-file"] }
 neo-cryptography = { workspace = true }
 neo-mpt = { workspace = true }
 neo-wallets = { workspace = true }
+neo-keystore = { workspace = true }
 neo-execution = { workspace = true }
 neo-protocol = { workspace = true }
 neo-oracle = { workspace = true, optional = true }

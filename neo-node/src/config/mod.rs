@@ -12,7 +12,7 @@ pub(crate) use plugin_settings::{
 pub(crate) use sections::*;
 // Phase 3 S6a: signer-service config sections sank into neo-wallets::signing;
 // re-exported here so every historical `crate::config::*` path stays valid.
-pub(crate) use neo_wallets::signing::config::*;
+pub(crate) use neo_keystore::signing::config::*;
 
 #[cfg(test)]
 mod tests;

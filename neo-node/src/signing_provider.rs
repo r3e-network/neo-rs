@@ -9,7 +9,7 @@ use neo_execution::helper::Helper as ContractHelper;
 use neo_primitives::UInt160;
 #[cfg(test)]
 use neo_primitives::time_provider::unix_millis;
-use neo_wallets::signing::{
+use neo_keystore::signing::{
     ALGORITHM_ECDSA_P256_SHA256, AuthenticatedContext, AuthorizedSignRequest, DefaultSignerService,
     DoubleSignGuard, DurableSigningStore, KeyInfo, KeyRef, MtlsRemoteSignerTransport, PolicyLimits,
     ProviderCapabilities, ProviderOutcomeProvenance, ProviderSignature, RemoteSignerProvider,
@@ -226,7 +226,7 @@ impl<P: SignerProvider> SignerProvider for GuardedSignerProvider<P> {
     async fn query_authorized(
         &self,
         request: &AuthorizedSignRequest,
-    ) -> SignResult<neo_wallets::signing::ProviderOperationStatus> {
+    ) -> SignResult<neo_keystore::signing::ProviderOperationStatus> {
         self.inner.query_authorized(request).await
     }
 }
@@ -694,7 +694,7 @@ fn build_remote_tss_provider(
             key.key_id
         )
     })?;
-    let client = neo_wallets::signing::build_pinned_mtls_client(
+    let client = neo_keystore::signing::build_pinned_mtls_client(
         &provider.id,
         &tss.ca_certificate_path,
         &tss.client_certificate_path,

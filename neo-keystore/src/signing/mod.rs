@@ -17,7 +17,6 @@ mod remote;
 /// links no TLS stack; the wire vocabulary in [`remote`] stays unconditional.
 #[cfg(feature = "remote")]
 mod remote_client;
-pub mod scripts;
 mod service;
 mod state;
 mod store;
@@ -58,8 +57,6 @@ pub use remote_client::{
     MtlsRemoteSignerTransport, RemoteSignerProvider, build_pinned_mtls_client,
     validate_remote_provider_config,
 };
-pub use scripts::signature_invocation;
-pub use scripts::witness_from_signature;
 pub use service::{
     AuthorizedSignRequest, DefaultSignerService, ProviderOperationStatus, SignerProvider,
     SignerProviderRegistry, SignerService, SigningDeadlineRegistry, TrustedSignerClient,
