@@ -1256,3 +1256,79 @@ fn mdbx_snapshot_dirty_lazy_merge_matches_forward_backward_and_seek_limited() {
         ]
     );
 }
+
+#[test]
+fn mdbx_snapshot_seek_limited_bytes_bounds_large_dirty_range() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = MdbxStore::open(&test_config(dir.path())).expect("open");
+    let prefix = [0x01u8, 0x00, 0x00, 0x00];
+
+    let mut expected = std::collections::BTreeMap::<Vec<u8>, Vec<u8>>::new();
+    {
+        let mut seed = store.snapshot();
+        let writer = Arc::get_mut(&mut seed).expect("unique snapshot handle");
+        for i in 0u32..40 {
+            let mut k = prefix.to_vec();
+            k.extend_from_slice(&(i * 5).to_be_bytes());
+            let v = vec![(i % 250) as u8];
+            writer.put(k.clone(), v.clone()).expect("seed put");
+            expected.insert(k, v);
+        }
+        writer.commit();
+    }
+
+    let mut snap = store.snapshot();
+    let writer = Arc::get_mut(&mut snap).expect("unique snapshot handle");
+    for i in 0u32..200 {
+        let mut k = prefix.to_vec();
+        k.extend_from_slice(&i.to_be_bytes());
+        if i % 7 == 0 {
+            expected.remove(&k);
+            writer.delete(k).expect("delete");
+        } else {
+            let v = vec![0x80 | (i % 64) as u8];
+            writer.put(k.clone(), v.clone()).expect("put");
+            expected.insert(k, v);
+        }
+    }
+
+    let page_size = 5;
+    let mut cursor: Option<Vec<u8>> = None;
+    let mut forward_collected = Vec::new();
+    loop {
+        let page = snap.seek_limited_bytes(
+            Some(&prefix),
+            cursor.as_deref(),
+            SeekDirection::Forward,
+            page_size,
+        );
+        if page.is_empty() {
+            break;
+        }
+        assert!(page.len() <= page_size);
+        cursor = Some(page.last().expect("non-empty page").0.clone());
+        forward_collected.extend(page);
+    }
+    let expected_fwd: Vec<_> = expected.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+    assert_eq!(forward_collected, expected_fwd);
+
+    let mut bwd_cursor: Option<Vec<u8>> = None;
+    let mut backward_collected = Vec::new();
+    loop {
+        let page = snap.seek_limited_bytes(
+            Some(&prefix),
+            bwd_cursor.as_deref(),
+            SeekDirection::Backward,
+            page_size,
+        );
+        if page.is_empty() {
+            break;
+        }
+        assert!(page.len() <= page_size);
+        bwd_cursor = Some(page.last().expect("non-empty page").0.clone());
+        backward_collected.extend(page);
+    }
+    let expected_bwd: Vec<_> = expected_fwd.into_iter().rev().collect();
+    assert_eq!(backward_collected, expected_bwd);
+    assert!(snap.seek_limited_bytes(Some(&prefix), None, SeekDirection::Forward, 0).is_empty());
+}

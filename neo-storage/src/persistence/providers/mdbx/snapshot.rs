@@ -602,7 +602,9 @@ impl StoreSnapshot for MdbxSnapshot {
         }
 
         // Fast bounded range merge over ordered `pending_changes`:
-        // O(log W + W_matching) instead of scanning the entire dirty map.
+        // walk strictly in `direction` and stop as soon as `limit` live puts
+        // have been gathered, keeping per-page work O(limit + deletes_before_cutoff)
+        // instead of cloning every remaining dirty entry under the prefix.
         let (matching_puts, matching_deletes) = {
             let Some((lower, upper)) = compute_seek_bounds(key_prefix, start, direction) else {
                 return Vec::new();
@@ -610,13 +612,36 @@ impl StoreSnapshot for MdbxSnapshot {
             let pending = self.pending_changes.lock();
             let mut puts = BTreeMap::<Vec<u8>, Vec<u8>>::new();
             let mut deletes = BTreeMap::<Vec<u8>, ()>::new();
-            for (k, v) in pending.range::<Vec<u8>, _>((lower, upper)) {
-                match v {
-                    Some(val) => {
-                        puts.insert(k.clone(), val.clone());
+            let range = pending.range::<Vec<u8>, _>((lower, upper));
+            match direction {
+                SeekDirection::Forward => {
+                    for (k, v) in range {
+                        match v {
+                            Some(val) => {
+                                puts.insert(k.clone(), val.clone());
+                                if puts.len() >= limit {
+                                    break;
+                                }
+                            }
+                            None => {
+                                deletes.insert(k.clone(), ());
+                            }
+                        }
                     }
-                    None => {
-                        deletes.insert(k.clone(), ());
+                }
+                SeekDirection::Backward => {
+                    for (k, v) in range.rev() {
+                        match v {
+                            Some(val) => {
+                                puts.insert(k.clone(), val.clone());
+                                if puts.len() >= limit {
+                                    break;
+                                }
+                            }
+                            None => {
+                                deletes.insert(k.clone(), ());
+                            }
+                        }
                     }
                 }
             }
