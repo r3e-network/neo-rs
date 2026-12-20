@@ -342,14 +342,23 @@ fn contract_call_native_handler(
             }
         }
 
-        let (total_pops, return_item) = if !trace_enabled {
-            let profiler = app.profiler.clone();
-            let started = profiler.as_ref().map(|_| std::time::Instant::now());
+        let (total_pops, return_item) = {
             let peeked_slice: &[StackItem] = if arg_count <= INLINE_ARGS {
                 &inline_peeked[..arg_count]
             } else {
                 &heap_peeked
             };
+            if trace_enabled {
+                for (index, item) in peeked_slice.iter().enumerate() {
+                    let stack_type = item.stack_item_type();
+                    let bytes_len = item.as_bytes().map(|value| value.len());
+                    eprintln!(
+                        "call_native stack_item[{index}] vm_type={stack_type:?} as_bytes_len={bytes_len:?}"
+                    );
+                }
+            }
+            let profiler = app.profiler.clone();
+            let started = profiler.as_ref().map(|_| std::time::Instant::now());
             if let Some(direct_result) = app.try_invoke_prepared_native_stack_items_with_vm(
                 engine,
                 &prepared,
@@ -365,6 +374,13 @@ fn contract_call_native_handler(
                     );
                 }
                 let item = direct_result.map_err(|e| e.to_string())?;
+                if trace_enabled {
+                    eprintln!(
+                        "call_native result(stack_item) contract={script_hash} method={} vm_type={:?}",
+                        prepared.method,
+                        item.stack_item_type()
+                    );
+                }
                 (
                     arg_count,
                     return_type
@@ -399,6 +415,15 @@ fn contract_call_native_handler(
                         }
                         None => ApplicationEngine::stack_item_to_bytes(item)?,
                     };
+                    if trace_enabled {
+                        let preview_len = bytes.len().min(24);
+                        eprintln!(
+                            "call_native arg[{index}] type={:?} len={} preview=0x{}",
+                            param_type_at(index),
+                            bytes.len(),
+                            Hex::encode(&bytes[..preview_len])
+                        );
+                    }
                     args.push(bytes);
                     Ok(())
                 };
@@ -412,24 +437,28 @@ fn contract_call_native_handler(
                         marshal_one(index, item)?;
                     }
                 }
-                let call_method = if profiler.is_some() {
+                let call_method = if profiler.is_some() || trace_enabled {
                     Some(prepared.method.clone())
                 } else {
                     None
                 };
                 let call_result =
                     app.invoke_prepared_native_contract_with_vm(engine, prepared, &args);
-                if let (Some(profiler), Some(started), Some(call_method)) =
-                    (profiler, started, call_method)
+                if let (Some(profiler), Some(started), Some(m)) =
+                    (profiler, started, call_method.as_deref())
                 {
-                    profiler.record_contract_call(
-                        script_hash,
-                        &call_method,
-                        arg_count,
-                        started.elapsed(),
-                    );
+                    profiler.record_contract_call(script_hash, m, arg_count, started.elapsed());
                 }
                 let result_bytes = call_result.map_err(|e| e.to_string())?;
+                if trace_enabled {
+                    let preview_len = result_bytes.len().min(24);
+                    eprintln!(
+                        "call_native result contract={script_hash} method={} len={} preview=0x{}",
+                        call_method.as_deref().unwrap_or(""),
+                        result_bytes.len(),
+                        Hex::encode(&result_bytes[..preview_len])
+                    );
+                }
                 let item = if let Some(ret_type) = return_type {
                     decode_native_result(ret_type, result_bytes, engine.limits(), return_nullable)?
                 } else {
@@ -437,78 +466,6 @@ fn contract_call_native_handler(
                 };
                 (arg_count.saturating_add(extra_pops), item)
             }
-        } else {
-            let peeked: Vec<StackItem> = if arg_count <= INLINE_ARGS {
-                inline_peeked[..arg_count].to_vec()
-            } else {
-                heap_peeked
-            };
-            let mut args = Vec::with_capacity(arg_count);
-            let mut extra_pops: usize = 0;
-            for (index, item) in peeked.into_iter().enumerate() {
-                let stack_type = item.stack_item_type();
-                let bytes_len = item.as_bytes().map(|value| value.len());
-                eprintln!(
-                    "call_native stack_item[{index}] vm_type={stack_type:?} as_bytes_len={bytes_len:?}"
-                );
-                let bytes = match param_type_at(index) {
-                    Some(ContractParameterType::Any) => Vec::new(),
-                    Some(ContractParameterType::InteropInterface) => {
-                        stack_item_to_interop_bytes(item)?
-                    }
-                    Some(param_type) => {
-                        let is_nullable = is_native_param_nullable(
-                            prepared.native.name(),
-                            &prepared.method,
-                            index,
-                            huyao_enabled,
-                        );
-                        marshal_native_argument(
-                            item,
-                            param_type,
-                            is_nullable,
-                            &limits,
-                            engine,
-                            arg_count,
-                            &mut extra_pops,
-                        )?
-                    }
-                    None => ApplicationEngine::stack_item_to_bytes(item)?,
-                };
-                let preview_len = bytes.len().min(24);
-                eprintln!(
-                    "call_native arg[{index}] type={:?} len={} preview=0x{}",
-                    param_type_at(index),
-                    bytes.len(),
-                    Hex::encode(&bytes[..preview_len])
-                );
-                args.push(bytes);
-            }
-            let profiler = app.profiler.clone();
-            let started = profiler.as_ref().map(|_| std::time::Instant::now());
-            let trace_method = prepared.method.clone();
-            let call_result = app.invoke_prepared_native_contract_with_vm(engine, prepared, &args);
-            if let (Some(profiler), Some(started)) = (profiler, started) {
-                profiler.record_contract_call(
-                    script_hash,
-                    &trace_method,
-                    arg_count,
-                    started.elapsed(),
-                );
-            }
-            let result_bytes = call_result.map_err(|e| e.to_string())?;
-            let preview_len = result_bytes.len().min(24);
-            eprintln!(
-                "call_native result contract={script_hash} method={trace_method} len={} preview=0x{}",
-                result_bytes.len(),
-                Hex::encode(&result_bytes[..preview_len])
-            );
-            let item = if let Some(ret_type) = return_type {
-                decode_native_result(ret_type, result_bytes, engine.limits(), return_nullable)?
-            } else {
-                None
-            };
-            (arg_count.saturating_add(extra_pops), item)
         };
         if let Some(ref item) = return_item
             && let Ok(interop) = item.as_interface::<IteratorInterop>()
@@ -872,5 +829,126 @@ mod tests {
         .expect("decode")
         .expect("stack item");
         assert!(matches!(decoded, StackItem::Array(_)));
+    }
+
+    #[test]
+    fn call_native_trace_enabled_matches_untraced_for_any_and_nullable_args() {
+        use neo_primitives::WitnessScope;
+        use neo_protocol::payloads::{Signer, Transaction};
+        use neo_protocol::protocol_settings::ProtocolSettings;
+        use neo_storage::StorageKey;
+        use neo_storage::persistence::ReadOnlyStoreGeneric;
+        use neo_vm::{OpCode, ScriptBuilder};
+
+        struct TraceGuard(bool);
+        impl Drop for TraceGuard {
+            fn drop(&mut self) {
+                let _ = crate::env_flags::set_trace_call_native_for_test(self.0);
+            }
+        }
+
+        fn run_with_trace(
+            trace: bool,
+        ) -> (
+            neo_vm::VmState,
+            i64,
+            Vec<(UInt160, String, Vec<u8>)>,
+            Vec<u8>,
+        ) {
+            let mut settings = ProtocolSettings::testnet();
+            settings
+                .hardforks
+                .insert(neo_protocol::hardfork::Hardfork::HfEchidna, 0);
+            let cache = Arc::new(PersistenceDataCache::new(false));
+            let genesis = crate::genesis::create_genesis_block(&settings);
+            let mut persist = ApplicationEngine::new(
+                TriggerType::OnPersist,
+                None,
+                Arc::clone(&cache),
+                Some(genesis.clone()),
+                settings.clone(),
+                50_000_000_000,
+                None,
+                crate::native::composition::default_native_services(),
+            )
+            .expect("persist");
+            persist.native_on_persist().expect("on persist");
+
+            let bft = crate::native::NativeHelpers::get_bft_address(&settings.standby_validators());
+            let recipient = UInt160::from_bytes(&[0x55; 20]).expect("recipient");
+            let gas_hash = crate::GasToken::new().hash();
+            let neo_hash = crate::NeoToken::new().hash();
+
+            let mut sb = ScriptBuilder::new();
+            // GasToken.transfer(bft, recipient, 1, "memo-any") -> exercises Any arg
+            sb.emit_push(b"memo-any");
+            sb.emit_push_int(1);
+            sb.emit_push(recipient.as_byte_slice());
+            sb.emit_push(bft.as_byte_slice());
+            sb.emit_push_int(4);
+            sb.emit_opcode(OpCode::PACK);
+            sb.emit_push_int(CallFlags::ALL.bits() as i64);
+            sb.emit_push(b"transfer");
+            sb.emit_push(gas_hash.as_byte_slice());
+            sb.emit_syscall("System.Contract.Call").expect("syscall");
+            sb.emit_opcode(OpCode::DROP);
+            // NeoToken.vote(bft, null) -> exercises nullable PublicKey arg
+            sb.emit_opcode(OpCode::PUSHNULL);
+            sb.emit_push(bft.as_byte_slice());
+            sb.emit_push_int(2);
+            sb.emit_opcode(OpCode::PACK);
+            sb.emit_push_int(CallFlags::ALL.bits() as i64);
+            sb.emit_push(b"vote");
+            sb.emit_push(neo_hash.as_byte_slice());
+            sb.emit_syscall("System.Contract.Call").expect("syscall");
+            let script = sb.to_array();
+
+            let mut tx = Transaction::new();
+            tx.set_signers(vec![Signer::new(bft, WitnessScope::GLOBAL)]);
+            let _guard = TraceGuard(crate::env_flags::set_trace_call_native_for_test(trace));
+            let mut engine = ApplicationEngine::new(
+                TriggerType::Application,
+                Some(Arc::new(tx)),
+                Arc::clone(&cache),
+                Some(genesis),
+                settings,
+                200_000_000_000,
+                None,
+                crate::native::composition::default_native_services(),
+            )
+            .expect("engine");
+            engine
+                .load_script(script, CallFlags::ALL, None)
+                .expect("load script");
+            let _ = engine.execute();
+            let state = engine.state();
+            let gas_consumed = engine.gas_consumed();
+            let notifications = engine
+                .notifications()
+                .iter()
+                .map(|n| {
+                    let state_bytes = BinarySerializer::serialize(
+                        &StackItem::from_array(n.state.clone()),
+                        engine.execution_limits(),
+                    )
+                    .expect("serialize notification");
+                    (n.script_hash, n.event_name.to_string(), state_bytes)
+                })
+                .collect();
+            let balance_bytes = cache
+                .try_get(&StorageKey::new(
+                    crate::GasToken::new().id(),
+                    [vec![20u8], recipient.as_byte_slice().to_vec()].concat(),
+                ))
+                .map(|item| item.value_bytes().into_owned())
+                .unwrap_or_default();
+            (state, gas_consumed, notifications, balance_bytes)
+        }
+
+        let untraced = run_with_trace(false);
+        let traced = run_with_trace(true);
+        assert_eq!(untraced.0, neo_vm::VmState::HALT);
+        assert_eq!(traced, untraced);
+        assert_eq!(traced.2.len(), 2);
     }
 }

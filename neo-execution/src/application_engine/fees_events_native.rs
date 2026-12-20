@@ -706,6 +706,21 @@ impl ApplicationEngine {
         self.invoke_prepared_native_contract_inner(prepared, Some(vm), args)
     }
 
+    fn invalidate_native_policy_caches(
+        &mut self,
+        changes_fee_whitelist: bool,
+        changes_blocked_accounts: bool,
+        changes_policy_fees: bool,
+    ) {
+        if changes_fee_whitelist {
+            self.invalidate_native_fee_cache();
+        } else if changes_blocked_accounts {
+            self.invalidate_blocked_account_cache();
+        } else if changes_policy_fees {
+            self.native_contract_cache.lock().invalidate_policy_fees();
+        }
+    }
+
     fn invoke_prepared_native_contract_inner(
         &mut self,
         prepared: PreparedNativeCall,
@@ -721,13 +736,11 @@ impl ApplicationEngine {
             changes_fee_whitelist,
             changes_blocked_accounts,
         } = prepared;
-        if changes_fee_whitelist {
-            self.invalidate_native_fee_cache();
-        } else if changes_blocked_accounts {
-            self.invalidate_blocked_account_cache();
-        } else if changes_policy_fees {
-            self.native_contract_cache.lock().invalidate_policy_fees();
-        }
+        self.invalidate_native_policy_caches(
+            changes_fee_whitelist,
+            changes_blocked_accounts,
+            changes_policy_fees,
+        );
         let invoke_res = match vm {
             Some(vm) => native.invoke_with_vm(self, vm, &method, args),
             None => native.invoke(self, &method, args),
@@ -751,13 +764,11 @@ impl ApplicationEngine {
             ))),
             Ok(value) => Ok(value),
         };
-        if changes_fee_whitelist {
-            self.invalidate_native_fee_cache();
-        } else if changes_blocked_accounts {
-            self.invalidate_blocked_account_cache();
-        } else if changes_policy_fees {
-            self.native_contract_cache.lock().invalidate_policy_fees();
-        }
+        self.invalidate_native_policy_caches(
+            changes_fee_whitelist,
+            changes_blocked_accounts,
+            changes_policy_fees,
+        );
         result
     }
 
@@ -768,20 +779,27 @@ impl ApplicationEngine {
         args: &[StackItem],
         huyao_enabled: bool,
     ) -> Option<Result<StackItem>> {
+        // Pre-invalidate before invoking so any policy mutation helper reading
+        // cached fees/whitelists/blocked accounts sees authoritative storage,
+        // matching the byte-marshaled path.
+        self.invalidate_native_policy_caches(
+            prepared.changes_fee_whitelist,
+            prepared.changes_blocked_accounts,
+            prepared.changes_policy_fees,
+        );
         let result = prepared.native.try_invoke_stack_items_with_vm(
             self,
             vm,
             &prepared.method,
             args,
             huyao_enabled,
-        )?;
-        if prepared.changes_fee_whitelist {
-            self.invalidate_native_fee_cache();
-        } else if prepared.changes_blocked_accounts {
-            self.invalidate_blocked_account_cache();
-        } else if prepared.changes_policy_fees {
-            self.native_contract_cache.lock().invalidate_policy_fees();
-        }
+        );
+        let result = result?;
+        self.invalidate_native_policy_caches(
+            prepared.changes_fee_whitelist,
+            prepared.changes_blocked_accounts,
+            prepared.changes_policy_fees,
+        );
         Some(match result {
             Err(err) if err.is_unknown_hardfork() => {
                 let Error::UnknownHardfork { hardfork_name } = &err else {

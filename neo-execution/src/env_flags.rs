@@ -134,3 +134,8 @@ pub(crate) fn trace_block_range() -> Option<(u32, u32)> {
 pub(crate) fn gas_watch_account() -> Option<&'static UInt160> {
     GAS_WATCH_ACCOUNT.get().and_then(Option::as_ref)
 }
+
+#[cfg(test)]
+pub(crate) fn set_trace_call_native_for_test(enabled: bool) -> bool {
+    TRACE_CALL_NATIVE.swap(enabled, Ordering::SeqCst)
+}
