@@ -38,7 +38,7 @@ pub struct ActionCatalogEntry {
 }
 
 /// Fixed catalog of supported operational actions and their resource caps.
-pub const OPERATIONAL_ACTION_CATALOG: [ActionCatalogEntry; 12] = [
+pub const OPERATIONAL_ACTION_CATALOG: [ActionCatalogEntry; 18] = [
     ActionCatalogEntry {
         action: OperationalAction::IncreaseSampling,
         maximum_reservation: ActionResourceReservation {
@@ -144,6 +144,60 @@ pub const OPERATIONAL_ACTION_CATALOG: [ActionCatalogEntry; 12] = [
             slots: 1,
             memory_bytes: 32_768,
             max_runtime_ms: 1_000,
+        },
+        target_required: false,
+    },
+    ActionCatalogEntry {
+        action: OperationalAction::BlacklistTransaction,
+        maximum_reservation: ActionResourceReservation {
+            slots: 1,
+            memory_bytes: 65_536,
+            max_runtime_ms: 2_000,
+        },
+        target_required: true,
+    },
+    ActionCatalogEntry {
+        action: OperationalAction::UnblacklistTransaction,
+        maximum_reservation: ActionResourceReservation {
+            slots: 1,
+            memory_bytes: 32_768,
+            max_runtime_ms: 1_000,
+        },
+        target_required: true,
+    },
+    ActionCatalogEntry {
+        action: OperationalAction::BreakSyncStall,
+        maximum_reservation: ActionResourceReservation {
+            slots: 1,
+            memory_bytes: 65_536,
+            max_runtime_ms: 5_000,
+        },
+        target_required: false,
+    },
+    ActionCatalogEntry {
+        action: OperationalAction::RefreshPeerSwarm,
+        maximum_reservation: ActionResourceReservation {
+            slots: 1,
+            memory_bytes: 65_536,
+            max_runtime_ms: 5_000,
+        },
+        target_required: false,
+    },
+    ActionCatalogEntry {
+        action: OperationalAction::RelieveMemoryPressure,
+        maximum_reservation: ActionResourceReservation {
+            slots: 1,
+            memory_bytes: 65_536,
+            max_runtime_ms: 5_000,
+        },
+        target_required: false,
+    },
+    ActionCatalogEntry {
+        action: OperationalAction::EmergencyDiskHygiene,
+        maximum_reservation: ActionResourceReservation {
+            slots: 1,
+            memory_bytes: 65_536,
+            max_runtime_ms: 5_000,
         },
         target_required: false,
     },

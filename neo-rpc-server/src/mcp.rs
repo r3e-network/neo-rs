@@ -36,6 +36,18 @@ pub trait McpAiOpsBridge: Send + Sync {
     fn read_learned_skill(&self, slug: &str) -> Option<String>;
     /// Submits a structured defense proposal through the constitutional gate.
     fn propose_defense(&self, proposal: Value) -> Result<Value, String>;
+    /// Runs an on-demand deterministic diagnosis snapshot.
+    fn diagnose_node(&self) -> Value {
+        json!({ "status": "unavailable" })
+    }
+    /// Returns full autonomous SRE self-healing status (supervisor tasks, blacklists, verifications).
+    fn self_heal_status(&self) -> Value {
+        json!({ "status": "unavailable" })
+    }
+    /// Revokes an active defense lease by ID or removes a blacklist rule (`tx:`/`sender:`/`script:`/`contract:`).
+    fn revoke_defense(&self, _target: &str) -> Result<Value, String> {
+        Err("revoke_defense is not supported by this bridge".to_string())
+    }
 }
 
 /// Incoming MCP JSON-RPC 2.0 request envelope.
@@ -543,6 +555,31 @@ fn ai_tool_catalog() -> Vec<Value> {
                 "additionalProperties": false
             }
         }),
+        json!({
+            "name": "neo_ai_diagnose_node",
+            "description": "Runs an on-demand deterministic node stall & health diagnosis.",
+            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
+        }),
+        json!({
+            "name": "neo_ai_active_defenses",
+            "description": "Lists active TTL-bounded reversible defense leases.",
+            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
+        }),
+        json!({
+            "name": "neo_ai_self_heal_status",
+            "description": "Returns autonomous SRE status including supervised task health, active tx/sender/script/contract blacklists, and pending outcome verifications.",
+            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
+        }),
+        json!({
+            "name": "neo_ai_revoke_defense",
+            "description": "Revokes an active defense lease by lease_id or removes a blacklist rule by specifier (requires X-Neo-Agent-Capability header).",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "target": { "type": "string" } },
+                "required": ["target"],
+                "additionalProperties": false
+            }
+        }),
     ]
 }
 
@@ -577,6 +614,12 @@ fn mcp_resources_list() -> Value {
             "name": "Learned Skills Catalog",
             "mimeType": "application/json",
             "description": "Distilled agentskills.io playbooks for Hermes Agent."
+        },
+        {
+            "uri": "neo://node/sre/status",
+            "name": "Autonomous SRE Self-Healing Status",
+            "mimeType": "application/json",
+            "description": "Live supervisor task health, active tx/sender/script/contract blacklists, and outcome verification state."
         }
     ])
 }
@@ -664,6 +707,9 @@ pub fn handle_mcp_request_with_ai(
                 "neo://node/skills/catalog" => {
                     Ok(ai_bridge.map_or_else(unavailable, McpAiOpsBridge::list_learned_skills))
                 }
+                "neo://node/sre/status" => {
+                    Ok(ai_bridge.map_or_else(unavailable, McpAiOpsBridge::self_heal_status))
+                }
                 other => Err(format!("unknown MCP resource URI: '{other}'")),
             };
             match payload {
@@ -745,7 +791,9 @@ pub fn handle_mcp_request_with_ai(
         "tools/call" => {
             let name = req.params["name"].as_str().unwrap_or("");
             let args = &req.params["arguments"];
-            if name == "neo_ai_propose_defense" && !defender_authorized {
+            if matches!(name, "neo_ai_propose_defense" | "neo_ai_revoke_defense")
+                && !defender_authorized
+            {
                 return McpResponse {
                     jsonrpc: "2.0",
                     id,
@@ -790,6 +838,21 @@ pub fn handle_mcp_request_with_ai(
                 "neo_ai_propose_defense" => ai_bridge
                     .ok_or_else(|| "AI diagnostics bridge not attached".to_string())
                     .and_then(|b| b.propose_defense(args.clone())),
+                "neo_ai_diagnose_node" => ai_bridge
+                    .map(McpAiOpsBridge::diagnose_node)
+                    .ok_or_else(|| "AI diagnostics bridge not attached".to_string()),
+                "neo_ai_active_defenses" => ai_bridge
+                    .map(McpAiOpsBridge::active_defenses)
+                    .ok_or_else(|| "AI diagnostics bridge not attached".to_string()),
+                "neo_ai_self_heal_status" => ai_bridge
+                    .map(McpAiOpsBridge::self_heal_status)
+                    .ok_or_else(|| "AI diagnostics bridge not attached".to_string()),
+                "neo_ai_revoke_defense" => {
+                    let target = args["target"].as_str().unwrap_or("");
+                    ai_bridge
+                        .ok_or_else(|| "AI diagnostics bridge not attached".to_string())
+                        .and_then(|b| b.revoke_defense(target))
+                }
                 "neo_get_block_count" => Ok(json!({ "block_count": reader.block_count() })),
                 "neo_get_node_status" => {
                     let (mempool_verified, mempool_unverified) = reader
@@ -1306,7 +1369,7 @@ mod tests {
                 .as_array()
                 .unwrap()
                 .len(),
-            5
+            6
         );
 
         let res_read = handle_mcp_request_with_ai(
@@ -1361,6 +1424,23 @@ mod tests {
             false,
         );
         assert_eq!(unauth.error.unwrap()["code"], -32001);
+
+        // Unauthorized revoke returns -32001.
+        let unauth_revoke = handle_mcp_request_with_ai(
+            &McpRequest {
+                jsonrpc: "2.0".to_string(),
+                id: Some(json!(41)),
+                method: "tools/call".to_string(),
+                params: json!({
+                    "name": "neo_ai_revoke_defense",
+                    "arguments": { "target": "lease-1" }
+                }),
+            },
+            &StubReader,
+            Some(&bridge),
+            false,
+        );
+        assert_eq!(unauth_revoke.error.unwrap()["code"], -32001);
 
         // Authorized defense proposal succeeds.
         let auth = handle_mcp_request_with_ai(

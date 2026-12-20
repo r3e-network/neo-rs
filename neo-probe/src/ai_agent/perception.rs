@@ -101,6 +101,21 @@ pub struct ResourceHealthPlane {
     pub rss_mb: u64,
     /// Evidence ingress queue utilization in basis points (`0..=10_000`).
     pub evidence_queue_fill_bps: u16,
+    /// Free disk space on the node storage mount in MiB.
+    #[serde(default)]
+    pub free_disk_mb: u64,
+    /// Disk pressure tier (`0`=ok, `1`=warn <10GiB, `2`=critical <1GiB).
+    #[serde(default)]
+    pub disk_pressure_level: u8,
+    /// Number of background tasks currently backing off or circuit-broken.
+    #[serde(default)]
+    pub unhealthy_tasks: u32,
+    /// Cumulative background task auto-restarts performed by the supervisor.
+    #[serde(default)]
+    pub task_restarts: u64,
+    /// Cumulative crashes recovered during boot reconciliation.
+    #[serde(default)]
+    pub recovered_crashes: u64,
 }
 
 /// Composite service-level indicator score (`10_000` = fully healthy).
@@ -222,11 +237,21 @@ pub fn compute_sli(snap: &NodePerceptionSnapshot) -> NodeSliScore {
         .saturating_sub(fill_penalty)
         .saturating_sub(fault_penalty) as u16;
 
+    let mem_penalty = u32::from(snap.resources.memory_pressure_level)
+        .saturating_mul(1_200)
+        .min(3_600);
+    let disk_penalty = u32::from(snap.resources.disk_pressure_level)
+        .saturating_mul(1_500)
+        .min(3_000);
+    let task_penalty = snap.resources.unhealthy_tasks.saturating_mul(1_000).min(3_000);
+    let resource_penalty = mem_penalty.saturating_add(disk_penalty).saturating_add(task_penalty);
+
     let overall_bps = ((u32::from(sync_bps) * 35
         + u32::from(p2p_bps) * 25
         + u32::from(rpc_bps) * 20
         + u32::from(mempool_bps) * 20)
-        / 100) as u16;
+        / 100)
+        .saturating_sub(resource_penalty / 3) as u16;
 
     NodeSliScore {
         overall_bps,
@@ -255,6 +280,16 @@ pub enum AnomalyKind {
     ExecutionFaultSpike,
     /// A single authorized sender produced a burst of refused transactions.
     SenderAdmissionBurst,
+    /// Block download / header sync frontier stalled despite peers advertising higher blocks.
+    SyncFrontierStall,
+    /// Host memory pressure reached Elevated/Critical level.
+    MemoryPressureHigh,
+    /// Storage mount free disk space dropped below safe threshold.
+    DiskSpaceLow,
+    /// Repeated identical deterministic toxic bytecode faults detected across transactions.
+    ToxicScriptBurst,
+    /// One or more supervised background subsystems are degraded or circuit-broken.
+    SubsystemDegraded,
 }
 
 impl AnomalyKind {
@@ -269,6 +304,11 @@ impl AnomalyKind {
             Self::MempoolSpamFlood => "mempool_spam_flood",
             Self::ExecutionFaultSpike => "execution_fault_spike",
             Self::SenderAdmissionBurst => "sender_admission_burst",
+            Self::SyncFrontierStall => "sync_frontier_stall",
+            Self::MemoryPressureHigh => "memory_pressure_high",
+            Self::DiskSpaceLow => "disk_space_low",
+            Self::ToxicScriptBurst => "toxic_script_burst",
+            Self::SubsystemDegraded => "subsystem_degraded",
         }
     }
 }
@@ -525,6 +565,101 @@ impl AnomalyDetectorSuite {
                 format!(
                     "recent VM fault ratio {}bps exceeded {}bps",
                     snap.mempool.recent_vm_fault_ratio_bps, thresholds.vm_fault_spike_bps
+                ),
+                fields,
+            ) {
+                out.push(a);
+            }
+        }
+
+        if snap.chain.header_lag_blocks > 0
+            && snap.chain.ms_since_last_block >= thresholds.consensus_stall_ms
+        {
+            let mut fields = BTreeMap::new();
+            fields.insert(
+                "header_lag_blocks".to_string(),
+                json!(snap.chain.header_lag_blocks),
+            );
+            fields.insert(
+                "ms_since_last_block".to_string(),
+                json!(snap.chain.ms_since_last_block),
+            );
+            if let Some(a) = mint(
+                "sync_frontier",
+                AnomalyKind::SyncFrontierStall,
+                None,
+                format!(
+                    "sync frontier stalled {}ms with {} blocks lag",
+                    snap.chain.ms_since_last_block, snap.chain.header_lag_blocks
+                ),
+                fields,
+            ) {
+                out.push(a);
+            }
+        }
+
+        if snap.resources.memory_pressure_level >= 1 {
+            let mut fields = BTreeMap::new();
+            fields.insert(
+                "memory_pressure_level".to_string(),
+                json!(snap.resources.memory_pressure_level),
+            );
+            fields.insert("rss_mb".to_string(), json!(snap.resources.rss_mb));
+            if let Some(a) = mint(
+                "memory",
+                AnomalyKind::MemoryPressureHigh,
+                None,
+                format!(
+                    "memory pressure level {} ({} MiB RSS)",
+                    snap.resources.memory_pressure_level, snap.resources.rss_mb
+                ),
+                fields,
+            ) {
+                out.push(a);
+            }
+        }
+
+        if snap.resources.disk_pressure_level >= 1 {
+            let mut fields = BTreeMap::new();
+            fields.insert(
+                "disk_pressure_level".to_string(),
+                json!(snap.resources.disk_pressure_level),
+            );
+            fields.insert(
+                "free_disk_mb".to_string(),
+                json!(snap.resources.free_disk_mb),
+            );
+            if let Some(a) = mint(
+                "disk",
+                AnomalyKind::DiskSpaceLow,
+                None,
+                format!(
+                    "disk pressure level {} ({} MiB free)",
+                    snap.resources.disk_pressure_level, snap.resources.free_disk_mb
+                ),
+                fields,
+            ) {
+                out.push(a);
+            }
+        }
+
+        if snap.resources.unhealthy_tasks > 0 {
+            let mut fields = BTreeMap::new();
+            fields.insert(
+                "unhealthy_tasks".to_string(),
+                json!(snap.resources.unhealthy_tasks),
+            );
+            fields.insert(
+                "task_restarts".to_string(),
+                json!(snap.resources.task_restarts),
+            );
+            if let Some(a) = mint(
+                "tasks",
+                AnomalyKind::SubsystemDegraded,
+                None,
+                format!(
+                    "{} supervised background task(s) degraded or circuit-broken",
+                    snap.resources.unhealthy_tasks
                 ),
                 fields,
             ) {

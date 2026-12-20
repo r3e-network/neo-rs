@@ -71,6 +71,12 @@ pub struct RuntimeInner {
     pub policy_tuner: Mutex<crate::ai_agent::AdaptivePolicyTuner>,
     /// Jailed `agentskills.io` Hermes skill distiller.
     pub skill_distiller: Mutex<crate::ai_agent::HermesSkillDistiller>,
+    /// Closed-loop post-action outcome verifier and escalation ladder.
+    pub outcome_verifier: Mutex<crate::ai_agent::OutcomeVerifier>,
+    /// Previous `admission_failures_observed` sample used for per-tick delta calculation.
+    pub last_admission_failures_sample: AtomicU64,
+    /// Per-action cooldowns (Unix ms) for non-lease one-shot SRE playbooks.
+    pub sre_cooldowns: Mutex<BTreeMap<String, u64>>,
 }
 
 impl std::fmt::Debug for RuntimeInner {
@@ -267,6 +273,9 @@ impl AiAgentRuntime {
                 episodic_ledger: Mutex::new(episodic_ledger),
                 policy_tuner: Mutex::new(crate::ai_agent::AdaptivePolicyTuner::default()),
                 skill_distiller: Mutex::new(skill_distiller),
+                outcome_verifier: Mutex::new(crate::ai_agent::OutcomeVerifier::new()),
+                last_admission_failures_sample: AtomicU64::new(0),
+                sre_cooldowns: Mutex::new(BTreeMap::new()),
                 config,
                 host,
                 evidence_ingress,

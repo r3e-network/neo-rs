@@ -128,10 +128,22 @@ fn execute_defense_action(
                 .host
                 .rpc_shield
                 .set_heavy_rpc_cap(target_cap)?;
+            if snap.heavy_rejected_delta >= 10 {
+                runtime
+                    .inner
+                    .host
+                    .rpc_shield
+                    .set_emergency_shed_expensive(true);
+            }
             Ok(())
         }
         OperationalAction::RelaxRpcShield => {
             let _ = runtime.inner.host.rpc_shield.restore_heavy_rpc_cap()?;
+            runtime
+                .inner
+                .host
+                .rpc_shield
+                .set_emergency_shed_expensive(false);
             Ok(())
         }
         OperationalAction::RaiseMempoolFeeFloor => {
@@ -147,6 +159,47 @@ fn execute_defense_action(
                 .set_ai_fee_floor_bps(AiConstitution::BASELINE_MEMPOOL_FEE_FLOOR_BPS)?;
             Ok(())
         }
+        OperationalAction::BlacklistTransaction => {
+            let spec = target.ok_or_else(|| "missing blacklist target specifier".to_string())?;
+            let now = unix_time_ms();
+            let _ = runtime
+                .inner
+                .host
+                .mempool
+                .blacklist_target(spec, ttl_ms, reason, now)?;
+            Ok(())
+        }
+        OperationalAction::UnblacklistTransaction => {
+            let spec = target.ok_or_else(|| "missing blacklist target specifier".to_string())?;
+            let _ = runtime.inner.host.mempool.unblacklist_target(spec);
+            Ok(())
+        }
+        OperationalAction::BreakSyncStall => {
+            let _ = runtime.inner.host.network_defense.recover_sync_stall()?;
+            Ok(())
+        }
+        OperationalAction::RefreshPeerSwarm => {
+            let _ = runtime.inner.host.network_defense.refresh_peer_swarm()?;
+            Ok(())
+        }
+        OperationalAction::RelieveMemoryPressure => {
+            let _ = runtime.inner.host.mempool.relieve_memory_pressure(1_000)?;
+            Ok(())
+        }
+        OperationalAction::EmergencyDiskHygiene => {
+            let _ = runtime.inner.host.resource_health.perform_disk_hygiene()?;
+            Ok(())
+        }
+        OperationalAction::RestartAiWorker => {
+            runtime.request_worker_restart();
+            Ok(())
+        }
+        OperationalAction::RestartConsensus => {
+            if runtime.inner.host.consensus.has_unpersisted_commit() {
+                return Err("unpersisted commit blocks consensus restart".to_string());
+            }
+            runtime.inner.host.consensus.recover_consensus()
+        }
         _ => Err("action is not managed by the reversible defense lease engine".to_string()),
     }
 }
@@ -159,6 +212,26 @@ fn default_action_for_anomaly(
         AnomalyKind::P2pPeerMisbehavior => Some((
             OperationalAction::QuarantinePeerIp,
             anomaly.target.clone(),
+            thresholds.mempool_defense_fee_bps,
+        )),
+        AnomalyKind::P2pEclipseRisk => Some((
+            OperationalAction::RefreshPeerSwarm,
+            None,
+            thresholds.mempool_defense_fee_bps,
+        )),
+        AnomalyKind::SyncFrontierStall => Some((
+            OperationalAction::BreakSyncStall,
+            None,
+            thresholds.mempool_defense_fee_bps,
+        )),
+        AnomalyKind::MemoryPressureHigh => Some((
+            OperationalAction::RelieveMemoryPressure,
+            None,
+            thresholds.mempool_defense_fee_bps,
+        )),
+        AnomalyKind::DiskSpaceLow => Some((
+            OperationalAction::EmergencyDiskHygiene,
+            None,
             thresholds.mempool_defense_fee_bps,
         )),
         AnomalyKind::RpcHeavySaturation => Some((
@@ -209,16 +282,24 @@ impl AiAgentRuntime {
             .checked_div(capacity)
             .map_or(0, |v| v.min(10_000) as u16);
         let ai_fee_floor_bps = self.inner.host.mempool.ai_fee_floor_bps();
-        let recent_admission_failures = self
+        let total_admission_failures = self
             .inner
             .admission_failures_observed
             .load(Ordering::Acquire);
+        let prev_admission = self
+            .inner
+            .last_admission_failures_sample
+            .swap(total_admission_failures, Ordering::AcqRel);
+        let recent_admission_failures = total_admission_failures.saturating_sub(prev_admission);
 
         let stats = self.inner.evidence_ingress.stats();
+        let analyzed = self.inner.analyzed_events.load(Ordering::Acquire);
         let queue_cap = self.inner.config.evidence_queue_capacity.max(1);
-        let queue_fill_bps = ((stats.enqueued as usize % queue_cap).saturating_mul(10_000)
-            / queue_cap)
+        let in_queue = stats.enqueued.saturating_sub(analyzed) as usize;
+        let queue_fill_bps = (in_queue.min(queue_cap).saturating_mul(10_000) / queue_cap)
             .min(10_000) as u16;
+        let resources = self.inner.host.resource_health.resource_health_snapshot();
+        let state_root_lag_blocks = self.inner.host.chain.state_root_lag_blocks();
 
         let snapshot = NodePerceptionSnapshot {
             captured_at_unix_ms: now,
@@ -228,7 +309,7 @@ impl AiAgentRuntime {
                 header_lag_blocks: max_peer_height.saturating_sub(local_height),
                 view_number,
                 ms_since_last_block: now.saturating_sub(last_progress),
-                state_root_lag_blocks: 0,
+                state_root_lag_blocks,
             },
             p2p: P2pThreatPlane {
                 connected_peers: p2p.connected_peers,
@@ -256,9 +337,14 @@ impl AiAgentRuntime {
                 recent_vm_fault_ratio_bps: 0,
             },
             resources: ResourceHealthPlane {
-                memory_pressure_level: 0,
-                rss_mb: 0,
+                memory_pressure_level: resources.memory_pressure_level,
+                rss_mb: resources.rss_mb,
                 evidence_queue_fill_bps: queue_fill_bps,
+                free_disk_mb: resources.free_disk_mb,
+                disk_pressure_level: resources.disk_pressure_level,
+                unhealthy_tasks: resources.unhealthy_tasks,
+                task_restarts: resources.task_restarts,
+                recovered_crashes: resources.recovered_crashes,
             },
             sli: NodeSliScore::default(),
         }
@@ -291,6 +377,69 @@ impl AiAgentRuntime {
         );
         let rolled_back_count = rollbacks.len();
         self.apply_rollbacks(rollbacks, snapshot.sli);
+
+        // Evaluate pending closed-loop outcome verifications and record results.
+        let verified_outcomes = self
+            .inner
+            .outcome_verifier
+            .lock()
+            .evaluate_due(&snapshot, now);
+        for outcome in verified_outcomes {
+            let verdict = if outcome.resolved {
+                crate::ai_agent::learning::EpisodeVerdict::Improved
+            } else {
+                crate::ai_agent::learning::EpisodeVerdict::Neutral
+            };
+            let _ = self.inner.episodic_ledger.lock().append_outcome(
+                crate::ai_agent::learning::EpisodeInput {
+                    timestamp_unix_ms: now,
+                    observed_height: snapshot.chain.local_height,
+                    anomaly: outcome.anomaly,
+                    action: outcome.action,
+                    origin: DecisionOrigin::DeterministicDetector,
+                    lease_duration_ms: crate::ai_agent::DEFAULT_VERIFICATION_DELAY_MS,
+                    pre_sli_bps: snapshot.sli.overall_bps,
+                    post_sli_bps: snapshot.sli.overall_bps,
+                    verdict,
+                    summary: outcome.summary.clone(),
+                },
+            );
+            let _ = self
+                .inner
+                .audit
+                .append(crate::ai_agent::AuditInput {
+                    timestamp_unix_ms: now,
+                    kind: crate::ai_agent::AuditEventKind::OutcomeVerified,
+                    observed_height: snapshot.chain.local_height,
+                    evidence_refs: Vec::new(),
+                    evidence_hashes: Vec::new(),
+                    action: Some(format!("{:?}", outcome.action)),
+                    target_hash: outcome.target.clone(),
+                    rule_version: Some(self.inner.config.rule_version.clone()),
+                    outcome_code: if outcome.resolved {
+                        "verified_resolved".to_owned()
+                    } else {
+                        "verified_unresolved".to_owned()
+                    },
+                })
+                .await;
+            if let Some(escalated_action) = outcome.escalate_to
+                && self.inner.config.enabled
+                && !self.inner.config.policy.kill_switch
+                && !self.inner.config.policy.observe_only
+                && self.inner.config.policy.allow_self_healing_sre
+            {
+                let _ = execute_defense_action(
+                    self,
+                    escalated_action,
+                    outcome.target.as_deref(),
+                    self.inner.adaptive_thresholds.lock().default_lease_ttl_ms,
+                    self.inner.adaptive_thresholds.lock().mempool_defense_fee_bps,
+                    None,
+                    "autonomous escalation after unresolved outcome verification",
+                );
+            }
+        }
 
         let thresholds = *self.inner.adaptive_thresholds.lock();
         let anomalies = AnomalyDetectorSuite::detect(&snapshot, &thresholds);
@@ -337,6 +486,51 @@ impl AiAgentRuntime {
                         .await;
                     continue;
                 }
+                if crate::ai_agent::defense::inverse_action(action).is_none() {
+                    let cd_key = format!("{action:?}:{}", target.as_deref().unwrap_or("*"));
+                    let on_cooldown = self
+                        .inner
+                        .sre_cooldowns
+                        .lock()
+                        .get(&cd_key)
+                        .is_some_and(|&until| now < until);
+                    if on_cooldown {
+                        continue;
+                    }
+                    if let Err(err) = execute_defense_action(
+                        self,
+                        action,
+                        target.as_deref(),
+                        thresholds.default_lease_ttl_ms,
+                        fee_bps,
+                        None,
+                        &anomaly.summary,
+                    ) {
+                        rejections.push(format!("{action:?}: {err}"));
+                    } else {
+                        self.inner
+                            .sre_cooldowns
+                            .lock()
+                            .insert(cd_key, now.saturating_add(15_000));
+                        self.inner.outcome_verifier.lock().track(
+                            anomaly.kind,
+                            action,
+                            target.clone(),
+                            snapshot.clone(),
+                            now,
+                            crate::ai_agent::DEFAULT_VERIFICATION_DELAY_MS,
+                        );
+                        let _ = self
+                            .audit_action(
+                                &request,
+                                std::slice::from_ref(&anomaly.evidence),
+                                "executed",
+                                true,
+                            )
+                            .await;
+                    }
+                    continue;
+                }
                 let grant = self.inner.defense_leases.lock().try_grant(
                     action,
                     target.clone(),
@@ -360,9 +554,21 @@ impl AiAgentRuntime {
                             None,
                             &anomaly.summary,
                         ) {
-                            let _ = self.inner.defense_leases.lock().revoke_all();
+                            let _ = self
+                                .inner
+                                .defense_leases
+                                .lock()
+                                .abort_grant(&lease.lease_id);
                             rejections.push(format!("{action:?}: {err}"));
                         } else {
+                            self.inner.outcome_verifier.lock().track(
+                                anomaly.kind,
+                                action,
+                                target.clone(),
+                                snapshot.clone(),
+                                now,
+                                crate::ai_agent::DEFAULT_VERIFICATION_DELAY_MS,
+                            );
                             let _ = self
                                 .audit_action(
                                     &request,
@@ -517,6 +723,11 @@ impl AiAgentRuntime {
                     proposal.heavy_rpc_cap,
                     &clean_rationale,
                 ) {
+                    let _ = self
+                        .inner
+                        .defense_leases
+                        .lock()
+                        .abort_grant(&lease.lease_id);
                     return Err(DefenseProposalRejection {
                         code: "execution_failed",
                         reason: err,
@@ -536,6 +747,78 @@ impl AiAgentRuntime {
                 reason: format!("{other:?}"),
             }),
         }
+    }
+
+    /// Returns a comprehensive JSON status of the living self-healing SRE runtime
+    /// (supervisor tasks, active tx/sender/script/contract blacklists, pending/recent
+    /// outcome verifications, and active defense leases).
+    #[must_use]
+    pub fn self_heal_status(&self) -> serde_json::Value {
+        let now = unix_time_ms();
+        let leases = self.active_defense_leases();
+        let blacklists = self.inner.host.mempool.active_blacklists(now);
+        let tasks = self.inner.host.resource_health.task_supervisor_status();
+        let resources = self.inner.host.resource_health.resource_health_snapshot();
+        let pending_verifications = self.inner.outcome_verifier.lock().pending();
+        let recent_verifications = self.inner.outcome_verifier.lock().recent_outcomes();
+        serde_json::json!({
+            "enabled": self.inner.config.enabled,
+            "observe_only": self.inner.config.policy.observe_only,
+            "kill_switch": self.inner.config.policy.kill_switch,
+            "active_leases": leases,
+            "active_blacklists": blacklists,
+            "supervisor_tasks": tasks,
+            "resources": resources,
+            "pending_verifications": pending_verifications,
+            "recent_verifications": recent_verifications,
+            "worker_restarts": self.inner.worker_restarts.load(Ordering::Acquire),
+            "sampler_restarts": self.inner.sampler_restarts.load(Ordering::Acquire),
+        })
+    }
+
+    /// Revokes an active defense lease by `lease_id` OR removes a pre-consensus
+    /// blacklist rule matching `target` (`tx:`/`sender:`/`script:`/`contract:`).
+    pub fn revoke_defense(&self, target: &str) -> Result<serde_json::Value, String> {
+        let trimmed = target.trim();
+        if trimmed.is_empty() {
+            return Err("revoke target must be non-empty".to_owned());
+        }
+        if self.inner.host.mempool.unblacklist_target(trimmed) {
+            return Ok(serde_json::json!({
+                "revoked": true,
+                "kind": "blacklist",
+                "target": trimmed,
+            }));
+        }
+        let mut mgr = self.inner.defense_leases.lock();
+        let matched = mgr
+            .active_leases()
+            .into_iter()
+            .find(|l| l.lease_id == trimmed);
+        if let Some(lease) = matched {
+            let _ = mgr.abort_grant(&lease.lease_id);
+            drop(mgr);
+            if let Some(inv) = crate::ai_agent::defense::inverse_action(lease.action) {
+                let _ = execute_defense_action(
+                    self,
+                    inv,
+                    lease.target.as_deref(),
+                    0,
+                    AiConstitution::BASELINE_MEMPOOL_FEE_FLOOR_BPS,
+                    None,
+                    "manual_mcp_revoke",
+                );
+            }
+            return Ok(serde_json::json!({
+                "revoked": true,
+                "kind": "lease",
+                "lease_id": lease.lease_id,
+            }));
+        }
+        Ok(serde_json::json!({
+            "revoked": false,
+            "target": trimmed,
+        }))
     }
 
     /// Immediately revokes and rolls back every active defense lease.

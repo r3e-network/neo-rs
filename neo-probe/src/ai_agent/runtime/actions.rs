@@ -148,7 +148,13 @@ impl AiAgentRuntime {
             | OperationalAction::TightenRpcShield
             | OperationalAction::RelaxRpcShield
             | OperationalAction::RaiseMempoolFeeFloor
-            | OperationalAction::ResetMempoolFeeFloor => ActionResult::Unsupported,
+            | OperationalAction::ResetMempoolFeeFloor
+            | OperationalAction::BlacklistTransaction
+            | OperationalAction::UnblacklistTransaction
+            | OperationalAction::BreakSyncStall
+            | OperationalAction::RefreshPeerSwarm
+            | OperationalAction::RelieveMemoryPressure
+            | OperationalAction::EmergencyDiskHygiene => ActionResult::Unsupported,
         };
         let effect_applied = result == ActionResult::Executed;
         let outcome = if effect_applied { "executed" } else { "failed" };

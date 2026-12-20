@@ -168,6 +168,24 @@ impl LocalNodeHandle {
         .await
     }
 
+    /// Disconnects live sessions from `ip` without adding an IP ban.
+    pub fn disconnect_ip(&self, ip: IpAddr, reason: impl Into<String>) -> ChannelResult<()> {
+        self.tx
+            .try_send(LocalNodeMsg::Local(LocalNodeCommand::DisconnectIp {
+                ip,
+                reason: reason.into(),
+            }))
+            .map_err(|e| e.to_string())
+    }
+
+    /// Forces seed DNS resolution and dials fresh outbound endpoints even when
+    /// peers are already connected.
+    pub fn rebootstrap_seeds(&self) -> ChannelResult<()> {
+        self.tx
+            .try_send(LocalNodeMsg::Local(LocalNodeCommand::RebootstrapSeeds))
+            .map_err(|e| e.to_string())
+    }
+
     /// Returns the connected peer count.
     pub async fn peer_count(&self) -> ChannelResult<usize> {
         self.ask(|reply| LocalNodeCommand::PeerCount { reply })

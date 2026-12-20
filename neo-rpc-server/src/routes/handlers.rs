@@ -1209,6 +1209,15 @@ fn invoke_rpc_fn<T>(
     call: impl FnOnce() -> Result<T, crate::rpc_error::RpcError>,
 ) -> Result<T, RpcError> {
     let method_key = method.to_ascii_lowercase();
+    if (matches!(method_key.as_str(), "findstates" | "traverseiterator")
+        || method_key.starts_with("debugtrace"))
+        && server_arc.read().is_emergency_shed_expensive()
+    {
+        return Err(RpcError::with_code(
+            -32000,
+            "Server busy: method temporarily shed by autonomous SRE protection",
+        ));
+    }
     let _heavy_guard =
         if is_heavy_rpc_method(&method_key) && !crate::rpc_transport::heavy_permit_held() {
             let limiter = server_arc.read().heavy_rpc_limiter();

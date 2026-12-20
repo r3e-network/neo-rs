@@ -167,6 +167,27 @@ impl ConsensusActor {
             expected_validators = self.validators.len(),
             "consensus state snapshot"
         );
+        #[cfg(feature = "ai-diagnostics")]
+        {
+            let fields = std::collections::BTreeMap::from([
+                ("view".to_owned(), serde_json::json!(context.view_number)),
+                ("phase".to_owned(), serde_json::json!(phase)),
+                ("event".to_owned(), serde_json::json!(event)),
+                (
+                    "active_validators".to_owned(),
+                    serde_json::json!(self.validators.len()),
+                ),
+                (
+                    "expected_validators".to_owned(),
+                    serde_json::json!(self.validators.len()),
+                ),
+                (
+                    "recovery_active".to_owned(),
+                    serde_json::json!(service.is_recovering()),
+                ),
+            ]);
+            crate::ai_agent_host::try_export_live_consensus_snapshot(fields);
+        }
     }
 
     fn load_validators(&self) -> Vec<neo_cryptography::ECPoint> {

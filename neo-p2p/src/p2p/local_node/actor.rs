@@ -248,6 +248,58 @@ impl LocalNodeActor {
                 }
                 let _ = reply.send(());
             }
+            LocalNodeCommand::DisconnectIp { ip, reason } => {
+                let ip = LocalNode::normalize_ip_addr(ip);
+                for entry in self.state.remote_entries() {
+                    if LocalNode::normalize_ip_addr(entry.snapshot.remote_address.ip()) == ip {
+                        let _ = entry.peer.try_send(RemoteNodeCommand::Disconnect {
+                            reason: reason.clone(),
+                            fault: None,
+                        });
+                    }
+                }
+            }
+            LocalNodeCommand::RebootstrapSeeds => {
+                let seeds = self.state.seed_list();
+                let state = Arc::clone(&self.state);
+                let handle = self_handle.clone();
+                let cancel = self.task_cancellation.clone();
+                self.spawned_tasks.spawn(async move {
+                    if cancel.is_cancelled() {
+                        return;
+                    }
+                    let mut endpoints = Vec::new();
+                    for raw in seeds {
+                        let seed = raw.trim();
+                        if seed.is_empty() {
+                            continue;
+                        }
+                        if let Ok(resolved) = tokio::net::lookup_host(seed).await {
+                            for addr in resolved {
+                                if !state.is_ip_banned(&addr.ip()) {
+                                    endpoints.push(addr);
+                                }
+                            }
+                        }
+                    }
+                    if endpoints.is_empty() {
+                        return;
+                    }
+                    let selected: Vec<SocketAddr> = endpoints
+                        .into_iter()
+                        .take(MAX_COUNT_FROM_SEED_LIST)
+                        .collect();
+                    let _ = handle.try_peer(PeerCommand::AddPeers {
+                        endpoints: selected.clone(),
+                    });
+                    for endpoint in selected {
+                        let _ = handle.try_peer(PeerCommand::Connect {
+                            endpoint,
+                            is_trusted: false,
+                        });
+                    }
+                });
+            }
             LocalNodeCommand::GetPeers { reply } => {
                 let peers = self.state.get_peers();
                 let _ = reply.send(peers);

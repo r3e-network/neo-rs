@@ -38,6 +38,8 @@ mod store_files;
 /// and the live pre-simulation transfer firewall resides in
 /// `neo_rpc_server::smart_contract::invocation`.
 pub mod taint;
+/// Closed-loop post-action outcome verifier and multi-step SRE escalation ladder.
+pub mod verification;
 
 pub use action_store::{
     ActionBinding, ActionRecord, ActionState, ActionStoreError, ActionStoreOptions, AdmitOutcome,
@@ -108,11 +110,12 @@ pub use provider::{
 };
 pub use runtime::{
     ActionResult, AdmissionVerdict, AiAgentRuntime, AiAgentStatusSnapshot, ChainBlockHash,
-    ChainHost, DiagnoseNowReport, EvidenceQueueStats, EvidenceSubmitResult, ExecutionObservation,
-    ExecutionObservationHost, MempoolHost, NetworkDefenseHost, NoopNetworkDefenseHost,
-    NoopRpcShieldHost, PeerObservation, ProbeCompletion, ProbeControl, ProbeHost, ProbeSession,
-    ProbeSessionConfig, ProbeSubmissionError, QuarantineConfig, QuarantineExpiryReview,
-    QuarantineMetadata, RpcShieldHost, RuntimeHost, SenderQuarantine,
+    ChainHost, ConsensusHost, DiagnoseNowReport, EvidenceQueueStats, EvidenceSubmitResult,
+    ExecutionObservation, ExecutionObservationHost, MempoolHost, NetworkDefenseHost,
+    NoopConsensusHost, NoopNetworkDefenseHost, NoopResourceHealthHost, NoopRpcShieldHost,
+    PeerObservation, ProbeCompletion, ProbeControl, ProbeHost, ProbeSession, ProbeSessionConfig,
+    ProbeSubmissionError, QuarantineConfig, QuarantineExpiryReview, QuarantineMetadata,
+    ResourceHealthHost, RpcShieldHost, RuntimeHost, SenderQuarantine,
     TRANSACTION_EXECUTION_OBSERVATION_RULE_VERSION,
     TRANSACTION_EXECUTION_OBSERVATION_SCHEMA_VERSION, UnsignedTransaction,
 };
@@ -131,4 +134,8 @@ pub use store_files::{unix_time_ms, valid_hash};
 pub use taint::{
     UNTRUSTED_ONCHAIN_TAINT_TAG, UntrustedOnChainEnvelope, contains_prompt_injection_pattern,
     redact_secrets_in_text, sanitize_onchain_text, wrap_untrusted_onchain_data,
+};
+pub use verification::{
+    DEFAULT_VERIFICATION_DELAY_MS, MAX_ESCALATION_STEP, OutcomeVerifier, PendingVerification,
+    VerificationOutcome, next_escalation_action,
 };

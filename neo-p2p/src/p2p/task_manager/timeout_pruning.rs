@@ -254,6 +254,21 @@ impl TaskManager {
             .collect()
     }
 
+    /// Re-opens the frontier immediately on autonomous SRE stall-recovery request.
+    pub(super) fn recover_stalled_sync(&mut self) {
+        let Some(context) = self.system.clone() else {
+            return;
+        };
+        let frontier = context.current_block_index().saturating_add(1);
+        for entry in self.sessions.values_mut() {
+            entry.session.clear_unresponsive();
+        }
+        let ordered = self.ordered_sessions();
+        if !ordered.is_empty() {
+            self.recover_persistence_frontier(frontier, &ordered);
+        }
+    }
+
     /// Re-opens the frontier after persistence stalled for
     /// `PERSISTENCE_FRONTIER_TIMEOUT`.
     ///

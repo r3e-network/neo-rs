@@ -6,12 +6,13 @@ use neo_cryptography::{Crypto, Hex};
 use neo_primitives::codec::BinaryWriter;
 use neo_primitives::{UInt160, UInt256};
 use neo_probe::ai_agent::{
-    AdmissionVerdict, AiConstitution, ChainBlockHash, ChainHost, DiagnosticsSection,
+    AdmissionVerdict, AiConstitution, ChainBlockHash, ChainHost, ConsensusHost, DiagnosticsSection,
     DurableActionStore, ExecutionObservation, ExecutionObservationHost, MempoolHost,
     NetworkDefenseHost, P2pThreatPlane, PeerObservation, PeerThreatSample, ProbeCompletion,
     ProbeControl, ProbeHost, ProbeJob, ProbeSession, ProbeSessionConfig, ProbeSubmissionError,
-    QuarantineConfig, QuarantineExpiryReview, QuarantineMetadata, RpcPressurePlane, RpcShieldHost,
-    RuntimeHost, SenderQuarantine, UnsignedTransaction, is_sender_authorized_failure,
+    QuarantineConfig, QuarantineExpiryReview, QuarantineMetadata, ResourceHealthHost,
+    ResourceHealthPlane, RpcPressurePlane, RpcShieldHost, RuntimeHost, SenderQuarantine,
+    UnsignedTransaction, is_sender_authorized_failure,
 };
 use neo_probe::containment::NativeProbeContainment;
 use neo_probe::controller::{
@@ -108,6 +109,12 @@ impl RpcShieldHost for RpcShieldBinding {
         let (_, _, max_cap, _) = limiter.stats();
         Ok(limiter.set_effective_cap(max_cap))
     }
+
+    fn set_emergency_shed_expensive(&self, shed: bool) {
+        if let Some(server) = self.server() {
+            server.read().set_emergency_shed_expensive(shed);
+        }
+    }
 }
 
 struct SystemAiAgentHost {
@@ -117,6 +124,10 @@ struct SystemAiAgentHost {
     tasks: BackgroundTasks,
     /// Seed and trusted peer IPs constitutionally shielded from AI bans.
     protected_peers: Vec<IpAddr>,
+    /// Optional persistent storage directory used for disk pressure checks & hygiene.
+    storage_dir: Option<std::path::PathBuf>,
+    /// Configured process RSS budget in bytes (0 = default 8 GiB).
+    rss_budget_bytes: u64,
 }
 
 #[cfg(test)]
@@ -124,26 +135,155 @@ pub(crate) fn runtime_host(system: Arc<NeoSystem>, tasks: BackgroundTasks) -> Ru
     runtime_host_with_defense(system, tasks, Vec::new()).0
 }
 
+#[cfg(test)]
 pub(crate) fn runtime_host_with_defense(
     system: Arc<NeoSystem>,
     tasks: BackgroundTasks,
     protected_peers: Vec<IpAddr>,
+) -> (RuntimeHost, Arc<RpcShieldBinding>) {
+    runtime_host_with_resources(system, tasks, protected_peers, None, 0)
+}
+
+pub(crate) fn runtime_host_with_resources(
+    system: Arc<NeoSystem>,
+    tasks: BackgroundTasks,
+    protected_peers: Vec<IpAddr>,
+    storage_dir: Option<std::path::PathBuf>,
+    rss_budget_bytes: u64,
 ) -> (RuntimeHost, Arc<RpcShieldBinding>) {
     let shield = Arc::new(RpcShieldBinding::default());
     let host = Arc::new(SystemAiAgentHost {
         system,
         tasks,
         protected_peers,
+        storage_dir,
+        rss_budget_bytes,
     });
     let runtime_host = RuntimeHost {
         chain: host.clone(),
         mempool: host.clone(),
         execution: host.clone(),
         probe: host.clone(),
-        network_defense: host,
+        network_defense: host.clone(),
         rpc_shield: shield.clone(),
+        resource_health: host.clone(),
+        consensus: host,
     };
     (runtime_host, shield)
+}
+
+impl ResourceHealthHost for SystemAiAgentHost {
+    fn resource_health_snapshot(&self) -> ResourceHealthPlane {
+        let budget = if self.rss_budget_bytes == 0 {
+            crate::ops::memory_guard::DEFAULT_RSS_BUDGET_BYTES
+        } else {
+            self.rss_budget_bytes
+        };
+        let guard = crate::ops::memory_guard::MemoryBudgetGuard::new(budget);
+        let rss_mb = guard.sample_rss_bytes().unwrap_or(0) / (1024 * 1024);
+        let memory_pressure_level = match guard.pressure_level() {
+            crate::ops::memory_guard::MemoryPressureLevel::Normal => 0,
+            crate::ops::memory_guard::MemoryPressureLevel::Elevated => 1,
+            crate::ops::memory_guard::MemoryPressureLevel::Critical => 2,
+        };
+        let (free_disk_mb, disk_pressure_level) = self
+            .storage_dir
+            .as_deref()
+            .and_then(crate::ops::doctor::probe_storage_free_bytes)
+            .map_or((0, 0), |bytes| {
+                let mb = bytes / (1024 * 1024);
+                let lvl = if bytes < 1024 * 1024 * 1024 {
+                    2
+                } else if bytes < 10 * 1024 * 1024 * 1024 {
+                    1
+                } else {
+                    0
+                };
+                (mb, lvl)
+            });
+        let (unhealthy_tasks, task_restarts) = self.tasks.health_registry().summary();
+        let recovered_crashes = crate::ops::crash_recovery::recovered_crashes_count();
+        ResourceHealthPlane {
+            memory_pressure_level,
+            rss_mb,
+            evidence_queue_fill_bps: 0,
+            free_disk_mb,
+            disk_pressure_level,
+            unhealthy_tasks,
+            task_restarts,
+            recovered_crashes,
+        }
+    }
+
+    fn task_supervisor_status(&self) -> Vec<serde_json::Value> {
+        self.tasks
+            .health_registry()
+            .snapshot()
+            .into_iter()
+            .filter_map(|s| serde_json::to_value(s).ok())
+            .collect()
+    }
+
+    fn perform_disk_hygiene(&self) -> Result<u64, String> {
+        let mut reclaimed = 0u64;
+        if let Some(dir) = self.storage_dir.as_deref() {
+            let fr_dir = dir.join("flight-recorder");
+            if let Ok(entries) = std::fs::read_dir(&fr_dir) {
+                let mut files: Vec<(String, std::path::PathBuf, u64)> = entries
+                    .flatten()
+                    .filter_map(|e| {
+                        let name = e.file_name().into_string().ok()?;
+                        if name.starts_with("flight-snapshot-") && name.ends_with(".jsonl") {
+                            let len = e.metadata().ok().map_or(0, |m| m.len());
+                            Some((name, e.path(), len))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                files.sort_by(|a, b| a.0.cmp(&b.0));
+                let remove_n = files.len().saturating_sub(8);
+                for (_, path, len) in files.into_iter().take(remove_n) {
+                    if std::fs::remove_file(&path).is_ok() {
+                        reclaimed = reclaimed.saturating_add(len);
+                    }
+                }
+            }
+        }
+        let now = neo_primitives::time_provider::unix_millis();
+        let _ = self.system.tx_firewall().prune_expired(now);
+        Ok(reclaimed)
+    }
+}
+
+impl ConsensusHost for SystemAiAgentHost {
+    fn has_unpersisted_commit(&self) -> bool {
+        false
+    }
+
+    fn recover_consensus(&self) -> Result<(), String> {
+        // Trigger a peer/frontier nudge so stalled consensus rounds re-sync cleanly.
+        let _ = self.system.task_manager_handle().recover_stalled_sync();
+        let _ = self.system.local_node_handle().rebootstrap_seeds();
+        Ok(())
+    }
+}
+
+static CONSENSUS_SNAPSHOT_RUNTIME: OnceLock<Weak<neo_probe::ai_agent::AiAgentRuntime>> =
+    OnceLock::new();
+
+pub(crate) fn register_consensus_snapshot_runtime(
+    runtime: &Arc<neo_probe::ai_agent::AiAgentRuntime>,
+) {
+    let _ = CONSENSUS_SNAPSHOT_RUNTIME.set(Arc::downgrade(runtime));
+}
+
+pub(crate) fn try_export_live_consensus_snapshot(
+    fields: std::collections::BTreeMap<String, serde_json::Value>,
+) {
+    if let Some(rt) = CONSENSUS_SNAPSHOT_RUNTIME.get().and_then(Weak::upgrade) {
+        let _ = rt.try_export_consensus_snapshot(fields);
+    }
 }
 
 impl NetworkDefenseHost for SystemAiAgentHost {
@@ -190,6 +330,11 @@ impl NetworkDefenseHost for SystemAiAgentHost {
         }
         let clamped_ttl = AiConstitution::clamp_lease_ttl_ms(ttl_ms);
         node.ban_peer(ip, Duration::from_millis(clamped_ttl), reason.to_owned());
+        // Actively tear down any live TCP session from this IP immediately.
+        let _ = self
+            .system
+            .local_node_handle()
+            .disconnect_ip(ip, "ai_quarantine");
         Ok(())
     }
 
@@ -200,6 +345,16 @@ impl NetworkDefenseHost for SystemAiAgentHost {
             .ok()
             .flatten()
             .is_some_and(|node| node.unban_peer(&ip))
+    }
+
+    fn recover_sync_stall(&self) -> Result<String, String> {
+        self.system.task_manager_handle().recover_stalled_sync()?;
+        Ok("recovered_stalled_sync".to_owned())
+    }
+
+    fn refresh_peer_swarm(&self) -> Result<String, String> {
+        self.system.local_node_handle().rebootstrap_seeds()?;
+        Ok("rebootstrapped_seeds".to_owned())
     }
 }
 
@@ -279,6 +434,31 @@ impl neo_rpc_server::mcp::McpAiOpsBridge for NodeMcpAiOpsBridge {
         })?;
         serde_json::to_value(outcome).map_err(|err| format!("serialization error: {err}"))
     }
+
+    fn diagnose_node(&self) -> serde_json::Value {
+        let rt = Arc::clone(&self.runtime);
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .ok()
+                    .and_then(|tokio_rt| tokio_rt.block_on(rt.diagnose_now()).ok())
+                    .and_then(|rep| serde_json::to_value(rep).ok())
+                    .unwrap_or_else(|| serde_json::json!({ "error": "diagnosis failed" }))
+            })
+            .join()
+            .unwrap_or_else(|_| serde_json::json!({ "error": "diagnosis worker panicked" }))
+        })
+    }
+
+    fn self_heal_status(&self) -> serde_json::Value {
+        self.runtime.self_heal_status()
+    }
+
+    fn revoke_defense(&self, target: &str) -> Result<serde_json::Value, String> {
+        self.runtime.revoke_defense(target)
+    }
 }
 
 fn block_hash(hash: UInt256) -> ChainBlockHash {
@@ -292,6 +472,16 @@ fn block_hash(hash: UInt256) -> ChainBlockHash {
 impl ChainHost for SystemAiAgentHost {
     fn current_block_index(&self) -> u32 {
         self.system.current_block_index()
+    }
+
+    fn state_root_lag_blocks(&self) -> u32 {
+        let tip = self.system.current_block_index();
+        self.system
+            .state_store()
+            .ok()
+            .flatten()
+            .and_then(|ss| ss.local_root_index_opt())
+            .map_or(0, |root_idx| tip.saturating_sub(root_idx))
     }
 
     fn block_hash_at(&self, height: u32) -> Option<ChainBlockHash> {
@@ -494,6 +684,44 @@ impl MempoolHost for SystemAiAgentHost {
     fn set_ai_fee_floor_bps(&self, bps: u32) -> Result<u32, String> {
         let clamped = AiConstitution::clamp_fee_floor_bps(bps);
         Ok(self.system.mempool().lock().set_ai_fee_floor_bps(clamped))
+    }
+
+    fn blacklist_target(
+        &self,
+        target_spec: &str,
+        ttl_ms: u64,
+        reason: &str,
+        now_unix_ms: u64,
+    ) -> Result<usize, String> {
+        let dim = neo_system::mempool::BlacklistDimension::parse_spec(target_spec)?;
+        let entry = self
+            .system
+            .blacklist_and_evict(dim, ttl_ms, reason, "ai_agent", false, now_unix_ms);
+        Ok(entry.evicted_count)
+    }
+
+    fn unblacklist_target(&self, target_spec: &str) -> bool {
+        neo_system::mempool::BlacklistDimension::parse_spec(target_spec)
+            .is_ok_and(|dim| self.system.tx_firewall().unblacklist(&dim))
+    }
+
+    fn active_blacklists(&self, now_unix_ms: u64) -> Vec<serde_json::Value> {
+        self.system
+            .tx_firewall()
+            .snapshot_active(now_unix_ms)
+            .into_iter()
+            .filter_map(|e| serde_json::to_value(e).ok())
+            .collect()
+    }
+
+    fn relieve_memory_pressure(&self, max_evict: usize) -> Result<usize, String> {
+        let now = neo_primitives::time_provider::unix_millis();
+        let _ = self.system.tx_firewall().prune_expired(now);
+        Ok(self
+            .system
+            .mempool()
+            .lock()
+            .evict_lowest_fee_batch(max_evict))
     }
 }
 

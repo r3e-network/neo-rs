@@ -396,17 +396,26 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
                 .or_else(|| seed.parse::<std::net::IpAddr>().ok())
         })
         .collect();
+    let rss_budget_bytes = crate::ops::memory_guard::parse_rss_budget_bytes(
+        std::env::var(crate::ops::memory_guard::RSS_BUDGET_MIB_ENV)
+            .ok()
+            .as_deref(),
+    );
     #[cfg(feature = "ai-diagnostics")]
-    let (ai_runtime_host, rpc_shield_binding) = crate::ai_agent_host::runtime_host_with_defense(
+    let (ai_runtime_host, rpc_shield_binding) = crate::ai_agent_host::runtime_host_with_resources(
         system.clone(),
         background_tasks.clone(),
         protected_peer_ips,
+        persistent_storage_dir.clone(),
+        rss_budget_bytes,
     );
     #[cfg(feature = "ai-diagnostics")]
     let ai_agent_runtime = Arc::new(
         AiAgentRuntime::new_with_host(&diagnostics_config, ai_runtime_host)
             .context("failed to initialize AI diagnostics runtime")?,
     );
+    #[cfg(feature = "ai-diagnostics")]
+    crate::ai_agent_host::register_consensus_snapshot_runtime(&ai_agent_runtime);
     #[cfg(feature = "ai-diagnostics")]
     ai_agent_runtime
         .configure_mempool(&diagnostics_config)
@@ -507,11 +516,6 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
         return Ok(());
     }
 
-    let rss_budget_bytes = crate::ops::memory_guard::parse_rss_budget_bytes(
-        std::env::var(crate::ops::memory_guard::RSS_BUDGET_MIB_ENV)
-            .ok()
-            .as_deref(),
-    );
     crate::ops::memory_guard::spawn_memory_pressure_monitor(&background_tasks, rss_budget_bytes);
 
     run_pre_p2p_bootstrap_syncs(

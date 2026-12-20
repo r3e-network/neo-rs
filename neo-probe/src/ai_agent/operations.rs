@@ -136,8 +136,20 @@ pub enum OperationalAction {
     RelaxRpcShield,
     /// Temporarily raise the local unconfirmed mempool fee-per-byte floor during spam.
     RaiseMempoolFeeFloor,
-    /// Restore the local unconfirmed mempool fee-per-byte floor to baseline (`1.0x`).
+    /// Temporarily restore the local unconfirmed mempool fee-per-byte floor to baseline (`1.0x`).
     ResetMempoolFeeFloor,
+    /// Place an anomalous tx hash, sender, script hash, or contract into a TTL blacklist lease.
+    BlacklistTransaction,
+    /// Remove an active pre-consensus blacklist entry.
+    UnblacklistTransaction,
+    /// Break a stalled block-download frontier by clearing peer backoffs and re-opening requests.
+    BreakSyncStall,
+    /// Re-bootstrap seed peers and dial fresh outbound connections to counter eclipse/stall risk.
+    RefreshPeerSwarm,
+    /// Evict lowest-fee unverified/verified mempool tiers to relieve memory pressure.
+    RelieveMemoryPressure,
+    /// Prune expired transient diagnostic bundles/caches when free disk space drops low.
+    EmergencyDiskHygiene,
 }
 
 /// Evidence reference used by the operational policy gate.
@@ -183,6 +195,10 @@ pub struct OperationalPolicyConfig {
     pub allow_rpc_shield: bool,
     /// Explicitly enables bounded local mempool fee-floor boosts.
     pub allow_mempool_fee_tuning: bool,
+    /// Explicitly enables multi-dimensional anomalous transaction/script/sender blacklisting.
+    pub allow_tx_blacklist: bool,
+    /// Explicitly enables autonomous SRE self-healing playbooks.
+    pub allow_self_healing_sre: bool,
 }
 
 impl Default for OperationalPolicyConfig {
@@ -196,6 +212,8 @@ impl Default for OperationalPolicyConfig {
             allow_peer_quarantine: false,
             allow_rpc_shield: false,
             allow_mempool_fee_tuning: false,
+            allow_tx_blacklist: false,
+            allow_self_healing_sre: false,
         }
     }
 }
@@ -246,6 +264,10 @@ pub enum OperationalDecision {
     RpcShieldDisabled,
     /// Adaptive local mempool fee-floor tuning was not explicitly enabled.
     MempoolFeeTuningDisabled,
+    /// Multi-dimensional anomalous transaction blacklisting was not explicitly enabled.
+    TxBlacklistDisabled,
+    /// Autonomous SRE self-healing playbooks were not explicitly enabled.
+    SelfHealingSreDisabled,
     /// Model/external recommendation cited only prompt-injection tainted evidence.
     PromptInjectionTainted,
 }
@@ -370,6 +392,24 @@ impl OperationalPolicy {
             && !self.config.allow_mempool_fee_tuning
         {
             return OperationalDecision::MempoolFeeTuningDisabled;
+        }
+        if request.action == OperationalAction::BlacklistTransaction {
+            if !self.config.allow_tx_blacklist && !self.config.allow_transaction_quarantine {
+                return OperationalDecision::TxBlacklistDisabled;
+            }
+            if request.target.as_deref().is_none_or(str::is_empty) {
+                return OperationalDecision::MissingTarget;
+            }
+        }
+        if matches!(
+            request.action,
+            OperationalAction::BreakSyncStall
+                | OperationalAction::RefreshPeerSwarm
+                | OperationalAction::RelieveMemoryPressure
+                | OperationalAction::EmergencyDiskHygiene
+        ) && !self.config.allow_self_healing_sre
+        {
+            return OperationalDecision::SelfHealingSreDisabled;
         }
         if self.config.observe_only {
             OperationalDecision::ObserveOnly

@@ -119,6 +119,16 @@ pub enum LocalNodeCommand {
         /// Reply channel signalling completion.
         reply: oneshot::Sender<()>,
     },
+    /// Disconnects live sessions from `ip` without adding an IP ban.
+    DisconnectIp {
+        /// Address to disconnect.
+        ip: IpAddr,
+        /// Disconnect reason recorded in logs.
+        reason: String,
+    },
+    /// Resolves seed endpoints and dials fresh outbound connections even when
+    /// peers are already connected.
+    RebootstrapSeeds,
     /// Get list of connected peer addresses.
     GetPeers {
         /// Reply channel for peer addresses.

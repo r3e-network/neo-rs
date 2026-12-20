@@ -552,7 +552,12 @@ impl AdaptivePolicyTuner {
                     }
                     AnomalyKind::ConsensusStall
                     | AnomalyKind::ExecutionFaultSpike
-                    | AnomalyKind::SenderAdmissionBurst => {}
+                    | AnomalyKind::SenderAdmissionBurst
+                    | AnomalyKind::SyncFrontierStall
+                    | AnomalyKind::MemoryPressureHigh
+                    | AnomalyKind::DiskSpaceLow
+                    | AnomalyKind::ToxicScriptBurst
+                    | AnomalyKind::SubsystemDegraded => {}
                 },
                 EpisodeVerdict::Improved => match anomaly {
                     AnomalyKind::P2pPeerMisbehavior | AnomalyKind::P2pEclipseRisk => {
@@ -570,7 +575,12 @@ impl AdaptivePolicyTuner {
                     }
                     AnomalyKind::ConsensusStall
                     | AnomalyKind::ExecutionFaultSpike
-                    | AnomalyKind::SenderAdmissionBurst => {}
+                    | AnomalyKind::SenderAdmissionBurst
+                    | AnomalyKind::SyncFrontierStall
+                    | AnomalyKind::MemoryPressureHigh
+                    | AnomalyKind::DiskSpaceLow
+                    | AnomalyKind::ToxicScriptBurst
+                    | AnomalyKind::SubsystemDegraded => {}
                 },
                 EpisodeVerdict::Neutral | EpisodeVerdict::KillSwitched => {}
             }

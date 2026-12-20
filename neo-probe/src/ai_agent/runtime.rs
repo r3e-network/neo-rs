@@ -361,6 +361,8 @@ fn decision_code(decision: OperationalDecision) -> &'static str {
         OperationalDecision::PeerQuarantineDisabled => "peer_quarantine_disabled",
         OperationalDecision::RpcShieldDisabled => "rpc_shield_disabled",
         OperationalDecision::MempoolFeeTuningDisabled => "mempool_fee_tuning_disabled",
+        OperationalDecision::TxBlacklistDisabled => "tx_blacklist_disabled",
+        OperationalDecision::SelfHealingSreDisabled => "self_healing_sre_disabled",
         OperationalDecision::PromptInjectionTainted => "prompt_injection_tainted",
     }
 }
@@ -379,8 +381,9 @@ mod workers;
 
 pub use evidence::{EvidenceRegistry, QuarantineConfig, QuarantineMetadata};
 pub use hosts::{
-    ChainHost, ExecutionObservationHost, MempoolHost, NetworkDefenseHost, NoopNetworkDefenseHost,
-    NoopRpcShieldHost, ProbeHost, RpcShieldHost, RuntimeConfig, RuntimeHost,
+    ChainHost, ConsensusHost, ExecutionObservationHost, MempoolHost, NetworkDefenseHost,
+    NoopConsensusHost, NoopNetworkDefenseHost, NoopResourceHealthHost, NoopRpcShieldHost,
+    ProbeHost, ResourceHealthHost, RpcShieldHost, RuntimeConfig, RuntimeHost,
 };
 pub use status::{AiAgentStatusSnapshot, DiagnoseNowReport, EvidenceQueueStats};
 pub use worker::{

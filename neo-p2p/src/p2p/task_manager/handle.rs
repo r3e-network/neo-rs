@@ -75,6 +75,11 @@ impl TaskManagerHandle {
         self.tell(TaskManagerCommand::ReleaseBlockHeights { heights })
     }
 
+    /// Triggers immediate persistence-frontier recovery and clears stale peer backoffs.
+    pub fn recover_stalled_sync(&self) -> ChannelResult<()> {
+        self.tell(TaskManagerCommand::RecoverStalledSync)
+    }
+
     /// Marks a peer-delivered inventory item as completed.
     pub fn inventory_completed(
         &self,

@@ -204,6 +204,8 @@ pub struct RpcServer {
     policy_vault_now_override_ms: Arc<std::sync::atomic::AtomicI64>,
     /// Shared heavy-RPC concurrency limiter protecting CPU/MDBX across HTTP and `/mcp`.
     heavy_rpc_limiter: Arc<HeavyCallLimiter>,
+    /// Emergency SRE flag shedding expensive state-scan RPCs during overload crises.
+    emergency_shed_expensive: Arc<std::sync::atomic::AtomicBool>,
     /// Optional AI-first autonomous ops bridge exposed via MCP 2.0.
     #[cfg(feature = "mcp")]
     mcp_ai_bridge: Arc<RwLock<Option<Arc<dyn crate::mcp::McpAiOpsBridge>>>>,
@@ -249,6 +251,7 @@ impl RpcServer {
             #[cfg(test)]
             policy_vault_now_override_ms: Arc::new(std::sync::atomic::AtomicI64::new(-1)),
             heavy_rpc_limiter: Arc::new(HeavyCallLimiter::new(DEFAULT_MAX_CONCURRENT_HEAVY_RPCS)),
+            emergency_shed_expensive: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(feature = "mcp")]
             mcp_ai_bridge: Arc::new(RwLock::new(None)),
             #[cfg(feature = "mcp")]
@@ -264,6 +267,20 @@ impl RpcServer {
     #[must_use]
     pub fn heavy_call_limiter(&self) -> Arc<HeavyCallLimiter> {
         Arc::clone(&self.heavy_rpc_limiter)
+    }
+
+    /// Enables or disables emergency shedding of expensive state-scan RPC methods
+    /// (`findstates`, `debugtrace*`, `traverseiterator`).
+    pub fn set_emergency_shed_expensive(&self, shed: bool) {
+        self.emergency_shed_expensive
+            .store(shed, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Returns whether emergency shedding of expensive RPC methods is active.
+    #[must_use]
+    pub fn is_emergency_shed_expensive(&self) -> bool {
+        self.emergency_shed_expensive
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Returns `(total_requests, total_errors, active_ws_sessions)` for AI perception telemetry.

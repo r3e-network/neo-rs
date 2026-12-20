@@ -457,6 +457,7 @@ pub(super) fn ai_agent_source(profile: &Path, runtime: Arc<AiAgentRuntime>) -> J
             "adaptive_thresholds": serde_json::to_value(runtime.adaptive_thresholds()).unwrap_or_default(),
             "episodic_stats": serde_json::to_value(runtime.episodic_stats()).unwrap_or_default(),
             "learned_skills": serde_json::to_value(runtime.list_learned_skills()).unwrap_or_default(),
+            "self_heal": runtime.self_heal_status(),
             "config": {
                 "enabled": diagnostics.enabled,
                 "observe_only": diagnostics.observe_only,
@@ -464,6 +465,8 @@ pub(super) fn ai_agent_source(profile: &Path, runtime: Arc<AiAgentRuntime>) -> J
                 "allow_peer_quarantine": diagnostics.allow_peer_quarantine,
                 "allow_rpc_shield": diagnostics.allow_rpc_shield,
                 "allow_mempool_fee_tuning": diagnostics.allow_mempool_fee_tuning,
+                "allow_tx_blacklist": diagnostics.allow_tx_blacklist,
+                "allow_self_healing_sre": diagnostics.allow_self_healing_sre,
                 "allow_autonomous_tuning": diagnostics.allow_autonomous_tuning,
                 "audit_enabled": diagnostics.audit_enabled,
                 "audit_path": diagnostics.audit_path,

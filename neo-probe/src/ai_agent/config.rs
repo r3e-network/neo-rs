@@ -72,6 +72,10 @@ pub struct DiagnosticsSection {
     pub allow_rpc_shield: bool,
     /// Enables bounded local mempool fee-floor boost during spam floods.
     pub allow_mempool_fee_tuning: bool,
+    /// Enables multi-dimensional anomalous transaction/sender/script/contract blacklisting.
+    pub allow_tx_blacklist: bool,
+    /// Enables autonomous SRE self-healing playbooks (sync stall recovery, peer refresh, memory/disk hygiene).
+    pub allow_self_healing_sre: bool,
     /// Enables constitutionally clamped autonomous threshold self-tuning.
     pub allow_autonomous_tuning: bool,
     /// Optional jailed directory for distilled Hermes-compatible `SKILL.md` playbooks.
@@ -120,6 +124,8 @@ impl Default for DiagnosticsSection {
             allow_peer_quarantine: false,
             allow_rpc_shield: false,
             allow_mempool_fee_tuning: false,
+            allow_tx_blacklist: false,
+            allow_self_healing_sre: false,
             allow_autonomous_tuning: false,
             skills_dir: None,
             agent_capability_token_env: None,

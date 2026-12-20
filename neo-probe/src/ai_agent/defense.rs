@@ -92,6 +92,7 @@ pub const fn inverse_action(action: OperationalAction) -> Option<OperationalActi
         OperationalAction::QuarantinePeerIp => Some(OperationalAction::ReleasePeerIp),
         OperationalAction::TightenRpcShield => Some(OperationalAction::RelaxRpcShield),
         OperationalAction::RaiseMempoolFeeFloor => Some(OperationalAction::ResetMempoolFeeFloor),
+        OperationalAction::BlacklistTransaction => Some(OperationalAction::UnblacklistTransaction),
         _ => None,
     }
 }
@@ -249,6 +250,23 @@ impl DefenseLeaseManager {
         }
         self.leases = keep;
         rollbacks
+    }
+
+    /// Aborts a single lease whose host execution failed, restoring rate-budget
+    /// and cooldown state without disturbing unrelated active leases.
+    pub fn abort_grant(&mut self, lease_id: &str) -> Option<DefenseLease> {
+        let pos = self.leases.iter().position(|l| l.lease_id == lease_id)?;
+        let removed = self.leases.remove(pos);
+        let key = format!("{:?}:{}", removed.action, removed.target.as_deref().unwrap_or("*"));
+        self.cooldowns.remove(&key);
+        if let Some(ts_pos) = self
+            .recent_grants_ms
+            .iter()
+            .rposition(|&ts| ts == removed.granted_at_unix_ms)
+        {
+            self.recent_grants_ms.remove(ts_pos);
+        }
+        Some(removed)
     }
 
     /// Immediately revokes every active lease (used by emergency kill switch).

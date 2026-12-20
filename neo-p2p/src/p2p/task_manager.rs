@@ -326,6 +326,9 @@ impl TaskManager {
             TaskManagerCommand::ReleaseBlockHeights { heights } => {
                 self.release_block_heights(&heights);
             }
+            TaskManagerCommand::RecoverStalledSync => {
+                self.recover_stalled_sync();
+            }
             TaskManagerCommand::InventoryDuplicate {
                 peer,
                 hash,
@@ -475,6 +478,8 @@ pub enum TaskManagerCommand {
         /// Heights to release from every session's received-block cache.
         heights: Vec<u32>,
     },
+    /// Triggers immediate persistence-frontier recovery and clears stale peer backoffs.
+    RecoverStalledSync,
     /// Releases a single peer's duplicate block task without cancelling other
     /// sessions' tasks for that height.
     InventoryDuplicate {

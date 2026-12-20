@@ -181,6 +181,8 @@ pub(super) fn host_with(
         probe: Arc::new(MockProbe),
         network_defense: Arc::new(crate::ai_agent::NoopNetworkDefenseHost),
         rpc_shield: Arc::new(crate::ai_agent::NoopRpcShieldHost),
+        resource_health: Arc::new(crate::ai_agent::NoopResourceHealthHost),
+        consensus: Arc::new(crate::ai_agent::NoopConsensusHost),
     }
 }
 

@@ -312,6 +312,11 @@ impl TaskSession {
             .is_some_and(|until| until > Instant::now())
     }
 
+    /// Clears any active unresponsive pause (used by autonomous sync stall recovery).
+    pub fn clear_unresponsive(&mut self) {
+        self.unresponsive_until = None;
+    }
+
     /// Feeds the timer tick that measures the peer's delivery rates: blocks it
     /// delivered per second while it still had heights to answer, smoothed
     /// over the last ticks, and what it delivered on each of the last
