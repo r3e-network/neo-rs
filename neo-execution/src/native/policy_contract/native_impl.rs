@@ -148,6 +148,22 @@ impl NativeContract for PolicyContract {
                     Ok(StackItem::from_i64(i64::from(value)))
                 })())
             }
+            "getHardforkActivationHeight" if args.len() == 1 => {
+                let StackItem::ByteString(bytes) = &args[0] else {
+                    return None;
+                };
+                let name = std::str::from_utf8(bytes).ok()?;
+                let Some(hardfork) = Hardfork::try_parse_exact(name) else {
+                    return Some(Ok(StackItem::Null));
+                };
+                let height = Self::try_get_activation_height_from_storage(
+                    engine.snapshot_cache().as_ref(),
+                    hardfork,
+                );
+                Some(Ok(height.map_or(StackItem::Null, |h| {
+                    StackItem::from_i64(i64::from(h))
+                })))
+            }
             _ => None,
         }
     }

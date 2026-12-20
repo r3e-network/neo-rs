@@ -168,13 +168,16 @@ fn json_deserialize_sets_stack_override_near_max_item_size() {
     // 131_066 chars + 2 quotes = 131_068 <= MAX_ITEM_SIZE (131_070), while BinarySerializer adds 6B.
     let s = "a".repeat(131_066);
     let json = format!("\"{s}\"").into_bytes();
-    stdlib
-        .json_deserialize(&mut engine, &[json])
+    let item = stdlib
+        .try_invoke_stack_items(
+            &mut engine,
+            "jsonDeserialize",
+            &[neo_vm::StackItem::from_byte_string(json)],
+            true,
+        )
+        .expect("jsonDeserialize must use direct StackItem dispatch")
         .expect("valid near-max string must not fail on framing bytes");
-    let override_item = engine
-        .take_native_stack_item_override()
-        .expect("native_stack_item_override must be populated");
-    assert_eq!(override_item.as_bytes().expect("bytes"), s.as_bytes());
+    assert_eq!(item.as_bytes().expect("bytes"), s.as_bytes());
 }
 
 #[test]

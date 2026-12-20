@@ -426,7 +426,6 @@ fn contract_call_native_handler(
                         marshal_one(index, item)?;
                     }
                 }
-                let prev_stack_override = app.native_stack_item_override.take();
                 let prev_null_mask = app.native_arg_null_mask.replace(null_mask);
                 let prev_any_args = std::mem::replace(&mut app.native_any_args, any_items);
                 let prev_any_null_mask =
@@ -451,12 +450,8 @@ fn contract_call_native_handler(
                 app.native_arg_null_mask = prev_null_mask;
                 app.native_any_args = prev_any_args;
                 app.native_any_null_mask = prev_any_null_mask;
-                let stack_override =
-                    std::mem::replace(&mut app.native_stack_item_override, prev_stack_override);
                 let result_bytes = call_result.map_err(|e| e.to_string())?;
-                let item = if let Some(override_item) = stack_override {
-                    Some(override_item)
-                } else if let Some(ret_type) = return_type {
+                let item = if let Some(ret_type) = return_type {
                     decode_native_result(ret_type, result_bytes, engine.limits(), return_nullable)?
                 } else {
                     None
@@ -524,7 +519,6 @@ fn contract_call_native_handler(
                 );
                 args.push(bytes);
             }
-            let prev_stack_override = app.native_stack_item_override.take();
             let prev_null_mask = app.native_arg_null_mask.replace(null_mask);
             let prev_any_args = std::mem::replace(&mut app.native_any_args, any_items);
             let prev_any_null_mask =
@@ -544,8 +538,6 @@ fn contract_call_native_handler(
             app.native_arg_null_mask = prev_null_mask;
             app.native_any_args = prev_any_args;
             app.native_any_null_mask = prev_any_null_mask;
-            let stack_override =
-                std::mem::replace(&mut app.native_stack_item_override, prev_stack_override);
             let result_bytes = call_result.map_err(|e| e.to_string())?;
             let preview_len = result_bytes.len().min(24);
             eprintln!(
@@ -553,9 +545,7 @@ fn contract_call_native_handler(
                 result_bytes.len(),
                 Hex::encode(&result_bytes[..preview_len])
             );
-            let item = if let Some(override_item) = stack_override {
-                Some(override_item)
-            } else if let Some(ret_type) = return_type {
+            let item = if let Some(ret_type) = return_type {
                 decode_native_result(ret_type, result_bytes, engine.limits(), return_nullable)?
             } else {
                 None

@@ -193,14 +193,7 @@ impl TemporaryStorage {
             )));
         }
         let (value, _) = self.get_internal(engine, hash, key)?;
-        match value {
-            Some(bytes) if bytes.is_empty() => {
-                engine.set_native_stack_item_override(StackItem::from_byte_string(Vec::new()));
-                Ok(Vec::new())
-            }
-            Some(bytes) => Ok(bytes),
-            None => Ok(Vec::new()),
-        }
+        Ok(value.unwrap_or_default())
     }
 
     /// `getExpiration(key)` / `getExpiration(hash, key)`.
@@ -451,6 +444,41 @@ impl NativeContract for TemporaryStorage {
 
     fn id(&self) -> i32 {
         self.id
+    }
+
+    fn try_invoke_stack_items(
+        &self,
+        engine: &mut ApplicationEngine,
+        method: &str,
+        args: &[StackItem],
+        _huyao_enabled: bool,
+    ) -> Option<CoreResult<StackItem>> {
+        if method != "get" {
+            return None;
+        }
+        let (hash, key) = match args {
+            [StackItem::ByteString(key)] => (None, key.as_slice()),
+            [StackItem::ByteString(hash), StackItem::ByteString(key)]
+                if hash.len() == neo_primitives::UINT160_SIZE =>
+            {
+                (Some(hash.as_slice()), key.as_slice())
+            }
+            _ => return None,
+        };
+        if key.len() > MAX_STORAGE_KEY_SIZE {
+            return Some(Err(Error::invalid_operation(format!(
+                "Key length exceeds MAX_STORAGE_KEY_SIZE ({} > {MAX_STORAGE_KEY_SIZE})",
+                key.len()
+            ))));
+        }
+        Some((|| {
+            let hash_vec = hash.map(<[u8]>::to_vec);
+            let (value, _) = self.get_internal(engine, hash_vec.as_ref(), key)?;
+            Ok(match value {
+                Some(bytes) => StackItem::from_byte_string(bytes),
+                None => StackItem::Null,
+            })
+        })())
     }
 
     /// C# `NativeContract.ActiveIn => Activations.FirstOrDefault()`; for

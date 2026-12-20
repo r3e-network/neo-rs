@@ -204,7 +204,6 @@ impl ApplicationEngine {
             native_arg_null_mask: None,
             native_any_args: None,
             native_any_null_mask: 0,
-            native_stack_item_override: None,
             states: rustc_hash::FxHashMap::default(),
             event_observer: None,
             profiler: None,
@@ -394,7 +393,6 @@ impl ApplicationEngine {
         self.native_arg_null_mask = None;
         self.native_any_args = None;
         self.native_any_null_mask = 0;
-        self.native_stack_item_override = None;
         if keep_transaction_states {
             let states_tid = std::any::TypeId::of::<super::LedgerTransactionStates>();
             if self.states.len() != 1 || !self.states.contains_key(&states_tid) {

@@ -103,17 +103,6 @@ impl ApplicationEngine {
     pub(crate) fn take_native_any_args(&mut self) -> Option<Vec<Option<StackItem>>> {
         self.native_any_args.take()
     }
-    /// Overrides the VM stack item pushed after the active native contract method returns.
-    #[inline]
-    pub(crate) fn set_native_stack_item_override(&mut self, item: StackItem) {
-        self.native_stack_item_override = Some(item);
-    }
-    /// Removes and returns the active native stack-item return override, if any.
-    #[cfg(test)]
-    #[inline]
-    pub(crate) fn take_native_stack_item_override(&mut self) -> Option<StackItem> {
-        self.native_stack_item_override.take()
-    }
     /// Returns the raw `StackItem` forwarded by `System.Contract.CallNative`
     /// for the `ContractParameterType::Any` argument at `index`, if present.
     #[inline]
@@ -150,7 +139,6 @@ impl ApplicationEngine {
         self.native_arg_null_mask = None;
         self.native_any_args = None;
         self.native_any_null_mask = 0;
-        self.native_stack_item_override = None;
         self.storage_iterators.clear();
         self.iterator_tokens.clear();
         self.next_iterator_id = 1;
@@ -271,7 +259,6 @@ impl ApplicationEngine {
         self.native_arg_null_mask = None;
         self.native_any_args = None;
         self.native_any_null_mask = 0;
-        self.native_stack_item_override = None;
         self.states.clear();
         self.event_observer = None;
         self.profiler = None;

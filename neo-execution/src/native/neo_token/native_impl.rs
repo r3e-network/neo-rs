@@ -47,7 +47,7 @@ impl NativeContract for NeoToken {
     ) -> Option<CoreResult<neo_vm::StackItem>> {
         use neo_vm::StackItem;
         match method {
-            "symbol" if args.is_empty() => Some(Ok(StackItem::from_byte_string(b"NEO".to_vec()))),
+            "symbol" if args.is_empty() => Some(Ok(StackItem::from_byte_string(b"NEO".as_slice()))),
             "decimals" if args.is_empty() => Some(Ok(StackItem::from_i64(0))),
             "totalSupply" if args.is_empty() => Some(Ok(StackItem::from_i64(Self::TOTAL_SUPPLY))),
             "balanceOf" => {

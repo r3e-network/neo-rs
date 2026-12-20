@@ -85,10 +85,6 @@ impl StdLib {
             is_basilisk_enabled,
         )
         .map_err(|e| Error::native_contract(format!("JSON deserialization error: {e}")))?;
-        // Push the deserialized StackItem directly onto the VM operand stack so
-        // binary-serializer framing bytes (6B) never falsely reject valid items
-        // right up to `max_item_size`.
-        engine.set_native_stack_item_override(item.clone());
         let mut limits = *engine.execution_limits();
         limits.max_item_size = u32::MAX;
         BinarySerializer::serialize(&item, &limits)

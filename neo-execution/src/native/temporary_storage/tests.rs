@@ -177,7 +177,7 @@ fn find_rejects_options_above_u8_and_put_get_enforce_size_bounds_and_empty_value
             )
             .is_err()
     );
-    // Existing empty value sets native_stack_item_override(ByteString([])), whereas missing key leaves no override (Null).
+    // Existing empty value returns ByteString([]), whereas missing key returns Null.
     engine
         .call_native_contract(
             temp.hash(),
@@ -185,21 +185,28 @@ fn find_rejects_options_above_u8_and_put_get_enforce_size_bounds_and_empty_value
             &[b"empty".to_vec(), Vec::new(), encode_u64(500)],
         )
         .expect("put empty value");
-    engine.take_native_stack_item_override();
-    let got_empty = engine
-        .call_native_contract(temp.hash(), "get", &[b"empty".to_vec()])
+    let got_empty = temp
+        .try_invoke_stack_items(
+            &mut engine,
+            "get",
+            &[StackItem::from_byte_string(b"empty".as_slice())],
+            true,
+        )
+        .expect("get must use direct StackItem dispatch")
         .expect("get empty value");
-    assert!(got_empty.is_empty());
-    let override_item = engine
-        .take_native_stack_item_override()
-        .expect("empty stored value must override Null conversion");
-    assert!(!override_item.is_null());
+    assert!(!got_empty.is_null());
+    assert!(got_empty.as_bytes().expect("bytes").is_empty());
 
-    let got_missing = engine
-        .call_native_contract(temp.hash(), "get", &[b"missing".to_vec()])
+    let got_missing = temp
+        .try_invoke_stack_items(
+            &mut engine,
+            "get",
+            &[StackItem::from_byte_string(b"missing".as_slice())],
+            true,
+        )
+        .expect("get must use direct StackItem dispatch")
         .expect("get missing key");
-    assert!(got_missing.is_empty());
-    assert!(engine.take_native_stack_item_override().is_none());
+    assert!(got_missing.is_null());
 }
 
 #[test]

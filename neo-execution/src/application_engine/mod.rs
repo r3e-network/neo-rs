@@ -484,7 +484,6 @@ pub struct ApplicationEngine {
     /// `StackItem::Null`, avoiding heap-allocating `Vec<Option<StackItem>>` on the
     /// common `PUSHNULL` data parameter of NEP-17 transfers.
     native_any_null_mask: u32,
-    native_stack_item_override: Option<StackItem>,
     states: rustc_hash::FxHashMap<TypeId, Box<dyn Any + Send + Sync>>,
     event_observer: Option<Arc<dyn EngineEventObserver>>,
     profiler: Option<Arc<dyn ApplicationEngineProfiler>>,
