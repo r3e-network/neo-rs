@@ -18,7 +18,17 @@ impl BatchTrie<'_> {
     fn commit(&mut self) -> MptResult<()> {
         match self {
             Self::Hash(t) => t.commit_with_parallelism(false),
-            Self::Path(t) => t.commit(),
+            Self::Path(t) => {
+                let _ = t.rehash_in_memory()?;
+                Ok(())
+            }
+        }
+    }
+
+    fn flush_deferred(&mut self) -> MptResult<()> {
+        match self {
+            Self::Hash(_) => Ok(()),
+            Self::Path(t) => t.flush_dirty_nodes(),
         }
     }
 
@@ -231,14 +241,14 @@ impl StateServiceCommitHandlers {
         } else {
             let empty_hash = Trie::<BlockTrieNodeStore<'_>>::empty_root_hash();
             let path_trie = match root_node {
-                Some(node) => PathTrie::from_root_node(block_store, node),
+                Some(node) => PathTrie::from_root_node(block_store, node).with_verify_on_load(false),
                 None => match previous_root {
-                    None => PathTrie::new(block_store),
+                    None => PathTrie::new(block_store).with_verify_on_load(false),
                     Some(root) if root.is_zero() || root == empty_hash => {
-                        PathTrie::new(block_store)
+                        PathTrie::new(block_store).with_verify_on_load(false)
                     }
                     Some(root) => match PathTrie::open_verified(block_store, root) {
-                        Ok(Some(pt)) => pt,
+                        Ok(Some(pt)) => pt.with_verify_on_load(false),
                         _ => {
                             self.trie_state.lock().scratch = scratch;
                             return None;
@@ -368,7 +378,7 @@ impl<'h, 's> StateRootBatchSession<'h, 's> {
             })?;
 
         if let Some(reverse) = staged_reverse {
-            if self.handlers.has_flat_history.load(Ordering::Acquire) {
+            if self.handlers.has_flat_history.load(Ordering::Acquire) && root_hash != prev_root {
                 stage_root_height_in_snapshot(self.snapshot, &root_hash, height)?;
             }
             self.pending_undo_blocks
@@ -400,10 +410,15 @@ impl<'h, 's> StateRootBatchSession<'h, 's> {
         }
         self.finalized = true;
         let mut scratch = MptScratch::new();
-        let root_node = self
-            .trie
-            .take()
-            .map(|trie| trie.into_root_node_and_scratch(&mut scratch));
+        let root_node = if let Some(mut trie) = self.trie.take() {
+            if self.trie_mutated {
+                trie.flush_deferred()
+                    .map_err(|e| StateServiceError::new(format!("MPT batch flush failed: {e}")))?;
+            }
+            Some(trie.into_root_node_and_scratch(&mut scratch))
+        } else {
+            None
+        };
         Ok(StagedStateRootBatchCommit {
             handlers: self.handlers,
             state_store: self.state_store.take(),
@@ -524,25 +539,33 @@ impl StagedStateRootBatchCommit<'_> {
             let _ = store.on_local_root_committed(&last_root);
         }
         let flat_history = self.handlers.flat_history();
-        for (undo_height, prev_root, new_root, reverse_changes) in
-            std::mem::take(&mut self.pending_undo_blocks)
+        let pending_undo = std::mem::take(&mut self.pending_undo_blocks);
+        if let Some(ref history) = flat_history
+            && !pending_undo.is_empty()
         {
-            if let Some(ref history) = flat_history {
-                let record = neo_storage::persistence::providers::static_file::FlatHistoryRecord {
-                    height: undo_height,
-                    prev_root: prev_root.to_array(),
-                    new_root: new_root.to_array(),
-                    reverse_changes: reverse_changes.clone(),
-                };
-                if let Err(err) = history.append_block(&record, true) {
-                    warn!(
-                        target: "neo::state_service",
-                        height = undo_height,
-                        error = %err,
-                        "failed to append batch flat history reverse changeset"
-                    );
-                }
+            let records: Vec<neo_storage::persistence::providers::static_file::FlatHistoryRecord> =
+                pending_undo
+                    .iter()
+                    .map(|(undo_height, prev_root, new_root, reverse_changes)| {
+                        neo_storage::persistence::providers::static_file::FlatHistoryRecord {
+                            height: *undo_height,
+                            prev_root: prev_root.to_array(),
+                            new_root: new_root.to_array(),
+                            reverse_changes: reverse_changes.clone(),
+                        }
+                    })
+                    .collect();
+            let durable = pending_undo.len() == 1;
+            if let Err(err) = history.append_blocks_batch(&records, durable) {
+                warn!(
+                    target: "neo::state_service",
+                    count = records.len(),
+                    error = %err,
+                    "failed to append batch flat history reverse changesets"
+                );
             }
+        }
+        for (undo_height, prev_root, new_root, reverse_changes) in pending_undo {
             self.handlers
                 .undo_ring
                 .record_block(undo_height, prev_root, new_root, reverse_changes);

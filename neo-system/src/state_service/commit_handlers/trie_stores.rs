@@ -390,6 +390,10 @@ impl MptStoreSnapshot for BlockTrieNodeStore<'_> {
     fn delete_node(&self, prefix: u8, hash: &neo_primitives::UInt256) -> MptResult<()> {
         self.delete_storage_key(&TrieNodeStore::namespaced_node_key(prefix, hash))
     }
+
+    fn verify_path_node_hash_on_load(&self) -> bool {
+        false
+    }
 }
 
 impl BlockTrieNodeStore<'_> {

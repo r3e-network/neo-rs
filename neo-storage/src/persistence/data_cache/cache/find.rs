@@ -414,6 +414,10 @@ impl PersistenceDataCache {
         }
         layers.reverse();
 
+        let raw_arenas_may_match = match key_prefix {
+            None => true,
+            Some(prefix) => prefix.id == -4 || prefix.id == i32::MIN,
+        };
         let mut merged: BTreeMap<StorageKey, Option<LiveStorageItem>> = BTreeMap::new();
         for layer in layers {
             // C# `ClonedCache.SeekInternal` wraps ancestor entries with `value.Clone()`.
@@ -430,22 +434,27 @@ impl PersistenceDataCache {
                     singleton_raw_writes,
                     ..
                 } = &mut *state;
-                for (raw_k, raw_v) in bulk_raw_writes.iter() {
-                    let sk = StorageKey::from_bytes(raw_k);
-                    if matches_filters(&sk) {
-                        merged.insert(sk, Some(live_storage_item(StorageItem::from_slice(raw_v))));
+                if raw_arenas_may_match {
+                    for (raw_k, raw_v) in bulk_raw_writes.iter() {
+                        let sk = StorageKey::from_bytes(raw_k);
+                        if matches_filters(&sk) {
+                            merged
+                                .insert(sk, Some(live_storage_item(StorageItem::from_slice(raw_v))));
+                        }
                     }
-                }
-                for (raw_k, raw_v) in owned_raw_writes.iter() {
-                    let sk = StorageKey::from_bytes(raw_k);
-                    if matches_filters(&sk) {
-                        merged.insert(sk, Some(live_storage_item(StorageItem::from_slice(raw_v))));
+                    for (raw_k, raw_v) in owned_raw_writes.iter() {
+                        let sk = StorageKey::from_bytes(raw_k);
+                        if matches_filters(&sk) {
+                            merged
+                                .insert(sk, Some(live_storage_item(StorageItem::from_slice(raw_v))));
+                        }
                     }
-                }
-                for (raw_k, raw_v) in singleton_raw_writes.iter() {
-                    let sk = StorageKey::from_bytes(raw_k);
-                    if matches_filters(&sk) {
-                        merged.insert(sk, Some(live_storage_item(StorageItem::from_slice(raw_v))));
+                    for (raw_k, raw_v) in singleton_raw_writes.iter() {
+                        let sk = StorageKey::from_bytes(raw_k);
+                        if matches_filters(&sk) {
+                            merged
+                                .insert(sk, Some(live_storage_item(StorageItem::from_slice(raw_v))));
+                        }
                     }
                 }
                 for (key, trackable) in dictionary.iter() {
@@ -468,22 +477,27 @@ impl PersistenceDataCache {
                 }
             } else {
                 let state = layer.shared.inner.read();
-                for (raw_k, raw_v) in state.bulk_raw_writes.iter() {
-                    let sk = StorageKey::from_bytes(raw_k);
-                    if matches_filters(&sk) {
-                        merged.insert(sk, Some(live_storage_item(StorageItem::from_slice(raw_v))));
+                if raw_arenas_may_match {
+                    for (raw_k, raw_v) in state.bulk_raw_writes.iter() {
+                        let sk = StorageKey::from_bytes(raw_k);
+                        if matches_filters(&sk) {
+                            merged
+                                .insert(sk, Some(live_storage_item(StorageItem::from_slice(raw_v))));
+                        }
                     }
-                }
-                for (raw_k, raw_v) in &state.owned_raw_writes {
-                    let sk = StorageKey::from_bytes(raw_k);
-                    if matches_filters(&sk) {
-                        merged.insert(sk, Some(live_storage_item(StorageItem::from_slice(raw_v))));
+                    for (raw_k, raw_v) in &state.owned_raw_writes {
+                        let sk = StorageKey::from_bytes(raw_k);
+                        if matches_filters(&sk) {
+                            merged
+                                .insert(sk, Some(live_storage_item(StorageItem::from_slice(raw_v))));
+                        }
                     }
-                }
-                for (raw_k, raw_v) in &state.singleton_raw_writes {
-                    let sk = StorageKey::from_bytes(raw_k);
-                    if matches_filters(&sk) {
-                        merged.insert(sk, Some(live_storage_item(StorageItem::from_slice(raw_v))));
+                    for (raw_k, raw_v) in &state.singleton_raw_writes {
+                        let sk = StorageKey::from_bytes(raw_k);
+                        if matches_filters(&sk) {
+                            merged
+                                .insert(sk, Some(live_storage_item(StorageItem::from_slice(raw_v))));
+                        }
                     }
                 }
                 for (key, trackable) in &state.dictionary {

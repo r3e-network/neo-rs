@@ -42,7 +42,7 @@ where
         Ok(())
     }
 
-    pub(in super::super) fn parallel_hash_subtrees(
+    pub(crate) fn parallel_hash_subtrees(
         node: &Node,
         profile: Option<&MptProfile>,
     ) -> MptResult<()> {

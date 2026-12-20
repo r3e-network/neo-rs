@@ -49,7 +49,7 @@ impl Default for TieringPolicy {
     fn default() -> Self {
         Self::HybridDefault {
             inline_threshold_bytes: 512,
-            cold_ledger_min_bytes: 512,
+            cold_ledger_min_bytes: 0,
         }
     }
 }
@@ -67,11 +67,21 @@ impl TieringPolicy {
                 inline_threshold_bytes,
                 cold_ledger_min_bytes,
             } => {
-                value.len() >= inline_threshold_bytes
-                    || (is_cold_ledger_key(key) && value.len() >= cold_ledger_min_bytes)
+                if is_mpt_key(key) {
+                    return false;
+                }
+                (is_cold_ledger_key(key) && value.len() >= cold_ledger_min_bytes)
+                    || value.len() >= inline_threshold_bytes
             }
         }
     }
+}
+
+/// Returns `true` for mutable MPT state-root/node records (`[i32::MIN, ...]`) which must stay
+/// inline in MDBX so overwrites reclaim pages via MVCC freelist instead of leaking static frames.
+#[inline]
+fn is_mpt_key(key: &[u8]) -> bool {
+    key.len() >= 5 && key[..4] == i32::MIN.to_le_bytes()
 }
 
 /// Returns `true` for immutable historical Ledger block and transaction records (`[-4, 0x05/0x0b, 32B]`).

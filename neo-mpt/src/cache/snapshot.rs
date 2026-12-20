@@ -242,6 +242,13 @@ pub trait MptStoreSnapshot: Send + Sync {
         self.put_with_hint(key, value, true)
     }
 
+    /// Returns `false` for trusted local storage (e.g. MDBX) so `PathTrie::resolve_at`
+    /// can trust `expected_hash` without re-serializing and double-SHA-256 hashing
+    /// every cold node read. Keep `true` for untrusted proof/snap-sync sources.
+    fn verify_path_node_hash_on_load(&self) -> bool {
+        true
+    }
+
     /// Removes the value associated with the supplied key.
     fn delete(&self, key: Vec<u8>) -> MptResult<()>;
 

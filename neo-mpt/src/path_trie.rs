@@ -83,6 +83,7 @@ where
     pending_deletes: HashSet<Vec<u8>>,
     encoded_writes: MptEncodedPathNodes,
     profile: Option<Arc<MptProfile>>,
+    verify_on_load: bool,
 }
 
 impl<S> std::fmt::Debug for PathTrie<S>
@@ -110,6 +111,7 @@ where
             pending_deletes: HashSet::new(),
             encoded_writes: MptEncodedPathNodes::new(),
             profile: None,
+            verify_on_load: true,
         }
     }
 
@@ -123,7 +125,16 @@ where
             pending_deletes: HashSet::new(),
             encoded_writes: MptEncodedPathNodes::new(),
             profile: None,
+            verify_on_load: true,
         }
+    }
+
+    /// Configures whether cold node reads verify `node.try_hash() == expected_hash`.
+    /// Disable only for trusted local storage (e.g. MDBX); keep enabled for P2P proofs.
+    #[must_use]
+    pub const fn with_verify_on_load(mut self, verify_on_load: bool) -> Self {
+        self.verify_on_load = verify_on_load;
+        self
     }
 
     /// Opens the persisted path-addressed trie at `[0xf1]` and verifies that
@@ -249,9 +260,29 @@ where
         Ok(())
     }
 
+    /// Recomputes dirty subtree hashes in memory (parallelized across top dirty
+    /// branches when the `parallel` feature is enabled) without serializing or
+    /// persisting `[0xf1]` nodes yet.
+    pub fn rehash_in_memory(&mut self) -> MptResult<UInt256> {
+        let _timer = MptProfileTimer::new(self.profile.as_deref(), MptProfileStage::RootHash);
+        if self.root.is_empty() {
+            return Ok(UInt256::zero());
+        }
+        if self.root.is_dirty() {
+            Trie::<S>::parallel_hash_subtrees(&self.root, self.profile.as_deref())?;
+        }
+        Ok(self.root.hash())
+    }
+
     /// Flushes all dirty nodes in place to `[0xf1, path...]` and removes any
     /// orphaned/collapsed paths from the underlying store.
     pub fn commit(&mut self) -> MptResult<()> {
+        self.flush_dirty_nodes()
+    }
+
+    /// Flushes all accumulated dirty `[0xf1, path...]` nodes and deletions to the
+    /// underlying store once.
+    pub fn flush_dirty_nodes(&mut self) -> MptResult<()> {
         let _timer = MptProfileTimer::new(self.profile.as_deref(), MptProfileStage::Commit);
         self.encoded_writes.clear();
         let mut cur_path = NibblePathBuf::new();
@@ -514,11 +545,13 @@ where
                 "stored path MPT node cannot be a hash or empty node",
             ));
         }
-        let actual = node.try_hash()?;
-        if actual != expected_hash {
-            return Err(MptError::invalid(format!(
-                "path MPT hash mismatch at path {cur_path:?}: expected {expected_hash}, got {actual}"
-            )));
+        if store.verify_path_node_hash_on_load() {
+            let actual = node.try_hash()?;
+            if actual != expected_hash {
+                return Err(MptError::invalid(format!(
+                    "path MPT hash mismatch at path {cur_path:?}: expected {expected_hash}, got {actual}"
+                )));
+            }
         }
         node.clear_dirty();
         node.set_cached_hash_mut(expected_hash);

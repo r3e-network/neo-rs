@@ -623,7 +623,20 @@ impl MdbxStore {
             }
         };
 
-        spans.sort_by(|lhs, rhs| span_key(lhs).cmp(span_key(rhs)));
+        const LEDGER_ID_LE: [u8; 4] = (-4i32).to_le_bytes();
+        spans.sort_by(|lhs, rhs| {
+            let a = span_key(lhs);
+            let b = span_key(rhs);
+            let a_is_hash_idx = a.len() == 9 && a[..4] == LEDGER_ID_LE && a[4] == 0x09;
+            let b_is_hash_idx = b.len() == 9 && b[..4] == LEDGER_ID_LE && b[4] == 0x09;
+            if a_is_hash_idx && b_is_hash_idx {
+                let ha = u32::from_le_bytes([a[5], a[6], a[7], a[8]]);
+                let hb = u32::from_le_bytes([b[5], b[6], b[7], b[8]]);
+                ha.cmp(&hb)
+            } else {
+                a.cmp(b)
+            }
+        });
 
         let mut mutations: Vec<(&[u8], Option<&[u8]>)> = Vec::with_capacity(spans.len());
         for span in spans.iter() {

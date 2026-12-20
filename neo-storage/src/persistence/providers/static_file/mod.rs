@@ -435,7 +435,9 @@ impl StaticFileStore {
                 if writer.offset > 0
                     && writer.offset.saturating_add(record_len) > self.config.segment_max_bytes
                 {
-                    self.rollover_locked(&mut writer, durable)?;
+                    // Always sync sealed segments before rollover so pointers stored
+                    // in MDBX never reference un-flushed segment data across crashes.
+                    self.rollover_locked(&mut writer, true)?;
                 }
 
                 // Pack consecutive payloads that fit into the current segment into a

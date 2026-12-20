@@ -733,7 +733,7 @@ impl StageBWorker {
             let mut working_root_hash = self.current_root;
             for work in batch.iter_mut() {
                 let prev_root = working_root_hash.unwrap_or_else(UInt256::zero);
-                let mut changes = work.changeset.clone();
+                let mut changes = std::mem::take(&mut work.changeset);
                 if changes.len() > 1 {
                     // Stable sort preserves last-write-wins ordering if a caller submits
                     // multiple mutations for the same key within one changeset.
@@ -789,14 +789,12 @@ impl StageBWorker {
         if self.config.journal_changesets {
             for work in batch.iter() {
                 let jkey = pending_changeset_key(work.height);
-                if snapshot.try_get_uncached(&jkey).is_some() {
-                    snapshot.try_delete(&jkey).map_err(|e| {
-                        StateServiceError::new(format!(
-                            "delete processed journal at height {}: {e}",
-                            work.height
-                        ))
-                    })?;
-                }
+                snapshot.try_delete(&jkey).map_err(|e| {
+                    StateServiceError::new(format!(
+                        "delete processed journal at height {}: {e}",
+                        work.height
+                    ))
+                })?;
             }
         }
 
@@ -813,25 +811,19 @@ impl StageBWorker {
                     ring.clear();
                 }
             } else {
+                let mut history_batch = Vec::with_capacity(undo_records.len());
                 for (h, prev_root, new_root, reverse_opt) in undo_records {
                     match reverse_opt {
                         Some(reverse) => {
-                            if let Some(ref history) = self.flat_history {
-                                let record =
+                            if self.flat_history.is_some() {
+                                history_batch.push(
                                     neo_storage::persistence::providers::static_file::FlatHistoryRecord {
                                         height: h,
                                         prev_root: prev_root.to_array(),
                                         new_root: new_root.to_array(),
                                         reverse_changes: reverse.clone(),
-                                    };
-                                if let Err(err) = history.append_block(&record, true) {
-                                    warn!(
-                                        target: "neo::state_service",
-                                        height = h,
-                                        error = %err,
-                                        "failed to append async flat history reverse changeset"
-                                    );
-                                }
+                                    },
+                                );
                             }
                             if let Some(ref ring) = self.undo_ring {
                                 ring.record_block(h, prev_root, new_root, reverse);
@@ -842,6 +834,19 @@ impl StageBWorker {
                                 ring.clear();
                             }
                         }
+                    }
+                }
+                if let Some(ref history) = self.flat_history
+                    && !history_batch.is_empty()
+                {
+                    let durable = history_batch.len() == 1;
+                    if let Err(err) = history.append_blocks_batch(&history_batch, durable) {
+                        warn!(
+                            target: "neo::state_service",
+                            count = history_batch.len(),
+                            error = %err,
+                            "failed to append async flat history reverse changesets"
+                        );
                     }
                 }
             }

@@ -348,31 +348,60 @@ impl FlatHistoryStore {
 
     /// Appends one block's reverse changeset contiguously and advances the durable cursor.
     pub fn append_block(&self, record: &FlatHistoryRecord, durable: bool) -> StorageResult<()> {
+        self.append_blocks_batch(std::slice::from_ref(record), durable)
+    }
+
+    /// Appends a contiguous batch of reverse changeset records in one segment write,
+    /// one contiguous index write, and one atomic head-metadata update.
+    pub fn append_blocks_batch(
+        &self,
+        records: &[FlatHistoryRecord],
+        durable: bool,
+    ) -> StorageResult<()> {
+        if records.is_empty() {
+            return Ok(());
+        }
         if self.read_only {
             return Err(StorageError::invalid_operation(
                 "cannot append to read-only FlatHistoryStore",
             ));
         }
         let mut writer = self.writer.lock();
-        if record.height != writer.next_height {
-            return Err(StorageError::invalid_operation(format!(
-                "flat history height {} is not contiguous (expected {})",
-                record.height, writer.next_height
-            )));
+        let mut expected = writer.next_height;
+        let mut encoded_bufs = Vec::with_capacity(records.len());
+        for record in records {
+            if record.height != expected {
+                return Err(StorageError::invalid_operation(format!(
+                    "flat history height {} is not contiguous (expected {expected})",
+                    record.height
+                )));
+            }
+            encoded_bufs.push(encode_flat_history_record(record)?);
+            expected = expected.checked_add(1).ok_or_else(|| {
+                StorageError::invalid_operation("flat history height overflowed u32::MAX")
+            })?;
         }
         let prev_seg = self.segments.active_segment_id();
-        let encoded = encode_flat_history_record(record)?;
-        let (refs, new_head) = self.segments.append_batch(&[encoded.as_slice()], durable)?;
-        let ptr = refs[0];
+        let slices: Vec<&[u8]> = encoded_bufs.iter().map(Vec::as_slice).collect();
+        let (refs, new_head) = self.segments.append_batch(&slices, durable)?;
 
-        if ptr.segment_id > prev_seg
-            && let Some(prev_max) = record.height.checked_sub(1)
-        {
-            self.segments
-                .record_segment_max_height(prev_seg, prev_max)?;
+        let mut last_seg = prev_seg;
+        for (record, ptr) in records.iter().zip(refs.iter()) {
+            if ptr.segment_id > last_seg
+                && let Some(prev_max) = record.height.checked_sub(1)
+            {
+                self.segments
+                    .record_segment_max_height(last_seg, prev_max)?;
+            }
+            last_seg = ptr.segment_id;
         }
 
-        let slot_offset = u64::from(record.height).saturating_mul(INDEX_ENTRY_BYTES);
+        let first_height = records[0].height;
+        let slot_offset = u64::from(first_height).saturating_mul(INDEX_ENTRY_BYTES);
+        let mut idx_buf = Vec::with_capacity(records.len() * StaticFileRef::ENCODED_SIZE);
+        for ptr in &refs {
+            idx_buf.extend_from_slice(&ptr.encode());
+        }
         let index_file = writer.index_file.as_mut().ok_or_else(|| {
             StorageError::invalid_operation("flat history index handle missing in writable mode")
         })?;
@@ -380,7 +409,7 @@ impl FlatHistoryStore {
             .seek(SeekFrom::Start(slot_offset))
             .map_err(|e| StorageError::io(format!("seek flat history index: {e}")))?;
         index_file
-            .write_all(&ptr.encode())
+            .write_all(&idx_buf)
             .map_err(|e| StorageError::io(format!("write flat history index: {e}")))?;
         if durable {
             index_file
@@ -388,16 +417,33 @@ impl FlatHistoryStore {
                 .map_err(|e| StorageError::io(format!("sync flat history index: {e}")))?;
         }
 
-        let next_height = record.height.checked_add(1).ok_or_else(|| {
-            StorageError::invalid_operation("flat history height overflowed u32::MAX")
-        })?;
         let meta = HistoryHeadMeta {
-            next_height,
+            next_height: expected,
             static_head: new_head,
         };
         write_head_meta_atomic(&self.meta_path, meta, durable)?;
         self.segments.commit_sealed_segments();
-        writer.next_height = next_height;
+        writer.next_height = expected;
+        Ok(())
+    }
+
+    /// Durably syncs pending cold segments, index entries, and head metadata to disk.
+    pub fn sync_durable(&self) -> StorageResult<()> {
+        if self.read_only {
+            return Ok(());
+        }
+        let writer = self.writer.lock();
+        self.segments.sync()?;
+        if let Some(ref index_file) = writer.index_file {
+            index_file
+                .sync_data()
+                .map_err(|e| StorageError::io(format!("sync flat history index: {e}")))?;
+        }
+        let meta = HistoryHeadMeta {
+            next_height: writer.next_height,
+            static_head: self.segments.current_head(),
+        };
+        write_head_meta_atomic(&self.meta_path, meta, true)?;
         Ok(())
     }
 

@@ -487,6 +487,10 @@ impl WriteStore<Vec<u8>, Vec<u8>> for MdbxSnapshot {
 }
 
 impl StoreSnapshot for MdbxSnapshot {
+    fn benefits_from_prewarm(&self) -> bool {
+        true
+    }
+
     fn mvcc_epoch(&self) -> Option<u64> {
         if self.has_pending_changes.load(Ordering::Acquire) {
             return None;
