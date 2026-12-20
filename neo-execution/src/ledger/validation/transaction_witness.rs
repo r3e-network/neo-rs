@@ -70,6 +70,15 @@ fn evaluate_standard_witness(
             return Err(VerifyResult::Invalid);
         }
         if let Some(sign_data) = sign_data {
+            let cache_key = neo_protocol::contract_scripts::standard_witness_cache_key(
+                sign_data,
+                hash,
+                witness.invocation_script(),
+                witness.verification_script(),
+            );
+            if neo_protocol::contract_scripts::is_verified_witness_cached(&cache_key) {
+                return Ok(StandardWitnessVerification::Signature);
+            }
             let mut signature_bytes = [0u8; 64];
             signature_bytes.copy_from_slice(signature);
             let verified = match Secp256r1Crypto::verify(sign_data, &signature_bytes, public_key) {
@@ -83,6 +92,7 @@ fn evaluate_standard_witness(
             if !verified {
                 return Err(VerifyResult::InvalidSignature);
             }
+            neo_protocol::contract_scripts::record_verified_witness(cache_key);
         }
         return Ok(StandardWitnessVerification::Signature);
     }
@@ -102,6 +112,15 @@ fn evaluate_standard_witness(
         return Err(VerifyResult::Invalid);
     }
     if let Some(sign_data) = sign_data {
+        let cache_key = neo_protocol::contract_scripts::standard_witness_cache_key(
+            sign_data,
+            hash,
+            invocation,
+            witness.verification_script(),
+        );
+        if neo_protocol::contract_scripts::is_verified_witness_cached(&cache_key) {
+            return Ok(StandardWitnessVerification::MultiSignature(parameters));
+        }
         let total_keys = uncompressed_keys.len();
         if total_keys == 0 {
             return Err(VerifyResult::Invalid);
@@ -135,6 +154,7 @@ fn evaluate_standard_witness(
         if sig_index != m {
             return Err(VerifyResult::InvalidSignature);
         }
+        neo_protocol::contract_scripts::record_verified_witness(cache_key);
     }
     Ok(StandardWitnessVerification::MultiSignature(parameters))
 }

@@ -60,7 +60,7 @@ impl Serializable for Header {
             primary_index: fields.primary_index,
             next_consensus: fields.next_consensus,
             witness,
-            _hash: parking_lot::Mutex::new(None),
+            _hash: std::sync::OnceLock::new(),
         })
     }
 }

@@ -103,15 +103,25 @@ impl RpcServer {
     }
 
     /// Runs `func` with exclusive mutable access to the session identified by `id`.
+    ///
+    /// Lazily removes and rejects expired sessions so hot-path iterator
+    /// traversal does not need a full-table `purge_expired_sessions` scan.
     pub fn with_session_mut<F, R>(&self, id: &Uuid, func: F) -> Option<R>
     where
         F: FnOnce(&mut Session) -> R,
     {
+        let expiration = self.session_expiration();
+        let max_lifetime = self.session_max_lifetime();
         let session_arc = self
             .sessions
             .get(id)
             .map(|entry| Arc::clone(&entry.value().1))?;
         let mut guard = session_arc.lock();
+        if guard.is_expired(expiration, max_lifetime) {
+            drop(guard);
+            self.sessions.remove(id);
+            return None;
+        }
         Some(func(&mut guard))
     }
 

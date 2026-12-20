@@ -347,8 +347,16 @@ pub(crate) fn build_discovery_and_mcp_routes(
         .route(
             "/openapi.json",
             routing::get(move || async move {
-                let body = serde_json::to_vec(&crate::openapi::openapi_spec(node_version))
-                    .unwrap_or_else(|_| b"{}".to_vec());
+                static OPENAPI_CACHE: std::sync::OnceLock<bytes::Bytes> =
+                    std::sync::OnceLock::new();
+                let body = OPENAPI_CACHE
+                    .get_or_init(|| {
+                        bytes::Bytes::from(
+                            serde_json::to_vec(&crate::openapi::openapi_spec(node_version))
+                                .unwrap_or_else(|_| b"{}".to_vec()),
+                        )
+                    })
+                    .clone();
                 let mut resp = HttpResponse::new(axum::body::Body::from(body));
                 resp.headers_mut()
                     .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
@@ -366,7 +374,12 @@ pub(crate) fn build_discovery_and_mcp_routes(
         .route(
             "/llms.txt",
             routing::get(move || async move {
-                let body = crate::openapi::llms_txt(node_version).into_bytes();
+                static LLMS_CACHE: std::sync::OnceLock<bytes::Bytes> = std::sync::OnceLock::new();
+                let body = LLMS_CACHE
+                    .get_or_init(|| {
+                        bytes::Bytes::from(crate::openapi::llms_txt(node_version).into_bytes())
+                    })
+                    .clone();
                 let mut resp = HttpResponse::new(axum::body::Body::from(body));
                 resp.headers_mut().insert(
                     CONTENT_TYPE,

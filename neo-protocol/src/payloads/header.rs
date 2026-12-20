@@ -5,8 +5,8 @@ use crate::witness::{Witness, WitnessData};
 use neo_primitives::PrimitiveResult;
 use neo_primitives::codec::IoResult;
 use neo_primitives::{UInt160, UInt256};
-use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
+use std::sync::OnceLock;
 mod serialization;
 
 /// A payload block header with exactly one witness.
@@ -23,10 +23,14 @@ pub struct Header {
     /// The header witness.
     pub witness: Witness,
     #[serde(skip)]
-    _hash: Mutex<Option<UInt256>>,
+    _hash: OnceLock<UInt256>,
 }
 impl Clone for Header {
     fn clone(&self) -> Self {
+        let cached = OnceLock::new();
+        if let Some(hash) = self._hash.get().copied() {
+            let _ = cached.set(hash);
+        }
         Self {
             version: self.version,
             prev_hash: self.prev_hash,
@@ -37,7 +41,7 @@ impl Clone for Header {
             primary_index: self.primary_index,
             next_consensus: self.next_consensus,
             witness: self.witness.clone(),
-            _hash: Mutex::new(*self._hash.lock()),
+            _hash: cached,
         }
     }
 }
@@ -73,6 +77,10 @@ impl Header {
         witness: Witness,
         cached_hash: Option<UInt256>,
     ) -> Self {
+        let cache = OnceLock::new();
+        if let Some(hash) = cached_hash {
+            let _ = cache.set(hash);
+        }
         Self {
             version,
             prev_hash,
@@ -83,7 +91,7 @@ impl Header {
             primary_index,
             next_consensus,
             witness,
-            _hash: Mutex::new(cached_hash),
+            _hash: cache,
         }
     }
 
@@ -99,7 +107,7 @@ impl Header {
             primary_index: 0,
             next_consensus: UInt160::default(),
             witness: Witness::new(),
-            _hash: Mutex::new(None),
+            _hash: OnceLock::new(),
         }
     }
     /// Gets the format version.
@@ -109,7 +117,7 @@ impl Header {
     /// Sets the version and invalidates the hash.
     pub fn set_version(&mut self, value: u32) {
         self.version = value;
-        *self._hash.lock() = None;
+        self._hash = OnceLock::new();
     }
     /// Gets the previous block hash.
     pub fn prev_hash(&self) -> &UInt256 {
@@ -118,7 +126,7 @@ impl Header {
     /// Sets the previous hash and invalidates the hash.
     pub fn set_prev_hash(&mut self, value: UInt256) {
         self.prev_hash = value;
-        *self._hash.lock() = None;
+        self._hash = OnceLock::new();
     }
     /// Gets the transaction merkle root.
     pub fn merkle_root(&self) -> &UInt256 {
@@ -127,7 +135,7 @@ impl Header {
     /// Sets the merkle root and invalidates the hash.
     pub fn set_merkle_root(&mut self, value: UInt256) {
         self.merkle_root = value;
-        *self._hash.lock() = None;
+        self._hash = OnceLock::new();
     }
     /// Gets the millisecond timestamp.
     pub fn timestamp(&self) -> u64 {
@@ -136,7 +144,7 @@ impl Header {
     /// Sets the timestamp and invalidates the hash.
     pub fn set_timestamp(&mut self, value: u64) {
         self.timestamp = value;
-        *self._hash.lock() = None;
+        self._hash = OnceLock::new();
     }
     /// Gets the consensus nonce.
     pub fn nonce(&self) -> u64 {
@@ -145,7 +153,7 @@ impl Header {
     /// Sets the nonce and invalidates the hash.
     pub fn set_nonce(&mut self, value: u64) {
         self.nonce = value;
-        *self._hash.lock() = None;
+        self._hash = OnceLock::new();
     }
     /// Gets the height.
     pub fn index(&self) -> u32 {
@@ -154,7 +162,7 @@ impl Header {
     /// Sets the height and invalidates the hash.
     pub fn set_index(&mut self, value: u32) {
         self.index = value;
-        *self._hash.lock() = None;
+        self._hash = OnceLock::new();
     }
     /// Gets the primary consensus node index.
     pub fn primary_index(&self) -> u8 {
@@ -163,7 +171,7 @@ impl Header {
     /// Sets the primary index and invalidates the hash.
     pub fn set_primary_index(&mut self, value: u8) {
         self.primary_index = value;
-        *self._hash.lock() = None;
+        self._hash = OnceLock::new();
     }
     /// Gets the next consensus address.
     pub fn next_consensus(&self) -> &UInt160 {
@@ -172,7 +180,7 @@ impl Header {
     /// Sets the next consensus address and invalidates the hash.
     pub fn set_next_consensus(&mut self, value: UInt160) {
         self.next_consensus = value;
-        *self._hash.lock() = None;
+        self._hash = OnceLock::new();
     }
     /// Gets the hash, failing closed on unsigned encoding failure.
     pub fn hash(&self) -> UInt256 {
@@ -181,15 +189,9 @@ impl Header {
             Err(err) => panic!("Header unsigned serialization failed: {err}"),
         }
     }
-    /// Gets the cached single-SHA256 hash.
+    /// Gets the cached single-SHA256 hash without locking on warm reads.
     pub fn try_hash(&self) -> IoResult<UInt256> {
-        let mut guard = self._hash.lock();
-        if let Some(hash) = *guard {
-            return Ok(hash);
-        }
-        let hash = self.unsigned().hash();
-        *guard = Some(hash);
-        Ok(hash)
+        Ok(*self._hash.get_or_init(|| self.unsigned().hash()))
     }
     /// Computes or returns the cached single-SHA256 hash without cloning the header.
     pub fn computed_hash(&self) -> IoResult<UInt256> {

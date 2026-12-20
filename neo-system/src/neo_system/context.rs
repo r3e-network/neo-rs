@@ -98,6 +98,8 @@ pub struct NeoSystemContext {
     pub(crate) dropped_transaction_execution_observations: AtomicU64,
     /// Fast sync mode - disables expensive event publishing during initial sync
     pub(crate) fast_sync_mode: Arc<AtomicBool>,
+    /// Shared generation-scoped hot-key cache reused across `store_cache()` calls.
+    pub(crate) shared_hot_key_cache: Option<Arc<neo_storage::persistence::HotKeyCache>>,
 }
 
 /// How many refused transactions are kept. The oldest is dropped first, so a
@@ -126,12 +128,22 @@ impl fmt::Debug for NeoSystemContext {
 impl NeoSystemContext {
     /// Opens a typed read/write cache directly over the store's latest state.
     pub fn store_cache(&self) -> StoreCache {
-        let use_hot_key_cache = !self.store.is_in_memory();
+        if let Some(ref shared) = self.shared_hot_key_cache {
+            return StoreCache::new_from_store_with_shared_hot_key_cache(
+                self.store.clone(),
+                false,
+                DataCacheConfig {
+                    enable_hot_key_cache: true,
+                    ..DataCacheConfig::default()
+                },
+                Arc::clone(shared),
+            );
+        }
         StoreCache::new_from_store_with_config(
             self.store.clone(),
             false,
             DataCacheConfig {
-                enable_hot_key_cache: use_hot_key_cache,
+                enable_hot_key_cache: false,
                 ..DataCacheConfig::default()
             },
         )

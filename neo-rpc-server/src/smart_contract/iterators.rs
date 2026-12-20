@@ -25,7 +25,8 @@ pub(super) fn traverse_iterator(server: &RpcServer, params: &[Value]) -> Result<
             "Invalid iterator items count {count}"
         )));
     }
-    server.purge_expired_sessions();
+    // `with_session_mut` lazily rejects expired sessions; periodic background
+    // cleanup handles idle eviction without full-map scans on every request.
     let result = server
         .with_session_mut(&session_id, |session| {
             let items = session.traverse_iterator(&iterator_id, count as usize)?;
@@ -56,6 +57,5 @@ pub(super) fn terminate_session(server: &RpcServer, params: &[Value]) -> Result<
         return Err(RpcError::sessions_disabled());
     }
     let session_id = expect_uuid_param(params, 0, "terminatesession")?;
-    server.purge_expired_sessions();
     Ok(Value::Bool(server.terminate_session(&session_id)))
 }

@@ -99,6 +99,12 @@ impl WsEventBridge {
         self.replay.lock().entries.len()
     }
 
+    /// Returns `true` when at least one subscriber is connected or replay buffering is active.
+    #[must_use]
+    pub fn has_listeners(&self) -> bool {
+        self.ws_sender.receiver_count() > 0 || self.replay_cap > 0
+    }
+
     /// Get a receiver for WebSocket events
     #[must_use]
     pub fn subscribe(&self) -> broadcast::Receiver<WsEvent> {

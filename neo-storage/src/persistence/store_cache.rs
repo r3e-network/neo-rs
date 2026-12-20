@@ -69,6 +69,26 @@ impl StoreCache {
         }
     }
 
+    /// Initializes a new instance with a store reusing a shared
+    /// generation-scoped [`HotKeyCache`](crate::persistence::HotKeyCache).
+    pub fn new_from_store_with_shared_hot_key_cache(
+        store: Arc<dyn Store>,
+        read_only: bool,
+        config: DataCacheConfig,
+        shared_hot_key_cache: Arc<crate::persistence::HotKeyCache>,
+    ) -> Self {
+        let data_cache = PersistenceDataCache::new_with_backing_and_hot_key_cache(
+            read_only,
+            StoreBacking::Store(store),
+            config,
+            Some(shared_hot_key_cache),
+        );
+        Self {
+            data_cache: Arc::new(data_cache),
+            commit_profiler: None,
+        }
+    }
+
     /// Provides read-only access to the underlying in-memory data cache.
     pub fn data_cache(&self) -> &PersistenceDataCache {
         &self.data_cache

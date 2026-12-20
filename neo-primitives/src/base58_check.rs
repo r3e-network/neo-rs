@@ -68,6 +68,12 @@ pub fn decode_check(value: &str) -> Result<Vec<u8>, Base58CheckDecodeError> {
 /// Encodes a script hash as a Neo address payload using the supplied version byte.
 #[must_use]
 pub fn encode_address_payload(version: u8, script_hash: &[u8]) -> String {
+    if script_hash.len() == ADDRESS_SIZE {
+        let mut payload = [0u8; ADDRESS_PAYLOAD_SIZE];
+        payload[0] = version;
+        payload[1..].copy_from_slice(script_hash);
+        return encode_check(&payload);
+    }
     let mut payload = Vec::with_capacity(1 + script_hash.len());
     payload.push(version);
     payload.extend_from_slice(script_hash);

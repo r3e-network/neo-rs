@@ -75,48 +75,70 @@ pub struct MultiSigContractParameters {
 /// Returns the 4-byte interop hash of `System.Crypto.CheckSig`.
 #[inline]
 #[must_use]
-pub fn check_sig_hash() -> [u8; 4] {
-    static HASH: OnceLock<[u8; 4]> = OnceLock::new();
-    *HASH.get_or_init(|| {
-        let digest = Crypto::sha256(b"System.Crypto.CheckSig");
-        [digest[0], digest[1], digest[2], digest[3]]
-    })
+pub const fn check_sig_hash() -> [u8; 4] {
+    [0x56, 0xe7, 0xb3, 0x27]
 }
 
 /// Returns the 4-byte interop hash of `System.Crypto.CheckMultisig`.
 #[inline]
 #[must_use]
-pub fn check_multisig_hash() -> [u8; 4] {
-    static HASH: OnceLock<[u8; 4]> = OnceLock::new();
-    *HASH.get_or_init(|| {
-        let digest = Crypto::sha256(b"System.Crypto.CheckMultisig");
-        [digest[0], digest[1], digest[2], digest[3]]
-    })
+pub const fn check_multisig_hash() -> [u8; 4] {
+    [0x9e, 0xd0, 0xdc, 0x3a]
 }
 
 /// Returns the 4-byte interop hash of `System.Contract.Call`.
 #[inline]
 #[must_use]
-pub fn contract_call_hash() -> [u8; 4] {
-    static HASH: OnceLock<[u8; 4]> = OnceLock::new();
-    *HASH.get_or_init(|| {
-        let digest = Crypto::sha256(b"System.Contract.Call");
-        [digest[0], digest[1], digest[2], digest[3]]
-    })
+pub const fn contract_call_hash() -> [u8; 4] {
+    [0x62, 0x7d, 0x5b, 0x52]
 }
 
 const WITNESS_CACHE_SHARDS: usize = 64;
 const WITNESS_CACHE_PER_SHARD: usize = 1024;
 
+/// Fast non-cryptographic hasher for keys that are already SHA-256 digests.
+#[derive(Default)]
+struct WitnessDigestHasher(u64);
+
+impl std::hash::Hasher for WitnessDigestHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        if bytes.len() >= 8 {
+            self.0 = u64::from_le_bytes(bytes[..8].try_into().expect("8 bytes"));
+        } else {
+            let mut buf = [0u8; 8];
+            buf[..bytes.len()].copy_from_slice(bytes);
+            self.0 = u64::from_le_bytes(buf);
+        }
+    }
+}
+
+#[derive(Default)]
+struct WitnessDigestBuildHasher;
+
+impl std::hash::BuildHasher for WitnessDigestBuildHasher {
+    type Hasher = WitnessDigestHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        WitnessDigestHasher(0)
+    }
+}
+
 struct WitnessCacheShard {
-    set: std::collections::HashSet<[u8; 32]>,
+    set: std::collections::HashSet<[u8; 32], WitnessDigestBuildHasher>,
     ring: std::collections::VecDeque<[u8; 32]>,
 }
 
 impl WitnessCacheShard {
     fn new() -> Self {
         Self {
-            set: std::collections::HashSet::new(),
+            set: std::collections::HashSet::with_hasher(WitnessDigestBuildHasher),
             ring: std::collections::VecDeque::new(),
         }
     }
@@ -732,6 +754,39 @@ pub fn verify_witness_multi_signature(
         cache.insert(cache_key);
     }
     Ok(valid)
+}
+
+/// Computes a domain-separated cache key for a standard single- or multi-sig
+/// transaction witness verification outcome.
+#[must_use]
+pub fn standard_witness_cache_key(
+    sign_data: &[u8],
+    account: &UInt160,
+    invocation_script: &[u8],
+    verification_script: &[u8],
+) -> [u8; 32] {
+    let mut hasher = Sha256Hasher::new();
+    hasher.update(b"neo-tx-witness-v1");
+    hasher.update((sign_data.len() as u64).to_le_bytes());
+    hasher.update(sign_data);
+    hasher.update(account.as_byte_slice());
+    hasher.update((invocation_script.len() as u64).to_le_bytes());
+    hasher.update(invocation_script);
+    hasher.update((verification_script.len() as u64).to_le_bytes());
+    hasher.update(verification_script);
+    hasher.finalize()
+}
+
+/// Returns `true` if `key` was previously verified and retained in the bounded
+/// global witness verification cache.
+#[must_use]
+pub fn is_verified_witness_cached(key: &[u8; 32]) -> bool {
+    VerifiedWitnessCache::global().contains(key)
+}
+
+/// Records a cryptographically verified witness key in the bounded global cache.
+pub fn record_verified_witness(key: [u8; 32]) {
+    VerifiedWitnessCache::global().insert(key);
 }
 
 /// Represents a contract verification script and parameter list (matches C# `Contract`).

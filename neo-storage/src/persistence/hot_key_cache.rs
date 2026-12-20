@@ -72,6 +72,7 @@ pub struct HotKeyCache {
     shards: Box<[Mutex<LruCache<StorageKey, StorageItem, FastStorageHashBuilder>>]>,
     stats: HotKeyCacheStats,
     retained_entries: AtomicUsize,
+    generation: std::sync::atomic::AtomicU64,
     capacity: usize,
     shard_capacity: usize,
 }
@@ -120,8 +121,28 @@ impl HotKeyCache {
             shards: shards.into_boxed_slice(),
             stats: HotKeyCacheStats::default(),
             retained_entries: AtomicUsize::new(0),
+            generation: std::sync::atomic::AtomicU64::new(0),
             capacity: shard_capacity * shard_count,
             shard_capacity,
+        }
+    }
+
+    /// Ensures the cache is scoped to `generation`, clearing all shards when
+    /// the backing store's committed state generation advances.
+    pub fn ensure_generation(&self, generation: u64) {
+        let current = self.generation.load(Ordering::Acquire);
+        if current == generation {
+            return;
+        }
+        if self
+            .generation
+            .compare_exchange(current, generation, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            for shard in &self.shards {
+                shard.lock().clear();
+            }
+            self.retained_entries.store(0, Ordering::Release);
         }
     }
 

@@ -577,6 +577,12 @@ impl NeoSystem {
             transaction_execution_sink: std::sync::OnceLock::new(),
             dropped_transaction_execution_observations: std::sync::atomic::AtomicU64::new(0),
             fast_sync_mode: Arc::new(AtomicBool::new(false)),
+            shared_hot_key_cache: (!store.is_in_memory()).then(|| {
+                Arc::new(neo_storage::persistence::HotKeyCache::new(
+                    neo_storage::persistence::DEFAULT_HOT_KEY_CACHE_CAPACITY,
+                    neo_storage::persistence::HOT_KEY_CACHE_SHARDS,
+                ))
+            }),
         });
 
         let state_commit_handlers = if state_service_enabled && state_store.is_some() {

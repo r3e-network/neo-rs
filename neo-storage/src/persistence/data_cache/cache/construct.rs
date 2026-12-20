@@ -61,12 +61,17 @@ impl PersistenceDataCache {
         backing: StoreBacking,
         config: DataCacheConfig,
     ) -> Self {
-        let hot_key_cache = config.enable_hot_key_cache.then(|| {
-            Arc::new(HotKeyCache::new(
-                config.hot_key_cache_capacity,
-                HOT_KEY_CACHE_SHARDS,
-            ))
-        });
+        Self::new_with_backing_and_hot_key_cache(read_only, backing, config, None)
+    }
+
+    /// Creates a new `PersistenceDataCache` reusing a caller-owned
+    /// generation-scoped [`HotKeyCache`] instead of allocating fresh shards.
+    pub(crate) fn new_with_backing_and_hot_key_cache(
+        read_only: bool,
+        backing: StoreBacking,
+        config: DataCacheConfig,
+        shared_hot_key_cache: Option<Arc<HotKeyCache>>,
+    ) -> Self {
         let (observed_generation, store_token, benefits_from_prewarm) = match &backing {
             StoreBacking::Store(store) => (store.state_generation(), store.store_token(), false),
             StoreBacking::Snapshot(snapshot) => (
@@ -75,6 +80,18 @@ impl PersistenceDataCache {
                 snapshot.benefits_from_prewarm(),
             ),
             StoreBacking::Callbacks(_) => (0, 0, false),
+        };
+        let hot_key_cache = match shared_hot_key_cache {
+            Some(shared) => {
+                shared.ensure_generation(observed_generation);
+                Some(shared)
+            }
+            None => config.enable_hot_key_cache.then(|| {
+                Arc::new(HotKeyCache::new(
+                    config.hot_key_cache_capacity,
+                    HOT_KEY_CACHE_SHARDS,
+                ))
+            }),
         };
         Self {
             shared: Arc::new(SharedCacheState::new()),
