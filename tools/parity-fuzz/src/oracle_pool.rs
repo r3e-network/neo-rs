@@ -349,17 +349,36 @@ pub(crate) fn normalize_l1(op: &str, resp: &Value) -> Value {
                 }
             }
         }
+        if matches!(op, "rpc_batch" | "state_rpc_batch" | "plugins_rpc_batch")
+            && let Some(resps) = obj.get_mut("responses").and_then(Value::as_array_mut)
+        {
+            for r in resps {
+                if let Some(err) = r.get_mut("error").and_then(Value::as_object_mut) {
+                    if err.contains_key("message") {
+                        err.insert("message".to_string(), json!("<RPC_ERR>"));
+                    }
+                    err.remove("data");
+                }
+            }
+        }
         if op == "exec_blocks"
             && let Some(pb) = obj.get_mut("per_block").and_then(Value::as_array_mut)
         {
             for b in pb {
                 if let Some(bo) = b.as_object_mut()
-                    && bo
-                        .get("tx_results")
-                        .and_then(Value::as_array)
-                        .is_some_and(Vec::is_empty)
+                    && let Some(txs) = bo.get_mut("tx_results").and_then(Value::as_array_mut)
                 {
-                    bo.remove("tx_results");
+                    if txs.is_empty() {
+                        bo.remove("tx_results");
+                    } else {
+                        for t in txs {
+                            if let Some(to) = t.as_object_mut()
+                                && to.get("fault").is_some_and(|v| !v.is_null())
+                            {
+                                to.insert("fault".to_string(), json!("<FAULT>"));
+                            }
+                        }
+                    }
                 }
             }
         }

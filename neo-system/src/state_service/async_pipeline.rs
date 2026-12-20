@@ -321,6 +321,20 @@ pub fn decode_changeset_journal(
     Ok(out)
 }
 
+fn stage_b_rayon_pool() -> Option<&'static rayon::ThreadPool> {
+    static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        let threads = std::thread::available_parallelism()
+            .map_or(2, |n| n.get().clamp(2, 4));
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|idx| format!("neo-mpt-stage-b-hash-{idx}"))
+            .build()
+            .ok()
+    })
+    .as_ref()
+}
+
 struct PipelineShared {
     computed_height: AtomicU64,
     submitted_height: AtomicU64,
@@ -1312,7 +1326,11 @@ impl AsyncStateRootPipeline {
                     }
 
                     let batch_len = batch.len() as u64;
-                    match worker.process_batch(&mut batch) {
+                    let batch_result = match stage_b_rayon_pool() {
+                        Some(pool) => pool.install(|| worker.process_batch(&mut batch)),
+                        None => worker.process_batch(&mut batch),
+                    };
+                    match batch_result {
                         Ok((tip_height, tip_root, folded)) => {
                             shared_for_worker
                                 .queued_blocks
@@ -2093,5 +2111,70 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn stage_b_commits_large_batch_when_all_caller_rayon_threads_wait_on_barrier() {
+        let async_store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        let async_cache = Arc::new(StoreCache::new_from_snapshot(async_store.snapshot()));
+        let async_handlers = Arc::new(
+            crate::state_service::StateServiceCommitHandlers::new_with_full_state(
+                Arc::clone(&async_cache),
+                true,
+                false,
+            )
+            .expect("async handlers"),
+        );
+        async_handlers
+            .enable_async_pipeline(
+                Arc::clone(&async_store),
+                None,
+                AsyncStateRootConfig {
+                    full_state: false,
+                    ..AsyncStateRootConfig::default()
+                },
+            )
+            .expect("enable async pipeline");
+
+        // Block 0 with >= 96 dirty leaves so PathTrie crosses parallel 16-nibble hashing threshold.
+        let mut header = neo_protocol::payloads::Header::new();
+        header.set_index(0);
+        let block = neo_protocol::payloads::Block::from_parts(header, Vec::new());
+        let mut snap = StoreCache::new_from_snapshot(async_store.snapshot());
+        for i in 0u8..96 {
+            let sk = StorageKey::new(-6, vec![0x14, i, 0xA5, i.wrapping_mul(13)]);
+            let item = StorageItem::from_bytes(vec![i, i ^ 0x5A, 1, 2]);
+            snap.try_add(sk, item).expect("add key");
+        }
+        async_handlers
+            .try_blockchain_committing_handler(None, &block, snap.data_cache(), &[])
+            .expect("committing");
+        snap.try_commit().expect("commit");
+        async_handlers.blockchain_committed_handler(None, &block);
+
+        // Saturate a 2-thread Rayon pool waiting on Stage-B condvar simultaneously.
+        let caller_pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .expect("caller pool");
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        caller_pool.install(|| {
+            rayon::join(
+                || {
+                    barrier.wait();
+                    async_handlers
+                        .wait_until_height(0, Duration::from_secs(5))
+                        .expect("thread A wait")
+                        .expect("root present");
+                },
+                || {
+                    barrier.wait();
+                    async_handlers
+                        .wait_until_height(0, Duration::from_secs(5))
+                        .expect("thread B wait")
+                        .expect("root present");
+                },
+            );
+        });
     }
 }

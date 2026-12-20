@@ -13,7 +13,6 @@ use clap::{Parser, Subcommand};
 use coverage::{CoverageBitmap, FuzzRng, mutate_seed};
 use oracle_pool::{ThreeWayTrio, TriState, save_divergence};
 use parking_lot_stub::Mutex;
-use rayon::prelude::*;
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -195,59 +194,68 @@ fn main() {
                 let per_worker = (iterations / worker_count).max(1);
                 let target_seed = seed.wrapping_add((t_idx as u64).wrapping_mul(0x9E37_79B9));
 
-                (0..worker_count).into_par_iter().for_each(|w_id| {
-                    let mut rng =
-                        FuzzRng::new(target_seed ^ ((w_id as u64 + 1).wrapping_mul(0xBF58_476D)));
-                    let mut buf = vec![0u8; 64];
-                    for i in 0..per_worker {
-                        if i == 0 || rng.range(4) == 0 {
-                            let len = 32 + rng.range(96);
-                            buf.resize(len, 0);
-                            rng.fill_bytes(&mut buf);
-                        } else {
-                            let (snap, splice_snap) =
-                                corpus.lock().ok().map_or((None, Vec::new()), |c| {
-                                    if c.is_empty() {
-                                        (None, Vec::new())
-                                    } else {
-                                        let chosen = c[rng.range(c.len())].clone();
-                                        let mut splice = Vec::with_capacity(4);
-                                        for _ in 0..4 {
-                                            splice.push(c[rng.range(c.len())].clone());
-                                        }
-                                        (Some(chosen), splice)
+                std::thread::scope(|s| {
+                    for w_id in 0..worker_count {
+                        let bitmap = Arc::clone(&bitmap);
+                        let corpus = Arc::clone(&corpus);
+                        let candidates = Arc::clone(&candidates);
+                        let internal_bugs = Arc::clone(&internal_bugs);
+                        s.spawn(move || {
+                            let mut rng = FuzzRng::new(
+                                target_seed ^ ((w_id as u64 + 1).wrapping_mul(0xBF58_476D)),
+                            );
+                            let mut buf = vec![0u8; 64];
+                            for i in 0..per_worker {
+                                if i == 0 || rng.range(4) == 0 {
+                                    let len = 32 + rng.range(96);
+                                    buf.resize(len, 0);
+                                    rng.fill_bytes(&mut buf);
+                                } else {
+                                    let (snap, splice_snap) =
+                                        corpus.lock().ok().map_or((None, Vec::new()), |c| {
+                                            if c.is_empty() {
+                                                (None, Vec::new())
+                                            } else {
+                                                let chosen = c[rng.range(c.len())].clone();
+                                                let mut splice = Vec::with_capacity(4);
+                                                for _ in 0..4 {
+                                                    splice.push(c[rng.range(c.len())].clone());
+                                                }
+                                                (Some(chosen), splice)
+                                            }
+                                        });
+                                    if let Some(s) = snap {
+                                        buf = s;
                                     }
-                                });
-                            if let Some(s) = snap {
-                                buf = s;
-                            }
-                            mutate_seed(&mut rng, &splice_snap, &mut buf);
-                        }
+                                    mutate_seed(&mut rng, &splice_snap, &mut buf);
+                                }
 
-                        let outcome = run_target(t_name, &buf, &bitmap);
-                        if let Some(bug) = outcome.internal_bug {
-                            internal_bugs.fetch_add(1, Ordering::Relaxed);
-                            eprintln!("[INTERNAL_BUG] target={t_name}: {bug}");
-                        }
-                        if outcome.new_coverage {
-                            if let Ok(mut c) = corpus.lock()
-                                && c.len() < 2048
-                            {
-                                c.push(buf.clone());
+                                let outcome = run_target(t_name, &buf, &bitmap);
+                                if let Some(bug) = outcome.internal_bug {
+                                    internal_bugs.fetch_add(1, Ordering::Relaxed);
+                                    eprintln!("[INTERNAL_BUG] target={t_name}: {bug}");
+                                }
+                                if outcome.new_coverage {
+                                    if let Ok(mut c) = corpus.lock()
+                                        && c.len() < 2048
+                                    {
+                                        c.push(buf.clone());
+                                    }
+                                    if let Some(req) = outcome.oracle_req
+                                        && let Ok(mut cand) = candidates.lock()
+                                        && cand.len() < oracle_verify_cap
+                                    {
+                                        cand.push(req);
+                                    }
+                                } else if let Some(req) = outcome.oracle_req
+                                    && i % 100 == 0
+                                    && let Ok(mut cand) = candidates.lock()
+                                    && cand.len() < oracle_verify_cap
+                                {
+                                    cand.push(req);
+                                }
                             }
-                            if let Some(req) = outcome.oracle_req
-                                && let Ok(mut cand) = candidates.lock()
-                                && cand.len() < oracle_verify_cap
-                            {
-                                cand.push(req);
-                            }
-                        } else if let Some(req) = outcome.oracle_req
-                            && i % 100 == 0
-                            && let Ok(mut cand) = candidates.lock()
-                            && cand.len() < oracle_verify_cap
-                        {
-                            cand.push(req);
-                        }
+                        });
                     }
                 });
 

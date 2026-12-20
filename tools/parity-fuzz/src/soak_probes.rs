@@ -473,6 +473,7 @@ pub(crate) fn target_internal_4way_self_diff(
         path: db_path,
         ..StorageConfig::default()
     })
+    .with_max_map_size(64 * 1024 * 1024)
     .with_tiering(TieringPolicy::HybridDefault {
         inline_threshold_bytes: 32,
         cold_ledger_min_bytes: 32,
@@ -828,7 +829,7 @@ fn build_wave3_tx_matrix(u: &mut Unstructured<'_>, bitmap: &CoverageBitmap) -> (
     let mut out_blocks: Vec<Vec<Vec<u8>>> = Vec::new();
     let mut new_cov = false;
 
-    // Block 1: deploy Wave3Receiver and fund users[0] with GAS and NEO.
+    // Block 1: deploy Wave3Receiver and fund users[0] (GAS + NEO) and users[1] (GAS for negative CheckWitness fee burn).
     let (deploy_tx, recv_hash) = build_wave3_receiver_deploy_tx(&bft, nonce);
     nonce = nonce.wrapping_add(1);
     let fund_gas = build_transfer_script(&gas_hash, &bft, &users[0], 50_000_000_000);
@@ -842,6 +843,17 @@ fn build_wave3_tx_matrix(u: &mut Unstructured<'_>, bitmap: &CoverageBitmap) -> (
         &fund_gas,
     );
     nonce = nonce.wrapping_add(1);
+    let fund_gas_u1 = build_transfer_script(&gas_hash, &bft, &users[1], 10_000_000_000);
+    let fund_gas_u1_tx = build_pusht_tx(
+        nonce,
+        100_000_000,
+        500_000,
+        200,
+        &[(bft, WitnessScope::CALLED_BY_ENTRY)],
+        &[],
+        &fund_gas_u1,
+    );
+    nonce = nonce.wrapping_add(1);
     let fund_neo = build_transfer_script(&neo_hash, &bft, &users[0], 100);
     let fund_neo_tx = build_pusht_tx(
         nonce,
@@ -853,7 +865,7 @@ fn build_wave3_tx_matrix(u: &mut Unstructured<'_>, bitmap: &CoverageBitmap) -> (
         &fund_neo,
     );
     nonce = nonce.wrapping_add(1);
-    out_blocks.push(vec![deploy_tx, fund_gas_tx, fund_neo_tx]);
+    out_blocks.push(vec![deploy_tx, fund_gas_tx, fund_gas_u1_tx, fund_neo_tx]);
 
     let extra_blocks = u.int_in_range(4usize..=9).unwrap_or(6);
     for b_idx in 0..extra_blocks {
@@ -1106,6 +1118,7 @@ pub(crate) fn target_wave3_fastpath_and_governance(
                 path: db_path,
                 ..StorageConfig::default()
             })
+            .with_max_map_size(64 * 1024 * 1024)
             .with_tiering(TieringPolicy::HybridDefault {
                 inline_threshold_bytes: 32,
                 cold_ledger_min_bytes: 32,
