@@ -23,7 +23,7 @@ use neo_execution::{GasToken, NeoToken};
 use neo_primitives::UInt160;
 use neo_protocol::contract_scripts::{OP_PUSHDATA1, OP_SYSCALL, contract_call_hash};
 use neo_protocol::payloads::Transaction;
-use std::collections::HashMap;
+use hashbrown::HashMap;
 
 /// Predicted storage footprint class derived purely from static script bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

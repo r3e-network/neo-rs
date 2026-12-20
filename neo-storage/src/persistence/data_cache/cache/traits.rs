@@ -17,7 +17,7 @@ impl ReadOnlyStore for PersistenceDataCache {
             return Vec::new();
         }
 
-        let prefix_bytes = key_prefix.map(|key| key.as_bytes().into_owned());
+        let prefix_bytes = key_prefix.map(StorageKey::as_bytes);
         let inside_cursor = |key: &StorageKey| match direction {
             SeekDirection::Forward => start
                 .is_none_or(|cursor| key.compare_serialized(cursor) == std::cmp::Ordering::Greater),
@@ -25,7 +25,7 @@ impl ReadOnlyStore for PersistenceDataCache {
                 .is_none_or(|cursor| key.compare_serialized(cursor) == std::cmp::Ordering::Less),
         };
 
-        let mut deleted_keys = std::collections::HashSet::new();
+        let mut deleted_keys = hashbrown::HashSet::new();
         let mut overlay_live = Vec::new();
         {
             let state = self.shared.inner.read();

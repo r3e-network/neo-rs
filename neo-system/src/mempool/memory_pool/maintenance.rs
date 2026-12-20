@@ -61,8 +61,9 @@ impl MemoryPool {
         }
 
         let mut conflicting_items = Vec::new();
-        let mut conflicts: HashMap<UInt256, HashSet<UInt160>> = HashMap::new();
-        let mut persisted: HashSet<UInt256> = HashSet::new();
+        let mut conflicts: hashbrown::HashMap<UInt256, hashbrown::HashSet<UInt160>> =
+            hashbrown::HashMap::new();
+        let mut persisted: hashbrown::HashSet<UInt256> = hashbrown::HashSet::new();
 
         for block in blocks {
             for tx in &block.transactions {
@@ -72,24 +73,13 @@ impl MemoryPool {
                     let _ = self.try_remove_unverified(tx_hash);
                 }
 
-                if tx.attributes().is_empty()
-                    || !tx
-                        .attributes()
-                        .iter()
-                        .any(|attr| matches!(attr, TransactionAttribute::Conflicts(_)))
-                {
+                if tx.signers().is_empty() {
                     continue;
                 }
-                let signers: Vec<UInt160> =
-                    tx.signers().iter().map(|signer| signer.account).collect();
-                if signers.is_empty() {
-                    continue;
-                }
-
                 for attr in tx.attributes() {
                     if let TransactionAttribute::Conflicts(Conflicts { hash }) = attr {
                         let entry = conflicts.entry(*hash).or_default();
-                        entry.extend(signers.iter().copied());
+                        entry.extend(tx.signers().iter().map(|signer| signer.account));
                     }
                 }
             }
@@ -99,7 +89,7 @@ impl MemoryPool {
             // Direct indexed lookup for verified + unverified conflicting txs:
             // (1) pool txs whose hash appears in `conflicts` with a common signer, and
             // (2) pool txs declaring `Conflicts { hash }` against a `persisted` tx.
-            let mut stale = HashSet::new();
+            let mut stale = hashbrown::HashSet::new();
             for (target_hash, block_signers) in &conflicts {
                 let item = self
                     .verified
