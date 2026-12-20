@@ -521,8 +521,10 @@ mod tests {
         use neo_storage::types::{StorageItem, StorageKey};
         use neo_vm::OpCode;
 
-        let mut settings = ProtocolSettings::default();
-        settings.network = 0x42_4242;
+        let settings = ProtocolSettings {
+            network: 0x42_4242,
+            ..Default::default()
+        };
 
         // 4 validators: M = 4 - (4 - 1) / 3 = 3, so {1, 2, 3} skips index 0.
         let mut pairs: Vec<(neo_wallets::KeyPair, neo_cryptography::ECPoint)> = (0..4)
@@ -677,8 +679,10 @@ mod tests {
         use neo_storage::types::{StorageItem, StorageKey};
         use neo_vm::OpCode;
 
-        let mut settings = ProtocolSettings::default();
-        settings.network = 0x42_4242;
+        let settings = ProtocolSettings {
+            network: 0x42_4242,
+            ..Default::default()
+        };
         let kp = neo_wallets::KeyPair::generate().expect("kp");
         let pt = kp.get_public_key_point().expect("pt");
         let redeem = Contract::create_multi_sig_redeem_script(1, std::slice::from_ref(&pt));
@@ -733,8 +737,10 @@ mod tests {
         use neo_storage::types::{StorageItem, StorageKey};
         use neo_vm::OpCode;
 
-        let mut settings = ProtocolSettings::default();
-        settings.network = 0x51_5151;
+        let settings = ProtocolSettings {
+            network: 0x51_5151,
+            ..Default::default()
+        };
         let kp = neo_wallets::KeyPair::generate().expect("kp");
         let pt = kp.get_public_key_point().expect("pt");
         let redeem = Contract::create_multi_sig_redeem_script(1, std::slice::from_ref(&pt));

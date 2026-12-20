@@ -173,8 +173,10 @@ async fn test_full_node_restart_scenario() -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_full_node_protocol_settings_propagation() -> Result<()> {
-    let mut protocol_settings = ProtocolSettings::default();
-    protocol_settings.network = 0x334F454E;
+    let protocol_settings = ProtocolSettings {
+        network: 0x334F454E,
+        ..Default::default()
+    };
 
     let system = NeoSystem::new(protocol_settings.clone(), None, None)?;
     system.start_node(offline_channels_config())?;

@@ -674,8 +674,10 @@ async fn circular_stack_item_preserves_subsequent_items_and_dup_iterator_renders
 
 #[tokio::test(flavor = "multi_thread")]
 async fn invokecontractverify_enforces_response_budget_across_stack_items() {
-    let mut config = RpcServerConfig::default();
-    config.max_stack_size = 4 * 1024 * 1024;
+    let config = RpcServerConfig {
+        max_stack_size: 4 * 1024 * 1024,
+        ..Default::default()
+    };
     let server = make_server(config);
     let system = server.system();
     let mut store_cache = system.context().store_snapshot_cache();

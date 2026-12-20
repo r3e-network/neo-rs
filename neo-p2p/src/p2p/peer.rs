@@ -981,8 +981,10 @@ mod upnp_tests {
     #[test]
     fn spoofed_listen_port_cannot_bypass_dedup_or_drop_live_endpoint_index() {
         let mut peer_state = PeerState::new(10333);
-        let mut cfg = ChannelsConfig::default();
-        cfg.max_connections_per_address = 4;
+        let cfg = ChannelsConfig {
+            max_connections_per_address: 4,
+            ..Default::default()
+        };
         peer_state.configure(cfg);
 
         let make_peer = |id: u64, addr: &str, listen_port: u16| {

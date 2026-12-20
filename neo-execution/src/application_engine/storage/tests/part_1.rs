@@ -666,9 +666,11 @@ fn oog_storage_put_records_fee_sizing_read_dependency() {
     script.emit_opcode(OpCode::RET);
 
     let hash = UInt160::from_bytes(&[0x33; 20]).unwrap();
-    let mut contract = ContractState::default();
-    contract.id = CONTRACT_ID;
-    contract.hash = hash;
+    let contract = ContractState {
+        id: CONTRACT_ID,
+        hash,
+        ..Default::default()
+    };
     // Budget covers opcodes + GetContext + Put syscall fee (~1M), not the dynamic byte fee (29 * 100_000).
     let mut engine = ApplicationEngine::new(
         TriggerType::Application,
@@ -699,15 +701,21 @@ fn oog_storage_put_records_fee_sizing_read_dependency() {
 #[test]
 fn cross_contract_exception_unwind_clears_uncommitted_engine_caches() {
     let snapshot = Arc::new(PersistenceDataCache::new(false));
-    let mut caller = ContractState::default();
-    caller.id = 1;
-    caller.hash = UInt160::from_bytes(&[0x11; 20]).unwrap();
-    let mut callee = ContractState::default();
-    callee.id = 2;
-    callee.hash = UInt160::from_bytes(&[0x22; 20]).unwrap();
-    let mut ghost = ContractState::default();
-    ghost.id = 3;
-    ghost.hash = UInt160::from_bytes(&[0x33; 20]).unwrap();
+    let caller = ContractState {
+        id: 1,
+        hash: UInt160::from_bytes(&[0x11; 20]).unwrap(),
+        ..Default::default()
+    };
+    let callee = ContractState {
+        id: 2,
+        hash: UInt160::from_bytes(&[0x22; 20]).unwrap(),
+        ..Default::default()
+    };
+    let ghost = ContractState {
+        id: 3,
+        hash: UInt160::from_bytes(&[0x33; 20]).unwrap(),
+        ..Default::default()
+    };
 
     let mut engine = ApplicationEngine::new(
         TriggerType::Application,

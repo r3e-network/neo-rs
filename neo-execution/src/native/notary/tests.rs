@@ -238,8 +238,10 @@ fn on_nep17_payment_accepts_struct_rejects_double_serialized_and_checks_till_bef
     )
     .expect("engine");
 
-    let mut gas_contract = crate::ContractState::default();
-    gas_contract.hash = gas.hash();
+    let gas_contract = crate::ContractState {
+        hash: gas.hash(),
+        ..Default::default()
+    };
     let gas_arc = Arc::new(gas_contract);
     engine
         .load_script_with_state(vec![neo_vm::OpCode::RET.byte()], -1, 0, move |state| {

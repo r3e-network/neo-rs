@@ -13,7 +13,7 @@ pub mod map;
 /// Pointer stack item type.
 pub mod pointer;
 /// Core stack item enum and operations.
-pub mod stack_item;
+pub mod item;
 /// Struct stack item type.
 pub mod struct_item;
 /// Compact immutable VM byte string.
@@ -25,8 +25,8 @@ pub use array::Array;
 pub use buffer::Buffer;
 pub use map::Map;
 pub use pointer::Pointer;
-pub use stack_item::InteropInterface;
-pub use stack_item::StackItem;
+pub use item::InteropInterface;
+pub use item::StackItem;
 pub use struct_item::Struct;
 pub use vm_bytes::{VM_BYTES_INLINE_CAP, VmBytes};
 pub use vm_integer::{VmInteger, VmIntegerView};

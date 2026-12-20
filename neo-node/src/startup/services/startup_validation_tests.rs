@@ -23,11 +23,12 @@ fn validator_settings(private_key: &[u8; 32]) -> ProtocolSettings {
         .expect("validator key")
         .get_public_key_point()
         .expect("validator public key");
-    let mut settings = ProtocolSettings::default();
-    settings.network = 42;
-    settings.validators_count = 1;
-    settings.standby_committee = vec![validator];
-    settings
+    ProtocolSettings {
+        network: 42,
+        validators_count: 1,
+        standby_committee: vec![validator],
+        ..Default::default()
+    }
 }
 
 fn wallet(settings: &ProtocolSettings, private_key: &[u8; 32]) -> Arc<Nep6Wallet> {

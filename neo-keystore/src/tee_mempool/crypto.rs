@@ -22,7 +22,7 @@
 //! 3. Decryption goes through the mempool content state machine
 //!    (`Encrypted -> Resolved | Rejected`); AEAD tag verification failure or
 //!    decapsulation failure rejects the entry fail-closed (see
-//!    `crate::tee_mempool::tee_mempool`).
+//!    `crate::tee_mempool::pool`).
 //!
 //! # Ciphertext envelope
 //!

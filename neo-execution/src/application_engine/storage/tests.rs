@@ -85,9 +85,11 @@ pub(super) fn contract_engine_with_container(
     container: Option<Arc<dyn Verifiable>>,
 ) -> (ApplicationEngine, UInt160) {
     let hash = UInt160::from_bytes(&[0x42; 20]).expect("contract hash");
-    let mut contract = ContractState::default();
-    contract.id = 42;
-    contract.hash = hash;
+    let contract = ContractState {
+        id: 42,
+        hash,
+        ..Default::default()
+    };
     // `ProtocolSettings::default()` normalizes Huyao (the last
     // configuration-managed hardfork) to genesis, which routes Faun through
     // the policy table; the Noop state reader has no such table, so keep
@@ -126,9 +128,11 @@ pub(super) fn huyao_contract_engine(
     script: Vec<u8>,
 ) -> (ApplicationEngine, UInt160) {
     let hash = UInt160::from_bytes(&[0x42; 20]).expect("contract hash");
-    let mut contract = ContractState::default();
-    contract.id = 42;
-    contract.hash = hash;
+    let contract = ContractState {
+        id: 42,
+        hash,
+        ..Default::default()
+    };
     let mut settings = ProtocolSettings::default();
     settings.hardforks.insert(Hardfork::HfFaun, 0);
     settings.hardforks.insert(Hardfork::HfHuyao, 1);
@@ -289,9 +293,11 @@ pub(super) fn test_contract_with_event(
     param_type: ContractParameterType,
 ) -> ContractState {
     use crate::manifest::{ContractEventDescriptor, ContractParameterDefinition};
-    let mut contract = ContractState::default();
-    contract.id = 1;
-    contract.hash = contract_hash;
+    let mut contract = ContractState {
+        id: 1,
+        hash: contract_hash,
+        ..Default::default()
+    };
     contract.manifest.abi.events.push(ContractEventDescriptor {
         name: event_name.to_string(),
         parameters: vec![ContractParameterDefinition {

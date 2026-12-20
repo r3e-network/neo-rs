@@ -2050,12 +2050,16 @@ mod tests {
 
         // Hit max_instructions mid-fusion and hit tight max_stack_size during DUP.
         for max_insns in [5, 6, 7, 8, 9, 10, 11, 15, 200] {
-            let mut limits = ExecutionEngineLimits::default();
-            limits.max_instructions = max_insns;
+            let limits = ExecutionEngineLimits {
+                max_instructions: max_insns,
+                ..Default::default()
+            };
             assert_burst_matches_step_by_step(arith_bytes.clone(), 1, limits);
         }
-        let mut tight_stack = ExecutionEngineLimits::default();
-        tight_stack.max_stack_size = 2;
+        let tight_stack = ExecutionEngineLimits {
+            max_stack_size: 2,
+            ..Default::default()
+        };
         assert_burst_matches_step_by_step(arith_bytes, 1, tight_stack);
 
         // 2. PUSH0..16 + PUSH0..16 + ADD + DROP fusion + PUSHINT64 + PUSHDATA1 + ISNULL + EQUAL + NOTEQUAL + ASSERT.
@@ -2082,8 +2086,10 @@ mod tests {
         let ops_bytes = ops.to_array();
         assert_burst_matches_step_by_step(ops_bytes.clone(), -1, ExecutionEngineLimits::default());
 
-        let mut tight_item = ExecutionEngineLimits::default();
-        tight_item.max_item_size = 4;
+        let tight_item = ExecutionEngineLimits {
+            max_item_size: 4,
+            ..Default::default()
+        };
         assert_burst_matches_step_by_step(ops_bytes, -1, tight_item);
 
         // 3. Standard accumulator loop exercising PUSH+LT+JMPIFNOT_L, LDLOC0+LDLOC1+ADD+STLOC0,
@@ -2117,12 +2123,16 @@ mod tests {
 
         assert_burst_matches_step_by_step(acc_bytes.clone(), 1, ExecutionEngineLimits::default());
         for max_insns in [6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 25] {
-            let mut limits = ExecutionEngineLimits::default();
-            limits.max_instructions = max_insns;
+            let limits = ExecutionEngineLimits {
+                max_instructions: max_insns,
+                ..Default::default()
+            };
             assert_burst_matches_step_by_step(acc_bytes.clone(), 1, limits);
         }
-        let mut tight_stack2 = ExecutionEngineLimits::default();
-        tight_stack2.max_stack_size = 3;
+        let tight_stack2 = ExecutionEngineLimits {
+            max_stack_size: 3,
+            ..Default::default()
+        };
         assert_burst_matches_step_by_step(acc_bytes.clone(), 1, tight_stack2);
 
         // Relaxed script must lazily build its packed table and match canonical output.
@@ -2175,12 +2185,16 @@ mod tests {
 
         assert_burst_matches_step_by_step(bytes.clone(), 1, ExecutionEngineLimits::default());
         for max_insns in [12, 13, 14, 15, 16, 17, 25] {
-            let mut limits = ExecutionEngineLimits::default();
-            limits.max_instructions = max_insns;
+            let limits = ExecutionEngineLimits {
+                max_instructions: max_insns,
+                ..Default::default()
+            };
             assert_burst_matches_step_by_step(bytes.clone(), 1, limits);
         }
-        let mut tight = ExecutionEngineLimits::default();
-        tight.max_stack_size = 3;
+        let tight = ExecutionEngineLimits {
+            max_stack_size: 3,
+            ..Default::default()
+        };
         assert_burst_matches_step_by_step(bytes, 1, tight);
     }
 
@@ -2219,8 +2233,10 @@ mod tests {
         bytes.push(OpCode::RET.byte());
         assert_burst_matches_step_by_step(bytes.clone(), 1, ExecutionEngineLimits::default());
         for max_insns in [12, 13, 25] {
-            let mut limits = ExecutionEngineLimits::default();
-            limits.max_instructions = max_insns;
+            let limits = ExecutionEngineLimits {
+                max_instructions: max_insns,
+                ..Default::default()
+            };
             assert_burst_matches_step_by_step(bytes.clone(), 1, limits);
         }
 
@@ -2255,8 +2271,10 @@ mod tests {
         bytes.push(OpCode::RET.byte());
         assert_burst_matches_step_by_step(bytes.clone(), 1, ExecutionEngineLimits::default());
         for max_insns in [12, 13, 25] {
-            let mut limits = ExecutionEngineLimits::default();
-            limits.max_instructions = max_insns;
+            let limits = ExecutionEngineLimits {
+                max_instructions: max_insns,
+                ..Default::default()
+            };
             assert_burst_matches_step_by_step(bytes.clone(), 1, limits);
         }
     }
@@ -2277,8 +2295,10 @@ mod tests {
         sb.emit_opcode(OpCode::RET);
         let bytes = sb.to_array();
         assert_burst_matches_step_by_step(bytes.clone(), 1, ExecutionEngineLimits::default());
-        let mut tight = ExecutionEngineLimits::default();
-        tight.max_stack_size = 5;
+        let tight = ExecutionEngineLimits {
+            max_stack_size: 5,
+            ..Default::default()
+        };
         assert_burst_matches_step_by_step(bytes, 1, tight);
     }
 

@@ -23,8 +23,7 @@ fn log() -> Log {
 }
 
 fn block_with_transactions(count: usize) -> Block {
-    let mut block = Block::default();
-    block.transactions = (0..count)
+    let transactions = (0..count)
         .map(|index| {
             let mut tx = Transaction::new();
             tx.set_nonce(index as u32 + 1);
@@ -33,7 +32,10 @@ fn block_with_transactions(count: usize) -> Block {
             tx
         })
         .collect();
-    block
+    Block {
+        transactions,
+        ..Default::default()
+    }
 }
 
 // ---- engine port mocks ----------------------------------------------------

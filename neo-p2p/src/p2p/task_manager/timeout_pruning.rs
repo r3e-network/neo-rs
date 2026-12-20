@@ -517,13 +517,14 @@ mod tests {
     use super::super::{
         BLOCK_INDEX_REDUNDANT_SPAN, BLOCK_INDEX_URGENT_SPAN, FRONTIER_REDUNDANT_DELAY,
     };
-    use std::time::Duration;
 
     // The reinforcement covers less than the urgent span: outside it a request
     // round already prefers the peers with the shortest queues.
     #[test]
     fn redundant_span_stays_inside_the_urgent_span() {
-        assert!(BLOCK_INDEX_REDUNDANT_SPAN <= BLOCK_INDEX_URGENT_SPAN);
-        assert!(FRONTIER_REDUNDANT_DELAY < Duration::from_secs(5));
+        const {
+            assert!(BLOCK_INDEX_REDUNDANT_SPAN <= BLOCK_INDEX_URGENT_SPAN);
+            assert!(FRONTIER_REDUNDANT_DELAY.as_secs() < 5);
+        }
     }
 }

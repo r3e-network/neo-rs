@@ -129,7 +129,7 @@ fn newmap_reuses_neo_vm_rs_map_semantics() {
 #[test]
 fn stack_item_byte_conversion_reuses_neo_vm_rs_stack_value_rules() {
     let workspace = workspace_root();
-    let stack_item = read_source(workspace.join("neo-vm/src/stack_item/stack_item.rs"));
+    let stack_item = read_source(workspace.join("neo-vm/src/stack_item/item.rs"));
 
     assert!(
         stack_item.contains("to_byte_string_bytes()"),
@@ -152,7 +152,7 @@ fn stack_item_byte_conversion_reuses_neo_vm_rs_stack_value_rules() {
 #[test]
 fn stack_item_primitive_truthiness_reuses_neo_vm_rs_rules() {
     let workspace = workspace_root();
-    let stack_item = read_source(workspace.join("neo-vm/src/stack_item/stack_item.rs"));
+    let stack_item = read_source(workspace.join("neo-vm/src/stack_item/item.rs"));
     let as_bool_start = stack_item
         .find("pub fn as_bool(&self)")
         .expect("StackItem::as_bool should exist");
@@ -191,7 +191,7 @@ fn stack_item_primitive_truthiness_reuses_neo_vm_rs_rules() {
 #[test]
 fn stack_item_convert_to_byte_targets_reuses_neo_vm_rs_conversion_semantics() {
     let workspace = workspace_root();
-    let stack_item = read_source(workspace.join("neo-vm/src/stack_item/stack_item.rs"));
+    let stack_item = read_source(workspace.join("neo-vm/src/stack_item/item.rs"));
 
     assert!(
         stack_item.contains("crate::semantics::conversion::convert_value"),
@@ -218,7 +218,7 @@ fn stack_item_convert_to_byte_targets_reuses_neo_vm_rs_conversion_semantics() {
 #[test]
 fn stack_item_convert_to_boolean_reuses_neo_vm_rs_for_safe_sources_only() {
     let workspace = workspace_root();
-    let stack_item = read_source(workspace.join("neo-vm/src/stack_item/stack_item.rs"));
+    let stack_item = read_source(workspace.join("neo-vm/src/stack_item/item.rs"));
 
     assert!(
         stack_item.contains("target_type @ StackItemType::Boolean"),

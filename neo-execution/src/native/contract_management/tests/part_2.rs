@@ -92,12 +92,13 @@ fn get_contract_hashes_excludes_destroyed_contract_in_same_snapshot() {
 #[test]
 fn update_counter_peek_matches_the_stored_record() {
     let snapshot = PersistenceDataCache::new(false);
-    let mut contract = ContractState::default();
-    contract.id = 7;
-    contract.hash = UInt160::from_bytes(&[0x11; 20]).expect("hash");
-    contract.nef = make_nef(vec![OpCode::RET.byte()]);
-    contract.manifest = default_manifest();
-    contract.update_counter = 0;
+    let mut contract = ContractState {
+        id: 7,
+        hash: UInt160::from_bytes(&[0x11; 20]).expect("hash"),
+        nef: make_nef(vec![OpCode::RET.byte()]),
+        manifest: default_manifest(),
+        update_counter: 0,
+    };
     add_contract_to_snapshot(&snapshot, &contract);
 
     // The contract metadata cache keys records on `(hash, update_counter)`, so

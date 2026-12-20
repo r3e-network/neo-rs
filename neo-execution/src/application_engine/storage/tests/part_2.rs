@@ -16,9 +16,11 @@ fn runtime_notify_rejects_aliased_compound_and_oversized_payload_legacy_and_basi
         if huyao {
             settings.hardforks.insert(Hardfork::HfHuyao, 1);
         }
-        let mut contract = ContractState::default();
-        contract.id = CONTRACT_ID;
-        contract.hash = UInt160::from_bytes(&[0x55; 20]).unwrap();
+        let mut contract = ContractState {
+            id: CONTRACT_ID,
+            hash: UInt160::from_bytes(&[0x55; 20]).unwrap(),
+            ..Default::default()
+        };
         contract.manifest.abi.events.push(
             crate::manifest::ContractEventDescriptor::new(
                 "Ev".to_string(),
@@ -128,9 +130,11 @@ fn send_notification_counted_huyao_preserves_shared_compound_identity_and_coerce
     // Activating `HfHuyao` at 1 keeps `from_policy == false` while enabling `HfHuyao`.
     settings.hardforks.insert(Hardfork::HfHuyao, 1);
 
-    let mut contract = ContractState::default();
-    contract.id = CONTRACT_ID;
-    contract.hash = UInt160::from_bytes(&[0x55; 20]).unwrap();
+    let contract = ContractState {
+        id: CONTRACT_ID,
+        hash: UInt160::from_bytes(&[0x55; 20]).unwrap(),
+        ..Default::default()
+    };
 
     let run_send = |shared: bool| -> (i64, Vec<StackItem>) {
         let snapshot = Arc::new(PersistenceDataCache::new(false));
@@ -363,9 +367,11 @@ fn witness_condition_group_and_called_by_group_do_not_require_read_states() {
     )
     .expect("point");
 
-    let mut caller_contract = ContractState::default();
-    caller_contract.id = 10;
-    caller_contract.hash = UInt160::from_bytes(&[0x10; 20]).unwrap();
+    let mut caller_contract = ContractState {
+        id: 10,
+        hash: UInt160::from_bytes(&[0x10; 20]).unwrap(),
+        ..Default::default()
+    };
     caller_contract
         .manifest
         .groups
@@ -374,9 +380,11 @@ fn witness_condition_group_and_called_by_group_do_not_require_read_states() {
             signature: vec![0u8; 64],
         });
 
-    let mut callee_contract = ContractState::default();
-    callee_contract.id = 11;
-    callee_contract.hash = UInt160::from_bytes(&[0x11; 20]).unwrap();
+    let mut callee_contract = ContractState {
+        id: 11,
+        hash: UInt160::from_bytes(&[0x11; 20]).unwrap(),
+        ..Default::default()
+    };
     callee_contract
         .manifest
         .groups

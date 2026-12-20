@@ -118,14 +118,9 @@ manual_let_else = "warn"
 doc_overindented_list_items = "allow"
 doc_lazy_continuation = "allow"
 large_enum_variant = "allow"
-module_inception = "allow"
 type_complexity = "allow"
-len_zero = "allow"
-nonminimal_bool = "allow"
 enum_variant_names = "allow"
 too_many_arguments = "allow"
-field_reassign_with_default = "allow"
-assertions_on_constants = "allow"
 
 # Cargo 1.100 introduced manifest lints under the `cargo::` namespace. The
 # built-in unused-dependency check only observes the feature/target combination

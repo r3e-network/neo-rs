@@ -9,7 +9,7 @@
 //!   rollback-floor-guarded enclave sealing key)
 //! - **batcher**: Contract-based transaction batching (Solana-inspired)
 //! - **fair_ordering**: Fair transaction ordering for MEV prevention
-//! - **tee_mempool**: Core TEE mempool implementation with the
+//! - **pool**: Core TEE mempool implementation with the
 //!   `Encrypted -> Resolved | Rejected` decrypt-stage state machine
 //!
 //! Simulation caveat: under the `simulation` feature the encrypted mempool
@@ -22,7 +22,7 @@
 mod batcher;
 mod crypto;
 mod fair_ordering;
-mod tee_mempool;
+mod pool;
 
 #[cfg(test)]
 pub use batcher::{ContractBatchScheduler, ExecBatch, SchedulingMetrics};
@@ -33,5 +33,5 @@ pub use crypto::{
 pub use crypto::{CommitteeEpochKey, ContentCipher, KeyEncapsulation, MempoolCiphertext};
 pub use fair_ordering::FairOrderingPolicy;
 #[cfg(test)]
-pub use tee_mempool::{ContentState, ResolveSummary};
-pub use tee_mempool::{ContentEncryptionConfig, EncryptionMode, TeeMempool, TeeMempoolConfig};
+pub use pool::{ContentState, ResolveSummary};
+pub use pool::{ContentEncryptionConfig, EncryptionMode, TeeMempool, TeeMempoolConfig};

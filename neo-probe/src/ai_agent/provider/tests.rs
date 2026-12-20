@@ -41,9 +41,11 @@ fn spawn_redirect_server(location: &str) -> (Url, mpsc::Receiver<String>, thread
 }
 
 fn provider_config(endpoint: Url, credential_env: &str) -> HttpProviderConfig {
-    let mut limits = RuntimeLimits::default();
-    limits.request_timeout_ms = 500;
-    limits.max_retries = 0;
+    let limits = RuntimeLimits {
+        request_timeout_ms: 500,
+        max_retries: 0,
+        ..Default::default()
+    };
     HttpProviderConfig {
         endpoint,
         model: "redirect-security-test".to_owned(),

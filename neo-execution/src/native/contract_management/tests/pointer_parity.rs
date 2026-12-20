@@ -402,8 +402,10 @@ fn deploy_and_update_call_flags_match_aspidochelone_hardfork() {
 
     let mut pre_map = HashMap::new();
     pre_map.insert(Hardfork::HfAspidochelone, 10);
-    let mut pre_settings = ProtocolSettings::default();
-    pre_settings.hardforks = pre_map;
+    let pre_settings = ProtocolSettings {
+        hardforks: pre_map,
+        ..Default::default()
+    };
 
     let mut post_settings = ProtocolSettings::testnet();
     post_settings.hardforks.insert(Hardfork::HfAspidochelone, 0);

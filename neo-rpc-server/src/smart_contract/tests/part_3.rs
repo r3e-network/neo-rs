@@ -132,8 +132,10 @@ async fn diagnostic_traces_capture_native_invocation_and_syscalls() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn invokefunction_reports_unserializable_notification_in_place() {
-    let mut config = RpcServerConfig::default();
-    config.max_gas_invoke = 200_000_000_000;
+    let config = RpcServerConfig {
+        max_gas_invoke: 200_000_000_000,
+        ..Default::default()
+    };
     let server = make_server(config);
     let system = server.system();
     let mut store_cache = system.context().store_snapshot_cache();

@@ -195,17 +195,22 @@ mod tests {
     }
 
     fn pool_with_capacity(capacity: u32) -> MemoryPool {
-        let mut settings = ProtocolSettings::default();
-        settings.memory_pool_max_transactions = capacity as i32;
+        let settings = ProtocolSettings {
+            memory_pool_max_transactions: capacity as i32,
+            ..Default::default()
+        };
         MemoryPool::new(&settings)
     }
 
     fn config(path: &Path) -> NodeConfig {
-        let mut config = NodeConfig::default();
-        let mut section = crate::config::MempoolSection::default();
-        section.persistence_path = Some(path.to_string_lossy().into_owned());
-        config.mempool = Some(section);
-        config
+        let section = crate::config::MempoolSection {
+            persistence_path: Some(path.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        NodeConfig {
+            mempool: Some(section),
+            ..Default::default()
+        }
     }
 
     #[test]
@@ -267,10 +272,14 @@ mod tests {
 
     #[test]
     fn configured_path_follows_the_section_and_ignores_blank_values() {
-        let mut blank = NodeConfig::default();
-        let mut section = crate::config::MempoolSection::default();
-        section.persistence_path = Some("  ".to_owned());
-        blank.mempool = Some(section);
+        let section = crate::config::MempoolSection {
+            persistence_path: Some("  ".to_owned()),
+            ..Default::default()
+        };
+        let blank = NodeConfig {
+            mempool: Some(section),
+            ..Default::default()
+        };
         assert_eq!(configured_path(&blank), None);
         assert_eq!(configured_path(&NodeConfig::default()), None);
         assert_eq!(

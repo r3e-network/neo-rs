@@ -545,7 +545,7 @@ fn full_state_commit_populates_node_cache_on_demand_only() {
     let mut reloaded =
         Trie::new_with_node_cache(store.clone(), root, true, Some(Arc::clone(&cache)));
     assert_eq!(reloaded.get(b"alpha").unwrap(), Some(b"one".to_vec()));
-    assert!(cache.len() > 0, "a cold read must populate the LRU");
+    assert!(!cache.is_empty(), "a cold read must populate the LRU");
 
     let reference_counted_cache = Arc::new(crate::GlobalNodeCache::with_capacity(
         std::num::NonZeroUsize::new(16).unwrap(),
@@ -559,7 +559,7 @@ fn full_state_commit_populates_node_cache_on_demand_only() {
     reference_counted.put(b"alpha", b"one").unwrap();
     reference_counted.commit().unwrap();
     assert!(
-        reference_counted_cache.len() > 0,
+        !reference_counted_cache.is_empty(),
         "reference-counted tries must retain their existing cache refresh"
     );
 }

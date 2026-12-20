@@ -227,7 +227,9 @@ fn test_state_service_storage_keys_are_namespaced() {
 
     // The dedicated id cannot collide with native contracts (small
     // negative ids) or deployed contracts (positive ids).
-    assert!(STATE_ROOT_STORAGE_ID < -100);
+    const {
+        assert!(STATE_ROOT_STORAGE_ID < -100);
+    }
 
     // Root-record and trie-node keys share the id but differ in prefix.
     let node_key = TrieNodeStore::namespaced_key(&[0u8; 33]);

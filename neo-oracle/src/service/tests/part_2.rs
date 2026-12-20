@@ -117,10 +117,12 @@ async fn repeated_start_and_stop_keep_lifecycle_consistent() {
 #[test]
 fn add_response_tx_sign_short_circuits_backup_when_primary_relays() {
     let oracle_key = sample_point(1);
-    let mut snapshot = TestSnapshot::default();
-    snapshot.height = 1;
-    snapshot.tx_block_index = Some(1);
-    snapshot.oracles = vec![oracle_key.clone()];
+    let mut snapshot = TestSnapshot {
+        height: 1,
+        tx_block_index: Some(1),
+        oracles: vec![oracle_key.clone()],
+        ..Default::default()
+    };
     snapshot
         .requests
         .insert(1, sample_request(1, "https://example.com/1"));
@@ -164,10 +166,12 @@ fn add_response_tx_sign_short_circuits_backup_when_primary_relays() {
 #[test]
 fn add_response_tx_sign_stores_expired_primary_and_relays_backup_tx() {
     let oracle_key = sample_point(1);
-    let mut snapshot = TestSnapshot::default();
-    snapshot.height = 10;
-    snapshot.tx_block_index = Some(10);
-    snapshot.oracles = vec![oracle_key.clone()];
+    let mut snapshot = TestSnapshot {
+        height: 10,
+        tx_block_index: Some(10),
+        oracles: vec![oracle_key.clone()],
+        ..Default::default()
+    };
     snapshot
         .requests
         .insert(1, sample_request(1, "https://example.com/1"));
@@ -214,9 +218,11 @@ fn add_response_tx_sign_stores_expired_primary_and_relays_backup_tx() {
 fn check_tx_sign_ignores_non_designated_oracle_signatures() {
     let designated: Vec<ECPoint> = (1..=4).map(sample_point).collect();
     let outsider = sample_point(99);
-    let mut snapshot = TestSnapshot::default();
-    snapshot.height = 1;
-    snapshot.oracles = designated.clone();
+    let snapshot = TestSnapshot {
+        height: 1,
+        oracles: designated.clone(),
+        ..Default::default()
+    };
 
     let relay = Arc::new(TestRelay::default());
     let svc = service(test_settings(true), snapshot.clone(), Arc::clone(&relay));
@@ -279,10 +285,12 @@ async fn stop_clears_in_flight_dedup_state() {
 
 #[test]
 fn add_response_tx_sign_allows_disallowed_url_so_forbidden_settles_on_chain() {
-    let mut snapshot = TestSnapshot::default();
-    snapshot.height = 1;
     let designated: Vec<ECPoint> = (1..=4).map(sample_point).collect();
-    snapshot.oracles = designated.clone();
+    let mut snapshot = TestSnapshot {
+        height: 1,
+        oracles: designated.clone(),
+        ..Default::default()
+    };
     // Request URL points to private loopback (blocked by allow_private_urls = false).
     snapshot
         .requests

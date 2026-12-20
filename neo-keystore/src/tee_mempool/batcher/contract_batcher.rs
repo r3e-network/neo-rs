@@ -38,7 +38,7 @@
 //! }
 //! ```
 
-use crate::tee_mempool::tee_mempool::TeeMempoolEntry;
+use crate::tee_mempool::pool::TeeMempoolEntry;
 use neo_cryptography::hash::Crypto;
 use neo_primitives::UInt160;
 use parking_lot::RwLock;

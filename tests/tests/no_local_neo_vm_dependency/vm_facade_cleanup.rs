@@ -123,7 +123,7 @@ fn istype_reuses_neo_vm_rs_type_semantics_with_shallow_adapter() {
 fn convert_byte_sequence_targets_reuse_neo_vm_rs_conversion_semantics() {
     let workspace = workspace_root();
     let types = read_source(workspace.join("neo-vm/src/jump_table/types.rs"));
-    let stack_item = read_source(workspace.join("neo-vm/src/stack_item/stack_item.rs"));
+    let stack_item = read_source(workspace.join("neo-vm/src/stack_item/item.rs"));
 
     assert!(
         stack_item.contains("crate::semantics::conversion::convert_value"),
@@ -636,7 +636,7 @@ fn local_stack_item_view_shims_are_removed() {
 fn unused_primitive_stack_item_wrappers_are_removed() {
     let workspace = workspace_root();
     let stack_item_module = read_source(workspace.join("neo-vm/src/stack_item/mod.rs"));
-    let stack_item = read_source(workspace.join("neo-vm/src/stack_item/stack_item.rs"));
+    let stack_item = read_source(workspace.join("neo-vm/src/stack_item/item.rs"));
 
     for relative in [
         "neo-core/src/neo_vm/stack_item/boolean.rs",
@@ -675,7 +675,7 @@ fn unused_primitive_stack_item_wrappers_are_removed() {
 fn unused_interop_interface_stack_item_wrapper_is_removed() {
     let workspace = workspace_root();
     let stack_item_module = read_source(workspace.join("neo-vm/src/stack_item/mod.rs"));
-    let stack_item = read_source(workspace.join("neo-vm/src/stack_item/stack_item.rs"));
+    let stack_item = read_source(workspace.join("neo-vm/src/stack_item/item.rs"));
 
     assert!(
         !workspace
@@ -686,7 +686,7 @@ fn unused_interop_interface_stack_item_wrapper_is_removed() {
     );
     assert!(
         stack_item.contains("pub trait InteropInterface")
-            && stack_item_module.contains("pub use stack_item::InteropInterface"),
+            && stack_item_module.contains("pub use item::InteropInterface"),
         "the live host-runtime InteropInterface trait should remain in StackItem"
     );
 }

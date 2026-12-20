@@ -149,9 +149,11 @@ mod neofs_timeout_tests {
             }
         });
 
-        let mut settings = OracleServiceSettings::default();
-        settings.neofs_endpoint = format!("http://{addr}");
-        settings.neofs_timeout = Duration::from_millis(50);
+        let settings = OracleServiceSettings {
+            neofs_endpoint: format!("http://{addr}"),
+            neofs_timeout: Duration::from_millis(50),
+            ..Default::default()
+        };
 
         let url = "neofs://2B157953A1C4E7877D53A1E921672A8B7A6F5888D79D3B0335A8C77F3A1D0E43/2B157953A1C4E7877D53A1E921672A8B7A6F5888D79D3B0335A8C77F3A1D0E43";
         let (code, body) = OracleNeoFsProtocol::new()

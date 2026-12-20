@@ -309,9 +309,11 @@ fn native_startup_gate_stays_closed_without_complete_isolation() {
         "neo-probe"
     });
     std::fs::write(&executable, b"worker test fixture").unwrap();
-    let mut section = DiagnosticsSection::default();
-    section.restricted_probe_enabled = true;
-    section.restricted_probe_worker_path = executable.to_string_lossy().into_owned();
+    let section = DiagnosticsSection {
+        restricted_probe_enabled: true,
+        restricted_probe_worker_path: executable.to_string_lossy().into_owned(),
+        ..Default::default()
+    };
     assert!(matches!(
         validate_probe_startup(&section, &NativeProbeContainment),
         Err(ProbeStartupError::UnsupportedContainment(_))

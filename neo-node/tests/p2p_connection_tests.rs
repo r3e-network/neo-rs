@@ -89,11 +89,11 @@ async fn test_p2p_minimal_channels() -> Result<()> {
 
 #[tokio::test]
 async fn test_p2p_protocol_settings() -> Result<()> {
-    let mut protocol_settings = ProtocolSettings::default();
-
-    // Configure for testnet
-    protocol_settings.network = 0x334F454E;
-    protocol_settings.seed_list = vec![];
+    let protocol_settings = ProtocolSettings {
+        network: 0x334F454E,
+        seed_list: vec![],
+        ..Default::default()
+    };
 
     let system = NeoSystem::new(protocol_settings.clone(), None, None)?;
 
@@ -106,13 +106,13 @@ async fn test_p2p_protocol_settings() -> Result<()> {
 
 #[tokio::test]
 async fn test_p2p_seed_list_configuration() -> Result<()> {
-    let mut protocol_settings = ProtocolSettings::default();
-
-    // Add seed nodes (even though we won't connect in tests)
-    protocol_settings.seed_list = vec![
-        "seed1.neo.org:10333".to_string(),
-        "seed2.neo.org:10333".to_string(),
-    ];
+    let protocol_settings = ProtocolSettings {
+        seed_list: vec![
+            "seed1.neo.org:10333".to_string(),
+            "seed2.neo.org:10333".to_string(),
+        ],
+        ..Default::default()
+    };
 
     let system = NeoSystem::new(protocol_settings.clone(), None, None)?;
 

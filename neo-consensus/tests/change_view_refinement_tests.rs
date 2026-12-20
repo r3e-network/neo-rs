@@ -237,5 +237,7 @@ fn test_coq_integration_constant_values() {
     // Maximum view constant
     const MAX_VIEW: u8 = 255;
     assert_eq!(MAX_VIEW, 255);
-    assert!(254 < MAX_VIEW); // 254 can advance to 255
+    const {
+        assert!(254 < MAX_VIEW); // 254 can advance to 255
+    }
 }

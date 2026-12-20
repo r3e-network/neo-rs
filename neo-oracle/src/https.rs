@@ -391,10 +391,12 @@ mod tests {
             let _ = socket.shutdown().await;
         });
 
-        let mut settings = OracleServiceSettings::default();
-        settings.allow_private_host = true;
+        let mut settings = OracleServiceSettings {
+            allow_private_host: true,
+            max_response_size: 96 * 1024,
+            ..Default::default()
+        };
         settings.url_blacklist.clear();
-        settings.max_response_size = 96 * 1024;
 
         let url = url::Url::parse(&format!("http://{addr}/big")).expect("url");
         let (code, text) = OracleHttpsProtocol::new().process(&settings, url).await;
@@ -428,8 +430,10 @@ mod tests {
             let _ = socket.shutdown().await;
         });
 
-        let mut settings = OracleServiceSettings::default();
-        settings.allow_private_host = true;
+        let mut settings = OracleServiceSettings {
+            allow_private_host: true,
+            ..Default::default()
+        };
         settings.url_blacklist.clear();
 
         let url = url::Url::parse(&format!("http://{addr}/ows")).expect("url");
@@ -468,8 +472,10 @@ mod tests {
 
         assert_eq!(MAX_ORACLE_RESPONSE_SIZE, 65_535);
 
-        let mut settings = OracleServiceSettings::default();
-        settings.allow_private_host = true;
+        let settings = OracleServiceSettings {
+            allow_private_host: true,
+            ..Default::default()
+        };
 
         // 1. Missing Content-Type -> ContentTypeNotSupported (not Error).
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");

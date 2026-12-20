@@ -113,10 +113,10 @@ async fn test_system_shutdown_graceful() -> Result<()> {
 
 #[tokio::test]
 async fn test_protocol_settings_validation() -> Result<()> {
-    let mut protocol_settings = ProtocolSettings::default();
-
-    // Test with custom network magic
-    protocol_settings.network = 0x334F454E; // NEO3 mainnet
+    let protocol_settings = ProtocolSettings {
+        network: 0x334F454E, // NEO3 mainnet
+        ..Default::default()
+    };
     let system = NeoSystem::new(protocol_settings.clone(), None, None)?;
 
     assert_eq!(system.settings().network, 0x334F454E);

@@ -31,7 +31,7 @@ fn make_test_entry(index: u8, syscalls: u32) -> TeeMempoolEntry {
         network_fee: index as i64 * 1000,
         system_fee: (index as i64 + 1) * 5000, // Increased base gas
         sender,
-        content_state: crate::tee_mempool::tee_mempool::ContentState::Resolved,
+        content_state: crate::tee_mempool::pool::ContentState::Resolved,
         resolved_data: None,
     }
 }
@@ -159,7 +159,7 @@ fn test_clear_scheduler() {
         let tx = make_test_entry(i, 1);
         scheduler.add_transaction(tx);
     }
-    assert!(scheduler.len() > 0);
+    assert!(!scheduler.is_empty());
 
     // Clear
     scheduler.clear();

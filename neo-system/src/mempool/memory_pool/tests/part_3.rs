@@ -459,8 +459,10 @@ fn update_pool_for_block_persisted_short_circuits_when_empty() {
 
 #[test]
 fn full_pool_low_fee_tx_rejects_with_out_of_memory_before_state_dependent_check() {
-    let mut settings = ProtocolSettings::default();
-    settings.memory_pool_max_transactions = 2;
+    let settings = ProtocolSettings {
+        memory_pool_max_transactions: 2,
+        ..Default::default()
+    };
     let snapshot = PersistenceDataCache::new(false);
     let mut pool = test_balance_pool(&settings);
 
@@ -508,8 +510,10 @@ fn full_pool_low_fee_tx_rejects_with_out_of_memory_before_state_dependent_check(
 
 #[test]
 fn full_pool_expired_low_fee_tx_returns_expired_instead_of_out_of_memory() {
-    let mut settings = ProtocolSettings::default();
-    settings.memory_pool_max_transactions = 2;
+    let settings = ProtocolSettings {
+        memory_pool_max_transactions: 2,
+        ..Default::default()
+    };
     let snapshot = PersistenceDataCache::new(false);
     let mut pool = test_balance_pool(&settings);
 
@@ -549,8 +553,10 @@ fn full_pool_expired_low_fee_tx_returns_expired_instead_of_out_of_memory() {
 
 #[test]
 fn sender_counts_and_try_get_with_verified_stay_consistent() {
-    let mut settings = ProtocolSettings::default();
-    settings.memory_pool_max_transactions = 2;
+    let settings = ProtocolSettings {
+        memory_pool_max_transactions: 2,
+        ..Default::default()
+    };
     let snapshot = PersistenceDataCache::new(false);
     let mut pool = test_balance_pool(&settings);
 

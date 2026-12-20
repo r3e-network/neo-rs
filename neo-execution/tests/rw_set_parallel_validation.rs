@@ -197,9 +197,11 @@ fn untracked_engine(
 /// storage context.
 fn load_as_contract(engine: &mut ApplicationEngine, script: Vec<u8>) {
     let hash = UInt160::from_bytes(&[0x42; 20]).expect("contract hash");
-    let mut contract = ContractState::default();
-    contract.id = CONTRACT_ID;
-    contract.hash = hash;
+    let contract = ContractState {
+        id: CONTRACT_ID,
+        hash,
+        ..Default::default()
+    };
     engine.put_contract_cache(hash, contract);
     engine
         .load_script(script, CallFlags::ALL, Some(hash))

@@ -726,8 +726,10 @@ mod tests {
         use crate::ExecutionEngineLimits;
         use crate::stack_item::Array;
 
-        let mut custom = ExecutionEngineLimits::default();
-        custom.max_shift = 512;
+        let custom = ExecutionEngineLimits {
+            max_shift: 512,
+            ..Default::default()
+        };
 
         let mut pow_engine = ExecutionEngine::new_with_limits(
             None,

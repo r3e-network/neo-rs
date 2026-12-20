@@ -71,11 +71,13 @@ fn contract_basic_method_names_are_unique() {
 
 #[test]
 fn contract_basic_method_parameter_counts_are_valid() {
-    assert!(ContractBasicMethod::VERIFY_P_COUNT == -1 || ContractBasicMethod::VERIFY_P_COUNT >= 0);
-    assert!(ContractBasicMethod::INITIALIZE_P_COUNT >= 0);
-    assert!(ContractBasicMethod::DEPLOY_P_COUNT >= 0);
-    assert!(ContractBasicMethod::UPDATE_P_COUNT >= 0);
-    assert!(ContractBasicMethod::DESTROY_P_COUNT >= 0);
+    const {
+        assert!(ContractBasicMethod::VERIFY_P_COUNT == -1 || ContractBasicMethod::VERIFY_P_COUNT >= 0);
+        assert!(ContractBasicMethod::INITIALIZE_P_COUNT >= 0);
+        assert!(ContractBasicMethod::DEPLOY_P_COUNT >= 0);
+        assert!(ContractBasicMethod::UPDATE_P_COUNT >= 0);
+        assert!(ContractBasicMethod::DESTROY_P_COUNT >= 0);
+    }
 }
 
 #[test]

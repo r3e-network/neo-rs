@@ -14,9 +14,11 @@ fn send_notification_tracks_context_count_and_enforces_engine_wide_cap() {
     settings.hardforks.insert(Hardfork::HfHuyao, u32::MAX);
 
     let contract_hash = UInt160::from_bytes(&[0x55; 20]).unwrap();
-    let mut contract = ContractState::default();
-    contract.id = CONTRACT_ID;
-    contract.hash = contract_hash;
+    let contract = ContractState {
+        id: CONTRACT_ID,
+        hash: contract_hash,
+        ..Default::default()
+    };
 
     let snapshot = Arc::new(PersistenceDataCache::new(false));
     let mut engine = ApplicationEngine::new(

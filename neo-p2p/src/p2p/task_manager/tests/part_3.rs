@@ -433,21 +433,23 @@ async fn on_new_tasks_marks_available_only_when_not_in_flight() {
 fn peer_download_limits_are_consistent() {
     // A full pipeline of answered requests is held in the receive buffer until
     // persistence; a smaller buffer would evict and re-download the tail.
-    assert!(
-        TaskSession::MAX_RECEIVED_BLOCKS > BLOCK_INDEX_PEER_PIPELINE as usize,
-        "the receive buffer must hold a full peer pipeline"
-    );
-    assert!(BLOCK_INDEX_REQUEST_BATCH <= BLOCK_INDEX_PEER_PIPELINE);
-    assert!(BLOCK_INDEX_MIN_REQUEST_RUN <= BLOCK_INDEX_PEER_PIPELINE);
-    assert!(
-        BLOCK_INDEX_MIN_PIPELINE >= BLOCK_INDEX_MIN_REQUEST_RUN
-            && BLOCK_INDEX_MIN_PIPELINE <= BLOCK_INDEX_PEER_PIPELINE,
-        "however slowly a peer delivers, a request is worth sending it"
-    );
-    assert!(
-        BLOCK_INDEX_LOOKAHEAD > BLOCK_INDEX_PEER_PIPELINE,
-        "the global window must be reachable with a few peers"
-    );
+    const {
+        assert!(
+            TaskSession::MAX_RECEIVED_BLOCKS > BLOCK_INDEX_PEER_PIPELINE as usize,
+            "the receive buffer must hold a full peer pipeline"
+        );
+        assert!(BLOCK_INDEX_REQUEST_BATCH <= BLOCK_INDEX_PEER_PIPELINE);
+        assert!(BLOCK_INDEX_MIN_REQUEST_RUN <= BLOCK_INDEX_PEER_PIPELINE);
+        assert!(
+            BLOCK_INDEX_MIN_PIPELINE >= BLOCK_INDEX_MIN_REQUEST_RUN
+                && BLOCK_INDEX_MIN_PIPELINE <= BLOCK_INDEX_PEER_PIPELINE,
+            "however slowly a peer delivers, a request is worth sending it"
+        );
+        assert!(
+            BLOCK_INDEX_LOOKAHEAD > BLOCK_INDEX_PEER_PIPELINE,
+            "the global window must be reachable with a few peers"
+        );
+    }
 }
 
 #[tokio::test]

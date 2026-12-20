@@ -165,7 +165,9 @@ fn execution_context_requires_exact_height_and_tip_hash() {
 #[test]
 fn command_policy_clears_environment_and_accepts_no_arguments() {
     let command = restricted_worker_command(Path::new("neo-probe.exe"));
-    assert!(WORKER_LAUNCH_POLICY.empty_environment);
+    const {
+        assert!(WORKER_LAUNCH_POLICY.empty_environment);
+    }
     assert_eq!(WORKER_LAUNCH_POLICY.argument_count, 0);
     assert_eq!(command.as_std().get_args().count(), 0);
 }

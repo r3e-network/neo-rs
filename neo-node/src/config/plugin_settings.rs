@@ -478,8 +478,10 @@ fn build_oracle_service_settings(
     auto_start: Option<bool>,
     unhandled_exception_policy: Option<String>,
 ) -> OracleServiceSettings {
-    let mut settings = OracleServiceSettings::default();
-    settings.network = network.unwrap_or(default_network);
+    let mut settings = OracleServiceSettings {
+        network: network.unwrap_or(default_network),
+        ..Default::default()
+    };
     if !nodes.is_empty() {
         settings.nodes = nodes;
     }

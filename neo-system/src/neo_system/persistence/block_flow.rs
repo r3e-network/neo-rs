@@ -192,7 +192,7 @@ impl NeoSystem {
             {
                 return Err("block write-back batch requires contiguous block hashes".to_string());
             }
-            all_empty_fast_candidate &= block.transactions.is_empty() && block.index() > 0 && true;
+            all_empty_fast_candidate &= block.transactions.is_empty() && block.index() > 0;
             previous = Some((block.index(), hash));
         }
 
