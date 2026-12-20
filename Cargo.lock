@@ -2501,7 +2501,6 @@ dependencies = [
 name = "neo-node"
 version = "0.26.0"
 dependencies = [
- "aes-gcm",
  "anyhow",
  "async-trait",
  "axum",

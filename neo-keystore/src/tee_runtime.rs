@@ -5,11 +5,11 @@
 //! rpc-free. Gated behind the `integration` feature (default on since Phase 9,
 //! F14), which also activates the wallet/protocol/contract edges it needs.
 
-use crate::tee::mempool::{
+use crate::tee_mempool::{
     CommitteeEpochKey, ContentEncryptionConfig, EncryptionMode, FairOrderingPolicy,
     KeyEncapsulation, TeeMempool, TeeMempoolConfig,
 };
-use neo_keystore::tee::{
+use crate::tee::{
     attestation::AttestationService,
     enclave::{EnclaveConfig, TeeEnclave},
     wallet::TeeWalletProvider,
@@ -52,14 +52,14 @@ impl SgxIdentityPins {
 /// closed: a pin that cannot be enforced must never be dropped silently.
 fn pinned_sgx_identity(
     read: impl Fn(&str) -> Option<String>,
-) -> neo_keystore::tee::TeeResult<SgxIdentityPins> {
+) -> crate::tee::TeeResult<SgxIdentityPins> {
     let invalid = |name: &str, detail: &str| {
-        neo_keystore::tee::TeeError::enclave_init_error(
-            neo_keystore::tee::EnclaveInitError::InvalidConfiguration,
+        crate::tee::TeeError::enclave_init_error(
+            crate::tee::EnclaveInitError::InvalidConfiguration,
             format!("{name} {detail}"),
         )
     };
-    let hash = |name: &str| -> neo_keystore::tee::TeeResult<Option<[u8; 32]>> {
+    let hash = |name: &str| -> crate::tee::TeeResult<Option<[u8; 32]>> {
         let Some(value) = read(name) else {
             return Ok(None);
         };
@@ -123,16 +123,47 @@ impl std::fmt::Debug for PrivacyEncryption {
     }
 }
 
+/// Operator environment overrides supplied by the host binary (`neo-node`).
+#[derive(Debug, Clone, Default)]
+pub struct TeeRuntimeEnv {
+    /// Override backend name (`NEO_TEE_BACKEND`).
+    pub backend: Option<String>,
+    /// Allow SGX simulation in release builds (`NEO_TEE_ALLOW_SIMULATION`).
+    pub allow_simulation: bool,
+    /// Expected SGX MRENCLAVE hex pin (`NEO_TEE_SGX_EXPECTED_MRENCLAVE`).
+    pub expected_mrenclave: Option<String>,
+    /// Expected SGX MRSIGNER hex pin (`NEO_TEE_SGX_EXPECTED_MRSIGNER`).
+    pub expected_mrsigner: Option<String>,
+    /// Minimum SGX ISV SVN (`NEO_TEE_SGX_MIN_ISV_SVN`).
+    pub min_isv_svn: Option<String>,
+    /// Allow ephemeral CVM session key fallback (`NEO_TEE_ALLOW_EPHEMERAL_CVM_KEY`).
+    pub allow_ephemeral_cvm_key: bool,
+}
+
+impl TeeRuntimeEnv {
+    fn get(&self, name: &str) -> Option<String> {
+        match name {
+            ENV_SGX_EXPECTED_MRENCLAVE => self.expected_mrenclave.clone(),
+            ENV_SGX_EXPECTED_MRSIGNER => self.expected_mrsigner.clone(),
+            ENV_SGX_MIN_ISV_SVN => self.min_isv_svn.clone(),
+            _ => None,
+        }
+    }
+}
+
 impl PrivacyEncryption {
-    /// Resolves the `[privacy]` config section into an encryption mode.
+    /// Resolves `[privacy]` config values into an encryption mode.
     ///
     /// Fails closed on unknown modes or missing/invalid key material so that
     /// startup names exactly what is missing.
-    pub fn resolve(section: &crate::tee::config::PrivacySection) -> Result<Self, String> {
-        match section.encryption_mode.as_str() {
+    pub fn resolve(
+        encryption_mode: &str,
+        committee_epoch_key_hex: Option<&str>,
+        committee_epoch_id: Option<u64>,
+        allow_plaintext: bool,
+    ) -> Result<Self, String> {
+        match encryption_mode {
             "committee_key" => {
-                let allow_plaintext =
-                    crate::env::flag("NEO_TEE_ALLOW_PLAINTEXT_EPOCH_KEY", false);
                 if !cfg!(debug_assertions) && !allow_plaintext {
                     return Err(
                         "privacy: plaintext committee_epoch_key_hex in TOML is refused in release \
@@ -141,15 +172,13 @@ impl PrivacyEncryption {
                             .to_string(),
                     );
                 }
-                if section.committee_epoch_key_hex.is_some() {
+                if committee_epoch_key_hex.is_some() {
                     warn!(
                         target: "neo::tee",
                         "using plaintext committee_epoch_key_hex from config (prefer EpochKeyGrant for production TEEs)"
                     );
                 }
-                let hex_text = section
-                    .committee_epoch_key_hex
-                    .as_deref()
+                let hex_text = committee_epoch_key_hex
                     .map(str::trim)
                     .ok_or_else(|| {
                         "privacy: encryption_mode = \"committee_key\" requires \
@@ -167,7 +196,7 @@ impl PrivacyEncryption {
                     )
                 })?;
                 Ok(Self::CommitteeKey {
-                    epoch_id: section.committee_epoch_id.unwrap_or(1),
+                    epoch_id: committee_epoch_id.unwrap_or(1),
                     secret: zeroize::Zeroizing::new(secret),
                 })
             }
@@ -236,26 +265,63 @@ pub fn active_runtime() -> Option<Arc<TeeRuntime>> {
 
 impl TeeRuntime {
     /// Initialize the TEE runtime with the pre-privacy (plaintext mirroring)
-    /// behavior. Byte-identical to the behavior before privacy mode existed.
+    /// behavior and default (strict) environment overrides.
     pub fn new(
         data_path: PathBuf,
         ordering_policy: &str,
         mempool_capacity: usize,
-    ) -> Result<Self, neo_keystore::tee::TeeError> {
-        Self::build(data_path, ordering_policy, mempool_capacity, None)
+    ) -> Result<Self, crate::tee::TeeError> {
+        Self::build(
+            data_path,
+            ordering_policy,
+            mempool_capacity,
+            None,
+            &TeeRuntimeEnv::default(),
+        )
     }
 
-    /// Initialize the TEE runtime with privacy mode explicitly enabled.
-    ///
-    /// The mempool stores only ciphertext plus hashes; decrypted payloads are
-    /// surfaced only after `resolve_pending` moves entries to `Resolved`.
+    /// Initialize the TEE runtime with explicit host-supplied environment overrides.
+    pub fn new_with_env(
+        data_path: PathBuf,
+        ordering_policy: &str,
+        mempool_capacity: usize,
+        env: &TeeRuntimeEnv,
+    ) -> Result<Self, crate::tee::TeeError> {
+        Self::build(data_path, ordering_policy, mempool_capacity, None, env)
+    }
+
+    /// Initialize the TEE runtime with privacy mode explicitly enabled and
+    /// default (strict) environment overrides.
     pub fn with_privacy(
         data_path: PathBuf,
         ordering_policy: &str,
         mempool_capacity: usize,
         privacy: PrivacyEncryption,
-    ) -> Result<Self, neo_keystore::tee::TeeError> {
-        Self::build(data_path, ordering_policy, mempool_capacity, Some(&privacy))
+    ) -> Result<Self, crate::tee::TeeError> {
+        Self::build(
+            data_path,
+            ordering_policy,
+            mempool_capacity,
+            Some(&privacy),
+            &TeeRuntimeEnv::default(),
+        )
+    }
+
+    /// Initialize the TEE runtime with privacy mode and explicit host overrides.
+    pub fn with_privacy_and_env(
+        data_path: PathBuf,
+        ordering_policy: &str,
+        mempool_capacity: usize,
+        privacy: PrivacyEncryption,
+        env: &TeeRuntimeEnv,
+    ) -> Result<Self, crate::tee::TeeError> {
+        Self::build(
+            data_path,
+            ordering_policy,
+            mempool_capacity,
+            Some(&privacy),
+            env,
+        )
     }
 
     fn build(
@@ -263,40 +329,40 @@ impl TeeRuntime {
         ordering_policy: &str,
         mempool_capacity: usize,
         privacy: Option<&PrivacyEncryption>,
-    ) -> Result<Self, neo_keystore::tee::TeeError> {
+        env: &TeeRuntimeEnv,
+    ) -> Result<Self, crate::tee::TeeError> {
         info!(target: "neo::tee", "Initializing TEE runtime");
 
         // Create enclave configuration
-        let backend = match crate::env::value("NEO_TEE_BACKEND") {
-            Some(raw) => raw.parse::<neo_keystore::tee::TeeBackend>().map_err(|msg| {
-                neo_keystore::tee::TeeError::enclave_init_error(
-                    neo_keystore::tee::EnclaveInitError::InvalidConfiguration,
+        let backend = match env.backend.as_deref() {
+            Some(raw) => raw.parse::<crate::tee::TeeBackend>().map_err(|msg| {
+                crate::tee::TeeError::enclave_init_error(
+                    crate::tee::EnclaveInitError::InvalidConfiguration,
                     format!("invalid NEO_TEE_BACKEND: {msg}"),
                 )
             })?,
-            None => neo_keystore::tee::TeeBackend::IntelSgx,
+            None => crate::tee::TeeBackend::IntelSgx,
         };
-        let allow_simulation = crate::env::flag("NEO_TEE_ALLOW_SIMULATION", false);
-        let simulation = backend == neo_keystore::tee::TeeBackend::IntelSgx && !cfg!(feature = "tee-sgx");
+        let allow_simulation = env.allow_simulation;
+        let simulation = backend == crate::tee::TeeBackend::IntelSgx && !cfg!(feature = "tee-sgx");
         if simulation && !cfg!(debug_assertions) && !allow_simulation {
-            return Err(neo_keystore::tee::TeeError::enclave_init_error(
-                neo_keystore::tee::EnclaveInitError::InvalidConfiguration,
+            return Err(crate::tee::TeeError::enclave_init_error(
+                crate::tee::EnclaveInitError::InvalidConfiguration,
                 "TEE simulation mode is not allowed in release builds without NEO_TEE_ALLOW_SIMULATION=1",
             ));
         }
 
-        let pins = pinned_sgx_identity(crate::env::value)?;
-        if pins.is_pinned() && (simulation || backend != neo_keystore::tee::TeeBackend::IntelSgx) {
-            return Err(neo_keystore::tee::TeeError::enclave_init_error(
-                neo_keystore::tee::EnclaveInitError::InvalidConfiguration,
+        let pins = pinned_sgx_identity(|name| env.get(name))?;
+        if pins.is_pinned() && (simulation || backend != crate::tee::TeeBackend::IntelSgx) {
+            return Err(crate::tee::TeeError::enclave_init_error(
+                crate::tee::EnclaveInitError::InvalidConfiguration,
                 "SGX identity pins (NEO_TEE_SGX_EXPECTED_MRENCLAVE, NEO_TEE_SGX_EXPECTED_MRSIGNER, \
                  NEO_TEE_SGX_MIN_ISV_SVN) cannot be enforced by a simulated or non-SGX backend; \
                  refusing to initialize without enforcing them",
             ));
         }
 
-        let allow_ephemeral_cvm_key =
-            crate::env::flag("NEO_TEE_ALLOW_EPHEMERAL_CVM_KEY", false);
+        let allow_ephemeral_cvm_key = env.allow_ephemeral_cvm_key;
 
         let enclave_config = EnclaveConfig {
             backend,
@@ -317,11 +383,11 @@ impl TeeRuntime {
         enclave.initialize()?;
 
         // Log enclave mode
-        if backend == neo_keystore::tee::TeeBackend::Software {
+        if backend == crate::tee::TeeBackend::Software {
             warn!(target: "neo::tee", "TEE enclave initialized in SOFTWARE mode (OS-hardened; NO hardware isolation)");
-        } else if backend == neo_keystore::tee::TeeBackend::IntelSgx && cfg!(feature = "tee-sgx") {
+        } else if backend == crate::tee::TeeBackend::IntelSgx && cfg!(feature = "tee-sgx") {
             info!(target: "neo::tee", "TEE enclave initialized in SGX hardware mode");
-        } else if backend == neo_keystore::tee::TeeBackend::IntelSgx {
+        } else if backend == crate::tee::TeeBackend::IntelSgx {
             warn!(target: "neo::tee", "TEE enclave initialized in SIMULATION mode (not secure for production)");
         } else {
             info!(target: "neo::tee", backend = %backend, "TEE enclave initialized");
@@ -421,13 +487,13 @@ impl TeeRuntime {
     }
 
     /// Generate attestation report for the TEE
-    pub fn generate_attestation(&self) -> Result<Vec<u8>, neo_keystore::tee::TeeError> {
+    pub fn generate_attestation(&self) -> Result<Vec<u8>, crate::tee::TeeError> {
         let report = self.attestation.generate_report(b"neo-node-attestation")?;
         Ok(report.to_bytes())
     }
 
     /// Shutdown the TEE runtime
-    pub fn shutdown(&self) -> Result<(), neo_keystore::tee::TeeError> {
+    pub fn shutdown(&self) -> Result<(), crate::tee::TeeError> {
         info!(target: "neo::tee", "Shutting down TEE runtime");
         self.enclave.shutdown()
     }
@@ -437,7 +503,7 @@ impl TeeRuntime {
     /// This validates:
     /// - TEE mempool add/order/proof path
     /// - TEE wallet key creation + signature path
-    pub fn run_startup_self_checks(&self) -> Result<(), neo_keystore::tee::TeeError> {
+    pub fn run_startup_self_checks(&self) -> Result<(), crate::tee::TeeError> {
         let tx_hash = neo_primitives::random::random_array::<32>();
         let sender = neo_primitives::random::random_array::<20>();
         let payload = STARTUP_SELF_CHECK_WALLET.as_bytes().to_vec();
@@ -450,7 +516,7 @@ impl TeeRuntime {
         if self.privacy_enabled() {
             let summary = self.mempool.resolve_pending();
             if summary.resolved != 1 || summary.rejected != 0 {
-                return Err(neo_keystore::tee::TeeError::OrderingError(format!(
+                return Err(crate::tee::TeeError::OrderingError(format!(
                     "TEE mempool encrypted self-check failed: resolved {}, rejected {}",
                     summary.resolved, summary.rejected
                 )));
@@ -459,14 +525,14 @@ impl TeeRuntime {
 
         let ordered = self.mempool.get_ordered_hashes(1);
         if ordered.first().copied() != Some(tx_hash) {
-            return Err(neo_keystore::tee::TeeError::OrderingError(
+            return Err(crate::tee::TeeError::OrderingError(
                 "TEE mempool ordering self-check failed".to_string(),
             ));
         }
 
         let proof = self.mempool.generate_ordering_proof()?;
         if proof.public_key.is_empty() || proof.signature.is_empty() {
-            return Err(neo_keystore::tee::TeeError::OrderingError(
+            return Err(crate::tee::TeeError::OrderingError(
                 "TEE mempool ordering proof self-check failed".to_string(),
             ));
         }
@@ -518,12 +584,12 @@ impl TeeRuntime {
     fn recreate_startup_wallet(
         &self,
         wallet_path: &Path,
-    ) -> Result<neo_keystore::tee::TeeWallet, neo_keystore::tee::TeeError> {
+    ) -> Result<crate::tee::TeeWallet, crate::tee::TeeError> {
         match std::fs::remove_dir_all(wallet_path) {
             Ok(()) => {}
             Err(io_err) if io_err.kind() == ErrorKind::NotFound => {}
             Err(io_err) => {
-                return Err(neo_keystore::tee::TeeError::Other(format!(
+                return Err(crate::tee::TeeError::Other(format!(
                     "failed to remove stale startup self-check wallet {}: {io_err}",
                     wallet_path.display()
                 )));
@@ -535,8 +601,8 @@ impl TeeRuntime {
 }
 
 fn run_wallet_signing_self_check(
-    wallet: &neo_keystore::tee::TeeWallet,
-) -> Result<(), neo_keystore::tee::TeeError> {
+    wallet: &crate::tee::TeeWallet,
+) -> Result<(), crate::tee::TeeError> {
     if wallet.list_keys().is_empty() {
         let _ = wallet.create_key(Some("startup-self-check".to_string()))?;
     }
@@ -545,7 +611,7 @@ fn run_wallet_signing_self_check(
         .default_account()
         .or_else(|| wallet.list_keys().into_iter().next())
         .ok_or_else(|| {
-            neo_keystore::tee::TeeError::Other(
+            crate::tee::TeeError::Other(
                 "TEE wallet self-check did not produce any keys".to_string(),
             )
         })?;
@@ -554,7 +620,7 @@ fn run_wallet_signing_self_check(
         b"neo-node-tee-signature-self-check",
     )?;
     if signature.is_empty() {
-        return Err(neo_keystore::tee::TeeError::Other(
+        return Err(crate::tee::TeeError::Other(
             "TEE wallet self-check produced an empty signature".to_string(),
         ));
     }
@@ -562,10 +628,10 @@ fn run_wallet_signing_self_check(
     Ok(())
 }
 
-fn is_stale_startup_wallet_error(err: &neo_keystore::tee::TeeError) -> bool {
+fn is_stale_startup_wallet_error(err: &crate::tee::TeeError) -> bool {
     matches!(
         err,
-        neo_keystore::tee::TeeError::UnsealingFailed(_) | neo_keystore::tee::TeeError::CryptoError(_)
+        crate::tee::TeeError::UnsealingFailed(_) | crate::tee::TeeError::CryptoError(_)
     )
 }
 

@@ -7,11 +7,12 @@
 //! `crate::tee_integration::*` path used by startup/consensus.
 
 use neo_keystore::tee::attestation::AttestationService;
-use crate::tee::mempool::{ContentCipher, KeyEncapsulation, MempoolCiphertext};
+use neo_keystore::tee_mempool::{ContentCipher, KeyEncapsulation, MempoolCiphertext};
 use std::sync::Arc;
 
-pub(crate) use crate::tee::runtime::{
-    PrivacyEncryption, TeeRuntime, active_runtime, clear_active_runtime, register_active_runtime,
+pub(crate) use neo_keystore::tee_runtime::{
+    PrivacyEncryption, TeeRuntime, TeeRuntimeEnv, active_runtime, clear_active_runtime,
+    register_active_runtime,
 };
 
 /// Host-side decrypting submitter backing the opt-in

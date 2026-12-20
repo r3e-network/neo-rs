@@ -27,6 +27,13 @@ pub mod signer_server;
 /// TEE sealing, attestation, wallet and fair-ordering support (feature `tee`).
 #[cfg(feature = "tee")]
 pub mod tee;
+/// Confidential encrypted mempool and fair-ordering batcher (feature `tee`).
+#[cfg(feature = "tee")]
+#[cfg_attr(not(test), allow(dead_code, unreachable_pub))]
+pub mod tee_mempool;
+/// TEE enclave/mempool runtime orchestration (feature `tee`).
+#[cfg(feature = "tee")]
+pub mod tee_runtime;
 /// Distributed ECDSA P-256 (`secp256r1`) threshold signing (MPC-TSS, feature `tss`).
 #[cfg(feature = "tss")]
 pub mod tss;

@@ -14,13 +14,13 @@ fn make_test_entry(index: u8, syscalls: u32) -> TeeMempoolEntry {
     let sender = [index; 20];
 
     // Create OrderingKey manually (no Default impl)
-    let ordering_key = crate::tee::mempool::fair_ordering::OrderingKey {
+    let ordering_key = crate::tee_mempool::fair_ordering::OrderingKey {
         primary: index as u64,
         secondary: 0,
         tx_hash: hash,
     };
 
-    let timing = crate::tee::mempool::fair_ordering::TransactionTiming::new(index as u64);
+    let timing = crate::tee_mempool::fair_ordering::TransactionTiming::new(index as u64);
 
     // Higher system fees to avoid gas limit issues in tests
     TeeMempoolEntry {
@@ -31,7 +31,7 @@ fn make_test_entry(index: u8, syscalls: u32) -> TeeMempoolEntry {
         network_fee: index as i64 * 1000,
         system_fee: (index as i64 + 1) * 5000, // Increased base gas
         sender,
-        content_state: crate::tee::mempool::tee_mempool::ContentState::Resolved,
+        content_state: crate::tee_mempool::tee_mempool::ContentState::Resolved,
         resolved_data: None,
     }
 }

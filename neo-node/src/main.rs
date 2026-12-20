@@ -99,8 +99,6 @@ mod startup;
 #[cfg(any(feature = "admin", feature = "full", feature = "mdbx"))]
 mod store_stat;
 #[cfg(feature = "tee")]
-mod tee;
-#[cfg(feature = "tee")]
 mod tee_integration;
 #[cfg(test)]
 mod test_support;

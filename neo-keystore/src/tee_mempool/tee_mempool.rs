@@ -5,12 +5,12 @@
 //! 2. Transaction ordering is fair and verifiable
 //! 3. Front-running and sandwich attacks are prevented
 
-use neo_keystore::tee::enclave::TeeEnclave;
-use neo_keystore::tee::error::{TeeError, TeeResult};
-use crate::tee::mempool::crypto::{
+use crate::tee::enclave::TeeEnclave;
+use crate::tee::error::{TeeError, TeeResult};
+use crate::tee_mempool::crypto::{
     CommitteeEpochKey, ContentCipher, KeyEncapsulation, MempoolCiphertext,
 };
-use crate::tee::mempool::fair_ordering::{
+use crate::tee_mempool::fair_ordering::{
     FairOrderingPolicy, OrderingKey, TransactionTiming, compute_ordering_key,
     compute_threshold_decrypted_ordering_key,
 };
@@ -86,7 +86,7 @@ pub enum ContentState {
 pub enum EncryptionMode {
     /// Simulated Keypers committee: a single epoch key encapsulates the
     /// per-payload data keys (threshold share splitting is future work,
-    /// see `crate::tee::mempool::crypto::CommitteeEpochKey`).
+    /// see `crate::tee_mempool::crypto::CommitteeEpochKey`).
     CommitteeKey {
         /// The committee epoch the pool seals contents for.
         epoch_id: u64,
@@ -268,7 +268,7 @@ struct ContentEncryption {
 ///
 /// With content encryption enabled (see [`TeeMempool::with_content_encryption`]
 /// or `TeeMempoolConfig::encrypt_contents = true`), `add_transaction`
-/// encrypts the payload through `crate::tee::mempool::crypto` before storage:
+/// encrypts the payload through `crate::tee_mempool::crypto` before storage:
 /// the host-visible pool state contains only ciphertext envelopes plus
 /// transaction hashes. Decryption is a separate stage driven by
 /// [`TeeMempool::resolve_pending`], which runs the fail-closed

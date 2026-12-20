@@ -26,7 +26,7 @@
 //! ## Example Usage
 //!
 //! ```rust,ignore
-//! use crate::tee::mempool::batcher::{ContractBatchScheduler, ExecBatch};
+//! use crate::tee_mempool::batcher::{ContractBatchScheduler, ExecBatch};
 //!
 //! let mut scheduler = ContractBatchScheduler::new();
 //! let batches = scheduler.schedule(&mempool_transactions);
@@ -38,7 +38,7 @@
 //! }
 //! ```
 
-use crate::tee::mempool::tee_mempool::TeeMempoolEntry;
+use crate::tee_mempool::tee_mempool::TeeMempoolEntry;
 use neo_cryptography::hash::Crypto;
 use neo_primitives::UInt160;
 use parking_lot::RwLock;

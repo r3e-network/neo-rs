@@ -22,7 +22,7 @@
 //! 3. Decryption goes through the mempool content state machine
 //!    (`Encrypted -> Resolved | Rejected`); AEAD tag verification failure or
 //!    decapsulation failure rejects the entry fail-closed (see
-//!    `crate::tee::mempool::tee_mempool`).
+//!    `crate::tee_mempool::tee_mempool`).
 //!
 //! # Ciphertext envelope
 //!
@@ -57,10 +57,10 @@
 //! the enclave boundary. Phase A deliberately covers only the
 //! "encrypted intake -> TEE decrypt -> ordered hash table" link.
 
-use neo_keystore::tee::enclave::{KeyDerivationParams, SealedData, TeeEnclave, derive_key_hkdf};
+use crate::tee::enclave::{KeyDerivationParams, SealedData, TeeEnclave, derive_key_hkdf};
 #[cfg(test)]
-use neo_keystore::tee::enclave::rollback_floor;
-use neo_keystore::tee::error::{TeeError, TeeResult};
+use crate::tee::enclave::rollback_floor;
+use crate::tee::error::{TeeError, TeeResult};
 use aes_gcm::{
     Aes256Gcm, Nonce,
     aead::{Aead, KeyInit, Payload},

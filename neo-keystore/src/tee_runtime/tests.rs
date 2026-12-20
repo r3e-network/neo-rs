@@ -6,7 +6,7 @@ use tempfile::tempdir;
 fn software_backend_never_reports_hardware_attested_even_in_release_config() {
     let temp = tempdir().unwrap();
     let cfg = EnclaveConfig {
-        backend: neo_keystore::tee::TeeBackend::Software,
+        backend: crate::tee::TeeBackend::Software,
         sealed_data_path: temp.path().to_path_buf(),
         debug_mode: false,
         heap_size_mb: 64,
@@ -49,7 +49,7 @@ fn test_tee_runtime_creation() {
             Err(err) => {
                 std::assert_matches!(
                     err,
-                    neo_keystore::tee::TeeError::EnclaveInitError { .. },
+                    crate::tee::TeeError::EnclaveInitError { .. },
                     "unexpected error: {err}"
                 );
             }
@@ -80,7 +80,7 @@ fn test_tee_runtime_startup_self_checks() {
             Err(err) => {
                 std::assert_matches!(
                     err,
-                    neo_keystore::tee::TeeError::EnclaveInitError { .. },
+                    crate::tee::TeeError::EnclaveInitError { .. },
                     "unexpected error: {err}"
                 );
             }
@@ -165,42 +165,36 @@ fn test_tee_runtime_creation_with_real_sgx_evidence_when_opted_in() {
 // The privacy tests below are the only users of these types, and every one of
 // them compiles only when `tee-sgx` is off, so the import is gated the same way.
 #[cfg(not(feature = "tee-sgx"))]
-use crate::tee::mempool::{ContentState, MODE_TEE_SEALED_KEY, MempoolCiphertext};
+use crate::tee_mempool::{ContentState, MODE_TEE_SEALED_KEY, MempoolCiphertext};
 
 #[test]
 fn privacy_encryption_resolve_validates_fail_closed() {
-    let mut section = crate::tee::config::PrivacySection::default();
-    assert!(!section.enabled);
     assert!(matches!(
-        PrivacyEncryption::resolve(&section).unwrap(),
+        PrivacyEncryption::resolve("tee_sealed_key", None, None, false).unwrap(),
         PrivacyEncryption::TeeSealedKey
     ));
 
-    section.encryption_mode = "committee_key".to_string();
-    let err = PrivacyEncryption::resolve(&section).unwrap_err();
+    let err = PrivacyEncryption::resolve("committee_key", None, None, false).unwrap_err();
     assert!(err.contains("committee_epoch_key_hex"), "unexpected: {err}");
 
-    section.committee_epoch_key_hex = Some("zz".to_string());
-    let err = PrivacyEncryption::resolve(&section).unwrap_err();
+    let err = PrivacyEncryption::resolve("committee_key", Some("zz"), None, false).unwrap_err();
     assert!(err.contains("hex"), "unexpected: {err}");
 
-    section.committee_epoch_key_hex = Some("ab".repeat(31));
-    let err = PrivacyEncryption::resolve(&section).unwrap_err();
+    let k31 = "ab".repeat(31);
+    let err = PrivacyEncryption::resolve("committee_key", Some(&k31), None, false).unwrap_err();
     assert!(err.contains("32 bytes"), "unexpected: {err}");
 
-    section.committee_epoch_key_hex = Some("ab".repeat(33));
-    let err = PrivacyEncryption::resolve(&section).unwrap_err();
+    let k33 = "ab".repeat(33);
+    let err = PrivacyEncryption::resolve("committee_key", Some(&k33), None, false).unwrap_err();
     assert!(err.contains("32 bytes"), "unexpected: {err}");
 
-    section.committee_epoch_key_hex = Some("ab".repeat(32));
-    section.committee_epoch_id = Some(5);
-    match PrivacyEncryption::resolve(&section).unwrap() {
+    let k32 = "ab".repeat(32);
+    match PrivacyEncryption::resolve("committee_key", Some(&k32), Some(5), false).unwrap() {
         PrivacyEncryption::CommitteeKey { epoch_id, .. } => assert_eq!(epoch_id, 5),
         other => panic!("unexpected mode: {other:?}"),
     }
 
-    section.encryption_mode = "bogus".to_string();
-    let err = PrivacyEncryption::resolve(&section).unwrap_err();
+    let err = PrivacyEncryption::resolve("bogus", Some(&k32), Some(5), false).unwrap_err();
     assert!(err.contains("unknown encryption_mode"), "unexpected: {err}");
 }
 
@@ -322,8 +316,8 @@ fn privacy_mode_rejected_entry_fails_closed_out_of_candidates() {
     // Simulate a partial rollback of the floor witness: tx1 burned counter
     // 1 and tx2 counter 2, so a floor of 1 still covers tx1 while tx2 is no
     // longer covered and must fail closed at decapsulation time.
-    let floor = neo_keystore::tee::enclave::rollback_floor::floor_path(temp.path());
-    neo_keystore::tee::enclave::rollback_floor::store(&floor, 1).expect("floor store");
+    let floor = crate::tee::enclave::rollback_floor::floor_path(temp.path());
+    crate::tee::enclave::rollback_floor::store(&floor, 1).expect("floor store");
 
     let summary = runtime.mempool.resolve_pending();
     assert_eq!(summary.resolved, 1);

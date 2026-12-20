@@ -38,9 +38,14 @@ pub(crate) fn maybe_enable_tee_runtime(
 
     let privacy = match privacy_section {
         Some(section) => Some(
-            crate::tee_integration::PrivacyEncryption::resolve(section)
-                .map_err(|err| anyhow::anyhow!(err))
-                .context("invalid [privacy] configuration")?,
+            crate::tee_integration::PrivacyEncryption::resolve(
+                &section.encryption_mode,
+                section.committee_epoch_key_hex.as_deref(),
+                section.committee_epoch_id,
+                crate::env::flag("NEO_TEE_ALLOW_PLAINTEXT_EPOCH_KEY", false),
+            )
+            .map_err(|err| anyhow::anyhow!(err))
+            .context("invalid [privacy] configuration")?,
         ),
         None => None,
     };
@@ -56,18 +61,29 @@ pub(crate) fn maybe_enable_tee_runtime(
                 .max(1)
         });
 
+    let tee_env = crate::tee_integration::TeeRuntimeEnv {
+        backend: crate::env::value("NEO_TEE_BACKEND"),
+        allow_simulation: crate::env::flag("NEO_TEE_ALLOW_SIMULATION", false),
+        expected_mrenclave: crate::env::value("NEO_TEE_SGX_EXPECTED_MRENCLAVE"),
+        expected_mrsigner: crate::env::value("NEO_TEE_SGX_EXPECTED_MRSIGNER"),
+        min_isv_svn: crate::env::value("NEO_TEE_SGX_MIN_ISV_SVN"),
+        allow_ephemeral_cvm_key: crate::env::flag("NEO_TEE_ALLOW_EPHEMERAL_CVM_KEY", false),
+    };
+
     let runtime_result = if let Some(mode) = &privacy {
-        crate::tee_integration::TeeRuntime::with_privacy(
+        crate::tee_integration::TeeRuntime::with_privacy_and_env(
             cli.tee_data_path.clone(),
             &cli.tee_ordering_policy,
             mempool_capacity,
             mode.clone(),
+            &tee_env,
         )
     } else {
-        crate::tee_integration::TeeRuntime::new(
+        crate::tee_integration::TeeRuntime::new_with_env(
             cli.tee_data_path.clone(),
             &cli.tee_ordering_policy,
             mempool_capacity,
+            &tee_env,
         )
     };
 

@@ -1,5 +1,5 @@
 use super::*;
-use neo_keystore::tee::enclave::EnclaveConfig;
+use crate::tee::enclave::EnclaveConfig;
 use tempfile::tempdir;
 
 fn setup_mempool() -> (tempfile::TempDir, TeeMempool) {
@@ -268,7 +268,7 @@ fn test_committee_mode_host_sees_only_ciphertext_then_orders_after_decrypt() {
         let decoded = MempoolCiphertext::decode(&stored).unwrap();
         assert_eq!(
             decoded.mode,
-            crate::tee::mempool::crypto::MODE_COMMITTEE_KEY
+            crate::tee_mempool::crypto::MODE_COMMITTEE_KEY
         );
         assert_eq!(decoded.epoch_id, 7);
 
@@ -349,7 +349,7 @@ fn test_tee_sealed_mode_round_trip() {
     );
     assert_eq!(
         MempoolCiphertext::decode(&stored_a).unwrap().mode,
-        crate::tee::mempool::crypto::MODE_TEE_SEALED_KEY
+        crate::tee_mempool::crypto::MODE_TEE_SEALED_KEY
     );
 
     let summary = mempool.resolve_pending();
@@ -519,8 +519,8 @@ fn test_tee_sealed_floor_rollback_rejected() {
 
     // Roll the external floor witness back below the sealed-blob
     // counters: the blobs are no longer covered by floor history.
-    let floor_path = neo_keystore::tee::enclave::rollback_floor::floor_path(temp.path());
-    neo_keystore::tee::enclave::rollback_floor::store(&floor_path, 0).unwrap();
+    let floor_path = crate::tee::enclave::rollback_floor::floor_path(temp.path());
+    crate::tee::enclave::rollback_floor::store(&floor_path, 0).unwrap();
 
     // Reset both entries to Encrypted so the decrypt stage runs again
     // against the rolled-back floor (simulates a restart + replay).

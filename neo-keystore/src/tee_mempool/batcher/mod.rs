@@ -28,7 +28,7 @@
 //! # Usage Example
 //!
 //! ```rust,ignore
-//! use crate::tee::mempool::batcher::{ContractBatchScheduler, ExecBatch};
+//! use crate::tee_mempool::batcher::{ContractBatchScheduler, ExecBatch};
 //!
 //! // Create scheduler (or reuse singleton)
 //! let scheduler = ContractBatchScheduler::new();
