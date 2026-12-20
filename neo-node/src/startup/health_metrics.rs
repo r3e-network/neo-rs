@@ -345,8 +345,7 @@ pub(crate) fn spawn_metrics_pump(
 ///
 /// - fast-path outcome counters from [`NeoSystem::execution_stats`]
 /// - the selected [`NeoSystem::execution_mode`]
-/// - read cache and write buffer snapshots from the store's
-///   `Store::acceleration_stats` port
+/// - write buffer snapshots from the store's `Store::acceleration_stats` port
 /// - state-root node cache and warm-root retention from the state service
 /// - block-level native `OnPersist`/`PostPersist` and MPT stage timings from
 ///   the same persistence profile
@@ -516,10 +515,9 @@ mod tests {
 
         let snapshot = collect_acceleration_snapshot(&system);
 
-        // The in-memory provider runs neither a read cache nor a write buffer,
+        // The in-memory provider runs no write buffer,
         // and no state service is registered, so every optional source is
         // absent instead of silently reporting zeros as measurements.
-        assert!(snapshot.read_cache.is_none());
         assert!(snapshot.write_buffer.is_none());
         assert!(snapshot.state_root_node_cache.is_none());
         assert!(!snapshot.profiling_enabled);
@@ -533,7 +531,6 @@ mod tests {
         );
 
         let text = snapshot.export_prometheus();
-        assert!(text.contains("neo_storage_acceleration_enabled{component=\"read_cache\"} 0"));
         assert!(text.contains("neo_storage_acceleration_enabled{component=\"write_buffer\"} 0"));
         assert!(text.contains("neo_execution_profiling_enabled 0"));
         assert!(text.contains("neo_native_hook_seconds_total{phase=\"on_persist\"} 0"));

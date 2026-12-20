@@ -48,9 +48,7 @@ mod input_format;
 #[cfg(feature = "mcp")]
 mod mcp_stdio;
 mod memory_guard;
-mod migration;
 mod schema_version;
-mod sentinel;
 mod shadow_canary;
 #[cfg(any(feature = "full", feature = "mdbx", test))]
 mod snapshot_bundle;

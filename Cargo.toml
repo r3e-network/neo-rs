@@ -223,7 +223,6 @@ hashbrown = { version = "0.14", features = ["serde"] }
 rustc-hash = "2.1"
 indexmap = { version = "=2.8.0", features = ["serde"] }
 lru = "0.18"
-fastbloom = { version = "0.17", default-features = false }
 bitflags = "2.4"
 bitvec = { version = "1.0.1", default-features = false, features = ["alloc"] }
 dashmap = "6.2.1"

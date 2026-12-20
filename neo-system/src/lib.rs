@@ -30,6 +30,8 @@ pub mod mempool;
 /// Oracle service runtime, host binding, and NeoFS client (feature `oracle`).
 #[cfg(feature = "oracle")]
 pub mod oracle;
+/// Embeddable Node-as-a-Library SDK (`NeoNodeBuilder`).
+pub mod sdk;
 pub mod services;
 // Phase 1 S3: the state-root service lives in the dedicated `neo-state-service`
 // crate. The re-export freezes every historical `crate::state_service::*` /

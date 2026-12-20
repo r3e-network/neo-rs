@@ -1034,7 +1034,6 @@ impl NeoSystem {
         }
         let config = DataCacheConfig {
             track_reads_in_write_cache: !committing.is_empty() || !committed.is_empty(),
-            enable_read_cache: false,
             enable_hot_key_cache: false,
             ..Default::default()
         };
@@ -1146,7 +1145,6 @@ impl NeoSystem {
         let cached = self.simple_tx_fast_cache.lock().take();
         let config = DataCacheConfig {
             track_reads_in_write_cache: !committing.is_empty() || !committed.is_empty(),
-            enable_read_cache: false,
             enable_hot_key_cache: false,
             ..Default::default()
         };

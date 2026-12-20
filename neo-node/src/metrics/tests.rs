@@ -6,7 +6,6 @@ use super::enums::*;
 
 use crate::test_support::{read_workspace_file, workspace_root};
 use neo_primitives::codec::CacheCountersSnapshot;
-use neo_storage::persistence::read_cache::ReadCacheStatsSnapshot;
 use neo_storage::persistence::store::StoreAccelerationStats;
 use neo_storage::persistence::write_batch_buffer::WriteBatchStatsSnapshot;
 use neo_system::state_service::StateRootNodeCacheStats;
@@ -21,8 +20,6 @@ const LABEL_SCHEMA: &[(&str, &[&str])] = &[
     (
         "reason",
         &[
-            "oversized",
-            "budget",
             "engine_state",
             "native_unavailable",
             "participant_kind",
@@ -31,7 +28,7 @@ const LABEL_SCHEMA: &[(&str, &[&str])] = &[
         ],
     ),
     ("mode", &["canonical", "auto", "verify"]),
-    ("component", &["read_cache", "write_buffer"]),
+    ("component", &["write_buffer"]),
     (
         "phase",
         &["on_persist", "post_persist", "speculative", "serial"],
@@ -80,23 +77,6 @@ fn populated_snapshot() -> AccelerationSnapshot {
     profile.empty_blocks.on_persist = Duration::from_millis(250);
     profile.empty_blocks.post_persist = Duration::from_millis(50);
     let acceleration = StoreAccelerationStats {
-        read_cache: Some(ReadCacheStatsSnapshot {
-            counters: CacheCountersSnapshot {
-                hits: 100,
-                misses: 20,
-                evictions: 7,
-            },
-            prefetches: 30,
-            prefetch_hits: 25,
-            inserts: 90,
-            current_entries: 42,
-            current_bytes: 4096,
-            rejected_oversized: 5,
-            rejected_budget: 2,
-            prefetch_stale_skips: 6,
-            bloom_filter_checks: 40,
-            bloom_filter_negatives: 12,
-        }),
         write_buffer: Some(WriteBatchStatsSnapshot {
             batches_flushed: 8,
             operations_written: 800,

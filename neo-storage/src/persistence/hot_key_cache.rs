@@ -1,17 +1,9 @@
 //! Sharded hot-key cache for logical storage items.
 //!
-//! The RocksDB block cache accelerates reads at the byte level, and
-//! [`crate::persistence::read_cache::ReadCache`] accelerates them per
-//! [`StorageKey`], but the latter is a single `RwLock<LruCache<..>>`: `LruCache::get`
-//! needs `&mut self`, so every hit serialises on one write lock and updates an
-//! access clock. Contract execution reads a small set of keys (native
-//! governance/state entries, token balances) extremely often, so that single
-//! lock is a measurable per-read cost.
-//!
-//! This cache keeps the same logical unit (a `StorageKey` -> `StorageItem`
-//! pair) in a fixed number of independently locked shards. A read locks one
-//! shard instead of the global cache, and a `StorageItem` clone is an `Arc`
-//! bump, so a hit performs no deserialization at all.
+//! Avoids serializing hot point reads behind a single write-locked LRU by
+//! keeping logical `StorageKey` -> `StorageItem` pairs in a fixed number of
+//! independently locked shards. A read locks one shard, and a `StorageItem`
+//! clone is an `Arc` bump, so a hit performs no deserialization at all.
 //!
 //! Correctness contract:
 //! - Only values read from committed backing state may be inserted. The

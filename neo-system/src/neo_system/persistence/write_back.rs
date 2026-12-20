@@ -41,7 +41,6 @@ impl BlockWriteBack {
     ) -> Self {
         let config = DataCacheConfig {
             track_reads_in_write_cache: true,
-            enable_read_cache: false,
             enable_hot_key_cache: false,
             ..Default::default()
         };

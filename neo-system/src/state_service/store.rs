@@ -619,7 +619,6 @@ pub(crate) fn lightweight_store_cache(store: Arc<dyn Store>, read_only: bool) ->
         store,
         read_only,
         DataCacheConfig {
-            enable_read_cache: false,
             enable_hot_key_cache: false,
             track_reads_in_write_cache: false,
             ..DataCacheConfig::default()

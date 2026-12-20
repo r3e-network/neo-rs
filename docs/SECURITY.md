@@ -6,12 +6,6 @@
 
 This document provides comprehensive security information for the neo-rs project, a professional Rust implementation of the Neo N3 blockchain node.
 
-## Runtime Security Mode
-
-- By default, native contract execution runs in a compatibility-first mode to preserve consensus parity with Neo N3 reference nodes.
-- Optional strict native checks can be enabled with `NEO_NATIVE_STRICT_SECURITY=1`.
-- Strict mode is intended for controlled hardening/testing workflows and must be parity-validated before production consensus use.
-
 ## Table of Contents
 
 - [Security Model](#security-model)

@@ -77,27 +77,6 @@ impl FastPathDeclineReason {
 }
 
 /// Read-cache inserts rejected by the admission checks.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum RejectedInsert {
-    /// The entry alone exceeded the per-entry share of the byte budget.
-    Oversized,
-    /// The byte budget stayed exhausted after eviction.
-    Budget,
-}
-
-impl RejectedInsert {
-    /// Every exported rejection reason, in exposition order.
-    pub(super) const ALL: [Self; 2] = [Self::Oversized, Self::Budget];
-
-    /// Label value for `neo_storage_read_cache_rejected_total`.
-    pub(super) const fn label(self) -> &'static str {
-        match self {
-            Self::Oversized => "oversized",
-            Self::Budget => "budget",
-        }
-    }
-}
-
 /// MPT persistence stages with a dedicated timer in `neo-system`.
 ///
 /// The stage set is fixed by `ExecutionStats`, so the `stage` label is bounded

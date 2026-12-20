@@ -2,10 +2,7 @@
 
 use super::{
     commit_profile::{StoreCommitProfiler, StoreCommitStage, StoreCommitTimer},
-    data_cache::{
-        DataCacheConfig, DataCacheError, DataCacheResult, PersistenceDataCache,
-        PrefetchMetricsSnapshot, cache::StoreBacking,
-    },
+    data_cache::{DataCacheConfig, DataCacheError, DataCacheResult, PersistenceDataCache, cache::StoreBacking},
     read_only_store::{ReadOnlyStore, ReadOnlyStoreGeneric},
     store::Store,
     store_snapshot::StoreSnapshot,
@@ -48,13 +45,10 @@ impl StoreCache {
 
     /// Initializes a new instance of the StoreCache class with a store.
     ///
-    /// Automatically disables the layered `ReadCache` LRU/bloom filter when the
-    /// backing store is already in-memory or serves reads directly from OS
-    /// page-cached `mmap` pages (such as `MdbxStore`).
+    /// Keeps the sharded `HotKeyCache` enabled for persistent (`!is_in_memory`)
+    /// stores such as `MdbxStore`.
     pub fn new_from_store(store: Arc<dyn Store>, read_only: bool) -> Self {
-        let bypass_read_cache = store.is_in_memory() || store.is_memory_mapped();
         let config = DataCacheConfig {
-            enable_read_cache: !bypass_read_cache,
             enable_hot_key_cache: !store.is_in_memory(),
             ..DataCacheConfig::default()
         };
@@ -87,12 +81,6 @@ impl StoreCache {
     /// the transaction can still detect that it is the sole owner of that state.
     pub fn data_cache_arc(&self) -> Arc<PersistenceDataCache> {
         Arc::clone(&self.data_cache)
-    }
-
-    /// Returns the speculative prefetch counters.
-    #[must_use]
-    pub fn prefetch_metrics(&self) -> PrefetchMetricsSnapshot {
-        self.data_cache.prefetch_metrics()
     }
 
     /// Releases the backing snapshot's pinned MVCC read-only transaction if it

@@ -86,7 +86,7 @@ use neo_primitives::UInt256;
 use neo_primitives::codec::HashSetCache;
 use neo_protocol::hardfork::Hardfork;
 pub(super) use neo_protocol::protocol_settings::ProtocolSettings;
-use neo_storage::persistence::data_cache::{DataCacheConfig, PrefetchConfig};
+use neo_storage::persistence::data_cache::DataCacheConfig;
 use neo_storage::persistence::{
     StoreCache, StoreFactory, store::Store, store_provider::StoreProvider,
 };
@@ -392,29 +392,6 @@ impl NeoSystem {
     }
 
     /// Creates a NeoSystem with an explicit speculative prefetch configuration.
-    ///
-    /// This is the only constructor that can turn storage prefetching on: every
-    /// other entry point keeps the disabled default, so a node that does not use
-    /// this call reads byte-for-byte the same storage it did before the feature
-    /// existed. Genesis is persisted before the function returns.
-    pub fn new_with_state_service_and_storage_prefetch(
-        settings: ProtocolSettings,
-        storage_provider: Option<Arc<dyn StoreProvider>>,
-        storage_path: Option<String>,
-        state_service_settings: Option<crate::state_service::StateServiceSettings>,
-        storage_prefetch: PrefetchConfig,
-    ) -> CoreResult<Arc<Self>> {
-        Self::open_with_genesis_policy_and_hydration(
-            settings,
-            storage_provider,
-            storage_path,
-            state_service_settings,
-            true,
-            LedgerHydration::Complete,
-            storage_prefetch,
-        )
-    }
-
     /// Creates a NeoSystem without persisting genesis.
     ///
     /// Register committing handlers, then call [`Self::persist_genesis_if_absent`].
@@ -432,29 +409,6 @@ impl NeoSystem {
             storage_path,
             state_service_settings,
             false,
-        )
-    }
-
-    /// Creates a NeoSystem that defers genesis and opts into speculative prefetch.
-    ///
-    /// The node host uses this entry point when `[storage.prefetch] enabled` is
-    /// set, because genesis must still be persisted after plugins register. Every
-    /// other constructor keeps prefetching disabled.
-    pub fn new_with_state_service_deferring_genesis_and_storage_prefetch(
-        settings: ProtocolSettings,
-        storage_provider: Option<Arc<dyn StoreProvider>>,
-        storage_path: Option<String>,
-        state_service_settings: Option<crate::state_service::StateServiceSettings>,
-        storage_prefetch: PrefetchConfig,
-    ) -> CoreResult<Arc<Self>> {
-        Self::open_with_genesis_policy_and_hydration(
-            settings,
-            storage_provider,
-            storage_path,
-            state_service_settings,
-            false,
-            LedgerHydration::Complete,
-            storage_prefetch,
         )
     }
 
@@ -476,7 +430,6 @@ impl NeoSystem {
             state_service_settings,
             false,
             LedgerHydration::CheckpointTip,
-            PrefetchConfig::default(),
         )
     }
 
@@ -494,7 +447,6 @@ impl NeoSystem {
             state_service_settings,
             persist_genesis,
             LedgerHydration::Complete,
-            PrefetchConfig::default(),
         )
     }
 
@@ -505,7 +457,6 @@ impl NeoSystem {
         state_service_settings: Option<crate::state_service::StateServiceSettings>,
         persist_genesis: bool,
         hydration: LedgerHydration,
-        storage_prefetch: PrefetchConfig,
     ) -> CoreResult<Arc<Self>> {
         #[cfg(test)]
         let _test_guard = TEST_SYSTEM_MUTEX.lock();
@@ -530,10 +481,7 @@ impl NeoSystem {
         let (store, store_cache_for_hydration) = super::storage::init_store_with_config(
             &store_provider,
             storage_path.as_deref(),
-            DataCacheConfig {
-                prefetch: storage_prefetch,
-                ..DataCacheConfig::default()
-            },
+            DataCacheConfig::default(),
         )?;
 
         let user_agent = format!("/neo-rs:{}/", env!("CARGO_PKG_VERSION"));
@@ -621,7 +569,6 @@ impl NeoSystem {
             current_wallet: Arc::new(RwLock::new(None)),
             store_provider: store_provider.clone(),
             store: store.clone(),
-            store_prefetch: storage_prefetch,
             genesis_block: genesis_block.clone(),
             ledger: ledger.clone(),
             state_service_enabled,
@@ -735,7 +682,6 @@ impl NeoSystem {
         let store_cache = StoreCache::new_from_snapshot_with_config(
             snapshot,
             DataCacheConfig {
-                enable_read_cache: false,
                 enable_hot_key_cache: false,
                 ..DataCacheConfig::default()
             },

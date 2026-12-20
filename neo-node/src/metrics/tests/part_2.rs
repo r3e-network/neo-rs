@@ -6,7 +6,6 @@ use super::super::*;
 use super::*;
 use crate::test_support::{read_workspace_file, workspace_root};
 use neo_primitives::codec::CacheCountersSnapshot;
-use neo_storage::persistence::read_cache::ReadCacheStatsSnapshot;
 use neo_storage::persistence::store::StoreAccelerationStats;
 use neo_storage::persistence::write_batch_buffer::WriteBatchStatsSnapshot;
 use neo_system::state_service::StateRootNodeCacheStats;
@@ -93,20 +92,12 @@ fn absent_components_report_zero_and_disabled() {
     assert_eq!(
         value_of(
             &text,
-            "neo_storage_acceleration_enabled{component=\"read_cache\"}"
-        ),
-        0.0
-    );
-    assert_eq!(
-        value_of(
-            &text,
             "neo_storage_acceleration_enabled{component=\"write_buffer\"}"
         ),
         0.0
     );
     assert_eq!(value_of(&text, "neo_state_root_node_cache_enabled"), 0.0);
     assert_eq!(value_of(&text, "neo_execution_profiling_enabled"), 0.0);
-    assert_eq!(value_of(&text, "neo_storage_read_cache_hits_total"), 0.0);
     assert_eq!(
         value_of(&text, "neo_storage_write_buffer_flushes_total"),
         0.0
@@ -131,15 +122,13 @@ fn absent_components_report_zero_and_disabled() {
 #[test]
 fn present_components_report_enabled() {
     let text = populated_snapshot().export_prometheus();
-    for component in ["read_cache", "write_buffer"] {
-        assert_eq!(
-            value_of(
-                &text,
-                &format!("neo_storage_acceleration_enabled{{component=\"{component}\"}}")
-            ),
-            1.0
-        );
-    }
+    assert_eq!(
+        value_of(
+            &text,
+            "neo_storage_acceleration_enabled{component=\"write_buffer\"}"
+        ),
+        1.0
+    );
     assert_eq!(value_of(&text, "neo_state_root_node_cache_enabled"), 1.0);
 }
 
@@ -348,7 +337,7 @@ fn metrics_documentation_matches_the_exposition() {
         .collect();
     let documented = documented_families(&read_workspace_file("docs/METRICS.md"));
     assert!(
-        documented.len() >= 50,
+        documented.len() >= 40,
         "docs/METRICS.md names only {} families",
         documented.len()
     );

@@ -72,10 +72,6 @@ Practical checks and routines for running the `neo-node` daemon in production.
 - For Docker/compose, update env vars (`NEO_NETWORK`, `NEO_CONFIG`, `NEO_STORAGE`, `NEO_BACKEND`, ports) and `docker compose up -d` to re-create the container.
 - After changes, confirm RPC health and peer counts; watch logs for errors on startup. CORS is disabled by default; if exposing RPC beyond localhost, place it behind a reverse proxy with TLS/auth/rate limiting instead of opening it directly.
 - Ensure the configured log directory exists and is writable (defaults to `/data/Logs` in the production TOML; create it on bare metal or mount it in containers).
-- Native-contract strict security checks are **opt-in**:
-  - default (`NEO_NATIVE_STRICT_SECURITY` unset): compatibility-first behavior for consensus parity.
-  - strict mode (`NEO_NATIVE_STRICT_SECURITY=1`): enables additional native guard/invariant checks for hardening experiments.
-  - do not enable strict mode on production consensus nodes unless you have validated full chain parity for your exact network/data set.
 
 ## TEE operation modes
 - Strict TEE mode (fail-closed): `neo-node --config <path> --tee --tee-data-path <path>`.

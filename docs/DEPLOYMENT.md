@@ -202,10 +202,6 @@ Optional (not recommended for production):
 - `NEO_TEE_SGX_ALLOW_NON_TERMINAL_QV=1`
 - `NEO_TEE_SGX_ALLOW_EXPIRED_COLLATERAL=1`
 
-Consensus compatibility note:
-- `NEO_NATIVE_STRICT_SECURITY` defaults to disabled (compatibility-first native execution).
-- Set `NEO_NATIVE_STRICT_SECURITY=1` only when you explicitly want stricter native guard/invariant checks and have validated full chain parity.
-
 Real-hardware note:
 - If DCAP returns a non-terminal result such as `0xA008` (`configuration and software hardening needed`),
   strict `--tee` mode will fail closed by default.

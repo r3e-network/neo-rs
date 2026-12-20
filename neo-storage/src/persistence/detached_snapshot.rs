@@ -1,5 +1,5 @@
 use super::data_cache::{
-    DataCacheConfig, DataCacheResult, PersistenceDataCache, PrefetchConfig, StoreFindFn, StoreGetFn,
+    DataCacheConfig, DataCacheResult, PersistenceDataCache, StoreFindFn, StoreGetFn,
 };
 use crate::types::SeekDirection;
 use crate::types::{StorageItem, StorageKey};
@@ -159,8 +159,6 @@ impl DetachedSnapshot {
             values
         });
         let config = DataCacheConfig {
-            enable_read_cache: false,
-            prefetch: PrefetchConfig::disabled(),
             track_reads_in_write_cache: false,
             ..DataCacheConfig::default()
         };

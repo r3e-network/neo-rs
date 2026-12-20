@@ -11,7 +11,7 @@
 //! | Family prefix | Source |
 //! | --- | --- |
 //! | `neo_fast_path_*` | `FastPathStatsSnapshot` from `neo-system` |
-//! | `neo_storage_read_cache_*`, `neo_storage_write_buffer_*` | `StoreAccelerationStats` from `neo-storage` |
+//! | `neo_storage_write_buffer_*` | `StoreAccelerationStats` from `neo-storage` |
 //! | `neo_state_root_*` | `StateRootNodeCacheStats` from `neo-state-service` |
 //! | `neo_mpt_stage_seconds_total` | `ExecutionProfileSnapshot` from `neo-system` |
 //! | `neo_native_hook_*` | `ExecutionProfileSnapshot` native hook phases from `neo-system` |

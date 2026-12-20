@@ -51,21 +51,18 @@ fn test_storage_config(path: PathBuf) -> StorageConfig {
     }
 }
 
-/// Exercises a concrete store behind `Arc<dyn Store>` with a write/read
-/// round-trip so the assertions verify real backend behavior, not just
+/// Exercises a concrete store behind `Arc<dyn Store>` with a snapshot write/commit
+/// and read round-trip so the assertions verify real backend behavior, not just
 /// that a provider object was returned.
-///
-/// Writes go through `Arc::get_mut`, which is valid here because the
-/// store was just created and holds a sole reference.
 fn assert_store_roundtrip(store: std::sync::Arc<dyn Store>) {
-    let mut store = store;
     let key = StorageKey::new(11, b"t11-probe".to_vec());
     {
-        let writer =
-            std::sync::Arc::get_mut(&mut store).expect("sole store reference for write access");
+        let mut snap = store.snapshot();
+        let writer = std::sync::Arc::get_mut(&mut snap).expect("sole snapshot handle");
         writer
             .put(key.to_array(), b"t11-value".to_vec())
-            .expect("store put must succeed");
+            .expect("snapshot put must succeed");
+        writer.commit();
     }
     let value = store
         .try_get(&key)

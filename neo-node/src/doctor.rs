@@ -77,7 +77,7 @@ pub(crate) fn run_local_diagnostics(
                         "configured backend '{backend}' does not match detected layout '{detected}' at {}",
                         path.display()
                     ),
-                    hint: Some("pass the matching --backend flag or migrate cleanly with `migrate-engine`".to_string()),
+                    hint: Some("pass the matching --backend flag or re-sync into a fresh data directory".to_string()),
                 });
             } else {
                 checks.push(DoctorCheck {

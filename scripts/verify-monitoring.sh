@@ -65,7 +65,7 @@ required=(
     neo_node_info neo_block_height neo_header_height neo_verified_height
     neo_mempool_verified neo_mempool_unverified neo_connections neo_timeouts_total
     neo_storage_free_bytes neo_storage_total_bytes neo_fast_path_mode
-    neo_storage_read_cache_hits_total neo_mpt_stage_seconds_total
+    neo_mpt_stage_seconds_total
 )
 missing=()
 for family in "${required[@]}"; do

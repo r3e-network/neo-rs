@@ -1,7 +1,7 @@
 use super::{
-    commit_profile::StoreCommitProfiler, read_cache::ReadCacheStatsSnapshot,
-    read_only_store::ReadOnlyStore, store_snapshot::StoreSnapshot,
-    write_batch_buffer::WriteBatchStatsSnapshot, write_store::WriteStore,
+    commit_profile::StoreCommitProfiler, read_only_store::ReadOnlyStore,
+    store_snapshot::StoreSnapshot, write_batch_buffer::WriteBatchStatsSnapshot,
+    write_store::WriteStore,
 };
 use crate::types::StorageKey;
 use parking_lot::RwLock;
@@ -49,8 +49,6 @@ impl SnapshotHandlers {
 /// component that is present but idle.
 #[derive(Debug, Clone, Default)]
 pub struct StoreAccelerationStats {
-    /// Point read cache counters, when this backend runs one.
-    pub read_cache: Option<ReadCacheStatsSnapshot>,
     /// Write-batch buffer counters, when this backend buffers writes.
     pub write_buffer: Option<WriteBatchStatsSnapshot>,
 }
@@ -151,8 +149,7 @@ pub trait Store: ReadOnlyStore + WriteStore<Vec<u8>, Vec<u8>> + Send + Sync + An
     }
 
     /// Returns `true` when this store serves reads directly from memory-mapped
-    /// OS pages (such as `MdbxStore`), so layering a `ReadCache` LRU/Bloom filter
-    /// on top adds lock contention without avoiding disk reads.
+    /// OS pages (such as `MdbxStore`).
     fn is_memory_mapped(&self) -> bool {
         false
     }

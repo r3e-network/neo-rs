@@ -1,6 +1,5 @@
 use std::sync::LazyLock;
 
-use neo_storage::persistence::read_cache::ReadCacheStatsSnapshot;
 use neo_storage::persistence::store::StoreAccelerationStats;
 use neo_storage::persistence::write_batch_buffer::WriteBatchStatsSnapshot;
 use neo_system::state_service::StateRootNodeCacheStats;
@@ -11,7 +10,6 @@ use parking_lot::RwLock;
 
 use super::enums::{
     FastPathOutcome, MPT_STAGE_COUNT, MptStage, NATIVE_HOOK_PHASE_COUNT, NativeHookPhase,
-    RejectedInsert,
 };
 
 /// One observation pass over every acceleration structure the node owns.
@@ -27,8 +25,6 @@ pub(crate) struct AccelerationSnapshot {
     pub parallel: ParallelExecutionSnapshot,
     /// Execution mode selected for block persistence.
     pub execution_mode: ExecutionMode,
-    /// Point read cache counters, when the active store runs one.
-    pub read_cache: Option<ReadCacheStatsSnapshot>,
     /// Write-batch buffer counters, when the active store buffers writes.
     pub write_buffer: Option<WriteBatchStatsSnapshot>,
     /// State-root node cache counters, when the state service is registered.
@@ -76,7 +72,6 @@ impl AccelerationSnapshot {
             fast_path,
             parallel,
             execution_mode,
-            read_cache: acceleration.and_then(|stats| stats.read_cache),
             write_buffer: acceleration.and_then(|stats| stats.write_buffer),
             state_root_node_cache,
             profiling_enabled: profile.enabled,
@@ -106,20 +101,6 @@ impl AccelerationSnapshot {
             FastPathOutcome::Halt => self.fast_path.direct_halts,
             FastPathOutcome::Fault => self.fast_path.direct_faults,
         }
-    }
-
-    pub(super) fn rejected_insert(&self, reason: RejectedInsert) -> u64 {
-        let Some(cache) = self.read_cache.as_ref() else {
-            return 0;
-        };
-        match reason {
-            RejectedInsert::Oversized => cache.rejected_oversized,
-            RejectedInsert::Budget => cache.rejected_budget,
-        }
-    }
-
-    pub(super) fn read_cache_or_default(&self) -> ReadCacheStatsSnapshot {
-        self.read_cache.unwrap_or_default()
     }
 
     pub(super) fn write_buffer_or_default(&self) -> WriteBatchStatsSnapshot {

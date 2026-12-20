@@ -1,5 +1,5 @@
 pub mod commit_profile;
-/// Copy-on-write data cache and prefetching helpers.
+/// Copy-on-write data cache.
 pub mod data_cache;
 /// Immutable detached storage snapshots and disposable overlays.
 pub mod detached_snapshot;
@@ -8,8 +8,6 @@ pub mod hot_key_cache;
 pub mod index;
 /// Storage backend providers (`MemoryStore`, `MdbxStoreProvider`).
 pub mod providers;
-/// LRU read cache with negative-lookup bloom filter.
-pub mod read_cache;
 /// Read-only storage traits.
 pub mod read_only_store;
 pub mod serialization;
@@ -39,10 +37,6 @@ pub use detached_snapshot::{
 pub use hot_key_cache::{
     DEFAULT_HOT_KEY_CACHE_CAPACITY, HOT_KEY_CACHE_SHARDS, HotKeyCache, HotKeyCacheStats,
     HotKeyCacheStatsSnapshot,
-};
-pub use read_cache::{
-    PrefetchAdmission, PrefetchHint, ReadCache, ReadCacheConfig, ReadCacheStats,
-    ReadCacheStatsSnapshot, StorageReadCache,
 };
 pub use read_only_store::{ReadOnlyStore, ReadOnlyStoreGeneric};
 pub use crate::types::SeekDirection;

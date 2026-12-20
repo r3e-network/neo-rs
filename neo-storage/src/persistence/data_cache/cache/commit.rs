@@ -58,9 +58,6 @@ impl PersistenceDataCache {
                     if let Some(ref cache) = self.hot_key_cache {
                         cache.invalidate(&key);
                     }
-                    if let Some(ref cache) = self.read_cache {
-                        cache.remove(&key);
-                    }
                     match Self::apply_add_in_state(state, key, trackable.item) {
                         Ok(()) => {
                             self.shared
@@ -76,11 +73,6 @@ impl PersistenceDataCache {
                     if let Some(ref cache) = self.hot_key_cache {
                         cache.invalidate(&key);
                     }
-                    if let Some(ref cache) = self.read_cache {
-                        let size =
-                            trackable.item.value_bytes().len() + std::mem::size_of::<StorageKey>();
-                        cache.put(key.clone(), trackable.item.clone(), size);
-                    }
                     if Self::apply_update_in_state(state, key, trackable.item).is_ok() {
                         self.shared
                             .dictionary_non_empty
@@ -91,9 +83,6 @@ impl PersistenceDataCache {
                 TrackState::Deleted => {
                     if let Some(ref cache) = self.hot_key_cache {
                         cache.invalidate(&key);
-                    }
-                    if let Some(ref cache) = self.read_cache {
-                        cache.remove(&key);
                     }
                     let InnerState {
                         dictionary,
@@ -238,9 +227,6 @@ impl PersistenceDataCache {
         if let Some(ref cache) = self.hot_key_cache {
             cache.invalidate(&key);
         }
-        if let Some(ref cache) = self.read_cache {
-            cache.remove(&key);
-        }
 
         let Some(hooks) = self
             .has_on_update
@@ -360,12 +346,11 @@ impl PersistenceDataCache {
         }
     }
 
-    /// Updates a batch of entries without populating `read_cache`.
+    /// Updates a batch of entries without populating `hot_key_cache`.
     ///
-    /// Invalidates stale entries in `hot_key_cache` and `read_cache`, then
-    /// stages every update into the write dictionary under one lock when no
-    /// `on_update` hooks are registered. Used by bulk state-root MPT writes
-    /// that must not evict hot contract storage keys from `read_cache`.
+    /// Invalidates stale entries in `hot_key_cache`, then stages every update
+    /// into the write dictionary under one lock when no `on_update` hooks are
+    /// registered.
     pub fn try_update_batch_uncached(
         &self,
         entries: Vec<(StorageKey, StorageItem)>,
@@ -379,9 +364,6 @@ impl PersistenceDataCache {
             for (key, _) in &entries {
                 cache.invalidate(key);
             }
-        }
-        if let Some(ref cache) = self.read_cache {
-            cache.remove_batch(entries.iter().map(|(key, _)| key));
         }
 
         let observer = self.current_access_observer();
@@ -461,7 +443,6 @@ impl PersistenceDataCache {
         }
         if self.has_on_update.load(Ordering::Acquire)
             || self.has_access_observer.load(Ordering::Acquire)
-            || self.read_cache.is_some()
             || self.hot_key_cache.is_some()
         {
             for (key, value, existed) in entries {
@@ -503,10 +484,7 @@ impl PersistenceDataCache {
         if N == 0 {
             return Ok(());
         }
-        if self.has_on_update.load(Ordering::Acquire)
-            || self.read_cache.is_some()
-            || self.hot_key_cache.is_some()
-        {
+        if self.has_on_update.load(Ordering::Acquire) || self.hot_key_cache.is_some() {
             for (key, value, existed) in entries {
                 let item = StorageItem::from_bytes(value);
                 if existed {
@@ -564,9 +542,6 @@ impl PersistenceDataCache {
         // dictionary is mutated so no stale copy can serve the old bytes.
         if let Some(ref cache) = self.hot_key_cache {
             cache.invalidate(key);
-        }
-        if let Some(ref cache) = self.read_cache {
-            cache.remove(key);
         }
         let observer = self.current_access_observer();
         {
@@ -626,10 +601,6 @@ impl PersistenceDataCache {
     fn update_writable(&self, key: StorageKey, value: StorageItem) -> DataCacheResult {
         if let Some(ref cache) = self.hot_key_cache {
             cache.invalidate(&key);
-        }
-        if let Some(ref cache) = self.read_cache {
-            let size = value.value_bytes().len() + std::mem::size_of::<StorageKey>();
-            cache.put(key.clone(), value.clone(), size);
         }
 
         let Some(hooks) = self
@@ -696,9 +667,6 @@ impl PersistenceDataCache {
     fn delete_writable(&self, key: &StorageKey) {
         if let Some(ref cache) = self.hot_key_cache {
             cache.invalidate(key);
-        }
-        if let Some(ref cache) = self.read_cache {
-            cache.remove(key);
         }
 
         self.apply_delete(key);
@@ -1091,17 +1059,8 @@ impl PersistenceDataCache {
             .pending_native_writes_mask
             .store(0, Ordering::Release);
         drop(state);
-        self.clear_read_cache();
         if let Some(ref cache) = self.hot_key_cache {
             cache.clear();
-        }
-        if self.config.prefetch.enabled {
-            if let Some(ref tracker) = self.pattern_tracker {
-                *tracker.write() = AccessPatternTracker::new();
-            }
-            if let Some(ref window) = self.prefetch_window {
-                window.write().clear();
-            }
         }
     }
 

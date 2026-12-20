@@ -8,7 +8,7 @@ use std::sync::Mutex;
 use std::{env, fs};
 use tempfile::TempDir;
 
-/// Explicitly disabling the section behaves exactly like leaving it out.
+/// Explicitly disabling the deprecated section stays silent.
 #[test]
 fn storage_prefetch_explicitly_disabled_is_inert() {
     let cfg: NodeConfig = toml::from_str(
@@ -24,17 +24,12 @@ fn storage_prefetch_explicitly_disabled_is_inert() {
     )
     .expect("disabled prefetch table should parse");
 
-    let prefetch = cfg.storage_prefetch();
-    assert!(!prefetch.enabled);
-    assert!(!prefetch.is_active());
-    // The tuning values are still readable so an operator can stage a rollout.
-    assert_eq!(prefetch.count, 16);
-    assert_eq!(prefetch.confidence_threshold, 90);
+    assert!(!cfg.storage_prefetch_deprecated_enabled());
 }
 
-/// The production opt-in form parses into the storage configuration verbatim.
+/// Legacy opt-in TOML still parses and flags the deprecation warning.
 #[test]
-fn storage_prefetch_section_parses_production_values() {
+fn storage_prefetch_section_parses_deprecated_values() {
     let cfg: NodeConfig = toml::from_str(
         r#"
         [storage]
@@ -52,91 +47,12 @@ fn storage_prefetch_section_parses_production_values() {
         max_admit_bytes = 131072
         "#,
     )
-    .expect("opt-in prefetch table should parse");
+    .expect("legacy prefetch table should still parse");
 
-    let prefetch = cfg.storage_prefetch();
-    assert!(prefetch.enabled);
-    assert!(prefetch.is_active());
-    assert!(cfg.storage_prefetch_is_effective());
-    assert_eq!(prefetch.count, 12);
-    assert_eq!(prefetch.confidence_threshold, 75);
-    assert_eq!(prefetch.min_observations, 6);
-    assert_eq!(prefetch.limits.max_scan_keys, 96);
-    assert_eq!(prefetch.limits.max_admit_keys, 10);
-    assert_eq!(prefetch.limits.max_admit_bytes, 131_072);
+    assert!(cfg.storage_prefetch_deprecated_enabled());
 }
 
-/// Unset keys inside an enabled section fall back to the documented defaults.
-#[test]
-fn storage_prefetch_enabled_without_tuning_uses_defaults() {
-    let cfg: NodeConfig = toml::from_str(
-        r#"
-        [storage.prefetch]
-        enabled = true
-        "#,
-    )
-    .expect("minimal prefetch table should parse");
-
-    let prefetch = cfg.storage_prefetch();
-    let defaults = neo_storage::persistence::data_cache::PrefetchConfig::default();
-    assert!(prefetch.enabled);
-    assert!(prefetch.is_active());
-    assert_eq!(prefetch.count, defaults.count);
-    assert_eq!(prefetch.confidence_threshold, defaults.confidence_threshold);
-    assert_eq!(prefetch.min_observations, defaults.min_observations);
-    assert_eq!(prefetch.limits, defaults.limits);
-}
-
-/// Operator ceilings are clamped into the storage crate's hard bounds.
-#[test]
-fn storage_prefetch_limits_are_clamped() {
-    use neo_storage::persistence::data_cache::PrefetchLimits;
-
-    let cfg: NodeConfig = toml::from_str(
-        r#"
-        [storage.prefetch]
-        enabled = true
-
-        [storage.prefetch.limits]
-        max_scan_keys = 1000000
-        max_admit_keys = 1000000
-        max_admit_bytes = 1000000000
-        "#,
-    )
-    .expect("oversized prefetch limits should still parse");
-
-    let prefetch = cfg.storage_prefetch();
-    assert_eq!(
-        prefetch.limits.max_scan_keys,
-        PrefetchLimits::CEILING_SCAN_KEYS
-    );
-    assert_eq!(
-        prefetch.limits.max_admit_keys,
-        PrefetchLimits::CEILING_ADMIT_KEYS
-    );
-    assert_eq!(
-        prefetch.limits.max_admit_bytes,
-        PrefetchLimits::CEILING_ADMIT_BYTES
-    );
-}
-
-/// A zero ceiling switches the feature off instead of enabling an empty scan.
-#[test]
-fn storage_prefetch_zero_ceiling_is_not_active() {
-    let cfg: NodeConfig = toml::from_str(
-        r#"
-        [storage.prefetch]
-        enabled = true
-        count = 0
-        "#,
-    )
-    .expect("zero count should parse");
-
-    assert!(cfg.storage_prefetch().enabled);
-    assert!(!cfg.storage_prefetch_is_effective());
-}
-
-/// Unknown keys inside the prefetch table are rejected, like every other section.
+/// Unknown keys inside the deprecated prefetch table are rejected, like every other section.
 #[test]
 fn storage_prefetch_rejects_unknown_fields() {
     let err = toml::from_str::<NodeConfig>(
@@ -151,21 +67,21 @@ fn storage_prefetch_rejects_unknown_fields() {
     assert!(msg.contains("unknown"), "unexpected error message: {msg}");
 }
 
-/// The canonical example config and built-in profiles must keep prefetch disabled.
+/// The canonical example config and built-in profiles must keep deprecated prefetch disabled.
 #[test]
 fn bundled_configs_keep_prefetch_disabled() {
     let cfg: NodeConfig = toml::from_str(include_str!("../../../../config/config.example.toml"))
         .expect("config/config.example.toml should parse");
     assert!(
-        !cfg.storage_prefetch().enabled,
-        "config.example.toml must ship with prefetch disabled"
+        !cfg.storage_prefetch_deprecated_enabled(),
+        "config.example.toml must ship with deprecated prefetch disabled"
     );
     for name in ["mainnet", "testnet"] {
         let cfg = NodeConfig::built_in_profile(name)
             .unwrap_or_else(|err| panic!("{name} profile should build: {err}"));
         assert!(
-            !cfg.storage_prefetch().enabled,
-            "{name} profile must ship with prefetch disabled"
+            !cfg.storage_prefetch_deprecated_enabled(),
+            "{name} profile must ship with deprecated prefetch disabled"
         );
     }
 }

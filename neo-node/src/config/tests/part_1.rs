@@ -193,7 +193,7 @@ fn shipped_profiles_load_and_validate() {
         .unwrap_or_else(|err| panic!("built-in profile {network} must validate: {err:#}"));
         assert_eq!(profile.rpc.bind_address.as_deref(), Some("127.0.0.1"));
         assert_eq!(profile.rpc.max_gas_invoke, Some(50.0));
-        assert!(!profile.storage_prefetch().enabled);
+        assert!(!profile.storage_prefetch_deprecated_enabled());
     }
 }
 
@@ -436,9 +436,9 @@ fn example_config_parses() {
     );
 }
 
-// --- [storage.prefetch] ---------------------------------------------------
+// --- [storage.prefetch] (deprecated warn-and-ignore) ----------------------
 
-/// A node config with no `[storage.prefetch]` table must keep prefetching off.
+/// A node config with no `[storage.prefetch]` table does not trigger the deprecation warning.
 #[test]
 fn storage_prefetch_absent_is_disabled() {
     let cfg: NodeConfig = toml::from_str(
@@ -452,15 +452,5 @@ fn storage_prefetch_absent_is_disabled() {
     )
     .expect("config without a prefetch table should parse");
 
-    let prefetch = cfg.storage_prefetch();
-    assert!(!prefetch.enabled, "prefetch must default to off");
-    assert!(!prefetch.is_active(), "disabled prefetch must be inert");
-    assert!(
-        !cfg.storage_prefetch_is_effective(),
-        "absent section must not report an effective configuration"
-    );
-    assert_eq!(
-        prefetch,
-        neo_storage::persistence::data_cache::PrefetchConfig::default()
-    );
+    assert!(!cfg.storage_prefetch_deprecated_enabled());
 }

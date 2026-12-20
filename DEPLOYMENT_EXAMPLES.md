@@ -100,8 +100,6 @@ curl -s http://127.0.0.1:9090/metrics | grep -E '^neo_(block_height|header_heigh
 # Useful PromQL once Prometheus is up
 #   neo_header_height - neo_block_height                sync lag
 #   rate(neo_block_height[5m]) * 60                     blocks per minute
-#   neo_storage_read_cache_hits_total
-#     / (neo_storage_read_cache_hits_total + neo_storage_read_cache_misses_total)
 ```
 
 ## Checklist

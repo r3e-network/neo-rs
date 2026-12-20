@@ -59,7 +59,6 @@ use tokio::sync::RwLock;
 use tracing::{info, warn};
 
 mod import_summary;
-mod migration;
 
 /// Shuts the node's system down, failing with the shared
 /// "failed to shut down NeoSystem" context plus the caller's tail phrase.
@@ -124,11 +123,6 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
             cli.fork_block,
         )
         .await;
-    }
-
-    // Handle migration if requested
-    if cli.migrate_from.is_some() {
-        return migration::run_migration(&cli).await;
     }
 
     let live_stop_height =
@@ -1188,35 +1182,17 @@ fn initialize_neo_system(
     // registered. Construction used to persist it immediately, and the .acc
     // import then skipped height 0, so those plugins never saw the genesis block.
     //
-    // Speculative prefetch is forwarded here and is inert unless
-    // `[storage.prefetch] enabled = true`; with the default configuration this
-    // call performs exactly the reads the node performed before the feature.
-    let storage_prefetch = node_config.storage_prefetch();
-    let prefetch_effective = node_config.storage_prefetch_is_effective();
-    if storage_prefetch.enabled && !prefetch_effective {
+    if node_config.storage_prefetch_deprecated_enabled() {
         warn!(
             target: "neo",
-            "[storage.prefetch] enabled but a count/limit is zero; prefetching stays inert"
+            "[storage.prefetch] is deprecated and ignored; the layered ReadCache has been removed in favor of MDBX mmap and HotKeyCache"
         );
     }
-    if prefetch_effective {
-        info!(
-            target: "neo",
-            count = storage_prefetch.count,
-            confidence_threshold = storage_prefetch.confidence_threshold,
-            min_observations = storage_prefetch.min_observations,
-            max_scan_keys = storage_prefetch.limits.max_scan_keys,
-            max_admit_keys = storage_prefetch.limits.max_admit_keys,
-            max_admit_bytes = storage_prefetch.limits.max_admit_bytes,
-            "speculative storage prefetch enabled"
-        );
-    }
-    let system = NeoSystem::new_with_state_service_deferring_genesis_and_storage_prefetch(
+    let system = NeoSystem::new_with_state_service_deferring_genesis(
         protocol_settings.clone(),
         store_provider,
         storage_path,
         state_service_settings,
-        storage_prefetch,
     )
     .map_err(|e| anyhow::anyhow!(e.to_string()))
     .context("failed to initialise NeoSystem")?;
@@ -1280,7 +1256,7 @@ fn check_onchain_hardfork_sentinel(system: &NeoSystem) -> Result<()> {
     let supported = HardforkManager::all()
         .iter()
         .map(|hf| hf.raw_name().to_string());
-    let mut sentinel = crate::sentinel::HardforkSentinel::new(supported);
+    let mut sentinel = crate::hardfork_sentinel::OnChainHardforkMonitor::new(supported);
     let prefix = StorageKey::create(PolicyContract::ID, PolicyContract::PREFIX_HARDFORK);
     let store = system.store();
     for (key, item) in store.find(Some(&prefix), SeekDirection::Forward) {
@@ -1294,8 +1270,8 @@ fn check_onchain_hardfork_sentinel(system: &NeoSystem) -> Result<()> {
         }
     }
     match sentinel.evaluate(system.current_block_index()) {
-        crate::sentinel::SentinelStatus::Clear => Ok(()),
-        crate::sentinel::SentinelStatus::UpcomingSupported {
+        crate::hardfork_sentinel::SentinelStatus::Clear => Ok(()),
+        crate::hardfork_sentinel::SentinelStatus::UpcomingSupported {
             name,
             activation_height,
             blocks_remaining,
@@ -1309,7 +1285,7 @@ fn check_onchain_hardfork_sentinel(system: &NeoSystem) -> Result<()> {
             );
             Ok(())
         }
-        crate::sentinel::SentinelStatus::UnsupportedCountdown {
+        crate::hardfork_sentinel::SentinelStatus::UnsupportedCountdown {
             name,
             activation_height,
             blocks_remaining,
@@ -1323,7 +1299,7 @@ fn check_onchain_hardfork_sentinel(system: &NeoSystem) -> Result<()> {
             );
             Ok(())
         }
-        crate::sentinel::SentinelStatus::UnsupportedReachedPause {
+        crate::hardfork_sentinel::SentinelStatus::UnsupportedReachedPause {
             name,
             activation_height,
         } => {

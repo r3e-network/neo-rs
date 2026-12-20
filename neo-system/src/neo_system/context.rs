@@ -39,7 +39,7 @@ use neo_primitives::codec::HashSetCache;
 use neo_primitives::contains_transaction_type::ContainsTransactionType;
 use neo_primitives::{UInt160, UInt256};
 use neo_protocol::protocol_settings::ProtocolSettings;
-use neo_storage::persistence::data_cache::{DataCacheConfig, PrefetchConfig};
+use neo_storage::persistence::data_cache::DataCacheConfig;
 use neo_storage::persistence::{StoreCache, store::Store, store_provider::StoreProvider};
 use neo_vm::NotifyEventArgs;
 use neo_wallets::Wallet;
@@ -81,9 +81,6 @@ pub struct NeoSystemContext {
     pub store_provider: Arc<dyn StoreProvider>,
     /// Active persistence store.
     pub store: Arc<dyn Store>,
-    /// Speculative prefetch configuration applied to caches opened over the
-    /// store's latest state (disabled unless the owner opts in).
-    pub(crate) store_prefetch: PrefetchConfig,
     /// Cached genesis block shared with the blockchain actor.
     pub(crate) genesis_block: Arc<neo_protocol::payloads::Block>,
     pub(crate) ledger: Arc<LedgerContext>,
@@ -145,16 +142,12 @@ impl ReadinessSource for NeoSystemContext {
 impl NeoSystemContext {
     /// Opens a typed read/write cache directly over the store's latest state.
     pub fn store_cache(&self) -> StoreCache {
-        let use_hot_key_cache = !self.store.is_in_memory() || self.store_prefetch.enabled;
-        let use_read_cache = (!self.store.is_in_memory() && !self.store.is_memory_mapped())
-            || self.store_prefetch.enabled;
+        let use_hot_key_cache = !self.store.is_in_memory();
         StoreCache::new_from_store_with_config(
             self.store.clone(),
             false,
             DataCacheConfig {
-                enable_read_cache: use_read_cache,
                 enable_hot_key_cache: use_hot_key_cache,
-                prefetch: self.store_prefetch,
                 ..DataCacheConfig::default()
             },
         )
@@ -162,21 +155,13 @@ impl NeoSystemContext {
 
     /// Opens a typed read/write cache over a fresh store snapshot, isolating
     /// reads from concurrent writes until the snapshot is committed.
-    ///
-    /// A snapshot is immutable, so it has no bounded seek delegate and the
-    /// prefetch configuration cannot cause speculative reads here; the setting
-    /// is forwarded only so counters and configuration stay observable.
     pub fn store_snapshot_cache(&self) -> StoreCache {
         let snapshot = self.store.snapshot();
-        let use_hot_key_cache = !self.store.is_in_memory() || self.store_prefetch.enabled;
-        let use_read_cache = (!self.store.is_in_memory() && !self.store.is_memory_mapped())
-            || self.store_prefetch.enabled;
+        let use_hot_key_cache = !self.store.is_in_memory();
         StoreCache::new_from_snapshot_with_config(
             snapshot,
             DataCacheConfig {
-                enable_read_cache: use_read_cache,
                 enable_hot_key_cache: use_hot_key_cache,
-                prefetch: self.store_prefetch,
                 ..DataCacheConfig::default()
             },
         )

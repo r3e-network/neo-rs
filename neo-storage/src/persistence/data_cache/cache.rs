@@ -1,6 +1,3 @@
-use super::prefetch::AccessPatternTracker;
-use super::prefetch::{PrefetchConfig, PrefetchMetrics, PrefetchMetricsSnapshot};
-use super::prefetch::{PrefetchPattern, PrefetchScanPlan, PrefetchWindow};
 use super::storage_watch::log_watched_storage_event;
 use super::trackable::{
     DataCacheConfig, DataCacheError, DataCacheResult, InnerState, LiveStorageItem, RawWriteArena,
@@ -8,9 +5,6 @@ use super::trackable::{
 };
 use crate::persistence::hot_key_cache::{
     HOT_KEY_CACHE_SHARDS, HotKeyCache, HotKeyCacheStatsSnapshot,
-};
-use crate::persistence::read_cache::{
-    ReadCache, ReadCacheStatsSnapshot, raw_storage_key_namespace_bit,
 };
 use crate::persistence::read_only_store::{ReadOnlyStore, ReadOnlyStoreGeneric};
 use crate::types::SeekDirection;
@@ -21,13 +15,12 @@ use parking_lot::RwLock;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
-use tracing::{debug, trace, warn};
+use tracing::{debug, warn};
 
 mod bulk;
 mod commit;
 mod construct;
 mod find;
-mod prefetch;
 #[cfg(test)]
 mod tests;
 mod traits;
@@ -107,20 +100,10 @@ pub struct PersistenceDataCache {
     has_on_update: AtomicBool,
     /// Single direct backing handle for store-, snapshot-, or callback-backed caches.
     pub(crate) backing: Option<StoreBacking>,
-    /// Optional LRU read cache for frequently accessed keys
-    read_cache: Option<Arc<ReadCache<StorageKey, StorageItem>>>,
     /// Optional sharded hot-key cache for committed reads
     hot_key_cache: Option<Arc<HotKeyCache>>,
     /// Configuration
     config: DataCacheConfig,
-    /// Access pattern tracker for intelligent prefetching
-    pattern_tracker: Option<RwLock<AccessPatternTracker>>,
-    /// Global access sequence counter
-    access_seq: AtomicU64,
-    /// Bounded window of keys that were prefetched and not yet consumed
-    prefetch_window: Option<RwLock<PrefetchWindow>>,
-    /// Counters describing what speculative prefetching actually did
-    prefetch_metrics: Option<Arc<PrefetchMetrics>>,
     /// Optional commit sink used by cloned overlays to propagate tracked
     /// changes into their parent cache (mirrors Neo C# ClonedCache semantics).
     commit_apply: Option<Arc<CommitApplyFn>>,
@@ -171,7 +154,6 @@ impl std::fmt::Debug for PersistenceDataCache {
             .field("has_store_get", &self.has_backing_get())
             .field("has_store_find", &self.has_backing_find())
             .field("has_store_seek", &self.has_backing_seek())
-            .field("has_read_cache", &self.read_cache.is_some())
             .field("has_hot_key_cache", &self.hot_key_cache.is_some())
             .field("has_commit_apply", &self.commit_apply.is_some())
             .field("has_generation_source", &self.generation_source.is_some())
@@ -182,16 +164,6 @@ impl std::fmt::Debug for PersistenceDataCache {
 fn key_matches_prefix(key: &StorageKey, prefix: Option<&[u8]>) -> bool {
     // An absent prefix matches every key.
     prefix.is_none_or(|prefix| key.starts_with_serialized(prefix))
-}
-
-/// Capacity of the prefetch window: two scans' worth of keys, never unbounded.
-fn prefetch_window_capacity(config: &DataCacheConfig) -> usize {
-    config
-        .prefetch
-        .limits
-        .max_admit_keys
-        .saturating_mul(2)
-        .clamp(8, 4096)
 }
 
 fn visible_trackable_item(trackable: &Trackable) -> Option<StorageItem> {
@@ -229,21 +201,8 @@ impl Clone for PersistenceDataCache {
             on_update,
             has_on_update: AtomicBool::new(self.has_on_update.load(Ordering::Acquire)),
             backing: self.backing.clone(),
-            read_cache: self.read_cache.clone(),
             hot_key_cache: self.hot_key_cache.clone(),
             config: self.config,
-            pattern_tracker: self
-                .config
-                .prefetch
-                .enabled
-                .then(|| RwLock::new(AccessPatternTracker::new())),
-            access_seq: AtomicU64::new(0),
-            prefetch_window: self
-                .config
-                .prefetch
-                .enabled
-                .then(|| RwLock::new(PrefetchWindow::new(self.prefetch_window_capacity()))),
-            prefetch_metrics: self.prefetch_metrics.as_ref().map(Arc::clone),
             commit_apply: self.commit_apply.as_ref().map(Arc::clone),
             commit_parent: self.commit_parent.as_ref().map(Arc::clone),
             isolated_fork: self.isolated_fork,
@@ -602,14 +561,6 @@ impl PersistenceDataCache {
     fn get_inner_status(&self, key: &StorageKey) -> (Option<StorageItem>, bool) {
         self.refresh_if_store_changed();
 
-        // A disabled prefetch configuration costs one predictable branch here
-        // and never touches the tracker, the window or the counters.
-        let prefetch_plan = if self.prefetch_active() {
-            self.record_access_pattern(key)
-        } else {
-            None
-        };
-
         // First check write cache
         if self.shared.dictionary_non_empty.load(Ordering::Acquire) {
             let state = self.shared.inner.read();
@@ -643,47 +594,12 @@ impl PersistenceDataCache {
         }
 
         // Check the sharded hot-key cache. It only ever retains values read
-        // from committed backing state, so a hit needs neither the global
-        // read-cache lock nor a storage trip.
+        // from committed backing state, so a hit needs no storage trip.
         if let Some(ref hot) = self.hot_key_cache
             && let Some(item) = hot.get(key)
         {
-            if self.take_prefetched(key)
-                && let Some(ref metrics) = self.prefetch_metrics
-            {
-                metrics.record_useful_hit();
-            }
-
-            // No read mirror is added here: for a hot key the hot cache *is*
-            // the read mirror, and mirroring it would make every first read
-            // take the dictionary's exclusive lock for a value this hit already
-            // serves.
             self.notify_read_hooks(key, &item);
-
-            if let Some(plan) = prefetch_plan {
-                self.run_prefetch(plan);
-            }
-
             log_watched_storage_event("get", "hot_key_cache_hit", key, None, None, Some(&item));
-            return (Some(item), false);
-        }
-
-        // Check read cache
-        if let Some(ref cache) = self.read_cache
-            && let Some(item) = cache.get(key)
-        {
-            if self.take_prefetched(key) {
-                cache.record_prefetch_hit();
-                if let Some(ref metrics) = self.prefetch_metrics {
-                    metrics.record_useful_hit();
-                }
-            }
-
-            if let Some(plan) = prefetch_plan {
-                self.run_prefetch(plan);
-            }
-
-            log_watched_storage_event("get", "read_cache_hit", key, None, None, Some(&item));
             return (Some(item), false);
         }
 
@@ -704,11 +620,6 @@ impl PersistenceDataCache {
             None
         };
         if let Some(item) = fetched {
-            if let Some(ref cache) = self.read_cache {
-                let size = item.value_bytes().len() + std::mem::size_of::<StorageKey>();
-                cache.put(key.clone(), item.clone(), size);
-            }
-
             // A value just read from committed state is what the hot cache is
             // for. When it is retained there, the write dictionary keeps only
             // pending writes instead of mirroring every cold read.
@@ -723,15 +634,7 @@ impl PersistenceDataCache {
             }
 
             self.notify_read_hooks(key, &item);
-
             log_watched_storage_event("get", "store_get_hit", key, None, None, Some(&item));
-
-            // A run of cold reads is exactly the pattern speculative prefetch
-            // exists for, so the scan is evaluated here too instead of only on
-            // cache hits.
-            if let Some(plan) = prefetch_plan {
-                self.run_prefetch(plan);
-            }
 
             return (
                 Some(item),
@@ -740,12 +643,6 @@ impl PersistenceDataCache {
         }
 
         log_watched_storage_event("get", "miss", key, None, None, None);
-
-        // A miss still advances the access pattern: skipping it here would make
-        // the feature depend on some earlier read having warmed the cache.
-        if let Some(plan) = prefetch_plan {
-            self.run_prefetch(plan);
-        }
 
         (None, false)
     }
@@ -866,16 +763,6 @@ impl PersistenceDataCache {
         &self.config
     }
 
-    /// Returns true if read caching is enabled.
-    pub fn has_read_cache(&self) -> bool {
-        self.read_cache.is_some()
-    }
-
-    /// Gets read cache statistics if caching is enabled.
-    pub fn read_cache_stats(&self) -> Option<ReadCacheStatsSnapshot> {
-        self.read_cache.as_ref().map(|c| c.stats())
-    }
-
     /// Returns true if the sharded hot-key cache is enabled.
     pub fn has_hot_key_cache(&self) -> bool {
         self.hot_key_cache.is_some()
@@ -893,14 +780,6 @@ impl PersistenceDataCache {
         if let Some(ref cache) = self.hot_key_cache {
             cache.clear();
             debug!(target: "neo", "PersistenceDataCache hot-key cache cleared");
-        }
-    }
-
-    /// Clears the read cache.
-    pub fn clear_read_cache(&self) {
-        if let Some(ref cache) = self.read_cache {
-            cache.clear();
-            debug!(target: "neo", "PersistenceDataCache read cache cleared");
         }
     }
 

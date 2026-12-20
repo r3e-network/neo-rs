@@ -132,12 +132,7 @@ Direct native NEP-17 dispatch (`[execution] mode = "auto"` or `"verify"`).
 
 | Metric | Type | Labels | Meaning |
 |--------|------|--------|---------|
-| `neo_storage_acceleration_enabled` | gauge | `component` = `read_cache`, `write_buffer` | Whether the active store runs the component and reports telemetry |
-| `neo_storage_read_cache_{hits,misses,evictions,admissions}_total` | counter | | Read cache lookups and entries |
-| `neo_storage_read_cache_rejected_total` | counter | `reason` = `oversized`, `budget` | Inserts rejected by the admission checks |
-| `neo_storage_read_cache_{prefetches,prefetch_hits,prefetch_stale_skips}_total` | counter | | Speculative values offered by prefetch |
-| `neo_storage_read_cache_{bloom_checks,bloom_negatives}_total` | counter | | Bloom filter probes, and probes that proved a key absent |
-| `neo_storage_read_cache_{entries,bytes}` | gauge | | Resident entries and payload bytes |
+| `neo_storage_acceleration_enabled` | gauge | `component` = `write_buffer` | Whether the active store runs the component and reports telemetry |
 | `neo_storage_write_buffer_{flushes,operations_written,bytes_written}_total` | counter | | Write-batch buffer flushes |
 | `neo_storage_write_buffer_flush_seconds_total` | counter | | Cumulative flush time |
 | `neo_storage_write_buffer_flush_timeouts_total` | counter | | Flushes triggered by the delay timeout |
@@ -170,11 +165,6 @@ neo_header_height - neo_block_height
 
 # Blocks persisted per minute
 rate(neo_block_height[5m]) * 60
-
-# Read cache hit ratio over the last 5 minutes
-rate(neo_storage_read_cache_hits_total[5m])
-  / (rate(neo_storage_read_cache_hits_total[5m])
-     + rate(neo_storage_read_cache_misses_total[5m]))
 
 # Share of wall-clock time per MPT stage (profiling must be on)
 rate(neo_mpt_stage_seconds_total[5m])

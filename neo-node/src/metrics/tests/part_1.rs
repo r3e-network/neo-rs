@@ -6,7 +6,6 @@ use super::super::*;
 use super::*;
 use crate::test_support::{read_workspace_file, workspace_root};
 use neo_primitives::codec::CacheCountersSnapshot;
-use neo_storage::persistence::read_cache::ReadCacheStatsSnapshot;
 use neo_storage::persistence::store::StoreAccelerationStats;
 use neo_storage::persistence::write_batch_buffer::WriteBatchStatsSnapshot;
 use neo_system::state_service::StateRootNodeCacheStats;
@@ -113,18 +112,6 @@ fn acceleration_metric_names_are_stable() {
         "neo_parallel_serial_fallbacks_total",
         "neo_parallel_seconds_total",
         "neo_storage_acceleration_enabled",
-        "neo_storage_read_cache_hits_total",
-        "neo_storage_read_cache_misses_total",
-        "neo_storage_read_cache_evictions_total",
-        "neo_storage_read_cache_admissions_total",
-        "neo_storage_read_cache_rejected_total",
-        "neo_storage_read_cache_prefetches_total",
-        "neo_storage_read_cache_prefetch_hits_total",
-        "neo_storage_read_cache_prefetch_stale_skips_total",
-        "neo_storage_read_cache_bloom_checks_total",
-        "neo_storage_read_cache_bloom_negatives_total",
-        "neo_storage_read_cache_entries",
-        "neo_storage_read_cache_bytes",
         "neo_storage_write_buffer_flushes_total",
         "neo_storage_write_buffer_operations_written_total",
         "neo_storage_write_buffer_bytes_written_total",
@@ -240,45 +227,6 @@ fn snapshot_maps_counters_to_samples() {
         value_of(&text, "neo_fast_path_verification_mismatches_total"),
         1.0
     );
-
-    assert_eq!(value_of(&text, "neo_storage_read_cache_hits_total"), 100.0);
-    assert_eq!(value_of(&text, "neo_storage_read_cache_misses_total"), 20.0);
-    assert_eq!(
-        value_of(&text, "neo_storage_read_cache_evictions_total"),
-        7.0
-    );
-    assert_eq!(
-        value_of(&text, "neo_storage_read_cache_admissions_total"),
-        90.0
-    );
-    assert_eq!(
-        value_of(
-            &text,
-            "neo_storage_read_cache_rejected_total{reason=\"oversized\"}"
-        ),
-        5.0
-    );
-    assert_eq!(
-        value_of(
-            &text,
-            "neo_storage_read_cache_rejected_total{reason=\"budget\"}"
-        ),
-        2.0
-    );
-    assert_eq!(
-        value_of(&text, "neo_storage_read_cache_prefetch_stale_skips_total"),
-        6.0
-    );
-    assert_eq!(
-        value_of(&text, "neo_storage_read_cache_bloom_checks_total"),
-        40.0
-    );
-    assert_eq!(
-        value_of(&text, "neo_storage_read_cache_bloom_negatives_total"),
-        12.0
-    );
-    assert_eq!(value_of(&text, "neo_storage_read_cache_entries"), 42.0);
-    assert_eq!(value_of(&text, "neo_storage_read_cache_bytes"), 4096.0);
 
     assert_eq!(
         value_of(&text, "neo_storage_write_buffer_flushes_total"),

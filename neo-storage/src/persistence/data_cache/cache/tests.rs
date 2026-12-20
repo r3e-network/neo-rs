@@ -54,7 +54,7 @@ fn delete_update_delete_preserves_the_tombstone() {
 }
 
 #[test]
-fn isolated_fork_does_not_share_the_parent_read_cache() {
+fn isolated_fork_does_not_share_the_parent_overlay() {
     let key = StorageKey::new(1, b"shared".to_vec());
     let store_get: Arc<StoreGetFn> =
         Arc::new(|_key: &StorageKey| Some(StorageItem::from_bytes(b"parent".to_vec())));
@@ -273,9 +273,7 @@ fn cache_only_unprefixed_find_uses_serialized_byte_order() {
 }
 
 #[test]
-fn try_update_batch_uncached_invalidates_caches_without_populating_read_cache() {
-    use crate::persistence::read_cache::ReadCacheConfig;
-
+fn try_update_batch_uncached_invalidates_hot_key_cache_and_fires_hooks() {
     let added_key = StorageKey::new(1, b"added".to_vec());
     let backed_key = StorageKey::new(1, b"backed".to_vec());
     let untouched_key = StorageKey::new(1, b"untouched".to_vec());
@@ -293,17 +291,14 @@ fn try_update_batch_uncached_invalidates_caches_without_populating_read_cache() 
 
     let config = DataCacheConfig {
         track_reads_in_write_cache: false,
-        enable_read_cache: true,
-        read_cache_config: ReadCacheConfig::default(),
         enable_hot_key_cache: true,
         ..DataCacheConfig::default()
     };
     let cache = PersistenceDataCache::new_with_config(false, Some(store_get), None, config);
 
-    // Warm read_cache and hot_key_cache for backed_key and untouched_key.
+    // Warm hot_key_cache for backed_key and untouched_key.
     assert_eq!(cache.get(&backed_key).unwrap().to_value(), b"old-backed");
     assert_eq!(cache.get(&untouched_key).unwrap().to_value(), b"stay");
-    let inserts_before = cache.read_cache_stats().unwrap().inserts;
 
     cache.try_add(added_key.clone(), item(b"initial")).unwrap();
     let read_events = Arc::new(AtomicUsize::new(0));
@@ -332,8 +327,6 @@ fn try_update_batch_uncached_invalidates_caches_without_populating_read_cache() 
         cache.get(&backed_key).unwrap().to_value(),
         b"updated-backed"
     );
-    // Batch update must NOT insert into read_cache.
-    assert_eq!(cache.read_cache_stats().unwrap().inserts, inserts_before);
     // Registered hooks still fire.
     assert_eq!(update_events.load(Ordering::Relaxed), 2);
     assert_eq!(cache.get(&untouched_key).unwrap().to_value(), b"stay");
@@ -378,14 +371,6 @@ fn single_lock_delete_and_cache_fast_paths_preserve_state_transitions() {
     // NotFound in dictionary + present in backing store -> Deleted.
     cache.try_delete(&k_backed).unwrap();
     assert_eq!(state_of(&cache, &k_backed), Some(TrackState::Deleted));
-
-    // ReadCache::remove fast-path on absent vs present key with bloom enabled.
-    let rc = ReadCache::with_defaults();
-    assert!(rc.remove(&k_missing).is_none());
-    rc.put(k_backed.clone(), item(b"rc-val"), 32);
-    assert!(rc.remove(&k_missing).is_none());
-    assert_eq!(rc.remove(&k_backed).unwrap().to_value(), b"rc-val");
-    assert!(rc.remove(&k_backed).is_none());
 }
 
 #[test]

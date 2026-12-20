@@ -5,9 +5,7 @@ use neo_system::ExecutionMode;
 use prometheus::Encoder as _;
 
 use super::acceleration::{AccelerationSnapshot, acceleration_snapshot};
-use super::enums::{
-    FastPathDeclineReason, FastPathOutcome, MptStage, NativeHookPhase, RejectedInsert,
-};
+use super::enums::{FastPathDeclineReason, FastPathOutcome, MptStage, NativeHookPhase};
 use super::telemetry;
 
 impl AccelerationSnapshot {
@@ -21,7 +19,6 @@ impl AccelerationSnapshot {
     fn write_prometheus(&self, out: &mut String) {
         self.write_fast_path(out);
         self.write_parallel(out);
-        self.write_read_cache(out);
         self.write_write_buffer(out);
         self.write_state_root(out);
         self.write_mpt(out);
@@ -166,7 +163,7 @@ impl AccelerationSnapshot {
         }
     }
 
-    fn write_read_cache(&self, out: &mut String) {
+    fn write_write_buffer(&self, out: &mut String) {
         header(
             out,
             "neo_storage_acceleration_enabled",
@@ -176,119 +173,10 @@ impl AccelerationSnapshot {
         sample(
             out,
             "neo_storage_acceleration_enabled",
-            "{component=\"read_cache\"}",
-            u8::from(self.read_cache.is_some()),
-        );
-        sample(
-            out,
-            "neo_storage_acceleration_enabled",
             "{component=\"write_buffer\"}",
             u8::from(self.write_buffer.is_some()),
         );
 
-        let cache = self.read_cache_or_default();
-
-        metric(
-            out,
-            "neo_storage_read_cache_hits_total",
-            "counter",
-            "Read cache lookups served from resident entries",
-            cache.counters.hits,
-        );
-
-        metric(
-            out,
-            "neo_storage_read_cache_misses_total",
-            "counter",
-            "Read cache lookups that found no resident entry",
-            cache.counters.misses,
-        );
-
-        metric(
-            out,
-            "neo_storage_read_cache_evictions_total",
-            "counter",
-            "Read cache entries removed by LRU or TTL expiry",
-            cache.counters.evictions,
-        );
-
-        metric(
-            out,
-            "neo_storage_read_cache_admissions_total",
-            "counter",
-            "Read cache entries accepted by the admission checks",
-            cache.inserts,
-        );
-
-        metric_series(
-            out,
-            "neo_storage_read_cache_rejected_total",
-            "counter",
-            "Read cache inserts rejected by the admission checks",
-            "reason",
-            &RejectedInsert::ALL,
-            |reason| reason.label(),
-            |reason| self.rejected_insert(reason),
-        );
-
-        metric(
-            out,
-            "neo_storage_read_cache_prefetches_total",
-            "counter",
-            "Speculative values offered to the read cache by prefetch",
-            cache.prefetches,
-        );
-
-        metric(
-            out,
-            "neo_storage_read_cache_prefetch_hits_total",
-            "counter",
-            "Read cache hits served by a prefetched entry",
-            cache.prefetch_hits,
-        );
-
-        metric(
-            out,
-            "neo_storage_read_cache_prefetch_stale_skips_total",
-            "counter",
-            "Prefetched values dropped because a fresher entry was resident",
-            cache.prefetch_stale_skips,
-        );
-
-        metric(
-            out,
-            "neo_storage_read_cache_bloom_checks_total",
-            "counter",
-            "Read cache lookups that probed the bloom filter",
-            cache.bloom_filter_checks,
-        );
-
-        metric(
-            out,
-            "neo_storage_read_cache_bloom_negatives_total",
-            "counter",
-            "Bloom filter probes that proved the key absent without a lookup",
-            cache.bloom_filter_negatives,
-        );
-
-        metric(
-            out,
-            "neo_storage_read_cache_entries",
-            "gauge",
-            "Resident read cache entries",
-            cache.current_entries,
-        );
-
-        metric(
-            out,
-            "neo_storage_read_cache_bytes",
-            "gauge",
-            "Resident read cache payload bytes",
-            cache.current_bytes,
-        );
-    }
-
-    fn write_write_buffer(&self, out: &mut String) {
         let buffer = self.write_buffer_or_default();
 
         metric(

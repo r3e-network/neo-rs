@@ -14,29 +14,15 @@ impl PersistenceDataCache {
         read_only: bool,
         store_get: Option<Arc<StoreGetFn>>,
         store_find: Option<Arc<StoreFindFn>>,
-        mut config: DataCacheConfig,
+        config: DataCacheConfig,
     ) -> Self {
-        // Prefetch cannot be switched on by a configuration that asks for an
-        // unbounded scan: the limits are clamped into the hard ceilings before
-        // they are stored, whichever source produced them.
-        if config.prefetch.enabled {
-            config.prefetch = config.prefetch.sanitized();
-        }
-        let has_store = store_get.is_some() || config.prefetch.enabled;
-        let read_cache = if has_store && config.enable_read_cache {
-            Some(Arc::new(ReadCache::new(config.read_cache_config)))
-        } else {
-            None
-        };
+        let has_store = store_get.is_some();
         let hot_key_cache = (has_store && config.enable_hot_key_cache).then(|| {
             Arc::new(HotKeyCache::new(
                 config.hot_key_cache_capacity,
                 HOT_KEY_CACHE_SHARDS,
             ))
         });
-
-        let prefetch_enabled = config.prefetch.enabled;
-        let window_cap = prefetch_window_capacity(&config);
 
         let backing = (store_get.is_some() || store_find.is_some()).then(|| {
             StoreBacking::Callbacks(Arc::new(CallbackBacking {
@@ -54,14 +40,8 @@ impl PersistenceDataCache {
             on_update: OnceLock::new(),
             has_on_update: AtomicBool::new(false),
             backing,
-            read_cache,
             hot_key_cache,
-            prefetch_window: prefetch_enabled.then(|| RwLock::new(PrefetchWindow::new(window_cap))),
-            prefetch_metrics: (prefetch_enabled || (has_store && config.enable_read_cache))
-                .then(|| Arc::new(PrefetchMetrics::new())),
             config,
-            pattern_tracker: prefetch_enabled.then(|| RwLock::new(AccessPatternTracker::new())),
-            access_seq: AtomicU64::new(0),
             commit_apply: None,
             commit_parent: None,
             isolated_fork: false,
@@ -79,29 +59,14 @@ impl PersistenceDataCache {
     pub(crate) fn new_with_backing(
         read_only: bool,
         backing: StoreBacking,
-        mut config: DataCacheConfig,
+        config: DataCacheConfig,
     ) -> Self {
-        if config.prefetch.enabled {
-            config.prefetch = config.prefetch.sanitized();
-        }
-        let bypass_read_cache = match &backing {
-            StoreBacking::Store(store) => store.is_in_memory() || store.is_memory_mapped(),
-            StoreBacking::Snapshot(snapshot) => {
-                snapshot.store().is_in_memory() || snapshot.store().is_memory_mapped()
-            }
-            StoreBacking::Callbacks(_) => false,
-        };
-        let enable_read_cache = !bypass_read_cache && config.enable_read_cache;
-        let read_cache =
-            enable_read_cache.then(|| Arc::new(ReadCache::new(config.read_cache_config)));
         let hot_key_cache = config.enable_hot_key_cache.then(|| {
             Arc::new(HotKeyCache::new(
                 config.hot_key_cache_capacity,
                 HOT_KEY_CACHE_SHARDS,
             ))
         });
-        let prefetch_enabled = config.prefetch.enabled;
-        let window_cap = prefetch_window_capacity(&config);
         let (observed_generation, store_token, benefits_from_prewarm) = match &backing {
             StoreBacking::Store(store) => (store.state_generation(), store.store_token(), false),
             StoreBacking::Snapshot(snapshot) => (
@@ -119,14 +84,8 @@ impl PersistenceDataCache {
             on_update: OnceLock::new(),
             has_on_update: AtomicBool::new(false),
             backing: Some(backing),
-            read_cache,
             hot_key_cache,
-            prefetch_window: prefetch_enabled.then(|| RwLock::new(PrefetchWindow::new(window_cap))),
-            prefetch_metrics: (prefetch_enabled || enable_read_cache)
-                .then(|| Arc::new(PrefetchMetrics::new())),
             config,
-            pattern_tracker: prefetch_enabled.then(|| RwLock::new(AccessPatternTracker::new())),
-            access_seq: AtomicU64::new(0),
             commit_apply: None,
             commit_parent: None,
             isolated_fork: false,
@@ -344,11 +303,7 @@ impl PersistenceDataCache {
         self.has_access_observer.load(Ordering::Acquire)
     }
 
-    /// Installs the bounded store scan used by speculative prefetch.
-    ///
-    /// A cache without this delegate never prefetches: falling back to the
-    /// unbounded `store_find` would reintroduce exactly the eager
-    /// materialisation prefetch is supposed to avoid.
+    /// Installs a bounded store seek delegate.
     pub fn set_store_seek<F>(&mut self, seek: F)
     where
         F: Fn(
@@ -362,14 +317,6 @@ impl PersistenceDataCache {
             + 'static,
     {
         self.callbacks_mut().store_seek = Some(Arc::new(seek));
-        if self.read_cache.is_none() && self.config.enable_read_cache {
-            self.read_cache = Some(Arc::new(ReadCache::new(self.config.read_cache_config)));
-        }
-        if self.prefetch_metrics.is_none()
-            && (self.config.prefetch.enabled || self.config.enable_read_cache)
-        {
-            self.prefetch_metrics = Some(Arc::new(PrefetchMetrics::new()));
-        }
     }
 
     /// Installs a zero-copy raw-byte reader used by [`Self::with_value_bytes`].
@@ -386,18 +333,6 @@ impl PersistenceDataCache {
         F: Fn(&[StorageKey]) -> Vec<Option<StorageItem>> + Send + Sync + 'static,
     {
         self.callbacks_mut().store_multi_get = Some(Arc::new(multi_get));
-    }
-
-    /// Returns the prefetch counters as of this call.
-    #[must_use]
-    pub fn prefetch_metrics(&self) -> PrefetchMetricsSnapshot {
-        self.prefetch_metrics
-            .as_deref()
-            .map_or_else(PrefetchMetricsSnapshot::default, PrefetchMetrics::snapshot)
-    }
-
-    pub(super) fn prefetch_window_capacity(&self) -> usize {
-        prefetch_window_capacity(&self.config)
     }
 
     /// Binds this cache to a mutable backing store's version probe.
@@ -518,9 +453,6 @@ impl PersistenceDataCache {
                     .store(false, Ordering::Release);
             }
         }
-        if let Some(ref cache) = self.read_cache {
-            cache.clear();
-        }
         if let Some(ref cache) = self.hot_key_cache {
             cache.clear();
         }
@@ -623,9 +555,7 @@ impl PersistenceDataCache {
         self.read_only = false;
         self.config = DataCacheConfig {
             track_reads_in_write_cache: false,
-            enable_read_cache: false,
             enable_hot_key_cache: false,
-            prefetch: PrefetchConfig::disabled(),
             ..parent.config
         };
         self.commit_parent = Some(parent);
@@ -651,14 +581,10 @@ impl PersistenceDataCache {
         if self.has_on_read.load(Ordering::Acquire)
             || self.has_on_update.load(Ordering::Acquire)
             || self.isolated_fork
-            || self.read_cache.is_some()
             || self.hot_key_cache.is_some()
             || self.backing.is_some()
             || self.commit_apply.is_some()
             || self.generation_source.is_some()
-            || self.pattern_tracker.is_some()
-            || self.prefetch_window.is_some()
-            || self.prefetch_metrics.is_some()
         {
             return false;
         }
@@ -706,19 +632,12 @@ impl PersistenceDataCache {
             on_update: OnceLock::new(),
             has_on_update: AtomicBool::new(false),
             backing: None,
-            read_cache: None,
             hot_key_cache: None,
             config: DataCacheConfig {
                 track_reads_in_write_cache: false,
-                enable_read_cache: false,
                 enable_hot_key_cache: false,
-                prefetch: PrefetchConfig::disabled(),
                 ..self.config
             },
-            pattern_tracker: None,
-            access_seq: AtomicU64::new(0),
-            prefetch_window: None,
-            prefetch_metrics: None,
             commit_apply: None,
             commit_parent: Some(parent),
             isolated_fork: false,
@@ -1086,10 +1005,6 @@ impl PersistenceDataCache {
         }
         drop(state);
 
-        let read_cache = self
-            .config
-            .enable_read_cache
-            .then(|| Arc::new(ReadCache::new(self.config.read_cache_config)));
         // A fork owns a private hot-key cache: its speculative fills are
         // discarded together with the fork, never observed by the parent.
         let hot_key_cache = self.config.enable_hot_key_cache.then(|| {
@@ -1128,18 +1043,8 @@ impl PersistenceDataCache {
             on_update,
             has_on_update: AtomicBool::new(self.has_on_update.load(Ordering::Acquire)),
             backing: self.backing.clone(),
-            read_cache,
             hot_key_cache,
-            // A fork owns a private, short-lived read cache: speculative fills
-            // would be discarded with it, so prefetch stays off in forks.
-            config: DataCacheConfig {
-                prefetch: PrefetchConfig::disabled(),
-                ..self.config
-            },
-            pattern_tracker: None,
-            access_seq: AtomicU64::new(0),
-            prefetch_window: None,
-            prefetch_metrics: self.prefetch_metrics.as_ref().map(Arc::clone),
+            config: self.config,
             commit_apply: None,
             commit_parent: self.commit_parent.as_ref().map(Arc::clone),
             isolated_fork: true,

@@ -40,7 +40,6 @@ hashbrown = { workspace = true }
 
 # Caching
 lru = { workspace = true }
-fastbloom = { workspace = true }
 smallvec = { workspace = true }
 
 # Logging

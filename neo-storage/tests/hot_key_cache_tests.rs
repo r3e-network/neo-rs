@@ -1,9 +1,4 @@
 //! Focused tests for the `PersistenceDataCache`-level hot-key cache.
-//!
-//! The read cache and the hot-key cache both front the backing store, so these
-//! tests disable the read cache wherever the hot-key cache is the behaviour
-//! under test. Otherwise a read-cache hit would mask whether the hot-key layer
-//! actually served the value.
 
 use neo_storage::persistence::PersistenceDataCache;
 use neo_storage::persistence::data_cache::DataCacheConfig;
@@ -11,11 +6,8 @@ use neo_storage::{StorageItem, StorageKey};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-fn cache_config(enable_read_cache: bool) -> DataCacheConfig {
-    DataCacheConfig {
-        enable_read_cache,
-        ..Default::default()
-    }
+fn cache_config() -> DataCacheConfig {
+    DataCacheConfig::default()
 }
 
 /// Builds a cache whose backing store returns the raw key bytes as the value
@@ -44,7 +36,7 @@ fn key(suffix: u16) -> StorageKey {
 
 #[test]
 fn committed_reads_are_served_by_the_hot_key_cache() {
-    let (cache, reads) = counting_cache(true, cache_config(false));
+    let (cache, reads) = counting_cache(true, cache_config());
     let target = key(1);
 
     assert!(cache.get(&target).is_some());
@@ -68,8 +60,7 @@ fn committed_reads_are_served_by_the_hot_key_cache() {
 fn disabling_the_hot_key_cache_falls_back_to_the_backing_store() {
     let config = DataCacheConfig {
         enable_hot_key_cache: false,
-        enable_read_cache: false,
-        // Without either read accelerator a read mirror would serve the second
+        // Without the hot-key cache a read mirror would serve the second
         // lookup, so it is disabled to leave only the backing store.
         track_reads_in_write_cache: false,
         ..Default::default()
@@ -87,7 +78,7 @@ fn disabling_the_hot_key_cache_falls_back_to_the_backing_store() {
 
 #[test]
 fn update_invalidates_the_hot_key_entry() {
-    let (cache, _reads) = counting_cache(false, cache_config(false));
+    let (cache, _reads) = counting_cache(false, cache_config());
     let target = key(3);
 
     assert!(cache.get(&target).is_some());
@@ -111,7 +102,7 @@ fn update_invalidates_the_hot_key_entry() {
 
 #[test]
 fn delete_invalidates_the_hot_key_entry() {
-    let (cache, _reads) = counting_cache(false, cache_config(false));
+    let (cache, _reads) = counting_cache(false, cache_config());
     let target = key(4);
 
     assert!(cache.get(&target).is_some());
@@ -128,7 +119,6 @@ fn delete_invalidates_the_hot_key_entry() {
 #[test]
 fn hot_key_cache_never_exceeds_its_bound() {
     let config = DataCacheConfig {
-        enable_read_cache: false,
         hot_key_cache_capacity: 8,
         ..Default::default()
     };
@@ -152,7 +142,7 @@ fn hot_key_cache_never_exceeds_its_bound() {
 
 #[test]
 fn overlays_run_without_a_hot_key_cache() {
-    let (parent, reads) = counting_cache(false, cache_config(false));
+    let (parent, reads) = counting_cache(false, cache_config());
     let overlay = parent.clone_cache();
 
     assert!(!overlay.has_hot_key_cache());
@@ -168,7 +158,7 @@ fn overlays_run_without_a_hot_key_cache() {
 fn backing_store_generation_change_drops_hot_entries() {
     let generation = Arc::new(AtomicU64::new(0));
     let source_generation = Arc::clone(&generation);
-    let (mut cache, reads) = counting_cache(false, cache_config(false));
+    let (mut cache, reads) = counting_cache(false, cache_config());
     cache.set_generation_source(move || source_generation.load(Ordering::Acquire));
     let target = key(6);
 
@@ -193,7 +183,7 @@ fn backing_store_generation_change_drops_hot_entries() {
 
 #[test]
 fn concurrent_readers_share_one_committed_entry() {
-    let (cache, _reads) = counting_cache(true, cache_config(false));
+    let (cache, _reads) = counting_cache(true, cache_config());
     let cache = Arc::new(cache);
     let target = key(7);
     let expected = target.as_bytes().into_owned();

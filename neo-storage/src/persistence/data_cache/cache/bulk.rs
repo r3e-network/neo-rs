@@ -343,8 +343,6 @@ impl PersistenceDataCache {
         } else {
             0u64
         };
-        let shared_ns_bit =
-            (key_prefix.len() >= 5).then(|| raw_storage_key_namespace_bit(key_prefix));
         let mut stack_key = [0u8; 64];
         let prefix_len = key_prefix.len();
         if prefix_len <= stack_key.len() {
@@ -363,26 +361,14 @@ impl PersistenceDataCache {
             if total_key_len <= stack_key.len() {
                 stack_key[prefix_len..total_key_len].copy_from_slice(suffix);
                 let full_key = &stack_key[..total_key_len];
-                if let Some(ns_bit) = shared_ns_bit {
-                    state
-                        .bulk_raw_writes
-                        .push_with_namespace_bit(full_key, value, ns_bit);
-                } else {
-                    mask |= Self::raw_key_prefix_bit(full_key);
-                    state.bulk_raw_writes.push(full_key, value);
-                }
+                mask |= Self::raw_key_prefix_bit(full_key);
+                state.bulk_raw_writes.push(full_key, value);
             } else {
                 heap_key.clear();
                 heap_key.extend_from_slice(key_prefix);
                 heap_key.extend_from_slice(suffix);
-                if let Some(ns_bit) = shared_ns_bit {
-                    state
-                        .bulk_raw_writes
-                        .push_with_namespace_bit(&heap_key, value, ns_bit);
-                } else {
-                    mask |= Self::raw_key_prefix_bit(&heap_key);
-                    state.bulk_raw_writes.push(&heap_key, value);
-                }
+                mask |= Self::raw_key_prefix_bit(&heap_key);
+                state.bulk_raw_writes.push(&heap_key, value);
             }
         }
         self.shared
@@ -544,8 +530,7 @@ impl PersistenceDataCache {
     }
 
     /// Stages a pre-packed [`RawWriteArena`] strictly for commit time without
-    /// allocating per-entry `Vec<u8>` buffers or entering `dictionary`, preserving
-    /// its exact `namespace_mask` for O(1) read-cache invalidation filtering.
+    /// allocating per-entry `Vec<u8>` buffers or entering `dictionary`.
     ///
     /// Falls back cleanly to [`Self::try_update_batch_uncached`] on observed caches
     /// or caches without a raw multi-get backing view.

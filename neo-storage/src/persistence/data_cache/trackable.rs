@@ -1,5 +1,3 @@
-use crate::persistence::data_cache::prefetch::PrefetchConfig;
-use crate::persistence::read_cache::{ReadCacheConfig, raw_storage_key_namespace_bit};
 use crate::types::{StorageItem, StorageKey};
 use hashbrown::{HashMap, HashTable};
 use parking_lot::RwLock;
@@ -220,9 +218,6 @@ pub struct RawWriteArena {
     bytes: Vec<u8>,
     /// `(key_start, val_start, val_end)` byte offsets into `bytes`.
     spans: Vec<(usize, usize, usize)>,
-    /// Coarse 64-bit bitmask of storage namespaces staged in this arena
-    /// (matching [`raw_storage_key_namespace_bit`]) for O(1) read-cache invalidation filtering.
-    namespace_mask: u64,
 }
 
 impl RawWriteArena {
@@ -233,7 +228,6 @@ impl RawWriteArena {
         Self {
             bytes: Vec::new(),
             spans: Vec::new(),
-            namespace_mask: 0,
         }
     }
 
@@ -251,13 +245,6 @@ impl RawWriteArena {
         self.bytes.len()
     }
 
-    /// Coarse 64-bit namespace bitmask across all staged keys.
-    #[inline]
-    #[must_use]
-    pub const fn namespace_mask(&self) -> u64 {
-        self.namespace_mask
-    }
-
     /// Returns `true` when no pairs are staged.
     #[inline]
     #[must_use]
@@ -270,7 +257,6 @@ impl RawWriteArena {
     pub fn clear(&mut self) {
         self.bytes.clear();
         self.spans.clear();
-        self.namespace_mask = 0;
     }
 
     /// Reserves space for additional entries and approximate total bytes.
@@ -280,23 +266,15 @@ impl RawWriteArena {
         self.bytes.reserve(additional_bytes);
     }
 
-    /// Appends one `(key, value)` pair with a precomputed namespace bit.
+    /// Appends one `(key, value)` pair by copying directly into the contiguous arena.
     #[inline]
-    pub(crate) fn push_with_namespace_bit(&mut self, key: &[u8], value: &[u8], ns_bit: u64) {
+    pub fn push(&mut self, key: &[u8], value: &[u8]) {
         let key_start = self.bytes.len();
         self.bytes.extend_from_slice(key);
         let val_start = self.bytes.len();
         self.bytes.extend_from_slice(value);
         let val_end = self.bytes.len();
         self.spans.push((key_start, val_start, val_end));
-        self.namespace_mask |= ns_bit;
-    }
-
-    /// Appends one `(key, value)` pair by copying directly into the contiguous arena.
-    #[inline]
-    pub fn push(&mut self, key: &[u8], value: &[u8]) {
-        let ns_bit = raw_storage_key_namespace_bit(key);
-        self.push_with_namespace_bit(key, value, ns_bit);
     }
 
     /// Appends every entry from `other` with a single contiguous byte copy.
@@ -310,7 +288,6 @@ impl RawWriteArena {
         for &(k, v, e) in &other.spans {
             self.spans.push((base + k, base + v, base + e));
         }
-        self.namespace_mask |= other.namespace_mask;
     }
 
     /// Returns the borrowed key slice at index `idx`.
@@ -680,16 +657,10 @@ pub struct DataCacheConfig {
     pub max_entries: usize,
     /// Whether reads should be mirrored into the write cache dictionary.
     pub track_reads_in_write_cache: bool,
-    /// Enable read caching with LRU
-    pub enable_read_cache: bool,
-    /// Read cache configuration
-    pub read_cache_config: ReadCacheConfig,
     /// Enable the sharded hot-key cache for committed storage reads
     pub enable_hot_key_cache: bool,
     /// Total entry bound of the hot-key cache (spread over a fixed shard count)
     pub hot_key_cache_capacity: usize,
-    /// Speculative prefetch configuration (disabled unless explicitly enabled)
-    pub prefetch: PrefetchConfig,
 }
 
 impl Default for DataCacheConfig {
@@ -697,12 +668,9 @@ impl Default for DataCacheConfig {
         Self {
             max_entries: 100000,
             track_reads_in_write_cache: true,
-            enable_read_cache: true,
-            read_cache_config: ReadCacheConfig::default(),
             enable_hot_key_cache: true,
             hot_key_cache_capacity:
                 crate::persistence::hot_key_cache::DEFAULT_HOT_KEY_CACHE_CAPACITY,
-            prefetch: PrefetchConfig::default(),
         }
     }
 }

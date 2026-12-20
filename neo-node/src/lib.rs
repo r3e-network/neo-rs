@@ -5,8 +5,6 @@
 
 /// Capability-restricted detached transaction prevalidation worker (merged from `neo-probe`).
 pub mod probe;
-/// Embeddable Node-as-a-Library SDK (`NeoNodeBuilder`).
-pub mod sdk;
 /// Online `neo-cli` / `neo-go` state validation and fail-closed RPC gateway (merged from `neo-validator`).
 #[forbid(unsafe_code)]
 pub mod validator;

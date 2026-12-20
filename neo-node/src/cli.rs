@@ -1076,37 +1076,6 @@ pub(crate) struct NodeCli {
     #[arg(long, value_name = "PATH", help_heading = "Security & Signers")]
     pub wallet_password_file: Option<PathBuf>,
 
-    /// Migrate from neo-cli or neo-go data directory.
-    ///
-    /// Automatically detects the implementation type (neo-cli C# or neo-go) and migrates:
-    /// - RocksDB/LevelDB storage
-    /// - Block data and state
-    /// - Protocol configuration
-    /// - Continues syncing from the last block height
-    ///
-    /// Example: --migrate-from /path/to/neo-cli
-    #[arg(
-        long,
-        value_name = "PATH",
-        env = "NEO_MIGRATE_FROM",
-        help_heading = "Migration"
-    )]
-    pub migrate_from: Option<PathBuf>,
-
-    /// Force migration type (neo-cli or neo-go) instead of auto-detection.
-    #[arg(
-        long,
-        value_name = "TYPE",
-        env = "NEO_MIGRATE_TYPE",
-        requires = "migrate_from",
-        help_heading = "Migration"
-    )]
-    pub migrate_type: Option<String>,
-
-    /// Skip storage migration, only import configuration.
-    #[arg(long, requires = "migrate_from", help_heading = "Migration")]
-    pub migrate_config_only: bool,
-
     /// Internal flag populated by `neo-node dev` to launch the in-memory sandbox.
     #[arg(long, hide = true)]
     pub dev_rpc_port: Option<u16>,

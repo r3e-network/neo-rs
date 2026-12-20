@@ -761,7 +761,7 @@ fn mdbx_validates_schema_version_and_keeps_unpinned_iterator_isolated() {
 }
 
 #[test]
-fn store_cache_bypasses_read_cache_on_mdbx_and_memory_store() {
+fn store_cache_bypasses_hot_key_cache_on_memory_store() {
     use crate::persistence::providers::MemoryStore;
     use crate::persistence::store_cache::StoreCache;
 
@@ -770,16 +770,12 @@ fn store_cache_bypasses_read_cache_on_mdbx_and_memory_store() {
     assert!(mdbx.is_memory_mapped());
     let mdbx_cache = StoreCache::new_from_store(mdbx, true);
     assert!(
-        !mdbx_cache.data_cache().has_read_cache(),
-        "StoreCache must bypass layered ReadCache on memory-mapped MdbxStore"
+        mdbx_cache.data_cache().has_hot_key_cache(),
+        "StoreCache should keep HotKeyCache on memory-mapped MdbxStore"
     );
 
     let mem: Arc<dyn Store> = Arc::new(MemoryStore::new());
     let mem_cache = StoreCache::new_from_store(mem, true);
-    assert!(
-        !mem_cache.data_cache().has_read_cache(),
-        "StoreCache must bypass layered ReadCache on in-memory MemoryStore"
-    );
     assert!(
         !mem_cache.data_cache().has_hot_key_cache(),
         "StoreCache must bypass HotKeyCache on in-memory MemoryStore"

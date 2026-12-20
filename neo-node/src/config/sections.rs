@@ -162,46 +162,38 @@ pub(crate) struct StorageSection {
     pub max_open_files: Option<u32>,
     #[serde(alias = "ReadOnly")]
     pub read_only: Option<bool>,
-    /// Speculative storage prefetching (`[storage.prefetch]`), off by default.
+    /// Deprecated `[storage.prefetch]` table; accepted and ignored (the layered
+    /// `ReadCache` has been removed in favor of MDBX `mmap` + `HotKeyCache`).
     #[serde(alias = "Prefetch")]
     pub prefetch: PrefetchSection,
 }
 
-/// Opt-in speculative prefetching, configured under `[storage.prefetch]`.
-///
-/// Every field is optional so an operator only states what they mean; an absent
-/// section leaves prefetching disabled, which is the production default.
+/// Deprecated `[storage.prefetch]` configuration retained only so existing
+/// operator TOML files continue to parse. Setting `enabled = true` logs a
+/// warning at startup and has no effect.
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct PrefetchSection {
-    /// Master switch. `false` (the default) makes prefetching inert.
     #[serde(alias = "Enabled")]
     pub enabled: Option<bool>,
-    /// Keys a single scan aims to prefetch.
     #[serde(alias = "Count")]
     pub count: Option<usize>,
-    /// Minimum access-pattern confidence (0-100) before a scan may start.
     #[serde(alias = "ConfidenceThreshold")]
     pub confidence_threshold: Option<u8>,
-    /// Minimum number of consecutive sequential observations before a scan.
     #[serde(alias = "MinObservations")]
     pub min_observations: Option<u32>,
-    /// Per-scan count and byte ceilings.
     #[serde(alias = "Limits")]
     pub limits: PrefetchLimitsSection,
 }
 
-/// Per-scan ceilings for speculative prefetching (`[storage.prefetch.limits]`).
+/// Deprecated `[storage.prefetch.limits]` table.
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct PrefetchLimitsSection {
-    /// Rows a single scan may read from the backing store.
     #[serde(alias = "MaxScanKeys")]
     pub max_scan_keys: Option<usize>,
-    /// Keys a single scan may admit into the read cache.
     #[serde(alias = "MaxAdmitKeys")]
     pub max_admit_keys: Option<usize>,
-    /// Value bytes a single scan may admit into the read cache.
     #[serde(alias = "MaxAdmitBytes")]
     pub max_admit_bytes: Option<usize>,
 }

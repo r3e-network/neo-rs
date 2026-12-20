@@ -11,14 +11,26 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use anyhow::{Context, Result};
 use neo_protocol::ProtocolSettings;
 use neo_storage::persistence::StoreProvider;
-use neo_system::state_service::{
+use crate::state_service::{
     AsyncStateRootConfig, FlatHistoryStore, StateServiceSettings, StaticFileConfig,
     UnhandledExceptionPolicy,
 };
-use neo_system::{ExecutionMode, NeoSystem, NeoSystemBuilder};
+use crate::{ExecutionMode, NeoSystem, NeoSystemBuilder};
+
+/// Error returned by [`NeoNodeBuilder::build`].
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct NeoNodeBuilderError(String);
+
+impl NeoNodeBuilderError {
+    fn msg(message: impl Into<String>) -> Self {
+        Self(message.into())
+    }
+}
+
+type Result<T> = std::result::Result<T, NeoNodeBuilderError>;
 
 #[cfg(feature = "mdbx")]
 use neo_storage::persistence::providers::mdbx::{
@@ -195,7 +207,9 @@ impl NeoNodeBuilder {
             #[cfg(not(feature = "mdbx"))]
             {
                 let _ = dir;
-                anyhow::bail!("NeoNodeBuilder::with_storage_dir requires the `mdbx` feature");
+                return Err(NeoNodeBuilderError::msg(
+                    "NeoNodeBuilder::with_storage_dir requires the `mdbx` feature",
+                ));
             }
         } else {
             None
@@ -208,8 +222,7 @@ impl NeoNodeBuilder {
                 storage_path_str,
                 Some(state_settings),
             )
-            .map_err(|e| anyhow::anyhow!(e.to_string()))
-            .context("failed to initialize NeoSystem with state service")?;
+            .map_err(|e| NeoNodeBuilderError::msg(format!("failed to initialize NeoSystem with state service: {e}")))?;
             sys.set_execution_mode(self.execution_mode);
             sys.set_block_stm_execution(self.block_stm);
             sys.set_execution_profiling(self.profiling);
@@ -221,22 +234,24 @@ impl NeoNodeBuilder {
                 let history_dir = dir.join("history");
                 let history =
                     FlatHistoryStore::open(&history_dir, StaticFileConfig::default(), false)
-                        .with_context(|| {
-                            format!(
-                                "failed to open flat history store at {}",
+                        .map_err(|e| {
+                            NeoNodeBuilderError::msg(format!(
+                                "failed to open flat history store at {}: {e}",
                                 history_dir.display()
-                            )
+                            ))
                         })?;
                 handlers.set_flat_history(Some(Arc::new(history)));
             }
             if let Some(async_cfg) = self.async_state_root {
                 sys.enable_async_state_root_pipeline(async_cfg)
-                    .map_err(|e| anyhow::anyhow!(e.to_string()))
-                    .context("failed to start async Stage-B state-root pipeline")?;
+                    .map_err(|e| {
+                        NeoNodeBuilderError::msg(format!(
+                            "failed to start async Stage-B state-root pipeline: {e}"
+                        ))
+                    })?;
             }
             sys.persist_genesis_if_absent()
-                .map_err(|e| anyhow::anyhow!(e.to_string()))
-                .context("failed to persist genesis block")?;
+                .map_err(|e| NeoNodeBuilderError::msg(format!("failed to persist genesis block: {e}")))?;
             sys
         } else {
             let mut builder = NeoSystemBuilder::new()
@@ -252,8 +267,7 @@ impl NeoNodeBuilder {
             }
             builder
                 .build()
-                .map_err(|e| anyhow::anyhow!(e.to_string()))
-                .context("failed to build NeoSystem")?
+                .map_err(|e| NeoNodeBuilderError::msg(format!("failed to build NeoSystem: {e}")))?
         };
 
         Ok(system)
