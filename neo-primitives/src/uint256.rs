@@ -8,16 +8,13 @@ use serde::{Deserialize, Serialize};
 pub const UINT256_SIZE: usize = crate::constants::HASH_SIZE;
 
 crate::uint_type! {
-    /// Represents a 256-bit unsigned integer.
+    /// Represents a 256-bit unsigned integer (32 bytes, zero padding).
     #[derive(Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-    #[repr(C)]
     pub struct UInt256 {
         size = UINT256_SIZE;
         size_const = UINT256_SIZE;
         /// Zero value for `UInt256`.
         ZERO;
-        as_ref = true;
-        fields: [value1: u64, value2: u64, value3: u64, value4: u64];
     }
 }
 
@@ -25,10 +22,15 @@ impl UInt256 {
     #[must_use]
     /// Returns a 32-bit hash code for this uint (matches C# `UInt256.GetHashCode`).
     pub const fn hash_code(&self) -> i32 {
-        let v1_hash = (self.value1 as i32) ^ ((self.value1 >> 32) as i32);
-        let v2_hash = (self.value2 as i32) ^ ((self.value2 >> 32) as i32);
-        let v3_hash = (self.value3 as i32) ^ ((self.value3 >> 32) as i32);
-        let v4_hash = (self.value4 as i32) ^ ((self.value4 >> 32) as i32);
+        let b = &self.0;
+        let v1 = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+        let v2 = u64::from_le_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]);
+        let v3 = u64::from_le_bytes([b[16], b[17], b[18], b[19], b[20], b[21], b[22], b[23]]);
+        let v4 = u64::from_le_bytes([b[24], b[25], b[26], b[27], b[28], b[29], b[30], b[31]]);
+        let v1_hash = (v1 as i32) ^ ((v1 >> 32) as i32);
+        let v2_hash = (v2 as i32) ^ ((v2 >> 32) as i32);
+        let v3_hash = (v3 as i32) ^ ((v3 >> 32) as i32);
+        let v4_hash = (v4 as i32) ^ ((v4 >> 32) as i32);
         v1_hash ^ v2_hash ^ v3_hash ^ v4_hash
     }
 
@@ -40,10 +42,14 @@ impl UInt256 {
         match other {
             None => false,
             Some(other) => {
-                self.value1 == other.value1
-                    && self.value2 == other.value2
-                    && self.value3 == other.value3
-                    && self.value4 == other.value4
+                let mut i = 0;
+                while i < UINT256_SIZE {
+                    if self.0[i] != other.0[i] {
+                        return false;
+                    }
+                    i += 1;
+                }
+                true
             }
         }
     }
@@ -57,10 +63,9 @@ mod tests {
     #[test]
     fn test_uint256_new() {
         let uint = UInt256::new();
-        assert_eq!(uint.value1, 0);
-        assert_eq!(uint.value2, 0);
-        assert_eq!(uint.value3, 0);
-        assert_eq!(uint.value4, 0);
+        assert_eq!(uint.0, [0u8; UINT256_SIZE]);
+        assert_eq!(core::mem::size_of::<UInt256>(), UINT256_SIZE);
+        assert_eq!(core::mem::align_of::<UInt256>(), 1);
     }
 
     #[test]
@@ -68,10 +73,8 @@ mod tests {
         let mut data = [0u8; UINT256_SIZE];
         data[0] = 1;
         let uint = UInt256::from_bytes(&data).unwrap();
-        assert_eq!(uint.value1, 1);
-        assert_eq!(uint.value2, 0);
-        assert_eq!(uint.value3, 0);
-        assert_eq!(uint.value4, 0);
+        assert_eq!(uint.0, data);
+        assert_eq!(uint.as_byte_slice(), &data);
 
         let result = UInt256::from_bytes(&[1u8; UINT256_SIZE - 1]);
         assert!(result.is_err());
@@ -80,7 +83,7 @@ mod tests {
     #[test]
     fn test_uint256_to_array() {
         let mut uint = UInt256::new();
-        uint.value1 = 1;
+        uint.0[0] = 1;
         let array = uint.to_array();
         assert_eq!(array[0], 1);
         for &item in array.iter().take(UINT256_SIZE).skip(1) {
@@ -97,10 +100,8 @@ mod tests {
         ));
         assert!(result.is_some());
         let uint = result.unwrap();
-        assert_eq!(uint.value1, 1);
-        assert_eq!(uint.value2, 0);
-        assert_eq!(uint.value3, 0);
-        assert_eq!(uint.value4, 0);
+        assert_eq!(uint.0[0], 1);
+        assert!(uint.0[1..].iter().all(|&b| b == 0));
 
         let mut result = None;
         assert!(UInt256::try_parse(
@@ -116,7 +117,7 @@ mod tests {
     #[test]
     fn test_uint256_to_hex_string() {
         let mut uint = UInt256::new();
-        uint.value1 = 1;
+        uint.0[0] = 1;
         assert_eq!(
             uint.to_hex_string(),
             "0x0000000000000000000000000000000000000000000000000000000000000001"
@@ -126,28 +127,24 @@ mod tests {
     #[test]
     fn test_uint256_ordering() {
         let mut uint1 = UInt256::new();
-        uint1.value4 = 1;
+        uint1.0[24] = 1;
         let mut uint2 = UInt256::new();
-        uint2.value4 = 2;
+        uint2.0[24] = 2;
         assert!(uint1 < uint2);
     }
 
     #[test]
     fn test_uint256_equals() {
         let mut uint1 = UInt256::new();
-        uint1.value1 = 1;
-        uint1.value2 = 2;
-        uint1.value3 = 3;
-        uint1.value4 = 4;
+        uint1.0[0] = 1;
+        uint1.0[8] = 2;
+        uint1.0[16] = 3;
+        uint1.0[24] = 4;
 
-        let mut uint2 = UInt256::new();
-        uint2.value1 = 1;
-        uint2.value2 = 2;
-        uint2.value3 = 3;
-        uint2.value4 = 4;
+        let uint2 = uint1;
 
         let mut uint3 = UInt256::new();
-        uint3.value1 = 5;
+        uint3.0[0] = 5;
 
         assert!(uint1.equals(Some(&uint2)));
         assert!(!uint1.equals(Some(&uint3)));

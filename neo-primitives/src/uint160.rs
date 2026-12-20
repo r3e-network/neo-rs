@@ -12,16 +12,13 @@ use sha2::{Digest, Sha256};
 pub const UINT160_SIZE: usize = ADDRESS_SIZE;
 
 crate::uint_type! {
-    /// Represents a 160-bit unsigned integer.
+    /// Represents a 160-bit unsigned integer (20 bytes, zero padding).
     #[derive(Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-    #[repr(C)]
     pub struct UInt160 {
         size = UINT160_SIZE;
         size_const = UINT160_SIZE;
         /// Zero value for `UInt160`.
         ZERO;
-        as_ref = false;
-        fields: [value1: u64, value2: u64, value3: u32];
     }
 }
 
@@ -97,9 +94,13 @@ impl UInt160 {
     #[must_use]
     /// Returns a 32-bit hash code for this uint (matches C# `UInt160.GetHashCode`).
     pub const fn hash_code(&self) -> i32 {
-        let v1_hash = (self.value1 as i32) ^ ((self.value1 >> 32) as i32);
-        let v2_hash = (self.value2 as i32) ^ ((self.value2 >> 32) as i32);
-        let v3_hash = self.value3 as i32;
+        let b = &self.0;
+        let v1 = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+        let v2 = u64::from_le_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]);
+        let v3 = u32::from_le_bytes([b[16], b[17], b[18], b[19]]);
+        let v1_hash = (v1 as i32) ^ ((v1 >> 32) as i32);
+        let v2_hash = (v2 as i32) ^ ((v2 >> 32) as i32);
+        let v3_hash = v3 as i32;
         let mut hash = 17i32;
         hash = hash.wrapping_mul(31).wrapping_add(v1_hash);
         hash = hash.wrapping_mul(31).wrapping_add(v2_hash);
@@ -115,9 +116,14 @@ impl UInt160 {
         match other {
             None => false,
             Some(other) => {
-                self.value1 == other.value1
-                    && self.value2 == other.value2
-                    && self.value3 == other.value3
+                let mut i = 0;
+                while i < UINT160_SIZE {
+                    if self.0[i] != other.0[i] {
+                        return false;
+                    }
+                    i += 1;
+                }
+                true
             }
         }
     }
@@ -148,9 +154,9 @@ mod tests {
     #[test]
     fn test_uint160_new() {
         let uint = UInt160::new();
-        assert_eq!(uint.value1, 0);
-        assert_eq!(uint.value2, 0);
-        assert_eq!(uint.value3, 0);
+        assert_eq!(uint.0, [0u8; UINT160_SIZE]);
+        assert_eq!(core::mem::size_of::<UInt160>(), UINT160_SIZE);
+        assert_eq!(core::mem::align_of::<UInt160>(), 1);
     }
 
     #[test]
@@ -158,15 +164,14 @@ mod tests {
         let mut bytes = [0u8; ADDRESS_SIZE];
         bytes[0] = 1;
         let uint = UInt160::from_bytes(&bytes).unwrap();
-        assert_eq!(uint.value1, 1);
-        assert_eq!(uint.value2, 0);
-        assert_eq!(uint.value3, 0);
+        assert_eq!(uint.0, bytes);
+        assert_eq!(uint.as_byte_slice(), &bytes);
     }
 
     #[test]
     fn test_uint160_to_array() {
         let mut uint = UInt160::new();
-        uint.value1 = 1;
+        uint.0[0] = 1;
         let bytes = uint.to_array();
         assert_eq!(bytes[0], 1);
         assert_eq!(bytes[1], 0);
@@ -176,36 +181,29 @@ mod tests {
     fn test_uint160_parse() {
         let hex_str = "0x0000000000000000000000000000000000000001";
         let uint = UInt160::parse(hex_str).unwrap();
-        assert_eq!(uint.value1, 1);
-        assert_eq!(uint.value2, 0);
-        assert_eq!(uint.value3, 0);
+        assert_eq!(uint.0[0], 1);
+        assert!(uint.0[1..].iter().all(|&b| b == 0));
     }
 
     #[test]
     fn test_uint160_to_hex_string() {
         let mut uint = UInt160::new();
-        uint.value3 = 0x01000000;
+        uint.0[19] = 0x01;
         let hex_str = uint.to_hex_string();
         assert_eq!(hex_str, "0x0100000000000000000000000000000000000000");
     }
 
     #[test]
     fn test_uint160_ordering() {
-        let uint1 = UInt160 {
-            value1: 1,
-            value2: 0,
-            value3: 0,
-        };
-        let uint2 = UInt160 {
-            value1: 0,
-            value2: 1,
-            value3: 0,
-        };
-        let uint3 = UInt160 {
-            value1: 0,
-            value2: 0,
-            value3: 1,
-        };
+        let mut b1 = [0u8; UINT160_SIZE];
+        b1[0] = 1;
+        let mut b2 = [0u8; UINT160_SIZE];
+        b2[8] = 1;
+        let mut b3 = [0u8; UINT160_SIZE];
+        b3[16] = 1;
+        let uint1 = UInt160(b1);
+        let uint2 = UInt160(b2);
+        let uint3 = UInt160(b3);
         assert!(uint3 > uint2);
         assert!(uint2 > uint1);
         assert!(uint3 > uint1);
@@ -213,21 +211,15 @@ mod tests {
 
     #[test]
     fn test_uint160_equals() {
-        let uint1 = UInt160 {
-            value1: 1,
-            value2: 2,
-            value3: 3,
-        };
-        let uint2 = UInt160 {
-            value1: 1,
-            value2: 2,
-            value3: 3,
-        };
-        let uint3 = UInt160 {
-            value1: 1,
-            value2: 2,
-            value3: 4,
-        };
+        let mut b1 = [0u8; UINT160_SIZE];
+        b1[0] = 1;
+        b1[8] = 2;
+        b1[16] = 3;
+        let mut b3 = b1;
+        b3[16] = 4;
+        let uint1 = UInt160(b1);
+        let uint2 = UInt160(b1);
+        let uint3 = UInt160(b3);
         assert!(uint1.equals(Some(&uint2)));
         assert!(!uint1.equals(Some(&uint3)));
         assert!(!uint1.equals(None));
