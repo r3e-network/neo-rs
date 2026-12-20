@@ -105,6 +105,7 @@ impl NeoToken {
 
     /// getAllCandidates - returns lazy live-cell iterator over all registered, unblocked candidates
     pub(super) fn get_all_candidates(&self, engine: &mut ApplicationEngine) -> CoreResult<Vec<u8>> {
+        engine.promote_reads_for_storage_iterator();
         let snapshot = engine.snapshot_cache();
         let snapshot_for_filter = Arc::clone(&snapshot);
         let policy = PolicyContract::new();

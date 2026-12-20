@@ -319,6 +319,7 @@ impl ApplicationEngine {
         options: FindOptions,
     ) -> Result<StorageIterator, String> {
         self.validate_find_options(options)?;
+        self.promote_reads_for_storage_iterator();
         let direction = if options.contains(FindOptions::Backwards) {
             SeekDirection::Backward
         } else {
@@ -348,6 +349,7 @@ impl ApplicationEngine {
         options: FindOptions,
     ) -> Result<StorageIterator, String> {
         self.validate_find_options(options)?;
+        self.promote_reads_for_storage_iterator();
         let start_suffix = [prefix, start].concat();
         let direction = if options.contains(FindOptions::Backwards) {
             SeekDirection::Backward

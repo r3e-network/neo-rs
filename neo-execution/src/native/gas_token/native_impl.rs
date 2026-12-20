@@ -64,40 +64,44 @@ fn emit_gas_transfer_notification_i128(
 }
 
 impl GasToken {
-    fn flush_pending_sender_burn_fast(
+    fn flush_pending_sender_burns_fast(
         &self,
         context: &StorageContext,
         engine: &mut ApplicationEngine,
-        pending: &mut Option<(UInt160, i128)>,
+        pending: &mut Vec<(UInt160, i128)>,
+        pending_index: &mut rustc_hash::FxHashMap<UInt160, usize>,
     ) -> CoreResult<()> {
-        let Some((sender, new_balance)) = pending.take() else {
+        if pending.is_empty() {
             return Ok(());
-        };
-        if new_balance == 0 {
-            let mut sender_suffix = [0u8; 1 + neo_primitives::UINT160_SIZE];
-            sender_suffix[0] = ACCOUNT_PREFIX;
-            sender_suffix[1..].copy_from_slice(&sender.as_bytes());
-            engine.delete_storage_item(context, &sender_suffix)?;
-        } else {
-            let sender_key = StorageKey::create_with_uint160(Self::ID, ACCOUNT_PREFIX, &sender);
-            let (buf, len) = Self::encode_account_state_i128_fast(new_balance);
-            engine.put_native_storage_item_with_hint(
-                context,
-                sender_key,
-                buf[..len].to_vec(),
-                true,
-            )?;
+        }
+        pending_index.clear();
+        for (sender, new_balance) in pending.drain(..) {
+            if new_balance == 0 {
+                let mut sender_suffix = [0u8; 1 + neo_primitives::UINT160_SIZE];
+                sender_suffix[0] = ACCOUNT_PREFIX;
+                sender_suffix[1..].copy_from_slice(&sender.as_bytes());
+                engine.delete_storage_item(context, &sender_suffix)?;
+            } else {
+                let sender_key = StorageKey::create_with_uint160(Self::ID, ACCOUNT_PREFIX, &sender);
+                let (buf, len) = Self::encode_account_state_i128_fast(new_balance);
+                engine.put_native_storage_item_with_hint(
+                    context,
+                    sender_key,
+                    buf[..len].to_vec(),
+                    true,
+                )?;
+            }
         }
         Ok(())
     }
 
-    fn flush_total_supply_burn_fast(
+    fn flush_total_supply_delta_fast(
         &self,
         context: &StorageContext,
         engine: &mut ApplicationEngine,
-        total_burned: i128,
+        net_delta: i128,
     ) -> CoreResult<()> {
-        if total_burned == 0 {
+        if net_delta == 0 {
             return Ok(());
         }
         let snapshot = engine.snapshot_cache();
@@ -110,13 +114,14 @@ impl GasToken {
             None => (false, Some(0)),
         };
         drop(snapshot);
-        if let Some(current) = current_opt {
-            if current < total_burned {
+        if let Some(current) = current_opt
+            && let Some(new_supply) = current.checked_add(net_delta)
+        {
+            if new_supply < 0 {
                 return Err(CoreError::native_contract(
                     "Total supply cannot be negative".to_string(),
                 ));
             }
-            let new_supply = current - total_burned;
             let (buf, len) = Self::encode_i128_signed_le(new_supply);
             // Match C# FungibleToken.Burn: keep PREFIX_TOTAL_SUPPLY present with `[]` when zero.
             engine.put_native_storage_item_with_hint(
@@ -127,7 +132,7 @@ impl GasToken {
             )?;
             return Ok(());
         }
-        let delta = -BigInt::from(total_burned);
+        let delta = BigInt::from(net_delta);
         self.adjust_total_supply(context, engine, &delta)
             .map(|_| ())
     }
@@ -660,29 +665,26 @@ impl NativeContract for GasToken {
 
         let mut total_network_fee: i64 = 0;
         let mut total_burned_fast: i128 = 0;
-        let mut pending_sender_burn: Option<(UInt160, i128)> = None;
+        let mut pending_sender_burns: Vec<(UInt160, i128)> = Vec::new();
+        let mut pending_sender_index: rustc_hash::FxHashMap<UInt160, usize> =
+            rustc_hash::FxHashMap::default();
         let snapshot = engine.snapshot_cache();
         let snapshot_ref = snapshot.as_ref();
         let policy = PolicyContract::new();
 
-        // Burn system fee + network fee from each transaction sender
+        // Burn system fee + network fee from each transaction sender, aggregating
+        // non-adjacent repeat senders so each sender writes at most once per block.
         for tx in &block.transactions {
             let Some(sender) = tx.sender() else { continue };
             let total_fee = i128::from(tx.system_fee()) + i128::from(tx.network_fee());
-
-            if pending_sender_burn
-                .as_ref()
-                .is_some_and(|(pending_sender, _)| *pending_sender != sender)
-            {
-                self.flush_pending_sender_burn_fast(&context, engine, &mut pending_sender_burn)?;
-            }
 
             let burned_fast = if !watched_enabled && total_fee >= 0 {
                 if total_fee == 0 {
                     true
                 } else if let Some(next_total) = total_burned_fast.checked_add(total_fee) {
-                    let maybe_balance = match &pending_sender_burn {
-                        Some((_, balance)) => Some(*balance),
+                    let existing_slot = pending_sender_index.get(&sender).copied();
+                    let maybe_balance = match existing_slot {
+                        Some(slot) => Some(pending_sender_burns[slot].1),
                         None => {
                             let sender_key =
                                 StorageKey::create_with_uint160(Self::ID, ACCOUNT_PREFIX, &sender);
@@ -695,7 +697,13 @@ impl NativeContract for GasToken {
                         && balance >= total_fee
                     {
                         let new_balance = balance - total_fee;
-                        pending_sender_burn = Some((sender, new_balance));
+                        if let Some(slot) = existing_slot {
+                            pending_sender_burns[slot].1 = new_balance;
+                        } else {
+                            let slot = pending_sender_burns.len();
+                            pending_sender_burns.push((sender, new_balance));
+                            pending_sender_index.insert(sender, slot);
+                        }
                         emit_gas_transfer_notification_i128(
                             engine,
                             contract_hash,
@@ -716,8 +724,13 @@ impl NativeContract for GasToken {
             };
 
             if !burned_fast {
-                self.flush_pending_sender_burn_fast(&context, engine, &mut pending_sender_burn)?;
-                self.flush_total_supply_burn_fast(&context, engine, total_burned_fast)?;
+                self.flush_pending_sender_burns_fast(
+                    &context,
+                    engine,
+                    &mut pending_sender_burns,
+                    &mut pending_sender_index,
+                )?;
+                self.flush_total_supply_delta_fast(&context, engine, -total_burned_fast)?;
                 total_burned_fast = 0;
                 let burn_amount = BigInt::from(total_fee);
                 if Self::is_watched_account(&sender) {
@@ -797,10 +810,15 @@ impl NativeContract for GasToken {
             }
         }
 
-        self.flush_pending_sender_burn_fast(&context, engine, &mut pending_sender_burn)?;
-        self.flush_total_supply_burn_fast(&context, engine, total_burned_fast)?;
+        self.flush_pending_sender_burns_fast(
+            &context,
+            engine,
+            &mut pending_sender_burns,
+            &mut pending_sender_index,
+        )?;
 
         if total_network_fee < 0 {
+            self.flush_total_supply_delta_fast(&context, engine, -total_burned_fast)?;
             return Err(CoreError::native_contract(
                 "Total network fee cannot be negative".to_string(),
             ));
@@ -820,24 +838,72 @@ impl NativeContract for GasToken {
             )
             .unwrap_or_else(|_| engine.protocol_settings().standby_validators());
         if !validators.is_empty() {
-            let primary_validator = validators.get(primary_index).ok_or_else(|| {
-                CoreError::native_contract(format!(
+            let Some(primary_validator) = validators.get(primary_index) else {
+                self.flush_total_supply_delta_fast(&context, engine, -total_burned_fast)?;
+                return Err(CoreError::native_contract(format!(
                     "PrimaryIndex {primary_index} is out of range for {} validators",
                     validators.len()
-                ))
-            })?;
+                )));
+            };
 
-            // Mint total network fee to the primary consensus node.
+            // Mint total network fee to the primary consensus node, folding
+            // `-total_burned_fast + total_network_fee` into one PREFIX_TOTAL_SUPPLY write
+            // when the primary account takes the fast i128 path.
             if total_network_fee > 0 {
                 let primary_account =
                     crate::contract::Contract::create_signature_contract(primary_validator.clone())
                         .script_hash();
                 let amount = i128::from(total_network_fee);
-                if !self.try_mint_plain_i128(engine, contract_hash, &primary_account, amount)? {
-                    let mint_amount = BigInt::from(total_network_fee);
-                    self.mint(engine, &primary_account, &mint_amount, false)?;
+                let mut folded_supply = false;
+                if !watched_enabled {
+                    let acct_key = StorageKey::create_with_uint160(
+                        Self::ID,
+                        ACCOUNT_PREFIX,
+                        &primary_account,
+                    );
+                    let snap = engine.snapshot_cache();
+                    let (acct_existed, acct_bal_opt) = match snap.try_get(&acct_key) {
+                        Some(item) => (
+                            true,
+                            Self::decode_account_balance_i128_fast(item.value_bytes().as_ref()),
+                        ),
+                        None => (false, Some(0)),
+                    };
+                    drop(snap);
+                    if let Some(acct_bal) = acct_bal_opt
+                        && let Some(new_bal) = acct_bal.checked_add(amount)
+                        && let Some(net_supply_delta) = amount.checked_sub(total_burned_fast)
+                    {
+                        let (buf, len) = Self::encode_account_state_i128_fast(new_bal);
+                        engine.put_native_storage_item_with_hint(
+                            &context,
+                            acct_key,
+                            buf[..len].to_vec(),
+                            acct_existed,
+                        )?;
+                        self.flush_total_supply_delta_fast(&context, engine, net_supply_delta)?;
+                        emit_gas_transfer_notification_i128(
+                            engine,
+                            contract_hash,
+                            None,
+                            Some(&primary_account),
+                            amount,
+                        )?;
+                        folded_supply = true;
+                    }
                 }
+                if !folded_supply {
+                    self.flush_total_supply_delta_fast(&context, engine, -total_burned_fast)?;
+                    if !self.try_mint_plain_i128(engine, contract_hash, &primary_account, amount)? {
+                        let mint_amount = BigInt::from(total_network_fee);
+                        self.mint(engine, &primary_account, &mint_amount, false)?;
+                    }
+                }
+            } else {
+                self.flush_total_supply_delta_fast(&context, engine, -total_burned_fast)?;
             }
+        } else {
+            self.flush_total_supply_delta_fast(&context, engine, -total_burned_fast)?;
         }
 
         Ok(())

@@ -347,6 +347,7 @@ impl ApplicationEngine {
         let Some(contract_id) = self.get_contract_id_by_hash(contract_hash) else {
             return Vec::new();
         };
+        self.promote_reads_for_storage_iterator();
         let search_key = StorageKey::from_slice(contract_id, prefix);
         self.snapshot_cache
             .find(Some(&search_key), SeekDirection::Forward)

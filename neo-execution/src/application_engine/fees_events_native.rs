@@ -28,7 +28,7 @@ fn duration_to_u64_ns(duration: std::time::Duration) -> u64 {
 pub(super) struct PreparedNativeCall {
     pub(super) native: Arc<dyn NativeContract>,
     pub(super) contract_hash: UInt160,
-    pub(super) method: String,
+    pub(super) method: Arc<NativeMethod>,
     pub(super) nullable: bool,
     changes_policy_fees: bool,
     changes_fee_whitelist: bool,
@@ -677,11 +677,12 @@ impl ApplicationEngine {
             );
         let changes_blocked_accounts = contract_hash == self.policy_hash
             && matches!(method_ref, "blockAccount" | "unblockAccount");
+        let nullable = method_meta.nullable;
         Ok(PreparedNativeCall {
             native,
             contract_hash,
-            method: method_ref.to_string(),
-            nullable: method_meta.nullable,
+            method: method_meta,
+            nullable,
             changes_policy_fees,
             changes_fee_whitelist,
             changes_blocked_accounts,
@@ -740,9 +741,10 @@ impl ApplicationEngine {
             changes_blocked_accounts,
             changes_policy_fees,
         );
+        let method_name = method.name.as_str();
         let invoke_res = match vm {
-            Some(vm) => native.invoke_with_vm(self, vm, &method, args),
-            None => native.invoke(self, &method, args),
+            Some(vm) => native.invoke_with_vm(self, vm, method_name, args),
+            None => native.invoke(self, method_name, args),
         };
         let result = match invoke_res {
             // C# v3.11.2: `UnknownHardforkException` propagates with its own
@@ -758,7 +760,7 @@ impl ApplicationEngine {
                 Err(err)
             }
             Err(err) => Err(Error::native_contract(format!(
-                "{}({contract_hash}) method `{method}` failed: {err}",
+                "{}({contract_hash}) method `{method_name}` failed: {err}",
                 native.name()
             ))),
             Ok(value) => Ok(value),
@@ -786,10 +788,11 @@ impl ApplicationEngine {
             prepared.changes_blocked_accounts,
             prepared.changes_policy_fees,
         );
+        let method_name = prepared.method.name.as_str();
         let result = prepared.native.try_invoke_stack_items_with_vm(
             self,
             vm,
-            &prepared.method,
+            method_name,
             args,
             huyao_enabled,
         );
@@ -808,10 +811,9 @@ impl ApplicationEngine {
                 Err(err)
             }
             Err(err) => Err(Error::native_contract(format!(
-                "{}({}) method `{}` failed: {err}",
+                "{}({}) method `{method_name}` failed: {err}",
                 prepared.native.name(),
-                prepared.contract_hash,
-                prepared.method
+                prepared.contract_hash
             ))),
             Ok(item) => Ok(item),
         })

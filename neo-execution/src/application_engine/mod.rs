@@ -694,6 +694,13 @@ pub struct ApplicationEngine {
     /// + `IInteroperable.Clone()`). Post-`HF_Huyao`, scope `0` is shared.
     parsed_contract_scripts:
         rustc_hash::FxHashMap<(UInt160, u64), (std::sync::Weak<ContractState>, Arc<Script>)>,
+    /// Tracks whether any `Storage.Find` / iterator syscall has run in this
+    /// execution. While `false`, `Storage.Get` uses lock-free `snapshot_cache.get`
+    /// and records hit keys in `read_keys_before_find` so they are promoted via
+    /// `get_tracked` only if an iterator is later opened (preserving C# live-cell
+    /// aliasing without paying `RwLock::write()` on 99.9%+ of reads).
+    has_storage_iterator: AtomicBool,
+    read_keys_before_find: Mutex<Vec<StorageKey>>,
     storage_iterators: rustc_hash::FxHashMap<u32, StorageIterator>,
     iterator_tokens: rustc_hash::FxHashMap<u32, std::sync::Weak<()>>,
     next_iterator_id: u32,

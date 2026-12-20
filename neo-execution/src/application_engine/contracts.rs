@@ -134,7 +134,7 @@ impl ApplicationEngine {
             return None;
         }
         let cache = contract_metadata_cache();
-        let mvcc_epoch = self.snapshot_cache.mvcc_epoch();
+        let mvcc_epoch = self.snapshot_cache.contract_metadata_epoch();
         if let Some((store_token, epoch)) = mvcc_epoch
             && let Some(cached) = cache.get_by_epoch(store_token, epoch, hash)
         {
@@ -176,7 +176,7 @@ impl ApplicationEngine {
         }
         if contract.id >= 0 && contract_metadata_cache_enabled() {
             let cache = contract_metadata_cache();
-            if let Some((store_token, epoch)) = self.snapshot_cache.mvcc_epoch() {
+            if let Some((store_token, epoch)) = self.snapshot_cache.contract_metadata_epoch() {
                 cache.insert_epoch(store_token, epoch, Arc::clone(&contract));
             }
             cache.insert(contract);

@@ -28,7 +28,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Maximum number of parsed scripts retained process-wide.
-pub const CONTRACT_SCRIPT_CACHE_CAPACITY: usize = 256;
+pub const CONTRACT_SCRIPT_CACHE_CAPACITY: usize = 2048;
 /// Maximum retained NEF byte code, in bytes, across all cached scripts.
 pub const CONTRACT_SCRIPT_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
 
@@ -337,7 +337,10 @@ mod tests {
 
     #[test]
     fn content_cache_evicts_oldest_script_at_capacity() {
-        let cache = ParsedContractScriptCache::new(CONTRACT_SCRIPT_CACHE_CAPACITY, 4096);
+        let cache = ParsedContractScriptCache::new(
+            CONTRACT_SCRIPT_CACHE_CAPACITY,
+            CONTRACT_SCRIPT_CACHE_CAPACITY * 8,
+        );
         let oldest = script(0);
 
         for value in 0..=CONTRACT_SCRIPT_CACHE_CAPACITY as u16 {

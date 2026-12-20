@@ -43,7 +43,7 @@ fn rejects_unknown_tables() {
 #[test]
 fn execution_profiling_is_opt_in_and_matches_the_legacy_alias() {
     let default = NodeConfig::default();
-    assert_eq!(default.execution.mode, "canonical");
+    assert_eq!(default.execution.mode, "auto");
     assert!(!default.execution.profiling);
 
     let parsed = toml::from_str::<NodeConfig>(
@@ -65,31 +65,31 @@ fn execution_profiling_is_opt_in_and_matches_the_legacy_alias() {
     )
     .expect("lowercase key parses");
     assert!(canonical.execution.profiling);
-    assert_eq!(canonical.execution.mode, "canonical");
+    assert_eq!(canonical.execution.mode, "auto");
 }
 
 #[test]
-fn parallel_execution_is_off_by_default_and_matches_the_legacy_alias() {
+fn parallel_execution_is_on_by_default_and_matches_the_legacy_alias() {
     let default = NodeConfig::default();
-    assert!(!default.execution.parallel_enabled);
+    assert!(default.execution.parallel_enabled);
 
     let alias = toml::from_str::<NodeConfig>(
         r#"
         [execution]
-        ParallelEnabled = true
+        ParallelEnabled = false
     "#,
     )
     .expect("parallel alias parses");
-    assert!(alias.execution.parallel_enabled);
+    assert!(!alias.execution.parallel_enabled);
 
     let canonical = toml::from_str::<NodeConfig>(
         r#"
         [execution]
-        parallel_enabled = true
+        parallel_enabled = false
     "#,
     )
     .expect("lowercase key parses");
-    assert!(canonical.execution.parallel_enabled);
+    assert!(!canonical.execution.parallel_enabled);
     assert!(!canonical.execution.profiling);
 }
 

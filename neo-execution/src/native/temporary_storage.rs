@@ -330,6 +330,7 @@ impl TemporaryStorage {
             SeekDirection::Forward
         };
         let storage_id = self.id;
+        engine.promote_reads_for_storage_iterator();
         let iterator = StorageIterator::new_lazy_mapped(
             engine.snapshot_cache(),
             storage_id,

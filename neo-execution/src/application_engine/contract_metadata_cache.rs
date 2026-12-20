@@ -29,7 +29,7 @@ use std::sync::{Arc, OnceLock};
 /// Sizing rationale: the standard native contracts plus the typical number of
 /// deployed contracts on a public network. Entries are `Arc`-shared and bounded
 /// by the NEF script-size limit, so the bound also bounds retained memory.
-pub const CONTRACT_METADATA_CACHE_CAPACITY: usize = 512;
+pub const CONTRACT_METADATA_CACHE_CAPACITY: usize = 4096;
 
 /// Cache key: a contract hash is only meaningful together with the contract ID
 /// and update counter that produced its NEF and manifest.
@@ -136,8 +136,17 @@ impl ContractMetadataCache {
             return;
         }
         if self.epoch_entries.len() >= self.capacity {
-            // Drop stale epoch entries once the bounded table fills.
-            self.epoch_entries.clear();
+            // Evict ~25% of entries instead of wiping the entire table on overflow.
+            let target_evict = (self.capacity / 4).max(1);
+            let stale: Vec<(usize, u64, UInt160)> = self
+                .epoch_entries
+                .iter()
+                .take(target_evict)
+                .map(|entry| *entry.key())
+                .collect();
+            for stale_key in stale {
+                let _ = self.epoch_entries.remove(&stale_key);
+            }
         }
         let _ = self.epoch_entries.insert(key, contract);
     }

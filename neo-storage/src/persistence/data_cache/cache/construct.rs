@@ -514,6 +514,31 @@ impl PersistenceDataCache {
         None
     }
 
+    /// Returns `(store_token, mvcc_epoch)` when this cache and its parent chain
+    /// contain no pending writes to `ContractManagement` (`contract_id == -1`).
+    ///
+    /// Unlike [`Self::mvcc_epoch`], unrelated writes (such as `LedgerContract`
+    /// persisting block headers at `contract_id == -4`) do not invalidate the
+    /// contract metadata epoch.
+    #[inline]
+    #[must_use]
+    pub fn contract_metadata_epoch(&self) -> Option<(usize, u64)> {
+        const CONTRACT_MANAGEMENT_ID: i32 = -1;
+        if self.has_pending_contract_writes(CONTRACT_MANAGEMENT_ID) {
+            return None;
+        }
+        if let Some(StoreBacking::Snapshot(snapshot)) = &self.backing {
+            return snapshot
+                .mvcc_epoch()
+                .filter(|_| self.store_token != 0)
+                .map(|epoch| (self.store_token, epoch));
+        }
+        if let Some(ref parent) = self.commit_parent {
+            return parent.contract_metadata_epoch();
+        }
+        None
+    }
+
     /// Returns whether this cache has an authoritative persistent read view.
     ///
     /// A `None` result from [`Self::get`] is then a confirmed absence. Callers

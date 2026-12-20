@@ -366,7 +366,7 @@ fn contract_call_native_handler(
                 if let (Some(profiler), Some(started)) = (profiler, started) {
                     profiler.record_contract_call(
                         script_hash,
-                        &prepared.method,
+                        &prepared.method.name,
                         arg_count,
                         started.elapsed(),
                     );
@@ -375,7 +375,7 @@ fn contract_call_native_handler(
                 if trace_enabled {
                     eprintln!(
                         "call_native result(stack_item) contract={script_hash} method={} vm_type={:?}",
-                        prepared.method,
+                        prepared.method.name,
                         item.stack_item_type()
                     );
                 }
@@ -397,7 +397,7 @@ fn contract_call_native_handler(
                         Some(param_type) => {
                             let is_nullable = is_native_param_nullable(
                                 prepared.native.name(),
-                                &prepared.method,
+                                &prepared.method.name,
                                 index,
                                 huyao_enabled,
                             );
@@ -443,16 +443,16 @@ fn contract_call_native_handler(
                 let call_result =
                     app.invoke_prepared_native_contract_with_vm(engine, prepared, &args);
                 if let (Some(profiler), Some(started), Some(m)) =
-                    (profiler, started, call_method.as_deref())
+                    (profiler, started, call_method.as_ref())
                 {
-                    profiler.record_contract_call(script_hash, m, arg_count, started.elapsed());
+                    profiler.record_contract_call(script_hash, &m.name, arg_count, started.elapsed());
                 }
                 let result_bytes = call_result.map_err(|e| e.to_string())?;
                 if trace_enabled {
                     let preview_len = result_bytes.len().min(24);
                     eprintln!(
                         "call_native result contract={script_hash} method={} len={} preview=0x{}",
-                        call_method.as_deref().unwrap_or(""),
+                        call_method.as_ref().map_or("", |m| m.name.as_str()),
                         result_bytes.len(),
                         Hex::encode(&result_bytes[..preview_len])
                     );

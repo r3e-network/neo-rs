@@ -63,6 +63,53 @@ impl ContractManagement {
         ])))
     }
 
+    /// Reads `(id, update_counter)` from a NeoVM `BinarySerializer`-encoded
+    /// `ContractState` struct (`0x41`/`0x40`, count >= 2, item0 = `id`, item1 =
+    /// `update_counter`) without allocating or deserializing NEF/Manifest bytes.
+    #[inline]
+    fn decode_contract_id_and_counter_prefix(bytes: &[u8]) -> Option<(i32, u16)> {
+        let (&tag, rest) = bytes.split_first()?;
+        if tag != 0x41 && tag != 0x40 {
+            return None;
+        }
+        let (&len_tag, rest) = rest.split_first()?;
+        let (count, mut cursor) = match len_tag {
+            0..=0xfc => (len_tag as usize, rest),
+            0xfd if rest.len() >= 2 => (u16::from_le_bytes([rest[0], rest[1]]) as usize, &rest[2..]),
+            _ => return None,
+        };
+        if count < 2 {
+            return None;
+        }
+        let read_small_int = |buf: &mut &[u8]| -> Option<i64> {
+            let (&item_tag, tail) = buf.split_first()?;
+            if item_tag != 0x21 {
+                return None;
+            }
+            let (&int_len, tail) = tail.split_first()?;
+            let len = int_len as usize;
+            if len > 8 || tail.len() < len {
+                return None;
+            }
+            let slice = &tail[..len];
+            *buf = &tail[len..];
+            if len == 0 {
+                return Some(0);
+            }
+            let fill = if slice[len - 1] & 0x80 != 0 {
+                0xff
+            } else {
+                0x00
+            };
+            let mut tmp = [fill; 8];
+            tmp[..len].copy_from_slice(slice);
+            Some(i64::from_le_bytes(tmp))
+        };
+        let id = i32::try_from(read_small_int(&mut cursor)?).ok()?;
+        let counter = u16::try_from(read_small_int(&mut cursor)?).ok()?;
+        Some((id, counter))
+    }
+
     /// Gets the `(id, update_counter)` pair of a deployed contract record in a single read.
     pub fn get_contract_id_and_update_counter_from_snapshot(
         snapshot: &PersistenceDataCache,
@@ -75,6 +122,9 @@ impl ContractManagement {
         let bytes = item.value_bytes();
         if bytes.is_empty() {
             return Ok(None);
+        }
+        if let Some(pair) = Self::decode_contract_id_and_counter_prefix(&bytes) {
+            return Ok(Some(pair));
         }
         if let Ok(StackValue::Array(fields) | StackValue::Struct(fields)) =
             BinarySerializer::deserialize_stack_value(&bytes)
@@ -204,6 +254,7 @@ impl ContractManagement {
     /// and returns the iterator id (C# ContractManagement contract-hash iterator).
     pub fn get_contract_hashes_iterator(&self, engine: &mut ApplicationEngine) -> Result<u32> {
         let context = engine.get_native_storage_context(&self.hash)?;
+        engine.promote_reads_for_storage_iterator();
         let iterator = StorageIterator::new_lazy_mapped(
             engine.snapshot_cache().clone(),
             context.id,

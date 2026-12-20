@@ -56,6 +56,9 @@ pub struct DagPartition {
     pub predecessor: Vec<Option<usize>>,
     /// Indices of [`TxFootprint::Dynamic`] transactions in ascending block order.
     pub dynamic_indices: Vec<usize>,
+    /// Number of transactions requiring full VM execution (dynamic calls plus
+    /// non-fast `NeoToken.transfer`s).
+    pub non_fast_count: usize,
     /// Length of the longest connected conflict chain.
     pub max_chain_len: usize,
     /// Whether the block contains any [`TxFootprint::Dynamic`] transaction.
@@ -122,6 +125,7 @@ impl DagPartition {
                 tx_component: Vec::new(),
                 predecessor: Vec::new(),
                 dynamic_indices: Vec::new(),
+                non_fast_count: 0,
                 max_chain_len: 0,
                 has_dynamic: false,
                 all_fast_eligible: true,
@@ -138,10 +142,12 @@ impl DagPartition {
         let mut dynamic_indices = Vec::new();
         let mut uf = UnionFind::new(len);
         let mut last_touch: HashMap<(i32, UInt160), usize> = HashMap::with_capacity(len * 2);
+        let mut last_user_token_touch: HashMap<(UInt160, UInt160), usize> = HashMap::new();
         let mut last_contract_touch: HashMap<UInt160, usize> = HashMap::new();
         let mut predecessor = vec![None; len];
         let mut has_dynamic = false;
         let mut all_fast_eligible = true;
+        let mut non_fast_count = 0usize;
 
         for (idx, tx) in transactions.iter().enumerate() {
             let script = tx.script();
@@ -155,22 +161,46 @@ impl DagPartition {
                     UInt160::from_bytes(params.from_bytes()),
                     UInt160::from_bytes(params.to_bytes()),
                 )
-                && (contract_hash == gas_hash || contract_hash == neo_hash)
             {
-                let token_id = if contract_hash == gas_hash {
-                    gas_id
-                } else {
-                    all_fast_eligible = false;
-                    neo_id
-                };
-                footprints.push(TxFootprint::TokenTransfer { token_id, from, to });
+                if contract_hash == gas_hash || contract_hash == neo_hash {
+                    let token_id = if contract_hash == gas_hash {
+                        gas_id
+                    } else {
+                        all_fast_eligible = false;
+                        non_fast_count += 1;
+                        neo_id
+                    };
+                    footprints.push(TxFootprint::TokenTransfer { token_id, from, to });
 
-                if let Some(prev) = last_touch.insert((token_id, from), idx) {
+                    if let Some(prev) = last_touch.insert((token_id, from), idx) {
+                        uf.union(prev, idx);
+                        predecessor[idx] = Some(prev);
+                    }
+                    if to != from
+                        && let Some(prev) = last_touch.insert((token_id, to), idx)
+                    {
+                        uf.union(prev, idx);
+                        predecessor[idx] =
+                            predecessor[idx].map_or(Some(prev), |cur| Some(cur.max(prev)));
+                    }
+                    continue;
+                }
+                // Standard user NEP-17/NEP-11 `"transfer(from, to, amount, data)"` calls
+                // are partitioned by `(contract_hash, account)` instead of collapsing
+                // every call to `contract_hash` onto 1 worker; `MvMemory` validates exact
+                // runtime read/write sets and replays any global-state conflict.
+                has_dynamic = true;
+                all_fast_eligible = false;
+                non_fast_count += 1;
+                dynamic_indices.push(idx);
+                footprints.push(TxFootprint::Dynamic);
+                if let Some(prev) = last_user_token_touch.insert((contract_hash, from), idx) {
                     uf.union(prev, idx);
-                    predecessor[idx] = Some(prev);
+                    predecessor[idx] =
+                        predecessor[idx].map_or(Some(prev), |cur| Some(cur.max(prev)));
                 }
                 if to != from
-                    && let Some(prev) = last_touch.insert((token_id, to), idx)
+                    && let Some(prev) = last_user_token_touch.insert((contract_hash, to), idx)
                 {
                     uf.union(prev, idx);
                     predecessor[idx] =
@@ -181,6 +211,7 @@ impl DagPartition {
 
             has_dynamic = true;
             all_fast_eligible = false;
+            non_fast_count += 1;
             dynamic_indices.push(idx);
             footprints.push(TxFootprint::Dynamic);
             // Group dynamic transactions that statically target the same contract
@@ -219,6 +250,7 @@ impl DagPartition {
             tx_component,
             predecessor,
             dynamic_indices,
+            non_fast_count,
             max_chain_len,
             has_dynamic,
             all_fast_eligible,

@@ -117,7 +117,7 @@ impl BlockStmTransactionLoop {
         // faster inline on the warm caller thread than paying Rayon wakeup + overlays.
         if !self.force_parallel
             && transactions.len() <= INLINE_FAST_OP_THRESHOLD
-            && (partition.all_fast_eligible || partition.dynamic_indices.len() <= 2)
+            && (partition.all_fast_eligible || partition.non_fast_count <= 2)
         {
             return Ok(false);
         }

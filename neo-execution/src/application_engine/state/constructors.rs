@@ -183,6 +183,8 @@ impl ApplicationEngine {
             native_fee_cache_dirty: false,
             parsed_contract_scripts: rustc_hash::FxHashMap::default(),
             storage_iterators: rustc_hash::FxHashMap::default(),
+            has_storage_iterator: AtomicBool::new(false),
+            read_keys_before_find: Mutex::new(Vec::new()),
             iterator_tokens: rustc_hash::FxHashMap::default(),
             next_iterator_id: 1,
             current_script_hash: None,
@@ -361,6 +363,8 @@ impl ApplicationEngine {
             self.parsed_contract_scripts
                 .retain(|(hash, scope), _| *scope == 0 && seeded.contains_key(hash));
         }
+        self.has_storage_iterator.store(false, Ordering::Release);
+        self.read_keys_before_find.lock().clear();
         self.storage_iterators.clear();
         self.iterator_tokens.clear();
         self.next_iterator_id = 1;
@@ -563,7 +567,6 @@ impl ApplicationEngine {
         if !self.can_reuse_for_next_block()
             || self.trigger != TriggerType::Application
             || self.native_fee_cache_dirty
-            || self.contracts_dirty
             || self
                 .original_snapshot_cache
                 .has_pending_contract_writes(Self::CONTRACT_MANAGEMENT_ID)

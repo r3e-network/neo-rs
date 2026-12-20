@@ -20,11 +20,45 @@ impl ApplicationEngine {
         self.get_storage_item_with_key(context, &StorageKey::new(context.id, key))
     }
 
+    /// Promotes any `Storage.Get` keys read prior to the first `Storage.Find`
+    /// into `snapshot_cache`'s live-cell table so C# `DataCache.Seek` aliasing
+    /// stays 100% intact.
+    #[inline]
+    pub(crate) fn promote_reads_for_storage_iterator(&self) {
+        if self.has_storage_iterator.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let keys = {
+            let mut guard = self.read_keys_before_find.lock();
+            if guard.is_empty() {
+                return;
+            }
+            std::mem::take(&mut *guard)
+        };
+        for key in keys {
+            let _ = self.snapshot_cache.get_tracked(&key);
+        }
+    }
+
+    #[inline]
+    fn get_tracked_lazy(&self, storage_key: &StorageKey) -> Option<StorageItem> {
+        if !self.snapshot_cache.has_access_observer()
+            && !self.has_storage_iterator.load(Ordering::Acquire)
+        {
+            let item = self.snapshot_cache.get(storage_key);
+            if item.is_some() {
+                self.read_keys_before_find.lock().push(storage_key.clone());
+            }
+            return item;
+        }
+        self.snapshot_cache.get_tracked(storage_key)
+    }
+
     /// Checks whether a value exists under `key` without materializing a `Vec<u8>`.
     #[inline]
     pub fn contains_storage_item(&self, context: &StorageContext, key: &[u8]) -> bool {
         let storage_key = StorageKey::from_slice(context.id, key);
-        let present = self.snapshot_cache.get_tracked(&storage_key).is_some();
+        let present = self.get_tracked_lazy(&storage_key).is_some();
         if !self.snapshot_cache.has_access_observer() {
             self.record_rw_storage_read(context.id, storage_key.key(), present);
         }
@@ -41,7 +75,7 @@ impl ApplicationEngine {
         key: &[u8],
     ) -> Option<StackItem> {
         let storage_key = StorageKey::from_slice(context.id, key);
-        let item = self.snapshot_cache.get_tracked(&storage_key);
+        let item = self.get_tracked_lazy(&storage_key);
         if !self.snapshot_cache.has_access_observer() {
             self.record_rw_storage_read(context.id, storage_key.key(), item.is_some());
         }
@@ -63,7 +97,7 @@ impl ApplicationEngine {
         context: &StorageContext,
         storage_key: &StorageKey,
     ) -> Option<Vec<u8>> {
-        let item = self.snapshot_cache.get_tracked(storage_key);
+        let item = self.get_tracked_lazy(storage_key);
         // When an access observer is attached to `snapshot_cache`, `get_tracked`
         // already notified the same `RwSetTracker`; skip duplicate Mutex lock + insert.
         if !self.snapshot_cache.has_access_observer() {

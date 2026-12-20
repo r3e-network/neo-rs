@@ -80,6 +80,7 @@ impl NeoToken {
                     &BigInt::zero(),
                     &context,
                     &mut distributions,
+                    true,
                 )?;
             }
         } else {
@@ -100,6 +101,7 @@ impl NeoToken {
                     &BigInt::zero(),
                     &context,
                     &mut distributions,
+                    true,
                 )?;
             } else {
                 let neg_amount = -amount.clone();
@@ -110,6 +112,7 @@ impl NeoToken {
                     &neg_amount,
                     &context,
                     &mut distributions,
+                    false,
                 )?;
 
                 state_from.balance = SafeArithmetic::safe_sub(&state_from.balance, &amount)?;
@@ -130,6 +133,7 @@ impl NeoToken {
                     &amount,
                     &context,
                     &mut distributions,
+                    false,
                 )?;
 
                 state_to.balance = SafeArithmetic::safe_add(&state_to.balance, &amount)?;
@@ -241,6 +245,7 @@ impl NeoToken {
     /// Mirrors C# NeoToken.OnBalanceChanging: records any unclaimed GAS distribution
     /// to mint later in `PostTransferAsync`, persists updated height/vote reward markers,
     /// and adjusts voters count and candidate votes without issuing callbacks yet.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn on_balance_changing(
         &self,
         engine: &mut ApplicationEngine,
@@ -249,13 +254,15 @@ impl NeoToken {
         amount: &BigInt,
         context: &StorageContext,
         distributions: &mut Vec<(UInt160, BigInt)>,
+        persist_account_state: bool,
     ) -> CoreResult<()> {
         let prev_height = state.balance_height;
         let prev_gas_per_vote = state.last_gas_per_vote.clone();
         if let Some(reward) = self.distribute_gas(engine, account, state)? {
             distributions.push((*account, reward));
         }
-        if !state.balance.is_zero()
+        if persist_account_state
+            && !state.balance.is_zero()
             && (state.balance_height != prev_height || state.last_gas_per_vote != prev_gas_per_vote)
         {
             self.write_account_state(context, engine, account, state)?;

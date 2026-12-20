@@ -189,7 +189,7 @@ pub(super) struct SimpleTxFastState {
     voter_rewards: HashMap<StorageKey, i128>,
     dirty_voter_rewards: HashSet<StorageKey>,
     dirty_committee_refresh: Option<(StorageKey, Vec<u8>)>,
-    pending_raw_ledger_writes: Vec<(Vec<u8>, Vec<u8>)>,
+    pending_raw_ledger_writes: neo_storage::persistence::data_cache::RawWriteArena,
     seen_tx_hashes: HashSet<UInt256>,
     last_current_block: Option<(UInt256, u32)>,
     scratch_accounts: Vec<(UInt160, AccountEntry)>,
@@ -395,7 +395,7 @@ impl SimpleTxFastState {
             voter_rewards: HashMap::with_capacity(committee_count),
             dirty_voter_rewards: HashSet::with_capacity(committee_count),
             dirty_committee_refresh: None,
-            pending_raw_ledger_writes: Vec::with_capacity(256),
+            pending_raw_ledger_writes: neo_storage::persistence::data_cache::RawWriteArena::new(),
             seen_tx_hashes: HashSet::with_capacity(256),
             last_current_block: None,
             scratch_accounts: Vec::with_capacity(32),
@@ -860,17 +860,15 @@ impl SimpleTxFastState {
             .encode_block_raw_entries(&block.header, block_hash, &self.scratch_tx_hashes)
             .map_err(|error| error.to_string())?;
         self.pending_raw_ledger_writes
-            .reserve(2 + self.scratch_tx_hashes.len());
+            .push(&raw_hash_key, &raw_hash_val);
         self.pending_raw_ledger_writes
-            .push((raw_hash_key, raw_hash_val));
-        self.pending_raw_ledger_writes
-            .push((raw_block_key, raw_block_val));
+            .push(&raw_block_key, &raw_block_val);
         for (tx, &tx_hash) in block.transactions.iter().zip(self.scratch_tx_hashes.iter()) {
-            self.pending_raw_ledger_writes.push(
-                self.ledger
-                    .encode_transaction_raw_entry(tx, &tx_hash, block.index(), tx_vm_state)
-                    .map_err(|error| error.to_string())?,
-            );
+            let (tx_key, tx_val) = self
+                .ledger
+                .encode_transaction_raw_entry(tx, &tx_hash, block.index(), tx_vm_state)
+                .map_err(|error| error.to_string())?;
+            self.pending_raw_ledger_writes.push(&tx_key, &tx_val);
         }
         self.seen_tx_hashes
             .extend(self.scratch_tx_hashes.iter().copied());
@@ -1041,15 +1039,15 @@ impl SimpleTxFastState {
             }
             if !raw_ledger.is_empty() {
                 snapshot
-                    .stage_commit_only_raw_writes(raw_ledger)
+                    .stage_commit_only_raw_arena(raw_ledger)
                     .map_err(|error| error.to_string())?;
             }
             Ok(())
         } else {
-            for (raw_key, raw_val) in raw_ledger {
+            for (raw_key, raw_val) in raw_ledger.iter() {
                 tracked_writes.push((
-                    StorageKey::from_bytes(&raw_key),
-                    StorageItem::from_bytes(raw_val),
+                    StorageKey::from_bytes(raw_key),
+                    StorageItem::from_bytes(raw_val.to_vec()),
                 ));
             }
             if !tracked_writes.is_empty() {

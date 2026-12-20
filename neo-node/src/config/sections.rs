@@ -280,9 +280,9 @@ pub(crate) struct ExecutionSection {
 impl Default for ExecutionSection {
     fn default() -> Self {
         Self {
-            mode: "canonical".to_string(),
+            mode: "auto".to_string(),
             profiling: false,
-            parallel_enabled: false,
+            parallel_enabled: true,
         }
     }
 }
