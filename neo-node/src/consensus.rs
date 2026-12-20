@@ -18,6 +18,7 @@ mod controller;
 mod policy;
 mod proposal;
 mod recovery;
+pub(crate) mod rpc;
 
 #[cfg(test)]
 mod tests;
@@ -141,6 +142,6 @@ struct ConsensusActor {
     recovery_store: Option<Arc<dyn Store>>,
     recovery_requested: bool,
     watermark_guard: Result<Arc<neo_keystore::signing::DoubleSignGuard>, String>,
-    shadow_canary: Result<Option<Arc<crate::shadow_canary::ShadowCanaryGuard>>, String>,
-    flight_recorder: crate::flight_recorder::FlightRecorder,
+    shadow_canary: Result<Option<Arc<crate::ops::shadow_canary::ShadowCanaryGuard>>, String>,
+    flight_recorder: crate::ops::flight_recorder::FlightRecorder,
 }

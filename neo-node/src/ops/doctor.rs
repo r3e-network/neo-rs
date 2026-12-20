@@ -107,7 +107,7 @@ pub(crate) fn run_local_diagnostics(
                 checks.push(DoctorCheck {
                     name: "schema_metadata",
                     severity: if schema_ver
-                        == Some(u64::from(crate::schema_version::STORAGE_SCHEMA_VERSION))
+                        == Some(u64::from(crate::ops::schema_version::STORAGE_SCHEMA_VERSION))
                     {
                         CheckSeverity::Ok
                     } else {
@@ -115,7 +115,7 @@ pub(crate) fn run_local_diagnostics(
                     },
                     detail: format!("version={schema_ver:?} backend={schema_backend}"),
                     hint: (schema_ver
-                        != Some(u64::from(crate::schema_version::STORAGE_SCHEMA_VERSION)))
+                        != Some(u64::from(crate::ops::schema_version::STORAGE_SCHEMA_VERSION)))
                     .then(|| {
                         "check neo-node release notes for storage schema compatibility".to_string()
                     }),
@@ -288,12 +288,12 @@ pub(crate) fn run_local_diagnostics(
     }
 
     // 4) Process RSS memory budget probe (honors NEO_RSS_BUDGET_MIB).
-    let rss_budget = crate::memory_guard::parse_rss_budget_bytes(
-        std::env::var(crate::memory_guard::RSS_BUDGET_MIB_ENV)
+    let rss_budget = crate::ops::memory_guard::parse_rss_budget_bytes(
+        std::env::var(crate::ops::memory_guard::RSS_BUDGET_MIB_ENV)
             .ok()
             .as_deref(),
     );
-    let mem_guard = crate::memory_guard::MemoryBudgetGuard::new(rss_budget);
+    let mem_guard = crate::ops::memory_guard::MemoryBudgetGuard::new(rss_budget);
     let budget_label = if rss_budget == 0 {
         "disabled".to_string()
     } else {
@@ -315,16 +315,16 @@ pub(crate) fn run_local_diagnostics(
     checks.push(DoctorCheck {
         name: "memory_budget",
         severity: match mem_guard.pressure_level() {
-            crate::memory_guard::MemoryPressureLevel::Normal => CheckSeverity::Ok,
-            crate::memory_guard::MemoryPressureLevel::Elevated => CheckSeverity::Warn,
-            crate::memory_guard::MemoryPressureLevel::Critical => CheckSeverity::Fail,
+            crate::ops::memory_guard::MemoryPressureLevel::Normal => CheckSeverity::Ok,
+            crate::ops::memory_guard::MemoryPressureLevel::Elevated => CheckSeverity::Warn,
+            crate::ops::memory_guard::MemoryPressureLevel::Critical => CheckSeverity::Fail,
         },
         detail: rss_detail,
         hint: None,
     });
 
     // 5) Heterogeneous C#/Rust Shadow Canary circuit-breaker status.
-    match std::env::var(crate::shadow_canary::SHADOW_CANARY_ENV) {
+    match std::env::var(crate::ops::shadow_canary::SHADOW_CANARY_ENV) {
         Ok(url) if !url.trim().is_empty() => checks.push(DoctorCheck {
             name: "shadow_canary",
             severity: CheckSeverity::Ok,
@@ -578,7 +578,7 @@ mod tests {
     fn doctor_detects_rocksdb_vs_mdbx_layout_mismatch_and_formats_report() {
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::write(dir.path().join("mdbx.dat"), b"dummy").expect("mdbx.dat");
-        crate::schema_version::check_or_write_schema_metadata(dir.path(), "mdbx", false)
+        crate::ops::schema_version::check_or_write_schema_metadata(dir.path(), "mdbx", false)
             .expect("schema metadata");
         crate::startup::anchor_store::persist_anchor_peers(
             &dir.path().join("anchors.jsonl"),

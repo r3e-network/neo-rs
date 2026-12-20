@@ -219,7 +219,7 @@ pub(crate) fn detect_plaintext_cli_secret_flags(args: &[OsString]) -> Vec<&'stat
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rpc_consensus::RpcServerConsensus;
+    use crate::consensus::rpc::RpcServerConsensus;
     use clap::Parser;
     use neo_rpc_server::{
         RpcServerApplicationLogs, RpcServerBlockchain, RpcServerNode, RpcServerOracle,

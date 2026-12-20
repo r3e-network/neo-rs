@@ -255,7 +255,7 @@ async fn metrics_handler() -> impl IntoResponse {
             header::CONTENT_TYPE,
             "text/plain; version=0.0.4; charset=utf-8",
         )],
-        crate::metrics::gather_prometheus(),
+        crate::ops::metrics::gather_prometheus(),
     )
 }
 
@@ -602,7 +602,7 @@ mod tests {
             headers.get("content-type").is_some(),
             "metrics are served as text"
         );
-        assert!(!bytes.is_empty() || crate::metrics::gather_prometheus().is_empty());
+        assert!(!bytes.is_empty() || crate::ops::metrics::gather_prometheus().is_empty());
 
         // Read-only endpoints: other methods and non-matching paths are refused.
         let (post_status, _, _) = send_router_request(&filter, "POST", "/health").await;

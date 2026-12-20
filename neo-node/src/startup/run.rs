@@ -118,7 +118,7 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
 
     // Launch zero-config terminal dashboard (`neo-node tui`).
     if let Some(rpc_url) = cli.tui_rpc.as_deref() {
-        return crate::tui::run_tui(rpc_url, cli.tui_interval_ms, cli.tui_once).await;
+        return crate::ops::tui::run_tui(rpc_url, cli.tui_interval_ms, cli.tui_once).await;
     }
 
     let live_stop_height =
@@ -133,7 +133,7 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
     apply_cli_overrides(&cli, &mut node_config);
     apply_rpc_secret_files(&cli, &mut node_config)?;
 
-    let logging_handles = crate::logging::init_tracing(&node_config.logging, cli.daemon)?;
+    let logging_handles = crate::ops::logging::init_tracing(&node_config.logging, cli.daemon)?;
     let raw_args: Vec<std::ffi::OsString> = std::env::args_os().collect();
     let deprecated_secret_replacements = detect_plaintext_cli_secret_flags(&raw_args);
     if !deprecated_secret_replacements.is_empty() {
@@ -354,7 +354,7 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
 
     maybe_enable_cold_segment_height_tracker(&system)
         .context("failed to initialise cold segment height tracker")?;
-    let hardfork_sentinel = Arc::new(crate::hardfork_sentinel::HardforkSentinel::from_settings(
+    let hardfork_sentinel = Arc::new(crate::ops::hardfork_sentinel::HardforkSentinel::from_settings(
         &protocol_settings,
     ));
     let _ = hardfork_sentinel.observe_height(system.context().ledger().current_height());
@@ -405,7 +405,7 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
     if let Some(logs) = application_logs_service.as_ref() {
         logs.flush();
     }
-    let _ = crate::watermark_reconcile::log_startup_watermarks(
+    let _ = crate::keystore::watermark_reconcile::log_startup_watermarks(
         &system,
         application_logs_service.as_deref(),
     );
@@ -421,12 +421,12 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
         return Ok(());
     }
 
-    let rss_budget_bytes = crate::memory_guard::parse_rss_budget_bytes(
-        std::env::var(crate::memory_guard::RSS_BUDGET_MIB_ENV)
+    let rss_budget_bytes = crate::ops::memory_guard::parse_rss_budget_bytes(
+        std::env::var(crate::ops::memory_guard::RSS_BUDGET_MIB_ENV)
             .ok()
             .as_deref(),
     );
-    crate::memory_guard::spawn_memory_pressure_monitor(&background_tasks, rss_budget_bytes);
+    crate::ops::memory_guard::spawn_memory_pressure_monitor(&background_tasks, rss_budget_bytes);
 
     run_pre_p2p_bootstrap_syncs(
         &system,
@@ -508,7 +508,7 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
     })
     .await?;
 
-    let health_state = Arc::new(RwLock::new(crate::health::HealthState::default()));
+    let health_state = Arc::new(RwLock::new(crate::ops::health::HealthState::default()));
     start_health_endpoint_if_enabled(&background_tasks, &cli, &node_config, health_state.clone());
     if let Some(raw_bind) = cli.state_sync_sidecar_bind.as_deref() {
         let bind_addr: std::net::SocketAddr = raw_bind.parse().with_context(|| {
@@ -637,7 +637,7 @@ fn handle_early_cli_checks(
     }
 
     if let Some(raw_id) = &cli.decode_id {
-        let parsed = crate::input_format::parse_identifier(
+        let parsed = crate::ops::input_format::parse_identifier(
             raw_id,
             ProtocolSettings::default().address_version,
         )
@@ -648,15 +648,15 @@ fn handle_early_cli_checks(
     }
 
     if let Some(role_name) = &cli.init_config {
-        let role = crate::init_config::InitRole::parse(role_name)?;
+        let role = crate::ops::init_config::InitRole::parse(role_name)?;
         if let Some(out_path) = &cli.init_output {
-            crate::init_config::write_role_config(role, out_path)?;
+            crate::ops::init_config::write_role_config(role, out_path)?;
             println!(
                 "Wrote {role_name} node configuration to {}.",
                 out_path.display()
             );
         } else {
-            print!("{}", crate::init_config::render_role_config(role));
+            print!("{}", crate::ops::init_config::render_role_config(role));
         }
         return Ok(true);
     }
@@ -664,11 +664,11 @@ fn handle_early_cli_checks(
     if cli.doctor {
         let backend = backend_name.unwrap_or("memory");
         let checks =
-            crate::doctor::run_local_diagnostics(storage_path.map(std::path::Path::new), backend);
-        print!("{}", crate::doctor::format_doctor_report(&checks));
+            crate::ops::doctor::run_local_diagnostics(storage_path.map(std::path::Path::new), backend);
+        print!("{}", crate::ops::doctor::format_doctor_report(&checks));
         if checks
             .iter()
-            .any(|c| c.severity == crate::doctor::CheckSeverity::Fail)
+            .any(|c| c.severity == crate::ops::doctor::CheckSeverity::Fail)
         {
             anyhow::bail!("one or more doctor checks failed");
         }
@@ -694,12 +694,12 @@ fn handle_early_cli_checks(
                     "--dump-storage requires a storage path (--storage or [storage.path])"
                 );
             };
-            let format = crate::storage_dumper::DumpFormat::parse(&cli.dump_format)?;
+            let format = crate::ops::storage_dumper::DumpFormat::parse(&cli.dump_format)?;
             let store = open_read_only_store(path)?;
-            let report = crate::storage_dumper::dump_storage(
+            let report = crate::ops::storage_dumper::dump_storage(
                 store.as_ref(),
                 out_path,
-                crate::storage_dumper::DumpOptions {
+                crate::ops::storage_dumper::DumpOptions {
                     format: Some(format),
                     contract_id: cli.dump_contract,
                     limit: None,
@@ -1052,8 +1052,8 @@ fn handle_early_cli_checks(
                     "--db-stat requires a persistent storage backend (mdbx; configured '{backend}')"
                 );
             }
-            let report = crate::store_stat::measure_read_only(path).map_err(anyhow::Error::msg)?;
-            print!("{}", crate::store_stat::format_report(&report));
+            let report = crate::ops::store_stat::measure_read_only(path).map_err(anyhow::Error::msg)?;
+            print!("{}", crate::ops::store_stat::format_report(&report));
             return Ok(true);
         }
     }
@@ -1154,7 +1154,7 @@ fn prepare_storage_provider(
         }
         check_storage_network(path, protocol_settings.network, read_only_storage)?;
         let backend_label = backend_name.unwrap_or("unknown");
-        crate::schema_version::check_or_write_schema_metadata(
+        crate::ops::schema_version::check_or_write_schema_metadata(
             std::path::Path::new(path),
             backend_label,
             read_only_storage,
@@ -1252,7 +1252,7 @@ fn check_onchain_hardfork_sentinel(system: &NeoSystem) -> Result<()> {
     let supported = HardforkManager::all()
         .iter()
         .map(|hf| hf.raw_name().to_string());
-    let mut sentinel = crate::hardfork_sentinel::OnChainHardforkMonitor::new(supported);
+    let mut sentinel = crate::ops::hardfork_sentinel::OnChainHardforkMonitor::new(supported);
     let prefix = StorageKey::create(PolicyContract::ID, PolicyContract::PREFIX_HARDFORK);
     let store = system.store();
     for (key, item) in store.find(Some(&prefix), SeekDirection::Forward) {
@@ -1266,8 +1266,8 @@ fn check_onchain_hardfork_sentinel(system: &NeoSystem) -> Result<()> {
         }
     }
     match sentinel.evaluate(system.current_block_index()) {
-        crate::hardfork_sentinel::SentinelStatus::Clear => Ok(()),
-        crate::hardfork_sentinel::SentinelStatus::UpcomingSupported {
+        crate::ops::hardfork_sentinel::SentinelStatus::Clear => Ok(()),
+        crate::ops::hardfork_sentinel::SentinelStatus::UpcomingSupported {
             name,
             activation_height,
             blocks_remaining,
@@ -1281,7 +1281,7 @@ fn check_onchain_hardfork_sentinel(system: &NeoSystem) -> Result<()> {
             );
             Ok(())
         }
-        crate::hardfork_sentinel::SentinelStatus::UnsupportedCountdown {
+        crate::ops::hardfork_sentinel::SentinelStatus::UnsupportedCountdown {
             name,
             activation_height,
             blocks_remaining,
@@ -1295,7 +1295,7 @@ fn check_onchain_hardfork_sentinel(system: &NeoSystem) -> Result<()> {
             );
             Ok(())
         }
-        crate::hardfork_sentinel::SentinelStatus::UnsupportedReachedPause {
+        crate::ops::hardfork_sentinel::SentinelStatus::UnsupportedReachedPause {
             name,
             activation_height,
         } => {

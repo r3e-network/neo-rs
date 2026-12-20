@@ -3,7 +3,7 @@ use crate::config::{
     resolve_tokens_tracker_store_path,
 };
 use crate::consensus::{DbftConsensusController, ensure_wallet_can_validate};
-use crate::wallet_provider::NodeWalletProvider;
+use crate::keystore::wallet_provider::NodeWalletProvider;
 use anyhow::{Context, Result, bail};
 use neo_execution::native::ContractManagement;
 use neo_protocol::ProtocolSettings;

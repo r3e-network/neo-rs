@@ -16,8 +16,8 @@ use super::profile::load_profile;
 use crate::ai_agent::AiAgentRuntime;
 use crate::sync::backup::network_name;
 use crate::config::{NodeConfig, SignerProviderKind};
-use crate::signing_provider::NodeSignerRuntime;
-use crate::wallet_provider::NodeWalletProvider;
+use crate::keystore::signing_provider::NodeSignerRuntime;
+use crate::keystore::wallet_provider::NodeWalletProvider;
 use neo_wallets::WalletProvider;
 
 /// Account listing cap: the console never enumerates unbounded account sets.
@@ -121,7 +121,7 @@ pub(super) fn keys_source(
 pub(super) fn logs_source() -> Option<LogsSource> {
     // The path the sink was opened on, not one worked out from the profile:
     // the default name carries the date the node started.
-    let path = crate::logging::log_file()?.display().to_string();
+    let path = crate::ops::logging::log_file()?.display().to_string();
     Some(Arc::new(move || read_log_tail(&path)))
 }
 

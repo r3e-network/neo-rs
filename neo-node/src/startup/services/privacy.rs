@@ -12,7 +12,7 @@ use tracing::info;
 #[cfg(feature = "tee")]
 pub(crate) fn install_privacy_rpc_endpoint(
     server: &mut RpcServer,
-    runtime: Option<&Arc<crate::tee_integration::TeeRuntime>>,
+    runtime: Option<&Arc<crate::keystore::tee_integration::TeeRuntime>>,
 ) -> Result<bool> {
     let Some(runtime) = runtime else {
         return Ok(false);
@@ -21,7 +21,7 @@ pub(crate) fn install_privacy_rpc_endpoint(
         return Ok(false);
     }
 
-    let submitter = crate::tee_integration::privacy_submitter(runtime).context(
+    let submitter = crate::keystore::tee_integration::privacy_submitter(runtime).context(
         "privacy mode is enabled but the encrypted submission submitter could not be built",
     )?;
     server.set_privacy_submitter(Some(submitter));

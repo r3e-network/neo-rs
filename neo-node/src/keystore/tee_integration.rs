@@ -4,7 +4,7 @@
 //! adapter sank into `neo-tee` (behind its `integration` feature). Only the
 //! RPC-facing `PrivacySubmitter` adapter stays here so `neo-tee` remains
 //! rpc-free. The `pub use` re-exports freeze every historical
-//! `crate::tee_integration::*` path used by startup/consensus.
+//! `crate::keystore::tee_integration::*` path used by startup/consensus.
 
 use neo_keystore::tee::attestation::AttestationService;
 use neo_keystore::tee_mempool::{ContentCipher, KeyEncapsulation, MempoolCiphertext};

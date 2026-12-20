@@ -959,7 +959,7 @@ pub(crate) struct NodeCli {
         long,
         value_name = "ADDR",
         env = "NEO_HEALTH_BIND",
-        default_value_t = crate::health::DEFAULT_BIND.to_string(),
+        default_value_t = crate::ops::health::DEFAULT_BIND.to_string(),
         help_heading = "Health & Metrics"
     )]
     pub health_bind: String,
@@ -1462,7 +1462,7 @@ mod tests {
         let cli = NodeCli::parse_from(["neo-node"]);
         assert_eq!(cli.health_port, None);
         assert_eq!(cli.health_bind, "127.0.0.1");
-        let bind = crate::health::resolve_bind(&cli.health_bind, 9090).expect("default bind");
+        let bind = crate::ops::health::resolve_bind(&cli.health_bind, 9090).expect("default bind");
         assert!(bind.ip().is_loopback());
 
         let cli = NodeCli::parse_from([
@@ -1475,13 +1475,13 @@ mod tests {
         assert_eq!(cli.health_port, Some(9090));
         assert_eq!(cli.health_bind, "0.0.0.0");
         assert!(
-            !crate::health::resolve_bind(&cli.health_bind, 9090)
+            !crate::ops::health::resolve_bind(&cli.health_bind, 9090)
                 .expect("any")
                 .ip()
                 .is_loopback()
         );
         // A host name is reported instead of resolved or silently widened.
-        assert!(crate::health::resolve_bind("localhost", 9090).is_err());
+        assert!(crate::ops::health::resolve_bind("localhost", 9090).is_err());
     }
 
     #[test]

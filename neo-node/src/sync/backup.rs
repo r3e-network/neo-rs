@@ -42,7 +42,7 @@ const MANIFEST_FORMAT: &str = "neo-rs-backup/1";
 const STORE_SIDE_FILES: [&str; 3] = [
     crate::startup::NETWORK_METADATA_FILE,
     crate::startup::VERSION_METADATA_FILE,
-    crate::schema_version::SCHEMA_METADATA_FILE,
+    crate::ops::schema_version::SCHEMA_METADATA_FILE,
 ];
 
 /// Outcome of one finished backup.
@@ -812,7 +812,7 @@ mod drill {
         // Live measurement uses the open StoreProvider (MDBX forbids opening
         // the same environment twice in one process).
         let live_stat =
-            crate::store_stat::measure(&system, Some(&path_text(&live))).expect("live mdbx stat");
+            crate::ops::store_stat::measure(&system, Some(&path_text(&live))).expect("live mdbx stat");
         assert_eq!(live_stat.stores.len(), 1);
         assert!(live_stat.stores[0].entries > 0);
 
@@ -824,7 +824,7 @@ mod drill {
         let chain_copy = report.stores[0].checkpoint_path.clone();
         // Verify offline read-only `--db-stat` auto-detects the hybrid MDBX checkpoint.
         let offline_stat =
-            crate::store_stat::measure_read_only(&path_text(&chain_copy)).expect("offline db-stat");
+            crate::ops::store_stat::measure_read_only(&path_text(&chain_copy)).expect("offline db-stat");
         assert_eq!(offline_stat.stores.len(), 1);
         assert_eq!(offline_stat.stores[0].entries, live_stat.stores[0].entries);
 

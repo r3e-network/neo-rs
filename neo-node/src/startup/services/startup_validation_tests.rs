@@ -1,7 +1,7 @@
 use super::*;
 use crate::config::DbftSettings;
 use crate::consensus::ensure_wallet_can_validate;
-use crate::wallet_provider::NodeWalletProvider;
+use crate::keystore::wallet_provider::NodeWalletProvider;
 use neo_protocol::ProtocolSettings;
 use neo_wallets::Wallet as CoreWallet;
 use neo_wallets::{KeyPair, Nep6Wallet};

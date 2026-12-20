@@ -1,6 +1,6 @@
 use super::*;
 use crate::cli::NodeCli;
-use crate::tee_integration::{PrivacyEncryption, TeeRuntime};
+use crate::keystore::tee_integration::{PrivacyEncryption, TeeRuntime};
 use clap::Parser;
 use neo_protocol::ProtocolSettings;
 
@@ -14,7 +14,7 @@ fn privacy_config(mode: &str, key_hex: Option<&str>) -> NodeConfig {
 
 /// `expect_err` without the `Debug` bound on the runtime handle.
 fn expect_startup_err(
-    result: anyhow::Result<Option<Arc<crate::tee_integration::TeeRuntime>>>,
+    result: anyhow::Result<Option<Arc<crate::keystore::tee_integration::TeeRuntime>>>,
     message: &str,
 ) -> anyhow::Error {
     match result {
@@ -143,7 +143,7 @@ async fn privacy_with_tee_flag_initializes_encrypted_runtime() {
     assert!(runtime.intake_kem().is_some());
 
     // Never leave a registered global runtime behind for other tests.
-    crate::tee_integration::clear_active_runtime();
+    crate::keystore::tee_integration::clear_active_runtime();
     runtime.shutdown().expect("runtime shutdown");
     system.shutdown().await.expect("shutdown");
 }

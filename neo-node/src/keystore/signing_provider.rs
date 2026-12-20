@@ -1,7 +1,7 @@
 //! Unified signer providers and node-local signing runtime.
 
 use crate::config::{SignerProviderKind, SignerServiceSection};
-use crate::wallet_provider::NodeWalletProvider;
+use crate::keystore::wallet_provider::NodeWalletProvider;
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use neo_cryptography::Hex;
@@ -127,7 +127,7 @@ struct WalletSignerProvider {
 /// `DoubleSignGuard` identically across both local and remote signer backends.
 async fn enforce_signing_guards(
     request: &AuthorizedSignRequest,
-    shadow_canary: Option<&Arc<crate::shadow_canary::ShadowCanaryGuard>>,
+    shadow_canary: Option<&Arc<crate::ops::shadow_canary::ShadowCanaryGuard>>,
     watermark: Option<&Arc<DoubleSignGuard>>,
 ) -> SignResult<()> {
     if let Some(canary) = shadow_canary
@@ -183,14 +183,14 @@ async fn enforce_signing_guards(
 struct GuardedSignerProvider<P> {
     inner: P,
     watermark: Option<Arc<DoubleSignGuard>>,
-    shadow_canary: Option<Arc<crate::shadow_canary::ShadowCanaryGuard>>,
+    shadow_canary: Option<Arc<crate::ops::shadow_canary::ShadowCanaryGuard>>,
 }
 
 impl<P> GuardedSignerProvider<P> {
     fn new(
         inner: P,
         watermark: Option<Arc<DoubleSignGuard>>,
-        shadow_canary: Option<Arc<crate::shadow_canary::ShadowCanaryGuard>>,
+        shadow_canary: Option<Arc<crate::ops::shadow_canary::ShadowCanaryGuard>>,
     ) -> Self {
         Self {
             inner,
@@ -726,7 +726,7 @@ fn local_wallet_provider(
     wallet: Option<&Arc<dyn Wallet>>,
     provider: &crate::config::SignerProviderSection,
     watermark: Option<&Arc<DoubleSignGuard>>,
-    shadow_canary: Option<&Arc<crate::shadow_canary::ShadowCanaryGuard>>,
+    shadow_canary: Option<&Arc<crate::ops::shadow_canary::ShadowCanaryGuard>>,
 ) -> Result<Arc<dyn SignerProvider>> {
     Ok(Arc::new(GuardedSignerProvider::new(
         WalletSignerProvider::new(
@@ -835,7 +835,7 @@ pub(crate) fn initialize_signer_service(
             format!("failed to open double-sign watermark ledger at '{wm_path}'")
         })?,
     ));
-    let shadow_canary = crate::shadow_canary::ShadowCanaryGuard::from_env()?.map(Arc::new);
+    let shadow_canary = crate::ops::shadow_canary::ShadowCanaryGuard::from_env()?.map(Arc::new);
 
     let mut registry = SignerProviderRegistry::new();
     for provider in &enabled {

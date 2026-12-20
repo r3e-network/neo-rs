@@ -29,7 +29,7 @@ use crate::sync::backup::BackupController;
 use crate::cli::NodeCli;
 use crate::config::NodeConfig;
 use crate::startup::ban_list_store::write_ban_list;
-use crate::store_stat::StoreStatController;
+use crate::ops::store_stat::StoreStatController;
 
 mod config_actions;
 pub(super) use config_actions::{configure_role_action, configure_telemetry_action};
@@ -511,7 +511,7 @@ fn configure_signer_service_action(
         .map_err(|err| format!("failed to parse profile: {err}"))?;
     document.as_table_mut().remove("signer_service");
 
-    let encoding = crate::signing_provider::NEO_SIGN_DATA_ENCODING.to_string();
+    let encoding = crate::keystore::signing_provider::NEO_SIGN_DATA_ENCODING.to_string();
     let algorithm = ALGORITHM_ECDSA_P256_SHA256.to_string();
     let mut section = toml_edit::Table::new();
     section.insert("enabled", toml_edit::value(true));
@@ -568,7 +568,7 @@ fn configure_signer_service_action(
         .signer_service
         .as_ref()
         .ok_or_else(|| "generated signer section is missing".to_string())?;
-    crate::signing_provider::validate_service_config(section)
+    crate::keystore::signing_provider::validate_service_config(section)
         .map_err(|err| format!("generated signer configuration is invalid: {err}"))?;
 
     let report = persist_document(profile, &original, &updated, Some(validator))

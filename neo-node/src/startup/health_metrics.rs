@@ -3,7 +3,7 @@
 use super::tasks::BackgroundTasks;
 use crate::cli::NodeCli;
 use crate::config::NodeConfig;
-use crate::metrics::AccelerationSnapshot;
+use crate::ops::metrics::AccelerationSnapshot;
 use neo_system::{ExecutionProfileSnapshot, NeoSystem};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -75,7 +75,7 @@ pub(crate) fn start_health_endpoint_if_enabled(
     tasks: &BackgroundTasks,
     cli: &NodeCli,
     node_config: &NodeConfig,
-    health_state: Arc<RwLock<crate::health::HealthState>>,
+    health_state: Arc<RwLock<crate::ops::health::HealthState>>,
 ) {
     // `--health-port` and an enabled `[telemetry.metrics]` section each name a
     // listener. The profile section used to be parsed and displayed but never
@@ -90,17 +90,17 @@ pub(crate) fn start_health_endpoint_if_enabled(
                 metrics
                     .bind_address
                     .clone()
-                    .unwrap_or_else(|| crate::health::DEFAULT_BIND.to_string()),
-                metrics.port.unwrap_or(crate::health::DEFAULT_METRICS_PORT),
+                    .unwrap_or_else(|| crate::ops::health::DEFAULT_BIND.to_string()),
+                metrics.port.unwrap_or(crate::ops::health::DEFAULT_METRICS_PORT),
             )
         });
     let cli_listener = cli.health_port.map(|port| (cli.health_bind.clone(), port));
 
-    let max_lag = crate::health::max_header_lag(cli.health_max_header_lag);
+    let max_lag = crate::ops::health::max_header_lag(cli.health_max_header_lag);
     let rpc_enabled_for_health = node_config.rpc.enabled;
 
-    for (address, port) in crate::health::listener_addresses(cli_listener, metrics) {
-        let bind = match crate::health::resolve_bind(&address, port) {
+    for (address, port) in crate::ops::health::listener_addresses(cli_listener, metrics) {
+        let bind = match crate::ops::health::resolve_bind(&address, port) {
             Ok(bind) => bind,
             Err(error) => {
                 error!(target: "neo", %error, "health endpoint not started");
@@ -119,7 +119,7 @@ pub(crate) fn start_health_endpoint_if_enabled(
         let health_state = health_state.clone();
         let shutdown = tasks.cancellation_token();
         tasks.spawn("health endpoint", async move {
-            if let Err(e) = crate::health::serve_health_with_state(
+            if let Err(e) = crate::ops::health::serve_health_with_state(
                 bind,
                 max_lag,
                 rpc_enabled_for_health,
@@ -140,7 +140,7 @@ pub(crate) fn spawn_metrics_pump(
     tasks: &BackgroundTasks,
     system: Arc<NeoSystem>,
     storage_path: Option<String>,
-    health_state: Arc<RwLock<crate::health::HealthState>>,
+    health_state: Arc<RwLock<crate::ops::health::HealthState>>,
 ) {
     let shutdown = tasks.cancellation_token();
     let metrics_storage_path = storage_path;
@@ -217,7 +217,7 @@ pub(crate) fn spawn_metrics_pump(
             // Ingest the real P2P timeout counters instead of dropping the
             // snapshot that was previously computed and discarded.
             let timeouts = neo_p2p::p2p::timeouts::stats();
-            crate::metrics::update_timeout_metrics(
+            crate::ops::metrics::update_timeout_metrics(
                 peer_count,
                 timeouts.handshake + timeouts.read + timeouts.write,
             );
@@ -239,7 +239,7 @@ pub(crate) fn spawn_metrics_pump(
                 })
                 .await
                 {
-                    crate::metrics::update_storage_metrics(available, total);
+                    crate::ops::metrics::update_storage_metrics(available, total);
                 }
                 last_storage_sample = Some(Instant::now());
             }
@@ -250,7 +250,7 @@ pub(crate) fn spawn_metrics_pump(
             // execution or persistence layer already maintains; a component
             // that is not running reports zero with its `*_enabled` gauge at
             // zero instead of a fabricated number.
-            crate::metrics::update_acceleration_metrics(collect_acceleration_snapshot(
+            crate::ops::metrics::update_acceleration_metrics(collect_acceleration_snapshot(
                 &metrics_system,
             ));
 
@@ -293,7 +293,7 @@ pub(crate) fn spawn_metrics_pump(
             // value instead of echoing `block_height`, which would fabricate
             // full verification at the chain tip.
             const VERIFIED_HEIGHT_NOT_COLLECTED: u32 = 0;
-            crate::metrics::update_node_metrics(
+            crate::ops::metrics::update_node_metrics(
                 block_height,
                 header_height,
                 VERIFIED_HEIGHT_NOT_COLLECTED,
@@ -316,7 +316,7 @@ pub(crate) fn spawn_metrics_pump(
                 .ok()
                 .flatten()
                 .map(|svc| svc.len() as u64);
-            crate::metrics::update_state_and_deferred_metrics(
+            crate::ops::metrics::update_state_and_deferred_metrics(
                 state_local_root_index,
                 state_validated_root_index,
                 deferred_relay_pending,
@@ -501,7 +501,7 @@ mod tests {
     async fn metrics_pump_exits_on_background_shutdown() {
         let system = NeoSystem::new(ProtocolSettings::default(), None, None).expect("neo system");
         let tasks = BackgroundTasks::new();
-        let health_state = Arc::new(RwLock::new(crate::health::HealthState::default()));
+        let health_state = Arc::new(RwLock::new(crate::ops::health::HealthState::default()));
 
         spawn_metrics_pump(&tasks, system.clone(), None, health_state);
 

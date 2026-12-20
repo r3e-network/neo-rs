@@ -6,7 +6,7 @@
 //! and zero-signing security posture.
 #![forbid(unsafe_code)]
 
-use crate::tui::{NodeStatusSnapshot, fetch_snapshot};
+use crate::ops::tui::{NodeStatusSnapshot, fetch_snapshot};
 use anyhow::{Context, Result};
 use neo_rpc_server::mcp::{McpChainReader, McpRequest, McpResponse, handle_mcp_request};
 use serde_json::{Value, json};

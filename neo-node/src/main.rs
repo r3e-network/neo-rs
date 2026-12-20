@@ -21,38 +21,14 @@ mod config;
 mod consensus;
 mod deferred_relay;
 mod env;
-mod doctor;
-mod flight_recorder;
-mod hardfork_sentinel;
-mod health;
-#[cfg(feature = "hsm")]
-mod hsm_integration;
-mod init_config;
-mod input_format;
+mod keystore;
 #[cfg(feature = "mcp")]
 mod mcp_stdio;
-mod memory_guard;
-mod schema_version;
-mod shadow_canary;
-mod storage_dumper;
-mod sync;
-mod tui;
-mod watermark_reconcile;
-mod logging;
-mod metrics;
-// mod pkcs11;
-mod rpc_consensus;
-mod signing_provider;
+mod ops;
 mod startup;
-// Store sizes per table: for the admin console, and for `--db-stat`, which
-// reads the store through the MDBX provider.
-#[cfg(any(feature = "admin", feature = "full", feature = "mdbx"))]
-mod store_stat;
-#[cfg(feature = "tee")]
-mod tee_integration;
+mod sync;
 #[cfg(test)]
 mod test_support;
-mod wallet_provider;
 
 use anyhow::Result;
 use clap::Parser;

@@ -148,11 +148,11 @@ async fn tee_ordered_candidates_fail_closed_against_local_view() {
     let pool = system.mempool();
 
     let temp = tempfile::tempdir().expect("temp dir");
-    let runtime = crate::tee_integration::TeeRuntime::with_privacy(
+    let runtime = crate::keystore::tee_integration::TeeRuntime::with_privacy(
         temp.path().to_path_buf(),
         "fcfs",
         1000,
-        crate::tee_integration::PrivacyEncryption::TeeSealedKey,
+        crate::keystore::tee_integration::PrivacyEncryption::TeeSealedKey,
     )
     .expect("privacy runtime");
 

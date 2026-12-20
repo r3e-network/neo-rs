@@ -275,7 +275,7 @@ async fn state_root_shadow_canary_fails_closed_before_consuming_watermark() {
             .await;
     });
     let canary = Arc::new(
-        crate::shadow_canary::ShadowCanaryGuard::new(format!("http://{addr}/")).expect("canary"),
+        crate::ops::shadow_canary::ShadowCanaryGuard::new(format!("http://{addr}/")).expect("canary"),
     );
 
     let mut section = provider_section(&public_key, &account_hash);

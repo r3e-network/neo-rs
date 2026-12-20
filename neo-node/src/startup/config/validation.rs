@@ -291,12 +291,12 @@ pub(super) fn logging_warnings(logging: &crate::config::LoggingSection) -> Vec<S
     // The file sink then keeps each file at the default size.
     if let Some(size) = logging.max_file_size.as_deref().map(str::trim)
         && !size.is_empty()
-        && crate::logging::parse_log_size(size).is_none()
+        && crate::ops::logging::parse_log_size(size).is_none()
     {
         warnings.push(format!(
             "[logging] max_file_size = {size:?} is not a size such as \"100MB\" or \"0\" to switch it off; \
              each log file is limited to the default of {} MB",
-            crate::logging::LogRotation::DEFAULT_MAX_BYTES / (1 << 20)
+            crate::ops::logging::LogRotation::DEFAULT_MAX_BYTES / (1 << 20)
         ));
     }
     warnings

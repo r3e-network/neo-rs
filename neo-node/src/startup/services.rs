@@ -178,7 +178,7 @@ pub(crate) async fn start_rpc_server_if_enabled(
     #[cfg(feature = "tee")]
     install_privacy_rpc_endpoint(
         &mut server,
-        crate::tee_integration::active_runtime().as_ref(),
+        crate::keystore::tee_integration::active_runtime().as_ref(),
     )?;
 
     let tls_config = neo_rpc_server::build_tls_config_from_settings(server.settings())

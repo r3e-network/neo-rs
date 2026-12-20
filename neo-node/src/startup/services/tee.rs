@@ -1,6 +1,6 @@
 use crate::cli::NodeCli;
 use crate::config::NodeConfig;
-use crate::wallet_provider::NodeWalletProvider;
+use crate::keystore::wallet_provider::NodeWalletProvider;
 use anyhow::{Context, Result, bail};
 use neo_protocol::ProtocolSettings;
 use neo_rpc_server::RpcServer;
@@ -16,7 +16,7 @@ pub(crate) fn maybe_enable_tee_runtime(
     node_config: &NodeConfig,
     protocol_settings: &ProtocolSettings,
     system: &Arc<NeoSystem>,
-) -> Result<Option<Arc<crate::tee_integration::TeeRuntime>>> {
+) -> Result<Option<Arc<crate::keystore::tee_integration::TeeRuntime>>> {
     // Privacy mode is strictly opt-in and fail-closed: an enabled [privacy]
     // section requires an explicitly requested TEE runtime, and never falls
     // back to running without one.
@@ -32,13 +32,13 @@ pub(crate) fn maybe_enable_tee_runtime(
                  requested; pass --tee (or --tee-auto) explicitly"
             );
         }
-        crate::tee_integration::clear_active_runtime();
+        crate::keystore::tee_integration::clear_active_runtime();
         return Ok(None);
     }
 
     let privacy = match privacy_section {
         Some(section) => Some(
-            crate::tee_integration::PrivacyEncryption::resolve(
+            crate::keystore::tee_integration::PrivacyEncryption::resolve(
                 &section.encryption_mode,
                 section.committee_epoch_key_hex.as_deref(),
                 section.committee_epoch_id,
@@ -61,7 +61,7 @@ pub(crate) fn maybe_enable_tee_runtime(
                 .max(1)
         });
 
-    let tee_env = crate::tee_integration::TeeRuntimeEnv {
+    let tee_env = crate::keystore::tee_integration::TeeRuntimeEnv {
         backend: crate::env::value("NEO_TEE_BACKEND"),
         allow_simulation: crate::env::flag("NEO_TEE_ALLOW_SIMULATION", false),
         expected_mrenclave: crate::env::value("NEO_TEE_SGX_EXPECTED_MRENCLAVE"),
@@ -71,7 +71,7 @@ pub(crate) fn maybe_enable_tee_runtime(
     };
 
     let runtime_result = if let Some(mode) = &privacy {
-        crate::tee_integration::TeeRuntime::with_privacy_and_env(
+        crate::keystore::tee_integration::TeeRuntime::with_privacy_and_env(
             cli.tee_data_path.clone(),
             &cli.tee_ordering_policy,
             mempool_capacity,
@@ -79,7 +79,7 @@ pub(crate) fn maybe_enable_tee_runtime(
             &tee_env,
         )
     } else {
-        crate::tee_integration::TeeRuntime::new_with_env(
+        crate::keystore::tee_integration::TeeRuntime::new_with_env(
             cli.tee_data_path.clone(),
             &cli.tee_ordering_policy,
             mempool_capacity,
@@ -98,7 +98,7 @@ pub(crate) fn maybe_enable_tee_runtime(
                     "privacy mode is enabled; refusing to continue without the TEE runtime",
                 ));
             }
-            crate::tee_integration::clear_active_runtime();
+            crate::keystore::tee_integration::clear_active_runtime();
             warn!(
                 target: "neo::tee",
                 error = %err,
@@ -145,7 +145,7 @@ pub(crate) fn maybe_enable_tee_runtime(
         target: "neo::tee",
         "TEE mempool bridge installed for canonical mempool events"
     );
-    crate::tee_integration::register_active_runtime(&runtime);
+    crate::keystore::tee_integration::register_active_runtime(&runtime);
 
     if cli.tee_auto {
         info!(
@@ -164,12 +164,12 @@ pub(crate) fn maybe_enable_tee_runtime(
 /// privacy mode must never fall back to running without a TEE runtime.
 #[cfg(feature = "tee")]
 fn resolve_tee_stage_failure(
-    runtime: &Arc<crate::tee_integration::TeeRuntime>,
+    runtime: &Arc<crate::keystore::tee_integration::TeeRuntime>,
     err: anyhow::Error,
     cli: &NodeCli,
     privacy_on: bool,
     stage: &str,
-) -> Result<Option<Arc<crate::tee_integration::TeeRuntime>>> {
+) -> Result<Option<Arc<crate::keystore::tee_integration::TeeRuntime>>> {
     if !cli.tee_auto {
         return Err(err);
     }
@@ -200,13 +200,13 @@ fn resolve_tee_stage_failure(
         error = %err,
         "TEE auto mode: {stage} failed; continuing without TEE"
     );
-    crate::tee_integration::clear_active_runtime();
+    crate::keystore::tee_integration::clear_active_runtime();
     Ok(None)
 }
 #[cfg(feature = "tee")]
 fn install_tee_mempool_bridge(
     system: &Arc<NeoSystem>,
-    runtime: Arc<crate::tee_integration::TeeRuntime>,
+    runtime: Arc<crate::keystore::tee_integration::TeeRuntime>,
 ) {
     let mempool = system.mempool();
     let mut guard = mempool.lock();
@@ -274,7 +274,7 @@ pub(crate) fn maybe_enable_tee_wallet(
     rpc_server: &Option<Arc<ParkingRwLock<RpcServer>>>,
     wallet_provider: Option<&Arc<NodeWalletProvider>>,
     system: &Arc<NeoSystem>,
-    tee_runtime: Option<&Arc<crate::tee_integration::TeeRuntime>>,
+    tee_runtime: Option<&Arc<crate::keystore::tee_integration::TeeRuntime>>,
     hsm_wallet_enabled: bool,
 ) -> Result<bool> {
     if hsm_wallet_enabled {

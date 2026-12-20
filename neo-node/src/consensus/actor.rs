@@ -46,7 +46,7 @@ impl ConsensusActor {
                 "failed to open durable dBFT double-sign watermark ledger; consensus signing will fail closed"
             );
         }
-        let shadow_canary = crate::shadow_canary::ShadowCanaryGuard::from_env()
+        let shadow_canary = crate::ops::shadow_canary::ShadowCanaryGuard::from_env()
             .map(|opt| opt.map(Arc::new))
             .map_err(|err| err.to_string());
         if let Err(ref err) = shadow_canary {
@@ -56,10 +56,10 @@ impl ConsensusActor {
                 "failed to initialize shadow canary guard; dBFT broadcasts will fail closed"
             );
         }
-        let flight_recorder = crate::flight_recorder::FlightRecorder::new(
-            crate::flight_recorder::DEFAULT_FLIGHT_RECORDER_CAPACITY,
+        let flight_recorder = crate::ops::flight_recorder::FlightRecorder::new(
+            crate::ops::flight_recorder::DEFAULT_FLIGHT_RECORDER_CAPACITY,
             30_000,
-            crate::flight_recorder::DEFAULT_SLOW_BLOCK_THRESHOLD_MS,
+            crate::ops::flight_recorder::DEFAULT_SLOW_BLOCK_THRESHOLD_MS,
             flight_dir,
         );
         Self {
@@ -109,7 +109,7 @@ impl ConsensusActor {
             if view > 0 {
                 let height = self.current_block_index.unwrap_or(0);
                 if let Some(dump_path) = self.flight_recorder.record(
-                    crate::flight_recorder::FlightEvent::ConsensusViewChange {
+                    crate::ops::flight_recorder::FlightEvent::ConsensusViewChange {
                         timestamp_ms: Self::current_time_ms(),
                         height,
                         new_view: view,
@@ -362,7 +362,7 @@ impl ConsensusActor {
         let hash = block.hash();
         let _ = self
             .flight_recorder
-            .record(crate::flight_recorder::FlightEvent::BlockPersist {
+            .record(crate::ops::flight_recorder::FlightEvent::BlockPersist {
                 timestamp_ms: Self::current_time_ms(),
                 height: block.index(),
                 tx_count: block.transactions.len(),

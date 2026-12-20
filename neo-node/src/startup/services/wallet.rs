@@ -1,6 +1,6 @@
 use crate::cli::NodeCli;
 use crate::config::NodeConfig;
-use crate::wallet_provider::NodeWalletProvider;
+use crate::keystore::wallet_provider::NodeWalletProvider;
 use anyhow::{Context, Result, bail};
 use neo_rpc_server::RpcServer;
 use neo_system::NeoSystem;
@@ -71,10 +71,10 @@ pub(crate) async fn maybe_enable_hsm_wallet(
         }
 
         let runtime =
-            crate::hsm_integration::initialize_hsm(cli, system.settings().address_version)
+            crate::keystore::hsm_integration::initialize_hsm(cli, system.settings().address_version)
                 .await
                 .context("failed to initialize HSM")?;
-        crate::hsm_integration::print_hsm_status(&runtime);
+        crate::keystore::hsm_integration::print_hsm_status(&runtime);
         let wallet =
             neo_keystore::hsm::HsmWallet::from_runtime(runtime, Arc::new(system.settings().clone()))
                 .await

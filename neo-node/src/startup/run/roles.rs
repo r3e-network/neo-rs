@@ -13,12 +13,12 @@ use super::super::signal::{wait_for_live_stop_height, wait_for_shutdown_signal};
 use super::super::tasks::{BackgroundTasks, DEFAULT_BACKGROUND_TASK_SHUTDOWN};
 use crate::cli::NodeCli;
 use crate::config::{DbftSettings, NodeConfig, SignerProviderKind};
-use crate::rpc_consensus::RpcServerConsensus;
-use crate::signing_provider::{
+use crate::consensus::rpc::RpcServerConsensus;
+use crate::keystore::signing_provider::{
     ActiveSignerBackend, NODE_SIGNING_TENANT, NodeSignerRuntime, ORACLE_SIGNING_PRINCIPAL,
     RPC_SIGNING_PRINCIPAL, STATE_SIGNING_PRINCIPAL, initialize_signer_service,
 };
-use crate::wallet_provider::NodeWalletProvider;
+use crate::keystore::wallet_provider::NodeWalletProvider;
 use anyhow::{Context, Result};
 use neo_protocol::ProtocolSettings;
 use neo_rpc_server::application_logs::ApplicationLogsService;
@@ -47,7 +47,7 @@ pub(super) struct RoleInitContext<'a> {
     pub(super) state_service_settings: &'a Option<StateServiceSettings>,
     pub(super) dbft_settings: &'a Option<DbftSettings>,
     #[cfg(feature = "tee")]
-    pub(super) tee_runtime: Option<&'a Arc<crate::tee_integration::TeeRuntime>>,
+    pub(super) tee_runtime: Option<&'a Arc<crate::keystore::tee_integration::TeeRuntime>>,
 }
 
 #[cfg_attr(not(feature = "admin"), allow(dead_code))]
@@ -269,7 +269,7 @@ pub(super) struct ShutdownContext<'a> {
     pub(super) tokens_tracker_service: Option<&'a TokensTrackerService>,
     pub(super) oracle_service: Option<&'a Arc<OracleService>>,
     #[cfg(feature = "tee")]
-    pub(super) tee_runtime: Option<&'a Arc<crate::tee_integration::TeeRuntime>>,
+    pub(super) tee_runtime: Option<&'a Arc<crate::keystore::tee_integration::TeeRuntime>>,
 }
 
 pub(super) async fn wait_and_shutdown(ctx: ShutdownContext<'_>) -> Result<()> {
@@ -320,7 +320,7 @@ pub(super) async fn wait_and_shutdown(ctx: ShutdownContext<'_>) -> Result<()> {
 
     #[cfg(feature = "tee")]
     if let Some(runtime) = ctx.tee_runtime {
-        crate::tee_integration::clear_active_runtime();
+        crate::keystore::tee_integration::clear_active_runtime();
         if let Err(err) = runtime.shutdown() {
             error!(target: "neo::tee", error = %err, "failed to shut down TEE runtime");
         }

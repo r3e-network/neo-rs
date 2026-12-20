@@ -63,7 +63,7 @@ impl MempoolCandidateSource {
         // and counted instead. The TEE ordered hash table is then intersected
         // with the local isolation view before any candidate can be proposed.
         #[cfg(feature = "tee")]
-        if let Some(runtime) = crate::tee_integration::active_runtime()
+        if let Some(runtime) = crate::keystore::tee_integration::active_runtime()
             && runtime.privacy_enabled()
         {
             let summary = runtime.mempool.resolve_pending();
@@ -85,7 +85,7 @@ impl MempoolCandidateSource {
     /// this API.
     #[cfg(feature = "tee")]
     pub(super) fn tee_ordered_candidates(
-        runtime: &crate::tee_integration::TeeRuntime,
+        runtime: &crate::keystore::tee_integration::TeeRuntime,
         pool: &std::sync::Arc<Mutex<neo_system::mempool::MemoryPool>>,
         limit: usize,
     ) -> Vec<Arc<Transaction>> {
@@ -268,7 +268,7 @@ impl ConsensusActor {
     fn is_tee_privacy_active() -> bool {
         #[cfg(feature = "tee")]
         {
-            crate::tee_integration::active_runtime().is_some_and(|r| r.privacy_enabled())
+            crate::keystore::tee_integration::active_runtime().is_some_and(|r| r.privacy_enabled())
         }
         #[cfg(not(feature = "tee"))]
         {

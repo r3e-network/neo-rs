@@ -22,11 +22,11 @@ use crate::ai_agent::AiAgentRuntime;
 use crate::sync::backup::BackupController;
 use crate::cli::NodeCli;
 use crate::config::NodeConfig;
-use crate::signing_provider::NodeSignerRuntime;
+use crate::keystore::signing_provider::NodeSignerRuntime;
 use crate::startup::BackgroundTasks;
 use crate::startup::ban_list_store::configured_path;
-use crate::store_stat::StoreStatController;
-use crate::wallet_provider::NodeWalletProvider;
+use crate::ops::store_stat::StoreStatController;
+use crate::keystore::wallet_provider::NodeWalletProvider;
 
 mod actions;
 mod profile;
@@ -224,7 +224,7 @@ pub(crate) fn start_admin_console_if_enabled(
         peers: Some(peer_store),
         logs: reports::logs_source(),
         metrics: Some(Arc::new(|| {
-            String::from_utf8_lossy(&crate::metrics::gather_prometheus()).into_owned()
+            String::from_utf8_lossy(&crate::ops::metrics::gather_prometheus()).into_owned()
         })),
         roles: Some(reports::roles_source(
             &config_path,
