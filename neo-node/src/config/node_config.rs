@@ -255,6 +255,26 @@ impl NodeConfig {
         if let Some(read_only) = self.storage.read_only {
             config.read_only = read_only;
         }
+        if let Some(gib) = std::env::var("NEO_MDBX_MAX_MAP_SIZE_GIB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&v| v > 0)
+            .or(self.storage.mdbx_max_map_size_gib.filter(|&v| v > 0))
+        {
+            const GIB: u64 = 1024 * 1024 * 1024;
+            if let Ok(bytes) = usize::try_from(gib.saturating_mul(GIB)) {
+                config.mdbx_max_map_size_bytes = Some(bytes);
+            }
+        }
+        if let Some(mib) = self.storage.mdbx_growth_step_mib.filter(|&v| v > 0) {
+            const MIB: u64 = 1024 * 1024;
+            if let Ok(bytes) = isize::try_from(mib.saturating_mul(MIB)) {
+                config.mdbx_growth_step_bytes = Some(bytes);
+            }
+        }
+        if let Some(readers) = self.storage.mdbx_max_readers.filter(|&v| v > 0) {
+            config.mdbx_max_readers = Some(readers);
+        }
         config
     }
 

@@ -113,13 +113,28 @@ impl MdbxConfig {
     /// Builds an [`MdbxConfig`] from a shared [`StorageConfig`].
     #[must_use]
     pub fn from_storage_config(storage: StorageConfig) -> Self {
+        #[cfg(target_pointer_width = "64")]
+        let default_max_map_size = 256 * 1024 * 1024 * 1024; // 256 GiB virtual ceiling
+        #[cfg(not(target_pointer_width = "64"))]
+        let default_max_map_size = 1024 * 1024 * 1024; // 1 GiB virtual ceiling
+
+        let max_map_size = storage
+            .mdbx_max_map_size_bytes
+            .filter(|&v| v > 0)
+            .unwrap_or(default_max_map_size);
+        let growth_step = storage
+            .mdbx_growth_step_bytes
+            .filter(|&v| v > 0)
+            .unwrap_or(128 * 1024 * 1024); // 128 MiB growth step
+        let max_readers = storage.mdbx_max_readers.filter(|&v| v > 0).unwrap_or(1024);
+
         Self {
             storage,
             sync_profile: MdbxSyncProfile::Durable,
             tiering: TieringPolicy::default(),
-            max_map_size: 16 * 1024 * 1024 * 1024, // 16 GiB virtual ceiling
-            growth_step: 64 * 1024 * 1024,         // 64 MiB growth step
-            max_readers: 512,
+            max_map_size,
+            growth_step,
+            max_readers,
             page_size: None,
             static_file: StaticFileConfig::default(),
         }

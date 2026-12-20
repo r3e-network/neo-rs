@@ -169,6 +169,15 @@ pub(crate) struct StorageSection {
     pub max_open_files: Option<u32>,
     #[serde(alias = "ReadOnly")]
     pub read_only: Option<bool>,
+    /// Maximum MDBX virtual map ceiling in GiB (defaults to 256 GiB on 64-bit).
+    #[serde(alias = "MdbxMaxMapSizeGib")]
+    pub mdbx_max_map_size_gib: Option<u64>,
+    /// MDBX datafile growth step in MiB (defaults to 128 MiB).
+    #[serde(alias = "MdbxGrowthStepMib")]
+    pub mdbx_growth_step_mib: Option<u64>,
+    /// Maximum concurrent MDBX MVCC read transactions (defaults to 1024).
+    #[serde(alias = "MdbxMaxReaders")]
+    pub mdbx_max_readers: Option<u32>,
     /// Deprecated `[storage.prefetch]` table; accepted and ignored (the layered
     /// `ReadCache` has been removed in favor of MDBX `mmap` + `HotKeyCache`).
     #[serde(alias = "Prefetch")]

@@ -40,7 +40,7 @@ pub use hot_key_cache::{
 pub use read_only_store::{ReadOnlyStore, ReadOnlyStoreGeneric};
 pub use crate::types::SeekDirection;
 pub use store::{
-    CacheUsageStats, Store, StoreAccelerationStats, StoreCacheStats, StoreKeySpace,
+    CacheUsageStats, MdbxEnvStats, Store, StoreAccelerationStats, StoreCacheStats, StoreKeySpace,
     StoreKeySpaceReport, WriteBatchStatsSnapshot,
 };
 pub use store_cache::StoreCache;

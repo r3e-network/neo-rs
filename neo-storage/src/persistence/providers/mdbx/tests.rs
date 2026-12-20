@@ -1332,3 +1332,66 @@ fn mdbx_snapshot_seek_limited_bytes_bounds_large_dirty_range() {
     assert_eq!(backward_collected, expected_bwd);
     assert!(snap.seek_limited_bytes(Some(&prefix), None, SeekDirection::Forward, 0).is_empty());
 }
+
+#[test]
+fn mdbx_pruned_cold_segment_returns_none_and_skips_in_scans_without_panicking() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut cfg = test_config(dir.path());
+    cfg.static_file.segment_max_bytes = 256;
+    cfg.tiering = TieringPolicy::ColdLedgerOnly {
+        cold_ledger_min_bytes: 32,
+    };
+    let store = MdbxStore::open(&cfg).expect("open cold ledger store");
+    let mut ledger_prefix = [0u8; 5];
+    ledger_prefix[..4].copy_from_slice(&(-4i32).to_le_bytes());
+    ledger_prefix[4] = 0x01; // LEDGER_PREFIX_BLOCK
+    let block_key = |h: u32| {
+        let mut key = Vec::with_capacity(9);
+        key.extend_from_slice(&ledger_prefix);
+        key.extend_from_slice(&h.to_be_bytes());
+        key
+    };
+
+    for h in 0u32..16 {
+        let mut snap = store.snapshot();
+        let writer = Arc::get_mut(&mut snap).expect("unique snapshot");
+        writer.put(block_key(h), vec![(h + 1) as u8; 128]).expect("put block");
+        writer.commit();
+        let (_, active_seg) = store.cold_segment_watermark();
+        store
+            .record_cold_segment_max_height(active_seg.saturating_sub(1), h)
+            .expect("record max height");
+    }
+
+    let (pruned, _) = store
+        .prune_cold_ledger_segments_before_height(10)
+        .expect("prune old cold segments");
+    assert!(pruned >= 1, "expected at least one sealed cold segment pruned");
+
+    // Point lookup for pruned block 0 must return None instead of panicking.
+    assert_eq!(ReadOnlyStoreGeneric::<Vec<u8>, Vec<u8>>::try_get(&store, &block_key(0)), None);
+
+    // Forward and backward range scans must skip pruned entries cleanly.
+    let prefix_vec = ledger_prefix.to_vec();
+    let fwd: Vec<_> = ReadOnlyStoreGeneric::<Vec<u8>, Vec<u8>>::find(
+        &store,
+        Some(&prefix_vec),
+        SeekDirection::Forward,
+    )
+    .collect();
+    let bwd: Vec<_> = ReadOnlyStoreGeneric::<Vec<u8>, Vec<u8>>::find(
+        &store,
+        Some(&prefix_vec),
+        SeekDirection::Backward,
+    )
+    .collect();
+    assert!(!fwd.is_empty());
+    assert_eq!(fwd.len(), bwd.len());
+    assert!(fwd.iter().all(|(k, _)| k != &block_key(0)));
+
+    // Env telemetry must report non-zero map ceiling and reader limits.
+    let stats = store.mdbx_stats().expect("mdbx stats");
+    assert!(stats.map_max_bytes > 0);
+    assert!(stats.map_used_bytes > 0);
+    assert!(stats.readers_max > 0);
+}

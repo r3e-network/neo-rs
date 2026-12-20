@@ -116,6 +116,19 @@ pub struct CacheUsageStats {
     pub pinned_usage: usize,
 }
 
+/// Runtime environment geometry and reader-slot telemetry for `MDBX` stores.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MdbxEnvStats {
+    /// Current mapped/allocated database size in bytes.
+    pub map_used_bytes: u64,
+    /// Configured maximum virtual map ceiling in bytes.
+    pub map_max_bytes: u64,
+    /// Active concurrent MVCC read transaction slots currently in use.
+    pub readers_used: u32,
+    /// Maximum configured MVCC read transaction slots.
+    pub readers_max: u32,
+}
+
 /// Observation-only snapshot of the storage-engine caches behind a store.
 ///
 /// Sizes are reported separately from usage so an operator can tell a cold but
@@ -413,6 +426,11 @@ pub trait Store: ReadOnlyStore + WriteStore<Vec<u8>, Vec<u8>> + Send + Sync + An
     /// buffer must not fabricate counters. Implementations return a snapshot
     /// only; the store's behaviour never depends on who reads it.
     fn acceleration_stats(&self) -> Option<StoreAccelerationStats> {
+        None
+    }
+
+    /// Returns runtime `MDBX` geometry and reader-slot telemetry when supported.
+    fn mdbx_stats(&self) -> Option<MdbxEnvStats> {
         None
     }
 

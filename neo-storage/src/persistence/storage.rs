@@ -61,6 +61,15 @@ pub struct StorageConfig {
     pub enable_statistics: bool,
     /// Open database in read-only mode.
     pub read_only: bool,
+    /// Optional MDBX maximum virtual map size in bytes.
+    #[serde(default)]
+    pub mdbx_max_map_size_bytes: Option<usize>,
+    /// Optional MDBX map growth step in bytes.
+    #[serde(default)]
+    pub mdbx_growth_step_bytes: Option<isize>,
+    /// Optional MDBX maximum concurrent read transactions.
+    #[serde(default)]
+    pub mdbx_max_readers: Option<u32>,
 }
 
 impl Default for StorageConfig {
@@ -76,6 +85,9 @@ impl Default for StorageConfig {
             write_buffer_size: Some(256 * 1024 * 1024), // 256MB write buffer (matches build_db_options)
             enable_statistics: false,
             read_only: false,
+            mdbx_max_map_size_bytes: None,
+            mdbx_growth_step_bytes: None,
+            mdbx_max_readers: None,
         }
     }
 }

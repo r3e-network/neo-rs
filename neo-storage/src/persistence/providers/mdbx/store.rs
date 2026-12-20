@@ -18,7 +18,10 @@ use crate::persistence::{
     commit_profile::{StoreCommitProfiler, StoreCommitStage, StoreCommitTimer},
     providers::static_file::{StaticFileHead, StaticFileRef, StaticFileStore},
     read_only_store::{ReadOnlyStore, ReadOnlyStoreGeneric},
-    store::{OnNewSnapshotDelegate, SnapshotHandlers, Store, StoreKeySpace, StoreKeySpaceReport},
+    store::{
+        MdbxEnvStats, OnNewSnapshotDelegate, SnapshotHandlers, Store, StoreKeySpace,
+        StoreKeySpaceReport,
+    },
     store_snapshot::StoreSnapshot,
     write_store::WriteStore,
 };
@@ -171,6 +174,19 @@ impl MdbxStore {
             )?,
         );
 
+        // Reap any stale MVCC reader slots left by a previously crashed process.
+        let mut dead_readers: c_int = 0;
+        // SAFETY: `db.ptr().0` is a live `MDBX_env` opened above.
+        let rc_check = unsafe { mdbx_sys::mdbx_reader_check(db.ptr().0, &mut dead_readers) };
+        if rc_check == mdbx_sys::MDBX_SUCCESS && dead_readers > 0 {
+            tracing::warn!(
+                target: "neo::storage",
+                path = %config.storage.path.display(),
+                dead_readers,
+                "reaped stale MDBX reader slots on startup"
+            );
+        }
+
         let (tables, committed_head, persisted_tiering) =
             init_tables_and_head(&db, read_only, config.tiering)?;
         let cold_ledger_only_verified = persisted_tiering == Some(TIERING_TAG_COLD_LEDGER_ONLY)
@@ -267,21 +283,68 @@ impl MdbxStore {
         db: &Database<NoWriteMap>,
     ) -> libmdbx::Result<Transaction<'_, RO, NoWriteMap>> {
         let mut attempts = 0u32;
+        let mut checked_stale = false;
         loop {
             match db.begin_ro_txn() {
                 Ok(txn) => return Ok(txn),
-                Err(libmdbx::Error::ReadersFull) if attempts < 500 => {
+                Err(libmdbx::Error::ReadersFull) if !checked_stale => {
+                    checked_stale = true;
+                    let mut dead: c_int = 0;
+                    // SAFETY: `db.ptr().0` is a live `MDBX_env` owned by `db`.
+                    let rc = unsafe { mdbx_sys::mdbx_reader_check(db.ptr().0, &mut dead) };
+                    if rc == mdbx_sys::MDBX_SUCCESS && dead > 0 {
+                        tracing::warn!(
+                            target: "neo::storage",
+                            dead_readers = dead,
+                            "reaped stale MDBX reader slots after ReadersFull"
+                        );
+                    }
+                    continue;
+                }
+                Err(libmdbx::Error::ReadersFull) if attempts < 25 => {
                     attempts += 1;
-                    let delay_ms = match attempts {
-                        1..=50 => 1,
-                        51..=200 => 2,
-                        _ => 5,
-                    };
-                    std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                    // Bounded <= 50ms total backoff so async workers never stall for seconds.
+                    std::thread::sleep(std::time::Duration::from_millis(2));
                 }
                 Err(err) => return Err(err),
             }
         }
+    }
+
+    /// Queries live `MDBX` map geometry and reader-slot usage.
+    #[must_use]
+    pub fn env_stats(&self) -> Option<MdbxEnvStats> {
+        let mut info = std::mem::MaybeUninit::<mdbx_sys::MDBX_envinfo>::zeroed();
+        // SAFETY: `self.db.ptr().0` is a live `MDBX_env` and `info` has exact struct size.
+        let rc = unsafe {
+            mdbx_sys::mdbx_env_info_ex(
+                self.db.ptr().0,
+                std::ptr::null(),
+                info.as_mut_ptr(),
+                std::mem::size_of::<mdbx_sys::MDBX_envinfo>(),
+            )
+        };
+        if rc != mdbx_sys::MDBX_SUCCESS {
+            tracing::warn!(target: "neo::storage", rc, "mdbx_env_info_ex failed");
+            return None;
+        }
+        // SAFETY: `mdbx_env_info_ex` succeeded and initialized `info`.
+        let info = unsafe { info.assume_init() };
+        let used_pages = info.mi_last_pgno.saturating_add(1);
+        let map_used_bytes = used_pages
+            .saturating_mul(u64::from(info.mi_dxb_pagesize))
+            .max(info.mi_dxb_fsize);
+        let map_max_bytes = if info.mi_geo.upper > 0 {
+            info.mi_geo.upper
+        } else {
+            info.mi_mapsize
+        };
+        Some(MdbxEnvStats {
+            map_used_bytes,
+            map_max_bytes,
+            readers_used: info.mi_numreaders,
+            readers_max: info.mi_maxreaders,
+        })
     }
 
     fn set_sync_profile_internal(&self, target: MdbxSyncProfile) -> StorageResult<()> {
@@ -851,7 +914,14 @@ impl Store for MdbxStore {
     }
 
     fn flush(&self) {
-        let _ = self.try_flush_durable();
+        if let Err(err) = self.try_flush_durable() {
+            tracing::error!(
+                target: "neo::storage",
+                path = %self.path.display(),
+                error = %err,
+                "MDBX durable flush failed"
+            );
+        }
     }
 
     fn try_flush_durable(&self) -> StorageResult<()> {
@@ -1023,8 +1093,43 @@ impl Store for MdbxStore {
         ))
     }
 
+    fn mdbx_stats(&self) -> Option<MdbxEnvStats> {
+        self.env_stats()
+    }
+
     fn as_any(&self) -> &dyn std::any::Any {
         self
+    }
+}
+
+impl Drop for MdbxStore {
+    fn drop(&mut self) {
+        // Only the final handle owning the shared MDBX environment performs best-effort
+        // final sync when dirty writes remain (e.g., CatchUp/FastSync error paths).
+        if self.read_only
+            || Arc::strong_count(&self.db) != 1
+            || !self.dirty_since_sync.load(Ordering::Acquire)
+        {
+            return;
+        }
+        if let Err(err) = self.static_files.sync() {
+            tracing::error!(
+                target: "neo::storage",
+                path = %self.path.display(),
+                error = %err,
+                "MDBX drop static_files sync failed"
+            );
+        }
+        if let Err(err) = self.db.sync(true) {
+            tracing::error!(
+                target: "neo::storage",
+                path = %self.path.display(),
+                error = %err,
+                "MDBX drop db sync failed"
+            );
+        } else {
+            self.dirty_since_sync.store(false, Ordering::Release);
+        }
     }
 }
 
@@ -1568,7 +1673,11 @@ fn put_table_entry(
     if slot.is_none() {
         *slot = Some(WriteCursor::open(txn_raw, dbi)?);
     }
-    let cursor = slot.as_ref().unwrap();
+    let Some(cursor) = slot.as_ref() else {
+        return Err(StorageError::backend(
+            "MDBX write cursor was not initialized",
+        ));
+    };
     if table == DataTable::LedgerHashIdx {
         let h = u32::from_ne_bytes([phys_key[0], phys_key[1], phys_key[2], phys_key[3]]);
         let current_max = match *hash_idx_max {
@@ -1656,10 +1765,34 @@ pub(crate) fn with_raw_with_dbi<R>(
                     std::slice::from_raw_parts(data_val.iov_base as *const u8, data_val.iov_len)
                 }
             };
-            Some(with_decoded_tagged_value(slice, static_files, f).expect("decode MDBX value"))
+            match with_decoded_tagged_value(slice, static_files, f) {
+                Ok(val) => Some(val),
+                Err(StorageError::KeyNotFound { .. }) => {
+                    tracing::debug!(
+                        target: "neo::storage",
+                        "MDBX cold segment entry is absent (pruned segment); returning None"
+                    );
+                    None
+                }
+                Err(err) => {
+                    tracing::error!(
+                        target: "neo::storage",
+                        error = %err,
+                        "failed to decode MDBX tagged value; returning None"
+                    );
+                    None
+                }
+            }
         }
         mdbx_sys::MDBX_NOTFOUND => None,
-        other => panic!("MDBX mdbx_get failed with rc={other}"),
+        other => {
+            tracing::error!(
+                target: "neo::storage",
+                rc = other,
+                "MDBX mdbx_get failed; returning None"
+            );
+            None
+        }
     }
 }
 
@@ -1682,7 +1815,14 @@ fn contains_raw_with_dbi(
     match rc {
         mdbx_sys::MDBX_SUCCESS => true,
         mdbx_sys::MDBX_NOTFOUND => false,
-        other => panic!("MDBX mdbx_get(contains) failed with rc={other}"),
+        other => {
+            tracing::error!(
+                target: "neo::storage",
+                rc = other,
+                "MDBX mdbx_get(contains) failed; returning false"
+            );
+            false
+        }
     }
 }
 
@@ -1695,14 +1835,25 @@ pub(crate) struct ReadCursor {
 impl ReadCursor {
     #[inline]
     pub(crate) fn open(txn: *mut mdbx_sys::MDBX_txn, dbi: mdbx_sys::MDBX_dbi) -> Self {
+        Self::try_open(txn, dbi).unwrap_or_else(|| Self {
+            raw: std::ptr::null_mut(),
+        })
+    }
+
+    #[inline]
+    pub(crate) fn try_open(txn: *mut mdbx_sys::MDBX_txn, dbi: mdbx_sys::MDBX_dbi) -> Option<Self> {
         let mut cursor: *mut mdbx_sys::MDBX_cursor = std::ptr::null_mut();
         // SAFETY: `txn` is an active RO transaction on live `dbi`.
         let rc = unsafe { mdbx_sys::mdbx_cursor_open(txn, dbi, &mut cursor) };
-        assert!(
-            rc == mdbx_sys::MDBX_SUCCESS && !cursor.is_null(),
-            "MDBX mdbx_cursor_open(RO) failed with rc={rc}"
-        );
-        Self { raw: cursor }
+        if rc != mdbx_sys::MDBX_SUCCESS || cursor.is_null() {
+            tracing::error!(
+                target: "neo::storage",
+                rc,
+                "MDBX mdbx_cursor_open(RO) failed"
+            );
+            return None;
+        }
+        Some(Self { raw: cursor })
     }
 
     #[inline]
@@ -1711,6 +1862,9 @@ impl ReadCursor {
         mut key_val: mdbx_sys::MDBX_val,
         op: mdbx_sys::MDBX_cursor_op,
     ) -> Option<(&[u8], &[u8])> {
+        if self.raw.is_null() {
+            return None;
+        }
         let mut data_val = mdbx_sys::MDBX_val {
             iov_len: 0,
             iov_base: std::ptr::null_mut(),
@@ -1733,7 +1887,14 @@ impl ReadCursor {
                 Some((k, v))
             },
             mdbx_sys::MDBX_NOTFOUND => None,
-            other => panic!("MDBX mdbx_cursor_get failed with rc={other}"),
+            other => {
+                tracing::error!(
+                    target: "neo::storage",
+                    rc = other,
+                    "MDBX mdbx_cursor_get failed"
+                );
+                None
+            }
         }
     }
 
@@ -1883,8 +2044,29 @@ fn seek_table_chunk(
                     item = cursor.next();
                     continue;
                 }
-                let v = decode_tagged_value(tagged, static_files).expect("decode value");
-                rows.push((match_vec.expect("matched key"), v));
+                let v = match decode_tagged_value(tagged, static_files) {
+                    Ok(v) => v,
+                    Err(StorageError::KeyNotFound { .. }) => {
+                        tracing::debug!(
+                            target: "neo::storage",
+                            "skipping MDBX entry pointing to pruned cold segment"
+                        );
+                        item = cursor.next();
+                        continue;
+                    }
+                    Err(err) => {
+                        tracing::error!(
+                            target: "neo::storage",
+                            error = %err,
+                            "skipping corrupt MDBX entry during forward scan"
+                        );
+                        item = cursor.next();
+                        continue;
+                    }
+                };
+                if let Some(key) = match_vec {
+                    rows.push((key, v));
+                }
                 if rows.len() == limit {
                     break;
                 }
@@ -1973,8 +2155,29 @@ fn seek_table_chunk(
                     item = cursor.prev();
                     continue;
                 }
-                let v = decode_tagged_value(tagged, static_files).expect("decode value");
-                rows.push((match_vec.expect("matched key"), v));
+                let v = match decode_tagged_value(tagged, static_files) {
+                    Ok(v) => v,
+                    Err(StorageError::KeyNotFound { .. }) => {
+                        tracing::debug!(
+                            target: "neo::storage",
+                            "skipping MDBX entry pointing to pruned cold segment"
+                        );
+                        item = cursor.prev();
+                        continue;
+                    }
+                    Err(err) => {
+                        tracing::error!(
+                            target: "neo::storage",
+                            error = %err,
+                            "skipping corrupt MDBX entry during backward scan"
+                        );
+                        item = cursor.prev();
+                        continue;
+                    }
+                };
+                if let Some(key) = match_vec {
+                    rows.push((key, v));
+                }
                 if rows.len() == limit {
                     break;
                 }
