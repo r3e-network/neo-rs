@@ -540,7 +540,7 @@ impl AdaptivePolicyTuner {
                             .peer_misbehavior_score_threshold
                             .saturating_sub(5);
                     }
-                    AnomalyKind::MempoolSpamFlood => {
+                    AnomalyKind::MempoolSpamFlood | AnomalyKind::MempoolFeeEscalationDos => {
                         thresholds.mempool_spam_fill_bps =
                             thresholds.mempool_spam_fill_bps.saturating_add(250);
                         thresholds.mempool_defense_fee_bps =
@@ -567,7 +567,7 @@ impl AdaptivePolicyTuner {
                             .peer_misbehavior_score_threshold
                             .saturating_add(5);
                     }
-                    AnomalyKind::MempoolSpamFlood => {
+                    AnomalyKind::MempoolSpamFlood | AnomalyKind::MempoolFeeEscalationDos => {
                         thresholds.mempool_defense_fee_bps =
                             thresholds.mempool_defense_fee_bps.saturating_add(500);
                     }

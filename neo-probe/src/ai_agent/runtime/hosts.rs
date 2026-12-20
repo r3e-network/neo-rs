@@ -96,6 +96,22 @@ pub trait MempoolHost: Send + Sync {
     fn firewall_telemetry(&self, _now_unix_ms: u64) -> (usize, u64, Vec<String>, Vec<String>) {
         (0, 0, Vec::new(), Vec::new())
     }
+    /// Activates dynamic mempool anti-churn hysteresis against incremental fee-bump sorting DoS.
+    fn set_mempool_anti_churn(
+        &self,
+        _min_bump_bps: u32,
+        _max_txs_per_sender: Option<usize>,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+    /// Clears dynamic mempool anti-churn hysteresis, restoring exact C# baseline.
+    fn clear_mempool_anti_churn(&self) -> Result<(), String> {
+        Ok(())
+    }
+    /// Returns `(micro_bump_total, conflict_replacements_total, active_bump_bps, pending_offenders)`.
+    fn fee_escalation_telemetry(&self) -> (u64, u64, u32, Vec<String>) {
+        (0, 0, 0, Vec::new())
+    }
 }
 
 /// P2P threat observation and TTL-leased peer IP quarantine capability.

@@ -81,6 +81,10 @@ pub struct RuntimeInner {
     pub(super) toxic_script_faults: Mutex<BTreeMap<String, VecDeque<u64>>>,
     /// Previous firewall hit counter used for per-tick delta calculation.
     pub last_firewall_hits_sample: AtomicU64,
+    /// Previous cumulative micro-bump counter for per-tick delta calculation.
+    pub last_micro_bump_sample: AtomicU64,
+    /// Previous cumulative conflict-replacement counter for per-tick delta calculation.
+    pub last_conflict_replacements_sample: AtomicU64,
 }
 
 impl std::fmt::Debug for RuntimeInner {
@@ -282,6 +286,8 @@ impl AiAgentRuntime {
                 sre_cooldowns: Mutex::new(BTreeMap::new()),
                 toxic_script_faults: Mutex::new(BTreeMap::new()),
                 last_firewall_hits_sample: AtomicU64::new(0),
+                last_micro_bump_sample: AtomicU64::new(0),
+                last_conflict_replacements_sample: AtomicU64::new(0),
                 config,
                 host,
                 evidence_ingress,

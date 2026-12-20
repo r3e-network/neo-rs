@@ -123,6 +123,18 @@ pub struct MempoolExecutionPlane {
     /// Script SHA-256 hex fingerprints flagged by deterministic strikes.
     #[serde(default)]
     pub offending_scripts: Vec<String>,
+    /// Micro-fee-escalation staircase/RBF events observed during the current window.
+    #[serde(default)]
+    pub micro_bump_events_delta: u64,
+    /// Verified `Conflicts` RBF replacements observed during the current window.
+    #[serde(default)]
+    pub conflict_replacements_delta: u64,
+    /// Active dynamic anti-churn fee-bump hysteresis in basis points (`0` = baseline).
+    #[serde(default)]
+    pub anti_churn_bump_bps: u32,
+    /// Effective sender hashes flagged by verified micro-fee-escalation strikes.
+    #[serde(default)]
+    pub fee_escalation_senders: Vec<String>,
 }
 
 /// Host process memory pressure and diagnostics queue health plane.
@@ -268,9 +280,11 @@ pub fn compute_sli(snap: &NodePerceptionSnapshot) -> NodeSliScore {
         0
     };
     let fault_penalty = u32::from(snap.mempool.recent_vm_fault_ratio_bps) / 2;
+    let churn_penalty = snap.mempool.micro_bump_events_delta.saturating_mul(100).min(3_500) as u32;
     let mempool_bps = 10_000u32
         .saturating_sub(fill_penalty)
-        .saturating_sub(fault_penalty) as u16;
+        .saturating_sub(fault_penalty)
+        .saturating_sub(churn_penalty) as u16;
 
     let mem_penalty = u32::from(snap.resources.memory_pressure_level)
         .saturating_mul(1_200)
@@ -329,6 +343,8 @@ pub enum AnomalyKind {
     RpcIpFloodDos,
     /// Distributed RPC flood pressure exceeded aggregate rate-limit or error thresholds.
     DistributedRpcDos,
+    /// Monotonic micro-fee-bump staircase or micro-RBF sorting-churn DoS detected.
+    MempoolFeeEscalationDos,
 }
 
 impl AnomalyKind {
@@ -350,6 +366,7 @@ impl AnomalyKind {
             Self::SubsystemDegraded => "subsystem_degraded",
             Self::RpcIpFloodDos => "rpc_ip_flood_dos",
             Self::DistributedRpcDos => "distributed_rpc_dos",
+            Self::MempoolFeeEscalationDos => "mempool_fee_escalation_dos",
         }
     }
 }
@@ -792,6 +809,65 @@ impl AnomalyDetectorSuite {
                 AnomalyKind::ToxicScriptBurst,
                 Some(spec.clone()),
                 format!("toxic bytecode script {script} crossed anomaly strike threshold"),
+                fields,
+            ) {
+                out.push(a);
+            }
+        }
+
+        for (idx, sender) in snap.mempool.fee_escalation_senders.iter().enumerate() {
+            let spec = if sender.starts_with("sender:") {
+                sender.clone()
+            } else {
+                format!("sender:{sender}")
+            };
+            let mut fields = BTreeMap::new();
+            fields.insert("sender".to_string(), json!(sender));
+            fields.insert(
+                "micro_bump_events_delta".to_string(),
+                json!(snap.mempool.micro_bump_events_delta),
+            );
+            fields.insert(
+                "conflict_replacements_delta".to_string(),
+                json!(snap.mempool.conflict_replacements_delta),
+            );
+            if let Some(a) = mint(
+                &format!("fee-esc-sender-{idx}"),
+                AnomalyKind::MempoolFeeEscalationDos,
+                Some(spec),
+                format!("sender {sender} triggered verified micro-fee-escalation DoS strikes"),
+                fields,
+            ) {
+                out.push(a);
+            }
+        }
+
+        if !snap.mempool.fee_escalation_senders.is_empty()
+            || snap.mempool.micro_bump_events_delta >= 16
+            || snap.mempool.conflict_replacements_delta >= 12
+        {
+            let mut fields = BTreeMap::new();
+            fields.insert(
+                "micro_bump_events_delta".to_string(),
+                json!(snap.mempool.micro_bump_events_delta),
+            );
+            fields.insert(
+                "conflict_replacements_delta".to_string(),
+                json!(snap.mempool.conflict_replacements_delta),
+            );
+            fields.insert(
+                "offending_sender_count".to_string(),
+                json!(snap.mempool.fee_escalation_senders.len()),
+            );
+            if let Some(a) = mint(
+                "fee-esc-pool",
+                AnomalyKind::MempoolFeeEscalationDos,
+                None,
+                format!(
+                    "mempool micro-fee-escalation sorting churn detected (micro_bumps={}, rbf_replacements={})",
+                    snap.mempool.micro_bump_events_delta,
+                    snap.mempool.conflict_replacements_delta
+                ),
                 fields,
             ) {
                 out.push(a);

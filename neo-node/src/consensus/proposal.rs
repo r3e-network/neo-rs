@@ -322,17 +322,35 @@ impl ConsensusActor {
 
         if cacheable
             && let Some(idx) = block_index
-            && let Some(template) = self.candidate_template.as_ref()
-            && template.matches(
+            && let Some(template) = self.candidate_template.as_mut()
+        {
+            if template.matches(
                 idx,
                 verified_revision,
                 quarantine_revision,
                 firewall_revision,
                 max_count,
                 rejected,
-            )
-        {
-            return (template.hashes.clone(), template.transactions.clone());
+            ) {
+                return (template.hashes.clone(), template.transactions.clone());
+            }
+            // If only tail transactions outside the top `max_count` churned, reuse
+            // the cached block template without re-running witness checks.
+            if template.matches_meta_without_revision(
+                idx,
+                quarantine_revision,
+                firewall_revision,
+                max_count,
+                rejected,
+            ) && self
+                .system
+                .mempool()
+                .lock()
+                .top_verified_hashes_match(&template.hashes)
+            {
+                template.verified_revision = verified_revision;
+                return (template.hashes.clone(), template.transactions.clone());
+            }
         }
 
         let policy = build_proposal_policy(&self.system, &self.settings, &self.validators);

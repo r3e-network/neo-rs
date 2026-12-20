@@ -552,6 +552,23 @@ impl neo_rpc_server::mcp::McpAiOpsBridge for NodeMcpAiOpsBridge {
         self.runtime
             .throttle_traffic_direct(ip, cost_multiplier, ttl_ms, reason)
     }
+
+    fn throttle_traffic_with_mempool(
+        &self,
+        ip: Option<&str>,
+        cost_multiplier: Option<u32>,
+        mempool_min_bump_bps: Option<u32>,
+        ttl_ms: u64,
+        reason: &str,
+    ) -> Result<serde_json::Value, String> {
+        self.runtime.throttle_traffic_direct_with_mempool(
+            ip,
+            cost_multiplier,
+            mempool_min_bump_bps,
+            ttl_ms,
+            reason,
+        )
+    }
 }
 
 fn block_hash(hash: UInt256) -> ChainBlockHash {
@@ -850,6 +867,38 @@ impl MempoolHost for SystemAiAgentHost {
         let _ = fw.prune_expired(now_unix_ms);
         let (senders, scripts) = fw.drain_pending_offenders();
         (fw.active_count(), fw.hits_total(), senders, scripts)
+    }
+
+    fn set_mempool_anti_churn(
+        &self,
+        min_bump_bps: u32,
+        max_txs_per_sender: Option<usize>,
+    ) -> Result<(), String> {
+        self.system
+            .mempool()
+            .lock()
+            .set_ai_anti_churn_policy(min_bump_bps, max_txs_per_sender);
+        Ok(())
+    }
+
+    fn clear_mempool_anti_churn(&self) -> Result<(), String> {
+        self.system.mempool().lock().clear_ai_anti_churn_policy();
+        Ok(())
+    }
+
+    fn fee_escalation_telemetry(&self) -> (u64, u64, u32, Vec<String>) {
+        let pool = self.system.mempool();
+        let Some(mut guard) = pool.try_lock() else {
+            return (0, 0, 0, Vec::new());
+        };
+        let (micro_bumps, replacements, bump_bps, offenders) =
+            guard.drain_fee_escalation_telemetry();
+        (
+            micro_bumps,
+            replacements,
+            bump_bps,
+            offenders.into_iter().map(|s| s.to_string()).collect(),
+        )
     }
 }
 

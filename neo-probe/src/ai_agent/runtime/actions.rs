@@ -158,7 +158,9 @@ impl AiAgentRuntime {
             | OperationalAction::ThrottleRpcClientIp
             | OperationalAction::ReleaseRpcClientIp
             | OperationalAction::TightenRpcRateLimits
-            | OperationalAction::RelaxRpcRateLimits => ActionResult::Unsupported,
+            | OperationalAction::RelaxRpcRateLimits
+            | OperationalAction::EnableMempoolAntiChurn
+            | OperationalAction::DisableMempoolAntiChurn => ActionResult::Unsupported,
         };
         let effect_applied = result == ActionResult::Executed;
         let outcome = if effect_applied { "executed" } else { "failed" };

@@ -151,6 +151,14 @@ pub struct MemoryPool {
     max_transactions_per_sender: Option<usize>,
     /// Local adaptive spam-defense fee floor multiplier in basis points (`10_000` = `1.0x`).
     ai_fee_floor_bps: u32,
+    /// Dynamic RBF conflict replacement minimum fee bump in basis points (`0` = exact C# parity).
+    ai_min_replacement_bump_bps: u32,
+    /// Dynamic capacity-boundary eviction minimum fee-per-byte bump in basis points (`0` = exact C# parity).
+    ai_min_eviction_bump_bps: u32,
+    /// Optional dynamic per-sender pending transaction cap layered atop `max_transactions_per_sender`.
+    ai_max_transactions_per_sender: Option<usize>,
+    /// Rolling per-sender micro-fee-escalation & micro-RBF churn detector.
+    fee_escalation: crate::mempool::fee_escalation::FeeEscalationDetector,
     /// Optional shared pre-consensus anomaly firewall enforced on direct `MemoryPool` calls.
     tx_firewall: Option<Arc<crate::mempool::TxAnomalyFirewall>>,
     witness_tickets: crate::mempool::witness_ticket::WitnessTicketCache,
@@ -219,6 +227,10 @@ impl MemoryPool {
             capacity,
             max_transactions_per_sender: None,
             ai_fee_floor_bps: 10_000,
+            ai_min_replacement_bump_bps: 0,
+            ai_min_eviction_bump_bps: 0,
+            ai_max_transactions_per_sender: None,
+            fee_escalation: crate::mempool::fee_escalation::FeeEscalationDetector::new(),
             tx_firewall: None,
             witness_tickets: crate::mempool::witness_ticket::WitnessTicketCache::new(
                 capacity.max(1),
@@ -294,6 +306,46 @@ impl MemoryPool {
         let clamped = bps.clamp(10_000, 50_000);
         self.ai_fee_floor_bps = clamped;
         clamped
+    }
+
+    /// Activates dynamic anti-churn hysteresis against incremental fee-bump sorting DoS.
+    ///
+    /// Clamps `min_bump_bps` to `0..=5_000` (50% max) and applies it to both
+    /// `Conflicts` replacements and full-pool capacity evictions. Baseline default is `0`.
+    pub fn set_ai_anti_churn_policy(
+        &mut self,
+        min_bump_bps: u32,
+        max_txs_per_sender: Option<usize>,
+    ) {
+        let clamped = min_bump_bps.min(5_000);
+        self.ai_min_replacement_bump_bps = clamped;
+        self.ai_min_eviction_bump_bps = clamped;
+        self.ai_max_transactions_per_sender = max_txs_per_sender.map(|n| n.max(1));
+    }
+
+    /// Clears dynamic anti-churn hysteresis, restoring exact C# `v3.11.3` `+1` datoshi baseline.
+    pub fn clear_ai_anti_churn_policy(&mut self) {
+        self.ai_min_replacement_bump_bps = 0;
+        self.ai_min_eviction_bump_bps = 0;
+        self.ai_max_transactions_per_sender = None;
+    }
+
+    /// Returns the currently active dynamic anti-churn fee-bump hysteresis in basis points.
+    #[must_use]
+    pub const fn ai_anti_churn_bump_bps(&self) -> u32 {
+        self.ai_min_replacement_bump_bps
+    }
+
+    /// Returns `(micro_bump_total, conflict_replacements_total, active_bump_bps, pending_offenders)`.
+    pub fn drain_fee_escalation_telemetry(&mut self) -> (u64, u64, u32, Vec<UInt160>) {
+        let (micro_bumps, replacements) = self.fee_escalation.totals();
+        let offenders = self.fee_escalation.drain_offending_senders();
+        (
+            micro_bumps,
+            replacements,
+            self.ai_min_replacement_bump_bps,
+            offenders,
+        )
     }
 
     /// Returns the currently configured optional per-sender transaction limit.
@@ -424,6 +476,18 @@ impl MemoryPool {
 
         if total_conflict_fee != 0 && total_conflict_fee >= tx.network_fee() {
             return Err(VerifyResult::HasConflicts);
+        }
+
+        // Dynamic anti-churn hysteresis (inert at default 0 bps for C# v3.11.3 parity).
+        if self.ai_min_replacement_bump_bps > 0 && total_conflict_fee > 0 {
+            let min_bump = ((i128::from(total_conflict_fee)
+                * i128::from(self.ai_min_replacement_bump_bps)
+                + 9_999)
+                / 10_000)
+                .max(1) as i64;
+            if tx.network_fee() < total_conflict_fee.saturating_add(min_bump) {
+                return Err(VerifyResult::PolicyFail);
+            }
         }
 
         Ok((to_remove, common_signer_removals))
@@ -585,7 +649,14 @@ impl MemoryPool {
             Err(result) => return result,
         };
 
-        if let Some(limit) = self.max_transactions_per_sender
+        let effective_sender_limit = match (
+            self.max_transactions_per_sender,
+            self.ai_max_transactions_per_sender,
+        ) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        if let Some(limit) = effective_sender_limit
             && let Some(sender) = Self::effective_sender(&tx)
         {
             let replaced_from_same_sender = conflicts_to_remove
@@ -662,6 +733,16 @@ impl MemoryPool {
             return result;
         }
 
+        let replaced_conflict_fee = (!conflicts_to_remove.is_empty()).then(|| {
+            conflicts_to_remove
+                .iter()
+                .map(|i| i.transaction.network_fee())
+                .fold(0i64, i64::saturating_add)
+        });
+        let admitted_sender = Self::effective_sender(&tx);
+        let admitted_nf = tx.network_fee();
+        let admitted_fpb = tx.fee_per_byte();
+
         let item = PoolItem::new_verified(tx);
         self.verification_context.add_transaction(&item.transaction);
         self.add_sender_count(&item.transaction);
@@ -670,6 +751,17 @@ impl MemoryPool {
         debug_assert!(inserted);
         if let Some(inserted_item) = self.verified.get(&hash) {
             self.record_verified_witness_ticket(&inserted_item.transaction);
+        }
+        // Only track fee-escalation strikes after witness & state-dependent verification succeed,
+        // preventing unauthenticated peers from framing victim sender addresses.
+        if let Some(sender) = admitted_sender {
+            let _ = self.fee_escalation.record_verified_admission(
+                sender,
+                admitted_nf,
+                admitted_fpb,
+                replaced_conflict_fee,
+                neo_primitives::time_provider::unix_millis(),
+            );
         }
 
         if !conflicts_to_remove.is_empty() {

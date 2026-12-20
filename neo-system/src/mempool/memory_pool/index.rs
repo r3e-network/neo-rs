@@ -88,6 +88,10 @@ impl PoolIndex {
             .filter_map(|key| self.transactions.get(&key.hash))
     }
 
+    pub(super) fn lowest_priority(&self) -> Option<PriorityKey> {
+        self.sorted.first().copied()
+    }
+
     pub(super) fn lowest(&self) -> Option<&PoolItem> {
         self.sorted
             .first()

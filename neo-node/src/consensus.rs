@@ -162,6 +162,23 @@ impl CandidateBlockTemplate {
             && self.max_count == max_count
             && &self.rejected_hashes == rejected_hashes
     }
+
+    fn matches_meta_without_revision(
+        &self,
+        block_index: u32,
+        quarantine_revision: u64,
+        firewall_revision: u64,
+        max_count: usize,
+        rejected_hashes: &HashSet<UInt256>,
+    ) -> bool {
+        self.block_index == block_index
+            && self.quarantine_revision == quarantine_revision
+            && self.firewall_revision == firewall_revision
+            && self.max_count == max_count
+            && self.hashes.len() == max_count
+            && rejected_hashes.is_empty()
+            && self.rejected_hashes.is_empty()
+    }
 }
 
 /// Wallet-changed handler that starts/stops the consensus actor.

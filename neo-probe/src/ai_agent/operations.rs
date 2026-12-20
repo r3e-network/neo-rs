@@ -158,6 +158,10 @@ pub enum OperationalAction {
     TightenRpcRateLimits,
     /// Restore the dynamic RPC request-cost multiplier to baseline (`1x`).
     RelaxRpcRateLimits,
+    /// Activate dynamic mempool anti-churn hysteresis (`+10%` fee bump & per-sender cap).
+    EnableMempoolAntiChurn,
+    /// Clear dynamic mempool anti-churn hysteresis, restoring C# `v3.11.3` `+1` datoshi baseline.
+    DisableMempoolAntiChurn,
 }
 
 /// Evidence reference used by the operational policy gate.
@@ -410,8 +414,10 @@ impl OperationalPolicy {
         {
             return OperationalDecision::MissingTarget;
         }
-        if request.action == OperationalAction::RaiseMempoolFeeFloor
-            && !self.config.allow_mempool_fee_tuning
+        if matches!(
+            request.action,
+            OperationalAction::RaiseMempoolFeeFloor | OperationalAction::EnableMempoolAntiChurn
+        ) && !self.config.allow_mempool_fee_tuning
         {
             return OperationalDecision::MempoolFeeTuningDisabled;
         }

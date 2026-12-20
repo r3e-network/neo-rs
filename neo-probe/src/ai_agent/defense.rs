@@ -95,6 +95,9 @@ pub const fn inverse_action(action: OperationalAction) -> Option<OperationalActi
         OperationalAction::BlacklistTransaction => Some(OperationalAction::UnblacklistTransaction),
         OperationalAction::ThrottleRpcClientIp => Some(OperationalAction::ReleaseRpcClientIp),
         OperationalAction::TightenRpcRateLimits => Some(OperationalAction::RelaxRpcRateLimits),
+        OperationalAction::EnableMempoolAntiChurn => {
+            Some(OperationalAction::DisableMempoolAntiChurn)
+        }
         _ => None,
     }
 }

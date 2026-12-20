@@ -1,5 +1,5 @@
 use super::MemoryPool;
-use crate::mempool::pool_item::PoolItem;
+use crate::mempool::pool_item::PriorityKey;
 use neo_primitives::{UInt160, UInt256};
 use neo_protocol::payloads::Transaction;
 use std::sync::Arc;
@@ -80,22 +80,41 @@ impl MemoryPool {
         self.sender_transaction_count(sender) >= threshold
     }
 
-    pub(super) fn lowest_fee_item(&self) -> Option<&PoolItem> {
-        let verified = self.verified.lowest();
-        let unverified = self.unverified.lowest();
-
-        match (verified, unverified) {
+    pub(super) fn lowest_priority_key(&self) -> Option<PriorityKey> {
+        match (
+            self.verified.lowest_priority(),
+            self.unverified.lowest_priority(),
+        ) {
             (None, None) => None,
-            (Some(item), None) => Some(item),
-            (None, Some(item)) => Some(item),
-            (Some(verified_item), Some(unverified_item)) => {
-                if verified_item.compare_to(unverified_item) != std::cmp::Ordering::Less {
-                    Some(unverified_item)
+            (Some(v), None) => Some(v),
+            (None, Some(u)) => Some(u),
+            (Some(v), Some(u)) => {
+                if v != u && v > u {
+                    Some(u)
                 } else {
-                    Some(verified_item)
+                    Some(v)
                 }
             }
         }
+    }
+
+    /// Returns `true` when the top `expected.len()` verified transactions match
+    /// `expected` in exact priority order (and automatic quarantine is inactive
+    /// or empty), allowing tail churn to reuse the cached block template.
+    #[must_use]
+    pub fn top_verified_hashes_match(&self, expected: &[UInt256]) -> bool {
+        #[cfg(feature = "quarantine")]
+        if self.quarantine_config.automatic_enabled && !self.quarantine.is_empty() {
+            return false;
+        }
+        if expected.len() > self.verified.sorted_len() {
+            return false;
+        }
+        self.verified
+            .by_priority_descending()
+            .take(expected.len())
+            .map(|item| item.priority.hash)
+            .eq(expected.iter().copied())
     }
 
     /// Returns true if the pool has capacity for a transaction with at least the given priority.
@@ -104,10 +123,23 @@ impl MemoryPool {
             return true;
         }
 
-        let Some(item) = self.lowest_fee_item() else {
+        let Some(lowest) = self.lowest_priority_key() else {
             return false;
         };
-        item.compare_to_transaction(tx) != std::cmp::Ordering::Greater
+        let tx_priority = PriorityKey::from_tx(tx);
+        if lowest > tx_priority {
+            return false;
+        }
+        if self.ai_min_eviction_bump_bps > 0
+            && !tx_priority.high_priority
+            && !lowest.high_priority
+        {
+            let base = i128::from(lowest.fee_per_byte.max(0));
+            let min_fpb_bump =
+                ((base * i128::from(self.ai_min_eviction_bump_bps) + 9_999) / 10_000).max(1) as i64;
+            return tx_priority.fee_per_byte >= lowest.fee_per_byte.saturating_add(min_fpb_bump);
+        }
+        true
     }
 
     /// Attempts to fetch a transaction from either the verified or unverified sets.

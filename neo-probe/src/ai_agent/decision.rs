@@ -225,6 +225,14 @@ fn execute_defense_action(
                 .restore_rate_limit_multiplier()?;
             Ok(())
         }
+        OperationalAction::EnableMempoolAntiChurn => runtime
+            .inner
+            .host
+            .mempool
+            .set_mempool_anti_churn(1_000, Some(32)),
+        OperationalAction::DisableMempoolAntiChurn => {
+            runtime.inner.host.mempool.clear_mempool_anti_churn()
+        }
         OperationalAction::RestartAiWorker => {
             runtime.request_worker_restart();
             Ok(())
@@ -294,6 +302,21 @@ fn default_action_for_anomaly(
             anomaly.target.clone(),
             thresholds.mempool_defense_fee_bps,
         )),
+        AnomalyKind::MempoolFeeEscalationDos => {
+            if anomaly.target.is_some() {
+                Some((
+                    OperationalAction::BlacklistTransaction,
+                    anomaly.target.clone(),
+                    thresholds.mempool_defense_fee_bps,
+                ))
+            } else {
+                Some((
+                    OperationalAction::EnableMempoolAntiChurn,
+                    None,
+                    thresholds.mempool_defense_fee_bps,
+                ))
+            }
+        }
         _ => None,
     }
 }
@@ -348,6 +371,18 @@ impl AiAgentRuntime {
             .last_firewall_hits_sample
             .swap(firewall_hits_total, Ordering::AcqRel);
         let firewall_hits_delta = firewall_hits_total.saturating_sub(prev_fw_hits);
+        let (micro_bump_total, rbf_total, anti_churn_bump_bps, fee_escalation_senders) =
+            self.inner.host.mempool.fee_escalation_telemetry();
+        let prev_micro = self
+            .inner
+            .last_micro_bump_sample
+            .swap(micro_bump_total, Ordering::AcqRel);
+        let prev_rbf = self
+            .inner
+            .last_conflict_replacements_sample
+            .swap(rbf_total, Ordering::AcqRel);
+        let micro_bump_events_delta = micro_bump_total.saturating_sub(prev_micro);
+        let conflict_replacements_delta = rbf_total.saturating_sub(prev_rbf);
 
         let stats = self.inner.evidence_ingress.stats();
         let analyzed = self.inner.analyzed_events.load(Ordering::Acquire);
@@ -400,6 +435,10 @@ impl AiAgentRuntime {
                 firewall_hits_delta,
                 offending_senders,
                 offending_scripts,
+                micro_bump_events_delta,
+                conflict_replacements_delta,
+                anti_churn_bump_bps,
+                fee_escalation_senders,
             },
             resources: ResourceHealthPlane {
                 memory_pressure_level: resources.memory_pressure_level,
@@ -932,8 +971,9 @@ impl AiAgentRuntime {
         }))
     }
 
-    /// Directly throttles an offending RPC client IP and/or raises the dynamic
-    /// RPC request-cost multiplier (`1..=10`) under constitutional guardrails.
+    /// Directly throttles an offending RPC client IP, raises the dynamic
+    /// RPC request-cost multiplier (`1..=10`), and/or toggles mempool anti-churn
+    /// hysteresis (`0` clears, `1..=5_000` activates) under constitutional guardrails.
     pub fn throttle_traffic_direct(
         &self,
         ip: Option<&str>,
@@ -941,8 +981,23 @@ impl AiAgentRuntime {
         ttl_ms: u64,
         reason: &str,
     ) -> Result<serde_json::Value, String> {
-        if ip.is_none() && cost_multiplier.is_none() {
-            return Err("specify at least one of ip or cost_multiplier".to_owned());
+        self.throttle_traffic_direct_with_mempool(ip, cost_multiplier, None, ttl_ms, reason)
+    }
+
+    /// Extended variant of [`Self::throttle_traffic_direct`] supporting optional
+    /// mempool anti-churn hysteresis (`mempool_min_bump_bps`, `0..=5_000`).
+    pub fn throttle_traffic_direct_with_mempool(
+        &self,
+        ip: Option<&str>,
+        cost_multiplier: Option<u32>,
+        mempool_min_bump_bps: Option<u32>,
+        ttl_ms: u64,
+        reason: &str,
+    ) -> Result<serde_json::Value, String> {
+        if ip.is_none() && cost_multiplier.is_none() && mempool_min_bump_bps.is_none() {
+            return Err(
+                "specify at least one of ip, cost_multiplier, or mempool_min_bump_bps".to_owned(),
+            );
         }
         if !self.inner.config.enabled {
             return Err("AI diagnostics runtime is disabled".to_owned());
@@ -950,8 +1005,12 @@ impl AiAgentRuntime {
         if self.inner.config.policy.kill_switch {
             return Err("kill switch is active".to_owned());
         }
-        if !self.inner.config.policy.allow_rpc_shield {
+        if (ip.is_some() || cost_multiplier.is_some()) && !self.inner.config.policy.allow_rpc_shield
+        {
             return Err("rpc_shield_disabled: enable allow_rpc_shield".to_owned());
+        }
+        if mempool_min_bump_bps.is_some() && !self.inner.config.policy.allow_mempool_fee_tuning {
+            return Err("mempool_fee_tuning_disabled: enable allow_mempool_fee_tuning".to_owned());
         }
         let protected = self.inner.host.network_defense.protected_peers();
         let parsed_ip = match ip.map(str::trim).filter(|s| !s.is_empty()) {
@@ -960,7 +1019,9 @@ impl AiAgentRuntime {
                     .parse()
                     .map_err(|_| format!("invalid client IP address: '{raw}'"))?;
                 if AiConstitution::is_protected_ip(addr, &protected) {
-                    return Err(format!("refused to throttle constitutionally protected IP {addr}"));
+                    return Err(format!(
+                        "refused to throttle constitutionally protected IP {addr}"
+                    ));
                 }
                 Some(addr)
             }
@@ -973,6 +1034,7 @@ impl AiAgentRuntime {
                 "decision": "observe_only",
                 "ip": parsed_ip.map(|a| a.to_string()),
                 "cost_multiplier": cost_multiplier.map(|m| m.clamp(1, 10)),
+                "mempool_min_bump_bps": mempool_min_bump_bps.map(|b| b.min(5_000)),
             }));
         }
         let clean_reason = crate::ai_agent::taint::redact_secrets_in_text(reason);
@@ -991,10 +1053,26 @@ impl AiAgentRuntime {
             ),
             None => None,
         };
+        let applied_mempool_bump = match mempool_min_bump_bps {
+            Some(0) => {
+                self.inner.host.mempool.clear_mempool_anti_churn()?;
+                Some(0)
+            }
+            Some(bps) => {
+                let clamped = bps.min(5_000);
+                self.inner
+                    .host
+                    .mempool
+                    .set_mempool_anti_churn(clamped, Some(32))?;
+                Some(clamped)
+            }
+            None => None,
+        };
         Ok(serde_json::json!({
             "applied": true,
             "ip": parsed_ip.map(|a| a.to_string()),
             "cost_multiplier": applied_multiplier,
+            "mempool_min_bump_bps": applied_mempool_bump,
             "ttl_ms": clamped_ttl,
         }))
     }

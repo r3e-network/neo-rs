@@ -255,6 +255,22 @@ fn check_domain_recovery(
                 ),
             )
         }
+        OperationalAction::EnableMempoolAntiChurn => {
+            let ok = curr.mempool.micro_bump_events_delta
+                < base.mempool.micro_bump_events_delta.max(1)
+                && curr.mempool.conflict_replacements_delta
+                    <= base.mempool.conflict_replacements_delta;
+            (
+                ok,
+                format!(
+                    "micro_bumps {}->{} rbf_repl {}->{}",
+                    base.mempool.micro_bump_events_delta,
+                    curr.mempool.micro_bump_events_delta,
+                    base.mempool.conflict_replacements_delta,
+                    curr.mempool.conflict_replacements_delta
+                ),
+            )
+        }
         OperationalAction::TightenRpcShield
         | OperationalAction::ThrottleRpcClientIp
         | OperationalAction::TightenRpcRateLimits => {
@@ -303,6 +319,10 @@ pub const fn next_escalation_action(
         (AnomalyKind::RpcIpFloodDos, 1) => Some(OperationalAction::TightenRpcRateLimits),
         (AnomalyKind::DistributedRpcDos, 1) => Some(OperationalAction::TightenRpcShield),
         (AnomalyKind::ToxicScriptBurst, 1) => Some(OperationalAction::RaiseMempoolFeeFloor),
+        (AnomalyKind::MempoolFeeEscalationDos, 1) => Some(OperationalAction::RaiseMempoolFeeFloor),
+        (AnomalyKind::MempoolFeeEscalationDos, 2) => {
+            Some(OperationalAction::RelieveMemoryPressure)
+        }
         _ => None,
     }
 }

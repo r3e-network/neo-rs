@@ -603,6 +603,11 @@ impl MemoryPool {
             std::mem::swap(&mut self.verified, &mut self.unverified);
             std::mem::swap(&mut self.conflicts, &mut self.unverified_conflicts);
         } else {
+            // Merge the smaller set into the larger set in O(min(|V|, |U|) log N).
+            if self.verified.len() > self.unverified.len() {
+                std::mem::swap(&mut self.verified, &mut self.unverified);
+                std::mem::swap(&mut self.conflicts, &mut self.unverified_conflicts);
+            }
             for item in self.verified.drain_by_priority() {
                 let hash = item.priority.hash;
                 self.register_unverified_conflicts(hash, &item.transaction);

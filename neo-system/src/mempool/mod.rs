@@ -12,6 +12,8 @@
 //!   single-source-of-truth protocol enums.
 
 pub mod admission;
+/// Rolling per-sender micro-fee-escalation and replacement-churn detector.
+pub mod fee_escalation;
 pub mod memory_pool;
 pub mod new_transaction_event_args;
 /// Pool entry metadata and ordering comparator.
@@ -29,6 +31,10 @@ pub use admission::{
     AdmissionChainPort, ChainQuery, ChainQueryError, ChainQueryResult,
     admit_preverified_transaction, admit_preverified_transaction_unobserved, admit_transaction,
     admit_transaction_unobserved,
+};
+pub use fee_escalation::{
+    FEE_ESCALATION_WINDOW_MS, FeeEscalationDetector, MICRO_BUMP_STRIKE_THRESHOLD,
+    MICRO_CONFLICT_REPLACEMENT_THRESHOLD,
 };
 pub use memory_pool::DEFAULT_MAX_TRANSACTIONS_PER_SENDER;
 pub use memory_pool::MemoryPool;

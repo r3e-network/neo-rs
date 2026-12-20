@@ -62,6 +62,17 @@ pub trait McpAiOpsBridge: Send + Sync {
     ) -> Result<Value, String> {
         Err("throttle_traffic is not supported by this bridge".to_string())
     }
+    /// Extended traffic-throttling control including optional mempool anti-churn hysteresis (`0..=5000` bps).
+    fn throttle_traffic_with_mempool(
+        &self,
+        ip: Option<&str>,
+        cost_multiplier: Option<u32>,
+        _mempool_min_bump_bps: Option<u32>,
+        ttl_ms: u64,
+        reason: &str,
+    ) -> Result<Value, String> {
+        self.throttle_traffic(ip, cost_multiplier, ttl_ms, reason)
+    }
 }
 
 /// Incoming MCP JSON-RPC 2.0 request envelope.
@@ -616,6 +627,7 @@ fn ai_tool_catalog() -> Vec<Value> {
                 "properties": {
                     "ip": { "type": ["string", "null"] },
                     "cost_multiplier": { "type": ["integer", "null"], "minimum": 1, "maximum": 10 },
+                    "mempool_min_bump_bps": { "type": ["integer", "null"], "minimum": 0, "maximum": 5000 },
                     "ttl_ms": { "type": "integer", "minimum": 5000, "maximum": 900000 },
                     "reason": { "type": "string" }
                 },
@@ -914,11 +926,16 @@ pub fn handle_mcp_request_with_ai(
                     let mult = args["cost_multiplier"]
                         .as_u64()
                         .and_then(|v| u32::try_from(v).ok());
+                    let mempool_bump = args["mempool_min_bump_bps"]
+                        .as_u64()
+                        .and_then(|v| u32::try_from(v).ok());
                     let ttl_ms = args["ttl_ms"].as_u64().unwrap_or(60_000);
                     let reason = args["reason"].as_str().unwrap_or("mcp_throttle_traffic");
                     ai_bridge
                         .ok_or_else(|| "AI diagnostics bridge not attached".to_string())
-                        .and_then(|b| b.throttle_traffic(ip, mult, ttl_ms, reason))
+                        .and_then(|b| {
+                            b.throttle_traffic_with_mempool(ip, mult, mempool_bump, ttl_ms, reason)
+                        })
                 }
                 "neo_get_block_count" => Ok(json!({ "block_count": reader.block_count() })),
                 "neo_get_node_status" => {

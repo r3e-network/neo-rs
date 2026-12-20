@@ -114,13 +114,14 @@ impl WitnessTicketCache {
         inner.next_seq = inner.next_seq.wrapping_add(1);
         inner.entries.insert(hash, (seq, ticket));
         inner.order.push_back((seq, hash));
-        // Keep the tombstone-bearing FIFO queue bounded even under remove/re-insert churn.
+        // Keep the tombstone-bearing FIFO queue bounded in-place in O(N), zero alloc/sort.
         let max_order = self.capacity.saturating_mul(2);
         if inner.order.len() > max_order {
-            let mut live: Vec<(u64, UInt256)> =
-                inner.entries.iter().map(|(h, (s, _))| (*s, *h)).collect();
-            live.sort_unstable_by_key(|(s, _)| *s);
-            inner.order = live.into_iter().collect();
+            let entries = std::mem::take(&mut inner.entries);
+            inner
+                .order
+                .retain(|(s, h)| entries.get(h).is_some_and(|(cur_s, _)| *cur_s == *s));
+            inner.entries = entries;
         }
     }
 
