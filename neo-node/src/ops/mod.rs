@@ -1,5 +1,6 @@
 //! Node operations, observability, health probes, telemetry, and diagnostic subcommands.
 
+pub(crate) mod crash_recovery;
 pub(crate) mod doctor;
 pub(crate) mod flight_recorder;
 pub(crate) mod hardfork_sentinel;

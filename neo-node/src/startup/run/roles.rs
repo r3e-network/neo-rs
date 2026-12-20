@@ -263,6 +263,7 @@ pub(super) async fn initialize_signing_and_roles(ctx: RoleInitContext<'_>) -> Re
 pub(super) struct ShutdownContext<'a> {
     pub(super) live_stop_height: Option<u32>,
     pub(super) node_config: &'a NodeConfig,
+    pub(super) storage_dir: Option<&'a std::path::Path>,
     pub(super) system: Arc<NeoSystem>,
     pub(super) background_tasks: BackgroundTasks,
     pub(super) rpc_server: Option<Arc<ParkingRwLock<RpcServer>>>,
@@ -403,6 +404,9 @@ pub(super) async fn wait_and_shutdown(ctx: ShutdownContext<'_>) -> Result<()> {
         }
     }
 
+    if let Some(dir) = ctx.storage_dir {
+        crate::ops::crash_recovery::clear_running_lock(dir);
+    }
     info!(target: "neo", "shutdown complete");
     Ok(())
 }

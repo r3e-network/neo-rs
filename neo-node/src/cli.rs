@@ -22,7 +22,11 @@ pub(crate) enum NodeCommand {
         output: Option<PathBuf>,
     },
     /// Run read-only local health diagnostics (clock, storage layout, mmap limits).
-    Doctor,
+    Doctor {
+        /// Automatically repair recoverable torn JSONL tails (never touches consensus watermarks).
+        #[arg(long, default_value_t = false)]
+        repair: bool,
+    },
     /// Decode a Neo N3 identifier (`N...`, `0x` hex, or LE Base64).
     DecodeId {
         /// Identifier value to decode.
@@ -848,6 +852,10 @@ pub(crate) struct NodeCli {
     )]
     pub doctor: bool,
 
+    /// Repair recoverable torn operational JSONL tails during `--doctor` (never touches consensus watermarks).
+    #[arg(long, default_value_t = false, help_heading = "Sync & Maintenance")]
+    pub doctor_repair: bool,
+
     /// Run a self-supervising parent watchdog that respawns neo-node after crashes with backoff.
     #[arg(long, default_value_t = false, help_heading = "Sync & Maintenance")]
     pub supervise: bool,
@@ -1213,7 +1221,10 @@ impl NodeCli {
                 self.init_config = Some(role);
                 self.init_output = output;
             }
-            NodeCommand::Doctor => self.doctor = true,
+            NodeCommand::Doctor { repair } => {
+                self.doctor = true;
+                self.doctor_repair = repair;
+            }
             NodeCommand::DecodeId { id } => self.decode_id = Some(id),
             NodeCommand::ExportAcc { output, range } => {
                 self.export_acc = Some(output);

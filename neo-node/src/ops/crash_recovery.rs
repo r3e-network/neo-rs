@@ -1,0 +1,491 @@
+//! Crash forensics, in-flight poison-pill breadcrumbs, boot sentinels, and
+//! post-crash self-recovery.
+//!
+//! Ensures unclean exits (panics, OOM kills, power loss) leave a secret-scrubbed
+//! diagnostic bundle without touching keys or `consensus-watermark-*.jsonl`,
+//! and automatically quarantine any crash-inducing unconfirmed transaction on
+//! restart before `mempool.snapshot` reload or P2P ingress begins.
+
+use crate::ops::flight_recorder::FlightRecorder;
+use neo_primitives::durable_fs::write_file_durable;
+use neo_primitives::{UInt256, time_provider::unix_millis};
+use neo_system::NeoSystem;
+use neo_system::mempool::BlacklistDimension;
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+use tracing::{error, info, warn};
+
+/// Active-boot lock/sentinel file stored inside the node data directory.
+pub(crate) const RUNNING_LOCK_FILE: &str = "RUNNING.lock";
+/// Atomic forensics report written by the panic hook before process exit.
+pub(crate) const CRASH_LATEST_FILE: &str = "crash-latest.json";
+/// Archived copy of the most recently recovered crash report.
+pub(crate) const CRASH_RECOVERED_FILE: &str = "crash-recovered-last.json";
+/// Bounded append-only crash history ledger inside the node data directory.
+pub(crate) const CRASH_HISTORY_FILE: &str = "crash-history.jsonl";
+/// Maximum entries retained in `crash-history.jsonl`.
+const MAX_CRASH_HISTORY_ENTRIES: usize = 64;
+/// Number of fixed thread-local breadcrumb slots.
+const BREADCRUMB_SLOTS: usize = 64;
+/// Maximum secret-scrubbed message length recorded in crash reports.
+const MAX_CRASH_TEXT_LEN: usize = 512;
+/// Quarantine TTL applied to a crash-inducing poison-pill transaction (15 min).
+const POISON_PILL_TTL_MS: u64 = 900_000;
+
+/// Metadata describing what the current thread was executing during a crash.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct InFlightBreadcrumb {
+    pub(crate) subsystem: String,
+    pub(crate) block_height: u32,
+    pub(crate) tx_hash: Option<String>,
+    pub(crate) script_hash: Option<String>,
+    pub(crate) started_at_ms: u64,
+}
+
+#[derive(Debug)]
+struct BreadcrumbRegistry {
+    slots: Vec<Mutex<Option<(u64, InFlightBreadcrumb)>>>,
+}
+
+impl BreadcrumbRegistry {
+    fn new() -> Self {
+        let mut slots = Vec::with_capacity(BREADCRUMB_SLOTS);
+        for _ in 0..BREADCRUMB_SLOTS {
+            slots.push(Mutex::new(None));
+        }
+        Self { slots }
+    }
+
+    fn thread_key() -> u64 {
+        let mut hasher = DefaultHasher::new();
+        std::thread::current().id().hash(&mut hasher);
+        hasher.finish()
+    }
+
+    fn slot_for(key: u64) -> usize {
+        (key as usize) % BREADCRUMB_SLOTS
+    }
+
+    fn set(&self, crumb: InFlightBreadcrumb) -> (u64, usize) {
+        let key = Self::thread_key();
+        let idx = Self::slot_for(key);
+        *self.slots[idx].lock() = Some((key, crumb));
+        (key, idx)
+    }
+
+    fn clear(&self, key: u64, idx: usize) {
+        let mut guard = self.slots[idx].lock();
+        if guard.as_ref().is_some_and(|(k, _)| *k == key) {
+            *guard = None;
+        }
+    }
+
+    fn get_current_thread(&self) -> Option<InFlightBreadcrumb> {
+        let key = Self::thread_key();
+        let idx = Self::slot_for(key);
+        self.slots[idx]
+            .lock()
+            .as_ref()
+            .filter(|(k, _)| *k == key)
+            .map(|(_, c)| c.clone())
+    }
+}
+
+fn global_breadcrumbs() -> &'static BreadcrumbRegistry {
+    static REGISTRY: OnceLock<BreadcrumbRegistry> = OnceLock::new();
+    REGISTRY.get_or_init(BreadcrumbRegistry::new)
+}
+
+/// RAII guard recording the current thread's active subsystem / unconfirmed tx.
+#[derive(Debug)]
+pub(crate) struct BreadcrumbGuard {
+    key: u64,
+    idx: usize,
+}
+
+impl BreadcrumbGuard {
+    pub(crate) fn enter(
+        subsystem: &'static str,
+        block_height: u32,
+        tx_hash: Option<UInt256>,
+        script_hash: Option<[u8; 32]>,
+    ) -> Self {
+        let (key, idx) = global_breadcrumbs().set(InFlightBreadcrumb {
+            subsystem: subsystem.to_owned(),
+            block_height,
+            tx_hash: tx_hash.map(|h| h.to_string()),
+            script_hash: script_hash.map(neo_cryptography::Hex::encode),
+            started_at_ms: unix_millis(),
+        });
+        Self { key, idx }
+    }
+}
+
+impl Drop for BreadcrumbGuard {
+    fn drop(&mut self) {
+        global_breadcrumbs().clear(self.key, self.idx);
+    }
+}
+
+/// Secret-scrubbed panic forensics bundle written to `<storage>/crash-latest.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct CrashForensicsBundle {
+    pub(crate) timestamp_ms: u64,
+    pub(crate) kind: String,
+    pub(crate) message: String,
+    pub(crate) location: Option<String>,
+    pub(crate) thread: String,
+    pub(crate) block_height: u32,
+    pub(crate) rss_mb: u64,
+    pub(crate) in_flight: Option<InFlightBreadcrumb>,
+    pub(crate) flight_dump_path: Option<String>,
+}
+
+/// Post-mortem summary produced when startup reconciles a prior crash or unclean exit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct CrashPostmortem {
+    pub(crate) detected_at_ms: u64,
+    pub(crate) kind: String,
+    pub(crate) message: String,
+    pub(crate) block_height: u32,
+    pub(crate) quarantined_targets: Vec<String>,
+    pub(crate) repaired_files: Vec<String>,
+}
+
+/// Boot sentinel persisted in `<storage>/RUNNING.lock` until clean shutdown.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct BootSentinel {
+    pid: u32,
+    started_at_ms: u64,
+    boot_height: u32,
+}
+
+#[derive(Debug)]
+struct CrashHookContext {
+    storage_dir: Option<PathBuf>,
+    flight_recorder: Option<Arc<FlightRecorder>>,
+    current_height: Arc<AtomicU32>,
+    fatal_flag: Arc<AtomicBool>,
+}
+
+static CRASH_HOOK_CTX: OnceLock<CrashHookContext> = OnceLock::new();
+static CRASH_HOOK_INSTALLED: OnceLock<()> = OnceLock::new();
+static RECOVERED_CRASHES_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// Returns total recovered crashes recorded in this process lifetime.
+#[allow(dead_code)]
+pub(crate) fn recovered_crashes_count() -> u64 {
+    RECOVERED_CRASHES_COUNT.load(Ordering::Acquire)
+}
+
+/// Scrubs WIF, NEP-2, PEM, auth headers, and labeled secrets from panic text.
+#[must_use]
+pub(crate) fn redact_crash_text(raw: &str) -> String {
+    #[cfg(feature = "ai-diagnostics")]
+    let scrubbed = neo_probe::ai_agent::redact_secrets_in_text(raw);
+    #[cfg(not(feature = "ai-diagnostics"))]
+    let scrubbed = fallback_redact(raw);
+    if scrubbed.len() > MAX_CRASH_TEXT_LEN {
+        let mut end = MAX_CRASH_TEXT_LEN;
+        while end > 0 && !scrubbed.is_char_boundary(end) {
+            end -= 1;
+        }
+        scrubbed[..end].to_owned()
+    } else {
+        scrubbed
+    }
+}
+
+#[cfg(not(feature = "ai-diagnostics"))]
+fn fallback_redact(input: &str) -> String {
+    let mut out = input.to_owned();
+    for needle in ["password=", "passwd=", "secret=", "token=", "api_key=", "apikey="] {
+        let lower = out.to_ascii_lowercase();
+        if let Some(pos) = lower.find(needle) {
+            let start = pos + needle.len();
+            let end = out[start..]
+                .find(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '&' | '"' | '\''))
+                .map_or(out.len(), |off| start + off);
+            out.replace_range(start..end, "[REDACTED]");
+        }
+    }
+    out
+}
+
+/// Installs the global secret-scrubbed panic hook once per process.
+pub(crate) fn install_crash_panic_hook(
+    storage_dir: Option<PathBuf>,
+    flight_recorder: Option<Arc<FlightRecorder>>,
+    current_height: Arc<AtomicU32>,
+    fatal_flag: Arc<AtomicBool>,
+) {
+    let _ = CRASH_HOOK_CTX.set(CrashHookContext {
+        storage_dir,
+        flight_recorder,
+        current_height,
+        fatal_flag,
+    });
+    CRASH_HOOK_INSTALLED.get_or_init(|| {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let message_raw = if let Some(s) = info.payload().downcast_ref::<&str>() {
+                (*s).to_owned()
+            } else if let Some(s) = info.payload().downcast_ref::<String>() {
+                s.clone()
+            } else {
+                "non-string panic payload".to_owned()
+            };
+            let message = redact_crash_text(&message_raw);
+            let location = info
+                .location()
+                .map(|loc| format!("{}:{}:{}", loc.file(), loc.line(), loc.column()));
+            let thread = std::thread::current()
+                .name()
+                .unwrap_or("unnamed")
+                .to_owned();
+            let in_flight = global_breadcrumbs().get_current_thread();
+
+            if let Some(ctx) = CRASH_HOOK_CTX.get() {
+                ctx.fatal_flag.store(true, Ordering::Release);
+                let dump_path = ctx
+                    .flight_recorder
+                    .as_ref()
+                    .and_then(|fr| fr.force_dump("panic"));
+                let rss_mb = crate::ops::memory_guard::MemoryBudgetGuard::new(1)
+                    .sample_rss_bytes()
+                    .unwrap_or(0)
+                    / (1024 * 1024);
+                let bundle = CrashForensicsBundle {
+                    timestamp_ms: unix_millis(),
+                    kind: "panic".to_owned(),
+                    message: message.clone(),
+                    location: location.clone(),
+                    thread: thread.clone(),
+                    block_height: ctx.current_height.load(Ordering::Acquire),
+                    rss_mb,
+                    in_flight: in_flight.clone(),
+                    flight_dump_path: dump_path.map(|p| p.display().to_string()),
+                };
+                if let Some(dir) = ctx.storage_dir.as_deref() {
+                    let _ = write_crash_bundle(dir, &bundle);
+                }
+            }
+            error!(
+                target: "neo::crash",
+                thread = %thread,
+                location = ?location,
+                message = %message,
+                in_flight = ?in_flight,
+                "panic captured by crash forensics hook"
+            );
+            prev(info);
+        }));
+    });
+}
+
+fn write_crash_bundle(storage_dir: &Path, bundle: &CrashForensicsBundle) -> std::io::Result<()> {
+    let latest_path = storage_dir.join(CRASH_LATEST_FILE);
+    let encoded = serde_json::to_vec_pretty(bundle)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    write_file_durable(&latest_path, &encoded)?;
+
+    let history_path = storage_dir.join(CRASH_HISTORY_FILE);
+    let mut lines: Vec<String> = std::fs::read_to_string(&history_path)
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(str::to_owned)
+        .collect();
+    if let Ok(line) = serde_json::to_string(bundle) {
+        lines.push(line);
+    }
+    if lines.len() > MAX_CRASH_HISTORY_ENTRIES {
+        let drop_n = lines.len() - MAX_CRASH_HISTORY_ENTRIES;
+        lines.drain(..drop_n);
+    }
+    let mut buf = lines.join("\n");
+    buf.push('\n');
+    write_file_durable(&history_path, buf.as_bytes())
+}
+
+/// Writes the active-boot sentinel `<storage>/RUNNING.lock`.
+pub(crate) fn write_running_lock(storage_dir: &Path, boot_height: u32) {
+    let sentinel = BootSentinel {
+        pid: std::process::id(),
+        started_at_ms: unix_millis(),
+        boot_height,
+    };
+    if let Ok(bytes) = serde_json::to_vec(&sentinel) {
+        let _ = write_file_durable(&storage_dir.join(RUNNING_LOCK_FILE), &bytes);
+    }
+}
+
+/// Removes `<storage>/RUNNING.lock` during a clean shutdown.
+pub(crate) fn clear_running_lock(storage_dir: &Path) {
+    let path = storage_dir.join(RUNNING_LOCK_FILE);
+    if path.exists() {
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
+/// Detects an unhandled prior crash (`crash-latest.json` or stale `RUNNING.lock`),
+/// quarantines any in-flight poison-pill unconfirmed transaction into `TxAnomalyFirewall`,
+/// archives the bundle, and returns a sanitized [`CrashPostmortem`].
+pub(crate) fn reconcile_previous_boot(
+    storage_dir: &Path,
+    backend: &str,
+    system: &Arc<NeoSystem>,
+) -> Option<CrashPostmortem> {
+    let latest_path = storage_dir.join(CRASH_LATEST_FILE);
+    let lock_path = storage_dir.join(RUNNING_LOCK_FILE);
+    let has_crash_bundle = latest_path.exists();
+    let has_stale_lock = lock_path.exists();
+    let supervised_recover =
+        std::env::var_os(crate::ops::supervisor::RECOVER_AFTER_CRASH_ENV).is_some();
+
+    if !has_crash_bundle && !has_stale_lock && !supervised_recover {
+        return None;
+    }
+
+    let heal_report = crate::ops::doctor::run_startup_self_heal(storage_dir, backend);
+    let now_ms = unix_millis();
+    let mut quarantined_targets = Vec::new();
+    let (kind, message, block_height) = if has_crash_bundle {
+        let parsed = std::fs::read_to_string(&latest_path)
+            .ok()
+            .and_then(|txt| serde_json::from_str::<CrashForensicsBundle>(&txt).ok());
+        if let Some(bundle) = parsed {
+            if let Some(ref crumb) = bundle.in_flight {
+                if let Some(ref tx_hex) = crumb.tx_hash
+                    && let Ok(hash) = UInt256::parse(tx_hex)
+                {
+                    let entry = system.blacklist_and_evict(
+                        BlacklistDimension::TxHash(hash),
+                        POISON_PILL_TTL_MS,
+                        format!("poison-pill quarantined after crash: {}", bundle.message),
+                        "crash_recovery_poison_pill",
+                        false,
+                        now_ms,
+                    );
+                    quarantined_targets.push(entry.target_display);
+                }
+                if let Some(ref sh_hex) = crumb.script_hash
+                    && let Ok(bytes) = neo_cryptography::Hex::decode(sh_hex)
+                    && let Ok(arr) = <[u8; 32]>::try_from(bytes.as_slice())
+                {
+                    let entry = system.blacklist_and_evict(
+                        BlacklistDimension::ScriptHash(arr),
+                        POISON_PILL_TTL_MS,
+                        format!("poison-pill script quarantined after crash: {}", bundle.message),
+                        "crash_recovery_poison_pill",
+                        true,
+                        now_ms,
+                    );
+                    quarantined_targets.push(entry.target_display);
+                }
+            }
+            (bundle.kind, redact_crash_text(&bundle.message), bundle.block_height)
+        } else {
+            (
+                "corrupt_crash_bundle".to_owned(),
+                "previous crash-latest.json was unreadable".to_owned(),
+                system.current_block_index(),
+            )
+        }
+    } else {
+        (
+            "unclean_exit".to_owned(),
+            "stale RUNNING.lock detected (previous exit bypassed clean shutdown; possible SIGKILL/OOM/power loss)".to_owned(),
+            system.current_block_index(),
+        )
+    };
+
+    if has_crash_bundle {
+        let archived = storage_dir.join(CRASH_RECOVERED_FILE);
+        let _ = std::fs::rename(&latest_path, &archived);
+    }
+
+    RECOVERED_CRASHES_COUNT.fetch_add(1, Ordering::AcqRel);
+    let postmortem = CrashPostmortem {
+        detected_at_ms: now_ms,
+        kind,
+        message,
+        block_height,
+        quarantined_targets,
+        repaired_files: heal_report.repaired_files,
+    };
+    warn!(
+        target: "neo::crash",
+        kind = %postmortem.kind,
+        block_height = postmortem.block_height,
+        quarantined = ?postmortem.quarantined_targets,
+        repaired = ?postmortem.repaired_files,
+        "recovered from previous unclean exit"
+    );
+    info!(target: "neo::crash", message = %postmortem.message, "crash postmortem summary");
+    Some(postmortem)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use neo_protocol::ProtocolSettings;
+
+    #[test]
+    fn breadcrumb_tracks_and_clears_per_thread() {
+        let hash = UInt256::from([0xAB; 32]);
+        let script = [0xCD; 32];
+        {
+            let _guard = BreadcrumbGuard::enter("mempool_restore", 42, Some(hash), Some(script));
+            let crumb = global_breadcrumbs().get_current_thread().unwrap();
+            assert_eq!(crumb.subsystem, "mempool_restore");
+            assert_eq!(crumb.block_height, 42);
+            assert_eq!(crumb.tx_hash, Some(hash.to_string()));
+        }
+        assert!(global_breadcrumbs().get_current_thread().is_none());
+    }
+
+    #[tokio::test]
+    async fn reconcile_quarantines_poison_pill_and_archives_bundle() {
+        let dir = tempfile::tempdir().unwrap();
+        let poison_tx = UInt256::from([0x19; 32]);
+        let poison_script = [0x77; 32];
+        let bundle = CrashForensicsBundle {
+            timestamp_ms: unix_millis(),
+            kind: "panic".to_owned(),
+            message: "panic during verify password=topsecret".to_owned(),
+            location: Some("mempool.rs:10:1".to_owned()),
+            thread: "neo-node".to_owned(),
+            block_height: 12,
+            rss_mb: 512,
+            in_flight: Some(InFlightBreadcrumb {
+                subsystem: "mempool_restore".to_owned(),
+                block_height: 12,
+                tx_hash: Some(poison_tx.to_string()),
+                script_hash: Some(neo_cryptography::Hex::encode(poison_script)),
+                started_at_ms: unix_millis(),
+            }),
+            flight_dump_path: None,
+        };
+        write_crash_bundle(dir.path(), &bundle).unwrap();
+        write_running_lock(dir.path(), 12);
+
+        let system = Arc::new(NeoSystem::new(ProtocolSettings::default(), None, None).unwrap());
+        let pm = reconcile_previous_boot(dir.path(), "memory", &system).expect("postmortem");
+        assert_eq!(pm.kind, "panic");
+        assert_eq!(pm.quarantined_targets.len(), 2);
+        assert!(
+            system
+                .tx_firewall()
+                .is_tx_hash_blacklisted(&poison_tx, unix_millis())
+        );
+        assert!(!dir.path().join(CRASH_LATEST_FILE).exists());
+        assert!(dir.path().join(CRASH_RECOVERED_FILE).exists());
+        assert!(!pm.message.contains("topsecret"));
+    }
+}

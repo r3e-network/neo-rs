@@ -343,6 +343,45 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
     // Every startup service task joins this registry so the node shuts them
     // down cooperatively; it has to exist before the first service starts.
     let background_tasks = BackgroundTasks::new();
+    let persistent_storage_dir = storage_path
+        .as_deref()
+        .filter(|_| {
+            !backend_name
+                .as_deref()
+                .is_some_and(|b| b.eq_ignore_ascii_case("memory"))
+        })
+        .map(std::path::PathBuf::from);
+    let node_flight_recorder = persistent_storage_dir.as_deref().map(|dir| {
+        Arc::new(crate::ops::flight_recorder::FlightRecorder::new(
+            crate::ops::flight_recorder::DEFAULT_FLIGHT_RECORDER_CAPACITY,
+            30_000,
+            crate::ops::flight_recorder::DEFAULT_SLOW_BLOCK_THRESHOLD_MS,
+            dir.join("flight-recorder"),
+        ))
+    });
+    if let Some(ref fr) = node_flight_recorder {
+        let fr_cb = Arc::clone(fr);
+        background_tasks
+            .health_registry()
+            .set_crash_callback(Arc::new(move |task, reason, restart_count| {
+                let _ = fr_cb.record(crate::ops::flight_recorder::FlightEvent::TaskCrash {
+                    timestamp_ms: neo_primitives::time_provider::unix_millis(),
+                    task: task.to_owned(),
+                    reason: reason.to_owned(),
+                    restart_count,
+                });
+            }));
+    }
+    let crash_height_atomic = Arc::new(std::sync::atomic::AtomicU32::new(
+        system.current_block_index(),
+    ));
+    let crash_fatal_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    crate::ops::crash_recovery::install_crash_panic_hook(
+        persistent_storage_dir.clone(),
+        node_flight_recorder,
+        crash_height_atomic,
+        crash_fatal_flag,
+    );
 
     #[cfg(feature = "ai-diagnostics")]
     let diagnostics_config = node_config.diagnostics.clone().unwrap_or_default();
@@ -513,6 +552,30 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
             escrowed = deferred.len(),
             "DeferredRelay escrow service initialized"
         );
+    }
+
+    // Reconcile any prior crash / stale RUNNING.lock BEFORE restoring mempool so
+    // any in-flight poison-pill tx is quarantined into TxAnomalyFirewall first.
+    let crash_postmortem = persistent_storage_dir.as_deref().and_then(|dir| {
+        let backend = backend_name.as_deref().unwrap_or("mdbx");
+        crate::ops::crash_recovery::reconcile_previous_boot(dir, backend, &system)
+    });
+    #[cfg(feature = "ai-diagnostics")]
+    if let Some(ref pm) = crash_postmortem {
+        ai_agent_runtime
+            .ingest_crash_postmortem(
+                &pm.kind,
+                &pm.message,
+                pm.block_height,
+                &pm.quarantined_targets,
+                &pm.repaired_files,
+            )
+            .await;
+    }
+    #[cfg(not(feature = "ai-diagnostics"))]
+    let _ = crash_postmortem;
+    if let Some(ref dir) = persistent_storage_dir {
+        crate::ops::crash_recovery::write_running_lock(dir, system.current_block_index());
     }
 
     // After every bootstrap above: the snapshot is verified against the chain
@@ -690,6 +753,7 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
     wait_and_shutdown(ShutdownContext {
         live_stop_height,
         node_config: &node_config,
+        storage_dir: persistent_storage_dir.as_deref(),
         system,
         background_tasks,
         rpc_server,
@@ -774,6 +838,17 @@ fn handle_early_cli_checks(
 
     if cli.doctor {
         let backend = backend_name.unwrap_or("memory");
+        if cli.doctor_repair
+            && let Some(dir) = storage_path.map(std::path::Path::new)
+        {
+            let heal = crate::ops::doctor::run_startup_self_heal(dir, backend);
+            if !heal.repaired_files.is_empty() {
+                println!(
+                    "repaired torn JSONL tails: {}",
+                    heal.repaired_files.join(", ")
+                );
+            }
+        }
         let checks = crate::ops::doctor::run_local_diagnostics(
             storage_path.map(std::path::Path::new),
             backend,

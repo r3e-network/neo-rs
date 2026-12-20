@@ -180,6 +180,7 @@ struct ConsensusActor {
     current_view: u8,
     current_prev_hash: Option<UInt256>,
     prev_timestamp: Option<u64>,
+    last_persist_instant: Option<std::time::Instant>,
     validators: Vec<neo_cryptography::ECPoint>,
     validator_infos: Vec<ValidatorInfo>,
     my_index: Option<u8>,

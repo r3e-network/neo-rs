@@ -36,6 +36,14 @@ pub enum AuditEventKind {
     /// rotation. Its `previous_hash` carries the `event_hash` of the final event of
     /// the previous generation file, keeping the hash chain continuous across files.
     RotationCheckpoint,
+    /// A reversible autonomous defense lease was granted.
+    DefenseLeaseGranted,
+    /// A reversible autonomous defense lease was rolled back or expired.
+    DefenseLeaseRolledBack,
+    /// Closed-loop post-action outcome verification completed.
+    OutcomeVerified,
+    /// Crash post-mortem forensics were ingested into episodic memory.
+    CrashPostmortemIngested,
 }
 
 /// Unsealed input parameters appended to an [`AuditLog`].
@@ -108,8 +116,12 @@ impl AuditEvent {
             observed_height: input.observed_height,
             evidence_refs: input.evidence_refs,
             evidence_hashes: input.evidence_hashes,
-            action: input.action,
-            target_hash: input.target_hash,
+            action: input
+                .action
+                .map(|value| crate::ai_agent::taint::redact_secrets_in_text(&value)),
+            target_hash: input
+                .target_hash
+                .map(|value| crate::ai_agent::taint::redact_secrets_in_text(&value)),
             rule_version: input.rule_version,
             outcome_code: input.outcome_code,
             previous_hash,

@@ -51,6 +51,20 @@ pub(crate) enum FlightEvent {
         peer: String,
         reason: String,
     },
+    /// Supervised background task panic or unexpected exit.
+    TaskCrash {
+        timestamp_ms: u64,
+        task: String,
+        reason: String,
+        restart_count: u32,
+    },
+    /// Pre-consensus anomaly firewall rule installed / eviction event.
+    AnomalyFirewall {
+        timestamp_ms: u64,
+        target: String,
+        reason: String,
+        evicted: usize,
+    },
 }
 
 impl FlightEvent {
@@ -59,7 +73,9 @@ impl FlightEvent {
         match self {
             Self::BlockPersist { timestamp_ms, .. }
             | Self::ConsensusViewChange { timestamp_ms, .. }
-            | Self::PeerDrop { timestamp_ms, .. } => *timestamp_ms,
+            | Self::PeerDrop { timestamp_ms, .. }
+            | Self::TaskCrash { timestamp_ms, .. }
+            | Self::AnomalyFirewall { timestamp_ms, .. } => *timestamp_ms,
         }
     }
 }
@@ -136,8 +152,8 @@ impl FlightRecorder {
             FlightEvent::BlockPersist { duration_us, .. } => {
                 *duration_us >= self.slow_block_threshold_us
             }
-            FlightEvent::ConsensusViewChange { .. } => true,
-            FlightEvent::PeerDrop { .. } => false,
+            FlightEvent::ConsensusViewChange { .. } | FlightEvent::TaskCrash { .. } => true,
+            FlightEvent::PeerDrop { .. } | FlightEvent::AnomalyFirewall { .. } => false,
         };
         let now_ms = event.timestamp_ms();
         let (dump_seq, snapshot): (Option<u64>, Vec<FlightEvent>) = {
@@ -167,6 +183,42 @@ impl FlightRecorder {
         };
         let seq = dump_seq?;
         self.write_snapshot(now_ms, seq, &snapshot).ok()
+    }
+
+    /// Immediately writes a durable black-box snapshot bypassing dump cooldown
+    /// (used by the crash panic hook and fatal supervisor events).
+    pub(crate) fn force_dump(&self, trigger_reason: &str) -> Option<PathBuf> {
+        let now_ms = neo_primitives::time_provider::unix_millis();
+        let (seq, snapshot) = {
+            let mut state = self.state.lock();
+            state.last_dump_ms = Some(now_ms);
+            let seq = state.dump_seq;
+            state.dump_seq = state.dump_seq.wrapping_add(1);
+            let snap: Vec<FlightEvent> = state.events.iter().cloned().collect();
+            (seq, snap)
+        };
+        let mut buf = Vec::with_capacity(snapshot.len().saturating_mul(128) + 64);
+        let header = serde_json::json!({
+            "kind": "crash_trigger",
+            "timestamp_ms": now_ms,
+            "reason": trigger_reason,
+        });
+        if let Ok(line) = serde_json::to_vec(&header) {
+            buf.extend_from_slice(&line);
+            buf.push(b'\n');
+        }
+        for ev in &snapshot {
+            if let Ok(line) = serde_json::to_vec(ev) {
+                buf.extend_from_slice(&line);
+                buf.push(b'\n');
+            }
+        }
+        let path = self
+            .output_dir
+            .join(format!("flight-crash-{now_ms:013}-{seq:06}.jsonl"));
+        write_file_durable(&path, &buf).ok()?;
+        self.prune_old_snapshots();
+        Some(path)
     }
 
     /// Returns the number of events currently held in memory.

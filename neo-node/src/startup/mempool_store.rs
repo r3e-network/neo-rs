@@ -21,21 +21,62 @@ use tracing::{info, warn};
 /// Upper bound on a snapshot the node is willing to read. A pool of 50,000
 /// transactions is a few MiB of hex; anything near this is not a snapshot.
 const MAX_SNAPSHOT_BYTES: u64 = 1024 * 1024 * 1024;
+/// Temporary consume-on-load suffix preventing infinite poison-pill crash loops.
+const RESTORING_SUFFIX: &str = ".restoring";
+/// Default snapshot filename under persistent MDBX storage when unconfigured.
+const DEFAULT_SNAPSHOT_FILENAME: &str = "mempool.snapshot";
 
-/// Reads the snapshot into the unverified set. A missing file is the normal
-/// first start; an unreadable or oversized one is reported and skipped.
+fn restoring_path(path: &Path) -> PathBuf {
+    PathBuf::from(format!("{}{RESTORING_SUFFIX}", path.display()))
+}
+
+/// Reads the snapshot into the unverified set using atomic consume-on-load.
+///
+/// Renames `mempool.snapshot` -> `mempool.snapshot.restoring` before decoding
+/// and deletes `.restoring` after completion. If `.restoring` already exists on
+/// boot, a prior restart crashed during mempool restore, so it is skipped and
+/// quarantined instead of crash-looping.
 pub(crate) fn restore_mempool(node_config: &NodeConfig, system: &Arc<NeoSystem>) {
     let Some(path) = configured_path(node_config) else {
         return;
     };
-    let Some(bytes) = read_bounded(&path, MAX_SNAPSHOT_BYTES, "mempool snapshot") else {
+    let in_flight = restoring_path(&path);
+    if in_flight.exists() {
+        let quarantined = PathBuf::from(format!("{}.quarantined", path.display()));
+        warn!(
+            target: "neo",
+            path = %in_flight.display(),
+            quarantined = %quarantined.display(),
+            "detected leftover mempool.snapshot.restoring from prior crash; quarantining to prevent crash loop"
+        );
+        let _ = std::fs::rename(&in_flight, &quarantined);
+        return;
+    }
+    if !path.exists() {
+        return;
+    }
+    if let Err(error) = std::fs::rename(&path, &in_flight) {
+        warn!(
+            target: "neo",
+            path = %path.display(),
+            %error,
+            "failed to move mempool snapshot to .restoring; skipping restore"
+        );
+        return;
+    }
+    let Some(bytes) = read_bounded(&in_flight, MAX_SNAPSHOT_BYTES, "mempool snapshot") else {
+        let _ = std::fs::remove_file(&in_flight);
         return;
     };
+    let firewall = Arc::clone(system.tx_firewall());
+    let now_ms = neo_primitives::time_provider::unix_millis();
+    let current_height = system.current_block_index();
     let mempool = system.mempool();
     let (restored, skipped) = {
         let mut pool = mempool.lock();
-        load(&bytes, &mut pool)
+        load_with_firewall(&bytes, &mut pool, Some(&firewall), now_ms, current_height)
     };
+    let _ = std::fs::remove_file(&in_flight);
     info!(
         target: "neo",
         path = %path.display(),
@@ -71,13 +112,27 @@ pub(crate) fn persist_mempool(node_config: &NodeConfig, system: &Arc<NeoSystem>)
 }
 
 fn configured_path(node_config: &NodeConfig) -> Option<PathBuf> {
-    node_config
+    if let Some(explicit) = node_config
         .mempool
-        .as_ref()?
-        .persistence_path
+        .as_ref()
+        .and_then(|m| m.persistence_path.as_deref())
+    {
+        let trimmed = explicit.trim();
+        return (!trimmed.is_empty()).then(|| PathBuf::from(trimmed));
+    }
+    let storage = &node_config.storage;
+    if storage
+        .backend
         .as_deref()
-        .filter(|value| !value.trim().is_empty())
-        .map(PathBuf::from)
+        .is_some_and(|b| b.eq_ignore_ascii_case("memory"))
+    {
+        return None;
+    }
+    let dir = storage.path.as_deref()?.trim();
+    if dir.is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(dir).join(DEFAULT_SNAPSHOT_FILENAME))
 }
 
 /// One transaction per line, as the hex of its full encoding, so the file can
@@ -102,7 +157,18 @@ fn encode(transactions: &[Arc<Transaction>]) -> Vec<u8> {
 
 /// Returns `(restored, skipped)`. Reading stops at the first transaction the
 /// full pool refuses, so the rest of the file is left for the next start.
+#[cfg_attr(not(test), allow(dead_code))]
 fn load(bytes: &[u8], pool: &mut MemoryPool) -> (usize, usize) {
+    load_with_firewall(bytes, pool, None, 0, 0)
+}
+
+fn load_with_firewall(
+    bytes: &[u8],
+    pool: &mut MemoryPool,
+    firewall: Option<&neo_system::mempool::TxAnomalyFirewall>,
+    now_ms: u64,
+    current_height: u32,
+) -> (usize, usize) {
     let text = String::from_utf8_lossy(bytes);
     let (mut restored, mut skipped) = (0, 0);
     let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
@@ -114,7 +180,19 @@ fn load(bytes: &[u8], pool: &mut MemoryPool) -> (usize, usize) {
             skipped += 1;
             continue;
         };
-        if pool.contains_key(&transaction.hash()) {
+        let hash = transaction.hash();
+        let script_hash = neo_system::mempool::script_sha256(transaction.script());
+        let _crumb = crate::ops::crash_recovery::BreadcrumbGuard::enter(
+            "mempool_restore",
+            current_height,
+            Some(hash),
+            Some(script_hash),
+        );
+        if firewall.is_some_and(|fw| fw.check_transaction(&transaction, now_ms).is_some()) {
+            skipped += 1;
+            continue;
+        }
+        if pool.contains_key(&hash) {
             skipped += 1;
             continue;
         }

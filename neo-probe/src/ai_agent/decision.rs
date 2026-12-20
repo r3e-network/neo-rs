@@ -601,6 +601,84 @@ impl AiAgentRuntime {
         self.inner.skill_distiller.lock().list_skills()
     }
 
+    /// Ingests a sanitized crash/unclean-exit post-mortem from node startup recovery
+    /// into deterministic evidence, the hash-chained audit trail, and episodic memory.
+    pub async fn ingest_crash_postmortem(
+        &self,
+        kind: &str,
+        message: &str,
+        block_height: u32,
+        quarantined_targets: &[String],
+        repaired_files: &[String],
+    ) {
+        let now = unix_time_ms();
+        let scrubbed_msg = crate::ai_agent::taint::redact_secrets_in_text(message);
+        let summary = format!(
+            "crash_postmortem kind={kind} height={block_height} quarantined={quarantined_targets:?} repaired={repaired_files:?} msg={scrubbed_msg}"
+        );
+        let item = crate::ai_agent::EvidenceItem::new(
+            format!("crash-postmortem:{now}:{block_height}"),
+            crate::ai_agent::EvidenceKind::DetectorFinding,
+            crate::ai_agent::EvidenceSource::NodeRuntime,
+            block_height,
+            std::collections::BTreeMap::from([
+                ("crash_kind".to_owned(), serde_json::json!(kind)),
+                ("message".to_owned(), serde_json::json!(scrubbed_msg)),
+                (
+                    "quarantined_targets".to_owned(),
+                    serde_json::json!(quarantined_targets),
+                ),
+                ("repaired_files".to_owned(), serde_json::json!(repaired_files)),
+            ]),
+        );
+        let (refs, hashes) = if let Ok(item) = item
+            && let Ok(record) = EvidenceRecord::new_with_context(
+                item,
+                crate::ai_agent::EvidenceAuthority::DeterministicRule,
+                now,
+                None,
+                block_height,
+                None,
+                self.inner.config.rule_version.clone(),
+            )
+        {
+            let r = vec![record.id.clone()];
+            let h = vec![record.content_hash.clone()];
+            self.inner.registry.lock().insert(record);
+            (r, h)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let _ = self
+            .inner
+            .audit
+            .append(crate::ai_agent::AuditInput {
+                timestamp_unix_ms: now,
+                kind: crate::ai_agent::AuditEventKind::CrashPostmortemIngested,
+                observed_height: block_height,
+                evidence_refs: refs,
+                evidence_hashes: hashes,
+                action: Some("crash_recovery".to_owned()),
+                target_hash: quarantined_targets.first().cloned(),
+                rule_version: Some(self.inner.config.rule_version.clone()),
+                outcome_code: "crash_postmortem_ingested".to_owned(),
+            })
+            .await;
+        let input = crate::ai_agent::learning::EpisodeInput {
+            timestamp_unix_ms: now,
+            observed_height: block_height,
+            anomaly: AnomalyKind::ConsensusStall,
+            action: OperationalAction::IncreaseSampling,
+            origin: DecisionOrigin::DeterministicDetector,
+            lease_duration_ms: 0,
+            pre_sli_bps: 0,
+            post_sli_bps: 0,
+            verdict: crate::ai_agent::learning::EpisodeVerdict::Neutral,
+            summary,
+        };
+        let _ = self.inner.episodic_ledger.lock().append_outcome(input);
+    }
+
     /// Reads the markdown content of a distilled Hermes skill by validated slug.
     #[must_use]
     pub fn read_learned_skill(&self, slug: &str) -> Option<String> {

@@ -86,6 +86,7 @@ impl ConsensusActor {
             current_view: 0,
             current_prev_hash: None,
             prev_timestamp: None,
+            last_persist_instant: None,
             validators: Vec::new(),
             validator_infos: Vec::new(),
             my_index: None,
@@ -375,6 +376,11 @@ impl ConsensusActor {
     }
 
     fn on_persist_completed(&mut self, block: Block) {
+        let now_inst = std::time::Instant::now();
+        let duration_us = self
+            .last_persist_instant
+            .map_or(0, |prev| prev.elapsed().as_micros() as u64);
+        self.last_persist_instant = Some(now_inst);
         let next_index = block.index().saturating_add(1);
         let hash = block.hash();
         let _ =
@@ -383,7 +389,7 @@ impl ConsensusActor {
                     timestamp_ms: Self::current_time_ms(),
                     height: block.index(),
                     tx_count: block.transactions.len(),
-                    duration_us: 0,
+                    duration_us,
                     conflicts: 0,
                 });
         debug!(

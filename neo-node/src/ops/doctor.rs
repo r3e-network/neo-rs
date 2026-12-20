@@ -380,7 +380,117 @@ pub(crate) fn run_local_diagnostics(
         std::process::id(),
     ));
 
+    // 7) Unhandled crash forensics / stale boot lock check.
+    if let Some(dir) = storage_path {
+        let has_crash = dir.join(crate::ops::crash_recovery::CRASH_LATEST_FILE).exists();
+        let has_lock = dir.join(crate::ops::crash_recovery::RUNNING_LOCK_FILE).exists();
+        if has_crash || has_lock {
+            checks.push(DoctorCheck {
+                name: "crash_state",
+                severity: CheckSeverity::Warn,
+                detail: format!(
+                    "previous unclean state detected (crash_bundle={has_crash}, stale_running_lock={has_lock})"
+                ),
+                hint: Some("restart neo-node (auto-reconciles & quarantines in-flight poison-pill tx) or run `neo-node doctor --repair`".to_owned()),
+            });
+        } else {
+            checks.push(DoctorCheck {
+                name: "crash_state",
+                severity: CheckSeverity::Ok,
+                detail: "no unhandled crash bundle or stale RUNNING.lock".to_owned(),
+                hint: None,
+            });
+        }
+    }
+
     checks
+}
+
+/// Summary of safe, non-consensus self-healing repairs performed by [`run_startup_self_heal`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct SelfHealReport {
+    pub(crate) repaired_files: Vec<String>,
+    pub(crate) checks_failed: usize,
+}
+
+/// Operational JSONL files safe to truncate torn trailing lines on.
+/// `consensus-watermark-*.jsonl` is strictly excluded (never auto-truncated!).
+const RECOVERABLE_JSONL_FILES: &[&str] = &[
+    "anchors.jsonl",
+    "deferred_relay.jsonl",
+    "oracle_pending.jsonl",
+    "diagnostics-audit.jsonl.actions",
+    "diagnostics-audit.jsonl.episodes",
+];
+
+/// Runs non-destructive self-healing over recoverable operational JSONL tails
+/// (backing up any stripped trailing bytes to `<file>.corrupt-tail.bak`) while
+/// never modifying `consensus-watermark-*.jsonl` or MDBX ledger data.
+pub(crate) fn run_startup_self_heal(storage_dir: &Path, backend: &str) -> SelfHealReport {
+    let mut report = SelfHealReport::default();
+    for file_name in RECOVERABLE_JSONL_FILES {
+        // Explicit defense-in-depth guard: never touch consensus watermarks.
+        if file_name.starts_with("consensus-watermark-") {
+            continue;
+        }
+        let path = storage_dir.join(file_name);
+        if repair_torn_jsonl_tail(&path).unwrap_or(false) {
+            report.repaired_files.push((*file_name).to_owned());
+        }
+    }
+    let checks = run_local_diagnostics(Some(storage_dir), backend);
+    report.checks_failed = checks
+        .iter()
+        .filter(|c| c.severity == CheckSeverity::Fail)
+        .count();
+    report
+}
+
+/// Truncates a corrupt trailing line from a recoverable JSONL file after backing
+/// up the stripped bytes to `<path>.corrupt-tail.bak`. Returns `Ok(true)` if modified.
+pub(crate) fn repair_torn_jsonl_tail(path: &Path) -> std::io::Result<bool> {
+    if !path.exists() {
+        return Ok(false);
+    }
+    let file_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    if file_name.starts_with("consensus-watermark-") {
+        return Ok(false);
+    }
+    let raw = std::fs::read(path)?;
+    if raw.is_empty() {
+        return Ok(false);
+    }
+    let text = String::from_utf8_lossy(&raw);
+    let mut good_lines = Vec::new();
+    let mut bad_lines = Vec::new();
+    let mut saw_bad = false;
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        if !saw_bad && serde_json::from_str::<serde_json::Value>(line).is_ok() {
+            good_lines.push(line);
+        } else {
+            saw_bad = true;
+            bad_lines.push(line);
+        }
+    }
+    if !saw_bad {
+        return Ok(false);
+    }
+    // Only auto-repair when strictly the final line(s) are torn (at most 1 trailing line),
+    // preserving fail-closed behavior if the middle of a file was corrupted.
+    if bad_lines.len() > 1 {
+        return Ok(false);
+    }
+    let backup_path = std::path::PathBuf::from(format!("{}.corrupt-tail.bak", path.display()));
+    neo_primitives::durable_fs::write_file_durable(&backup_path, bad_lines.join("\n").as_bytes())?;
+    let mut repaired = good_lines.join("\n");
+    if !repaired.is_empty() {
+        repaired.push('\n');
+    }
+    neo_primitives::durable_fs::write_file_durable(path, repaired.as_bytes())?;
+    Ok(true)
 }
 
 /// Minimum recommended open-file soft limit (`ulimit -n`).
