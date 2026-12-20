@@ -552,11 +552,123 @@ impl ConsensusContext {
     }
 
     fn encode_state(state: &PersistedConsensusState) -> ConsensusResult<Vec<u8>> {
-        serde_json::to_vec(state).map_err(|err| ConsensusError::SerializationError(err.to_string()))
+        use neo_primitives::codec::{BinaryWriter, IoResult};
+
+        const PERSISTED_STATE_MAGIC: &[u8; 5] = b"NCON\x01";
+
+        let encode_inner = || -> IoResult<Vec<u8>> {
+            let write_opt_hash = |w: &mut BinaryWriter, h: Option<UInt256>| -> IoResult<()> {
+                match h {
+                    Some(hash) => {
+                        w.write_bool(true)?;
+                        w.write_bytes(hash.as_byte_slice())?;
+                    }
+                    None => w.write_bool(false)?,
+                }
+                Ok(())
+            };
+            let write_opt_bytes = |w: &mut BinaryWriter, b: Option<&[u8]>| -> IoResult<()> {
+                match b {
+                    Some(bytes) => {
+                        w.write_bool(true)?;
+                        w.write_var_bytes(bytes)?;
+                    }
+                    None => w.write_bool(false)?,
+                }
+                Ok(())
+            };
+            let write_u8_bytes_map =
+                |w: &mut BinaryWriter, map: &HashMap<u8, Vec<u8>>| -> IoResult<()> {
+                    let mut keys: Vec<u8> = map.keys().copied().collect();
+                    keys.sort_unstable();
+                    w.write_var_int(keys.len() as u64)?;
+                    for k in keys {
+                        w.write_u8(k)?;
+                        w.write_var_bytes(&map[&k])?;
+                    }
+                    Ok(())
+                };
+
+            let mut writer = BinaryWriter::new();
+            writer.write_bytes(PERSISTED_STATE_MAGIC)?;
+            writer.write_u32(state.block_index)?;
+            writer.write_u8(state.view_number)?;
+            write_opt_hash(&mut writer, state.proposed_block_hash)?;
+            write_opt_hash(&mut writer, state.preparation_hash)?;
+            writer.write_u64(state.proposed_timestamp)?;
+            writer.write_var_int(state.proposed_tx_hashes.len() as u64)?;
+            for tx_hash in &state.proposed_tx_hashes {
+                writer.write_bytes(tx_hash.as_byte_slice())?;
+            }
+            writer.write_u64(state.nonce)?;
+            writer.write_bool(state.prepare_request_received)?;
+
+            write_u8_bytes_map(&mut writer, &state.prepare_responses)?;
+
+            let mut pr_hash_keys: Vec<u8> = state.prepare_response_hashes.keys().copied().collect();
+            pr_hash_keys.sort_unstable();
+            writer.write_var_int(pr_hash_keys.len() as u64)?;
+            for k in pr_hash_keys {
+                writer.write_u8(k)?;
+                writer.write_bytes(state.prepare_response_hashes[&k].as_byte_slice())?;
+            }
+
+            write_u8_bytes_map(&mut writer, &state.commits)?;
+
+            let mut cv_num_keys: Vec<u8> = state.commit_view_numbers.keys().copied().collect();
+            cv_num_keys.sort_unstable();
+            writer.write_var_int(cv_num_keys.len() as u64)?;
+            for k in cv_num_keys {
+                writer.write_u8(k)?;
+                writer.write_u8(state.commit_view_numbers[&k])?;
+            }
+
+            let mut cv_keys: Vec<u8> = state.change_views.keys().copied().collect();
+            cv_keys.sort_unstable();
+            writer.write_var_int(cv_keys.len() as u64)?;
+            for k in cv_keys {
+                let (new_view, reason) = state.change_views[&k];
+                writer.write_u8(k)?;
+                writer.write_u8(new_view)?;
+                writer.write_u8(reason as u8)?;
+            }
+
+            write_opt_bytes(&mut writer, state.prepare_request_invocation.as_deref())?;
+            write_u8_bytes_map(&mut writer, &state.change_view_invocations)?;
+
+            let mut ts_keys: Vec<u8> = state.change_view_timestamps.keys().copied().collect();
+            ts_keys.sort_unstable();
+            writer.write_var_int(ts_keys.len() as u64)?;
+            for k in ts_keys {
+                writer.write_u8(k)?;
+                writer.write_u64(state.change_view_timestamps[&k])?;
+            }
+
+            write_u8_bytes_map(&mut writer, &state.commit_invocations)?;
+
+            writer.write_var_int(state.last_change_views.len() as u64)?;
+            for (k, entry) in &state.last_change_views {
+                writer.write_u8(*k)?;
+                writer.write_u8(entry.original_view)?;
+                writer.write_u64(entry.timestamp)?;
+                writer.write_var_bytes(&entry.invocation_script)?;
+            }
+
+            Ok(writer.into_bytes())
+        };
+
+        encode_inner().map_err(|err| ConsensusError::SerializationError(err.to_string()))
     }
 
     pub(super) fn decode_state(encoded: &[u8]) -> ConsensusResult<PersistedConsensusState> {
+        use neo_primitives::codec::{IoError, IoResult, MemoryReader};
+
         const MAX_PERSISTED_CONSENSUS_STATE_BYTES: usize = 16 * 1024 * 1024;
+        const PERSISTED_STATE_MAGIC: &[u8; 5] = b"NCON\x01";
+        const MAX_TX_HASHES: usize = 65_536;
+        const MAX_VALIDATOR_ENTRIES: usize = 256;
+        const MAX_BLOB_BYTES: usize = 1024 * 1024;
+
         if encoded.len() > MAX_PERSISTED_CONSENSUS_STATE_BYTES {
             return Err(ConsensusError::State {
                 message: format!(
@@ -566,7 +678,172 @@ impl ConsensusContext {
                 ),
             });
         }
-        serde_json::from_slice(encoded)
-            .map_err(|err| ConsensusError::SerializationError(err.to_string()))
+        let decode_inner = || -> IoResult<PersistedConsensusState> {
+            let mut reader = MemoryReader::new(encoded);
+            let magic = reader.read_bytes(PERSISTED_STATE_MAGIC.len())?;
+            if magic != PERSISTED_STATE_MAGIC {
+                return Err(IoError::invalid_data(
+                    "invalid persisted consensus state magic/version",
+                ));
+            }
+
+            let read_count = |r: &mut MemoryReader<'_>, max: usize| -> IoResult<usize> {
+                Ok(r.read_var_int(max as u64)? as usize)
+            };
+            let read_hash = |r: &mut MemoryReader<'_>| -> IoResult<UInt256> {
+                let bytes = r.read_bytes(UInt256::LENGTH)?;
+                UInt256::from_bytes(&bytes).map_err(|err| IoError::invalid_data(err.to_string()))
+            };
+            let read_opt_hash = |r: &mut MemoryReader<'_>| -> IoResult<Option<UInt256>> {
+                if r.read_bool()? {
+                    Ok(Some(read_hash(r)?))
+                } else {
+                    Ok(None)
+                }
+            };
+            let read_opt_bytes = |r: &mut MemoryReader<'_>| -> IoResult<Option<Vec<u8>>> {
+                if r.read_bool()? {
+                    Ok(Some(r.read_var_bytes(MAX_BLOB_BYTES)?))
+                } else {
+                    Ok(None)
+                }
+            };
+            let read_u8_bytes_map =
+                |r: &mut MemoryReader<'_>| -> IoResult<HashMap<u8, Vec<u8>>> {
+                    let len = read_count(r, MAX_VALIDATOR_ENTRIES)?;
+                    let mut map = HashMap::with_capacity(len);
+                    for _ in 0..len {
+                        let k = r.read_u8()?;
+                        let v = r.read_var_bytes(MAX_BLOB_BYTES)?;
+                        if map.insert(k, v).is_some() {
+                            return Err(IoError::invalid_data(
+                                "duplicate validator index in persisted consensus state",
+                            ));
+                        }
+                    }
+                    Ok(map)
+                };
+
+            let block_index = reader.read_u32()?;
+            let view_number = reader.read_u8()?;
+            let proposed_block_hash = read_opt_hash(&mut reader)?;
+            let preparation_hash = read_opt_hash(&mut reader)?;
+            let proposed_timestamp = reader.read_u64()?;
+            let tx_count = read_count(&mut reader, MAX_TX_HASHES)?;
+            let mut proposed_tx_hashes = Vec::with_capacity(tx_count.min(4_096));
+            for _ in 0..tx_count {
+                proposed_tx_hashes.push(read_hash(&mut reader)?);
+            }
+            let nonce = reader.read_u64()?;
+            let prepare_request_received = reader.read_bool()?;
+
+            let prepare_responses = read_u8_bytes_map(&mut reader)?;
+
+            let pr_hash_len = read_count(&mut reader, MAX_VALIDATOR_ENTRIES)?;
+            let mut prepare_response_hashes = HashMap::with_capacity(pr_hash_len);
+            for _ in 0..pr_hash_len {
+                let k = reader.read_u8()?;
+                let h = read_hash(&mut reader)?;
+                if prepare_response_hashes.insert(k, h).is_some() {
+                    return Err(IoError::invalid_data(
+                        "duplicate prepare_response_hashes key",
+                    ));
+                }
+            }
+
+            let commits = read_u8_bytes_map(&mut reader)?;
+
+            let cv_num_len = read_count(&mut reader, MAX_VALIDATOR_ENTRIES)?;
+            let mut commit_view_numbers = HashMap::with_capacity(cv_num_len);
+            for _ in 0..cv_num_len {
+                let k = reader.read_u8()?;
+                let v = reader.read_u8()?;
+                if commit_view_numbers.insert(k, v).is_some() {
+                    return Err(IoError::invalid_data("duplicate commit_view_numbers key"));
+                }
+            }
+
+            let cv_len = read_count(&mut reader, MAX_VALIDATOR_ENTRIES)?;
+            let mut change_views = HashMap::with_capacity(cv_len);
+            for _ in 0..cv_len {
+                let k = reader.read_u8()?;
+                let new_view = reader.read_u8()?;
+                let reason_byte = reader.read_u8()?;
+                let reason = ChangeViewReason::from_byte(reason_byte).ok_or_else(|| {
+                    IoError::invalid_data(format!("invalid ChangeViewReason byte: {reason_byte}"))
+                })?;
+                if change_views.insert(k, (new_view, reason)).is_some() {
+                    return Err(IoError::invalid_data("duplicate change_views key"));
+                }
+            }
+
+            let prepare_request_invocation = read_opt_bytes(&mut reader)?;
+            let change_view_invocations = read_u8_bytes_map(&mut reader)?;
+
+            let ts_len = read_count(&mut reader, MAX_VALIDATOR_ENTRIES)?;
+            let mut change_view_timestamps = HashMap::with_capacity(ts_len);
+            for _ in 0..ts_len {
+                let k = reader.read_u8()?;
+                let ts = reader.read_u64()?;
+                if change_view_timestamps.insert(k, ts).is_some() {
+                    return Err(IoError::invalid_data(
+                        "duplicate change_view_timestamps key",
+                    ));
+                }
+            }
+
+            let commit_invocations = read_u8_bytes_map(&mut reader)?;
+
+            let lcv_len = read_count(&mut reader, MAX_VALIDATOR_ENTRIES)?;
+            let mut last_change_views = BTreeMap::new();
+            for _ in 0..lcv_len {
+                let k = reader.read_u8()?;
+                let original_view = reader.read_u8()?;
+                let timestamp = reader.read_u64()?;
+                let invocation_script = reader.read_var_bytes(MAX_BLOB_BYTES)?;
+                if last_change_views
+                    .insert(
+                        k,
+                        LastChangeViewEntry {
+                            original_view,
+                            timestamp,
+                            invocation_script,
+                        },
+                    )
+                    .is_some()
+                {
+                    return Err(IoError::invalid_data("duplicate last_change_views key"));
+                }
+            }
+
+            if reader.position() != encoded.len() {
+                return Err(IoError::invalid_data(
+                    "trailing bytes in persisted consensus state",
+                ));
+            }
+
+            Ok(PersistedConsensusState {
+                block_index,
+                view_number,
+                proposed_block_hash,
+                preparation_hash,
+                proposed_timestamp,
+                proposed_tx_hashes,
+                nonce,
+                prepare_request_received,
+                prepare_responses,
+                prepare_response_hashes,
+                commits,
+                commit_view_numbers,
+                change_views,
+                prepare_request_invocation,
+                change_view_invocations,
+                change_view_timestamps,
+                commit_invocations,
+                last_change_views,
+            })
+        };
+
+        decode_inner().map_err(|err| ConsensusError::SerializationError(err.to_string()))
     }
 }

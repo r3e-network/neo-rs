@@ -582,3 +582,58 @@ fn decode_state_rejects_oversized_recovery_payload() {
     let oversized = vec![0u8; 16 * 1024 * 1024 + 1];
     assert!(ConsensusContext::from_bytes(&oversized, validators, Some(0)).is_err());
 }
+
+#[test]
+fn binary_persisted_state_roundtrips_and_rejects_bad_magic_or_trailing_bytes() {
+    let validators = create_test_validators(4);
+    let mut ctx = ConsensusContext::new(42, validators.clone(), Some(1), None);
+    ctx.view_number = 2;
+    ctx.proposed_block_hash = Some(message_hash(7));
+    ctx.preparation_hash = Some(message_hash(8));
+    ctx.proposed_timestamp = 1_700_000_000_000;
+    ctx.proposed_tx_hashes = vec![message_hash(9), message_hash(10)];
+    ctx.nonce = 0xDEAD_BEEF;
+    ctx.prepare_request_received = true;
+    ctx.prepare_responses.insert(2, vec![0xAA; 64]);
+    ctx.prepare_response_hashes.insert(2, message_hash(8));
+    ctx.commits.insert(1, vec![0xBB; 64]);
+    ctx.commit_view_numbers.insert(1, 2);
+    ctx.change_views
+        .insert(3, (3, crate::ChangeViewReason::Timeout));
+    ctx.prepare_request_invocation = Some(vec![0x0C, 0x01]);
+    ctx.change_view_invocations.insert(3, vec![0x0C, 0x02]);
+    ctx.last_change_view_timestamps.insert(3, 1_700_000_000_111);
+    ctx.commit_invocations.insert(1, vec![0x0C, 0x03]);
+    ctx.last_change_views.insert(
+        3,
+        crate::context::LastChangeViewEntry {
+            original_view: 1,
+            timestamp: 1_700_000_000_111,
+            invocation_script: vec![0x0C, 0x04],
+        },
+    );
+
+    let encoded = ctx.to_bytes().expect("encode binary state");
+    assert!(encoded.starts_with(b"NCON\x01"));
+    let restored = ConsensusContext::from_bytes(&encoded, validators.clone(), Some(1))
+        .expect("decode binary state");
+    assert_eq!(restored.block_index, 42);
+    assert_eq!(restored.view_number, 2);
+    assert_eq!(restored.proposed_block_hash, Some(message_hash(7)));
+    assert_eq!(restored.proposed_tx_hashes.len(), 2);
+    assert_eq!(restored.nonce, 0xDEAD_BEEF);
+    assert_eq!(restored.commits.get(&1).map(Vec::as_slice), Some(&[0xBB; 64][..]));
+    assert!(restored.local_commit_persistence.is_some());
+
+    // Deterministic re-encode.
+    assert_eq!(restored.to_bytes().expect("re-encode"), encoded);
+
+    // Reject trailing bytes and bad magic.
+    let mut trailing = encoded.clone();
+    trailing.push(0x00);
+    assert!(ConsensusContext::from_bytes(&trailing, validators.clone(), Some(1)).is_err());
+
+    let mut bad_magic = encoded;
+    bad_magic[0] = b'X';
+    assert!(ConsensusContext::from_bytes(&bad_magic, validators, Some(1)).is_err());
+}

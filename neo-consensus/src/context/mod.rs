@@ -108,7 +108,7 @@ pub struct LastChangeViewEntry {
 
 /// Persisted consensus state for crash recovery
 /// Contains only the essential state needed to resume consensus after a restart
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 struct PersistedConsensusState {
     /// Current block index being proposed
     block_index: u32,
@@ -117,7 +117,6 @@ struct PersistedConsensusState {
     /// Proposed block hash (from `PrepareRequest`)
     proposed_block_hash: Option<UInt256>,
     /// Hash of the primary `PrepareRequest` payload (ExtensiblePayload.Hash)
-    #[serde(default)]
     preparation_hash: Option<UInt256>,
     /// Proposed block timestamp
     proposed_timestamp: u64,
@@ -130,29 +129,22 @@ struct PersistedConsensusState {
     /// `PrepareResponse` signatures (`validator_index` -> signature)
     prepare_responses: HashMap<u8, Vec<u8>>,
     /// `PrepareResponse` hashes (`validator_index` -> `preparation_hash`)
-    #[serde(default)]
     prepare_response_hashes: HashMap<u8, UInt256>,
     /// Commit signatures (`validator_index` -> signature)
     commits: HashMap<u8, Vec<u8>>,
     /// Commit view numbers (`validator_index` -> `view_number`)
-    #[serde(default)]
     commit_view_numbers: HashMap<u8, u8>,
     /// `ChangeView` requests (`validator_index` -> (`new_view`, reason))
     change_views: HashMap<u8, (u8, ChangeViewReason)>,
     /// Primary `PrepareRequest` invocation script (payload witness).
-    #[serde(default)]
     prepare_request_invocation: Option<Vec<u8>>,
     /// `ChangeView` invocation script per validator (payload witness).
-    #[serde(default)]
     change_view_invocations: HashMap<u8, Vec<u8>>,
     /// `ChangeView` timestamp per validator.
-    #[serde(default)]
     change_view_timestamps: HashMap<u8, u64>,
     /// Commit invocation script per validator (payload witness).
-    #[serde(default)]
     commit_invocations: HashMap<u8, Vec<u8>>,
     /// Snapshot of `ChangeView` entries captured on view transition (`C# LastChangeViewPayloads`).
-    #[serde(default)]
     last_change_views: BTreeMap<u8, LastChangeViewEntry>,
 }
 
