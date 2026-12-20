@@ -18,7 +18,6 @@ use crate::application_engine::ApplicationEngine;
 use crate::error::{CoreError, CoreResult};
 use crate::impl_native_contract;
 use crate::native::fungible_token::PREFIX_ACCOUNT as ACCOUNT_PREFIX;
-use crate::native::security_fixes::{ReentrancyGuardType, SecurityContext};
 use crate::native::{LedgerContract, NativeContract, NativeHelpers, NeoToken, PolicyContract};
 use crate::storage_context::StorageContext;
 use neo_cryptography::Hex;
@@ -145,7 +144,6 @@ impl GasToken {
         account: &UInt160,
         amount: i128,
     ) -> CoreResult<bool> {
-        let _guard = SecurityContext::enter_guard(ReentrancyGuardType::GasMint)?;
         if amount <= 0 || Self::has_watched_account() {
             return Ok(false);
         }
@@ -223,7 +221,6 @@ impl GasToken {
         if amount < 0 || Self::has_watched_account() {
             return Ok(None);
         }
-        let _guard = SecurityContext::enter_guard(ReentrancyGuardType::GasTransfer)?;
         let contract_hash = self.hash();
         if !witness_prechecked
             && engine.check_witness_hash_direct_entry(from, &contract_hash) != Some(true)
@@ -379,11 +376,6 @@ impl GasToken {
         };
         let amount = i128::from(amount_i64);
         let data = &args[3];
-
-        let _guard = match SecurityContext::enter_guard(ReentrancyGuardType::GasTransfer) {
-            Ok(guard) => guard,
-            Err(err) => return Some(Err(err)),
-        };
 
         let witness_verified = if engine.get_calling_script_hash() == Some(from) {
             true
@@ -687,7 +679,6 @@ impl NativeContract for GasToken {
                     if let Some(balance) = maybe_balance
                         && balance >= total_fee
                     {
-                        let _guard = SecurityContext::enter_guard(ReentrancyGuardType::GasBurn)?;
                         let new_balance = balance - total_fee;
                         pending_sender_burn = Some((sender, new_balance));
                         emit_gas_transfer_notification_i128(

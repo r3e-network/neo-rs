@@ -15,7 +15,7 @@ use super::*;
 use crate::error::ToNativeError;
 use crate::impl_native_contract;
 use crate::native::helpers::encode_bigint;
-use crate::native::security_fixes::{SafeArithmetic, StateValidator};
+use crate::native::security_fixes::SafeArithmetic;
 
 impl NativeContract for NeoToken {
     impl_native_contract!(*NEO_HASH, Self::NAME, methods, events = event_descriptors);
@@ -386,9 +386,6 @@ impl NativeContract for NeoToken {
 
                 // Use safe arithmetic
                 let updated = SafeArithmetic::safe_add(&current_reward, &voter_sum_reward_per_neo)?;
-
-                // Validate the reward amount
-                StateValidator::validate_account_state(&updated, 0, u32::MAX)?;
 
                 engine.put_storage_item(&context, reward_key.suffix(), &encode_bigint(&updated))?;
             }

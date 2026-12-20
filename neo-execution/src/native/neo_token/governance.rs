@@ -11,7 +11,7 @@
 use super::*;
 use crate::iterators::StorageIterator;
 use crate::native::helpers::{decode_bigint, encode_bigint};
-use crate::native::security_fixes::{SafeArithmetic, StateValidator};
+use crate::native::security_fixes::SafeArithmetic;
 use neo_primitives::FindOptions;
 use std::sync::Arc;
 
@@ -634,11 +634,6 @@ impl NeoToken {
         if state_account.balance.is_zero() {
             return Ok(false);
         }
-        StateValidator::validate_account_state(
-            &state_account.balance,
-            state_account.balance_height,
-            engine.current_block_index(),
-        )?;
 
         if let Some(ref pk) = vote_to {
             let snapshot = engine.snapshot_cache();
@@ -648,7 +643,6 @@ impl NeoToken {
             if !state.registered {
                 return Ok(false);
             }
-            StateValidator::validate_candidate_state(state.registered, &state.votes)?;
         }
 
         // C# v3.11.2 VoteInternal order:
@@ -661,9 +655,6 @@ impl NeoToken {
                 .try_get(&voters_key)
                 .map_or_else(BigInt::zero, |item| item.to_bigint());
 
-            // Validate voters count
-            StateValidator::validate_voters_count(&current_voters, &current_voters)?;
-
             let delta = if state_account.vote_to.is_none() {
                 state_account.balance.clone()
             } else {
@@ -672,9 +663,6 @@ impl NeoToken {
 
             // Use safe arithmetic
             let updated_voters = SafeArithmetic::safe_add(&current_voters, &delta)?;
-
-            // Validate updated voters count
-            StateValidator::validate_voters_count(&updated_voters, &updated_voters)?;
 
             engine.put_storage_item(
                 &context,
@@ -700,7 +688,6 @@ impl NeoToken {
                 let mut old_state = self
                     .get_candidate_state(snapshot_ref, old_vote)?
                     .unwrap_or_default();
-                StateValidator::validate_candidate_state(old_state.registered, &old_state.votes)?;
                 old_state.votes =
                     SafeArithmetic::safe_sub(&old_state.votes, &state_account.balance)?;
                 self.write_candidate_state(&context, engine, old_vote, &old_state)?;
@@ -713,7 +700,6 @@ impl NeoToken {
                     .unwrap_or_default();
                 new_state.votes =
                     SafeArithmetic::safe_add(&new_state.votes, &state_account.balance)?;
-                StateValidator::validate_candidate_state(new_state.registered, &new_state.votes)?;
                 self.write_candidate_state(&context, engine, new_vote, &new_state)?;
             }
         }

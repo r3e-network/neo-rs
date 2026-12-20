@@ -7,24 +7,7 @@
 use neo_vm::StackValue;
 use num_traits::ToPrimitive;
 // Phase 9 (F17): only the `experimental` token-management module converts a
-// stack value into a `CoreError`-carrying result.
-#[cfg(feature = "experimental")]
-use crate::error::CoreError;
-#[cfg(feature = "experimental")]
-use num_bigint::BigInt;
-
 pub(crate) const MAX_VM_INTEGER_BYTES: usize = 32;
-
-/// Converts a stack value into a `BigInt`, or a native-contract error.
-///
-/// Phase 9 (F17): consumed only by `native::token_management`, which is gated
-/// behind the `experimental` feature.
-#[cfg(feature = "experimental")]
-pub(crate) fn stack_value_to_bigint_result(value: &StackValue) -> Result<BigInt, CoreError> {
-    value
-        .to_bigint()
-        .ok_or_else(|| CoreError::native_contract("cannot convert stack value to integer"))
-}
 
 pub(crate) fn stack_value_to_u32(value: &StackValue) -> Option<u32> {
     value.to_bigint()?.to_u32()

@@ -16,7 +16,6 @@ static CONTRACT_SCRIPT_CACHE: AtomicBool = AtomicBool::new(true);
 static CONTRACT_STATE_CACHE: AtomicBool = AtomicBool::new(true);
 static CONTRACT_QUERY_CACHE: AtomicBool = AtomicBool::new(true);
 static NATIVE_FEE_CACHE: AtomicBool = AtomicBool::new(true);
-static NATIVE_STRICT_SECURITY: AtomicBool = AtomicBool::new(cfg!(test));
 static TRACE_BLOCK_RANGE: OnceLock<Option<(u32, u32)>> = OnceLock::new();
 static GAS_WATCH_ACCOUNT: OnceLock<Option<UInt160>> = OnceLock::new();
 
@@ -41,8 +40,6 @@ pub struct ExecutionRuntimeFlags {
     pub contract_query_cache: bool,
     /// Enable the process-wide native fee cache.
     pub native_fee_cache: bool,
-    /// Enable extra strict native security checks (defaults to `cfg!(test)`).
-    pub native_strict_security: bool,
     /// Optional inclusive block range to trace.
     pub trace_block_range: Option<(u32, u32)>,
     /// Optional account hash to trace GAS mutations for.
@@ -61,7 +58,6 @@ impl Default for ExecutionRuntimeFlags {
             contract_state_cache: true,
             contract_query_cache: true,
             native_fee_cache: true,
-            native_strict_security: cfg!(test),
             trace_block_range: None,
             gas_watch_account: None,
         }
@@ -79,7 +75,6 @@ pub fn configure(flags: ExecutionRuntimeFlags) {
     CONTRACT_STATE_CACHE.store(flags.contract_state_cache, Ordering::Relaxed);
     CONTRACT_QUERY_CACHE.store(flags.contract_query_cache, Ordering::Relaxed);
     NATIVE_FEE_CACHE.store(flags.native_fee_cache, Ordering::Relaxed);
-    NATIVE_STRICT_SECURITY.store(flags.native_strict_security, Ordering::Relaxed);
     let _ = TRACE_BLOCK_RANGE.set(flags.trace_block_range);
     let _ = GAS_WATCH_ACCOUNT.set(flags.gas_watch_account);
 }
@@ -128,11 +123,6 @@ pub(crate) fn contract_query_cache_enabled() -> bool {
 #[inline]
 pub(crate) fn native_fee_cache_enabled() -> bool {
     NATIVE_FEE_CACHE.load(Ordering::Relaxed)
-}
-
-#[inline]
-pub(crate) fn native_strict_security_enabled() -> bool {
-    NATIVE_STRICT_SECURITY.load(Ordering::Relaxed)
 }
 
 #[inline]

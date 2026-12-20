@@ -387,9 +387,6 @@ fn native_event_and_data_modules_use_vm_runtime_stack_items() {
     for relative in [
         "neo-execution/src/contract_state.rs",
         "neo-execution/src/native/oracle_contract/events.rs",
-        "neo-execution/src/native/token_management/events.rs",
-        "neo-execution/src/native/token_management/stack_value.rs",
-        "neo-execution/src/native/token_management/state.rs",
         "neo-execution/src/native/trimmed_block.rs",
     ] {
         let source = fs::read_to_string(workspace.join(relative)).unwrap();

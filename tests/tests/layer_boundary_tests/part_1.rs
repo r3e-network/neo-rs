@@ -131,10 +131,6 @@ fn test_optional_transports_and_extensions_are_feature_gated() {
         manifest_assignment("neo-execution/Cargo.toml", "[features]", "default"),
         "[\"ledger\"]"
     );
-    assert_eq!(
-        manifest_assignment("neo-execution/Cargo.toml", "[features]", "experimental"),
-        "[]"
-    );
     // F14 neo-node: the RocksDB backend is owned by neo-storage, so the assembly
     // must not resurrect a direct edge on the crate itself.
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();

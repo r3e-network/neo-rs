@@ -11,7 +11,7 @@
 //! - `crate::persistence::seek_direction::SeekDirection` → `neo_storage::persistence::seek_direction::SeekDirection`
 
 use super::*;
-use crate::native::security_fixes::{PermissionValidator, ReentrancyGuardType, SecurityContext};
+use crate::native::security_fixes::PermissionValidator;
 
 impl PolicyContract {
     /// Returns the single value argument of a `set*` method, faulting with the
@@ -30,9 +30,6 @@ impl PolicyContract {
         engine: &mut ApplicationEngine,
         args: &[Vec<u8>],
     ) -> Result<Vec<u8>> {
-        // Enter reentrancy guard
-        let _guard = SecurityContext::enter_guard(ReentrancyGuardType::PolicyUpdate)?;
-
         let value =
             Self::parse_i64_argument(Self::single_value_argument(args, "setFeePerByte")?, "value")?;
 

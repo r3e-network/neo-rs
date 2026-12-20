@@ -13,9 +13,7 @@ use super::AccountState;
 use super::fungible_token::{FungibleToken, PREFIX_ACCOUNT as ACCOUNT_PREFIX, PREFIX_TOTAL_SUPPLY};
 use super::native_contract::{NativeContract, NativeMethod};
 use super::policy_contract::PolicyContract;
-use super::security_fixes::{
-    PermissionValidator, ReentrancyGuardType, SafeArithmetic, SecurityContext, StateValidator,
-};
+use super::security_fixes::{PermissionValidator, SafeArithmetic};
 use crate::application_engine::ApplicationEngine;
 use neo_vm::binary_serializer::BinarySerializer;
 use crate::error::{CoreError, CoreResult};
@@ -130,9 +128,6 @@ impl GasToken {
     }
 
     fn transfer(&self, engine: &mut ApplicationEngine, args: &[Vec<u8>]) -> CoreResult<Vec<u8>> {
-        // Enter reentrancy guard
-        let _guard = SecurityContext::enter_guard(ReentrancyGuardType::GasTransfer)?;
-
         let (from, to, amount, data_item) =
             Self::ft_parse_transfer_args(engine, args, "transfer expects from, to, amount, data")?;
 
@@ -194,7 +189,6 @@ impl GasToken {
         data_item: StackItem,
         call_on_payment: bool,
     ) -> CoreResult<bool> {
-        let _guard = SecurityContext::enter_guard(ReentrancyGuardType::GasTransfer)?;
         PermissionValidator::validate_non_negative(amount, "Transfer amount")?;
         self.transfer_internal_authorized(engine, from, to, amount, data_item, call_on_payment)
     }
@@ -334,10 +328,6 @@ impl GasToken {
         self.write_account_balance(&context, engine, from, &new_from_balance)?;
         self.write_account_balance(&context, engine, to, &new_to_balance)?;
         self.ft_emit_transfer(engine, Some(from), Some(to), amount)?;
-
-        // Validate state consistency after transfer without re-reading the snapshot.
-        StateValidator::validate_account_state(&new_from_balance, 0, u32::MAX)?;
-        StateValidator::validate_account_state(&new_to_balance, 0, u32::MAX)?;
 
         if call_on_payment {
             self.ft_queue_nep17_payment(engine, to, Some(from), amount, data_item)?;
@@ -785,9 +775,6 @@ impl GasToken {
         amount: &BigInt,
         call_on_payment: bool,
     ) -> CoreResult<()> {
-        // Enter reentrancy guard
-        let _guard = SecurityContext::enter_guard(ReentrancyGuardType::GasMint)?;
-
         if amount.is_zero() {
             return Ok(());
         }
@@ -806,10 +793,6 @@ impl GasToken {
         self.write_account_balance(&context, engine, account, &new_balance)?;
         self.adjust_total_supply(&context, engine, amount)?;
         self.ft_emit_transfer(engine, None, Some(account), amount)?;
-
-        // Validate state consistency
-        StateValidator::validate_account_state(&new_balance, 0, u32::MAX)?;
-        drop(_guard);
 
         if call_on_payment {
             self.ft_invoke_nep17_payment_inline_with_vm(
@@ -831,9 +814,6 @@ impl GasToken {
         account: &UInt160,
         amount: &BigInt,
     ) -> CoreResult<()> {
-        // Enter reentrancy guard
-        let _guard = SecurityContext::enter_guard(ReentrancyGuardType::GasBurn)?;
-
         if amount.is_zero() {
             return Ok(());
         }
@@ -861,9 +841,6 @@ impl GasToken {
         let negative = -amount;
         self.adjust_total_supply(&context, engine, &negative)?;
         self.ft_emit_transfer(engine, Some(account), None, amount)?;
-
-        // Validate state consistency
-        StateValidator::validate_account_state(&new_balance, 0, u32::MAX)?;
 
         Ok(())
     }

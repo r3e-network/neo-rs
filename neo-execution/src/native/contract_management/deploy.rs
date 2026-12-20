@@ -11,9 +11,7 @@
 
 use super::*;
 use crate::manifest::contract_manifest::MAX_MANIFEST_LENGTH;
-use crate::native::security_fixes::{
-    PermissionValidator, ReentrancyGuardType, SafeArithmetic, SecurityContext,
-};
+use crate::native::security_fixes::{PermissionValidator, SafeArithmetic};
 use neo_protocol::Hardfork;
 use neo_vm::validate_script;
 
@@ -39,9 +37,6 @@ impl ContractManagement {
         manifest_bytes: Vec<u8>,
         data: Vec<u8>,
     ) -> Result<ContractState> {
-        // Enter reentrancy guard
-        let _guard = SecurityContext::enter_guard(ReentrancyGuardType::ContractDeploy)?;
-
         // C# v3.11.3: metadata requires States | AllowNotify; post-Aspidochelone requires CallFlags.All.
         if engine.is_hardfork_enabled(Hardfork::HfAspidochelone)
             && let Ok(flags) = engine.get_current_call_flags()
@@ -181,10 +176,6 @@ impl ContractManagement {
         )?;
         engine.put_storage_item(&context, &[PREFIX_NEXT_AVAILABLE_ID], &next_id_bytes)?;
         engine.put_contract_cache(contract_hash, contract.clone());
-
-        // Release the deploy reentrancy guard before running `_deploy` so
-        // factory contracts can deploy child contracts cleanly.
-        drop(_guard);
 
         // Call contract's _deploy(data, update) method if it matches exact arity (2 parameters).
         if contract

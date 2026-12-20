@@ -4,115 +4,14 @@
 //
 //! Security utilities for native contracts
 //!
-//! This module provides security enhancements including:
-//! - Overflow protection for arithmetic operations
-//! - Reentrancy guards for state-changing operations
-//! - Permission validation helpers
-//! - State consistency checks
+//! Stateless overflow-checking arithmetic and input validation helpers.
+//! Consensus-divergent reentrancy locks and test-only state validators are
+//! intentionally absent: Neo N3 permits re-entrant `onNEP17Payment` and
+//! `_deploy` callbacks, and unit tests must run the same rules as production.
 
 use crate::error::{CoreError, CoreResult};
 use num_bigint::BigInt;
 use num_traits::{Signed, Zero};
-use std::cell::RefCell;
-use std::collections::HashSet;
-
-thread_local! {
-    /// Track reentrancy guards for native contract operations
-    static REENTRANCY_GUARDS: RefCell<HashSet<ReentrancyGuardType>> = RefCell::new(HashSet::new());
-}
-
-fn strict_security_enforced() -> bool {
-    crate::env_flags::native_strict_security_enabled()
-}
-
-/// Types of operations that need reentrancy protection
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ReentrancyGuardType {
-    /// GAS token transfer
-    GasTransfer,
-    /// GAS token mint
-    GasMint,
-    /// GAS token burn
-    GasBurn,
-    /// NEO token transfer
-    NeoTransfer,
-    /// NEO token vote
-    NeoVote,
-    /// Contract deploy
-    ContractDeploy,
-    /// Contract update
-    ContractUpdate,
-    /// Contract destroy
-    ContractDestroy,
-    /// Policy setting update
-    PolicyUpdate,
-}
-
-/// Security context for native contract operations
-#[derive(Debug)]
-pub struct SecurityContext;
-
-impl SecurityContext {
-    /// Check if a reentrancy guard is currently active
-    pub fn is_guarded(guard_type: ReentrancyGuardType) -> bool {
-        if !strict_security_enforced() {
-            return false;
-        }
-        REENTRANCY_GUARDS.with(|guards| guards.borrow().contains(&guard_type))
-    }
-
-    /// Enter a guarded section
-    pub fn enter_guard(guard_type: ReentrancyGuardType) -> CoreResult<Guard> {
-        if !strict_security_enforced() {
-            return Ok(Guard {
-                guard_type,
-                active: false,
-            });
-        }
-        REENTRANCY_GUARDS.with(|guards| {
-            let mut guards = guards.borrow_mut();
-            if guards.contains(&guard_type) {
-                return Err(CoreError::native_contract(format!(
-                    "Reentrancy detected for operation {guard_type:?}"
-                )));
-            }
-            guards.insert(guard_type);
-            Ok(Guard {
-                guard_type,
-                active: true,
-            })
-        })
-    }
-
-    /// Exit a guarded section (called automatically when Guard is dropped)
-    fn exit_guard(guard_type: ReentrancyGuardType) {
-        REENTRANCY_GUARDS.with(|guards| {
-            guards.borrow_mut().remove(&guard_type);
-        });
-    }
-
-    /// Reset all guards (for testing/emergency)
-    pub fn reset_all_guards() {
-        REENTRANCY_GUARDS.with(|guards| {
-            guards.borrow_mut().clear();
-        });
-    }
-}
-
-/// RAII guard for reentrancy protection
-#[derive(Debug)]
-pub struct Guard {
-    guard_type: ReentrancyGuardType,
-    active: bool,
-}
-
-impl Drop for Guard {
-    fn drop(&mut self) {
-        if self.active {
-            SecurityContext::exit_guard(self.guard_type);
-        }
-    }
-}
 
 /// Safe arithmetic operations for native contracts
 #[derive(Debug)]
@@ -274,123 +173,9 @@ impl PermissionValidator {
     }
 }
 
-/// State consistency validation
-#[derive(Debug)]
-pub struct StateValidator;
-
-impl StateValidator {
-    /// Validate that account state is consistent
-    pub fn validate_account_state(
-        balance: &BigInt,
-        balance_height: u32,
-        current_height: u32,
-    ) -> CoreResult<()> {
-        if !strict_security_enforced() {
-            return Ok(());
-        }
-        if balance.is_negative() {
-            return Err(CoreError::native_contract(
-                "Account balance cannot be negative".to_string(),
-            ));
-        }
-        if balance_height > current_height {
-            return Err(CoreError::native_contract(
-                "Account balance height cannot be in the future".to_string(),
-            ));
-        }
-        Ok(())
-    }
-
-    /// Validate that candidate state is consistent
-    pub fn validate_candidate_state(registered: bool, votes: &BigInt) -> CoreResult<()> {
-        if !strict_security_enforced() {
-            return Ok(());
-        }
-        if votes.is_negative() {
-            return Err(CoreError::native_contract(
-                "Candidate votes cannot be negative".to_string(),
-            ));
-        }
-        if !registered && !votes.is_zero() {
-            return Err(CoreError::native_contract(
-                "Unregistered candidate should have zero votes".to_string(),
-            ));
-        }
-        Ok(())
-    }
-
-    /// Validate total supply consistency
-    pub fn validate_total_supply(
-        total_supply: &BigInt,
-        max_supply: Option<&BigInt>,
-    ) -> CoreResult<()> {
-        if !strict_security_enforced() {
-            return Ok(());
-        }
-        if total_supply.is_negative() {
-            return Err(CoreError::native_contract(
-                "Total supply cannot be negative".to_string(),
-            ));
-        }
-        if let Some(max) = max_supply
-            && total_supply > max
-        {
-            return Err(CoreError::native_contract(format!(
-                "Total supply {total_supply} exceeds maximum {max}"
-            )));
-        }
-        Ok(())
-    }
-
-    /// Validate voters count consistency
-    pub fn validate_voters_count(voters_count: &BigInt, total_votes: &BigInt) -> CoreResult<()> {
-        if !strict_security_enforced() {
-            return Ok(());
-        }
-        if voters_count.is_negative() {
-            return Err(CoreError::native_contract(
-                "Voters count cannot be negative".to_string(),
-            ));
-        }
-        if total_votes.is_negative() {
-            return Err(CoreError::native_contract(
-                "Total votes cannot be negative".to_string(),
-            ));
-        }
-        // Voters count should not exceed total votes (each voter has at least 1 vote)
-        if voters_count > total_votes {
-            return Err(CoreError::native_contract(
-                "Voters count exceeds total votes".to_string(),
-            ));
-        }
-        Ok(())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn reentrancy_guard() {
-        // Reset guards first
-        SecurityContext::reset_all_guards();
-
-        // Enter guard
-        let guard = SecurityContext::enter_guard(ReentrancyGuardType::GasTransfer);
-        assert!(guard.is_ok());
-
-        // Try to enter again (should fail)
-        let guard2 = SecurityContext::enter_guard(ReentrancyGuardType::GasTransfer);
-        assert!(guard2.is_err());
-
-        // Different guard type should work
-        let guard3 = SecurityContext::enter_guard(ReentrancyGuardType::NeoTransfer);
-        assert!(guard3.is_ok());
-
-        // Clean up
-        SecurityContext::reset_all_guards();
-    }
 
     #[test]
     fn safe_sub_rejects_negative_result() {
@@ -467,32 +252,5 @@ mod tests {
 
         // Wrong length
         assert!(PermissionValidator::validate_public_key(&[0x02u8; 32]).is_err());
-    }
-
-    #[test]
-    fn state_validator() {
-        // Test account state validation
-        assert!(StateValidator::validate_account_state(&BigInt::from(100), 100, 200).is_ok());
-
-        assert!(StateValidator::validate_account_state(&BigInt::from(-100), 100, 200).is_err());
-
-        assert!(StateValidator::validate_account_state(&BigInt::from(100), 300, 200).is_err());
-
-        // Test candidate state validation
-        assert!(StateValidator::validate_candidate_state(true, &BigInt::from(100)).is_ok());
-        assert!(StateValidator::validate_candidate_state(false, &BigInt::from(0)).is_ok());
-        assert!(StateValidator::validate_candidate_state(false, &BigInt::from(100)).is_err());
-
-        // Test total supply validation
-        assert!(StateValidator::validate_total_supply(&BigInt::from(100), None).is_ok());
-        assert!(
-            StateValidator::validate_total_supply(&BigInt::from(100), Some(&BigInt::from(1000)))
-                .is_ok()
-        );
-        assert!(StateValidator::validate_total_supply(&BigInt::from(-100), None).is_err());
-        assert!(
-            StateValidator::validate_total_supply(&BigInt::from(1000), Some(&BigInt::from(100)))
-                .is_err()
-        );
     }
 }

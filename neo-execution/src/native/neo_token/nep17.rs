@@ -7,7 +7,7 @@
 
 use super::*;
 use crate::native::helpers::encode_bigint;
-use crate::native::security_fixes::{SafeArithmetic, StateValidator};
+use crate::native::security_fixes::SafeArithmetic;
 
 /// NEP-17 and governance method implementations
 impl NeoToken {
@@ -56,13 +56,6 @@ impl NeoToken {
 
         if amount.is_zero() {
             if let Some(mut state_from) = from_state_opt {
-                // Validate state before modification
-                StateValidator::validate_account_state(
-                    &state_from.balance,
-                    state_from.balance_height,
-                    engine.current_block_index(),
-                )?;
-
                 self.on_balance_changing(
                     engine,
                     &from,
@@ -81,13 +74,6 @@ impl NeoToken {
             if state_from.balance < amount {
                 return Ok(vec![0]);
             }
-
-            // Validate state before modification
-            StateValidator::validate_account_state(
-                &state_from.balance,
-                state_from.balance_height,
-                engine.current_block_index(),
-            )?;
 
             if from == to {
                 self.on_balance_changing(
@@ -120,13 +106,6 @@ impl NeoToken {
                     .get_account_state(engine.snapshot_cache().as_ref(), &to)?
                     .unwrap_or_default();
 
-                // Validate state before modification
-                StateValidator::validate_account_state(
-                    &state_to.balance,
-                    state_to.balance_height,
-                    engine.current_block_index(),
-                )?;
-
                 self.on_balance_changing(
                     engine,
                     &to,
@@ -138,13 +117,6 @@ impl NeoToken {
 
                 state_to.balance = SafeArithmetic::safe_add(&state_to.balance, &amount)?;
                 self.write_account_state(&context, engine, &to, &state_to)?;
-
-                // Validate final state
-                StateValidator::validate_account_state(
-                    &state_to.balance,
-                    state_to.balance_height,
-                    engine.current_block_index(),
-                )?;
             }
         }
 

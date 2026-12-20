@@ -58,16 +58,6 @@ mod stack_value_numeric;
 pub mod std_lib;
 /// Temporary storage native contract (`HF_Huyao`).
 pub mod temporary_storage;
-/// Token management (NFT) contract.
-///
-/// Not a C# neo v3.10.1 native contract and NOT registered in
-/// [`composition::standard_registry`]; kept only as standalone
-/// library code. Its `hash()` is not derived from the protocol formula.
-///
-/// Phase 9 (F17): strictly opt-in behind the `experimental` feature, so a
-/// default build exposes no non-protocol native contract at all.
-#[cfg(feature = "experimental")]
-pub mod token_management;
 /// Transaction state for ledger.
 pub mod transaction_state;
 /// Treasury native contract.
@@ -93,16 +83,9 @@ pub use oracle_contract::OracleContract;
 pub use policy_contract::PolicyContract;
 pub use role::Role;
 pub use role_management::RoleManagement;
-pub use security_fixes::{
-    Guard, PermissionValidator, ReentrancyGuardType, SafeArithmetic, SecurityContext,
-    StateValidator,
-};
+pub use security_fixes::{PermissionValidator, SafeArithmetic};
 pub use std_lib::StdLib;
 pub use temporary_storage::TemporaryStorage;
-/// Phase 9 (F17): the token-management contract and its state vocabulary only
-/// exist in `experimental` builds.
-#[cfg(feature = "experimental")]
-pub use token_management::{TokenState, TokenType};
 pub use transaction_state::TransactionState;
 pub use treasury::TreasuryContract;
 

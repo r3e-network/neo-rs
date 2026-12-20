@@ -1686,7 +1686,6 @@ fn configure_library_runtime_flags() {
         contract_state_cache: !crate::env::is_set("NEO_RS_DISABLE_CONTRACT_STATE_CACHE"),
         contract_query_cache: !crate::env::is_set("NEO_RS_DISABLE_CONTRACT_QUERY_CACHE"),
         native_fee_cache: !crate::env::is_set("NEO_RS_DISABLE_NATIVE_FEE_CACHE"),
-        native_strict_security: crate::env::flag("NEO_NATIVE_STRICT_SECURITY", false),
         trace_block_range,
         gas_watch_account,
     });

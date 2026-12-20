@@ -19,17 +19,6 @@ use num_traits::Zero;
 
 pub use crate::application_engine::NativeChainQueries;
 
-/// Parses a `UInt160` from a raw byte argument, returning a descriptive
-/// native-contract error when the bytes are invalid.
-///
-/// Phase 9 (F17): `native::token_management` is the only consumer and is itself
-/// behind the `experimental` feature, so this helper follows it there instead of
-/// lingering as dead code in default builds.
-#[cfg(feature = "experimental")]
-pub(crate) fn parse_uint160_arg(arg: &[u8], label: &str) -> CoreResult<UInt160> {
-    UInt160::from_bytes(arg).map_err(|_| CoreError::native_contract(format!("Invalid {label}")))
-}
-
 /// Converts a native-contract Boolean argument (raw ABI bytes) to `bool`.
 ///
 /// The dispatcher flattens every argument to its byte representation before a
