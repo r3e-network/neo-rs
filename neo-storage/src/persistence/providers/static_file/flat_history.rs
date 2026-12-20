@@ -244,6 +244,7 @@ impl HistoryHeadMeta {
 struct HistoryWriterState {
     next_height: u32,
     index_file: Option<File>,
+    meta_dirty: bool,
 }
 
 /// Crash-safe, append-only flat history store for per-block reverse state deltas.
@@ -336,6 +337,7 @@ impl FlatHistoryStore {
             writer: Mutex::new(HistoryWriterState {
                 next_height: head_meta.next_height,
                 index_file,
+                meta_dirty: false,
             }),
         })
     }
@@ -417,11 +419,16 @@ impl FlatHistoryStore {
                 .map_err(|e| StorageError::io(format!("sync flat history index: {e}")))?;
         }
 
-        let meta = HistoryHeadMeta {
-            next_height: expected,
-            static_head: new_head,
-        };
-        write_head_meta_atomic(&self.meta_path, meta, durable)?;
+        if durable {
+            let meta = HistoryHeadMeta {
+                next_height: expected,
+                static_head: new_head,
+            };
+            write_head_meta_atomic(&self.meta_path, meta, true)?;
+            writer.meta_dirty = false;
+        } else {
+            writer.meta_dirty = true;
+        }
         self.segments.commit_sealed_segments();
         writer.next_height = expected;
         Ok(())
@@ -432,7 +439,7 @@ impl FlatHistoryStore {
         if self.read_only {
             return Ok(());
         }
-        let writer = self.writer.lock();
+        let mut writer = self.writer.lock();
         self.segments.sync()?;
         if let Some(ref index_file) = writer.index_file {
             index_file
@@ -444,6 +451,7 @@ impl FlatHistoryStore {
             static_head: self.segments.current_head(),
         };
         write_head_meta_atomic(&self.meta_path, meta, true)?;
+        writer.meta_dirty = false;
         Ok(())
     }
 
@@ -547,6 +555,23 @@ impl FlatHistoryStore {
             .disk_usage_bytes()
             .saturating_add(index_bytes)
             .saturating_add(meta_bytes)
+    }
+}
+
+impl Drop for FlatHistoryStore {
+    fn drop(&mut self) {
+        if self.read_only {
+            return;
+        }
+        let mut writer = self.writer.lock();
+        if writer.meta_dirty {
+            let meta = HistoryHeadMeta {
+                next_height: writer.next_height,
+                static_head: self.segments.current_head(),
+            };
+            let _ = write_head_meta_atomic(&self.meta_path, meta, false);
+            writer.meta_dirty = false;
+        }
     }
 }
 
@@ -699,5 +724,50 @@ mod tests {
                 h
             );
         }
+    }
+
+    #[test]
+    fn flat_history_non_durable_batch_defers_meta_until_sync_or_drop() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg = StaticFileConfig {
+            segment_max_bytes: 1024,
+            verify_checksums_on_read: true,
+        };
+        let meta_path = dir.path().join(HEAD_META_FILE);
+        let store = FlatHistoryStore::open(dir.path(), cfg, false).expect("open");
+
+        let recs: Vec<FlatHistoryRecord> = (0..4u32)
+            .map(|h| FlatHistoryRecord {
+                height: h,
+                prev_root: root(h as u8),
+                new_root: root((h + 1) as u8),
+                reverse_changes: vec![(vec![0x20, h as u8], Some(vec![h as u8; 8]))],
+            })
+            .collect();
+        store
+            .append_blocks_batch(&recs, false)
+            .expect("non-durable batch");
+        assert!(
+            !meta_path.exists(),
+            "non-durable append must defer head meta rename"
+        );
+        assert_eq!(store.next_height(), 4);
+
+        store.sync_durable().expect("sync durable");
+        assert!(meta_path.exists(), "sync_durable must persist head meta");
+
+        // Append one more non-durable record and rely on Drop to flush head meta.
+        let last = FlatHistoryRecord {
+            height: 4,
+            prev_root: root(4),
+            new_root: root(5),
+            reverse_changes: vec![(vec![0x20, 4], None)],
+        };
+        store.append_block(&last, false).expect("non-durable tail");
+        drop(store);
+
+        let reopened = FlatHistoryStore::open(dir.path(), cfg, false).expect("reopen");
+        assert_eq!(reopened.next_height(), 5);
+        assert!(reopened.read_block(4).expect("read h4").is_some());
     }
 }

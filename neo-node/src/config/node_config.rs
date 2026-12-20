@@ -38,6 +38,100 @@ impl NodeConfig {
         Ok(config)
     }
 
+    /// Loads a user TOML override on top of a built-in network profile (`mainnet` / `testnet`).
+    ///
+    /// Fields explicitly specified in `path` always win; omitted `Option` fields
+    /// and omitted sections (`state_service`, `mempool`, `p2p.seed_nodes`,
+    /// `rpc.enabled`, `rpc.disabled_methods`) inherit the built-in profile defaults.
+    pub(crate) fn load_with_profile(network: &str, path: &Path) -> Result<Self> {
+        let contents = fs::read_to_string(path)
+            .with_context(|| format!("unable to read configuration at {}", path.display()))?;
+        let raw: toml::Table = toml::from_str(&contents)
+            .with_context(|| format!("invalid node configuration in {}", path.display()))?;
+        let mut loaded: Self = toml::from_str(&contents)
+            .with_context(|| format!("invalid node configuration in {}", path.display()))?;
+        let base = Self::built_in_profile(network)?;
+
+        if loaded.network.network_type.is_none() {
+            loaded.network.network_type = base.network.network_type;
+        }
+        if loaded.network.network_magic.is_none() {
+            loaded.network.network_magic = base.network.network_magic;
+        }
+        if loaded.storage.path.is_none() {
+            loaded.storage.path = base.storage.path;
+        }
+        if loaded.storage.backend.is_none() {
+            loaded.storage.backend = base.storage.backend;
+        }
+        if loaded.blockchain.block_time.is_none() {
+            loaded.blockchain.block_time = base.blockchain.block_time;
+        }
+        if loaded.blockchain.max_transactions_per_block.is_none() {
+            loaded.blockchain.max_transactions_per_block =
+                base.blockchain.max_transactions_per_block;
+        }
+        if loaded.p2p.listen_port.is_none() {
+            loaded.p2p.listen_port = base.p2p.listen_port;
+        }
+        if loaded.p2p.max_connections.is_none() {
+            loaded.p2p.max_connections = base.p2p.max_connections;
+        }
+        if loaded.p2p.min_desired_connections.is_none() {
+            loaded.p2p.min_desired_connections = base.p2p.min_desired_connections;
+        }
+        if loaded.p2p.max_connections_per_address.is_none() {
+            loaded.p2p.max_connections_per_address = base.p2p.max_connections_per_address;
+        }
+        if loaded.p2p.enable_compression.is_none() {
+            loaded.p2p.enable_compression = base.p2p.enable_compression;
+        }
+        if loaded.p2p.broadcast_history_limit.is_none() {
+            loaded.p2p.broadcast_history_limit = base.p2p.broadcast_history_limit;
+        }
+        let raw_p2p = raw.get("p2p").and_then(toml::Value::as_table);
+        let p2p_has_seeds =
+            raw_p2p.is_some_and(|t| t.contains_key("seed_nodes") || t.contains_key("SeedList"));
+        if !p2p_has_seeds {
+            loaded.p2p.seed_nodes = base.p2p.seed_nodes;
+        }
+
+        let raw_rpc = raw.get("rpc").and_then(toml::Value::as_table);
+        let rpc_has_enabled =
+            raw_rpc.is_some_and(|t| t.contains_key("enabled") || t.contains_key("Enabled"));
+        if !rpc_has_enabled {
+            loaded.rpc.enabled = base.rpc.enabled;
+        }
+        if loaded.rpc.bind_address.is_none() {
+            loaded.rpc.bind_address = base.rpc.bind_address;
+        }
+        if loaded.rpc.port.is_none() {
+            loaded.rpc.port = base.rpc.port;
+        }
+        if loaded.rpc.cors_enabled.is_none() {
+            loaded.rpc.cors_enabled = base.rpc.cors_enabled;
+        }
+        if loaded.rpc.max_gas_invoke.is_none() {
+            loaded.rpc.max_gas_invoke = base.rpc.max_gas_invoke;
+        }
+        if loaded.rpc.max_iterator_result_items.is_none() {
+            loaded.rpc.max_iterator_result_items = base.rpc.max_iterator_result_items;
+        }
+        let rpc_has_disabled = raw_rpc
+            .is_some_and(|t| t.contains_key("disabled_methods") || t.contains_key("DisabledMethods"));
+        if !rpc_has_disabled {
+            loaded.rpc.disabled_methods = base.rpc.disabled_methods;
+        }
+
+        if loaded.state_service.is_none() {
+            loaded.state_service = base.state_service;
+        }
+        if loaded.mempool.is_none() {
+            loaded.mempool = base.mempool;
+        }
+        Ok(loaded)
+    }
+
     /// Returns a built-in zero-config golden profile (`mainnet` or `testnet`).
     ///
     /// Allows `neo-node` / `neo-node run --network mainnet` (or `testnet`) to start
@@ -584,4 +678,36 @@ fn megabytes_to_bytes(value_mb: u64) -> usize {
     const MB: u64 = 1024 * 1024;
     let bytes = value_mb.saturating_mul(MB);
     usize::try_from(bytes).unwrap_or(usize::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn load_with_profile_merges_toml_overrides_onto_network_defaults() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("override.toml");
+        fs::write(
+            &path,
+            r#"
+[state_service]
+enabled = false
+
+[fast_sync]
+connections = 24
+keep_package = true
+"#,
+        )
+        .expect("write override toml");
+
+        let cfg = NodeConfig::load_with_profile("mainnet", &path).expect("merge profile");
+        assert_eq!(cfg.network.network_magic, Some(MAINNET_MAGIC));
+        assert_eq!(cfg.storage.backend.as_deref(), Some("mdbx"));
+        assert!(!cfg.p2p.seed_nodes.is_empty());
+        assert!(cfg.rpc.enabled);
+        assert_eq!(cfg.fast_sync.connections, 24);
+        assert!(cfg.fast_sync.keep_package);
+        assert!(cfg.state_service.is_some_and(|s| !s.enabled));
+    }
 }

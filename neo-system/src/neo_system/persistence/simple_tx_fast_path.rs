@@ -203,6 +203,24 @@ pub(super) struct SimpleTxFastState {
 }
 
 impl SimpleTxFastState {
+    /// Zero-alloc bytecode pre-filter checked before [`Self::try_init`] so
+    /// non-candidate smart-contract blocks never pay snapshot initialization.
+    #[inline]
+    pub(super) fn is_block_script_candidate(block: &Block) -> bool {
+        if block.transactions.is_empty() {
+            return false;
+        }
+        let gas_hash = GasToken::contract_hash();
+        block.transactions.iter().all(|tx| {
+            tx.attributes().is_empty()
+                && tx.signers().len() == 1
+                && tx.witnesses().len() == 1
+                && (parse_trivial_ret_script(tx.script()).is_some()
+                    || parse_fast_path_candidate(tx.script())
+                        .is_some_and(|p| p.contract_hash_bytes() == gas_hash.as_byte_slice()))
+        })
+    }
+
     pub(super) fn try_init(
         snapshot: &PersistenceDataCache,
         settings: &Arc<ProtocolSettings>,
@@ -1015,7 +1033,8 @@ impl SimpleTxFastState {
         let mut tracked_writes = Vec::with_capacity(
             2 + self.dirty_account_addrs.len() + self.dirty_voter_rewards.len() + extra_tracked,
         );
-        if let Some((block_hash, index)) = self.last_current_block.take() {
+        let last_block_for_memo = self.last_current_block.take();
+        if let Some((block_hash, index)) = last_block_for_memo {
             tracked_writes.push(
                 self.ledger
                     .encode_current_block_entry(&block_hash, index)
@@ -1042,7 +1061,6 @@ impl SimpleTxFastState {
                     .stage_commit_only_raw_arena(raw_ledger)
                     .map_err(|error| error.to_string())?;
             }
-            Ok(())
         } else {
             for (raw_key, raw_val) in raw_ledger.iter() {
                 tracked_writes.push((
@@ -1055,8 +1073,16 @@ impl SimpleTxFastState {
                     .try_update_batch_uncached(tracked_writes)
                     .map_err(|error| error.to_string())?;
             }
-            Ok(())
         }
+        if let Some((block_hash, index)) = last_block_for_memo {
+            use neo_storage::persistence::ReadOnlyStoreGeneric;
+            NeoToken::advance_gas_per_block_memo(
+                snapshot.store_token(),
+                block_hash,
+                index.saturating_add(1),
+            );
+        }
+        Ok(())
     }
 
     fn collect_dirty_state_writes(

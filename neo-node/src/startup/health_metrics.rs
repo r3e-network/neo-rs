@@ -227,6 +227,9 @@ pub(crate) fn spawn_metrics_pump(
                     );
                 } else {
                     metrics_system.context().disable_fast_sync_mode();
+                    if let Some(handlers) = metrics_system.state_commit_handlers() {
+                        let _ = handlers.sync_flat_history();
+                    }
                     metrics_system.store().disable_catch_up_mode();
                     if let Ok(Some(logs)) = metrics_system
                         .get_service::<neo_rpc_server::application_logs::ApplicationLogsService>(

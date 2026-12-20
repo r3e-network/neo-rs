@@ -183,17 +183,43 @@ impl DagPartition {
                         predecessor[idx] =
                             predecessor[idx].map_or(Some(prev), |cur| Some(cur.max(prev)));
                     }
+                    // `NeoToken.transfer` also distributes unclaimed GAS rewards and
+                    // updates candidate/committee vote records.
+                    if token_id == neo_id {
+                        if let Some(prev) = last_touch.insert((gas_id, from), idx) {
+                            uf.union(prev, idx);
+                            predecessor[idx] =
+                                predecessor[idx].map_or(Some(prev), |cur| Some(cur.max(prev)));
+                        }
+                        if to != from
+                            && let Some(prev) = last_touch.insert((gas_id, to), idx)
+                        {
+                            uf.union(prev, idx);
+                            predecessor[idx] =
+                                predecessor[idx].map_or(Some(prev), |cur| Some(cur.max(prev)));
+                        }
+                        if let Some(prev) = last_contract_touch.insert(neo_hash, idx) {
+                            uf.union(prev, idx);
+                            predecessor[idx] =
+                                predecessor[idx].map_or(Some(prev), |cur| Some(cur.max(prev)));
+                        }
+                    }
                     continue;
                 }
-                // Standard user NEP-17/NEP-11 `"transfer(from, to, amount, data)"` calls
-                // are partitioned by `(contract_hash, account)` instead of collapsing
-                // every call to `contract_hash` onto 1 worker; `MvMemory` validates exact
-                // runtime read/write sets and replays any global-state conflict.
+                // User NEP-17/NEP-11 `"transfer"` calls may touch contract-global
+                // storage (`totalSupply`, fee collectors, reward indices); group calls
+                // targeting the same contract hash into one ordered component so hot
+                // token contracts do not suffer speculative rollback storms.
                 has_dynamic = true;
                 all_fast_eligible = false;
                 non_fast_count += 1;
                 dynamic_indices.push(idx);
                 footprints.push(TxFootprint::Dynamic);
+                if let Some(prev) = last_contract_touch.insert(contract_hash, idx) {
+                    uf.union(prev, idx);
+                    predecessor[idx] =
+                        predecessor[idx].map_or(Some(prev), |cur| Some(cur.max(prev)));
+                }
                 if let Some(prev) = last_user_token_touch.insert((contract_hash, from), idx) {
                     uf.union(prev, idx);
                     predecessor[idx] =

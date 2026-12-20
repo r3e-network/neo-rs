@@ -156,6 +156,28 @@ impl NeoToken {
         record_gas.unwrap_or_else(|| BigInt::from(5_00000000i64))
     }
 
+    /// Advances the process-wide `GAS_PER_BLOCK_MEMO` forward across contiguous
+    /// fast-path blocks that already verified no `setGasPerBlock` activation
+    /// occurred in the interval, so the next canonical `NeoToken::post_persist`
+    /// hits the memo in O(1) instead of running a full MDBX prefix scan.
+    pub fn advance_gas_per_block_memo(
+        store_token: usize,
+        block_hash: neo_primitives::UInt256,
+        resolved_index: u32,
+    ) {
+        if store_token == 0 {
+            return;
+        }
+        let mut memo = GAS_PER_BLOCK_MEMO.write();
+        if let Some(entry) = memo.as_mut()
+            && entry.store_token == store_token
+            && entry.resolved_index < resolved_index
+        {
+            entry.block_hash = block_hash;
+            entry.resolved_index = resolved_index;
+        }
+    }
+
     /// `getRegisterPrice` - returns current candidate registration price.
     pub(in super::super) fn get_register_price(
         &self,

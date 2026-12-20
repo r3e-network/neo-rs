@@ -66,6 +66,8 @@ impl StateServiceCommitHandlers {
             flat_history: Arc::new(Mutex::new(None)),
             has_flat_history: Arc::new(AtomicBool::new(false)),
             pending_undo: Arc::new(Mutex::new(None)),
+            flat_history_batch_depth: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            pending_batch_flat_history: Arc::new(Mutex::new(Vec::new())),
             async_pipeline: Arc::new(Mutex::new(None)),
             has_async_pipeline: Arc::new(AtomicBool::new(false)),
             pending_async_work: Arc::new(Mutex::new(None)),
@@ -132,6 +134,76 @@ impl StateServiceCommitHandlers {
             })?;
         }
         Ok(())
+    }
+
+    /// Begins a physical write-back batch scope that coalesces flat-history
+    /// reverse-changeset records across empty and non-empty blocks until
+    /// [`Self::finish_flat_history_batch`] runs.
+    pub fn begin_flat_history_batch(&self) {
+        let _guard = self.pending_batch_flat_history.lock();
+        self.flat_history_batch_depth
+            .fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Ends a physical write-back batch scope. When the outermost batch commits,
+    /// flushes all staged flat-history records in a single `append_blocks_batch`
+    /// call (using `durable = false` during fast-sync catch-up).
+    pub fn finish_flat_history_batch(&self, committed: bool, durable: bool) {
+        let records = {
+            let mut pending = self.pending_batch_flat_history.lock();
+            let depth = self.flat_history_batch_depth.load(Ordering::Acquire);
+            if depth == 0 {
+                return;
+            }
+            let next = depth - 1;
+            self.flat_history_batch_depth.store(next, Ordering::Release);
+            if next > 0 {
+                return;
+            }
+            if !committed {
+                pending.clear();
+                return;
+            }
+            std::mem::take(&mut *pending)
+        };
+        if !records.is_empty()
+            && let Some(history) = self.flat_history()
+            && let Err(err) = history.append_blocks_batch(&records, durable)
+        {
+            warn!(
+                target: "neo::state_service",
+                count = records.len(),
+                error = %err,
+                "failed to append coalesced flat history reverse changesets"
+            );
+        }
+    }
+
+    pub(super) fn append_or_stage_flat_history_records(
+        &self,
+        records: Vec<neo_storage::persistence::providers::static_file::FlatHistoryRecord>,
+        durable: bool,
+    ) {
+        if records.is_empty() {
+            return;
+        }
+        {
+            let mut pending = self.pending_batch_flat_history.lock();
+            if self.flat_history_batch_depth.load(Ordering::Acquire) > 0 {
+                pending.extend(records);
+                return;
+            }
+        }
+        if let Some(history) = self.flat_history()
+            && let Err(err) = history.append_blocks_batch(&records, durable)
+        {
+            warn!(
+                target: "neo::state_service",
+                count = records.len(),
+                error = %err,
+                "failed to append flat history reverse changesets"
+            );
+        }
     }
 
     /// Rebuilds the pruned `PathTrie` bottom-up from live plain state at `tip_height`,

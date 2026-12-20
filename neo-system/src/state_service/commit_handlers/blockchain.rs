@@ -270,7 +270,8 @@ impl StateServiceCommitHandlers {
             return;
         }
 
-        match self.persist_pending_state_root(index) {
+        let durable_history = !context.is_some_and(StateCommitContext::is_fast_sync_mode);
+        match self.persist_pending_state_root_with_durability(index, durable_history) {
             Ok(Some(state_root)) => {
                 self.announce_validated_root(context, index, &state_root);
                 // ExEx-style post-persist broadcast: everything the committed

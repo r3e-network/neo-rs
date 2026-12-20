@@ -113,13 +113,27 @@ impl BlockStmTransactionLoop {
         let transactions = &context.block.transactions[window_start..window_end];
         let mut partition = DagPartition::analyze(transactions);
 
-        // Cost-aware gate: small blocks dominated by zero-engine fast-ops finish
-        // faster inline on the warm caller thread than paying Rayon wakeup + overlays.
-        if !self.force_parallel
-            && transactions.len() <= INLINE_FAST_OP_THRESHOLD
-            && (partition.all_fast_eligible || partition.non_fast_count <= 2)
-        {
-            return Ok(false);
+        // Cost-aware gate: skip Rayon wakeup + MVCC overlay overhead when the
+        // block has no cross-component parallelism, fewer than 10 transactions,
+        // or small fast-op/single-component dominance.
+        if !self.force_parallel {
+            let non_pure_components = partition
+                .components
+                .iter()
+                .filter(|comp| {
+                    comp.iter()
+                        .any(|&i| !matches!(partition.footprints[i], super::dag_partition::TxFootprint::Pure))
+                })
+                .count();
+            if partition.components.len() <= 1
+                || transactions.len() < 10
+                || (transactions.len() <= INLINE_FAST_OP_THRESHOLD
+                    && (partition.all_fast_eligible
+                        || partition.non_fast_count <= 2
+                        || non_pure_components <= 1))
+            {
+                return Ok(false);
+            }
         }
 
         const CONTRACT_MANAGEMENT_ID: i32 = -1;

@@ -155,6 +155,18 @@ pub(super) fn flush_and_verify_checkpoint(
 ) -> Result<PersistedCheckpoint> {
     let started_at = Instant::now();
 
+    // When `--state-root-async` is active, wait for the Stage-B MPT worker to
+    // commit up to `expected_height` before flushing the store and checking
+    // `local_root_index()`. No-op in synchronous commit mode.
+    if let Some(handlers) = system.state_commit_handlers() {
+        handlers
+            .wait_until_height(expected_height, std::time::Duration::from_secs(120))
+            .map_err(|err| anyhow::anyhow!(err.to_string()))
+            .with_context(|| {
+                format!("async state-root barrier failed at height {expected_height} ({reason})")
+            })?;
+    }
+
     // Fail closed: a checkpoint is only reported successful after a *fallible*
     // durable flush. `flush()` swallows backend errors, so it cannot back a
     // success report under the WAL-less import profile.

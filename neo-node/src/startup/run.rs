@@ -158,7 +158,8 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
             .map_err(anyhow::Error::msg)?;
     configure_library_runtime_flags();
     let mut node_config = match (cli.network.as_deref(), cli.config.as_deref()) {
-        (Some(network), _) => NodeConfig::built_in_profile(network)?,
+        (Some(network), Some(path)) => NodeConfig::load_with_profile(network, path)?,
+        (Some(network), None) => NodeConfig::built_in_profile(network)?,
         (None, Some(path)) => NodeConfig::load(path)?,
         (None, None) => NodeConfig::built_in_profile("mainnet")?,
     };

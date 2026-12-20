@@ -177,7 +177,7 @@ impl TaskManager {
             });
         }
         let ordered = self.ordered_sessions();
-        if recover_frontier {
+        if recover_frontier && !ordered.is_empty() {
             self.recover_persistence_frontier(frontier, &ordered);
         }
         let hedge_order = self.hedge_sessions();

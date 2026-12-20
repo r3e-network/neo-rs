@@ -35,6 +35,40 @@ impl Drop for PhysicalBatchGuard {
     }
 }
 
+/// RAII scope coalescing `FlatHistoryStore` reverse-changeset writes across an
+/// entire physical write-back batch (empty and non-empty blocks alike) into a
+/// single `append_blocks_batch` call, using non-durable appends during fast sync.
+struct FlatHistoryBatchGuard {
+    handlers: Option<Arc<crate::state_service::StateServiceCommitHandlers>>,
+    durable: bool,
+}
+
+impl FlatHistoryBatchGuard {
+    fn enter(
+        handlers: Option<Arc<crate::state_service::StateServiceCommitHandlers>>,
+        durable: bool,
+    ) -> Self {
+        if let Some(ref h) = handlers {
+            h.begin_flat_history_batch();
+        }
+        Self { handlers, durable }
+    }
+
+    fn commit(mut self) {
+        if let Some(h) = self.handlers.take() {
+            h.finish_flat_history_batch(true, self.durable);
+        }
+    }
+}
+
+impl Drop for FlatHistoryBatchGuard {
+    fn drop(&mut self) {
+        if let Some(h) = self.handlers.take() {
+            h.finish_flat_history_batch(false, false);
+        }
+    }
+}
+
 #[inline]
 fn unwrap_or_clone_block(block: Arc<Block>) -> Block {
     Arc::try_unwrap(block).unwrap_or_else(|arc| (*arc).clone())
@@ -329,6 +363,8 @@ impl NeoSystem {
         let result = (|| {
             let physical_batch_guard =
                 PhysicalBatchGuard::enter(context.state_store().ok().flatten());
+            let flat_history_guard =
+                FlatHistoryBatchGuard::enter(self.state_commit_handlers(), !fast_sync);
             let (staged_state_root, retained_empty_state, retained_simple_state) = {
                 let batch_cumulative = store.block_batch().map(|b| b.cumulative_snapshot());
                 let mut state_root_session: Option<
@@ -462,6 +498,7 @@ impl NeoSystem {
                                         &batch_participants,
                                         &mut staged,
                                         fast_sync,
+                                        update_runtime_cache,
                                         defer_runtime_cache,
                                         parallel_enabled,
                                         &mut deferred_runtime_blocks,
@@ -498,6 +535,7 @@ impl NeoSystem {
                                         &batch_participants,
                                         &mut staged,
                                         fast_sync,
+                                        update_runtime_cache,
                                         defer_runtime_cache,
                                         parallel_enabled,
                                         &mut deferred_runtime_blocks,
@@ -516,6 +554,7 @@ impl NeoSystem {
                     } else if allow_simple_tx_fast_path
                         && !block.transactions.is_empty()
                         && block.index() > 0
+                        && SimpleTxFastState::is_block_script_candidate(&block)
                         && let Some(batch) = store.block_batch()
                     {
                         last_empty_fast_block = None;
@@ -594,6 +633,7 @@ impl NeoSystem {
                                         &batch_participants,
                                         &mut staged,
                                         fast_sync,
+                                        update_runtime_cache,
                                         defer_runtime_cache,
                                         false,
                                         &mut deferred_runtime_blocks,
@@ -706,6 +746,7 @@ impl NeoSystem {
             if let Some(staged_root) = staged_state_root {
                 staged_root.commit();
             }
+            flat_history_guard.commit();
             if let Some(mut retained) = retained_empty_state {
                 retained.set_store_generation(self.store().state_generation());
                 *self.empty_fast_cache.lock() = Some(retained);
@@ -714,7 +755,9 @@ impl NeoSystem {
                 retained.set_store_generation(self.store().state_generation());
                 *self.simple_tx_fast_cache.lock() = Some(retained);
             }
-            if !deferred_runtime_blocks.is_empty() {
+            if !update_runtime_cache {
+                context.ledger_handle().record_tip(max_height);
+            } else if !deferred_runtime_blocks.is_empty() {
                 context.record_blocks_batch(deferred_runtime_blocks);
             }
             for block in &deferred_observer_blocks {
@@ -806,6 +849,10 @@ impl NeoSystem {
         let result = (|| {
             let physical_batch_guard =
                 PhysicalBatchGuard::enter(context.state_store().ok().flatten());
+            let flat_history_guard = FlatHistoryBatchGuard::enter(
+                self.state_commit_handlers(),
+                !context.is_fast_sync_mode(),
+            );
             let mut executions = Vec::with_capacity(blocks.len());
             for block in blocks {
                 batch_recorder.reset_for_next_block();
@@ -822,6 +869,7 @@ impl NeoSystem {
             }
             store.finish_block_batch()?;
             physical_batch_guard.commit();
+            flat_history_guard.commit();
             Ok(executions)
         })();
         if result.is_err() {
@@ -921,6 +969,7 @@ impl NeoSystem {
         batch_participants: &[Arc<dyn CommitParticipant>],
         staged: &mut Vec<usize>,
         fast_sync: bool,
+        update_runtime_cache: bool,
         defer_runtime_cache: bool,
         parallel_enabled: bool,
         deferred_runtime_blocks: &mut Vec<(UInt256, neo_protocol::payloads::Block)>,
@@ -950,7 +999,10 @@ impl NeoSystem {
             }
             return Err(message);
         }
-        if !defer_runtime_cache {
+        let block_height = block.index();
+        if !update_runtime_cache {
+            context.ledger_handle().record_tip(block_height);
+        } else if !defer_runtime_cache {
             context
                 .record_block(block.clone())
                 .map_err(|error| error.to_string())?;
@@ -962,7 +1014,6 @@ impl NeoSystem {
         for participant in batch_participants {
             participant.committed(&commit_context);
         }
-        let block_height = block.index();
         tracing::debug!(
             target: "neo::events",
             %block_hash,

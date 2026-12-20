@@ -191,17 +191,17 @@ fn dag_partition_groups_chains_and_separates_tokens_and_dynamic() {
     ];
 
     let part = DagPartition::analyze(&txs);
-    assert_eq!(part.components.len(), 5);
-    assert_eq!(part.components[0], vec![0, 1]);
+    // `NeoToken.transfer(a, b)` claims GAS rewards for `a`/`b`, so it joins `[0, 1]`.
+    assert_eq!(part.components.len(), 4);
+    assert_eq!(part.components[0], vec![0, 1, 4]);
     assert_eq!(part.components[1], vec![2]);
     assert_eq!(part.components[2], vec![3]);
-    assert_eq!(part.components[3], vec![4]);
-    assert_eq!(part.components[4], vec![5]);
+    assert_eq!(part.components[3], vec![5]);
     assert_eq!(part.predecessor[1], Some(0));
     assert_eq!(part.dynamic_indices, vec![5]);
     assert!(part.has_dynamic);
     assert!(!part.all_fast_eligible);
-    assert_eq!(part.max_chain_len, 2);
+    assert_eq!(part.max_chain_len, 3);
     assert!(matches!(
         part.footprints[0],
         TxFootprint::TokenTransfer { token_id, .. } if token_id == GasToken::ID
@@ -270,15 +270,27 @@ fn dag_partition_splits_disjoint_user_token_transfers_and_groups_conflicting_acc
     assert_eq!(part.components[1], vec![3]);
     assert_eq!(part.non_fast_count, 4);
 
+    let user_token_b = UInt160::from_bytes(&[0xBB; 20]).expect("user_token_b");
     let disjoint = vec![
         make_tx(1, a, token_transfer_script(user_token, a, b, 10)),
         make_tx(2, c, token_transfer_script(user_token, c, d, 20)),
     ];
     let disjoint_part = DagPartition::analyze(&disjoint);
-    assert_eq!(disjoint_part.components.len(), 2);
-    assert_eq!(disjoint_part.components[0], vec![0]);
-    assert_eq!(disjoint_part.components[1], vec![1]);
+    // Same user NEP-17 contract groups into 1 ordered component to prevent
+    // contract-global rollback storms (`totalSupply`, fee collectors, etc.).
+    assert_eq!(disjoint_part.components.len(), 1);
+    assert_eq!(disjoint_part.components[0], vec![0, 1]);
     assert_eq!(disjoint_part.non_fast_count, 2);
+
+    let cross_contract = vec![
+        make_tx(1, a, token_transfer_script(user_token, a, b, 10)),
+        make_tx(2, c, token_transfer_script(user_token_b, c, d, 20)),
+    ];
+    let cross_part = DagPartition::analyze(&cross_contract);
+    assert_eq!(cross_part.components.len(), 2);
+    assert_eq!(cross_part.components[0], vec![0]);
+    assert_eq!(cross_part.components[1], vec![1]);
+    assert_eq!(cross_part.non_fast_count, 2);
 }
 
 #[test]
@@ -793,13 +805,17 @@ async fn block_stm_isolates_policy_deploy_and_oracle_side_effects() {
         },
         1,
     );
-    let policy_txs = vec![
+    let mut policy_txs = vec![
         make_tx(1, committee, fee_script),
         make_tx(2, a, token_transfer_script(gas, a, b, 10_000_000)),
         make_tx(3, b, token_transfer_script(gas, b, c, 5_000_000)),
         make_dynamic_gas_transfer_tx(4, a, c, 1_000_000),
         make_dynamic_gas_transfer_tx(5, c, b, 500_000),
     ];
+    // Pad to >= 10 transactions so Block-STM engages past the small-block inline gate.
+    for i in 0..5u32 {
+        policy_txs.push(make_tx(50 + i, c, vec![OpCode::RET.byte()]));
+    }
     let policy_funds = [
         (committee, 10 * TEST_MODE_GAS),
         (a, 10 * TEST_MODE_GAS),

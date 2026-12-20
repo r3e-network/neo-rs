@@ -66,11 +66,11 @@ fn maybe_enable_import_batch_profile(cli: &NodeCli) {
         return;
     }
     if !crate::env::is_set("NEO_MDBX_SYNC_PROFILE") {
-        set_env_var("NEO_MDBX_SYNC_PROFILE", "catch_up");
+        set_env_var("NEO_MDBX_SYNC_PROFILE", "fast_sync");
         info!(
             target: "neo",
-            profile = "catch_up",
-            "auto-selected MDBX catch_up sync profile for --import-acc (set NEO_MDBX_SYNC_PROFILE to override)"
+            profile = "fast_sync",
+            "auto-selected MDBX fast_sync sync profile for --import-acc (set NEO_MDBX_SYNC_PROFILE to override)"
         );
     }
 }

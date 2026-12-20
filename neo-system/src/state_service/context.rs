@@ -34,6 +34,12 @@ pub trait StateCommitContext: Send + Sync {
     fn publish_post_persist_commit(&self, event: PostPersistCommit) {
         let _ = event;
     }
+
+    /// Returns whether the runtime is currently in bulk catch-up / fast-sync mode
+    /// (allowing non-durable append-only history writes flushed at checkpoints).
+    fn is_fast_sync_mode(&self) -> bool {
+        false
+    }
 }
 
 impl StateCommitContext for crate::neo_system::NeoSystemContext {
@@ -52,5 +58,9 @@ impl StateCommitContext for crate::neo_system::NeoSystemContext {
 
     fn publish_post_persist_commit(&self, event: PostPersistCommit) {
         self.event_bus().publish_post_persist_commit(event);
+    }
+
+    fn is_fast_sync_mode(&self) -> bool {
+        crate::neo_system::NeoSystemContext::is_fast_sync_mode(self)
     }
 }

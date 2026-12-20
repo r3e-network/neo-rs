@@ -1000,7 +1000,8 @@ impl EmptyBatchFastState {
         let mut tracked_writes = Vec::with_capacity(
             2 + self.committee_script_hashes.len() + self.voter_rewards.len() + extra_tracked,
         );
-        if let Some((block_hash, index)) = self.last_current_block.take() {
+        let last_block_for_memo = self.last_current_block.take();
+        if let Some((block_hash, index)) = last_block_for_memo {
             let entry = self
                 .ledger
                 .encode_current_block_entry(&block_hash, index)
@@ -1042,7 +1043,7 @@ impl EmptyBatchFastState {
             }
         }
 
-        if direct_raw_to_store {
+        let res = if direct_raw_to_store {
             snapshot
                 .try_update_batch_uncached(tracked_writes)
                 .map_err(|error| error.to_string())?;
@@ -1062,6 +1063,17 @@ impl EmptyBatchFastState {
             snapshot
                 .try_update_batch_uncached(tracked_writes)
                 .map_err(|error| error.to_string())
+        };
+        if res.is_ok()
+            && let Some((block_hash, index)) = last_block_for_memo
+        {
+            use neo_storage::persistence::ReadOnlyStoreGeneric;
+            NeoToken::advance_gas_per_block_memo(
+                snapshot.store_token(),
+                block_hash,
+                index.saturating_add(1),
+            );
         }
+        res
     }
 }

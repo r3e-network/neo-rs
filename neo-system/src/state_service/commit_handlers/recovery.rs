@@ -277,9 +277,18 @@ impl StateServiceCommitHandlers {
     /// The committed phase performs no storage writes: it only consumes the
     /// pending value, advances the in-memory trie baseline and returns the root
     /// for event publication.
+    #[cfg(test)]
     pub(super) fn persist_pending_state_root(
         &self,
         index: u32,
+    ) -> Result<Option<StateRoot>, StateServiceError> {
+        self.persist_pending_state_root_with_durability(index, true)
+    }
+
+    pub(super) fn persist_pending_state_root_with_durability(
+        &self,
+        index: u32,
+        durable_history: bool,
     ) -> Result<Option<StateRoot>, StateServiceError> {
         let (state_root, root_node, dehydrate_cache) = {
             let mut trie_state = self.trie_state.lock();
@@ -369,21 +378,14 @@ impl StateServiceCommitHandlers {
             && undo_height == state_root.index
             && new_root == state_root.root_hash
         {
-            if let Some(history) = self.flat_history() {
+            if self.has_flat_history.load(Ordering::Acquire) {
                 let record = neo_storage::persistence::providers::static_file::FlatHistoryRecord {
                     height: undo_height,
                     prev_root: prev_root.to_array(),
                     new_root: new_root.to_array(),
                     reverse_changes: reverse_changes.clone(),
                 };
-                if let Err(err) = history.append_block(&record, true) {
-                    warn!(
-                        target: "neo::state_service",
-                        height = undo_height,
-                        error = %err,
-                        "failed to append flat history reverse changeset"
-                    );
-                }
+                self.append_or_stage_flat_history_records(vec![record], durable_history);
             }
             self.undo_ring
                 .record_block(undo_height, prev_root, new_root, reverse_changes);

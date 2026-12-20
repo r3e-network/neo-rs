@@ -375,6 +375,11 @@ pub struct StateServiceCommitHandlers {
     has_flat_history: Arc<AtomicBool>,
     /// Reverse deltas staged for the currently pending block until `committed`.
     pending_undo: Arc<Mutex<Option<PendingUndoBlock>>>,
+    /// Active physical write-back batch nesting depth for coalescing flat-history writes.
+    flat_history_batch_depth: Arc<std::sync::atomic::AtomicUsize>,
+    /// Coalesced flat-history reverse-changeset records accumulated during a physical batch.
+    pending_batch_flat_history:
+        Arc<Mutex<Vec<neo_storage::persistence::providers::static_file::FlatHistoryRecord>>>,
     /// Optional non-blocking Stage-B MPT worker pipeline (`--state-root-async`).
     async_pipeline:
         Arc<Mutex<Option<Arc<crate::state_service::async_pipeline::AsyncStateRootPipeline>>>>,

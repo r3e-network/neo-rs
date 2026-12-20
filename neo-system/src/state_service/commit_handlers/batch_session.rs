@@ -542,9 +542,7 @@ impl StagedStateRootBatchCommit<'_> {
         }
         let flat_history = self.handlers.flat_history();
         let pending_undo = std::mem::take(&mut self.pending_undo_blocks);
-        if let Some(ref history) = flat_history
-            && !pending_undo.is_empty()
-        {
+        if flat_history.is_some() && !pending_undo.is_empty() {
             let records: Vec<neo_storage::persistence::providers::static_file::FlatHistoryRecord> =
                 pending_undo
                     .iter()
@@ -558,14 +556,8 @@ impl StagedStateRootBatchCommit<'_> {
                     })
                     .collect();
             let durable = pending_undo.len() == 1;
-            if let Err(err) = history.append_blocks_batch(&records, durable) {
-                warn!(
-                    target: "neo::state_service",
-                    count = records.len(),
-                    error = %err,
-                    "failed to append batch flat history reverse changesets"
-                );
-            }
+            self.handlers
+                .append_or_stage_flat_history_records(records, durable);
         }
         for (undo_height, prev_root, new_root, reverse_changes) in pending_undo {
             self.handlers
