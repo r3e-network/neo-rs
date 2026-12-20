@@ -5,6 +5,8 @@
 mod coverage;
 mod oracle_pool;
 mod shrink;
+mod soak;
+mod soak_probes;
 mod targets;
 
 use clap::{Parser, Subcommand};
@@ -17,7 +19,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
-use targets::{ALL_TARGETS, run_target};
+use targets::{ALL_TARGETS, SOAK_TARGETS, run_target};
 
 mod parking_lot_stub {
     pub(crate) use std::sync::Mutex;
@@ -58,6 +60,31 @@ enum Commands {
         #[arg(long)]
         no_oracle: bool,
     },
+    /// Runs the continuous multi-hour streaming soak engine with 4-way self-checks,
+    /// watchdog-guarded oracle pools, cluster deduplication, auto-shrink, and checkpoints.
+    Soak {
+        /// Total runtime duration (e.g. `30s`, `5m`, `4h`, `12h`).
+        #[arg(long, default_value = "4h")]
+        duration: String,
+        /// Number of parallel fuzz/self-check generator threads.
+        #[arg(long, default_value_t = 16)]
+        fuzz_workers: usize,
+        /// Number of persistent 3-way oracle subprocess trios.
+        #[arg(long, default_value_t = 8)]
+        oracle_pools: usize,
+        /// Directory for persisted coverage bitmap, corpus seeds, and cluster ledger.
+        #[arg(long, default_value = "tools/parity-oracle/corpus")]
+        corpus_dir: PathBuf,
+        /// Directory for deduplicated divergence JSONs, shrunk PoCs, and `soak_summary.json`.
+        #[arg(long, default_value = "tools/parity-oracle/divergences")]
+        out_dir: PathBuf,
+        /// Deterministic base seed.
+        #[arg(long, default_value_t = 20261220)]
+        seed: u64,
+        /// Skip spawning external C#/Go/Rust oracle subprocesses (in-process self-checks only).
+        #[arg(long)]
+        no_oracle: bool,
+    },
     /// Minimizes a recorded divergence JSON via delta-debugging.
     Shrink {
         /// Path to the divergence JSON containing `req`.
@@ -79,8 +106,38 @@ fn main() {
 
     match cli.command {
         Commands::ListTargets => {
-            for t in ALL_TARGETS {
+            for t in SOAK_TARGETS {
                 println!("{t}");
+            }
+        }
+        Commands::Soak {
+            duration,
+            fuzz_workers,
+            oracle_pools,
+            corpus_dir,
+            out_dir,
+            seed,
+            no_oracle,
+        } => {
+            let parsed_duration = match soak::parse_duration(&duration) {
+                Ok(d) => d,
+                Err(e) => {
+                    eprintln!("invalid --duration: {e}");
+                    std::process::exit(2);
+                }
+            };
+            let cfg = soak::SoakConfig {
+                duration: parsed_duration,
+                fuzz_workers,
+                oracle_pools,
+                corpus_dir,
+                out_dir,
+                seed,
+                no_oracle,
+            };
+            if let Err(e) = soak::run_soak(&repo_root, &cfg) {
+                eprintln!("soak exited with error: {e}");
+                std::process::exit(1);
             }
         }
         Commands::Shrink { input, output_dir } => {
@@ -143,18 +200,26 @@ fn main() {
                             buf.resize(len, 0);
                             rng.fill_bytes(&mut buf);
                         } else {
-                            let snap = corpus.lock().ok().and_then(|c| {
-                                if c.is_empty() {
-                                    None
-                                } else {
-                                    Some(c[rng.range(c.len())].clone())
-                                }
-                            });
+                            let (snap, splice_snap) = corpus
+                                .lock()
+                                .ok()
+                                .map(|c| {
+                                    if c.is_empty() {
+                                        (None, Vec::new())
+                                    } else {
+                                        let chosen = c[rng.range(c.len())].clone();
+                                        let mut splice = Vec::with_capacity(4);
+                                        for _ in 0..4 {
+                                            splice.push(c[rng.range(c.len())].clone());
+                                        }
+                                        (Some(chosen), splice)
+                                    }
+                                })
+                                .unwrap_or((None, Vec::new()));
                             if let Some(s) = snap {
                                 buf = s;
                             }
-                            let empty: &[Vec<u8>] = &[];
-                            mutate_seed(&mut rng, empty, &mut buf);
+                            mutate_seed(&mut rng, &splice_snap, &mut buf);
                         }
 
                         let outcome = run_target(t_name, &buf, &bitmap);

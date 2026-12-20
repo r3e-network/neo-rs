@@ -12,6 +12,17 @@ pub(crate) fn shrink_divergence(
     input_path: &Path,
     output_dir: &Path,
 ) -> Result<(), String> {
+    let mut trio = ThreeWayTrio::spawn_from_repo(repo_root)?;
+    shrink_divergence_with_trio(&mut trio, input_path, output_dir).map(|_| ())
+}
+
+/// Shrinks a divergence JSON artifact reusing an existing persistent [`ThreeWayTrio`]
+/// and returns the path of the generated `.shrunk.json` report.
+pub(crate) fn shrink_divergence_with_trio(
+    trio: &mut ThreeWayTrio,
+    input_path: &Path,
+    output_dir: &Path,
+) -> Result<std::path::PathBuf, String> {
     let raw = std::fs::read_to_string(input_path).map_err(|e| e.to_string())?;
     let doc: Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
     let mut best_req = doc
@@ -23,7 +34,6 @@ pub(crate) fn shrink_divergence(
         .and_then(Value::as_str)
         .unwrap_or("RS_OUTLIER");
 
-    let mut trio = ThreeWayTrio::spawn_from_repo(repo_root)?;
     let (orig_state, mut best_cs, mut best_go, mut best_rs) = trio.evaluate(&best_req)?;
     if orig_state == TriState::AllMatch || orig_state == TriState::HarnessError {
         return Err(format!(
@@ -165,7 +175,7 @@ pub(crate) fn shrink_divergence(
         out_path.display(),
         disasm.len()
     );
-    Ok(())
+    Ok(out_path)
 }
 
 fn disassemble(bytes: &[u8]) -> Vec<String> {

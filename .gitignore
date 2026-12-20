@@ -211,6 +211,7 @@ state-root-diff-memory/
 /.agents/
 /tools/parity-oracle/csharp-oracle/bin/
 /tools/parity-oracle/csharp-oracle/obj/
+/tools/parity-oracle/corpus/
 /tools/parity-oracle/divergences/
 /tools/parity-oracle/last_report.json
 

@@ -26,7 +26,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 
 const ORACLE_NETWORK_MAGIC: u32 = 860_833_102;
-const DEFAULT_TIMESTAMP_MS: u64 = 1_700_000_000_000;
+pub(crate) const DEFAULT_TIMESTAMP_MS: u64 = 1_700_000_000_000;
 
 /// Nine hardforks supported identically across C# v3.11.3, NeoGo v0.124.0, and neo-rs.
 const COMMON_HARDFORKS: &[&str] = &[
@@ -51,7 +51,8 @@ const MAINNET_COMMITTEE_HEX: [&str; 7] = [
     "02486fd15702c4490a26703112a5cc1d0923fd697a33406bd5a1c00e0013b09a70",
 ];
 
-/// All seven structure-aware fuzz target identifiers.
+/// All 7 burst-mode targets (plus `lifecycle_hardfork_crossing` and
+/// `internal_4way_self_diff` included in [`SOAK_TARGETS`]).
 pub(crate) const ALL_TARGETS: &[&str] = &[
     "vm_cfg_and_compounds",
     "stdlib_crypto_json",
@@ -60,6 +61,19 @@ pub(crate) const ALL_TARGETS: &[&str] = &[
     "dbft_mixed_mesh",
     "mempool_and_fees",
     "wire_partition_and_rpc",
+];
+
+/// Full 9-target set used by continuous `soak` runs.
+pub(crate) const SOAK_TARGETS: &[&str] = &[
+    "vm_cfg_and_compounds",
+    "stdlib_crypto_json",
+    "stateful_multiblock",
+    "mpt_trie_and_proofs",
+    "dbft_mixed_mesh",
+    "mempool_and_fees",
+    "wire_partition_and_rpc",
+    "lifecycle_hardfork_crossing",
+    "internal_4way_self_diff",
 ];
 
 /// Outcome of executing one fuzz iteration in-process inside `neo-rs`.
@@ -85,6 +99,12 @@ pub(crate) fn run_target(target: &str, data: &[u8], bitmap: &CoverageBitmap) -> 
         "dbft_mixed_mesh" => target_dbft_mixed_mesh(&mut u, bitmap),
         "mempool_and_fees" => target_mempool_and_fees(&mut u, bitmap),
         "wire_partition_and_rpc" => target_wire_partition_and_rpc(&mut u, bitmap),
+        "lifecycle_hardfork_crossing" => {
+            crate::soak_probes::target_lifecycle_hardfork_crossing(&mut u, bitmap)
+        }
+        "internal_4way_self_diff" => {
+            crate::soak_probes::target_internal_4way_self_diff(&mut u, bitmap)
+        }
         _ => FuzzExecOutcome {
             new_coverage: false,
             internal_bug: Some(format!("unknown target: {target}")),
@@ -97,7 +117,7 @@ fn pick_hardfork(u: &mut Unstructured<'_>) -> &'static str {
     COMMON_HARDFORKS[u.int_in_range(0usize..=(COMMON_HARDFORKS.len() - 1)).unwrap_or(8)]
 }
 
-fn oracle_bft_account() -> UInt160 {
+pub(crate) fn oracle_bft_account() -> UInt160 {
     static BFT: OnceLock<UInt160> = OnceLock::new();
     *BFT.get_or_init(|| {
         let points: Vec<ECPoint> = MAINNET_COMMITTEE_HEX
@@ -155,7 +175,7 @@ fn serialize_unsigned_tx(
     (unsigned, hash_le)
 }
 
-fn build_pusht_tx(
+pub(crate) fn build_pusht_tx(
     nonce: u32,
     sys_fee: i64,
     net_fee: i64,
@@ -218,7 +238,7 @@ fn build_signed_tx(
     (buf, UInt256::from_bytes(&hash_le).expect("tx hash"))
 }
 
-fn build_transfer_script(
+pub(crate) fn build_transfer_script(
     asset: &UInt160,
     from: &UInt160,
     to: &UInt160,
@@ -400,7 +420,7 @@ fn target_vm_cfg_and_compounds(u: &mut Unstructured<'_>, bitmap: &CoverageBitmap
 
     let hardfork = pick_hardfork(u);
     let mut script_bytes = Vec::with_capacity(80);
-    let mode = u.int_in_range(0u8..=4).unwrap_or(0);
+    let mode = u.int_in_range(0u8..=5).unwrap_or(0);
     match mode {
         0 => {
             // Structured TRY/CATCH: CATCH returns the caught exception item directly
@@ -415,6 +435,39 @@ fn target_vm_cfg_and_compounds(u: &mut Unstructured<'_>, bitmap: &CoverageBitmap
             script_bytes.push(3);
             script_bytes.push(OpCode::RET.byte()); // catch handler: leave exception on stack
             script_bytes.push(OpCode::RET.byte()); // normal exit
+        }
+        5 => {
+            // Two-level nested TRY/CATCH/FINALLY where FINALLY mutates local0 or throws.
+            let body = build_random_body(u, ARITH_AND_STACK, 6, STACK_TYPES);
+            let throw_in_finally = u.arbitrary::<bool>().unwrap_or(false);
+            let mut inner = Vec::with_capacity(body.len() + 14);
+            inner.push(OpCode::TRY.byte());
+            inner.push((5 + body.len()) as u8);
+            inner.push((6 + body.len()) as u8);
+            inner.extend_from_slice(&body);
+            inner.push(OpCode::ENDTRY.byte());
+            inner.push(3);
+            inner.push(OpCode::ENDTRY.byte()); // catch: propagate via ENDTRY
+            inner.push(2);
+            if throw_in_finally {
+                inner.push(OpCode::PUSH1.byte());
+                inner.push(OpCode::THROW.byte());
+            } else {
+                inner.push(OpCode::PUSH7.byte());
+                inner.push(OpCode::STLOC0.byte());
+                inner.push(OpCode::ENDFINALLY.byte());
+            }
+            let outer_catch = (5 + inner.len()) as u8;
+            script_bytes.extend_from_slice(&[OpCode::INITSLOT.byte(), 1, 0, OpCode::PUSH0.byte(), OpCode::STLOC0.byte()]);
+            script_bytes.push(OpCode::TRY.byte());
+            script_bytes.push(outer_catch);
+            script_bytes.push(0);
+            script_bytes.extend_from_slice(&inner);
+            script_bytes.push(OpCode::ENDTRY.byte());
+            script_bytes.push(3);
+            script_bytes.push(OpCode::RET.byte()); // outer catch returns exception item
+            script_bytes.push(OpCode::LDLOC0.byte());
+            script_bytes.push(OpCode::RET.byte());
         }
         1 => {
             // Leading INITSLOT + bounded countdown loop.
@@ -534,7 +587,10 @@ fn target_vm_cfg_and_compounds(u: &mut Unstructured<'_>, bitmap: &CoverageBitmap
     let _ = engine.load_script(script.clone(), -1, 0);
     let limits = ExecutionEngineLimits::default();
     let interp_state = engine.execute();
+    // Real state-machine transition edges: terminal state, instruction count bucket, result depth.
     new_cov |= bitmap.record_edge(0xCAFE, interp_state as u64, 1);
+    new_cov |= bitmap.record_edge(0xCAFF, engine.instructions_executed.min(1024) / 8, 1);
+    new_cov |= bitmap.record_edge(0xCB00, engine.result_stack().len() as u64, 1);
 
     // In-process 3-way self-check: Interpreter vs RegisterIR vs Cranelift JIT.
     if let Some(ir) = neo_vm::register_ir::RegisterIrProgram::lower(&script)
@@ -1027,6 +1083,13 @@ fn target_mpt_trie_and_proofs(u: &mut Unstructured<'_>, bitmap: &CoverageBitmap)
     let path_store = MemorySnapshot::new();
     let bu_hash = build_hash_trie_bottom_up(&hash_store, &sorted_vec).ok();
     let bu_path = build_path_trie_bottom_up(&path_store, &sorted_vec).ok();
+    if let Some(ref s) = bu_hash {
+        new_cov |= bitmap.record_edge(0x410, s.nodes_written as u64, 1);
+        new_cov |= bitmap.record_edge(0x411, s.leaf_count as u64, 1);
+    }
+    if let Some(ref s) = bu_path {
+        new_cov |= bitmap.record_edge(0x412, s.nodes_written as u64, 1);
+    }
     let bu_root = bu_hash.map(|s| s.root_hash).unwrap_or(None);
     let path_root = bu_path.map(|s| s.root_hash).unwrap_or(None);
 

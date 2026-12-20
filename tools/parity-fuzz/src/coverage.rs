@@ -1,11 +1,12 @@
-//! Lock-free 65,536-slot edge-coverage bitmap and structure-aware seed mutator.
+//! Lock-free 65,536-slot edge-coverage bitmap, persistence, and structure-aware seed mutator.
 
+use std::path::Path;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 /// Number of edge slots in the AFL++-style coverage bitmap.
 pub(crate) const BITMAP_SIZE: usize = 65_536;
 
-/// Lock-free shared edge-coverage map updated concurrently by Rayon workers.
+/// Lock-free shared edge-coverage map updated concurrently by fuzz workers.
 pub(crate) struct CoverageBitmap {
     slots: Box<[AtomicU8; BITMAP_SIZE]>,
 }
@@ -60,6 +61,42 @@ impl CoverageBitmap {
             .filter(|s| s.load(Ordering::Relaxed) != 0)
             .count()
     }
+
+    /// Atomically persists the raw 65,536-byte bitmap for cross-session soak resume.
+    pub(crate) fn save_to_file(&self, path: &Path) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let bytes: Vec<u8> = self
+            .slots
+            .iter()
+            .map(|s| s.load(Ordering::Relaxed))
+            .collect();
+        let tmp = path.with_extension("tmp");
+        std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
+        std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+    }
+
+    /// Merges a previously persisted bitmap from `path` into `self` if present.
+    pub(crate) fn load_from_file(&self, path: &Path) -> Result<bool, String> {
+        if !path.exists() {
+            return Ok(false);
+        }
+        let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+        if bytes.len() != BITMAP_SIZE {
+            return Err(format!(
+                "bitmap size mismatch at {}: expected {BITMAP_SIZE}, got {}",
+                path.display(),
+                bytes.len()
+            ));
+        }
+        for (slot, &b) in self.slots.iter().zip(&bytes) {
+            if b != 0 {
+                slot.fetch_or(b, Ordering::Relaxed);
+            }
+        }
+        Ok(true)
+    }
 }
 
 #[inline]
@@ -76,7 +113,7 @@ const fn hit_bucket(hits: u32) -> u8 {
     }
 }
 
-/// Deterministic fast PRNG (SplitMix64 + Xoshiro256-style step) for lock-free fuzz threads.
+/// Deterministic fast PRNG (SplitMix64) for lock-free fuzz threads.
 #[derive(Debug, Clone)]
 pub(crate) struct FuzzRng {
     state: u64,
@@ -118,7 +155,7 @@ impl FuzzRng {
     }
 }
 
-/// Applies AFL-style havoc / boundary-dictionary / splice mutations to `input`.
+/// Applies AFL-style havoc / boundary-dictionary / cross-seed splice mutations to `input`.
 pub(crate) fn mutate_seed(rng: &mut FuzzRng, corpus: &[Vec<u8>], input: &mut Vec<u8>) {
     const INTERESTING_BYTES: &[u8] = &[
         0x00, 0x01, 0x02, 0x0F, 0x10, 0x11, 0x20, 0x3B, 0x3C, 0x3D, 0x3E, 0x3F, 0x40, 0x57, 0x7F,
@@ -129,9 +166,9 @@ pub(crate) fn mutate_seed(rng: &mut FuzzRng, corpus: &[Vec<u8>], input: &mut Vec
         rng.fill_bytes(input);
         return;
     }
-    let ops = 1 + rng.range(4);
+    let ops = 1 + rng.range(5);
     for _ in 0..ops {
-        match rng.range(6) {
+        match rng.range(7) {
             0 => {
                 // Bit flip
                 let pos = rng.range(input.len());
@@ -148,7 +185,7 @@ pub(crate) fn mutate_seed(rng: &mut FuzzRng, corpus: &[Vec<u8>], input: &mut Vec
                 let delta = (rng.range(7) as i8) - 3;
                 input[pos] = input[pos].wrapping_add(delta as u8);
             }
-            3 if input.len() < 1024 => {
+            3 if input.len() < 2048 => {
                 // Insert random byte
                 let pos = rng.range(input.len());
                 let val = (rng.next_u64() & 0xFF) as u8;
@@ -160,7 +197,7 @@ pub(crate) fn mutate_seed(rng: &mut FuzzRng, corpus: &[Vec<u8>], input: &mut Vec
                 input.remove(pos);
             }
             5 if !corpus.is_empty() => {
-                // Splice crossover with another corpus entry
+                // Cross-seed splice crossover with another corpus entry
                 let other = &corpus[rng.range(corpus.len())];
                 if !other.is_empty() {
                     let cut_a = rng.range(input.len());
@@ -168,9 +205,21 @@ pub(crate) fn mutate_seed(rng: &mut FuzzRng, corpus: &[Vec<u8>], input: &mut Vec
                     let take = (other.len() - cut_b).min(256);
                     input.truncate(cut_a);
                     input.extend_from_slice(&other[cut_b..cut_b + take]);
-                    if input.len() > 1024 {
-                        input.truncate(1024);
+                    if input.len() > 2048 {
+                        input.truncate(2048);
                     }
+                }
+            }
+            6 if corpus.len() >= 2 && input.len() > 4 => {
+                // Double-point gene swap from another corpus entry
+                let other = &corpus[rng.range(corpus.len())];
+                if other.len() >= 4 {
+                    let dst = rng.range(input.len() - 2);
+                    let src = rng.range(other.len() - 2);
+                    let span = (1 + rng.range(16))
+                        .min(input.len() - dst)
+                        .min(other.len() - src);
+                    input[dst..dst + span].copy_from_slice(&other[src..src + span]);
                 }
             }
             _ => {
