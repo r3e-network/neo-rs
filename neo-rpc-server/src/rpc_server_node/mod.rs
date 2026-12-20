@@ -28,18 +28,48 @@ pub struct RpcServerNode;
 impl RpcServerNode {
     /// Registers the node JSON-RPC handlers.
     pub fn register_handlers() -> Vec<RpcHandler> {
-        super::rpc_handlers![
+        let mut handlers = super::rpc_handlers![
             "getconnectioncount" => Self::get_connection_count,
             "getpeers" => Self::get_peers,
             "getversion" => Self::get_version,
             "relay" => relay::relay,
             "sendrawtransaction" => Self::send_raw_transaction,
             "submitblock" => Self::submit_block,
-        ]
+        ];
+        for handler in &mut handlers {
+            match handler.descriptor().name.as_str() {
+                "getconnectioncount" => {
+                    let current = std::mem::replace(
+                        handler,
+                        RpcHandler::new(handler.descriptor().clone(), handler.callback()),
+                    );
+                    *handler = current
+                        .with_raw_callback(Arc::new(Self::get_connection_count_raw))
+                        .with_inline_safe();
+                }
+                "getversion" => {
+                    let current = std::mem::replace(
+                        handler,
+                        RpcHandler::new(handler.descriptor().clone(), handler.callback()),
+                    );
+                    *handler = current.with_inline_safe();
+                }
+                _ => {}
+            }
+        }
+        handlers
     }
 
     fn get_connection_count(server: &RpcServer, _params: &[Value]) -> Result<Value, RpcError> {
         Self::with_local_node(server, |node| json!(node.connected_peers_count()))
+    }
+
+    fn get_connection_count_raw(
+        server: &RpcServer,
+        _params: &[Value],
+    ) -> Result<Vec<u8>, RpcError> {
+        let local = Self::fetch_local_node(server)?;
+        Ok(local.connected_peers_count().to_string().into_bytes())
     }
 
     fn get_peers(server: &RpcServer, _params: &[Value]) -> Result<Value, RpcError> {

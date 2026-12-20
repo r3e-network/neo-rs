@@ -493,3 +493,71 @@ fn heavy_rpc_byte_precheck_skips_light_requests_and_keeps_escapes_and_mixed_case
     assert!(handlers::body_contains_heavy_method_hint(params_only));
     assert_eq!(handlers::count_heavy_rpc_invocations(params_only), 0);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn inline_safe_read_rpcs_rest_v1_and_blocking_getpeers_work_in_tokio_runtime() {
+    let system = test_system();
+    let mut server = RpcServer::new(system, RpcServerConfig::default());
+    server.register_handlers(RpcServerBlockchain::register_handlers());
+    server.register_handlers(RpcServerNode::register_handlers());
+    server.register_handlers(crate::rpc_server_utilities::RpcServerUtilities::register_handlers());
+    let server = Arc::new(RwLock::new(server));
+    let routes = build_rpc_routes(
+        Arc::downgrade(&server),
+        Arc::new(HashSet::new()),
+        Arc::new(None),
+        RpcServerConfig::default(),
+        None,
+    );
+
+    // 1. Inline-safe POST JSON-RPC calls (getblockcount, getconnectioncount, validateaddress).
+    for (method, params) in [
+        ("getblockcount", json!([])),
+        ("getconnectioncount", json!([])),
+        ("validateaddress", json!(["not-an-address"])),
+    ] {
+        let payload = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": method,
+            "params": params,
+        }))
+        .unwrap();
+        let req = axum::http::Request::builder()
+            .method("POST")
+            .uri("/")
+            .header("content-length", payload.len().to_string())
+            .body(axum::body::Body::from(payload))
+            .unwrap();
+        let (status, _, body) = send_test_request(&routes, req).await;
+        assert_eq!(status, StatusCode::OK, "POST {method}");
+        let parsed: Value = serde_json::from_slice(&body).expect("json body");
+        assert!(parsed.get("result").is_some(), "POST {method} -> {parsed}");
+    }
+
+    // 2. Direct REST v1 GET route (zero JSON-RPC round-trip).
+    let req = axum::http::Request::builder()
+        .method("GET")
+        .uri("/api/v1/height")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let (status, _, body) = send_test_request(&routes, req).await;
+    assert_eq!(status, StatusCode::OK);
+    let parsed: Value = serde_json::from_slice(&body).expect("json body");
+    assert!(parsed.get("result").is_some(), "/api/v1/height -> {parsed}");
+
+    // 3. `getpeers` calls `block_on_rpc` and MUST still offload to `spawn_blocking`.
+    let peers_payload =
+        serde_json::to_vec(&json!({"jsonrpc": "2.0", "id": 2, "method": "getpeers", "params": []}))
+            .unwrap();
+    let req = axum::http::Request::builder()
+        .method("POST")
+        .uri("/")
+        .header("content-length", peers_payload.len().to_string())
+        .body(axum::body::Body::from(peers_payload))
+        .unwrap();
+    let (status, _, body) = send_test_request(&routes, req).await;
+    assert_eq!(status, StatusCode::OK);
+    let parsed: Value = serde_json::from_slice(&body).expect("json body");
+    assert!(parsed["result"]["connected"].is_array(), "getpeers -> {parsed}");
+}

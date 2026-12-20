@@ -52,12 +52,14 @@ pub struct RpcHandler {
     descriptor: RpcMethodDescriptor,
     callback: Arc<RpcCallback>,
     raw_callback: Option<Arc<RpcRawCallback>>,
+    inline_safe: bool,
 }
 
 impl std::fmt::Debug for RpcHandler {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RpcHandler")
             .field("descriptor", &self.descriptor)
+            .field("inline_safe", &self.inline_safe)
             .finish_non_exhaustive()
     }
 }
@@ -69,6 +71,7 @@ impl RpcHandler {
             descriptor,
             callback,
             raw_callback: None,
+            inline_safe: false,
         }
     }
 
@@ -77,6 +80,20 @@ impl RpcHandler {
     pub fn with_raw_callback(mut self, raw_callback: Arc<RpcRawCallback>) -> Self {
         self.raw_callback = Some(raw_callback);
         self
+    }
+
+    /// Marks this handler as safe to run inline on a Tokio async worker thread
+    /// (non-blocking, VM-free, and never calls `block_on_rpc` / `block_on_send`).
+    #[must_use]
+    pub const fn with_inline_safe(mut self) -> Self {
+        self.inline_safe = true;
+        self
+    }
+
+    /// Returns whether this handler may execute inline without `spawn_blocking`.
+    #[must_use]
+    pub const fn is_inline_safe(&self) -> bool {
+        self.inline_safe
     }
 
     /// Returns the method metadata descriptor.

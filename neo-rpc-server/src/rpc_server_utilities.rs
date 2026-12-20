@@ -19,6 +19,9 @@ impl RpcServerUtilities {
             "listplugins" => Self::list_plugins_handler,
             "validateaddress" => Self::validate_address_handler,
         ]
+        .into_iter()
+        .map(RpcHandler::with_inline_safe)
+        .collect()
     }
 
     fn list_plugins_handler(server: &RpcServer, _params: &[Value]) -> Result<Value, RpcError> {

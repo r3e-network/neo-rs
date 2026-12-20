@@ -56,24 +56,38 @@ impl RpcServerBlockchain {
             "getcommittee" => Self::get_committee,
         ];
         for handler in &mut handlers {
-            let raw: Option<Arc<crate::rpc_server::RpcRawCallback>> =
-                match handler.descriptor().name.as_str() {
-                    "getbestblockhash" => Some(Arc::new(Self::get_best_block_hash_raw)),
-                    "getblockcount" => Some(Arc::new(Self::get_block_count_raw)),
-                    "getblockheadercount" => Some(Arc::new(Self::get_block_header_count_raw)),
-                    "getblockhash" => Some(Arc::new(Self::get_block_hash_raw)),
-                    "getblock" => Some(Arc::new(Self::get_block_raw)),
-                    "getblockheader" => Some(Arc::new(Self::get_block_header_raw)),
-                    "getrawtransaction" => Some(Arc::new(Self::get_raw_transaction_raw)),
-                    "gettransactionheight" => Some(Arc::new(Self::get_transaction_height_raw)),
-                    _ => None,
-                };
-            if let Some(raw_cb) = raw {
-                let current = std::mem::replace(
+            let name = handler.descriptor().name.as_str();
+            let raw: Option<Arc<crate::rpc_server::RpcRawCallback>> = match name {
+                "getbestblockhash" => Some(Arc::new(Self::get_best_block_hash_raw)),
+                "getblockcount" => Some(Arc::new(Self::get_block_count_raw)),
+                "getblockheadercount" => Some(Arc::new(Self::get_block_header_count_raw)),
+                "getblockhash" => Some(Arc::new(Self::get_block_hash_raw)),
+                "getblock" => Some(Arc::new(Self::get_block_raw)),
+                "getblockheader" => Some(Arc::new(Self::get_block_header_raw)),
+                "getrawtransaction" => Some(Arc::new(Self::get_raw_transaction_raw)),
+                "gettransactionheight" => Some(Arc::new(Self::get_transaction_height_raw)),
+                _ => None,
+            };
+            let inline_safe = matches!(
+                name,
+                "getbestblockhash"
+                    | "getblockcount"
+                    | "getblockheadercount"
+                    | "getblockhash"
+                    | "getrawmempool"
+            );
+            if raw.is_some() || inline_safe {
+                let mut current = std::mem::replace(
                     handler,
                     RpcHandler::new(handler.descriptor().clone(), handler.callback()),
                 );
-                *handler = current.with_raw_callback(raw_cb);
+                if let Some(raw_cb) = raw {
+                    current = current.with_raw_callback(raw_cb);
+                }
+                if inline_safe {
+                    current = current.with_inline_safe();
+                }
+                *handler = current;
             }
         }
         handlers

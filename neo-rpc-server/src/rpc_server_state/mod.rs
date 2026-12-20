@@ -42,6 +42,18 @@ impl RpcServerState {
             "findstates" => Self::find_states,
             "experimental_getstoragewithproof" => Self::get_storage_with_proof,
         ]
+        .into_iter()
+        .map(|h| {
+            if matches!(
+                h.descriptor().name.as_str(),
+                "getstateheight" | "getstateroot"
+            ) {
+                h.with_inline_safe()
+            } else {
+                h
+            }
+        })
+        .collect()
     }
 
     fn history_args(

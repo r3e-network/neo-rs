@@ -31,7 +31,7 @@ mod tests;
 pub(crate) use cors::BasicAuth;
 use cors::{CorsConfig, apply_cors};
 pub(crate) use gate::HttpGate;
-use handlers::handle_post_request;
+use handlers::{dispatch_direct_rpc_call, handle_post_request};
 
 const MAX_PARAMS_DEPTH: usize = 32;
 
@@ -170,7 +170,7 @@ async fn dispatch_rest_rpc(
     filters: RpcFilters,
     req: Request,
     method: &'static str,
-    params: Value,
+    params: Vec<Value>,
 ) -> HttpResponse {
     let remote = req.extensions().get::<SocketAddr>().copied();
     let origin = req.headers().get(ORIGIN).cloned();
@@ -179,21 +179,7 @@ async fn dispatch_rest_rpc(
         .get(AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
-    let payload = serde_json::to_vec(&json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": method,
-        "params": params,
-    }))
-    .unwrap_or_default();
-    handle_post_request(
-        filters,
-        remote,
-        origin,
-        authorization,
-        bytes::Bytes::from(payload),
-    )
-    .await
+    dispatch_direct_rpc_call(filters, remote, origin, authorization, method, params).await
 }
 
 fn attach_rest_v1_routes(router: Router, filters: RpcFilters) -> Router {
@@ -214,56 +200,56 @@ fn attach_rest_v1_routes(router: Router, filters: RpcFilters) -> Router {
             "/api/v1/height",
             routing::get(move |req: Request| {
                 let f = f_height.clone();
-                async move { dispatch_rest_rpc(f, req, "getblockcount", json!([])).await }
+                async move { dispatch_rest_rpc(f, req, "getblockcount", Vec::new()).await }
             }),
         )
         .route(
             "/api/v1/version",
             routing::get(move |req: Request| {
                 let f = f_version.clone();
-                async move { dispatch_rest_rpc(f, req, "getversion", json!([])).await }
+                async move { dispatch_rest_rpc(f, req, "getversion", Vec::new()).await }
             }),
         )
         .route(
             "/api/v1/stateheight",
             routing::get(move |req: Request| {
                 let f = f_state.clone();
-                async move { dispatch_rest_rpc(f, req, "getstateheight", json!([])).await }
+                async move { dispatch_rest_rpc(f, req, "getstateheight", Vec::new()).await }
             }),
         )
         .route(
             "/api/v1/mempool",
             routing::get(move |req: Request| {
                 let f = f_mempool.clone();
-                async move { dispatch_rest_rpc(f, req, "getrawmempool", json!([])).await }
+                async move { dispatch_rest_rpc(f, req, "getrawmempool", Vec::new()).await }
             }),
         )
         .route(
             "/api/v1/peers",
             routing::get(move |req: Request| {
                 let f = f_peers.clone();
-                async move { dispatch_rest_rpc(f, req, "getconnectioncount", json!([])).await }
+                async move { dispatch_rest_rpc(f, req, "getconnectioncount", Vec::new()).await }
             }),
         )
         .route(
             "/api/v1/committee",
             routing::get(move |req: Request| {
                 let f = f_committee.clone();
-                async move { dispatch_rest_rpc(f, req, "getcommittee", json!([])).await }
+                async move { dispatch_rest_rpc(f, req, "getcommittee", Vec::new()).await }
             }),
         )
         .route(
             "/api/v1/validators",
             routing::get(move |req: Request| {
                 let f = f_validators.clone();
-                async move { dispatch_rest_rpc(f, req, "getnextblockvalidators", json!([])).await }
+                async move { dispatch_rest_rpc(f, req, "getnextblockvalidators", Vec::new()).await }
             }),
         )
         .route(
             "/api/v1/contracts/{hash}",
             routing::get(move |axum::extract::Path(hash): axum::extract::Path<String>, req: Request| {
                 let f = f_contract.clone();
-                async move { dispatch_rest_rpc(f, req, "getcontractstate", json!([hash])).await }
+                async move { dispatch_rest_rpc(f, req, "getcontractstate", vec![Value::String(hash)]).await }
             }),
         )
         .route(
@@ -274,7 +260,7 @@ fn attach_rest_v1_routes(router: Router, filters: RpcFilters) -> Router {
                     let block_id = id
                         .parse::<u32>()
                         .map_or_else(|_| Value::String(id), |h| json!(h));
-                    dispatch_rest_rpc(f, req, "getblock", json!([block_id, 1])).await
+                    dispatch_rest_rpc(f, req, "getblock", vec![block_id, Value::from(1)]).await
                 }
             }),
         )
@@ -282,14 +268,14 @@ fn attach_rest_v1_routes(router: Router, filters: RpcFilters) -> Router {
             "/api/v1/transactions/{hash}",
             routing::get(move |axum::extract::Path(hash): axum::extract::Path<String>, req: Request| {
                 let f = f_tx.clone();
-                async move { dispatch_rest_rpc(f, req, "getrawtransaction", json!([hash, 1])).await }
+                async move { dispatch_rest_rpc(f, req, "getrawtransaction", vec![Value::String(hash), Value::from(1)]).await }
             }),
         )
         .route(
             "/api/v1/applicationlog/{hash}",
             routing::get(move |axum::extract::Path(hash): axum::extract::Path<String>, req: Request| {
                 let f = f_log.clone();
-                async move { dispatch_rest_rpc(f, req, "getapplicationlog", json!([hash])).await }
+                async move { dispatch_rest_rpc(f, req, "getapplicationlog", vec![Value::String(hash)]).await }
             }),
         )
 }

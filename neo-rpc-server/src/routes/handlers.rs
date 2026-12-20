@@ -424,6 +424,126 @@ pub(super) fn body_may_invoke_heavy_rpc(body: &[u8]) -> bool {
     count_heavy_rpc_invocations(body) > 0
 }
 
+const INLINE_POST_MAX_BYTES: usize = 2048;
+
+/// Returns `true` when `obj` can execute directly on the async Tokio worker
+/// thread without `spawn_blocking` (missing/non-string method, disabled,
+/// unknown method, or an opted-in `inline_safe` handler guaranteed free of
+/// `block_on_rpc` calls).
+fn can_execute_object_inline(obj: &Map<String, Value>, filters: &RpcFilters) -> bool {
+    let Some(Value::String(method)) = obj.get("method") else {
+        return true;
+    };
+    let method_key = method.to_ascii_lowercase();
+    if filters.disabled.contains(&method_key) {
+        return true;
+    }
+    let Some(server_arc) = filters.server.upgrade() else {
+        return true;
+    };
+    let Some(handler) = lookup_rpc_handler(&server_arc, &method_key) else {
+        return true;
+    };
+    if !handler.is_inline_safe() {
+        return false;
+    }
+    // `getconnectioncount` and `getversion` only stay non-blocking when the
+    // cached `LocalNode` handle is already attached (fallback calls `block_on_rpc`).
+    if matches!(method_key.as_str(), "getconnectioncount" | "getversion") {
+        return server_arc
+            .read()
+            .system()
+            .context()
+            .local_node_service()
+            .ok()
+            .flatten()
+            .is_some();
+    }
+    true
+}
+
+pub(super) async fn dispatch_direct_rpc_call(
+    filters: RpcFilters,
+    remote: Option<SocketAddr>,
+    origin: Option<HeaderValue>,
+    auth_header: Option<String>,
+    method: &'static str,
+    params: Vec<Value>,
+) -> HttpResponse {
+    let client_ip = remote.map_or(IpAddr::V4(Ipv4Addr::LOCALHOST), |addr| addr.ip());
+    let mut obj = Map::with_capacity(4);
+    obj.insert("jsonrpc".to_string(), Value::String("2.0".to_string()));
+    obj.insert("id".to_string(), Value::from(1));
+    obj.insert("method".to_string(), Value::String(method.to_string()));
+    obj.insert("params".to_string(), Value::Array(params));
+
+    let (response, unauthorized) = if can_execute_object_inline(&obj, &filters) {
+        let outcome = process_object(obj, &filters, auth_header.as_deref(), Some(client_ip));
+        (outcome.response, outcome.unauthorized)
+    } else {
+        let heavy_permit = if is_heavy_rpc_method(method) {
+            if let Some(srv) = filters.server.upgrade() {
+                let limiter = srv.read().heavy_rpc_limiter();
+                drop(srv);
+                match limiter
+                    .acquire_timeout(crate::rpc_transport::HEAVY_RPC_WAIT_TIMEOUT)
+                    .await
+                {
+                    Some(permit) => Some(permit),
+                    None => {
+                        let mut http_response = build_http_response_body(
+                            Some(RpcResponseBody::Value(error_response(
+                                None,
+                                heavy_rpc_busy_error(),
+                            ))),
+                            false,
+                            false,
+                        );
+                        apply_cors(&mut http_response, filters.cors.as_ref(), origin.as_ref());
+                        return http_response;
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let blocking_filters = filters.clone();
+        let blocking_auth = auth_header.clone();
+        let client_key = crate::client_identity::current_client_key();
+        tokio::task::spawn_blocking(move || {
+            let _client_key_guard = crate::client_identity::enter_blocking_client_key(client_key);
+            let _heavy_scope = heavy_permit
+                .as_ref()
+                .map(|_| crate::rpc_transport::enter_heavy_permit_held());
+            let outcome = process_object(
+                obj,
+                &blocking_filters,
+                blocking_auth.as_deref(),
+                Some(client_ip),
+            );
+            (outcome.response, outcome.unauthorized)
+        })
+        .await
+        .unwrap_or_else(|err| {
+            error!(target: "neo::rpc", error = %err, "REST RPC worker task failed");
+            (
+                Some(RpcResponseBody::Value(error_response(
+                    None,
+                    RpcError::internal_server_error(),
+                ))),
+                false,
+            )
+        })
+    };
+
+    let challenge = unauthorized && should_challenge(&filters, auth_header.as_deref());
+    let mut http_response = build_http_response_body(response, unauthorized, challenge);
+    apply_cors(&mut http_response, filters.cors.as_ref(), origin.as_ref());
+    http_response
+}
+
 pub(super) async fn handle_post_request(
     filters: RpcFilters,
     remote: Option<SocketAddr>,
@@ -464,35 +584,88 @@ pub(super) async fn handle_post_request(
         None
     };
 
-    // A11: do not pre-charge Standard here — process_object charges the method tier once.
-    // Offload synchronous RPC execution (VM, MDBX, MPT proofs, scrypt, batches)
-    // so Tokio worker threads stay responsive for P2P, health, and timers.
-    let blocking_filters = filters.clone();
-    let blocking_auth = auth_header.clone();
-    let client_key = crate::client_identity::current_client_key();
-    let (response, unauthorized) = tokio::task::spawn_blocking(move || {
-        let _client_key_guard = crate::client_identity::enter_blocking_client_key(client_key);
-        let _heavy_scope = heavy_permit
-            .as_ref()
-            .map(|_| crate::rpc_transport::enter_heavy_permit_held());
-        process_body_raw(
-            &blocking_filters,
-            blocking_auth.as_deref(),
-            body.as_ref(),
-            Some(client_ip),
-        )
-    })
-    .await
-    .unwrap_or_else(|err| {
-        error!(target: "neo::rpc", error = %err, "RPC POST worker task failed");
-        (
-            Some(RpcResponseBody::Value(error_response(
-                None,
-                RpcError::internal_server_error(),
-            ))),
-            false,
-        )
-    });
+    // Fast path for small non-batch light RPCs: parse once and run inline on the
+    // async worker thread when the handler is verified `inline_safe`. Non-inline
+    // parsed objects move straight into `spawn_blocking` without re-parsing.
+    let trimmed_first = body
+        .iter()
+        .copied()
+        .find(|b| !b.is_ascii_whitespace());
+    let (response, unauthorized) = if heavy_permit.is_none()
+        && body.len() <= INLINE_POST_MAX_BYTES
+        && trimmed_first != Some(b'[')
+    {
+        match serde_json::from_slice::<Value>(body.as_ref()) {
+            Ok(value) if exceeds_max_depth(&value, MAX_PARAMS_DEPTH) => {
+                rejected_request_raw(&filters, Some(client_ip), RpcError::bad_request())
+            }
+            Ok(Value::Object(obj)) => {
+                if can_execute_object_inline(&obj, &filters) {
+                    let outcome =
+                        process_object(obj, &filters, auth_header.as_deref(), Some(client_ip));
+                    (outcome.response, outcome.unauthorized)
+                } else {
+                    let blocking_filters = filters.clone();
+                    let blocking_auth = auth_header.clone();
+                    let client_key = crate::client_identity::current_client_key();
+                    tokio::task::spawn_blocking(move || {
+                        let _client_key_guard =
+                            crate::client_identity::enter_blocking_client_key(client_key);
+                        let outcome = process_object(
+                            obj,
+                            &blocking_filters,
+                            blocking_auth.as_deref(),
+                            Some(client_ip),
+                        );
+                        (outcome.response, outcome.unauthorized)
+                    })
+                    .await
+                    .unwrap_or_else(|err| {
+                        error!(target: "neo::rpc", error = %err, "RPC POST worker task failed");
+                        (
+                            Some(RpcResponseBody::Value(error_response(
+                                None,
+                                RpcError::internal_server_error(),
+                            ))),
+                            false,
+                        )
+                    })
+                }
+            }
+            Ok(_) => rejected_request_raw(&filters, Some(client_ip), RpcError::invalid_request()),
+            Err(_) => rejected_request_raw(&filters, Some(client_ip), RpcError::bad_request()),
+        }
+    } else {
+        // A11: do not pre-charge Standard here — process_object charges the method tier once.
+        // Offload synchronous RPC execution (VM, MDBX, MPT proofs, scrypt, batches)
+        // so Tokio worker threads stay responsive for P2P, health, and timers.
+        let blocking_filters = filters.clone();
+        let blocking_auth = auth_header.clone();
+        let client_key = crate::client_identity::current_client_key();
+        tokio::task::spawn_blocking(move || {
+            let _client_key_guard = crate::client_identity::enter_blocking_client_key(client_key);
+            let _heavy_scope = heavy_permit
+                .as_ref()
+                .map(|_| crate::rpc_transport::enter_heavy_permit_held());
+            process_body_raw(
+                &blocking_filters,
+                blocking_auth.as_deref(),
+                body.as_ref(),
+                Some(client_ip),
+            )
+        })
+        .await
+        .unwrap_or_else(|err| {
+            error!(target: "neo::rpc", error = %err, "RPC POST worker task failed");
+            (
+                Some(RpcResponseBody::Value(error_response(
+                    None,
+                    RpcError::internal_server_error(),
+                ))),
+                false,
+            )
+        })
+    };
 
     let challenge = unauthorized && should_challenge(&filters, auth_header.as_deref());
     let mut http_response = build_http_response_body(response, unauthorized, challenge);
@@ -561,45 +734,95 @@ pub(super) async fn handle_get_request(
         } else {
             None
         };
-        let blocking_filters = filters.clone();
-        let blocking_auth = auth_header.clone();
-        let client_key = crate::client_identity::current_client_key();
-        tokio::task::spawn_blocking(move || {
-            let _client_key_guard = crate::client_identity::enter_blocking_client_key(client_key);
-            let _heavy_scope = heavy_permit
-                .as_ref()
-                .map(|_| crate::rpc_transport::enter_heavy_permit_held());
+        let (response, unauthorized) = if !query_is_heavy {
             match parsed_query {
                 Some(value) if exceeds_max_depth(&value, MAX_PARAMS_DEPTH) => {
-                    rejected_request_raw(&blocking_filters, Some(client_ip), RpcError::bad_request())
+                    rejected_request_raw(&filters, Some(client_ip), RpcError::bad_request())
                 }
                 Some(Value::Object(obj)) => {
-                    let outcome = process_object(
-                        obj,
-                        &blocking_filters,
-                        blocking_auth.as_deref(),
-                        Some(client_ip),
-                    );
-                    (outcome.response, outcome.unauthorized)
+                    if can_execute_object_inline(&obj, &filters) {
+                        let outcome =
+                            process_object(obj, &filters, auth_header.as_deref(), Some(client_ip));
+                        (outcome.response, outcome.unauthorized)
+                    } else {
+                        let blocking_filters = filters.clone();
+                        let blocking_auth = auth_header.clone();
+                        let client_key = crate::client_identity::current_client_key();
+                        tokio::task::spawn_blocking(move || {
+                            let _client_key_guard =
+                                crate::client_identity::enter_blocking_client_key(client_key);
+                            let outcome = process_object(
+                                obj,
+                                &blocking_filters,
+                                blocking_auth.as_deref(),
+                                Some(client_ip),
+                            );
+                            (outcome.response, outcome.unauthorized)
+                        })
+                        .await
+                        .unwrap_or_else(|err| {
+                            error!(target: "neo::rpc", error = %err, "RPC GET worker task failed");
+                            (
+                                Some(RpcResponseBody::Value(error_response(
+                                    None,
+                                    RpcError::internal_server_error(),
+                                ))),
+                                false,
+                            )
+                        })
+                    }
                 }
-                Some(_) | None => rejected_request_raw(
-                    &blocking_filters,
-                    Some(client_ip),
-                    RpcError::invalid_request(),
-                ),
+                Some(_) | None => {
+                    rejected_request_raw(&filters, Some(client_ip), RpcError::invalid_request())
+                }
             }
-        })
-        .await
-        .unwrap_or_else(|err| {
-            error!(target: "neo::rpc", error = %err, "RPC GET worker task failed");
-            (
-                Some(RpcResponseBody::Value(error_response(
-                    None,
-                    RpcError::internal_server_error(),
-                ))),
-                false,
-            )
-        })
+        } else {
+            let blocking_filters = filters.clone();
+            let blocking_auth = auth_header.clone();
+            let client_key = crate::client_identity::current_client_key();
+            tokio::task::spawn_blocking(move || {
+                let _client_key_guard =
+                    crate::client_identity::enter_blocking_client_key(client_key);
+                let _heavy_scope = heavy_permit
+                    .as_ref()
+                    .map(|_| crate::rpc_transport::enter_heavy_permit_held());
+                match parsed_query {
+                    Some(value) if exceeds_max_depth(&value, MAX_PARAMS_DEPTH) => {
+                        rejected_request_raw(
+                            &blocking_filters,
+                            Some(client_ip),
+                            RpcError::bad_request(),
+                        )
+                    }
+                    Some(Value::Object(obj)) => {
+                        let outcome = process_object(
+                            obj,
+                            &blocking_filters,
+                            blocking_auth.as_deref(),
+                            Some(client_ip),
+                        );
+                        (outcome.response, outcome.unauthorized)
+                    }
+                    Some(_) | None => rejected_request_raw(
+                        &blocking_filters,
+                        Some(client_ip),
+                        RpcError::invalid_request(),
+                    ),
+                }
+            })
+            .await
+            .unwrap_or_else(|err| {
+                error!(target: "neo::rpc", error = %err, "RPC GET worker task failed");
+                (
+                    Some(RpcResponseBody::Value(error_response(
+                        None,
+                        RpcError::internal_server_error(),
+                    ))),
+                    false,
+                )
+            })
+        };
+        (response, unauthorized)
     };
 
     let challenge = unauthorized && should_challenge(&filters, auth_header.as_deref());
