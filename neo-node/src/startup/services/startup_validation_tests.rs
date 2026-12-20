@@ -126,9 +126,9 @@ fn explicit_rpc_config_missing_network_fails_closed() {
             ]
         }
     });
-    RpcServerSettings::load(Some(&json)).expect("load valid rpc config");
+    let parsed = RpcServerSettings::parse(Some(&json)).expect("load valid rpc config");
 
-    let err = resolve_server_config_for_startup(999_999, Some("custom-rpc.json"))
+    let err = resolve_server_config_for_startup(&parsed, 999_999, Some("custom-rpc.json"))
         .expect_err("explicit rpc config without matching network must fail closed");
     assert!(err.to_string().contains("999999"));
 }

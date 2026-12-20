@@ -88,11 +88,11 @@ pub(crate) async fn start_rpc_server_if_enabled(
             .with_context(|| format!("failed to read rpc config at {path}"))?;
         settings_json = Some(serde_json::from_str(&raw).context("invalid rpc config json")?);
     }
-    RpcServerSettings::load(settings_json.as_ref())
+    let parsed_settings = RpcServerSettings::parse(settings_json.as_ref())
         .map_err(|e| anyhow::anyhow!(e.to_string()))
         .context("failed to load rpc server settings")?;
 
-    let settings = resolve_server_config_for_startup(network, rpc_config_path)?;
+    let settings = resolve_server_config_for_startup(&parsed_settings, network, rpc_config_path)?;
 
     let has_application_logs = system
         .get_service::<ApplicationLogsService>()
@@ -190,16 +190,16 @@ pub(crate) async fn start_rpc_server_if_enabled(
         .write()
         .start_rpc_server(Arc::downgrade(&handle), tls_config)
         .map_err(|err| anyhow::anyhow!("failed to start RPC server: {err}"))?;
-    neo_rpc_server::register_server(network, Arc::clone(&handle));
 
     Ok(Some(handle))
 }
 
 pub(super) fn resolve_server_config_for_startup(
+    parsed_settings: &RpcServerSettings,
     network: u32,
     explicit_path: Option<&str>,
 ) -> Result<neo_rpc_server::RpcServerConfig> {
-    let settings = RpcServerSettings::current().server_for_network(network);
+    let settings = parsed_settings.server_for_network(network);
     match (settings, explicit_path) {
         (Some(server), _) => Ok(server),
         (None, Some(path)) => anyhow::bail!(

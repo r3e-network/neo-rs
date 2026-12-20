@@ -6,7 +6,7 @@ use super::{
 };
 use crate::rpc_error::RpcError;
 use crate::rpc_server::{RPC_ERR_TOTAL, RPC_REQ_TOTAL, RpcHandler, RpcServer};
-use crate::rpc_server_settings::{RpcServerSettings, UnhandledExceptionPolicy};
+use crate::rpc_server_settings::UnhandledExceptionPolicy;
 use axum::http::header::HeaderValue;
 use axum::response::Response as HttpResponse;
 use bytes::Bytes;
@@ -971,7 +971,7 @@ fn invoke_rpc_fn<T>(
         } else {
             None
         };
-    let policy = RpcServerSettings::current().exception_policy();
+    let policy = server_arc.read().settings().exception_policy;
     let call_result = panic::catch_unwind(AssertUnwindSafe(call));
 
     match call_result {

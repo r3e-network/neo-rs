@@ -5,12 +5,10 @@
 // server plugin.
 
 use neo_execution::error::CoreResult;
-use parking_lot::RwLock;
 use serde::Deserialize;
 use serde::de::{self, Deserializer};
 use serde_json::Value;
 use std::net::{IpAddr, Ipv4Addr};
-use std::sync::LazyLock;
 use std::time::Duration;
 
 /// Policy for handling unhandled exceptions in the RPC server.
@@ -215,9 +213,19 @@ pub struct RpcServerConfig {
         alias = "SessionMaxLifetime"
     )]
     pub session_max_lifetime_time: u64,
+    /// Action taken when an RPC handler panics during execution.
+    #[serde(
+        default = "RpcServerConfig::default_exception_policy",
+        alias = "UnhandledExceptionPolicy"
+    )]
+    pub exception_policy: UnhandledExceptionPolicy,
 }
 
 impl RpcServerConfig {
+    const fn default_exception_policy() -> UnhandledExceptionPolicy {
+        UnhandledExceptionPolicy::Ignore
+    }
+
     const fn default_network() -> u32 {
         5_195_086
     }
@@ -470,19 +478,12 @@ fn convert_gas_units(value: f64) -> Result<i64, String> {
     Ok(scaled.round() as i64)
 }
 
-/// Global RPC server settings (mirrors `RpcServerSettings` in C#).
+/// Parsed RPC server plugin settings (mirrors `RpcServerSettings` in C# without global statics).
 #[derive(Debug, Clone)]
 pub struct RpcServerSettings {
     servers: Vec<RpcServerConfig>,
     exception_policy: UnhandledExceptionPolicy,
 }
-
-static CURRENT_SETTINGS: LazyLock<RwLock<RpcServerSettings>> = LazyLock::new(|| {
-    RwLock::new(RpcServerSettings {
-        servers: vec![RpcServerConfig::default()],
-        exception_policy: UnhandledExceptionPolicy::Ignore,
-    })
-});
 
 impl Default for RpcServerConfig {
     fn default() -> Self {
@@ -520,16 +521,17 @@ impl Default for RpcServerConfig {
             max_sessions: Self::default_max_sessions(),
             max_sessions_per_client: Self::default_max_sessions_per_client(),
             session_max_lifetime_time: Self::default_session_max_lifetime_seconds(),
+            exception_policy: Self::default_exception_policy(),
         }
     }
 }
 
 impl RpcServerSettings {
-    /// Loads and validates RPC server settings from an optional JSON plugin configuration.
-    pub fn load(config: Option<&Value>) -> CoreResult<()> {
+    /// Parses and validates RPC server settings from an optional JSON plugin configuration.
+    pub fn parse(config: Option<&Value>) -> CoreResult<Self> {
         let settings = if let Some(value) = config {
             let plugin_configuration = value.get("PluginConfiguration").unwrap_or(value);
-            let servers: Vec<RpcServerConfig> = match plugin_configuration.get("Servers") {
+            let mut servers: Vec<RpcServerConfig> = match plugin_configuration.get("Servers") {
                 None | Some(Value::Null) => vec![RpcServerConfig::default()],
                 Some(servers_section) => {
                     serde_json::from_value(servers_section.clone()).map_err(|err| {
@@ -539,21 +541,25 @@ impl RpcServerSettings {
                     })?
                 }
             };
-            let exception_policy = match plugin_configuration.get("UnhandledExceptionPolicy") {
-                None | Some(Value::Null) => UnhandledExceptionPolicy::Ignore,
-                Some(policy) => serde_json::from_value(policy.clone()).map_err(|err| {
+            let top_policy = match plugin_configuration.get("UnhandledExceptionPolicy") {
+                None | Some(Value::Null) => None,
+                Some(policy) => Some(serde_json::from_value(policy.clone()).map_err(|err| {
                     neo_execution::error::CoreError::invalid_data(format!(
                         "Invalid UnhandledExceptionPolicy in RpcServer configuration: {err}"
                     ))
-                })?,
+                })?),
             };
+            if servers.is_empty() {
+                servers.push(RpcServerConfig::default());
+            }
+            if let Some(policy) = top_policy {
+                for server in &mut servers {
+                    server.exception_policy = policy;
+                }
+            }
             Self {
-                servers: if servers.is_empty() {
-                    vec![RpcServerConfig::default()]
-                } else {
-                    servers
-                },
-                exception_policy,
+                servers,
+                exception_policy: top_policy.unwrap_or(UnhandledExceptionPolicy::Ignore),
             }
         } else {
             Self::default()
@@ -561,9 +567,7 @@ impl RpcServerSettings {
 
         // Validate settings early to fail fast on unsupported or insecure combos.
         settings.validate()?;
-
-        *CURRENT_SETTINGS.write() = settings;
-        Ok(())
+        Ok(settings)
     }
 
     fn validate(&self) -> CoreResult<()> {
@@ -581,11 +585,6 @@ impl RpcServerSettings {
             }
         }
         Ok(())
-    }
-
-    /// Returns a snapshot of the currently loaded global [`RpcServerSettings`].
-    pub fn current() -> Self {
-        CURRENT_SETTINGS.read().clone()
     }
 
     /// Returns the configured RPC server entries.

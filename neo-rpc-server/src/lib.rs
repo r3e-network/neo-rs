@@ -27,7 +27,6 @@ mod routes;
 mod rpc_error;
 mod rpc_handler_macros;
 pub mod rpc_helpers;
-mod rpc_registry;
 mod rpc_relay;
 mod rpc_server;
 mod rpc_server_application_logs;
@@ -57,7 +56,6 @@ pub mod ws;
 pub use crate::runtime_bridge::{BlockOnError, block_on_send};
 pub use rpc_error::RpcError as ServerRpcError;
 pub(crate) use rpc_handler_macros::rpc_handlers;
-pub use rpc_registry::{SERVERS, get_server, register_server, remove_server};
 pub use rpc_server::{
     RpcCallback, RpcHandler, RpcMethodDescriptor, RpcRawCallback, RpcServer, RpcSignerRuntime,
 };

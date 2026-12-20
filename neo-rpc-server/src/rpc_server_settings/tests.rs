@@ -187,7 +187,7 @@ fn bind_address_accepts_bracketed_ipv6_and_load_rejects_malformed_servers() {
         }
     });
     assert!(
-        RpcServerSettings::load(Some(&malformed_servers)).is_err(),
+        RpcServerSettings::parse(Some(&malformed_servers)).is_err(),
         "malformed Servers entry must fail closed instead of falling back to defaults"
     );
 }
