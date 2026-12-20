@@ -158,8 +158,6 @@ const PROFILE_STAGE_COUNT: usize = 28;
 pub const PERSISTENCE_STAGE_NESTING: &str = "transaction_vm<transaction_loop; state_change_extraction+mpt<participant_precommit; \
      store_database_write<store_commit";
 
-use crate::events::PluginEvent;
-
 fn engine_error(error: impl std::fmt::Display) -> LedgerError {
     LedgerError::Engine {
         message: error.to_string(),
@@ -182,12 +180,13 @@ impl RuntimeCacheSink for SystemRuntimeCache {
         self.context.ledger_handle().record_tip(index);
     }
 
-    fn broadcast_block_received(&self, block_hash: String, block_height: u32) {
-        self.context
-            .broadcast_plugin_event(PluginEvent::BlockReceived {
-                block_hash,
-                block_height,
-            });
+    fn broadcast_block_received(&self, block_hash: neo_primitives::UInt256, block_height: u32) {
+        tracing::debug!(
+            target: "neo::events",
+            %block_hash,
+            block_height,
+            "block received"
+        );
     }
 }
 

@@ -16,36 +16,30 @@ use neo_p2p::p2p::payloads::transaction::Transaction;
 
 /// Attaches callbacks to the mempool to surface events and relay transactions.
 pub(crate) fn attach_mempool_callbacks(
-    context: &Arc<NeoSystemContext>,
+    _context: &Arc<NeoSystemContext>,
     memory_pool: &Arc<Mutex<crate::mempool::MemoryPool>>,
     local_node: LocalNodeHandle,
     blockchain: BlockchainHandle,
 ) {
     let mut pool = memory_pool.lock();
-    // The context owns the mempool. Strong callback captures would therefore
-    // create reference cycles and keep the context's primary store alive after
-    // shutdown, preventing persistent backends from being reopened.
-    let context_added = Arc::downgrade(context);
-    pool.transaction_added = Some(Box::new(move |_sender, tx| {
-        if let Some(context) = context_added.upgrade() {
-            context.broadcast_plugin_event(crate::events::PluginEvent::MempoolTransactionAdded {
-                tx_hash: tx.hash().to_string(),
-            });
+    pool.transaction_added = Some(Box::new(|_sender, tx| {
+        if tracing::enabled!(target: "neo::events", tracing::Level::DEBUG) {
+            debug!(
+                target: "neo::events",
+                tx_hash = %tx.hash(),
+                "mempool transaction added"
+            );
         }
     }));
 
-    let context_removed = Arc::downgrade(context);
-    pool.transaction_removed = Some(Box::new(move |_sender, args| {
-        let hashes = args
-            .transactions
-            .iter()
-            .map(|tx| tx.hash().to_string())
-            .collect::<Vec<_>>();
-        if let Some(context) = context_removed.upgrade() {
-            context.broadcast_plugin_event(crate::events::PluginEvent::MempoolTransactionRemoved {
-                tx_hashes: hashes,
-                reason: format!("{:?}", args.reason),
-            });
+    pool.transaction_removed = Some(Box::new(|_sender, args| {
+        if tracing::enabled!(target: "neo::events", tracing::Level::DEBUG) {
+            debug!(
+                target: "neo::events",
+                count = args.transactions.len(),
+                reason = ?args.reason,
+                "mempool transactions removed"
+            );
         }
     }));
 

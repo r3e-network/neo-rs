@@ -155,7 +155,7 @@ impl NeoSystem {
 
     /// Gracefully shuts down the actor hierarchy and drains any pending async Stage-B MPT work.
     pub async fn shutdown(self: Arc<Self>) -> CoreResult<()> {
-        broadcast_plugin_event(&PluginEvent::NodeStopping);
+        tracing::debug!(target: "neo::events", "node stopping");
         timeouts::log_stats();
         self.tx_router.abort();
         self.shutdown_token.cancel();

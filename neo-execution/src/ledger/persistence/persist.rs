@@ -343,9 +343,9 @@ pub fn persist_block_with_loop_strategy_arc(
         }
         evidence.record_dropped(dropped);
 
-        // Step 15c — plugin BlockReceived broadcast (online mode or detailed opt-in, never fails).
+        // Step 15c — BlockReceived notification (online mode or detailed opt-in, never fails).
         if !fast_sync || detailed {
-            runtime_cache.broadcast_block_received(block_hash.to_string(), block_height);
+            runtime_cache.broadcast_block_received(block_hash, block_height);
         }
         (staged_fault_observations, dropped)
     };

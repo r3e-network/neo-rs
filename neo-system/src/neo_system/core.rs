@@ -71,7 +71,6 @@ use super::mempool::attach_mempool_callbacks;
 use super::relay::{RELAY_CACHE_CAPACITY, RelayExtensibleCache};
 
 use crate::blockchain::{Blockchain, BlockchainCommand, BlockchainHandle};
-use crate::events::{PluginEvent, broadcast_plugin_event};
 use crate::mempool::MemoryPool;
 use neo_p2p::p2p::{
     LocalNode, LocalNodeActor, LocalNodeHandle, TaskManager, TaskManagerHandle, timeouts,

@@ -182,6 +182,6 @@ pub trait RuntimeCacheSink: Send + Sync {
     /// Advances the tip height for offline imports (step 14, offline). Infallible.
     fn record_tip(&self, index: u32);
 
-    /// Broadcasts the plugin `BlockReceived` event (step 15c). Infallible.
-    fn broadcast_block_received(&self, block_hash: String, block_height: u32);
+    /// Emits a zero-allocation `BlockReceived` notification (step 15c). Infallible.
+    fn broadcast_block_received(&self, block_hash: neo_primitives::UInt256, block_height: u32);
 }

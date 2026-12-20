@@ -178,9 +178,11 @@ impl Blockchain {
         }
 
         if result == VerifyResult::Succeed && matches!(inventory_type, InventoryType::Transaction) {
-            context.broadcast_plugin_event(PluginEvent::TransactionReceived {
-                tx_hash: hash.to_string(),
-            });
+            tracing::debug!(
+                target: "neo::events",
+                tx_hash = %hash,
+                "transaction received"
+            );
         }
 
         let outcome = neo_p2p::p2p::ports::RelayOutcome {

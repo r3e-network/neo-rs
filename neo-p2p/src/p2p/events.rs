@@ -9,7 +9,6 @@
 //! raw payload.
 
 use super::MessageCommand;
-use std::any::Any;
 
 /// Lightweight reference to a received network message.
 ///
@@ -28,9 +27,5 @@ pub struct NetworkMessageRef {
 /// Triggered when a new message is received from a peer.
 pub trait MessageReceivedHandler {
     /// Called when a message is received from a remote peer; returns whether it was handled.
-    fn remote_node_message_received_handler(
-        &self,
-        system: &dyn Any,
-        message: &NetworkMessageRef,
-    ) -> bool;
+    fn remote_node_message_received_handler(&self, message: &NetworkMessageRef) -> bool;
 }

@@ -874,12 +874,12 @@ impl NeoSystem {
             participant.committed(&commit_context);
         }
         let block_height = block.index();
-        if tracing::enabled!(target: "neo::events", tracing::Level::DEBUG) {
-            context.broadcast_plugin_event(PluginEvent::BlockReceived {
-                block_hash: block_hash.to_string(),
-                block_height,
-            });
-        }
+        tracing::debug!(
+            target: "neo::events",
+            %block_hash,
+            block_height,
+            "block received"
+        );
         if parallel_enabled {
             self.execution_stats.record_serial_fallback();
         }
@@ -903,8 +903,8 @@ impl NeoSystem {
         if committing.is_empty() && committed.is_empty() {
             transaction.commit().map_err(|error| error.to_string())?;
             let block_height = block.index();
-            let emit_event = tracing::enabled!(target: "neo::events", tracing::Level::DEBUG);
-            let block_hash_str = emit_event.then(|| block.hash().to_string());
+            let block_hash =
+                tracing::enabled!(target: "neo::events", tracing::Level::DEBUG).then(|| block.hash());
             if update_runtime_cache {
                 context
                     .record_block(block)
@@ -912,11 +912,13 @@ impl NeoSystem {
             } else {
                 context.ledger_handle().record_tip(block_height);
             }
-            if let Some(block_hash) = block_hash_str {
-                context.broadcast_plugin_event(PluginEvent::BlockReceived {
-                    block_hash,
+            if let Some(block_hash) = block_hash {
+                tracing::debug!(
+                    target: "neo::events",
+                    %block_hash,
                     block_height,
-                });
+                    "block received"
+                );
             }
         } else {
             let snapshot = transaction.cache().data_cache();
@@ -948,8 +950,8 @@ impl NeoSystem {
                 return Err(error.to_string());
             }
             let block_height = block.index();
-            let emit_event = tracing::enabled!(target: "neo::events", tracing::Level::DEBUG);
-            let block_hash_str = emit_event.then(|| block.hash().to_string());
+            let block_hash =
+                tracing::enabled!(target: "neo::events", tracing::Level::DEBUG).then(|| block.hash());
             if update_runtime_cache {
                 context
                     .record_block(block.clone())
@@ -960,11 +962,13 @@ impl NeoSystem {
             for handler in committed {
                 handler.blockchain_committed_handler(Some(self), &block);
             }
-            if let Some(block_hash) = block_hash_str {
-                context.broadcast_plugin_event(PluginEvent::BlockReceived {
-                    block_hash,
+            if let Some(block_hash) = block_hash {
+                tracing::debug!(
+                    target: "neo::events",
+                    %block_hash,
                     block_height,
-                });
+                    "block received"
+                );
             }
         }
         Ok(())
@@ -1009,8 +1013,6 @@ impl NeoSystem {
                 capture_receipts,
             )? {
                 let block_height = block.index();
-                let emit_event = tracing::enabled!(target: "neo::events", tracing::Level::DEBUG);
-                let block_hash_str = emit_event.then(|| block_hash.to_string());
                 if update_runtime_cache {
                     context
                         .record_block(block)
@@ -1018,12 +1020,12 @@ impl NeoSystem {
                 } else {
                     context.ledger_handle().record_tip(block_height);
                 }
-                if let Some(block_hash) = block_hash_str {
-                    context.broadcast_plugin_event(PluginEvent::BlockReceived {
-                        block_hash,
-                        block_height,
-                    });
-                }
+                tracing::debug!(
+                    target: "neo::events",
+                    %block_hash,
+                    block_height,
+                    "block received"
+                );
                 if self.is_parallel_execution_enabled() || self.is_block_stm_execution_enabled() {
                     self.execution_stats.record_serial_fallback();
                 }

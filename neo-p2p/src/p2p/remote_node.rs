@@ -287,7 +287,7 @@ impl RemoteNode {
             for entry in handlers {
                 if !entry
                     .handler
-                    .remote_node_message_received_handler(&self.system, &message_ref)
+                    .remote_node_message_received_handler(&message_ref)
                 {
                     return false;
                 }

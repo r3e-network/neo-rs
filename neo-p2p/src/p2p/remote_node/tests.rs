@@ -138,11 +138,7 @@ struct TestHandler {
 }
 
 impl MessageReceivedHandler for TestHandler {
-    fn remote_node_message_received_handler(
-        &self,
-        _system: &dyn std::any::Any,
-        _message: &NetworkMessageRef,
-    ) -> bool {
+    fn remote_node_message_received_handler(&self, _message: &NetworkMessageRef) -> bool {
         self.invocations.fetch_add(1, Ordering::Relaxed);
         true
     }

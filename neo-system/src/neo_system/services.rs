@@ -8,7 +8,6 @@ use std::sync::Arc;
 
 use super::NeoSystem;
 use super::context::{NeoSystemContext, TransactionExecutionSink};
-use crate::events::{PluginEvent, broadcast_plugin_event};
 use crate::events::handlers::{CommittedHandler, CommittingHandler, WalletChangedHandler};
 use neo_execution::error::CoreResult;
 
@@ -25,10 +24,11 @@ impl NeoSystem {
             .write()
             .insert(std::any::TypeId::of::<T>(), service_any);
         if self.self_ref.lock().clone().upgrade().is_some() {
-            let event = PluginEvent::ServiceAdded {
-                service_name: std::any::type_name::<T>().to_string(),
-            };
-            broadcast_plugin_event(&event);
+            tracing::debug!(
+                target: "neo::events",
+                service_name = std::any::type_name::<T>(),
+                "service added"
+            );
         }
         Ok(())
     }

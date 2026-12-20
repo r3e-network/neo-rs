@@ -7,7 +7,7 @@
 //!
 //! - [`neo_system`]: `NeoSystem` / `NeoSystemContext` orchestration runtime
 //! - [`blockchain`]: the blockchain loop (block import/persist/relay)
-//! - [`events`]: `PluginEvent` plus event handler traits
+//! - [`events`]: strongly typed blockchain commit and wallet event handler traits
 //! - [`mempool`]: transaction memory pool, quarantine, and preverification router
 //! - [`state_service`]: state-root commit handlers wired into block persistence
 //! - [`services`]: the authoritative `SystemContext` trait
@@ -31,7 +31,6 @@ pub mod neo_system;
 #[cfg(feature = "state-verifier")]
 pub use state_service::state_verification;
 
-pub use events::{PluginEvent, broadcast_plugin_event};
 pub use services::SystemContext;
 
 pub use neo_system::persistence::stateless;

@@ -7,22 +7,16 @@
 
 use std::sync::Arc;
 
-use tracing::info;
+use tracing::{debug, info};
 
-use crate::events::{PluginEvent, broadcast_plugin_event};
 use neo_execution::error::{CoreError, CoreResult};
 
 use super::NeoSystem;
 
-/// Initializes event logging for the node startup.
-///
-/// This function broadcasts the NodeStarted event. The plugin system
-/// has been removed and replaced with simple event logging.
-pub(crate) fn initialise_plugins(system: &Arc<NeoSystem>) -> CoreResult<()> {
-    info!(target: "neo", "Node starting, broadcasting NodeStarted event");
-    broadcast_plugin_event(&PluginEvent::NodeStarted {
-        system: Arc::clone(system) as Arc<dyn std::any::Any + Send + Sync>,
-    });
+/// Initializes node startup lifecycle logging.
+pub(crate) fn initialise_plugins(_system: &Arc<NeoSystem>) -> CoreResult<()> {
+    info!(target: "neo", "Node starting");
+    debug!(target: "neo::events", "node started");
     Ok(())
 }
 

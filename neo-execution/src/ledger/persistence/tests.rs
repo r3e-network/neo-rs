@@ -239,7 +239,7 @@ impl RuntimeCacheSink for MockRuntime {
     fn record_tip(&self, index: u32) {
         self.log.lock().push(format!("record_tip:{index}"));
     }
-    fn broadcast_block_received(&self, _hash: String, height: u32) {
+    fn broadcast_block_received(&self, _hash: neo_primitives::UInt256, height: u32) {
         self.log.lock().push(format!("broadcast:{height}"));
     }
 }

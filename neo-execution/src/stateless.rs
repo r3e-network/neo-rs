@@ -781,7 +781,7 @@ impl RuntimeCacheSink for NoopRuntimeCache {
 
     fn record_tip(&self, _index: u32) {}
 
-    fn broadcast_block_received(&self, _block_hash: String, _block_height: u32) {}
+    fn broadcast_block_received(&self, _block_hash: neo_primitives::UInt256, _block_height: u32) {}
 }
 
 struct NoopEvidenceSink;

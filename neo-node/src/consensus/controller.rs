@@ -9,7 +9,6 @@ use neo_p2p::p2p::{
 use neo_primitives::UInt160;
 use neo_keystore::signing::{DoubleSignGuard, WatermarkSlot};
 use parking_lot::Mutex;
-use std::any::Any;
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
@@ -102,11 +101,7 @@ impl DbftMessageFilter {
 }
 
 impl MessageReceivedHandler for DbftMessageFilter {
-    fn remote_node_message_received_handler(
-        &self,
-        _system: &dyn Any,
-        message: &NetworkMessageRef,
-    ) -> bool {
+    fn remote_node_message_received_handler(&self, message: &NetworkMessageRef) -> bool {
         if message.command != MessageCommand::Transaction {
             return true;
         }

@@ -23,7 +23,6 @@
 //! only asks whether a block was retained and reports the verdict to the peer
 //! that sent it.
 
-use crate::events::PluginEvent;
 use crate::neo_system::NeoSystemContext;
 use neo_p2p::p2p::{
     local_node::RelayInventory,

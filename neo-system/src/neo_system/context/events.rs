@@ -12,15 +12,9 @@ use neo_vm::NotifyEventArgs;
 use neo_wallets::{Wallet, WalletProvider};
 
 use super::{NeoSystemContext, TransactionExecutionObservation, TransactionExecutionSink};
-use crate::events::{PluginEvent, broadcast_plugin_event};
 use crate::events::handlers::{CommittedHandler, CommittingHandler, WalletChangedHandler};
 
 impl NeoSystemContext {
-    /// Broadcasts a plugin lifecycle event to all registered listeners.
-    pub fn broadcast_plugin_event(&self, event: PluginEvent) {
-        broadcast_plugin_event(&event);
-    }
-
     /// Registers a handler invoked before each block's state is committed.
     pub fn register_committing_handler(
         &self,
@@ -102,19 +96,18 @@ impl NeoSystemContext {
     /// Notify-event notification; intentionally a no-op on this context.
     pub fn notify_application_notify(&self, _engine: &ApplicationEngine, _args: &NotifyEventArgs) {}
 
-    /// Updates the active wallet, replays it to registered handlers, and
-    /// broadcasts a `WalletChanged` plugin event.
+    /// Updates the active wallet and replays it to registered handlers.
     pub fn notify_wallet_changed(&self, wallet: Option<Arc<dyn Wallet>>) {
         (*self.current_wallet.write()).clone_from(&wallet);
         let handlers = { self.wallet_changed_handlers.read().clone() };
         for handler in handlers {
             handler.wallet_provider_wallet_changed_handler(wallet.clone());
         }
-        let wallet_name = wallet
-            .as_ref()
-            .map(|w| w.name().to_string())
-            .unwrap_or_default();
-        self.broadcast_plugin_event(PluginEvent::WalletChanged { wallet_name });
+        tracing::debug!(
+            target: "neo::events",
+            wallet_name = wallet.as_ref().map_or("", |w| w.name()),
+            "wallet changed"
+        );
     }
 
     /// Attaches a wallet provider: spawns a listener thread that forwards
