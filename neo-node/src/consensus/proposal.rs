@@ -161,13 +161,15 @@ impl ProposalCandidateSource for MempoolCandidateSource {
         let settings = self.system.settings();
         let mut kept = Vec::with_capacity(transactions.len());
         let mut hashes = Vec::with_capacity(transactions.len());
+        let mut evicted_hashes = Vec::new();
         let mut dropped_slow = 0usize;
 
-        for tx in transactions {
+        let total = transactions.len();
+        for (idx, tx) in transactions.into_iter().enumerate() {
             let now = std::time::Instant::now();
             if now >= deadline {
-                dropped_slow += 1;
-                continue;
+                dropped_slow += total - idx;
+                break;
             }
             let has_non_standard_witness =
                 tx.signers().iter().zip(tx.witnesses().iter()).any(|(s, w)| {
@@ -189,12 +191,21 @@ impl ProposalCandidateSource for MempoolCandidateSource {
                     Some(tx_deadline),
                 );
                 if res != VerifyResult::Succeed {
+                    evicted_hashes.push(tx.hash());
                     dropped_slow += 1;
                     continue;
                 }
             }
             hashes.push(tx.hash());
             kept.push((tx.hash(), tx));
+        }
+
+        if !evicted_hashes.is_empty() {
+            let mempool = self.system.mempool();
+            let mut pool = mempool.lock();
+            for tx_hash in &evicted_hashes {
+                pool.try_remove_verified_tx(tx_hash);
+            }
         }
 
         if dropped_slow > 0 {

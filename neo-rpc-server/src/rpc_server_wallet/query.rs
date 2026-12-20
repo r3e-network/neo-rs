@@ -130,6 +130,9 @@ impl RpcServerWallet {
         engine
             .load_script(script, CallFlags::READ_ONLY, None)
             .map_err(|err| internal_error(err.to_string()))?;
+        engine.set_execution_deadline(Some(
+            std::time::Instant::now() + crate::session::DEFAULT_RPC_VM_TIMEOUT,
+        ));
         if engine.execute_allow_fault() == VMState::FAULT {
             return Ok(BigInt::zero());
         }

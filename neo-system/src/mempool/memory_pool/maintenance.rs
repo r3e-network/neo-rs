@@ -434,6 +434,11 @@ impl MemoryPool {
         Some(item)
     }
 
+    /// Removes `hash` from the verified set if present, returning `true` when removed.
+    pub fn try_remove_verified_tx(&mut self, hash: &UInt256) -> bool {
+        self.try_remove_verified(*hash).is_some()
+    }
+
     /// Removes `hash` from the unverified set if present, returning `true` when removed.
     pub fn try_remove_unverified_tx(&mut self, hash: &UInt256) -> bool {
         self.try_remove_unverified(*hash).is_some()

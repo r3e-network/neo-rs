@@ -23,7 +23,9 @@ use tracing::error;
 /// Maximum wall-clock duration allowed for one JSON-RPC batch request.
 const BATCH_MAX_WALL_CLOCK: Duration = Duration::from_secs(10);
 /// Maximum number of CPU/I/O-heavy VM or state-proof calls allowed in one batch.
-const BATCH_MAX_HEAVY_CALLS: usize = 32;
+/// Keeping this bounded prevents a single permit-holding batch from starving the
+/// blocking pool for `N * DEFAULT_RPC_VM_TIMEOUT`.
+const BATCH_MAX_HEAVY_CALLS: usize = 8;
 /// Maximum cumulative `gasconsumed` (in datoshi, 200 GAS) across VM calls in one batch.
 const BATCH_MAX_CUMULATIVE_GAS: i64 = 20_000_000_000;
 
@@ -103,10 +105,74 @@ fn heavy_rpc_busy_error() -> RpcError {
     )
 }
 
-/// Zero-`Value` JSON scanner that returns `true` if a POST body (single object
-/// or batch array) mentions any heavy RPC method name (handling JSON escapes).
-fn body_may_invoke_heavy_rpc(body: &[u8]) -> bool {
-    struct MethodPeek(bool);
+/// Zero-`Value` JSON scanner that counts heavy RPC invocations in a POST body
+/// (single object or batch array), handling JSON escapes and tolerating
+/// non-string `"method"` fields without aborting the scan of later entries.
+pub(super) fn count_heavy_rpc_invocations(body: &[u8]) -> usize {
+    struct MethodString(Option<String>);
+
+    impl<'de> serde::Deserialize<'de> for MethodString {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct MethodStringVisitor;
+            impl<'de> serde::de::Visitor<'de> for MethodStringVisitor {
+                type Value = MethodString;
+
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("method name string or ignored JSON value")
+                }
+
+                fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                    Ok(MethodString(Some(v.to_owned())))
+                }
+
+                fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+                    Ok(MethodString(Some(v)))
+                }
+
+                fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                    Ok(MethodString(None))
+                }
+
+                fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                    Ok(MethodString(None))
+                }
+
+                fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                    Ok(MethodString(None))
+                }
+
+                fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                    Ok(MethodString(None))
+                }
+
+                fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                    Ok(MethodString(None))
+                }
+
+                fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                    self,
+                    mut seq: A,
+                ) -> Result<Self::Value, A::Error> {
+                    while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                    Ok(MethodString(None))
+                }
+
+                fn visit_map<A: serde::de::MapAccess<'de>>(
+                    self,
+                    mut map: A,
+                ) -> Result<Self::Value, A::Error> {
+                    while map
+                        .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                        .is_some()
+                    {}
+                    Ok(MethodString(None))
+                }
+            }
+            deserializer.deserialize_any(MethodStringVisitor)
+        }
+    }
+
+    struct MethodPeek(usize);
 
     impl<'de> serde::Deserialize<'de> for MethodPeek {
         fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -122,52 +188,55 @@ fn body_may_invoke_heavy_rpc(body: &[u8]) -> bool {
                     self,
                     mut map: A,
                 ) -> Result<Self::Value, A::Error> {
-                    let mut heavy = false;
+                    let mut count = 0usize;
                     while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
-                        if !heavy && key == "method" {
-                            if let Ok(method) = map.next_value::<std::borrow::Cow<'de, str>>() {
-                                heavy = is_heavy_rpc_method(&method.to_ascii_lowercase());
+                        if key == "method" {
+                            let method = map.next_value::<MethodString>()?;
+                            if let Some(name) = method.0
+                                && is_heavy_rpc_method(&name.to_ascii_lowercase())
+                            {
+                                count = count.saturating_add(1);
                             }
                         } else {
                             let _ = map.next_value::<serde::de::IgnoredAny>()?;
                         }
                     }
-                    Ok(MethodPeek(heavy))
+                    Ok(MethodPeek(count))
                 }
 
                 fn visit_seq<A: serde::de::SeqAccess<'de>>(
                     self,
                     mut seq: A,
                 ) -> Result<Self::Value, A::Error> {
-                    let mut heavy = false;
+                    let mut count = 0usize;
                     while let Some(entry) = seq.next_element::<MethodPeek>()? {
-                        heavy |= entry.0;
+                        count = count.saturating_add(entry.0);
                     }
-                    Ok(MethodPeek(heavy))
+                    Ok(MethodPeek(count))
                 }
 
                 fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-                    Ok(MethodPeek(false))
+                    Ok(MethodPeek(0))
                 }
 
                 fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
-                    Ok(MethodPeek(false))
+                    Ok(MethodPeek(0))
                 }
 
                 fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
-                    Ok(MethodPeek(false))
+                    Ok(MethodPeek(0))
                 }
 
                 fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
-                    Ok(MethodPeek(false))
+                    Ok(MethodPeek(0))
                 }
 
                 fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
-                    Ok(MethodPeek(false))
+                    Ok(MethodPeek(0))
                 }
 
                 fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
-                    Ok(MethodPeek(false))
+                    Ok(MethodPeek(0))
                 }
             }
             deserializer.deserialize_any(PeekVisitor)
@@ -176,7 +245,11 @@ fn body_may_invoke_heavy_rpc(body: &[u8]) -> bool {
 
     serde_json::from_slice::<MethodPeek>(body)
         .map(|peek| peek.0)
-        .unwrap_or(false)
+        .unwrap_or(0)
+}
+
+pub(super) fn body_may_invoke_heavy_rpc(body: &[u8]) -> bool {
+    count_heavy_rpc_invocations(body) > 0
 }
 
 pub(super) async fn handle_post_request(

@@ -441,3 +441,21 @@ async fn mcp_route_enforces_disabled_methods_and_batch_budget_halts_excess() {
     assert!(gas_arr[0]["result"].is_object());
     assert_eq!(gas_arr[1]["error"]["code"], -32000);
 }
+
+#[test]
+fn heavy_rpc_scanner_tolerates_non_string_method_and_counts_entries() {
+    let body = br#"[
+        {"jsonrpc":"2.0","id":1,"method":123,"params":[]},
+        {"jsonrpc":"2.0","id":2,"method":[1,2],"params":[]},
+        {"jsonrpc":"2.0","id":3,"method":{"nested":true},"params":[]},
+        {"jsonrpc":"2.0","id":4,"method":"invokescript","params":[]},
+        {"jsonrpc":"2.0","id":5,"method":"getblockcount","params":[]},
+        {"jsonrpc":"2.0","id":6,"method":"invoke\u0066unction","params":[]}
+    ]"#;
+    assert_eq!(handlers::count_heavy_rpc_invocations(body), 2);
+    assert!(handlers::body_may_invoke_heavy_rpc(body));
+    assert_eq!(
+        handlers::count_heavy_rpc_invocations(br#"{"jsonrpc":"2.0","id":1,"method":null}"#),
+        0
+    );
+}

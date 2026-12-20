@@ -73,6 +73,9 @@ impl AssetDescriptor {
         engine
             .load_script(script.to_array(), CallFlags::READ_ONLY, None)
             .map_err(|e| format!("Failed to load script: {e}"))?;
+        engine.set_execution_deadline(Some(
+            std::time::Instant::now() + crate::session::DEFAULT_RPC_VM_TIMEOUT,
+        ));
 
         engine
             .execute()

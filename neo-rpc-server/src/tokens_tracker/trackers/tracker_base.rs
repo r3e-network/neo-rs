@@ -360,6 +360,9 @@ impl TrackerBase {
         engine
             .load_script(script.to_vec(), CallFlags::ALL, script_hash)
             .map_err(|error| error.to_string())?;
+        engine.set_execution_deadline(Some(
+            std::time::Instant::now() + crate::session::DEFAULT_RPC_VM_TIMEOUT,
+        ));
         if allow_fault {
             let _ = engine.execute_allow_fault();
         } else {
