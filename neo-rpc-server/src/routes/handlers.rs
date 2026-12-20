@@ -90,11 +90,144 @@ fn extract_gas_consumed(response: &RpcResponseBody) -> Option<i64> {
     };
     match response {
         RpcResponseBody::Value(v) => parse_from_value(v),
-        RpcResponseBody::Raw(bytes) => {
-            let v: Value = serde_json::from_slice(bytes).ok()?;
-            parse_from_value(&v)
+        RpcResponseBody::Raw(bytes) => extract_gas_consumed_streaming(bytes),
+    }
+}
+
+/// Extracts `result.gasconsumed` from raw JSON bytes without allocating a full
+/// `serde_json::Value` DOM tree (important for large batch `invokescript` replies).
+fn extract_gas_consumed_streaming(bytes: &[u8]) -> Option<i64> {
+    struct GasValue(Option<i64>);
+    impl<'de> serde::Deserialize<'de> for GasValue {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> serde::de::Visitor<'de> for V {
+                type Value = GasValue;
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("gasconsumed integer or numeric string")
+                }
+                fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                    Ok(GasValue(Some(v)))
+                }
+                fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                    Ok(GasValue(i64::try_from(v).ok()))
+                }
+                fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                    Ok(GasValue(v.parse::<i64>().ok()))
+                }
+                fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                    Ok(GasValue(None))
+                }
+                fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                    Ok(GasValue(None))
+                }
+                fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                    Ok(GasValue(None))
+                }
+                fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                    self,
+                    mut seq: A,
+                ) -> Result<Self::Value, A::Error> {
+                    while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                    Ok(GasValue(None))
+                }
+                fn visit_map<A: serde::de::MapAccess<'de>>(
+                    self,
+                    mut map: A,
+                ) -> Result<Self::Value, A::Error> {
+                    while map
+                        .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                        .is_some()
+                    {}
+                    Ok(GasValue(None))
+                }
+            }
+            deserializer.deserialize_any(V)
         }
     }
+
+    struct ResultObject(Option<i64>);
+    impl<'de> serde::Deserialize<'de> for ResultObject {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> serde::de::Visitor<'de> for V {
+                type Value = ResultObject;
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("JSON-RPC result object or ignored value")
+                }
+                fn visit_map<A: serde::de::MapAccess<'de>>(
+                    self,
+                    mut map: A,
+                ) -> Result<Self::Value, A::Error> {
+                    let mut gas = None;
+                    while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                        if key == "gasconsumed" {
+                            gas = map.next_value::<GasValue>()?.0;
+                        } else {
+                            let _: serde::de::IgnoredAny = map.next_value()?;
+                        }
+                    }
+                    Ok(ResultObject(gas))
+                }
+                fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                    self,
+                    mut seq: A,
+                ) -> Result<Self::Value, A::Error> {
+                    while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                    Ok(ResultObject(None))
+                }
+                fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                    Ok(ResultObject(None))
+                }
+                fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                    Ok(ResultObject(None))
+                }
+                fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                    Ok(ResultObject(None))
+                }
+                fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                    Ok(ResultObject(None))
+                }
+                fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                    Ok(ResultObject(None))
+                }
+                fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                    Ok(ResultObject(None))
+                }
+            }
+            deserializer.deserialize_any(V)
+        }
+    }
+
+    struct Envelope(Option<i64>);
+    impl<'de> serde::Deserialize<'de> for Envelope {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> serde::de::Visitor<'de> for V {
+                type Value = Envelope;
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("JSON-RPC response object")
+                }
+                fn visit_map<A: serde::de::MapAccess<'de>>(
+                    self,
+                    mut map: A,
+                ) -> Result<Self::Value, A::Error> {
+                    let mut gas = None;
+                    while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                        if key == "result" {
+                            gas = map.next_value::<ResultObject>()?.0;
+                        } else {
+                            let _: serde::de::IgnoredAny = map.next_value()?;
+                        }
+                    }
+                    Ok(Envelope(gas))
+                }
+            }
+            deserializer.deserialize_map(V)
+        }
+    }
+
+    serde_json::from_slice::<Envelope>(bytes).ok()?.0
 }
 
 fn heavy_rpc_busy_error() -> RpcError {

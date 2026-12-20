@@ -381,15 +381,9 @@ impl ConsensusContext {
         Ok(())
     }
 
-    /// Saves exact recovery bytes durably, then verifies what was persisted.
+    /// Saves exact recovery bytes durably (`write -> fsync -> atomic rename -> dir fsync`).
     pub fn save_bytes_durable(path: &Path, encoded: &[u8]) -> ConsensusResult<()> {
         neo_primitives::durable_fs::write_file_durable(path, encoded)?;
-        let persisted = fs::read(path)?;
-        if persisted != encoded {
-            return Err(ConsensusError::Persistence(
-                "durable recovery file verification failed".to_string(),
-            ));
-        }
         Ok(())
     }
 
