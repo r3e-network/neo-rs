@@ -132,10 +132,8 @@ fn withdraw_treats_null_arg_and_null_mask_as_self_withdrawal() {
     )
     .expect("engine");
 
-    // Serialized StackItem::Null arrives as [0x00] with bit 1 set in NativeArgNullMask.
-    engine.set_state(crate::application_engine_contract::NativeArgNullMask(
-        1 << 1,
-    ));
+    // Serialized StackItem::Null arrives as [0x00] with bit 1 set in native_arg_null_mask.
+    engine.set_native_arg_null_mask(1 << 1);
     // Without witness for `account`, withdraw returns Ok([0]) after cleanly parsing `to = from`.
     let result = notary
         .withdraw(&mut engine, &[account.to_bytes(), vec![0x00]])
@@ -279,11 +277,7 @@ fn on_nep17_payment_accepts_struct_rejects_double_serialized_and_checks_till_bef
         StackItem::from_byte_string(recipient.to_bytes()),
         StackItem::from_int(0),
     ]);
-    engine.set_state(crate::application_engine::NativeAnyArgs(vec![
-        None,
-        None,
-        Some(zero_till_metadata),
-    ]));
+    engine.set_native_any_args(vec![None, None, Some(zero_till_metadata)]);
     assert!(
         notary
             .on_nep17_payment(
@@ -304,11 +298,7 @@ fn on_nep17_payment_accepts_struct_rejects_double_serialized_and_checks_till_bef
         StackItem::from_byte_string(recipient.to_bytes()),
         StackItem::from_int(10),
     ]);
-    engine.set_state(crate::application_engine::NativeAnyArgs(vec![
-        None,
-        None,
-        Some(struct_metadata.clone()),
-    ]));
+    engine.set_native_any_args(vec![None, None, Some(struct_metadata.clone())]);
     let result = notary
         .on_nep17_payment(
             &mut engine,
@@ -334,11 +324,7 @@ fn on_nep17_payment_accepts_struct_rejects_double_serialized_and_checks_till_bef
     // 4. Third-party top-up with valid `till = 10` (< DEFAULT_DEPOSIT_DELTA_TILL)
     // must fail C# `till < deposit.Till` check even when `!allowedChangeTill`.
     let extra = BigInt::from(5_000_000);
-    engine.set_state(crate::application_engine::NativeAnyArgs(vec![
-        None,
-        None,
-        Some(struct_metadata),
-    ]));
+    engine.set_native_any_args(vec![None, None, Some(struct_metadata)]);
     assert!(
         notary
             .on_nep17_payment(
@@ -353,11 +339,7 @@ fn on_nep17_payment_accepts_struct_rejects_double_serialized_and_checks_till_bef
         StackItem::from_byte_string(recipient.to_bytes()),
         StackItem::from_int(i64::from(DEFAULT_DEPOSIT_DELTA_TILL) + 50),
     ]);
-    engine.set_state(crate::application_engine::NativeAnyArgs(vec![
-        None,
-        None,
-        Some(valid_topup_meta),
-    ]));
+    engine.set_native_any_args(vec![None, None, Some(valid_topup_meta)]);
     let topup = notary
         .on_nep17_payment(
             &mut engine,
@@ -365,7 +347,7 @@ fn on_nep17_payment_accepts_struct_rejects_double_serialized_and_checks_till_bef
         )
         .expect("third-party top-up with valid till must preserve existing till");
     assert_eq!(topup, vec![1]);
-    engine.take_state::<crate::application_engine::NativeAnyArgs>();
+    engine.take_native_any_args();
 
     let updated = deserialize_deposit(
         &engine
@@ -424,8 +406,8 @@ fn withdraw_respects_native_arg_null_mask_over_empty_or_zero_bytestring() {
     )
     .expect("engine");
 
-    // NativeArgNullMask(0): arg 1 (`receive`) is NOT Null, so b"" / [0x00] must fail UInt160 decode.
-    engine.set_state(crate::application_engine_contract::NativeArgNullMask(0));
+    // Null mask 0: arg 1 (`receive`) is NOT Null, so b"" / [0x00] must fail UInt160 decode.
+    engine.set_native_arg_null_mask(0);
     assert!(
         notary
             .withdraw(&mut engine, &[account.to_bytes(), Vec::new()])
@@ -437,10 +419,8 @@ fn withdraw_respects_native_arg_null_mask_over_empty_or_zero_bytestring() {
             .is_err()
     );
 
-    // NativeArgNullMask(1 << 1): arg 1 IS Null -> defaults to `from` and returns Ok([0]) cleanly (no deposit).
-    engine.set_state(crate::application_engine_contract::NativeArgNullMask(
-        1 << 1,
-    ));
+    // Null mask (1 << 1): arg 1 IS Null -> defaults to `from` and returns Ok([0]) cleanly (no deposit).
+    engine.set_native_arg_null_mask(1 << 1);
     assert_eq!(
         notary
             .withdraw(&mut engine, &[account.to_bytes(), Vec::new()])

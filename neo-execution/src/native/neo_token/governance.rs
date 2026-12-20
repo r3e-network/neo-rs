@@ -583,11 +583,9 @@ impl NeoToken {
         }
 
         let account = Self::ft_read_account(&args[0])?;
-        // A Null StackItem carries bit 1 set in `NativeArgNullMask` when invoked
+        // A Null StackItem carries bit 1 set in `native_arg_null_mask` when invoked
         // via `CallNative`; direct Rust callers fall back to raw null sentinels.
-        let null_mask = engine
-            .get_state::<crate::application_engine_contract::NativeArgNullMask>()
-            .map(|mask| mask.0);
+        let null_mask = engine.native_arg_null_mask();
         let vote_to_is_null = null_mask.map_or_else(
             || args[1].is_empty() || args[1] == [0x00],
             |mask| (mask & (1 << 1)) != 0,

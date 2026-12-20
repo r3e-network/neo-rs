@@ -17,7 +17,7 @@
 
 use super::method_macros::neo_native_methods;
 use super::{ContractManagement, NativeContract, NativeMethod, PolicyContract};
-use crate::application_engine::{ApplicationEngine, NativeStackItemOverride};
+use crate::application_engine::ApplicationEngine;
 use crate::error::{CoreError as Error, CoreResult};
 use crate::impl_native_contract;
 use crate::iterators::storage_iterator::StorageIterator;
@@ -195,9 +195,7 @@ impl TemporaryStorage {
         let (value, _) = self.get_internal(engine, hash, key)?;
         match value {
             Some(bytes) if bytes.is_empty() => {
-                engine.set_state(NativeStackItemOverride(StackItem::from_byte_string(
-                    Vec::new(),
-                )));
+                engine.set_native_stack_item_override(StackItem::from_byte_string(Vec::new()));
                 Ok(Vec::new())
             }
             Some(bytes) => Ok(bytes),

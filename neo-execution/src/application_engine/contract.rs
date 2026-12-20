@@ -8,32 +8,6 @@ use neo_vm::binary_serializer::BinarySerializer;
 use num_bigint::BigInt;
 use num_traits::{ToPrimitive, Zero};
 const SYSTEM_CONTRACT_CALL_PRICE: i64 = 1 << 15;
-/// Bitmask tracking which native-call args were originally `StackItem::Null`.
-///
-/// Bit `i` (LSB) is set if arg index `i` was popped as `StackItem::Null`.
-/// The dispatcher in `contract_call_native_handler` populates this state
-/// before invoking the native method, and the handler can query it via
-/// `ApplicationEngine::get_state::<NativeArgNullMask>()` to distinguish
-/// `Null` from `ByteString("")` (both of which collapse to ambiguous bytes
-/// at the `Vec<u8>` args layer — see `OracleContract::request` filter handling).
-#[derive(Debug)]
-pub struct NativeArgNullMask(pub u32);
-/// Raw `StackItem` arguments for `ContractParameterType::Any` parameters in
-/// the active `System.Contract.CallNative` invocation, indexed by argument
-/// position (`None` for non-`Any` parameters).
-///
-/// Forwarding the raw `StackItem` avoids eagerly calling `BinarySerializer` in
-/// `CallNative`, matching C# `Contract.CallNative` where `Any` parameters are
-/// passed through untouched (allowing non-serializable values like
-/// `InteropInterface`, `Pointer`, and shared DAG structures).
-#[derive(Debug, Default)]
-pub struct NativeAnyArgs(pub Vec<Option<StackItem>>);
-/// Overrides the VM stack item pushed after a native contract method returns.
-///
-/// Used when a nullable return type (`ContractParameterType::ByteArray`) needs
-/// to distinguish a valid empty byte string (`Some(vec![])`) from `StackItem::Null`.
-#[derive(Debug)]
-pub struct NativeStackItemOverride(pub StackItem);
 fn native_call_trace_enabled() -> bool {
     crate::env_flags::trace_call_native_enabled()
 }
@@ -453,11 +427,8 @@ fn contract_call_native_handler(
                     }
                 }
                 let prev_stack_override = app.native_stack_item_override.take();
-                let prev_null_mask = app
-                    .native_arg_null_mask
-                    .replace(NativeArgNullMask(null_mask));
-                let next_any_args = any_items.map(NativeAnyArgs);
-                let prev_any_args = std::mem::replace(&mut app.native_any_args, next_any_args);
+                let prev_null_mask = app.native_arg_null_mask.replace(null_mask);
+                let prev_any_args = std::mem::replace(&mut app.native_any_args, any_items);
                 let prev_any_null_mask =
                     std::mem::replace(&mut app.native_any_null_mask, any_null_mask);
                 let call_method = if profiler.is_some() {
@@ -484,7 +455,7 @@ fn contract_call_native_handler(
                     std::mem::replace(&mut app.native_stack_item_override, prev_stack_override);
                 let result_bytes = call_result.map_err(|e| e.to_string())?;
                 let item = if let Some(override_item) = stack_override {
-                    Some(override_item.0)
+                    Some(override_item)
                 } else if let Some(ret_type) = return_type {
                     decode_native_result(ret_type, result_bytes, engine.limits(), return_nullable)?
                 } else {
@@ -554,11 +525,8 @@ fn contract_call_native_handler(
                 args.push(bytes);
             }
             let prev_stack_override = app.native_stack_item_override.take();
-            let prev_null_mask = app
-                .native_arg_null_mask
-                .replace(NativeArgNullMask(null_mask));
-            let next_any_args = any_items.map(NativeAnyArgs);
-            let prev_any_args = std::mem::replace(&mut app.native_any_args, next_any_args);
+            let prev_null_mask = app.native_arg_null_mask.replace(null_mask);
+            let prev_any_args = std::mem::replace(&mut app.native_any_args, any_items);
             let prev_any_null_mask =
                 std::mem::replace(&mut app.native_any_null_mask, any_null_mask);
             let profiler = app.profiler.clone();
@@ -586,7 +554,7 @@ fn contract_call_native_handler(
                 Hex::encode(&result_bytes[..preview_len])
             );
             let item = if let Some(override_item) = stack_override {
-                Some(override_item.0)
+                Some(override_item)
             } else if let Some(ret_type) = return_type {
                 decode_native_result(ret_type, result_bytes, engine.limits(), return_nullable)?
             } else {

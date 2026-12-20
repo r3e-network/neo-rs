@@ -99,8 +99,6 @@ use crate::helper::Helper;
 use crate::iterators::StorageIterator;
 use crate::iterators::iterator::StorageIterator as _;
 use crate::manifest::ContractMethodDescriptor;
-use contract::NativeArgNullMask;
-pub use contract::{NativeAnyArgs, NativeStackItemOverride};
 pub use contract_metadata_cache::{
     CONTRACT_METADATA_CACHE_CAPACITY, ContractMetadataCache, ContractMetadataCacheStatsSnapshot,
     ContractMetadataKey, contract_metadata_cache_stats, invalidate_global_contract_metadata_cache,
@@ -480,13 +478,13 @@ pub struct ApplicationEngine {
     /// never reaches it, so a random contract cannot forge the node-halt
     /// signal the ledger derives from this field.
     unknown_hardfork_fault: Option<String>,
-    native_arg_null_mask: Option<contract::NativeArgNullMask>,
-    native_any_args: Option<contract::NativeAnyArgs>,
+    native_arg_null_mask: Option<u32>,
+    native_any_args: Option<Vec<Option<StackItem>>>,
     /// Bitmask of `ContractParameterType::Any` argument positions whose value is
     /// `StackItem::Null`, avoiding heap-allocating `Vec<Option<StackItem>>` on the
     /// common `PUSHNULL` data parameter of NEP-17 transfers.
     native_any_null_mask: u32,
-    native_stack_item_override: Option<contract::NativeStackItemOverride>,
+    native_stack_item_override: Option<StackItem>,
     states: rustc_hash::FxHashMap<TypeId, Box<dyn Any + Send + Sync>>,
     event_observer: Option<Arc<dyn EngineEventObserver>>,
     profiler: Option<Arc<dyn ApplicationEngineProfiler>>,

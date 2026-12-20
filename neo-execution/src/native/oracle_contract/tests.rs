@@ -386,9 +386,7 @@ fn request_inside_oracle_response_inherits_original_tx_id() {
         })
         .expect("load caller script");
 
-    engine.set_state(crate::application_engine_contract::NativeArgNullMask(
-        1 << 1,
-    ));
+    engine.set_native_arg_null_mask(1 << 1);
     engine
         .call_native_contract(
             oracle.hash(),

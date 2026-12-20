@@ -336,11 +336,9 @@ impl ContractManagement {
 
                 // Native callers distinguish `Null` (omit/preserve) from empty
                 // `ByteString("")` (explicit invalid zero-length payload) via
-                // `NativeArgNullMask`; direct Rust calls without the mask fall back
-                // to emptiness checks.
-                let null_mask = engine
-                    .get_state::<crate::application_engine_contract::NativeArgNullMask>()
-                    .map(|mask| mask.0);
+                // `ApplicationEngine::native_arg_null_mask`; direct Rust calls
+                // without the mask fall back to emptiness checks.
+                let null_mask = engine.native_arg_null_mask();
                 let nef_is_null =
                     null_mask.map_or_else(|| args[0].is_empty(), |mask| (mask & (1 << 0)) != 0);
                 let manifest_is_null =

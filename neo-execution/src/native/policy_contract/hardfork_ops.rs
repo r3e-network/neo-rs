@@ -209,9 +209,7 @@ impl PolicyContract {
         ) {
             Some(height) => {
                 if height == 0 {
-                    engine.set_state(crate::application_engine::NativeStackItemOverride(
-                        neo_vm::StackItem::from_int(0),
-                    ));
+                    engine.set_native_stack_item_override(neo_vm::StackItem::from_int(0));
                 }
                 Ok(Self::encode_u32(height))
             }

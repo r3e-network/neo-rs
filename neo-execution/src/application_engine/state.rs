@@ -59,105 +59,60 @@ impl ApplicationEngine {
     }
     /// Stores a typed state value in the engine's state map.
     pub fn set_state<T: Any + Send + Sync>(&mut self, value: T) {
-        let mut slot = Some(value);
-        let tid = TypeId::of::<T>();
-        if tid == TypeId::of::<NativeArgNullMask>() {
-            if let Some(v) = (&mut slot as &mut dyn Any).downcast_mut::<Option<NativeArgNullMask>>()
-            {
-                self.native_arg_null_mask = v.take();
-                return;
-            }
-        } else if tid == TypeId::of::<NativeAnyArgs>() {
-            if let Some(v) = (&mut slot as &mut dyn Any).downcast_mut::<Option<NativeAnyArgs>>() {
-                self.native_any_args = v.take();
-                return;
-            }
-        } else if tid == TypeId::of::<NativeStackItemOverride>()
-            && let Some(v) =
-                (&mut slot as &mut dyn Any).downcast_mut::<Option<NativeStackItemOverride>>()
-        {
-            self.native_stack_item_override = v.take();
-            return;
-        }
-        if let Some(value) = slot {
-            self.states.insert(tid, Box::new(value));
-        }
+        self.states.insert(TypeId::of::<T>(), Box::new(value));
     }
     /// Retrieves a reference to a typed state value.
     pub fn get_state<T: Any + Send + Sync>(&self) -> Option<&T> {
-        let tid = TypeId::of::<T>();
-        if tid == TypeId::of::<NativeArgNullMask>() {
-            return self
-                .native_arg_null_mask
-                .as_ref()
-                .and_then(|v| (v as &dyn Any).downcast_ref::<T>());
-        }
-        if tid == TypeId::of::<NativeAnyArgs>() {
-            return self
-                .native_any_args
-                .as_ref()
-                .and_then(|v| (v as &dyn Any).downcast_ref::<T>());
-        }
-        if tid == TypeId::of::<NativeStackItemOverride>() {
-            return self
-                .native_stack_item_override
-                .as_ref()
-                .and_then(|v| (v as &dyn Any).downcast_ref::<T>());
-        }
         self.states
-            .get(&tid)
+            .get(&TypeId::of::<T>())
             .and_then(|boxed| boxed.downcast_ref::<T>())
     }
     /// Retrieves a mutable reference to a typed state value.
     pub fn get_state_mut<T: Any + Send + Sync>(&mut self) -> Option<&mut T> {
-        let tid = TypeId::of::<T>();
-        if tid == TypeId::of::<NativeArgNullMask>() {
-            return self
-                .native_arg_null_mask
-                .as_mut()
-                .and_then(|v| (v as &mut dyn Any).downcast_mut::<T>());
-        }
-        if tid == TypeId::of::<NativeAnyArgs>() {
-            return self
-                .native_any_args
-                .as_mut()
-                .and_then(|v| (v as &mut dyn Any).downcast_mut::<T>());
-        }
-        if tid == TypeId::of::<NativeStackItemOverride>() {
-            return self
-                .native_stack_item_override
-                .as_mut()
-                .and_then(|v| (v as &mut dyn Any).downcast_mut::<T>());
-        }
         self.states
-            .get_mut(&tid)
+            .get_mut(&TypeId::of::<T>())
             .and_then(|boxed| boxed.downcast_mut::<T>())
     }
     /// Removes and returns a typed state value.
     pub fn take_state<T: Any + Send + Sync>(&mut self) -> Option<T> {
-        let tid = TypeId::of::<T>();
-        if tid == TypeId::of::<NativeArgNullMask>() {
-            let mut slot = self.native_arg_null_mask.take();
-            return (&mut slot as &mut dyn Any)
-                .downcast_mut::<Option<T>>()
-                .and_then(Option::take);
-        }
-        if tid == TypeId::of::<NativeAnyArgs>() {
-            let mut slot = self.native_any_args.take();
-            return (&mut slot as &mut dyn Any)
-                .downcast_mut::<Option<T>>()
-                .and_then(Option::take);
-        }
-        if tid == TypeId::of::<NativeStackItemOverride>() {
-            let mut slot = self.native_stack_item_override.take();
-            return (&mut slot as &mut dyn Any)
-                .downcast_mut::<Option<T>>()
-                .and_then(Option::take);
-        }
         self.states
-            .remove(&tid)
+            .remove(&TypeId::of::<T>())
             .and_then(|boxed| boxed.downcast::<T>().ok())
             .map(|boxed| *boxed)
+    }
+    /// Returns the bitmask of `CallNative` argument indices that originated as `StackItem::Null`.
+    #[inline]
+    pub(crate) fn native_arg_null_mask(&self) -> Option<u32> {
+        self.native_arg_null_mask
+    }
+    /// Sets the bitmask of `CallNative` argument indices that originated as `StackItem::Null`.
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn set_native_arg_null_mask(&mut self, mask: u32) {
+        self.native_arg_null_mask = Some(mask);
+    }
+    /// Stores raw `StackItem` arguments for `ContractParameterType::Any` parameters.
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn set_native_any_args(&mut self, args: Vec<Option<StackItem>>) {
+        self.native_any_args = Some(args);
+    }
+    /// Removes and returns the active `ContractParameterType::Any` arguments.
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn take_native_any_args(&mut self) -> Option<Vec<Option<StackItem>>> {
+        self.native_any_args.take()
+    }
+    /// Overrides the VM stack item pushed after the active native contract method returns.
+    #[inline]
+    pub(crate) fn set_native_stack_item_override(&mut self, item: StackItem) {
+        self.native_stack_item_override = Some(item);
+    }
+    /// Removes and returns the active native stack-item return override, if any.
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn take_native_stack_item_override(&mut self) -> Option<StackItem> {
+        self.native_stack_item_override.take()
     }
     /// Returns the raw `StackItem` forwarded by `System.Contract.CallNative`
     /// for the `ContractParameterType::Any` argument at `index`, if present.
@@ -169,7 +124,7 @@ impl ApplicationEngine {
         }
         self.native_any_args
             .as_ref()
-            .and_then(|args| args.0.get(index))
+            .and_then(|args| args.get(index))
             .and_then(Option::as_ref)
     }
     /// Native OnPersist and PostPersist do not enter the VM loop. The engine

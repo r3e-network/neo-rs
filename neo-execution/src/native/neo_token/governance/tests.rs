@@ -263,8 +263,8 @@ fn vote_respects_native_arg_null_mask_over_empty_or_zero_bytestring() {
     )
     .expect("engine");
 
-    // NativeArgNullMask(0): arg 1 (`voteTo`) is NOT Null, so b"" / [0x00] must fail ECPoint decode.
-    engine.set_state(crate::application_engine_contract::NativeArgNullMask(0));
+    // Null mask 0: arg 1 (`voteTo`) is NOT Null, so b"" / [0x00] must fail ECPoint decode.
+    engine.set_native_arg_null_mask(0);
     assert!(
         neo.vote(&mut engine, &[account.to_bytes(), Vec::new()])
             .is_err()
@@ -274,11 +274,9 @@ fn vote_respects_native_arg_null_mask_over_empty_or_zero_bytestring() {
             .is_err()
     );
 
-    // NativeArgNullMask(1 << 1): arg 1 IS Null -> clears vote cleanly without ECPoint decode failure
+    // Null mask (1 << 1): arg 1 IS Null -> clears vote cleanly without ECPoint decode failure
     // (`Ok([0])` since account has zero balance in empty snapshot).
-    engine.set_state(crate::application_engine_contract::NativeArgNullMask(
-        1 << 1,
-    ));
+    engine.set_native_arg_null_mask(1 << 1);
     assert_eq!(
         neo.vote(&mut engine, &[account.to_bytes(), Vec::new()])
             .expect("null voteTo"),

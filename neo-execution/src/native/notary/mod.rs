@@ -432,9 +432,7 @@ impl Notary {
 
         let from = UInt160::from_bytes(&args[0])
             .map_err(|_| Error::native_contract("Invalid from address"))?;
-        let null_mask = engine
-            .get_state::<crate::application_engine_contract::NativeArgNullMask>()
-            .map(|mask| mask.0);
+        let null_mask = engine.native_arg_null_mask();
         let to_is_null = null_mask.map_or_else(
             || args[1].is_empty() || args[1] == [0x00],
             |mask| (mask & (1 << 1)) != 0,

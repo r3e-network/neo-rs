@@ -88,9 +88,7 @@ impl StdLib {
         // Push the deserialized StackItem directly onto the VM operand stack so
         // binary-serializer framing bytes (6B) never falsely reject valid items
         // right up to `max_item_size`.
-        engine.set_state(crate::application_engine::NativeStackItemOverride(
-            item.clone(),
-        ));
+        engine.set_native_stack_item_override(item.clone());
         let mut limits = *engine.execution_limits();
         limits.max_item_size = u32::MAX;
         BinarySerializer::serialize(&item, &limits)

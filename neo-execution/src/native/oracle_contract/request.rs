@@ -35,11 +35,10 @@ impl OracleContract {
         // C# parity: filter is stored as ByteString("") when caller passes empty string,
         // and as Null when caller passes StackItem.Null. Our Vec<u8> args layer can't
         // tell `Null` from `ByteString("\x00")` (both produce `[0x00]`), so we consult
-        // the dispatcher-populated NativeArgNullMask to detect the Null case explicitly.
-        // See application_engine/contract.rs NativeArgNullMask.
+        // the dispatcher-populated `native_arg_null_mask` to detect the Null case explicitly.
         let filter_was_null = engine
-            .get_state::<crate::application_engine_contract::NativeArgNullMask>()
-            .is_some_and(|m| (m.0 >> 1) & 1 == 1);
+            .native_arg_null_mask()
+            .is_some_and(|m| (m >> 1) & 1 == 1);
         let filter_str = if filter_was_null {
             None
         } else {

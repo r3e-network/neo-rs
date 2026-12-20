@@ -172,9 +172,9 @@ fn json_deserialize_sets_stack_override_near_max_item_size() {
         .json_deserialize(&mut engine, &[json])
         .expect("valid near-max string must not fail on framing bytes");
     let override_item = engine
-        .take_state::<crate::application_engine::NativeStackItemOverride>()
-        .expect("NativeStackItemOverride must be populated");
-    assert_eq!(override_item.0.as_bytes().expect("bytes"), s.as_bytes());
+        .take_native_stack_item_override()
+        .expect("native_stack_item_override must be populated");
+    assert_eq!(override_item.as_bytes().expect("bytes"), s.as_bytes());
 }
 
 #[test]
