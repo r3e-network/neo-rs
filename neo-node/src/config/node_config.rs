@@ -92,7 +92,7 @@ impl NodeConfig {
                 config.rpc.enabled = true;
                 config.rpc.bind_address = Some("127.0.0.1".to_string());
                 config.rpc.port = Some(20_332);
-                config.rpc.cors_enabled = Some(true);
+                config.rpc.cors_enabled = Some(false);
                 config.rpc.max_gas_invoke = Some(50.0);
                 config.rpc.max_iterator_result_items = Some(100);
                 config.state_service = Some(StateServiceSection {
@@ -413,6 +413,12 @@ impl NodeConfig {
         if lower.starts_with("change_me") || lower.starts_with("change-me") {
             return Some(
                 "rpc.rpc_pass is still the template placeholder CHANGE_ME; set a real credential "
+                    .into(),
+            );
+        }
+        if self.rpc.cors_enabled.unwrap_or(false) && self.rpc.allow_origins.is_empty() {
+            return Some(
+                "rpc.cors_enabled with empty allow_origins ('*') is forbidden when rpc.auth_enabled is true; specify explicit origins or disable CORS"
                     .into(),
             );
         }

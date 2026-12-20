@@ -215,12 +215,8 @@ impl LocalNode {
     pub fn validate_inbound_connection(&self, remote: &SocketAddr) -> Result<(), &'static str> {
         let ip = remote.ip();
 
-        // Check rate limit
-        if !self.check_inbound_rate_limit() {
-            return Err("rate limit exceeded");
-        }
-
-        // Check ban list
+        // Check ban list BEFORE consuming global inbound rate-limit tokens so
+        // a single banned flooder cannot starve honest inbound peers.
         if self.is_ip_banned(&ip) {
             return Err("peer is banned");
         }
@@ -259,6 +255,11 @@ impl LocalNode {
             {
                 return Err("connection limit per address reached");
             }
+        }
+
+        // Check rate limit only after rejecting banned/over-cap peers.
+        if !self.check_inbound_rate_limit() {
+            return Err("rate limit exceeded");
         }
 
         Ok(())

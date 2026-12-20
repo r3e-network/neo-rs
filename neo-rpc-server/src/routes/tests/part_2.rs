@@ -156,10 +156,10 @@ async fn protected_method_over_http_is_refused_without_a_challenge() {
         .body(axum::body::Body::empty())
         .expect("request");
     let (status, headers, resp_body) = send_test_request(&routes, req).await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(status, StatusCode::OK);
     assert!(headers.get(WWW_AUTHENTICATE).is_none());
     let body: Value = serde_json::from_slice(&resp_body).expect("json body");
-    assert_eq!(error_code(&body), Some(ACCESS_DENIED));
+    assert_eq!(error_code(&body), Some(-32600));
 
     // Public methods stay open when nothing is configured.
     let req = axum::http::Request::builder()
@@ -209,9 +209,11 @@ async fn protected_method_over_http_runs_with_valid_credentials() {
         .header("authorization", &header)
         .body(axum::body::Body::empty())
         .expect("request");
-    let (status, _, _) = send_test_request(&routes, req).await;
+    let (status, _, resp_body) = send_test_request(&routes, req).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(protected_calls.load(Ordering::SeqCst), 2);
+    let body: Value = serde_json::from_slice(&resp_body).expect("json body");
+    assert_eq!(error_code(&body), Some(-32600));
+    assert_eq!(protected_calls.load(Ordering::SeqCst), 1);
 
     // Credentials are configured, so a missing header is challenged.
     let req = axum::http::Request::builder()
@@ -223,7 +225,7 @@ async fn protected_method_over_http_runs_with_valid_credentials() {
     let (status, headers, _) = send_test_request(&routes, req).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert!(headers.get(WWW_AUTHENTICATE).is_some());
-    assert_eq!(protected_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(protected_calls.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]

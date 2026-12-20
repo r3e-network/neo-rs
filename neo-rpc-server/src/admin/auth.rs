@@ -7,8 +7,9 @@
 //! On top of the comparison, failed attempts are throttled so online token
 //! guessing is impractical: a source that keeps presenting wrong tokens gets
 //! an exponentially growing backoff window, and failures spread over many
-//! distinct sources trip a global circuit breaker that locks authentication
-//! for a fixed period — even for the correct token — until it expires.
+//! distinct sources trip a global circuit breaker that throttles unauthenticated
+//! / invalid-token probes for a fixed period without locking out an operator
+//! presenting the valid token.
 //!
 //! The breaker needs many sources on purpose. One address alone can only
 //! throttle itself, so a lone attacker cannot lock the operator out. The
@@ -81,6 +82,23 @@ struct SourceState {
     last_failure_ms: u64,
 }
 
+/// Normalizes IPv6 client addresses to their `/64` prefix so an attacker on a
+/// single routed subnet cannot rotate interface IDs to bypass throttling or trip
+/// the global circuit breaker.
+fn canonical_source_key(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) if !v6.is_loopback() => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                IpAddr::V4(v4)
+            } else {
+                let s = v6.segments();
+                IpAddr::V6(std::net::Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0))
+            }
+        }
+        other => other,
+    }
+}
+
 impl AdminAuth {
     /// Builds the verifier from the static or ephemeral token.
     pub(crate) fn new(token: &str) -> Self {
@@ -146,41 +164,45 @@ impl AdminAuth {
     /// re-arm the breaker the moment each lock expires.
     pub(crate) fn authorize(&self, presented: &str, source: Option<IpAddr>) -> AuthDecision {
         let now = unix_ms();
+        let source_key = source.map(canonical_source_key);
 
-        // Global circuit breaker: locked means locked, except for the node
-        // itself. The refusal is not accounted, so the lock ends on schedule
-        // no matter how hard the attacker keeps knocking.
-        let lock_until = self.global_lock_until_ms.load(Ordering::Acquire);
-        if now < lock_until && !source.is_some_and(|ip| ip.is_loopback()) {
-            return AuthDecision::Throttled(lock_until.saturating_sub(now).max(1));
-        }
-
-        // Per-source backoff window.
+        // Per-source backoff window applies unconditionally so brute-force
+        // guessing from a single IP or IPv6 /64 is strictly rate-limited.
         let throttled_until = {
             let sources = self
                 .sources
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             sources
-                .get(&source)
+                .get(&source_key)
                 .filter(|state| now < state.retry_not_before_ms)
                 .map(|state| state.retry_not_before_ms)
         };
         if let Some(until) = throttled_until {
-            let retry_after = self.register_failure(now, source);
+            let retry_after = self.register_failure(now, source_key);
             return AuthDecision::Throttled(retry_after.max(until.saturating_sub(now)));
         }
 
+        // Verify the constant-time token BEFORE applying the global circuit
+        // breaker so distributed unauthenticated probes can never lock out an
+        // operator presenting the valid bearer token.
         if self.check(presented) {
             let mut sources = self
                 .sources
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            sources.remove(&source);
+            sources.remove(&source_key);
             return AuthDecision::Authorized;
         }
 
-        match self.register_failure(now, source) {
+        // Global circuit breaker: throttle invalid-token attempts from non-loopback
+        // sources without incrementing failure counters so the lock expires on schedule.
+        let lock_until = self.global_lock_until_ms.load(Ordering::Acquire);
+        if now < lock_until && !source.is_some_and(|ip| ip.is_loopback()) {
+            return AuthDecision::Throttled(lock_until.saturating_sub(now).max(1));
+        }
+
+        match self.register_failure(now, source_key) {
             0 => AuthDecision::Rejected,
             retry_after_ms => AuthDecision::Throttled(retry_after_ms),
         }
@@ -362,16 +384,17 @@ mod tests {
             "one source short of the limit must not trip"
         );
 
-        // The limit-th distinct source trips it; the operator elsewhere
-        // holds the correct token but is refused: locked means locked.
+        // The limit-th distinct source trips it; invalid probes from new sources
+        // are throttled, while an operator holding the valid token is still admitted.
         assert_eq!(
             auth.authorize("wrong", addr(200)),
             AuthDecision::Throttled(GLOBAL_LOCK_MS)
         );
         assert!(matches!(
-            auth.authorize(TOKEN, addr(250)),
+            auth.authorize("wrong", addr(250)),
             AuthDecision::Throttled(_)
         ));
+        assert_eq!(auth.authorize(TOKEN, addr(251)), AuthDecision::Authorized);
     }
 
     #[test]
@@ -480,5 +503,23 @@ mod tests {
         assert!(auth.client_source(Some(proxy), None).is_err());
         assert!(auth.client_source(Some(proxy), Some("")).is_err());
         assert!(auth.client_source(Some(proxy), Some("unknown")).is_err());
+    }
+
+    #[test]
+    fn valid_token_is_not_locked_out_by_global_circuit_breaker_and_ipv6_buckets_by_slash64() {
+        let auth = AdminAuth::new(TOKEN);
+        // Simulate 32 distinct wrong-token probes tripping the global breaker.
+        for i in 0..GLOBAL_SOURCE_LIMIT {
+            let ip = IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 100, (i + 1) as u8));
+            assert_ne!(auth.authorize("wrong-token", Some(ip)), AuthDecision::Authorized);
+        }
+        // A valid operator token from an unthrottled remote IP MUST still succeed.
+        let operator: IpAddr = "203.0.113.42".parse().unwrap();
+        assert_eq!(auth.authorize(TOKEN, Some(operator)), AuthDecision::Authorized);
+
+        // Two IPv6 addresses in the same /64 share one per-source backoff bucket.
+        let v6_a: IpAddr = "2001:db8:1:2::1".parse().unwrap();
+        let v6_b: IpAddr = "2001:db8:1:2::9999".parse().unwrap();
+        assert_eq!(canonical_source_key(v6_a), canonical_source_key(v6_b));
     }
 }

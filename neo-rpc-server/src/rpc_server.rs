@@ -768,6 +768,9 @@ impl RpcServer {
                 RpcError::method_not_found().with_data(method.to_string()),
             );
         };
+        if handler.descriptor().requires_auth {
+            return super::routes::error_response(id, RpcError::access_denied());
+        }
 
         match handler.callback()(self, params) {
             Ok(result) => super::routes::success_response(id, result),

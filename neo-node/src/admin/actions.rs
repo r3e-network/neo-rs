@@ -124,7 +124,9 @@ pub(super) fn admin_actions(
         #[cfg(not(feature = "ai-diagnostics"))]
         diagnose_ai_agent: None,
         start_backup: Some(Arc::new(move |params: JsonValue| {
-            backup.start(&required_str(&params, "target")?)
+            let target = required_str(&params, "target")?;
+            let _ = validate_admin_path(&target, "backup target")?;
+            backup.start(&target)
         })),
         measure_storage: Some(Arc::new(move |_params: JsonValue| store_stat.start())),
         set_peer_ban: Some(Arc::new({
@@ -230,6 +232,24 @@ pub(super) fn parse_peer_ban(params: &JsonValue) -> Result<(IpAddr, PeerBan), St
     Ok((ip, command))
 }
 
+/// Rejects Windows device/UNC prefixes and parent-directory traversal outside
+/// the node's working directory on admin filesystem actions.
+fn validate_admin_path(raw: &str, label: &str) -> Result<std::path::PathBuf, String> {
+    if raw.starts_with(r"\\.\") || raw.starts_with(r"\\?\") || raw.starts_with(r"\\") {
+        return Err(format!("{label} must not use Windows device or UNC paths"));
+    }
+    let candidate = Path::new(raw);
+    if candidate
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(format!(
+            "{label} must not contain parent-directory ('..') traversal"
+        ));
+    }
+    Ok(candidate.to_path_buf())
+}
+
 /// Creates a NEP-6 wallet file with a freshly generated key. The private key
 /// exists only inside this action: it is NEP-2 encrypted before the file is
 /// written and never returned, logged, or persisted anywhere else.
@@ -244,7 +264,7 @@ fn create_wallet_action(
             "password must be at least {MIN_WALLET_PASSWORD_LEN} characters"
         ));
     }
-    let path_buf = Path::new(&path).to_path_buf();
+    let path_buf = validate_admin_path(&path, "wallet path")?;
     if path_buf.exists() {
         return Err(format!("wallet file already exists: {path}"));
     }
@@ -305,6 +325,7 @@ fn open_wallet_action(
     settings: &Arc<ProtocolSettings>,
 ) -> Result<JsonValue, String> {
     let path = required_str(&params, "path")?;
+    let _ = validate_admin_path(&path, "wallet path")?;
     let password = Zeroizing::new(required_str(&params, "password")?);
     let wallet = Nep6Wallet::open(&path, password.as_str(), settings.clone())
         .map_err(|err| format!("failed to open wallet: {err}"))?;

@@ -740,7 +740,28 @@ pub(super) async fn handle_get_request(
                     rejected_request_raw(&filters, Some(client_ip), RpcError::bad_request())
                 }
                 Some(Value::Object(obj)) => {
-                    if can_execute_object_inline(&obj, &filters) {
+                    let requires_auth = obj
+                        .get("method")
+                        .and_then(Value::as_str)
+                        .and_then(|m| {
+                            let key = m.to_ascii_lowercase();
+                            filters
+                                .server
+                                .upgrade()
+                                .and_then(|s| s.read().handlers_guard().get(&key).cloned())
+                        })
+                        .is_some_and(|h| h.descriptor().requires_auth);
+                    if requires_auth {
+                        (
+                            Some(RpcResponseBody::Value(error_response(
+                                obj.get("id").cloned(),
+                                RpcError::invalid_request().with_data(
+                                    "Authenticated and wallet RPC methods require HTTP POST",
+                                ),
+                            ))),
+                            false,
+                        )
+                    } else if can_execute_object_inline(&obj, &filters) {
                         let outcome =
                             process_object(obj, &filters, auth_header.as_deref(), Some(client_ip));
                         (outcome.response, outcome.unauthorized)

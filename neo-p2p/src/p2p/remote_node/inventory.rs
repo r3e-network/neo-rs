@@ -411,9 +411,16 @@ impl RemoteNode {
     }
 
     pub(super) async fn on_mempool(&mut self) -> ChannelResult<()> {
+        const MEMPOOL_QUERY_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(5);
+        if let Some(last) = self.last_mempool_reply
+            && last.elapsed() < MEMPOOL_QUERY_COOLDOWN
+        {
+            return Ok(());
+        }
         if !self.allow_peer_query() {
             return Ok(());
         }
+        self.last_mempool_reply = Some(std::time::Instant::now());
         let hashes = self.system.mempool_transaction_hashes();
         if hashes.is_empty() {
             return Ok(());
@@ -559,6 +566,12 @@ impl RemoteNode {
             let Some(hash) = self.system.block_hash_at(index) else {
                 break;
             };
+            if self.sent_hashes.contains(&hash) {
+                continue;
+            }
+            if offset > 0 && !self.allow_peer_query_weighted(1.0) {
+                break;
+            }
 
             let Some(block) = self.system.try_get_block(&hash) else {
                 break;
@@ -566,6 +579,7 @@ impl RemoteNode {
             if !self.send_block(block, hash).await? {
                 return Ok(());
             }
+            self.sent_hashes.try_add(hash);
         }
 
         Ok(())

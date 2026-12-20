@@ -31,11 +31,24 @@ pub(crate) fn normalize_ip(ip: IpAddr) -> IpAddr {
     }
 }
 
+/// Canonicalizes ban/reputation keys by collapsing non-loopback IPv6 addresses
+/// to their `/64` prefix so attackers cannot evade bans by rotating interface IDs.
+#[inline]
+pub(crate) fn ban_key_ip(ip: IpAddr) -> IpAddr {
+    match normalize_ip(ip) {
+        IpAddr::V6(v6) if !v6.is_loopback() => {
+            let s = v6.segments();
+            IpAddr::V6(std::net::Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0))
+        }
+        other => other,
+    }
+}
+
 impl BanEntry {
     /// Creates a new ban entry.
     pub fn new(ip: IpAddr, duration: Duration, reason: impl Into<String>) -> Self {
         Self {
-            ip: normalize_ip(ip),
+            ip: ban_key_ip(ip),
             banned_at: unix_secs(),
             duration,
             reason: reason.into(),
@@ -89,7 +102,7 @@ impl BanList {
     /// misbehaving is kept out progressively longer. A ban issued while one is
     /// already active never shortens it.
     pub fn ban(&mut self, ip: IpAddr, duration: Duration, reason: impl Into<String>) {
-        let ip = normalize_ip(ip);
+        let ip = ban_key_ip(ip);
         let duration = match self.bans.get(&ip) {
             Some(previous) if previous.is_expired() => duration.max(
                 previous
@@ -125,7 +138,7 @@ impl BanList {
 
     /// Unbans a peer.
     pub fn unban(&mut self, ip: &IpAddr) -> bool {
-        let ip = normalize_ip(*ip);
+        let ip = ban_key_ip(*ip);
         self.bans.remove(&ip).is_some()
     }
 
@@ -134,7 +147,7 @@ impl BanList {
     pub fn restore(entries: impl IntoIterator<Item = BanEntry>) -> Self {
         let mut bans: HashMap<IpAddr, BanEntry> = HashMap::new();
         for mut entry in entries.into_iter().filter(|entry| !entry.is_expired()) {
-            entry.ip = normalize_ip(entry.ip);
+            entry.ip = ban_key_ip(entry.ip);
             match bans.get(&entry.ip) {
                 Some(existing) if existing.expires_at_unix() >= entry.expires_at_unix() => {}
                 _ => {
@@ -149,13 +162,13 @@ impl BanList {
 
     /// Returns true if the IP address is currently banned.
     pub fn is_banned(&self, ip: &IpAddr) -> bool {
-        let ip = normalize_ip(*ip);
+        let ip = ban_key_ip(*ip);
         self.bans.get(&ip).is_some_and(|entry| !entry.is_expired())
     }
 
     /// Returns the ban entry for an IP if it exists and is active.
     pub fn get_ban(&self, ip: &IpAddr) -> Option<&BanEntry> {
-        let ip = normalize_ip(*ip);
+        let ip = ban_key_ip(*ip);
         self.bans.get(&ip).filter(|entry| !entry.is_expired())
     }
 
@@ -384,5 +397,18 @@ mod ban_list_tests {
             bans.ban(ip, Duration::from_secs(600), "churn");
         }
         assert!(bans.bans.len() <= super::MAX_BAN_ENTRIES);
+    }
+
+    #[test]
+    fn ban_list_collapses_non_loopback_ipv6_to_slash64_prefix() {
+        let mut bans = BanList::new();
+        let a: IpAddr = "2001:db8:abcd:1234::1".parse().unwrap();
+        let b: IpAddr = "2001:db8:abcd:1234:ffff:eeee:dddd:cccc".parse().unwrap();
+        let other: IpAddr = "2001:db8:abcd:1235::1".parse().unwrap();
+
+        bans.ban(a, Duration::from_secs(120), "ipv6 flood");
+        assert!(bans.is_banned(&a));
+        assert!(bans.is_banned(&b), "same /64 must share ban entry");
+        assert!(!bans.is_banned(&other), "different /64 must remain unbanned");
     }
 }

@@ -208,6 +208,8 @@ pub struct RemoteNode {
     query_tokens: f64,
     /// Last refill timestamp for [`Self::query_tokens`].
     query_last_refill: Instant,
+    /// Last time this peer was served a `Mempool` inventory dump.
+    last_mempool_reply: Option<Instant>,
     /// Highest contiguous height re-forwarded from a known-hash frontier retry burst.
     pub(super) reprocess_frontier: u32,
 }
@@ -227,6 +229,10 @@ impl std::fmt::Debug for RemoteNode {
 
 impl RemoteNode {
     pub(super) fn allow_peer_query(&mut self) -> bool {
+        self.allow_peer_query_weighted(1.0)
+    }
+
+    pub(super) fn allow_peer_query_weighted(&mut self, cost: f64) -> bool {
         let now = Instant::now();
         let elapsed = now
             .saturating_duration_since(self.query_last_refill)
@@ -234,8 +240,8 @@ impl RemoteNode {
         self.query_tokens =
             (self.query_tokens + elapsed * PEER_QUERY_REFILL_PER_SEC).min(PEER_QUERY_BURST);
         self.query_last_refill = now;
-        if self.query_tokens >= 1.0 {
-            self.query_tokens -= 1.0;
+        if self.query_tokens >= cost {
+            self.query_tokens -= cost;
             true
         } else {
             false
@@ -357,6 +363,7 @@ impl RemoteNode {
             )),
             query_tokens: PEER_QUERY_BURST,
             query_last_refill: Instant::now(),
+            last_mempool_reply: None,
             reprocess_frontier: 0,
         }
     }

@@ -124,7 +124,8 @@ pub(crate) fn command_max_uncompressed_payload_size(
 
 fn command_wire_max_payload(command_byte: u8, flags_byte: u8, default_max: usize) -> usize {
     let Ok(command) = MessageCommand::from_byte(command_byte) else {
-        return default_max;
+        // Reject unknown command bytes immediately instead of buffering up to 32 MiB.
+        return 0;
     };
     let compressed = MessageFlags::from_byte(flags_byte).is_compressed();
     let uncompressed_cap = command_payload_budget(command, true, default_max);

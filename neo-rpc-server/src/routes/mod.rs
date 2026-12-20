@@ -298,6 +298,14 @@ pub(crate) fn build_discovery_and_mcp_routes(
                 let mut resp = HttpResponse::new(axum::body::Body::from(body));
                 resp.headers_mut()
                     .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+                resp.headers_mut().insert(
+                    axum::http::header::X_CONTENT_TYPE_OPTIONS,
+                    HeaderValue::from_static("nosniff"),
+                );
+                resp.headers_mut().insert(
+                    axum::http::header::CACHE_CONTROL,
+                    HeaderValue::from_static("no-store"),
+                );
                 resp
             }),
         )
@@ -309,6 +317,14 @@ pub(crate) fn build_discovery_and_mcp_routes(
                 resp.headers_mut().insert(
                     CONTENT_TYPE,
                     HeaderValue::from_static("text/plain; charset=utf-8"),
+                );
+                resp.headers_mut().insert(
+                    axum::http::header::X_CONTENT_TYPE_OPTIONS,
+                    HeaderValue::from_static("nosniff"),
+                );
+                resp.headers_mut().insert(
+                    axum::http::header::CACHE_CONTROL,
+                    HeaderValue::from_static("no-store"),
                 );
                 resp
             }),
@@ -688,6 +704,39 @@ pub(crate) fn build_ws_route(
                     return response;
                 }
 
+                // Block Cross-Site WebSocket Hijacking (CSWSH): if a browser sends
+                // an Origin header, its host:port must match the Host header.
+                if let Some(origin_val) = parts
+                    .headers
+                    .get(ORIGIN)
+                    .and_then(|v| v.to_str().ok())
+                {
+                    let origin_authority = url::Url::parse(origin_val)
+                        .ok()
+                        .and_then(|u| u.host_str().map(|h| match u.port() {
+                            Some(p) => format!("{h}:{p}"),
+                            None => h.to_string(),
+                        }));
+                    let host_hdr = parts
+                        .headers
+                        .get(axum::http::header::HOST)
+                        .and_then(|v| v.to_str().ok());
+                    let same_origin = match (origin_authority.as_deref(), host_hdr) {
+                        (Some(orig), Some(host)) => {
+                            orig.eq_ignore_ascii_case(host)
+                                || host
+                                    .split_once(':')
+                                    .is_some_and(|(h, _)| orig.eq_ignore_ascii_case(h))
+                        }
+                        _ => false,
+                    };
+                    if !same_origin {
+                        let mut response = HttpResponse::new(Vec::new().into());
+                        *response.status_mut() = StatusCode::FORBIDDEN;
+                        return response;
+                    }
+                }
+
                 let ws = match WebSocketUpgrade::from_request_parts(&mut parts, &()).await {
                     Ok(ws) => ws,
                     Err(rejection) => return rejection.into_response(),
@@ -838,6 +887,15 @@ pub(super) fn build_http_response_body(
     } else {
         StatusCode::OK
     };
+
+    response.headers_mut().insert(
+        axum::http::header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    response.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store"),
+    );
 
     if challenge {
         response.headers_mut().insert(

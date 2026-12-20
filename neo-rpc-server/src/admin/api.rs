@@ -572,8 +572,24 @@ fn check_authorization(
             "missing or invalid admin token".to_string(),
         )));
     };
-    let forwarded_for = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok());
-    let source = match auth.client_source(remote, forwarded_for) {
+    // Coalesce ALL X-Forwarded-For header lines in wire order so an attacker
+    // cannot prepend a separate header line to spoof an arbitrary hop.
+    let forwarded_joined = {
+        let mut parts = headers
+            .get_all("x-forwarded-for")
+            .iter()
+            .filter_map(|v| v.to_str().ok());
+        let first = parts.next();
+        first.map(|f| {
+            let mut out = f.to_string();
+            for p in parts {
+                out.push(',');
+                out.push_str(p);
+            }
+            out
+        })
+    };
+    let source = match auth.client_source(remote, forwarded_joined.as_deref()) {
         Ok(source) => source,
         Err(ForbiddenSource) => {
             return Err(Box::new(json_error(
