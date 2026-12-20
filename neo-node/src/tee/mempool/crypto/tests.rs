@@ -1,5 +1,5 @@
 use super::*;
-use neo_wallets::tee::enclave::EnclaveConfig;
+use neo_keystore::tee::enclave::EnclaveConfig;
 use std::sync::Arc;
 use tempfile::tempdir;
 

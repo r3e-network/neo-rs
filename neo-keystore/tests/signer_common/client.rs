@@ -24,8 +24,8 @@ use neo_wallets::signing::{
     RemoteSignRequest, RemoteSignResponse, SecurityLevel, SignError, SignErrorCode, SignPayload,
     SignPurpose, SignResult, TcbStatus, VerifiedAttestation, validate_remote_schema,
 };
-use neo_wallets::tee::attestation::AttestationConfig;
-use neo_wallets::tee::{AttestationReport, AttestationService, EnclaveConfig, TeeEnclave};
+use neo_keystore::tee::attestation::AttestationConfig;
+use neo_keystore::tee::{AttestationReport, AttestationService, EnclaveConfig, TeeEnclave};
 use reqwest::{Certificate, Client, Identity, StatusCode, redirect::Policy};
 use serde::Serialize;
 use serde::de::DeserializeOwned;

@@ -32,9 +32,8 @@ pub mod bip39;
 pub mod account;
 pub mod external_key;
 pub mod helper;
-/// Hardware Security Module signing (Ledger / PKCS#11) (feature `hsm`).
-#[cfg(feature = "hsm")]
-pub mod hsm;
+/// Hardware Security Module, TEE, TPM, MPC-TSS, and remote signer server
+/// backends live in the dedicated `neo-keystore` crate.
 pub mod key_pair;
 /// Page-locked, zeroize-on-drop secret byte buffer (`VirtualLock` / `mlock`).
 pub mod memlock;
@@ -42,23 +41,13 @@ pub mod multisig;
 pub mod nep2;
 /// NEP-6 wallet container format and JSON types.
 pub mod nep6;
-/// Dedicated mTLS remote signer reference service (feature `signer-server`).
-#[cfg(feature = "signer-server")]
-#[forbid(unsafe_code)]
-pub mod signer_server;
 /// Unified external signer client, policy, and routing services.
 pub mod signing;
 /// Official Neo C# `v3.11.3` `SQLiteWallet` (`.db3`) format support.
 #[cfg(feature = "sqlite")]
 pub mod sqlite_wallet;
-/// TEE sealing, attestation, wallet and fair-ordering support (feature `tee`).
-#[cfg(feature = "tee")]
-pub mod tee;
 /// Token transfer destination output descriptor.
 pub mod transfer_output;
-/// Distributed ECDSA P-256 (`secp256r1`) threshold signing (MPC-TSS, feature `tss`).
-#[cfg(feature = "tss")]
-pub mod tss;
 /// Wallet trait and standard wallet implementation.
 pub mod wallet;
 /// Thread-safe wallet provider abstraction for node services.

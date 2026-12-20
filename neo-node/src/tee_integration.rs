@@ -6,7 +6,7 @@
 //! rpc-free. The `pub use` re-exports freeze every historical
 //! `crate::tee_integration::*` path used by startup/consensus.
 
-use neo_wallets::tee::attestation::AttestationService;
+use neo_keystore::tee::attestation::AttestationService;
 use crate::tee::mempool::{ContentCipher, KeyEncapsulation, MempoolCiphertext};
 use std::sync::Arc;
 
@@ -73,7 +73,7 @@ mod tests {
     use neo_protocol::payloads::transaction::Transaction;
     use neo_rpc_server::EncryptedTransactionSubmitter;
     use neo_wallets::KeyPair;
-    use neo_wallets::tee::attestation::AttestationReport;
+    use neo_keystore::tee::attestation::AttestationReport;
 
     fn build_privacy_test_transaction(keypair: &KeyPair) -> Transaction {
         use neo_primitives::WitnessScope;

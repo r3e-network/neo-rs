@@ -7,10 +7,10 @@
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
-use neo_wallets::signer_server::config::{
+use neo_keystore::signer_server::config::{
     CLIENT_AUTHORIZATION_ENV, DEFAULT_SESSION_LIFETIME_MS, MAX_ATTESTATION_CLOCK_SKEW_MS,
 };
-use neo_wallets::signer_server::{
+use neo_keystore::signer_server::{
     ClientAuthorizationPolicy, FaultPolicy, SignerServerConfig, TlsPaths, spawn_signer_server,
     spawn_signer_server_with,
 };
@@ -200,7 +200,7 @@ async fn main() -> Result<()> {
             None
         } else {
             Some(
-                neo_wallets::signer_server::signclient_grpc::build_signclient_tls_config(&cfg.tls)
+                neo_keystore::signer_server::signclient_grpc::build_signclient_tls_config(&cfg.tls)
                     .context("failed to configure mTLS for SignClient gRPC")?,
             )
         };
@@ -210,14 +210,14 @@ async fn main() -> Result<()> {
         let allow_block = cfg.is_purpose_authorized(&SignPurpose::Consensus);
         let allow_extensible = cfg.is_purpose_authorized(&SignPurpose::Consensus)
             || cfg.is_purpose_authorized(&SignPurpose::StateRoot);
-        let backend = neo_wallets::signer_server::signclient_grpc::SealedKeySignClientBackend::new(
+        let backend = neo_keystore::signer_server::signclient_grpc::SealedKeySignClientBackend::new(
             service_ref.sealed_key(),
             network,
         )
         .with_block_guard(&cfg.sealed_data_dir)
         .context("failed to initialize SignClient gRPC anti-double-sign journal")?
         .with_purpose_flags(allow_block, allow_extensible);
-        let grpc_service = neo_wallets::signer_server::signclient_grpc::SignClientGrpcService::new(
+        let grpc_service = neo_keystore::signer_server::signclient_grpc::SignClientGrpcService::new(
             std::sync::Arc::new(backend),
         )
         .with_extensible_guard(&cfg.sealed_data_dir)

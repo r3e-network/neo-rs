@@ -5,8 +5,8 @@
 //! 2. Transaction ordering is fair and verifiable
 //! 3. Front-running and sandwich attacks are prevented
 
-use neo_wallets::tee::enclave::TeeEnclave;
-use neo_wallets::tee::error::{TeeError, TeeResult};
+use neo_keystore::tee::enclave::TeeEnclave;
+use neo_keystore::tee::error::{TeeError, TeeResult};
 use crate::tee::mempool::crypto::{
     CommitteeEpochKey, ContentCipher, KeyEncapsulation, MempoolCiphertext,
 };

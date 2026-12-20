@@ -1,6 +1,6 @@
 //! Server configuration for the reference remote signer.
 
-use crate::signing::{KeyRef, SignPurpose};
+use neo_wallets::signing::{KeyRef, SignPurpose};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;

@@ -10,7 +10,7 @@
 
 pub(crate) mod client;
 
-use neo_wallets::signer_server::{
+use neo_keystore::signer_server::{
     FaultPolicy, SignerServerConfig, TlsPaths,
     config::{DEFAULT_SESSION_LIFETIME_MS, MAX_ATTESTATION_CLOCK_SKEW_MS},
     spawn_signer_server,
@@ -93,7 +93,7 @@ pub(crate) fn generate_pki() -> Pki {
 
 /// A running signer server plus everything a test client needs to reach it.
 pub(crate) struct Harness {
-    pub server: neo_wallets::signer_server::SignerServerHandle,
+    pub server: neo_keystore::signer_server::SignerServerHandle,
     pub endpoint: reqwest::Url,
     pub pki: Pki,
     pub service_identity: String,

@@ -103,11 +103,15 @@ fn test_optional_transports_and_extensions_are_feature_gated() {
         "{ workspace = true, features = [\"rustls-tls\"], optional = true }"
     );
     assert_eq!(
-        manifest_assignment("neo-wallets/Cargo.toml", "[features]", "hsm"),
+        manifest_assignment("neo-keystore/Cargo.toml", "[features]", "default"),
+        "[]"
+    );
+    assert_eq!(
+        manifest_assignment("neo-keystore/Cargo.toml", "[features]", "hsm"),
         "[\"dep:futures\", \"dep:rpassword\"]"
     );
     assert_eq!(
-        manifest_assignment("neo-wallets/Cargo.toml", "[features]", "tee"),
+        manifest_assignment("neo-keystore/Cargo.toml", "[features]", "tee"),
         "[\"dep:base64\", \"dep:sha2\", \"dep:hkdf\", \"dep:aes-gcm\", \"dep:ring\"]"
     );
     for dependency in [
@@ -122,9 +126,9 @@ fn test_optional_transports_and_extensions_are_feature_gated() {
         "prost",
     ] {
         assert!(
-            manifest_assignment("neo-wallets/Cargo.toml", "[dependencies]", dependency)
+            manifest_assignment("neo-keystore/Cargo.toml", "[dependencies]", dependency)
                 .contains("optional = true"),
-            "neo-wallets must keep {dependency} optional"
+            "neo-keystore must keep {dependency} optional"
         );
     }
     assert_eq!(

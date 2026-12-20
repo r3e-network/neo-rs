@@ -57,10 +57,10 @@
 //! the enclave boundary. Phase A deliberately covers only the
 //! "encrypted intake -> TEE decrypt -> ordered hash table" link.
 
-use neo_wallets::tee::enclave::{KeyDerivationParams, SealedData, TeeEnclave, derive_key_hkdf};
+use neo_keystore::tee::enclave::{KeyDerivationParams, SealedData, TeeEnclave, derive_key_hkdf};
 #[cfg(test)]
-use neo_wallets::tee::enclave::rollback_floor;
-use neo_wallets::tee::error::{TeeError, TeeResult};
+use neo_keystore::tee::enclave::rollback_floor;
+use neo_keystore::tee::error::{TeeError, TeeResult};
 use aes_gcm::{
     Aes256Gcm, Nonce,
     aead::{Aead, KeyInit, Payload},

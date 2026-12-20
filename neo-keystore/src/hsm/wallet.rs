@@ -3,10 +3,10 @@
 //! Private keys never enter this process. Unsupported key import/export and
 //! software-account creation operations fail explicitly.
 
-use crate::external_key::{AccountIndex, ExternalKeyAccount, SigningBackend};
+use neo_wallets::external_key::{AccountIndex, ExternalKeyAccount, SigningBackend};
 use crate::hsm::runtime::{HsmRuntime, run_hardware_operation};
 use crate::hsm::{HsmError, HsmSigner};
-use crate::{KeyPair, Version, Wallet, WalletAccount, WalletError, WalletResult};
+use neo_wallets::{KeyPair, Version, Wallet, WalletAccount, WalletError, WalletResult};
 use neo_protocol::contract_scripts::Contract;
 use neo_primitives::UInt160;
 use neo_protocol::ProtocolSettings;
@@ -280,7 +280,6 @@ mod tests {
     use neo_primitives::WitnessScope;
     use neo_protocol::get_sign_data_vec;
     use neo_protocol::payloads::Signer;
-    use neo_vm::OpCode;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     const PRIVATE_KEY: [u8; 32] = [7u8; 32];
@@ -439,7 +438,7 @@ mod tests {
             assert_eq!(&witness.invocation_script()[2..], signature.as_slice());
 
             let mut transaction = Transaction::new();
-            transaction.set_script(vec![OpCode::PUSH1.byte()]);
+            transaction.set_script(vec![0x11]); // OpCode::PUSH1
             transaction.set_valid_until_block(1);
             transaction.add_signer(Signer::new(script_hash, WitnessScope::CALLED_BY_ENTRY));
             wallet

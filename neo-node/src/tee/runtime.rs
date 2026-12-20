@@ -9,7 +9,7 @@ use crate::tee::mempool::{
     CommitteeEpochKey, ContentEncryptionConfig, EncryptionMode, FairOrderingPolicy,
     KeyEncapsulation, TeeMempool, TeeMempoolConfig,
 };
-use neo_wallets::tee::{
+use neo_keystore::tee::{
     attestation::AttestationService,
     enclave::{EnclaveConfig, TeeEnclave},
     wallet::TeeWalletProvider,
@@ -52,14 +52,14 @@ impl SgxIdentityPins {
 /// closed: a pin that cannot be enforced must never be dropped silently.
 fn pinned_sgx_identity(
     read: impl Fn(&str) -> Option<String>,
-) -> neo_wallets::tee::TeeResult<SgxIdentityPins> {
+) -> neo_keystore::tee::TeeResult<SgxIdentityPins> {
     let invalid = |name: &str, detail: &str| {
-        neo_wallets::tee::TeeError::enclave_init_error(
-            neo_wallets::tee::EnclaveInitError::InvalidConfiguration,
+        neo_keystore::tee::TeeError::enclave_init_error(
+            neo_keystore::tee::EnclaveInitError::InvalidConfiguration,
             format!("{name} {detail}"),
         )
     };
-    let hash = |name: &str| -> neo_wallets::tee::TeeResult<Option<[u8; 32]>> {
+    let hash = |name: &str| -> neo_keystore::tee::TeeResult<Option<[u8; 32]>> {
         let Some(value) = read(name) else {
             return Ok(None);
         };
@@ -241,7 +241,7 @@ impl TeeRuntime {
         data_path: PathBuf,
         ordering_policy: &str,
         mempool_capacity: usize,
-    ) -> Result<Self, neo_wallets::tee::TeeError> {
+    ) -> Result<Self, neo_keystore::tee::TeeError> {
         Self::build(data_path, ordering_policy, mempool_capacity, None)
     }
 
@@ -254,7 +254,7 @@ impl TeeRuntime {
         ordering_policy: &str,
         mempool_capacity: usize,
         privacy: PrivacyEncryption,
-    ) -> Result<Self, neo_wallets::tee::TeeError> {
+    ) -> Result<Self, neo_keystore::tee::TeeError> {
         Self::build(data_path, ordering_policy, mempool_capacity, Some(&privacy))
     }
 
@@ -263,32 +263,32 @@ impl TeeRuntime {
         ordering_policy: &str,
         mempool_capacity: usize,
         privacy: Option<&PrivacyEncryption>,
-    ) -> Result<Self, neo_wallets::tee::TeeError> {
+    ) -> Result<Self, neo_keystore::tee::TeeError> {
         info!(target: "neo::tee", "Initializing TEE runtime");
 
         // Create enclave configuration
         let backend = match crate::env::value("NEO_TEE_BACKEND") {
-            Some(raw) => raw.parse::<neo_wallets::tee::TeeBackend>().map_err(|msg| {
-                neo_wallets::tee::TeeError::enclave_init_error(
-                    neo_wallets::tee::EnclaveInitError::InvalidConfiguration,
+            Some(raw) => raw.parse::<neo_keystore::tee::TeeBackend>().map_err(|msg| {
+                neo_keystore::tee::TeeError::enclave_init_error(
+                    neo_keystore::tee::EnclaveInitError::InvalidConfiguration,
                     format!("invalid NEO_TEE_BACKEND: {msg}"),
                 )
             })?,
-            None => neo_wallets::tee::TeeBackend::IntelSgx,
+            None => neo_keystore::tee::TeeBackend::IntelSgx,
         };
         let allow_simulation = crate::env::flag("NEO_TEE_ALLOW_SIMULATION", false);
-        let simulation = backend == neo_wallets::tee::TeeBackend::IntelSgx && !cfg!(feature = "tee-sgx");
+        let simulation = backend == neo_keystore::tee::TeeBackend::IntelSgx && !cfg!(feature = "tee-sgx");
         if simulation && !cfg!(debug_assertions) && !allow_simulation {
-            return Err(neo_wallets::tee::TeeError::enclave_init_error(
-                neo_wallets::tee::EnclaveInitError::InvalidConfiguration,
+            return Err(neo_keystore::tee::TeeError::enclave_init_error(
+                neo_keystore::tee::EnclaveInitError::InvalidConfiguration,
                 "TEE simulation mode is not allowed in release builds without NEO_TEE_ALLOW_SIMULATION=1",
             ));
         }
 
         let pins = pinned_sgx_identity(crate::env::value)?;
-        if pins.is_pinned() && (simulation || backend != neo_wallets::tee::TeeBackend::IntelSgx) {
-            return Err(neo_wallets::tee::TeeError::enclave_init_error(
-                neo_wallets::tee::EnclaveInitError::InvalidConfiguration,
+        if pins.is_pinned() && (simulation || backend != neo_keystore::tee::TeeBackend::IntelSgx) {
+            return Err(neo_keystore::tee::TeeError::enclave_init_error(
+                neo_keystore::tee::EnclaveInitError::InvalidConfiguration,
                 "SGX identity pins (NEO_TEE_SGX_EXPECTED_MRENCLAVE, NEO_TEE_SGX_EXPECTED_MRSIGNER, \
                  NEO_TEE_SGX_MIN_ISV_SVN) cannot be enforced by a simulated or non-SGX backend; \
                  refusing to initialize without enforcing them",
@@ -317,11 +317,11 @@ impl TeeRuntime {
         enclave.initialize()?;
 
         // Log enclave mode
-        if backend == neo_wallets::tee::TeeBackend::Software {
+        if backend == neo_keystore::tee::TeeBackend::Software {
             warn!(target: "neo::tee", "TEE enclave initialized in SOFTWARE mode (OS-hardened; NO hardware isolation)");
-        } else if backend == neo_wallets::tee::TeeBackend::IntelSgx && cfg!(feature = "tee-sgx") {
+        } else if backend == neo_keystore::tee::TeeBackend::IntelSgx && cfg!(feature = "tee-sgx") {
             info!(target: "neo::tee", "TEE enclave initialized in SGX hardware mode");
-        } else if backend == neo_wallets::tee::TeeBackend::IntelSgx {
+        } else if backend == neo_keystore::tee::TeeBackend::IntelSgx {
             warn!(target: "neo::tee", "TEE enclave initialized in SIMULATION mode (not secure for production)");
         } else {
             info!(target: "neo::tee", backend = %backend, "TEE enclave initialized");
@@ -421,13 +421,13 @@ impl TeeRuntime {
     }
 
     /// Generate attestation report for the TEE
-    pub fn generate_attestation(&self) -> Result<Vec<u8>, neo_wallets::tee::TeeError> {
+    pub fn generate_attestation(&self) -> Result<Vec<u8>, neo_keystore::tee::TeeError> {
         let report = self.attestation.generate_report(b"neo-node-attestation")?;
         Ok(report.to_bytes())
     }
 
     /// Shutdown the TEE runtime
-    pub fn shutdown(&self) -> Result<(), neo_wallets::tee::TeeError> {
+    pub fn shutdown(&self) -> Result<(), neo_keystore::tee::TeeError> {
         info!(target: "neo::tee", "Shutting down TEE runtime");
         self.enclave.shutdown()
     }
@@ -437,7 +437,7 @@ impl TeeRuntime {
     /// This validates:
     /// - TEE mempool add/order/proof path
     /// - TEE wallet key creation + signature path
-    pub fn run_startup_self_checks(&self) -> Result<(), neo_wallets::tee::TeeError> {
+    pub fn run_startup_self_checks(&self) -> Result<(), neo_keystore::tee::TeeError> {
         let tx_hash = neo_primitives::random::random_array::<32>();
         let sender = neo_primitives::random::random_array::<20>();
         let payload = STARTUP_SELF_CHECK_WALLET.as_bytes().to_vec();
@@ -450,7 +450,7 @@ impl TeeRuntime {
         if self.privacy_enabled() {
             let summary = self.mempool.resolve_pending();
             if summary.resolved != 1 || summary.rejected != 0 {
-                return Err(neo_wallets::tee::TeeError::OrderingError(format!(
+                return Err(neo_keystore::tee::TeeError::OrderingError(format!(
                     "TEE mempool encrypted self-check failed: resolved {}, rejected {}",
                     summary.resolved, summary.rejected
                 )));
@@ -459,14 +459,14 @@ impl TeeRuntime {
 
         let ordered = self.mempool.get_ordered_hashes(1);
         if ordered.first().copied() != Some(tx_hash) {
-            return Err(neo_wallets::tee::TeeError::OrderingError(
+            return Err(neo_keystore::tee::TeeError::OrderingError(
                 "TEE mempool ordering self-check failed".to_string(),
             ));
         }
 
         let proof = self.mempool.generate_ordering_proof()?;
         if proof.public_key.is_empty() || proof.signature.is_empty() {
-            return Err(neo_wallets::tee::TeeError::OrderingError(
+            return Err(neo_keystore::tee::TeeError::OrderingError(
                 "TEE mempool ordering proof self-check failed".to_string(),
             ));
         }
@@ -518,12 +518,12 @@ impl TeeRuntime {
     fn recreate_startup_wallet(
         &self,
         wallet_path: &Path,
-    ) -> Result<neo_wallets::tee::TeeWallet, neo_wallets::tee::TeeError> {
+    ) -> Result<neo_keystore::tee::TeeWallet, neo_keystore::tee::TeeError> {
         match std::fs::remove_dir_all(wallet_path) {
             Ok(()) => {}
             Err(io_err) if io_err.kind() == ErrorKind::NotFound => {}
             Err(io_err) => {
-                return Err(neo_wallets::tee::TeeError::Other(format!(
+                return Err(neo_keystore::tee::TeeError::Other(format!(
                     "failed to remove stale startup self-check wallet {}: {io_err}",
                     wallet_path.display()
                 )));
@@ -535,8 +535,8 @@ impl TeeRuntime {
 }
 
 fn run_wallet_signing_self_check(
-    wallet: &neo_wallets::tee::TeeWallet,
-) -> Result<(), neo_wallets::tee::TeeError> {
+    wallet: &neo_keystore::tee::TeeWallet,
+) -> Result<(), neo_keystore::tee::TeeError> {
     if wallet.list_keys().is_empty() {
         let _ = wallet.create_key(Some("startup-self-check".to_string()))?;
     }
@@ -545,7 +545,7 @@ fn run_wallet_signing_self_check(
         .default_account()
         .or_else(|| wallet.list_keys().into_iter().next())
         .ok_or_else(|| {
-            neo_wallets::tee::TeeError::Other(
+            neo_keystore::tee::TeeError::Other(
                 "TEE wallet self-check did not produce any keys".to_string(),
             )
         })?;
@@ -554,7 +554,7 @@ fn run_wallet_signing_self_check(
         b"neo-node-tee-signature-self-check",
     )?;
     if signature.is_empty() {
-        return Err(neo_wallets::tee::TeeError::Other(
+        return Err(neo_keystore::tee::TeeError::Other(
             "TEE wallet self-check produced an empty signature".to_string(),
         ));
     }
@@ -562,10 +562,10 @@ fn run_wallet_signing_self_check(
     Ok(())
 }
 
-fn is_stale_startup_wallet_error(err: &neo_wallets::tee::TeeError) -> bool {
+fn is_stale_startup_wallet_error(err: &neo_keystore::tee::TeeError) -> bool {
     matches!(
         err,
-        neo_wallets::tee::TeeError::UnsealingFailed(_) | neo_wallets::tee::TeeError::CryptoError(_)
+        neo_keystore::tee::TeeError::UnsealingFailed(_) | neo_keystore::tee::TeeError::CryptoError(_)
     )
 }
 

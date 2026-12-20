@@ -38,7 +38,7 @@ use zeroize::Zeroizing;
 use super::{
     SecurityTier, TeeBackend, TeeCapabilities, TeeEvidencePolicy, TeeMeasurement, TeeProvider,
 };
-use crate::memlock::LockedSecret;
+use neo_wallets::memlock::LockedSecret;
 use crate::tee::error::{TeeError, TeeResult};
 
 const SOFTWARE_ROOT_KEY_FILE: &str = "software_root.key";

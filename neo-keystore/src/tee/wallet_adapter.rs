@@ -1,8 +1,8 @@
 //! TEE-backed wallet implementation for RPC and local signing.
 
-use crate::external_key::{AccountIndex, ExternalKeyAccount, SigningBackend};
+use neo_wallets::external_key::{AccountIndex, ExternalKeyAccount, SigningBackend};
 use crate::tee::{SealedKey, TeeError, TeeWallet as EnclaveWallet, TeeWalletProvider};
-use crate::{KeyPair, Version, Wallet, WalletAccount, WalletError, WalletResult};
+use neo_wallets::{KeyPair, Version, Wallet, WalletAccount, WalletError, WalletResult};
 use neo_protocol::contract_scripts::Contract;
 use neo_primitives::UInt160;
 use neo_protocol::ProtocolSettings;
@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// Adapter exposing a [`TeeWallet`](EnclaveWallet) through [`crate::Wallet`].
+/// Adapter exposing a [`TeeWallet`](EnclaveWallet) through [`neo_wallets::Wallet`].
 #[derive(Debug)]
 pub struct TeeWalletAdapter {
     name: String,
@@ -384,7 +384,6 @@ mod tests {
     use neo_primitives::WitnessScope;
     use neo_protocol::get_sign_data_vec;
     use neo_protocol::payloads::Signer;
-    use neo_vm::OpCode;
     use tempfile::tempdir;
 
     #[test]
@@ -440,7 +439,7 @@ mod tests {
         );
 
         let mut tx = Transaction::new();
-        tx.set_script(vec![OpCode::PUSH1.byte()]);
+        tx.set_script(vec![0x11]); // OpCode::PUSH1
         tx.set_valid_until_block(1);
         tx.add_signer(Signer::new(script_hash, WitnessScope::CALLED_BY_ENTRY));
         wallet.sign_transaction(&mut tx).expect("sign tx");
@@ -450,7 +449,7 @@ mod tests {
         let expected_verification = ContractHelper::signature_redeem_script(&key.public_key);
         assert_eq!(witness.verification_script(), expected_verification);
 
-        assert_eq!(witness.invocation_script()[0], OpCode::PUSHDATA1.byte());
+        assert_eq!(witness.invocation_script()[0], 0x0C); // OpCode::PUSHDATA1
         let sig_len = witness.invocation_script()[1] as usize;
         assert_eq!(sig_len, 64);
         let sig_slice = &witness.invocation_script()[2..2 + sig_len];

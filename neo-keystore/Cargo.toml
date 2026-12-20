@@ -1,0 +1,133 @@
+[package]
+name = "neo-keystore"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+homepage.workspace = true
+repository.workspace = true
+documentation.workspace = true
+license.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme.workspace = true
+description = "HSM, TEE, Windows TPM 2.0, MPC-TSS, and mTLS/SignClient remote signer backends for neo-rs"
+build = "build.rs"
+
+[[bin]]
+name = "neo-signer-server"
+path = "src/bin/neo_signer_server.rs"
+required-features = ["signer-server"]
+
+[[test]]
+name = "tee_sealing_fail_closed"
+required-features = ["tee"]
+
+[[test]]
+name = "signer_e2e_mtls"
+required-features = ["signer-server", "tee-sgx-sim"]
+
+[features]
+default = []
+# Hardware Security Module signing (Ledger / PKCS#11).
+hsm = ["dep:futures", "dep:rpassword"]
+hsm-ledger = ["hsm", "dep:hidapi"]
+hsm-pkcs11 = ["hsm", "dep:cryptoki"]
+# TEE sealing, attestation, wallet and fair-ordering.
+tee = ["dep:base64", "dep:sha2", "dep:hkdf", "dep:aes-gcm", "dep:ring"]
+tee-sgx = ["tee", "dep:sgx-isa", "dep:libloading"]
+attestation = ["tee-sgx"]
+# Test-only simulated sealing key; never enable from `[dependencies]`.
+tee-sgx-sim = ["tee"]
+# Reference mTLS remote signer server.
+signer-server = [
+    "tee",
+    "dep:bytes",
+    "dep:clap",
+    "dep:hyper",
+    "dep:hyper-util",
+    "dep:http-body-util",
+    "dep:rustls",
+    "dep:rustls-pemfile",
+    "dep:tokio-rustls",
+    "dep:tracing-subscriber",
+    "dep:uuid",
+]
+# Official Neo C# v3.11.3 SignClient gRPC compatibility (servicepb/signpb).
+signclient-grpc = ["signer-server", "dep:tonic", "dep:prost"]
+# Outbound HTTPS client for remote MPC-TSS coordination.
+remote = ["dep:reqwest"]
+# Distributed ECDSA P-256 (secp256r1) threshold signing via pure-Rust DKLs23.
+tss = ["dep:dkls23-secp256r1", "dep:p256", "remote"]
+# Native Windows CNG TPM 2.0 / Microsoft Pluton P-256 hardware key provider.
+windows-tpm = ["dep:windows-sys", "dep:p256"]
+
+[dependencies]
+neo-primitives = { workspace = true, features = ["time", "random"] }
+neo-protocol = { workspace = true }
+neo-cryptography = { workspace = true, default-features = false }
+neo-wallets = { workspace = true, features = ["remote"] }
+
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+anyhow = { workspace = true }
+async-trait = { workspace = true }
+zeroize = { workspace = true }
+parking_lot = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true, optional = true }
+clap = { workspace = true, optional = true }
+
+# HSM backends
+futures = { workspace = true, optional = true }
+rpassword = { version = "7.3", optional = true }
+hidapi = { version = "2.6", optional = true }
+cryptoki = { version = "0.10.1", optional = true }
+
+# TEE support
+base64 = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
+hkdf = { version = "0.12", optional = true }
+aes-gcm = { version = "0.10", optional = true }
+libloading = { version = "0.8", optional = true }
+ring = { workspace = true, optional = true }
+sgx-isa = { version = "0.4", optional = true }
+
+# Signer server & MPC-TSS
+bytes = { workspace = true, optional = true }
+hyper = { workspace = true, optional = true }
+hyper-util = { workspace = true, optional = true }
+http-body-util = { workspace = true, optional = true }
+rustls = { workspace = true, optional = true }
+rustls-pemfile = { version = "2.2", optional = true }
+tokio-rustls = { workspace = true, optional = true }
+uuid = { workspace = true, optional = true }
+tonic = { workspace = true, optional = true }
+prost = { workspace = true, optional = true }
+dkls23-secp256r1 = { version = "0.6.2", optional = true }
+p256 = { workspace = true, optional = true }
+reqwest = { workspace = true, features = ["rustls-tls"], optional = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+tokio = { workspace = true, features = ["signal"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Security_Cryptography"], optional = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.build-dependencies]
+tonic-build = { workspace = true }
+protoc-bin-vendored = { workspace = true }
+
+[dev-dependencies]
+chrono = { workspace = true }
+hyper = { workspace = true }
+hyper-util = { workspace = true }
+http-body-util = { workspace = true }
+bytes = { workspace = true }
+tempfile = { workspace = true }
+rcgen = "0.12"
+reqwest = { workspace = true, features = ["json", "rustls-tls"] }
+
+[lints]
+workspace = true

@@ -30,7 +30,7 @@ full = ["mdbx", "neofs-sync", "sqlite-wallet"]
 mdbx = ["neo-storage/mdbx"]
 sqlite-wallet = ["neo-wallets/sqlite"]
 exex-wasm = ["neo-system/exex-wasm"]
-tss = ["neo-wallets/signer-server", "neo-wallets/tss"]
+tss = ["neo-keystore/signer-server", "neo-keystore/tss"]
 admin = ["neo-rpc-server/admin"]
 mcp = ["neo-rpc-server/mcp"]
 # Opt-in AI diagnostics runtime and mempool sender quarantine integration.
@@ -45,17 +45,17 @@ neofs-sync = ["dep:neo-neofs", "neo-neofs/neofs-grpc", "neo-oracle/neofs-grpc"]
 profiling = []
 profiling-full = ["profiling", "tracing-timing", "tracing-flame"]
 # Enable TEE (Trusted Execution Environment) support
-tee = ["neo-wallets/tee", "dep:aes-gcm"]
+tee = ["neo-keystore/tee", "neo-system/quarantine", "dep:aes-gcm"]
 # Enable TEE with SGX hardware
-tee-sgx = ["tee", "neo-wallets/tee-sgx"]
+tee-sgx = ["tee", "neo-keystore/tee-sgx"]
 # Enable HSM (Hardware Security Module) support
-hsm = ["neo-wallets/hsm"]
+hsm = ["neo-keystore/hsm"]
 # Enable HSM with Ledger hardware wallet
-hsm-ledger = ["hsm", "neo-wallets/hsm-ledger"]
+hsm-ledger = ["hsm", "neo-keystore/hsm-ledger"]
 # Enable HSM with PKCS#11 interface
-hsm-pkcs11 = ["hsm", "neo-wallets/hsm-pkcs11"]
+hsm-pkcs11 = ["hsm", "neo-keystore/hsm-pkcs11"]
 # Enable native Windows CNG TPM 2.0 / Microsoft Pluton P-256 provider
-windows-tpm = ["neo-wallets/windows-tpm"]
+windows-tpm = ["neo-keystore/windows-tpm"]
 
 [dependencies]
 neo-consensus = { workspace = true }
@@ -84,6 +84,7 @@ neo-oracle = { workspace = true }
 # `RemoteSignerProvider`, so it activates the wallet's `remote` feature
 # explicitly instead of relying on that crate's default.
 neo-wallets = { workspace = true, features = ["remote", "tx-builder"] }
+neo-keystore = { workspace = true }
 
 # TEMPORARILY DISABLED: neo-plugins being refactored
 # neo-plugins = { path = "../neo-plugins" }
@@ -166,7 +167,7 @@ windows-sys = { version = "0.61", features = [
 # sealing key. This must stay a dev-dependency so the feature never reaches a
 # non-test build (resolver 2 does not unify dev-dependency features into
 # normal builds).
-neo-wallets = { workspace = true, features = ["remote", "tee", "tee-sgx-sim"] }
+neo-keystore = { workspace = true, features = ["tee", "tee-sgx-sim"] }
 tempfile.workspace = true
 num-bigint = { workspace = true }
 sha2 = { workspace = true }

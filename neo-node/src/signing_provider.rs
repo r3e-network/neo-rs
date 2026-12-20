@@ -394,7 +394,7 @@ impl SignerProvider for WalletSignerProvider {
 
 #[cfg(all(windows, feature = "windows-tpm"))]
 struct WindowsCngTpmSignerProvider {
-    tpm: neo_wallets::signing::WindowsCngTpmProvider,
+    tpm: neo_keystore::WindowsCngTpmProvider,
     capabilities: ProviderCapabilities,
     keys: BTreeMap<KeyRef, Vec<u8>>,
 }
@@ -417,7 +417,7 @@ impl WindowsCngTpmSignerProvider {
             );
         }
         Ok(Self {
-            tpm: neo_wallets::signing::WindowsCngTpmProvider::new(),
+            tpm: neo_keystore::WindowsCngTpmProvider::new(),
             keys,
             capabilities: ProviderCapabilities {
                 provider: provider.id.clone(),
@@ -431,7 +431,7 @@ impl WindowsCngTpmSignerProvider {
     }
 
     fn verify_key_binding(&self, key_ref: &KeyRef) -> SignResult<Vec<u8>> {
-        use neo_wallets::signing::HardwareKeyProvider;
+        use neo_keystore::HardwareKeyProvider;
         let expected = self.keys.get(key_ref).cloned().ok_or_else(|| {
             SignError::new(
                 SignErrorCode::KeyNotFound,
@@ -473,7 +473,7 @@ impl SignerProvider for WindowsCngTpmSignerProvider {
         &self,
         request: &AuthorizedSignRequest,
     ) -> SignResult<ProviderSignature> {
-        use neo_wallets::signing::HardwareKeyProvider;
+        use neo_keystore::HardwareKeyProvider;
         let bytes = match request.payload() {
             SignPayload::Canonical { encoding, bytes } if encoding == NEO_SIGN_DATA_ENCODING => {
                 bytes
@@ -608,7 +608,7 @@ pub(crate) fn validate_service_config(config: &SignerServiceSection) -> Result<(
 fn build_remote_tss_provider(
     provider: &crate::config::SignerProviderSection,
     network: u32,
-) -> Result<neo_wallets::signing::RemoteTssSigningProvider> {
+) -> Result<neo_keystore::RemoteTssSigningProvider> {
     if provider.security_level != Some(SecurityLevel::Software) {
         bail!(
             "remote_tss provider '{}' must declare security_level = \"software\" (distributed shares without per-party hardware attestation cannot claim hardware_tee)",
@@ -700,7 +700,7 @@ fn build_remote_tss_provider(
         &tss.client_certificate_path,
         &tss.client_private_key_path,
     )?;
-    let cfg = neo_wallets::signing::RemoteTssProviderConfig {
+    let cfg = neo_keystore::RemoteTssProviderConfig {
         key_ref: KeyRef {
             schema_version: SIGNING_SCHEMA_VERSION,
             provider: provider.id.clone(),
@@ -716,7 +716,7 @@ fn build_remote_tss_provider(
         canonical_encodings: provider.canonical_encodings.iter().cloned().collect(),
         normalize_low_s: tss.normalize_low_s,
     };
-    neo_wallets::signing::RemoteTssSigningProvider::new(cfg, client)
+    neo_keystore::RemoteTssSigningProvider::new(cfg, client)
         .map_err(|e| anyhow::anyhow!("failed to construct remote_tss provider '{}': {e}", provider.id))
 }
 

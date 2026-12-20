@@ -5,9 +5,9 @@
 
 use crate::cli::NodeCli;
 use anyhow::{Result, anyhow};
-use neo_wallets::hsm::{ConsoleCredentialProvider, HsmConfig, HsmDeviceType, HsmRuntime};
+use neo_keystore::hsm::{ConsoleCredentialProvider, HsmConfig, HsmDeviceType, HsmRuntime};
 
-pub(crate) use neo_wallets::hsm::print_hsm_status;
+pub(crate) use neo_keystore::hsm::print_hsm_status;
 
 /// Maps the CLI flags onto the validated `neo-hsm` configuration.
 fn config_from_cli(cli: &NodeCli) -> Result<HsmConfig> {
@@ -41,8 +41,8 @@ pub(crate) async fn initialize_hsm(cli: &NodeCli, address_version: u8) -> Result
 pub(crate) async fn initialize_hsm_with_credentials(
     cli: &NodeCli,
     address_version: u8,
-    credentials: &dyn neo_wallets::hsm::CredentialProvider,
+    credentials: &dyn neo_keystore::hsm::CredentialProvider,
 ) -> Result<HsmRuntime> {
     let config = config_from_cli(cli)?;
-    neo_wallets::hsm::initialize_with_config(config, address_version, credentials).await
+    neo_keystore::hsm::initialize_with_config(config, address_version, credentials).await
 }

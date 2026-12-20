@@ -23,7 +23,7 @@
 mod signer_common;
 
 use neo_cryptography::Secp256r1Crypto;
-use neo_wallets::signer_server::FaultPolicy;
+use neo_keystore::signer_server::FaultPolicy;
 use neo_wallets::signing::{
     REMOTE_SIGNER_PROTOCOL_VERSION, RemoteOperationStatus, RemoteSignDispatchResult, SignErrorCode,
     SignPurpose,

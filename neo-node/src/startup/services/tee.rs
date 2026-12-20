@@ -224,7 +224,7 @@ fn install_tee_mempool_bridge(
         ) {
             let duplicate = matches!(
                 &err,
-                neo_wallets::tee::TeeError::Other(message) if message.contains("already in pool")
+                neo_keystore::tee::TeeError::Other(message) if message.contains("already in pool")
             );
             if !duplicate {
                 warn!(
@@ -284,7 +284,7 @@ pub(crate) fn maybe_enable_tee_wallet(
     }
 
     let wallet_path = resolve_tee_wallet_path(cli, node_config);
-    let wallet = neo_wallets::tee::wallet_adapter::TeeWalletAdapter::from_wallet_provider(
+    let wallet = neo_keystore::tee::wallet_adapter::TeeWalletAdapter::from_wallet_provider(
         &runtime.wallet_provider,
         Arc::new(system.settings().clone()),
         &wallet_path,

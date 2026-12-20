@@ -16,7 +16,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::str::FromStr;
 
-use crate::signing::{SignError, SignErrorCode, SignResult};
+use neo_wallets::signing::{SignError, SignErrorCode, SignResult};
 
 /// Well-known `AF_VSOCK` CID representing the parent EC2 host instance.
 pub const VSOCK_PARENT_CID: u32 = 3;

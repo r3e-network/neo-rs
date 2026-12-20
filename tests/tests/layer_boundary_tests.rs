@@ -43,7 +43,7 @@ fn classify(name: &str, relative_manifest: &Path, package: &Value) -> Result<Mem
         | "neo-execution" => Some(ProtocolExecution),
         "neo-p2p" | "neo-consensus" | "neo-rpc-server"
         | "neo-telemetry" | "neo-neofs" | "neo-oracle"
-        | "neo-wallets" | "neo-system"
+        | "neo-wallets" | "neo-keystore" | "neo-system"
         // Browser light client and its WebAssembly shell: header chain, state
         // proofs and transaction signing over the execution vocabulary and the
         // core wallet; no node, storage backend or sockets.
@@ -151,6 +151,7 @@ const ALLOWED_EDGES: &[(&str, &str)] = &[
     ("neo-node", "neo-primitives"),
     ("neo-node", "neo-protocol"),
     ("neo-node", "neo-wallets"),
+    ("neo-node", "neo-keystore"),
     ("neo-node", "neo-storage"),
     ("neo-node", "neo-system"),
     // Wave B/C consumer repoints: direct deps on authoritative crates.
@@ -173,6 +174,10 @@ const ALLOWED_EDGES: &[(&str, &str)] = &[
     ("neo-wallets", "neo-execution"),
     ("neo-wallets", "neo-storage"),
     ("neo-wallets", "neo-vm"),
+    ("neo-keystore", "neo-cryptography"),
+    ("neo-keystore", "neo-primitives"),
+    ("neo-keystore", "neo-protocol"),
+    ("neo-keystore", "neo-wallets"),
     ("neo-system", "neo-cryptography"),
     ("neo-system", "neo-mpt"),
     ("neo-system", "neo-execution"),

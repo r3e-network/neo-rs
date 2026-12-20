@@ -76,7 +76,7 @@ pub(crate) async fn maybe_enable_hsm_wallet(
                 .context("failed to initialize HSM")?;
         crate::hsm_integration::print_hsm_status(&runtime);
         let wallet =
-            neo_wallets::hsm::HsmWallet::from_runtime(runtime, Arc::new(system.settings().clone()))
+            neo_keystore::hsm::HsmWallet::from_runtime(runtime, Arc::new(system.settings().clone()))
                 .await
                 .context("failed to build HSM wallet")?;
         let wallet_arc: Arc<dyn CoreWallet> = Arc::new(wallet);

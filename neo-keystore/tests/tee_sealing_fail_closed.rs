@@ -9,8 +9,8 @@
 //! `tee-sgx` builds are covered by the unit tests in `enclave/runtime.rs`.
 #![cfg(not(feature = "tee-sgx"))]
 
-use neo_wallets::tee::enclave::EnclaveState;
-use neo_wallets::tee::{EnclaveConfig, TeeEnclave};
+use neo_keystore::tee::enclave::EnclaveState;
+use neo_keystore::tee::{EnclaveConfig, TeeEnclave};
 
 fn enclave(sealed_data_path: &std::path::Path, simulation: bool) -> TeeEnclave {
     TeeEnclave::new(EnclaveConfig {
@@ -26,7 +26,7 @@ fn enclave(sealed_data_path: &std::path::Path, simulation: bool) -> TeeEnclave {
 #[cfg(not(feature = "tee-sgx-sim"))]
 #[test]
 fn a_build_without_a_sealing_backend_refuses_to_initialize() {
-    use neo_wallets::tee::{EnclaveInitError, TeeError};
+    use neo_keystore::tee::{EnclaveInitError, TeeError};
 
     for simulation in [true, false] {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -68,7 +68,7 @@ fn the_simulation_feature_enables_the_software_sealing_key() {
 
 #[test]
 fn explicit_software_backend_initializes_honestly_and_other_hardware_backends_fail_closed() {
-    use neo_wallets::tee::{EnclaveInitError, TeeBackend, TeeError};
+    use neo_keystore::tee::{EnclaveInitError, TeeBackend, TeeError};
 
     // Explicitly selecting `TeeBackend::Software` initializes without `tee-sgx`
     // or `tee-sgx-sim`, while honestly reporting no hardware attestation.

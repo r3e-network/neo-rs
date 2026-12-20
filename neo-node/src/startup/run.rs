@@ -1669,7 +1669,7 @@ fn configure_library_runtime_flags() {
     );
 
     #[cfg(feature = "tee-sgx")]
-    neo_wallets::tee::sgx_env::configure_sgx_env(neo_wallets::tee::sgx_env::SgxRuntimeEnv {
+    neo_keystore::tee::sgx_env::configure_sgx_env(neo_keystore::tee::sgx_env::SgxRuntimeEnv {
         quote_hex: crate::env::value("NEO_TEE_SGX_QUOTE_HEX"),
         quote_path: crate::env::value("NEO_TEE_SGX_QUOTE_PATH").map(std::path::PathBuf::from),
         allow_host_sealing_key: crate::env::flag("NEO_TEE_ALLOW_HOST_SEALING_KEY", false),

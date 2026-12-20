@@ -40,7 +40,7 @@ use std::collections::VecDeque;
 
 /// Maximum terminal request entries retained in the in-memory replay table.
 const MAX_IN_MEMORY_JOURNAL_ENTRIES: usize = 65_536;
-use crate::signing::{
+use neo_wallets::signing::{
     KeyRef, RemoteSignRejection, RemoteSignRequest, RemoteSignResponse, SignPayload, SignPurpose,
 };
 use neo_primitives::durable_fs::{JsonlJournal, OpenError, TailRepair};
@@ -556,7 +556,7 @@ fn reserve(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::signing::{DigestAlgorithm, KeyRef, REMOTE_SIGNER_PROTOCOL_VERSION};
+    use neo_wallets::signing::{DigestAlgorithm, KeyRef, REMOTE_SIGNER_PROTOCOL_VERSION};
 
     #[test]
     fn consensus_slots_are_derived_from_the_canonical_position() {
