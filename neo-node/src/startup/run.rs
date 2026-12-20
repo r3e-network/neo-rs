@@ -504,7 +504,7 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
         let bind_addr: std::net::SocketAddr = raw_bind.parse().with_context(|| {
             format!("invalid --state-sync-sidecar-bind address '{raw_bind}' (expected IP:PORT)")
         })?;
-        crate::state_sync_sidecar::spawn_sidecar_server(
+        crate::sync::state_sync_sidecar::spawn_sidecar_server(
             bind_addr,
             system.store(),
             &background_tasks,
@@ -725,7 +725,7 @@ fn handle_early_cli_checks(
                 .parse()
                 .map_err(|_| anyhow::anyhow!("invalid --root hash '{root_raw}'"))?;
             let store = open_read_only_store(path)?;
-            let (manifest, digest) = crate::snapshot_bundle::export_snapshot_bundle(
+            let (manifest, digest) = crate::sync::snapshot_bundle::export_snapshot_bundle(
                 &store,
                 out_dir,
                 cli.snapshot_network_magic,
@@ -781,7 +781,7 @@ fn handle_early_cli_checks(
                 .get_store(path)
                 .map_err(|e| anyhow::anyhow!(e.to_string()))
                 .with_context(|| format!("failed to open store '{path}' for snapshot-import"))?;
-            let stats = crate::snapshot_bundle::import_snapshot_bundle(
+            let stats = crate::sync::snapshot_bundle::import_snapshot_bundle(
                 &store,
                 in_dir,
                 cli.snapshot_network_magic,
@@ -852,7 +852,7 @@ fn handle_early_cli_checks(
             };
             let network = cli.snapshot_network_magic;
             let (entries, chunks, digest) =
-                neo_rpc_server::block_on_send(crate::neofs_sync::run_neofs_state_snapshot_sync(
+                neo_rpc_server::block_on_send(crate::sync::neofs_sync::run_neofs_state_snapshot_sync(
                     &store,
                     &section,
                     network,
@@ -900,13 +900,13 @@ fn handle_early_cli_checks(
                 .get_store(path)
                 .map_err(|e| anyhow::anyhow!(e.to_string()))
                 .with_context(|| format!("failed to open store '{path}' for snap-sync"))?;
-            let stats = crate::state_sync_sidecar::sync_from_peer(
+            let stats = crate::sync::state_sync_sidecar::sync_from_peer(
                 peer_addr,
                 &store,
                 trusted_root,
                 cli.snap_sync_chunk_size,
-                crate::state_sync_sidecar::DEFAULT_MAX_SNAP_CHUNKS,
-                crate::state_sync_sidecar::SIDECAR_IO_TIMEOUT,
+                crate::sync::state_sync_sidecar::DEFAULT_MAX_SNAP_CHUNKS,
+                crate::sync::state_sync_sidecar::SIDECAR_IO_TIMEOUT,
             )?;
             store
                 .try_flush_durable()
@@ -1009,7 +1009,7 @@ fn handle_early_cli_checks(
             let start: u32 = start_s.trim().parse().context("invalid start height")?;
             let end: u32 = end_s.trim().parse().context("invalid end height")?;
             let store = open_read_only_store(path)?;
-            let report = crate::export_acc::export_acc_range(store.as_ref(), start, end, out_path)?;
+            let report = crate::sync::export_acc::export_acc_range(store.as_ref(), start, end, out_path)?;
             println!(
                 "Exported {} blocks ({}..={}) ({} bytes) to {}.",
                 report.block_count,
@@ -1348,7 +1348,7 @@ async fn handle_post_genesis_maintenance(
     }
 
     if let Some(backup_dir) = cli.backup_dir.as_ref() {
-        let backup = crate::backup::create_backup(system, storage_path, backup_dir).map(|report| {
+        let backup = crate::sync::backup::create_backup(system, storage_path, backup_dir).map(|report| {
             info!(
                 target: "neo",
                 backup = %report.target.display(),
@@ -1364,7 +1364,7 @@ async fn handle_post_genesis_maintenance(
     }
 
     if let Some(import_path) = cli.import_acc.as_ref() {
-        let summary = crate::import_acc::import_acc_file(system, import_path, storage_path)
+        let summary = crate::sync::import_acc::import_acc_file(system, import_path, storage_path)
             .context("failed to import blocks from .acc file")?;
         import_summary::log_acc_import_summary(&summary);
         if cli.import_only {
@@ -1389,7 +1389,7 @@ async fn run_pre_p2p_bootstrap_syncs(
     neofs_sync_requested: bool,
 ) -> Result<()> {
     if fast_sync_requested {
-        crate::fast_sync::run_ngd_fast_sync(system, &node_config.fast_sync, network, storage_path)
+        crate::sync::fast_sync::run_ngd_fast_sync(system, &node_config.fast_sync, network, storage_path)
             .await
             .context("NGD data-package fast sync failed")?;
         info!(
@@ -1401,7 +1401,7 @@ async fn run_pre_p2p_bootstrap_syncs(
     if neofs_sync_requested {
         #[cfg(feature = "neofs-sync")]
         {
-            crate::neofs_sync::run_neofs_block_sync(system, &node_config.neofs_sync, network)
+            crate::sync::neofs_sync::run_neofs_block_sync(system, &node_config.neofs_sync, network)
                 .await
                 .context("NeoFS archive sync failed")?;
             info!(

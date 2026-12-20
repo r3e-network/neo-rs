@@ -13,7 +13,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::AdminNodeFacts;
 use super::actions::ban_infos;
-use crate::backup::network_name;
+use crate::sync::backup::network_name;
 use crate::config::NodeConfig;
 use crate::startup::BackgroundTasks;
 

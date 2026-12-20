@@ -2,7 +2,7 @@
 
 use tracing::info;
 
-use crate::import_telemetry::{ImportSummary, nanos_to_millis};
+use crate::sync::import_telemetry::{ImportSummary, nanos_to_millis};
 
 /// Logs the structured `.acc` import telemetry summary.
 pub(super) fn log_acc_import_summary(summary: &ImportSummary) {

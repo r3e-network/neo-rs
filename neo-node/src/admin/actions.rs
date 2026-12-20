@@ -25,7 +25,7 @@ use super::profile::{
 use super::reports::ACCOUNT_LISTING_CAP;
 #[cfg(feature = "ai-diagnostics")]
 use crate::ai_agent::AiAgentRuntime;
-use crate::backup::BackupController;
+use crate::sync::backup::BackupController;
 use crate::cli::NodeCli;
 use crate::config::NodeConfig;
 use crate::startup::ban_list_store::write_ban_list;

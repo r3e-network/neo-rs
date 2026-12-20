@@ -7,8 +7,8 @@ use super::super::run::*;
 use super::super::session::*;
 use super::super::*;
 use super::*;
-use crate::import_batching::ImportDrainPolicy;
-use crate::import_telemetry::{
+use crate::sync::import_batching::ImportDrainPolicy;
+use crate::sync::import_telemetry::{
     FastPathDeltas, ImportCounters, ParallelDeltas, PersistenceProfileDeltas,
 };
 use neo_execution::Contract;

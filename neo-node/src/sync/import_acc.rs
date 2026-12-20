@@ -24,7 +24,7 @@ mod session;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use crate::import_telemetry::ImportSummary;
+pub(crate) use crate::sync::import_telemetry::ImportSummary;
 
 pub(crate) fn import_acc_file(
     system: &Arc<NeoSystem>,

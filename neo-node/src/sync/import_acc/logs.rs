@@ -1,7 +1,7 @@
 use super::env::*;
 use super::run::*;
-use crate::import_batching::{BlockMeta, DrainTrigger, validate_contiguous_run};
-use crate::import_telemetry::LogsDeltas;
+use crate::sync::import_batching::{BlockMeta, DrainTrigger, validate_contiguous_run};
+use crate::sync::import_telemetry::LogsDeltas;
 use anyhow::{Context, Result, bail};
 use neo_primitives::UInt256;
 use neo_rpc_server::application_logs::{

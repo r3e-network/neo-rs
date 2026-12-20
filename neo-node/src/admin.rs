@@ -19,7 +19,7 @@ use zeroize::Zeroizing;
 
 #[cfg(feature = "ai-diagnostics")]
 use crate::ai_agent::AiAgentRuntime;
-use crate::backup::BackupController;
+use crate::sync::backup::BackupController;
 use crate::cli::NodeCli;
 use crate::config::NodeConfig;
 use crate::signing_provider::NodeSignerRuntime;

@@ -117,7 +117,7 @@ pub(crate) fn measure(
         .iter()
         .position(|store| {
             storage_path
-                .is_some_and(|path| crate::backup::same_path(&store.source_path, Path::new(path)))
+                .is_some_and(|path| crate::sync::backup::same_path(&store.source_path, Path::new(path)))
         })
         .unwrap_or(0);
     let natives = native_contract_names();

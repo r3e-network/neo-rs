@@ -14,7 +14,7 @@ use super::AdminNodeFacts;
 use super::profile::load_profile;
 #[cfg(feature = "ai-diagnostics")]
 use crate::ai_agent::AiAgentRuntime;
-use crate::backup::network_name;
+use crate::sync::backup::network_name;
 use crate::config::{NodeConfig, SignerProviderKind};
 use crate::signing_provider::NodeSignerRuntime;
 use crate::wallet_provider::NodeWalletProvider;

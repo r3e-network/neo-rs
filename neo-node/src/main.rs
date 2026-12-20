@@ -16,32 +16,17 @@ mod ai_agent_host;
 // Web-based admin console (dashboard, config editing, key/signer posture).
 #[cfg(feature = "admin")]
 mod admin;
-// Consistent storage backups (MDBX + StaticFiles checkpoints of every open store).
-mod backup;
 mod cli;
 mod config;
 mod consensus;
 mod deferred_relay;
 mod env;
 mod doctor;
-mod export_acc;
-// NGD data-package fast sync (automatic bootstrap before P2P start).
-mod fast_sync;
 mod flight_recorder;
 mod hardfork_sentinel;
 mod health;
 #[cfg(feature = "hsm")]
 mod hsm_integration;
-#[cfg(feature = "full")]
-mod import_acc;
-// Empty-block write-back planning is pure arithmetic, so it is compiled and
-// tested for every feature set; without `full` only its tests read it.
-#[cfg_attr(not(feature = "full"), allow(dead_code))]
-mod import_batching;
-// Without the `full` feature only the stub importer's `ImportSummary` re-export
-// reads these observation-only helpers.
-#[cfg_attr(not(feature = "full"), allow(dead_code))]
-mod import_telemetry;
 mod init_config;
 mod input_format;
 #[cfg(feature = "mcp")]
@@ -49,45 +34,10 @@ mod mcp_stdio;
 mod memory_guard;
 mod schema_version;
 mod shadow_canary;
-#[cfg(any(feature = "full", feature = "mdbx", test))]
-mod snapshot_bundle;
-mod state_sync_sidecar;
 mod storage_dumper;
+mod sync;
 mod tui;
 mod watermark_reconcile;
-// NeoFS archive block sync (see neofs_sync.rs); the network code needs the
-// optional `neofs-sync` feature, the config section always exists.
-#[cfg(feature = "neofs-sync")]
-mod neofs_sync;
-#[cfg(not(feature = "full"))]
-#[allow(missing_docs)]
-mod import_acc {
-    use anyhow::{Result, bail};
-    use neo_system::NeoSystem;
-    use std::{path::Path, sync::Arc};
-
-    pub(crate) use crate::import_telemetry::ImportSummary;
-
-    pub(crate) fn import_acc_file(
-        _system: &Arc<NeoSystem>,
-        path: &Path,
-        _storage_path: Option<&str>,
-    ) -> Result<ImportSummary> {
-        bail!(
-            "ACC import requires neo-node full feature support: {}",
-            path.display()
-        )
-    }
-
-    pub(crate) fn import_acc_file_with_default_empty_batch(
-        system: &Arc<NeoSystem>,
-        path: &Path,
-        storage_path: Option<&str>,
-        _default_empty_batch_size: usize,
-    ) -> Result<ImportSummary> {
-        import_acc_file(system, path, storage_path)
-    }
-}
 mod logging;
 mod metrics;
 // mod pkcs11;

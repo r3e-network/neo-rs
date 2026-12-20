@@ -1,7 +1,7 @@
 use super::checkpoint::*;
 use super::logs::*;
-use crate::import_batching::{BlockMeta, DrainTrigger, ImportDrainPolicy};
-use crate::import_telemetry::ImportCounters;
+use crate::sync::import_batching::{BlockMeta, DrainTrigger, ImportDrainPolicy};
+use crate::sync::import_telemetry::ImportCounters;
 use anyhow::{Context, Result, bail};
 use neo_execution::native::LedgerContract;
 use neo_primitives::UInt256;

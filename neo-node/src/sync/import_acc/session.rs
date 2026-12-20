@@ -3,11 +3,11 @@ use super::checkpoint::*;
 use super::env::*;
 use super::logs::*;
 use super::run::*;
-use crate::import_batching::{
+use crate::sync::import_batching::{
     DrainTrigger, ImportDrainPolicy, MAX_EMPTY_BATCH_SIZE, clamp_empty_batch_size,
     empty_run_drain_trigger,
 };
-use crate::import_telemetry::{
+use crate::sync::import_telemetry::{
     FastPathDeltas, ImportCounters, LogsDeltas, ParallelDeltas, PersistenceProfileDeltas,
     nanos_to_millis,
 };

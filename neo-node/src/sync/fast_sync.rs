@@ -203,7 +203,7 @@ pub(crate) async fn run_ngd_fast_sync(
         acc = %acc_path.display(),
         "fast sync: importing the NGD data package"
     );
-    let summary = crate::import_acc::import_acc_file_with_default_empty_batch(
+    let summary = crate::sync::import_acc::import_acc_file_with_default_empty_batch(
         system,
         &acc_path,
         storage_path,
