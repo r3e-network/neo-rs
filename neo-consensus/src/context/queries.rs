@@ -277,8 +277,9 @@ impl ConsensusContext {
     /// second block at the same height.
     #[must_use]
     pub fn has_sent_commit(&self) -> bool {
-        self.my_index
-            .is_some_and(|index| self.commits.contains_key(&index))
+        self.my_index.is_some_and(|index| {
+            self.commits.contains_key(&index) || self.pending_commit_validators.contains(&index)
+        })
     }
 
     /// Returns the number of validators that have failed or are lost

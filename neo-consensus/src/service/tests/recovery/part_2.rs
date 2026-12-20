@@ -790,3 +790,77 @@ async fn recovery_message_preserves_higher_view_commits() {
         Some(2)
     );
 }
+
+#[tokio::test]
+async fn pre_proposal_self_commit_locks_commit_sent_and_responds_with_recovery_message() {
+    let network = 0x4E454F;
+    let (tx, mut rx) = mpsc::channel(100);
+    let (validators, keys) = create_validators_with_keys(7);
+    let mut service = ConsensusService::new(network, validators, Some(0), keys[0].to_vec(), tx);
+    service.start(1, 1_000, UInt256::zero(), 0).unwrap();
+    while rx.try_recv().is_ok() {}
+
+    // Local node (index 0) receives its own validly signed view-0 Commit before PrepareRequest
+    // (e.g. recovered from peers after restart).
+    let sig = sign_commit(network, &UInt256::from([0x55; 32]), &keys[0]);
+    let mut self_commit = ConsensusPayload::new(
+        network,
+        1,
+        0,
+        0,
+        ConsensusMessageType::Commit,
+        CommitMessage::new(1, 0, 0, sig).serialize(),
+    );
+    sign_payload(&service, &mut self_commit, &keys[0]);
+    service.process_message(self_commit).unwrap();
+
+    assert!(service.pending_commits.contains_key(&0));
+    assert!(
+        service.context().has_sent_commit(),
+        "pending pre-proposal self commit must set has_sent_commit()"
+    );
+    // Out-of-window requester must still receive a RecoveryMessage because CommitSent is locked.
+    assert!(service.should_send_recovery_response(0).unwrap());
+
+    // ChangeView must be suppressed while CommitSent is locked.
+    let _ = service.request_change_view(ChangeViewReason::Timeout, 2_000);
+    let emitted_cv = std::iter::from_fn(|| rx.try_recv().ok()).any(|ev| {
+        matches!(
+            ev,
+            ConsensusEvent::BroadcastMessage(p)
+                if p.message_type == ConsensusMessageType::ChangeView
+        )
+    });
+    assert!(!emitted_cv, "pre-proposal self Commit must block ChangeView");
+
+    // RecoveryRequest from validator 0 must return RecoveryMessage containing validator 0's commit.
+    let mut rec_req = ConsensusPayload::new(
+        network,
+        1,
+        0,
+        0,
+        ConsensusMessageType::RecoveryRequest,
+        RecoveryRequestMessage::new(1, 0, 0, 2_500).serialize(),
+    );
+    sign_payload(&service, &mut rec_req, &keys[0]);
+    service.process_message(rec_req).unwrap();
+
+    let rec_payload = std::iter::from_fn(|| rx.try_recv().ok())
+        .find_map(|ev| match ev {
+            ConsensusEvent::BroadcastMessage(p)
+                if p.message_type == ConsensusMessageType::RecoveryMessage =>
+            {
+                Some(p)
+            }
+            _ => None,
+        })
+        .expect("must broadcast RecoveryMessage on RecoveryRequest when self commit is pending");
+    let decoded = RecoveryMessage::deserialize(&rec_payload.data, 1, 0, 0).unwrap();
+    assert!(
+        decoded
+            .commit_messages
+            .iter()
+            .any(|c| c.validator_index == 0),
+        "RecoveryMessage must include pending pre-proposal commit from validator 0"
+    );
+}

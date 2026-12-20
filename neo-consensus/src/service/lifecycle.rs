@@ -259,9 +259,10 @@ impl ConsensusService {
                 let payload = self
                     .create_payload(ConsensusMessageType::RecoveryMessage, recovery.serialize())?;
                 self.broadcast(payload)?;
-                // Also ask peers (including already-Committed nodes, which drop
-                // RecoveryMessage once stopped) for missing Commit signatures so a
-                // validator stuck at M-1 commits after packet loss recovers cleanly.
+                // Intentional liveness hardening proven by `dst_chaos` seed=105:
+                // already-Committed peers drop incoming RecoveryMessage once stopped,
+                // so a validator stuck at M-1 commits after packet loss must also emit
+                // RecoveryRequest to pull the missing Commit signatures.
                 if !self.context.has_enough_commits() {
                     self.request_recovery()?;
                 }

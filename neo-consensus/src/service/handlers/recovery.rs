@@ -330,7 +330,7 @@ impl ConsensusService {
         requester_index: u8,
     ) -> ConsensusResult<bool> {
         let my_index = self.my_index()?;
-        if self.context.commits.contains_key(&my_index) {
+        if self.context.has_sent_commit() {
             return Ok(true);
         }
 
@@ -487,6 +487,21 @@ impl ConsensusService {
                     validator_index,
                     signature: signature.clone(),
                     invocation_script,
+                });
+            }
+            for (&validator_index, (commit_view, signature, invocation_script)) in
+                &self.pending_commits
+            {
+                if self.context.commits.contains_key(&validator_index)
+                    || invocation_script.is_empty()
+                {
+                    continue;
+                }
+                recovery.commit_messages.push(CommitPayloadCompact {
+                    view_number: *commit_view,
+                    validator_index,
+                    signature: signature.clone(),
+                    invocation_script: invocation_script.clone(),
                 });
             }
         }
