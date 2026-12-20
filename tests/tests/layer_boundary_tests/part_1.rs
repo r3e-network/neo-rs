@@ -397,3 +397,26 @@ fn test_metadata_tests_bench_and_fuzz_have_explicit_nonproduction_roles() {
         );
     }
 }
+
+#[test]
+fn test_neo_probe_has_zero_wallet_or_keystore_dependency() {
+    let graph = workspace_graph();
+    let mut visited = BTreeSet::new();
+    let mut queue = vec!["neo-probe".to_string()];
+    while let Some(current) = queue.pop() {
+        if !visited.insert(current.clone()) {
+            continue;
+        }
+        for dep in graph.dependencies(&current) {
+            queue.push(dep.to_string());
+        }
+    }
+    assert!(
+        !visited.contains("neo-wallets"),
+        "neo-probe must never transitively depend on neo-wallets (key isolation invariant)"
+    );
+    assert!(
+        !visited.contains("neo-keystore"),
+        "neo-probe must never transitively depend on neo-keystore (key isolation invariant)"
+    );
+}

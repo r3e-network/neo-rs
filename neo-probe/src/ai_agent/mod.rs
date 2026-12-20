@@ -11,6 +11,8 @@ mod agent;
 mod audit;
 mod chain_journal;
 mod config;
+/// Immutable compile-time AI safety constitution and operational ceilings.
+pub mod constitution;
 mod diagnosis;
 mod durable_actions;
 mod evidence;
@@ -41,6 +43,7 @@ pub use audit::{
     FileAuditLog, FileAuditLogOptions, MemoryAuditLog, verify_audit_chain, verify_audit_tail_chain,
 };
 pub use config::{DiagnosticsSection, ModelProviderSection};
+pub use constitution::{AiConstitution, CONSTITUTION_VERSION};
 pub use diagnosis::{
     ACTION_CATALOG, ActionId, ActionPolicy, ActionRecommendation, Diagnosis, DiagnosisError,
     DiagnosisValidator,
@@ -96,6 +99,6 @@ pub use stall::{
 #[doc(hidden)]
 pub use store_files::{unix_time_ms, valid_hash};
 pub use taint::{
-    UNTRUSTED_ONCHAIN_TAINT_TAG, UntrustedOnChainEnvelope, sanitize_onchain_text,
-    wrap_untrusted_onchain_data,
+    UNTRUSTED_ONCHAIN_TAINT_TAG, UntrustedOnChainEnvelope, contains_prompt_injection_pattern,
+    redact_secrets_in_text, sanitize_onchain_text, wrap_untrusted_onchain_data,
 };

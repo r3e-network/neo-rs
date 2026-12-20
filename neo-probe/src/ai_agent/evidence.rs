@@ -133,6 +133,37 @@ impl EvidenceItem {
         let encoded = serde_json::to_vec(self).map_err(|_| EvidenceError::Serialization)?;
         Ok(hex_sha256(&encoded))
     }
+
+    /// Returns `true` if any string field in this item exhibits prompt-injection
+    /// indicators or carries a non-empty `suspicious_patterns` taint marker.
+    #[must_use]
+    pub fn contains_prompt_injection(&self) -> bool {
+        self.fields
+            .values()
+            .any(|v| value_contains_prompt_injection(v, 0))
+    }
+}
+
+fn value_contains_prompt_injection(value: &Value, depth: usize) -> bool {
+    if depth >= MAX_SANITIZE_DEPTH {
+        return false;
+    }
+    match value {
+        Value::String(s) => crate::ai_agent::taint::contains_prompt_injection_pattern(s),
+        Value::Object(map) => {
+            if let Some(Value::Array(patterns)) = map.get("suspicious_patterns")
+                && !patterns.is_empty()
+            {
+                return true;
+            }
+            map.values()
+                .any(|v| value_contains_prompt_injection(v, depth + 1))
+        }
+        Value::Array(values) => values
+            .iter()
+            .any(|v| value_contains_prompt_injection(v, depth + 1)),
+        _ => false,
+    }
 }
 
 /// Versioned collection of validated, redacted [`EvidenceItem`] entries at a chain tip height.
@@ -475,6 +506,7 @@ fn sanitize_value_bounded(key: Option<&str>, value: Value, depth: usize) -> Valu
                 .map(|value| sanitize_value_bounded(None, value, depth + 1))
                 .collect(),
         ),
+        Value::String(s) => Value::String(crate::ai_agent::taint::redact_secrets_in_text(&s)),
         other => other,
     }
 }
@@ -485,15 +517,22 @@ fn is_sensitive_key(key: &str) -> bool {
         "api_key",
         "apikey",
         "authorization",
+        "bearer",
+        "cookie",
         "credential",
+        "keystore",
         "mnemonic",
+        "nep2",
+        "passphrase",
         "password",
+        "pin",
         "private_key",
         "secret",
         "seed",
         "signer",
         "token",
         "wallet",
+        "wif",
     ]
     .iter()
     .any(|needle| normalized.contains(needle))
