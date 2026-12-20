@@ -60,7 +60,7 @@ impl Blockchain {
             }
             BlockchainCommand::Import(import) => self.handle_import(import).await,
             BlockchainCommand::FillMemoryPool(fill) => {
-                self.handle_fill_memory_pool(fill, self_tx).await;
+                self.handle_fill_memory_pool(fill, self_tx);
             }
             BlockchainCommand::Reverify(reverify) => {
                 self.handle_reverify(reverify, self_tx).await;
@@ -83,14 +83,14 @@ impl Blockchain {
                     .await;
             }
             BlockchainCommand::PreverifyCompleted { completed, reply } => {
-                self.handle_preverify_completed(completed, reply).await;
+                self.handle_preverify_completed(completed, reply);
             }
             BlockchainCommand::Headers(headers) => {
                 self.handle_headers(headers).await;
             }
-            BlockchainCommand::Idle => self.handle_idle(self_tx).await,
+            BlockchainCommand::Idle => self.handle_idle(self_tx),
             BlockchainCommand::DrainUnverified => self.handle_drain_unverified(self_tx).await,
-            BlockchainCommand::Initialize => self.initialize().await,
+            BlockchainCommand::Initialize => self.initialize(),
         }
     }
 }

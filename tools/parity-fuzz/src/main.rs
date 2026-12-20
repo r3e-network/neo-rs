@@ -100,9 +100,7 @@ fn main() {
     let cli = Cli::parse();
     let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
-        .and_then(|p| p.parent())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
+        .and_then(|p| p.parent()).map_or_else(|| PathBuf::from("."), PathBuf::from);
 
     match cli.command {
         Commands::ListTargets => {
@@ -203,7 +201,7 @@ fn main() {
                             let (snap, splice_snap) = corpus
                                 .lock()
                                 .ok()
-                                .map(|c| {
+                                .map_or((None, Vec::new()), |c| {
                                     if c.is_empty() {
                                         (None, Vec::new())
                                     } else {
@@ -214,8 +212,7 @@ fn main() {
                                         }
                                         (Some(chosen), splice)
                                     }
-                                })
-                                .unwrap_or((None, Vec::new()));
+                                });
                             if let Some(s) = snap {
                                 buf = s;
                             }
@@ -253,7 +250,7 @@ fn main() {
                 let elapsed = start.elapsed().as_secs_f64();
                 let eps = (exec_total as f64 / elapsed.max(0.000_1)) as u64;
                 let edges = bitmap.active_edges();
-                let cands = candidates.lock().map(|v| v.clone()).unwrap_or_default();
+                let cands = candidates.lock().map_or_default(|v| v.clone());
                 let int_bugs = internal_bugs.load(Ordering::Relaxed);
                 total_internal_bugs += int_bugs;
 

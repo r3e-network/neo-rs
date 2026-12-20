@@ -162,7 +162,7 @@ fn attach_ws_mempool_hooks(pool: &mut MemoryPool, bridge: &Arc<WsEventBridge>) {
             handler(mempool, args);
         }
         if !args.transactions.is_empty() {
-            let hashes: Vec<UInt256> = args.transactions.iter().map(|tx| tx.hash()).collect();
+            let hashes: Vec<UInt256> = args.transactions.iter().map(neo_protocol::payloads::Transaction::hash).collect();
             let reason = format!("{:?}", args.reason);
             bridge_for_removed.notify_transaction_removed(&hashes, &reason);
         }
@@ -219,14 +219,13 @@ fn parse_webhook_config_from(
     };
 
     let events: Vec<String> = events_env
-        .map(|raw| {
+        .map_or_default(|raw| {
             raw.split(',')
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string)
                 .collect()
-        })
-        .unwrap_or_default();
+        });
 
     let allow_private = crate::env::is_set("NEO_WEBHOOK_ALLOW_PRIVATE");
     let target =

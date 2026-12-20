@@ -314,7 +314,7 @@ impl NativeContract for RoleManagement {
                         Error::native_contract(format!("Invalid role identifier: {role_byte}"))
                     })?;
                     let mut public_keys = Vec::with_capacity(items.len());
-                    for elem in items.iter() {
+                    for elem in &items {
                         let StackItem::ByteString(bytes) = elem else {
                             unreachable!("verified ByteString items above");
                         };

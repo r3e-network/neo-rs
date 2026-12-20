@@ -160,9 +160,7 @@ pub(crate) fn handle_rpc_batch(req: &Value, rt: &Runtime) -> Value {
                     .get("result")
                     .and_then(|r| r.get("roothash"))
                     .and_then(Value::as_str)
-                    .and_then(|s| s.parse::<UInt256>().ok())
-                    .map(|u| hex::encode(u.to_array()))
-                    .unwrap_or_else(|| "00".repeat(32));
+                    .and_then(|s| s.parse::<UInt256>().ok()).map_or_else(|| "00".repeat(32), |u| hex::encode(u.to_array()));
                 entry["state_root"] = json!(root_le);
             }
             entry
@@ -176,15 +174,14 @@ pub(crate) fn handle_rpc_batch(req: &Value, rt: &Runtime) -> Value {
             let params: Vec<Value> = call
                 .get("params")
                 .and_then(Value::as_array)
-                .map(|arr| {
+                .map_or_default(|arr| {
                     arr.iter()
                         .map(|v| match v.as_str() {
                             Some(s) => Value::String(resolve_placeholder(s, &responses)),
                             None => v.clone(),
                         })
                         .collect()
-                })
-                .unwrap_or_default();
+                });
             let id = json!(idx + 1);
             responses.push(server.dispatch_jsonrpc_call(Some(id), method, &params));
         }

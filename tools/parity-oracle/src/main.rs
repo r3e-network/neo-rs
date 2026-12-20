@@ -590,7 +590,7 @@ fn handle_exec_script(req: &Value) -> Value {
 
     let mut stack_json = Vec::new();
     if vm_state == VmState::HALT {
-        for item in engine.result_stack().iter() {
+        for item in engine.result_stack() {
             stack_json.push(encode_stack_item(item));
         }
     }
@@ -870,9 +870,7 @@ fn adjust_total_supply(
     }
     let total_key = StorageKey::new(contract_id, vec![11u8]);
     let cur = cache
-        .try_get(&total_key)
-        .map(|item| decode_bigint_storage(&item.value_bytes()))
-        .unwrap_or_else(|| BigInt::from(0));
+        .try_get(&total_key).map_or_else(|| BigInt::from(0), |item| decode_bigint_storage(&item.value_bytes()));
     let next = cur + delta;
     let encoded = encode_bigint_storage(&next);
     if cache.contains(&total_key) {
@@ -1023,9 +1021,7 @@ fn handle_exec_block(req: &Value) -> Value {
                 key_bytes.extend_from_slice(&acct);
                 let sk = StorageKey::new(GasToken::new().id(), key_bytes);
                 let old_amt = seed_cache
-                    .try_get(&sk)
-                    .map(|prev| decode_balance_from_account_item(&prev.value_bytes()))
-                    .unwrap_or_else(|| BigInt::from(0));
+                    .try_get(&sk).map_or_else(|| BigInt::from(0), |prev| decode_balance_from_account_item(&prev.value_bytes()));
                 let val = match BinarySerializer::serialize(
                     &StackItem::from_struct(vec![StackItem::from_int(amount.clone())]),
                     &ExecutionEngineLimits::default(),
@@ -1070,9 +1066,7 @@ fn handle_exec_block(req: &Value) -> Value {
                 key_bytes.extend_from_slice(&acct);
                 let sk = StorageKey::new(NeoToken::ID, key_bytes);
                 let old_amt = seed_cache
-                    .try_get(&sk)
-                    .map(|prev| decode_balance_from_account_item(&prev.value_bytes()))
-                    .unwrap_or_else(|| BigInt::from(0));
+                    .try_get(&sk).map_or_else(|| BigInt::from(0), |prev| decode_balance_from_account_item(&prev.value_bytes()));
                 let state_struct = StackItem::from_struct(vec![
                     StackItem::from_int(amount.clone()),
                     StackItem::from_int(0),
@@ -1217,7 +1211,7 @@ fn handle_exec_block(req: &Value) -> Value {
             };
             let mut stack_json = Vec::new();
             if vm_state == VmState::HALT {
-                for item in engine.result_stack().iter() {
+                for item in engine.result_stack() {
                     stack_json.push(encode_stack_item(item));
                 }
             }

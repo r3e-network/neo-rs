@@ -124,14 +124,13 @@ impl RemoteNode {
                             inbound_queue.release(weight);
                             warn!(target: "neo", error = %err, "failed to deliver inbound message to remote node actor");
                             break;
-                        } else {
-                            debug!(
-                                target: "neo",
-                                endpoint = %endpoint,
-                                ?command,
-                                "enqueued inbound message to actor"
-                            );
                         }
+                        debug!(
+                            target: "neo",
+                            endpoint = %endpoint,
+                            ?command,
+                            "enqueued inbound message to actor"
+                        );
                         if !was_done && command == crate::p2p::MessageCommand::Verack {
                             // Wait for RemoteNode::on_verack to promote handshake_done
                             // before decoding the next frame, avoiding false 16 KiB caps

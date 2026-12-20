@@ -107,7 +107,7 @@ impl Serialize for DepthBoundedStackValue<'_> {
             StackValue::Boolean(value) => map.serialize_entry("value", value)?,
             StackValue::Integer(value) => map.serialize_entry("value", &value.to_string())?,
             StackValue::BigInteger(bytes) => {
-                map.serialize_entry("value", &BigInt::from_signed_bytes_le(bytes).to_string())?
+                map.serialize_entry("value", &BigInt::from_signed_bytes_le(bytes).to_string())?;
             }
             StackValue::ByteString(bytes) | StackValue::Buffer(bytes) => {
                 map.serialize_entry("value", &Base64::encode(bytes))?;
@@ -185,7 +185,7 @@ impl<'de> Visitor<'de> for StackItemVisitor<'_> {
                     value = Some(map.next_value_seed(RawValueVisitor {
                         depth: self.depth + 1,
                         remaining_nodes: self.remaining_nodes,
-                    })?)
+                    })?);
                 }
                 _ => {
                     map.next_value::<IgnoredAny>()?;
@@ -343,13 +343,13 @@ impl<'de> Visitor<'de> for RawValueVisitor<'_> {
                     value = Some(map.next_value_seed(RawValueVisitor {
                         depth: self.depth + 1,
                         remaining_nodes: self.remaining_nodes,
-                    })?)
+                    })?);
                 }
                 "key" => {
                     key = Some(map.next_value_seed(StackItemVisitor {
                         depth: self.depth + 1,
                         remaining_nodes: self.remaining_nodes,
-                    })?)
+                    })?);
                 }
                 _ => {
                     map.next_value::<IgnoredAny>()?;

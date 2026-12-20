@@ -144,7 +144,7 @@ impl MptStoreSnapshot for TrieNodeReader<'_> {
             .store_cache
             .data_cache()
             .try_get_uncached(&TrieNodeStore::namespaced_key(key))
-            .map(|item| item.into_bytes()))
+            .map(neo_storage::StorageItem::into_bytes))
     }
 
     fn try_get_node(
@@ -156,7 +156,7 @@ impl MptStoreSnapshot for TrieNodeReader<'_> {
             .store_cache
             .data_cache()
             .try_get_uncached(&TrieNodeStore::namespaced_node_key(prefix, hash))
-            .map(|item| item.into_bytes()))
+            .map(neo_storage::StorageItem::into_bytes))
     }
 
     fn put(&self, _key: Vec<u8>, _value: Vec<u8>) -> MptResult<()> {

@@ -403,7 +403,7 @@ impl TxRelay for CoreTxRelay {
         self.system
             .tx_router_actor()
             .try_enqueue_preverify(tx, true)
-            .map_err(|error| OracleServiceError::Processing(error.to_string()))
+            .map_err(|error| OracleServiceError::Processing(error.clone()))
     }
 }
 

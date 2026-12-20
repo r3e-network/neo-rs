@@ -590,8 +590,7 @@ impl ApplicationLogsService {
             let rendered = stack_item_rpc_json(item, Some(self.settings.max_stack_size))
                 .unwrap_or_else(|err| Value::String(format!("error: {err}")));
             let cost = serde_json::to_string(&rendered)
-                .map(|s| s.len())
-                .unwrap_or(128)
+                .map_or(128, |s| s.len())
                 .max(1);
             remaining_budget = remaining_budget.saturating_sub(cost);
             stack.push(rendered);
@@ -619,8 +618,7 @@ impl ApplicationLogsService {
             let rendered =
                 notification_to_json(event, remaining_budget.min(usize::from(u16::MAX) * 4));
             let cost = serde_json::to_string(&rendered)
-                .map(|s| s.len())
-                .unwrap_or(128)
+                .map_or(128, |s| s.len())
                 .max(1);
             remaining_budget = remaining_budget.saturating_sub(cost);
             notifications.push(rendered);

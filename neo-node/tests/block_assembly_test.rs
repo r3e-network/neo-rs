@@ -55,7 +55,7 @@ async fn test_complete_block_assembly_workflow() {
     };
 
     // Assemble block (simulating validator service logic)
-    let block = assemble_test_block(block_data).await.unwrap();
+    let block = assemble_test_block(block_data).unwrap();
 
     // Verify block structure
     assert_eq!(block.index(), 12345);
@@ -87,7 +87,7 @@ async fn test_complete_block_assembly_workflow() {
 }
 
 // Helper function to simulate block assembly
-async fn assemble_test_block(block_data: BlockData) -> anyhow::Result<Block> {
+fn assemble_test_block(block_data: BlockData) -> anyhow::Result<Block> {
     use neo_execution::helper::Helper;
     use neo_protocol::payloads::{Block, Header};
     use neo_protocol::witness::Witness;

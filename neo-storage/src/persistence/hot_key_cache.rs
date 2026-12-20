@@ -196,7 +196,7 @@ impl HotKeyCache {
 
     /// Drops every retained entry.
     pub fn clear(&self) {
-        for shard in self.shards.iter() {
+        for shard in &self.shards {
             shard.lock().clear();
         }
         self.retained_entries.store(0, Ordering::Relaxed);

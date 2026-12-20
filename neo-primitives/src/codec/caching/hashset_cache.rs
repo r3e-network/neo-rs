@@ -193,7 +193,7 @@ where
     T: Eq + Hash,
 {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        let remaining = self.inner.as_ref().map_or(0, |iter| iter.len());
+        let remaining = self.inner.as_ref().map_or(0, std::iter::ExactSizeIterator::len);
         f.debug_struct("HashSetCacheIntoIter")
             .field("remaining", &remaining)
             .finish()

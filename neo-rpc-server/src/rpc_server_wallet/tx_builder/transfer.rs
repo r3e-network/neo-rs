@@ -32,8 +32,7 @@ pub fn make_transfer_transaction(
         let accounts = signing_accounts(wallet, from)?;
 
         let mut cosigner_map: std::collections::HashMap<UInt160, Signer> = cosigners
-            .map(|list| list.iter().cloned().map(|s| (s.account, s)).collect())
-            .unwrap_or_default();
+            .map_or_default(|list| list.iter().cloned().map(|s| (s.account, s)).collect());
 
         let mut script_builder = ScriptBuilder::new();
         let mut balances_gas: Option<Vec<(UInt160, BigInt)>> = None;

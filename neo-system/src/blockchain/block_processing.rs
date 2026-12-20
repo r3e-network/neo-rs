@@ -112,8 +112,7 @@ impl Blockchain {
             Some(next_header_height) => block_index > next_header_height,
             None => false,
         } {
-            self.add_unverified_block_from_sender(Arc::clone(&block), sender_id.as_deref())
-                .await;
+            self.add_unverified_block_from_sender(Arc::clone(&block), sender_id.as_deref());
             return VerifyResult::UnableToVerify;
         }
 
@@ -193,8 +192,7 @@ impl Blockchain {
             // Park it in the unverified cache so persist_block_sequence
             // can pick it up later, and return OutOfMemory (not Invalid)
             // so the task manager does not disconnect the peer.
-            self.add_unverified_block_from_sender(Arc::clone(&block), sender_id.as_deref())
-                .await;
+            self.add_unverified_block_from_sender(Arc::clone(&block), sender_id.as_deref());
             return VerifyResult::OutOfMemory;
         }
 
@@ -233,11 +231,11 @@ impl Blockchain {
     }
 
     #[cfg(test)]
-    pub(super) async fn add_unverified_block(&self, block: Arc<Block>) {
-        self.add_unverified_block_from_sender(block, None).await;
+    pub(super) fn add_unverified_block(&self, block: Arc<Block>) {
+        self.add_unverified_block_from_sender(block, None);
     }
 
-    pub(super) async fn add_unverified_block_from_sender(
+    pub(super) fn add_unverified_block_from_sender(
         &self,
         block: Arc<Block>,
         sender_id: Option<&str>,

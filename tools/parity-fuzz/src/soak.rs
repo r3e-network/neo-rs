@@ -144,8 +144,7 @@ impl SharedSoakState {
     fn corpus_total(&self) -> usize {
         self.corpus
             .read()
-            .map(|m| m.values().map(Vec::len).sum())
-            .unwrap_or(0)
+            .map_or(0, |m| m.values().map(Vec::len).sum())
     }
 
     fn save_checkpoint(&self, corpus_dir: &Path, out_dir: &Path, elapsed: Duration) {
@@ -174,8 +173,7 @@ impl SharedSoakState {
         let (u_rs, u_cs, u_go, u_split) = self
             .ledger
             .lock()
-            .map(|l| l.unique_counts())
-            .unwrap_or((0, 0, 0, 0));
+            .map_or((0, 0, 0, 0), |l| l.unique_counts());
         let summary = json!({
             "elapsed_secs": elapsed.as_secs(),
             "total_execs": self.total_execs.load(Ordering::Relaxed),
@@ -211,8 +209,7 @@ impl SharedSoakState {
         let (u_rs, u_cs, u_go, u_split) = self
             .ledger
             .lock()
-            .map(|l| l.unique_counts())
-            .unwrap_or((0, 0, 0, 0));
+            .map_or((0, 0, 0, 0), |l| l.unique_counts());
         let secs = elapsed.as_secs().max(1);
         let execs = self.total_execs.load(Ordering::Relaxed);
         println!(
@@ -362,9 +359,7 @@ pub(crate) fn run_soak(repo_root: &Path, cfg: &SoakConfig) -> Result<(), String>
                                         }
                                         let (cluster_key, is_new, should_save) = st
                                             .ledger
-                                            .lock()
-                                            .map(|mut l| l.record(t_name, cls, &req, &r_cs, &r_go, &r_rs))
-                                            .unwrap_or_else(|_| (String::new(), false, false));
+                                            .lock().map_or_else(|_| (String::new(), false, false), |mut l| l.record(t_name, cls, &req, &r_cs, &r_go, &r_rs));
                                         if should_save
                                             && let Ok(saved_path) = save_divergence(
                                                 &od, t_name, cls, &req, &r_cs, &r_go, &r_rs,

@@ -275,24 +275,23 @@ async fn higher_blocks_never_displace_lower_ones() {
     let blockchain = actor_with_budget(3 * block_cost + block_cost / 2);
 
     for height in [10, 20, 30] {
-        blockchain.add_unverified_block(far_block(height)).await;
+        blockchain.add_unverified_block(far_block(height));
     }
     assert_eq!(unverified_heights(&blockchain), [10, 20, 30]);
 
     // Above everything cached: refused, nothing is given up.
-    blockchain.add_unverified_block(far_block(40)).await;
+    blockchain.add_unverified_block(far_block(40));
     assert_eq!(unverified_heights(&blockchain), [10, 20, 30]);
 
     // Below something cached: the highest block gives way, and only it.
-    blockchain.add_unverified_block(far_block(15)).await;
+    blockchain.add_unverified_block(far_block(15));
     assert_eq!(unverified_heights(&blockchain), [10, 15, 20]);
-    blockchain.add_unverified_block(far_block(5)).await;
+    blockchain.add_unverified_block(far_block(5));
     assert_eq!(unverified_heights(&blockchain), [5, 10, 15]);
 
     // A second candidate at a cached height does not displace that height.
     blockchain
-        .add_unverified_block(sized_block(15, FAR_SCRIPT_LEN + 1))
-        .await;
+        .add_unverified_block(sized_block(15, FAR_SCRIPT_LEN + 1));
     assert_eq!(unverified_heights(&blockchain), [5, 10, 15]);
     assert_eq!(
         blockchain
@@ -319,7 +318,7 @@ async fn full_unverified_cache_gives_up_higher_blocks_only() {
     let highest = lowest + capacity - 1;
 
     for index in lowest..=highest {
-        blockchain.add_unverified_block(empty_block(index)).await;
+        blockchain.add_unverified_block(empty_block(index));
     }
     assert_eq!(
         blockchain.cache.unverified_block_count(),
@@ -328,15 +327,13 @@ async fn full_unverified_cache_gives_up_higher_blocks_only() {
 
     // Above every cached block: refused, nothing is given up.
     blockchain
-        .add_unverified_block(empty_block(highest + 1))
-        .await;
+        .add_unverified_block(empty_block(highest + 1));
     assert!(!blockchain.cache.contains_unverified_height(highest + 1));
     assert!(blockchain.cache.contains_unverified_height(highest));
 
     // Below a cached block: the highest one gives way.
     blockchain
-        .add_unverified_block(empty_block(lowest - 1))
-        .await;
+        .add_unverified_block(empty_block(lowest - 1));
     assert!(blockchain.cache.contains_unverified_height(lowest - 1));
     assert!(!blockchain.cache.contains_unverified_height(highest));
     assert!(blockchain.cache.contains_unverified_height(highest - 1));
@@ -361,7 +358,7 @@ async fn stale_blocks_and_ledger_bodies_give_way_before_pending_blocks() {
         .insert_block(sized_payload(2, FAR_SCRIPT_LEN))
         .expect("second body");
     for height in [10, 20] {
-        blockchain.add_unverified_block(far_block(height)).await;
+        blockchain.add_unverified_block(far_block(height));
     }
     audit(&blockchain, 0);
     assert_eq!(blockchain.cache.budget().available(), block_cost / 2);
@@ -369,23 +366,23 @@ async fn stale_blocks_and_ledger_bodies_give_way_before_pending_blocks() {
     // A block parked at a height that has been persisted since is of no use
     // and goes first, before any body.
     ledger.record_tip(10);
-    blockchain.add_unverified_block(far_block(30)).await;
+    blockchain.add_unverified_block(far_block(30));
     assert_eq!(unverified_heights(&blockchain), [20, 30]);
     assert_eq!(ledger.cached_block_count(), 2);
 
     // Then the persisted bodies, oldest first, even for a block above every
     // pending one.
-    blockchain.add_unverified_block(far_block(40)).await;
+    blockchain.add_unverified_block(far_block(40));
     assert_eq!(unverified_heights(&blockchain), [20, 30, 40]);
     assert!(ledger.get_block(&first_body).is_none());
     assert!(ledger.get_block(&second_body).is_some());
 
-    blockchain.add_unverified_block(far_block(50)).await;
+    blockchain.add_unverified_block(far_block(50));
     assert_eq!(unverified_heights(&blockchain), [20, 30, 40, 50]);
     assert_eq!(ledger.cached_block_count(), 0);
 
     // Only now is there nothing left to give up for a higher block.
-    blockchain.add_unverified_block(far_block(60)).await;
+    blockchain.add_unverified_block(far_block(60));
     assert_eq!(unverified_heights(&blockchain), [20, 30, 40, 50]);
     audit(&blockchain, 0);
 }
@@ -400,7 +397,7 @@ async fn block_larger_than_the_budget_is_never_retained_and_evicts_nothing() {
         .insert_block(sized_payload(1, 10))
         .expect("persisted body");
     for height in [10, 20] {
-        blockchain.add_unverified_block(far_block(height)).await;
+        blockchain.add_unverified_block(far_block(height));
     }
     let retained_before = blockchain.cache.budget().retained();
 
@@ -409,7 +406,7 @@ async fn block_larger_than_the_budget_is_never_retained_and_evicts_nothing() {
     let oversize = sized_block(5, 3 * FAR_SCRIPT_LEN);
     assert!(cost(&oversize) > limit);
 
-    blockchain.add_unverified_block(Arc::clone(&oversize)).await;
+    blockchain.add_unverified_block(Arc::clone(&oversize));
     assert_eq!(unverified_heights(&blockchain), [10, 20]);
 
     // The admission step of a verified block refuses it the same way.

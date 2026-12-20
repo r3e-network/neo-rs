@@ -59,8 +59,7 @@ impl SealedSigningKey {
                 sealed_data_path: sealed_data_dir.to_path_buf(),
                 simulation: b == crate::tee::TeeBackend::IntelSgx && !cfg!(feature = "tee-sgx"),
                 allow_ephemeral_cvm_key: std::env::var("NEO_TEE_ALLOW_EPHEMERAL_CVM_KEY")
-                    .ok()
-                    .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "TRUE")),
+                    .is_ok_and(|v| matches!(v.as_str(), "1" | "true" | "TRUE")),
                 ..EnclaveConfig::default()
             },
             None => EnclaveConfig {

@@ -82,8 +82,7 @@ impl MtlsRemoteSignerTransport {
         while let Some(chunk) = response.chunk().await.map_err(|error| error.to_string())? {
             if body.len().saturating_add(chunk.len()) > MAX_REMOTE_SIGNER_RESPONSE_BYTES {
                 return Err(format!(
-                    "remote signer response exceeded {} bytes",
-                    MAX_REMOTE_SIGNER_RESPONSE_BYTES
+                    "remote signer response exceeded {MAX_REMOTE_SIGNER_RESPONSE_BYTES} bytes"
                 ));
             }
             body.extend_from_slice(&chunk);

@@ -18,15 +18,13 @@ impl SerializablePayload for Transaction {
         self.inner
             .witnesses
             .get(index)
-            .map(|w| w.invocation_script())
-            .unwrap_or_default()
+            .map_or_default(crate::witness::Witness::invocation_script)
     }
     fn verification_script(&self, index: usize) -> &[u8] {
         self.inner
             .witnesses
             .get(index)
-            .map(|w| w.verification_script())
-            .unwrap_or_default()
+            .map_or_default(crate::witness::Witness::verification_script)
     }
 }
 impl Inventory for Transaction {

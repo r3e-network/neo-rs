@@ -302,7 +302,7 @@ pub(crate) fn spawn_metrics_pump(
                 VERIFIED_HEIGHT_NOT_COLLECTED,
                 mempool_verified,
                 mempool_unverified,
-                peer_count as usize,
+                peer_count,
             );
             let (state_local_root_index, state_validated_root_index) = metrics_system
                 .state_store_typed()

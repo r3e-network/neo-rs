@@ -28,7 +28,7 @@ async fn mock_http_ambiguous_dispatches_stay_pending_and_query_without_resigning
         HttpDispatchOutcome::InvalidJson,
         HttpDispatchOutcome::Disconnect,
     ] {
-        let (server, transport, shutdown, task) = spawn_mock_http_signer(outcome).await;
+        let (server, transport, shutdown, task) = spawn_mock_http_signer(outcome);
         let key_ref = KeyRef::new("remote", "validator-1", 2);
         let provider: Arc<dyn SignerProvider> = Arc::new(
             RemoteSignerProvider::new(
@@ -84,7 +84,7 @@ async fn mock_http_ambiguous_dispatches_stay_pending_and_query_without_resigning
 #[tokio::test]
 async fn mock_http_authenticated_permanent_rejection_is_terminal() {
     let (server, transport, shutdown, task) =
-        spawn_mock_http_signer(HttpDispatchOutcome::PermanentRejection).await;
+        spawn_mock_http_signer(HttpDispatchOutcome::PermanentRejection);
     let key_ref = KeyRef::new("remote", "validator-1", 2);
     let provider: Arc<dyn SignerProvider> = Arc::new(
         RemoteSignerProvider::new(

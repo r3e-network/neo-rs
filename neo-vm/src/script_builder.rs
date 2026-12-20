@@ -120,7 +120,7 @@ impl ScriptBuilder {
                 .extend_from_slice(&[OpCode::PUSHINT16.byte(), b[0], b[1]]),
             3 | 4 => {
                 self.script
-                    .extend_from_slice(&[OpCode::PUSHINT32.byte(), b[0], b[1], b[2], b[3]])
+                    .extend_from_slice(&[OpCode::PUSHINT32.byte(), b[0], b[1], b[2], b[3]]);
             }
             _ => self.script.extend_from_slice(&[
                 OpCode::PUSHINT64.byte(),

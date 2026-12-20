@@ -42,7 +42,7 @@ fn tables_are_named_after_the_contract_and_its_key_prefix() {
 
     // The state service keeps its records in the chain store under an id of
     // its own, and names its record groups.
-    let trie = record_schema::trie_node_key(&[0xF0]).to_array().to_vec();
+    let trie = record_schema::trie_node_key(&[0xF0]).to_array().clone();
     assert_eq!(
         table_name(&trie[..TABLE_PREFIX_LEN], true, &natives),
         "State service.State trie nodes"

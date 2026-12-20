@@ -697,8 +697,8 @@ fn check_multisig_validates_counts_before_charging_fee_and_check_sig_gorgon_reje
     // n=0, m=0, m>n must error before charging CheckSig fee.
     for (pks, sigs) in [
         (vec![], vec![vec![0u8; 64]]),
-        (vec![valid_pk.to_vec()], vec![]),
-        (vec![valid_pk.to_vec()], vec![vec![0u8; 64], vec![0u8; 64]]),
+        (vec![valid_pk.clone()], vec![]),
+        (vec![valid_pk.clone()], vec![vec![0u8; 64], vec![0u8; 64]]),
     ] {
         let snapshot = Arc::new(PersistenceDataCache::new(false));
         let container: Arc<dyn Verifiable> =

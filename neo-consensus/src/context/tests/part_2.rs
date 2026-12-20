@@ -185,7 +185,7 @@ fn update_validators_remaps_liveness_by_public_key_on_rotation() {
             let mut key = [0u8; 32];
             key[31] = i + 1;
             let pubkey = Secp256r1Crypto::derive_public_key(&key).expect("pubkey");
-            let point = ECPoint::new(ECCurve::Secp256r1, pubkey.to_vec()).expect("ecpoint");
+            let point = ECPoint::new(ECCurve::Secp256r1, pubkey.clone()).expect("ecpoint");
             ValidatorInfo {
                 index: i,
                 public_key: point,

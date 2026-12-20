@@ -28,7 +28,7 @@ async fn every_way_out_of_the_actor_caches_returns_the_bytes() {
         .map(|extra| sized_block(10, FAR_SCRIPT_LEN + extra))
         .collect();
     for candidate in &candidates {
-        blockchain.add_unverified_block(Arc::clone(candidate)).await;
+        blockchain.add_unverified_block(Arc::clone(candidate));
         audit(&blockchain, 0);
     }
     assert_eq!(
@@ -45,8 +45,7 @@ async fn every_way_out_of_the_actor_caches_returns_the_bytes() {
 
     // A duplicate is not charged a second time.
     blockchain
-        .add_unverified_block(Arc::clone(&candidates[3]))
-        .await;
+        .add_unverified_block(Arc::clone(&candidates[3]));
     assert_eq!(
         blockchain.cache.unverified_block_count(),
         MAX_UNVERIFIED_CANDIDATES_PER_HEIGHT
@@ -61,7 +60,7 @@ async fn every_way_out_of_the_actor_caches_returns_the_bytes() {
     audit(&blockchain, 0);
 
     // Removal of a whole height.
-    blockchain.add_unverified_block(far_block(20)).await;
+    blockchain.add_unverified_block(far_block(20));
     assert!(blockchain.cache.remove_unverified_index(10).is_some());
     audit(&blockchain, 0);
     assert_eq!(budget.retained(), block_cost);
@@ -103,7 +102,7 @@ async fn every_way_out_of_the_actor_caches_returns_the_bytes() {
 
 #[tokio::test]
 async fn refused_block_leaves_every_cache_as_it_was() {
-    let (blockchain, block_cost) = actor_with_every_tier_occupied().await;
+    let (blockchain, block_cost) = actor_with_every_tier_occupied();
     let budget = Arc::clone(blockchain.cache.budget());
     let before = cache_contents(&blockchain);
 
@@ -113,7 +112,7 @@ async fn refused_block_leaves_every_cache_as_it_was() {
     let newcomer = block_costing(25, budget.available() + 3 * block_cost + 1);
     assert!(cost(&newcomer) <= budget.limit());
 
-    blockchain.add_unverified_block(Arc::clone(&newcomer)).await;
+    blockchain.add_unverified_block(Arc::clone(&newcomer));
     assert_eq!(cache_contents(&blockchain), before);
 
     // The admission step of a verified block refuses it the same way.
@@ -136,10 +135,10 @@ async fn block_that_fits_only_by_combining_tiers_is_admitted() {
     // A block at height 15 may displace the stale block, the body and the
     // blocks at heights 20 and 30. This one fits exactly when the first two
     // and the highest block go, so the block at height 20 stays.
-    let (blockchain, block_cost) = actor_with_every_tier_occupied().await;
+    let (blockchain, block_cost) = actor_with_every_tier_occupied();
     let budget = Arc::clone(blockchain.cache.budget());
     let newcomer = block_costing(15, budget.available() + 3 * block_cost);
-    blockchain.add_unverified_block(Arc::clone(&newcomer)).await;
+    blockchain.add_unverified_block(Arc::clone(&newcomer));
     assert_eq!(unverified_heights(&blockchain), [10, 15, 20]);
     assert!(blockchain.cache.verified_is_empty());
     assert_eq!(blockchain.ledger.cached_block_count(), 0);
@@ -147,10 +146,10 @@ async fn block_that_fits_only_by_combining_tiers_is_admitted() {
     audit(&blockchain, 0);
 
     // This one fits exactly when everything it may displace goes.
-    let (blockchain, block_cost) = actor_with_every_tier_occupied().await;
+    let (blockchain, block_cost) = actor_with_every_tier_occupied();
     let budget = Arc::clone(blockchain.cache.budget());
     let newcomer = block_costing(15, budget.available() + 4 * block_cost);
-    blockchain.add_unverified_block(Arc::clone(&newcomer)).await;
+    blockchain.add_unverified_block(Arc::clone(&newcomer));
     assert_eq!(unverified_heights(&blockchain), [10, 15]);
     assert!(blockchain.cache.verified_is_empty());
     assert_eq!(blockchain.ledger.cached_block_count(), 0);
@@ -216,11 +215,11 @@ async fn refused_block_does_not_displace_a_candidate_at_its_own_height() {
 
     // Height 10 holds as many candidates as a height may, beside a lower and
     // a higher block.
-    blockchain.add_unverified_block(far_block(5)).await;
+    blockchain.add_unverified_block(far_block(5));
     for candidate in &candidates {
-        blockchain.add_unverified_block(Arc::clone(candidate)).await;
+        blockchain.add_unverified_block(Arc::clone(candidate));
     }
-    blockchain.add_unverified_block(far_block(20)).await;
+    blockchain.add_unverified_block(far_block(20));
     assert_eq!(budget.available(), block_cost / 2);
     let before = cache_contents(&blockchain);
 
@@ -229,13 +228,12 @@ async fn refused_block_does_not_displace_a_candidate_at_its_own_height() {
     // those two and the free room together: nothing is touched.
     let room = budget.available() + cost(&candidates[0]) + block_cost;
     blockchain
-        .add_unverified_block(block_costing(10, room + 1))
-        .await;
+        .add_unverified_block(block_costing(10, room + 1));
     assert_eq!(cache_contents(&blockchain), before);
 
     // Exactly that much: the oldest candidate and the higher block go.
     let newcomer = block_costing(10, room);
-    blockchain.add_unverified_block(Arc::clone(&newcomer)).await;
+    blockchain.add_unverified_block(Arc::clone(&newcomer));
     assert_eq!(unverified_heights(&blockchain), [5, 10]);
     let cached: Vec<UInt256> = blockchain
         .cache
@@ -261,19 +259,17 @@ async fn block_the_unverified_byte_cap_cannot_take_evicts_nothing() {
     // the bytes it may hold less the cost of one block.
     park_stand_in(&blockchain, 10, MAX_UNVERIFIED_CACHE_BYTES - block_cost);
     blockchain
-        .add_unverified_block(sized_block(30, FAR_SCRIPT_LEN / 2))
-        .await;
+        .add_unverified_block(sized_block(30, FAR_SCRIPT_LEN / 2));
     assert_eq!(unverified_heights(&blockchain), [10, 30]);
     let before = cache_contents(&blockchain);
 
     // One byte too large for the cap even without the block above it.
     blockchain
-        .add_unverified_block(block_costing(20, block_cost + 1))
-        .await;
+        .add_unverified_block(block_costing(20, block_cost + 1));
     assert_eq!(cache_contents(&blockchain), before);
 
     // A block the cap can take once the block above it is gone.
-    blockchain.add_unverified_block(far_block(20)).await;
+    blockchain.add_unverified_block(far_block(20));
     assert_eq!(unverified_heights(&blockchain), [10, 20]);
     assert_eq!(
         blockchain.cache.unverified_bytes(),
@@ -290,13 +286,13 @@ async fn unverified_byte_cap_is_measured_without_the_candidate_a_block_replaces(
     // every byte the unverified cache may hold.
     let oldest = sized_block(10, FAR_SCRIPT_LEN + 1);
     let newest = sized_block(10, FAR_SCRIPT_LEN + 5);
-    blockchain.add_unverified_block(Arc::clone(&oldest)).await;
+    blockchain.add_unverified_block(Arc::clone(&oldest));
     park_stand_in(
         &blockchain,
         10,
         MAX_UNVERIFIED_CACHE_BYTES - cost(&oldest) - cost(&newest),
     );
-    blockchain.add_unverified_block(Arc::clone(&newest)).await;
+    blockchain.add_unverified_block(Arc::clone(&newest));
     assert_eq!(
         blockchain.cache.unverified_bytes(),
         MAX_UNVERIFIED_CACHE_BYTES
@@ -312,12 +308,12 @@ async fn unverified_byte_cap_is_measured_without_the_candidate_a_block_replaces(
             .all(|(hash, _, _)| *hash != too_large.hash().to_string()),
         "a block already cached would be skipped as a duplicate"
     );
-    blockchain.add_unverified_block(too_large).await;
+    blockchain.add_unverified_block(too_large);
     assert_eq!(cache_contents(&blockchain), before);
 
     // A smaller block takes that place.
     let newcomer = sized_block(10, FAR_SCRIPT_LEN - 1);
-    blockchain.add_unverified_block(Arc::clone(&newcomer)).await;
+    blockchain.add_unverified_block(Arc::clone(&newcomer));
     let cached: Vec<UInt256> = blockchain
         .cache
         .unverified_candidates(10)
@@ -344,8 +340,7 @@ async fn stream_of_large_blocks_at_one_height_displaces_no_more_than_it_brings()
     let blockchain = actor_with_budget(small_heights.len() * small_cost + small_cost / 2);
     for height in &small_heights {
         blockchain
-            .add_unverified_block(sized_block(*height, SMALL_SCRIPT_LEN))
-            .await;
+            .add_unverified_block(sized_block(*height, SMALL_SCRIPT_LEN));
     }
     assert_eq!(unverified_heights(&blockchain), small_heights);
 
@@ -354,7 +349,7 @@ async fn stream_of_large_blocks_at_one_height_displaces_no_more_than_it_brings()
     let mut heights_after = Vec::new();
     for round in 0..8 {
         let large = block_costing(10, large_cost + round);
-        blockchain.add_unverified_block(Arc::clone(&large)).await;
+        blockchain.add_unverified_block(Arc::clone(&large));
 
         let (candidates, large_bytes, newest) = {
             let cached = blockchain

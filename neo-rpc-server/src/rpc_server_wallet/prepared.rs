@@ -175,8 +175,7 @@ pub(super) fn authorization_json(
     let data = authorizer
         .tx()
         .try_get_hash_data()
-        .map(|bytes| neo_cryptography::Base64::encode(&bytes))
-        .unwrap_or_default();
+        .map_or_default(|bytes| neo_cryptography::Base64::encode(&bytes));
 
     let mut items = Map::new();
     for (script_hash, context) in authorizer.entries() {

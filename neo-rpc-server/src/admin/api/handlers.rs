@@ -54,13 +54,15 @@ pub(super) async fn get_keys(state: Arc<AdminState>) -> Response {
     spawn_json_report(move || keys()).await
 }
 
-pub(super) async fn get_signers(state: Arc<AdminState>) -> Response {
-    json_report(&state.sources.signers)
-}
+    #[allow(clippy::unused_async)]
+    pub(super) async fn get_signers(state: Arc<AdminState>) -> Response {
+        json_report(&state.sources.signers)
+    }
 
-pub(super) async fn get_tee(state: Arc<AdminState>) -> Response {
-    json_report(&state.sources.tee)
-}
+    #[allow(clippy::unused_async)]
+    pub(super) async fn get_tee(state: Arc<AdminState>) -> Response {
+        json_report(&state.sources.tee)
+    }
 
 /// Pure deterministic security-posture scorecard computed from live node state.
 pub(super) fn compute_security_scorecard(
@@ -354,7 +356,7 @@ pub(super) async fn dispatch_action(action: Option<AdminAction>, body: bytes::By
     let outcome = tokio::task::spawn_blocking(move || action(params)).await;
     match outcome {
         Ok(Ok(data)) => json_ok(json!({ "ok": true, "data": data })),
-        Ok(Err(err)) => json_error(StatusCode::BAD_REQUEST, err.to_string()),
+        Ok(Err(err)) => json_error(StatusCode::BAD_REQUEST, err.clone()),
         Err(error) => json_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("action failed: {error}"),

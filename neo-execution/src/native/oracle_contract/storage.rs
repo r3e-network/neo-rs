@@ -37,9 +37,7 @@ impl OracleContract {
         // The price is returned as a BigInteger so prices above i64::MAX survive intact.
         let key = self.price_key();
         snapshot
-            .try_get(&key)
-            .map(|item| BigInt::from_signed_bytes_le(&item.value_bytes()))
-            .unwrap_or_else(|| BigInt::from(DEFAULT_PRICE))
+            .try_get(&key).map_or_else(|| BigInt::from(DEFAULT_PRICE), |item| BigInt::from_signed_bytes_le(&item.value_bytes()))
     }
 
     pub(super) fn next_request_id(&self, snapshot: &PersistenceDataCache) -> Result<u64> {

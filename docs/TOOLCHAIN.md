@@ -77,9 +77,20 @@ was defined but no crate opted in, so it had no effect.
 * The lint table encodes what CI enforces. The allow-list that used to live on
   the CI `cargo clippy` command line (`type_complexity`, `too_many_arguments`,
   …) now lives in `Cargo.toml`, so local runs and CI agree.
+* Safety invariants are enforced at compile time: pure-safe crates declare
+  `#![forbid(unsafe_code)]`, crates with audited FFI/OS boundaries declare
+  `#![deny(unsafe_code)]`, `[workspace.lints.rust]` sets
+  `unsafe_op_in_unsafe_fn = "deny"`, and `[workspace.lints.clippy]` enforces
+  `undocumented_unsafe_blocks = "warn"`.
 * `clippy::pedantic` is not enabled as a group. It produced thousands of
-  warnings with low signal for this codebase; individual pedantic lints that
-  encode adopted idioms (for example `manual_let_else`) are enabled one by one.
+  warnings with low signal for this codebase; instead, 40+ high-signal
+  idiomatic Rust 2024 lints (including `manual_let_else`,
+  `iter_without_into_iter`, `map_unwrap_or`, `explicit_iter_loop`,
+  `implicit_clone`, `redundant_closure_for_method_calls`,
+  `uninlined_format_args`, `unnested_or_patterns`, `unused_async`,
+  `semicolon_if_nothing_returned`, `verbose_bit_mask`,
+  `no_effect_underscore_binding`, and `dbg_macro`/`todo` guards) are enabled
+  individually, alongside `unused_import_braces` and `trivial_numeric_casts`.
 * CI denies warnings with `CARGO_BUILD_WARNINGS=deny` (Cargo 1.97+) instead of
   `RUSTFLAGS=-Dwarnings`, which keeps the build cache valid.
 
@@ -105,8 +116,10 @@ Explicitly **not** adopted:
 ## Compiler-level performance
 
 Release builds already use `lto = "fat"`, `codegen-units = 1`,
-`panic = "abort"`, and `neo-node` uses mimalloc. The table below lists the
-remaining knobs and their status. Measured numbers live in
+`panic = "unwind"` (preserving production panic-isolation barriers such as
+`catch_unwind` in RPC, `TransactionRouter`, and `WorkerPanicGuard`),
+`debug = "line-tables-only"`, and `neo-node` uses mimalloc. The table below
+lists the remaining knobs and their status. Measured numbers live in
 [`performance-baselines.md`](performance-baselines.md#toolchain-and-target-cpu).
 
 | Knob | Status | Notes |
@@ -120,7 +133,7 @@ remaining knobs and their status. Measured numbers live in
 ### Opt-in CPU-specific build
 
 ```bash
-RUSTFLAGS="-C target-cpu=x86-64-v3" cargo build --profile production -p neo-node --features full
+RUSTFLAGS="-C target-cpu=x86-64-v3" cargo build --release -p neo-node --features full
 ```
 
 Integer and hashing code is bit-for-bit identical across `target-cpu`
@@ -135,7 +148,8 @@ PGO_TRAIN_CMD="..." scripts/pgo-build.sh   # custom training workload, e.g. a ma
 ```
 
 Requires the `llvm-tools` rustup component (the script installs it). The
-optimised binary is written to `target/pgo/production/neo-node`.
+optimised binary is written to `target/pgo/release/neo-node` (or the profile
+directory configured by the script).
 
 On Windows, run it with the MSVC host (`RUSTUP_TOOLCHAIN=1.100.0-x86_64-pc-windows-msvc`).
 On `x86_64-pc-windows-gnullvm` the instrumented binaries crash during training

@@ -197,6 +197,7 @@ pub(super) fn temp_wallet_path() -> String {
         .to_string()
 }
 
+#[allow(clippy::unused_async)]
 pub(super) async fn create_wallet_file(password: &str) -> (String, KeyPair, String) {
     let settings = Arc::new(ProtocolSettings::default());
     let path = temp_wallet_path();

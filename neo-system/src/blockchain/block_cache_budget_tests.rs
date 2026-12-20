@@ -185,7 +185,9 @@ fn cache_contents(blockchain: &Blockchain) -> CacheContents {
             .or_default()
             .push(describe(&entry));
     }
-    verified.values_mut().for_each(|entries| entries.sort());
+    for entries in verified.values_mut() {
+        entries.sort();
+    }
     CacheContents {
         verified,
         unverified: blockchain
@@ -268,7 +270,7 @@ async fn sync_three_blocks_out_of_order(
 /// An actor whose budget is full but for half a block, with something cached
 /// in every tier: a block at the persisted height 5, a persisted body, and
 /// pending blocks at heights 10, 20 and 30. Returns the cost of each of them.
-async fn actor_with_every_tier_occupied() -> (Blockchain, usize) {
+fn actor_with_every_tier_occupied() -> (Blockchain, usize) {
     let block_cost = cost(&far_block(10));
     let blockchain = actor_with_budget(5 * block_cost + block_cost / 2);
     blockchain
@@ -276,8 +278,8 @@ async fn actor_with_every_tier_occupied() -> (Blockchain, usize) {
         .insert_block(sized_payload(1, FAR_SCRIPT_LEN))
         .expect("persisted body");
     cache_verified(&blockchain, far_block(5));
-    blockchain.add_unverified_block(far_block(10)).await;
-    blockchain.add_unverified_block(far_block(20)).await;
+    blockchain.add_unverified_block(far_block(10));
+    blockchain.add_unverified_block(far_block(20));
     cache_verified(&blockchain, far_block(30));
     blockchain.ledger.record_tip(5);
 

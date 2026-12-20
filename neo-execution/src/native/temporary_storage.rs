@@ -305,7 +305,7 @@ impl TemporaryStorage {
         })?;
         options
             .validate()
-            .map_err(|e| Error::invalid_operation(e.to_string()))?;
+            .map_err(|e| Error::invalid_operation(e.clone()))?;
 
         let contract_id = match hash {
             Some(hash) => contract_id_of(engine, hash)?,

@@ -431,7 +431,7 @@ fn valid_optional_port(port: &str) -> bool {
     if bytes[0] != b':' {
         return false;
     }
-    bytes[1..].iter().all(|b| b.is_ascii_digit())
+    bytes[1..].iter().all(u8::is_ascii_digit)
 }
 
 /// Go's `validUserinfo` charset (RFC 3986 userinfo plus Go's lenient '@').

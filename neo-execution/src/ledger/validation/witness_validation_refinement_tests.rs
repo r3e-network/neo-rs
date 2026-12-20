@@ -52,8 +52,6 @@ fn test_script_hash_always_uint160_size() {
             20,
             "Test {i}: Script hash must always be exactly 20 bytes"
         );
-        // Verify it's a valid UInt160 value
-        let _uint160_val: UInt160 = hash;
     }
 }
 

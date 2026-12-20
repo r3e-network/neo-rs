@@ -171,7 +171,7 @@ pub(super) fn set_peer_ban_action(
             // The action body runs on the console's blocking dispatch thread.
             tokio::runtime::Handle::current()
                 .block_on(system.local_node_handle().ban_peer(ip, duration, reason))
-                .map_err(|err| err.to_string())?;
+                .map_err(|err| err.clone())?;
         }
         PeerBan::Remove => {
             local_node.unban_peer(&ip);
@@ -277,14 +277,10 @@ fn create_wallet_action(
     }
     let name = params
         .get("name")
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_string)
-        .unwrap_or_else(|| {
+        .and_then(serde_json::Value::as_str).map_or_else(|| {
             path_buf
-                .file_stem()
-                .map(|stem| stem.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "wallet".to_string())
-        });
+                .file_stem().map_or_else(|| "wallet".to_string(), |stem| stem.to_string_lossy().into_owned())
+        }, str::to_string);
 
     let wallet = Nep6Wallet::create(Some(name.clone()), Some(path.clone()), settings.clone());
     let key = KeyPair::generate().map_err(|err| format!("key generation failed: {err}"))?;
@@ -482,9 +478,7 @@ fn configure_signer_service_action(
         .get("state_path")
         .and_then(serde_json::Value::as_str)
         .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| DEFAULT_SIGNER_STATE_PATH.to_string());
+        .filter(|value| !value.is_empty()).map_or_else(|| DEFAULT_SIGNER_STATE_PATH.to_string(), str::to_string);
 
     let wallet = Nep6Wallet::open(&path, password.as_str(), settings.clone())
         .map_err(|err| format!("failed to open wallet: {err}"))?;
@@ -615,15 +609,13 @@ fn configure_signer_service_action(
 fn parse_purposes(params: &JsonValue) -> Result<Vec<String>, String> {
     let requested: Vec<String> = params
         .get("purposes")
-        .and_then(serde_json::Value::as_array)
-        .map(|values| {
+        .and_then(serde_json::Value::as_array).map_or_else(|| vec!["transaction".to_string()], |values| {
             values
                 .iter()
                 .filter_map(serde_json::Value::as_str)
                 .map(str::to_string)
                 .collect()
-        })
-        .unwrap_or_else(|| vec!["transaction".to_string()]);
+        });
     if requested.is_empty() {
         return Err("at least one signing purpose is required".to_string());
     }

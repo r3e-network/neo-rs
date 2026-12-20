@@ -244,7 +244,7 @@ impl RpcServerNode {
                 .system()
                 .tx_router_actor()
                 .try_enqueue_preverify_from(transaction, true, Some(reply))
-                .map_err(|err| internal_error(err.to_string()))
+                .map_err(|err| internal_error(err.clone()))
         })?;
         rpc_relay::map_relay_result(relay_result)
     }
@@ -276,7 +276,7 @@ impl RpcServerNode {
                     sender_id: None,
                     reply: Some(reply),
                 })
-                .map_err(|err| internal_error(err.to_string()))
+                .map_err(|err| internal_error(err.clone()))
         })?;
         rpc_relay::map_relay_result(relay_result)
     }

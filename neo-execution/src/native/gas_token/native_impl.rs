@@ -236,8 +236,7 @@ impl GasToken {
         let from_key = StorageKey::create_with_uint160(Self::ID, ACCOUNT_PREFIX, from);
         let Some(from_balance) = snapshot
             .try_get(&from_key)
-            .map(|item| Self::decode_account_balance_i128_fast(item.value_bytes().as_ref()))
-            .unwrap_or(Some(0))
+            .map_or(Some(0), |item| Self::decode_account_balance_i128_fast(item.value_bytes().as_ref()))
         else {
             return Ok(None);
         };
@@ -690,12 +689,11 @@ impl NativeContract for GasToken {
                                 StorageKey::create_with_uint160(Self::ID, ACCOUNT_PREFIX, &sender);
                             snapshot_ref
                                 .try_get(&sender_key)
-                                .map(|item| {
+                                .map_or(Some(0), |item| {
                                     Self::decode_account_balance_i128_fast(
                                         item.value_bytes().as_ref(),
                                     )
                                 })
-                                .unwrap_or(Some(0))
                         }
                     };
                     if let Some(balance) = maybe_balance

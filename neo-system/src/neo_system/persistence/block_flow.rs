@@ -870,7 +870,7 @@ impl NeoSystem {
             block: &block,
             fast_sync,
         };
-        for participant in batch_participants.iter() {
+        for participant in batch_participants {
             participant.committed(&commit_context);
         }
         let block_height = block.index();

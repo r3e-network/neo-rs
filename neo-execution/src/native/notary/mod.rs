@@ -557,9 +557,7 @@ impl Notary {
             };
             if state == neo_vm::VmState::FAULT {
                 let message = engine
-                    .fault_exception()
-                    .map(ToString::to_string)
-                    .unwrap_or_else(|| "VM execution faulted during GAS.transfer".to_string());
+                    .fault_exception().map_or_else(|| "VM execution faulted during GAS.transfer".to_string(), ToString::to_string);
                 return Err(Error::invalid_operation(message));
             }
             result_item

@@ -81,11 +81,11 @@ impl ContractManagement {
             && let (Some(id), Some(counter)) = (
                 fields
                     .first()
-                    .and_then(|v| v.to_bigint())
+                    .and_then(neo_vm::StackValue::to_bigint)
                     .and_then(|v| v.to_i32()),
                 fields
                     .get(1)
-                    .and_then(|v| v.to_bigint())
+                    .and_then(neo_vm::StackValue::to_bigint)
                     .and_then(|v| v.to_u16()),
             )
         {

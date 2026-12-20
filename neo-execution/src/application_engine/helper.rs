@@ -22,8 +22,7 @@ impl ApplicationEngine {
                 output,
                 "CallingScriptHash={calling_hash}{}",
                 self.contract_display_name(&calling_hash)
-                    .map(|name| format!("[{name}]"))
-                    .unwrap_or_default()
+                    .map_or_default(|name| format!("[{name}]"))
             );
         }
         if let Some(current_hash) = self.current_script_hash() {
@@ -31,8 +30,7 @@ impl ApplicationEngine {
                 output,
                 "CurrentScriptHash={current_hash}{}",
                 self.contract_display_name(&current_hash)
-                    .map(|name| format!("[{name}]"))
-                    .unwrap_or_default()
+                    .map_or_default(|name| format!("[{name}]"))
             );
         }
         if let Some(entry_hash) = self.entry_script_hash() {
@@ -49,8 +47,7 @@ impl ApplicationEngine {
                 UInt160::from_bytes(&context.script_hash()).unwrap_or_else(|_| UInt160::zero());
             let contract_suffix = self
                 .contract_display_name(&script_hash)
-                .map(|name| format!("[{name}]"))
-                .unwrap_or_default();
+                .map_or_default(|name| format!("[{name}]"));
             let _ = writeln!(
                 output,
                 "\tInstructionPointer={ip}, OpCode {opcode}, Script Length={script_len} {script_hash}{contract_suffix}"
@@ -506,7 +503,7 @@ fn clone_stack_item_as_immutable(
                 seen.insert(key, target.clone());
                 let mut keys = Vec::with_capacity(entries.len());
                 let mut values = Vec::with_capacity(entries.len());
-                for (entry_key, entry_value) in entries.iter() {
+                for (entry_key, entry_value) in entries {
                     // C# `Map.DeepCopy` copies primitive keys directly without incrementing `count`.
                     keys.push(entry_key);
                     values.push(entry_value);

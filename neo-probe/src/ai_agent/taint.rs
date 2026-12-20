@@ -107,15 +107,13 @@ fn normalize_for_pattern_scan(raw: &str, max_bytes: usize) -> String {
                 break;
             }
             out.push(' ');
-        } else if matches!(
+        } else if !matches!(
             ch,
             '\u{200B}'..='\u{200F}'
                 | '\u{202A}'..='\u{202E}'
                 | '\u{2060}'..='\u{2069}'
                 | '\u{FEFF}'
         ) {
-            continue;
-        } else {
             let mut next_len = out.len();
             let lower = ch.to_lowercase();
             let mut fits = true;

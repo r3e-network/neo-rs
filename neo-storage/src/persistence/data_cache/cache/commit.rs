@@ -369,8 +369,7 @@ impl PersistenceDataCache {
         let observer = self.current_access_observer();
         let observed_keys: Vec<StorageKey> = observer
             .as_ref()
-            .map(|_| entries.iter().map(|(k, _)| k.clone()).collect())
-            .unwrap_or_default();
+            .map_or_default(|_| entries.iter().map(|(k, _)| k.clone()).collect());
 
         if self.has_on_update.load(Ordering::Acquire)
             && let Some(on_update) = self.on_update.get()

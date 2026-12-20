@@ -175,7 +175,7 @@ impl ProofBundle {
     fn from_nodes(mut nodes: Vec<Vec<u8>>) -> Self {
         nodes.sort_unstable();
         nodes.dedup();
-        let byte_len = nodes.iter().map(|node| node.len()).sum();
+        let byte_len = nodes.iter().map(std::vec::Vec::len).sum();
         Self {
             nodes: Arc::from(nodes),
             byte_len,

@@ -377,7 +377,7 @@ impl<'h, 's> StateRootBatchSession<'h, 's> {
         self.last_state_root = Some(state_root);
         self.highest_persisted = Some(height);
         self.blocks_applied += 1;
-        if (height & 63) == 0 {
+        if height.trailing_zeros() >= 6 {
             self.crossed_dehydration_boundary = true;
         }
         Ok(true)

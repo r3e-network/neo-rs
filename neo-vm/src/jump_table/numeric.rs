@@ -124,11 +124,11 @@ fn sign(engine: &mut ExecutionEngine, _: &Instruction) -> VmResult<()> {
 }
 
 fn negate(engine: &mut ExecutionEngine, _: &Instruction) -> VmResult<()> {
-    inline_unary_i128(engine, |v| v.checked_neg(), arithmetic::negate_value)
+    inline_unary_i128(engine, i128::checked_neg, arithmetic::negate_value)
 }
 
 fn abs(engine: &mut ExecutionEngine, _: &Instruction) -> VmResult<()> {
-    inline_unary_i128(engine, |v| v.checked_abs(), arithmetic::abs_value)
+    inline_unary_i128(engine, i128::checked_abs, arithmetic::abs_value)
 }
 
 fn sqrt(engine: &mut ExecutionEngine, _: &Instruction) -> VmResult<()> {

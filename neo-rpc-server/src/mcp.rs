@@ -314,9 +314,7 @@ fn normalize_for_pattern_scan(input: &str, max_bytes: usize) -> String {
                 break;
             }
             out.push(' ');
-        } else if is_invisible_or_bidi(ch) {
-            continue;
-        } else {
+        } else if !is_invisible_or_bidi(ch) {
             let mut next_len = out.len();
             let lower = ch.to_lowercase();
             let mut fits = true;
@@ -579,7 +577,7 @@ pub fn handle_mcp_request(req: &McpRequest, reader: &dyn McpChainReader) -> McpR
                 }
                 "neo_simulate_transaction" => {
                     let script_b64 = args["script_base64"].as_str().unwrap_or("");
-                    let max_fee = args.get("max_fee_datoshi").and_then(|v| v.as_i64());
+                    let max_fee = args.get("max_fee_datoshi").and_then(serde_json::Value::as_i64);
                     if script_b64.trim().is_empty() {
                         Err("script_base64 is required".to_string())
                     } else {

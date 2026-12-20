@@ -338,8 +338,7 @@ fn open_or_create_wallet(
 
         let is_empty_dir = wallet_path
             .read_dir()
-            .map(|mut entries| entries.next().is_none())
-            .unwrap_or(false);
+            .is_ok_and(|mut entries| entries.next().is_none());
         if !is_empty_dir {
             return Err(WalletError::Other(format!(
                 "directory is not a TEE wallet: {}",

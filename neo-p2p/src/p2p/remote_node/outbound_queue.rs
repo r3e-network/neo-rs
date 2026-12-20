@@ -244,8 +244,7 @@ impl PendingBatch {
 
     fn remaining_delay(&self, now: Instant) -> Duration {
         self.deadline()
-            .map(|deadline| deadline.saturating_duration_since(now))
-            .unwrap_or_default()
+            .map_or_default(|deadline| deadline.saturating_duration_since(now))
     }
 
     /// Returns true when `wire_bytes` still fits the count and byte budgets.

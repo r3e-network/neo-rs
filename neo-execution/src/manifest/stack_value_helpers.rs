@@ -58,12 +58,11 @@ pub(super) fn parse_name_and_parameters(
     let parameters = obj
         .get("parameters")
         .and_then(|v| v.as_array())
-        .map(|arr| {
+        .map_or_default(|arr| {
             arr.iter()
                 .filter_map(|p| ContractParameterDefinition::from_json(p).ok())
                 .collect()
-        })
-        .unwrap_or_default();
+        });
     Ok((name, parameters))
 }
 

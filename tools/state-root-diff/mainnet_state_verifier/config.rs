@@ -237,7 +237,7 @@ impl RpcEndpoint {
                     let transaction_hashes = block
                         .transactions
                         .iter()
-                        .map(|transaction| transaction.hash())
+                        .map(neo_protocol::payloads::Transaction::hash)
                         .collect::<Vec<_>>();
                     Ok((block_hash, transaction_hashes))
                 })

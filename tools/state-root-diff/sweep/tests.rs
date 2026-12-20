@@ -134,8 +134,7 @@ fn data_files(dir: &Path) -> BTreeMap<String, Vec<u8>> {
         }
         let name = path
             .file_name()
-            .map(|name| name.to_string_lossy().to_string())
-            .unwrap_or_default();
+            .map_or_default(|name| name.to_string_lossy().to_string());
         if name.starts_with("LOG") {
             continue;
         }

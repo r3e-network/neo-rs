@@ -267,7 +267,7 @@ impl TeeProvider for AzureConfidentialProvider {
             .payload
             .get("x-ms-attestation-type")
             .and_then(Value::as_str)
-            .map(|s| s.to_ascii_lowercase())
+            .map(str::to_ascii_lowercase)
             .ok_or_else(|| {
                 TeeError::AttestationFailed(
                     "Azure MAA token missing 'x-ms-attestation-type'".to_string(),
@@ -480,16 +480,14 @@ impl TeeProvider for GcpConfidentialProvider {
             .and_then(|v| v.get("container"))
             .and_then(|v| v.get("image_digest"))
             .and_then(Value::as_str)
-            .map(|s| s.as_bytes().to_vec())
-            .unwrap_or_default();
+            .map_or_default(|s| s.as_bytes().to_vec());
 
         let report_data = match p.get("eat_nonce") {
             Some(Value::String(s)) => s.as_bytes().to_vec(),
             Some(Value::Array(arr)) => arr
                 .first()
                 .and_then(Value::as_str)
-                .map(|s| s.as_bytes().to_vec())
-                .unwrap_or_default(),
+                .map_or_default(|s| s.as_bytes().to_vec()),
             _ => Vec::new(),
         };
 

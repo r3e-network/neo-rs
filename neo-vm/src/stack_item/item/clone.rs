@@ -116,7 +116,7 @@ impl StackItem {
                         target.clone(),
                     );
                     let mut source = Vec::with_capacity(map.len() * 2);
-                    for (key, value) in map.iter() {
+                    for (key, value) in map {
                         source.push(key);
                         source.push(value);
                     }

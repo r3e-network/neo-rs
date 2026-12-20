@@ -123,7 +123,7 @@ pub fn emit_transfer_bytes(
     out.push(OP_PACK);
 
     feed_push_int(CallFlags::ALL.bits() as i64, |bytes| {
-        out.extend_from_slice(bytes)
+        out.extend_from_slice(bytes);
     });
     emit_push_bytes(out, b"transfer");
     emit_push_bytes(out, asset_id.as_byte_slice());

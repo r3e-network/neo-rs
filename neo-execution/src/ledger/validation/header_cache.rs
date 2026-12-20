@@ -175,6 +175,15 @@ impl ExactSizeIterator for HeaderCacheIter {
     }
 }
 
+impl IntoIterator for &HeaderCache {
+    type Item = Header;
+    type IntoIter = HeaderCacheIter;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
 impl FromIterator<Header> for HeaderCache {
     fn from_iter<T: IntoIterator<Item = Header>>(iter: T) -> Self {
         let mut headers = VecDeque::new();

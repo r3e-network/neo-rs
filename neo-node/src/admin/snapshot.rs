@@ -120,8 +120,7 @@ async fn status_pump_loop(
         let banned = system
             .local_node_state()
             .await
-            .map(|local_node| ban_infos(local_node.banned_entries()))
-            .unwrap_or_default();
+            .map_or_default(|local_node| ban_infos(local_node.banned_entries()));
         let max_peer_height = snapshots
             .iter()
             .map(|snapshot| snapshot.last_block_index)

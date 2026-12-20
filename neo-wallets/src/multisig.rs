@@ -405,8 +405,7 @@ impl ContractSignatureContext {
             SigningKind::Signature(slot) => slot
                 .signature
                 .as_deref()
-                .map(|signature| vec![(slot.public_key.as_slice(), signature)])
-                .unwrap_or_default(),
+                .map_or_default(|signature| vec![(slot.public_key.as_slice(), signature)]),
             SigningKind::MultiSignature(builder) => builder.collected_signatures(),
             SigningKind::Parameters(slots) => slots
                 .signatures

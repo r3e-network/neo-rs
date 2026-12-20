@@ -300,7 +300,7 @@ pub fn execute_serially(
                 if let Some(hardfork_name) = app.fault_unknown_hardfork_name() {
                     return Err(LedgerError::UnknownHardforkFault {
                         transaction_hash: *tx_hash,
-                        hardfork_name: hardfork_name.to_owned(),
+                        hardfork_name: hardfork_name.clone(),
                     });
                 }
                 tx_overlay.reset();

@@ -570,26 +570,26 @@ async fn headers_from_index_checks_current_index_then_header_cache_and_trimmed_s
 
 #[tokio::test(flavor = "multi_thread")]
 async fn persist_block_batch_matches_single_block_state_and_mpt_roots() {
-    assert_mixed_batch_matches_single(8).await;
+    assert_mixed_batch_matches_single(8);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn persist_block_batch_16_mixed_blocks_with_pooled_engine_matches_single() {
-    assert_mixed_batch_matches_single(16).await;
+    assert_mixed_batch_matches_single(16);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn persist_block_batch_64_mixed_blocks_matches_single_block_state_and_mpt_roots() {
     let tx_heights = [5u32, 22, 43];
-    assert_mixed_batch_parity(64, false, true, &tx_heights).await;
-    assert_mixed_batch_parity(64, true, true, &tx_heights).await;
-    assert_mixed_batch_parity(64, true, false, &tx_heights).await;
+    assert_mixed_batch_parity(64, false, true, &tx_heights);
+    assert_mixed_batch_parity(64, true, true, &tx_heights);
+    assert_mixed_batch_parity(64, true, false, &tx_heights);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn persist_block_batch_64_empty_blocks_with_state_service_matches_single_and_current_block() {
-    assert_mixed_batch_parity(64, true, true, &[]).await;
-    assert_mixed_batch_parity(64, true, false, &[]).await;
+    assert_mixed_batch_parity(64, true, true, &[]);
+    assert_mixed_batch_parity(64, true, false, &[]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -707,12 +707,12 @@ async fn persist_block_batch_committee_refresh_with_active_voters_matches_single
     }
 }
 
-async fn assert_mixed_batch_matches_single(block_count: u32) {
+fn assert_mixed_batch_matches_single(block_count: u32) {
     let tx_heights: Vec<u32> = (1..=block_count).filter(|h| h % 2 == 0).collect();
-    assert_mixed_batch_parity(block_count, true, true, &tx_heights).await;
+    assert_mixed_batch_parity(block_count, true, true, &tx_heights);
 }
 
-async fn assert_mixed_batch_parity(
+fn assert_mixed_batch_parity(
     block_count: u32,
     with_state_service: bool,
     enable_node_cache: bool,
@@ -929,7 +929,7 @@ async fn simple_tx_fast_path_single_and_batch_match_canonical_byte_for_byte() {
         tx
     }
 
-    async fn run_matrix(huyao_active: bool, with_state_service: bool) {
+    fn run_matrix(huyao_active: bool, with_state_service: bool) {
         let mut settings = ProtocolSettings::testnet();
         if huyao_active {
             settings.hardforks.insert(Hardfork::HfFaun, 0);
@@ -1200,8 +1200,8 @@ async fn simple_tx_fast_path_single_and_batch_match_canonical_byte_for_byte() {
         }
     }
 
-    run_matrix(false, false).await;
-    run_matrix(false, true).await;
-    run_matrix(true, false).await;
-    run_matrix(true, true).await;
+    run_matrix(false, false);
+    run_matrix(false, true);
+    run_matrix(true, false);
+    run_matrix(true, true);
 }

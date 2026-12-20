@@ -51,9 +51,7 @@ pub(crate) fn write_owner_only(path: &Path, data: &[u8]) -> io::Result<()> {
         // under inherited parent permissions.
         let parent = path.parent().unwrap_or_else(|| Path::new("."));
         let file_name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "secret".to_string());
+            .file_name().map_or_else(|| "secret".to_string(), |n| n.to_string_lossy().into_owned());
         let tmp_path = parent.join(format!(".{file_name}.{}.tmp", std::process::id()));
         let result = (|| -> io::Result<()> {
             {

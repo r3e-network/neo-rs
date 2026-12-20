@@ -377,8 +377,7 @@ fn handle_subscribe(
     let event_types = req
         .params
         .as_deref()
-        .map(parse_event_types)
-        .unwrap_or_default();
+        .map_or_default(parse_event_types);
     let from_block = req.params.as_deref().and_then(parse_from_block);
 
     if event_types.is_empty() {

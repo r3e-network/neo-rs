@@ -28,7 +28,7 @@ impl Blockchain {
             let index = header.index();
             let expected = run
                 .last()
-                .map_or(header_height, |previous| previous.index())
+                .map_or(header_height, neo_protocol::payloads::Header::index)
                 .saturating_add(1);
             // Headers already known are skipped; a gap waits for the missing ones.
             if index < expected {

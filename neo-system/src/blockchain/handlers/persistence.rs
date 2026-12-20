@@ -177,8 +177,7 @@ impl Blockchain {
             let header_height = context
                 .header_cache()
                 .last()
-                .map(|header| header.index())
-                .unwrap_or(index);
+                .map_or(index, |header| header.index());
             self.maybe_rebuild_deferred_mpt(context, index, header_height)
                 .await;
 
@@ -413,8 +412,7 @@ impl Blockchain {
             accepted.iter().map(|r| Arc::clone(&r.block)).collect();
         let batch_end_height = persisted_arcs
             .last()
-            .map(|b| b.index())
-            .unwrap_or(start_index);
+            .map_or(start_index, |b| b.index());
         let catchup_lag = header_height.saturating_sub(batch_end_height);
         let mpt_defer_eligible = !context.event_bus().has_post_persist_subscribers()
             && !context
@@ -457,7 +455,7 @@ impl Blockchain {
             Err(error) => {
                 self.pipeline_perf.persisted(started.elapsed());
                 let poisoned = system.is_persistence_poisoned();
-                let first_index = persisted_arcs.first().map(|b| b.index()).unwrap_or(0);
+                let first_index = persisted_arcs.first().map_or(0, |b| b.index());
                 warn!(
                     target: "neo",
                     %error,

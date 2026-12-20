@@ -42,7 +42,7 @@ impl RpcServerWallet {
                 continue;
             }
             let amount = balance_of(&store, &account.script_hash())
-                .map_err(|err| internal_error(err.to_string()))?;
+                .map_err(|err| internal_error(err.clone()))?;
             total += amount;
         }
         Ok(json!({ "balance": total.to_string() }))

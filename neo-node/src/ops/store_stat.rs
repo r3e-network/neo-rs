@@ -279,9 +279,7 @@ fn hex(bytes: &[u8]) -> String {
 /// Names a store after its directory, as the backup manifest does.
 fn store_name(source: &Path) -> String {
     source
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| source.to_string_lossy().into_owned())
+        .file_name().map_or_else(|| source.to_string_lossy().into_owned(), |name| name.to_string_lossy().into_owned())
 }
 
 /// Sum of the file lengths below `path`. `None` when a directory or file of
@@ -311,9 +309,7 @@ pub(crate) fn format_report(report: &StoreSizesReport) -> String {
     let mut out = String::new();
     for store in &report.stores {
         let on_disk = store
-            .disk_bytes
-            .map(format_bytes)
-            .unwrap_or_else(|| "an unknown size".to_string());
+            .disk_bytes.map_or_else(|| "an unknown size".to_string(), format_bytes);
         out.push_str(&format!(
             "{} ({}): {on_disk} on disk, {} entries, {} of key and value data\n",
             store.name,

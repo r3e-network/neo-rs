@@ -89,7 +89,7 @@ pub fn verify_witness<V: VerifiableExt>(
         standard_native_services(Arc::new(LedgerWitnessHashResolver)),
     )?;
     neo_vm::validate_strict_script(witness.invocation_script())
-        .map_err(|err| CoreError::invalid_operation(err.to_string()))?;
+        .map_err(|err| CoreError::invalid_operation(err.clone()))?;
     if witness.verification_script().is_empty() {
         load_contract_verification(&mut engine, snapshot, hash)?;
     } else {
@@ -104,7 +104,7 @@ pub fn verify_witness<V: VerifiableExt>(
             ));
         }
         neo_vm::validate_strict_script(witness.verification_script())
-            .map_err(|err| CoreError::invalid_operation(err.to_string()))?;
+            .map_err(|err| CoreError::invalid_operation(err.clone()))?;
         engine.load_script(
             witness.verification_script().to_vec(),
             CallFlags::READ_ONLY,

@@ -40,7 +40,7 @@ async fn run_local_node(
             () = shutdown.cancelled() => break,
             msg = rx.recv() => match msg {
                 Some(LocalNodeMsg::Peer(cmd)) => actor.handle_peer_command(cmd, &self_handle).await,
-                Some(LocalNodeMsg::Local(cmd)) => actor.handle_local_command(cmd, &self_handle).await,
+                Some(LocalNodeMsg::Local(cmd)) => actor.handle_local_command(cmd, &self_handle),
                 Some(LocalNodeMsg::Timer) => actor.handle_peer_timer(&self_handle).await,
                 None => break,
             },

@@ -496,19 +496,19 @@ async fn unverified_cache_dedupes_and_caps_candidates_per_height() {
     let mut first = neo_protocol::payloads::Block::new();
     first.header.set_index(10);
     first.header.set_nonce(0);
-    blockchain.add_unverified_block(Arc::new(first)).await;
+    blockchain.add_unverified_block(Arc::new(first));
 
     // Re-adding an existing hash must not consume a second slot.
     let mut duplicate = neo_protocol::payloads::Block::new();
     duplicate.header.set_index(10);
     duplicate.header.set_nonce(0);
-    blockchain.add_unverified_block(Arc::new(duplicate)).await;
+    blockchain.add_unverified_block(Arc::new(duplicate));
 
     for nonce in 1..5u64 {
         let mut block = neo_protocol::payloads::Block::new();
         block.header.set_index(10);
         block.header.set_nonce(nonce);
-        blockchain.add_unverified_block(Arc::new(block)).await;
+        blockchain.add_unverified_block(Arc::new(block));
     }
 
     {
@@ -600,7 +600,7 @@ async fn near_tip_relay_suppresses_historical_blocks_and_relays_drained_tail() {
     // Queue blocks 2..=8 into the unverified cache and drain through the blockchain actor
     // (`DrainUnverified`). Only the trailing near-tip window (`7` and `8`) should be relayed.
     for (exec, _) in &blocks[1..] {
-        blockchain.add_unverified_block(Arc::clone(exec)).await;
+        blockchain.add_unverified_block(Arc::clone(exec));
     }
     blockchain
         .on_new_block_with_relay(Arc::clone(&blocks[1].0), true, false)
@@ -641,11 +641,9 @@ async fn add_unverified_block_from_sender_deduplicates_per_height_and_prunes() {
     block_b1.header.set_nonce(3);
 
     blockchain
-        .add_unverified_block_from_sender(Arc::new(block_a1), Some("peer-a"))
-        .await;
+        .add_unverified_block_from_sender(Arc::new(block_a1), Some("peer-a"));
     blockchain
-        .add_unverified_block_from_sender(Arc::new(block_a2), Some("peer-a"))
-        .await;
+        .add_unverified_block_from_sender(Arc::new(block_a2), Some("peer-a"));
     assert_eq!(
         blockchain.cache.unverified_block_count(),
         1,
@@ -653,8 +651,7 @@ async fn add_unverified_block_from_sender_deduplicates_per_height_and_prunes() {
     );
 
     blockchain
-        .add_unverified_block_from_sender(Arc::new(block_b1), Some("peer-b"))
-        .await;
+        .add_unverified_block_from_sender(Arc::new(block_b1), Some("peer-b"));
     assert_eq!(
         blockchain.cache.unverified_block_count(),
         2,

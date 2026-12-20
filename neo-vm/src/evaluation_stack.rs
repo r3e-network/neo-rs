@@ -350,6 +350,24 @@ impl EvaluationStack {
     }
 }
 
+impl<'a> IntoIterator for &'a EvaluationStack {
+    type Item = &'a StackItem;
+    type IntoIter = std::slice::Iter<'a, StackItem>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a mut EvaluationStack {
+    type Item = &'a mut StackItem;
+    type IntoIter = std::slice::IterMut<'a, StackItem>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter_mut()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

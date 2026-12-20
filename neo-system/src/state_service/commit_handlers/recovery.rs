@@ -301,7 +301,7 @@ impl StateServiceCommitHandlers {
             // Keep warm-root memory bounded on long syncs by collapsing deep cold
             // subtrees into HashNodes whenever resolved count or periodic check triggers.
             let should_check_dehydration =
-                index & 63 == 0 || trie_state.blocks_since_dehydration >= 64;
+                index.trailing_zeros() >= 6 || trie_state.blocks_since_dehydration >= 64;
             let needs_dehydration = should_check_dehydration
                 && root_node.as_ref().is_some_and(|node| {
                     node.exceeds_resolved_nodes(super::trie_stores::STATE_ROOT_NODE_CACHE_CAPACITY)

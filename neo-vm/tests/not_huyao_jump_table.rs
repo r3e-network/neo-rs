@@ -40,18 +40,16 @@ fn not_huyao_table_only_overrides_pre_huyao_opcodes() {
     for opcode in OpCode::ALL {
         let default_address = default_table
             .get_handler(opcode)
-            .map(|handler| handler as *const () as usize)
-            .unwrap_or(0);
+            .map_or(0, |handler| handler as *const () as usize);
         let not_huyao_address = not_huyao
             .get_handler(opcode)
-            .map(|handler| handler as *const () as usize)
-            .unwrap_or(0);
+            .map_or(0, |handler| handler as *const () as usize);
         match opcode {
             OpCode::SETITEM | OpCode::ROLL | OpCode::CALLA | OpCode::EQUAL | OpCode::NOTEQUAL => {
                 assert_ne!(
                     default_address, not_huyao_address,
                     "{opcode:?} must be overridden in the NotHuyao table"
-                )
+                );
             }
             _ => assert_eq!(
                 default_address, not_huyao_address,

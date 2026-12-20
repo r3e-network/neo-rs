@@ -106,7 +106,7 @@ impl AccelerationSnapshot {
             "Direct native NEP-17 dispatches by final VM state",
             "outcome",
             &FastPathOutcome::ALL,
-            |outcome| outcome.label(),
+            super::enums::FastPathOutcome::label,
             |outcome| self.direct_outcome(outcome),
         );
 
@@ -125,7 +125,7 @@ impl AccelerationSnapshot {
             "Parsed transfers rejected by each engine-side eligibility check",
             "reason",
             &FastPathDeclineReason::ALL,
-            |reason| reason.label(),
+            super::enums::FastPathDeclineReason::label,
             |reason| reason.count(&self.fast_path),
         );
 
@@ -312,7 +312,7 @@ impl AccelerationSnapshot {
             "Cumulative MPT persistence stage wall-clock time in seconds",
             "stage",
             &MptStage::ALL,
-            |stage| stage.label(),
+            super::enums::MptStage::label,
             |stage| self.mpt_stage_seconds(stage),
         );
     }
@@ -325,7 +325,7 @@ impl AccelerationSnapshot {
             "Cumulative native OnPersist and PostPersist wall-clock time in seconds",
             "phase",
             &NativeHookPhase::ALL,
-            |phase| phase.label(),
+            super::enums::NativeHookPhase::label,
             |phase| self.native_hook_seconds(phase),
         );
 
@@ -336,7 +336,7 @@ impl AccelerationSnapshot {
             "The empty-block subset of neo_native_hook_seconds_total",
             "phase",
             &NativeHookPhase::ALL,
-            |phase| phase.label(),
+            super::enums::NativeHookPhase::label,
             |phase| self.native_hook_empty_block_seconds(phase),
         );
     }

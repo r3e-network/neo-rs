@@ -91,7 +91,7 @@ pub(crate) fn dump_storage(
             let remaining = max_rows - entries_written as usize;
             let page_limit = remaining.min(DEFAULT_DUMP_BATCH_SIZE);
             let page = snap.seek_limited_bytes(
-                prefix.as_ref().map(|p| p.as_slice()),
+                prefix.as_ref().map(<[u8; 4]>::as_slice),
                 cursor.as_deref(),
                 SeekDirection::Forward,
                 page_limit,

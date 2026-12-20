@@ -4,7 +4,7 @@ use super::super::*;
 use super::LocalNodeActor;
 
 impl LocalNodeActor {
-    pub(super) async fn spawn_remote(
+    pub(super) fn spawn_remote(
         &mut self,
         self_handle: &LocalNodeHandle,
         stream: TcpStream,

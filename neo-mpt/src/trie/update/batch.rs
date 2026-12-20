@@ -765,7 +765,7 @@ where
             return Ok(());
         }
         let last_index = indexes[0];
-        let Some(last_child_arc) = node.children()[last_index as usize].as_ref().cloned() else {
+        let Some(last_child_arc) = node.children()[last_index as usize].clone() else {
             *node = Node::new();
             return Ok(());
         };

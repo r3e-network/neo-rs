@@ -46,7 +46,7 @@ fn read_bounded_tail(
     max_entries: usize,
 ) -> Option<(Vec<String>, bool)> {
     let mut file = std::fs::File::open(path).ok()?;
-    let len = file.metadata().map(|meta| meta.len()).unwrap_or(0);
+    let len = file.metadata().map_or(0, |meta| meta.len());
     let start = len.saturating_sub(max_bytes);
     file.seek(SeekFrom::Start(start)).ok()?;
     let mut bytes = Vec::new();
@@ -198,16 +198,15 @@ pub(super) fn signers_report(
 
     let section = node_config.signer_service.as_ref();
     let required_purposes = section
-        .map(|section| {
+        .map_or_default(|section| {
             section
                 .required_purposes
                 .iter()
                 .map(|purpose| format!("{purpose:?}"))
                 .collect()
-        })
-        .unwrap_or_default();
+        });
     let providers = section
-        .map(|section| {
+        .map_or_default(|section| {
             section
                 .providers
                 .iter()
@@ -217,8 +216,7 @@ pub(super) fn signers_report(
                     endpoint: provider.endpoint.clone(),
                 })
                 .collect()
-        })
-        .unwrap_or_default();
+        });
 
     SignersReport {
         enabled,
@@ -321,8 +319,7 @@ pub(super) fn tee_report(node_config: &NodeConfig, facts: &AdminNodeFacts) -> Te
         mode: mode.to_string(),
         privacy_enabled: privacy.is_some_and(|privacy| privacy.enabled),
         encryption_mode: privacy
-            .map(|privacy| privacy.encryption_mode.clone())
-            .unwrap_or_default(),
+            .map_or_default(|privacy| privacy.encryption_mode.clone()),
         allow_simulation: crate::env::flag("NEO_TEE_ALLOW_SIMULATION", false),
         attestation_verified: facts.tee_hardware_attested,
         wallet_sealed: facts.tee_wallet_enabled,
@@ -452,7 +449,7 @@ pub(super) fn ai_agent_source(profile: &Path, runtime: Arc<AiAgentRuntime>) -> J
                 "credential_env": provider
                     .credential_env
                     .as_ref()
-                    .map(|credential| credential.name()),
+                    .map(neo_probe::ai_agent::CredentialEnv::name),
             })
         });
         json!({

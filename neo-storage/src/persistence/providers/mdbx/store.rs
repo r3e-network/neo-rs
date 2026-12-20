@@ -1,6 +1,9 @@
 //! Hybrid `MDBX` + [`StaticFileStore`] `Store` implementation.
 
 #![allow(unsafe_code)]
+// `bindgen` emits C enum constants as `i32` on MSVC and `u32` on Unix, so
+// explicit casts to `MDBX_*_flags_t` are required cross-platform.
+#![allow(trivial_numeric_casts)]
 
 use super::codec::{
     ALL_DATA_TABLES, DataTable, LEDGER_HASH_IDX_TABLE_NAME, LEDGER_TABLE_NAME,
@@ -299,7 +302,6 @@ impl MdbxStore {
                             "reaped stale MDBX reader slots after ReadersFull"
                         );
                     }
-                    continue;
                 }
                 Err(libmdbx::Error::ReadersFull) if attempts < 25 => {
                     attempts += 1;
@@ -545,7 +547,7 @@ impl MdbxStore {
         singletons: &[(Vec<u8>, Vec<u8>)],
         profiler: Option<&dyn StoreCommitProfiler>,
     ) -> StorageResult<()> {
-        let arena_len = raw_arena.map_or(0, |a| a.len());
+        let arena_len = raw_arena.map_or(0, crate::persistence::data_cache::trackable::RawWriteArena::len);
         let total_len = entries.len() + arena_len + owned_puts.len() + singletons.len();
         if total_len == 0 {
             return Ok(());

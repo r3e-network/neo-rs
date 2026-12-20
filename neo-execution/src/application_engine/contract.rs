@@ -587,13 +587,13 @@ fn marshal_native_argument(
                 if arr.items().iter().any(StackItem::is_null) {
                     return Err("The element can't be null.".to_string());
                 }
-                BinarySerializer::serialize(&item, limits).map_err(|e| e.to_string())
+                BinarySerializer::serialize(&item, limits).map_err(|e| e.clone())
             }
             StackItem::Struct(s) => {
                 if s.items().iter().any(StackItem::is_null) {
                     return Err("The element can't be null.".to_string());
                 }
-                BinarySerializer::serialize(&item, limits).map_err(|e| e.to_string())
+                BinarySerializer::serialize(&item, limits).map_err(|e| e.clone())
             }
             _ => {
                 let count = item
@@ -615,7 +615,7 @@ fn marshal_native_argument(
                 }
                 *extra_pops = extra_pops.saturating_add(count as usize);
                 let array_item = StackItem::from_array(elements);
-                BinarySerializer::serialize(&array_item, limits).map_err(|e| e.to_string())
+                BinarySerializer::serialize(&array_item, limits).map_err(|e| e.clone())
             }
         },
         ContractParameterType::Map => match &item {
@@ -627,7 +627,7 @@ fn marshal_native_argument(
                 }
             }
             StackItem::Map(_) => {
-                BinarySerializer::serialize(&item, limits).map_err(|e| e.to_string())
+                BinarySerializer::serialize(&item, limits).map_err(|e| e.clone())
             }
             _ => Err("Specified cast is not valid.".to_string()),
         },
@@ -940,8 +940,7 @@ mod tests {
                     crate::GasToken::new().id(),
                     [vec![20u8], recipient.as_byte_slice().to_vec()].concat(),
                 ))
-                .map(|item| item.value_bytes().into_owned())
-                .unwrap_or_default();
+                .map_or_default(|item| item.value_bytes().into_owned());
             (state, gas_consumed, notifications, balance_bytes)
         }
 

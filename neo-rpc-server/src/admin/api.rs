@@ -192,7 +192,7 @@ where
     crate::admin::state::validate_admin_config(&config)?;
 
     let token = match config.token.as_deref() {
-        Some(token) => token.to_string(),
+        Some(token) => token.clone(),
         None => {
             let token = ephemeral_token();
             // Never log plaintext bearer tokens into tracing/log files (which are
@@ -385,13 +385,15 @@ async fn admin_request_id_middleware(req: Request, next: Next) -> Response {
                 && s.bytes()
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
         })
-        .map(str::to_owned)
-        .unwrap_or_else(|| {
-            format!(
-                "adm-{:016x}",
-                NEXT_ADMIN_REQ_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            )
-        });
+        .map_or_else(
+            || {
+                format!(
+                    "adm-{:016x}",
+                    NEXT_ADMIN_REQ_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                )
+            },
+            str::to_owned,
+        );
     let span = tracing::debug_span!(target: "neo::admin", "admin_http", request_id = %req_id, method = %req.method(), path = %req.uri().path());
     let _enter = span.enter();
     let mut resp = next.run(req).await;

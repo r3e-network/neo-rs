@@ -685,7 +685,7 @@ impl MockHttpSigner {
     }
 }
 
-async fn spawn_mock_http_signer(
+fn spawn_mock_http_signer(
     outcome: HttpDispatchOutcome,
 ) -> (
     Arc<MockHttpSigner>,

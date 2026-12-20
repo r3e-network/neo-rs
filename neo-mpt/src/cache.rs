@@ -448,6 +448,7 @@ where
             store.try_multi_get_nodes(*prefix, cold_hashes)?
         };
 
+        #[cfg_attr(not(feature = "parallel"), allow(clippy::redundant_else))]
         let decoded: Vec<(UInt256, Option<Node>)> = {
             let _timer = MptProfileTimer::new(profile, MptProfileStage::NodeDeserialize);
             #[cfg(feature = "parallel")]

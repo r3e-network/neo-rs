@@ -474,19 +474,19 @@ impl PersistenceDataCache {
                         merged.insert(sk, Some(live_storage_item(StorageItem::from_slice(raw_v))));
                     }
                 }
-                for (raw_k, raw_v) in state.owned_raw_writes.iter() {
+                for (raw_k, raw_v) in &state.owned_raw_writes {
                     let sk = StorageKey::from_bytes(raw_k);
                     if matches_filters(&sk) {
                         merged.insert(sk, Some(live_storage_item(StorageItem::from_slice(raw_v))));
                     }
                 }
-                for (raw_k, raw_v) in state.singleton_raw_writes.iter() {
+                for (raw_k, raw_v) in &state.singleton_raw_writes {
                     let sk = StorageKey::from_bytes(raw_k);
                     if matches_filters(&sk) {
                         merged.insert(sk, Some(live_storage_item(StorageItem::from_slice(raw_v))));
                     }
                 }
-                for (key, trackable) in state.dictionary.iter() {
+                for (key, trackable) in &state.dictionary {
                     if !matches_filters(key) {
                         continue;
                     }

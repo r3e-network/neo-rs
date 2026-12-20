@@ -38,7 +38,7 @@ impl RpcServerWallet {
                 .system()
                 .tx_router_actor()
                 .try_enqueue_preverify_from(tx.clone(), true, Some(reply))
-                .map_err(|err| internal_error(err.to_string()))
+                .map_err(|err| internal_error(err.clone()))
         }) {
             Ok(relay_result) => {
                 rpc_relay::map_relay_result(relay_result)?;

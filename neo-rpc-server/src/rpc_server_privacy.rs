@@ -136,7 +136,7 @@ impl RpcServerPrivacy {
                 .system()
                 .tx_router_actor()
                 .try_enqueue_preverify_from((*transaction).clone(), true, Some(reply))
-                .map_err(|err| internal_error(err.to_string()))
+                .map_err(|err| internal_error(err.clone()))
         })?;
         let mut result = rpc_relay::map_relay_result(relay_result)?;
 

@@ -5,7 +5,7 @@ use crate::iterators::IteratorInterop;
 fn pop_iterator_id_from_vm(engine: &mut ExecutionEngine) -> Result<u32, String> {
     let item = vm_pop(engine)?;
     item.as_interface::<IteratorInterop>()
-        .map(|interop| interop.id())
+        .map(super::super::iterators::iterator_interop::IteratorInterop::id)
         .map_err(|_| "Expected Iterator InteropInterface".to_string())
 }
 fn iterator_next_handler(

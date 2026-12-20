@@ -6,8 +6,7 @@ use neo_protocol::ProtocolSettings;
 
 fn privacy_config(mode: &str, key_hex: Option<&str>) -> NodeConfig {
     let extra = key_hex
-        .map(|key| format!("committee_epoch_key_hex = \"{key}\"\n"))
-        .unwrap_or_default();
+        .map_or_default(|key| format!("committee_epoch_key_hex = \"{key}\"\n"));
     let source = format!("[privacy]\nenabled = true\nencryption_mode = \"{mode}\"\n{extra}");
     toml::from_str(&source).expect("parse privacy config")
 }

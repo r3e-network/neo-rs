@@ -728,7 +728,7 @@ fn strip_vm_item_ids(input: &str) -> String {
     while let Some(pos) = rest.find(", id: ") {
         out.push_str(&rest[..pos]);
         let after = &rest[pos + 6..];
-        let digits = after.bytes().take_while(|b| b.is_ascii_digit()).count();
+        let digits = after.bytes().take_while(u8::is_ascii_digit).count();
         rest = &after[digits..];
     }
     out.push_str(rest);

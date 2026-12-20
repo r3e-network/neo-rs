@@ -414,8 +414,7 @@ pub(super) fn engine_trace(program: &[Instr], with_stacks: bool) -> (Trace, Exec
                 if with_stacks {
                     let stack: Vec<StackItem> = engine
                         .current_context()
-                        .map(|context| context.evaluation_stack().iter().cloned().collect())
-                        .unwrap_or_default();
+                        .map_or_default(|context| context.evaluation_stack().iter().cloned().collect());
                     trace.stacks.push(engine_fingerprint(&stack));
                 }
             }

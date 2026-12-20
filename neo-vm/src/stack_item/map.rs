@@ -467,6 +467,15 @@ impl From<Map> for VmOrderedDictionary<StackItem, StackItem> {
     }
 }
 
+impl IntoIterator for &Map {
+    type Item = (StackItem, StackItem);
+    type IntoIter = std::vec::IntoIter<(StackItem, StackItem)>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -35,8 +35,7 @@ async fn prepare_responses_trigger_commit_broadcast() {
             {
                 break payload;
             }
-            Ok(_) => continue,
-            Err(_) => continue,
+            Ok(_) | Err(_) => {}
         }
     };
 

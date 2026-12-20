@@ -274,7 +274,6 @@ impl PeerConnection {
 
         let command = message.command();
         let bytes = message.to_wire_frame(self.compression_allowed)?;
-        let _timeout = self.frame_config.write_timeout;
 
         tracing::debug!(
             "Sending message to {}: {} bytes, command: {command:?}",
@@ -722,7 +721,7 @@ impl PeerWriter {
             buffers.push(bytes);
         }
 
-        let buffer_refs: Vec<&[u8]> = buffers.iter().map(|b| b.as_slice()).collect();
+        let buffer_refs: Vec<&[u8]> = buffers.iter().map(super::protocol_message::EncodedWireFrame::as_slice).collect();
         write_frame_vectored(&mut self.writer, &self.frame_config, &buffer_refs).await?;
 
         self.stats.messages_sent += messages.len() as u64;

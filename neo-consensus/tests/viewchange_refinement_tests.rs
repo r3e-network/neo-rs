@@ -111,9 +111,7 @@ fn test_timeout_bounds_valid() {
     let msg = ChangeViewMessage::new(100, 5, 1, current_time as u64, ChangeViewReason::Timeout);
 
     // Verify timestamp is reasonable (within ~30 seconds drift from view timeout)
-    let max_allowed_drift = 30000u64;
     let min_timestamp = (msg.view_number as u64) * 4000;
-    let _max_timestamp = min_timestamp + max_allowed_drift;
 
     // The timestamp should be >= minimum based on view number
     assert!(msg.timestamp >= min_timestamp || current_time > 200000); // Allow for large current time
@@ -140,8 +138,6 @@ fn test_timestamp_bounds_for_high_views() {
     );
 
     let lower_bound = (msg_high_view.view_number as u64) * 4000;
-    let max_allowed_drift = 30000u64;
-    let _upper_bound = lower_bound + max_allowed_drift;
 
     assert!(msg_high_view.timestamp >= lower_bound);
     // Adjust upper bound check based on actual timestamp semantics

@@ -104,7 +104,7 @@ impl LedgerSigner {
             // feature-gated behind `ledger` and had never been compiled).
             manufacturer: device.manufacturer_string().unwrap_or("Ledger").to_string(),
             model: device.product_string().unwrap_or("Unknown").to_string(),
-            serial_number: device.serial_number().map(|s| s.to_string()),
+            serial_number: device.serial_number().map(std::string::ToString::to_string),
             firmware_version: None,
             is_connected: true,
             requires_pin: true,

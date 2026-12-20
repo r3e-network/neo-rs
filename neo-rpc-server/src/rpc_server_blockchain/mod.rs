@@ -489,7 +489,7 @@ impl RpcServerBlockchain {
 
         Ok(json!({
             "truncated": truncated,
-            "next": last_key.as_deref().map(Base64::encode).unwrap_or_default(),
+            "next": last_key.as_deref().map_or_default(Base64::encode),
             "results": results,
         }))
     }

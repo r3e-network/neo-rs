@@ -38,21 +38,3 @@ impl Array {
         self.state.insert(index, item)
     }
 }
-
-impl IntoIterator for Array {
-    type Item = StackItem;
-    type IntoIter = std::vec::IntoIter<StackItem>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        self.items().into_iter()
-    }
-}
-
-impl IntoIterator for &Array {
-    type Item = StackItem;
-    type IntoIter = std::vec::IntoIter<StackItem>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        self.items().into_iter()
-    }
-}

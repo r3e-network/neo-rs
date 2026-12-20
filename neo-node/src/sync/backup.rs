@@ -462,7 +462,7 @@ pub(crate) fn read_manifest(
         return Err(format!(
             "{} is not a neo-rs backup manifest (format={})",
             path.display(),
-            format.map(String::as_str).unwrap_or("<missing>")
+            format.map_or("<missing>", String::as_str)
         ));
     }
     Ok(fields)

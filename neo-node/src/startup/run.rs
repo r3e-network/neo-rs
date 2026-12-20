@@ -126,7 +126,7 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
     // Offline wallet metadata & bounded account inspection (`neo-node wallet info`).
     if let Some(wallet_path) = cli.wallet_info_path.as_deref() {
         let settings = match cli.network.as_deref() {
-            Some("testnet") | Some("test") => ProtocolSettings::testnet(),
+            Some("testnet" | "test") => ProtocolSettings::testnet(),
             _ => ProtocolSettings::mainnet(),
         };
         let password = resolve_offline_wallet_password(cli.wallet_password_file.as_deref())?;
@@ -1380,7 +1380,7 @@ async fn handle_post_genesis_maintenance(
     if rewrite_vmstate || rewrite_gas_exception {
         if rewrite_vmstate {
             let rewritten = application_logs_service
-                .map(|logs| logs.rewrite_native_persist_break_to_halt())
+                .map(neo_rpc_server::application_logs::ApplicationLogsService::rewrite_native_persist_break_to_halt)
                 .transpose()
                 .map_err(|err| anyhow::anyhow!(err))
                 .context("failed to rewrite native persist vmstate")?
@@ -1393,7 +1393,7 @@ async fn handle_post_genesis_maintenance(
         }
         if rewrite_gas_exception {
             let rewritten = application_logs_service
-                .map(|logs| logs.rewrite_fault_exception_messages())
+                .map(neo_rpc_server::application_logs::ApplicationLogsService::rewrite_fault_exception_messages)
                 .transpose()
                 .map_err(|err| anyhow::anyhow!(err))
                 .context("failed to rewrite fault exception text")?
@@ -1429,7 +1429,7 @@ async fn handle_post_genesis_maintenance(
                 block_height_at_start = report.block_height_at_start,
                 block_height_at_end = report.block_height_at_end,
                 "storage backup written; shutting down"
-            )
+            );
         });
         shut_down(Arc::clone(system), "after storage backup").await?;
         backup.map_err(anyhow::Error::msg)?;

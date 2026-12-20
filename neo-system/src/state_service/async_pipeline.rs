@@ -1350,8 +1350,7 @@ impl AsyncStateRootPipeline {
                 return Err(worker_err.clone());
             }
             return Err(StateServiceError::new(format!(
-                "async MPT worker channel disconnected before accepting height {}: {err}",
-                height
+                "async MPT worker channel disconnected before accepting height {height}: {err}"
             )));
         }
         *expected_height = next_height;

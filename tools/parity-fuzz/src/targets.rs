@@ -1061,17 +1061,17 @@ fn target_mpt_trie_and_proofs(u: &mut Unstructured<'_>, bitmap: &CoverageBitmap)
     if let Some(ref s) = bu_path {
         new_cov |= bitmap.record_edge(0x412, s.nodes_written as u64, 1);
     }
-    let bu_root = bu_hash.map(|s| s.root_hash).unwrap_or(None);
-    let path_root = bu_path.map(|s| s.root_hash).unwrap_or(None);
+    let bu_root = bu_hash.and_then(|s| s.root_hash);
+    let path_root = bu_path.and_then(|s| s.root_hash);
 
     if inc_root != bu_root || inc_root != path_root {
         internal_bug = Some(format!(
             "MPT mismatch: inc={inc_root:?} hash_bu={bu_root:?} path_bu={path_root:?}"
         ));
-    } else if (entries.len() & 0x0F) == 0
+    } else if entries.len().trailing_zeros() >= 4
         && entries
             .first_key_value()
-            .is_some_and(|(k, _)| k.last().is_some_and(|b| (b & 0x1F) == 0))
+            .is_some_and(|(k, _)| k.last().is_some_and(|b| b.trailing_zeros() >= 5))
         && let Ok(tmp) = tempfile::tempdir()
         && let Ok(mut mdbx) = MdbxStore::open(&MdbxConfig::from_storage_config(StorageConfig {
             path: tmp.path().join("chain"),

@@ -119,7 +119,7 @@ pub(super) fn invoke_contract_verify(
 
     let mut stack_items = Vec::new();
     let mut response_budget = DEFAULT_RESPONSE_BUDGET_BYTES;
-    for item in engine.result_stack().iter() {
+    for item in engine.result_stack() {
         match stack_item_to_json_limited(
             item,
             None,

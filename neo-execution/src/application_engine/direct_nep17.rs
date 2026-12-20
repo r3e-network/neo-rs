@@ -856,7 +856,7 @@ impl ApplicationEngine {
             match instruction.opcode {
                 OpCode::SYSCALL => {
                     self.charge_direct_instruction(OpCode::SYSCALL, &RunStats::new())?;
-                    self.direct_native_contract_call(params)?
+                    self.direct_native_contract_call(params)?;
                 }
                 OpCode::ASSERT => {
                     // The canonical ASSERT records the pop's reference delta on

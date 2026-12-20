@@ -292,7 +292,7 @@ impl ApplicationEngine {
         let item = self.pop()?;
         // Native iterators are `StackItem::InteropInterface(IteratorInterop { id })`.
         item.as_interface::<IteratorInterop>()
-            .map(|interop| interop.id())
+            .map(super::super::iterators::iterator_interop::IteratorInterop::id)
             .map_err(|_| "Expected Iterator InteropInterface".to_string())
     }
     /// Advances the iterator with the given id, returning whether a value is available.
@@ -316,7 +316,7 @@ impl ApplicationEngine {
             let (position, len, key) = iterator.trace_position();
             eprintln!(
                 "TRACE iterator block={block_index} id={iterator_id} next={has_next} position={position:?} len={len} key={}",
-                key.map(Hex::encode).unwrap_or_default(),
+                key.map_or_default(Hex::encode),
             );
         }
         if let Some((context_id, prefix, keys)) = materialized {
@@ -350,7 +350,7 @@ impl ApplicationEngine {
             eprintln!(
                 "TRACE iterator_value block={} id={iterator_id} position={position:?} key={} type={:?} bytes={bytes_deserialized}",
                 self.current_block_index(),
-                key.map(Hex::encode).unwrap_or_default(),
+                key.map_or_default(Hex::encode),
                 value.stack_item_type(),
             );
         }

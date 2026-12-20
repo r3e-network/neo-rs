@@ -675,7 +675,7 @@ mod tests {
             .collect();
         let pubs: Vec<[u8; 33]> = keys
             .iter()
-            .map(|k| k.public_key().to_vec().try_into().expect("33 bytes"))
+            .map(|k| k.public_key().clone().try_into().expect("33 bytes"))
             .collect();
         let header_sign_data = b"neo-n3-header-500-sign-data";
         let sigs: Vec<(usize, [u8; 64])> = keys

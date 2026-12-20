@@ -523,13 +523,11 @@ async fn consecutive_empty_blocks_keep_height_dependent_transitions() {
         // initialises it and every refresh height rewrites it, so on an empty
         // chain it must stay present, non-empty and drift-free.
         let committee_now = neo
-            .committee_from_snapshot(&store_cache)
-            .map(|keys| {
+            .committee_from_snapshot(&store_cache).map_or_else(|| panic!("committee missing at height {index}"), |keys| {
                 keys.iter()
                     .map(|key| key.as_bytes().to_vec())
                     .collect::<Vec<_>>()
-            })
-            .unwrap_or_else(|| panic!("committee missing at height {index}"));
+            });
         assert!(
             !committee_now.is_empty(),
             "committee empty at height {index}"
@@ -1605,13 +1603,11 @@ async fn hybrid_block_fast_op_matches_canonical_in_mixed_blocks_serial_and_paral
     );
     assert!(
         auto_s_stats.direct_halts >= 4,
-        "mixed block serial Auto should direct-dispatch eligible GAS transfers, got {:?}",
-        auto_s_stats
+        "mixed block serial Auto should direct-dispatch eligible GAS transfers, got {auto_s_stats:?}"
     );
     assert!(
         auto_p_stats.direct_halts >= 4,
-        "mixed block parallel Auto should direct-dispatch eligible GAS transfers, got {:?}",
-        auto_p_stats
+        "mixed block parallel Auto should direct-dispatch eligible GAS transfers, got {auto_p_stats:?}"
     );
 }
 

@@ -45,7 +45,7 @@ impl Blockchain {
         header_height.saturating_sub(context.ledger().current_height()) > CATCHUP_TX_DROP_THRESHOLD
     }
 
-    pub(super) async fn handle_idle(&self, self_tx: &mpsc::Sender<BlockchainCommand>) {
+    pub(super) fn handle_idle(&self, self_tx: &mpsc::Sender<BlockchainCommand>) {
         if let Some(system_context) = &self.system_context {
             let store_cache = system_context.store_cache();
             let settings = system_context.settings();
@@ -71,7 +71,7 @@ impl Blockchain {
         }
     }
 
-    pub(super) async fn initialize(&self) {
+    pub(super) fn initialize(&self) {
         let Some(context) = &self.system_context else {
             tracing::debug!(target: "neo", "blockchain initialize requested before context attached");
             return;

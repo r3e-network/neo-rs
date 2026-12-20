@@ -147,8 +147,7 @@ fn stack_item_trace_json_budgeted(
         Err(err) => Value::String(format!("error: {err}")),
     };
     let rendered_len = serde_json::to_string(&value)
-        .map(|s| s.len())
-        .unwrap_or(usize::MAX);
+        .map_or(usize::MAX, |s| s.len());
     if rendered_len > *remaining_budget {
         *remaining_budget = 0;
         return Err("diagnostic response size budget exhausted".to_string());
@@ -766,7 +765,7 @@ impl EngineDiagnostic for Diagnostic {
                             return;
                         };
                         let mut args = Vec::with_capacity(arg_items.len());
-                        for item in arg_items.iter() {
+                        for item in &arg_items {
                             args.push(inner.clone_bounded_item(item));
                         }
                         inner.push_trace_child(
@@ -805,7 +804,7 @@ impl EngineDiagnostic for Diagnostic {
                             return;
                         };
                         let mut args = Vec::with_capacity(arg_items.len());
-                        for item in arg_items.iter() {
+                        for item in &arg_items {
                             args.push(inner.clone_bounded_item(item));
                         }
                         inner.push_trace_child(

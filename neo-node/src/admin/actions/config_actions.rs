@@ -96,8 +96,7 @@ pub(in super::super) fn configure_role_action(
                         let present = model
                             .get(key)
                             .and_then(serde_json::Value::as_str)
-                            .map(|value| !value.trim().is_empty())
-                            .unwrap_or(false);
+                            .is_some_and(|value| !value.trim().is_empty());
                         if !present {
                             return Err(format!(
                                 "diagnostics.model_provider.{key} is required when creating the model provider"

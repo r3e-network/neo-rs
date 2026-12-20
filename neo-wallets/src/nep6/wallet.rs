@@ -306,7 +306,7 @@ impl Nep6Wallet {
                     }
                     break candidate;
                 }
-                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(err) => return Err(err.into()),
             }
         };

@@ -49,8 +49,7 @@ fn convert(engine: &mut ExecutionEngine, instruction: &Instruction) -> VmResult<
     // In C# NeoVM, converting any stack item (including Null) to `StackItemType::Any` faults.
     if item_type == StackItemType::Any {
         return Err(VmError::invalid_type_simple(format!(
-            "Cannot convert {:?} to Any",
-            from_type
+            "Cannot convert {from_type:?} to Any"
         )));
     }
 

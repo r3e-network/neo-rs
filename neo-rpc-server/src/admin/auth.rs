@@ -139,7 +139,7 @@ impl AdminAuth {
         // every client into one shared window.
         forwarded_for
             .and_then(|value| value.rsplit(',').next())
-            .map(|hop| hop.trim())
+            .map(str::trim)
             .and_then(|hop| hop.parse::<IpAddr>().ok())
             .map(Some)
             .ok_or(ForbiddenSource)
@@ -207,9 +207,7 @@ impl AdminAuth {
     /// Returns the retry-after milliseconds when the caller must answer
     /// throttled (0 otherwise).
     fn register_failure(&self, now: u64, source: Option<IpAddr>) -> u64 {
-        let source_label = source
-            .map(|ip| ip.to_string())
-            .unwrap_or_else(|| "unknown".to_string());
+        let source_label = source.map_or_else(|| "unknown".to_string(), |ip| ip.to_string());
         tracing::warn!(
             target: "neo::admin",
             source = %source_label,
@@ -275,8 +273,7 @@ impl AdminAuth {
 fn unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
+        .map_or(0, |d| d.as_millis() as u64)
 }
 
 /// Error raised when a trusted proxy is configured and the request

@@ -185,7 +185,7 @@ impl LocalNodeActor {
                 self.release_pending(endpoint, false);
                 Ok(())
             }
-            PeerCommand::ConnectionTerminated { peer_id } => self.handle_terminated(peer_id).await,
+            PeerCommand::ConnectionTerminated { peer_id } => self.handle_terminated(peer_id),
             PeerCommand::QueryConnectingPeers { reply } => {
                 let _ = reply.send(self.peer.connecting_endpoints());
                 Ok(())
@@ -193,7 +193,7 @@ impl LocalNodeActor {
         }
     }
 
-    pub(super) async fn handle_local_command(
+    pub(super) fn handle_local_command(
         &mut self,
         command: LocalNodeCommand,
         self_handle: &LocalNodeHandle,
@@ -348,8 +348,7 @@ impl LocalNodeActor {
                     return Ok(());
                 }
 
-                self.spawn_remote(self_handle, stream, remote, local, false, true)
-                    .await?;
+                self.spawn_remote(self_handle, stream, remote, local, false, true)?;
             }
             LocalNodeCommand::OutboundTcpConnected {
                 stream,
@@ -359,7 +358,6 @@ impl LocalNodeActor {
             } => {
                 if let Err(error) = self
                     .spawn_remote(self_handle, stream, endpoint, local, is_trusted, false)
-                    .await
                 {
                     warn!(
                         target: "neo",
@@ -460,7 +458,7 @@ impl LocalNodeActor {
         Ok(())
     }
 
-    pub(super) async fn handle_terminated(&mut self, peer_id: PeerId) -> ChannelResult<()> {
+    pub(super) fn handle_terminated(&mut self, peer_id: PeerId) -> ChannelResult<()> {
         // SECURITY: Free the slot reserved when an inbound connection was
         // accepted. Registered peers already released theirs at registration
         // time, so this fires for connections that never completed the

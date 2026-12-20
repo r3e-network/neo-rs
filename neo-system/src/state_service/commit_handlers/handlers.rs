@@ -745,8 +745,7 @@ impl StateServiceCommitHandlers {
                 mpt,
                 mpt_detail: mpt_profile
                     .as_deref()
-                    .map(MptProfile::snapshot)
-                    .unwrap_or_default(),
+                    .map_or_default(MptProfile::snapshot),
             });
         }
 

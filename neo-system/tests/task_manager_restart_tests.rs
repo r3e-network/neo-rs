@@ -137,7 +137,7 @@ async fn new_extensible_tasks_from_registered_peer_request_getdata() {
                 Some(RemoteNodeCommand::Send(msg)) if msg.command() == MessageCommand::GetData => {
                     break MessageCommand::GetData;
                 }
-                Some(_) => continue,
+                Some(_) => {}
                 None => panic!("peer channel closed before getdata"),
             }
         }
@@ -178,7 +178,7 @@ async fn register_peer_requests_headers_with_default_count_sentinel() {
                 {
                     break message;
                 }
-                Some(_) => continue,
+                Some(_) => {}
                 None => panic!("peer channel closed before getheaders"),
             }
         }

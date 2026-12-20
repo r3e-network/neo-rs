@@ -58,6 +58,7 @@ impl RpcConvertible for bool {
 macro_rules! impl_numeric_convertible {
     ($($ty:ty),+) => {
         $(
+            #[allow(trivial_numeric_casts)]
             impl RpcConvertible for $ty {
                 fn from_token(token: &Value, _ctx: &ConversionContext) -> Result<Self, RpcError> {
                     let value = numeric_from_token(token)?;
@@ -68,7 +69,9 @@ macro_rules! impl_numeric_convertible {
                         )));
                     }
 
+                    #[allow(trivial_numeric_casts)]
                     let min = <$ty>::MIN as f64;
+                    #[allow(trivial_numeric_casts)]
                     let max = <$ty>::MAX as f64;
                     if value < min || value > max {
                         return Err(invalid_params(format!("Numeric value out of range for {}: {value}", stringify!($ty))));
@@ -89,7 +92,10 @@ macro_rules! impl_numeric_convertible {
                         return Ok(rounded as $ty);
                     }
 
-                    Ok(value as $ty)
+                    #[allow(trivial_numeric_casts)]
+                    {
+                        Ok(value as $ty)
+                    }
                 }
             }
         )+

@@ -221,7 +221,7 @@ impl Args {
                 record.get("tool").and_then(|value| value.as_str()) == Some(TOOL)
                     && record
                         .get("height")
-                        .and_then(|value| value.as_u64())
+                        .and_then(serde_json::Value::as_u64)
                         .is_some()
             });
         let Some(record) = last else {
@@ -239,7 +239,7 @@ impl Args {
         let field_u64 = |name: &str| {
             record
                 .get(name)
-                .and_then(|value| value.as_u64())
+                .and_then(serde_json::Value::as_u64)
                 .with_context(|| format!("resume side-car {} is missing '{name}'", path.display()))
         };
         let db = std::path::absolute(&self.db).unwrap_or_else(|_| self.db.clone());

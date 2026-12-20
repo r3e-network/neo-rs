@@ -34,6 +34,7 @@ impl std::fmt::Debug for HsmWallet {
 
 impl HsmWallet {
     /// Builds a wallet from an initialized runtime and its validated active key.
+    #[allow(clippy::unused_async)]
     pub async fn from_runtime(
         runtime: HsmRuntime,
         settings: Arc<ProtocolSettings>,

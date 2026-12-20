@@ -191,8 +191,7 @@ fn verify_neofs_matryoshka<B: Message>(
         let origin_bytes = current_verify
             .origin
             .as_ref()
-            .map(prost::Message::encode_to_vec)
-            .unwrap_or_default();
+            .map_or_default(prost::Message::encode_to_vec);
         let Some(origin_sig) = current_verify.origin_signature.as_ref() else {
             return false;
         };

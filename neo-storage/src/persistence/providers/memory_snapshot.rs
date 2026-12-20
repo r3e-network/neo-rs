@@ -34,9 +34,8 @@ fn bound_contains_key(lower: &Bound<Vec<u8>>, upper: &Bound<Vec<u8>>, key: &[u8]
 #[inline]
 fn is_empty_range_bounds(lower: &Bound<Vec<u8>>, upper: &Bound<Vec<u8>>) -> bool {
     match (lower, upper) {
-        (Bound::Included(l), Bound::Excluded(u))
-        | (Bound::Excluded(l), Bound::Excluded(u))
-        | (Bound::Excluded(l), Bound::Included(u)) => u.as_slice() <= l.as_slice(),
+        (Bound::Included(l) | Bound::Excluded(l), Bound::Excluded(u)) |
+(Bound::Excluded(l), Bound::Included(u)) => u.as_slice() <= l.as_slice(),
         (Bound::Included(l), Bound::Included(u)) => u.as_slice() < l.as_slice(),
         _ => false,
     }

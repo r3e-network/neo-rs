@@ -90,7 +90,7 @@ impl Node {
                     .sum::<usize>();
                 let mut data = Vec::with_capacity(estimated_size + 1);
                 data.push(NodeType::BranchNode.to_byte());
-                for slot in children.iter() {
+                for slot in children {
                     if let Some(child) = slot.as_deref() {
                         if !Self::push_encoded_child(&mut data, child, profile)? {
                             return self.to_array_without_reference_via_writer(profile);
@@ -208,8 +208,7 @@ impl Node {
         key_size
             + next
                 .as_ref()
-                .map(|child| child.byte_size_as_child())
-                .unwrap_or_default()
+                .map_or_default(|child| child.byte_size_as_child())
     }
 
     fn leaf_size(&self) -> usize {

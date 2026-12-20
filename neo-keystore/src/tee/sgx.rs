@@ -435,9 +435,7 @@ fn load_quoteverify_library() -> TeeResult<Library> {
         format!(
             "failed to load SGX quote verification library ({:?}): {}",
             SGX_QUOTEVERIFY_LIB_NAMES,
-            last_error
-                .map(|e| e.to_string())
-                .unwrap_or_else(|| "unknown error".to_string())
+            last_error.map_or_else(|| "unknown error".to_string(), |e| e.to_string())
         ),
     ))
 }

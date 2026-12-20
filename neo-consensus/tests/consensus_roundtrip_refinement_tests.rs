@@ -63,7 +63,6 @@ impl TestEnvironment {
 fn test_message_pool_identity_prepare_request() {
     let mut env = TestEnvironment::new(5);
     let block_index = 100u32;
-    let _view_number: u8 = 0;
 
     let hash_data: [u8; 32] = [0xAB; 32];
     let serialized = format!("{hash_data:?}-{block_index}").into_bytes();
@@ -128,8 +127,6 @@ fn test_message_pool_identity_commit() {
 fn test_state_machine_transition_prepare_request() {
     let mut env = TestEnvironment::new(5);
     let block_index = 100u32;
-    let _view_number: u8 = 0;
-    let _validator_index: u8 = 0;
 
     // Receive valid PrepareRequest simulation
     let payload_hash: [u8; 32] = [0xDE; 32];
@@ -154,7 +151,6 @@ fn test_state_machine_transition_enough_prepare_responses() {
 
     // Simulate receiving M-1 prepare responses
     let block_index = 100u32;
-    let _view_number: u8 = 0;
 
     // Add responses from different validators
     for i in 1..4u8 {
@@ -227,8 +223,6 @@ fn test_view_change_trigger_timeout() {
 #[test]
 fn test_view_change_suppressed_by_commits() {
     let mut env = TestEnvironment::new(5);
-    let _block_index = 100u32;
-    let _view_number: u8 = 0;
     let timeout = 4_000u64;
 
     env.advance_time(timeout + 1_000);
@@ -329,7 +323,6 @@ fn test_m_votes_guarantee_commitment() {
 
     // Collect M-1 votes
     let block_index = 100u32;
-    let _view_number: u8 = 0;
 
     for i in 0..env.m_quorum().saturating_sub(1) {
         env.persist_message(&format!("vote_{block_index}_{i}"), b"vote");
@@ -367,12 +360,6 @@ fn test_quorum_with_byzantine_nodes() {
 #[test]
 fn test_unique_block_at_quorum() {
     let env = TestEnvironment::new(7); // n=7, f=2, M=5
-    let _block_index = 50u32;
-    let _view_number: u8 = 0;
-
-    // All commits must bind to same block hash
-    let _block_hash_1: [u8; 32] = [0xAA; 32];
-    let _block_hash_2: [u8; 32] = [0xBB; 32];
 
     // Simulate two groups trying to commit
     let group1_votes = env.m_quorum();
@@ -457,7 +444,6 @@ fn test_duplicate_message_detection() {
 fn test_concurrent_prepare_responses() {
     let mut env = TestEnvironment::new(11);
     let block_index = 100u32;
-    let _view_number: u8 = 0;
 
     // Simulate receiving responses from multiple validators simultaneously
     let num_responses = 5;

@@ -379,11 +379,11 @@ impl BlockCachePolicy {
                 .or_insert((entry.reservation.bytes(), true));
             *all_go &= goes;
         };
-        for entry in self.verified.iter() {
+        for entry in &self.verified {
             let retained = entry.value();
             note(retained, gives_way(retained.block.index()));
         }
-        for entry in self.unverified.iter() {
+        for entry in &self.unverified {
             let height = *entry.key();
             for candidate in entry.value() {
                 let is_replaced = height == index && replaced == Some(candidate.hash);
@@ -425,12 +425,12 @@ impl BlockCachePolicy {
     /// the hashes the verified cache holds there.
     fn cached_heights_above(&self, index: u32) -> BTreeMap<u32, Vec<UInt256>> {
         let mut heights: BTreeMap<u32, Vec<UInt256>> = BTreeMap::new();
-        for entry in self.unverified.iter() {
+        for entry in &self.unverified {
             if *entry.key() > index {
                 heights.entry(*entry.key()).or_default();
             }
         }
-        for entry in self.verified.iter() {
+        for entry in &self.verified {
             let height = entry.value().block.index();
             if height > index {
                 heights.entry(height).or_default().push(*entry.key());

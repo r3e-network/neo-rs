@@ -73,7 +73,7 @@ impl RemoteLazyForkStore {
                     neo_execution::native::contract_management::ContractManagement::contract_id_key(
                         hydrated_id,
                     );
-                let _ = snap_mut.put(id_key.to_array(), hash.to_bytes().to_vec());
+                let _ = snap_mut.put(id_key.to_array(), hash.to_bytes().clone());
                 let _ = snap_mut.try_commit();
             }
             return Some(encoded);

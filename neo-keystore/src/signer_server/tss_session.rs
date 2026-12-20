@@ -823,7 +823,7 @@ pub async fn route_tss_request(
         Ok(b) => b,
         Err(rej) => return rej.into_response(),
     };
-    let caller_cn = identity.as_ref().map(|i| i.common_name());
+    let caller_cn = identity.as_ref().map(super::identity::ClientIdentity::common_name);
     match path.as_str() {
         "/v1/tss/sign/phase1" => match serde_json::from_slice::<TssPhase1Request>(&body) {
             Ok(req) => match service

@@ -2,7 +2,7 @@ use super::super::transaction::PersistedChain;
 use super::*;
 
 impl Blockchain {
-    pub(in crate::blockchain) async fn handle_fill_memory_pool(
+    pub(in crate::blockchain) fn handle_fill_memory_pool(
         &self,
         fill: FillMemoryPool,
         self_tx: &mpsc::Sender<BlockchainCommand>,

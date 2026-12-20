@@ -402,8 +402,7 @@ impl ClusterLedger {
             let cls = self
                 .classifications
                 .get(k)
-                .map(String::as_str)
-                .unwrap_or("UNKNOWN");
+                .map_or("UNKNOWN", String::as_str);
             obj.insert(
                 k.clone(),
                 json!({

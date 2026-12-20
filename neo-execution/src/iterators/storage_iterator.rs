@@ -520,10 +520,9 @@ impl StorageIterator {
                                 return Err(err);
                             }
                         }
-                    } else {
-                        found = Some((key, cell, None));
-                        break;
                     }
+                    found = Some((key, cell, None));
+                    break;
                 }
                 found
             } else {
@@ -1095,7 +1094,7 @@ mod tests {
             }
 
             fn on_new_snapshot(&self, handler: OnNewSnapshotDelegate) {
-                self.inner.on_new_snapshot(handler)
+                self.inner.on_new_snapshot(handler);
             }
 
             fn as_any(&self) -> &dyn std::any::Any {

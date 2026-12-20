@@ -176,8 +176,7 @@ impl TeeProvider for IntelSgxProvider {
                 };
             let min_isv_svn = policy
                 .min_svn
-                .map(|s| u16::try_from(s).unwrap_or(u16::MAX))
-                .unwrap_or(1);
+                .map_or(1, |s| u16::try_from(s).unwrap_or(u16::MAX));
 
             let verified = crate::tee::sgx::verify_quote_evidence(
                 evidence,

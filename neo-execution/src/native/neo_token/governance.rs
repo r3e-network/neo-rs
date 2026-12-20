@@ -133,7 +133,7 @@ impl NeoToken {
                     return Ok(None);
                 };
 
-                let state = CandidateState::from_storage_item(&item).map_err(|e| e.to_string())?;
+                let state = CandidateState::from_storage_item(&item).map_err(|e| e.clone())?;
                 if !state.registered {
                     return Ok(None);
                 }

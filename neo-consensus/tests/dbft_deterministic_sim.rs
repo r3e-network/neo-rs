@@ -140,7 +140,7 @@ fn run_seed(seed: u64) -> u64 {
                 ));
                 round2.push((to, SimMsg::Commit { from, view: 0 }));
                 // Inject duplicate Commit packet; ConsensusContext must reject duplicates.
-                if (rng.next_u64() & 3) == 0 {
+                if rng.next_u64().trailing_zeros() >= 2 {
                     round2.push((to, SimMsg::Commit { from, view: 0 }));
                 }
             }

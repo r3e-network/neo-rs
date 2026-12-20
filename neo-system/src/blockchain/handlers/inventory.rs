@@ -102,7 +102,7 @@ impl Blockchain {
         }
     }
 
-    pub(in crate::blockchain) async fn handle_preverify_completed(
+    pub(in crate::blockchain) fn handle_preverify_completed(
         &self,
         task: PreverifyCompleted,
         reply: Option<RelayReply>,

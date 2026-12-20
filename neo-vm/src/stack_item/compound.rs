@@ -661,6 +661,24 @@ macro_rules! compound_wrapper {
                 compound.items()
             }
         }
+
+        impl IntoIterator for $name {
+            type Item = StackItem;
+            type IntoIter = std::vec::IntoIter<StackItem>;
+
+            fn into_iter(self) -> Self::IntoIter {
+                self.items().into_iter()
+            }
+        }
+
+        impl IntoIterator for &$name {
+            type Item = StackItem;
+            type IntoIter = std::vec::IntoIter<StackItem>;
+
+            fn into_iter(self) -> Self::IntoIter {
+                self.iter()
+            }
+        }
     };
 }
 pub(crate) use compound_wrapper;

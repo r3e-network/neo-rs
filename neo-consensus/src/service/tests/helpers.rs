@@ -175,7 +175,7 @@ impl PersistCompletedHarness {
         Ok(())
     }
 
-    pub(super) async fn drive_until_idle(&mut self, max_iters: usize) -> ConsensusResult<()> {
+    pub(super) fn drive_until_idle(&mut self, max_iters: usize) -> ConsensusResult<()> {
         for _ in 0..max_iters {
             if !self.drive_once()? {
                 break;

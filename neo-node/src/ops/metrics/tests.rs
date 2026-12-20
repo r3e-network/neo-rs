@@ -198,7 +198,7 @@ fn yaml_value(text: &str, key: &str) -> Option<String> {
             let line = line.trim();
             let line = line.strip_prefix("- ").unwrap_or(line);
             line.strip_prefix(key)
-                .map(|rest| rest.trim())
+                .map(str::trim)
                 .filter(|rest| !rest.is_empty())
         })
         .map(|rest| rest.trim_matches(|c| c == '\'' || c == '"').to_string())

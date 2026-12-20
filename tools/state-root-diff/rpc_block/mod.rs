@@ -25,7 +25,7 @@ fn get_script_hash(account: &str, protocol_settings: &ProtocolSettings) -> Resul
     let account = account.strip_prefix("0x").unwrap_or(account);
     match account.len() {
         34 => WalletHelper::to_script_hash(account, protocol_settings.address_version)
-            .map_err(|e| e.to_string()),
+            .map_err(|e| e.clone()),
         40 => UInt160::parse(account).map_err(|e| e.to_string()),
         other => Err(format!("Unsupported account length {other}: {account}")),
     }

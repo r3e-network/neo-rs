@@ -416,8 +416,7 @@ pub(super) fn count_heavy_rpc_invocations(body: &[u8]) -> usize {
     }
 
     serde_json::from_slice::<MethodPeek>(body)
-        .map(|peek| peek.0)
-        .unwrap_or(0)
+        .map_or(0, |peek| peek.0)
 }
 
 pub(super) fn body_may_invoke_heavy_rpc(body: &[u8]) -> bool {

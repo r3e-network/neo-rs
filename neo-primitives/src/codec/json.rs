@@ -597,7 +597,7 @@ fn write_csharp_json_str(writer: &mut dyn Write, value: &str) -> std::io::Result
             c => {
                 let mut units = [0u16; 2];
                 for unit in c.encode_utf16(&mut units) {
-                    write!(writer, "\\u{:04X}", unit)?;
+                    write!(writer, "\\u{unit:04X}")?;
                 }
             }
         }
