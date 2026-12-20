@@ -14,6 +14,11 @@ impl AttestationService {
             data
         };
 
+        let backend = self._enclave.config().backend;
+        if backend != crate::tee::providers::TeeBackend::IntelSgx {
+            return self.generate_provider_report(backend, report_data);
+        }
+
         #[cfg(feature = "tee-sgx")]
         {
             self.generate_sgx_report(report_data)
@@ -22,6 +27,82 @@ impl AttestationService {
         #[cfg(not(feature = "tee-sgx"))]
         {
             self.generate_simulated_report(report_data)
+        }
+    }
+
+    fn generate_provider_report(
+        &self,
+        backend: crate::tee::providers::TeeBackend,
+        report_data: [u8; 64],
+    ) -> TeeResult<AttestationReport> {
+        use crate::tee::providers::{TeeBackend, TeeProvider, TeeProviderRegistry};
+
+        if let Some(binding) = self._enclave.cvm_attestation_measurement()
+            && binding.report_data.as_slice() == report_data.as_slice()
+        {
+            return Ok(Self::report_from_measurement(&binding, report_data));
+        }
+
+        if backend == TeeBackend::Software {
+            let provider = crate::tee::providers::SoftwareTeeProvider::new();
+            let measurement = provider.attest(&report_data)?;
+            return Ok(Self::report_from_measurement(&measurement, report_data));
+        }
+
+        let provider: std::sync::Arc<dyn TeeProvider> =
+            if let Some(custom) = self._enclave.custom_provider() {
+                custom
+            } else {
+                TeeProviderRegistry::with_builtins()
+                    .get(backend)
+                    .ok_or_else(|| {
+                        TeeError::FeatureNotEnabled(format!(
+                            "TEE backend '{backend}' is not registered"
+                        ))
+                    })?
+            };
+        let measurement = provider.attest(&report_data)?;
+        Ok(Self::report_from_measurement(&measurement, report_data))
+    }
+
+    fn report_from_measurement(
+        measurement: &crate::tee::providers::TeeMeasurement,
+        report_data: [u8; 64],
+    ) -> AttestationReport {
+        let mut mrenclave = [0u8; 32];
+        let copy_len = measurement.primary_measurement.len().min(32);
+        mrenclave[..copy_len].copy_from_slice(&measurement.primary_measurement[..copy_len]);
+        let raw = measurement.raw_evidence.clone().unwrap_or_default();
+        let is_hardware = measurement.security_tier.is_hardware()
+            && measurement.crypto_chain_verified
+            && !measurement.debug;
+        AttestationReport {
+            version: 1,
+            report_type: if is_hardware {
+                ReportType::Remote
+            } else {
+                ReportType::Simulated
+            },
+            mrenclave,
+            mrsigner: [0u8; 32],
+            isv_prod_id: 0,
+            isv_svn: measurement.svn.unwrap_or(0) as u16,
+            report_data,
+            timestamp: std::time::SystemTime::now(),
+            cpu_svn: [0u8; 16],
+            attributes: crate::tee::attestation::report::EnclaveAttributes {
+                debug: measurement.debug,
+                mode64bit: true,
+                provision_key: false,
+                einit_token: false,
+                key_separation: measurement.security_tier.is_hardware(),
+            },
+            quote: if raw.is_empty() {
+                None
+            } else {
+                Some(raw.clone())
+            },
+            raw_report: raw,
         }
     }
 

@@ -138,6 +138,15 @@ pub struct TeeRuntimeEnv {
     pub min_isv_svn: Option<String>,
     /// Allow ephemeral CVM session key fallback (`NEO_TEE_ALLOW_EPHEMERAL_CVM_KEY`).
     pub allow_ephemeral_cvm_key: bool,
+    /// Optional DER-encoded vendor root CA path for hardware chain verification
+    /// (`NEO_TEE_ROOT_CA_DER`).
+    pub root_ca_der_path: Option<PathBuf>,
+    /// Optional DER-encoded AMD ASK intermediate certificate path
+    /// (`NEO_TEE_AMD_ASK_DER`).
+    pub amd_ask_der_path: Option<PathBuf>,
+    /// Optional DER-encoded AMD VCEK leaf certificate path
+    /// (`NEO_TEE_AMD_VCEK_DER`).
+    pub amd_vcek_der_path: Option<PathBuf>,
 }
 
 impl TeeRuntimeEnv {
@@ -378,8 +387,12 @@ impl TeeRuntime {
             allow_ephemeral_cvm_key,
         };
 
-        // Initialize enclave
-        let enclave = Arc::new(TeeEnclave::new(enclave_config));
+        // Initialize enclave (wiring pure-Rust ChainVerifier when vendor root CA is provided)
+        let custom_provider = build_verified_tee_provider(backend, env)?;
+        let enclave = Arc::new(match custom_provider {
+            Some(provider) => TeeEnclave::new_with_provider(enclave_config, provider),
+            None => TeeEnclave::new(enclave_config),
+        });
         enclave.initialize()?;
 
         // Log enclave mode
@@ -467,6 +480,11 @@ impl TeeRuntime {
     /// Whether privacy mode is explicitly enabled on this runtime.
     pub fn privacy_enabled(&self) -> bool {
         self.privacy.is_some()
+    }
+
+    /// Active TEE backend selected at initialization.
+    pub fn backend(&self) -> crate::tee::TeeBackend {
+        self.enclave.config().backend
     }
 
     /// Whether the enclave is hardware-attested: a hardware-backed backend
@@ -633,6 +651,73 @@ fn is_stale_startup_wallet_error(err: &crate::tee::TeeError) -> bool {
         err,
         crate::tee::TeeError::UnsealingFailed(_) | crate::tee::TeeError::CryptoError(_)
     )
+}
+
+fn build_verified_tee_provider(
+    backend: crate::tee::TeeBackend,
+    env: &TeeRuntimeEnv,
+) -> Result<Option<Arc<dyn crate::tee::providers::TeeProvider>>, crate::tee::TeeError> {
+    use crate::tee::providers::{
+        AmdSevSnpChainVerifier, AmdSevSnpProvider, AwsNitroChainVerifier, AwsNitroProvider,
+        IntelSgxDcapVerifier, IntelSgxProvider, IntelTdxDcapVerifier, IntelTdxProvider, TeeBackend,
+    };
+
+    let Some(root_path) = env.root_ca_der_path.as_deref() else {
+        return Ok(None);
+    };
+    let root_der = std::fs::read(root_path).map_err(|e| {
+        crate::tee::TeeError::enclave_init_error(
+            crate::tee::EnclaveInitError::InvalidConfiguration,
+            format!(
+                "failed to read TEE root CA DER '{}': {e}",
+                root_path.display()
+            ),
+        )
+    })?;
+
+    match backend {
+        TeeBackend::IntelSgx => Ok(Some(Arc::new(
+            IntelSgxProvider::new().with_chain_verifier(Arc::new(IntelSgxDcapVerifier::new(root_der))),
+        ))),
+        TeeBackend::IntelTdx => Ok(Some(Arc::new(
+            IntelTdxProvider::new().with_chain_verifier(Arc::new(IntelTdxDcapVerifier::new(root_der))),
+        ))),
+        TeeBackend::AwsNitro => Ok(Some(Arc::new(
+            AwsNitroProvider::new().with_chain_verifier(Arc::new(AwsNitroChainVerifier::new(root_der))),
+        ))),
+        TeeBackend::AmdSevSnp => {
+            let ask_path = env.amd_ask_der_path.as_deref().ok_or_else(|| {
+                crate::tee::TeeError::enclave_init_error(
+                    crate::tee::EnclaveInitError::InvalidConfiguration,
+                    "AMD SEV-SNP root CA verification requires NEO_TEE_AMD_ASK_DER",
+                )
+            })?;
+            let vcek_path = env.amd_vcek_der_path.as_deref().ok_or_else(|| {
+                crate::tee::TeeError::enclave_init_error(
+                    crate::tee::EnclaveInitError::InvalidConfiguration,
+                    "AMD SEV-SNP root CA verification requires NEO_TEE_AMD_VCEK_DER",
+                )
+            })?;
+            let ask_der = std::fs::read(ask_path).map_err(|e| {
+                crate::tee::TeeError::enclave_init_error(
+                    crate::tee::EnclaveInitError::InvalidConfiguration,
+                    format!("failed to read AMD ASK DER '{}': {e}", ask_path.display()),
+                )
+            })?;
+            let vcek_der = std::fs::read(vcek_path).map_err(|e| {
+                crate::tee::TeeError::enclave_init_error(
+                    crate::tee::EnclaveInitError::InvalidConfiguration,
+                    format!("failed to read AMD VCEK DER '{}': {e}", vcek_path.display()),
+                )
+            })?;
+            Ok(Some(Arc::new(
+                AmdSevSnpProvider::new().with_chain_verifier(Arc::new(
+                    AmdSevSnpChainVerifier::new(root_der, ask_der, vcek_der),
+                )),
+            )))
+        }
+        _ => Ok(None),
+    }
 }
 
 fn parse_ordering_policy(policy: &str) -> FairOrderingPolicy {

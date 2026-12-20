@@ -22,6 +22,7 @@ fn service_dir(tag: &str) -> (tempfile::TempDir, SignerServerConfig) {
         session_lifetime_ms: 300_000,
         max_challenge_age_ms: 60_000,
         faults: FaultPolicy::default(),
+        tee_backend: None,
     };
     let _ = tag;
     (dir, config)

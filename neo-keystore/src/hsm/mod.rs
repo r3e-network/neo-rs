@@ -47,7 +47,7 @@ pub mod pkcs11;
 #[cfg(feature = "hsm")]
 pub use config::HsmConfig;
 #[cfg(feature = "hsm")]
-pub use credentials::{ConsoleCredentialProvider, CredentialProvider};
+pub use credentials::{ChainedCredentialProvider, ConsoleCredentialProvider, CredentialProvider};
 #[cfg(feature = "hsm")]
 pub use device::{HsmDeviceInfo, HsmDeviceType};
 #[cfg(feature = "hsm")]

@@ -247,6 +247,7 @@ pub(super) async fn initialize_signing_and_roles(ctx: RoleInitContext<'_>) -> Re
         ctx.protocol_settings,
         ctx.system,
         wallet_provider.as_ref(),
+        signer_runtime.as_ref(),
     )
     .context("failed to initialise dBFT consensus")?;
 

@@ -29,6 +29,7 @@ pub(crate) const NEO_SIGN_DATA_ENCODING: &str = "neo-n3-sign-data-v1";
 pub(crate) const RPC_SIGNING_PRINCIPAL: &str = "neo-rpc-wallet";
 pub(crate) const STATE_SIGNING_PRINCIPAL: &str = "neo-state-service";
 pub(crate) const ORACLE_SIGNING_PRINCIPAL: &str = "neo-oracle-service";
+pub(crate) const CONSENSUS_SIGNING_PRINCIPAL: &str = "neo-consensus-service";
 pub(crate) const NODE_SIGNING_TENANT: &str = "neo-node";
 
 /// Runtime signer backend selected by node startup.
@@ -50,6 +51,8 @@ pub(crate) struct NodeSignerRuntime {
     request_timeout: Duration,
     key_resolver: Arc<SigningKeyResolver>,
     purposes: BTreeSet<SignPurpose>,
+    default_provider_kind: SignerProviderKind,
+    default_security_level: SecurityLevel,
 }
 
 impl std::fmt::Debug for NodeSignerRuntime {
@@ -91,6 +94,18 @@ impl NodeSignerRuntime {
             "unified signer policy '{}' has no key authorized for purpose {purpose:?}",
             self.policy_version
         )
+    }
+
+    pub(crate) fn has_purpose(&self, purpose: &SignPurpose) -> bool {
+        self.purposes.contains(purpose)
+    }
+
+    pub(crate) fn default_security_level(&self) -> SecurityLevel {
+        self.default_security_level
+    }
+
+    pub(crate) fn default_provider_kind(&self) -> SignerProviderKind {
+        self.default_provider_kind
     }
 
     pub(crate) fn trusted_client(
@@ -231,15 +246,18 @@ impl<P: SignerProvider> SignerProvider for GuardedSignerProvider<P> {
     }
 }
 
-fn watermark_slot_for_request(request: &AuthorizedSignRequest) -> Option<WatermarkSlot> {
-    let fields = &request.protocol_context().fields;
-    match request.purpose() {
+fn watermark_slot_for_fields(
+    network: u32,
+    purpose: &SignPurpose,
+    fields: &BTreeMap<String, String>,
+) -> Option<WatermarkSlot> {
+    match purpose {
         SignPurpose::StateRoot => {
             let root_index = fields
                 .get("root_index")
                 .or_else(|| fields.get("block_index"))
                 .and_then(|v| v.parse::<u32>().ok())?;
-            Some(WatermarkSlot::state_root(request.network(), root_index))
+            Some(WatermarkSlot::state_root(network, root_index))
         }
         SignPurpose::Consensus => {
             let block_height = fields
@@ -252,15 +270,37 @@ fn watermark_slot_for_request(request: &AuthorizedSignRequest) -> Option<Waterma
                 .or_else(|| fields.get("view"))
                 .and_then(|v| v.parse::<u8>().ok())?;
             let phase = fields.get("phase").or_else(|| fields.get("message_type"))?;
-            Some(WatermarkSlot::consensus(
-                request.network(),
-                block_height,
-                view_number,
-                phase,
-            ))
+            // Only lock equivocation-sensitive dBFT 2.0 slots. `change_view`,
+            // `recovery_request`, and `recovery_message` legitimately carry
+            // retry timestamps or newer votes at the same `(height, view)`.
+            match phase.as_str() {
+                "prepare_request" | "prepare_response" | "commit_block" | "commit_envelope" => {
+                    Some(WatermarkSlot::consensus(
+                        network,
+                        block_height,
+                        view_number,
+                        phase,
+                    ))
+                }
+                "change_view" | "recovery_request" | "recovery_message" => None,
+                _ => Some(WatermarkSlot::consensus(
+                    network,
+                    block_height,
+                    view_number,
+                    phase,
+                )),
+            }
         }
         _ => None,
     }
+}
+
+fn watermark_slot_for_request(request: &AuthorizedSignRequest) -> Option<WatermarkSlot> {
+    watermark_slot_for_fields(
+        request.network(),
+        request.purpose(),
+        &request.protocol_context().fields,
+    )
 }
 
 impl WalletSignerProvider {
@@ -850,8 +890,13 @@ pub(crate) fn initialize_signer_service(
                         )
                     })?,
                 );
+                let verifier = if provider.kind == SignerProviderKind::RemoteTee {
+                    build_remote_tee_verifier()?
+                } else {
+                    None
+                };
                 Arc::new(GuardedSignerProvider::new(
-                    RemoteSignerProvider::new(provider, &config.policy_version, transport, None)?,
+                    RemoteSignerProvider::new(provider, &config.policy_version, transport, verifier)?,
                     watermark_guard.clone(),
                     shadow_canary.clone(),
                 ))
@@ -961,6 +1006,7 @@ pub(crate) fn initialize_signer_service(
         RPC_SIGNING_PRINCIPAL.to_string(),
         STATE_SIGNING_PRINCIPAL.to_string(),
         ORACLE_SIGNING_PRINCIPAL.to_string(),
+        CONSENSUS_SIGNING_PRINCIPAL.to_string(),
     ]);
     policy.tenants.allow.insert(NODE_SIGNING_TENANT.to_string());
     policy.networks.allow.insert(network);
@@ -984,6 +1030,7 @@ pub(crate) fn initialize_signer_service(
                     SignPurpose::Transaction => RPC_SIGNING_PRINCIPAL,
                     SignPurpose::StateRoot => STATE_SIGNING_PRINCIPAL,
                     SignPurpose::OracleResponse => ORACLE_SIGNING_PRINCIPAL,
+                    SignPurpose::Consensus => CONSENSUS_SIGNING_PRINCIPAL,
                     _ => continue,
                 };
                 policy
@@ -1017,6 +1064,10 @@ pub(crate) fn initialize_signer_service(
         request_timeout: Duration::from_millis(config.request_timeout_ms),
         key_resolver,
         purposes,
+        default_provider_kind: default.kind,
+        default_security_level: default
+            .security_level
+            .context("validated default provider security level is missing")?,
     });
     info!(
         target: "neo::signing",
@@ -1027,6 +1078,189 @@ pub(crate) fn initialize_signer_service(
         "unified signer service initialized"
     );
     Ok(Some(runtime))
+}
+
+#[cfg(feature = "tee")]
+struct MultiPlatformRemoteAttestationVerifier {
+    root_ca_der: Vec<u8>,
+    amd_ask_der: Option<Vec<u8>>,
+    amd_vcek_der: Option<Vec<u8>>,
+}
+
+#[cfg(feature = "tee")]
+impl neo_keystore::signing::RemoteAttestationVerifier for MultiPlatformRemoteAttestationVerifier {
+    fn verify(
+        &self,
+        evidence: &neo_keystore::signing::AttestationEvidence,
+        expected: &neo_keystore::signing::AttestationExpectations,
+        now_unix_ms: i64,
+    ) -> SignResult<neo_keystore::signing::VerifiedAttestation> {
+        use neo_keystore::signing::{CollateralStatus, TcbStatus, VerifiedAttestation};
+        use neo_keystore::tee::providers::{
+            AmdSevSnpChainVerifier, AmdSevSnpProvider, AwsNitroChainVerifier, AwsNitroProvider,
+            IntelSgxDcapVerifier, IntelSgxProvider, IntelTdxDcapVerifier, IntelTdxProvider,
+            TeeEvidencePolicy, TeeProvider,
+        };
+
+        // 1. Freshness & challenge window checks.
+        if evidence.challenge != expected.challenge {
+            return Err(SignError::new(
+                SignErrorCode::VerificationFailed,
+                "remote attestation challenge mismatch",
+            ));
+        }
+        let max_skew = i64::try_from(expected.max_clock_skew_ms).unwrap_or(i64::MAX);
+        let max_challenge_age = i64::try_from(expected.max_challenge_age_ms).unwrap_or(i64::MAX);
+        if evidence.issued_at_unix_ms > now_unix_ms.saturating_add(max_skew) {
+            return Err(SignError::new(
+                SignErrorCode::VerificationFailed,
+                "remote attestation evidence issued in the future beyond clock skew",
+            ));
+        }
+        if evidence.issued_at_unix_ms
+            < expected
+                .challenge_issued_at_unix_ms
+                .saturating_sub(max_skew)
+        {
+            return Err(SignError::new(
+                SignErrorCode::VerificationFailed,
+                "remote attestation evidence predates challenge",
+            ));
+        }
+        if now_unix_ms.saturating_sub(expected.challenge_issued_at_unix_ms) > max_challenge_age {
+            return Err(SignError::new(
+                SignErrorCode::VerificationFailed,
+                "remote attestation challenge expired",
+            ));
+        }
+        if now_unix_ms >= evidence.expires_at_unix_ms {
+            return Err(SignError::new(
+                SignErrorCode::VerificationFailed,
+                "remote attestation session expired",
+            ));
+        }
+
+        // 2. Cryptographic chain verification across supported hardware TEE formats.
+        let policy = TeeEvidencePolicy::default();
+        let raw = &evidence.evidence;
+        let sgx = IntelSgxProvider::new()
+            .with_chain_verifier(Arc::new(IntelSgxDcapVerifier::new(self.root_ca_der.clone())));
+        let tdx = IntelTdxProvider::new()
+            .with_chain_verifier(Arc::new(IntelTdxDcapVerifier::new(self.root_ca_der.clone())));
+        let nitro = AwsNitroProvider::new()
+            .with_chain_verifier(Arc::new(AwsNitroChainVerifier::new(self.root_ca_der.clone())));
+
+        let mut last_err = String::from("no hardware TEE verifier matched remote evidence");
+        let verified_measurement = if let Ok(m) = sgx.verify_evidence(raw, &policy) {
+            Some(m)
+        } else if let Ok(m) = tdx.verify_evidence(raw, &policy) {
+            Some(m)
+        } else if let Ok(m) = nitro.verify_evidence(raw, &policy) {
+            Some(m)
+        } else if let (Some(ask), Some(vcek)) = (&self.amd_ask_der, &self.amd_vcek_der) {
+            let snp = AmdSevSnpProvider::new().with_chain_verifier(Arc::new(
+                AmdSevSnpChainVerifier::new(self.root_ca_der.clone(), ask.clone(), vcek.clone()),
+            ));
+            match snp.verify_evidence(raw, &policy) {
+                Ok(m) => Some(m),
+                Err(e) => {
+                    last_err = e.to_string();
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        let measurement = verified_measurement.ok_or_else(|| {
+            SignError::new(
+                SignErrorCode::VerificationFailed,
+                format!("remote hardware TEE attestation verification failed: {last_err}"),
+            )
+        })?;
+        if !measurement.security_tier.is_hardware()
+            || !measurement.crypto_chain_verified
+            || measurement.debug
+        {
+            return Err(SignError::new(
+                SignErrorCode::VerificationFailed,
+                "remote TEE evidence is not verified non-debug hardware",
+            ));
+        }
+
+        // 3. Report-data binding & identity pins.
+        let binding = evidence.binding_digest()?;
+        if measurement.report_data.get(..32) != Some(binding.as_slice()) {
+            return Err(SignError::new(
+                SignErrorCode::VerificationFailed,
+                "remote TEE report_data does not bind session challenge and public key",
+            ));
+        }
+        if !expected.measurement.is_empty() && measurement.primary_measurement != expected.measurement
+        {
+            return Err(SignError::new(
+                SignErrorCode::VerificationFailed,
+                "remote TEE code measurement mismatch",
+            ));
+        }
+        let svn = measurement.svn.unwrap_or(0) as u16;
+        if svn < expected.minimum_security_version {
+            return Err(SignError::new(
+                SignErrorCode::VerificationFailed,
+                format!(
+                    "remote TEE security version {svn} below required {}",
+                    expected.minimum_security_version
+                ),
+            ));
+        }
+
+        Ok(VerifiedAttestation {
+            report_data: binding,
+            measurement: measurement.primary_measurement,
+            signer_measurement: evidence.signer_measurement.clone(),
+            product_id: evidence.product_id,
+            security_version: svn,
+            debug: false,
+            tcb_status: TcbStatus::UpToDate,
+            collateral_status: CollateralStatus::Valid,
+            revoked: false,
+        })
+    }
+}
+
+#[cfg(feature = "tee")]
+fn build_remote_tee_verifier()
+-> Result<Option<Arc<dyn neo_keystore::signing::RemoteAttestationVerifier>>> {
+    let Some(root_path) = crate::env::value("NEO_TEE_ROOT_CA_DER") else {
+        return Ok(None);
+    };
+    let root_ca_der = std::fs::read(&root_path)
+        .with_context(|| format!("failed to read NEO_TEE_ROOT_CA_DER at '{root_path}'"))?;
+    let amd_ask_der = match crate::env::value("NEO_TEE_AMD_ASK_DER") {
+        Some(path) => Some(
+            std::fs::read(&path)
+                .with_context(|| format!("failed to read NEO_TEE_AMD_ASK_DER at '{path}'"))?,
+        ),
+        None => None,
+    };
+    let amd_vcek_der = match crate::env::value("NEO_TEE_AMD_VCEK_DER") {
+        Some(path) => Some(
+            std::fs::read(&path)
+                .with_context(|| format!("failed to read NEO_TEE_AMD_VCEK_DER at '{path}'"))?,
+        ),
+        None => None,
+    };
+    Ok(Some(Arc::new(MultiPlatformRemoteAttestationVerifier {
+        root_ca_der,
+        amd_ask_der,
+        amd_vcek_der,
+    })))
+}
+
+#[cfg(not(feature = "tee"))]
+fn build_remote_tee_verifier()
+-> Result<Option<Arc<dyn neo_keystore::signing::RemoteAttestationVerifier>>> {
+    Ok(None)
 }
 
 #[cfg(test)]

@@ -31,6 +31,53 @@ pub(crate) struct DoctorCheck {
     pub(crate) hint: Option<String>,
 }
 
+fn validate_jsonl_file(name: &'static str, path: &Path) -> DoctorCheck {
+    let bytes = std::fs::metadata(path).map_or(0, |m| m.len());
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return DoctorCheck {
+            name,
+            severity: CheckSeverity::Warn,
+            detail: format!("unreadable journal at {}", path.display()),
+            hint: Some("check file permissions or filesystem health".to_string()),
+        };
+    };
+    let mut valid_lines = 0usize;
+    let mut invalid_line = None;
+    for (idx, line) in raw.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if serde_json::from_str::<serde_json::Value>(trimmed).is_ok() {
+            valid_lines += 1;
+        } else {
+            invalid_line = Some(idx + 1);
+            break;
+        }
+    }
+    if let Some(line_no) = invalid_line {
+        DoctorCheck {
+            name,
+            severity: CheckSeverity::Warn,
+            detail: format!(
+                "invalid JSON at line {line_no} in {} (journal_bytes={bytes})",
+                path.display()
+            ),
+            hint: Some("inspect or truncate the corrupt trailing line before starting".to_string()),
+        }
+    } else {
+        DoctorCheck {
+            name,
+            severity: CheckSeverity::Ok,
+            detail: format!(
+                "persisted={valid_lines} journal_bytes={bytes} path={}",
+                path.display()
+            ),
+            hint: None,
+        }
+    }
+}
+
 /// Runs local zero-mutation diagnostic checks for the given storage path and backend.
 #[must_use]
 pub(crate) fn run_local_diagnostics(
@@ -123,37 +170,15 @@ pub(crate) fn run_local_diagnostics(
             }
             let anchors_path = path.join("anchors.jsonl");
             if anchors_path.exists() {
-                let anchors = crate::startup::anchor_store::restore_anchor_peers(&anchors_path);
-                checks.push(DoctorCheck {
-                    name: "anchor_peers",
-                    severity: CheckSeverity::Ok,
-                    detail: format!(
-                        "persisted={} path={}",
-                        anchors.len(),
-                        anchors_path.display()
-                    ),
-                    hint: None,
-                });
+                checks.push(validate_jsonl_file("anchor_peers", &anchors_path));
             }
             let deferred_path = path.join("deferred_relay.jsonl");
             if deferred_path.exists() {
-                let bytes = std::fs::metadata(&deferred_path).map_or(0, |m| m.len());
-                checks.push(DoctorCheck {
-                    name: "deferred_relay",
-                    severity: CheckSeverity::Ok,
-                    detail: format!("journal_bytes={bytes} path={}", deferred_path.display()),
-                    hint: None,
-                });
+                checks.push(validate_jsonl_file("deferred_relay", &deferred_path));
             }
             let oracle_journal = path.join("oracle_pending.jsonl");
             if oracle_journal.exists() {
-                let bytes = std::fs::metadata(&oracle_journal).map_or(0, |m| m.len());
-                checks.push(DoctorCheck {
-                    name: "oracle_pending_journal",
-                    severity: CheckSeverity::Ok,
-                    detail: format!("journal_bytes={bytes} path={}", oracle_journal.display()),
-                    hint: None,
-                });
+                checks.push(validate_jsonl_file("oracle_pending_journal", &oracle_journal));
             }
             let floor_path = path.join("static").join("seg_floor.meta");
             if floor_path.exists() {
@@ -213,13 +238,7 @@ pub(crate) fn run_local_diagnostics(
                     let name_str = name.to_string_lossy();
                     if name_str.starts_with("consensus-watermark-") && name_str.ends_with(".jsonl")
                     {
-                        let bytes = entry.metadata().map_or(0, |m| m.len());
-                        checks.push(DoctorCheck {
-                            name: "consensus_watermark",
-                            severity: CheckSeverity::Ok,
-                            detail: format!("journal_bytes={bytes} file={name_str}"),
-                            hint: None,
-                        });
+                        checks.push(validate_jsonl_file("consensus_watermark", &entry.path()));
                     }
                 }
             }
@@ -239,6 +258,11 @@ pub(crate) fn run_local_diagnostics(
                         .to_string(),
                 ),
             });
+            if let Some(existing_ancestor) = path.ancestors().find(|a| a.exists())
+                && let Some(free_bytes) = probe_storage_free_bytes(existing_ancestor)
+            {
+                checks.push(check_storage_free_bytes(free_bytes));
+            }
         }
     } else {
         checks.push(DoctorCheck {

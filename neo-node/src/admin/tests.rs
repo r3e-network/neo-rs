@@ -289,7 +289,10 @@ fn read_audit_tail_parses_jsonl_and_caps_entries() {
     assert_eq!(entries.len(), AUDIT_TAIL_ENTRIES);
     assert_eq!(entries[0]["seq"], 20);
     assert_eq!(entries[0]["kind"], "worker_event");
-    assert!(tail["chain_valid"].is_null());
+    // Truncated tails are now cryptographically verified internally, so
+    // non-AuditEvent lines fail closed instead of returning null.
+    assert_eq!(tail["chain_valid"], false);
+    assert!(tail["chain_error"].is_string());
 
     // Untruncated valid audit file reports chain_valid=true; tampered reports false.
     let valid_path = dir.path().join("valid-audit.jsonl");

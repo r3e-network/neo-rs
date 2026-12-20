@@ -2,7 +2,10 @@ use crate::config::{
     DbftSettings, NodeConfig, resolve_application_logs_store_path,
     resolve_tokens_tracker_store_path,
 };
-use crate::consensus::{DbftConsensusController, ensure_wallet_can_validate};
+use crate::consensus::{
+    DbftConsensusController, UnifiedConsensusSigner, ensure_unified_signer_can_validate,
+    ensure_wallet_can_validate,
+};
 use crate::keystore::wallet_provider::NodeWalletProvider;
 use anyhow::{Context, Result, bail};
 use neo_execution::native::ContractManagement;
@@ -81,6 +84,7 @@ pub(crate) fn maybe_enable_dbft_consensus(
     protocol_settings: &ProtocolSettings,
     system: &Arc<NeoSystem>,
     wallet_provider: Option<&Arc<NodeWalletProvider>>,
+    signer_runtime: Option<&Arc<crate::keystore::signing_provider::NodeSignerRuntime>>,
 ) -> Result<()> {
     let Some(settings) = dbft_settings else {
         return Ok(());
@@ -100,18 +104,36 @@ pub(crate) fn maybe_enable_dbft_consensus(
         );
     }
 
-    let provider = wallet_provider.context(
-        "dBFT validator mode requires a wallet provider; refusing to start a node that cannot produce blocks",
-    )?;
-    let wallet = provider.get_wallet().context(
-        "dBFT validator mode requires a loaded wallet; refusing to start a node that cannot produce blocks",
-    )?;
-    ensure_wallet_can_validate(system, &wallet).map_err(anyhow::Error::msg)?;
-
-    let controller = Arc::new(DbftConsensusController::new(
-        system.clone(),
-        settings.clone(),
-    ));
+    let consensus_runtime = signer_runtime
+        .filter(|rt| rt.has_purpose(&neo_keystore::signing::SignPurpose::Consensus));
+    let controller = if let Some(runtime) = consensus_runtime {
+        let unified = Arc::new(
+            UnifiedConsensusSigner::new(protocol_settings.network, runtime)
+                .context("failed to initialize unified consensus signer bridge")?,
+        );
+        ensure_unified_signer_can_validate(system, &unified).map_err(anyhow::Error::msg)?;
+        let ctrl = Arc::new(DbftConsensusController::new_with_unified_signer(
+            system.clone(),
+            settings.clone(),
+            unified,
+        ));
+        if settings.auto_start {
+            ctrl.start_with_unified_signer();
+        }
+        ctrl
+    } else {
+        let provider = wallet_provider.context(
+            "dBFT validator mode requires a wallet provider or consensus-authorized unified signer; refusing to start a node that cannot produce blocks",
+        )?;
+        let wallet = provider.get_wallet().context(
+            "dBFT validator mode requires a loaded wallet or consensus-authorized unified signer; refusing to start a node that cannot produce blocks",
+        )?;
+        ensure_wallet_can_validate(system, &wallet).map_err(anyhow::Error::msg)?;
+        Arc::new(DbftConsensusController::new(
+            system.clone(),
+            settings.clone(),
+        ))
+    };
     add_service::<DbftConsensusController, _>(
         system,
         Arc::clone(&controller),

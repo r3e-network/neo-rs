@@ -85,6 +85,12 @@ struct Args {
     #[arg(long)]
     hold_dispatch: bool,
 
+    /// Explicit TEE backend (`software`, `intel-sgx`, `intel-tdx`, `amd-sev-snp`,
+    /// `aws-nitro`, `azure-confidential`, `gcp-confidential`, `arm-cca`).
+    /// When omitted, runs the reference simulation enclave.
+    #[arg(long)]
+    tee_backend: Option<String>,
+
     /// Optional bind address for the official Neo C# `v3.11.3` `SignClient`
     /// gRPC compatibility server (`servicepb.SecureSign`).
     #[cfg(feature = "signclient-grpc")]
@@ -148,6 +154,13 @@ async fn main() -> Result<()> {
         );
     }
 
+    let tee_backend = match args.tee_backend.as_deref() {
+        Some(raw) => Some(raw.parse::<neo_keystore::tee::TeeBackend>().map_err(|msg| {
+            anyhow::anyhow!("invalid --tee-backend '{raw}': {msg}")
+        })?),
+        None => None,
+    };
+
     let config = SignerServerConfig {
         bind_addr: args.bind,
         tls: TlsPaths {
@@ -164,6 +177,7 @@ async fn main() -> Result<()> {
         session_lifetime_ms: DEFAULT_SESSION_LIFETIME_MS,
         max_challenge_age_ms: MAX_ATTESTATION_CLOCK_SKEW_MS,
         faults,
+        tee_backend,
     };
 
     let server = match args.client_authorization {

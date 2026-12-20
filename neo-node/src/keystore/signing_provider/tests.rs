@@ -657,3 +657,34 @@ fn remote_tss_provider_refuses_fallback_without_tss_feature() {
         .to_string();
     assert!(err.contains("remote_tss") && err.contains("tss"));
 }
+
+#[test]
+fn watermark_slot_for_consensus_phases_preserves_liveness() {
+    let make_fields = |phase: &str| {
+        BTreeMap::from([
+            ("block_height".to_string(), "100".to_string()),
+            ("view_number".to_string(), "0".to_string()),
+            ("phase".to_string(), phase.to_string()),
+        ])
+    };
+
+    for locked in [
+        "prepare_request",
+        "prepare_response",
+        "commit_block",
+        "commit_envelope",
+    ] {
+        assert!(
+            watermark_slot_for_fields(860_833_102, &SignPurpose::Consensus, &make_fields(locked))
+                .is_some(),
+            "phase '{locked}' must be locked by double-sign watermark"
+        );
+    }
+    for unlocked in ["change_view", "recovery_request", "recovery_message"] {
+        assert!(
+            watermark_slot_for_fields(860_833_102, &SignPurpose::Consensus, &make_fields(unlocked))
+                .is_none(),
+            "phase '{unlocked}' must NOT be locked (preserves dBFT liveness)"
+        );
+    }
+}

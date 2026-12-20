@@ -450,6 +450,37 @@ pub fn verify_audit_chain(events: &[AuditEvent]) -> Result<(), AuditError> {
     Ok(())
 }
 
+/// Verifies internal schema version, monotonic sequence continuity,
+/// `previous_hash` linkage, and SHA-256 self-hashes across a truncated tail
+/// slice starting at any sequence number.
+pub fn verify_audit_tail_chain(events: &[AuditEvent]) -> Result<(), AuditError> {
+    let Some((first, rest)) = events.split_first() else {
+        return Ok(());
+    };
+    if first.schema_version != AUDIT_SCHEMA_VERSION {
+        return Err(AuditError::UnsupportedVersion(first.schema_version));
+    }
+    if first.compute_hash()? != first.event_hash {
+        return Err(AuditError::BrokenChain(first.sequence));
+    }
+    let mut expected_sequence = first.sequence.saturating_add(1);
+    let mut previous_hash = first.event_hash.as_str();
+    for event in rest {
+        if event.schema_version != AUDIT_SCHEMA_VERSION {
+            return Err(AuditError::UnsupportedVersion(event.schema_version));
+        }
+        if event.sequence != expected_sequence || event.previous_hash != previous_hash {
+            return Err(AuditError::BrokenChain(event.sequence));
+        }
+        if event.compute_hash()? != event.event_hash {
+            return Err(AuditError::BrokenChain(event.sequence));
+        }
+        expected_sequence = expected_sequence.saturating_add(1);
+        previous_hash = event.event_hash.as_str();
+    }
+    Ok(())
+}
+
 fn validate_input(input: &AuditInput) -> Result<(), AuditError> {
     if input.outcome_code.is_empty()
         || input.outcome_code.len() > 128

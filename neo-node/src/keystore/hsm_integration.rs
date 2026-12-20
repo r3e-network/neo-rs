@@ -5,7 +5,7 @@
 
 use crate::cli::NodeCli;
 use anyhow::{Result, anyhow};
-use neo_keystore::hsm::{ConsoleCredentialProvider, HsmConfig, HsmDeviceType, HsmRuntime};
+use neo_keystore::hsm::{ChainedCredentialProvider, HsmConfig, HsmDeviceType, HsmRuntime};
 
 pub(crate) use neo_keystore::hsm::print_hsm_status;
 
@@ -31,7 +31,7 @@ fn config_from_cli(cli: &NodeCli) -> Result<HsmConfig> {
 /// console credential provider is injected here; `neo-hsm` itself no longer
 /// reads stdin.
 pub(crate) async fn initialize_hsm(cli: &NodeCli, address_version: u8) -> Result<HsmRuntime> {
-    initialize_hsm_with_credentials(cli, address_version, &ConsoleCredentialProvider).await
+    initialize_hsm_with_credentials(cli, address_version, &ChainedCredentialProvider).await
 }
 
 /// Initializes an HSM while supplying credentials from outside the terminal.

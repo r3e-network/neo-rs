@@ -13,9 +13,10 @@
 //! PIN material is returned as [`Zeroizing<String>`] so it is cleared on drop,
 //! exactly as the console prompt already did.
 
-use crate::hsm::error::HsmResult;
+use crate::hsm::error::{HsmError, HsmResult};
 use crate::hsm::pin::prompt_pin;
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
+use std::path::PathBuf;
 use zeroize::Zeroizing;
 
 /// Source of the operator input required to authenticate a hardware device.
@@ -67,10 +68,84 @@ impl CredentialProvider for ConsoleCredentialProvider {
     }
 }
 
+/// Non-interactive-first credential provider for enterprise/systemd deployments.
+///
+/// Resolution order:
+/// 1. `NEO_HSM_PIN_FILE` (explicit file path, trimmed of trailing CR/LF),
+/// 2. `$CREDENTIALS_DIRECTORY/neo_hsm_pin` (systemd `LoadCredential`),
+/// 3. `NEO_HSM_PIN` environment variable,
+/// 4. Interactive terminal fallback via [`ConsoleCredentialProvider`] when stdin is a TTY.
+///
+/// When no secret source is present and stdin is non-interactive, returns
+/// [`HsmError::PinRequired`] without hanging on stdin.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ChainedCredentialProvider;
+
+impl ChainedCredentialProvider {
+    /// Creates the chained credential provider.
+    pub fn new() -> Self {
+        Self
+    }
+
+    fn read_pin_file(path: &std::path::Path) -> HsmResult<Zeroizing<String>> {
+        let raw = std::fs::read_to_string(path).map_err(|e| {
+            HsmError::InitFailed(format!(
+                "failed to read HSM PIN file '{}': {e}",
+                path.display()
+            ))
+        })?;
+        let trimmed = raw.trim_end_matches(&['\r', '\n'][..]).to_string();
+        if trimmed.is_empty() {
+            return Err(HsmError::PinRequired);
+        }
+        Ok(Zeroizing::new(trimmed))
+    }
+
+    fn resolve_non_interactive() -> HsmResult<Option<Zeroizing<String>>> {
+        if let Ok(file_path) = std::env::var("NEO_HSM_PIN_FILE") {
+            let trimmed = file_path.trim();
+            if !trimmed.is_empty() {
+                return Self::read_pin_file(std::path::Path::new(trimmed)).map(Some);
+            }
+        }
+        if let Ok(cred_dir) = std::env::var("CREDENTIALS_DIRECTORY") {
+            let candidate = PathBuf::from(cred_dir.trim()).join("neo_hsm_pin");
+            if candidate.is_file() {
+                return Self::read_pin_file(&candidate).map(Some);
+            }
+        }
+        if let Ok(env_pin) = std::env::var("NEO_HSM_PIN") {
+            let zeroized = Zeroizing::new(env_pin);
+            if !zeroized.is_empty() {
+                return Ok(Some(zeroized));
+            }
+        }
+        Ok(None)
+    }
+}
+
+impl CredentialProvider for ChainedCredentialProvider {
+    fn request_pin(&self, device_name: &str) -> HsmResult<Zeroizing<String>> {
+        if let Some(pin) = Self::resolve_non_interactive()? {
+            return Ok(pin);
+        }
+        if io::stdin().is_terminal() {
+            return ConsoleCredentialProvider.request_pin(device_name);
+        }
+        Err(HsmError::PinRequired)
+    }
+
+    fn confirm_device_unlock(&self, device_name: &str) -> HsmResult<()> {
+        if io::stdin().is_terminal() {
+            return ConsoleCredentialProvider.confirm_device_unlock(device_name);
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hsm::error::HsmError;
 
     /// Proves the injection surface: a library consumer supplies the PIN and
     /// never touches stdin.

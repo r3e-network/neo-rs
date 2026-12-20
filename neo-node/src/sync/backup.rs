@@ -36,13 +36,16 @@ pub(crate) const BACKUP_MANIFEST: &str = "BACKUP_MANIFEST";
 /// any other value instead of guessing at the layout.
 const MANIFEST_FORMAT: &str = "neo-rs-backup/1";
 
-/// Plain files that sit next to the primary store's database files. RocksDB
-/// does not know them, so a checkpoint alone would drop them and the restored
-/// node would no longer be able to tell which network the data belongs to.
-const STORE_SIDE_FILES: [&str; 3] = [
+/// Plain files that sit next to the primary store's database files. MDBX
+/// does not manage these sidecars, so a checkpoint alone would drop them and
+/// the restored node would lose network/schema markers or pending journals.
+const STORE_SIDE_FILES: [&str; 6] = [
     crate::startup::NETWORK_METADATA_FILE,
     crate::startup::VERSION_METADATA_FILE,
     crate::ops::schema_version::SCHEMA_METADATA_FILE,
+    "oracle_pending.jsonl",
+    "deferred_relay.jsonl",
+    "anchors.jsonl",
 ];
 
 /// Outcome of one finished backup.
@@ -115,10 +118,10 @@ pub(crate) fn create_backup(
     if let Some((_, primary_path)) = primary
         && let Err(err) = copy_store_side_files(storage_path, primary_path)
     {
-        warn!(target: "neo", error = %err, "storage marker files were not copied");
+        warn!(target: "neo", error = %err, "storage marker and journal sidecar files were not fully copied");
     }
 
-    let fields = manifest_fields(
+    let mut fields = manifest_fields(
         system,
         &stores,
         primary.map(|(index, _)| stores[index].name.as_str()),
@@ -126,6 +129,9 @@ pub(crate) fn create_backup(
         hash_at_start.as_ref().map(ToString::to_string),
         height_at_end,
     );
+    for store in &stores {
+        append_store_checksums(&store.name, &store.checkpoint_path, &mut fields)?;
+    }
     write_manifest(&target.join(BACKUP_MANIFEST), &fields).inspect_err(|err| {
         error!(
             target: "neo",
@@ -215,6 +221,93 @@ pub(crate) fn same_path(a: &Path, b: &Path) -> bool {
     resolve(a) == resolve(b)
 }
 
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<usize, String> {
+    fs::create_dir_all(dst)
+        .map_err(|err| format!("failed to create directory {}: {err}", dst.display()))?;
+    let mut copied = 0usize;
+    let entries = fs::read_dir(src)
+        .map_err(|err| format!("failed to read directory {}: {err}", src.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|err| format!("failed to read entry in {}: {err}", src.display()))?;
+        let file_type = entry
+            .file_type()
+            .map_err(|err| format!("failed to inspect {}: {err}", entry.path().display()))?;
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        if file_type.is_dir() {
+            copied += copy_dir_recursive(&from, &to)?;
+        } else if file_type.is_file() {
+            fs::copy(&from, &to).map_err(|err| {
+                format!(
+                    "failed to copy {} to {}: {err}",
+                    from.display(),
+                    to.display()
+                )
+            })?;
+            copied += 1;
+        }
+    }
+    Ok(copied)
+}
+
+fn sha256_file_hex(path: &Path) -> Result<String, String> {
+    use std::io::Read;
+    let mut file = fs::File::open(path)
+        .map_err(|err| format!("failed to open {} for checksum: {err}", path.display()))?;
+    let mut hasher = neo_cryptography::Sha256Hasher::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let read = file
+            .read(&mut buf)
+            .map_err(|err| format!("failed to read {} for checksum: {err}", path.display()))?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buf[..read]);
+    }
+    Ok(neo_cryptography::Hex::encode(hasher.finalize()))
+}
+
+fn collect_store_files(
+    store_name: &str,
+    root: &Path,
+    current: &Path,
+    out: &mut Vec<(String, String)>,
+) -> Result<(), String> {
+    let entries = fs::read_dir(current)
+        .map_err(|err| format!("failed to read directory {}: {err}", current.display()))?;
+    let mut paths: Vec<_> = entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .collect();
+    paths.sort();
+    for path in paths {
+        if path.is_dir() {
+            collect_store_files(store_name, root, &path, out)?;
+        } else if path.is_file() {
+            let rel = path
+                .strip_prefix(root)
+                .map_err(|err| format!("failed to relativize {}: {err}", path.display()))?;
+            let rel_posix = rel
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("/");
+            let digest = sha256_file_hex(&path)?;
+            out.push((format!("sha256.{store_name}/{rel_posix}"), digest));
+        }
+    }
+    Ok(())
+}
+
+fn append_store_checksums(
+    store_name: &str,
+    checkpoint_path: &Path,
+    fields: &mut Vec<(String, String)>,
+) -> Result<(), String> {
+    collect_store_files(store_name, checkpoint_path, checkpoint_path, fields)
+}
+
 fn copy_store_side_files(storage_path: Option<&str>, primary_copy: &Path) -> Result<(), String> {
     let source = storage_path
         .map(Path::new)
@@ -229,11 +322,30 @@ fn copy_store_side_files(storage_path: Option<&str>, primary_copy: &Path) -> Res
             .map(|_| copied += 1)
             .map_err(|err| format!("failed to copy {}: {err}", from.display()))?;
     }
+    if let Ok(entries) = fs::read_dir(source) {
+        for entry in entries.flatten() {
+            let file_name = entry.file_name();
+            let name_str = file_name.to_string_lossy();
+            if name_str.starts_with("consensus-watermark-") && name_str.ends_with(".jsonl") {
+                let from = entry.path();
+                if from.is_file() {
+                    fs::copy(&from, primary_copy.join(&file_name))
+                        .map(|_| copied += 1)
+                        .map_err(|err| format!("failed to copy {}: {err}", from.display()))?;
+                }
+            }
+        }
+    }
+    let history_src = source.join("history");
+    let history_dst = primary_copy.join("history");
+    if history_src.is_dir() && !history_dst.exists() {
+        copied += copy_dir_recursive(&history_src, &history_dst)?;
+    }
     if copied > 0 {
         info!(
             target: "neo",
             files = copied,
-            "storage marker files added to the backup"
+            "storage marker and sidecar files added to the backup"
         );
     }
     Ok(())
@@ -328,9 +440,7 @@ fn write_manifest(path: &Path, fields: &[(String, String)]) -> Result<(), String
 }
 
 /// Reads a manifest written by [`write_manifest`]. Later lines win, as a
-/// restore script reading the file line by line would let them. Only the
-/// restore drill reads it back; the node itself only writes manifests.
-#[cfg(test)]
+/// restore script reading the file line by line would let them.
 pub(crate) fn read_manifest(
     path: &Path,
 ) -> Result<std::collections::BTreeMap<String, String>, String> {
@@ -356,6 +466,200 @@ pub(crate) fn read_manifest(
         ));
     }
     Ok(fields)
+}
+
+/// Validates a backup directory's manifest, MDBX database presence, and every
+/// recorded `sha256.*` file checksum. Returns the number of verified files.
+pub(crate) fn verify_backup(backup_dir: &Path) -> Result<usize, String> {
+    let manifest_path = backup_dir.join(BACKUP_MANIFEST);
+    if !manifest_path.is_file() {
+        return Err(format!(
+            "{} is not a neo-rs backup (missing {})",
+            backup_dir.display(),
+            BACKUP_MANIFEST
+        ));
+    }
+    let fields = read_manifest(&manifest_path)?;
+    let stores_raw = fields
+        .get("stores")
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "backup manifest lists no stores".to_string())?;
+    let primary = fields
+        .get("primary_store")
+        .map(String::as_str)
+        .filter(|s| !s.is_empty());
+
+    for name in stores_raw.split(',').filter(|s| !s.is_empty()) {
+        let store_dir = backup_dir.join(name);
+        if !store_dir.is_dir() {
+            return Err(format!(
+                "backup store directory missing: {}",
+                store_dir.display()
+            ));
+        }
+        if primary.is_none_or(|p| p == name) && !store_dir.join("mdbx.dat").is_file() {
+            return Err(format!(
+                "backup store '{}' is missing mdbx.dat at {}",
+                name,
+                store_dir.display()
+            ));
+        }
+    }
+
+    let mut verified = 0usize;
+    for (key, expected_hex) in &fields {
+        let Some(rel) = key.strip_prefix("sha256.") else {
+            continue;
+        };
+        if rel.is_empty() || rel.contains("..") || rel.starts_with('/') || rel.contains('\\') {
+            return Err(format!("unsafe path in backup checksum key '{key}'"));
+        }
+        let file_path = backup_dir.join(rel);
+        if !file_path.is_file() {
+            return Err(format!(
+                "backup file missing for checksum entry '{key}': {}",
+                file_path.display()
+            ));
+        }
+        let actual_hex = sha256_file_hex(&file_path)?;
+        if !actual_hex.eq_ignore_ascii_case(expected_hex) {
+            return Err(format!(
+                "SHA-256 mismatch for {}: expected {expected_hex}, got {actual_hex}",
+                file_path.display()
+            ));
+        }
+        verified += 1;
+    }
+    Ok(verified)
+}
+
+/// Merges lines from `existing_wm` into `restored_wm` without deleting any
+/// pre-existing watermark records, ensuring a restore never rolls back a
+/// higher local dBFT/StateRoot double-sign watermark.
+fn preserve_higher_watermark_file(existing_wm: &Path, restored_wm: &Path) -> Result<(), String> {
+    let existing = fs::read_to_string(existing_wm)
+        .map_err(|err| format!("failed to read existing watermark {}: {err}", existing_wm.display()))?;
+    let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut merged = Vec::new();
+    if restored_wm.is_file() {
+        let restored = fs::read_to_string(restored_wm).map_err(|err| {
+            format!(
+                "failed to read restored watermark {}: {err}",
+                restored_wm.display()
+            )
+        })?;
+        for line in restored.lines() {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+                merged.push(trimmed.to_string());
+            }
+        }
+    }
+    for line in existing.lines() {
+        let trimmed = line.trim();
+        if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+            merged.push(trimmed.to_string());
+        }
+    }
+    let mut out = merged.join("\n");
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    fs::write(restored_wm, out).map_err(|err| {
+        format!(
+            "failed to write merged watermark {}: {err}",
+            restored_wm.display()
+        )
+    })
+}
+
+/// Verifies and restores a backup directory into `to/<store>` (or original
+/// manifest paths when `to` is `None`). Existing destinations are preserved as
+/// `<dest>.pre-restore-<timestamp>`, and any higher local
+/// `consensus-watermark-*.jsonl` files are merged forward so watermarks never
+/// regress.
+pub(crate) fn restore_backup(
+    backup_dir: &Path,
+    to: Option<&Path>,
+    dry_run: bool,
+) -> Result<usize, String> {
+    let source = absolute_target(backup_dir)?;
+    let verified = verify_backup(&source)?;
+    let fields = read_manifest(&source.join(BACKUP_MANIFEST))?;
+    let stores_raw = fields
+        .get("stores")
+        .ok_or_else(|| "backup manifest lists no stores".to_string())?;
+
+    let mut plan = Vec::new();
+    for name in stores_raw.split(',').filter(|s| !s.is_empty()) {
+        let orig = fields
+            .get(&format!("store.{name}"))
+            .ok_or_else(|| format!("manifest missing original path for store '{name}'"))?;
+        let dest = match to {
+            Some(root) => absolute_target(&root.join(name))?,
+            None => absolute_target(Path::new(orig))?,
+        };
+        if dest.starts_with(&source) || source.starts_with(&dest) {
+            return Err(format!(
+                "refusing to restore store '{name}' overlapping backup directory ({} <-> {})",
+                dest.display(),
+                source.display()
+            ));
+        }
+        plan.push((name.to_string(), source.join(name), dest));
+    }
+
+    if dry_run {
+        for (name, src, dst) in &plan {
+            info!(
+                target: "neo",
+                store = %name,
+                from = %src.display(),
+                to = %dst.display(),
+                "restore dry-run plan"
+            );
+        }
+        return Ok(verified);
+    }
+
+    let stamp = unix_secs();
+    for (name, src, dst) in plan {
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent).map_err(|err| {
+                format!("failed to create parent directory {}: {err}", parent.display())
+            })?;
+        }
+        let backup_existing = if dst.exists() {
+            let old = dst.with_file_name(format!(
+                "{}.pre-restore-{stamp}",
+                dst.file_name().unwrap_or_default().to_string_lossy()
+            ));
+            fs::rename(&dst, &old).map_err(|err| {
+                format!(
+                    "failed to move existing {} to {}: {err}",
+                    dst.display(),
+                    old.display()
+                )
+            })?;
+            Some(old)
+        } else {
+            None
+        };
+        copy_dir_recursive(&src, &dst)
+            .map_err(|err| format!("failed to restore store '{name}': {err}"))?;
+        if let Some(old_dir) = backup_existing
+            && let Ok(entries) = fs::read_dir(&old_dir)
+        {
+            for entry in entries.flatten() {
+                let file_name = entry.file_name();
+                let name_str = file_name.to_string_lossy();
+                if name_str.starts_with("consensus-watermark-") && name_str.ends_with(".jsonl") {
+                    preserve_higher_watermark_file(&entry.path(), &dst.join(&file_name))?;
+                }
+            }
+        }
+    }
+    Ok(verified)
 }
 
 /// Reports the state of the node's backup job to the admin console.

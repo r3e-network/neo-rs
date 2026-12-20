@@ -150,6 +150,7 @@ pub(crate) async fn start_signer_with(
         session_lifetime_ms: DEFAULT_SESSION_LIFETIME_MS,
         max_challenge_age_ms: MAX_ATTESTATION_CLOCK_SKEW_MS,
         faults,
+        tee_backend: None,
     };
 
     let server = spawn_signer_server(config).await.expect("server starts");

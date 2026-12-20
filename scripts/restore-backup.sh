@@ -13,10 +13,10 @@ set -euo pipefail
 #   -y, --yes           do not prompt
 #   -h, --help          show this help
 #
-# <backup_dir> is what `neo-node --backup-dir`, the admin console's "back up
-# now" button or scripts/backup-rocksdb.sh wrote: one RocksDB checkpoint per
-# store and a BACKUP_MANIFEST naming them. Without --to/--store the stores go
-# back to the directories they were taken from.
+# <backup_dir> is what `neo-node db backup`, `neo-node --backup-dir`, or the
+# admin console's "back up now" button wrote: one MDBX + StaticFiles snapshot
+# per store and a BACKUP_MANIFEST naming them with SHA-256 checksums. Without
+# --to/--store the stores go back to the directories they were taken from.
 #
 # A directory that already sits at a destination is renamed to
 # <dir>.pre-restore-<timestamp>; nothing is deleted and the backup itself is
@@ -114,7 +114,7 @@ plan() {
     source_path="$(manifest_value "store.$name")" ||
       die "the manifest lists store '$name' but not where it came from"
     copy="$SOURCE/$name"
-    [[ -f "$copy/CURRENT" ]] || die "the copy of store '$name' is missing or incomplete: $copy"
+    [[ -f "$copy/mdbx.dat" ]] || die "the copy of store '$name' is missing mdbx.dat: $copy"
     if [[ -n "$TO" ]]; then dest="$TO/$name"; else dest="$source_path"; fi
     if [[ ${#OVERRIDE_NAMES[@]} -gt 0 ]]; then
       for i in "${!OVERRIDE_NAMES[@]}"; do
@@ -153,10 +153,34 @@ elif command -v tasklist >/dev/null 2>&1; then
 fi
 if command -v fuser >/dev/null 2>&1; then
   for dest in "${DEST_PATHS[@]}"; do
-    if [[ -f "$dest/LOCK" ]] && fuser "$dest/LOCK" >/dev/null 2>&1; then
-      die "$dest/LOCK is held by another process"
+    if [[ -f "$dest/mdbx.lck" ]] && fuser "$dest/mdbx.lck" >/dev/null 2>&1; then
+      die "$dest/mdbx.lck is held by another process"
     fi
   done
+fi
+
+# Verify SHA-256 checksums recorded in BACKUP_MANIFEST when a hash tool is available.
+HASH_CMD=""
+if command -v sha256sum >/dev/null 2>&1; then
+  HASH_CMD="sha256sum"
+elif command -v shasum >/dev/null 2>&1; then
+  HASH_CMD="shasum -a 256"
+fi
+if [[ -n "$HASH_CMD" ]]; then
+  while IFS= read -r line; do
+    line="${line%$'\r'}"
+    if [[ "$line" == sha256.*=* ]]; then
+      rel="${line#sha256.}"
+      rel="${rel%%=*}"
+      expected="${line#*=}"
+      case "$rel" in
+        ""|/*|*..*|*\\*) die "unsafe checksum path in manifest: $rel" ;;
+      esac
+      [[ -f "$SOURCE/$rel" ]] || die "missing backup file for checksum: $SOURCE/$rel"
+      actual="$($HASH_CMD "$SOURCE/$rel" | awk '{print $1}')"
+      [[ "$actual" == "$expected" ]] || die "SHA-256 mismatch for $SOURCE/$rel (expected $expected, got $actual)"
+    fi
+  done <"$MANIFEST"
 fi
 
 echo "restoring from backup: $SOURCE"
@@ -188,6 +212,19 @@ for index in "${!DEST_NAMES[@]}"; do
   echo "  copying $name ..."
   cp -a "$SOURCE/$name" "$dest" ||
     die "failed to copy store '$name'; the stores before it were already replaced"
+  # Preserve any higher local consensus double-sign watermark records.
+  if [[ -d "$dest.pre-restore-$TIMESTAMP" ]]; then
+    for wm in "$dest.pre-restore-$TIMESTAMP"/consensus-watermark-*.jsonl; do
+      [[ -f "$wm" ]] || continue
+      wm_base="$(basename "$wm")"
+      if [[ -f "$dest/$wm_base" ]]; then
+        awk '!seen[$0]++ && NF' "$dest/$wm_base" "$wm" >"$dest/$wm_base.merged" &&
+          mv "$dest/$wm_base.merged" "$dest/$wm_base"
+      else
+        cp -p "$wm" "$dest/$wm_base"
+      fi
+    done
+  fi
 done
 
 PRIMARY="$(manifest_value primary_store || true)"

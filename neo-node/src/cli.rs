@@ -278,6 +278,30 @@ pub(crate) enum DbCommand {
         #[arg(long, value_name = "HEIGHT")]
         keep_from_height: u32,
     },
+    /// Create a consistent online MDBX backup with SHA-256 manifest checksums.
+    Backup {
+        /// New destination backup directory (must not exist).
+        #[arg(long, value_name = "DIR")]
+        target: PathBuf,
+    },
+    /// Verify a backup directory's manifest, `mdbx.dat`, and SHA-256 file checksums.
+    VerifyBackup {
+        /// Backup directory containing `BACKUP_MANIFEST`.
+        #[arg(value_name = "DIR")]
+        backup_dir: PathBuf,
+    },
+    /// Verify and restore a backup directory without regressing double-sign watermarks.
+    Restore {
+        /// Backup directory containing `BACKUP_MANIFEST`.
+        #[arg(value_name = "DIR")]
+        backup_dir: PathBuf,
+        /// Optional root directory to restore every store under (`<ROOT>/<store>`).
+        #[arg(long, value_name = "ROOT")]
+        to: Option<PathBuf>,
+        /// Validate and print the restore plan without modifying disk.
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 /// Grouped state snapshot subcommands (`neo-node snapshot <ACTION>`).
@@ -1146,6 +1170,22 @@ pub(crate) struct NodeCli {
     /// Internal RPC endpoint populated by `neo-node mcp --rpc`.
     #[arg(long, hide = true)]
     pub mcp_rpc: Option<String>,
+
+    /// Internal backup directory populated by `neo-node db verify-backup`.
+    #[arg(long, hide = true)]
+    pub verify_backup_dir: Option<PathBuf>,
+
+    /// Internal backup directory populated by `neo-node db restore`.
+    #[arg(long, hide = true)]
+    pub restore_backup_dir: Option<PathBuf>,
+
+    /// Internal destination root populated by `neo-node db restore --to`.
+    #[arg(long, hide = true)]
+    pub restore_backup_to: Option<PathBuf>,
+
+    /// Internal dry-run flag populated by `neo-node db restore --dry-run`.
+    #[arg(long, hide = true, default_value_t = false)]
+    pub restore_backup_dry_run: bool,
 }
 
 impl NodeCli {
@@ -1238,6 +1278,21 @@ impl NodeCli {
                     self.storage = Some(storage);
                     self.backend = Some("mdbx".to_string());
                     self.prune_history_keep_from = Some(keep_from_height);
+                }
+                DbCommand::Backup { target } => {
+                    self.backup_dir = Some(target);
+                }
+                DbCommand::VerifyBackup { backup_dir } => {
+                    self.verify_backup_dir = Some(backup_dir);
+                }
+                DbCommand::Restore {
+                    backup_dir,
+                    to,
+                    dry_run,
+                } => {
+                    self.restore_backup_dir = Some(backup_dir);
+                    self.restore_backup_to = to;
+                    self.restore_backup_dry_run = dry_run;
                 }
             },
             NodeCommand::Snapshot { action } => match action {

@@ -16,10 +16,19 @@ use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 impl ConsensusActor {
+    #[cfg(test)]
     pub(super) fn new(
         system: Arc<neo_system::NeoSystem>,
         settings: DbftSettings,
         wallet: Arc<dyn Wallet>,
+    ) -> Self {
+        Self::new_with_source(system, settings, ConsensusSignerSource::Wallet(wallet))
+    }
+
+    pub(super) fn new_with_source(
+        system: Arc<neo_system::NeoSystem>,
+        settings: DbftSettings,
+        signer_source: ConsensusSignerSource,
     ) -> Self {
         let recovery_path = resolve_recovery_path(&settings.recovery_logs);
         let recovery_store = open_recovery_store(&system, &settings);
@@ -65,7 +74,7 @@ impl ConsensusActor {
         Self {
             system,
             settings,
-            wallet,
+            signer_source,
             service: None,
             event_rx: None,
             proposal_transactions: HashMap::new(),
@@ -176,7 +185,12 @@ impl ConsensusActor {
     }
 
     fn find_signing_key(&self, validators: &[neo_cryptography::ECPoint]) -> Option<u8> {
-        find_signing_key(&self.wallet, validators)
+        match &self.signer_source {
+            ConsensusSignerSource::Wallet(wallet) => find_signing_key(wallet, validators),
+            ConsensusSignerSource::Unified(signer) => {
+                find_signing_key_for_signer(signer.as_ref(), validators)
+            }
+        }
     }
 
     fn install_service(
@@ -214,11 +228,16 @@ impl ConsensusActor {
                 return;
             }
         };
-        let signer = Arc::new(WalletConsensusSigner::with_watermark(
-            self.wallet.clone(),
-            network,
-            guard,
-        ));
+        let signer: Arc<dyn neo_consensus::ConsensusSigner> = match &self.signer_source {
+            ConsensusSignerSource::Wallet(wallet) => Arc::new(WalletConsensusSigner::with_watermark(
+                wallet.clone(),
+                network,
+                guard,
+            )),
+            ConsensusSignerSource::Unified(unified) => {
+                Arc::clone(unified) as Arc<dyn neo_consensus::ConsensusSigner>
+            }
+        };
 
         self.validators = validators;
         self.validator_infos.clone_from(&validator_infos);

@@ -100,6 +100,10 @@ pub struct SignerServerConfig {
     pub max_challenge_age_ms: i64,
     /// Test-only fault-injection switches (see [`FaultPolicy`]).
     pub faults: FaultPolicy,
+    /// Optional explicit TEE backend (`software`, `intel-sgx`, `intel-tdx`,
+    /// `amd-sev-snp`, `aws-nitro`, etc.). When `None`, defaults to the
+    /// reference simulation enclave.
+    pub tee_backend: Option<crate::tee::TeeBackend>,
 }
 
 impl SignerServerConfig {
@@ -312,6 +316,7 @@ mod tests {
             session_lifetime_ms: DEFAULT_SESSION_LIFETIME_MS,
             max_challenge_age_ms: MAX_ATTESTATION_CLOCK_SKEW_MS,
             faults: FaultPolicy::default(),
+            tee_backend: None,
         }
     }
 

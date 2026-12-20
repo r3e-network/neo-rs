@@ -61,13 +61,35 @@ pub(crate) fn maybe_enable_tee_runtime(
                 .max(1)
         });
 
+    let tee_section = node_config.tee.as_ref();
     let tee_env = crate::keystore::tee_integration::TeeRuntimeEnv {
-        backend: crate::env::value("NEO_TEE_BACKEND"),
-        allow_simulation: crate::env::flag("NEO_TEE_ALLOW_SIMULATION", false),
-        expected_mrenclave: crate::env::value("NEO_TEE_SGX_EXPECTED_MRENCLAVE"),
-        expected_mrsigner: crate::env::value("NEO_TEE_SGX_EXPECTED_MRSIGNER"),
-        min_isv_svn: crate::env::value("NEO_TEE_SGX_MIN_ISV_SVN"),
-        allow_ephemeral_cvm_key: crate::env::flag("NEO_TEE_ALLOW_EPHEMERAL_CVM_KEY", false),
+        backend: crate::env::value("NEO_TEE_BACKEND")
+            .or_else(|| tee_section.and_then(|s| s.backend.clone())),
+        allow_simulation: crate::env::flag(
+            "NEO_TEE_ALLOW_SIMULATION",
+            tee_section.and_then(|s| s.allow_simulation).unwrap_or(false),
+        ),
+        expected_mrenclave: crate::env::value("NEO_TEE_SGX_EXPECTED_MRENCLAVE")
+            .or_else(|| tee_section.and_then(|s| s.expected_mrenclave.clone())),
+        expected_mrsigner: crate::env::value("NEO_TEE_SGX_EXPECTED_MRSIGNER")
+            .or_else(|| tee_section.and_then(|s| s.expected_mrsigner.clone())),
+        min_isv_svn: crate::env::value("NEO_TEE_SGX_MIN_ISV_SVN")
+            .or_else(|| tee_section.and_then(|s| s.min_isv_svn.clone())),
+        allow_ephemeral_cvm_key: crate::env::flag(
+            "NEO_TEE_ALLOW_EPHEMERAL_CVM_KEY",
+            tee_section
+                .and_then(|s| s.allow_ephemeral_cvm_key)
+                .unwrap_or(false),
+        ),
+        root_ca_der_path: crate::env::value("NEO_TEE_ROOT_CA_DER")
+            .or_else(|| tee_section.and_then(|s| s.root_ca_der_path.clone()))
+            .map(PathBuf::from),
+        amd_ask_der_path: crate::env::value("NEO_TEE_AMD_ASK_DER")
+            .or_else(|| tee_section.and_then(|s| s.amd_ask_der_path.clone()))
+            .map(PathBuf::from),
+        amd_vcek_der_path: crate::env::value("NEO_TEE_AMD_VCEK_DER")
+            .or_else(|| tee_section.and_then(|s| s.amd_vcek_der_path.clone()))
+            .map(PathBuf::from),
     };
 
     let runtime_result = if let Some(mode) = &privacy {

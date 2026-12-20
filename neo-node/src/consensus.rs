@@ -23,7 +23,7 @@ pub(crate) mod rpc;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use controller::DbftConsensusController;
+pub(crate) use controller::{DbftConsensusController, UnifiedConsensusSigner};
 
 const CONSENSUS_STATE_KEY: [u8; 1] = [0xf4];
 
@@ -69,6 +69,45 @@ fn find_signing_key(
             (index <= u8::MAX as usize && !account.is_locked() && account.has_key())
                 .then_some(index as u8)
         })
+}
+
+pub(crate) enum ConsensusSignerSource {
+    Wallet(Arc<dyn Wallet>),
+    Unified(Arc<UnifiedConsensusSigner>),
+}
+
+pub(crate) fn find_signing_key_for_signer(
+    signer: &dyn neo_consensus::ConsensusSigner,
+    validators: &[neo_cryptography::ECPoint],
+) -> Option<u8> {
+    validators
+        .iter()
+        .enumerate()
+        .find_map(|(index, public_key)| {
+            let script_hash = Contract::create_signature_contract(public_key.clone()).script_hash();
+            (index <= u8::MAX as usize && signer.can_sign(&script_hash)).then_some(index as u8)
+        })
+}
+
+pub(crate) fn ensure_unified_signer_can_validate(
+    system: &Arc<neo_system::NeoSystem>,
+    signer: &UnifiedConsensusSigner,
+) -> Result<(), String> {
+    let next_index = system.current_block_index().checked_add(1).ok_or_else(|| {
+        "dBFT cannot start because the next block height overflows u32".to_string()
+    })?;
+    let validators = load_validators(system);
+    if validators.is_empty() {
+        return Err(format!(
+            "dBFT validator mode has no validators at next block height {next_index}"
+        ));
+    }
+    if find_signing_key_for_signer(signer, &validators).is_none() {
+        return Err(format!(
+            "dBFT validator mode requires a consensus-authorized unified signer key matching a validator at next block height {next_index}"
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) fn ensure_wallet_can_validate(
@@ -123,7 +162,7 @@ impl CandidateBlockTemplate {
 struct ConsensusActor {
     system: Arc<neo_system::NeoSystem>,
     settings: DbftSettings,
-    wallet: Arc<dyn Wallet>,
+    signer_source: ConsensusSignerSource,
     service: Option<ConsensusService>,
     event_rx: Option<tokio::sync::mpsc::Receiver<neo_consensus::ConsensusEvent>>,
     proposal_transactions: HashMap<UInt256, Transaction>,

@@ -145,21 +145,23 @@ fn check_jwt_temporal_window(
     claims: &JwtAttestationClaims,
     policy: &TeeEvidencePolicy,
 ) -> TeeResult<()> {
-    if let Some(now) = policy.now_secs {
-        if let Some(exp) = claims.exp
-            && now >= exp
-        {
-            return Err(TeeError::AttestationFailed(format!(
-                "attestation JWT expired (exp={exp}, now={now})"
-            )));
-        }
-        if let Some(nbf) = claims.nbf
-            && now.saturating_add(60) < nbf
-        {
-            return Err(TeeError::AttestationFailed(format!(
-                "attestation JWT is not yet valid (nbf={nbf}, now={now})"
-            )));
-        }
+    let now = policy
+        .now_secs
+        .unwrap_or_else(neo_primitives::time_provider::unix_secs);
+    let exp = claims.exp.ok_or_else(|| {
+        TeeError::AttestationFailed("attestation JWT missing required 'exp' claim".to_string())
+    })?;
+    if now >= exp {
+        return Err(TeeError::AttestationFailed(format!(
+            "attestation JWT expired (exp={exp}, now={now})"
+        )));
+    }
+    if let Some(nbf) = claims.nbf
+        && now.saturating_add(60) < nbf
+    {
+        return Err(TeeError::AttestationFailed(format!(
+            "attestation JWT is not yet valid (nbf={nbf}, now={now})"
+        )));
     }
     Ok(())
 }
@@ -456,9 +458,9 @@ impl TeeProvider for GcpConfidentialProvider {
                 TeeError::AttestationFailed("GCP Confidential JWT missing 'hwmodel'".to_string())
             })?
             .to_string();
-        if p.get("secboot").and_then(Value::as_bool) == Some(false) {
+        if p.get("secboot").and_then(Value::as_bool) != Some(true) {
             return Err(TeeError::AttestationFailed(
-                "GCP Confidential JWT reports secboot=false".to_string(),
+                "GCP Confidential JWT must explicitly report secboot=true".to_string(),
             ));
         }
 

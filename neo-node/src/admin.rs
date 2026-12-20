@@ -41,7 +41,10 @@ mod tests;
 pub(crate) struct AdminNodeFacts {
     /// A TEE runtime was initialized successfully.
     pub tee_runtime_active: bool,
-    /// The TEE enclave verified its SGX evidence at startup (neither simulated
+    /// Active TEE backend label (e.g. `"intel-sgx"`, `"intel-tdx"`, `"amd-sev-snp"`,
+    /// `"aws-nitro"`, `"software"`).
+    pub tee_backend_name: Option<&'static str>,
+    /// The TEE enclave verified its hardware evidence at startup (neither simulated
     /// nor a debug enclave).
     pub tee_hardware_attested: bool,
     /// The TEE-sealed wallet is the active signing backend.
@@ -50,6 +53,10 @@ pub(crate) struct AdminNodeFacts {
     pub hsm_wallet_enabled: bool,
     /// A NEP-6 wallet was opened.
     pub nep6_wallet_enabled: bool,
+    /// Active unified signer backend label (covers walletless TPM2/Remote/TEE/TSS).
+    pub signer_backend_label: Option<&'static str>,
+    /// Active unified signer security level label (`"hsm"`, `"hardware"`, `"host-sealed"`, `"software"`).
+    pub signer_security_level: Option<&'static str>,
     /// The oracle service is running.
     pub oracle_enabled: bool,
     /// State-root verification is active.
@@ -72,6 +79,8 @@ impl AdminNodeFacts {
             "tee"
         } else if self.nep6_wallet_enabled {
             "nep6"
+        } else if let Some(label) = self.signer_backend_label {
+            label
         } else {
             "none"
         }
@@ -88,6 +97,8 @@ impl AdminNodeFacts {
             }
         } else if self.nep6_wallet_enabled {
             "software"
+        } else if let Some(level) = self.signer_security_level {
+            level
         } else {
             "none"
         }

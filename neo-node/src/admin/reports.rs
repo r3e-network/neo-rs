@@ -245,6 +245,11 @@ pub(super) fn signers_report(
                 scope: "sign:oracle-response".to_string(),
                 enabled: facts.oracle_enabled,
             },
+            PrincipalInfo {
+                name: "neo-consensus-service".to_string(),
+                scope: "sign:consensus".to_string(),
+                enabled: facts.consensus_enabled,
+            },
         ],
     }
 }
@@ -268,7 +273,17 @@ pub(super) fn tee_report(node_config: &NodeConfig, facts: &AdminNodeFacts) -> Te
     // that actually verified SGX evidence; a simulated or debug enclave, or a
     // build without `tee-sgx`, seals on the host.
     let mode = if facts.tee_hardware_attested {
-        "hardware-sgx"
+        match facts.tee_backend_name {
+            Some("intel-tdx") => "hardware-tdx",
+            Some("amd-sev-snp") => "hardware-sev-snp",
+            Some("aws-nitro") => "hardware-nitro",
+            Some("azure-confidential") => "hardware-azure-cvm",
+            Some("gcp-confidential") => "hardware-gcp-cvm",
+            Some("arm-cca") => "hardware-arm-cca",
+            _ => "hardware-sgx",
+        }
+    } else if facts.tee_backend_name == Some("software") && facts.tee_runtime_active {
+        "software"
     } else if facts.tee_runtime_active {
         "host-sealed"
     } else {
@@ -479,9 +494,7 @@ pub(super) fn read_audit_tail(path: &str) -> JsonValue {
                 .unwrap_or_else(|_| json!({ "raw": line.trim() }))
         })
         .collect();
-    let (chain_valid, verified_events, chain_error) = if truncated {
-        (JsonValue::Null, JsonValue::Null, JsonValue::Null)
-    } else {
+    let (chain_valid, verified_events, chain_error) = {
         let mut parsed = Vec::with_capacity(lines.len());
         let mut parse_err = None;
         for (idx, line) in lines.iter().enumerate() {
@@ -500,7 +513,12 @@ pub(super) fn read_audit_tail(path: &str) -> JsonValue {
         if let Some(err) = parse_err {
             (json!(false), JsonValue::Null, json!(err))
         } else {
-            match neo_probe::ai_agent::verify_audit_chain(&parsed) {
+            let check = if truncated {
+                neo_probe::ai_agent::verify_audit_tail_chain(&parsed)
+            } else {
+                neo_probe::ai_agent::verify_audit_chain(&parsed)
+            };
+            match check {
                 Ok(()) => (json!(true), json!(parsed.len()), JsonValue::Null),
                 Err(err) => (json!(false), JsonValue::Null, json!(err.to_string())),
             }

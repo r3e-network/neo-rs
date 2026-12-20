@@ -23,6 +23,31 @@ pub(crate) struct DiagnosticsSection {
     _extra: std::collections::BTreeMap<String, toml::Value>,
 }
 
+/// Optional `[tee]` runtime configuration section (env vars take precedence).
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct TeeSection {
+    /// Explicit TEE backend (`software`, `intel-sgx`, `intel-tdx`, `amd-sev-snp`,
+    /// `aws-nitro`, `azure-confidential`, `gcp-confidential`, `arm-cca`).
+    pub backend: Option<String>,
+    /// Allow SGX simulation in release builds (never for production).
+    pub allow_simulation: Option<bool>,
+    /// Allow volatile ephemeral CVM session key bound into hardware quote report_data.
+    pub allow_ephemeral_cvm_key: Option<bool>,
+    /// Optional DER-encoded vendor root CA path for chain verification.
+    pub root_ca_der_path: Option<String>,
+    /// Optional DER-encoded AMD ASK intermediate certificate path.
+    pub amd_ask_der_path: Option<String>,
+    /// Optional DER-encoded AMD VCEK leaf certificate path.
+    pub amd_vcek_der_path: Option<String>,
+    /// Expected SGX MRENCLAVE hex pin.
+    pub expected_mrenclave: Option<String>,
+    /// Expected SGX MRSIGNER hex pin.
+    pub expected_mrsigner: Option<String>,
+    /// Minimum SGX ISV SVN.
+    pub min_isv_svn: Option<String>,
+}
+
 /// Strictly opt-in encrypted-mempool privacy mode configuration.
 ///
 /// With `enabled = false` (the default, or when the section is absent) the
@@ -101,6 +126,8 @@ pub(crate) struct NodeConfig {
     pub diagnostics: Option<DiagnosticsSection>,
     /// Strictly opt-in encrypted-mempool privacy mode configuration.
     pub privacy: Option<PrivacySection>,
+    /// Optional TEE hardware/software backend configuration.
+    pub tee: Option<TeeSection>,
     /// One-shot bootstrap from an NGD data package (see `fast_sync.rs`).
     pub fast_sync: FastSyncSection,
     /// One-shot bootstrap from a NeoFS archive container (see

@@ -46,17 +46,17 @@ async fn dbft_startup_rejects_missing_provider_wallet_and_network_mismatch() {
     let system = NeoSystem::new(settings.clone(), None, None).expect("neo system");
     let configured = dbft_settings(settings.network);
 
-    let error = maybe_enable_dbft_consensus(&configured, &settings, &system, None)
+    let error = maybe_enable_dbft_consensus(&configured, &settings, &system, None, None)
         .expect_err("missing provider must fail");
     assert!(error.to_string().contains("requires a wallet provider"));
 
     let provider = Arc::new(NodeWalletProvider::new());
-    let error = maybe_enable_dbft_consensus(&configured, &settings, &system, Some(&provider))
+    let error = maybe_enable_dbft_consensus(&configured, &settings, &system, Some(&provider), None)
         .expect_err("missing wallet must fail");
     assert!(error.to_string().contains("requires a loaded wallet"));
 
     let mismatched = dbft_settings(settings.network.wrapping_add(1));
-    let error = maybe_enable_dbft_consensus(&mismatched, &settings, &system, None)
+    let error = maybe_enable_dbft_consensus(&mismatched, &settings, &system, None, None)
         .expect_err("network mismatch must fail before provider setup");
     assert!(error.to_string().contains("network mismatch"));
 
@@ -75,6 +75,7 @@ async fn dbft_startup_rejects_a_wallet_without_the_next_validator_key() {
         &settings,
         &system,
         Some(&provider),
+        None,
     )
     .expect_err("a non-validator key must not start dBFT");
     assert!(
@@ -100,6 +101,7 @@ async fn dbft_startup_accepts_the_next_validator_key_even_without_auto_start() {
         &settings,
         &system,
         Some(&provider),
+        None,
     )
     .expect("manual-start validator mode still requires and accepts signing authority");
 

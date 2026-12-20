@@ -16,10 +16,11 @@ impl SignerService {
         authorization: ClientAuthorizationPolicy,
     ) -> anyhow::Result<Self> {
         let label = format!("{}:{}", config.key_ref.provider, config.key_ref.key_id);
-        let key = std::sync::Arc::new(SealedSigningKey::load_or_generate(
+        let key = std::sync::Arc::new(SealedSigningKey::load_or_generate_with_backend(
             &config.sealed_data_dir,
             &config.sealed_key_path,
             &label,
+            config.tee_backend,
         )?);
         let enclave: std::sync::Arc<TeeEnclave> = key.enclave().clone();
         // Simulation evidence: allowed here because this is the reference

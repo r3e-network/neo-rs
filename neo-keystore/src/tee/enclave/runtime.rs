@@ -307,6 +307,9 @@ impl TeeEnclave {
 
     /// Check if hardware attestation is available
     fn check_hardware_attestation(&self) -> bool {
+        if self.cvm_binding_measurement.read().is_some() {
+            return true;
+        }
         if self.config.backend != crate::tee::providers::TeeBackend::IntelSgx {
             return false;
         }
@@ -323,6 +326,11 @@ impl TeeEnclave {
         {
             false
         }
+    }
+
+    /// Returns the configured custom provider, if any.
+    pub fn custom_provider(&self) -> Option<std::sync::Arc<dyn crate::tee::providers::TeeProvider>> {
+        self.custom_provider.clone()
     }
 
     /// Get the last initialization error if any
@@ -678,7 +686,12 @@ impl TeeEnclave {
             if self.config.allow_ephemeral_cvm_key
                 && matches!(
                     self.config.backend,
-                    TeeBackend::IntelTdx | TeeBackend::AmdSevSnp | TeeBackend::AwsNitro
+                    TeeBackend::IntelTdx
+                        | TeeBackend::AmdSevSnp
+                        | TeeBackend::AwsNitro
+                        | TeeBackend::AzureConfidential
+                        | TeeBackend::GcpConfidential
+                        | TeeBackend::ArmCca
                 )
             {
                 let binding = provider.init_ephemeral_session_key()?;

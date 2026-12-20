@@ -142,7 +142,7 @@ pub(super) fn compute_security_scorecard(
         (
             0u32,
             "fail",
-            Some("switch from ephemeral memory store to mdbx or rocksdb"),
+            Some("switch from ephemeral memory store to mdbx"),
         )
     } else {
         match snapshot.disk_free_gb {

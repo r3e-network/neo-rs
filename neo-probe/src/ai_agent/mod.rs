@@ -38,7 +38,7 @@ pub use agent::{AgentError, DiagnosticAgent, DiagnosticReport, ModelFailure};
 pub use audit::{
     AUDIT_MEMORY_WINDOW_DEFAULT, AUDIT_ROTATE_DEFAULT_GENERATIONS, AUDIT_ROTATE_DEFAULT_MAX_BYTES,
     AUDIT_ROTATE_DEFAULT_MAX_EVENTS, AuditError, AuditEvent, AuditEventKind, AuditInput, AuditLog,
-    FileAuditLog, FileAuditLogOptions, MemoryAuditLog, verify_audit_chain,
+    FileAuditLog, FileAuditLogOptions, MemoryAuditLog, verify_audit_chain, verify_audit_tail_chain,
 };
 pub use config::{DiagnosticsSection, ModelProviderSection};
 pub use diagnosis::{

@@ -71,6 +71,38 @@ async fn shut_down(system: Arc<NeoSystem>, tail: &'static str) -> Result<()> {
 }
 
 pub(crate) async fn run(cli: NodeCli) -> Result<()> {
+    // Offline backup checksum verification (`neo-node db verify-backup <DIR>`).
+    if let Some(backup_dir) = cli.verify_backup_dir.as_deref() {
+        let verified = crate::sync::backup::verify_backup(backup_dir).map_err(anyhow::Error::msg)?;
+        println!(
+            "OK: verified backup {} ({verified} file checksum(s))",
+            backup_dir.display()
+        );
+        return Ok(());
+    }
+
+    // Offline verified backup restore (`neo-node db restore <DIR>`).
+    if let Some(backup_dir) = cli.restore_backup_dir.as_deref() {
+        let verified = crate::sync::backup::restore_backup(
+            backup_dir,
+            cli.restore_backup_to.as_deref(),
+            cli.restore_backup_dry_run,
+        )
+        .map_err(anyhow::Error::msg)?;
+        if cli.restore_backup_dry_run {
+            println!(
+                "OK: dry-run verified backup {} ({verified} file checksum(s)); nothing changed",
+                backup_dir.display()
+            );
+        } else {
+            println!(
+                "OK: restored backup {} ({verified} file checksum(s))",
+                backup_dir.display()
+            );
+        }
+        return Ok(());
+    }
+
     // Offline cryptographic audit-chain verification (`neo-node verify-audit <PATH>`).
     if let Some(audit_path) = cli.verify_audit.as_deref() {
         #[cfg(feature = "ai-diagnostics")]
@@ -538,11 +570,37 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
         #[cfg(not(feature = "tee"))]
         let tee_runtime_active = false;
         #[cfg(feature = "tee")]
+        let tee_backend_name = tee_runtime.as_ref().map(|runtime| runtime.backend().as_str());
+        #[cfg(not(feature = "tee"))]
+        let tee_backend_name = None;
+        #[cfg(feature = "tee")]
         let tee_hardware_attested = tee_runtime
             .as_ref()
             .is_some_and(|runtime| runtime.hardware_attested());
         #[cfg(not(feature = "tee"))]
         let tee_hardware_attested = false;
+        let signer_backend_label = signing.signer_runtime.as_ref().map(|rt| {
+            match rt.default_provider_kind() {
+                crate::config::SignerProviderKind::Nep6 => "nep6",
+                crate::config::SignerProviderKind::Hsm => "hsm",
+                crate::config::SignerProviderKind::Tpm2Cng => "tpm2-cng",
+                crate::config::SignerProviderKind::HostSealedTee => "tee",
+                crate::config::SignerProviderKind::HardwareTee => "tee",
+                crate::config::SignerProviderKind::Remote => "remote",
+                crate::config::SignerProviderKind::RemoteTee => "remote-tee",
+                crate::config::SignerProviderKind::RemoteTss => "remote-tss",
+            }
+        });
+        let signer_security_level = signing.signer_runtime.as_ref().map(|rt| {
+            match rt.default_security_level() {
+                neo_keystore::signing::SecurityLevel::Hsm => "hsm",
+                neo_keystore::signing::SecurityLevel::HardwareTee
+                | neo_keystore::signing::SecurityLevel::RemoteHardwareTee => "hardware",
+                neo_keystore::signing::SecurityLevel::HostSealed => "host-sealed",
+                neo_keystore::signing::SecurityLevel::Software => "software",
+                neo_keystore::signing::SecurityLevel::Offline => "offline",
+            }
+        });
         crate::admin::start_admin_console_if_enabled(
             &background_tasks,
             &cli,
@@ -557,10 +615,13 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
             ai_agent_runtime.clone(),
             crate::admin::AdminNodeFacts {
                 tee_runtime_active,
+                tee_backend_name,
                 tee_hardware_attested,
                 tee_wallet_enabled: signing.tee_wallet_enabled,
                 hsm_wallet_enabled: signing.hsm_wallet_enabled,
                 nep6_wallet_enabled: signing.nep6_wallet_enabled,
+                signer_backend_label,
+                signer_security_level,
                 oracle_enabled: oracle_service.is_some(),
                 state_service_enabled: state_service_auto_verify,
                 consensus_enabled: dbft_settings.is_some(),

@@ -52,6 +52,10 @@ hsm-ledger = ["hsm", "neo-keystore/hsm-ledger"]
 hsm-pkcs11 = ["hsm", "neo-keystore/hsm-pkcs11"]
 # Enable native Windows CNG TPM 2.0 / Microsoft Pluton P-256 provider
 windows-tpm = ["neo-keystore/windows-tpm"]
+# Enable official Neo C# v3.11.3 SignClient gRPC compatibility server
+signclient-grpc = ["neo-keystore/signclient-grpc"]
+# Enterprise security & operations bundle (Linux/cross-platform safe)
+enterprise = ["mdbx", "admin", "tee", "hsm", "tss", "signclient-grpc"]
 
 [dependencies]
 neo-consensus = { workspace = true }

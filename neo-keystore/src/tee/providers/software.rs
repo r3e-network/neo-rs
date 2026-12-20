@@ -272,18 +272,24 @@ impl TeeProvider for SoftwareTeeProvider {
             TeeError::AttestationFailed("software TEE token MAC must be 32 bytes".to_string())
         })?;
 
-        let mac_verified = if let Some(root) = self.root_key.lock().as_ref() {
-            let expected = hmac_sha256(root.as_bytes(), &token.signing_bytes()).map_err(|e| {
-                TeeError::CryptoError(format!("software TEE HMAC-SHA256 failed: {e}"))
-            })?;
-            if !ct_hash_eq(&expected, &mac) {
+        let mac_verified = match self.root_key.lock().as_ref() {
+            Some(root) => {
+                let expected = hmac_sha256(root.as_bytes(), &token.signing_bytes()).map_err(|e| {
+                    TeeError::CryptoError(format!("software TEE HMAC-SHA256 failed: {e}"))
+                })?;
+                if !ct_hash_eq(&expected, &mac) {
+                    return Err(TeeError::AttestationFailed(
+                        "software TEE token HMAC verification failed".to_string(),
+                    ));
+                }
+                true
+            }
+            None => {
                 return Err(TeeError::AttestationFailed(
-                    "software TEE token HMAC verification failed".to_string(),
+                    "software TEE verifier has no initialized local root key; refusing unverified token"
+                        .to_string(),
                 ));
             }
-            true
-        } else {
-            false
         };
 
         let mut claims = BTreeMap::new();

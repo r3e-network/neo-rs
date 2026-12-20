@@ -39,11 +39,37 @@ impl SealedSigningKey {
     /// implementation; a production deployment runs the same flow inside a
     /// hardware TEE.
     pub fn load_or_generate(sealed_data_dir: &Path, key_path: &Path, label: &str) -> Result<Self> {
-        let enclave = Arc::new(TeeEnclave::new(EnclaveConfig {
-            sealed_data_path: sealed_data_dir.to_path_buf(),
-            simulation: true,
-            ..EnclaveConfig::default()
-        }));
+        Self::load_or_generate_with_backend(sealed_data_dir, key_path, label, None)
+    }
+
+    /// Loads or generates the sealed signing key using an explicit TEE backend.
+    ///
+    /// When `backend` is `None`, initializes the historical reference
+    /// simulation enclave. Selecting `Some(TeeBackend::Software)` uses the
+    /// OS-hardened CSPRNG + `mlock`/`VirtualLock` software TEE backend.
+    pub fn load_or_generate_with_backend(
+        sealed_data_dir: &Path,
+        key_path: &Path,
+        label: &str,
+        backend: Option<crate::tee::TeeBackend>,
+    ) -> Result<Self> {
+        let enclave_config = match backend {
+            Some(b) => EnclaveConfig {
+                backend: b,
+                sealed_data_path: sealed_data_dir.to_path_buf(),
+                simulation: b == crate::tee::TeeBackend::IntelSgx && !cfg!(feature = "tee-sgx"),
+                allow_ephemeral_cvm_key: std::env::var("NEO_TEE_ALLOW_EPHEMERAL_CVM_KEY")
+                    .ok()
+                    .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "TRUE")),
+                ..EnclaveConfig::default()
+            },
+            None => EnclaveConfig {
+                sealed_data_path: sealed_data_dir.to_path_buf(),
+                simulation: true,
+                ..EnclaveConfig::default()
+            },
+        };
+        let enclave = Arc::new(TeeEnclave::new(enclave_config));
         enclave
             .initialize()
             .context("failed to initialize the signer TEE enclave")?;
