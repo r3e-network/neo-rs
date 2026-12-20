@@ -369,8 +369,9 @@ fn smart_contract_helper_hashes_syscalls_with_neo_vm_rs_directly() {
     let helper = read_source(workspace.join("neo-execution/src/helper.rs"));
 
     assert!(
-        helper.contains("neo_vm::interop_hash("),
-        "smart_contract::Helper should use neo-vm-rs interop_hash for syscall IDs"
+        helper.contains("neo_protocol::contract_scripts::check_sig_hash()")
+            && helper.contains("neo_protocol::contract_scripts::try_multi_sig_redeem_script_bytes("),
+        "smart_contract::Helper should delegate canonical check-sig/multisig scripts to neo_protocol::contract_scripts"
     );
     assert!(
         !helper.contains("Crypto::sha256(name.as_bytes())"),

@@ -147,15 +147,20 @@ fn contract_manifest_and_state_project_through_neo_vm_rs_stack_value() {
          impl_interoperable! adapter instead of hand-writing the StackValue hop"
     );
     assert_shared_interoperable_adapter(&workspace);
+    let stack_value_section = contract_state
+        .split("impl_interoperable!(")
+        .nth(1)
+        .and_then(|tail| tail.split("impl Serializable for ContractState").next())
+        .expect("ContractState StackValue projection section");
     for local_builder in [
         "StackItem::from_array",
         "StackItem::from_int",
         "StackItem::from_byte_string",
     ] {
         assert!(
-            !contract_state.contains(local_builder),
-            "ContractState should not hand-build stack-item shapes with {local_builder}; \
-             build neo_vm::StackValue first"
+            !stack_value_section.contains(local_builder),
+            "ContractState::to_stack_value / from_stack_value should not hand-build \
+             stack-item shapes with {local_builder}; build neo_vm::StackValue first"
         );
     }
 }

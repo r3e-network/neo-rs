@@ -298,8 +298,12 @@ fn rpc_server_invoke_arguments_push_neo_vm_rs_stackvalue_directly() {
 #[test]
 fn oracle_response_tx_rules_are_owned_by_neo_oracle() {
     let workspace = workspace_root();
-    let owner = read_source(workspace.join("neo-system/src/oracle/response_tx.rs"));
-    let host = read_source(workspace.join("neo-system/src/oracle/host_adapters.rs"));
+    assert!(
+        !workspace.join("neo-system/src/oracle").exists(),
+        "neo-system must not retain an embedded oracle module after neo-oracle extraction"
+    );
+    let owner = read_source(workspace.join("neo-oracle/src/response_tx.rs"));
+    let host = read_source(workspace.join("neo-oracle/src/host_adapters.rs"));
 
     for required in [
         "pub fn create_response_tx(",
@@ -320,7 +324,7 @@ fn oracle_response_tx_rules_are_owned_by_neo_oracle() {
 
     assert!(
         host.contains("impl ResponseTxHost for CoreResponseTxBuilder")
-            && host.contains("crate::oracle::create_response_tx("),
+            && host.contains("crate::create_response_tx("),
         "the host oracle adapter should delegate response-transaction construction to neo-oracle"
     );
     for duplicated in [
