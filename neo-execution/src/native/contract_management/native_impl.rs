@@ -101,7 +101,43 @@ impl NativeContract for ContractManagement {
                     .map(StackItem::Boolean),
                 )
             }
-            "getContract" | "getContractById" => None,
+            "getContract" if args.len() == 1 => {
+                let StackItem::ByteString(bytes) = &args[0] else {
+                    return None;
+                };
+                if bytes.len() != neo_primitives::UINT160_SIZE {
+                    return None;
+                }
+                let hash = UInt160::from_bytes(bytes).ok()?;
+                Some(
+                    Self::get_contract_from_snapshot(engine.snapshot_cache().as_ref(), &hash).map(
+                        |opt| opt.map_or(StackItem::Null, |c| c.to_stack_item_direct()),
+                    ),
+                )
+            }
+            "getContractById" if args.len() == 1 => {
+                let StackItem::Integer(id_val) = &args[0] else {
+                    return None;
+                };
+                let id = id_val.to_i64().and_then(|v| i32::try_from(v).ok())?;
+                Some(
+                    Self::get_contract_by_id_from_snapshot(engine.snapshot_cache().as_ref(), id)
+                        .map(|opt| opt.map_or(StackItem::Null, |c| c.to_stack_item_direct())),
+                )
+            }
+            "getContractHashes" if args.is_empty() => Some(
+                self.get_contract_hashes_iterator(engine)
+                    .map(|id| StackItem::from_interface(crate::iterators::IteratorInterop::new(id))),
+            ),
+            "setMinimumDeploymentFee" if args.len() == 1 => {
+                let StackItem::Integer(fee_val) = &args[0] else {
+                    return None;
+                };
+                Some(
+                    self.set_minimum_deployment_fee_bigint(engine, &fee_val.to_bigint())
+                        .map(|()| StackItem::Null),
+                )
+            }
             _ => None,
         }
     }
@@ -121,20 +157,17 @@ impl NativeContract for ContractManagement {
             else {
                 return None;
             };
-            let limits = *vm.limits();
-            return Some((|| {
-                let contract = self.deploy_with_vm_and_data_item(
+            return Some(
+                self.deploy_with_vm_and_data_item(
                     engine,
                     Some(vm),
                     nef.to_vec(),
                     manifest.to_vec(),
                     Vec::new(),
                     args.get(2),
-                )?;
-                let encoded = serialize_contract_state(&contract)?;
-                neo_vm::BinarySerializer::deserialize(&encoded, &limits, None)
-                    .map_err(|e| Error::serialization(format!("Failed to decode contract: {e}")))
-            })());
+                )
+                .map(|contract| contract.to_stack_item_direct()),
+            );
         }
         if method == "update" && (args.len() == 2 || args.len() == 3) {
             let nef_bytes = match &args[0] {
@@ -157,6 +190,12 @@ impl NativeContract for ContractManagement {
                     args.get(2),
                 )
                 .map(|()| StackItem::Null),
+            );
+        }
+        if method == "destroy" && args.is_empty() {
+            return Some(
+                self.destroy_with_vm(engine, Some(vm))
+                    .map(|()| StackItem::Null),
             );
         }
         self.try_invoke_stack_items(engine, method, args, huyao_enabled)

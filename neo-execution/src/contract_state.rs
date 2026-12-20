@@ -128,6 +128,170 @@ impl ContractState {
         writer.write_contract_state(self)?;
         Ok(writer.out)
     }
+
+    /// Projects the contract state directly into a live NeoVM [`StackItem`] tree
+    /// in a single pass, bypassing intermediate `StackValue` and `BinarySerializer`.
+    #[must_use]
+    pub fn to_stack_item_direct(&self) -> StackItem {
+        StackItem::from_array(vec![
+            StackItem::from_i64(i64::from(self.id)),
+            StackItem::from_i64(i64::from(self.update_counter)),
+            StackItem::from_byte_string(self.hash.as_byte_slice().as_slice()),
+            StackItem::from_byte_string(self.nef.to_bytes()),
+            Self::manifest_to_stack_item(&self.manifest),
+        ])
+    }
+
+    fn manifest_to_stack_item(manifest: &ContractManifest) -> StackItem {
+        let groups = StackItem::from_array(
+            manifest
+                .groups
+                .iter()
+                .map(|group| {
+                    let pub_key_bytes = group
+                        .pub_key
+                        .encode_point(true)
+                        .unwrap_or_else(|_| group.pub_key.to_bytes());
+                    StackItem::from_struct(vec![
+                        StackItem::from_byte_string(pub_key_bytes),
+                        StackItem::from_byte_string(group.signature.as_slice()),
+                    ])
+                })
+                .collect::<Vec<_>>(),
+        );
+
+        let mut features: Vec<(&String, &Value)> = manifest.features.iter().collect();
+        features.sort_by(|l, r| l.0.as_bytes().cmp(r.0.as_bytes()));
+        let features_map = StackItem::from_map(
+            features
+                .into_iter()
+                .map(|(k, v)| {
+                    (
+                        StackItem::from_byte_string(k.as_bytes()),
+                        StackItem::from_byte_string(
+                            neo_vm::JsonSerializer::encode_value_csharp_compatible(v),
+                        ),
+                    )
+                })
+                .collect::<Vec<_>>(),
+        );
+
+        let standards = StackItem::from_array(
+            manifest
+                .supported_standards
+                .iter()
+                .map(|s| StackItem::from_byte_string(s.as_bytes()))
+                .collect::<Vec<_>>(),
+        );
+
+        let methods = StackItem::from_array(
+            manifest
+                .abi
+                .methods
+                .iter()
+                .map(|m| {
+                    let params = StackItem::from_array(
+                        m.parameters
+                            .iter()
+                            .map(|p| {
+                                StackItem::from_struct(vec![
+                                    StackItem::from_byte_string(p.name.as_bytes()),
+                                    StackItem::from_i64(i64::from(p.param_type as u8)),
+                                ])
+                            })
+                            .collect::<Vec<_>>(),
+                    );
+                    StackItem::from_struct(vec![
+                        StackItem::from_byte_string(m.name.as_bytes()),
+                        params,
+                        StackItem::from_i64(i64::from(m.return_type as u8)),
+                        StackItem::from_i64(i64::from(m.offset)),
+                        StackItem::Boolean(m.safe),
+                    ])
+                })
+                .collect::<Vec<_>>(),
+        );
+
+        let events = StackItem::from_array(
+            manifest
+                .abi
+                .events
+                .iter()
+                .map(|e| {
+                    let params = StackItem::from_array(
+                        e.parameters
+                            .iter()
+                            .map(|p| {
+                                StackItem::from_struct(vec![
+                                    StackItem::from_byte_string(p.name.as_bytes()),
+                                    StackItem::from_i64(i64::from(p.param_type as u8)),
+                                ])
+                            })
+                            .collect::<Vec<_>>(),
+                    );
+                    StackItem::from_struct(vec![
+                        StackItem::from_byte_string(e.name.as_bytes()),
+                        params,
+                    ])
+                })
+                .collect::<Vec<_>>(),
+        );
+
+        let abi = StackItem::from_struct(vec![methods, events]);
+
+        let perm_descriptor = |desc: &ContractPermissionDescriptor| match desc {
+            ContractPermissionDescriptor::Wildcard => StackItem::Null,
+            ContractPermissionDescriptor::Hash(h) => {
+                StackItem::from_byte_string(h.as_byte_slice().as_slice())
+            }
+            ContractPermissionDescriptor::Group(g) => StackItem::from_byte_string(
+                g.encode_point(true).unwrap_or_else(|_| g.to_bytes()),
+            ),
+        };
+
+        let permissions = StackItem::from_array(
+            manifest
+                .permissions
+                .iter()
+                .map(|perm| {
+                    let methods_item = match &perm.methods {
+                        WildCardContainer::Wildcard => StackItem::Null,
+                        WildCardContainer::List(list) => StackItem::from_array(
+                            list.iter()
+                                .map(|m| StackItem::from_byte_string(m.as_bytes()))
+                                .collect::<Vec<_>>(),
+                        ),
+                    };
+                    StackItem::from_struct(vec![perm_descriptor(&perm.contract), methods_item])
+                })
+                .collect::<Vec<_>>(),
+        );
+
+        let trusts = match &manifest.trusts {
+            WildCardContainer::Wildcard => StackItem::Null,
+            WildCardContainer::List(list) => {
+                StackItem::from_array(list.iter().map(perm_descriptor).collect::<Vec<_>>())
+            }
+        };
+
+        let extra = match &manifest.extra {
+            Some(extra) => StackItem::from_byte_string(
+                crate::manifest::contract_manifest::json::encode_extra_csharp_compatible(extra),
+            ),
+            None => StackItem::from_byte_string(b"null".as_slice()),
+        };
+
+        StackItem::from_struct(vec![
+            StackItem::from_byte_string(manifest.name.as_bytes()),
+            groups,
+            features_map,
+            standards,
+            abi,
+            permissions,
+            trusts,
+            extra,
+        ])
+    }
 }
 
 /// Direct binary writer mirroring the `StackValue` projection of
@@ -872,6 +1036,7 @@ mod tests {
             .serialize_binary_stack_value(&limits)
             .expect("direct serialization");
         assert_eq!(actual, expected);
+        assert_eq!(state.to_stack_item_direct(), state.to_stack_item().unwrap());
 
         let mut wildcard_manifest = ContractManifest::new_native("native".to_string());
         wildcard_manifest.supported_standards = vec!["NEP-17".to_string()];
@@ -889,6 +1054,10 @@ mod tests {
                 .serialize_binary_stack_value(&limits)
                 .expect("direct serialization"),
             expected_wildcard
+        );
+        assert_eq!(
+            wildcard_state.to_stack_item_direct(),
+            wildcard_state.to_stack_item().unwrap()
         );
 
         let small_items = ExecutionEngineLimits {

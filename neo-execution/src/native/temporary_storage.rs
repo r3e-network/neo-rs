@@ -122,8 +122,18 @@ impl TemporaryStorage {
 
     /// `put(key, value, validTill)`.
     fn put(&self, engine: &mut ApplicationEngine, args: &[Vec<u8>]) -> CoreResult<Vec<u8>> {
-        let key = &args[0];
-        let value = &args[1];
+        let valid_till = decode_u64(&args[2], "validTill")?;
+        self.put_typed(engine, &args[0], &args[1], valid_till)?;
+        Ok(Vec::new())
+    }
+
+    fn put_typed(
+        &self,
+        engine: &mut ApplicationEngine,
+        key: &[u8],
+        value: &[u8],
+        valid_till: u64,
+    ) -> CoreResult<()> {
         if key.len() > MAX_STORAGE_KEY_SIZE {
             return Err(Error::invalid_operation(format!(
                 "Key length exceeds MAX_STORAGE_KEY_SIZE ({} > {MAX_STORAGE_KEY_SIZE})",
@@ -136,7 +146,6 @@ impl TemporaryStorage {
                 value.len()
             )));
         }
-        let valid_till = decode_u64(&args[2], "validTill")?;
 
         let timestamp = persisting_timestamp(engine)?;
         validate_valid_till(engine, valid_till, timestamp)?;
@@ -174,8 +183,7 @@ impl TemporaryStorage {
             engine.delete_storage_item(&context, &stale)?;
         }
 
-        put_record(engine, &self.hash, &record, value, valid_till)?;
-        Ok(Vec::new())
+        put_record(engine, &self.hash, &record, value, valid_till)
     }
 
     /// `get(key)` / `get(hash, key)`.
@@ -192,7 +200,7 @@ impl TemporaryStorage {
                 key.len()
             )));
         }
-        let (value, _) = self.get_internal(engine, hash, key)?;
+        let (value, _) = self.get_internal(engine, hash.map(Vec::as_slice), key)?;
         Ok(value.unwrap_or_default())
     }
 
@@ -210,7 +218,7 @@ impl TemporaryStorage {
                 key.len()
             )));
         }
-        let (_, valid_till) = self.get_internal(engine, hash, key)?;
+        let (_, valid_till) = self.get_internal(engine, hash.map(Vec::as_slice), key)?;
         Ok(encode_u64(valid_till))
     }
 
@@ -218,7 +226,7 @@ impl TemporaryStorage {
     fn get_internal(
         &self,
         engine: &mut ApplicationEngine,
-        hash: Option<&Vec<u8>>,
+        hash: Option<&[u8]>,
         key: &[u8],
     ) -> CoreResult<(Option<Vec<u8>>, u64)> {
         let contract_id = match hash {
@@ -239,7 +247,11 @@ impl TemporaryStorage {
 
     /// `delete(key)`.
     fn delete(&self, engine: &mut ApplicationEngine, args: &[Vec<u8>]) -> CoreResult<Vec<u8>> {
-        let key = &args[0];
+        self.delete_typed(engine, &args[0])?;
+        Ok(Vec::new())
+    }
+
+    fn delete_typed(&self, engine: &mut ApplicationEngine, key: &[u8]) -> CoreResult<()> {
         if key.len() > MAX_STORAGE_KEY_SIZE {
             return Err(Error::invalid_operation(format!(
                 "Key length exceeds MAX_STORAGE_KEY_SIZE ({} > {MAX_STORAGE_KEY_SIZE})",
@@ -250,13 +262,13 @@ impl TemporaryStorage {
         let record = record_suffix(contract_id, key);
         let context = engine.get_native_storage_context(&self.hash)?;
         let Some(record_value) = engine.get_storage_item(&context, &record) else {
-            return Ok(Vec::new());
+            return Ok(());
         };
 
         let valid_till = read_valid_till(&record_value);
         engine.delete_storage_item(&context, &record)?;
         engine.delete_storage_item(&context, &valid_till_suffix(valid_till, &record[1..]))?;
-        Ok(Vec::new())
+        Ok(())
     }
 
     /// `find(prefix, options)` / `find(hash, prefix, options)`.
@@ -267,13 +279,24 @@ impl TemporaryStorage {
         prefix: &[u8],
         options_bytes: &[u8],
     ) -> CoreResult<Vec<u8>> {
+        let options_bits = decode_u64(options_bytes, "options")?;
+        let iterator_id = self.find_typed(engine, hash.map(Vec::as_slice), prefix, options_bits)?;
+        Ok(iterator_id.to_le_bytes().to_vec())
+    }
+
+    fn find_typed(
+        &self,
+        engine: &mut ApplicationEngine,
+        hash: Option<&[u8]>,
+        prefix: &[u8],
+        options_bits: u64,
+    ) -> CoreResult<u32> {
         if prefix.len() > MAX_STORAGE_KEY_SIZE {
             return Err(Error::invalid_operation(format!(
                 "Prefix length exceeds MAX_STORAGE_KEY_SIZE ({} > {MAX_STORAGE_KEY_SIZE})",
                 prefix.len()
             )));
         }
-        let options_bits = decode_u64(options_bytes, "options")?;
         let options_byte = u8::try_from(options_bits).map_err(|_| {
             Error::invalid_operation(format!("Invalid FindOptions value: {options_bits}"))
         })?;
@@ -331,22 +354,30 @@ impl TemporaryStorage {
                 )))
             },
         );
-        let iterator_id = engine
+        engine
             .store_storage_iterator(iterator)
-            .map_err(Error::invalid_operation)?;
-        Ok(iterator_id.to_le_bytes().to_vec())
+            .map_err(Error::invalid_operation)
     }
 
     /// `renew(key, validTill)`.
     fn renew(&self, engine: &mut ApplicationEngine, args: &[Vec<u8>]) -> CoreResult<Vec<u8>> {
-        let key = &args[0];
+        let valid_till = decode_u64(&args[1], "validTill")?;
+        self.renew_typed(engine, &args[0], valid_till)?;
+        Ok(Vec::new())
+    }
+
+    fn renew_typed(
+        &self,
+        engine: &mut ApplicationEngine,
+        key: &[u8],
+        valid_till: u64,
+    ) -> CoreResult<()> {
         if key.len() > MAX_STORAGE_KEY_SIZE {
             return Err(Error::invalid_operation(format!(
                 "Key length exceeds MAX_STORAGE_KEY_SIZE ({} > {MAX_STORAGE_KEY_SIZE})",
                 key.len()
             )));
         }
-        let valid_till = decode_u64(&args[1], "validTill")?;
 
         let timestamp = persisting_timestamp(engine)?;
         validate_valid_till(engine, valid_till, timestamp)?;
@@ -381,8 +412,7 @@ impl TemporaryStorage {
             &context,
             &valid_till_suffix(stored_valid_till, &record[1..]),
         )?;
-        put_record(engine, &self.hash, &record, &value, valid_till)?;
-        Ok(Vec::new())
+        put_record(engine, &self.hash, &record, &value, valid_till)
     }
 
     /// `CalculateStoragePrice`: the paid part for the existing lifetime plus the
@@ -453,32 +483,94 @@ impl NativeContract for TemporaryStorage {
         args: &[StackItem],
         _huyao_enabled: bool,
     ) -> Option<CoreResult<StackItem>> {
-        if method != "get" {
-            return None;
-        }
-        let (hash, key) = match args {
-            [StackItem::ByteString(key)] => (None, key.as_slice()),
-            [StackItem::ByteString(hash), StackItem::ByteString(key)]
-                if hash.len() == neo_primitives::UINT160_SIZE =>
-            {
-                (Some(hash.as_slice()), key.as_slice())
+        match method {
+            "get" | "getExpiration" => {
+                let (hash, key) = match args {
+                    [StackItem::ByteString(key)] => (None, key.as_slice()),
+                    [StackItem::ByteString(hash), StackItem::ByteString(key)]
+                        if hash.len() == neo_primitives::UINT160_SIZE =>
+                    {
+                        (Some(hash.as_slice()), key.as_slice())
+                    }
+                    _ => return None,
+                };
+                if key.len() > MAX_STORAGE_KEY_SIZE {
+                    return Some(Err(Error::invalid_operation(format!(
+                        "Key length exceeds MAX_STORAGE_KEY_SIZE ({} > {MAX_STORAGE_KEY_SIZE})",
+                        key.len()
+                    ))));
+                }
+                if method == "get" {
+                    Some(
+                        self.get_internal(engine, hash, key)
+                            .map(|(value, _)| match value {
+                                Some(bytes) => StackItem::from_byte_string(bytes),
+                                None => StackItem::Null,
+                            }),
+                    )
+                } else {
+                    Some(self.get_internal(engine, hash, key).map(|(_, valid_till)| {
+                        StackItem::from_int(num_bigint::BigInt::from(valid_till))
+                    }))
+                }
             }
-            _ => return None,
-        };
-        if key.len() > MAX_STORAGE_KEY_SIZE {
-            return Some(Err(Error::invalid_operation(format!(
-                "Key length exceeds MAX_STORAGE_KEY_SIZE ({} > {MAX_STORAGE_KEY_SIZE})",
-                key.len()
-            ))));
+            "put" if args.len() == 3 => {
+                let (
+                    StackItem::ByteString(key),
+                    StackItem::ByteString(value),
+                    StackItem::Integer(valid_till_int),
+                ) = (&args[0], &args[1], &args[2])
+                else {
+                    return None;
+                };
+                let valid_till = valid_till_int.to_bigint().to_u64()?;
+                Some(
+                    self.put_typed(engine, key, value, valid_till)
+                        .map(|()| StackItem::Null),
+                )
+            }
+            "delete" if args.len() == 1 => {
+                let StackItem::ByteString(key) = &args[0] else {
+                    return None;
+                };
+                Some(self.delete_typed(engine, key).map(|()| StackItem::Null))
+            }
+            "renew" if args.len() == 2 => {
+                let (StackItem::ByteString(key), StackItem::Integer(valid_till_int)) =
+                    (&args[0], &args[1])
+                else {
+                    return None;
+                };
+                let valid_till = valid_till_int.to_bigint().to_u64()?;
+                Some(
+                    self.renew_typed(engine, key, valid_till)
+                        .map(|()| StackItem::Null),
+                )
+            }
+            "find" => {
+                let (hash, prefix, options_int) = match args {
+                    [StackItem::ByteString(prefix), StackItem::Integer(opts)] => {
+                        (None, prefix.as_slice(), opts)
+                    }
+                    [
+                        StackItem::ByteString(hash),
+                        StackItem::ByteString(prefix),
+                        StackItem::Integer(opts),
+                    ] if hash.len() == neo_primitives::UINT160_SIZE => {
+                        (Some(hash.as_slice()), prefix.as_slice(), opts)
+                    }
+                    _ => return None,
+                };
+                let options_bits = options_int.to_bigint().to_u64()?;
+                Some(
+                    self.find_typed(engine, hash, prefix, options_bits)
+                        .map(|id| {
+                            StackItem::from_interface(crate::iterators::IteratorInterop::new(id))
+                        }),
+                )
+            }
+            _ => None,
         }
-        Some((|| {
-            let hash_vec = hash.map(<[u8]>::to_vec);
-            let (value, _) = self.get_internal(engine, hash_vec.as_ref(), key)?;
-            Ok(match value {
-                Some(bytes) => StackItem::from_byte_string(bytes),
-                None => StackItem::Null,
-            })
-        })())
     }
 
     /// C# `NativeContract.ActiveIn => Activations.FirstOrDefault()`; for

@@ -25,12 +25,15 @@ impl OracleContract {
             ));
         }
 
-        // C# OracleContract.SetPrice takes `long price` (Int64) and rejects values outside i64.
         let price_bigint = BigInt::from_signed_bytes_le(&args[0]);
         let price = price_bigint
             .to_i64()
             .ok_or_else(|| Error::invalid_operation("Price must fit in Int64".to_string()))?;
+        self.set_price_i64(engine, price)?;
+        Ok(Vec::new())
+    }
 
+    pub(super) fn set_price_i64(&self, engine: &mut ApplicationEngine, price: i64) -> Result<()> {
         if price <= 0 {
             return Err(Error::invalid_operation(
                 "Price must be positive".to_string(),
@@ -54,6 +57,6 @@ impl OracleContract {
             StorageItem::from_bytes(BigInt::from(price).to_signed_bytes_le()),
         );
 
-        Ok(Vec::new())
+        Ok(())
     }
 }

@@ -102,6 +102,49 @@ impl NativeContract for TreasuryContract {
             "NEP-30".to_string(),
         ]
     }
+
+    fn try_invoke_stack_items(
+        &self,
+        engine: &mut ApplicationEngine,
+        method: &str,
+        args: &[neo_vm::StackItem],
+        huyao_enabled: bool,
+    ) -> Option<CoreResult<neo_vm::StackItem>> {
+        use neo_vm::StackItem;
+        match method {
+            "verify" if args.is_empty() => Some(
+                engine
+                    .check_committee_witness()
+                    .map(StackItem::Boolean),
+            ),
+            "onNEP17Payment" if args.len() == 3 => {
+                let valid_from = match &args[0] {
+                    StackItem::Null => huyao_enabled,
+                    StackItem::ByteString(b) => b.len() == neo_primitives::UINT160_SIZE,
+                    _ => false,
+                };
+                if !valid_from || !matches!(args[1], StackItem::Integer(_)) {
+                    return None;
+                }
+                Some(Ok(StackItem::Null))
+            }
+            "onNEP11Payment" if args.len() == 4 => {
+                let valid_from = match &args[0] {
+                    StackItem::Null => huyao_enabled,
+                    StackItem::ByteString(b) => b.len() == neo_primitives::UINT160_SIZE,
+                    _ => false,
+                };
+                if !valid_from
+                    || !matches!(args[1], StackItem::Integer(_))
+                    || !matches!(args[2], StackItem::ByteString(_))
+                {
+                    return None;
+                }
+                Some(Ok(StackItem::Null))
+            }
+            _ => None,
+        }
+    }
 }
 
 #[cfg(test)]

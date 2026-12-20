@@ -70,37 +70,76 @@ impl NativeContract for OracleContract {
         args: &[neo_vm::StackItem],
         _huyao_enabled: bool,
     ) -> Option<CoreResult<neo_vm::StackItem>> {
+        use crate::error::CoreError as Error;
         use neo_vm::StackItem;
-        if method == "request" && args.len() == 5 {
-            let StackItem::ByteString(url_bytes) = &args[0] else {
-                return None;
-            };
-            let filter_bytes = match &args[1] {
-                StackItem::Null => None,
-                StackItem::ByteString(bytes) => Some(bytes.as_slice()),
-                _ => return None,
-            };
-            let StackItem::ByteString(callback_bytes) = &args[2] else {
-                return None;
-            };
-            let StackItem::Integer(gas_int) = &args[4] else {
-                return None;
-            };
-            let gas_for_response = gas_int.to_i64()?;
-            return Some(
-                self.request_typed(
-                    engine,
-                    url_bytes,
-                    filter_bytes,
-                    callback_bytes,
-                    Some(&args[3]),
-                    None,
-                    gas_for_response,
+        match method {
+            "request" if args.len() == 5 => {
+                let StackItem::ByteString(url_bytes) = &args[0] else {
+                    return None;
+                };
+                let filter_bytes = match &args[1] {
+                    StackItem::Null => None,
+                    StackItem::ByteString(bytes) => Some(bytes.as_slice()),
+                    _ => return None,
+                };
+                let StackItem::ByteString(callback_bytes) = &args[2] else {
+                    return None;
+                };
+                let StackItem::Integer(gas_int) = &args[4] else {
+                    return None;
+                };
+                let gas_for_response = gas_int.to_i64()?;
+                Some(
+                    self.request_typed(
+                        engine,
+                        url_bytes,
+                        filter_bytes,
+                        callback_bytes,
+                        Some(&args[3]),
+                        None,
+                        gas_for_response,
+                    )
+                    .map(|()| StackItem::Null),
                 )
-                .map(|()| StackItem::Null),
+            }
+            "getPrice" if args.is_empty() => {
+                let snapshot = engine.snapshot_cache();
+                Some(Ok(StackItem::from_int(self.get_price_value(snapshot.as_ref()))))
+            }
+            "setPrice" if args.len() == 1 => {
+                let StackItem::Integer(price_int) = &args[0] else {
+                    return None;
+                };
+                Some((|| {
+                    let price = price_int.to_i64().ok_or_else(|| {
+                        Error::invalid_operation("Price must fit in Int64".to_string())
+                    })?;
+                    self.set_price_i64(engine, price).map(|()| StackItem::Null)
+                })())
+            }
+            "verify" if args.is_empty() => Some(
+                self.verify(engine)
+                    .map(|bytes| StackItem::Boolean(bytes.iter().any(|&b| b != 0))),
+            ),
+            _ => None,
+        }
+    }
+
+    fn try_invoke_stack_items_with_vm(
+        &self,
+        engine: &mut ApplicationEngine,
+        vm: &mut neo_vm::ExecutionEngine,
+        method: &str,
+        args: &[neo_vm::StackItem],
+        huyao_enabled: bool,
+    ) -> Option<CoreResult<neo_vm::StackItem>> {
+        if method == "finish" && args.is_empty() {
+            return Some(
+                self.finish_with_vm(engine, Some(vm))
+                    .map(|_| neo_vm::StackItem::Null),
             );
         }
-        None
+        self.try_invoke_stack_items(engine, method, args, huyao_enabled)
     }
 
     fn invoke_with_vm(

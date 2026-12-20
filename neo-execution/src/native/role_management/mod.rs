@@ -231,6 +231,182 @@ impl NativeContract for RoleManagement {
     fn activations(&self) -> Vec<Hardfork> {
         vec![Hardfork::HfEchidna]
     }
+
+    fn try_invoke_stack_items(
+        &self,
+        engine: &mut ApplicationEngine,
+        method: &str,
+        args: &[StackItem],
+        _huyao_enabled: bool,
+    ) -> Option<Result<StackItem>> {
+        match method {
+            "getDesignatedByRole" if args.len() == 2 => {
+                let (StackItem::Integer(role_val), StackItem::Integer(index_val)) =
+                    (&args[0], &args[1])
+                else {
+                    return None;
+                };
+                Some((|| {
+                    let role_byte = role_val
+                        .to_i64()
+                        .and_then(|v| u8::try_from(v).ok())
+                        .ok_or_else(|| Error::native_contract("Invalid role argument"))?;
+                    let role = Role::from_byte(role_byte).ok_or_else(|| {
+                        Error::native_contract(format!("Invalid role identifier: {role_byte}"))
+                    })?;
+                    let index = index_val
+                        .to_i64()
+                        .and_then(|v| u32::try_from(v).ok())
+                        .ok_or_else(|| {
+                            Error::native_contract(
+                                "Index argument must be a non-negative 32-bit integer".to_string(),
+                            )
+                        })?;
+                    let snapshot = engine.snapshot_cache();
+                    let snapshot_ref = snapshot.as_ref();
+                    let current_index = LedgerContract::new()
+                        .current_index(snapshot_ref)
+                        .map_err(|err| Error::native_contract(err.to_string()))?;
+                    if index > current_index.saturating_add(1) {
+                        return Err(Error::native_contract(format!(
+                            "Index {index} exceeds current index + 1 ({})",
+                            current_index.saturating_add(1)
+                        )));
+                    }
+                    let keys = self.get_designated_by_role_at(snapshot_ref, role, index)?;
+                    Ok(StackItem::from_array(
+                        keys.into_iter()
+                            .map(|k| StackItem::from_byte_string(k.as_bytes()))
+                            .collect::<Vec<_>>(),
+                    ))
+                })())
+            }
+            "designateAsRole" if args.len() == 2 => {
+                let StackItem::Integer(role_val) = &args[0] else {
+                    return None;
+                };
+                let items = match &args[1] {
+                    StackItem::Array(arr) => arr.items(),
+                    StackItem::Struct(s) => s.items(),
+                    _ => return None,
+                };
+                if items.len() > 512
+                    || !items
+                        .iter()
+                        .all(|elem| matches!(elem, StackItem::ByteString(b) if b.len() <= 65))
+                {
+                    return None;
+                }
+                Some((|| {
+                    if !engine
+                        .check_committee_witness()
+                        .map_err(|err| Error::native_contract(err.to_string()))?
+                    {
+                        return Err(Error::invalid_operation(
+                            "Committee authorization required".to_string(),
+                        ));
+                    }
+                    let role_byte = role_val
+                        .to_i64()
+                        .and_then(|v| u8::try_from(v).ok())
+                        .ok_or_else(|| Error::native_contract("Invalid role argument"))?;
+                    let role = Role::from_byte(role_byte).ok_or_else(|| {
+                        Error::native_contract(format!("Invalid role identifier: {role_byte}"))
+                    })?;
+                    let mut public_keys = Vec::with_capacity(items.len());
+                    for elem in items.iter() {
+                        let StackItem::ByteString(bytes) = elem else {
+                            unreachable!("verified ByteString items above");
+                        };
+                        let pubkey = neo_cryptography::ECPoint::from_bytes_with_curve(
+                            neo_cryptography::ECCurve::secp256r1(),
+                            bytes,
+                        )
+                        .map_err(|e| {
+                            Error::native_contract(format!("Invalid public key encoding: {e}"))
+                        })?;
+                        public_keys.push(pubkey);
+                    }
+                    if public_keys.is_empty() || public_keys.len() > Self::MAX_NODES {
+                        return Err(Error::native_contract(format!(
+                            "Nodes count {} must be between 1 and {}",
+                            public_keys.len(),
+                            Self::MAX_NODES
+                        )));
+                    }
+                    let persisting_block = engine.persisting_block().ok_or_else(|| {
+                        Error::invalid_operation("Persisting block is not available")
+                    })?;
+                    let persisting_index = persisting_block.header.index();
+                    let designation_index = persisting_index
+                        .checked_add(1)
+                        .ok_or_else(|| Error::invalid_operation("Block index overflowed"))?;
+                    let context = engine.get_native_storage_context(&self.hash)?;
+                    let key_suffix = Self::role_key_suffix(role, designation_index);
+                    if engine.contains_storage_item(&context, &key_suffix) {
+                        return Err(Error::invalid_operation(
+                            "Role already designated at this height".to_string(),
+                        ));
+                    }
+                    let mut stored_public_keys = public_keys.clone();
+                    stored_public_keys.sort();
+                    if stored_public_keys.windows(2).any(|pair| pair[0] == pair[1]) {
+                        return Err(Error::invalid_operation(
+                            "Duplicate publickeys are not allowed".to_string(),
+                        ));
+                    }
+                    let serialized_keys = self.serialize_public_keys(&stored_public_keys)?;
+                    engine.put_storage_item(&context, &key_suffix, &serialized_keys)?;
+
+                    if engine.is_hardfork_enabled(Hardfork::HfEchidna) {
+                        let snapshot = engine.snapshot_cache();
+                        let old_keys = self.get_designated_by_role_at(
+                            snapshot.as_ref(),
+                            role,
+                            designation_index.saturating_sub(1),
+                        )?;
+                        let old_nodes = StackItem::from_array(
+                            old_keys
+                                .iter()
+                                .map(|key| StackItem::from_byte_string(key.as_bytes()))
+                                .collect::<Vec<_>>(),
+                        );
+                        let new_nodes = StackItem::from_array(
+                            public_keys
+                                .iter()
+                                .map(|key| StackItem::from_byte_string(key.as_bytes()))
+                                .collect::<Vec<_>>(),
+                        );
+                        engine
+                            .send_notification(
+                                self.hash,
+                                "Designation",
+                                vec![
+                                    StackItem::from_int(role as i64),
+                                    StackItem::from_int(persisting_index as i64),
+                                    old_nodes,
+                                    new_nodes,
+                                ],
+                            )
+                            .native_err()?;
+                    } else {
+                        engine
+                            .send_notification(
+                                self.hash,
+                                "Designation",
+                                vec![
+                                    StackItem::from_int(role as i64),
+                                    StackItem::from_int(persisting_index as i64),
+                                ],
+                            )
+                            .native_err()?;
+                    }
+                    Ok(StackItem::Null)
+                })())
+            }
+            _ => None,
+        }
+    }
 }
 
 neo_storage::impl_default_via_new!(RoleManagement);

@@ -116,6 +116,83 @@ impl NativeContract for Notary {
         self.try_invoke_stack_items(engine, method, args, huyao_enabled)
     }
 
+    fn try_invoke_stack_items(
+        &self,
+        engine: &mut ApplicationEngine,
+        method: &str,
+        args: &[neo_vm::StackItem],
+        _huyao_enabled: bool,
+    ) -> Option<CoreResult<neo_vm::StackItem>> {
+        use neo_vm::StackItem;
+        match method {
+            "balanceOf" if args.len() == 1 => {
+                let StackItem::ByteString(account_bytes) = &args[0] else {
+                    return None;
+                };
+                if account_bytes.len() != neo_primitives::UINT160_SIZE {
+                    return None;
+                }
+                let account = UInt160::from_bytes(account_bytes).ok()?;
+                let snapshot = engine.snapshot_cache();
+                Some(Ok(StackItem::from_int(
+                    self.balance_of_arc(&snapshot, &account),
+                )))
+            }
+            "expirationOf" if args.len() == 1 => {
+                let StackItem::ByteString(account_bytes) = &args[0] else {
+                    return None;
+                };
+                if account_bytes.len() != neo_primitives::UINT160_SIZE {
+                    return None;
+                }
+                let account = UInt160::from_bytes(account_bytes).ok()?;
+                let snapshot = engine.snapshot_cache();
+                Some(Ok(StackItem::from_i64(i64::from(
+                    self.expiration_of_arc(&snapshot, &account),
+                ))))
+            }
+            "getMaxNotValidBeforeDelta" if args.is_empty() => {
+                let snapshot = engine.snapshot_cache();
+                Some(Ok(StackItem::from_i64(i64::from(
+                    self.get_max_not_valid_before_delta_arc(&snapshot),
+                ))))
+            }
+            "verify" if args.len() == 1 => {
+                let StackItem::ByteString(sig_bytes) = &args[0] else {
+                    return None;
+                };
+                Some(self.verify_bytes(engine, sig_bytes).map(StackItem::Boolean))
+            }
+            "lockDepositUntil" if args.len() == 2 => {
+                let (StackItem::ByteString(account_bytes), StackItem::Integer(till_int)) =
+                    (&args[0], &args[1])
+                else {
+                    return None;
+                };
+                if account_bytes.len() != neo_primitives::UINT160_SIZE {
+                    return None;
+                }
+                let account = UInt160::from_bytes(account_bytes).ok()?;
+                let till = till_int.to_i64().and_then(|v| u32::try_from(v).ok())?;
+                Some(
+                    self.lock_deposit_until_typed(engine, account, till)
+                        .map(StackItem::Boolean),
+                )
+            }
+            "setMaxNotValidBeforeDelta" if args.len() == 1 => {
+                let StackItem::Integer(val_int) = &args[0] else {
+                    return None;
+                };
+                let value = val_int.to_i64().and_then(|v| u32::try_from(v).ok())?;
+                Some(
+                    self.set_max_not_valid_before_delta_typed(engine, value)
+                        .map(|()| StackItem::Null),
+                )
+            }
+            _ => None,
+        }
+    }
+
     fn invoke_with_vm(
         &self,
         engine: &mut ApplicationEngine,

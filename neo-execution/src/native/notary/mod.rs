@@ -387,10 +387,19 @@ impl Notary {
         let till = till_value
             .to_u32()
             .ok_or_else(|| Error::native_contract("Invalid till argument"))?;
+        self.lock_deposit_until_typed(engine, account, till)
+            .map(|ok| vec![u8::from(ok)])
+    }
 
+    pub(super) fn lock_deposit_until_typed(
+        &self,
+        engine: &mut ApplicationEngine,
+        account: UInt160,
+        till: u32,
+    ) -> Result<bool> {
         // Verify witness for account
         if !engine.check_witness_hash(&account)? {
-            return Ok(vec![0]);
+            return Ok(false);
         }
 
         let snapshot = engine.snapshot_cache();
@@ -399,24 +408,24 @@ impl Notary {
             .current_index(snapshot.as_ref())
             .unwrap_or_else(|_| NativeHelpers::current_index(engine.chain_queries().as_deref()));
         if till < current_height.saturating_add(MIN_DEPOSIT_LEAD) {
-            return Ok(vec![0]);
+            return Ok(false);
         }
 
         let key = Self::deposit_key(&account);
         let Some(item) = snapshot.as_ref().try_get(&key) else {
-            return Ok(vec![0]);
+            return Ok(false);
         };
         let current_deposit = deserialize_deposit(&item.value_bytes())?;
 
         // Can only extend or keep existing lock height; cannot reduce (`till < deposit.till`).
         if till < current_deposit.till {
-            return Ok(vec![0]);
+            return Ok(false);
         }
 
         let new_deposit = Deposit::new(current_deposit.amount, till);
         Self::persist_deposit(&snapshot, key, true, &new_deposit);
 
-        Ok(vec![1]) // true
+        Ok(true)
     }
 
     /// Withdraw deposit after expiration
@@ -586,6 +595,15 @@ impl Notary {
                     "setMaxNotValidBeforeDelta requires value argument".to_string(),
                 )
             })?;
+        self.set_max_not_valid_before_delta_typed(engine, value)?;
+        Ok(vec![])
+    }
+
+    pub(super) fn set_max_not_valid_before_delta_typed(
+        &self,
+        engine: &mut ApplicationEngine,
+        value: u32,
+    ) -> Result<()> {
         if value == 0 {
             return Err(Error::native_contract(
                 "Max delta must be positive".to_string(),
@@ -624,7 +642,7 @@ impl Notary {
             snapshot.add(key, StorageItem::from_bytes(value_bytes));
         }
 
-        Ok(vec![])
+        Ok(())
     }
 
     fn verify(&self, engine: &mut ApplicationEngine, args: &[Vec<u8>]) -> Result<Vec<u8>> {
@@ -633,30 +651,36 @@ impl Notary {
                 "verify requires signature argument".to_string(),
             ));
         }
+        self.verify_bytes(engine, &args[0]).map(|ok| vec![u8::from(ok)])
+    }
 
-        let signature = &args[0];
+    pub(super) fn verify_bytes(
+        &self,
+        engine: &mut ApplicationEngine,
+        signature: &[u8],
+    ) -> Result<bool> {
         if signature.len() != 64 {
-            return Ok(vec![0]);
+            return Ok(false);
         }
 
         let Some(tx) = engine
             .script_container()
             .and_then(|container| container.as_any().downcast_ref::<Transaction>())
         else {
-            return Ok(vec![0]);
+            return Ok(false);
         };
 
         if tx
             .get_attribute(TransactionAttributeType::NotaryAssisted)
             .is_none()
         {
-            return Ok(vec![0]);
+            return Ok(false);
         }
 
         for signer in tx.signers() {
             if signer.account == self.hash() {
                 if signer.scopes != WitnessScope::NONE {
-                    return Ok(vec![0]);
+                    return Ok(false);
                 }
                 break;
             }
@@ -664,7 +688,7 @@ impl Notary {
 
         if tx.sender() == Some(self.hash()) {
             if tx.signers().len() != 2 {
-                return Ok(vec![0]);
+                return Ok(false);
             }
             let payer = tx.signers()[1].account;
             let snapshot = engine.snapshot_cache();
@@ -673,23 +697,17 @@ impl Notary {
                 .try_get(&Self::deposit_key(&payer))
                 .and_then(|item| deserialize_deposit(&item.value_bytes()).ok());
             let Some(deposit) = deposit else {
-                return Ok(vec![0]);
+                return Ok(false);
             };
             let total_fee = BigInt::from(tx.system_fee()) + BigInt::from(tx.network_fee());
             if deposit.amount < total_fee {
-                return Ok(vec![0]);
+                return Ok(false);
             }
-        } else {
-            // C# v3.11.2: Main transaction of NotaryRequest is not allowed to
-            // have Conflicts attribute to prohibit malicious attempt to use
-            // Conflicts attribute against other mempooled transactions signed
-            // by Notary contract.
-            if !tx
-                .get_attributes(TransactionAttributeType::Conflicts)
-                .is_empty()
-            {
-                return Ok(vec![0]);
-            }
+        } else if !tx
+            .get_attributes(TransactionAttributeType::Conflicts)
+            .is_empty()
+        {
+            return Ok(false);
         }
 
         let snapshot = engine.snapshot_cache();
@@ -707,7 +725,7 @@ impl Notary {
             .iter()
             .any(|notary| Crypto::verify_signature_bytes(&sign_data, signature, notary.as_bytes()));
 
-        Ok(vec![u8::from(valid)])
+        Ok(valid)
     }
 
     /// Reads the designated P2P notary nodes for the height after the current one.
