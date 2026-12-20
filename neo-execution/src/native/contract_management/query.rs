@@ -16,13 +16,6 @@ use neo_storage::persistence::{ReadOnlyStoreGeneric, SeekDirection};
 use std::collections::HashMap;
 
 impl ContractManagement {
-    /// Gets a contract by hash
-    pub fn get_contract(&self, hash: &UInt160) -> Result<Option<ContractState>> {
-        let storage = self.storage.read();
-
-        Ok(storage.contracts.get(hash).cloned())
-    }
-
     /// Gets a contract by hash using the provided snapshot cache (matches C# snapshot lookup).
     pub fn get_contract_from_snapshot(
         snapshot: &PersistenceDataCache,
@@ -169,17 +162,6 @@ impl ContractManagement {
         Self::get_contract_from_store_cache(store_cache, &hash)
     }
 
-    /// Gets a contract by ID
-    pub fn get_contract_by_id(&self, id: i32) -> Result<Option<ContractState>> {
-        let storage = self.storage.read();
-
-        if let Some(hash) = storage.contract_ids.get(&id) {
-            Ok(storage.contracts.get(hash).cloned())
-        } else {
-            Ok(None)
-        }
-    }
-
     fn get_contract_hash_by_id_from_store_cache(
         store_cache: &StoreCache,
         id: i32,
@@ -199,23 +181,6 @@ impl ContractManagement {
         Ok(Some(hash))
     }
 
-    /// Checks if a contract has a specific method
-    pub fn has_method(&self, hash: &UInt160, method: &str, parameter_count: i32) -> Result<bool> {
-        let storage = self.storage.read();
-
-        if let Some(contract) = storage.contracts.get(hash) {
-            if parameter_count < -1 || parameter_count > u16::MAX as i32 {
-                return Err(Error::invalid_argument(
-                    "Parameter count is out of range".to_string(),
-                ));
-            }
-            let mut abi = contract.manifest.abi.clone();
-            Ok(abi.get_method(method, parameter_count).is_some())
-        } else {
-            Ok(false)
-        }
-    }
-
     /// Checks if a contract has a specific method using the provided snapshot cache.
     pub fn has_method_from_snapshot(
         &self,
@@ -233,18 +198,6 @@ impl ContractManagement {
             ));
         }
         Ok(contract.manifest.abi.has_method(method, parameter_count))
-    }
-
-    /// Gets all contract hashes
-    pub fn get_contract_hashes(&self) -> Result<Vec<UInt160>> {
-        let storage = self.storage.read();
-        let mut ids: Vec<_> = storage
-            .contract_ids
-            .iter()
-            .filter_map(|(id, hash)| (*id >= 0).then_some((*id, *hash)))
-            .collect();
-        ids.sort_by_key(|(id, _)| *id);
-        Ok(ids.into_iter().map(|(_, hash)| hash).collect())
     }
 
     /// Registers a storage iterator over all deployed contract hashes with the engine
@@ -319,13 +272,6 @@ impl ContractManagement {
         }
 
         Ok(())
-    }
-
-    /// Gets the minimum deployment fee
-    pub fn get_minimum_deployment_fee(&self) -> Result<i64> {
-        let storage = self.storage.read();
-
-        Ok(storage.minimum_deployment_fee)
     }
 
     /// Gets the minimum deployment fee from the provided snapshot cache,

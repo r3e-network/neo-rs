@@ -1,24 +1,9 @@
-use std::any::Any;
 use std::borrow::Cow;
 use std::fmt;
 use std::sync::Arc;
 
 use neo_primitives::{StorageValue, StorageValueResult};
 use serde::{Deserialize, Serialize};
-
-/// Trait for opaque cache values stored in `StorageItem`.
-///
-/// This allows higher-level crates (e.g. neo-core) to store type-specific
-/// caches (BigInteger, Interoperable) without neo-storage depending on
-/// those types directly.
-pub trait CacheProvider: Send + Sync + fmt::Debug {
-    /// Serialize the cached value to bytes.
-    fn to_bytes(&self) -> Vec<u8>;
-    /// Clone into a new boxed trait object.
-    fn clone_box(&self) -> Box<dyn CacheProvider>;
-    /// Upcast to `&dyn Any` so callers can `downcast_ref` to a concrete type.
-    fn as_any(&self) -> &dyn Any;
-}
 
 /// Maximum byte length stored inline in [`StorageItem`] without heap allocation.
 ///
@@ -140,9 +125,8 @@ impl fmt::Debug for StorageBytes {
 
 /// Storage item for Neo blockchain.
 ///
-/// Represents a value stored in the contract storage, optionally backed by
-/// a typed cache (BigInteger / Interoperable) and a constant flag.
-#[derive(Serialize, Deserialize)]
+/// Represents a value stored in contract storage together with its constant flag.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StorageItem {
     /// The stored value bytes: inline up to 32 bytes (0 heap allocations) or
     /// reference-counted for larger buffers so cache hits clone in O(1).
@@ -153,9 +137,6 @@ pub struct StorageItem {
     value: StorageBytes,
     /// Whether this item is constant (cannot be modified).
     is_constant: bool,
-    /// Optional typed cache for lazy materialisation.
-    #[serde(skip)]
-    cache: Option<Box<dyn CacheProvider>>,
 }
 
 fn serialize_shared_bytes<S>(value: &StorageBytes, serializer: S) -> Result<S::Ok, S::Error>
@@ -179,7 +160,6 @@ impl StorageItem {
         Self {
             value: StorageBytes::empty(),
             is_constant: false,
-            cache: None,
         }
     }
 
@@ -189,7 +169,6 @@ impl StorageItem {
         Self {
             value: StorageBytes::from_vec(value),
             is_constant: false,
-            cache: None,
         }
     }
 
@@ -201,7 +180,6 @@ impl StorageItem {
         Self {
             value: StorageBytes::from_slice(value),
             is_constant: false,
-            cache: None,
         }
     }
 
@@ -211,37 +189,27 @@ impl StorageItem {
         Self {
             value: StorageBytes::from_vec(value),
             is_constant: true,
-            cache: None,
         }
     }
 
-    /// Returns a clone of the stored value, converting from cache when the
-    /// raw bytes are empty but a cache is present.
+    /// Returns a clone of the stored value bytes.
     #[must_use]
     pub fn to_value(&self) -> Vec<u8> {
-        if !self.value.is_empty() || self.cache.is_none() {
-            return self.value.as_slice().to_vec();
-        }
-        self.cache.as_ref().unwrap().to_bytes()
+        self.value.as_slice().to_vec()
     }
 
-    /// Returns a reference to the raw stored bytes (may be empty even when a
-    /// cache is populated).
+    /// Returns a reference to the raw stored bytes.
     #[must_use]
     #[inline]
     pub fn value(&self) -> &[u8] {
         self.value.as_slice()
     }
 
-    /// Returns a zero-copy slice when no lazy cache materialization is needed.
+    /// Returns a zero-copy slice of the stored bytes.
     #[inline]
     #[must_use]
     pub fn borrowed_value(&self) -> Option<&[u8]> {
-        if !self.value.is_empty() || self.cache.is_none() {
-            Some(self.value.as_slice())
-        } else {
-            None
-        }
+        Some(self.value.as_slice())
     }
 
     /// Returns a cloned shared `Arc<[u8]>` handle when this item holds an
@@ -249,49 +217,38 @@ impl StorageItem {
     #[inline]
     #[must_use]
     pub fn as_shared_arc(&self) -> Option<Arc<[u8]>> {
-        if self.value.is_empty() && self.cache.is_some() {
-            return None;
-        }
         match &self.value {
             StorageBytes::Shared(arc) => Some(Arc::clone(arc)),
             StorageBytes::Inline { .. } | StorageBytes::Owned(_) => None,
         }
     }
 
-    /// Returns the value bytes, borrowing when possible and falling back to
-    /// cache materialisation when the raw bytes are empty.
+    /// Returns the stored value bytes borrowed with zero allocation.
     #[must_use]
     pub fn value_bytes(&self) -> Cow<'_, [u8]> {
-        match self.cache.as_ref() {
-            Some(cache) if self.value.is_empty() => Cow::Owned(cache.to_bytes()),
-            _ => Cow::Borrowed(self.value.as_slice()),
-        }
+        Cow::Borrowed(self.value.as_slice())
     }
 
     /// Consumes the item and returns the raw value bytes without cloning when
     /// this item owns the sole `Arc<Vec<u8>>` handle.
     #[must_use]
     pub fn into_bytes(self) -> Vec<u8> {
-        if !self.value.is_empty() || self.cache.is_none() {
-            return self.value.into_vec();
-        }
-        self.cache.as_ref().unwrap().to_bytes()
+        self.value.into_vec()
     }
 
     /// Returns a mutable reference to the raw value bytes when this item is
-    /// mutable, uncached, and backed by a uniquely owned `Vec<u8>`.
+    /// mutable and backed by a uniquely owned `Vec<u8>`.
     #[inline]
     pub(crate) fn try_value_mut_in_place(&mut self) -> Option<&mut Vec<u8>> {
-        if self.is_constant || self.cache.is_some() {
+        if self.is_constant {
             return None;
         }
         self.value.try_vec_mut()
     }
 
-    /// Sets the stored value and clears the cache.
+    /// Sets the stored value bytes.
     pub fn set_value(&mut self, value: Vec<u8>) {
         self.value = StorageBytes::from_vec(value);
-        self.cache = None;
     }
 
     /// Returns whether this item is constant.
@@ -306,51 +263,17 @@ impl StorageItem {
         self.value.len()
     }
 
-    /// Sets the opaque cache value.
-    pub fn set_cache(&mut self, cache: Box<dyn CacheProvider>) {
-        self.cache = Some(cache);
-    }
-
-    /// Returns a reference to the cache, if present.
-    #[must_use]
-    pub fn cache(&self) -> Option<&dyn CacheProvider> {
-        self.cache.as_deref()
-    }
-
-    /// Returns `true` when a cache is present.
-    #[must_use]
-    pub fn has_cache(&self) -> bool {
-        self.cache.is_some()
-    }
-
-    /// Clears the cache without affecting the stored bytes.
-    pub fn clear_cache(&mut self) {
-        self.cache = None;
-    }
-
-    /// Clears the stored bytes without affecting the cache.
-    ///
-    /// This is used by higher-level crates (e.g. neo-core) when setting a
-    /// cache-backed value that should materialise lazily.
+    /// Clears the stored bytes.
     pub fn clear_value(&mut self) {
         if !self.value.is_empty() {
             self.value = StorageBytes::empty();
         }
     }
 
-    /// Materialises the cache into the value bytes (no-op when bytes are
-    /// already populated or no cache is present).
-    pub fn seal(&mut self) {
-        if self.value.is_empty() {
-            self.value = StorageBytes::from_vec(self.to_value());
-        }
-    }
-
-    /// Copies value, cache, and constant flag from another instance.
+    /// Copies value and constant flag from another instance.
     pub fn from_replica(&mut self, replica: &StorageItem) {
         self.value = replica.value.clone();
         self.is_constant = replica.is_constant;
-        self.cache = replica.cache.as_ref().map(|c| c.clone_box());
     }
 
     /// Serialize the value to a byte vector.
@@ -361,30 +284,8 @@ impl StorageItem {
     /// Convenience helper to populate the value from raw bytes.
     pub fn deserialize_from_bytes(&mut self, data: &[u8]) {
         self.value = StorageBytes::from_slice(data);
-        self.cache = None;
     }
 }
-
-// Manual impls needed because `dyn CacheProvider` does not satisfy
-// the derive requirements for Clone / PartialEq / Debug / Default.
-
-impl Clone for StorageItem {
-    fn clone(&self) -> Self {
-        Self {
-            value: self.value.clone(),
-            is_constant: self.is_constant,
-            cache: self.cache.as_ref().map(|c| c.clone_box()),
-        }
-    }
-}
-
-impl PartialEq for StorageItem {
-    fn eq(&self, other: &Self) -> bool {
-        self.value == other.value && self.is_constant == other.is_constant
-    }
-}
-
-impl Eq for StorageItem {}
 
 crate::impl_default_via_new!(StorageItem);
 
@@ -393,7 +294,6 @@ impl fmt::Debug for StorageItem {
         f.debug_struct("StorageItem")
             .field("value", &self.value)
             .field("is_constant", &self.is_constant)
-            .field("has_cache", &self.cache.is_some())
             .finish()
     }
 }
@@ -453,11 +353,7 @@ impl StorageValue for StorageItem {
         }
         let is_constant = data[0] != 0;
         let value = StorageBytes::from_slice(&data[1..]);
-        Ok(Self {
-            value,
-            is_constant,
-            cache: None,
-        })
+        Ok(Self { value, is_constant })
     }
 
     fn storage_size(&self) -> usize {
@@ -685,13 +581,6 @@ mod tests {
             Cow::Borrowed(_) => {}
             Cow::Owned(_) => panic!("expected borrowed"),
         }
-    }
-
-    #[test]
-    fn test_seal_no_cache() {
-        let mut item = StorageItem::from_bytes(vec![0x01]);
-        item.seal();
-        assert_eq!(item.value(), &[0x01]);
     }
 
     #[test]

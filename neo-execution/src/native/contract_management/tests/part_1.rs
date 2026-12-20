@@ -564,36 +564,8 @@ fn validate_snapshot_integrity_rejects_duplicate_non_native_ids() {
 }
 
 #[test]
-fn hydrate_from_engine_rejects_duplicate_non_native_ids() {
+fn has_method_from_snapshot_accepts_any_parameter_count() {
     let snapshot = Arc::new(PersistenceDataCache::new(false));
-    let manifest = default_manifest();
-    let nef = make_nef(vec![OpCode::RET.byte()]);
-    let cm = ContractManagement::new();
-
-    let contract_a = ContractState::new(
-        1,
-        UInt160::from_bytes(&[0x31; 20]).expect("hash a"),
-        nef.clone(),
-        manifest.clone(),
-    );
-    let contract_b = ContractState::new(
-        1,
-        UInt160::from_bytes(&[0x32; 20]).expect("hash b"),
-        nef,
-        manifest,
-    );
-    add_contract_to_snapshot(snapshot.as_ref(), &contract_a);
-    add_contract_to_snapshot(snapshot.as_ref(), &contract_b);
-
-    let engine = make_engine(snapshot, None, 50_000_000_000);
-    let err = cm
-        .hydrate_from_engine(&engine)
-        .expect_err("duplicate contract ids should fail hydration");
-    assert!(matches!(err, Error::Invalid { .. }));
-}
-
-#[test]
-fn has_method_accepts_any_parameter_count() {
     let cm = ContractManagement::new();
     let mut manifest = default_manifest();
     manifest.abi = ContractAbi::new(
@@ -615,64 +587,35 @@ fn has_method_accepts_any_parameter_count() {
 
     let nef = make_nef(vec![OpCode::RET.byte()]);
     let contract = ContractState::new(7, UInt160::zero(), nef, manifest);
-    {
-        let mut storage = cm.storage.write();
-        storage.contracts.insert(contract.hash, contract.clone());
-        storage.contract_ids.insert(contract.id, contract.hash);
-    }
+    add_contract_to_snapshot(snapshot.as_ref(), &contract);
 
-    assert!(cm.has_method(&contract.hash, "alpha", 1).unwrap());
-    assert!(cm.has_method(&contract.hash, "alpha", -1).unwrap());
-    assert!(!cm.has_method(&contract.hash, "alpha", 2).unwrap());
+    assert!(
+        cm.has_method_from_snapshot(snapshot.as_ref(), &contract.hash, "alpha", 1)
+            .unwrap()
+    );
+    assert!(
+        cm.has_method_from_snapshot(snapshot.as_ref(), &contract.hash, "alpha", -1)
+            .unwrap()
+    );
+    assert!(
+        !cm.has_method_from_snapshot(snapshot.as_ref(), &contract.hash, "alpha", 2)
+            .unwrap()
+    );
 
     // C# HasMethod checks contract existence before validating parameter count bounds.
     let missing_hash = UInt160::from_bytes(&[0xAB; 20]).unwrap();
-    assert!(!cm.has_method(&missing_hash, "alpha", -2).unwrap());
-    assert!(!cm.has_method(&missing_hash, "alpha", 70_000).unwrap());
-    assert!(cm.has_method(&contract.hash, "alpha", -2).is_err());
-}
-
-#[test]
-fn contract_hashes_sorted_and_non_native() {
-    let cm = ContractManagement::new();
-    let manifest = default_manifest();
-    let nef = make_nef(vec![OpCode::RET.byte()]);
-
-    let contract_a = ContractState::new(
-        2,
-        UInt160::from_bytes(&[0x02; 20]).unwrap(),
-        nef.clone(),
-        manifest.clone(),
+    assert!(
+        !cm.has_method_from_snapshot(snapshot.as_ref(), &missing_hash, "alpha", -2)
+            .unwrap()
     );
-    let contract_b = ContractState::new(
-        1,
-        UInt160::from_bytes(&[0x01; 20]).unwrap(),
-        nef.clone(),
-        manifest,
+    assert!(
+        !cm.has_method_from_snapshot(snapshot.as_ref(), &missing_hash, "alpha", 70_000)
+            .unwrap()
     );
-    let native = ContractState::new(
-        -5,
-        UInt160::from_bytes(&[0xFF; 20]).unwrap(),
-        nef,
-        default_manifest(),
+    assert!(
+        cm.has_method_from_snapshot(snapshot.as_ref(), &contract.hash, "alpha", -2)
+            .is_err()
     );
-
-    {
-        let mut storage = cm.storage.write();
-        storage
-            .contracts
-            .insert(contract_a.hash, contract_a.clone());
-        storage
-            .contracts
-            .insert(contract_b.hash, contract_b.clone());
-        storage.contracts.insert(native.hash, native.clone());
-        storage.contract_ids.insert(contract_a.id, contract_a.hash);
-        storage.contract_ids.insert(contract_b.id, contract_b.hash);
-        storage.contract_ids.insert(native.id, native.hash);
-    }
-
-    let hashes = cm.get_contract_hashes().expect("hashes");
-    assert_eq!(hashes, vec![contract_b.hash, contract_a.hash]);
 }
 
 #[test]

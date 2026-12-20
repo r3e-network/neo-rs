@@ -26,9 +26,6 @@ use neo_vm::StackItem;
 use neo_vm::StackValue;
 use num_bigint::BigInt;
 use num_traits::ToPrimitive;
-use parking_lot::RwLock;
-use std::collections::HashMap;
-use std::sync::Arc;
 
 /// Prefix for minimum deployment fee storage
 const PREFIX_MINIMUM_DEPLOYMENT_FEE: u8 = 20;
@@ -39,33 +36,19 @@ pub const PREFIX_CONTRACT: u8 = 8;
 /// Prefix for contract hash by ID storage
 const PREFIX_CONTRACT_HASH: u8 = 12;
 /// Prefix for contract count
+#[cfg(test)]
 const PREFIX_CONTRACT_COUNT: u8 = 16;
 
 /// Default minimum deployment fee (10 GAS in datoshi)
 const DEFAULT_MINIMUM_DEPLOYMENT_FEE: i64 = 1_000_000_000;
 
-/// Contract storage state
-#[derive(Debug, Clone, Default)]
-pub(super) struct ContractStorage {
-    /// All deployed contracts by hash
-    pub(super) contracts: HashMap<UInt160, ContractState>,
-    /// Contract hashes by ID
-    pub(super) contract_ids: HashMap<i32, UInt160>,
-    /// Next available contract ID
-    pub(super) next_id: i32,
-    /// Minimum deployment fee
-    pub(super) minimum_deployment_fee: i64,
-    /// Total number of contracts
-    pub(super) contract_count: u32,
-}
-
-/// ContractManagement native contract
+/// ContractManagement native contract (stateless handle over MVCC snapshots,
+/// matching official C# `ContractManagement`).
 #[derive(Debug)]
 pub struct ContractManagement {
     pub(super) id: i32,
     pub(super) hash: UInt160,
     pub(super) methods: &'static [NativeMethod],
-    pub(super) storage: Arc<RwLock<ContractStorage>>,
 }
 
 impl ContractManagement {
@@ -145,22 +128,6 @@ impl ContractManagement {
         BigInt::from_signed_bytes_le(bytes).to_i32()
     }
 
-    #[inline]
-    fn decode_storage_i64(bytes: &[u8]) -> Option<i64> {
-        if bytes.is_empty() {
-            return Some(0);
-        }
-        BigInt::from_signed_bytes_le(bytes).to_i64()
-    }
-
-    #[inline]
-    fn decode_storage_u32(bytes: &[u8]) -> Option<u32> {
-        if bytes.is_empty() {
-            return Some(0);
-        }
-        BigInt::from_signed_bytes_le(bytes).to_u32()
-    }
-
     pub(super) fn serialize_contract_state(contract: &ContractState) -> Result<Vec<u8>> {
         contract
             .serialize_binary_stack_value(&ExecutionEngineLimits::default())
@@ -219,19 +186,10 @@ impl ContractManagement {
         // ContractManagement contract hash: 0xfffdc93764dbaddd97c48f252a53ea4643faa3fd
         let hash = Self::contract_hash();
 
-        let storage = ContractStorage {
-            contracts: HashMap::new(),
-            contract_ids: HashMap::new(),
-            next_id: 1,
-            minimum_deployment_fee: DEFAULT_MINIMUM_DEPLOYMENT_FEE,
-            contract_count: 0,
-        };
-
         Self {
             id: Self::ID,
             hash,
             methods: super::static_native_methods!(ContractManagement::native_methods()),
-            storage: Arc::new(RwLock::new(storage)),
         }
     }
 }

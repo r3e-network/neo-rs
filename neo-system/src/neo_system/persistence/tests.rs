@@ -3,7 +3,6 @@ use neo_execution::application_engine::NativeContract;
 use neo_execution::ledger::{HeaderCache, LedgerContext};
 use neo_execution::ledger_contract::LedgerContract;
 use neo_execution::native::NativeHelpers;
-use neo_execution::native::composition::default_native_services;
 use neo_execution::{ContractManagement, GasToken};
 use neo_primitives::{UInt160, WitnessScope};
 use neo_protocol::ProtocolSettings;
@@ -633,26 +632,12 @@ async fn persisted_store_rehydrates_ledger_tip_and_native_contract_cache() {
     let genesis_hash = system.genesis_block().hash();
     let store_cache = system.store_cache();
 
-    // Use a fresh registry to prove that hydration restores persisted native
-    // metadata rather than observing cache entries created during execution.
-    let native_services = default_native_services();
-    let management = native_services
-        .registry
-        .get(&ContractManagement::contract_hash())
-        .expect("ContractManagement in registry");
-    let management = management
-        .as_any()
-        .downcast_ref::<ContractManagement>()
-        .expect("concrete ContractManagement");
     let ledger_hash = LedgerContract::new().hash();
-    assert!(management.get_contract(&ledger_hash).unwrap().is_none());
-    crate::neo_system::storage::hydrate_native_contracts(
-        &store_cache,
-        &native_services,
-        system.settings(),
-    )
-    .expect("hydrate nonempty native storage");
-    assert!(management.get_contract(&ledger_hash).unwrap().is_some());
+    assert!(
+        ContractManagement::get_contract_from_snapshot(store_cache.data_cache(), &ledger_hash)
+            .unwrap()
+            .is_some()
+    );
 
     let mut header = Header::new();
     header.set_index(1);

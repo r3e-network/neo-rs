@@ -1,11 +1,4 @@
-//! Store initialization and native-contract hydration for NeoSystem.
-//!
-//! The node host owns two things here and nothing else:
-//!
-//! * **provider and path selection** — which [`StoreProvider`] is opened and at
-//!   which path ([`init_store`]);
-//! * **native-contract cache hydration** — delegated to `neo-native-contracts`,
-//!   which owns the hydration policy ([`hydrate_native_contracts`]).
+//! Store initialization for NeoSystem.
 //!
 //! Ledger hydration (genesis validation, indexed-hash and block-index checks,
 //! previous-hash linkage, and the rebuild of `LedgerContext`/`HeaderCache`) is a
@@ -80,38 +73,6 @@ pub(crate) fn init_store_with_config(
     Ok((store, store_cache))
 }
 
-/// Hydrates native contract caches from persisted storage.
-///
-/// Implements native contract state restoration as per C# Neo `NativeContract.Initialize`.
-/// Loads persisted contract state and rebuilds in-memory caches for native contracts
-/// (NEO, GAS, Policy, RoleManagement, Oracle, Ledger, etc.).
-///
-/// Reference: C# Neo `NativeContract.cs` initialization and `OnPersist` methods.
-///
-/// # Arguments
-/// * `store_cache` - The store cache containing persisted contract data
-/// * `native_services` - The native service registry to hydrate
-/// * `settings` - The protocol settings the persisted metadata is validated against
-///
-/// # Errors
-/// Returns `StorageError` if:
-/// - Contract state is corrupted
-/// - Required native contract state is missing
-/// - Deserialization fails
-pub(crate) fn hydrate_native_contracts(
-    store_cache: &StoreCache,
-    native_services: &neo_execution::application_engine::EngineNativeServices,
-    settings: &neo_protocol::ProtocolSettings,
-) -> Result<(), StorageError> {
-    // The hydration policy (which native contracts carry persisted metadata and
-    // how their caches are restored) is owned by `neo-native-contracts`; the
-    // node host only supplies the store snapshot, settings and native services.
-    neo_execution::hydrate_native_contracts(store_cache.data_cache(), native_services, settings)
-        .map_err(|error| StorageError {
-            message: error.to_string(),
-        })
-}
-
 /// Validates chain integrity after hydration.
 ///
 /// Verifies that the hydrated blockchain state is consistent and valid:
@@ -184,9 +145,7 @@ pub(crate) fn validate_chain_integrity(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use neo_execution::native::composition::default_native_services;
     use neo_primitives::{UInt160, UInt256};
-    use neo_protocol::ProtocolSettings;
     use neo_protocol::payloads::{Block, Header};
     use neo_protocol::witness::Witness;
     use neo_storage::persistence::providers::memory_store::MemoryStore;
@@ -247,15 +206,6 @@ mod tests {
         let result = validate_chain_integrity(&ledger, &header_cache, 10);
         assert!(result.is_err());
         assert!(result.unwrap_err().message.contains("Height mismatch"));
-    }
-
-    #[test]
-    fn test_hydrate_native_contracts() {
-        let store_cache = empty_cache();
-        let native_services = default_native_services();
-
-        hydrate_native_contracts(&store_cache, &native_services, &ProtocolSettings::default())
-            .expect("empty native storage is valid");
     }
 
     #[test]

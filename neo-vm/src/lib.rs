@@ -236,7 +236,7 @@ pub use reference_counter::ReferenceCounter;
 pub use script::Script;
 pub use script_builder::ScriptBuilder;
 pub use slot::Slot;
-pub use stack_item::{StackItem, StackItemExt};
+pub use stack_item::StackItem;
 pub use stack_projection::{
     ToStackItem, ToStackValue, witness_condition_to_stack_item, witness_condition_to_stack_value,
     witness_rule_to_stack_item, witness_rule_to_stack_value,

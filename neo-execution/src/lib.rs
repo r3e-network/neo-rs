@@ -66,8 +66,6 @@ pub use storage_item::StorageItemExt;
 
 /// Deterministic genesis block construction from protocol settings.
 pub mod genesis;
-/// Startup hydration policy for persisted native-contract metadata.
-pub mod hydration;
 pub mod native;
 
 // Re-export the native-contract surface at the crate root so downstream crates
@@ -78,7 +76,6 @@ pub use native::*;
 // Genesis lives here (not in neo-core) so the native-contract storage
 // initialization and the genesis block that seeds it stay in one crate.
 pub use genesis::create_genesis_block;
-pub use hydration::{NativeHydrationError, hydrate_native_contracts, metadata_hydration_contracts};
 
 /// Oracle module re-export for convenience
 pub mod oracle {

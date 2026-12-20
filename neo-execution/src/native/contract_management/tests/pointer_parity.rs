@@ -6,6 +6,7 @@ use super::*;
 use neo_primitives::Hardfork;
 use neo_storage::persistence::ReadOnlyStoreGeneric;
 use neo_vm::{Script, ScriptBuilder, VmState, stack_item::Pointer};
+use std::collections::HashMap;
 
 fn before_huyao_settings() -> ProtocolSettings {
     let mut settings = ProtocolSettings::testnet();

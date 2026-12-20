@@ -106,8 +106,9 @@ impl NativeContract for ContractManagement {
         }
     }
 
-    fn initialize(&self, engine: &mut ApplicationEngine) -> CoreResult<()> {
-        self.hydrate_from_engine(engine)
+    fn initialize(&self, _engine: &mut ApplicationEngine) -> CoreResult<()> {
+        // Stateless handle over MVCC snapshots: no startup shadow-cache hydration.
+        Ok(())
     }
 
     fn invoke_with_vm(

@@ -508,11 +508,6 @@ impl NeoSystem {
             }
         }
         let native_services = neo_execution::native::composition::default_native_services();
-        super::storage::hydrate_native_contracts(
-            &store_cache_for_hydration,
-            &native_services,
-            &settings,
-        )?;
         let time_per_block = {
             let current_index = LedgerContract::new()
                 .current_index(&store_cache_for_hydration)
