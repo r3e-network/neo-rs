@@ -63,6 +63,12 @@ pub struct RuntimeInner {
     pub adaptive_thresholds: Mutex<crate::ai_agent::AdaptiveThresholds>,
     /// Bounded ring of recent validated advisory model diagnoses.
     pub recent_diagnoses: Mutex<VecDeque<crate::ai_agent::diagnosis::Diagnosis>>,
+    /// Hash-chained episodic memory ledger of defense outcomes.
+    pub episodic_ledger: Mutex<crate::ai_agent::EpisodicMemoryLedger>,
+    /// Bounded bandit-inspired threshold self-tuner.
+    pub policy_tuner: Mutex<crate::ai_agent::AdaptivePolicyTuner>,
+    /// Jailed `agentskills.io` Hermes skill distiller.
+    pub skill_distiller: Mutex<crate::ai_agent::HermesSkillDistiller>,
 }
 
 impl std::fmt::Debug for RuntimeInner {
@@ -230,6 +236,23 @@ impl AiAgentRuntime {
         };
         let sender_bursts =
             SenderBurstDetector::new(config.sender_burst_window_ms, sender_burst_threshold);
+        let episodic_ledger = if config.enabled
+            && action_store.is_some()
+            && section.audit_enabled
+            && !section.audit_path.trim().is_empty()
+        {
+            let episodes_path = format!("{}.episodes", section.audit_path);
+            crate::ai_agent::EpisodicMemoryLedger::open(&episodes_path)
+                .map_err(|error| anyhow::anyhow!("failed to open episodic ledger: {error}"))?
+        } else {
+            crate::ai_agent::EpisodicMemoryLedger::in_memory()
+        };
+        let skill_distiller = if let Some(dir) = section.skills_dir.as_deref() {
+            crate::ai_agent::HermesSkillDistiller::with_directory(dir)
+                .map_err(|error| anyhow::anyhow!("failed to open skills directory: {error}"))?
+        } else {
+            crate::ai_agent::HermesSkillDistiller::in_memory()
+        };
         let runtime = Self {
             inner: Arc::new(RuntimeInner {
                 sampling_interval_ms: AtomicU64::new(section.sampling_interval_ms),
@@ -239,6 +262,9 @@ impl AiAgentRuntime {
                 defense_leases: Mutex::new(crate::ai_agent::DefenseLeaseManager::default()),
                 adaptive_thresholds: Mutex::new(crate::ai_agent::AdaptiveThresholds::default()),
                 recent_diagnoses: Mutex::new(VecDeque::new()),
+                episodic_ledger: Mutex::new(episodic_ledger),
+                policy_tuner: Mutex::new(crate::ai_agent::AdaptivePolicyTuner::default()),
+                skill_distiller: Mutex::new(skill_distiller),
                 config,
                 host,
                 evidence_ingress,

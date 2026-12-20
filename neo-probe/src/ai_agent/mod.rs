@@ -23,6 +23,10 @@ mod evidence;
 mod operations;
 /// Five-plane autonomous perception snapshots, SLI scoring, and anomaly detectors.
 pub mod perception;
+/// Hash-chained episodic memory ledger and constitutionally bounded policy self-tuner.
+pub mod learning;
+/// `agentskills.io`-compliant Hermes `SKILL.md` and `MEMORY.md` distiller.
+pub mod skills;
 mod probe;
 mod provider;
 mod runtime;
@@ -58,6 +62,11 @@ pub use defense::{
     DecisionOrigin, DefenseLease, DefenseLeaseManager, DefenseRejection, LeaseRollback,
     RollbackReason, inverse_action,
 };
+pub use learning::{
+    AdaptivePolicyTuner, EpisodeInput, EpisodeVerdict, EpisodicError, EpisodicMemoryLedger,
+    EpisodicRecord, EpisodicStats, MAX_MEMORY_EPISODES, PlaybookArmStats,
+};
+pub use skills::{HermesSkillDistiller, MIN_TRIALS_FOR_SKILL, SkillSummary, validate_slug};
 pub use perception::{
     AdaptiveThresholds, AnomalyDetectorSuite, AnomalyKind, ChainConsensusPlane, DetectedAnomaly,
     MempoolExecutionPlane, NodePerceptionSnapshot, NodeSliScore, P2pThreatPlane,

@@ -109,6 +109,7 @@ const SECRET_LABELS: &[&str] = &[
     "apikey",
     "secret",
     "token",
+    "bearer",
     "nep2",
     "wif",
     "pin",

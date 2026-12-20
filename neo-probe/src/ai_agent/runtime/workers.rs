@@ -419,6 +419,15 @@ impl AiAgentRuntime {
                         // Containment that ended by expiry is as much a part
                         // of the audit trail as containment that began.
                         runtime.drain_quarantine_expiry_reviews().await;
+                        let policy = inner.config.policy;
+                        if policy.allow_peer_quarantine
+                            || policy.allow_rpc_shield
+                            || policy.allow_mempool_fee_tuning
+                        {
+                            let _ = runtime.run_perception_and_defense_tick().await;
+                        } else {
+                            let _ = runtime.sample_perception().await;
+                        }
                     }
                     () = inner.sampling_changed.notified() => {}
                 }

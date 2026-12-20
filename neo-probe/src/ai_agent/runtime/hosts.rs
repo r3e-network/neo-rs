@@ -182,6 +182,7 @@ pub struct RuntimeConfig {
     pub sender_burst_threshold: usize,
     pub sender_burst_max_quarantined: usize,
     pub rule_version: String,
+    pub allow_autonomous_tuning: bool,
     pub policy: OperationalPolicyConfig,
 }
 
@@ -196,6 +197,7 @@ impl From<&DiagnosticsSection> for RuntimeConfig {
             sender_burst_threshold: value.sender_burst_threshold,
             sender_burst_max_quarantined: value.sender_burst_max_quarantined,
             rule_version: value.rule_version.clone(),
+            allow_autonomous_tuning: value.allow_autonomous_tuning,
             policy: OperationalPolicyConfig {
                 enabled: value.enabled,
                 kill_switch: value.kill_switch,

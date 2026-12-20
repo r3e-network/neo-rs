@@ -562,7 +562,94 @@ impl AiAgentRuntime {
         self.inner.recent_diagnoses.lock().iter().cloned().collect()
     }
 
+    /// Queries the hash-chained episodic memory ledger with BM25-style ranking.
+    #[must_use]
+    pub fn query_episodes(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> Vec<crate::ai_agent::learning::EpisodicRecord> {
+        self.inner.episodic_ledger.lock().query_episodes(query, limit)
+    }
+
+    /// Returns aggregate episodic memory ledger statistics.
+    #[must_use]
+    pub fn episodic_stats(&self) -> crate::ai_agent::learning::EpisodicStats {
+        self.inner.episodic_ledger.lock().stats()
+    }
+
+    /// Lists all distilled Hermes `SKILL.md` playbooks.
+    #[must_use]
+    pub fn list_learned_skills(&self) -> Vec<crate::ai_agent::skills::SkillSummary> {
+        self.inner.skill_distiller.lock().list_skills()
+    }
+
+    /// Reads the markdown content of a distilled Hermes skill by validated slug.
+    #[must_use]
+    pub fn read_learned_skill(&self, slug: &str) -> Option<String> {
+        self.inner.skill_distiller.lock().read_skill(slug)
+    }
+
+    /// Records a completed defense lease outcome into episodic memory, updates
+    /// constitutionally clamped thresholds, and distills proven Hermes skills.
+    pub fn record_lease_outcome(
+        &self,
+        lease: &DefenseLease,
+        reason: RollbackReason,
+        current_sli: NodeSliScore,
+        now_unix_ms: u64,
+        summary: &str,
+    ) {
+        let reward_bps = i32::from(current_sli.overall_bps) - i32::from(lease.pre_sli.overall_bps);
+        let verdict = match reason {
+            RollbackReason::SliRegression => crate::ai_agent::learning::EpisodeVerdict::DegradedAutoRolledBack,
+            RollbackReason::KillSwitch => crate::ai_agent::learning::EpisodeVerdict::KillSwitched,
+            RollbackReason::Expired => {
+                if reward_bps > 50 {
+                    crate::ai_agent::learning::EpisodeVerdict::Improved
+                } else {
+                    crate::ai_agent::learning::EpisodeVerdict::Neutral
+                }
+            }
+        };
+        let height = self.inner.host.chain.current_block_index();
+        let duration = now_unix_ms.saturating_sub(lease.granted_at_unix_ms);
+        let input = crate::ai_agent::learning::EpisodeInput {
+            timestamp_unix_ms: now_unix_ms,
+            observed_height: height,
+            anomaly: lease.anomaly,
+            action: lease.action,
+            origin: lease.origin,
+            lease_duration_ms: duration,
+            pre_sli_bps: lease.pre_sli.overall_bps,
+            post_sli_bps: current_sli.overall_bps,
+            verdict,
+            summary: summary.to_owned(),
+        };
+        let _ = self.inner.episodic_ledger.lock().append_outcome(input);
+        let arm_stats = {
+            let mut thresholds = self.inner.adaptive_thresholds.lock();
+            self.inner.policy_tuner.lock().record_outcome(
+                lease.anomaly,
+                lease.action,
+                reward_bps,
+                verdict,
+                self.inner.config.allow_autonomous_tuning,
+                &mut thresholds,
+            )
+        };
+        let _ = self.inner.skill_distiller.lock().maybe_distill(
+            lease.anomaly,
+            lease.action,
+            arm_stats,
+            height,
+            now_unix_ms,
+            summary,
+        );
+    }
+
     fn apply_rollbacks(&self, rollbacks: Vec<LeaseRollback>, current_sli: NodeSliScore) {
+        let now = unix_time_ms();
         for rb in rollbacks {
             let reason_str = match rb.reason {
                 RollbackReason::Expired => "lease_expired",
@@ -578,7 +665,16 @@ impl AiAgentRuntime {
                 None,
                 reason_str,
             );
-            let _ = (rb.lease, current_sli);
+            self.record_lease_outcome(
+                &rb.lease,
+                rb.reason,
+                current_sli,
+                now,
+                &format!(
+                    "rolled back {:?} ({reason_str}): pre_sli={} post_sli={}",
+                    rb.lease.action, rb.lease.pre_sli.overall_bps, current_sli.overall_bps
+                ),
+            );
         }
     }
 }
