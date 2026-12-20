@@ -1,7 +1,6 @@
 use std::sync::LazyLock;
 
-use neo_storage::persistence::store::StoreAccelerationStats;
-use neo_storage::persistence::write_batch_buffer::WriteBatchStatsSnapshot;
+use neo_storage::persistence::store::{StoreAccelerationStats, WriteBatchStatsSnapshot};
 use neo_system::state_service::StateRootNodeCacheStats;
 use neo_system::{
     ExecutionMode, ExecutionProfileSnapshot, FastPathStatsSnapshot, ParallelExecutionSnapshot,

@@ -1,7 +1,6 @@
 use super::{
     commit_profile::StoreCommitProfiler, read_only_store::ReadOnlyStore,
-    store_snapshot::StoreSnapshot, write_batch_buffer::WriteBatchStatsSnapshot,
-    write_store::WriteStore,
+    store_snapshot::StoreSnapshot, write_store::WriteStore,
 };
 use crate::types::StorageKey;
 use parking_lot::RwLock;
@@ -38,6 +37,56 @@ impl SnapshotHandlers {
         let snapshot_handlers: Vec<Arc<OnNewSnapshotDelegate>> = handlers.read().clone();
         for handler in &snapshot_handlers {
             handler(store, Arc::clone(&snapshot));
+        }
+    }
+}
+
+/// Snapshot of write batch statistics.
+///
+/// `Default` is the zero snapshot a caller uses when no write buffer is running.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct WriteBatchStatsSnapshot {
+    /// Total number of batches flushed so far.
+    pub batches_flushed: u64,
+    /// Total number of operations written across all flushes.
+    pub operations_written: u64,
+    /// Total bytes written across all flushes.
+    pub bytes_written: u64,
+    /// Cumulative flush duration in milliseconds.
+    pub total_flush_duration_ms: u64,
+    /// Number of flushes triggered by the delay timeout.
+    pub flush_timeouts: u64,
+    /// Operations currently buffered and not yet flushed.
+    pub pending_operations: usize,
+    /// Payload bytes currently buffered and not yet flushed.
+    pub pending_bytes: usize,
+}
+
+impl WriteBatchStatsSnapshot {
+    /// Calculates average flush duration in milliseconds.
+    pub fn avg_flush_duration_ms(&self) -> f64 {
+        if self.batches_flushed == 0 {
+            0.0
+        } else {
+            self.total_flush_duration_ms as f64 / self.batches_flushed as f64
+        }
+    }
+
+    /// Calculates average bytes per flush.
+    pub fn avg_bytes_per_flush(&self) -> f64 {
+        if self.batches_flushed == 0 {
+            0.0
+        } else {
+            self.bytes_written as f64 / self.batches_flushed as f64
+        }
+    }
+
+    /// Calculates average operations per flush.
+    pub fn avg_ops_per_flush(&self) -> f64 {
+        if self.batches_flushed == 0 {
+            0.0
+        } else {
+            self.operations_written as f64 / self.batches_flushed as f64
         }
     }
 }

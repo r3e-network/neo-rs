@@ -22,7 +22,6 @@ pub mod store_provider;
 /// Point-in-time writable store snapshot trait and commit helpers.
 pub mod store_snapshot;
 pub mod transaction;
-pub mod write_batch_buffer;
 /// Write-only storage trait.
 pub mod write_store;
 
@@ -42,7 +41,7 @@ pub use read_only_store::{ReadOnlyStore, ReadOnlyStoreGeneric};
 pub use crate::types::SeekDirection;
 pub use store::{
     CacheUsageStats, Store, StoreAccelerationStats, StoreCacheStats, StoreKeySpace,
-    StoreKeySpaceReport,
+    StoreKeySpaceReport, WriteBatchStatsSnapshot,
 };
 pub use store_cache::StoreCache;
 pub use store_factory::StoreFactory;

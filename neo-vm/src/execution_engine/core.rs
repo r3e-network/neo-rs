@@ -55,7 +55,6 @@ impl ExecutionEngine {
             instructions_executed: 0,
             gas_consumed: 0,
             gas_limit: DEFAULT_GAS_LIMIT,
-            arena: crate::arena::VmArena::new(0, crate::arena::DEFAULT_VM_ARENA_MAX_BYTES),
             execution_deadline: None,
         }
     }
@@ -88,7 +87,6 @@ impl ExecutionEngine {
             instructions_executed: 0,
             gas_consumed: 0,
             gas_limit: DEFAULT_GAS_LIMIT,
-            arena: crate::arena::VmArena::new(0, crate::arena::DEFAULT_VM_ARENA_MAX_BYTES),
             execution_deadline: None,
         }
     }
@@ -121,26 +119,6 @@ impl ExecutionEngine {
             }
         }
         Ok(())
-    }
-
-    /// Returns a read-only reference to the engine's reusable bump arena.
-    #[inline]
-    #[must_use]
-    pub const fn arena(&self) -> &crate::arena::VmArena {
-        &self.arena
-    }
-
-    /// Returns a mutable reference to the engine's reusable bump arena.
-    #[inline]
-    pub fn arena_mut(&mut self) -> &mut crate::arena::VmArena {
-        &mut self.arena
-    }
-
-    /// Returns point-in-time telemetry for the engine's reusable bump arena.
-    #[inline]
-    #[must_use]
-    pub fn arena_stats(&self) -> crate::arena::VmArenaStats {
-        self.arena.stats()
     }
 
     /// Returns the current state of the VM.
@@ -445,6 +423,5 @@ impl ExecutionEngine {
         self.gas_consumed = 0;
         self.gas_limit = DEFAULT_GAS_LIMIT;
         self.execution_deadline = None;
-        self.arena.reset();
     }
 }

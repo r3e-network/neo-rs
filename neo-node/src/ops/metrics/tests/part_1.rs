@@ -6,8 +6,7 @@ use super::super::*;
 use super::*;
 use crate::test_support::{read_workspace_file, workspace_root};
 use neo_primitives::codec::CacheCountersSnapshot;
-use neo_storage::persistence::store::StoreAccelerationStats;
-use neo_storage::persistence::write_batch_buffer::WriteBatchStatsSnapshot;
+use neo_storage::persistence::store::{StoreAccelerationStats, WriteBatchStatsSnapshot};
 use neo_system::state_service::StateRootNodeCacheStats;
 use neo_system::{
     ExecutionMode, ExecutionProfileSnapshot, FastPathStatsSnapshot, ParallelExecutionSnapshot,

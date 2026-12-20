@@ -146,9 +146,6 @@ pub struct ExecutionEngine {
     /// Maximum gas allowed for this execution (in fractional GAS units)
     pub(crate) gas_limit: u64,
 
-    /// Transaction-scoped reusable bump arena backing transient VM scratch data.
-    pub(crate) arena: crate::arena::VmArena,
-
     /// Optional wall-clock execution deadline for non-replay entry paths (RPC, MemPool).
     /// Must remain `None` during deterministic block execution and replay.
     pub(crate) execution_deadline: Option<std::time::Instant>,

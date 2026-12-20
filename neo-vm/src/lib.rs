@@ -167,9 +167,6 @@ pub mod stack_projection;
 // working via `neo_vm::*`.
 // ============================================================================
 
-/// Transaction-scoped bump/region arena for steady-state zero-allocation VM execution.
-pub mod arena;
-
 /// Object pools and pooled containers for high-performance VM execution.
 pub mod memory;
 
