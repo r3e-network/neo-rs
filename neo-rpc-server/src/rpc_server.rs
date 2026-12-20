@@ -202,6 +202,8 @@ pub struct RpcServer {
     policy_vault: Arc<neo_keystore::signing::PolicyVault>,
     #[cfg(test)]
     policy_vault_now_override_ms: Arc<std::sync::atomic::AtomicI64>,
+    /// Shared per-IP dynamic rate limiter reused across HTTP gate, routes, and `/mcp`.
+    rate_limiter: Option<Arc<super::middleware::GovernorRateLimiter>>,
     /// Shared heavy-RPC concurrency limiter protecting CPU/MDBX across HTTP and `/mcp`.
     heavy_rpc_limiter: Arc<HeavyCallLimiter>,
     /// Emergency SRE flag shedding expensive state-scan RPCs during overload crises.
@@ -227,6 +229,7 @@ impl std::fmt::Debug for RpcServer {
 impl RpcServer {
     /// Creates an [`RpcServer`] bound to `system` with the given `settings`.
     pub fn new(system: Arc<NeoSystem>, settings: RpcServerConfig) -> Self {
+        let rate_limiter = build_rate_limiter(&settings);
         Self {
             system,
             settings,
@@ -250,6 +253,7 @@ impl RpcServer {
             policy_vault: Arc::new(neo_keystore::signing::PolicyVault::new()),
             #[cfg(test)]
             policy_vault_now_override_ms: Arc::new(std::sync::atomic::AtomicI64::new(-1)),
+            rate_limiter,
             heavy_rpc_limiter: Arc::new(HeavyCallLimiter::new(DEFAULT_MAX_CONCURRENT_HEAVY_RPCS)),
             emergency_shed_expensive: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(feature = "mcp")]
@@ -257,6 +261,12 @@ impl RpcServer {
             #[cfg(feature = "mcp")]
             mcp_capability_digest: Arc::new(RwLock::new(None)),
         }
+    }
+
+    /// Returns the shared per-IP dynamic rate limiter, if rate limiting is enabled.
+    #[must_use]
+    pub fn rate_limiter(&self) -> Option<Arc<super::middleware::GovernorRateLimiter>> {
+        self.rate_limiter.clone()
     }
 
     pub(crate) fn heavy_rpc_limiter(&self) -> Arc<HeavyCallLimiter> {
@@ -331,6 +341,7 @@ impl RpcServer {
 
     /// Replaces the server configuration.
     pub fn update_settings(&mut self, settings: RpcServerConfig) {
+        self.rate_limiter = build_rate_limiter(&settings);
         self.settings = settings;
     }
 
@@ -445,9 +456,11 @@ impl RpcServer {
         ));
         let address = SocketAddr::new(self.settings.bind_address, self.settings.port);
         let routes = self.build_rpc_filter(handle.clone(), Arc::clone(&auth));
-        // R-9: admission limit and Basic auth run on the request head, ahead
-        // of the routes and therefore ahead of any body read or parse.
-        let gate = Arc::new(HttpGate::new(auth, &self.settings));
+        // R-9: admission limit, dynamic per-IP throttle, and Basic auth run on
+        // the request head, ahead of the routes and therefore ahead of any body read or parse.
+        let gate = Arc::new(
+            HttpGate::new(auth, &self.settings).with_rate_limiter(self.rate_limiter.clone()),
+        );
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
         let (task, bound_addr) = match tls_config {
             Some(tls_config) => self.spawn_tls_server_task(
@@ -490,7 +503,7 @@ impl RpcServer {
                 .map(|name| name.to_ascii_lowercase())
                 .collect(),
         );
-        let rate_limiter = build_rate_limiter(&self.settings);
+        let rate_limiter = self.rate_limiter.clone();
         let rpc_routes = build_rpc_routes(
             handle.clone(),
             Arc::clone(&disabled_methods),

@@ -11,8 +11,8 @@ use neo_probe::ai_agent::{
     NetworkDefenseHost, P2pThreatPlane, PeerObservation, PeerThreatSample, ProbeCompletion,
     ProbeControl, ProbeHost, ProbeJob, ProbeSession, ProbeSessionConfig, ProbeSubmissionError,
     QuarantineConfig, QuarantineExpiryReview, QuarantineMetadata, ResourceHealthHost,
-    ResourceHealthPlane, RpcPressurePlane, RpcShieldHost, RuntimeHost, SenderQuarantine,
-    UnsignedTransaction, is_sender_authorized_failure,
+    ResourceHealthPlane, RpcOffenderSample, RpcPressurePlane, RpcShieldHost, RuntimeHost,
+    SenderQuarantine, UnsignedTransaction, is_sender_authorized_failure,
 };
 use neo_probe::containment::NativeProbeContainment;
 use neo_probe::controller::{
@@ -36,12 +36,17 @@ use tokio::sync::mpsc;
 #[derive(Debug, Default)]
 pub(crate) struct RpcShieldBinding {
     server: OnceLock<Weak<ParkingRwLock<neo_rpc_server::RpcServer>>>,
-    prev_sample: ParkingMutex<Option<(Instant, u64, u64, u64)>>,
+    prev_sample: ParkingMutex<Option<(Instant, u64, u64, u64, u64)>>,
+    protected_peers: ParkingMutex<Vec<IpAddr>>,
 }
 
 impl RpcShieldBinding {
     pub(crate) fn bind(&self, server: &Arc<ParkingRwLock<neo_rpc_server::RpcServer>>) {
         let _ = self.server.set(Arc::downgrade(server));
+    }
+
+    pub(crate) fn set_protected_peers(&self, peers: Vec<IpAddr>) {
+        *self.protected_peers.lock() = peers;
     }
 
     fn server(&self) -> Option<Arc<ParkingRwLock<neo_rpc_server::RpcServer>>> {
@@ -60,25 +65,43 @@ impl RpcShieldHost for RpcShieldBinding {
         let (req_total, err_total, active_ws) = guard.rpc_telemetry_counts();
         let (in_flight, effective_cap, configured_max, rejected_total) =
             guard.heavy_call_limiter().stats();
+        let (blocked_total, rate_limit_cost_multiplier, active_throttled_ips, offending_ips) =
+            guard.rate_limiter().map_or((0, 1, 0, Vec::new()), |rl| {
+                let offenders = rl
+                    .top_flooding_ips(8)
+                    .into_iter()
+                    .map(|(ip, blocked_requests)| RpcOffenderSample {
+                        ip: ip.to_string(),
+                        blocked_requests,
+                    })
+                    .collect();
+                (
+                    rl.blocked_total(),
+                    rl.cost_multiplier(),
+                    rl.active_throttled_ip_count(),
+                    offenders,
+                )
+            });
         drop(guard);
 
         let now = Instant::now();
-        let (requests_per_sec, errors_per_sec, heavy_rejected_delta) = {
+        let (requests_per_sec, errors_per_sec, heavy_rejected_delta, rate_limited_delta) = {
             let mut prev = self.prev_sample.lock();
-            if let Some((prev_t, prev_req, prev_err, prev_rej)) = *prev {
+            if let Some((prev_t, prev_req, prev_err, prev_rej, prev_rl)) = *prev {
                 let elapsed = now.saturating_duration_since(prev_t).as_secs_f64();
                 if elapsed > 0.05 {
                     let rps = (req_total.saturating_sub(prev_req) as f64 / elapsed).round() as u64;
                     let eps = (err_total.saturating_sub(prev_err) as f64 / elapsed).round() as u64;
                     let rej_delta = rejected_total.saturating_sub(prev_rej);
-                    *prev = Some((now, req_total, err_total, rejected_total));
-                    (rps, eps, rej_delta)
+                    let rl_delta = blocked_total.saturating_sub(prev_rl);
+                    *prev = Some((now, req_total, err_total, rejected_total, blocked_total));
+                    (rps, eps, rej_delta, rl_delta)
                 } else {
-                    (0, 0, 0)
+                    (0, 0, 0, 0)
                 }
             } else {
-                *prev = Some((now, req_total, err_total, rejected_total));
-                (0, 0, 0)
+                *prev = Some((now, req_total, err_total, rejected_total, blocked_total));
+                (0, 0, 0, 0)
             }
         };
 
@@ -90,6 +113,10 @@ impl RpcShieldHost for RpcShieldBinding {
             heavy_configured_max: configured_max,
             heavy_rejected_delta,
             active_ws_sessions: active_ws,
+            rate_limited_delta,
+            rate_limit_cost_multiplier,
+            active_throttled_ips,
+            offending_ips,
         }
     }
 
@@ -114,6 +141,51 @@ impl RpcShieldHost for RpcShieldBinding {
         if let Some(server) = self.server() {
             server.read().set_emergency_shed_expensive(shed);
         }
+    }
+
+    fn throttle_client_ip(&self, ip: IpAddr, ttl_ms: u64, _reason: &str) -> Result<(), String> {
+        let protected = self.protected_peers.lock();
+        if AiConstitution::is_protected_ip(ip, &protected) {
+            return Err(format!(
+                "refused to throttle constitutionally protected IP {ip}"
+            ));
+        }
+        drop(protected);
+        let Some(server) = self.server() else {
+            return Err("RPC server not yet bound".to_owned());
+        };
+        let Some(limiter) = server.read().rate_limiter() else {
+            return Err("RPC rate limiter is disabled".to_owned());
+        };
+        let clamped = AiConstitution::clamp_lease_ttl_ms(ttl_ms);
+        limiter.throttle_ip(ip, clamped);
+        Ok(())
+    }
+
+    fn release_client_ip(&self, ip: IpAddr) -> bool {
+        self.server()
+            .and_then(|s| s.read().rate_limiter())
+            .is_some_and(|rl| rl.release_ip(&ip))
+    }
+
+    fn set_rate_limit_multiplier(&self, multiplier: u32) -> Result<u32, String> {
+        let Some(server) = self.server() else {
+            return Err("RPC server not yet bound".to_owned());
+        };
+        let Some(limiter) = server.read().rate_limiter() else {
+            return Err("RPC rate limiter is disabled".to_owned());
+        };
+        Ok(limiter.set_cost_multiplier(multiplier))
+    }
+
+    fn restore_rate_limit_multiplier(&self) -> Result<u32, String> {
+        let Some(server) = self.server() else {
+            return Err("RPC server not yet bound".to_owned());
+        };
+        let Some(limiter) = server.read().rate_limiter() else {
+            return Err("RPC rate limiter is disabled".to_owned());
+        };
+        Ok(limiter.set_cost_multiplier(1))
     }
 }
 
@@ -152,6 +224,7 @@ pub(crate) fn runtime_host_with_resources(
     rss_budget_bytes: u64,
 ) -> (RuntimeHost, Arc<RpcShieldBinding>) {
     let shield = Arc::new(RpcShieldBinding::default());
+    shield.set_protected_peers(protected_peers.clone());
     let host = Arc::new(SystemAiAgentHost {
         system,
         tasks,
@@ -459,6 +532,26 @@ impl neo_rpc_server::mcp::McpAiOpsBridge for NodeMcpAiOpsBridge {
     fn revoke_defense(&self, target: &str) -> Result<serde_json::Value, String> {
         self.runtime.revoke_defense(target)
     }
+
+    fn block_target(
+        &self,
+        target: &str,
+        ttl_ms: u64,
+        reason: &str,
+    ) -> Result<serde_json::Value, String> {
+        self.runtime.block_target_direct(target, ttl_ms, reason)
+    }
+
+    fn throttle_traffic(
+        &self,
+        ip: Option<&str>,
+        cost_multiplier: Option<u32>,
+        ttl_ms: u64,
+        reason: &str,
+    ) -> Result<serde_json::Value, String> {
+        self.runtime
+            .throttle_traffic_direct(ip, cost_multiplier, ttl_ms, reason)
+    }
 }
 
 fn block_hash(hash: UInt256) -> ChainBlockHash {
@@ -527,6 +620,25 @@ impl ChainHost for SystemAiAgentHost {
             bytes: writer.into_bytes(),
             hash_hex: Hex::encode(transaction_hash.to_array()),
         })
+    }
+
+    fn transaction_script_hash(
+        &self,
+        transaction_hash: &str,
+        observed_height: u32,
+    ) -> Option<String> {
+        let transaction_hash = UInt256::parse(transaction_hash).ok()?;
+        let ledger = self.system.ledger_context();
+        let transaction = ledger.get_transaction(&transaction_hash).or_else(|| {
+            let block_hash = ledger.block_hash_at(observed_height)?;
+            ledger
+                .get_block(&block_hash)?
+                .transactions
+                .iter()
+                .find(|tx| tx.try_hash().is_ok_and(|h| h == transaction_hash))
+                .cloned()
+        })?;
+        Some(Hex::encode(Crypto::sha256(transaction.script())))
     }
 }
 
@@ -604,19 +716,28 @@ impl MempoolHost for SystemAiAgentHost {
     }
 
     fn observe_admissions(&self, observer: Arc<dyn Fn(AdmissionVerdict) + Send + Sync>) {
+        let fw_weak = Arc::downgrade(self.system.tx_firewall());
         self.system
             .mempool()
             .lock()
             .set_admission_verdict(Some(Box::new(move |transaction, verdict| {
-                // Runs under the mempool lock: both fields are cached on the
-                // transaction, so this is a read and a hand-off.
+                // Runs under the mempool lock: keep constant-time and non-blocking.
                 if !is_sender_authorized_failure(verdict.as_str()) {
                     return;
                 }
-                let (Some(sender), Ok(hash)) = (transaction.sender(), transaction.try_hash())
-                else {
+                let (Some(sender), Ok(hash)) = (
+                    neo_system::mempool::MemoryPool::effective_sender(transaction),
+                    transaction.try_hash(),
+                ) else {
                     return;
                 };
+                if let Some(fw) = fw_weak.upgrade() {
+                    fw.try_record_sender_strike_signal(
+                        sender,
+                        neo_primitives::time_provider::unix_millis(),
+                        16,
+                    );
+                }
                 observer(AdmissionVerdict {
                     sender: sender.to_string(),
                     transaction_hash: hash.to_string(),
@@ -722,6 +843,13 @@ impl MempoolHost for SystemAiAgentHost {
             .mempool()
             .lock()
             .evict_lowest_fee_batch(max_evict))
+    }
+
+    fn firewall_telemetry(&self, now_unix_ms: u64) -> (usize, u64, Vec<String>, Vec<String>) {
+        let fw = self.system.tx_firewall();
+        let _ = fw.prune_expired(now_unix_ms);
+        let (senders, scripts) = fw.drain_pending_offenders();
+        (fw.active_count(), fw.hits_total(), senders, scripts)
     }
 }
 

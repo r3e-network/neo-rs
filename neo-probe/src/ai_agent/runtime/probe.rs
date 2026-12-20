@@ -189,12 +189,33 @@ impl AiAgentRuntime {
             return ActionResult::Rejected(OperationalDecision::EvidenceTargetMismatch);
         };
         self.inner.registry.lock().insert(record.clone());
-        self.apply_action(action_request(
-            OperationalAction::QuarantineTransaction,
-            Some(target),
-            &record,
-        ))
-        .await
+        let res = self
+            .apply_action(action_request(
+                OperationalAction::QuarantineTransaction,
+                Some(target.clone()),
+                &record,
+            ))
+            .await;
+        if self.inner.config.enabled
+            && self.inner.config.policy.allow_tx_blacklist
+            && !self.inner.config.policy.observe_only
+            && !self.inner.config.policy.kill_switch
+        {
+            let now = unix_time_ms();
+            let ttl_ms = self.inner.adaptive_thresholds.lock().default_lease_ttl_ms;
+            let spec = if target.starts_with("tx:") {
+                target
+            } else {
+                format!("tx:{target}")
+            };
+            let _ = self.inner.host.mempool.blacklist_target(
+                &spec,
+                ttl_ms,
+                "probe_isolation_candidate",
+                now,
+            );
+        }
+        res
     }
 
     fn validate_probe_observation(

@@ -546,7 +546,9 @@ impl AdaptivePolicyTuner {
                         thresholds.mempool_defense_fee_bps =
                             thresholds.mempool_defense_fee_bps.saturating_sub(500);
                     }
-                    AnomalyKind::RpcHeavySaturation => {
+                    AnomalyKind::RpcHeavySaturation
+                    | AnomalyKind::RpcIpFloodDos
+                    | AnomalyKind::DistributedRpcDos => {
                         thresholds.rpc_saturation_reject_threshold =
                             thresholds.rpc_saturation_reject_threshold.saturating_add(1);
                     }
@@ -569,7 +571,9 @@ impl AdaptivePolicyTuner {
                         thresholds.mempool_defense_fee_bps =
                             thresholds.mempool_defense_fee_bps.saturating_add(500);
                     }
-                    AnomalyKind::RpcHeavySaturation => {
+                    AnomalyKind::RpcHeavySaturation
+                    | AnomalyKind::RpcIpFloodDos
+                    | AnomalyKind::DistributedRpcDos => {
                         thresholds.rpc_saturation_reject_threshold =
                             thresholds.rpc_saturation_reject_threshold.saturating_sub(1);
                     }

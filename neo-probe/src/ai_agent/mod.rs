@@ -90,7 +90,8 @@ pub use operations::{
 pub use perception::{
     AdaptiveThresholds, AnomalyDetectorSuite, AnomalyKind, ChainConsensusPlane, DetectedAnomaly,
     MempoolExecutionPlane, NodePerceptionSnapshot, NodeSliScore, P2pThreatPlane,
-    PERCEPTION_RULE_VERSION, PeerThreatSample, ResourceHealthPlane, RpcPressurePlane, compute_sli,
+    PERCEPTION_RULE_VERSION, PeerThreatSample, ResourceHealthPlane, RpcOffenderSample,
+    RpcPressurePlane, compute_sli,
 };
 pub use probe::{
     AuthorizerMetadata, FailClosedProbe, MAX_PROBE_DURATION_MS, MAX_PROBE_OBSERVATIONS,

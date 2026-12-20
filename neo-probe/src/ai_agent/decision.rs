@@ -190,6 +190,41 @@ fn execute_defense_action(
             let _ = runtime.inner.host.resource_health.perform_disk_hygiene()?;
             Ok(())
         }
+        OperationalAction::ThrottleRpcClientIp => {
+            let ip_str = target.ok_or_else(|| "missing client IP target".to_string())?;
+            let ip: IpAddr = ip_str
+                .parse()
+                .map_err(|_| "invalid client IP target".to_string())?;
+            runtime
+                .inner
+                .host
+                .rpc_shield
+                .throttle_client_ip(ip, ttl_ms, reason)
+        }
+        OperationalAction::ReleaseRpcClientIp => {
+            let ip_str = target.ok_or_else(|| "missing client IP target".to_string())?;
+            let ip: IpAddr = ip_str
+                .parse()
+                .map_err(|_| "invalid client IP target".to_string())?;
+            let _ = runtime.inner.host.rpc_shield.release_client_ip(ip);
+            Ok(())
+        }
+        OperationalAction::TightenRpcRateLimits => {
+            let _ = runtime
+                .inner
+                .host
+                .rpc_shield
+                .set_rate_limit_multiplier(4)?;
+            Ok(())
+        }
+        OperationalAction::RelaxRpcRateLimits => {
+            let _ = runtime
+                .inner
+                .host
+                .rpc_shield
+                .restore_rate_limit_multiplier()?;
+            Ok(())
+        }
         OperationalAction::RestartAiWorker => {
             runtime.request_worker_restart();
             Ok(())
@@ -244,6 +279,21 @@ fn default_action_for_anomaly(
             None,
             thresholds.mempool_defense_fee_bps,
         )),
+        AnomalyKind::RpcIpFloodDos => Some((
+            OperationalAction::ThrottleRpcClientIp,
+            anomaly.target.clone(),
+            thresholds.mempool_defense_fee_bps,
+        )),
+        AnomalyKind::DistributedRpcDos => Some((
+            OperationalAction::TightenRpcRateLimits,
+            None,
+            thresholds.mempool_defense_fee_bps,
+        )),
+        AnomalyKind::SenderAdmissionBurst | AnomalyKind::ToxicScriptBurst => Some((
+            OperationalAction::BlacklistTransaction,
+            anomaly.target.clone(),
+            thresholds.mempool_defense_fee_bps,
+        )),
         _ => None,
     }
 }
@@ -291,6 +341,13 @@ impl AiAgentRuntime {
             .last_admission_failures_sample
             .swap(total_admission_failures, Ordering::AcqRel);
         let recent_admission_failures = total_admission_failures.saturating_sub(prev_admission);
+        let (active_blacklists, firewall_hits_total, offending_senders, offending_scripts) =
+            self.inner.host.mempool.firewall_telemetry(now);
+        let prev_fw_hits = self
+            .inner
+            .last_firewall_hits_sample
+            .swap(firewall_hits_total, Ordering::AcqRel);
+        let firewall_hits_delta = firewall_hits_total.saturating_sub(prev_fw_hits);
 
         let stats = self.inner.evidence_ingress.stats();
         let analyzed = self.inner.analyzed_events.load(Ordering::Acquire);
@@ -326,6 +383,10 @@ impl AiAgentRuntime {
                 heavy_configured_max: rpc.heavy_configured_max,
                 heavy_rejected_delta: rpc.heavy_rejected_delta,
                 active_ws_sessions: rpc.active_ws_sessions,
+                rate_limited_delta: rpc.rate_limited_delta,
+                rate_limit_cost_multiplier: rpc.rate_limit_cost_multiplier,
+                active_throttled_ips: rpc.active_throttled_ips,
+                offending_ips: rpc.offending_ips,
             },
             mempool: MempoolExecutionPlane {
                 verified_count,
@@ -335,6 +396,10 @@ impl AiAgentRuntime {
                 ai_fee_floor_bps,
                 recent_admission_failures,
                 recent_vm_fault_ratio_bps: 0,
+                active_blacklists,
+                firewall_hits_delta,
+                offending_senders,
+                offending_scripts,
             },
             resources: ResourceHealthPlane {
                 memory_pressure_level: resources.memory_pressure_level,
@@ -818,6 +883,119 @@ impl AiAgentRuntime {
         Ok(serde_json::json!({
             "revoked": false,
             "target": trimmed,
+        }))
+    }
+
+    /// Directly blocks a pre-consensus target (`tx:`/`sender:`/`script:`/`contract:`)
+    /// under constitutional TTL, policy gates, and active mempool eviction.
+    pub fn block_target_direct(
+        &self,
+        target: &str,
+        ttl_ms: u64,
+        reason: &str,
+    ) -> Result<serde_json::Value, String> {
+        let trimmed = target.trim();
+        if trimmed.is_empty() {
+            return Err("block target must be non-empty".to_owned());
+        }
+        if !self.inner.config.enabled {
+            return Err("AI diagnostics runtime is disabled".to_owned());
+        }
+        if self.inner.config.policy.kill_switch {
+            return Err("kill switch is active".to_owned());
+        }
+        if !self.inner.config.policy.allow_tx_blacklist {
+            return Err("tx_blacklist_disabled: enable allow_tx_blacklist".to_owned());
+        }
+        if self.inner.config.policy.observe_only {
+            return Ok(serde_json::json!({
+                "blocked": false,
+                "decision": "observe_only",
+                "target": trimmed,
+            }));
+        }
+        let now = unix_time_ms();
+        let clamped_ttl = AiConstitution::clamp_lease_ttl_ms(ttl_ms);
+        let clean_reason = crate::ai_agent::taint::redact_secrets_in_text(reason);
+        let evicted = self.inner.host.mempool.blacklist_target(
+            trimmed,
+            clamped_ttl,
+            &clean_reason,
+            now,
+        )?;
+        Ok(serde_json::json!({
+            "blocked": true,
+            "target": trimmed,
+            "evicted_count": evicted,
+            "ttl_ms": clamped_ttl,
+            "expires_at_unix_ms": now.saturating_add(clamped_ttl),
+        }))
+    }
+
+    /// Directly throttles an offending RPC client IP and/or raises the dynamic
+    /// RPC request-cost multiplier (`1..=10`) under constitutional guardrails.
+    pub fn throttle_traffic_direct(
+        &self,
+        ip: Option<&str>,
+        cost_multiplier: Option<u32>,
+        ttl_ms: u64,
+        reason: &str,
+    ) -> Result<serde_json::Value, String> {
+        if ip.is_none() && cost_multiplier.is_none() {
+            return Err("specify at least one of ip or cost_multiplier".to_owned());
+        }
+        if !self.inner.config.enabled {
+            return Err("AI diagnostics runtime is disabled".to_owned());
+        }
+        if self.inner.config.policy.kill_switch {
+            return Err("kill switch is active".to_owned());
+        }
+        if !self.inner.config.policy.allow_rpc_shield {
+            return Err("rpc_shield_disabled: enable allow_rpc_shield".to_owned());
+        }
+        let protected = self.inner.host.network_defense.protected_peers();
+        let parsed_ip = match ip.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => {
+                let addr: IpAddr = raw
+                    .parse()
+                    .map_err(|_| format!("invalid client IP address: '{raw}'"))?;
+                if AiConstitution::is_protected_ip(addr, &protected) {
+                    return Err(format!("refused to throttle constitutionally protected IP {addr}"));
+                }
+                Some(addr)
+            }
+            None => None,
+        };
+        let clamped_ttl = AiConstitution::clamp_lease_ttl_ms(ttl_ms);
+        if self.inner.config.policy.observe_only {
+            return Ok(serde_json::json!({
+                "applied": false,
+                "decision": "observe_only",
+                "ip": parsed_ip.map(|a| a.to_string()),
+                "cost_multiplier": cost_multiplier.map(|m| m.clamp(1, 10)),
+            }));
+        }
+        let clean_reason = crate::ai_agent::taint::redact_secrets_in_text(reason);
+        if let Some(addr) = parsed_ip {
+            self.inner
+                .host
+                .rpc_shield
+                .throttle_client_ip(addr, clamped_ttl, &clean_reason)?;
+        }
+        let applied_multiplier = match cost_multiplier {
+            Some(mult) => Some(
+                self.inner
+                    .host
+                    .rpc_shield
+                    .set_rate_limit_multiplier(mult.clamp(1, 10))?,
+            ),
+            None => None,
+        };
+        Ok(serde_json::json!({
+            "applied": true,
+            "ip": parsed_ip.map(|a| a.to_string()),
+            "cost_multiplier": applied_multiplier,
+            "ttl_ms": clamped_ttl,
         }))
     }
 

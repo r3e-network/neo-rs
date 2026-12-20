@@ -48,6 +48,20 @@ pub trait McpAiOpsBridge: Send + Sync {
     fn revoke_defense(&self, _target: &str) -> Result<Value, String> {
         Err("revoke_defense is not supported by this bridge".to_string())
     }
+    /// Directly blocks a pre-consensus target (`tx:`/`sender:`/`script:`/`contract:`) with TTL lease.
+    fn block_target(&self, _target: &str, _ttl_ms: u64, _reason: &str) -> Result<Value, String> {
+        Err("block_target is not supported by this bridge".to_string())
+    }
+    /// Directly throttles a flooding RPC client IP and/or raises the dynamic request-cost multiplier.
+    fn throttle_traffic(
+        &self,
+        _ip: Option<&str>,
+        _cost_multiplier: Option<u32>,
+        _ttl_ms: u64,
+        _reason: &str,
+    ) -> Result<Value, String> {
+        Err("throttle_traffic is not supported by this bridge".to_string())
+    }
 }
 
 /// Incoming MCP JSON-RPC 2.0 request envelope.
@@ -580,6 +594,35 @@ fn ai_tool_catalog() -> Vec<Value> {
                 "additionalProperties": false
             }
         }),
+        json!({
+            "name": "neo_ai_block_target",
+            "description": "Blocks a specific anomalous transaction (`tx:<u256>`), sender (`sender:<u160>`), script (`script:<sha256>`), or contract (`contract:<u160>`) with a TTL lease and active mempool eviction (requires X-Neo-Agent-Capability header).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target": { "type": "string" },
+                    "ttl_ms": { "type": "integer", "minimum": 5000, "maximum": 900000 },
+                    "reason": { "type": "string" }
+                },
+                "required": ["target", "reason"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "neo_ai_throttle_traffic",
+            "description": "Throttles an offending RPC client IP (pre-body HTTP 429) and/or raises the dynamic request-cost multiplier (1..=10) under constitutional protected-IP guardrails (requires X-Neo-Agent-Capability header).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "ip": { "type": ["string", "null"] },
+                    "cost_multiplier": { "type": ["integer", "null"], "minimum": 1, "maximum": 10 },
+                    "ttl_ms": { "type": "integer", "minimum": 5000, "maximum": 900000 },
+                    "reason": { "type": "string" }
+                },
+                "required": ["reason"],
+                "additionalProperties": false
+            }
+        }),
     ]
 }
 
@@ -791,8 +834,13 @@ pub fn handle_mcp_request_with_ai(
         "tools/call" => {
             let name = req.params["name"].as_str().unwrap_or("");
             let args = &req.params["arguments"];
-            if matches!(name, "neo_ai_propose_defense" | "neo_ai_revoke_defense")
-                && !defender_authorized
+            if matches!(
+                name,
+                "neo_ai_propose_defense"
+                    | "neo_ai_revoke_defense"
+                    | "neo_ai_block_target"
+                    | "neo_ai_throttle_traffic"
+            ) && !defender_authorized
             {
                 return McpResponse {
                     jsonrpc: "2.0",
@@ -852,6 +900,25 @@ pub fn handle_mcp_request_with_ai(
                     ai_bridge
                         .ok_or_else(|| "AI diagnostics bridge not attached".to_string())
                         .and_then(|b| b.revoke_defense(target))
+                }
+                "neo_ai_block_target" => {
+                    let target = args["target"].as_str().unwrap_or("");
+                    let ttl_ms = args["ttl_ms"].as_u64().unwrap_or(60_000);
+                    let reason = args["reason"].as_str().unwrap_or("mcp_block_target");
+                    ai_bridge
+                        .ok_or_else(|| "AI diagnostics bridge not attached".to_string())
+                        .and_then(|b| b.block_target(target, ttl_ms, reason))
+                }
+                "neo_ai_throttle_traffic" => {
+                    let ip = args["ip"].as_str();
+                    let mult = args["cost_multiplier"]
+                        .as_u64()
+                        .and_then(|v| u32::try_from(v).ok());
+                    let ttl_ms = args["ttl_ms"].as_u64().unwrap_or(60_000);
+                    let reason = args["reason"].as_str().unwrap_or("mcp_throttle_traffic");
+                    ai_bridge
+                        .ok_or_else(|| "AI diagnostics bridge not attached".to_string())
+                        .and_then(|b| b.throttle_traffic(ip, mult, ttl_ms, reason))
                 }
                 "neo_get_block_count" => Ok(json!({ "block_count": reader.block_count() })),
                 "neo_get_node_status" => {

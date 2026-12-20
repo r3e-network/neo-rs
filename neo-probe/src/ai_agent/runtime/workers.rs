@@ -123,6 +123,7 @@ impl AiAgentRuntime {
                         return;
                     }
                     WorkerInput::Execution(observation) => {
+                        runtime.observe_toxic_script_fault(&observation).await;
                         let Some(record) = runtime.execution_observation_record(&observation)
                         else {
                             return;
@@ -256,6 +257,131 @@ impl AiAgentRuntime {
         });
         self.inner.worker.lock().task = Some(task);
         Ok(())
+    }
+
+    /// Tracks high-gas VM `FAULT` executions grouped by script SHA-256 fingerprint.
+    ///
+    /// At `>= 3` high-gas faults for the same script inside 60 seconds, emits a
+    /// deterministic `ToxicScriptBurst` evidence record and blacklists
+    /// `script:<sha256>` when `allow_tx_blacklist` is enabled.
+    async fn observe_toxic_script_fault(&self, observation: &ExecutionObservation) {
+        const TOXIC_GAS_THRESHOLD: i64 = 5_000_000;
+        const TOXIC_STRIKE_THRESHOLD: usize = 3;
+        const TOXIC_WINDOW_MS: u64 = 60_000;
+        const MAX_TRACKED_SCRIPTS: usize = 512;
+
+        if observation.vm_state != "FAULT" || observation.gas_consumed < TOXIC_GAS_THRESHOLD {
+            return;
+        }
+        let Some(script_hash) = self
+            .inner
+            .host
+            .chain
+            .transaction_script_hash(&observation.transaction_hash, observation.block_height)
+        else {
+            return;
+        };
+        let now = unix_time_ms();
+        let cutoff = now.saturating_sub(TOXIC_WINDOW_MS);
+        let triggered = {
+            let mut tracker = self.inner.toxic_script_faults.lock();
+            if !tracker.contains_key(&script_hash) && tracker.len() >= MAX_TRACKED_SCRIPTS {
+                tracker.retain(|_, q| {
+                    while q.front().is_some_and(|&t| t <= cutoff) {
+                        q.pop_front();
+                    }
+                    !q.is_empty()
+                });
+                if tracker.len() >= MAX_TRACKED_SCRIPTS
+                    && let Some(oldest) = tracker.keys().next().cloned()
+                {
+                    tracker.remove(&oldest);
+                }
+            }
+            let q = tracker.entry(script_hash.clone()).or_default();
+            while q.front().is_some_and(|&t| t <= cutoff) {
+                q.pop_front();
+            }
+            q.push_back(now);
+            if q.len() >= TOXIC_STRIKE_THRESHOLD {
+                tracker.remove(&script_hash);
+                true
+            } else {
+                false
+            }
+        };
+        if !triggered {
+            return;
+        }
+        let spec = if script_hash.starts_with("script:") {
+            script_hash.clone()
+        } else {
+            format!("script:{script_hash}")
+        };
+        let fields = BTreeMap::from([
+            ("anomaly".to_string(), json!("toxic_script_burst")),
+            ("script_hash".to_string(), json!(script_hash)),
+            (
+                "transaction_hash".to_string(),
+                json!(observation.transaction_hash),
+            ),
+            ("gas_consumed".to_string(), json!(observation.gas_consumed)),
+            (
+                "rule_version".to_string(),
+                json!(self.inner.config.rule_version),
+            ),
+        ]);
+        let Ok(item) = EvidenceItem::new(
+            format!("toxic-script:{now}:{}", &script_hash[..script_hash.len().min(16)]),
+            EvidenceKind::DetectorFinding,
+            EvidenceSource::DeterministicDetector,
+            observation.block_height,
+            fields,
+        ) else {
+            return;
+        };
+        let Ok(record) = EvidenceRecord::new_with_context(
+            item,
+            EvidenceAuthority::DeterministicRule,
+            now,
+            None,
+            observation.block_height,
+            None,
+            self.inner.config.rule_version.clone(),
+        ) else {
+            return;
+        };
+        self.inner.registry.lock().insert(record.clone());
+        let request = action_request(
+            OperationalAction::BlacklistTransaction,
+            Some(spec.clone()),
+            &record,
+        );
+        if self.inner.config.enabled
+            && self.inner.config.policy.allow_tx_blacklist
+            && !self.inner.config.policy.observe_only
+            && !self.inner.config.policy.kill_switch
+        {
+            let ttl_ms = self.inner.adaptive_thresholds.lock().default_lease_ttl_ms;
+            let applied = self
+                .inner
+                .host
+                .mempool
+                .blacklist_target(&spec, ttl_ms, "toxic_script_burst", now)
+                .is_ok();
+            let _ = self
+                .audit_action(
+                    &request,
+                    std::slice::from_ref(&record),
+                    if applied { "executed" } else { "failed" },
+                    applied,
+                )
+                .await;
+        } else {
+            let _ = self
+                .audit_action(&request, std::slice::from_ref(&record), "evaluated", false)
+                .await;
+        }
     }
 
     /// Records the deterministic stall finding and requests faster evidence

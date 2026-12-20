@@ -93,6 +93,8 @@ pub const fn inverse_action(action: OperationalAction) -> Option<OperationalActi
         OperationalAction::TightenRpcShield => Some(OperationalAction::RelaxRpcShield),
         OperationalAction::RaiseMempoolFeeFloor => Some(OperationalAction::ResetMempoolFeeFloor),
         OperationalAction::BlacklistTransaction => Some(OperationalAction::UnblacklistTransaction),
+        OperationalAction::ThrottleRpcClientIp => Some(OperationalAction::ReleaseRpcClientIp),
+        OperationalAction::TightenRpcRateLimits => Some(OperationalAction::RelaxRpcRateLimits),
         _ => None,
     }
 }
@@ -160,8 +162,11 @@ impl DefenseLeaseManager {
             return Err(DefenseRejection::RateBudgetExhausted);
         }
 
-        // Anti-eclipse and protected-peer checks for IP bans.
-        if action == OperationalAction::QuarantinePeerIp {
+        // Anti-eclipse and protected-peer checks for IP bans and RPC throttles.
+        if matches!(
+            action,
+            OperationalAction::QuarantinePeerIp | OperationalAction::ThrottleRpcClientIp
+        ) {
             let Some(ip_str) = target.as_deref() else {
                 return Err(DefenseRejection::InvalidTarget);
             };
@@ -171,11 +176,15 @@ impl DefenseLeaseManager {
             if AiConstitution::is_protected_ip(ip, protected_peers) {
                 return Err(DefenseRejection::ProtectedPeerIp);
             }
-            if connected_peers <= AiConstitution::ABSOLUTE_MIN_HEALTHY_PEERS {
-                return Err(DefenseRejection::MinHealthyPeersViolation);
-            }
-            if self.active_peer_ban_count() >= AiConstitution::ABSOLUTE_MAX_CONCURRENT_PEER_BANS {
-                return Err(DefenseRejection::MaxPeerBansReached);
+            if action == OperationalAction::QuarantinePeerIp {
+                if connected_peers <= AiConstitution::ABSOLUTE_MIN_HEALTHY_PEERS {
+                    return Err(DefenseRejection::MinHealthyPeersViolation);
+                }
+                if self.active_peer_ban_count()
+                    >= AiConstitution::ABSOLUTE_MAX_CONCURRENT_PEER_BANS
+                {
+                    return Err(DefenseRejection::MaxPeerBansReached);
+                }
             }
         }
 

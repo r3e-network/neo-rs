@@ -634,6 +634,7 @@ async fn autonomous_ooda_defense_lease_and_self_iteration_closed_loop() {
             ai_fee_floor_bps: 10_000,
             recent_admission_failures: 0,
             recent_vm_fault_ratio_bps: 0,
+            ..Default::default()
         },
         resources: neo_probe::ai_agent::ResourceHealthPlane::default(),
         sli: neo_probe::ai_agent::NodeSliScore::default(),

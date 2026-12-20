@@ -54,6 +54,15 @@ pub struct P2pThreatPlane {
     pub misbehaving_peers: Vec<PeerThreatSample>,
 }
 
+/// Summary of one offending RPC client IP exceeding rate limits.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RpcOffenderSample {
+    /// Offending client IP address string.
+    pub ip: String,
+    /// Blocked requests recorded in the rolling window.
+    pub blocked_requests: u32,
+}
+
 /// RPC throughput, heavy-call saturation, and load-shielding telemetry plane.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RpcPressurePlane {
@@ -71,6 +80,18 @@ pub struct RpcPressurePlane {
     pub heavy_rejected_delta: u64,
     /// Active upgraded WebSocket sessions.
     pub active_ws_sessions: usize,
+    /// Requests blocked by per-IP rate limiting during the current sampling window.
+    #[serde(default)]
+    pub rate_limited_delta: u64,
+    /// Active dynamic RPC request-cost multiplier (`1..=10`).
+    #[serde(default)]
+    pub rate_limit_cost_multiplier: u32,
+    /// Number of client IPs currently under explicit temporary throttling.
+    #[serde(default)]
+    pub active_throttled_ips: usize,
+    /// Top offending client IPs crossing blocked-request thresholds.
+    #[serde(default)]
+    pub offending_ips: Vec<RpcOffenderSample>,
 }
 
 /// Mempool congestion, fee-floor, and execution-fault telemetry plane.
@@ -90,6 +111,18 @@ pub struct MempoolExecutionPlane {
     pub recent_admission_failures: u64,
     /// Ratio of recent transaction executions that ended in VM `FAULT` (`0..=10_000`).
     pub recent_vm_fault_ratio_bps: u16,
+    /// Count of active entries in the pre-consensus transaction anomaly firewall.
+    #[serde(default)]
+    pub active_blacklists: usize,
+    /// Firewall rejections recorded during the current sampling window.
+    #[serde(default)]
+    pub firewall_hits_delta: u64,
+    /// Effective sender hashes (`UInt160`) flagged by deterministic strikes.
+    #[serde(default)]
+    pub offending_senders: Vec<String>,
+    /// Script SHA-256 hex fingerprints flagged by deterministic strikes.
+    #[serde(default)]
+    pub offending_scripts: Vec<String>,
 }
 
 /// Host process memory pressure and diagnostics queue health plane.
@@ -220,10 +253,12 @@ pub fn compute_sli(snap: &NodePerceptionSnapshot) -> NodeSliScore {
         0
     };
     let err_penalty = snap.rpc.errors_per_sec.saturating_mul(100).min(2_500) as u32;
+    let flood_penalty = snap.rpc.rate_limited_delta.saturating_mul(25).min(3_000) as u32;
     let rpc_bps = 10_000u32
         .saturating_sub(reject_penalty)
         .saturating_sub(sat_penalty)
-        .saturating_sub(err_penalty) as u16;
+        .saturating_sub(err_penalty)
+        .saturating_sub(flood_penalty) as u16;
 
     let fill_penalty = if snap.mempool.fill_ratio_bps > 7_000 {
         u32::from(snap.mempool.fill_ratio_bps - 7_000)
@@ -290,6 +325,10 @@ pub enum AnomalyKind {
     ToxicScriptBurst,
     /// One or more supervised background subsystems are degraded or circuit-broken.
     SubsystemDegraded,
+    /// A single client IP flooded RPC rate limits in the rolling window.
+    RpcIpFloodDos,
+    /// Distributed RPC flood pressure exceeded aggregate rate-limit or error thresholds.
+    DistributedRpcDos,
 }
 
 impl AnomalyKind {
@@ -309,6 +348,8 @@ impl AnomalyKind {
             Self::DiskSpaceLow => "disk_space_low",
             Self::ToxicScriptBurst => "toxic_script_burst",
             Self::SubsystemDegraded => "subsystem_degraded",
+            Self::RpcIpFloodDos => "rpc_ip_flood_dos",
+            Self::DistributedRpcDos => "distributed_rpc_dos",
         }
     }
 }
@@ -661,6 +702,96 @@ impl AnomalyDetectorSuite {
                     "{} supervised background task(s) degraded or circuit-broken",
                     snap.resources.unhealthy_tasks
                 ),
+                fields,
+            ) {
+                out.push(a);
+            }
+        }
+
+        for (idx, offender) in snap.rpc.offending_ips.iter().enumerate() {
+            if offender.blocked_requests >= 10 {
+                let mut fields = BTreeMap::new();
+                fields.insert("client_ip".to_string(), json!(offender.ip));
+                fields.insert(
+                    "blocked_requests".to_string(),
+                    json!(offender.blocked_requests),
+                );
+                if let Some(a) = mint(
+                    &format!("rpc-flood-{idx}"),
+                    AnomalyKind::RpcIpFloodDos,
+                    Some(offender.ip.clone()),
+                    format!(
+                        "RPC client {} triggered {} rate-limit blocks in window",
+                        offender.ip, offender.blocked_requests
+                    ),
+                    fields,
+                ) {
+                    out.push(a);
+                }
+            }
+        }
+
+        if snap.rpc.rate_limited_delta >= 20
+            || (snap.rpc.errors_per_sec >= 40 && snap.rpc.requests_per_sec >= 80)
+        {
+            let mut fields = BTreeMap::new();
+            fields.insert(
+                "rate_limited_delta".to_string(),
+                json!(snap.rpc.rate_limited_delta),
+            );
+            fields.insert("errors_per_sec".to_string(), json!(snap.rpc.errors_per_sec));
+            fields.insert(
+                "requests_per_sec".to_string(),
+                json!(snap.rpc.requests_per_sec),
+            );
+            if let Some(a) = mint(
+                "rpc-ddos",
+                AnomalyKind::DistributedRpcDos,
+                None,
+                format!(
+                    "distributed RPC flood detected (rate_limited_delta={}, rps={}, err_rps={})",
+                    snap.rpc.rate_limited_delta,
+                    snap.rpc.requests_per_sec,
+                    snap.rpc.errors_per_sec
+                ),
+                fields,
+            ) {
+                out.push(a);
+            }
+        }
+
+        for (idx, sender) in snap.mempool.offending_senders.iter().enumerate() {
+            let spec = if sender.starts_with("sender:") {
+                sender.clone()
+            } else {
+                format!("sender:{sender}")
+            };
+            let mut fields = BTreeMap::new();
+            fields.insert("sender".to_string(), json!(sender));
+            if let Some(a) = mint(
+                &format!("off-sender-{idx}"),
+                AnomalyKind::SenderAdmissionBurst,
+                Some(spec.clone()),
+                format!("sender {sender} crossed anomaly strike threshold"),
+                fields,
+            ) {
+                out.push(a);
+            }
+        }
+
+        for (idx, script) in snap.mempool.offending_scripts.iter().enumerate() {
+            let spec = if script.starts_with("script:") {
+                script.clone()
+            } else {
+                format!("script:{script}")
+            };
+            let mut fields = BTreeMap::new();
+            fields.insert("script_hash".to_string(), json!(script));
+            if let Some(a) = mint(
+                &format!("off-script-{idx}"),
+                AnomalyKind::ToxicScriptBurst,
+                Some(spec.clone()),
+                format!("toxic bytecode script {script} crossed anomaly strike threshold"),
                 fields,
             ) {
                 out.push(a);

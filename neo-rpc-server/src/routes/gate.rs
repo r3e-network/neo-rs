@@ -159,6 +159,9 @@ pub(crate) struct HttpGate {
     /// Budget of its own, never the per-method limiter: an admitted call is
     /// still charged exactly once, at its method tier.
     admission: Option<GovernorRateLimiter>,
+    /// Shared per-method/dynamic rate limiter for pre-body IP throttling and
+    /// flood strike telemetry.
+    rate_limiter: Option<Arc<GovernorRateLimiter>>,
     cors: Option<CorsConfig>,
     body: BodyLimits,
 }
@@ -171,6 +174,7 @@ impl HttpGate {
         Self {
             auth,
             admission,
+            rate_limiter: None,
             cors: CorsConfig::from_settings_quiet(settings),
             body: BodyLimits {
                 max_len: max_post_body_len(settings),
@@ -178,6 +182,14 @@ impl HttpGate {
                 idle: settings.request_body_idle_timeout_duration(),
             },
         }
+    }
+
+    pub(crate) fn with_rate_limiter(
+        mut self,
+        rate_limiter: Option<Arc<GovernorRateLimiter>>,
+    ) -> Self {
+        self.rate_limiter = rate_limiter;
+        self
     }
 
     /// Serves one request from `remote` with that peer bound as the client
@@ -271,9 +283,23 @@ impl HttpGate {
         }
         let origin = request.headers().get(ORIGIN);
 
+        if let Some(shared) = &self.rate_limiter
+            && shared.is_ip_throttled(&peer)
+        {
+            shared.record_blocked_hit(peer);
+            return Some(self.refusal(
+                RpcError::too_many_requests(),
+                StatusCode::TOO_MANY_REQUESTS,
+                origin,
+            ));
+        }
+
         if let Some(limiter) = &self.admission
             && limiter.check(peer).is_blocked()
         {
+            if let Some(shared) = &self.rate_limiter {
+                shared.record_blocked_hit(peer);
+            }
             return Some(self.refusal(
                 RpcError::too_many_requests(),
                 StatusCode::TOO_MANY_REQUESTS,

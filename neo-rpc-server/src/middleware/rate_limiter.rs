@@ -10,8 +10,28 @@ use std::{
     collections::HashMap,
     net::IpAddr,
     num::NonZeroU32,
-    time::{Duration, Instant},
+    sync::atomic::{AtomicU32, AtomicU64, Ordering},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+
+/// Minimum dynamic per-IP throttle TTL (5 seconds).
+const MIN_THROTTLE_TTL_MS: u64 = 5_000;
+/// Maximum dynamic per-IP throttle TTL (15 minutes).
+const MAX_THROTTLE_TTL_MS: u64 = 900_000;
+/// Maximum tracked throttled IPs.
+const MAX_THROTTLED_IPS: usize = 4_096;
+/// Rolling window for per-IP blocked-request strike tracking (30 seconds).
+const BLOCKED_STRIKE_WINDOW_MS: u64 = 30_000;
+/// Maximum tracked offending IP strike buckets.
+const MAX_STRIKE_IPS: usize = 4_096;
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| u64::try_from(d.as_millis()).ok())
+        .unwrap_or(0)
+}
 
 /// Result of a rate limit check
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -227,6 +247,14 @@ pub struct GovernorRateLimiter {
     tier_limiters: HashMap<RateLimitTier, TierLimiter>,
     last_access: DashMap<IpAddr, Instant>,
     housekeeping: parking_lot::Mutex<Housekeeping>,
+    /// Dynamic cost multiplier (`1..=10`) applied to non-`Cheap` tiers during DoS pressure.
+    cost_multiplier: AtomicU32,
+    /// Temporarily throttled client IPs (`ip -> expires_at_unix_ms`).
+    throttled_ips: DashMap<IpAddr, u64>,
+    /// Rolling 30-second blocked-request strikes per IP (`ip -> (count, window_start_unix_ms)`).
+    ip_blocked_strikes: DashMap<IpAddr, (u32, u64)>,
+    /// Cumulative number of requests blocked by this limiter.
+    blocked_total: AtomicU64,
     /// Whether rate limiting is enabled
     enabled: bool,
 }
@@ -283,6 +311,10 @@ impl GovernorRateLimiter {
             tier_limiters,
             last_access: DashMap::new(),
             housekeeping: parking_lot::Mutex::new(Housekeeping::default()),
+            cost_multiplier: AtomicU32::new(1),
+            throttled_ips: DashMap::new(),
+            ip_blocked_strikes: DashMap::new(),
+            blocked_total: AtomicU64::new(0),
             enabled,
         }
     }
@@ -312,6 +344,12 @@ impl GovernorRateLimiter {
     /// `RateLimitCheckResult::Blocked` if rate limited.
     #[must_use]
     pub fn check_with_tier(&self, ip: IpAddr, tier: RateLimitTier) -> RateLimitCheckResult {
+        // Explicit per-IP throttle applies immediately even before quota lookup.
+        if self.is_ip_throttled(&ip) {
+            self.record_blocked_hit(ip);
+            return RateLimitCheckResult::Blocked;
+        }
+
         // Return early if rate limiting is disabled
         if !self.enabled {
             return RateLimitCheckResult::Disabled;
@@ -321,15 +359,149 @@ impl GovernorRateLimiter {
         self.run_housekeeping();
 
         let Some(tier_limiter) = self.tier_limiters.get(&tier) else {
+            self.record_blocked_hit(ip);
             return RateLimitCheckResult::Blocked;
         };
 
         self.last_access.insert(ip, Instant::now());
-        if tier_limiter.limiter.check_key(&ip).is_ok() {
+        let multiplier = self.cost_multiplier();
+        let allowed = if multiplier > 1 && tier != RateLimitTier::Cheap {
+            let max_burst = self
+                .tier_configs
+                .get(&tier)
+                .map_or(1, |c| c.burst.max(1));
+            let cost = NonZeroU32::new(multiplier.min(max_burst)).unwrap_or(NonZeroU32::MIN);
+            matches!(tier_limiter.limiter.check_key_n(&ip, cost), Ok(Ok(())))
+        } else {
+            tier_limiter.limiter.check_key(&ip).is_ok()
+        };
+
+        if allowed {
             RateLimitCheckResult::Allowed
         } else {
+            self.record_blocked_hit(ip);
             RateLimitCheckResult::Blocked
         }
+    }
+
+    /// Sets the dynamic request-cost multiplier (clamped to `1..=10`).
+    pub fn set_cost_multiplier(&self, multiplier: u32) -> u32 {
+        let clamped = multiplier.clamp(1, 10);
+        self.cost_multiplier.store(clamped, Ordering::Release);
+        clamped
+    }
+
+    /// Returns the current dynamic request-cost multiplier (`1..=10`).
+    #[must_use]
+    pub fn cost_multiplier(&self) -> u32 {
+        self.cost_multiplier.load(Ordering::Acquire).clamp(1, 10)
+    }
+
+    /// Temporarily throttles all HTTP/RPC requests from `ip` for `ttl_ms`
+    /// (clamped to `5s..=15m`).
+    pub fn throttle_ip(&self, ip: IpAddr, ttl_ms: u64) -> u64 {
+        let now = now_unix_ms();
+        let clamped_ttl = ttl_ms.clamp(MIN_THROTTLE_TTL_MS, MAX_THROTTLE_TTL_MS);
+        let expires_at = now.saturating_add(clamped_ttl);
+        if !self.throttled_ips.contains_key(&ip) && self.throttled_ips.len() >= MAX_THROTTLED_IPS {
+            self.throttled_ips.retain(|_, exp| *exp > now);
+            if self.throttled_ips.len() >= MAX_THROTTLED_IPS
+                && let Some(oldest) = self
+                    .throttled_ips
+                    .iter()
+                    .min_by_key(|e| *e.value())
+                    .map(|e| *e.key())
+            {
+                self.throttled_ips.remove(&oldest);
+            }
+        }
+        self.throttled_ips.insert(ip, expires_at);
+        expires_at
+    }
+
+    /// Releases an explicit throttle on `ip`, returning `true` if one was active.
+    pub fn release_ip(&self, ip: &IpAddr) -> bool {
+        self.throttled_ips.remove(ip).is_some()
+    }
+
+    /// Returns `true` if `ip` is currently explicitly throttled.
+    #[must_use]
+    pub fn is_ip_throttled(&self, ip: &IpAddr) -> bool {
+        let Some(entry) = self.throttled_ips.get(ip) else {
+            return false;
+        };
+        let expires_at = *entry.value();
+        drop(entry);
+        if expires_at > now_unix_ms() {
+            true
+        } else {
+            self.throttled_ips.remove(ip);
+            false
+        }
+    }
+
+    /// Returns the count of currently active throttled IPs (pruning expired entries).
+    #[must_use]
+    pub fn active_throttled_ip_count(&self) -> usize {
+        if self.throttled_ips.is_empty() {
+            return 0;
+        }
+        let now = now_unix_ms();
+        self.throttled_ips.retain(|_, exp| *exp > now);
+        self.throttled_ips.len()
+    }
+
+    /// Records a blocked request hit for `ip` in the rolling 30-second strike window.
+    pub fn record_blocked_hit(&self, ip: IpAddr) {
+        let now = now_unix_ms();
+        self.blocked_total.fetch_add(1, Ordering::Relaxed);
+        if !self.ip_blocked_strikes.contains_key(&ip)
+            && self.ip_blocked_strikes.len() >= MAX_STRIKE_IPS
+        {
+            let cutoff = now.saturating_sub(BLOCKED_STRIKE_WINDOW_MS);
+            self.ip_blocked_strikes
+                .retain(|_, (_, start)| *start > cutoff);
+            if self.ip_blocked_strikes.len() >= MAX_STRIKE_IPS
+                && let Some(oldest) = self
+                    .ip_blocked_strikes
+                    .iter()
+                    .min_by_key(|e| e.value().1)
+                    .map(|e| *e.key())
+            {
+                self.ip_blocked_strikes.remove(&oldest);
+            }
+        }
+        let mut entry = self.ip_blocked_strikes.entry(ip).or_insert((0, now));
+        if now.saturating_sub(entry.1) >= BLOCKED_STRIKE_WINDOW_MS {
+            *entry = (1, now);
+        } else {
+            entry.0 = entry.0.saturating_add(1);
+        }
+    }
+
+    /// Returns the cumulative number of blocked requests recorded by this limiter.
+    #[must_use]
+    pub fn blocked_total(&self) -> u64 {
+        self.blocked_total.load(Ordering::Acquire)
+    }
+
+    /// Returns the top flooding IPs in the active 30-second window sorted descending by strikes.
+    #[must_use]
+    pub fn top_flooding_ips(&self, limit: usize) -> Vec<(IpAddr, u32)> {
+        if self.ip_blocked_strikes.is_empty() || limit == 0 {
+            return Vec::new();
+        }
+        let cutoff = now_unix_ms().saturating_sub(BLOCKED_STRIKE_WINDOW_MS);
+        self.ip_blocked_strikes
+            .retain(|_, (_, start)| *start > cutoff);
+        let mut out: Vec<(IpAddr, u32)> = self
+            .ip_blocked_strikes
+            .iter()
+            .map(|e| (*e.key(), e.value().0))
+            .collect();
+        out.sort_unstable_by_key(|a| std::cmp::Reverse(a.1));
+        out.truncate(limit);
+        out
     }
 
     /// Check rate limit and return a result that must be used

@@ -77,6 +77,10 @@ pub struct RuntimeInner {
     pub last_admission_failures_sample: AtomicU64,
     /// Per-action cooldowns (Unix ms) for non-lease one-shot SRE playbooks.
     pub sre_cooldowns: Mutex<BTreeMap<String, u64>>,
+    /// Rolling 60s tracker of high-gas VM faults grouped by script SHA-256 hex.
+    pub(super) toxic_script_faults: Mutex<BTreeMap<String, VecDeque<u64>>>,
+    /// Previous firewall hit counter used for per-tick delta calculation.
+    pub last_firewall_hits_sample: AtomicU64,
 }
 
 impl std::fmt::Debug for RuntimeInner {
@@ -276,6 +280,8 @@ impl AiAgentRuntime {
                 outcome_verifier: Mutex::new(crate::ai_agent::OutcomeVerifier::new()),
                 last_admission_failures_sample: AtomicU64::new(0),
                 sre_cooldowns: Mutex::new(BTreeMap::new()),
+                toxic_script_faults: Mutex::new(BTreeMap::new()),
+                last_firewall_hits_sample: AtomicU64::new(0),
                 config,
                 host,
                 evidence_ingress,

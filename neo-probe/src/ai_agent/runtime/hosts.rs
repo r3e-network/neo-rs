@@ -18,6 +18,14 @@ pub trait ChainHost: Send + Sync {
         transaction_hash: &str,
         observed_height: u32,
     ) -> Option<UnsignedTransaction>;
+    /// Returns the SHA-256 hex fingerprint of a transaction's NeoVM script, if available.
+    fn transaction_script_hash(
+        &self,
+        _transaction_hash: &str,
+        _observed_height: u32,
+    ) -> Option<String> {
+        None
+    }
 }
 
 /// Bounded mempool quarantine and admission-observation capability injected into [`AiAgentRuntime`].
@@ -84,6 +92,10 @@ pub trait MempoolHost: Send + Sync {
     fn relieve_memory_pressure(&self, _max_evict: usize) -> Result<usize, String> {
         Ok(0)
     }
+    /// Returns `(active_blacklists, firewall_hits_total, offending_senders, offending_scripts)`.
+    fn firewall_telemetry(&self, _now_unix_ms: u64) -> (usize, u64, Vec<String>, Vec<String>) {
+        (0, 0, Vec::new(), Vec::new())
+    }
 }
 
 /// P2P threat observation and TTL-leased peer IP quarantine capability.
@@ -144,6 +156,27 @@ pub trait RpcShieldHost: Send + Sync {
     }
     /// Toggles emergency shedding of expensive state-scan RPC methods during overload crises.
     fn set_emergency_shed_expensive(&self, _shed: bool) {}
+    /// Temporarily throttles a flooding RPC client IP for `ttl_ms`.
+    fn throttle_client_ip(
+        &self,
+        _ip: std::net::IpAddr,
+        _ttl_ms: u64,
+        _reason: &str,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+    /// Releases a previously throttled RPC client IP.
+    fn release_client_ip(&self, _ip: std::net::IpAddr) -> bool {
+        false
+    }
+    /// Sets the dynamic RPC request-cost multiplier (`1..=10`).
+    fn set_rate_limit_multiplier(&self, multiplier: u32) -> Result<u32, String> {
+        Ok(multiplier.clamp(1, 10))
+    }
+    /// Restores the dynamic RPC request-cost multiplier to baseline (`1`).
+    fn restore_rate_limit_multiplier(&self) -> Result<u32, String> {
+        Ok(1)
+    }
 }
 
 /// Default no-op [`RpcShieldHost`] for tests and standalone runtimes.

@@ -170,7 +170,11 @@ struct FirewallState {
     target_contracts: FxHashMap<UInt160, BlacklistEntry>,
     script_strikes: FxHashMap<[u8; 32], VecDeque<u64>>,
     sender_strikes: FxHashMap<UInt160, VecDeque<u64>>,
+    pending_offending_senders: VecDeque<UInt160>,
+    pending_offending_scripts: VecDeque<[u8; 32]>,
 }
+
+const MAX_PENDING_OFFENDERS: usize = 64;
 
 impl FirewallState {
     fn total_len(&self) -> usize {
@@ -570,6 +574,11 @@ impl TxAnomalyFirewall {
             return None;
         }
         guard.script_strikes.remove(&script_hash);
+        if guard.pending_offending_scripts.len() < MAX_PENDING_OFFENDERS
+            && !guard.pending_offending_scripts.contains(&script_hash)
+        {
+            guard.pending_offending_scripts.push_back(script_hash);
+        }
         let entry = BlacklistEntry {
             dimension: BlacklistDimension::ScriptHash(script_hash),
             target_display: BlacklistDimension::ScriptHash(script_hash).display_spec(),
@@ -611,6 +620,11 @@ impl TxAnomalyFirewall {
             return None;
         }
         guard.sender_strikes.remove(&sender);
+        if guard.pending_offending_senders.len() < MAX_PENDING_OFFENDERS
+            && !guard.pending_offending_senders.contains(&sender)
+        {
+            guard.pending_offending_senders.push_back(sender);
+        }
         let entry = BlacklistEntry {
             dimension: BlacklistDimension::Sender(sender),
             target_display: BlacklistDimension::Sender(sender).display_spec(),
@@ -627,6 +641,50 @@ impl TxAnomalyFirewall {
             .store(guard.total_len(), Ordering::Release);
         self.revision.fetch_add(1, Ordering::AcqRel);
         Some(entry)
+    }
+
+    /// Non-blocking sender strike signal intended for the mempool admission tap.
+    ///
+    /// Uses `try_write()` so it can never deadlock while the mempool lock is held.
+    /// Records the sender into the pending offender queue once `threshold` strikes
+    /// accumulate inside `STRIKE_WINDOW_MS`, leaving enforcement policy to OODA.
+    pub fn try_record_sender_strike_signal(
+        &self,
+        sender: UInt160,
+        now_ms: u64,
+        threshold: usize,
+    ) {
+        let Some(mut guard) = self.state.try_write() else {
+            return;
+        };
+        let count = FirewallState::record_strike(&mut guard.sender_strikes, sender, now_ms);
+        if count >= threshold.max(1) {
+            guard.sender_strikes.remove(&sender);
+            if guard.pending_offending_senders.len() < MAX_PENDING_OFFENDERS
+                && !guard.pending_offending_senders.contains(&sender)
+            {
+                guard.pending_offending_senders.push_back(sender);
+            }
+        }
+    }
+
+    /// Drains pending sender and script offenders flagged by rolling strike windows.
+    #[must_use]
+    pub fn drain_pending_offenders(&self) -> (Vec<String>, Vec<String>) {
+        let Some(mut guard) = self.state.try_write() else {
+            return (Vec::new(), Vec::new());
+        };
+        let senders = guard
+            .pending_offending_senders
+            .drain(..)
+            .map(|s| s.to_string())
+            .collect();
+        let scripts = guard
+            .pending_offending_scripts
+            .drain(..)
+            .map(neo_cryptography::Hex::encode)
+            .collect();
+        (senders, scripts)
     }
 
     /// Removes all expired blacklist entries and returns how many were pruned.

@@ -154,7 +154,11 @@ impl AiAgentRuntime {
             | OperationalAction::BreakSyncStall
             | OperationalAction::RefreshPeerSwarm
             | OperationalAction::RelieveMemoryPressure
-            | OperationalAction::EmergencyDiskHygiene => ActionResult::Unsupported,
+            | OperationalAction::EmergencyDiskHygiene
+            | OperationalAction::ThrottleRpcClientIp
+            | OperationalAction::ReleaseRpcClientIp
+            | OperationalAction::TightenRpcRateLimits
+            | OperationalAction::RelaxRpcRateLimits => ActionResult::Unsupported,
         };
         let effect_applied = result == ActionResult::Executed;
         let outcome = if effect_applied { "executed" } else { "failed" };

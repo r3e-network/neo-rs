@@ -131,6 +131,20 @@ impl AiAgentRuntime {
             finding,
         );
         if decision != OperationalDecision::Execute {
+            if self.inner.config.enabled
+                && self.inner.config.policy.allow_tx_blacklist
+                && !self.inner.config.policy.observe_only
+                && !self.inner.config.policy.kill_switch
+            {
+                let now = unix_time_ms();
+                let ttl_ms = self.inner.adaptive_thresholds.lock().default_lease_ttl_ms;
+                let _ = self.inner.host.mempool.blacklist_target(
+                    &format!("sender:{sender}"),
+                    ttl_ms,
+                    "sender_admission_burst",
+                    now,
+                );
+            }
             let outcome = decision_code(decision);
             if self
                 .audit_action(&request, std::slice::from_ref(finding), outcome, false)
@@ -142,6 +156,19 @@ impl AiAgentRuntime {
                     .fetch_add(1, Ordering::Relaxed);
             }
             return;
+        }
+        if self.inner.config.policy.allow_tx_blacklist
+            && !self.inner.config.policy.observe_only
+            && !self.inner.config.policy.kill_switch
+        {
+            let now = unix_time_ms();
+            let ttl_ms = self.inner.adaptive_thresholds.lock().default_lease_ttl_ms;
+            let _ = self.inner.host.mempool.blacklist_target(
+                &format!("sender:{sender}"),
+                ttl_ms,
+                "sender_admission_burst",
+                now,
+            );
         }
         let _ = self
             .apply_audited_local_effect(request, std::slice::from_ref(finding), |runtime| {

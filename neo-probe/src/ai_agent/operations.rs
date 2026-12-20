@@ -150,6 +150,14 @@ pub enum OperationalAction {
     RelieveMemoryPressure,
     /// Prune expired transient diagnostic bundles/caches when free disk space drops low.
     EmergencyDiskHygiene,
+    /// Temporarily throttle a flooding RPC client IP with a TTL-bounded lease.
+    ThrottleRpcClientIp,
+    /// Release a previously throttled RPC client IP.
+    ReleaseRpcClientIp,
+    /// Raise the dynamic RPC request-cost multiplier under distributed flood pressure.
+    TightenRpcRateLimits,
+    /// Restore the dynamic RPC request-cost multiplier to baseline (`1x`).
+    RelaxRpcRateLimits,
 }
 
 /// Evidence reference used by the operational policy gate.
@@ -387,6 +395,20 @@ impl OperationalPolicy {
         }
         if request.action == OperationalAction::TightenRpcShield && !self.config.allow_rpc_shield {
             return OperationalDecision::RpcShieldDisabled;
+        }
+        if matches!(
+            request.action,
+            OperationalAction::ThrottleRpcClientIp | OperationalAction::TightenRpcRateLimits
+        ) && !self.config.allow_rpc_shield
+        {
+            return OperationalDecision::RpcShieldDisabled;
+        }
+        if matches!(
+            request.action,
+            OperationalAction::ThrottleRpcClientIp | OperationalAction::ReleaseRpcClientIp
+        ) && request.target.as_deref().is_none_or(str::is_empty)
+        {
+            return OperationalDecision::MissingTarget;
         }
         if request.action == OperationalAction::RaiseMempoolFeeFloor
             && !self.config.allow_mempool_fee_tuning

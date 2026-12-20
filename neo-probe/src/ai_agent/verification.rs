@@ -255,17 +255,22 @@ fn check_domain_recovery(
                 ),
             )
         }
-        OperationalAction::TightenRpcShield => {
+        OperationalAction::TightenRpcShield
+        | OperationalAction::ThrottleRpcClientIp
+        | OperationalAction::TightenRpcRateLimits => {
             let ok = curr.rpc.errors_per_sec <= base.rpc.errors_per_sec
-                && curr.rpc.heavy_rejected_delta <= base.rpc.heavy_rejected_delta;
+                && curr.rpc.heavy_rejected_delta <= base.rpc.heavy_rejected_delta
+                && curr.rpc.rate_limited_delta <= base.rpc.rate_limited_delta;
             (
                 ok,
                 format!(
-                    "rpc_err {}->{} heavy_rej {}->{}",
+                    "rpc_err {}->{} heavy_rej {}->{} rl_delta {}->{}",
                     base.rpc.errors_per_sec,
                     curr.rpc.errors_per_sec,
                     base.rpc.heavy_rejected_delta,
-                    curr.rpc.heavy_rejected_delta
+                    curr.rpc.heavy_rejected_delta,
+                    base.rpc.rate_limited_delta,
+                    curr.rpc.rate_limited_delta
                 ),
             )
         }
@@ -295,6 +300,9 @@ pub const fn next_escalation_action(
         (AnomalyKind::MemoryPressureHigh, 2) => Some(OperationalAction::TightenRpcShield),
         (AnomalyKind::MempoolSpamFlood, 1) => Some(OperationalAction::RelieveMemoryPressure),
         (AnomalyKind::P2pEclipseRisk, 1) => Some(OperationalAction::RefreshPeerSwarm),
+        (AnomalyKind::RpcIpFloodDos, 1) => Some(OperationalAction::TightenRpcRateLimits),
+        (AnomalyKind::DistributedRpcDos, 1) => Some(OperationalAction::TightenRpcShield),
+        (AnomalyKind::ToxicScriptBurst, 1) => Some(OperationalAction::RaiseMempoolFeeFloor),
         _ => None,
     }
 }
