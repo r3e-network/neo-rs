@@ -186,6 +186,8 @@ impl StorageIterator {
 
     /// Creates a lazy storage iterator evaluated on first `next()`, reading live
     /// storage item mutations from `snapshot` matching C# `DataCache.FindInternal`.
+    /// `start_suffix`, when present, is the full key suffix (`[prefix, start].concat()`),
+    /// matching `load_execute_storage.rs` and the fallback filter below.
     pub(crate) fn new_lazy(
         snapshot: Arc<PersistenceDataCache>,
         context_id: i32,
@@ -279,12 +281,12 @@ impl StorageIterator {
         self.transform = query.transform;
 
         if snapshot.can_stream_paged_seek() {
-            let start_inclusive = query.start_suffix.as_ref().map(|suffix| {
-                let mut full = Vec::with_capacity(query.prefix.len() + suffix.len());
-                full.extend_from_slice(&query.prefix);
-                full.extend_from_slice(suffix);
-                StorageKey::new(query.context_id, full)
-            });
+            // `query.start_suffix` already contains `[prefix, start]` (see
+            // `load_execute_storage.rs::find_with_start`); do not prepend `query.prefix` again.
+            let start_inclusive = query
+                .start_suffix
+                .as_ref()
+                .map(|suffix| StorageKey::new(query.context_id, suffix.clone()));
             let overlay = snapshot.capture_live_overlay_snapshot(
                 Some(&prefix_key),
                 start_inclusive.as_ref(),
@@ -1141,7 +1143,7 @@ mod tests {
             Arc::clone(&snapshot),
             7,
             vec![0x01],
-            Some(450u32.to_be_bytes().to_vec()),
+            Some([&[0x01][..], &450u32.to_be_bytes()[..]].concat()),
             SeekDirection::Forward,
             FindOptions::ValuesOnly,
         );
@@ -1163,7 +1165,7 @@ mod tests {
             Arc::clone(&snapshot),
             7,
             vec![0x01],
-            Some(10u32.to_be_bytes().to_vec()),
+            Some([&[0x01][..], &10u32.to_be_bytes()[..]].concat()),
             SeekDirection::Backward,
             FindOptions::ValuesOnly,
         );
@@ -1175,5 +1177,89 @@ mod tests {
         }
         assert_eq!(bwd_count, 11);
         assert_eq!(seek_rows_returned.load(Ordering::Relaxed), 10);
+
+        // 4. Child `commit_parent` overlay (used by 100% of txs & CallFlags::ALL contract calls)
+        // must STILL activate `PagedLiveCursor`, mask tombstones, and override parent values!
+        let parent_arc = snapshot;
+        let child = Arc::new(parent_arc.clone_cache_from_arc());
+        assert!(child.can_stream_paged_seek());
+        let deleted_key = StorageKey::new(7, {
+            let mut k = vec![0x01];
+            k.extend_from_slice(&1u32.to_be_bytes());
+            k
+        });
+        let updated_key = StorageKey::new(7, {
+            let mut k = vec![0x01];
+            k.extend_from_slice(&2u32.to_be_bytes());
+            k
+        });
+        child.delete(&deleted_key);
+        child.update(updated_key, StorageItem::from_bytes(vec![0xFE, 0xCA]));
+        seek_rows_returned.store(0, Ordering::Relaxed);
+        let mut child_iter = StorageIterator::new_lazy(
+            Arc::clone(&child),
+            7,
+            vec![0x01],
+            None,
+            SeekDirection::Forward,
+            FindOptions::ValuesOnly,
+        );
+        assert!(child_iter.next());
+        assert!(
+            child_iter.paged.is_some(),
+            "child overlay must stream via PagedLiveCursor instead of falling back to collect()"
+        );
+        assert_eq!(
+            child_iter.value(),
+            StackItem::from_byte_string(0u32.to_le_bytes())
+        );
+        assert!(
+            seek_rows_returned.load(Ordering::Relaxed) <= STORAGE_ITERATOR_PAGE_SIZE,
+            "child overlay first Next() fetched {} rows",
+            seek_rows_returned.load(Ordering::Relaxed)
+        );
+        assert!(child_iter.next());
+        assert_eq!(
+            child_iter.value(),
+            StackItem::from_byte_string([0xFE, 0xCA])
+        );
+    }
+
+    #[test]
+    fn child_overlay_iterator_isolates_parent_mutations_matching_cloned_cache() {
+        use neo_storage::persistence::StoreCache;
+        use neo_storage::persistence::providers::MemoryStore;
+
+        let store: Arc<dyn neo_storage::persistence::Store> = Arc::new(MemoryStore::new());
+        let cache = StoreCache::new(store);
+        let parent = cache.data_cache_arc();
+        let parent_key = StorageKey::new(9, vec![0x10, 0x01]);
+        parent.add(parent_key.clone(), StorageItem::from_bytes(b"v1".to_vec()));
+
+        let child = Arc::new(parent.clone_cache_from_arc());
+        let child_key = StorageKey::new(9, vec![0x10, 0x02]);
+        child.add(child_key.clone(), StorageItem::from_bytes(b"w1".to_vec()));
+
+        let mut iter = StorageIterator::new_lazy(
+            Arc::clone(&child),
+            9,
+            vec![0x10],
+            None,
+            SeekDirection::Forward,
+            FindOptions::ValuesOnly,
+        );
+        assert!(iter.next());
+        assert!(iter.paged.is_some());
+        assert_eq!(iter.value(), StackItem::from_byte_string(b"v1"));
+
+        // Mutating parent AFTER child Seek must NOT leak into child iterator (C# `value.Clone()`).
+        parent.update(parent_key, StorageItem::from_bytes(b"v2".to_vec()));
+        assert_eq!(iter.value(), StackItem::from_byte_string(b"v1"));
+
+        // Mutating child's own key MUST stay live for child's iterator.
+        assert!(iter.next());
+        assert_eq!(iter.value(), StackItem::from_byte_string(b"w1"));
+        child.update(child_key, StorageItem::from_bytes(b"w2".to_vec()));
+        assert_eq!(iter.value(), StackItem::from_byte_string(b"w2"));
     }
 }

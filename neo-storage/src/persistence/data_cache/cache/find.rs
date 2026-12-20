@@ -352,17 +352,33 @@ impl PersistenceDataCache {
         Box::new(result.into_iter())
     }
 
-    /// Returns `true` when this cache can stream prefix scans page-by-page directly
-    /// from its backing store via bounded `seek_limited` without materializing the full range.
+    /// Returns `true` when this cache (or the root backing cache reachable via its
+    /// `commit_parent` overlay chain) supports bounded `seek_limited` streaming.
     #[inline]
     pub fn can_stream_paged_seek(&self) -> bool {
-        self.has_backing_seek() && self.commit_parent.is_none()
+        let mut cur = self;
+        loop {
+            if cur.has_backing_seek() {
+                return true;
+            }
+            match cur.commit_parent.as_deref() {
+                Some(parent) => cur = parent,
+                None => return false,
+            }
+        }
     }
 
     /// Captures Seek-time dirty/tracked overlay cells matching `key_prefix` (and optional
-    /// inclusive `start_inclusive` lower/upper bound) sorted in `direction` order, so a
-    /// paged backing-store cursor preserves C# `DataCache.Seek` live-cell semantics while
-    /// fetching at most one page at a time from MDBX.
+    /// inclusive `start_inclusive` bound) across the entire `commit_parent` overlay chain
+    /// (outermost parent first, innermost child overriding), sorted in `direction` order.
+    ///
+    /// Preserves C# `DataCache.Seek` live-cell semantics while streaming backing-store
+    /// rows page-by-page without materializing the full prefix:
+    /// - `Added` / `Changed` / `None` bind the innermost layer's `LiveStorageItem`.
+    /// - `Deleted` inserts a `None` tombstone masking ancestor layers and backing store.
+    /// - `NotFound` never masks ancestor layers or backing store.
+    /// - Unflushed `bulk_raw_writes`, `owned_raw_writes`, and `singleton_raw_writes` are
+    ///   merged in commit-precedence order (`bulk` < `owned` < `singleton` < `dictionary`).
     pub fn capture_live_overlay_snapshot(
         &self,
         key_prefix: Option<&StorageKey>,
@@ -370,45 +386,128 @@ impl PersistenceDataCache {
         direction: SeekDirection,
     ) -> Vec<(StorageKey, Option<LiveStorageItem>)> {
         let prefix_bytes = key_prefix.map(|k| k.as_bytes().into_owned());
-        let mut overlays: Vec<(StorageKey, Option<LiveStorageItem>)> = {
-            let mut state = self.shared.inner.write();
-            let InnerState {
-                dictionary,
-                live_cells,
-                ..
-            } = &mut *state;
-            let mut out = Vec::new();
-            for (key, trackable) in dictionary.iter() {
-                if !key_matches_prefix(key, prefix_bytes.as_deref()) {
-                    continue;
+        let matches_filters = |key: &StorageKey| -> bool {
+            if !key_matches_prefix(key, prefix_bytes.as_deref()) {
+                return false;
+            }
+            if let Some(start) = start_inclusive {
+                let in_bound = match direction {
+                    SeekDirection::Forward => {
+                        key.compare_serialized(start) != std::cmp::Ordering::Less
+                    }
+                    SeekDirection::Backward => {
+                        key.compare_serialized(start) != std::cmp::Ordering::Greater
+                    }
+                };
+                if !in_bound {
+                    return false;
                 }
-                if let Some(start) = start_inclusive {
-                    let in_bound = match direction {
-                        SeekDirection::Forward => {
-                            key.compare_serialized(start) != std::cmp::Ordering::Less
-                        }
-                        SeekDirection::Backward => {
-                            key.compare_serialized(start) != std::cmp::Ordering::Greater
-                        }
-                    };
-                    if !in_bound {
+            }
+            true
+        };
+
+        let mut layers = Vec::with_capacity(4);
+        let mut cur = Some(self);
+        while let Some(layer) = cur {
+            layers.push(layer);
+            cur = layer.commit_parent.as_deref();
+        }
+        layers.reverse();
+
+        let mut merged: BTreeMap<StorageKey, Option<LiveStorageItem>> = BTreeMap::new();
+        for layer in layers {
+            // C# `ClonedCache.SeekInternal` wraps ancestor entries with `value.Clone()`.
+            // Only `self` exposes live mutable cells; ancestors take shared read locks
+            // (preventing root-cache write contention under Block-STM) and clone values.
+            let is_self = std::ptr::eq(layer, self);
+            if is_self {
+                let mut state = layer.shared.inner.write();
+                let InnerState {
+                    dictionary,
+                    live_cells,
+                    bulk_raw_writes,
+                    owned_raw_writes,
+                    singleton_raw_writes,
+                    ..
+                } = &mut *state;
+                for (raw_k, raw_v) in bulk_raw_writes.iter() {
+                    let sk = StorageKey::from_bytes(raw_k);
+                    if matches_filters(&sk) {
+                        merged.insert(sk, Some(live_storage_item(StorageItem::from_slice(raw_v))));
+                    }
+                }
+                for (raw_k, raw_v) in owned_raw_writes.iter() {
+                    let sk = StorageKey::from_bytes(raw_k);
+                    if matches_filters(&sk) {
+                        merged.insert(sk, Some(live_storage_item(StorageItem::from_slice(raw_v))));
+                    }
+                }
+                for (raw_k, raw_v) in singleton_raw_writes.iter() {
+                    let sk = StorageKey::from_bytes(raw_k);
+                    if matches_filters(&sk) {
+                        merged.insert(sk, Some(live_storage_item(StorageItem::from_slice(raw_v))));
+                    }
+                }
+                for (key, trackable) in dictionary.iter() {
+                    if !matches_filters(key) {
                         continue;
                     }
-                }
-                let entry = match trackable.state {
-                    TrackState::Added | TrackState::Changed | TrackState::None => {
-                        let cell = live_cells
-                            .entry(key.clone())
-                            .or_insert_with(|| live_storage_item(trackable.item.clone()))
-                            .clone();
-                        Some(cell)
+                    match trackable.state {
+                        TrackState::Added | TrackState::Changed | TrackState::None => {
+                            let cell = live_cells
+                                .entry(key.clone())
+                                .or_insert_with(|| live_storage_item(trackable.item.clone()))
+                                .clone();
+                            merged.insert(key.clone(), Some(cell));
+                        }
+                        TrackState::Deleted => {
+                            merged.insert(key.clone(), None);
+                        }
+                        TrackState::NotFound => {}
                     }
-                    TrackState::Deleted | TrackState::NotFound => None,
-                };
-                out.push((key.clone(), entry));
+                }
+            } else {
+                let state = layer.shared.inner.read();
+                for (raw_k, raw_v) in state.bulk_raw_writes.iter() {
+                    let sk = StorageKey::from_bytes(raw_k);
+                    if matches_filters(&sk) {
+                        merged.insert(sk, Some(live_storage_item(StorageItem::from_slice(raw_v))));
+                    }
+                }
+                for (raw_k, raw_v) in state.owned_raw_writes.iter() {
+                    let sk = StorageKey::from_bytes(raw_k);
+                    if matches_filters(&sk) {
+                        merged.insert(sk, Some(live_storage_item(StorageItem::from_slice(raw_v))));
+                    }
+                }
+                for (raw_k, raw_v) in state.singleton_raw_writes.iter() {
+                    let sk = StorageKey::from_bytes(raw_k);
+                    if matches_filters(&sk) {
+                        merged.insert(sk, Some(live_storage_item(StorageItem::from_slice(raw_v))));
+                    }
+                }
+                for (key, trackable) in state.dictionary.iter() {
+                    if !matches_filters(key) {
+                        continue;
+                    }
+                    match trackable.state {
+                        TrackState::Added | TrackState::Changed | TrackState::None => {
+                            merged.insert(
+                                key.clone(),
+                                Some(live_storage_item(trackable.item.clone())),
+                            );
+                        }
+                        TrackState::Deleted => {
+                            merged.insert(key.clone(), None);
+                        }
+                        TrackState::NotFound => {}
+                    }
+                }
             }
-            out
-        };
+        }
+
+        let mut overlays: Vec<(StorageKey, Option<LiveStorageItem>)> =
+            merged.into_iter().collect();
         match direction {
             SeekDirection::Forward => {
                 overlays.sort_unstable_by(|a, b| a.0.compare_serialized(&b.0));
@@ -420,10 +519,11 @@ impl PersistenceDataCache {
         overlays
     }
 
-    /// Fetches up to `limit` raw backing-store rows matching `key_prefix` starting either
+    /// Fetches up to `limit` raw backing-store rows matching `key_prefix` from the
+    /// nearest seek-capable cache along the `commit_parent` chain, starting either
     /// strictly after/before `start_exclusive` or inclusively at `start_inclusive` (via a
-    /// single `O(log N)` point lookup plus bounded `seek_limited`), returning `None` when
-    /// no bounded seek backing store is attached.
+    /// single `O(log N)` point lookup plus bounded `seek_limited`). Notifies any
+    /// `access_observer` registered on layers along the traversed chain.
     pub fn fetch_backing_page(
         &self,
         key_prefix: Option<&StorageKey>,
@@ -432,40 +532,57 @@ impl PersistenceDataCache {
         direction: SeekDirection,
         limit: usize,
     ) -> Option<Vec<(StorageKey, StorageItem)>> {
-        if !self.can_stream_paged_seek() || limit == 0 {
+        if limit == 0 {
             return None;
         }
+        let mut backing_owner = self;
+        let mut observed_layers = Vec::with_capacity(2);
+        loop {
+            if backing_owner.has_access_observer.load(Ordering::Relaxed) {
+                observed_layers.push(backing_owner);
+            }
+            if backing_owner.has_backing_seek() {
+                break;
+            }
+            backing_owner = backing_owner.commit_parent.as_deref()?;
+        }
+
         let prefix_bytes = key_prefix.map(|k| k.as_bytes().into_owned());
         let mut rows = Vec::with_capacity(limit.min(64));
         if let Some(exclusive) = start_exclusive {
             rows.extend(
-                self.backing_seek(key_prefix, Some(exclusive), direction, limit)?
+                backing_owner
+                    .backing_seek(key_prefix, Some(exclusive), direction, limit)?
                     .into_iter()
                     .filter(|(k, _)| key_matches_prefix(k, prefix_bytes.as_deref())),
             );
         } else if let Some(inclusive) = start_inclusive {
             if key_matches_prefix(inclusive, prefix_bytes.as_deref())
-                && let Some(exact) = self.backing_get(inclusive)
+                && let Some(exact) = backing_owner.backing_get(inclusive)
             {
                 rows.push((inclusive.clone(), exact));
             }
             let remaining = limit.saturating_sub(rows.len());
             if remaining > 0 {
                 rows.extend(
-                    self.backing_seek(key_prefix, Some(inclusive), direction, remaining)?
+                    backing_owner
+                        .backing_seek(key_prefix, Some(inclusive), direction, remaining)?
                         .into_iter()
                         .filter(|(k, _)| key_matches_prefix(k, prefix_bytes.as_deref())),
                 );
             }
         } else {
             rows.extend(
-                self.backing_seek(key_prefix, None, direction, limit)?
+                backing_owner
+                    .backing_seek(key_prefix, None, direction, limit)?
                     .into_iter()
                     .filter(|(k, _)| key_matches_prefix(k, prefix_bytes.as_deref())),
             );
         }
-        if self.has_access_observer.load(Ordering::Relaxed) && !rows.is_empty() {
-            self.notify_observed_find(key_prefix, &rows);
+        if !rows.is_empty() {
+            for layer in observed_layers {
+                layer.notify_observed_find(key_prefix, &rows);
+            }
         }
         Some(rows)
     }
