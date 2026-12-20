@@ -85,7 +85,7 @@ pub use frame::{
     ProbeBindings, ProbeRequestFrame, SnapshotEntry, SnapshotInput, WorkerError, decode_frame,
     encode_frame,
 };
-pub use worker::{execute_request, run_worker_once};
+pub use worker::{execute_request, run_isolated_memory_preflight, run_worker_once};
 
 #[cfg(test)]
 mod tests;

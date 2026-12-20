@@ -40,6 +40,13 @@ static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 fn main() -> Result<()> {
     let mut cli = NodeCli::parse();
     cli.normalize_subcommand();
+    if ops::supervisor::should_run_supervisor(cli.supervise) {
+        let code = ops::supervisor::run_process_supervisor(cli.max_crash_restarts)?;
+        if code != 0 {
+            std::process::exit(code);
+        }
+        return Ok(());
+    }
     maybe_enable_import_batch_profile(&cli);
 
     let rt = tokio::runtime::Builder::new_multi_thread()

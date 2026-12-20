@@ -163,23 +163,59 @@ pub(crate) fn build_rpc_routes(
         }),
     );
 
+    let livez_server = rest_filters.server.clone();
+    let readyz_server = rest_filters.server.clone();
     attach_rest_v1_routes(router, rest_filters)
         .route(
             "/livez",
-            routing::get(|| async {
-                let mut resp = HttpResponse::new(axum::body::Body::from(r#"{"live":true}"#));
-                resp.headers_mut()
-                    .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-                resp
+            routing::get(move || {
+                let server = livez_server.clone();
+                async move {
+                    let poisoned = server
+                        .upgrade()
+                        .is_some_and(|s| s.read().system().is_persistence_poisoned());
+                    let status = if poisoned {
+                        StatusCode::SERVICE_UNAVAILABLE
+                    } else {
+                        StatusCode::OK
+                    };
+                    let body = if poisoned {
+                        r#"{"live":false,"reason":"persistence_poisoned"}"#
+                    } else {
+                        r#"{"live":true}"#
+                    };
+                    let mut resp = HttpResponse::new(axum::body::Body::from(body));
+                    *resp.status_mut() = status;
+                    resp.headers_mut()
+                        .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+                    resp
+                }
             }),
         )
         .route(
             "/readyz",
-            routing::get(|| async {
-                let mut resp = HttpResponse::new(axum::body::Body::from(r#"{"ready":true}"#));
-                resp.headers_mut()
-                    .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-                resp
+            routing::get(move || {
+                let server = readyz_server.clone();
+                async move {
+                    let poisoned = server
+                        .upgrade()
+                        .is_some_and(|s| s.read().system().is_persistence_poisoned());
+                    let status = if poisoned {
+                        StatusCode::SERVICE_UNAVAILABLE
+                    } else {
+                        StatusCode::OK
+                    };
+                    let body = if poisoned {
+                        r#"{"ready":false,"reason":"persistence_poisoned"}"#
+                    } else {
+                        r#"{"ready":true}"#
+                    };
+                    let mut resp = HttpResponse::new(axum::body::Body::from(body));
+                    *resp.status_mut() = status;
+                    resp.headers_mut()
+                        .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+                    resp
+                }
             }),
         )
         .layer(axum::middleware::from_fn(request_id_middleware))

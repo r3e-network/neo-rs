@@ -219,16 +219,14 @@ impl ProbeDeterministicRule {
                 else {
                     return Err(ProbeContractError::InvalidValidatedResult);
                 };
-                let ordinary_fault =
-                    preflight.get("vm_state").and_then(Value::as_str) == Some("FAULT");
-                if ordinary_fault {
-                    return Ok(None);
-                }
-                if preflight.get("accepted").and_then(Value::as_bool) == Some(false)
+                let is_deterministic_attack = preflight.get("accepted").and_then(Value::as_bool)
+                    == Some(false)
                     && preflight.get("repeatable").and_then(Value::as_bool) == Some(true)
                     && preflight.get("classification").and_then(Value::as_str)
                         == Some("deterministic_attack_transaction")
-                {
+                    && (preflight.get("vm_state").and_then(Value::as_str) != Some("FAULT")
+                        || preflight.get("attack_kind").and_then(Value::as_str).is_some());
+                if is_deterministic_attack {
                     ProbeRuleFindingKind::TransactionIsolationCandidate
                 } else {
                     return Ok(None);

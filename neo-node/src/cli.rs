@@ -848,6 +848,14 @@ pub(crate) struct NodeCli {
     )]
     pub doctor: bool,
 
+    /// Run a self-supervising parent watchdog that respawns neo-node after crashes with backoff.
+    #[arg(long, default_value_t = false, help_heading = "Sync & Maintenance")]
+    pub supervise: bool,
+
+    /// Maximum consecutive crash restarts permitted by `--supervise` before circuit-breaking.
+    #[arg(long, default_value_t = crate::ops::supervisor::DEFAULT_MAX_CRASH_RESTARTS, help_heading = "Sync & Maintenance")]
+    pub max_crash_restarts: u32,
+
     /// Generate a minimal role-tailored TOML config override (`full`, `rpc`, `validator`, `archive`, `dev`), then exit.
     #[arg(
         long,

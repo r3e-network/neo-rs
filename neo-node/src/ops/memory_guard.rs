@@ -36,24 +36,27 @@ pub(crate) fn spawn_memory_pressure_monitor(
     if budget_bytes == 0 {
         return;
     }
-    let shutdown = tasks.cancellation_token();
-    let guard = MemoryBudgetGuard::new(budget_bytes);
     let budget_mib = budget_bytes / (1024 * 1024);
-    tasks.spawn("memory pressure monitor", async move {
-        let mut last = MemoryPressureLevel::Normal;
-        loop {
-            tokio::select! {
-                () = tokio::time::sleep(MONITOR_INTERVAL) => {}
-                () = shutdown.cancelled() => break,
-            }
-            let level = guard.pressure_level();
-            if level == last {
-                continue;
-            }
-            let rss_mib = guard.sample_rss_bytes().unwrap_or(0) / (1024 * 1024);
-            let recommended = guard.recommended_prefetch_window(64);
-            match level {
-                MemoryPressureLevel::Normal => info!(
+    tasks.spawn_supervised(
+        "memory pressure monitor",
+        crate::startup::tasks::TaskRestartPolicy::default(),
+        move |shutdown, hb| async move {
+            let guard = MemoryBudgetGuard::new(budget_bytes);
+            let mut last = MemoryPressureLevel::Normal;
+            loop {
+                tokio::select! {
+                    () = tokio::time::sleep(MONITOR_INTERVAL) => {}
+                    () = shutdown.cancelled() => break,
+                }
+                hb.beat();
+                let level = guard.pressure_level();
+                if level == last {
+                    continue;
+                }
+                let rss_mib = guard.sample_rss_bytes().unwrap_or(0) / (1024 * 1024);
+                let recommended = guard.recommended_prefetch_window(64);
+                match level {
+                    MemoryPressureLevel::Normal => info!(
                     target: "neo::memory_guard",
                     rss_mib,
                     budget_mib,
@@ -75,9 +78,10 @@ pub(crate) fn spawn_memory_pressure_monitor(
                     "RSS pressure Critical (>=90% of budget); OOM risk — shrink caches/prefetch"
                 ),
             }
-            last = level;
-        }
-    });
+                last = level;
+            }
+        },
+    );
 }
 
 /// Current process memory pressure classification.

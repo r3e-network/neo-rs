@@ -14,4 +14,5 @@ pub(crate) mod shadow_canary;
 pub(crate) mod storage_dumper;
 #[cfg(any(feature = "admin", feature = "full", feature = "mdbx"))]
 pub(crate) mod store_stat;
+pub(crate) mod supervisor;
 pub(crate) mod tui;

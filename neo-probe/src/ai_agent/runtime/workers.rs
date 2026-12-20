@@ -3,6 +3,37 @@ use super::*;
 use super::worker::SharedModelProvider;
 use crate::ai_agent::DetectionResult;
 
+/// Zero-unsafe future wrapper catching poll-time panics inside AI worker/sampler loops.
+struct CatchUnwindStep<F> {
+    inner: std::pin::Pin<Box<F>>,
+}
+
+impl<F: std::future::Future> std::future::Future for CatchUnwindStep<F> {
+    type Output = Result<F::Output, String>;
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.inner.as_mut().poll(cx)
+        })) {
+            Ok(std::task::Poll::Ready(val)) => std::task::Poll::Ready(Ok(val)),
+            Ok(std::task::Poll::Pending) => std::task::Poll::Pending,
+            Err(payload) => {
+                let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+                    (*s).to_owned()
+                } else if let Some(s) = payload.downcast_ref::<String>() {
+                    s.clone()
+                } else {
+                    "non-string panic payload".to_owned()
+                };
+                std::task::Poll::Ready(Err(crate::ai_agent::redact_secrets_in_text(&msg)))
+            }
+        }
+    }
+}
+
 impl AiAgentRuntime {
     #[doc(hidden)]
     pub fn request_worker_restart(&self) {
@@ -70,6 +101,8 @@ impl AiAgentRuntime {
                     return;
                 };
                 let runtime = AiAgentRuntime { inner };
+                let step = CatchUnwindStep {
+                    inner: Box::pin(async {
                 let record = match input {
                     WorkerInput::Evidence(record) => record,
                     WorkerInput::ProbeCompletion(completion) => {
@@ -77,7 +110,7 @@ impl AiAgentRuntime {
                         // bounded non-blocking completion stream reaches the
                         // trusted result policy here, not only from tests.
                         let _ = runtime.apply_probe_completion(completion).await;
-                        continue;
+                        return;
                     }
                     WorkerInput::AdmissionBurst(burst, observed_at) => {
                         // Same fixed, model-free path as the transaction
@@ -87,12 +120,12 @@ impl AiAgentRuntime {
                             .received_events
                             .fetch_add(1, Ordering::Relaxed);
                         runtime.handle_sender_burst(&burst, observed_at).await;
-                        continue;
+                        return;
                     }
                     WorkerInput::Execution(observation) => {
                         let Some(record) = runtime.execution_observation_record(&observation)
                         else {
-                            continue;
+                            return;
                         };
                         record
                     }
@@ -102,7 +135,7 @@ impl AiAgentRuntime {
                     .received_events
                     .fetch_add(1, Ordering::Relaxed);
                 if runtime.validate_record(&record, false).is_err() {
-                    continue;
+                    return;
                 }
 
                 let item = record.item.clone();
@@ -125,7 +158,7 @@ impl AiAgentRuntime {
                             .audit_append_failures
                             .fetch_add(1, Ordering::Relaxed);
                     }
-                    continue;
+                    return;
                 }
                 if let Some(candidate) = runtime.reproducible_execution_candidate(&record) {
                     runtime.inner.registry.lock().insert(candidate.clone());
@@ -207,6 +240,17 @@ impl AiAgentRuntime {
                             runtime.restore_sampling_interval(&detection);
                         }
                     }
+                }
+                    }),
+                };
+                if let Err(err) = step.await {
+                    runtime.inner.worker_restarts.fetch_add(1, Ordering::AcqRel);
+                    tracing::error!(
+                        target: "neo::ai_agent",
+                        error = %err,
+                        "AI worker event handler panicked; continuing with channels intact"
+                    );
+                    tokio::time::sleep(Duration::from_millis(250)).await;
                 }
             }
         });
@@ -366,6 +410,10 @@ impl AiAgentRuntime {
                 let interval = inner.sampling_interval_ms.load(Ordering::Acquire).max(1);
                 tokio::select! {
                     () = tokio::time::sleep(Duration::from_millis(interval)) => {
+                        let inner_tick = Arc::clone(&inner);
+                        let tick_step = CatchUnwindStep {
+                            inner: Box::pin(async move {
+                        let inner = inner_tick;
                         inner.sampling_ticks.fetch_add(1, Ordering::Relaxed);
                         let runtime = AiAgentRuntime { inner: Arc::clone(&inner) };
                         let observed_at = unix_time_ms();
@@ -429,6 +477,17 @@ impl AiAgentRuntime {
                             let _ = runtime.run_perception_and_defense_tick().await;
                         } else {
                             let _ = runtime.sample_perception().await;
+                        }
+                            }),
+                        };
+                        if let Err(err) = tick_step.await {
+                            inner.sampler_restarts.fetch_add(1, Ordering::AcqRel);
+                            tracing::error!(
+                                target: "neo::ai_agent",
+                                error = %err,
+                                "AI sampler tick panicked; continuing with backoff"
+                            );
+                            tokio::time::sleep(Duration::from_millis(250)).await;
                         }
                     }
                     () = inner.sampling_changed.notified() => {}

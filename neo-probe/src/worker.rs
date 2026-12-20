@@ -112,6 +112,9 @@ pub fn execute_request(request: &ProbeRequestFrame) -> Result<ProbeOutcome, Work
             // members, and no shared protocol struct was modified.
             "vm_state": vm_report.vm_state,
             "classification": vm_report.classification,
+            "repeatable": vm_report.classification == "deterministic_attack_transaction",
+            "attack_kind": (vm_report.classification == "deterministic_attack_transaction")
+                .then_some("resource_exhaustion"),
             "uncertain_reason": vm_report.uncertain_reason,
             "fault_category": vm_report.fault_category,
             "fault_fingerprint": vm_report.fault_fingerprint,
@@ -457,13 +460,20 @@ fn sandbox_preexecute(job: &ProbeJob, entries: &[SnapshotEntry]) -> VmProbeRepor
     } else if state == VmState::HALT {
         VmProbeReport::completed(memory)
     } else if state == VmState::FAULT {
-        VmProbeReport::fault_report(
+        let mut r = VmProbeReport::fault_report(
             fault_category_of(message),
             message,
             gas_consumed,
             vm_state,
             memory,
-        )
+        );
+        let high_cost = gas_consumed >= gas_limit.saturating_div(2)
+            || notifications.saturating_add(logs) >= 64
+            || memory >= 8 * 1024 * 1024;
+        if high_cost {
+            r.classification = "deterministic_attack_transaction";
+        }
+        r
     } else {
         VmProbeReport::uncertain("non_final_vm_state", vm_state, memory)
     };
@@ -473,4 +483,25 @@ fn sandbox_preexecute(job: &ProbeJob, entries: &[SnapshotEntry]) -> VmProbeRepor
     report.logs = logs;
     report.result_stack_items = result_stack_items;
     report.finalize()
+}
+
+/// Runs a pure `#![forbid(unsafe_code)]` double-replay preflight in memory
+/// (disposable `PersistenceDataCache::new(false)` + panic containment +
+/// `ProbeResultValidator::validate_double_replay`) when OS subprocess namespace
+/// isolation is unavailable on the host.
+pub fn run_isolated_memory_preflight(
+    request: &ProbeRequestFrame,
+    identity: &crate::ai_agent::TrustedLocalDiagnosticsIdentity,
+    validated_at_unix_ms: u64,
+) -> Result<crate::ai_agent::ProbeResult, String> {
+    let run_once = || {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| execute_request(request)))
+            .map_err(|_| "in-process sandbox preflight panicked".to_owned())?
+            .map_err(|error| format!("in-process sandbox preflight failed: {error}"))
+    };
+    let first = run_once()?;
+    let second = run_once()?;
+    crate::ai_agent::ProbeResultValidator
+        .validate_double_replay(identity, &request.job, first, second, validated_at_unix_ms)
+        .map_err(|error| format!("double-replay validation failed: {error}"))
 }

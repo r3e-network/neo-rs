@@ -144,29 +144,52 @@ pub(crate) fn spawn_metrics_pump(
     storage_path: Option<String>,
     health_state: Arc<RwLock<crate::ops::health::HealthState>>,
 ) {
-    let shutdown = tasks.cancellation_token();
-    let metrics_storage_path = storage_path;
-    let metrics_system = system;
-    let pump_health_state = health_state;
+    let fatal_health_state = Arc::clone(&health_state);
+    let fatal_handle = tokio::runtime::Handle::current();
+    tasks
+        .health_registry()
+        .set_fatal_callback(Arc::new(move |task_name, reason| {
+            tracing::error!(
+                target: "neo",
+                task = task_name,
+                reason,
+                "critical supervised task tripped circuit breaker; marking node fatal_error"
+            );
+            let state = Arc::clone(&fatal_health_state);
+            fatal_handle.spawn(async move {
+                state.write().await.fatal_error = true;
+            });
+        }));
 
-    tasks.spawn("metrics pump", async move {
-        let tick = std::time::Duration::from_secs(1);
-        const FAST_SYNC_ENABLE_LAG: u32 = 5_000;
-        const FAST_SYNC_DISABLE_LAG: u32 = 500;
-        let mut fast_sync_enabled = metrics_system.context().is_fast_sync_mode();
-        let mut previous_profile: Option<ExecutionProfileSnapshot> = None;
-        let mut profile_reported_at = Instant::now();
-        const STORAGE_METRICS_SAMPLE_INTERVAL: Duration = Duration::from_secs(30);
-        let canonical_storage_path = metrics_storage_path.as_deref().map(|path| {
-            std::fs::canonicalize(path).unwrap_or_else(|_| std::path::PathBuf::from(path))
-        });
-        let disk_system = std::sync::Arc::new(parking_lot::Mutex::new(System::new()));
-        let mut last_storage_sample: Option<Instant> = None;
-        loop {
-            tokio::select! {
-                () = tokio::time::sleep(tick) => {}
-                () = shutdown.cancelled() => break,
-            }
+    tasks.spawn_supervised(
+        "metrics pump",
+        crate::startup::tasks::TaskRestartPolicy {
+            critical: true,
+            ..crate::startup::tasks::TaskRestartPolicy::default()
+        },
+        move |shutdown, hb| {
+            let metrics_storage_path = storage_path.clone();
+            let metrics_system = Arc::clone(&system);
+            let pump_health_state = Arc::clone(&health_state);
+            async move {
+                let tick = std::time::Duration::from_secs(1);
+                const FAST_SYNC_ENABLE_LAG: u32 = 5_000;
+                const FAST_SYNC_DISABLE_LAG: u32 = 500;
+                let mut fast_sync_enabled = metrics_system.context().is_fast_sync_mode();
+                let mut previous_profile: Option<ExecutionProfileSnapshot> = None;
+                let mut profile_reported_at = Instant::now();
+                const STORAGE_METRICS_SAMPLE_INTERVAL: Duration = Duration::from_secs(30);
+                let canonical_storage_path = metrics_storage_path.as_deref().map(|path| {
+                    std::fs::canonicalize(path).unwrap_or_else(|_| std::path::PathBuf::from(path))
+                });
+                let disk_system = std::sync::Arc::new(parking_lot::Mutex::new(System::new()));
+                let mut last_storage_sample: Option<Instant> = None;
+                loop {
+                    tokio::select! {
+                        () = tokio::time::sleep(tick) => {}
+                        () = shutdown.cancelled() => break,
+                    }
+                    hb.beat();
 
             let block_height = metrics_system.current_block_index();
             let header_height = metrics_system.ledger_context().highest_header_index();
@@ -359,8 +382,10 @@ pub(crate) fn spawn_metrics_pump(
                 state.mempool_size = mempool_size;
                 state.is_syncing = metrics_system.context().is_fast_sync_mode() || header_lag > 0;
             }
-        }
-    });
+                }
+            }
+        },
+    );
 }
 
 /// Maps the running system's acceleration statistics into the metrics shape.

@@ -26,6 +26,12 @@ pub struct AiAgentStatusSnapshot {
     pub worker_running: bool,
     /// Whether the periodic evidence sampler task is currently running.
     pub sampler_running: bool,
+    /// Number of times the worker loop auto-recovered from an internal panic.
+    #[serde(default)]
+    pub worker_restarts: u64,
+    /// Number of times the sampler loop auto-recovered from an internal panic.
+    #[serde(default)]
+    pub sampler_restarts: u64,
     /// Whether an external advisory model provider is configured.
     pub model_provider_configured: bool,
     /// Current evidence sampling interval in milliseconds.
@@ -102,6 +108,8 @@ impl AiAgentRuntime {
                 .sampler
                 .as_ref()
                 .is_some_and(|task| !task.is_finished()),
+            worker_restarts: self.inner.worker_restarts.load(Ordering::Acquire),
+            sampler_restarts: self.inner.sampler_restarts.load(Ordering::Acquire),
             model_provider_configured: self.inner.model_provider_configured,
             sampling_interval_ms: self.inner.sampling_interval_ms.load(Ordering::Acquire),
             last_progress_unix_ms: self.inner.last_progress_unix_ms.load(Ordering::Acquire),

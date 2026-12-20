@@ -271,8 +271,22 @@ async fn metrics_handler(headers: axum::http::HeaderMap) -> impl IntoResponse {
     ([(header::CONTENT_TYPE, content_type)], body)
 }
 
-async fn live_handler() -> Json<serde_json::Value> {
-    Json(serde_json::json!({ "live": true }))
+async fn live_handler(State(ctx): State<HealthRouteCtx>) -> impl IntoResponse {
+    let state = ctx.state.read().await;
+    let live = !state.fatal_error && !state.is_shutting_down;
+    let status = if live {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    (
+        status,
+        Json(serde_json::json!({
+            "live": live,
+            "fatal_error": state.fatal_error,
+            "shutting_down": state.is_shutting_down,
+        })),
+    )
 }
 
 /// Health (`/health`, `/healthz`, `/ready`, `/readyz`), metrics (`/metrics`)

@@ -71,13 +71,22 @@ pub(crate) fn spawn_systemd_watchdog(background_tasks: &BackgroundTasks) {
         return;
     };
     let cancel = background_tasks.cancellation_token();
+    let registry = background_tasks.health_registry();
     background_tasks.spawn("systemd-watchdog", async move {
         let mut ticker = tokio::time::interval(interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
                 _ = cancel.cancelled() => break,
-                _ = ticker.tick() => notify_systemd("WATCHDOG=1"),
+                _ = ticker.tick() => {
+                    let has_critical_breaker = registry
+                        .snapshot()
+                        .iter()
+                        .any(|s| s.critical && s.circuit_broken);
+                    if !has_critical_breaker {
+                        notify_systemd("WATCHDOG=1");
+                    }
+                }
             }
         }
     });
