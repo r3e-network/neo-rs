@@ -5,10 +5,10 @@ use crate::ai_agent::probe::{OperationId, ProbeAuthorizerMetadata};
 use crate::ai_agent::store_files::{
     StoreFileError, hash_json_value, unix_time_ms, valid_hash,
 };
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::Mutex;
 use thiserror::Error;
 
 /// Current schema version for durable operational action records.
@@ -395,10 +395,7 @@ impl DurableActionLog {
             return Err(DurableActionError::InvalidTimestamp);
         }
         let binding_hash = binding.binding_hash()?;
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| DurableActionError::Unavailable)?;
+        let mut state = self.state.lock();
         if let Some(existing) = state.operations.get(&binding.operation_id) {
             return if existing.binding_hash == binding_hash {
                 Ok(ActionAdmissionOutcome::Existing(existing.clone()))
@@ -436,10 +433,7 @@ impl DurableActionLog {
         &self,
         operation_id: &OperationId,
     ) -> Result<Option<DurableActionSnapshot>, DurableActionError> {
-        self.state
-            .lock()
-            .map(|state| state.operations.get(operation_id).cloned())
-            .map_err(|_| DurableActionError::Unavailable)
+        Ok(self.state.lock().operations.get(operation_id).cloned())
     }
 
     /// Resolves an operation awaiting reconciliation to a terminal state.
@@ -469,10 +463,7 @@ impl DurableActionLog {
         if now_unix_ms == 0 {
             return Err(DurableActionError::InvalidTimestamp);
         }
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| DurableActionError::Unavailable)?;
+        let mut state = self.state.lock();
         let mut snapshot = state
             .operations
             .get(operation_id)
@@ -490,10 +481,7 @@ impl DurableActionLog {
     /// reconciliation before anything else may happen to it.
     fn mark_interrupted_operations(&self) -> Result<(), DurableActionError> {
         let interrupted = {
-            let state = self
-                .state
-                .lock()
-                .map_err(|_| DurableActionError::Unavailable)?;
+            let state = self.state.lock();
             state
                 .operations
                 .iter()

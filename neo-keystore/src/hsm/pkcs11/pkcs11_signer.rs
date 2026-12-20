@@ -29,7 +29,11 @@ use neo_cryptography::{Crypto, Hex, Secp256r1Crypto};
 /// PKCS#11 v2.40 specification (section 2.2.2) requires the library to use OS
 /// locking primitives so its function entry points are thread-safe.
 struct ThreadSafePkcs11(Pkcs11);
+// SAFETY: Initialized with `CKF_OS_LOCKING_OK` (`CInitializeArgs::OsThreads`),
+// so PKCS#11 v2.40 §2.2.2 guarantees library entry points are thread-safe.
 unsafe impl Send for ThreadSafePkcs11 {}
+// SAFETY: Initialized with `CKF_OS_LOCKING_OK` (`CInitializeArgs::OsThreads`),
+// so PKCS#11 v2.40 §2.2.2 guarantees library entry points are thread-safe.
 unsafe impl Sync for ThreadSafePkcs11 {}
 
 /// Thread-safe wrapper around cryptoki's `Session`.
@@ -39,7 +43,11 @@ unsafe impl Sync for ThreadSafePkcs11 {}
 /// PKCS#11 call made through it, and the underlying PKCS#11 library is
 /// initialized with `CKF_OS_LOCKING_OK` (see [`ThreadSafePkcs11`]).
 struct ThreadSafeSession(Session);
+// SAFETY: The session is only accessed while holding `Pkcs11Inner`'s `Mutex`,
+// and the underlying PKCS#11 library is initialized with `CKF_OS_LOCKING_OK`.
 unsafe impl Send for ThreadSafeSession {}
+// SAFETY: The session is only accessed while holding `Pkcs11Inner`'s `Mutex`,
+// and the underlying PKCS#11 library is initialized with `CKF_OS_LOCKING_OK`.
 unsafe impl Sync for ThreadSafeSession {}
 
 /// PKCS#11 HSM signer

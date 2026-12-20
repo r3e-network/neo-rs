@@ -5,9 +5,10 @@ use crate::ai_agent::chain_journal::{
 use crate::ai_agent::store_files::{
     StoreFileError, hash_json_value, unix_time_ms, valid_hash,
 };
+use parking_lot::Mutex;
 use std::collections::VecDeque;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -141,7 +142,7 @@ pub struct MemoryAuditLog {
 impl AuditLog for MemoryAuditLog {
     async fn append(&self, input: AuditInput) -> Result<AuditEvent, AuditError> {
         validate_input(&input)?;
-        let mut events = self.events.lock().map_err(|_| AuditError::Unavailable)?;
+        let mut events = self.events.lock();
         let event = AuditEvent::from_input(
             input,
             events.len() as u64,
@@ -154,10 +155,7 @@ impl AuditLog for MemoryAuditLog {
     }
 
     async fn snapshot(&self) -> Result<Vec<AuditEvent>, AuditError> {
-        self.events
-            .lock()
-            .map(|events| events.clone())
-            .map_err(|_| AuditError::Unavailable)
+        Ok(self.events.lock().clone())
     }
 }
 
@@ -296,7 +294,7 @@ impl AuditLog for FileAuditLog {
         validate_input(&input)?;
         let state = Arc::clone(&self.state);
         tokio::task::spawn_blocking(move || {
-            let mut state = state.lock().map_err(|_| AuditError::Unavailable)?;
+            let mut state = state.lock();
             state.journal.rotate_if_full::<AuditEvent>()?;
             let mut event = AuditEvent::from_input(
                 input,
@@ -322,10 +320,7 @@ impl AuditLog for FileAuditLog {
     async fn snapshot(&self) -> Result<Vec<AuditEvent>, AuditError> {
         let state = Arc::clone(&self.state);
         tokio::task::spawn_blocking(move || {
-            state
-                .lock()
-                .map(|state| state.window.events.iter().cloned().collect())
-                .map_err(|_| AuditError::Unavailable)
+            Ok(state.lock().window.events.iter().cloned().collect())
         })
         .await
         .map_err(|_| AuditError::Unavailable)?

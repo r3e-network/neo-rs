@@ -1,5 +1,7 @@
 //! Capability-restricted detached transaction prevalidation worker and bounded replay controller.
 
+#![deny(unsafe_code)]
+
 #[cfg_attr(not(test), forbid(unsafe_code))]
 pub mod ai_agent;
 pub mod containment;

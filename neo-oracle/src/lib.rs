@@ -9,6 +9,8 @@
 //! Host nodes (such as `neo-system`) supply concrete adapters for the ledger,
 //! wallet, signer, transaction builder, relay, and signature verifier.
 
+#![forbid(unsafe_code)]
+
 pub mod dedup;
 pub mod error;
 pub mod filter;

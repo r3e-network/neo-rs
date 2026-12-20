@@ -1,5 +1,7 @@
 //! Resumable, persistent, two-upstream MainNet block and state-root verifier.
 
+#![forbid(unsafe_code)]
+
 use anyhow::{Context, Result, bail};
 use base64::{Engine as _, engine::general_purpose};
 use clap::{Parser, ValueEnum};

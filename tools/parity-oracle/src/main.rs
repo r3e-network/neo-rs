@@ -1,5 +1,7 @@
 //! Persistent NDJSON differential parity runner for `neo-rs` against C# Neo v3.11.3.
 
+#![forbid(unsafe_code)]
+
 mod codec_ops;
 mod consensus_fsm_ops;
 mod mempool_ops;

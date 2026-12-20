@@ -1,5 +1,7 @@
 //! Read-only MainNet transfer-script distribution profiler for official `.acc` packages.
 
+#![forbid(unsafe_code)]
+
 use anyhow::{Context, Result, bail};
 use clap::Parser;
 use neo_execution::application_engine::Nep17Parser;

@@ -736,7 +736,6 @@ fn get_default_account_falls_back_to_first_and_insert_preserves_metadata() {
     wallet
         .accounts
         .write()
-        .unwrap()
         .insert(key1.get_script_hash(), enriched);
 
     assert_eq!(
@@ -751,7 +750,7 @@ fn get_default_account_falls_back_to_first_and_insert_preserves_metadata() {
     assert!(reinserted.is_default());
     assert!(reinserted.is_locked());
     assert!(reinserted.contract().is_some());
-    let accounts = wallet.accounts.read().unwrap();
+    let accounts = wallet.accounts.read();
     assert_eq!(
         accounts.get(&key1.get_script_hash()).unwrap().extra,
         Some(serde_json::json!({ "role": "treasury" }))

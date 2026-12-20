@@ -4,6 +4,8 @@
 //! and `Trie` types together with the supporting serialization logic used
 //! throughout the Neo stack.
 
+#![forbid(unsafe_code)]
+
 /// Single-pass O(N) bottom-up canonical MPT builder (Staged Sync / Snap Sync)
 pub mod bottom_up;
 /// Cache management for MPT nodes

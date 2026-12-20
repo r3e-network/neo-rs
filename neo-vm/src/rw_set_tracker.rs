@@ -336,7 +336,7 @@ impl From<RwKey> for Vec<u8> {
 }
 
 #[derive(Default)]
-struct SortedWriteKeysCache(std::sync::Mutex<Option<Vec<RwKey>>>);
+struct SortedWriteKeysCache(parking_lot::Mutex<Option<Vec<RwKey>>>);
 
 impl Clone for SortedWriteKeysCache {
     fn clone(&self) -> Self {
@@ -352,9 +352,7 @@ impl std::fmt::Debug for SortedWriteKeysCache {
 
 impl SortedWriteKeysCache {
     fn invalidate(&mut self) {
-        if let Ok(slot) = self.0.get_mut() {
-            *slot = None;
-        }
+        *self.0.get_mut() = None;
     }
 }
 
@@ -746,11 +744,7 @@ impl RwSetTracker {
                     .any(|key| key.starts_with(prefix.as_bytes()))
             });
         }
-        let mut cache = self
-            .sorted_writes_cache
-            .0
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut cache = self.sorted_writes_cache.0.lock();
         let sorted_writes = cache.get_or_insert_with(|| {
             let mut keys: Vec<RwKey> = self.write_keys.iter().cloned().collect();
             keys.sort_unstable();

@@ -4,7 +4,6 @@
 //! and (optionally) exposes a JSON-RPC server for external clients.
 
 #![cfg_attr(not(test), deny(unsafe_code))]
-#![warn(missing_docs)]
 // The binary test harness replaces `main`, so the production-only call graph is
 // intentionally unreachable there. Integration tests exercise that graph.
 #![cfg_attr(test, allow(dead_code, unused_imports, unused_variables, unused_mut))]

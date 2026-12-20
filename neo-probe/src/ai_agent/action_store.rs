@@ -5,10 +5,10 @@ use crate::ai_agent::store_files::{
     StoreFileError, hash_json_value, unix_time_ms, valid_hash,
 };
 use crate::ai_agent::{OperationId, OperationalAction};
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::Mutex;
 use thiserror::Error;
 
 const ACTION_STORE_SCHEMA_VERSION: u16 = 1;
@@ -235,10 +235,7 @@ impl DurableActionStore {
         binding.validate()?;
         validate_timestamp(now_unix_ms)?;
         let binding_hash = binding.content_hash()?;
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| ActionStoreError::Unavailable)?;
+        let mut state = self.state.lock();
         if let Some(existing) = state.operations.get(&binding.operation_id) {
             return if existing.binding_hash == binding_hash {
                 Ok(AdmitOutcome::Existing(existing.clone()))
@@ -331,10 +328,7 @@ impl DurableActionStore {
         &self,
         operation_id: &OperationId,
     ) -> Result<Option<ActionRecord>, ActionStoreError> {
-        self.state
-            .lock()
-            .map(|state| state.operations.get(operation_id).cloned())
-            .map_err(|_| ActionStoreError::Unavailable)
+        Ok(self.state.lock().operations.get(operation_id).cloned())
     }
 
     /// Moves the operation to `next` when that change is legal for its state.
@@ -346,10 +340,7 @@ impl DurableActionStore {
         now_unix_ms: u64,
     ) -> Result<ActionRecord, ActionStoreError> {
         validate_timestamp(now_unix_ms)?;
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| ActionStoreError::Unavailable)?;
+        let mut state = self.state.lock();
         let mut record = state
             .operations
             .get(operation_id)
@@ -369,10 +360,7 @@ impl DurableActionStore {
 
     fn recover_running(&self) -> Result<(), ActionStoreError> {
         let running = {
-            let state = self
-                .state
-                .lock()
-                .map_err(|_| ActionStoreError::Unavailable)?;
+            let state = self.state.lock();
             state
                 .operations
                 .iter()

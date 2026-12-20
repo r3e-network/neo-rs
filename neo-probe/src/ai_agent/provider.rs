@@ -1,4 +1,5 @@
-use std::sync::{Arc, Mutex};
+use parking_lot::Mutex;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -323,7 +324,7 @@ impl<P> GovernedProvider<P> {
     }
 
     fn reserve(&self, request: &ModelRequest) -> Result<(), ProviderError> {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.state.lock();
         if state.open_until.is_some_and(|until| until > Instant::now()) {
             return Err(ProviderError::CircuitOpen);
         }
@@ -351,7 +352,7 @@ impl<P> GovernedProvider<P> {
     }
 
     fn record_result(&self, result: &Result<ModelResponse, ProviderError>) {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.state.lock();
         match result {
             Ok(_) => state.consecutive_failures = 0,
             Err(error) if error.is_retryable() => {

@@ -7,6 +7,8 @@
 //! helper's timeout constants, and — behind the `neofs-grpc` feature — a signed
 //! client for the `neo.fs.v2.object` and `neo.fs.v2.container` services.
 
+#![forbid(unsafe_code)]
+
 pub mod address;
 pub mod error;
 pub mod ids;

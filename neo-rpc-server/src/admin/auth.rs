@@ -24,9 +24,9 @@
 //! every other connection. The policy is otherwise fixed (no knobs),
 //! fail-closed, and shared by every route.
 
+use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -169,10 +169,7 @@ impl AdminAuth {
         // Per-source backoff window applies unconditionally so brute-force
         // guessing from a single IP or IPv6 /64 is strictly rate-limited.
         let throttled_until = {
-            let sources = self
-                .sources
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let sources = self.sources.lock();
             sources
                 .get(&source_key)
                 .filter(|state| now < state.retry_not_before_ms)
@@ -187,10 +184,7 @@ impl AdminAuth {
         // breaker so distributed unauthenticated probes can never lock out an
         // operator presenting the valid bearer token.
         if self.check(presented) {
-            let mut sources = self
-                .sources
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut sources = self.sources.lock();
             sources.remove(&source_key);
             return AuthDecision::Authorized;
         }
@@ -223,10 +217,7 @@ impl AdminAuth {
         );
 
         let (per_source, recent_sources) = {
-            let mut sources = self
-                .sources
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut sources = self.sources.lock();
             if sources.len() >= MAX_TRACKED_SOURCES {
                 sources.retain(|_, state| {
                     now.saturating_sub(state.last_failure_ms) < GLOBAL_SOURCE_WINDOW_MS
@@ -405,12 +396,7 @@ mod tests {
         }
         // Those sources failed long ago: they are not a distributed attack.
         let now = unix_ms();
-        for state in auth
-            .sources
-            .lock()
-            .expect("admin auth state poisoned")
-            .values_mut()
-        {
+        for state in auth.sources.lock().values_mut() {
             state.last_failure_ms = now - GLOBAL_SOURCE_WINDOW_MS - 1;
         }
         assert_eq!(auth.authorize("wrong", addr(200)), AuthDecision::Rejected);

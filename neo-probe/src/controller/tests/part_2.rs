@@ -131,6 +131,7 @@ fn windows_job_configures_exact_limit_inventory() {
     let mut returned = 0u32;
     // SAFETY: `info` is initialized for the queried information class and
     // `job.0` is the live owned job handle.
+    #[allow(unsafe_code)]
     let queried = unsafe {
         QueryInformationJobObject(
             job.0,
@@ -255,6 +256,7 @@ fn windows_job_close_terminates_governed_process_without_orphan() {
     let mut returned = 0u32;
     // SAFETY: `member_list` is initialized for the queried class and the
     // job holds exactly one member.
+    #[allow(unsafe_code)]
     let listed = unsafe {
         QueryInformationJobObject(
             job.0,

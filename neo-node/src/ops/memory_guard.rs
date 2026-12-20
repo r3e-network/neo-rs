@@ -182,6 +182,8 @@ fn read_os_rss_bytes() -> Option<u64> {
     };
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
+    // SAFETY: `PROCESS_MEMORY_COUNTERS_EX` is a plain C struct where zero is a
+    // valid initial representation before `GetProcessMemoryInfo` fills it.
     let mut counters = PROCESS_MEMORY_COUNTERS_EX {
         cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
         ..unsafe { std::mem::zeroed() }

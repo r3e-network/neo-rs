@@ -15,8 +15,9 @@ use std::fmt;
 use std::fs;
 use std::io::Read as _;
 use std::path::Path;
+use parking_lot::RwLock;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
 use zeroize::Zeroizing;
 
 /// Upper bound on NEP-6 JSON file size read from disk (16 MiB).
@@ -222,10 +223,7 @@ impl Nep6Wallet {
     /// without one silently turns it into a watch-only account on the next
     /// load.
     pub(super) fn to_file(&self, password: Option<&str>) -> WalletResult<Nep6WalletFile> {
-        let accounts = self
-            .accounts
-            .read()
-            .map_err(|_| WalletError::WalletLocked)?;
+        let accounts = self.accounts.read();
         if let Some(pw) = password {
             let has_encrypted = accounts
                 .values()
@@ -328,7 +326,7 @@ impl Nep6Wallet {
 
     /// Returns the password this wallet encrypts persisted keys with, if any.
     pub(super) fn stored_password(&self) -> Option<Zeroizing<String>> {
-        self.password.read().ok().and_then(|guard| guard.0.clone())
+        self.password.read().0.clone()
     }
 
     /// Returns the stored password, or `password` when it is not empty.
@@ -342,9 +340,7 @@ impl Nep6Wallet {
 
     /// Remembers the password used to protect persisted key material.
     pub(super) fn remember_password(&self, password: &str) {
-        if let Ok(mut guard) = self.password.write() {
-            guard.0 = Some(Zeroizing::new(password.to_string()));
-        }
+        self.password.write().0 = Some(Zeroizing::new(password.to_string()));
     }
 
     pub(super) fn insert_account(
@@ -357,10 +353,7 @@ impl Nep6Wallet {
         account
             .inner
             .set_unlock_state(Arc::clone(&self.unlock_state));
-        let mut accounts = self
-            .accounts
-            .write()
-            .map_err(|_| WalletError::WalletLocked)?;
+        let mut accounts = self.accounts.write();
         if let Some(existing) = accounts.get(&hash) {
             account
                 .inner

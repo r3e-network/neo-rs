@@ -38,7 +38,6 @@ pub(crate) mod relay;
 pub(crate) mod services;
 pub(crate) mod storage;
 pub mod system;
-pub(crate) mod system_context;
 
 // Re-export everything from core for backward compatibility
 pub use context::{

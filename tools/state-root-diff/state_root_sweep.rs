@@ -1,4 +1,6 @@
 //! Strictly read-only state-root sweep for an already completed replay.
+
+#![forbid(unsafe_code)]
 //!
 //! Task 59: Task 52 needs to verify a finished MainNet replay from outside the
 //! node, without any possibility of touching the database that produced it.

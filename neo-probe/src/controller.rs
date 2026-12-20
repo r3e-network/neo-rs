@@ -12,10 +12,11 @@ use crate::containment::{
 };
 use crate::{MAX_FRAME_BYTES, ProbeBindings, ProbeRequestFrame, decode_frame, encode_frame};
 use async_trait::async_trait;
+use parking_lot::Mutex;
 use std::collections::{HashMap, VecDeque};
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
@@ -218,13 +219,7 @@ impl ProbeController {
             Err(mpsc::error::TrySendError::Full(())) => return Err(ProbeSubmitError::Full),
             Err(mpsc::error::TrySendError::Closed(())) => return Err(ProbeSubmitError::Closed),
         };
-        match self
-            .inner
-            .admission
-            .lock()
-            .map_err(|_| ProbeSubmitError::Closed)?
-            .admit(&request.job, unix_time_ms())
-        {
+        match self.inner.admission.lock().admit(&request.job, unix_time_ms()) {
             Ok(()) => {}
             Err(ProbeAdmissionError::GlobalRateLimited) => {
                 return Err(ProbeSubmitError::GlobalRateLimited);
@@ -256,11 +251,7 @@ impl ProbeController {
     /// The receiver is handed out once; later callers get `None` so controller
     /// completions can never fan out to a second consumer.
     pub fn take_completions(&self) -> Option<mpsc::Receiver<ProbeControllerResult>> {
-        self.inner
-            .completions
-            .lock()
-            .ok()
-            .and_then(|mut completions| completions.take())
+        self.inner.completions.lock().take()
     }
 }
 

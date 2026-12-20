@@ -20,9 +20,7 @@ impl Wallet for Nep6Wallet {
     }
 
     fn contains(&self, script_hash: &UInt160) -> bool {
-        self.accounts
-            .read()
-            .is_ok_and(|a| a.contains_key(script_hash))
+        self.accounts.read().contains_key(script_hash)
     }
 
     fn create_account(&self, private_key: &[u8]) -> WalletResult<Arc<dyn WalletAccount>> {
@@ -76,15 +74,12 @@ impl Wallet for Nep6Wallet {
     }
 
     fn delete_account(&self, script_hash: &UInt160) -> WalletResult<bool> {
-        let mut accounts = self
-            .accounts
-            .write()
-            .map_err(|_| WalletError::WalletLocked)?;
+        let mut accounts = self.accounts.write();
         Ok(accounts.remove(script_hash).is_some())
     }
 
     fn get_account(&self, script_hash: &UInt160) -> Option<Arc<dyn WalletAccount>> {
-        let accounts = self.accounts.read().ok()?;
+        let accounts = self.accounts.read();
         // The handle shares its key material and the wallet unlock flag with the
         // stored entry, so `Wallet::lock` revokes it even after it was handed
         // out.
@@ -96,37 +91,30 @@ impl Wallet for Nep6Wallet {
     fn get_accounts(&self) -> Vec<Arc<dyn WalletAccount>> {
         self.accounts
             .read()
-            .map(|a| {
-                a.values()
-                    .cloned()
-                    .map(|acc| Arc::new(acc) as Arc<dyn WalletAccount>)
-                    .collect()
-            })
-            .unwrap_or_default()
+            .values()
+            .cloned()
+            .map(|acc| Arc::new(acc) as Arc<dyn WalletAccount>)
+            .collect()
     }
 
     fn account_count(&self) -> usize {
-        self.accounts.read().map(|a| a.len()).unwrap_or(0)
+        self.accounts.read().len()
     }
 
     fn get_accounts_bounded(&self, limit: usize) -> (Vec<Arc<dyn WalletAccount>>, usize) {
-        self.accounts
-            .read()
-            .map(|a| {
-                let total = a.len();
-                let kept = a
-                    .values()
-                    .take(limit)
-                    .cloned()
-                    .map(|acc| Arc::new(acc) as Arc<dyn WalletAccount>)
-                    .collect();
-                (kept, total)
-            })
-            .unwrap_or_default()
+        let accounts = self.accounts.read();
+        let total = accounts.len();
+        let kept = accounts
+            .values()
+            .take(limit)
+            .cloned()
+            .map(|acc| Arc::new(acc) as Arc<dyn WalletAccount>)
+            .collect();
+        (kept, total)
     }
 
     fn get_default_account(&self) -> Option<Arc<dyn WalletAccount>> {
-        let accounts = self.accounts.read().ok()?;
+        let accounts = self.accounts.read();
         accounts
             .values()
             .find(|a| a.is_default())
@@ -136,10 +124,7 @@ impl Wallet for Nep6Wallet {
     }
 
     fn set_default_account(&self, script_hash: &UInt160) -> WalletResult<()> {
-        let mut accounts = self
-            .accounts
-            .write()
-            .map_err(|_| WalletError::WalletLocked)?;
+        let mut accounts = self.accounts.write();
         if !accounts.contains_key(script_hash) {
             return Err(WalletError::AccountNotFound(*script_hash));
         }
@@ -197,10 +182,7 @@ impl Wallet for Nep6Wallet {
             return Err(WalletError::InvalidPassword);
         }
         let version = self.protocol_settings.address_version;
-        let mut accounts = self
-            .accounts
-            .write()
-            .map_err(|_| WalletError::WalletLocked)?;
+        let mut accounts = self.accounts.write();
 
         let mut staged = Vec::with_capacity(accounts.len());
         for (&script_hash, account) in accounts.iter() {
@@ -247,10 +229,7 @@ impl Wallet for Nep6Wallet {
         if !self.unlock_state.is_unlocked() {
             return Err(WalletError::WalletLocked);
         }
-        let accounts = self
-            .accounts
-            .read()
-            .map_err(|_| WalletError::WalletLocked)?;
+        let accounts = self.accounts.read();
         let account = accounts
             .get(script_hash)
             .ok_or(WalletError::AccountNotFound(*script_hash))?;
@@ -265,10 +244,7 @@ impl Wallet for Nep6Wallet {
             return Ok(false);
         }
         let version = self.protocol_settings.address_version;
-        let mut accounts = self
-            .accounts
-            .write()
-            .map_err(|_| WalletError::WalletLocked)?;
+        let mut accounts = self.accounts.write();
         // Decrypt and verify every encrypted account in a single pass so a bad
         // password aborts before any state mutates and valid unlocks avoid running
         // scrypt twice per account.
@@ -306,18 +282,14 @@ impl Wallet for Nep6Wallet {
     }
 
     fn lock(&self) {
-        if let Ok(mut accounts) = self.accounts.write() {
-            for account in accounts.values_mut() {
-                account.inner.lock();
-            }
+        for account in self.accounts.write().values_mut() {
+            account.inner.lock();
         }
         // Revoke secret access for handles that outlived this wallet call. They
         // share both the key material above and this flag, so a decrypted key
         // they still hold is unreachable from now on.
         self.unlock_state.set_unlocked(false);
-        if let Ok(mut guard) = self.password.write() {
-            guard.0 = None;
-        }
+        self.password.write().0 = None;
     }
 
     fn verify_password(&self, password: &str) -> WalletResult<bool> {
@@ -326,10 +298,7 @@ impl Wallet for Nep6Wallet {
         {
             return Ok(false);
         }
-        let accounts = self
-            .accounts
-            .read()
-            .map_err(|_| WalletError::WalletLocked)?;
+        let accounts = self.accounts.read();
         for account in accounts.values() {
             if account.inner.nep2_key().is_some() && !account.inner.verify_password(password)? {
                 return Ok(false);
@@ -345,10 +314,7 @@ impl Wallet for Nep6Wallet {
         let password = self.stored_password();
         if let Some(ref pw) = password {
             let version = self.protocol_settings.address_version;
-            let mut accounts = self
-                .accounts
-                .write()
-                .map_err(|_| WalletError::WalletLocked)?;
+            let mut accounts = self.accounts.write();
             for account in accounts.values_mut() {
                 if account.inner.nep2_key().is_none()
                     && let Some(key) = account.inner.key_for_persistence()

@@ -76,7 +76,7 @@ use neo_p2p::p2p::{
     LocalNode, LocalNodeActor, LocalNodeHandle, TaskManager, TaskManagerHandle, timeouts,
 };
 use crate::services::StateStoreService as StateStore;
-use crate::services::{MempoolService, PeerManagerService, StateStoreService, SystemContext};
+use crate::services::{MempoolService, PeerManagerService, StateStoreService};
 use neo_execution::PolicyContract;
 use neo_execution::error::{CoreError, CoreResult};
 use neo_execution::ledger::{HeaderCache, LedgerContext};
@@ -600,8 +600,6 @@ impl NeoSystem {
         } else {
             None
         };
-
-        super::system_context::attach_system_context(context.clone());
 
         attach_mempool_callbacks(
             &context,

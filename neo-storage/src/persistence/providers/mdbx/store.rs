@@ -1873,6 +1873,8 @@ impl ReadCursor {
         // point to immutable mmap pages valid until this cursor drops.
         let rc = unsafe { mdbx_sys::mdbx_cursor_get(self.raw, &mut key_val, &mut data_val, op) };
         match rc {
+            // SAFETY: `mdbx_cursor_get` succeeded, so `key_val` and `data_val`
+            // point to valid immutable mmap bytes for the enclosing RO txn.
             mdbx_sys::MDBX_SUCCESS => unsafe {
                 let k = if key_val.iov_len == 0 {
                     &[]

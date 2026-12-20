@@ -197,8 +197,6 @@ impl NeoSystem {
             }
         }
         self.context.local_node_state.clear_system_context();
-        let context: Arc<dyn SystemContext> = self.context.clone();
-        super::super::system_context::clear_system_context(&context);
         result
     }
 }

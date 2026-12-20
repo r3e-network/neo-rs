@@ -4,7 +4,6 @@
 // See LICENSE file for details
 
 #![deny(unsafe_code)]
-#![warn(missing_docs)]
 //! # Neo Virtual Machine (`NeoVM`)
 //!
 //! Embedded Neo N3 virtual machine runtime used by `neo-execution`.

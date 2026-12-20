@@ -151,6 +151,7 @@ async fn all_llm_http_clients_reject_redirects_without_forwarding_credentials() 
     for (kind, credential_env) in cases {
         let credential = format!("task16-{kind:?}-secret").to_ascii_lowercase();
         // SAFETY: this test owns unique variable names and runs all cases serially.
+        #[allow(unsafe_code)]
         unsafe { std::env::set_var(credential_env, &credential) };
         let redirect_target = TcpListener::bind("127.0.0.1:0").expect("bind redirect target");
         redirect_target
@@ -188,6 +189,7 @@ async fn all_llm_http_clients_reject_redirects_without_forwarding_credentials() 
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
         ));
         // SAFETY: this test removes only the unique variable it set above.
+        #[allow(unsafe_code)]
         unsafe { std::env::remove_var(credential_env) };
     }
 }

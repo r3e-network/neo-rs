@@ -5,7 +5,6 @@
 //! isolated from live consensus networks.
 
 #![forbid(unsafe_code)]
-#![warn(missing_docs)]
 
 use anyhow::{Context, Result, bail};
 use neo_execution::native::composition::default_native_services;

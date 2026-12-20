@@ -1,5 +1,4 @@
-#![deny(unsafe_code)]
-#![warn(missing_docs)]
+#![forbid(unsafe_code)]
 //! # Neo Crypto
 //!
 //! Cryptographic utilities for the Neo blockchain implementation.

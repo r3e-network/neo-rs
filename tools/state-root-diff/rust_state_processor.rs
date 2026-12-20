@@ -1,5 +1,7 @@
 //! Replays downloaded RPC blocks through the canonical neo-rs execution pipeline.
 
+#![forbid(unsafe_code)]
+
 use anyhow::{Context, Result, bail};
 use neo_validator::executor::{BlockExecutor, NeoExecutor};
 mod rpc_block;

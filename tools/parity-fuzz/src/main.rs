@@ -1,6 +1,6 @@
 //! 24-core coverage-guided structure-aware 3-way differential fuzzer and shrinker.
 
-#![warn(missing_docs)]
+#![forbid(unsafe_code)]
 
 mod coverage;
 mod oracle_pool;
