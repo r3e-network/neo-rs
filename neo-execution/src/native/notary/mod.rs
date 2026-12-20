@@ -264,6 +264,26 @@ impl Notary {
         engine: &mut ApplicationEngine,
         args: &[Vec<u8>],
     ) -> Result<Vec<u8>> {
+        if args.len() < 3 {
+            return Err(Error::native_contract(
+                "onNEP17Payment requires from, amount, and data arguments".to_string(),
+            ));
+        }
+        let from = UInt160::from_bytes(&args[0])
+            .map_err(|_| Error::native_contract("Invalid from address"))?;
+        let amount = BigInt::from_signed_bytes_le(&args[1]);
+        self.on_nep17_payment_typed(engine, from, amount, None, args.get(2))?;
+        Ok(vec![1]) // true
+    }
+
+    pub(super) fn on_nep17_payment_typed(
+        &self,
+        engine: &mut ApplicationEngine,
+        from: UInt160,
+        amount: BigInt,
+        raw_data: Option<&StackItem>,
+        bytes_data: Option<&Vec<u8>>,
+    ) -> Result<()> {
         // Verify caller is GAS contract
         let caller = engine.calling_script_hash();
         let gas_hash = crate::native::gas_token::GasToken::cached_hash();
@@ -273,15 +293,6 @@ impl Notary {
             ));
         }
 
-        if args.len() < 3 {
-            return Err(Error::native_contract(
-                "onNEP17Payment requires from, amount, and data arguments".to_string(),
-            ));
-        }
-
-        let from = UInt160::from_bytes(&args[0])
-            .map_err(|_| Error::native_contract("Invalid from address"))?;
-        let amount = BigInt::from_signed_bytes_le(&args[1]);
         if amount.is_negative() {
             return Err(Error::native_contract(
                 "Deposit amount cannot be negative".to_string(),
@@ -294,12 +305,8 @@ impl Notary {
             .current_index(snapshot.as_ref())
             .unwrap_or_else(|_| NativeHelpers::current_index(engine.chain_queries().as_deref()));
         let allow_long_address = !engine.is_hardfork_enabled(Hardfork::HfHuyao);
-        let (deposit_owner, mut till) = Self::parse_deposit_metadata(
-            engine.native_any_arg(2),
-            args.get(2),
-            &from,
-            allow_long_address,
-        )?;
+        let (deposit_owner, mut till) =
+            Self::parse_deposit_metadata(raw_data, bytes_data, &from, allow_long_address)?;
 
         let tx_sender = engine
             .script_container()
@@ -359,7 +366,7 @@ impl Notary {
 
         Self::persist_deposit(&snapshot, key, has_existing_deposit, &deposit);
 
-        Ok(vec![1]) // true
+        Ok(())
     }
 
     /// Lock deposit until specified block

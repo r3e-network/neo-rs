@@ -29,13 +29,12 @@ impl OracleContract {
         let gas_for_response = BigInt::from_signed_bytes_le(&args[4])
             .to_i64()
             .ok_or_else(|| Error::invalid_operation("Invalid gas amount: out of i64 range"))?;
-        let user_data_item = engine.native_any_arg(3).cloned();
         self.request_typed(
             engine,
             &args[0],
             Some(&args[1]),
             &args[2],
-            user_data_item.as_ref(),
+            None,
             Some(&args[3]),
             gas_for_response,
         )?;

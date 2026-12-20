@@ -516,7 +516,33 @@ impl NativeContract for GasToken {
         match method {
             "symbol" if args.is_empty() => Some(Ok(StackItem::from_byte_string(b"GAS".as_slice()))),
             "decimals" if args.is_empty() => Some(Ok(StackItem::from_i64(8))),
-            "transfer" => self.try_transfer_stack_items(engine, args),
+            "transfer" => {
+                if let Some(res) = self.try_transfer_stack_items(engine, args) {
+                    return Some(res);
+                }
+                if args.len() != 4 {
+                    return None;
+                }
+                let (
+                    StackItem::ByteString(from_bytes),
+                    StackItem::ByteString(to_bytes),
+                    StackItem::Integer(amount_int),
+                ) = (&args[0], &args[1], &args[2])
+                else {
+                    return None;
+                };
+                if from_bytes.len() != neo_primitives::UINT160_SIZE
+                    || to_bytes.len() != neo_primitives::UINT160_SIZE
+                {
+                    return None;
+                }
+                let from = UInt160::from_bytes(from_bytes).ok()?;
+                let to = UInt160::from_bytes(to_bytes).ok()?;
+                Some(
+                    self.transfer_typed(engine, from, to, amount_int.to_bigint(), args[3].clone())
+                        .map(StackItem::from_bool),
+                )
+            }
             "balanceOf" => {
                 if args.len() != 1 {
                     return None;

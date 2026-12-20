@@ -284,16 +284,14 @@ fn on_nep17_payment_accepts_struct_rejects_double_serialized_and_checks_till_bef
         StackItem::from_byte_string(recipient.to_bytes()),
         StackItem::from_int(0),
     ]);
-    engine.set_native_any_args(vec![None, None, Some(zero_till_metadata)]);
     assert!(
         notary
-            .on_nep17_payment(
+            .on_nep17_payment_typed(
                 &mut engine,
-                &[
-                    sender.to_bytes(),
-                    min_deposit.to_signed_bytes_le(),
-                    Vec::new()
-                ],
+                sender,
+                min_deposit.clone(),
+                Some(&zero_till_metadata),
+                None,
             )
             .is_err(),
         "third-party initial deposit with till=0 must fail currentHeight + 2 validation"
@@ -305,18 +303,15 @@ fn on_nep17_payment_accepts_struct_rejects_double_serialized_and_checks_till_bef
         StackItem::from_byte_string(recipient.to_bytes()),
         StackItem::from_int(10),
     ]);
-    engine.set_native_any_args(vec![None, None, Some(struct_metadata.clone())]);
-    let result = notary
-        .on_nep17_payment(
+    notary
+        .on_nep17_payment_typed(
             &mut engine,
-            &[
-                sender.to_bytes(),
-                min_deposit.to_signed_bytes_le(),
-                Vec::new(),
-            ],
+            sender,
+            min_deposit.clone(),
+            Some(&struct_metadata),
+            None,
         )
         .expect("third-party initial deposit with valid till must override till");
-    assert_eq!(result, vec![1]);
     let stored = deserialize_deposit(
         &engine
             .snapshot_cache()
@@ -331,12 +326,14 @@ fn on_nep17_payment_accepts_struct_rejects_double_serialized_and_checks_till_bef
     // 4. Third-party top-up with valid `till = 10` (< DEFAULT_DEPOSIT_DELTA_TILL)
     // must fail C# `till < deposit.Till` check even when `!allowedChangeTill`.
     let extra = BigInt::from(5_000_000);
-    engine.set_native_any_args(vec![None, None, Some(struct_metadata)]);
     assert!(
         notary
-            .on_nep17_payment(
+            .on_nep17_payment_typed(
                 &mut engine,
-                &[sender.to_bytes(), extra.to_signed_bytes_le(), Vec::new()],
+                sender,
+                extra.clone(),
+                Some(&struct_metadata),
+                None,
             )
             .is_err(),
         "top-up with till < deposit.till must fail"
@@ -346,15 +343,15 @@ fn on_nep17_payment_accepts_struct_rejects_double_serialized_and_checks_till_bef
         StackItem::from_byte_string(recipient.to_bytes()),
         StackItem::from_int(i64::from(DEFAULT_DEPOSIT_DELTA_TILL) + 50),
     ]);
-    engine.set_native_any_args(vec![None, None, Some(valid_topup_meta)]);
-    let topup = notary
-        .on_nep17_payment(
+    notary
+        .on_nep17_payment_typed(
             &mut engine,
-            &[sender.to_bytes(), extra.to_signed_bytes_le(), Vec::new()],
+            sender,
+            extra.clone(),
+            Some(&valid_topup_meta),
+            None,
         )
         .expect("third-party top-up with valid till must preserve existing till");
-    assert_eq!(topup, vec![1]);
-    engine.take_native_any_args();
 
     let updated = deserialize_deposit(
         &engine

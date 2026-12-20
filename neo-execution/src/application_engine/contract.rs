@@ -373,20 +373,10 @@ fn contract_call_native_handler(
                 )
             } else {
                 let mut args = Vec::with_capacity(arg_count);
-                let mut any_null_mask: u32 = 0;
-                let mut any_items: Option<Vec<Option<StackItem>>> = None;
                 let mut extra_pops: usize = 0;
                 let mut marshal_one = |index: usize, item: StackItem| -> Result<(), String> {
                     let bytes = match param_type_at(index) {
-                        Some(ContractParameterType::Any) => {
-                            if matches!(item, StackItem::Null) && index < 32 {
-                                any_null_mask |= 1u32 << index;
-                            } else {
-                                any_items.get_or_insert_with(|| vec![None; arg_count])[index] =
-                                    Some(item);
-                            }
-                            Vec::new()
-                        }
+                        Some(ContractParameterType::Any) => Vec::new(),
                         Some(ContractParameterType::InteropInterface) => {
                             stack_item_to_interop_bytes(item)?
                         }
@@ -422,9 +412,6 @@ fn contract_call_native_handler(
                         marshal_one(index, item)?;
                     }
                 }
-                let prev_any_args = std::mem::replace(&mut app.native_any_args, any_items);
-                let prev_any_null_mask =
-                    std::mem::replace(&mut app.native_any_null_mask, any_null_mask);
                 let call_method = if profiler.is_some() {
                     Some(prepared.method.clone())
                 } else {
@@ -442,8 +429,6 @@ fn contract_call_native_handler(
                         started.elapsed(),
                     );
                 }
-                app.native_any_args = prev_any_args;
-                app.native_any_null_mask = prev_any_null_mask;
                 let result_bytes = call_result.map_err(|e| e.to_string())?;
                 let item = if let Some(ret_type) = return_type {
                     decode_native_result(ret_type, result_bytes, engine.limits(), return_nullable)?
@@ -459,8 +444,6 @@ fn contract_call_native_handler(
                 heap_peeked
             };
             let mut args = Vec::with_capacity(arg_count);
-            let mut any_null_mask: u32 = 0;
-            let mut any_items: Option<Vec<Option<StackItem>>> = None;
             let mut extra_pops: usize = 0;
             for (index, item) in peeked.into_iter().enumerate() {
                 let stack_type = item.stack_item_type();
@@ -469,15 +452,7 @@ fn contract_call_native_handler(
                     "call_native stack_item[{index}] vm_type={stack_type:?} as_bytes_len={bytes_len:?}"
                 );
                 let bytes = match param_type_at(index) {
-                    Some(ContractParameterType::Any) => {
-                        if matches!(item, StackItem::Null) && index < 32 {
-                            any_null_mask |= 1u32 << index;
-                        } else {
-                            any_items.get_or_insert_with(|| vec![None; arg_count])[index] =
-                                Some(item);
-                        }
-                        Vec::new()
-                    }
+                    Some(ContractParameterType::Any) => Vec::new(),
                     Some(ContractParameterType::InteropInterface) => {
                         stack_item_to_interop_bytes(item)?
                     }
@@ -509,9 +484,6 @@ fn contract_call_native_handler(
                 );
                 args.push(bytes);
             }
-            let prev_any_args = std::mem::replace(&mut app.native_any_args, any_items);
-            let prev_any_null_mask =
-                std::mem::replace(&mut app.native_any_null_mask, any_null_mask);
             let profiler = app.profiler.clone();
             let started = profiler.as_ref().map(|_| std::time::Instant::now());
             let trace_method = prepared.method.clone();
@@ -524,8 +496,6 @@ fn contract_call_native_handler(
                     started.elapsed(),
                 );
             }
-            app.native_any_args = prev_any_args;
-            app.native_any_null_mask = prev_any_null_mask;
             let result_bytes = call_result.map_err(|e| e.to_string())?;
             let preview_len = result_bytes.len().min(24);
             eprintln!(

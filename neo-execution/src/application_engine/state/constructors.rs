@@ -201,8 +201,6 @@ impl ApplicationEngine {
             diagnostic,
             fault_exception: None,
             unknown_hardfork_fault: None,
-            native_any_args: None,
-            native_any_null_mask: 0,
             states: rustc_hash::FxHashMap::default(),
             event_observer: None,
             profiler: None,
@@ -389,8 +387,6 @@ impl ApplicationEngine {
         self.random_times = 0;
         self.fault_exception = None;
         self.unknown_hardfork_fault = None;
-        self.native_any_args = None;
-        self.native_any_null_mask = 0;
         if keep_transaction_states {
             let states_tid = std::any::TypeId::of::<super::LedgerTransactionStates>();
             if self.states.len() != 1 || !self.states.contains_key(&states_tid) {

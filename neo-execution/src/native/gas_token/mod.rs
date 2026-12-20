@@ -129,7 +129,20 @@ impl GasToken {
 
     fn transfer(&self, engine: &mut ApplicationEngine, args: &[Vec<u8>]) -> CoreResult<Vec<u8>> {
         let (from, to, amount, data_item) =
-            Self::ft_parse_transfer_args(engine, args, "transfer expects from, to, amount, data")?;
+            Self::ft_parse_transfer_args(args, "transfer expects from, to, amount, data")?;
+        let transferred = self.transfer_typed(engine, from, to, amount, data_item)?;
+        Ok(vec![u8::from(transferred)])
+    }
+
+    pub(super) fn transfer_typed(
+        &self,
+        engine: &mut ApplicationEngine,
+        from: UInt160,
+        to: UInt160,
+        amount: BigInt,
+        data_item: StackItem,
+    ) -> CoreResult<bool> {
+        PermissionValidator::validate_non_negative(&amount, "Transfer amount")?;
 
         // C# parity: FungibleToken.Transfer uses engine.CallingScriptHash, NOT
         // CurrentScriptHash. CallingScriptHash is None when there is no calling
@@ -169,12 +182,10 @@ impl GasToken {
                     "watched GAS transfer rejected by witness check"
                 );
             }
-            return Ok(vec![0]);
+            return Ok(false);
         }
 
-        let transferred =
-            self.transfer_internal_authorized(engine, &from, &to, &amount, data_item, true)?;
-        Ok(vec![u8::from(transferred)])
+        self.transfer_internal_authorized(engine, &from, &to, &amount, data_item, true)
     }
 
     /// Internal GAS transfer used by native contracts (e.g. `Notary::withdraw`)

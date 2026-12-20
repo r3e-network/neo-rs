@@ -80,31 +80,6 @@ impl ApplicationEngine {
             .and_then(|boxed| boxed.downcast::<T>().ok())
             .map(|boxed| *boxed)
     }
-    /// Stores raw `StackItem` arguments for `ContractParameterType::Any` parameters.
-    #[cfg(test)]
-    #[inline]
-    pub(crate) fn set_native_any_args(&mut self, args: Vec<Option<StackItem>>) {
-        self.native_any_args = Some(args);
-    }
-    /// Removes and returns the active `ContractParameterType::Any` arguments.
-    #[cfg(test)]
-    #[inline]
-    pub(crate) fn take_native_any_args(&mut self) -> Option<Vec<Option<StackItem>>> {
-        self.native_any_args.take()
-    }
-    /// Returns the raw `StackItem` forwarded by `System.Contract.CallNative`
-    /// for the `ContractParameterType::Any` argument at `index`, if present.
-    #[inline]
-    pub fn native_any_arg(&self, index: usize) -> Option<&StackItem> {
-        static NULL_STACK_ITEM: StackItem = StackItem::Null;
-        if index < 32 && (self.native_any_null_mask & (1u32 << index)) != 0 {
-            return Some(&NULL_STACK_ITEM);
-        }
-        self.native_any_args
-            .as_ref()
-            .and_then(|args| args.get(index))
-            .and_then(Option::as_ref)
-    }
     /// Native OnPersist and PostPersist do not enter the VM loop. The engine
     /// is constructed in `BREAK`, while C# `ApplicationEngine.Execute` records
     /// a successful native persist as `HALT`. Leave `FAULT` and an already
@@ -125,8 +100,6 @@ impl ApplicationEngine {
         self.logs.clear();
         self.fault_exception = None;
         self.unknown_hardfork_fault = None;
-        self.native_any_args = None;
-        self.native_any_null_mask = 0;
         self.storage_iterators.clear();
         self.iterator_tokens.clear();
         self.next_iterator_id = 1;
@@ -244,8 +217,6 @@ impl ApplicationEngine {
         self.random_times = 0;
         self.fault_exception = None;
         self.unknown_hardfork_fault = None;
-        self.native_any_args = None;
-        self.native_any_null_mask = 0;
         self.states.clear();
         self.event_observer = None;
         self.profiler = None;

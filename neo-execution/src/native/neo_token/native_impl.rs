@@ -78,22 +78,68 @@ impl NativeContract for NeoToken {
         huyao_enabled: bool,
     ) -> Option<CoreResult<neo_vm::StackItem>> {
         use neo_vm::StackItem;
-        if method == "vote" && args.len() == 2 {
-            let StackItem::ByteString(account_bytes) = &args[0] else {
-                return None;
-            };
-            if account_bytes.len() != neo_primitives::UINT160_SIZE {
-                return None;
-            }
-            let vote_to_bytes = match &args[1] {
-                StackItem::Null => None,
-                StackItem::ByteString(bytes) => Some(bytes.as_slice()),
-                _ => return None,
-            };
-            return Some(
-                self.vote_with_vm_typed(engine, Some(vm), account_bytes, vote_to_bytes)
+        match method {
+            "transfer" if args.len() == 4 => {
+                let (
+                    StackItem::ByteString(from_bytes),
+                    StackItem::ByteString(to_bytes),
+                    StackItem::Integer(amount_int),
+                ) = (&args[0], &args[1], &args[2])
+                else {
+                    return None;
+                };
+                if from_bytes.len() != neo_primitives::UINT160_SIZE
+                    || to_bytes.len() != neo_primitives::UINT160_SIZE
+                {
+                    return None;
+                }
+                let from = UInt160::from_bytes(from_bytes).ok()?;
+                let to = UInt160::from_bytes(to_bytes).ok()?;
+                return Some(
+                    self.transfer_with_vm_typed(
+                        engine,
+                        Some(vm),
+                        from,
+                        to,
+                        amount_int.to_bigint(),
+                        args[3].clone(),
+                    )
                     .map(StackItem::Boolean),
-            );
+                );
+            }
+            "onNEP17Payment" if args.len() == 3 => {
+                let (StackItem::ByteString(from_bytes), StackItem::Integer(amount_int)) =
+                    (&args[0], &args[1])
+                else {
+                    return None;
+                };
+                if from_bytes.len() != neo_primitives::UINT160_SIZE {
+                    return None;
+                }
+                let from = UInt160::from_bytes(from_bytes).ok()?;
+                return Some(
+                    self.on_nep17_payment_typed(engine, from, amount_int.to_bigint(), &args[2])
+                        .map(|()| StackItem::Null),
+                );
+            }
+            "vote" if args.len() == 2 => {
+                let StackItem::ByteString(account_bytes) = &args[0] else {
+                    return None;
+                };
+                if account_bytes.len() != neo_primitives::UINT160_SIZE {
+                    return None;
+                }
+                let vote_to_bytes = match &args[1] {
+                    StackItem::Null => None,
+                    StackItem::ByteString(bytes) => Some(bytes.as_slice()),
+                    _ => return None,
+                };
+                return Some(
+                    self.vote_with_vm_typed(engine, Some(vm), account_bytes, vote_to_bytes)
+                        .map(StackItem::Boolean),
+                );
+            }
+            _ => {}
         }
         self.try_invoke_stack_items(engine, method, args, huyao_enabled)
     }

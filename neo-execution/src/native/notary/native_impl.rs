@@ -75,6 +75,27 @@ impl NativeContract for Notary {
         huyao_enabled: bool,
     ) -> Option<CoreResult<neo_vm::StackItem>> {
         use neo_vm::StackItem;
+        if method == "onNEP17Payment" && args.len() == 3 {
+            let (StackItem::ByteString(from_bytes), StackItem::Integer(amount_int)) =
+                (&args[0], &args[1])
+            else {
+                return None;
+            };
+            if from_bytes.len() != neo_primitives::UINT160_SIZE {
+                return None;
+            }
+            let from = UInt160::from_bytes(from_bytes).ok()?;
+            return Some(
+                self.on_nep17_payment_typed(
+                    engine,
+                    from,
+                    amount_int.to_bigint(),
+                    Some(&args[2]),
+                    None,
+                )
+                .map(|()| StackItem::Null),
+            );
+        }
         if method == "withdraw" && args.len() == 2 {
             let StackItem::ByteString(from_bytes) = &args[0] else {
                 return None;

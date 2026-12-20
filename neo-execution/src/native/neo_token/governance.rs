@@ -389,7 +389,20 @@ impl NeoToken {
                 "onNEP17Payment expects from, amount, and data arguments".to_string(),
             ));
         }
+        let from = Self::ft_read_account(&args[0])?;
+        let amount = decode_bigint(&args[1]);
+        let pubkey_item = crate::native::helpers::stack_item_from_payload(&args[2]);
+        self.on_nep17_payment_typed(engine, from, amount, &pubkey_item)?;
+        Ok(vec![])
+    }
 
+    pub(super) fn on_nep17_payment_typed(
+        &self,
+        engine: &mut ApplicationEngine,
+        from: UInt160,
+        amount: BigInt,
+        pubkey_item: &StackItem,
+    ) -> CoreResult<()> {
         let gas_hash = GasToken::new().hash();
         if engine.calling_script_hash() != gas_hash {
             return Err(CoreError::native_contract(
@@ -397,12 +410,6 @@ impl NeoToken {
             ));
         }
 
-        let from = Self::ft_read_account(&args[0])?;
-        let amount = decode_bigint(&args[1]);
-        let pubkey_item = engine
-            .native_any_arg(2)
-            .cloned()
-            .unwrap_or_else(|| crate::native::helpers::stack_item_from_payload(&args[2]));
         let pubkey_bytes = pubkey_item.as_bytes().map_err(|err| {
             CoreError::native_contract(format!("Invalid candidate public key data: {err}"))
         })?;
@@ -432,7 +439,7 @@ impl NeoToken {
 
         // `from` is unused for state changes, but must be read to match the ABI.
         let _ = from;
-        Ok(vec![])
+        Ok(())
     }
 
     /// registerCandidate - registers a public key as validator candidate

@@ -115,6 +115,27 @@ impl NativeContract for ContractManagement {
         huyao_enabled: bool,
     ) -> Option<CoreResult<neo_vm::StackItem>> {
         use neo_vm::StackItem;
+        if method == "deploy" && (args.len() == 2 || args.len() == 3) {
+            let (StackItem::ByteString(nef), StackItem::ByteString(manifest)) =
+                (&args[0], &args[1])
+            else {
+                return None;
+            };
+            let limits = *vm.limits();
+            return Some((|| {
+                let contract = self.deploy_with_vm_and_data_item(
+                    engine,
+                    Some(vm),
+                    nef.to_vec(),
+                    manifest.to_vec(),
+                    Vec::new(),
+                    args.get(2),
+                )?;
+                let encoded = serialize_contract_state(&contract)?;
+                neo_vm::BinarySerializer::deserialize(&encoded, &limits, None)
+                    .map_err(|e| Error::serialization(format!("Failed to decode contract: {e}")))
+            })());
+        }
         if method == "update" && (args.len() == 2 || args.len() == 3) {
             let nef_bytes = match &args[0] {
                 StackItem::Null => None,

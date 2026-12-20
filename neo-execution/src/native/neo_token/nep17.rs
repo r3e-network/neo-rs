@@ -29,13 +29,28 @@ impl NeoToken {
     pub(super) fn transfer_with_vm(
         &self,
         engine: &mut ApplicationEngine,
-        mut vm: Option<&mut neo_vm::ExecutionEngine>,
+        vm: Option<&mut neo_vm::ExecutionEngine>,
         args: &[Vec<u8>],
     ) -> CoreResult<Vec<u8>> {
-        let (from, to, amount, data_item) = Self::ft_parse_transfer_args(
-            engine,
-            args,
-            "transfer expects from, to, amount, data arguments",
+        let (from, to, amount, data_item) =
+            Self::ft_parse_transfer_args(args, "transfer expects from, to, amount, data arguments")?;
+        Ok(vec![u8::from(self.transfer_with_vm_typed(
+            engine, vm, from, to, amount, data_item,
+        )?)])
+    }
+
+    pub(super) fn transfer_with_vm_typed(
+        &self,
+        engine: &mut ApplicationEngine,
+        mut vm: Option<&mut neo_vm::ExecutionEngine>,
+        from: UInt160,
+        to: UInt160,
+        amount: BigInt,
+        data_item: StackItem,
+    ) -> CoreResult<bool> {
+        crate::native::security_fixes::PermissionValidator::validate_non_negative(
+            &amount,
+            "Transfer amount",
         )?;
 
         // C# parity: FungibleToken.Transfer uses engine.CallingScriptHash
@@ -43,7 +58,7 @@ impl NeoToken {
         if engine.get_calling_script_hash() != Some(from) {
             let witnessed = engine.check_witness_hash(&from)?;
             if !witnessed {
-                return Ok(vec![0]);
+                return Ok(false);
             }
         }
 
@@ -67,12 +82,12 @@ impl NeoToken {
             }
         } else {
             let Some(mut state_from) = from_state_opt.take() else {
-                return Ok(vec![0]);
+                return Ok(false);
             };
 
             // Validate balance is sufficient
             if state_from.balance < amount {
-                return Ok(vec![0]);
+                return Ok(false);
             }
 
             if from == to {
@@ -136,7 +151,7 @@ impl NeoToken {
             self.distribute_gas_reward_with_vm(engine, vm.as_deref_mut(), &account, &reward)?;
         }
 
-        Ok(vec![1])
+        Ok(true)
     }
 
     fn distribute_gas_reward_with_vm(

@@ -18,10 +18,7 @@ impl StdLib {
             ));
         }
 
-        let item = match engine.native_any_arg(0) {
-            Some(item) => item.clone(),
-            None => self.decode_stack_item(engine, &args[0])?,
-        };
+        let item = self.decode_stack_item(engine, &args[0])?;
         BinarySerializer::serialize(&item, engine.execution_limits())
             .map_err(|e| Error::native_contract(format!("Serialize failed: {e}")))
     }
@@ -56,10 +53,7 @@ impl StdLib {
             ));
         }
 
-        let item = match engine.native_any_arg(0) {
-            Some(item) => item.clone(),
-            None => self.decode_stack_item(engine, &args[0])?,
-        };
+        let item = self.decode_stack_item(engine, &args[0])?;
         JsonSerializer::serialize_to_byte_array(&item, engine.execution_limits().max_item_size)
             .map_err(|e| Error::native_contract(format!("JSON serialization error: {e}")))
     }

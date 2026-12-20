@@ -131,7 +131,6 @@ pub trait FungibleToken: NativeContract {
     /// (C# `FungibleToken.Transfer` argument handling): rejects a wrong argument
     /// count with the caller's expected-arguments message and a negative amount.
     fn ft_parse_transfer_args(
-        engine: &ApplicationEngine,
         args: &[Vec<u8>],
         expected: &str,
     ) -> Result<(UInt160, UInt160, BigInt, StackItem)>
@@ -145,10 +144,7 @@ pub trait FungibleToken: NativeContract {
         let from = Self::ft_read_account(&args[0])?;
         let to = Self::ft_read_account(&args[1])?;
         let amount = decode_bigint(&args[2]);
-        let data_item = engine
-            .native_any_arg(3)
-            .cloned()
-            .unwrap_or_else(|| stack_item_from_payload(&args[3]));
+        let data_item = stack_item_from_payload(&args[3]);
 
         // Validate amount is non-negative
         PermissionValidator::validate_non_negative(&amount, "Transfer amount")?;
