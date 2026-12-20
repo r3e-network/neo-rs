@@ -1,4 +1,4 @@
-use crate::client::serialization::stack_item_json::stack_item_rpc_json_deferred_size_check;
+use crate::serialization::stack_item_json::stack_item_rpc_json_deferred_size_check;
 use neo_cryptography::Base64;
 use neo_execution::application_engine::ApplicationEngine;
 use neo_execution::contract_parameter::{ContractParameter, ContractParameterValue};

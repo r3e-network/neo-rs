@@ -9,10 +9,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 static PERSIST_PROFILE: AtomicBool = AtomicBool::new(false);
 static TRACE_CALL_NATIVE: AtomicBool = AtomicBool::new(false);
-static TRACE_EXTERNAL_VM: AtomicBool = AtomicBool::new(false);
 static TRACE_STORAGE_GET: AtomicBool = AtomicBool::new(false);
 static TRACE_STORAGE_PUT: AtomicBool = AtomicBool::new(false);
-static ENABLE_EXTERNAL_VM: AtomicBool = AtomicBool::new(false);
 static CONTRACT_METADATA_CACHE: AtomicBool = AtomicBool::new(true);
 static CONTRACT_SCRIPT_CACHE: AtomicBool = AtomicBool::new(true);
 static CONTRACT_STATE_CACHE: AtomicBool = AtomicBool::new(true);
@@ -29,14 +27,10 @@ pub struct ExecutionRuntimeFlags {
     pub persist_profile: bool,
     /// Emit native call traces.
     pub trace_call_native: bool,
-    /// Emit external VM traces.
-    pub trace_external_vm: bool,
     /// Trace `Storage.Get` calls.
     pub trace_storage_get: bool,
     /// Trace `Storage.Put` calls.
     pub trace_storage_put: bool,
-    /// Enable the experimental external VM bridge.
-    pub enable_external_vm: bool,
     /// Enable the process-wide contract metadata cache.
     pub contract_metadata_cache: bool,
     /// Enable the process-wide parsed script cache.
@@ -60,10 +54,8 @@ impl Default for ExecutionRuntimeFlags {
         Self {
             persist_profile: false,
             trace_call_native: false,
-            trace_external_vm: false,
             trace_storage_get: false,
             trace_storage_put: false,
-            enable_external_vm: false,
             contract_metadata_cache: true,
             contract_script_cache: true,
             contract_state_cache: true,
@@ -80,10 +72,8 @@ impl Default for ExecutionRuntimeFlags {
 pub fn configure(flags: ExecutionRuntimeFlags) {
     PERSIST_PROFILE.store(flags.persist_profile, Ordering::Relaxed);
     TRACE_CALL_NATIVE.store(flags.trace_call_native, Ordering::Relaxed);
-    TRACE_EXTERNAL_VM.store(flags.trace_external_vm, Ordering::Relaxed);
     TRACE_STORAGE_GET.store(flags.trace_storage_get, Ordering::Relaxed);
     TRACE_STORAGE_PUT.store(flags.trace_storage_put, Ordering::Relaxed);
-    ENABLE_EXTERNAL_VM.store(flags.enable_external_vm, Ordering::Relaxed);
     CONTRACT_METADATA_CACHE.store(flags.contract_metadata_cache, Ordering::Relaxed);
     CONTRACT_SCRIPT_CACHE.store(flags.contract_script_cache, Ordering::Relaxed);
     CONTRACT_STATE_CACHE.store(flags.contract_state_cache, Ordering::Relaxed);
@@ -106,11 +96,6 @@ pub(crate) fn trace_call_native_enabled() -> bool {
 }
 
 #[inline]
-pub(crate) fn trace_external_vm_enabled() -> bool {
-    TRACE_EXTERNAL_VM.load(Ordering::Relaxed)
-}
-
-#[inline]
 pub(crate) fn trace_storage_get_enabled() -> bool {
     TRACE_STORAGE_GET.load(Ordering::Relaxed)
 }
@@ -118,11 +103,6 @@ pub(crate) fn trace_storage_get_enabled() -> bool {
 #[inline]
 pub(crate) fn trace_storage_put_enabled() -> bool {
     TRACE_STORAGE_PUT.load(Ordering::Relaxed)
-}
-
-#[inline]
-pub(crate) fn external_vm_enabled() -> bool {
-    ENABLE_EXTERNAL_VM.load(Ordering::Relaxed)
 }
 
 #[inline]

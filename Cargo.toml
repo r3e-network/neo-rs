@@ -342,13 +342,3 @@ opt-level = 3
 debug = false
 lto = "fat"
 codegen-units = 1
-
-# Custom profile for production
-[profile.production]
-inherits = "release"
-debug = false
-strip = true
-panic = "abort"
-lto = "fat"
-codegen-units = 1
-incremental = false

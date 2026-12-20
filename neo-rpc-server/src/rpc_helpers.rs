@@ -10,7 +10,7 @@ use serde_json::Value;
 use std::future::Future;
 use std::str::FromStr;
 
-use crate::client::runtime_bridge::block_on_send;
+use crate::runtime_bridge::block_on_send;
 
 use crate::rpc_error::RpcError;
 use neo_cryptography::Base64;
@@ -94,7 +94,7 @@ pub fn serialize_to_base64<T>(value: &T) -> Result<String, RpcError>
 where
     T: Serializable,
 {
-    crate::client::serialization::serializable_to_base64(value).map_err(internal_error)
+    crate::serialization::serializable_to_base64(value).map_err(internal_error)
 }
 
 /// Emits the tail of a `System.Contract.Call` invocation: the call flags, the

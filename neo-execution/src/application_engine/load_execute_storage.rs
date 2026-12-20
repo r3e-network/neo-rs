@@ -129,9 +129,7 @@ impl ApplicationEngine {
     /// This mirrors the C# engine behaviour used by RPC invocation endpoints: callers can inspect
     /// `state()` / `fault_exception()` even when execution faults.
     pub fn execute_allow_fault(&mut self) -> VMState {
-        let state = if let Some(ext_state) = self.try_execute_with_external_vm() {
-            ext_state
-        } else {
+        let state = {
             let mut vm = self.vm_engine.take();
             self.sync_cached_vm_state(&vm);
             let vm_state = vm.execute_with_host(self);
@@ -149,24 +147,15 @@ impl ApplicationEngine {
     /// a nested contract call synchronously.
     pub fn execute_until_invocation_stack_depth(&mut self, target_depth: usize) -> VMState {
         let saved_whitelisted = self.whitelisted;
-        let state = loop {
-            let state = self.vm_engine.engine().state();
-            if state == VMState::HALT || state == VMState::FAULT {
-                if state == VMState::FAULT {
-                    self.capture_fault_exception_from_vm();
-                }
-                break state;
+        let current = self.vm_engine.engine().state();
+        let state = if current == VMState::HALT || current == VMState::FAULT {
+            if current == VMState::FAULT {
+                self.capture_fault_exception_from_vm();
             }
-            if self.vm_engine.engine().invocation_stack().len() <= target_depth {
-                break state;
-            }
-            if let Some(state) = self.try_execute_with_external_vm() {
-                if state == VMState::FAULT {
-                    self.capture_fault_exception_from_vm();
-                    break state;
-                }
-                continue;
-            }
+            current
+        } else if self.vm_engine.engine().invocation_stack().len() <= target_depth {
+            current
+        } else {
             let mut vm = self.vm_engine.take();
             self.sync_cached_vm_state(&vm);
             let state = vm.execute_until_invocation_stack_depth_with_host(self, target_depth);
@@ -175,7 +164,7 @@ impl ApplicationEngine {
             if state == VMState::FAULT {
                 self.capture_fault_exception_from_vm();
             }
-            break state;
+            state
         };
         self.whitelisted = saved_whitelisted;
         state

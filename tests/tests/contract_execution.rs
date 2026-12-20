@@ -2,28 +2,32 @@
 
 use neo_primitives::UInt160;
 use neo_tests::state::{MemoryWorldState, StateChanges, StorageItem, StorageKey, WorldState};
-use neo_vm::{ExecutionResult, OpCode, StackValue, VmState, interpret};
+use neo_vm::{ExecutionEngine, OpCode, Script, VmState};
 use num_bigint::BigInt;
 
-fn run_script(script: &[u8]) -> ExecutionResult {
-    interpret(script).expect("neo-vm-rs interpreter should execute script")
-}
-
-fn top_int(result: &ExecutionResult) -> BigInt {
-    match result.stack.last().expect("result stack item") {
-        StackValue::Integer(value) => BigInt::from(*value),
-        StackValue::BigInteger(bytes) => BigInt::from_signed_bytes_le(bytes),
-        item => panic!("expected integer stack value, got {item:?}"),
-    }
+fn run_script(script_bytes: &[u8]) -> (VmState, Option<BigInt>) {
+    let script = Script::new(script_bytes.to_vec(), false).expect("valid script");
+    let mut engine = ExecutionEngine::new(None);
+    engine.load_script(script, -1, 0).expect("load script");
+    let state = engine.execute();
+    let top = if state == VmState::Halt {
+        engine
+            .result_stack()
+            .peek(0)
+            .ok()
+            .and_then(|item| item.as_int().ok())
+    } else {
+        None
+    };
+    (state, top)
 }
 
 #[test]
 fn test_vm_simple_push_and_return() {
     let script = vec![OpCode::PUSH1.byte(), OpCode::RET.byte()];
-    let result = run_script(&script);
-    assert_eq!(result.state, VmState::Halt);
-    let val = top_int(&result);
-    assert_eq!(val, BigInt::from(1), "PUSH1 should produce 1");
+    let (state, val) = run_script(&script);
+    assert_eq!(state, VmState::Halt);
+    assert_eq!(val, Some(BigInt::from(1)), "PUSH1 should produce 1");
 }
 
 #[test]
@@ -35,10 +39,9 @@ fn test_vm_arithmetic_add() {
         OpCode::ADD.byte(),
         OpCode::RET.byte(),
     ];
-    let result = run_script(&script);
-    assert_eq!(result.state, VmState::Halt);
-    let val = top_int(&result);
-    assert_eq!(val, BigInt::from(5), "PUSH2 + PUSH3 should equal 5");
+    let (state, val) = run_script(&script);
+    assert_eq!(state, VmState::Halt);
+    assert_eq!(val, Some(BigInt::from(5)), "PUSH2 + PUSH3 should equal 5");
 }
 
 #[test]
@@ -49,10 +52,9 @@ fn test_vm_arithmetic_sub() {
         OpCode::SUB.byte(),
         OpCode::RET.byte(),
     ];
-    let result = run_script(&script);
-    assert_eq!(result.state, VmState::Halt);
-    let val = top_int(&result);
-    assert_eq!(val, BigInt::from(-3), "PUSH5 - PUSH8 should equal -3");
+    let (state, val) = run_script(&script);
+    assert_eq!(state, VmState::Halt);
+    assert_eq!(val, Some(BigInt::from(-3)), "PUSH5 - PUSH8 should equal -3");
 }
 
 #[test]
@@ -63,10 +65,9 @@ fn test_vm_arithmetic_mul() {
         OpCode::MUL.byte(),
         OpCode::RET.byte(),
     ];
-    let result = run_script(&script);
-    assert_eq!(result.state, VmState::Halt);
-    let val = top_int(&result);
-    assert_eq!(val, BigInt::from(42), "PUSH6 * PUSH7 should equal 42");
+    let (state, val) = run_script(&script);
+    assert_eq!(state, VmState::Halt);
+    assert_eq!(val, Some(BigInt::from(42)), "PUSH6 * PUSH7 should equal 42");
 }
 
 #[test]
@@ -134,22 +135,21 @@ fn test_vm_gas_consumption_basic() {
         OpCode::ADD.byte(),
         OpCode::RET.byte(),
     ];
-    let result = run_script(&script);
-    assert_eq!(result.state, VmState::Halt);
-    assert_eq!(result.fee_consumed_pico, 0);
-    assert!(result.fault_message.is_none());
+    let (state, val) = run_script(&script);
+    assert_eq!(state, VmState::Halt);
+    assert_eq!(val, Some(BigInt::from(3)));
 }
 
 #[test]
 fn test_vm_stack_underflow() {
     let script = vec![OpCode::ADD.byte(), OpCode::RET.byte()];
-    assert!(interpret(&script).is_err());
+    assert_eq!(run_script(&script).0, VmState::Fault);
 }
 
 #[test]
 fn test_vm_invalid_opcode() {
     let script = vec![0xFF, 0xFF, OpCode::RET.byte()];
-    assert!(interpret(&script).is_err());
+    assert_eq!(run_script(&script).0, VmState::Fault);
 }
 
 #[test]

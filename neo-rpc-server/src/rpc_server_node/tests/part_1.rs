@@ -2,7 +2,6 @@
 
 use super::super::*;
 use super::*;
-use crate::client::models::RpcPeers;
 use crate::rpc_error::RpcError;
 use crate::rpc_server_settings::RpcServerConfig;
 use crate::test_support::{
@@ -116,9 +115,9 @@ async fn get_peers_roundtrips_into_client_model() {
     let peers_handler = find_handler(&handlers, "getpeers");
 
     let result = (peers_handler.callback())(&server, &[]).expect("get peers");
-    let parsed = RpcPeers::from_json(&parse_object(&result)).expect("parse peers");
-    assert_eq!(parsed.unconnected.len(), 1);
-    assert!(parsed.connected.is_empty());
+    let parsed = parse_object(&result);
+    assert_eq!(parsed["unconnected"].as_array().expect("unconnected").len(), 1);
+    assert!(parsed["connected"].as_array().expect("connected").is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]

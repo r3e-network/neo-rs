@@ -20,7 +20,7 @@ use neo_storage::StorageKey;
 use neo_storage::persistence::providers::mdbx::{MdbxConfig, MdbxStore};
 use neo_storage::persistence::storage::StorageConfig;
 use neo_storage::persistence::{ReadOnlyStoreGeneric, WriteStore};
-use neo_vm::{ExecutionEngine, ExecutionEngineLimits, OpCode, Script, ScriptBuilder, VmState};
+use neo_vm::{ExecutionEngine, OpCode, Script, ScriptBuilder};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
@@ -81,7 +81,7 @@ pub(crate) const SOAK_TARGETS: &[&str] = &[
 pub(crate) struct FuzzExecOutcome {
     /// True if this iteration illuminated at least one new coverage edge.
     pub(crate) new_coverage: bool,
-    /// Optional internal `neo-rs` self-consistency bug (e.g. JIT != Interp, MDBX != Memory).
+    /// Optional internal `neo-rs` self-consistency bug (e.g. MDBX != Memory, PathTrie != HashTrie).
     pub(crate) internal_bug: Option<String>,
     /// Canonical oracle JSON request to replay across C# / NeoGo / neo-rs.
     pub(crate) oracle_req: Option<Value>,
@@ -581,44 +581,15 @@ fn target_vm_cfg_and_compounds(u: &mut Unstructured<'_>, bitmap: &CoverageBitmap
         prev = u64::from(b);
     }
 
-    let mut internal_bug = None;
+    let internal_bug = None;
     let script = Script::new_relaxed(script_bytes.clone());
     let mut engine = ExecutionEngine::new(None);
-    let _ = engine.load_script(script.clone(), -1, 0);
-    let limits = ExecutionEngineLimits::default();
+    let _ = engine.load_script(script, -1, 0);
     let interp_state = engine.execute();
     // Real state-machine transition edges: terminal state, instruction count bucket, result depth.
     new_cov |= bitmap.record_edge(0xCAFE, interp_state as u64, 1);
     new_cov |= bitmap.record_edge(0xCAFF, engine.instructions_executed.min(1024) / 8, 1);
     new_cov |= bitmap.record_edge(0xCB00, engine.result_stack().len() as u64, 1);
-
-    // In-process 3-way self-check: Interpreter vs RegisterIR vs Cranelift JIT.
-    if let Some(ir) = neo_vm::register_ir::RegisterIrProgram::lower(&script)
-        && ir.min_locals == 0
-        && ir.min_args == 0
-        && ir.init_locals.saturating_add(ir.reg_count) <= limits.max_stack_size as usize
-        && let Some(ir_res) = ir.execute_with_budget(&mut [], &mut [], 10_000)
-    {
-        new_cov |= bitmap.record_edge(0xBEEF, 1, 1);
-        if interp_state != VmState::HALT
-            || ir_res.neovm_instruction_count != engine.instructions_executed
-            || ir_res.stack.len() != engine.result_stack().len()
-        {
-            internal_bug = Some(format!(
-                "RegisterIR self-check mismatch: interp={interp_state:?} insns={} vs ir_insns={}",
-                engine.instructions_executed, ir_res.neovm_instruction_count
-            ));
-        } else if let Ok(compiled) = neo_vm::jit::compile_register_ir(&ir)
-            && let Some(jit_res) = compiled.execute_with_budget(&mut [], &mut [], 10_000)
-        {
-            new_cov |= bitmap.record_edge(0xBEEF, 2, 1);
-            if jit_res != ir_res {
-                internal_bug = Some(format!(
-                    "Cranelift JIT self-check mismatch: ir={ir_res:?} vs jit={jit_res:?}"
-                ));
-            }
-        }
-    }
 
     FuzzExecOutcome {
         new_coverage: new_cov,

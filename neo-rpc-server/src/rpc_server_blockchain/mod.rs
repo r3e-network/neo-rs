@@ -1,6 +1,5 @@
 //! Blockchain RPC endpoints (`RpcServer.Blockchain.cs`).
 
-use crate::client::models::RpcContractState;
 use crate::model::block_hash_or_index::BlockHashOrIndex as RpcBlockHashOrIndex;
 use crate::model::contract_name_or_hash_or_id::ContractNameOrHashOrId;
 use crate::model::parse_identifier;
@@ -12,7 +11,8 @@ use crate::rpc_helpers::{
 use crate::rpc_server::{RpcHandler, RpcServer};
 use neo_cryptography::Base64;
 use neo_cryptography::Hex;
-use neo_execution::contract_state::ContractState;
+use neo_execution::contract_state::{ContractState, NefFile};
+use neo_primitives::CallFlags;
 use neo_execution::native::{
     contract_management::ContractManagement,
     ledger_contract::{HashOrIndex, LedgerContract},
@@ -898,15 +898,118 @@ fn json_base64_string(b64: &str) -> Vec<u8> {
     out
 }
 
-fn contract_state_to_json(contract: &ContractState) -> Value {
-    let rpc_contract = RpcContractState {
-        contract_state: contract.clone(),
-    };
-
-    match rpc_contract.to_json() {
-        Ok(obj) => Value::Object(obj),
-        Err(err) => json!({ "error": err.to_string() }),
+fn call_flags_to_string(flags: CallFlags) -> String {
+    if flags.is_empty() {
+        return "None".to_string();
     }
+    if flags == CallFlags::READ_STATES {
+        return "ReadStates".to_string();
+    }
+    if flags == CallFlags::WRITE_STATES {
+        return "WriteStates".to_string();
+    }
+    if flags == CallFlags::ALLOW_CALL {
+        return "AllowCall".to_string();
+    }
+    if flags == CallFlags::ALLOW_NOTIFY {
+        return "AllowNotify".to_string();
+    }
+    if flags == CallFlags::STATES {
+        return "States".to_string();
+    }
+    if flags == CallFlags::READ_ONLY {
+        return "ReadOnly".to_string();
+    }
+    if flags == CallFlags::ALL {
+        return "All".to_string();
+    }
+
+    let mut parts = Vec::new();
+    if flags.contains(CallFlags::READ_STATES) {
+        parts.push("ReadStates");
+    }
+    if flags.contains(CallFlags::WRITE_STATES) {
+        parts.push("WriteStates");
+    }
+    if flags.contains(CallFlags::ALLOW_CALL) {
+        parts.push("AllowCall");
+    }
+    if flags.contains(CallFlags::ALLOW_NOTIFY) {
+        parts.push("AllowNotify");
+    }
+    parts.join(", ")
+}
+
+fn contract_state_to_json(contract: &ContractState) -> Value {
+    let manifest_json_value = match contract.manifest.to_json() {
+        Ok(value) => value,
+        Err(err) => return json!({ "error": err.to_string() }),
+    };
+    let manifest_jtoken =
+        match neo_primitives::codec::json::parse_strict_str(&manifest_json_value.to_string(), 128) {
+            Ok(token) => token,
+            Err(err) => return json!({ "error": err.to_string() }),
+        };
+    let tokens = Value::Array(
+        contract
+            .nef
+            .tokens
+            .iter()
+            .map(|token| {
+                let mut obj = Map::new();
+                obj.insert("hash".to_string(), Value::String(token.hash.to_string()));
+                obj.insert("method".to_string(), Value::String(token.method.clone()));
+                obj.insert(
+                    "paramcount".to_string(),
+                    neo_primitives::codec::json::number_value(f64::from(token.parameters_count)),
+                );
+                obj.insert(
+                    "hasreturnvalue".to_string(),
+                    Value::Bool(token.has_return_value),
+                );
+                obj.insert(
+                    "callflags".to_string(),
+                    Value::String(call_flags_to_string(token.call_flags)),
+                );
+                Value::Object(obj)
+            })
+            .collect(),
+    );
+    let mut nef = Map::new();
+    nef.insert(
+        "magic".to_string(),
+        neo_primitives::codec::json::number_value(f64::from(NefFile::MAGIC)),
+    );
+    nef.insert(
+        "compiler".to_string(),
+        Value::String(contract.nef.compiler.clone()),
+    );
+    nef.insert(
+        "source".to_string(),
+        Value::String(contract.nef.source.clone()),
+    );
+    nef.insert("tokens".to_string(), tokens);
+    nef.insert(
+        "script".to_string(),
+        Value::String(Base64::encode(&contract.nef.script)),
+    );
+    nef.insert(
+        "checksum".to_string(),
+        neo_primitives::codec::json::number_value(f64::from(contract.nef.checksum)),
+    );
+    let mut obj = Map::new();
+    obj.insert(
+        "id".to_string(),
+        neo_primitives::codec::json::number_value(f64::from(contract.id)),
+    );
+    obj.insert(
+        "updatecounter".to_string(),
+        neo_primitives::codec::json::number_value(f64::from(contract.update_counter)),
+    );
+    obj.insert("hash".to_string(), Value::String(contract.hash.to_string()));
+    obj.insert("nef".to_string(), Value::Object(nef));
+    obj.insert("manifest".to_string(), manifest_jtoken);
+    Value::Object(obj)
 }
 
 #[cfg(test)]

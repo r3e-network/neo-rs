@@ -19,7 +19,7 @@
 
 use std::fs;
 
-use neo_rpc_server::client::serialization::stack_item_json::stack_items_rpc_json_per_item;
+use neo_rpc_server::serialization::stack_item_json::stack_items_rpc_json_per_item;
 use neo_vm::{ExecutionEngine, Script, VmState};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

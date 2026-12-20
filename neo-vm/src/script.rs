@@ -53,8 +53,6 @@ struct ScriptInner {
     hash_code: OnceLock<u64>,
     script_hash: OnceLock<[u8; 20]>,
     sha256: OnceLock<[u8; 32]>,
-    #[cfg(feature = "jit")]
-    cached_ir: OnceLock<Option<Arc<crate::register_ir::RegisterIrProgram>>>,
 }
 
 /// Represents a script in the Neo VM.
@@ -188,8 +186,6 @@ impl Script {
                 hash_code: OnceLock::new(),
                 script_hash: OnceLock::new(),
                 sha256: OnceLock::new(),
-                #[cfg(feature = "jit")]
-                cached_ir: OnceLock::new(),
             }),
         })
     }
@@ -214,8 +210,6 @@ impl Script {
                 hash_code: OnceLock::new(),
                 script_hash: OnceLock::new(),
                 sha256: OnceLock::new(),
-                #[cfg(feature = "jit")]
-                cached_ir: OnceLock::new(),
             }),
         }
     }
@@ -234,8 +228,6 @@ impl Script {
                 hash_code: OnceLock::new(),
                 script_hash: OnceLock::new(),
                 sha256: OnceLock::new(),
-                #[cfg(feature = "jit")]
-                cached_ir: OnceLock::new(),
             }),
         }
     }
@@ -253,8 +245,6 @@ impl Script {
                 hash_code: OnceLock::new(),
                 script_hash: OnceLock::new(),
                 sha256: OnceLock::new(),
-                #[cfg(feature = "jit")]
-                cached_ir: OnceLock::new(),
             }),
         }
     }
@@ -459,26 +449,13 @@ impl Script {
             .get_or_init(|| neo_cryptography::Crypto::hash160(&self.inner.script))
     }
 
-    /// Returns the cached `SHA-256` digest of the script bytecode (used as
-    /// the JIT cache key without re-hashing or cloning script bytes).
+    /// Returns the cached `SHA-256` digest of the script bytecode.
     #[must_use]
     pub fn sha256(&self) -> [u8; 32] {
         *self
             .inner
             .sha256
             .get_or_init(|| neo_cryptography::Crypto::sha256(&self.inner.script))
-    }
-
-    /// Returns the cached lowered [`crate::register_ir::RegisterIrProgram`] for
-    /// this script, memoizing both positive results and negative (`None`)
-    /// rejections so repeated entries never re-run lowering.
-    #[cfg(feature = "jit")]
-    #[must_use]
-    pub fn cached_register_ir(&self) -> Option<&Arc<crate::register_ir::RegisterIrProgram>> {
-        self.inner
-            .cached_ir
-            .get_or_init(|| crate::register_ir::RegisterIrProgram::lower(self).map(Arc::new))
-            .as_ref()
     }
 
     /// Calculates the jump target for a jump instruction.

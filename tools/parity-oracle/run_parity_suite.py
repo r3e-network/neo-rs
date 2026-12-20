@@ -2126,7 +2126,6 @@ def main() -> int:
             "oracle-filter",
             "deep-reentrancy-iterators",
             "deep-reentrancy-iterators-mdbx",
-            "jit-verify",
             "stm-conflict-fuzz",
             "fuzz",
         ],
@@ -2331,18 +2330,6 @@ def main() -> int:
             failed = len(failures) - before
             summary["deep-reentrancy-iterators-mdbx"] = (total - failed, failed)
 
-        if args.suite in ("all", "jit-verify"):
-            before = len(failures)
-            jit_counters: dict[str, int] = {"ir_executed": 0, "jit_executed": 0}
-            rs_jit = _InjectingWorker(rs, {"exec_mode": "jit_verify"}, counters=jit_counters)
-            t_op = suite_opcodes(cs, rs_jit, failures)
-            t_hfm = suite_hardfork_matrix(cs, rs_jit, hashes, failures)
-            t_fz = suite_fuzz(cs, rs_jit, hashes, min(args.fuzz_count, 500), args.seed, failures)
-            total = t_op + t_hfm + t_fz
-            failed = len(failures) - before
-            summary["jit-verify"] = (total - failed, failed)
-            _EXTENDED_API_STATE["jit_counters"] = jit_counters
-
         if args.suite in ("all", "stm-conflict-fuzz"):
             before = len(failures)
             t_mem = parity_stm.suite_stm_conflict_fuzz(_extended_api(), cs, rs, hashes, failures, random.Random(args.seed), "memory")
@@ -2377,7 +2364,6 @@ def main() -> int:
         "coverage_errors": coverage_errors,
         "fault_coverage": fault_cov,
         "codec_rust_stricter": _EXTENDED_API_STATE.get("codec_rust_stricter", {}),
-        "jit_counters": _EXTENDED_API_STATE.get("jit_counters", {}),
         "total_failures": len(failures),
         "failures": failures,
     }
@@ -2405,8 +2391,6 @@ def main() -> int:
             print(f"    missing fault natives ({len(fault_cov['missing_fault_natives'])}): {', '.join(fault_cov['missing_fault_natives'][:20])}")
     if _EXTENDED_API_STATE.get("codec_rust_stricter"):
         print("  CODEC rust-stricter (C# accepts, neo-rs rejects; never emitted/relayed by C#):", _EXTENDED_API_STATE["codec_rust_stricter"])
-    if _EXTENDED_API_STATE.get("jit_counters"):
-        print("  JIT 4-WAY VERIFY (real executed counts):", _EXTENDED_API_STATE["jit_counters"])
     if failures:
         print(f"\nFirst 5 divergences (full report in {REPORT_PATH}):")
         for item in failures[:5]:

@@ -1,6 +1,6 @@
 //! ApplicationLogs service for capturing execution logs and serving RPC queries.
 
-use crate::client::serialization::stack_item_json::stack_item_rpc_json;
+use crate::serialization::stack_item_json::stack_item_rpc_json;
 use neo_execution::ledger::ApplicationExecuted;
 use neo_primitives::TriggerType;
 use neo_primitives::UInt256;

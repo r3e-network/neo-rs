@@ -146,10 +146,6 @@ pub struct ExecutionEngine {
     /// Maximum gas allowed for this execution (in fractional GAS units)
     pub(crate) gas_limit: u64,
 
-    /// Optional background W^X Cranelift JIT compiler attached to this engine.
-    #[cfg(feature = "jit")]
-    pub(crate) jit_compiler: Option<std::sync::Arc<crate::jit::BackgroundJitCompiler>>,
-
     /// Transaction-scoped reusable bump arena backing transient VM scratch data.
     pub(crate) arena: crate::arena::VmArena,
 

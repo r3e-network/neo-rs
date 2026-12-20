@@ -113,31 +113,6 @@ pub(crate) fn trim_le_bytes(mut bytes: Vec<u8>) -> Vec<u8> {
     bytes
 }
 
-pub(crate) fn trim_le_bytes_slice(bytes: &[u8]) -> Vec<u8> {
-    if bytes.is_empty() {
-        return Vec::new();
-    }
-
-    let sign_extend = if bytes.last().is_some_and(|byte| byte & 0x80 != 0) {
-        0xff
-    } else {
-        0x00
-    };
-    let mut end = bytes.len();
-    while end > 1 && bytes[end - 1] == sign_extend {
-        let next = bytes[end - 2];
-        if (next & 0x80 != 0) == (sign_extend == 0xff) {
-            end -= 1;
-        } else {
-            break;
-        }
-    }
-    if end == 1 && bytes[0] == 0 {
-        return Vec::new();
-    }
-    bytes[..end].to_vec()
-}
-
 pub(crate) fn bytes_to_integer(bytes: &[u8]) -> i64 {
     if bytes.is_empty() {
         return 0;

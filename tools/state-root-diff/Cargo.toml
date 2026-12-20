@@ -7,15 +7,16 @@ rust-version.workspace = true
 
 [dependencies]
 neo-storage = { workspace = true, features = ["mdbx"] }
+neo-cryptography.workspace = true
 neo-execution.workspace = true
 neo-p2p.workspace = true
 neo-system.workspace = true
 # Phase 1 S3: state-service surface bound directly from the extracted crate.
 neo-primitives.workspace = true
 neo-protocol.workspace = true
-neo-rpc-server.workspace = true
 neo-node = { workspace = true, features = ["mdbx"] }
 neo-vm.workspace = true
+neo-wallets.workspace = true
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

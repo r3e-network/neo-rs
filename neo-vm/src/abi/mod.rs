@@ -1,16 +1,10 @@
 //! Shared ABI and result types used at VM host/proof boundaries.
 
-/// Compact callback result codec shared by VM hosts.
-pub mod callback_codec;
-mod cursor;
 mod execution;
-pub mod fast_codec;
-/// Execution result codec for host boundaries.
-pub mod result_codec;
 mod stack_value;
 mod stack_value_json;
 
-pub use execution::{BackendKind, ExecutionResult, VmState};
+pub use execution::VmState;
 pub use stack_value::{
     COMPACT_TAG_ARRAY, COMPACT_TAG_BIG_INTEGER, COMPACT_TAG_BOOLEAN, COMPACT_TAG_BUFFER,
     COMPACT_TAG_BYTESTRING, COMPACT_TAG_INTEGER, COMPACT_TAG_INTEROP, COMPACT_TAG_ITERATOR,

@@ -2,8 +2,7 @@
 
 use criterion::{Criterion, black_box};
 use neo_vm::{
-    ExecutionEngine, OpCode, Script, ScriptBuilder, StackValue, VmState, interpret,
-    validate_strict_script,
+    ExecutionEngine, OpCode, Script, ScriptBuilder, StackValue, VmState, validate_strict_script,
 };
 
 /// Benchmark opcode dispatch: PUSH1+PUSH1+ADD+DROP repeated 1000 times.
@@ -19,10 +18,15 @@ fn bench_vm_add_loop(c: &mut Criterion) {
 
     validate_strict_script(&script_bytes).expect("valid script");
 
+    let script = Script::new(script_bytes, false).expect("valid script");
+
     c.bench_function("vm_add_loop_1000", |b| {
         b.iter(|| {
-            let result = interpret(black_box(&script_bytes)).expect("execute script");
-            assert_eq!(result.state, VmState::Halt);
+            let mut engine = ExecutionEngine::new(None);
+            engine
+                .load_script(black_box(script.clone()), -1, 0)
+                .expect("load script");
+            assert_eq!(engine.execute(), VmState::Halt);
         });
     });
 }
@@ -37,10 +41,15 @@ fn bench_vm_nop_loop(c: &mut Criterion) {
 
     validate_strict_script(&script_bytes).expect("valid script");
 
+    let script = Script::new(script_bytes, false).expect("valid script");
+
     c.bench_function("vm_nop_5000", |b| {
         b.iter(|| {
-            let result = interpret(black_box(&script_bytes)).expect("execute script");
-            assert_eq!(result.state, VmState::Halt);
+            let mut engine = ExecutionEngine::new(None);
+            engine
+                .load_script(black_box(script.clone()), -1, 0)
+                .expect("load script");
+            assert_eq!(engine.execute(), VmState::Halt);
         });
     });
 }

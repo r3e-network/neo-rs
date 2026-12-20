@@ -185,7 +185,7 @@ impl Default for WsEventBridge {
 /// WebSocket/Webhook `notification` payloads without risking unbounded allocation.
 #[must_use]
 pub fn stack_item_to_ws_json(item: &neo_vm::StackItem, max_bytes: usize) -> serde_json::Value {
-    crate::client::serialization::stack_item_json::stack_item_rpc_json(item, Some(max_bytes))
+    crate::serialization::stack_item_json::stack_item_rpc_json(item, Some(max_bytes))
         .unwrap_or_else(|err| serde_json::Value::String(format!("error: {err}")))
 }
 

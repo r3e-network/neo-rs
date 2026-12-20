@@ -2,9 +2,10 @@
 
 use anyhow::{Context, Result, bail};
 use neo_node::validator::executor::{BlockExecutor, NeoExecutor};
+mod rpc_block;
+
 use neo_primitives::{BlockLike, UInt256};
 use neo_protocol::ProtocolSettings;
-use neo_rpc_server::client::models::RpcBlock;
 use neo_storage::persistence::providers::memory_store_provider::MemoryStoreProvider;
 use neo_storage::persistence::store_provider::StoreProvider;
 use serde::{Deserialize, Serialize};
@@ -220,9 +221,7 @@ fn parse_rpc_block(
     let object = value
         .as_object()
         .context("RPC block data must be a JSON object")?;
-    Ok(RpcBlock::from_json(object, settings)
-        .map_err(anyhow::Error::msg)?
-        .block)
+    rpc_block::block_from_json(object, settings).map_err(anyhow::Error::msg)
 }
 
 #[cfg(test)]

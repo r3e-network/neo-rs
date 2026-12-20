@@ -2,7 +2,6 @@
 
 use super::super::*;
 use super::*;
-use crate::client::models::RpcPeers;
 use crate::rpc_error::RpcError;
 use crate::rpc_server_settings::RpcServerConfig;
 use crate::test_support::{

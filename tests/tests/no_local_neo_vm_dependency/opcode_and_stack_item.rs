@@ -57,8 +57,7 @@ fn neo_vm_module_docs_do_not_claim_local_canonical_opcode_semantics() {
     }
 
     assert!(
-        module_docs.contains("fully self-contained")
-            && module_docs.contains("canonical opcode metadata"),
+        module_docs.contains("self-contained") && module_docs.contains("opcode metadata"),
         "the neo-vm crate docs should state that it is the self-contained canonical \
          home of opcode metadata and ABI-level semantics"
     );

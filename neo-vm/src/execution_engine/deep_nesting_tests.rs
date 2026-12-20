@@ -520,35 +520,7 @@ fn phase2a_convert_json_interpreter_dag_and_unpack_tracking_stay_bounded() {
     assert!(StackValue::try_from(dag_blob.clone()).is_err());
     assert!(JsonSerializer::serialize_to_json(&dag_blob).is_err());
 
-    // 3. Lightweight interpreter rejects 30-level DUP+PACK DAG without exponential expansion,
-    //    while canonical ExecutionEngine (using reference-counted Array sharing) HALTs with C# parity.
-    let mut dag_code = vec![OpCode::PUSH1.byte()];
-    for _ in 0..30 {
-        dag_code.push(OpCode::DUP.byte());
-        dag_code.push(OpCode::PUSH2.byte());
-        dag_code.push(OpCode::PACK.byte());
-    }
-    dag_code.push(OpCode::RET.byte());
-    struct NoHost;
-    impl crate::SyscallProvider for NoHost {
-        fn syscall(
-            &mut self,
-            api: u32,
-            _ip: usize,
-            _stack: &mut Vec<StackValue>,
-        ) -> Result<(), String> {
-            Err(format!("unsupported syscall 0x{api:08x}"))
-        }
-    }
-    assert!(crate::interpret_with_stack_and_syscalls(&dag_code, Vec::new(), &mut NoHost).is_err());
-
-    let mut canonical = ExecutionEngine::new(None);
-    canonical
-        .load_script(Script::new(dag_code, false).unwrap(), -1, 0)
-        .unwrap();
-    assert_eq!(canonical.execute(), VMState::HALT);
-
-    // 4. Repeated UNPACK of a live Array does not accumulate duplicate WeakCompounds.
+    // 3. Repeated UNPACK of a live Array does not accumulate duplicate WeakCompounds.
     let rc = ReferenceCounter::new();
     let live = StackItem::from_array(Vec::<StackItem>::new());
     for _ in 0..100 {

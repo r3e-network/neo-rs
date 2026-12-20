@@ -28,12 +28,11 @@ path = "src/bin/neo_validator.rs"
 [features]
 # Persistent MDBX + StaticFiles storage is enabled by default so bare
 # `cargo build --release` produces a runnable full node. Optional surfaces
-# (`admin`, `neofs-sync`, `sqlite-wallet`, `jit`, `exex-wasm`) stay opt-in.
+# (`admin`, `neofs-sync`, `sqlite-wallet`, `exex-wasm`) stay opt-in.
 default = ["mdbx"]
 full = ["mdbx", "neofs-sync", "sqlite-wallet"]
 mdbx = ["neo-storage/mdbx"]
 sqlite-wallet = ["neo-wallets/sqlite"]
-jit = ["neo-vm/jit", "neo-execution/jit"]
 exex-wasm = ["neo-system/exex-wasm"]
 tss = ["neo-wallets/signer-server", "neo-wallets/tss"]
 admin = ["neo-rpc-server/admin"]

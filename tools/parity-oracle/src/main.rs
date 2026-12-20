@@ -531,9 +531,7 @@ fn handle_exec_script(req: &Value) -> Value {
         .and_then(Value::as_str)
         .unwrap_or("auto");
     let use_noop_diag = exec_mode == "interpreter";
-    let verify_jit = exec_mode == "jit_verify";
-    let diagnostic: Option<Box<dyn neo_execution::diagnostic::Diagnostic>> =
-        if use_noop_diag || verify_jit {
+    let diagnostic: Option<Box<dyn neo_execution::diagnostic::Diagnostic>> = if use_noop_diag {
             struct NoopDiagnostic;
             impl std::fmt::Debug for NoopDiagnostic {
                 fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -569,14 +567,8 @@ fn handle_exec_script(req: &Value) -> Value {
         Err(e) => return json!({ "harness_error": format!("ApplicationEngine::new: {e}") }),
     };
 
-    let ir_snapshot = if verify_jit {
-        engine.fast_gas_snapshot()
-    } else {
-        None
-    };
-
     let load_err = engine
-        .load_script_with_state(script_bytes.clone(), -1, 0, |state| {
+        .load_script_with_state(script_bytes, -1, 0, |state| {
             state.call_flags = CallFlags::ALL;
         })
         .err();
@@ -586,92 +578,6 @@ fn handle_exec_script(req: &Value) -> Value {
     } else {
         engine.execute_allow_fault()
     };
-
-    let mut ir_executed = false;
-    let mut jit_executed = false;
-    if verify_jit
-        && let Some((opcode_femto, gas_budget)) = ir_snapshot
-        && let Ok(parsed_script) = neo_vm::Script::new(script_bytes, false)
-        && let Some(ir) = neo_vm::register_ir::RegisterIrProgram::lower(&parsed_script)
-        && ir.min_locals == 0
-        && ir.min_args == 0
-        && ir.all_opcodes_fast_priced(opcode_femto)
-        && ir.init_locals.saturating_add(ir.reg_count)
-            <= ExecutionEngineLimits::default().max_stack_size as usize
-    {
-        let step_budget = ExecutionEngineLimits::default().max_instructions;
-        let expected_femto = engine.fee_consumed_femto();
-        let expected_stack: Vec<Value> = if vm_state == VmState::HALT {
-            engine
-                .result_stack()
-                .iter()
-                .map(encode_stack_item)
-                .collect()
-        } else {
-            Vec::new()
-        };
-        if let Some((ir_res, ir_femto)) =
-            ir.execute_with_budget_and_gas(&mut [], &mut [], step_budget, opcode_femto, gas_budget)
-        {
-            ir_executed = true;
-            let actual_stack: Vec<Value> = ir_res
-                .stack
-                .iter()
-                .map(|v| match *v {
-                    neo_vm::register_ir::RegVal::Int(n) => {
-                        encode_stack_item(&StackItem::from_int(n))
-                    }
-                    neo_vm::register_ir::RegVal::Bool(b) => {
-                        encode_stack_item(&StackItem::from_bool(b))
-                    }
-                })
-                .collect();
-            if vm_state != VmState::HALT
-                || i128::from(ir_femto) != expected_femto
-                || actual_stack != expected_stack
-            {
-                return json!({
-                    "harness_error": format!(
-                        "RegisterIR divergence vs interpreter: state={vm_state:?} ir_femto={ir_femto} interp_femto={expected_femto} ir_stack={actual_stack:?} interp_stack={expected_stack:?}"
-                    )
-                });
-            }
-        }
-        if let Ok(compiled) = neo_vm::jit::compile_register_ir(&ir) {
-            let mut jit_out = Vec::with_capacity(ir.live_stack.len());
-            if let Some((_steps, jit_femto)) = compiled.execute_into_with_budget_and_gas(
-                &[],
-                &[],
-                step_budget,
-                opcode_femto,
-                gas_budget,
-                &mut jit_out,
-            ) {
-                jit_executed = true;
-                let actual_stack: Vec<Value> = jit_out
-                    .iter()
-                    .map(|v| match *v {
-                        neo_vm::register_ir::RegVal::Int(n) => {
-                            encode_stack_item(&StackItem::from_int(n))
-                        }
-                        neo_vm::register_ir::RegVal::Bool(b) => {
-                            encode_stack_item(&StackItem::from_bool(b))
-                        }
-                    })
-                    .collect();
-                if vm_state != VmState::HALT
-                    || i128::from(jit_femto) != expected_femto
-                    || actual_stack != expected_stack
-                {
-                    return json!({
-                        "harness_error": format!(
-                            "Cranelift JIT divergence vs interpreter: state={vm_state:?} jit_femto={jit_femto} interp_femto={expected_femto} jit_stack={actual_stack:?} interp_stack={expected_stack:?}"
-                        )
-                    });
-                }
-            }
-        }
-    }
 
     let state_str = match vm_state {
         VmState::HALT => "HALT",
@@ -729,7 +635,7 @@ fn handle_exec_script(req: &Value) -> Value {
         })
         .collect();
 
-    let mut resp = json!({
+    json!({
         "vm_state": state_str,
         "fee_consumed": engine.fee_consumed(),
         "gas_left": engine.gas_left(),
@@ -741,12 +647,7 @@ fn handle_exec_script(req: &Value) -> Value {
         "result_stack": stack_json,
         "notifications": notif_json,
         "storage_diff": diff_json,
-    });
-    if verify_jit {
-        resp["ir_executed"] = json!(ir_executed);
-        resp["jit_executed"] = json!(jit_executed);
-    }
-    resp
+    })
 }
 
 fn handle_parse_manifest(req: &Value) -> Value {

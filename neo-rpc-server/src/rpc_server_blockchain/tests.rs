@@ -1,7 +1,6 @@
 #![allow(dead_code, unused_imports)]
 
 use super::*;
-use crate::client::models::RpcRawMemPool;
 use crate::rpc_server_settings::RpcServerConfig;
 use neo_cryptography::Hex;
 use neo_protocol::witness::Witness as LedgerWitness;

@@ -120,17 +120,7 @@ impl ApplicationEngine {
             JumpTable::static_not_huyao()
         };
         static EMPTY_INTEROPS: OnceLock<Arc<InteropHandlerMap>> = OnceLock::new();
-        #[cfg_attr(not(feature = "jit"), allow(unused_mut))]
-        let mut engine = ExecutionEngine::new_without_interops_static(jump_table);
-        #[cfg(feature = "jit")]
-        {
-            static SHARED_JIT: OnceLock<Arc<neo_vm::jit::BackgroundJitCompiler>> = OnceLock::new();
-            let jit = Arc::clone(
-                SHARED_JIT
-                    .get_or_init(|| Arc::new(neo_vm::jit::BackgroundJitCompiler::with_defaults())),
-            );
-            engine.set_jit_compiler(Some(jit));
-        }
+        let engine = ExecutionEngine::new_without_interops_static(jump_table);
         let policy_contract_id = native_services
             .registry
             .get(&native_services.policy_hash)

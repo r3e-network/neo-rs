@@ -112,14 +112,6 @@ fn convert_tree_bounded<T, U, K, W: TreeWalk<T, U, K>>(
     }
 }
 
-/// [`convert_tree`] for a walk whose `enter` cannot fail.
-pub(crate) fn rebuild_tree<T, U, K>(
-    root: T,
-    walk: &mut impl TreeWalk<T, U, K, Error = std::convert::Infallible>,
-) -> U {
-    convert_tree(root, walk).unwrap()
-}
-
 /// Splits the key, value, ... children of a map into its entries.
 pub(crate) fn map_entries<T>(items: Vec<T>) -> Vec<(T, T)> {
     let mut items = items.into_iter();

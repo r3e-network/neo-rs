@@ -2,7 +2,6 @@
 
 use super::super::*;
 use super::*;
-use crate::client::models::RpcRawMemPool;
 use crate::rpc_server_settings::RpcServerConfig;
 use neo_cryptography::Hex;
 use neo_protocol::witness::Witness as LedgerWitness;

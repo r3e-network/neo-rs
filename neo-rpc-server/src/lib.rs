@@ -10,7 +10,6 @@
 #[cfg(feature = "admin")]
 pub mod admin;
 pub mod application_logs;
-pub mod client;
 mod client_identity;
 /// Structured transaction/block trace and `.neodbg`-compatible export builder.
 pub mod debug_trace;
@@ -43,6 +42,8 @@ mod rpc_server_utilities;
 mod rpc_server_wallet;
 mod rpc_tls;
 mod rpc_transport;
+mod runtime_bridge;
+pub mod serialization;
 mod session;
 pub mod smart_contract;
 #[cfg(test)]
@@ -53,7 +54,7 @@ pub mod webhook;
 pub mod ws;
 
 // Public exports
-pub use crate::client::runtime_bridge::{BlockOnError, block_on_send};
+pub use crate::runtime_bridge::{BlockOnError, block_on_send};
 pub use rpc_error::RpcError as ServerRpcError;
 pub(crate) use rpc_handler_macros::rpc_handlers;
 pub use rpc_registry::{SERVERS, get_server, register_server, remove_server};

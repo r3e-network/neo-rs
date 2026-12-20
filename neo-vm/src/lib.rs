@@ -7,55 +7,23 @@
 #![warn(missing_docs)]
 //! # Neo Virtual Machine (`NeoVM`)
 //!
-//! An embedded Neo Virtual Machine runtime for `neo-core`.
+//! Embedded Neo N3 virtual machine runtime used by `neo-execution`.
 //!
-//! This crate is fully self-contained. The canonical opcode metadata,
-//! instruction parsing, and ABI-level value semantics (the shared VM core)
-//! live here as the `vm`, `abi`, `semantics`, `interpreter`, `host`, and
-//! `runtime` modules, alongside the stateful execution pieces: execution
-//! contexts, reference-counted local stack identity, gas hooks, exception
-//! handling, and the smart-contract host boundary.
-//!
-//! ## Architecture
-//!
-//! The module follows an adapter-oriented architecture. Canonical opcode
-//! metadata, instruction parsing, and ABI-level value semantics live in the
-//! vendored VM modules; the crate keeps the stateful host surface needed by
-//! neo-rs.
-//!
-//! ```text
-//! ┌─────────────────────────────────────────────────────────────────┐
-//! │                    ExecutionEngine                               │
-//! │              (Core VM: stack, contexts, execution loop)          │
-//! ├─────────────────────────────────────────────────────────────────┤
-//! │  ┌─────────────┐  ┌──────────────┐  ┌──────────────────────┐    │
-//! │  │ Evaluation  │  │   Context    │  │    Reference         │    │
-//! │  │   Stack     │  │   Stack      │  │    Counter           │    │
-//! │  │             │  │              │  │   (GC support)       │    │
-//! │  └─────────────┘  └──────────────┘  └──────────────────────┘    │
-//! └─────────────────────────────────────────────────────────────────┘
-//!                              │
-//!                              ▼
-//! ┌─────────────────────────────────────────────────────────────────┐
-//! │                    JumpTable                                     │
-//! │      (Stateful dispatch adapters over vendored VM semantics)       │
-//! └─────────────────────────────────────────────────────────────────┘
-//! ```
+//! This crate is self-contained and exposes the canonical [`ExecutionEngine`],
+//! [`JumpTable`], [`ExecutionContext`], [`EvaluationStack`], [`StackItem`],
+//! [`ReferenceCounter`], [`RwSetTracker`], opcode metadata, ABI value types,
+//! and shared opcode semantics.
 //!
 //! ## Layer Position
 //!
-//! This crate is **Layer 2 (VM and protocol)**, beside `neo-core`. It does
-//! not depend on `neo-core`. Callers in `neo-core` and `neo-consensus` sit
-//! in the same layer.
-//!
 //! ```text
-//! Layer 2 (VM and protocol): neo-vm, neo-core, neo-consensus
-//!            │
-//!            ▼
-//! Layer 1 (Crypto): neo-cryptography
-//!            │
-//!            ▼
-//! Layer 0 (Foundation): neo-primitives, neo-codec
+//! neo-execution (ApplicationEngine, native contracts, gas pricing)
+//!        │
+//!        ▼
+//! neo-vm (ExecutionEngine, JumpTable, StackItem, OpCode)
+//!        │
+//!        ▼
+//! neo-cryptography, neo-primitives
 //! ```
 //!
 //! ## Key Components
@@ -65,26 +33,23 @@
 //! | [`ExecutionEngine`] | Core VM execution loop | `ExecutionEngine` |
 //! | [`EvaluationStack`] | Operand stack | `EvaluationStack` |
 //! | [`ExecutionContext`] | Script execution context | `ExecutionContext` |
-//! | [`JumpTable`] | Stateful opcode dispatch adapters | `JumpTable` |
+//! | [`JumpTable`] | Opcode dispatch handlers | `JumpTable` |
 //! | [`StackItem`] | VM value types | `StackItem` |
+//! | [`RwSetTracker`] | Read/write-set tracking for parallel execution | `RwSetTracker` |
 //!
-//! ## Features
+//! ## Gas Metering
 //!
-//! - **Shared NeoVM Semantics**: Opcode metadata and ABI-level behavior come from the vendored VM core
-//! - **Stack-Based Execution**: Type-safe evaluation stack with reference counting
-//! - **Gas Metering**: Precise execution cost tracking
-//! - **Exception Handling**: Comprehensive try-catch-finally support
-//! - **Reference Counting**: Efficient memory management without GC pauses
+//! `neo-vm` itself is gas-table-agnostic: it exposes execution hooks and
+//! [`run_stats::RunStats`], while `neo-execution` owns the protocol femtoGAS
+//! tables and hardfork-gated pricing (`HF_Huyao` dynamic pricing and legacy
+//! static opcode fees).
 //!
 //! ## Quick Start
 //!
 //! ```rust,ignore
-//! use neo_vm::{ExecutionEngine, Script, VmResult};
-//! use neo_vm::VmState as VMState;
-//! use neo_vm::OpCode;
+//! use neo_vm::{ExecutionEngine, OpCode, Script, VmResult, VmState};
 //!
 //! # fn example() -> VmResult<()> {
-//! // Create a script that pushes 1 + 2 and returns
 //! let script = Script::new(
 //!     vec![
 //!         OpCode::PUSH1.byte(),
@@ -95,45 +60,12 @@
 //!     false,
 //! )?;
 //!
-//! // Create and run the VM
 //! let mut engine = ExecutionEngine::new(None);
 //! engine.load_script(script, -1, 0)?;
-//!
-//! let state = engine.execute();
-//! assert_eq!(state, VMState::HALT);
-//!
-//! // Get the result
-//! let result = engine.result_stack().peek(0)?;
-//! println!("1 + 2 = {}", result.as_int()?);
+//! assert_eq!(engine.execute(), VmState::Halt);
+//! assert_eq!(engine.result_stack().peek(0)?.as_int()?, 3.into());
 //! # Ok(())
 //! # }
-//! ```
-//!
-//! ## Gas Model
-//!
-//! The VM implements precise gas metering:
-//!
-//! | Operation | Base Cost |
-//! |-----------|-----------|
-//! | Simple opcode | 1 |
-//! | PUSH int | 1 |
-//! | PUSH data (per byte) | 1 |
-//! | CALL | 1024 |
-//! | SYSCALL | 256 |
-//! | Storage read | 100 |
-//! | Storage write | 1000 |
-//!
-//! ## Error Handling
-//!
-//! All fallible operations return [`VmResult`]:
-//!
-//! ```rust,ignore
-//! use neo_vm::{VmError, VmResult};
-//!
-//! fn may_fail() -> VmResult<i64> {
-//!     // Returns Err(VmError::StackUnderflow) if stack is empty
-//!     engine.pop()?.as_int()
-//! }
 //! ```
 
 // Keep public API documentation warnings visible to maintainers.
@@ -222,7 +154,7 @@ pub mod slot;
 pub mod stack_item;
 
 /// Witness-rule stack projection (`ToStackItem` / `ToStackValue` for
-/// `neo-codec`'s `WitnessCondition` / `WitnessRule`).
+/// `neo-primitives`'s `WitnessCondition` / `WitnessRule`).
 pub mod stack_projection;
 
 // ============================================================================
@@ -241,58 +173,44 @@ pub mod arena;
 /// Object pools and pooled containers for high-performance VM execution.
 pub mod memory;
 
-/// Fixed-width register-based IR lowering and deterministic interpreter.
-pub mod register_ir;
-
 /// ABI encoding and stack value types.
 pub mod abi;
 mod host;
-mod interpreter;
-mod runtime;
+mod rw_set_tracker;
 pub mod semantics;
 mod tree_convert;
 mod vm;
 
-// Full public re-export surface (mirrors the vendored crate's `lib.rs`).
-pub use abi::fast_codec::{decode_stack, encode_stack};
+// Public re-export surface.
 pub use abi::{
-    BackendKind, COMPACT_TAG_ARRAY, COMPACT_TAG_BIG_INTEGER, COMPACT_TAG_BOOLEAN,
-    COMPACT_TAG_BUFFER, COMPACT_TAG_BYTESTRING, COMPACT_TAG_INTEGER, COMPACT_TAG_INTEROP,
-    COMPACT_TAG_ITERATOR, COMPACT_TAG_MAP, COMPACT_TAG_NULL, COMPACT_TAG_POINTER,
-    COMPACT_TAG_STRUCT, ExecutionResult, NEOVM_STACK_ITEM_TYPE_ANY, NEOVM_STACK_ITEM_TYPE_ARRAY,
-    NEOVM_STACK_ITEM_TYPE_BOOLEAN, NEOVM_STACK_ITEM_TYPE_BUFFER, NEOVM_STACK_ITEM_TYPE_BYTESTRING,
-    NEOVM_STACK_ITEM_TYPE_INTEGER, NEOVM_STACK_ITEM_TYPE_INTEROP_INTERFACE,
-    NEOVM_STACK_ITEM_TYPE_MAP, NEOVM_STACK_ITEM_TYPE_POINTER, NEOVM_STACK_ITEM_TYPE_STRUCT,
-    STACK_VALUE_CODEC_TAG_ARRAY, STACK_VALUE_CODEC_TAG_BIG_INTEGER, STACK_VALUE_CODEC_TAG_BOOLEAN,
-    STACK_VALUE_CODEC_TAG_BUFFER, STACK_VALUE_CODEC_TAG_BYTESTRING, STACK_VALUE_CODEC_TAG_INTEGER,
-    STACK_VALUE_CODEC_TAG_INTEROP, STACK_VALUE_CODEC_TAG_ITERATOR, STACK_VALUE_CODEC_TAG_MAP,
-    STACK_VALUE_CODEC_TAG_NULL, STACK_VALUE_CODEC_TAG_POINTER, STACK_VALUE_CODEC_TAG_STRUCT,
-    StackItemType, StackValue, VmState, byte_sequence_bytes, byte_sequence_len,
-    concat_splice_values, default_value_for_type_tag, encode_integer, encode_integer_fixed,
+    COMPACT_TAG_ARRAY, COMPACT_TAG_BIG_INTEGER, COMPACT_TAG_BOOLEAN, COMPACT_TAG_BUFFER,
+    COMPACT_TAG_BYTESTRING, COMPACT_TAG_INTEGER, COMPACT_TAG_INTEROP, COMPACT_TAG_ITERATOR,
+    COMPACT_TAG_MAP, COMPACT_TAG_NULL, COMPACT_TAG_POINTER, COMPACT_TAG_STRUCT,
+    NEOVM_STACK_ITEM_TYPE_ANY, NEOVM_STACK_ITEM_TYPE_ARRAY, NEOVM_STACK_ITEM_TYPE_BOOLEAN,
+    NEOVM_STACK_ITEM_TYPE_BUFFER, NEOVM_STACK_ITEM_TYPE_BYTESTRING, NEOVM_STACK_ITEM_TYPE_INTEGER,
+    NEOVM_STACK_ITEM_TYPE_INTEROP_INTERFACE, NEOVM_STACK_ITEM_TYPE_MAP,
+    NEOVM_STACK_ITEM_TYPE_POINTER, NEOVM_STACK_ITEM_TYPE_STRUCT, STACK_VALUE_CODEC_TAG_ARRAY,
+    STACK_VALUE_CODEC_TAG_BIG_INTEGER, STACK_VALUE_CODEC_TAG_BOOLEAN, STACK_VALUE_CODEC_TAG_BUFFER,
+    STACK_VALUE_CODEC_TAG_BYTESTRING, STACK_VALUE_CODEC_TAG_INTEGER, STACK_VALUE_CODEC_TAG_INTEROP,
+    STACK_VALUE_CODEC_TAG_ITERATOR, STACK_VALUE_CODEC_TAG_MAP, STACK_VALUE_CODEC_TAG_NULL,
+    STACK_VALUE_CODEC_TAG_POINTER, STACK_VALUE_CODEC_TAG_STRUCT, StackItemType, StackValue,
+    VmState, byte_sequence_bytes, byte_sequence_len, concat_splice_values,
+    default_value_for_type_tag, encode_integer, encode_integer_fixed,
     new_array_default_value_for_neovm_type_tag, new_array_default_value_for_type_tag,
     normalize_stack_item_type_tag, pop_byte_arg, slice_splice_value, stack_value_as_bool,
     stack_value_as_bytes, stack_value_as_fixed_bytes, stack_value_as_i64, stack_value_as_string,
     stack_value_as_u8, stack_value_as_u32, stack_value_into_items, stack_value_span_bytes,
 };
 pub use host::{interop_hash, syscall_arg_count};
-pub use interpreter::{
-    CALLT_MARKER, CALLT_MARKER_HI, INITIALIZER_COMPLETE_MARKER, InterpreterSemantics,
-    MAX_COMPOUND_NESTING_DEPTH, NESTING_DEPTH_ERROR, SyscallProvider, interpret,
-    interpret_with_stack_and_syscalls, interpret_with_stack_and_syscalls_at,
-    interpret_with_stack_and_syscalls_at_with_initializer,
-    interpret_with_stack_and_syscalls_at_with_initializer_and_result_limit,
-    interpret_with_stack_and_syscalls_at_with_result_limit, interpret_with_syscalls,
-    last_interpreter_ip, last_result_limit, last_result_stack_len, last_result_stage,
-};
-pub use runtime::rw_set_tracker::{
+pub use rw_set_tracker::{
     RwKey, RwKeyHashBuilder, RwKeyHasher, RwKeySet, RwKeyVersionMap, RwSetTracker,
 };
-pub use runtime::{RuntimeStack, VmContext};
 pub use vm::{
     DEFAULT_MAX_INVOCATION_DEPTH, DEFAULT_MAX_STACK_DEPTH, ExceptionHandlingContext,
     ExceptionHandlingState, ExecutionEngineLimits, FromOperand, Instruction, InstructionError,
-    InstructionErrorKind, InstructionResult, MAX_ITEM_SIZE, MAX_SCRIPT_SIZE, OpCode,
-    ScriptInstruction, ValidatedScript, ValidationResult, VmOrderedDictionary,
+    InstructionErrorKind, InstructionResult, MAX_COMPOUND_NESTING_DEPTH, MAX_ITEM_SIZE,
+    MAX_SCRIPT_SIZE, OpCode, ScriptInstruction, ValidatedScript, ValidationResult,
+    VmOrderedDictionary,
 };
 pub use vm::{
     instruction_jump_target, instruction_try_targets, next_stack_item_id,
@@ -345,7 +263,3 @@ pub use neo_primitives::codec as io;
 /// VM concerns. The VM declares no dependency on those crates, so no re-export
 /// shim exists here.
 pub mod fast_path;
-
-/// Optional background W^X Cranelift JIT compiler for [`register_ir::RegisterIrProgram`].
-#[cfg(feature = "jit")]
-pub mod jit;

@@ -2,11 +2,10 @@
 //!
 //! Each vector was produced by the reference implementation with an empty
 //! initial stack and a default `ExecutionEngine`, then compared against the
-//! Rust interpreter. This is a small, dependency-free C# parity check that
-//! does not require the C# toolchain at test time.
+//! canonical Rust `ExecutionEngine`.
 
 use neo_cryptography::Hex;
-use neo_vm::{ExecutionEngine, Script, StackValue, VmState, interpret};
+use neo_vm::{ExecutionEngine, Script, StackValue, VmState};
 
 fn format_value(value: &StackValue) -> String {
     match value {
@@ -72,23 +71,24 @@ fn csharp_vm_arithmetic_and_comparison_vectors_match() {
     ];
 
     for (hex, expected_state, expected_stack) in vectors {
-        let script = Hex::try_decode(hex).expect("valid script hex");
-        let (state, stack) = match interpret(&script) {
-            Ok(result) => {
-                let state = match result.state {
-                    VmState::Halt => "HALT",
-                    VmState::Fault => "FAULT",
-                    other => panic!("{hex}: unexpected VM state {other:?}"),
-                };
-                let stack = result
-                    .stack
+        let script_bytes = Hex::try_decode(hex).expect("valid script hex");
+        let script = Script::new(script_bytes, false).expect("valid script");
+        let mut engine = ExecutionEngine::new(None);
+        engine.load_script(script, -1, 0).expect("load script");
+        let (state, stack) = match engine.execute() {
+            VmState::Halt => {
+                let stack = engine
+                    .result_stack()
                     .iter()
-                    .map(format_value)
+                    .map(|item| {
+                        format_value(&StackValue::try_from(item.clone()).expect("stack value"))
+                    })
                     .collect::<Vec<_>>()
                     .join(",");
-                (state, stack)
+                ("HALT", stack)
             }
-            Err(_) => ("FAULT", String::new()),
+            VmState::Fault => ("FAULT", String::new()),
+            other => panic!("{hex}: unexpected VM state {other:?}"),
         };
         assert_eq!(state, expected_state, "{hex}: state");
         assert_eq!(stack, expected_stack, "{hex}: stack");

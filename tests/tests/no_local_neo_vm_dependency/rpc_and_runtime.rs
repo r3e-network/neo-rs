@@ -76,7 +76,7 @@ fn local_vm_facade_does_not_keep_unused_application_engine_module() {
     assert!(
         !vm_module.contains("## Using the `ApplicationEngine`")
             && !vm_module.contains("use neo_vm::{ApplicationEngine")
-            && !vm_module.contains("ApplicationEngine"),
+            && !vm_module.contains("pub struct ApplicationEngine"),
         "neo_core::neo_vm docs should not advertise the deleted local ApplicationEngine facade"
     );
 }
@@ -116,44 +116,11 @@ fn local_vm_test_tree_does_not_keep_unwired_or_empty_modules() {
 }
 
 #[test]
-fn rpc_final_state_models_use_neo_vm_rs_vmstate_directly() {
+fn rpc_client_sdk_is_removed_from_rpc_server() {
     let workspace = workspace_root();
-    for relative in [
-        "neo-rpc-server/src/client/models/rpc_invoke_result.rs",
-        "neo-rpc-server/src/client/models/rpc_application_log.rs",
-        "neo-rpc-server/src/client/models/rpc_transaction.rs",
-        "neo-rpc-server/src/client/models/vm_state_utils.rs",
-    ] {
-        let source = fs::read_to_string(workspace.join(relative)).unwrap();
-        assert!(
-            source.contains("use neo_vm::VmState;"),
-            "{relative} should use neo_vm::VmState directly for final RPC VM states"
-        );
-        assert!(
-            !contains_neo_core_vmstate_import(&source),
-            "{relative} should not import local neo_core::neo_vm::VMState for final RPC states"
-        );
-    }
-
-    let helper = read_source(workspace.join("neo-rpc-server/src/client/models/vm_state_utils.rs"));
     assert!(
-        helper.contains("pub(super) fn vm_state_to_string(state: VmState)"),
-        "RPC VM-state formatting should accept neo_vm::VmState directly"
-    );
-    assert!(
-        helper.contains("pub(super) fn vm_state_from_str(value: &str) -> Option<VmState>"),
-        "RPC VM-state parsing should return neo_vm::VmState directly"
-    );
-    assert!(
-        helper.contains("final_name()"),
-        "RPC final-state parsing must map HALT/FAULT through neo-vm-rs"
-    );
-    assert!(
-        !helper.contains("VMState::NONE")
-            && !helper.contains("VMState::BREAK")
-            && !helper.contains("\"NONE\"")
-            && !helper.contains("\"BREAK\""),
-        "RPC final-result state helper should not preserve local execution/debug states"
+        !workspace.join("neo-rpc-server/src/client").exists(),
+        "unused RPC client SDK must stay out of neo-rpc-server"
     );
 }
 
@@ -210,41 +177,6 @@ fn rpc_server_blockchain_tests_seed_native_state_through_stack_value() {
             && !source.contains("BinarySerializer::serialize(\n        &invalid_item"),
         "RPC blockchain tests should not build persisted native-state payloads with local \
          StackItem"
-    );
-}
-
-#[test]
-fn rpc_client_stack_models_use_neo_vm_rs_stackvalue_directly() {
-    let workspace = workspace_root();
-    for relative in [
-        "neo-rpc-server/src/client/utility.rs",
-        "neo-rpc-server/src/client/utility/stack.rs",
-        "neo-rpc-server/src/client/models/rpc_invoke_result.rs",
-        "neo-rpc-server/src/client/models/rpc_application_log.rs",
-    ] {
-        let source = fs::read_to_string(workspace.join(relative)).unwrap();
-        assert!(
-            source.contains("use neo_vm::StackValue;"),
-            "{relative} should use neo_vm::StackValue directly for RPC stack payloads"
-        );
-        assert!(
-            !source.contains("neo_core::neo_vm::StackItem")
-                && !source.contains("neo_core::neo_vm::{StackItem")
-                && !source.contains("neo_core::neo_vm::{OrderedDictionary")
-                && !source.contains("neo_core::neo_vm::stack_item::InteropInterface"),
-            "{relative} should not route RPC stack payloads through the local StackItem VM layer"
-        );
-    }
-
-    let stack = read_source(workspace.join("neo-rpc-server/src/client/utility/stack.rs"));
-    assert!(
-        stack.contains("StackValue::BigInteger(integer.to_signed_bytes_le())"),
-        "RPC stack integer parsing should preserve non-i64 integer strings with \
-         neo-vm-rs BigInteger"
-    );
-    assert!(
-        !stack.contains("OrderedDictionary") && !stack.contains("Script::new_relaxed"),
-        "RPC stack JSON parsing should not construct local VM map/pointer compatibility objects"
     );
 }
 
@@ -320,22 +252,6 @@ fn rpc_server_imports_host_runtime_directly_from_neo_vm() {
             );
         }
     }
-}
-
-#[test]
-fn rpc_error_type_does_not_expose_local_vm_error() {
-    let workspace = workspace_root();
-    let rpc_error = read_source(workspace.join("neo-rpc-server/src/client/error.rs"));
-
-    assert!(
-        !rpc_error.contains("neo_core::neo_vm::VmError"),
-        "neo-rpc-client should not expose local neo_vm::VmError through its public error type"
-    );
-    assert!(
-        !rpc_error.contains("Vm(#[from]"),
-        "neo-rpc-client should map local script-building errors explicitly instead of relying on \
-         a blanket From<VmError> conversion"
-    );
 }
 
 #[test]

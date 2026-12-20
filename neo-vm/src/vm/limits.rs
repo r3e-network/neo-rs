@@ -8,6 +8,9 @@ pub const MAX_SCRIPT_SIZE: usize = 1024 * 1024;
 /// Default maximum evaluation stack depth.
 pub const DEFAULT_MAX_STACK_DEPTH: usize = 2048;
 
+/// Maximum compound nesting depth enforced by `StackValue` conversion helpers.
+pub const MAX_COMPOUND_NESTING_DEPTH: usize = DEFAULT_MAX_STACK_DEPTH;
+
 /// Default maximum invocation depth.
 pub const DEFAULT_MAX_INVOCATION_DEPTH: usize = 1024;
 

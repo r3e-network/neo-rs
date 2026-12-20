@@ -15,8 +15,8 @@ pub use instruction::{
     FromOperand, Instruction, InstructionError, InstructionErrorKind, InstructionResult,
 };
 pub use limits::{
-    DEFAULT_MAX_INVOCATION_DEPTH, DEFAULT_MAX_STACK_DEPTH, ExecutionEngineLimits, MAX_ITEM_SIZE,
-    MAX_SCRIPT_SIZE,
+    DEFAULT_MAX_INVOCATION_DEPTH, DEFAULT_MAX_STACK_DEPTH, ExecutionEngineLimits,
+    MAX_COMPOUND_NESTING_DEPTH, MAX_ITEM_SIZE, MAX_SCRIPT_SIZE,
 };
 pub use opcode::OpCode;
 pub use ordered_dictionary::VmOrderedDictionary;

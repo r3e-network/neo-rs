@@ -37,28 +37,6 @@ fn workspace_vendors_neo_vm_as_the_canonical_local_crate() {
 
 #[test]
 fn application_engine_executes_syscall_free_scripts_through_neo_vm_rs() {
-    let workspace = workspace_root();
-    let load_execute =
-        read_source(workspace.join("neo-execution/src/application_engine/load_execute_storage.rs"));
-    let external_vm =
-        read_source(workspace.join("neo-execution/src/application_engine/external_vm.rs"));
-
-    assert!(
-        load_execute.contains("try_execute_with_external_vm()"),
-        "ApplicationEngine::execute_allow_fault should try the neo-vm-rs execution boundary"
-    );
-    assert!(
-        external_vm.contains("interpret_with_stack_and_syscalls_at")
-            && external_vm.contains("impl SyscallProvider for ExternalVmHost"),
-        "the external execution boundary should use neo-vm-rs interpreter APIs directly"
-    );
-    assert!(
-        external_vm.contains("parse_script_instructions")
-            && !external_vm.contains("let mut position = 0"),
-        "the external execution boundary should use neo-vm-rs script parsing for \
-         eligibility scans instead of local instruction-walking loops"
-    );
-
     let mut builder = ScriptBuilder::new();
     builder.emit_push_int(2);
     builder.emit_push_int(5);
@@ -89,39 +67,6 @@ fn application_engine_executes_syscall_free_scripts_through_neo_vm_rs() {
 
 #[test]
 fn application_engine_routes_simple_runtime_syscalls_through_neo_vm_rs() {
-    let workspace = workspace_root();
-    let external_vm =
-        read_source(workspace.join("neo-execution/src/application_engine/external_vm.rs"));
-
-    assert!(
-        external_vm.contains("handle_runtime_syscall"),
-        "the external VM host should bridge supported runtime syscalls directly"
-    );
-    assert!(
-        external_vm.contains("System.Runtime.GetTrigger")
-            && external_vm.contains("System.Runtime.GetNetwork")
-            && external_vm.contains("System.Runtime.GetAddressVersion")
-            && external_vm.contains("System.Runtime.GetInvocationCounter")
-            && external_vm.contains("System.Runtime.GetExecutingScriptHash")
-            && external_vm.contains("System.Runtime.GetEntryScriptHash")
-            && external_vm.contains("System.Runtime.GetCallingScriptHash")
-            && external_vm.contains("System.Runtime.BurnGas")
-            && external_vm.contains("System.Runtime.CheckWitness")
-            && external_vm.contains("System.Runtime.GetRandom")
-            && external_vm.contains("System.Runtime.CurrentSigners"),
-        "simple no-argument runtime syscalls should be admitted into the neo-vm-rs path"
-    );
-    assert!(
-        external_vm.contains("stack_value_as_i64") && external_vm.contains("runtime_burn_gas"),
-        "stack-consuming runtime syscalls should decode arguments from neo-vm-rs StackValue \
-         and delegate host accounting to ApplicationEngine"
-    );
-    assert!(
-        external_vm.contains("pop_vm_bytes") && external_vm.contains("check_witness_hash"),
-        "CheckWitness should decode a byte argument from neo-vm-rs StackValue and delegate \
-         witness evaluation to ApplicationEngine"
-    );
-
     let settings = ProtocolSettings::default();
     let mut builder = ScriptBuilder::new();
     builder.emit_push_int(2);
@@ -212,17 +157,6 @@ fn application_engine_routes_simple_runtime_syscalls_through_neo_vm_rs() {
 
 #[test]
 fn application_engine_routes_script_container_through_neo_vm_rs() {
-    let workspace = workspace_root();
-    let external_vm =
-        read_source(workspace.join("neo-execution/src/application_engine/external_vm.rs"));
-    assert!(
-        external_vm.contains("System.Runtime.GetScriptContainer")
-            && external_vm.contains("map(signer_to_stack_value)")
-            && external_vm.contains("transaction_to_stack_value(transaction)"),
-        "script container projection should flow through the protocol_projection \
-         StackValue adapters"
-    );
-
     let mut transaction = Transaction::new();
     transaction.set_script(vec![OpCode::PUSH1.byte()]);
     let account = UInt160::from_bytes(&[1u8; 20]).expect("account");
@@ -261,18 +195,6 @@ fn application_engine_routes_script_container_through_neo_vm_rs() {
 
 #[test]
 fn application_engine_routes_runtime_log_through_neo_vm_rs() {
-    let workspace = workspace_root();
-    let external_vm =
-        read_source(workspace.join("neo-execution/src/application_engine/external_vm.rs"));
-    assert!(
-        external_vm.contains("System.Runtime.Log") && external_vm.contains("emit_log_event"),
-        "Runtime.Log should be handled directly by the neo-vm-rs syscall host"
-    );
-    assert!(
-        external_vm.contains("required_call_flags") && external_vm.contains("has_call_flags"),
-        "the direct neo-vm-rs syscall host should enforce registered syscall call flags"
-    );
-
     let mut transaction = Transaction::new();
     transaction.set_script(vec![OpCode::PUSH1.byte()]);
 

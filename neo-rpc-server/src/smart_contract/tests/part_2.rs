@@ -451,14 +451,6 @@ fn notification_state_is_the_json_of_one_array_stack_item() {
     assert_eq!(json["state"]["value"][1]["value"], "5");
     assert_eq!(json["eventname"], "Transfer");
 
-    // The node's own client model decodes it.
-    let parsed = crate::client::models::RpcNotifyEventArgs::from_json(
-        json.as_object().expect("object"),
-        &ProtocolSettings::default_settings(),
-    )
-    .expect("the node's client model reads the node's own notification");
-    assert_eq!(parsed.event_name, "Transfer");
-
     // The Array wrapper is part of the response and is charged like its items.
     let mut budget = 0;
     assert!(super::super::helpers::notification_to_json(&notification, None, &mut budget).is_err());

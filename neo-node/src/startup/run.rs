@@ -1679,11 +1679,8 @@ fn configure_library_runtime_flags() {
     neo_execution::env_flags::configure(ExecutionRuntimeFlags {
         persist_profile: crate::env::flag("NEO_PERSIST_PROFILE", false),
         trace_call_native: crate::env::flag("NEO_TRACE_CALL_NATIVE", false),
-        trace_external_vm: crate::env::flag("NEO_TRACE_EXTERNAL_VM", false),
         trace_storage_get: crate::env::is_set("NEO_TRACE_STORAGE_GET"),
         trace_storage_put: crate::env::is_set("NEO_TRACE_STORAGE_PUT"),
-        enable_external_vm: crate::env::flag("NEO_RS_ENABLE_EXTERNAL_VM", false)
-            && !crate::env::is_set("NEO_RS_DISABLE_EXTERNAL_VM"),
         contract_metadata_cache: !crate::env::is_set("NEO_RS_DISABLE_CONTRACT_METADATA_CACHE"),
         contract_script_cache: !crate::env::is_set("NEO_RS_DISABLE_CONTRACT_SCRIPT_CACHE"),
         contract_state_cache: !crate::env::is_set("NEO_RS_DISABLE_CONTRACT_STATE_CACHE"),

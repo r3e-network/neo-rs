@@ -84,9 +84,6 @@ socket2 = { workspace = true }
 # Cryptography
 zeroize = { workspace = true }
 rand = { workspace = true }
-# RPC client transport and helpers
-reqwest = { workspace = true }
-regex = { version = "1.10" }
 # Admin console optional dependencies (activated by `admin` feature)
 toml = { workspace = true, optional = true }
 toml_edit = { workspace = true, optional = true }
@@ -103,7 +100,6 @@ tracing-subscriber = { workspace = true }
 tower = { version = "0.5", features = ["util"] }
 # Test identity for the PEM TLS configuration.
 rcgen = "0.12"
-mockito = "1.0"
 
 [features]
 default = []

@@ -24,8 +24,6 @@ ledger = ["dep:base64", "dep:lru", "dep:rayon", "dep:tokio"]
 # surface matches the protocol; consumers that use it must enable
 # `neo-execution/experimental` themselves.
 experimental = []
-# Forward background W^X Cranelift JIT compiler for pure-primitive NeoVM scripts.
-jit = ["neo-vm/jit"]
 
 [dependencies]
 # Internal crates

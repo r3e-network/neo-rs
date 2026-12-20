@@ -1,4 +1,4 @@
-use crate::client::serialization::stack_item_json::stack_item_rpc_json;
+use crate::serialization::stack_item_json::stack_item_rpc_json;
 use neo_cryptography::Crypto;
 use neo_execution::application_engine::ApplicationEngine;
 use neo_execution::diagnostic::Diagnostic as EngineDiagnostic;

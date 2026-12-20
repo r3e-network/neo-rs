@@ -55,8 +55,6 @@ impl ExecutionEngine {
             instructions_executed: 0,
             gas_consumed: 0,
             gas_limit: DEFAULT_GAS_LIMIT,
-            #[cfg(feature = "jit")]
-            jit_compiler: None,
             arena: crate::arena::VmArena::new(0, crate::arena::DEFAULT_VM_ARENA_MAX_BYTES),
             execution_deadline: None,
         }
@@ -90,8 +88,6 @@ impl ExecutionEngine {
             instructions_executed: 0,
             gas_consumed: 0,
             gas_limit: DEFAULT_GAS_LIMIT,
-            #[cfg(feature = "jit")]
-            jit_compiler: None,
             arena: crate::arena::VmArena::new(0, crate::arena::DEFAULT_VM_ARENA_MAX_BYTES),
             execution_deadline: None,
         }
@@ -145,16 +141,6 @@ impl ExecutionEngine {
     #[must_use]
     pub fn arena_stats(&self) -> crate::arena::VmArenaStats {
         self.arena.stats()
-    }
-
-    /// Attaches an optional background W^X Cranelift JIT compiler for pure
-    /// straight-line basic blocks when executing without a per-opcode host hook.
-    #[cfg(feature = "jit")]
-    pub fn set_jit_compiler(
-        &mut self,
-        compiler: Option<std::sync::Arc<crate::jit::BackgroundJitCompiler>>,
-    ) {
-        self.jit_compiler = compiler;
     }
 
     /// Returns the current state of the VM.

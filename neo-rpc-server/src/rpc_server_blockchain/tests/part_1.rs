@@ -2,7 +2,6 @@
 
 use super::super::*;
 use super::*;
-use crate::client::models::RpcRawMemPool;
 use crate::rpc_server_settings::RpcServerConfig;
 use neo_cryptography::Hex;
 use neo_protocol::witness::Witness as LedgerWitness;
@@ -56,9 +55,15 @@ async fn get_raw_mem_pool_verbose_roundtrips_into_client_model() {
 
     let params = [Value::Bool(true)];
     let result = (handler.callback())(&server, &params).expect("getrawmempool verbose");
-    let parsed = RpcRawMemPool::from_json(&parse_object(&result)).expect("parse mempool");
-    assert!(parsed.verified.is_empty());
-    assert!(parsed.unverified.is_empty());
+    let parsed = parse_object(&result);
+    assert!(parsed["height"].as_u64().is_some());
+    assert!(parsed["verified"].as_array().expect("verified").is_empty());
+    assert!(
+        parsed["unverified"]
+            .as_array()
+            .expect("unverified")
+            .is_empty()
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -112,17 +117,19 @@ async fn get_raw_mem_pool_mixed_verified_and_unverified() {
 
     let params = [Value::Bool(true)];
     let result = (handler.callback())(&server, &params).expect("getrawmempool verbose");
-    let parsed = RpcRawMemPool::from_json(&parse_object(&result)).expect("parse mempool");
+    let parsed = parse_object(&result);
 
-    let verified_hashes: HashSet<String> = parsed
-        .verified
+    let verified_hashes: HashSet<String> = parsed["verified"]
+        .as_array()
+        .expect("verified")
         .iter()
-        .map(std::string::ToString::to_string)
+        .map(|v| v.as_str().expect("tx hash").to_string())
         .collect();
-    let unverified_hashes: HashSet<String> = parsed
-        .unverified
+    let unverified_hashes: HashSet<String> = parsed["unverified"]
+        .as_array()
+        .expect("unverified")
         .iter()
-        .map(std::string::ToString::to_string)
+        .map(|v| v.as_str().expect("tx hash").to_string())
         .collect();
 
     assert!(verified_hashes.contains(&tx3.hash().to_string()));

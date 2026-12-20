@@ -16,7 +16,7 @@
 
 use std::thread;
 
-use neo_rpc_server::client::serialization::stack_item_json::stack_item_rpc_json;
+use neo_rpc_server::serialization::stack_item_json::stack_item_rpc_json;
 use neo_vm::StackItem;
 
 const MIB: usize = 1024 * 1024;
