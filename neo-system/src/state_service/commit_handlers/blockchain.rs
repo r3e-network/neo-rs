@@ -316,3 +316,87 @@ impl StateServiceCommitHandlers {
         }
     }
 }
+
+impl crate::events::handlers::CommittingHandler for StateServiceCommitHandlers {
+    fn run_during_fast_sync(&self) -> bool {
+        StateServiceCommitHandlers::run_during_fast_sync(self)
+    }
+
+    fn needs_execution_receipts(&self) -> bool {
+        StateServiceCommitHandlers::needs_execution_receipts(self)
+    }
+
+    fn requires_ledger_writes_visible_in_snapshot(&self) -> bool {
+        false
+    }
+
+    fn blockchain_committing_handler(
+        &self,
+        system: Option<&crate::neo_system::NeoSystem>,
+        block: &neo_protocol::payloads::Block,
+        snapshot: &PersistenceDataCache,
+        application_executed_list: &[neo_execution::ledger::ApplicationExecuted],
+    ) {
+        let context = system.map(crate::neo_system::NeoSystem::context);
+        StateServiceCommitHandlers::blockchain_committing_handler(
+            self,
+            context.as_deref().map(|c| c as &dyn StateCommitContext),
+            block,
+            snapshot,
+            application_executed_list,
+        );
+    }
+
+    fn try_blockchain_committing_handler(
+        &self,
+        system: Option<&crate::neo_system::NeoSystem>,
+        block: &neo_protocol::payloads::Block,
+        snapshot: &PersistenceDataCache,
+        application_executed_list: &[neo_execution::ledger::ApplicationExecuted],
+    ) -> crate::events::handlers::CoreResult<()> {
+        let context = system.map(crate::neo_system::NeoSystem::context);
+        StateServiceCommitHandlers::try_blockchain_committing_handler(
+            self,
+            context.as_deref().map(|c| c as &dyn StateCommitContext),
+            block,
+            snapshot,
+            application_executed_list,
+        )
+        .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)
+    }
+
+    fn blockchain_rollback_handler(
+        &self,
+        system: Option<&crate::neo_system::NeoSystem>,
+        block: &neo_protocol::payloads::Block,
+        snapshot: &PersistenceDataCache,
+    ) -> crate::events::handlers::CoreResult<()> {
+        let context = system.map(crate::neo_system::NeoSystem::context);
+        StateServiceCommitHandlers::blockchain_rollback_handler(
+            self,
+            context.as_deref().map(|c| c as &dyn StateCommitContext),
+            block,
+            snapshot,
+        )
+        .map_err(|error| Box::new(error) as Box<dyn std::error::Error + Send + Sync>)
+    }
+}
+
+impl crate::events::handlers::CommittedHandler for StateServiceCommitHandlers {
+    fn needs_runtime_block_cache_on_commit(&self) -> bool {
+        false
+    }
+
+    fn blockchain_committed_handler(
+        &self,
+        system: Option<&crate::neo_system::NeoSystem>,
+        block: &neo_protocol::payloads::Block,
+    ) {
+        let context = system.map(crate::neo_system::NeoSystem::context);
+        StateServiceCommitHandlers::blockchain_committed_handler(
+            self,
+            context.as_deref().map(|c| c as &dyn StateCommitContext),
+            block,
+        );
+    }
+}

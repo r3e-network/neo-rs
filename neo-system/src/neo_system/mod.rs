@@ -63,7 +63,7 @@ pub use persistence::{
     EmptyBlockProfileSnapshot, ExecutionProfileSnapshot, ExecutionStats, FastPathStatsSnapshot,
     PERSISTENCE_STAGE_NESTING, ParallelExecutionSnapshot,
 };
-pub use system::{ReadinessSource, ReadinessStatus};
+pub use system::ReadinessStatus;
 
 // Re-export ProtocolSettings for convenience
 pub use neo_protocol::protocol_settings::ProtocolSettings;

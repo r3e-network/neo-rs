@@ -14,7 +14,6 @@ use neo_storage::persistence::store::Store;
 use neo_wallets::WalletProvider;
 use neo_wallets::key_pair::KeyPair;
 use neo_wallets::{Version, Wallet, WalletAccount, WalletError, WalletResult};
-use std::any::Any;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
@@ -318,10 +317,6 @@ impl TestWalletProvider {
 }
 
 impl WalletProvider for TestWalletProvider {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
     fn wallet_changed(&self) -> mpsc::Receiver<Option<Arc<dyn Wallet>>> {
         self.receiver
             .lock()
@@ -442,7 +437,7 @@ struct GenesisIndexCapture {
 impl CommittingHandler for GenesisIndexCapture {
     fn blockchain_committing_handler(
         &self,
-        _system: &dyn Any,
+        _system: Option<&NeoSystem>,
         block: &neo_protocol::payloads::Block,
         _snapshot: &neo_storage::persistence::PersistenceDataCache,
         _executed: &[neo_execution::ledger::ApplicationExecuted],

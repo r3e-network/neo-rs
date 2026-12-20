@@ -925,13 +925,13 @@ impl NeoSystem {
                     continue;
                 }
                 if let Err(error) =
-                    handler.try_blockchain_committing_handler(self, &block, snapshot, &[])
+                    handler.try_blockchain_committing_handler(Some(self), &block, snapshot, &[])
                 {
                     for prior in committing[..=index].iter().rev() {
                         if fast_sync && !prior.run_during_fast_sync() {
                             continue;
                         }
-                        let _ = prior.blockchain_rollback_handler(self, &block, snapshot);
+                        let _ = prior.blockchain_rollback_handler(Some(self), &block, snapshot);
                     }
                     return Err(error.to_string());
                 }
@@ -943,7 +943,7 @@ impl NeoSystem {
                     if fast_sync && !handler.run_during_fast_sync() {
                         continue;
                     }
-                    let _ = handler.blockchain_rollback_handler(self, &block, snapshot);
+                    let _ = handler.blockchain_rollback_handler(Some(self), &block, snapshot);
                 }
                 return Err(error.to_string());
             }
@@ -958,7 +958,7 @@ impl NeoSystem {
                 context.ledger_handle().record_tip(block_height);
             }
             for handler in committed {
-                handler.blockchain_committed_handler(self, &block);
+                handler.blockchain_committed_handler(Some(self), &block);
             }
             if let Some(block_hash) = block_hash_str {
                 context.broadcast_plugin_event(PluginEvent::BlockReceived {
@@ -1390,75 +1390,125 @@ impl NeoSystem {
         let mut participants = Vec::with_capacity(committing.len() + committed.len());
 
         for handler in committing {
-            let run_during_fast_sync = handler.run_during_fast_sync();
-            let needs_execution_receipts = handler.needs_execution_receipts();
-            let requires_ledger_writes = handler.requires_ledger_writes_visible_in_snapshot();
-            let system_for_commit = Arc::clone(&system);
-            let system_for_rollback = Arc::clone(&system);
-            let rollback_handler = Arc::clone(&handler);
-            let recorder_for_commit = Arc::clone(&recorder);
-            let participant = HandlerParticipantBridge::new(
-                move |stage| {
-                    if needs_execution_receipts {
-                        let executed = recorder_for_commit.snapshot_shared();
-                        handler
-                            .try_blockchain_committing_handler(
-                                system_for_commit.as_ref(),
-                                stage.block,
-                                stage.snapshot,
-                                &executed,
-                            )
-                            .map_err(|error| error.to_string())
-                    } else {
-                        handler
-                            .try_blockchain_committing_handler(
-                                system_for_commit.as_ref(),
-                                stage.block,
-                                stage.snapshot,
-                                &[],
-                            )
-                            .map_err(|error| error.to_string())
-                    }
-                },
-                |_| {},
-            )
-            .with_rollback(move |stage| {
-                if let Err(error) = rollback_handler.blockchain_rollback_handler(
-                    system_for_rollback.as_ref(),
-                    stage.block,
-                    stage.snapshot,
-                ) {
-                    tracing::warn!(
-                        target: "neo::persistence",
-                        index = stage.block.index(),
-                        %error,
-                        "commit participant rollback failed"
-                    );
-                }
-            })
-            .with_fast_sync(run_during_fast_sync)
-            .with_needs_execution_receipts(needs_execution_receipts)
-            .with_requires_ledger_writes_visible_in_snapshot(requires_ledger_writes)
-            .with_needs_runtime_block_cache_on_commit(false);
-            participants.push(Arc::new(participant) as Arc<dyn CommitParticipant>);
+            participants.push(Arc::new(CommittingParticipant {
+                system: Arc::clone(&system),
+                handler,
+                recorder: Arc::clone(&recorder),
+            }) as Arc<dyn CommitParticipant>);
         }
 
         for handler in committed {
-            let needs_runtime_block_cache = handler.needs_runtime_block_cache_on_commit();
-            let system_for_commit = Arc::clone(&system);
-            let participant = HandlerParticipantBridge::new(
-                |_| Ok(()),
-                move |commit| {
-                    handler.blockchain_committed_handler(system_for_commit.as_ref(), commit.block);
-                },
-            )
-            .with_needs_execution_receipts(false)
-            .with_requires_ledger_writes_visible_in_snapshot(false)
-            .with_needs_runtime_block_cache_on_commit(needs_runtime_block_cache);
-            participants.push(Arc::new(participant) as Arc<dyn CommitParticipant>);
+            participants.push(Arc::new(CommittedParticipant {
+                system: Arc::clone(&system),
+                handler,
+            }) as Arc<dyn CommitParticipant>);
         }
 
         Ok(participants)
+    }
+}
+
+struct CommittingParticipant {
+    system: Arc<NeoSystem>,
+    handler: Arc<dyn crate::events::handlers::CommittingHandler + Send + Sync>,
+    recorder: Arc<ExecutionRecorder>,
+}
+
+impl CommitParticipant for CommittingParticipant {
+    fn run_during_fast_sync(&self) -> bool {
+        self.handler.run_during_fast_sync()
+    }
+
+    fn needs_execution_receipts(&self) -> bool {
+        self.handler.needs_execution_receipts()
+    }
+
+    fn requires_ledger_writes_visible_in_snapshot(&self) -> bool {
+        self.handler.requires_ledger_writes_visible_in_snapshot()
+    }
+
+    fn needs_runtime_block_cache_on_commit(&self) -> bool {
+        false
+    }
+
+    fn precommit(
+        &self,
+        stage: &neo_execution::ledger::persistence::StageContext<'_>,
+    ) -> Result<(), String> {
+        if self.handler.needs_execution_receipts() {
+            let executed = self.recorder.snapshot_shared();
+            self.handler
+                .try_blockchain_committing_handler(
+                    Some(self.system.as_ref()),
+                    stage.block,
+                    stage.snapshot,
+                    &executed,
+                )
+                .map_err(|error| error.to_string())
+        } else {
+            self.handler
+                .try_blockchain_committing_handler(
+                    Some(self.system.as_ref()),
+                    stage.block,
+                    stage.snapshot,
+                    &[],
+                )
+                .map_err(|error| error.to_string())
+        }
+    }
+
+    fn discard(&self, stage: &neo_execution::ledger::persistence::StageContext<'_>) {
+        if let Err(error) = self.handler.blockchain_rollback_handler(
+            Some(self.system.as_ref()),
+            stage.block,
+            stage.snapshot,
+        ) {
+            tracing::warn!(
+                target: "neo::persistence",
+                index = stage.block.index(),
+                %error,
+                "commit participant rollback failed"
+            );
+        }
+    }
+
+    fn committed(&self, _commit: &neo_execution::ledger::persistence::CommitContext<'_>) {}
+}
+
+struct CommittedParticipant {
+    system: Arc<NeoSystem>,
+    handler: Arc<dyn crate::events::handlers::CommittedHandler + Send + Sync>,
+}
+
+impl CommitParticipant for CommittedParticipant {
+    fn run_during_fast_sync(&self) -> bool {
+        false
+    }
+
+    fn needs_execution_receipts(&self) -> bool {
+        false
+    }
+
+    fn requires_ledger_writes_visible_in_snapshot(&self) -> bool {
+        false
+    }
+
+    fn needs_runtime_block_cache_on_commit(&self) -> bool {
+        self.handler.needs_runtime_block_cache_on_commit()
+    }
+
+    fn precommit(
+        &self,
+        _stage: &neo_execution::ledger::persistence::StageContext<'_>,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn discard(&self, _stage: &neo_execution::ledger::persistence::StageContext<'_>) {}
+
+    fn committed(&self, commit: &neo_execution::ledger::persistence::CommitContext<'_>) {
+        self.handler
+            .blockchain_committed_handler(Some(self.system.as_ref()), commit.block);
     }
 }
 

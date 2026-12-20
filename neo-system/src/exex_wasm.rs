@@ -313,7 +313,7 @@ impl crate::events::handlers::CommittedHandler for WasmExExManager {
 
     fn blockchain_committed_handler(
         &self,
-        _system: &dyn std::any::Any,
+        _system: Option<&crate::neo_system::NeoSystem>,
         block: &neo_protocol::payloads::Block,
     ) {
         let event = ExExCommitEvent {

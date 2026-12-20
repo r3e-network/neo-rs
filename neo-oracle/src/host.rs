@@ -143,12 +143,12 @@ impl OracleService {
 impl neo_system::events::handlers::CommittingHandler for OracleService {
     fn blockchain_committing_handler(
         &self,
-        system: &dyn std::any::Any,
+        system: Option<&NeoSystem>,
         _block: &neo_protocol::payloads::Block,
         snapshot: &neo_storage::persistence::PersistenceDataCache,
         _application_executed_list: &[neo_execution::ledger::ApplicationExecuted],
     ) {
-        let Some(system) = system.downcast_ref::<NeoSystem>() else {
+        let Some(system) = system else {
             return;
         };
         // Inspect the committing snapshot directly (before Step 13 commits it to

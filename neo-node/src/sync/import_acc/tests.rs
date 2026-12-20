@@ -575,8 +575,8 @@ fn attach_logs_service(system: &Arc<NeoSystem>) -> AttachedLogs {
 fn stage_block(logs: &ApplicationLogsService, system: &Arc<NeoSystem>, block: &Block) {
     let execution = block.clone();
     let snapshot = neo_storage::persistence::PersistenceDataCache::new(false);
-    logs.blockchain_committing_handler(system.as_ref(), &execution, &snapshot, &[]);
-    logs.blockchain_committed_handler(system.as_ref(), &execution);
+    logs.blockchain_committing_handler(Some(system.as_ref()), &execution, &snapshot, &[]);
+    logs.blockchain_committed_handler(Some(system.as_ref()), &execution);
 }
 
 mod part_1;

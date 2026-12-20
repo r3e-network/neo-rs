@@ -32,11 +32,6 @@ impl NeoSystemContext {
             .and_then(|service| Arc::downcast::<T>(Arc::clone(service)).ok()))
     }
 
-    /// Returns `true` if a named extension service is registered.
-    pub fn has_named_service(&self, name: &str) -> bool {
-        self.named_extensions.read().contains_key(name)
-    }
-
     /// Returns the current best block index known to the system. This will be wired
     /// to the ledger subsystem once the persistence layer is fully ported.
     pub fn current_block_index(&self) -> u32 {

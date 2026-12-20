@@ -296,7 +296,7 @@ async fn empty_block_batch_failure_is_atomic_and_poisons_until_reopen() {
     impl neo_system::events::handlers::CommittingHandler for FailSecondBlock {
         fn blockchain_committing_handler(
             &self,
-            _system: &dyn std::any::Any,
+            _system: Option<&neo_system::NeoSystem>,
             _block: &neo_protocol::payloads::Block,
             _snapshot: &neo_storage::persistence::PersistenceDataCache,
             _application_executed_list: &[ApplicationExecuted],
@@ -305,7 +305,7 @@ async fn empty_block_batch_failure_is_atomic_and_poisons_until_reopen() {
 
         fn try_blockchain_committing_handler(
             &self,
-            _system: &dyn std::any::Any,
+            _system: Option<&neo_system::NeoSystem>,
             block: &neo_protocol::payloads::Block,
             _snapshot: &neo_storage::persistence::PersistenceDataCache,
             _application_executed_list: &[ApplicationExecuted],

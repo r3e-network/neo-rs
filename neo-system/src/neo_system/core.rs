@@ -108,8 +108,7 @@ static TEST_SYSTEM_MUTEX: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()))
 /// To prevent deadlocks, locks must be acquired in the following order:
 ///
 /// 1. `context.extensions` (RwLock)
-/// 2. `context.named_extensions` (RwLock)
-/// 3. `self_ref` (Mutex)
+/// 2. `self_ref` (Mutex)
 ///
 /// For `NeoSystemContext`:
 /// 1. `system` (RwLock)
@@ -559,7 +558,6 @@ impl NeoSystem {
             task_manager: task_manager.clone(),
             tx_router: tx_router.clone(),
             extensions: RwLock::new(std::collections::HashMap::new()),
-            named_extensions: RwLock::new(std::collections::HashMap::new()),
             wallet_changed_handlers: wallet_changed_handlers.clone(),
             current_wallet: Arc::new(RwLock::new(None)),
             store_provider: store_provider.clone(),

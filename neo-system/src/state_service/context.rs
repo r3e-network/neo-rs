@@ -35,3 +35,22 @@ pub trait StateCommitContext: Send + Sync {
         let _ = event;
     }
 }
+
+impl StateCommitContext for crate::neo_system::NeoSystemContext {
+    fn state_store(&self) -> Result<Option<Arc<dyn StateStoreService>>, StateServiceError> {
+        self.state_store_typed()
+            .map_err(|error| StateServiceError::new(error.to_string()))
+    }
+
+    fn publish_validated_root_persisted(&self, event: ValidatedRootPersisted) {
+        self.event_bus().publish_validated_root_persisted(event);
+    }
+
+    fn has_post_persist_subscribers(&self) -> bool {
+        self.event_bus().has_post_persist_subscribers()
+    }
+
+    fn publish_post_persist_commit(&self, event: PostPersistCommit) {
+        self.event_bus().publish_post_persist_commit(event);
+    }
+}

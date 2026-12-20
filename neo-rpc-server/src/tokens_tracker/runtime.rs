@@ -123,8 +123,8 @@ impl TokensTracker {
     }
 
     /// The committing system when it runs the tracked network and the tracker is enabled.
-    fn active_system<'a>(&self, system: &'a dyn Any) -> Option<&'a NeoSystem> {
-        let system = system.downcast_ref::<NeoSystem>()?;
+    fn active_system<'a>(&self, system: Option<&'a NeoSystem>) -> Option<&'a NeoSystem> {
+        let system = system?;
         (system.settings().network == self.settings.network
             && !self.disabled.load(Ordering::Relaxed))
         .then_some(system)
@@ -164,7 +164,7 @@ impl TokensTracker {
 impl CommittingHandler for TokensTracker {
     fn blockchain_committing_handler(
         &self,
-        system: &dyn Any,
+        system: Option<&NeoSystem>,
         block: &Block,
         snapshot: &PersistenceDataCache,
         application_executed_list: &[ApplicationExecuted],
@@ -186,7 +186,7 @@ impl CommittingHandler for TokensTracker {
 }
 
 impl CommittedHandler for TokensTracker {
-    fn blockchain_committed_handler(&self, system: &dyn Any, _block: &Block) {
+    fn blockchain_committed_handler(&self, system: Option<&NeoSystem>, _block: &Block) {
         if self.active_system(system).is_none() {
             return;
         }

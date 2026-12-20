@@ -17,7 +17,7 @@ use tracing::trace;
 use super::actors::TransactionRouterHandle;
 use super::event_bus::SystemEventBus;
 use super::relay::RelayExtensibleCache;
-use super::system::{ReadinessSource, ReadinessStatus};
+use super::system::ReadinessStatus;
 use crate::blockchain::BlockchainHandle;
 use crate::events::handlers::{CommittedHandler, CommittingHandler, WalletChangedHandler};
 use crate::mempool::MemoryPool;
@@ -71,8 +71,6 @@ pub struct NeoSystemContext {
     pub tx_router: TransactionRouterHandle,
     /// Optional higher-layer extension services indexed by concrete `TypeId`.
     pub(crate) extensions: RwLock<HashMap<TypeId, Arc<dyn Any + Send + Sync>>>,
-    /// Optional higher-layer extension services indexed by explicit name.
-    pub(crate) named_extensions: RwLock<HashMap<String, Arc<dyn Any + Send + Sync>>>,
     /// Registered callbacks for wallet changes.
     pub wallet_changed_handlers: Arc<RwLock<Vec<Arc<dyn WalletChangedHandler + Send + Sync>>>>,
     /// Currently active wallet, if any.
@@ -125,20 +123,6 @@ impl fmt::Debug for NeoSystemContext {
     }
 }
 
-impl ReadinessSource for NeoSystemContext {
-    fn readiness(&self, max_header_lag: Option<u32>) -> ReadinessStatus {
-        NeoSystemContext::readiness(self, max_header_lag)
-    }
-
-    fn has_named_service(&self, name: &str) -> bool {
-        NeoSystemContext::has_named_service(self, name)
-    }
-
-    fn rpc_service_name(&self) -> String {
-        NeoSystemContext::rpc_service_name(self)
-    }
-}
-
 impl NeoSystemContext {
     /// Opens a typed read/write cache directly over the store's latest state.
     pub fn store_cache(&self) -> StoreCache {
@@ -170,25 +154,6 @@ impl NeoSystemContext {
     /// Returns the canonical genesis block.
     pub fn genesis_block(&self) -> Arc<neo_protocol::payloads::Block> {
         self.genesis_block.clone()
-    }
-
-    /// Returns the RPC service name for the current network (if configured).
-    pub fn rpc_service_name(&self) -> String {
-        format!("RpcServer:{}", self.settings.network)
-    }
-
-    /// Access the registered RPC service for this network if present.
-    pub fn rpc_service<T>(&self) -> CoreResult<Option<Arc<T>>>
-    where
-        T: Any + Send + Sync + 'static,
-    {
-        if let Some(service) = self.get_service::<T>()? {
-            return Ok(Some(service));
-        }
-        let guard = self.named_extensions.read();
-        Ok(guard
-            .get(&self.rpc_service_name())
-            .and_then(|service| Arc::downcast::<T>(Arc::clone(service)).ok()))
     }
 
     /// Shared access to the ledger context.

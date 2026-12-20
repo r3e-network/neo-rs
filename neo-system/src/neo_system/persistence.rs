@@ -158,7 +158,6 @@ const PROFILE_STAGE_COUNT: usize = 28;
 pub const PERSISTENCE_STAGE_NESTING: &str = "transaction_vm<transaction_loop; state_change_extraction+mpt<participant_precommit; \
      store_database_write<store_commit";
 
-use crate::adapters::HandlerParticipantBridge;
 use crate::events::PluginEvent;
 
 fn engine_error(error: impl std::fmt::Display) -> LedgerError {

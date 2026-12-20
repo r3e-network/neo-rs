@@ -8,7 +8,7 @@ impl CommittingHandler for ApplicationLogsService {
 
     fn blockchain_committing_handler(
         &self,
-        system: &dyn Any,
+        system: Option<&NeoSystem>,
         block: &ExecutionBlock,
         _snapshot: &PersistenceDataCache,
         application_executed_list: &[ApplicationExecuted],
@@ -16,7 +16,7 @@ impl CommittingHandler for ApplicationLogsService {
         if self.disabled.load(Ordering::Relaxed) {
             return;
         }
-        let Some(system) = system.downcast_ref::<NeoSystem>() else {
+        let Some(system) = system else {
             return;
         };
         if system.settings().network != self.settings.network {
@@ -52,11 +52,11 @@ impl CommittingHandler for ApplicationLogsService {
 }
 
 impl CommittedHandler for ApplicationLogsService {
-    fn blockchain_committed_handler(&self, system: &dyn Any, _block: &ExecutionBlock) {
+    fn blockchain_committed_handler(&self, system: Option<&NeoSystem>, _block: &ExecutionBlock) {
         if self.disabled.load(Ordering::Relaxed) {
             return;
         }
-        let Some(system) = system.downcast_ref::<NeoSystem>() else {
+        let Some(system) = system else {
             return;
         };
         if system.settings().network != self.settings.network {

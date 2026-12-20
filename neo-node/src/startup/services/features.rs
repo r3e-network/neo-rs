@@ -390,7 +390,7 @@ impl CommittedHandler for ColdSegmentHeightTracker {
 
     fn blockchain_committed_handler(
         &self,
-        _system: &dyn Any,
+        _system: Option<&NeoSystem>,
         block: &neo_protocol::payloads::Block,
     ) {
         let Some((_, active_segment)) = self.store.cold_segment_watermark() else {
@@ -494,7 +494,7 @@ mod cold_segment_tracker_tests {
         let tracker = ColdSegmentHeightTracker::new(Arc::clone(&store) as Arc<dyn Store>, 0, None);
         let mut block = neo_protocol::payloads::Block::new();
         block.header.set_index(42);
-        tracker.blockchain_committed_handler(&(), &block);
+        tracker.blockchain_committed_handler(None, &block);
         assert_eq!(store.cold_segment_watermark(), (0, 0));
         assert!(!dir.path().join("static").join("seg_heights.meta").exists());
 
@@ -537,7 +537,7 @@ mod cold_segment_tracker_tests {
         assert!(store2.cold_segment_watermark().1 >= 1);
         // Rollover at height 99 with keep_blocks=50 -> keep_from=49 leaves seg 0 (max 99) intact.
         block.header.set_index(99);
-        tracker2.blockchain_committed_handler(&(), &block);
+        tracker2.blockchain_committed_handler(None, &block);
         assert!(dir2.path().join("static").join("seg_heights.meta").exists());
         assert_eq!(store2.cold_segment_watermark().0, 0);
 
@@ -551,7 +551,7 @@ mod cold_segment_tracker_tests {
             .expect("supports direct commit")
             .expect("commit ok");
         block.header.set_index(200);
-        tracker2.blockchain_committed_handler(&(), &block);
+        tracker2.blockchain_committed_handler(None, &block);
         assert!(
             store2.cold_segment_watermark().0 >= 1,
             "auto-prune must reclaim seg 0 once tip - keep_blocks exceeds its recorded max height"

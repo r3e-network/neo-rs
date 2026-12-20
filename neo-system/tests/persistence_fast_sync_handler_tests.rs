@@ -44,7 +44,7 @@ impl CommittingHandler for FastSyncCaptureHandler {
 
     fn blockchain_committing_handler(
         &self,
-        _system: &dyn std::any::Any,
+        _system: Option<&NeoSystem>,
         _block: &LedgerBlock,
         _snapshot: &PersistenceDataCache,
         application_executed_list: &[ApplicationExecuted],
@@ -57,7 +57,7 @@ impl CommittingHandler for FastSyncCaptureHandler {
 impl CommittingHandler for FailingCommittingHandler {
     fn blockchain_committing_handler(
         &self,
-        _system: &dyn std::any::Any,
+        _system: Option<&NeoSystem>,
         _block: &LedgerBlock,
         _snapshot: &PersistenceDataCache,
         _application_executed_list: &[ApplicationExecuted],
@@ -66,7 +66,7 @@ impl CommittingHandler for FailingCommittingHandler {
 
     fn try_blockchain_committing_handler(
         &self,
-        _system: &dyn std::any::Any,
+        _system: Option<&NeoSystem>,
         _block: &LedgerBlock,
         _snapshot: &PersistenceDataCache,
         _application_executed_list: &[ApplicationExecuted],
@@ -78,7 +78,7 @@ impl CommittingHandler for FailingCommittingHandler {
 impl CommittingHandler for FillEvidenceQueueHandler {
     fn blockchain_committing_handler(
         &self,
-        _system: &dyn std::any::Any,
+        _system: Option<&NeoSystem>,
         _block: &LedgerBlock,
         _snapshot: &PersistenceDataCache,
         _application_executed_list: &[ApplicationExecuted],
@@ -99,7 +99,7 @@ struct LifecycleCapture {
 impl CommittingHandler for LifecycleCapture {
     fn blockchain_committing_handler(
         &self,
-        _system: &dyn std::any::Any,
+        _system: Option<&NeoSystem>,
         _block: &LedgerBlock,
         _snapshot: &PersistenceDataCache,
         _application_executed_list: &[ApplicationExecuted],
@@ -112,7 +112,7 @@ impl CommittingHandler for LifecycleCapture {
 }
 
 impl CommittedHandler for LifecycleCapture {
-    fn blockchain_committed_handler(&self, _system: &dyn std::any::Any, _block: &LedgerBlock) {
+    fn blockchain_committed_handler(&self, _system: Option<&NeoSystem>, _block: &LedgerBlock) {
         self.events
             .lock()
             .expect("lifecycle events")

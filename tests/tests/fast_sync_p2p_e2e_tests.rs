@@ -37,7 +37,7 @@ impl CommittingHandler for FastSyncCaptureHandler {
 
     fn blockchain_committing_handler(
         &self,
-        _system: &dyn std::any::Any,
+        _system: Option<&neo_system::NeoSystem>,
         _block: &ExecBlock,
         _snapshot: &PersistenceDataCache,
         _application_executed_list: &[ApplicationExecuted],

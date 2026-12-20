@@ -26,7 +26,6 @@ use neo_storage::persistence::PersistenceDataCache;
 use neo_system::NeoSystem;
 use neo_system::events::handlers::{CommittedHandler, CommittingHandler};
 use parking_lot::Mutex;
-use std::any::Any;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -74,7 +73,7 @@ impl CommittingHandler for WsBlockEventHandler {
 
     fn blockchain_committing_handler(
         &self,
-        _system: &dyn Any,
+        _system: Option<&NeoSystem>,
         block: &Block,
         _snapshot: &PersistenceDataCache,
         application_executed_list: &[ApplicationExecuted],
@@ -111,7 +110,7 @@ impl CommittingHandler for WsBlockEventHandler {
 
     fn blockchain_rollback_handler(
         &self,
-        _system: &dyn Any,
+        _system: Option<&NeoSystem>,
         block: &Block,
         _snapshot: &PersistenceDataCache,
     ) -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -126,7 +125,7 @@ impl CommittedHandler for WsBlockEventHandler {
         false
     }
 
-    fn blockchain_committed_handler(&self, _system: &dyn Any, block: &Block) {
+    fn blockchain_committed_handler(&self, _system: Option<&NeoSystem>, block: &Block) {
         let height = block.index();
         if let Ok(hash) = block.try_hash() {
             self.bridge.notify_block_added(&hash, height);
@@ -595,11 +594,11 @@ mod tests {
 
         let mut rolled_back = Block::default();
         rolled_back.header.set_index(7);
-        handler.blockchain_committing_handler(&(), &rolled_back, &snapshot, &executed);
+        handler.blockchain_committing_handler(None, &rolled_back, &snapshot, &executed);
         handler
-            .blockchain_rollback_handler(&(), &rolled_back, &snapshot)
+            .blockchain_rollback_handler(None, &rolled_back, &snapshot)
             .expect("rollback");
-        handler.blockchain_committed_handler(&(), &rolled_back);
+        handler.blockchain_committed_handler(None, &rolled_back);
         match rx.try_recv().expect("block added for rolled back block") {
             WsEvent::BlockAdded { height, .. } => assert_eq!(height, 7),
             other => panic!("unexpected event: {other:?}"),
@@ -611,8 +610,8 @@ mod tests {
 
         let mut committed = Block::default();
         committed.header.set_index(8);
-        handler.blockchain_committing_handler(&(), &committed, &snapshot, &executed);
-        handler.blockchain_committed_handler(&(), &committed);
+        handler.blockchain_committing_handler(None, &committed, &snapshot, &executed);
+        handler.blockchain_committed_handler(None, &committed);
         match rx.try_recv().expect("block added") {
             WsEvent::BlockAdded { height, .. } => assert_eq!(height, 8),
             other => panic!("unexpected event: {other:?}"),

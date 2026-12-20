@@ -1,7 +1,6 @@
 //! Event stream, plugin handler registration, diagnostic sinks, and wallet notifications.
 
 use parking_lot::RwLock;
-use std::any::Any;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::thread;
@@ -105,7 +104,7 @@ impl NeoSystemContext {
 
     /// Updates the active wallet, replays it to registered handlers, and
     /// broadcasts a `WalletChanged` plugin event.
-    pub fn notify_wallet_changed(&self, _sender: &dyn Any, wallet: Option<Arc<dyn Wallet>>) {
+    pub fn notify_wallet_changed(&self, wallet: Option<Arc<dyn Wallet>>) {
         (*self.current_wallet.write()).clone_from(&wallet);
         let handlers = { self.wallet_changed_handlers.read().clone() };
         for handler in handlers {
@@ -125,7 +124,6 @@ impl NeoSystemContext {
         provider: Arc<dyn WalletProvider + Send + Sync>,
     ) -> CoreResult<()> {
         let receiver = provider.wallet_changed();
-        let provider_thread = Arc::clone(&provider);
         let weak_context = Arc::downgrade(context);
 
         thread::Builder::new()
@@ -133,8 +131,7 @@ impl NeoSystemContext {
             .spawn(move || {
                 for wallet in receiver {
                     if let Some(ctx) = weak_context.upgrade() {
-                        let sender = provider_thread.as_any();
-                        ctx.notify_wallet_changed(sender, wallet.clone());
+                        ctx.notify_wallet_changed(wallet);
                     } else {
                         break;
                     }
@@ -143,7 +140,7 @@ impl NeoSystemContext {
             .map_err(|err| {
                 CoreError::system(format!("failed to spawn wallet provider listener: {err}"))
             })?;
-        context.notify_wallet_changed(provider.as_any(), provider.get_wallet());
+        context.notify_wallet_changed(provider.get_wallet());
         Ok(())
     }
 

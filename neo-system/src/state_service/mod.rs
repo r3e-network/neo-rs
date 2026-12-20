@@ -83,6 +83,13 @@ pub use state_verification::{
     verify_merkle_proof, verify_state_root,
 };
 
+#[cfg(feature = "state-verifier")]
+impl crate::events::handlers::WalletChangedHandler for StateServiceVerification {
+    fn wallet_provider_wallet_changed_handler(&self, wallet: Option<Arc<dyn neo_wallets::Wallet>>) {
+        self.on_wallet_changed(wallet);
+    }
+}
+
 /// Event emitted when a validated state root is persisted.
 #[derive(Debug, Clone)]
 pub struct ValidatedRootPersisted {

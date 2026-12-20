@@ -1,8 +1,9 @@
+use crate::neo_system::NeoSystem;
 use neo_execution::ledger::ApplicationExecuted;
 use neo_protocol::payloads::Block;
 use neo_storage::persistence::PersistenceDataCache;
 use neo_wallets::Wallet;
-use std::{any::Any, sync::Arc};
+use std::sync::Arc;
 
 /// Result alias using a boxed thread-safe error for event handler callbacks.
 pub type CoreResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -17,7 +18,7 @@ pub trait CommittedHandler {
     }
 
     /// Called after a block has been committed and its state updated.
-    fn blockchain_committed_handler(&self, system: &dyn Any, block: &Block);
+    fn blockchain_committed_handler(&self, system: Option<&NeoSystem>, block: &Block);
 }
 
 /// Handler of Committing event from Blockchain.
@@ -46,7 +47,7 @@ pub trait CommittingHandler {
     /// Called when a block is committing, while its state is still in the cache.
     fn blockchain_committing_handler(
         &self,
-        system: &dyn Any,
+        system: Option<&NeoSystem>,
         block: &Block,
         snapshot: &PersistenceDataCache,
         application_executed_list: &[ApplicationExecuted],
@@ -55,7 +56,7 @@ pub trait CommittingHandler {
     /// Fallible committing hook used by protocol-critical handlers.
     fn try_blockchain_committing_handler(
         &self,
-        system: &dyn Any,
+        system: Option<&NeoSystem>,
         block: &Block,
         snapshot: &PersistenceDataCache,
         application_executed_list: &[ApplicationExecuted],
@@ -69,7 +70,7 @@ pub trait CommittingHandler {
     /// rollback and retain the default no-op.
     fn blockchain_rollback_handler(
         &self,
-        _system: &dyn Any,
+        _system: Option<&NeoSystem>,
         _block: &Block,
         _snapshot: &PersistenceDataCache,
     ) -> CoreResult<()> {

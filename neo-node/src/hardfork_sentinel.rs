@@ -9,9 +9,9 @@
 use neo_primitives::Hardfork;
 use neo_protocol::ProtocolSettings;
 use neo_protocol::payloads::Block;
+use neo_system::NeoSystem;
 use neo_system::events::handlers::CommittedHandler;
 use parking_lot::Mutex;
-use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet};
 use tracing::{info, warn};
 
@@ -101,7 +101,7 @@ impl HardforkSentinel {
 }
 
 impl CommittedHandler for HardforkSentinel {
-    fn blockchain_committed_handler(&self, _sender: &dyn Any, block: &Block) {
+    fn blockchain_committed_handler(&self, _sender: Option<&NeoSystem>, block: &Block) {
         for alert in self.observe_height(block.index()) {
             if alert.blocks_remaining == 0 {
                 info!(

@@ -2,7 +2,6 @@
 
 use neo_wallets::{Wallet, WalletProvider};
 use parking_lot::{Mutex, RwLock};
-use std::any::Any;
 use std::sync::{Arc, mpsc};
 use tracing::warn;
 
@@ -35,10 +34,6 @@ impl NodeWalletProvider {
 }
 
 impl WalletProvider for NodeWalletProvider {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
     fn wallet_changed(&self) -> mpsc::Receiver<Option<Arc<dyn Wallet>>> {
         if let Some(receiver) = self.receiver.lock().take() {
             return receiver;

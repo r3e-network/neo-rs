@@ -7,7 +7,6 @@
 //! - On each new committed block height `tip`, drains every mature transaction
 //!   with `not_valid_before <= tip` for mempool injection & P2P relay.
 
-use std::any::Any;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
@@ -406,7 +405,7 @@ impl CommittedHandler for DeferredRelayService {
         false
     }
 
-    fn blockchain_committed_handler(&self, _system: &dyn Any, block: &ExecutionBlock) {
+    fn blockchain_committed_handler(&self, _system: Option<&NeoSystem>, block: &ExecutionBlock) {
         let height = block.index();
         match self.pool.drain_mature(height) {
             Ok(mature) => {

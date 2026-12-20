@@ -68,7 +68,7 @@ struct FailOnceCommittingHandler {
 impl CommittingHandler for FailOnceCommittingHandler {
     fn blockchain_committing_handler(
         &self,
-        _system: &dyn Any,
+        _system: Option<&NeoSystem>,
         _block: &neo_protocol::payloads::Block,
         _snapshot: &neo_storage::persistence::PersistenceDataCache,
         _application_executed_list: &[neo_execution::ledger::ApplicationExecuted],
@@ -77,7 +77,7 @@ impl CommittingHandler for FailOnceCommittingHandler {
 
     fn try_blockchain_committing_handler(
         &self,
-        _system: &dyn Any,
+        _system: Option<&NeoSystem>,
         _block: &neo_protocol::payloads::Block,
         _snapshot: &neo_storage::persistence::PersistenceDataCache,
         _application_executed_list: &[neo_execution::ledger::ApplicationExecuted],

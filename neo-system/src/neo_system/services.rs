@@ -13,22 +13,24 @@ use crate::events::handlers::{CommittedHandler, CommittingHandler, WalletChanged
 use neo_execution::error::CoreResult;
 
 impl NeoSystem {
-    /// Registers an arbitrary service instance for later retrieval (parity with C# `NeoSystem.AddService`).
+    /// Registers a typed extension service instance for later retrieval by `TypeId`.
     pub fn add_service<T, S>(&self, service: S) -> CoreResult<()>
     where
         T: Any + Send + Sync + 'static,
         S: Into<Arc<T>>,
     {
-        self.add_service_internal::<T>(None, service.into())
-    }
-
-    /// Registers an arbitrary service instance with an explicit name (compatibility helper).
-    pub fn add_named_service<T, S>(&self, name: impl Into<String>, service: S) -> CoreResult<()>
-    where
-        T: Any + Send + Sync + 'static,
-        S: Into<Arc<T>>,
-    {
-        self.add_service_internal::<T>(Some(name.into()), service.into())
+        let service_any: Arc<dyn Any + Send + Sync> = service.into();
+        self.context()
+            .extensions
+            .write()
+            .insert(std::any::TypeId::of::<T>(), service_any);
+        if self.self_ref.lock().clone().upgrade().is_some() {
+            let event = PluginEvent::ServiceAdded {
+                service_name: std::any::type_name::<T>().to_string(),
+            };
+            broadcast_plugin_event(&event);
+        }
+        Ok(())
     }
 
     /// Registers a handler invoked before block commit.
@@ -71,58 +73,11 @@ impl NeoSystem {
         NeoSystemContext::attach_wallet_provider(&self.context(), provider)
     }
 
-    fn add_service_internal<T>(&self, name: Option<String>, service: Arc<T>) -> CoreResult<()>
-    where
-        T: Any + Send + Sync + 'static,
-    {
-        let service_any: Arc<dyn Any + Send + Sync> = service;
-        let ctx = self.context();
-        ctx.extensions
-            .write()
-            .insert(std::any::TypeId::of::<T>(), Arc::clone(&service_any));
-        if let Some(ref name_ref) = name {
-            ctx.named_extensions
-                .write()
-                .insert(name_ref.clone(), Arc::clone(&service_any));
-        }
-
-        self.notify_service_added(service_any, name);
-        Ok(())
-    }
-
-    fn notify_service_added(&self, _service: Arc<dyn Any + Send + Sync>, name: Option<String>) {
-        let system = { self.self_ref.lock().clone().upgrade() };
-        if system.is_some() {
-            let event = PluginEvent::ServiceAdded {
-                service_name: name.unwrap_or_else(|| "unnamed".to_string()),
-            };
-            broadcast_plugin_event(&event);
-        }
-    }
-
-    /// Returns the RPC service name for the current network (if configured).
-    pub fn rpc_service_name(&self) -> String {
-        self.context().rpc_service_name()
-    }
-
-    /// Retrieves the first registered service assignable to `T`.
+    /// Retrieves the registered service of concrete type `T`.
     pub fn get_service<T>(&self) -> CoreResult<Option<Arc<T>>>
     where
         T: Any + Send + Sync + 'static,
     {
         self.context().get_service::<T>()
-    }
-
-    /// Returns `true` if a named service is registered.
-    pub fn has_named_service(&self, name: &str) -> bool {
-        self.context().has_named_service(name)
-    }
-
-    /// Returns the RPC service registered for this network (if available).
-    pub fn rpc_service<T>(&self) -> CoreResult<Option<Arc<T>>>
-    where
-        T: Any + Send + Sync + 'static,
-    {
-        self.context().rpc_service()
     }
 }

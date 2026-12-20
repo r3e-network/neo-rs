@@ -257,7 +257,6 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn builder_registers_exex_committing_and_committed_handlers() {
-        use std::any::Any;
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         struct CountingHandler {
@@ -267,7 +266,7 @@ mod tests {
         impl CommittingHandler for CountingHandler {
             fn blockchain_committing_handler(
                 &self,
-                _system: &dyn Any,
+                _system: Option<&NeoSystem>,
                 _block: &neo_protocol::payloads::Block,
                 _snapshot: &neo_storage::persistence::PersistenceDataCache,
                 _executed: &[neo_execution::ledger::ApplicationExecuted],
@@ -278,7 +277,7 @@ mod tests {
         impl CommittedHandler for CountingHandler {
             fn blockchain_committed_handler(
                 &self,
-                _system: &dyn Any,
+                _system: Option<&NeoSystem>,
                 _block: &neo_protocol::payloads::Block,
             ) {
                 self.committed.fetch_add(1, Ordering::Relaxed);
