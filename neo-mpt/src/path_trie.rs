@@ -22,7 +22,7 @@
 //!   their physical key prefix, keeping B+Tree (`MDBX`) reads and writes
 //!   tightly clustered.
 
-use super::cache::MptStoreSnapshot;
+use super::cache::{MptEncodedPathNodes, MptStoreSnapshot};
 use super::error::{MptError, MptResult};
 use super::node::{BRANCH_CHILD_COUNT, BRANCH_VALUE_INDEX, MAX_KEY_LENGTH, MAX_VALUE_LENGTH, Node};
 use super::node_type::NodeType;
@@ -81,6 +81,7 @@ where
     store: Arc<S>,
     root: Node,
     pending_deletes: HashSet<Vec<u8>>,
+    encoded_writes: MptEncodedPathNodes,
     profile: Option<Arc<MptProfile>>,
 }
 
@@ -107,6 +108,7 @@ where
             store,
             root: Node::new(),
             pending_deletes: HashSet::new(),
+            encoded_writes: MptEncodedPathNodes::new(),
             profile: None,
         }
     }
@@ -119,6 +121,7 @@ where
             store,
             root,
             pending_deletes: HashSet::new(),
+            encoded_writes: MptEncodedPathNodes::new(),
             profile: None,
         }
     }
@@ -250,7 +253,7 @@ where
     /// orphaned/collapsed paths from the underlying store.
     pub fn commit(&mut self) -> MptResult<()> {
         let _timer = MptProfileTimer::new(self.profile.as_deref(), MptProfileStage::Commit);
-        let mut writes: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        self.encoded_writes.clear();
         let mut cur_path = NibblePathBuf::new();
         if self.root.is_dirty() {
             let _hash_timer = MptProfileTimer::new(self.profile.as_deref(), MptProfileStage::Hash);
@@ -259,7 +262,7 @@ where
                 &mut cur_path,
                 &mut self.pending_deletes,
                 self.profile.as_deref(),
-                &mut writes,
+                &mut self.encoded_writes,
             )?;
         }
 
@@ -272,12 +275,12 @@ where
             }
         }
 
-        if !writes.is_empty() {
+        if !self.encoded_writes.is_empty() {
             let _write_timer =
                 MptProfileTimer::new(self.profile.as_deref(), MptProfileStage::NodeWrite);
-            for (key, value) in writes {
-                self.store.put(key, value)?;
-            }
+            let res = self.store.put_path_nodes_encoded(&self.encoded_writes);
+            self.encoded_writes.clear();
+            res?;
         }
 
         Ok(())
@@ -886,7 +889,7 @@ where
         cur_path: &mut NibblePathBuf,
         pending_deletes: &mut HashSet<Vec<u8>>,
         profile: Option<&MptProfile>,
-        writes: &mut Vec<(Vec<u8>, Vec<u8>)>,
+        encoded_writes: &mut MptEncodedPathNodes,
     ) -> MptResult<UInt256> {
         if !node.is_dirty() {
             if let Some(hash) = node.cached_hash_mut() {
@@ -895,7 +898,7 @@ where
             return node.try_hash_mut_profiled(profile);
         }
 
-        let (hash, encoded) = match node.node_type {
+        let (hash, val_start) = match node.node_type {
             NodeType::Empty => return Ok(UInt256::zero()),
             NodeType::HashNode => {
                 node.clear_dirty();
@@ -905,19 +908,20 @@ where
             }
             NodeType::LeafNode => {
                 let value = node.value();
-                let mut buf = Vec::with_capacity(1 + get_var_size_bytes(value) + 1);
+                let val_start = encoded_writes.begin_value(1 + get_var_size_bytes(value) + 1);
                 {
                     let _ser = MptProfileTimer::new(profile, MptProfileStage::Serialization);
+                    let buf = encoded_writes.buf_mut();
                     buf.push(NodeType::LeafNode.to_byte());
-                    write_var_int(value.len() as u64, &mut buf);
+                    write_var_int(value.len() as u64, buf);
                     buf.extend_from_slice(value);
                 }
                 let hash = {
                     let _h = MptProfileTimer::new(profile, MptProfileStage::Hash256);
-                    UInt256::from(Crypto::hash256(&buf))
+                    UInt256::from(Crypto::hash256(&encoded_writes.bytes()[val_start..]))
                 };
-                buf.push(1u8);
-                (hash, buf)
+                encoded_writes.buf_mut().push(1u8);
+                (hash, val_start)
             }
             NodeType::ExtensionNode => {
                 let child_hash = if node.next().is_some_and(|n| n.is_dirty()) {
@@ -926,8 +930,13 @@ where
                     let next = node.get_next_mut().ok_or_else(|| {
                         MptError::invalid("extension node without child during flush")
                     })?;
-                    let res =
-                        Self::flush_dirty_node(next, cur_path, pending_deletes, profile, writes);
+                    let res = Self::flush_dirty_node(
+                        next,
+                        cur_path,
+                        pending_deletes,
+                        profile,
+                        encoded_writes,
+                    );
                     cur_path.truncate(prev_len);
                     res?
                 } else if let Some(next) = node.next() {
@@ -941,21 +950,23 @@ where
                     ));
                 };
                 let key = node.key();
-                let mut buf = Vec::with_capacity(1 + get_var_size_bytes(key) + 1 + 32 + 1);
+                let val_start =
+                    encoded_writes.begin_value(1 + get_var_size_bytes(key) + 1 + 32 + 1);
                 {
                     let _ser = MptProfileTimer::new(profile, MptProfileStage::Serialization);
+                    let buf = encoded_writes.buf_mut();
                     buf.push(NodeType::ExtensionNode.to_byte());
-                    write_var_int(key.len() as u64, &mut buf);
+                    write_var_int(key.len() as u64, buf);
                     buf.extend_from_slice(key);
                     buf.push(NodeType::HashNode.to_byte());
                     buf.extend_from_slice(child_hash.as_ref());
                 }
                 let hash = {
                     let _h = MptProfileTimer::new(profile, MptProfileStage::Hash256);
-                    UInt256::from(Crypto::hash256(&buf))
+                    UInt256::from(Crypto::hash256(&encoded_writes.bytes()[val_start..]))
                 };
-                buf.push(1u8);
-                (hash, buf)
+                encoded_writes.buf_mut().push(1u8);
+                (hash, val_start)
             }
             NodeType::BranchNode => {
                 let Some(children) = node.children_mut() else {
@@ -974,7 +985,7 @@ where
                                 cur_path,
                                 pending_deletes,
                                 profile,
-                                writes,
+                                encoded_writes,
                             );
                             cur_path.pop();
                             Some(res?)
@@ -996,9 +1007,10 @@ where
                 }
 
                 let body_len = 1 + non_empty * 33 + (BRANCH_CHILD_COUNT - non_empty);
-                let mut buf = Vec::with_capacity(body_len + 1);
+                let val_start = encoded_writes.begin_value(body_len + 1);
                 {
                     let _ser = MptProfileTimer::new(profile, MptProfileStage::Serialization);
+                    let buf = encoded_writes.buf_mut();
                     buf.push(NodeType::BranchNode.to_byte());
                     for slot_hash in &child_hashes {
                         if let Some(h) = slot_hash {
@@ -1011,10 +1023,10 @@ where
                 }
                 let hash = {
                     let _h = MptProfileTimer::new(profile, MptProfileStage::Hash256);
-                    UInt256::from(Crypto::hash256(&buf))
+                    UInt256::from(Crypto::hash256(&encoded_writes.bytes()[val_start..]))
                 };
-                buf.push(1u8);
-                (hash, buf)
+                encoded_writes.buf_mut().push(1u8);
+                (hash, val_start)
             }
         };
 
@@ -1023,11 +1035,10 @@ where
         if !pending_deletes.is_empty() {
             pending_deletes.remove(cur_path.as_slice());
         }
-        let key = {
+        {
             let _enc = MptProfileTimer::new(profile, MptProfileStage::NodeEncode);
-            path_node_key(cur_path)
-        };
-        writes.push((key, encoded));
+            encoded_writes.finish_node(val_start, PATH_NODE_KEY_PREFIX, cur_path)?;
+        }
         Ok(hash)
     }
 

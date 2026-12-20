@@ -32,8 +32,8 @@ pub use bottom_up::{BottomUpBuildStats, build_hash_trie_bottom_up, build_path_tr
 pub use cache::get_cache_count;
 pub use cache::get_cache_stats;
 pub use cache::{
-    GlobalNodeCache, MemorySnapshot, MptCache, MptEncodedNodes, MptScratch, MptStoreSnapshot,
-    NODE_KEY_PREFIX, node_key,
+    GlobalNodeCache, MemorySnapshot, MptCache, MptEncodedNodes, MptEncodedPathNodes, MptScratch,
+    MptStoreSnapshot, NODE_KEY_PREFIX, node_key,
 };
 /// Type alias for [`MptCache`].
 pub type Cache<S> = MptCache<S>;

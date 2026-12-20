@@ -6,7 +6,7 @@ mod tests;
 pub use global_cache::{
     GLOBAL_NODE_CACHE, GlobalNodeCache, NODE_KEY_PREFIX, get_cache_count, get_cache_stats, node_key,
 };
-pub use snapshot::{MemorySnapshot, MptEncodedNodes, MptStoreSnapshot};
+pub use snapshot::{MemorySnapshot, MptEncodedNodes, MptEncodedPathNodes, MptStoreSnapshot};
 
 use super::error::{MptError, MptResult};
 use super::node::Node;

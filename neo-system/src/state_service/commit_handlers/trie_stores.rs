@@ -367,6 +367,22 @@ impl MptStoreSnapshot for BlockTrieNodeStore<'_> {
             .map_err(|e| MptError::storage(format!("failed to stage full-state MPT nodes: {e}")))
     }
 
+    fn put_path_nodes_encoded(&self, nodes: &neo_mpt::MptEncodedPathNodes) -> MptResult<()> {
+        if nodes.is_empty() {
+            return Ok(());
+        }
+        let mut batch = Vec::with_capacity(nodes.len());
+        for (key, value) in nodes.iter() {
+            batch.push((
+                TrieNodeStore::namespaced_key(key),
+                StorageItem::from_bytes(value.to_vec()),
+            ));
+        }
+        self.snapshot
+            .try_update_batch_uncached(batch)
+            .map_err(|e| MptError::storage(format!("failed to stage path MPT nodes: {e}")))
+    }
+
     fn delete(&self, key: Vec<u8>) -> MptResult<()> {
         self.delete_storage_key(&TrieNodeStore::namespaced_key(&key))
     }

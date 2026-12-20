@@ -107,6 +107,100 @@ impl MptEncodedNodes {
     }
 }
 
+/// Flat contiguous byte arena of encoded path-addressed MPT nodes (`[0xf1, path...] -> value`)
+/// ready for a single batched upsert without per-node `Vec<u8>` allocations.
+#[derive(Clone, Debug, Default)]
+pub struct MptEncodedPathNodes {
+    bytes: Vec<u8>,
+    /// `(key_start, key_len, val_start, val_end)` spans into `bytes`.
+    entries: Vec<(u32, u32, u32, u32)>,
+}
+
+impl MptEncodedPathNodes {
+    /// Creates an empty encoded path-node buffer.
+    #[inline]
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            bytes: Vec::new(),
+            entries: Vec::new(),
+        }
+    }
+
+    /// Number of encoded path nodes currently buffered.
+    #[inline]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Returns `true` when no path nodes are buffered.
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Clears buffered nodes while keeping backing allocations warm across commits.
+    #[inline]
+    pub fn clear(&mut self) {
+        self.bytes.clear();
+        self.entries.clear();
+    }
+
+    /// Reserves room for a node value and returns its starting byte offset.
+    #[inline]
+    pub(crate) fn begin_value(&mut self, extra_cap: usize) -> usize {
+        self.bytes.reserve(extra_cap);
+        self.bytes.len()
+    }
+
+    /// Mutable access to the backing byte arena while encoding the current node body.
+    #[inline]
+    pub(crate) fn buf_mut(&mut self) -> &mut Vec<u8> {
+        &mut self.bytes
+    }
+
+    /// Immutable slice view of the backing byte arena (e.g. for hashing the encoded body).
+    #[inline]
+    pub(crate) fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// Records the completed value slice `val_start..current_len` together with
+    /// the key `[key_prefix, path...]`.
+    pub(crate) fn finish_node(
+        &mut self,
+        val_start: usize,
+        key_prefix: u8,
+        path: &[u8],
+    ) -> MptResult<()> {
+        let val_end = self.bytes.len();
+        let key_start = val_end;
+        let key_len = 1usize.saturating_add(path.len());
+        self.bytes.reserve(key_len);
+        self.bytes.push(key_prefix);
+        self.bytes.extend_from_slice(path);
+        let to_u32 = |v: usize| {
+            u32::try_from(v)
+                .map_err(|_| super::super::error::MptError::invalid("path node arena exceeds 4 GiB"))
+        };
+        self.entries
+            .push((to_u32(key_start)?, to_u32(key_len)?, to_u32(val_start)?, to_u32(val_end)?));
+        Ok(())
+    }
+
+    /// Iterates borrowed `(key_bytes, encoded_value_bytes)` pairs.
+    #[inline]
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = (&[u8], &[u8])> + '_ {
+        self.entries.iter().map(|&(k_start, k_len, v_start, v_end)| {
+            let ks = k_start as usize;
+            let ke = ks + k_len as usize;
+            (&self.bytes[ks..ke], &self.bytes[v_start as usize..v_end as usize])
+        })
+    }
+}
+
 /// Abstraction over the persistence snapshot used by the trie cache.
 pub trait MptStoreSnapshot: Send + Sync {
     /// Retrieves the serialized node associated with the specified key.
@@ -207,6 +301,14 @@ pub trait MptStoreSnapshot: Send + Sync {
         self.put_full_state_nodes(prefix, owned)
     }
 
+    /// Persists a batch of path-addressed MPT nodes (`[0xf1, path...] -> encoded`).
+    fn put_path_nodes_encoded(&self, nodes: &MptEncodedPathNodes) -> MptResult<()> {
+        for (key, value) in nodes.iter() {
+            self.put(key.to_vec(), value.to_vec())?;
+        }
+        Ok(())
+    }
+
     /// Removes the node identified by `(prefix, hash)`.
     fn delete_node(&self, prefix: u8, hash: &UInt256) -> MptResult<()> {
         self.delete(key_with_prefix(prefix, hash))
@@ -282,6 +384,15 @@ impl MptStoreSnapshot for MemorySnapshot {
         guard.reserve(nodes.len());
         for (hash, value) in nodes.iter() {
             guard.insert(key_with_prefix(prefix, hash), value.to_vec());
+        }
+        Ok(())
+    }
+
+    fn put_path_nodes_encoded(&self, nodes: &MptEncodedPathNodes) -> MptResult<()> {
+        let mut guard = self.data.lock();
+        guard.reserve(nodes.len());
+        for (key, value) in nodes.iter() {
+            guard.insert(key.to_vec(), value.to_vec());
         }
         Ok(())
     }
