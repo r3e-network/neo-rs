@@ -980,7 +980,7 @@ fn target_stateful_multiblock(u: &mut Unstructured<'_>, bitmap: &CoverageBitmap)
             "op": "exec_blocks",
             "hardfork": "huyao",
             "include_mpt": true,
-            "mode": "noreceipt",
+            "mode": "single",
             "blocks": blocks,
         })),
     }
@@ -1176,7 +1176,9 @@ fn target_dbft_mixed_mesh(u: &mut Unstructured<'_>, bitmap: &CoverageBitmap) -> 
                 steps.push(json!({ "action": "set_time", "timestamp": ts }));
             }
             1 => {
-                ts += u.int_in_range(15_000u64..=45_000).unwrap_or(30_000);
+                // Advance past Commit's `extend_timer_by_factor(4)` (42s at 15s block time)
+                // so timer ticks match C#'s direct `OnTimer` dispatch.
+                ts += u.int_in_range(45_000u64..=65_000).unwrap_or(50_000);
                 steps.push(json!({ "action": "timer", "timestamp": ts }));
             }
             2 => {
@@ -1308,6 +1310,7 @@ fn target_mempool_and_fees(u: &mut Unstructured<'_>, bitmap: &CoverageBitmap) ->
     let n_steps = u.int_in_range(3usize..=8).unwrap_or(5);
     let mut steps = Vec::with_capacity(n_steps);
     let mut seen_txs: Vec<(String, UInt256)> = Vec::new();
+    let mut block_candidates: Vec<(String, UInt256, Option<UInt256>)> = Vec::new();
     let mut new_cov = bitmap.record_edge(0x600, max_txs, 1);
 
     for i in 0..n_steps {
@@ -1331,6 +1334,7 @@ fn target_mempool_and_fees(u: &mut Unstructured<'_>, bitmap: &CoverageBitmap) ->
                 );
                 let hx = hex::encode(raw);
                 seen_txs.push((hx.clone(), h));
+                block_candidates.push((hx.clone(), h, None));
                 steps.push(json!({ "action": "try_add", "tx_hex": hx }));
             }
             2 if !seen_txs.is_empty() => {
@@ -1350,6 +1354,7 @@ fn target_mempool_and_fees(u: &mut Unstructured<'_>, bitmap: &CoverageBitmap) ->
                 );
                 let hx = hex::encode(raw);
                 seen_txs.push((hx.clone(), h));
+                block_candidates.push((hx.clone(), h, Some(conflict_hash)));
                 steps.push(json!({ "action": "try_add", "tx_hex": hx }));
             }
             3 if !seen_txs.is_empty() => {
@@ -1381,10 +1386,15 @@ fn target_mempool_and_fees(u: &mut Unstructured<'_>, bitmap: &CoverageBitmap) ->
             5 => {
                 steps.push(json!({ "action": "sorted_verified", "max_count": max_txs }));
             }
-            6 if !seen_txs.is_empty() => {
-                // Confirm one admitted tx in a block to exercise conflict/confirm eviction.
-                let idx = u.int_in_range(0usize..=(seen_txs.len() - 1)).unwrap_or(0);
-                steps.push(json!({ "action": "persist_block", "txs": [seen_txs[idx].0] }));
+            6 if !block_candidates.is_empty() => {
+                // Pop confirmed tx and drop any conflicting counterpart so subsequent blocks
+                // never replay an already-confirmed or conflicting tx.
+                let idx = u.int_in_range(0usize..=(block_candidates.len() - 1)).unwrap_or(0);
+                let (hx, tx_h, conflict_opt) = block_candidates.swap_remove(idx);
+                block_candidates.retain(|(_, h, c)| {
+                    *h != tx_h && Some(*h) != conflict_opt && *c != Some(tx_h)
+                });
+                steps.push(json!({ "action": "persist_block", "txs": [hx] }));
             }
             _ => {
                 steps.push(json!({ "action": "snapshot_state" }));
