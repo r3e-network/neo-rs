@@ -6,20 +6,50 @@ use arbitrary::Unstructured;
 use neo_cryptography::mpt_trie::{
     MemorySnapshot, Trie, build_hash_trie_bottom_up, build_path_trie_bottom_up,
 };
-use neo_execution::native::composition::default_native_services;
+use neo_cryptography::{Crypto, ECCurve, ECPoint, Secp256k1Crypto, Secp256r1Crypto};
+use neo_execution::contract_state::NefFile;
+use neo_execution::genesis::create_genesis_block;
+use neo_execution::native::{NativeContract, NativeHelpers};
+use neo_execution::{ContractManagement, CryptoLib, GasToken, NeoToken, StdLib};
 use neo_primitives::codec::{BinaryWriter, Serializable};
-use neo_primitives::{CallFlags, UInt160};
-use neo_protocol::ProtocolSettings;
+use neo_primitives::{CallFlags, UInt160, UInt256};
 use neo_protocol::payloads::transaction_attribute::TransactionAttribute;
-use neo_protocol::payloads::{Signer, Transaction, Witness, WitnessCondition, WitnessScope};
+use neo_protocol::payloads::{Conflicts, WitnessScope};
+use neo_protocol::{Hardfork, ProtocolSettings};
+use neo_storage::StorageKey;
 use neo_storage::persistence::providers::mdbx::{MdbxConfig, MdbxStore};
 use neo_storage::persistence::storage::StorageConfig;
 use neo_storage::persistence::{ReadOnlyStoreGeneric, WriteStore};
-use neo_storage::StorageKey;
-use neo_vm::{ExecutionEngine, ExecutionEngineLimits, OpCode, Script, VmState};
+use neo_vm::{ExecutionEngine, ExecutionEngineLimits, OpCode, Script, ScriptBuilder, VmState};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+
+const ORACLE_NETWORK_MAGIC: u32 = 860_833_102;
+const DEFAULT_TIMESTAMP_MS: u64 = 1_700_000_000_000;
+
+/// Nine hardforks supported identically across C# v3.11.3, NeoGo v0.124.0, and neo-rs.
+const COMMON_HARDFORKS: &[&str] = &[
+    "pre_aspidochelone",
+    "aspidochelone",
+    "basilisk",
+    "cockatrice",
+    "domovoi",
+    "echidna",
+    "faun",
+    "gorgon",
+    "huyao",
+];
+
+const MAINNET_COMMITTEE_HEX: [&str; 7] = [
+    "03b209fd4f53a7170ea4444e0cb0a6bb6a53c2bd016926989cf85f9b0fba17a70c",
+    "02df48f60e8f3e01c48ff40b9b7f1310d7a8b2a193188befe1c2e3df740e895093",
+    "03b8d9d5771d8f513aa0869b9cc8d50986403b78c6da36890638c3d46a5adce04a",
+    "02ca0e27697b9c248f6f16e085fd0061e26f44da85b58ee835c110caa5ec3ba554",
+    "024c7b7fb6c310fccf1ba33b082519d82964ea93868d676662d4a59ad548df0e7d",
+    "02aaec38470f6aad0042c6e877cfd8087d2676b0f516fddd362801b9bd3936399e",
+    "02486fd15702c4490a26703112a5cc1d0923fd697a33406bd5a1c00e0013b09a70",
+];
 
 /// All seven structure-aware fuzz target identifiers.
 pub(crate) const ALL_TARGETS: &[&str] = &[
@@ -61,6 +91,234 @@ pub(crate) fn run_target(target: &str, data: &[u8], bitmap: &CoverageBitmap) -> 
             oracle_req: None,
         },
     }
+}
+
+fn pick_hardfork(u: &mut Unstructured<'_>) -> &'static str {
+    COMMON_HARDFORKS[u.int_in_range(0usize..=(COMMON_HARDFORKS.len() - 1)).unwrap_or(8)]
+}
+
+fn oracle_bft_account() -> UInt160 {
+    static BFT: OnceLock<UInt160> = OnceLock::new();
+    *BFT.get_or_init(|| {
+        let points: Vec<ECPoint> = MAINNET_COMMITTEE_HEX
+            .iter()
+            .map(|h| {
+                let bytes = hex::decode(h).expect("committee hex");
+                ECPoint::from_bytes_with_curve(ECCurve::secp256r1(), &bytes).expect("ecpoint")
+            })
+            .collect();
+        NativeHelpers::get_bft_address(&points[..7])
+    })
+}
+
+fn checksig_verification_script(pubkey: &[u8]) -> Vec<u8> {
+    let mut sb = ScriptBuilder::new();
+    sb.emit_push_byte_array(pubkey);
+    let _ = sb.emit_syscall("System.Crypto.CheckSig");
+    sb.to_array()
+}
+
+fn account_from_priv(priv_key: &[u8; 32]) -> (Vec<u8>, Vec<u8>, UInt160) {
+    let pub_key = Secp256r1Crypto::derive_public_key(priv_key).expect("derive pubkey");
+    let ver = checksig_verification_script(&pub_key);
+    let acct = UInt160::from_bytes(&Crypto::hash160(&ver)).expect("hash160");
+    (pub_key, ver, acct)
+}
+
+fn serialize_unsigned_tx(
+    nonce: u32,
+    sys_fee: i64,
+    net_fee: i64,
+    valid_until: u32,
+    signers: &[(UInt160, WitnessScope)],
+    attrs: &[TransactionAttribute],
+    script: &[u8],
+) -> (Vec<u8>, [u8; 32]) {
+    let mut w = BinaryWriter::new();
+    let _ = w.write_u8(0);
+    let _ = w.write_u32(nonce);
+    let _ = w.write_i64(sys_fee);
+    let _ = w.write_i64(net_fee);
+    let _ = w.write_u32(valid_until);
+    let _ = w.write_var_int(signers.len() as u64);
+    for (acct, scope) in signers {
+        let _ = w.write_bytes(&acct.to_bytes());
+        let _ = w.write_u8(scope.bits());
+    }
+    let _ = w.write_var_int(attrs.len() as u64);
+    for attr in attrs {
+        let _ = attr.serialize(&mut w);
+    }
+    let _ = w.write_var_bytes(script);
+    let unsigned = w.into_bytes();
+    let hash_le = Crypto::sha256(&unsigned);
+    (unsigned, hash_le)
+}
+
+fn build_pusht_tx(
+    nonce: u32,
+    sys_fee: i64,
+    net_fee: i64,
+    valid_until: u32,
+    signers: &[(UInt160, WitnessScope)],
+    attrs: &[TransactionAttribute],
+    script: &[u8],
+) -> Vec<u8> {
+    let (mut buf, _) = serialize_unsigned_tx(
+        nonce,
+        sys_fee,
+        net_fee,
+        valid_until,
+        signers,
+        attrs,
+        script,
+    );
+    let mut w = BinaryWriter::new();
+    let _ = w.write_var_int(signers.len() as u64);
+    for _ in signers {
+        let _ = w.write_var_bytes(&[]);
+        let _ = w.write_var_bytes(&[OpCode::PUSHT.byte()]);
+    }
+    buf.extend_from_slice(&w.into_bytes());
+    buf
+}
+
+fn build_signed_tx(
+    priv_key: &[u8; 32],
+    nonce: u32,
+    sys_fee: i64,
+    net_fee: i64,
+    valid_until: u32,
+    scope: WitnessScope,
+    attrs: &[TransactionAttribute],
+    script: &[u8],
+) -> (Vec<u8>, UInt256) {
+    let (_, ver, acct) = account_from_priv(priv_key);
+    let (mut buf, hash_le) = serialize_unsigned_tx(
+        nonce,
+        sys_fee,
+        net_fee,
+        valid_until,
+        &[(acct, scope)],
+        attrs,
+        script,
+    );
+    let mut sign_data = Vec::with_capacity(4 + 32);
+    sign_data.extend_from_slice(&ORACLE_NETWORK_MAGIC.to_le_bytes());
+    sign_data.extend_from_slice(&hash_le);
+    let sig = Secp256r1Crypto::sign(&sign_data, priv_key).expect("sign tx");
+    let mut inv_sb = ScriptBuilder::new();
+    inv_sb.emit_push_byte_array(&sig);
+    let inv = inv_sb.to_array();
+    let mut w = BinaryWriter::new();
+    let _ = w.write_var_int(1);
+    let _ = w.write_var_bytes(&inv);
+    let _ = w.write_var_bytes(&ver);
+    buf.extend_from_slice(&w.into_bytes());
+    (buf, UInt256::from_bytes(&hash_le).expect("tx hash"))
+}
+
+fn build_transfer_script(
+    asset: &UInt160,
+    from: &UInt160,
+    to: &UInt160,
+    amount: i64,
+) -> Vec<u8> {
+    let mut sb = ScriptBuilder::new();
+    sb.emit_opcode(OpCode::PUSHNULL);
+    sb.emit_push_int(amount);
+    sb.emit_push_byte_array(&to.to_bytes());
+    sb.emit_push_byte_array(&from.to_bytes());
+    sb.emit_push_int(4);
+    sb.emit_opcode(OpCode::PACK);
+    sb.emit_push_int(i64::from(CallFlags::ALL.bits()));
+    sb.emit_push_byte_array(b"transfer");
+    sb.emit_push_byte_array(&asset.to_bytes());
+    let _ = sb.emit_syscall("System.Contract.Call");
+    sb.emit_opcode(OpCode::ASSERT);
+    sb.emit_opcode(OpCode::RET);
+    sb.to_array()
+}
+
+fn build_probe_contract_deploy_tx(bft: &UInt160, nonce: u32) -> (Vec<u8>, UInt160) {
+    // Minimal contract exposing `mutate(key, val, del_key)` -> Put, Delete, FindWithStart.
+    let mut code = ScriptBuilder::new();
+    code.emit_opcode(OpCode::INITSLOT);
+    code.emit_raw(&[0, 3]);
+    code.emit_opcode(OpCode::LDARG1);
+    code.emit_opcode(OpCode::LDARG0);
+    let _ = code.emit_syscall("System.Storage.Local.Put");
+    code.emit_opcode(OpCode::LDARG2);
+    let _ = code.emit_syscall("System.Storage.Local.Delete");
+    code.emit_push_int(0x04); // ValuesOnly
+    code.emit_push_byte_array(b"");
+    code.emit_opcode(OpCode::LDARG0);
+    let _ = code.emit_syscall("System.Storage.Local.FindWithStart");
+    code.emit_opcode(OpCode::DUP);
+    let _ = code.emit_syscall("System.Iterator.Next");
+    code.emit_opcode(OpCode::JMPIFNOT);
+    code.emit_raw(&[8]);
+    let _ = code.emit_syscall("System.Iterator.Value");
+    code.emit_opcode(OpCode::RET);
+    code.emit_opcode(OpCode::DROP);
+    code.emit_opcode(OpCode::PUSHNULL);
+    code.emit_opcode(OpCode::RET);
+    let nef = NefFile::new("parity-fuzz".to_string(), code.to_array());
+    let mut nef_w = BinaryWriter::new();
+    let _ = nef.serialize(&mut nef_w);
+    let nef_bytes = nef_w.into_bytes();
+
+    let manifest = json!({
+        "name": "FuzzProbe",
+        "groups": [],
+        "features": {},
+        "supportedstandards": [],
+        "abi": {
+            "methods": [{
+                "name": "mutate",
+                "parameters": [
+                    { "name": "key", "type": "ByteArray" },
+                    { "name": "val", "type": "ByteArray" },
+                    { "name": "delKey", "type": "ByteArray" }
+                ],
+                "returntype": "Any",
+                "offset": 0,
+                "safe": false
+            }],
+            "events": []
+        },
+        "permissions": [{ "contract": "*", "methods": "*" }],
+        "trusts": [],
+        "extra": Value::Null
+    });
+    let manifest_bytes = serde_json::to_vec(&manifest).expect("manifest json");
+    let contract_hash = neo_execution::contract_state::ContractState::calculate_hash(
+        bft,
+        nef.checksum,
+        "FuzzProbe",
+    );
+
+    let cm_hash = ContractManagement::contract_hash();
+    let mut sb = ScriptBuilder::new();
+    sb.emit_push_byte_array(&manifest_bytes);
+    sb.emit_push_byte_array(&nef_bytes);
+    sb.emit_push_int(2);
+    sb.emit_opcode(OpCode::PACK);
+    sb.emit_push_int(i64::from(CallFlags::ALL.bits()));
+    sb.emit_push_byte_array(b"deploy");
+    sb.emit_push_byte_array(&cm_hash.to_bytes());
+    let _ = sb.emit_syscall("System.Contract.Call");
+    sb.emit_opcode(OpCode::RET);
+    let tx = build_pusht_tx(
+        nonce,
+        1_200_000_000,
+        500_000,
+        100,
+        &[(*bft, WitnessScope::CALLED_BY_ENTRY)],
+        &[],
+        &sb.to_array(),
+    );
+    (tx, contract_hash)
 }
 
 fn target_vm_cfg_and_compounds(u: &mut Unstructured<'_>, bitmap: &CoverageBitmap) -> FuzzExecOutcome {
@@ -122,92 +380,149 @@ fn target_vm_cfg_and_compounds(u: &mut Unstructured<'_>, bitmap: &CoverageBitmap
         OpCode::APPEND,
         OpCode::PICKITEM,
         OpCode::SETITEM,
+        OpCode::REMOVE,
+        OpCode::CLEARITEMS,
         OpCode::HASKEY,
         OpCode::KEYS,
         OpCode::VALUES,
+        OpCode::PACK,
+        OpCode::PACKSTRUCT,
+        OpCode::PACKMAP,
+        OpCode::CAT,
+        OpCode::SUBSTR,
+        OpCode::LEFT,
+        OpCode::RIGHT,
+        OpCode::MEMCPY,
+        OpCode::ASSERT,
+        OpCode::THROW,
     ];
+    const STACK_TYPES: &[u8] = &[0x00, 0x20, 0x21, 0x28, 0x30, 0x40, 0x41, 0x48];
 
-    let mut script_bytes = Vec::with_capacity(64);
-    let mode = u.int_in_range(0u8..=3).unwrap_or(0);
-    if mode == 0 {
-        // Wrap random core inside structured TRY/CATCH/FINALLY to exercise L2 exception bytes.
-        let body = build_random_body(u, ARITH_AND_STACK, 8);
-        let catch_off = (body.len() + 2) as i8;
-        script_bytes.push(OpCode::TRY.byte());
-        script_bytes.push(catch_off as u8);
-        script_bytes.push(0);
-        script_bytes.extend_from_slice(&body);
-        script_bytes.push(OpCode::ENDTRY.byte());
-        script_bytes.push(3);
-        script_bytes.push(OpCode::ENDTRY.byte());
-        script_bytes.push(2);
-        script_bytes.push(OpCode::RET.byte());
-    } else if mode == 1 {
-        // Leading INITSLOT + bounded countdown loop.
-        let locals = u.int_in_range(1u8..=4).unwrap_or(2);
-        let init_val = u.int_in_range(0u8..=16).unwrap_or(5);
-        script_bytes.extend_from_slice(&[
-            OpCode::INITSLOT.byte(),
-            locals,
-            0,
-            OpCode::PUSH0.byte(),
-            OpCode::STLOC0.byte(),
-            OpCode::PUSH0.byte() + init_val,
-            OpCode::STLOC1.byte(),
-            OpCode::LDLOC1.byte(),
-            OpCode::JMPIFNOT.byte(),
-            11,
-            OpCode::LDLOC0.byte(),
-            OpCode::LDLOC1.byte(),
-            OpCode::ADD.byte(),
-            OpCode::STLOC0.byte(),
-            OpCode::LDLOC1.byte(),
-            OpCode::DEC.byte(),
-            OpCode::STLOC1.byte(),
-            OpCode::JMP.byte(),
-            (-10i8) as u8,
-            OpCode::LDLOC0.byte(),
-            OpCode::RET.byte(),
-        ]);
-        if locals >= 3 && u.arbitrary::<bool>().unwrap_or(false) {
-            script_bytes.insert(script_bytes.len() - 1, OpCode::PUSH1.byte());
-            script_bytes.insert(script_bytes.len() - 1, OpCode::ADD.byte());
+    let hardfork = pick_hardfork(u);
+    let mut script_bytes = Vec::with_capacity(80);
+    let mode = u.int_in_range(0u8..=4).unwrap_or(0);
+    match mode {
+        0 => {
+            // Structured TRY/CATCH: CATCH returns the caught exception item directly
+            // on `result_stack` so L2 exception text & catchability diffs escape `<FAULT>`.
+            let body = build_random_body(u, ARITH_AND_STACK, 10, STACK_TYPES);
+            let catch_off = (5 + body.len()) as u8;
+            script_bytes.push(OpCode::TRY.byte());
+            script_bytes.push(catch_off);
+            script_bytes.push(0);
+            script_bytes.extend_from_slice(&body);
+            script_bytes.push(OpCode::ENDTRY.byte());
+            script_bytes.push(3);
+            script_bytes.push(OpCode::RET.byte()); // catch handler: leave exception on stack
+            script_bytes.push(OpCode::RET.byte()); // normal exit
         }
-    } else if mode == 2 {
-        // BigInt / shift / NEWBUFFER / compound edge probes.
-        let v_hi: i128 = u.arbitrary().unwrap_or(i128::from(i64::MAX));
-        let shift = u.int_in_range(0u8..=40).unwrap_or(10);
-        let buf_len = u.int_in_range(0u8..=16).unwrap_or(4);
-        script_bytes.push(OpCode::PUSHINT128.byte());
-        script_bytes.extend_from_slice(&v_hi.to_le_bytes());
-        script_bytes.push(OpCode::PUSHINT8.byte());
-        script_bytes.push(shift);
-        script_bytes.push(if u.arbitrary::<bool>().unwrap_or(false) {
-            OpCode::SHL.byte()
-        } else {
-            OpCode::SHR.byte()
-        });
-        script_bytes.push(OpCode::PUSHINT8.byte());
-        script_bytes.push(buf_len);
-        script_bytes.push(OpCode::NEWBUFFER.byte());
-        if buf_len > 0 {
-            let idx = u.int_in_range(0u8..=buf_len).unwrap_or(0);
-            let byte_val: i8 = u.arbitrary().unwrap_or(-1);
-            script_bytes.push(OpCode::DUP.byte());
-            script_bytes.push(OpCode::PUSHINT8.byte());
-            script_bytes.push(idx);
-            script_bytes.push(OpCode::PUSHINT8.byte());
-            script_bytes.push(byte_val as u8);
-            script_bytes.push(OpCode::SETITEM.byte());
+        1 => {
+            // Leading INITSLOT + bounded countdown loop.
+            let locals = u.int_in_range(2u8..=4).unwrap_or(2);
+            let init_val = u.int_in_range(0u8..=16).unwrap_or(5);
+            script_bytes.extend_from_slice(&[
+                OpCode::INITSLOT.byte(),
+                locals,
+                0,
+                OpCode::PUSH0.byte(),
+                OpCode::STLOC0.byte(),
+                OpCode::PUSH0.byte() + init_val,
+                OpCode::STLOC1.byte(),
+                OpCode::LDLOC1.byte(),
+                OpCode::JMPIFNOT.byte(),
+                11,
+                OpCode::LDLOC0.byte(),
+                OpCode::LDLOC1.byte(),
+                OpCode::ADD.byte(),
+                OpCode::STLOC0.byte(),
+                OpCode::LDLOC1.byte(),
+                OpCode::DEC.byte(),
+                OpCode::STLOC1.byte(),
+                OpCode::JMP.byte(),
+                (-10i8) as u8,
+                OpCode::LDLOC0.byte(),
+                OpCode::RET.byte(),
+            ]);
+            if locals >= 3 && u.arbitrary::<bool>().unwrap_or(false) {
+                script_bytes.insert(script_bytes.len() - 1, OpCode::PUSH1.byte());
+                script_bytes.insert(script_bytes.len() - 1, OpCode::ADD.byte());
+            }
         }
-        script_bytes.push(OpCode::RET.byte());
-    } else {
-        script_bytes.extend_from_slice(&build_random_body(u, ARITH_AND_STACK, 14));
-        script_bytes.push(OpCode::RET.byte());
+        2 => {
+            // BigInt / shift / buffer slice & copy edge probes.
+            let v_hi: i128 = u.arbitrary().unwrap_or(i128::from(i64::MAX));
+            let shift = u.int_in_range(0u8..=40).unwrap_or(10);
+            let buf_len = u.int_in_range(0u8..=16).unwrap_or(4);
+            script_bytes.push(OpCode::PUSHINT128.byte());
+            script_bytes.extend_from_slice(&v_hi.to_le_bytes());
+            script_bytes.push(OpCode::PUSHINT8.byte());
+            script_bytes.push(shift);
+            script_bytes.push(if u.arbitrary::<bool>().unwrap_or(false) {
+                OpCode::SHL.byte()
+            } else {
+                OpCode::SHR.byte()
+            });
+            script_bytes.push(OpCode::PUSHINT8.byte());
+            script_bytes.push(buf_len);
+            script_bytes.push(OpCode::NEWBUFFER.byte());
+            if buf_len > 0 {
+                let idx = u.int_in_range(0u8..=buf_len).unwrap_or(0);
+                let byte_val: i8 = u.arbitrary().unwrap_or(-1);
+                script_bytes.push(OpCode::DUP.byte());
+                script_bytes.push(OpCode::PUSHINT8.byte());
+                script_bytes.push(idx);
+                script_bytes.push(OpCode::PUSHINT8.byte());
+                script_bytes.push(byte_val as u8);
+                script_bytes.push(OpCode::SETITEM.byte());
+                let slice_op = match u.int_in_range(0u8..=3).unwrap_or(0) {
+                    0 => OpCode::LEFT,
+                    1 => OpCode::RIGHT,
+                    _ => OpCode::CAT,
+                };
+                if slice_op == OpCode::CAT {
+                    script_bytes.push(OpCode::DUP.byte());
+                    script_bytes.push(OpCode::CAT.byte());
+                } else {
+                    script_bytes.push(OpCode::PUSHINT8.byte());
+                    script_bytes.push(u.int_in_range(0u8..=buf_len).unwrap_or(1));
+                    script_bytes.push(slice_op.byte());
+                }
+            }
+            script_bytes.push(OpCode::RET.byte());
+        }
+        3 => {
+            script_bytes.extend_from_slice(&build_random_body(u, ARITH_AND_STACK, 16, STACK_TYPES));
+            script_bytes.push(OpCode::RET.byte());
+        }
+        _ => {
+            // Static slots + CALL + INITSLOT(locals, args) + LDARG/STARG/LDSFLD/STSFLD.
+            let s_val = u.int_in_range(0u8..=16).unwrap_or(3);
+            let a_val = u.int_in_range(0u8..=16).unwrap_or(5);
+            let locals = u.int_in_range(1u8..=3).unwrap_or(1);
+            script_bytes.extend_from_slice(&[
+                OpCode::INITSSLOT.byte(),
+                1,
+                OpCode::PUSH0.byte() + s_val,
+                OpCode::STSFLD0.byte(),
+                OpCode::PUSH0.byte() + a_val,
+                OpCode::CALL.byte(),
+                3, // jump to sub right after RET
+                OpCode::RET.byte(),
+                OpCode::INITSLOT.byte(),
+                locals,
+                1,
+                OpCode::LDARG0.byte(),
+                OpCode::LDSFLD0.byte(),
+                OpCode::ADD.byte(),
+                OpCode::STLOC0.byte(),
+                OpCode::LDLOC0.byte(),
+                OpCode::RET.byte(),
+            ]);
+        }
     }
 
-    let mut new_cov = false;
-    let mut prev = 0x100u64;
+    let mut new_cov = bitmap.record_edge(0x101, hardfork.len() as u64, 1);
+    let mut prev = 0x100u64 ^ u64::from(mode);
     for &b in &script_bytes {
         new_cov |= bitmap.record_edge(prev, u64::from(b), 1);
         prev = u64::from(b);
@@ -254,52 +569,106 @@ fn target_vm_cfg_and_compounds(u: &mut Unstructured<'_>, bitmap: &CoverageBitmap
         internal_bug,
         oracle_req: Some(json!({
             "op": "exec_script",
-            "hardfork": "huyao",
+            "hardfork": hardfork,
             "gas_limit": 20_000_000_000i64,
             "script_hex": hex::encode(script_bytes),
         })),
     }
 }
 
-fn build_random_body(u: &mut Unstructured<'_>, ops: &[OpCode], max_len: usize) -> Vec<u8> {
+fn build_random_body(
+    u: &mut Unstructured<'_>,
+    ops: &[OpCode],
+    max_len: usize,
+    stack_types: &[u8],
+) -> Vec<u8> {
     let pushes = u.int_in_range(2usize..=4).unwrap_or(2);
-    let mut out = Vec::with_capacity(max_len + pushes + 4);
+    let mut out = Vec::with_capacity(max_len + pushes + 6);
     for _ in 0..pushes {
         out.push(ops[u.int_in_range(0usize..=8).unwrap_or(2)].byte());
     }
     let body_len = u.int_in_range(1usize..=max_len).unwrap_or(4);
     for _ in 0..body_len {
-        out.push(ops[u.int_in_range(0usize..=(ops.len() - 1)).unwrap_or(0)].byte());
+        let special = u.int_in_range(0u8..=15).unwrap_or(15);
+        if special == 0 {
+            out.push(OpCode::CONVERT.byte());
+            out.push(stack_types[u.int_in_range(0usize..=(stack_types.len() - 1)).unwrap_or(0)]);
+        } else if special == 1 {
+            out.push(OpCode::ISTYPE.byte());
+            out.push(stack_types[u.int_in_range(0usize..=(stack_types.len() - 1)).unwrap_or(0)]);
+        } else {
+            out.push(ops[u.int_in_range(0usize..=(ops.len() - 1)).unwrap_or(0)].byte());
+        }
     }
     out
 }
 
-fn target_stdlib_crypto_json(u: &mut Unstructured<'_>, bitmap: &CoverageBitmap) -> FuzzExecOutcome {
-    const SAMPLES: &[&str] = &[
-        "/* comment */ {\"a\":1}",
-        "\u{feff}{\"a\":1,\"a\":2}",
-        "{\"x\":1e999}",
-        "{\"bad\":\"\\uD800\"}",
-        "[[[[[[[[1]]]]]]]]",
-        "{\"a\":[1,2,3],\"b\":{\"c\":null}}",
-        "  \"hello\\u0000world\"  ",
-        "{\"k\":-0}",
-        "not json",
-        "{\"x\": 1,}",
-    ];
-    let pick = u.int_in_range(0usize..=(SAMPLES.len() - 1)).unwrap_or(0);
-    let mut s = SAMPLES[pick].to_string();
-    if u.arbitrary::<bool>().unwrap_or(false)
-        && let Ok(extra) = u.arbitrary::<u8>()
-    {
-        s.push((b' ' + (extra % 90)) as char);
+fn gen_json_ast(u: &mut Unstructured<'_>, depth: u8) -> String {
+    if depth == 0 {
+        return match u.int_in_range(0u8..=7).unwrap_or(0) {
+            0 => "null".to_string(),
+            1 => "true".to_string(),
+            2 => "false".to_string(),
+            3 => "-0".to_string(),
+            4 => "1e999".to_string(),
+            5 => u.arbitrary::<i64>().unwrap_or(42).to_string(),
+            6 => "\"\\uD800\"".to_string(),
+            _ => "\"hello\\u0000world\"".to_string(),
+        };
     }
-    let raw_bytes = s.as_bytes();
-    let mut new_cov = bitmap.record_edge(0x200, pick as u64, 1);
+    match u.int_in_range(0u8..=4).unwrap_or(0) {
+        0 => {
+            let n = u.int_in_range(0usize..=3).unwrap_or(1);
+            let mut items = Vec::with_capacity(n);
+            for _ in 0..n {
+                items.push(gen_json_ast(u, depth - 1));
+            }
+            format!("[{}]", items.join(","))
+        }
+        1 => {
+            const KEYS: &[&str] = &["a", "b", "c", "x", "k", "a"];
+            let n = u.int_in_range(0usize..=3).unwrap_or(1);
+            let mut pairs = Vec::with_capacity(n);
+            for _ in 0..n {
+                let k = KEYS[u.int_in_range(0usize..=(KEYS.len() - 1)).unwrap_or(0)];
+                pairs.push(format!("\"{k}\":{}", gen_json_ast(u, depth - 1)));
+            }
+            format!("{{{}}}", pairs.join(","))
+        }
+        2 => format!("/*c*/{}", gen_json_ast(u, depth - 1)),
+        3 => format!("\u{feff}{}", gen_json_ast(u, depth - 1)),
+        _ => gen_json_ast(u, 0),
+    }
+}
 
-    if u.arbitrary::<bool>().unwrap_or(false) {
-        // Exercise `oracle_filter` JSONPath edge cases.
-        const PATHS: &[&str] = &["$.a", "$.a[*]", "$..c", "$[0]", "", "$.missing", "$[?(@.x>0)]"];
+fn target_stdlib_crypto_json(u: &mut Unstructured<'_>, bitmap: &CoverageBitmap) -> FuzzExecOutcome {
+    let depth = u.int_in_range(0u8..=3).unwrap_or(2);
+    let mut s = gen_json_ast(u, depth);
+    // Occasional syntax mutation (trailing comma / truncation / bad byte).
+    let mut_kind = u.int_in_range(0u8..=4).unwrap_or(0);
+    if mut_kind == 0 && s.len() > 2 {
+        s.pop();
+    } else if mut_kind == 1 {
+        s.push(',');
+    } else if mut_kind == 2 {
+        s.push((b' ' + (u.arbitrary::<u8>().unwrap_or(0) % 90)) as char);
+    }
+    let mut new_cov = bitmap.record_edge(0x200, u64::from(mut_kind), 1);
+
+    let sub = u.int_in_range(0u8..=2).unwrap_or(0);
+    if sub == 0 {
+        const PATHS: &[&str] = &[
+            "$.a",
+            "$.a[*]",
+            "$..c",
+            "$[0,1]",
+            "$[-1:]",
+            "$.*",
+            "$.a.b",
+            "$[?(@.x>0)]",
+            "",
+            "$.missing",
+        ];
         let fp = PATHS[u.int_in_range(0usize..=(PATHS.len() - 1)).unwrap_or(0)];
         new_cov |= bitmap.record_edge(0x210, fp.len() as u64, 1);
         return FuzzExecOutcome {
@@ -313,65 +682,297 @@ fn target_stdlib_crypto_json(u: &mut Unstructured<'_>, bitmap: &CoverageBitmap) 
         };
     }
 
-    // Build NeoVM script invoking StdLib.jsonDeserialize or base64UrlEncode via hash literal.
-    let stdlib_hash = neo_execution::native::NativeContract::hash(&neo_execution::StdLib::new());
-    let method = match u.int_in_range(0u8..=4).unwrap_or(0) {
-        0 => "jsonDeserialize",
-        1 => "base64Encode",
-        2 => "base64UrlEncode",
-        3 => "base58Encode",
-        _ => "strLen",
-    };
-    let payload: Vec<u8> = if method == "jsonDeserialize" {
-        raw_bytes.to_vec()
-    } else {
-        let len = u.int_in_range(0usize..=16).unwrap_or(4);
+    let hardfork = pick_hardfork(u);
+    let mut sb = ScriptBuilder::new();
+    let rand_bytes = |u: &mut Unstructured<'_>, max: usize| -> Vec<u8> {
+        let len = u.int_in_range(0usize..=max).unwrap_or(4);
         let mut b = vec![0u8; len];
         for x in &mut b {
-            *x = u.arbitrary().unwrap_or(0xFF);
+            *x = u.arbitrary().unwrap_or(0xAB);
         }
         b
     };
-    let mut sb = neo_vm::ScriptBuilder::new();
-    sb.emit_push_byte_array(&payload);
-    sb.emit_push_int(1);
+
+    let (contract_hash, method, arg_count) = if sub == 1 {
+        let stdlib_hash = NativeContract::hash(&StdLib::new());
+        let choice = u.int_in_range(0u8..=13).unwrap_or(0);
+        new_cov |= bitmap.record_edge(0x220, u64::from(choice), 1);
+        match choice {
+            0 => {
+                sb.emit_push_byte_array(s.as_bytes());
+                (stdlib_hash, "jsonDeserialize", 1)
+            }
+            1 => {
+                let v = u.arbitrary::<i64>().unwrap_or(7);
+                sb.emit_push_int(v);
+                (stdlib_hash, "jsonSerialize", 1)
+            }
+            2 => {
+                sb.emit_push_byte_array(&rand_bytes(u, 16));
+                (stdlib_hash, "serialize", 1)
+            }
+            3 => {
+                sb.emit_push_byte_array(&rand_bytes(u, 16));
+                (stdlib_hash, "deserialize", 1)
+            }
+            4 => {
+                let base = if u.arbitrary::<bool>().unwrap_or(false) { 16 } else { 10 };
+                sb.emit_push_int(base);
+                sb.emit_push_int(u.arbitrary::<i64>().unwrap_or(-42));
+                (stdlib_hash, "itoa", 2)
+            }
+            5 => {
+                let base = if u.arbitrary::<bool>().unwrap_or(false) { 16 } else { 10 };
+                sb.emit_push_int(base);
+                let num = if base == 16 { "7fff" } else { "-12345" };
+                sb.emit_push_byte_array(num.as_bytes());
+                (stdlib_hash, "atoi", 2)
+            }
+            6 => {
+                sb.emit_push_byte_array(&rand_bytes(u, 16));
+                (stdlib_hash, "base64Encode", 1)
+            }
+            7 => {
+                sb.emit_push_byte_array(b"SGVsbG8td29ybGQ=");
+                (stdlib_hash, "base64Decode", 1)
+            }
+            8 => {
+                sb.emit_push_byte_array(&rand_bytes(u, 16));
+                (stdlib_hash, "base64UrlEncode", 1)
+            }
+            9 => {
+                sb.emit_push_byte_array(b"SGVsbG8td29ybGQ");
+                (stdlib_hash, "base64UrlDecode", 1)
+            }
+            10 => {
+                sb.emit_push_byte_array(&rand_bytes(u, 16));
+                (stdlib_hash, "base58CheckEncode", 1)
+            }
+            11 => {
+                let needle = rand_bytes(u, 3);
+                let hay = rand_bytes(u, 12);
+                sb.emit_push_int(0);
+                sb.emit_push_byte_array(&needle);
+                sb.emit_push_byte_array(&hay);
+                (stdlib_hash, "memorySearch", 3)
+            }
+            12 => {
+                sb.emit_push_byte_array(b",");
+                sb.emit_push_byte_array(b"a,b,,c");
+                (stdlib_hash, "stringSplit", 2)
+            }
+            _ => {
+                sb.emit_push_byte_array(s.as_bytes());
+                (stdlib_hash, "strLen", 1)
+            }
+        }
+    } else {
+        let crypto_hash = NativeContract::hash(&CryptoLib::new());
+        let choice = u.int_in_range(0u8..=7).unwrap_or(0);
+        new_cov |= bitmap.record_edge(0x230, u64::from(choice), 1);
+        match choice {
+            0 => {
+                sb.emit_push_byte_array(&rand_bytes(u, 24));
+                (crypto_hash, "sha256", 1)
+            }
+            1 => {
+                sb.emit_push_byte_array(&rand_bytes(u, 24));
+                (crypto_hash, "ripemd160", 1)
+            }
+            2 => {
+                sb.emit_push_int(i64::from(u.arbitrary::<u32>().unwrap_or(0)));
+                sb.emit_push_byte_array(&rand_bytes(u, 24));
+                (crypto_hash, "murmur32", 2)
+            }
+            3 => {
+                sb.emit_push_byte_array(&rand_bytes(u, 24));
+                (crypto_hash, "keccak256", 1)
+            }
+            4 | 5 => {
+                let msg = rand_bytes(u, 16);
+                let priv_k = [0x33u8; 32];
+                let (pub_k, mut sig, curve) = if choice == 4 {
+                    let p = Secp256r1Crypto::derive_public_key(&priv_k).expect("r1 pub");
+                    let sg = Secp256r1Crypto::sign(&msg, &priv_k).expect("r1 sig").to_vec();
+                    (p, sg, 23i64)
+                } else {
+                    let p = Secp256k1Crypto::derive_public_key(&priv_k)
+                        .expect("k1 pub")
+                        .to_vec();
+                    let sg = Secp256k1Crypto::sign(&msg, &priv_k).expect("k1 sig").to_vec();
+                    (p, sg, 22i64)
+                };
+                if u.arbitrary::<bool>().unwrap_or(false) && !sig.is_empty() {
+                    sig[0] ^= 0x01;
+                }
+                sb.emit_push_int(curve);
+                sb.emit_push_byte_array(&sig);
+                sb.emit_push_byte_array(&pub_k);
+                sb.emit_push_byte_array(&msg);
+                (crypto_hash, "verifyWithECDsa", 4)
+            }
+            6 => {
+                let msg = rand_bytes(u, 32);
+                let sig = rand_bytes(u, 65);
+                sb.emit_push_byte_array(&sig);
+                sb.emit_push_byte_array(&msg);
+                (crypto_hash, "recoverSecp256K1", 2)
+            }
+            _ => {
+                sb.emit_push_byte_array(&rand_bytes(u, 48));
+                (crypto_hash, "bls12381Deserialize", 1)
+            }
+        }
+    };
+
+    sb.emit_push_int(arg_count);
     sb.emit_opcode(OpCode::PACK);
     sb.emit_push_int(i64::from(CallFlags::ALL.bits()));
     sb.emit_push_byte_array(method.as_bytes());
-    sb.emit_push_byte_array(&stdlib_hash.to_bytes());
+    sb.emit_push_byte_array(&contract_hash.to_bytes());
     let _ = sb.emit_syscall("System.Contract.Call");
     sb.emit_opcode(OpCode::RET);
-    let script_bytes = sb.to_array();
-    new_cov |= bitmap.record_edge(0x220, method.len() as u64, 1);
 
     FuzzExecOutcome {
         new_coverage: new_cov,
         internal_bug: None,
         oracle_req: Some(json!({
             "op": "exec_script",
-            "hardfork": "huyao",
+            "hardfork": hardfork,
             "gas_limit": 20_000_000_000i64,
-            "script_hex": hex::encode(script_bytes),
+            "script_hex": hex::encode(sb.to_array()),
         })),
     }
 }
 
 fn target_stateful_multiblock(u: &mut Unstructured<'_>, bitmap: &CoverageBitmap) -> FuzzExecOutcome {
-    let n_blocks = u.int_in_range(2usize..=6).unwrap_or(3);
+    let bft = oracle_bft_account();
+    let gas_hash = GasToken::contract_hash();
+    let neo_hash = NeoToken::contract_hash();
+    let users: [UInt160; 4] = [
+        UInt160::from_bytes(&[0xA1; 20]).expect("u0"),
+        UInt160::from_bytes(&[0xA2; 20]).expect("u1"),
+        UInt160::from_bytes(&[0xA3; 20]).expect("u2"),
+        UInt160::from_bytes(&[0xA4; 20]).expect("u3"),
+    ];
+    let n_blocks = u.int_in_range(2usize..=5).unwrap_or(3);
     let mut blocks = Vec::with_capacity(n_blocks);
-    let mut prev_ts = 1_700_000_000_000u64;
+    let mut prev_ts = DEFAULT_TIMESTAMP_MS;
+    let mut nonce = u.int_in_range(1u32..=10_000).unwrap_or(1);
     let mut new_cov = bitmap.record_edge(0x300, n_blocks as u64, 1);
-    for i in 0..n_blocks {
+
+    // Block 1: deploy StorageProbe contract and fund user accounts.
+    let (deploy_tx, probe_hash) = build_probe_contract_deploy_tx(&bft, nonce);
+    nonce = nonce.wrapping_add(1);
+    let fund_gas = build_transfer_script(&gas_hash, &bft, &users[0], 10_000_000_000);
+    let fund_tx = build_pusht_tx(
+        nonce,
+        100_000_000,
+        500_000,
+        100,
+        &[(bft, WitnessScope::CALLED_BY_ENTRY)],
+        &[],
+        &fund_gas,
+    );
+    nonce = nonce.wrapping_add(1);
+    prev_ts += u.int_in_range(5_000u64..=20_000).unwrap_or(15_000);
+    blocks.push(json!({
+        "block_index": 1u32,
+        "timestamp": prev_ts,
+        "primary_index": u.int_in_range(0u8..=6).unwrap_or(0),
+        "txs": [hex::encode(deploy_tx), hex::encode(fund_tx)],
+    }));
+
+    let keys: [&[u8]; 4] = [b"k0", b"k1", b"k2", b"k3"];
+    for i in 1..n_blocks {
         prev_ts += u.int_in_range(1_000u64..=30_000).unwrap_or(15_000);
         let primary = u.int_in_range(0u8..=6).unwrap_or(0);
-        new_cov |= bitmap.record_edge(0x301 + i as u64, u64::from(primary), 1);
+        let tx_count = u.int_in_range(1usize..=4).unwrap_or(2);
+        let mut txs = Vec::with_capacity(tx_count);
+        for _ in 0..tx_count {
+            let kind = u.int_in_range(0u8..=3).unwrap_or(0);
+            new_cov |= bitmap.record_edge(0x310 + i as u64, u64::from(kind), 1);
+            let tx = match kind {
+                0 => {
+                    // Storage.Local.Put + Delete + FindWithStart inside deployed contract.
+                    let k = keys[u.int_in_range(0usize..=3).unwrap_or(0)];
+                    let dk = keys[u.int_in_range(0usize..=3).unwrap_or(1)];
+                    let val = [u.arbitrary::<u8>().unwrap_or(0x42); 4];
+                    let mut sb = ScriptBuilder::new();
+                    sb.emit_push_byte_array(dk);
+                    sb.emit_push_byte_array(&val);
+                    sb.emit_push_byte_array(k);
+                    sb.emit_push_int(3);
+                    sb.emit_opcode(OpCode::PACK);
+                    sb.emit_push_int(i64::from(CallFlags::ALL.bits()));
+                    sb.emit_push_byte_array(b"mutate");
+                    sb.emit_push_byte_array(&probe_hash.to_bytes());
+                    let _ = sb.emit_syscall("System.Contract.Call");
+                    sb.emit_opcode(OpCode::RET);
+                    build_pusht_tx(
+                        nonce,
+                        100_000_000,
+                        200_000,
+                        100,
+                        &[(bft, WitnessScope::CALLED_BY_ENTRY)],
+                        &[],
+                        &sb.to_array(),
+                    )
+                }
+                1 => {
+                    let to = &users[u.int_in_range(0usize..=3).unwrap_or(0)];
+                    let amt = i64::from(u.int_in_range(1u32..=100_000).unwrap_or(10));
+                    let script = build_transfer_script(&gas_hash, &bft, to, amt);
+                    build_pusht_tx(
+                        nonce,
+                        100_000_000,
+                        200_000,
+                        100,
+                        &[(bft, WitnessScope::CALLED_BY_ENTRY)],
+                        &[],
+                        &script,
+                    )
+                }
+                2 => {
+                    let to = &users[u.int_in_range(0usize..=3).unwrap_or(1)];
+                    let amt = i64::from(u.int_in_range(1u32..=10).unwrap_or(1));
+                    let script = build_transfer_script(&neo_hash, &bft, to, amt);
+                    build_pusht_tx(
+                        nonce,
+                        100_000_000,
+                        200_000,
+                        100,
+                        &[(bft, WitnessScope::CALLED_BY_ENTRY)],
+                        &[],
+                        &script,
+                    )
+                }
+                _ => {
+                    // User-to-user transfer or NEO vote probe.
+                    let to = &users[u.int_in_range(1usize..=3).unwrap_or(2)];
+                    let script = build_transfer_script(&gas_hash, &users[0], to, 1_000);
+                    build_pusht_tx(
+                        nonce,
+                        100_000_000,
+                        200_000,
+                        100,
+                        &[(users[0], WitnessScope::CALLED_BY_ENTRY)],
+                        &[],
+                        &script,
+                    )
+                }
+            };
+            nonce = nonce.wrapping_add(1);
+            txs.push(hex::encode(tx));
+        }
         blocks.push(json!({
             "block_index": (i + 1) as u32,
             "timestamp": prev_ts,
             "primary_index": primary,
-            "txs": [],
+            "txs": txs,
         }));
     }
+
     FuzzExecOutcome {
         new_coverage: new_cov,
         internal_bug: None,
@@ -478,16 +1079,96 @@ fn target_mpt_trie_and_proofs(u: &mut Unstructured<'_>, bitmap: &CoverageBitmap)
     }
 }
 
+fn sorted_consensus_validators() -> Vec<([u8; 32], Vec<u8>, Vec<u8>, UInt160)> {
+    static VALS: OnceLock<Vec<([u8; 32], Vec<u8>, Vec<u8>, UInt160)>> = OnceLock::new();
+    VALS.get_or_init(|| {
+        let mut entries = Vec::with_capacity(7);
+        for i in 0u8..7 {
+            let priv_k = [i + 1; 32];
+            let (pub_k, ver, acct) = account_from_priv(&priv_k);
+            entries.push((priv_k, pub_k, ver, acct));
+        }
+        // Match Neo C# ECPoint.CompareTo order: X coordinate bytes then Y parity.
+        entries.sort_by(|a, b| a.1[1..].cmp(&b.1[1..]).then_with(|| a.1[0].cmp(&b.1[0])));
+        entries
+    })
+    .clone()
+}
+
+fn sign_dbft_extensible(
+    priv_k: &[u8; 32],
+    ver: &[u8],
+    acct: &UInt160,
+    block_index: u32,
+    data: &[u8],
+) -> (Vec<u8>, [u8; 32]) {
+    let mut w = BinaryWriter::new();
+    let _ = w.write_var_bytes(b"dBFT");
+    let _ = w.write_u32(0);
+    let _ = w.write_u32(block_index);
+    let _ = w.write_bytes(&acct.to_bytes());
+    let _ = w.write_var_bytes(data);
+    let unsigned = w.into_bytes();
+    let ext_hash = Crypto::sha256(&unsigned);
+    let mut sign_data = Vec::with_capacity(4 + 32);
+    sign_data.extend_from_slice(&ORACLE_NETWORK_MAGIC.to_le_bytes());
+    sign_data.extend_from_slice(&ext_hash);
+    let sig = Secp256r1Crypto::sign(&sign_data, priv_k).expect("sign dbft");
+    let mut inv_sb = ScriptBuilder::new();
+    inv_sb.emit_push_byte_array(&sig);
+    let inv = inv_sb.to_array();
+    let mut full = unsigned;
+    let mut ww = BinaryWriter::new();
+    let _ = ww.write_u8(1);
+    let _ = ww.write_var_bytes(&inv);
+    let _ = ww.write_var_bytes(ver);
+    full.extend_from_slice(&ww.into_bytes());
+    (full, ext_hash)
+}
+
+fn consensus_body(
+    msg_type: u8,
+    block_index: u32,
+    validator_index: u8,
+    view_number: u8,
+    body: &[u8],
+) -> Vec<u8> {
+    let mut data = Vec::with_capacity(7 + body.len());
+    data.push(msg_type);
+    data.extend_from_slice(&block_index.to_le_bytes());
+    data.push(validator_index);
+    data.push(view_number);
+    data.extend_from_slice(body);
+    data
+}
+
 fn target_dbft_mixed_mesh(u: &mut Unstructured<'_>, bitmap: &CoverageBitmap) -> FuzzExecOutcome {
-    let steps_len = u.int_in_range(2usize..=8).unwrap_or(4);
+    let vals = sorted_consensus_validators();
+    let privkeys: Vec<String> = vals.iter().map(|(pk, _, _, _)| hex::encode(pk)).collect();
+    let standby_points: Vec<ECPoint> = vals
+        .iter()
+        .map(|(_, pk, _, _)| ECPoint::from_bytes_with_curve(ECCurve::secp256r1(), pk).expect("ec"))
+        .collect();
+    let mut settings = ProtocolSettings::default_settings();
+    settings.network = ORACLE_NETWORK_MAGIC;
+    settings.standby_committee = standby_points;
+    settings.validators_count = 7;
+    settings.milliseconds_per_block = 15_000;
+    settings.hardforks.clear();
+    settings.hardforks.insert(Hardfork::HfAspidochelone, 0);
+    let genesis_hash_le = create_genesis_block(&settings).hash().to_array();
+
+    let steps_len = u.int_in_range(3usize..=10).unwrap_or(6);
     let my_idx = u.int_in_range(0u8..=6).unwrap_or(0);
-    let start_ts = 1_700_000_000_000u64;
+    let start_ts = DEFAULT_TIMESTAMP_MS;
     let mut ts = start_ts;
+    let mut last_prep_hash = genesis_hash_le;
+    let mut cached_payloads: Vec<String> = Vec::new();
     let mut steps = Vec::with_capacity(steps_len);
     let mut new_cov = bitmap.record_edge(0x500, u64::from(my_idx), 1);
 
     for _ in 0..steps_len {
-        let choice = u.int_in_range(0u8..=2).unwrap_or(0);
+        let choice = u.int_in_range(0u8..=8).unwrap_or(0);
         new_cov |= bitmap.record_edge(0x501, u64::from(choice), 1);
         match choice {
             0 => {
@@ -498,17 +1179,81 @@ fn target_dbft_mixed_mesh(u: &mut Unstructured<'_>, bitmap: &CoverageBitmap) -> 
                 ts += u.int_in_range(15_000u64..=45_000).unwrap_or(30_000);
                 steps.push(json!({ "action": "timer", "timestamp": ts }));
             }
+            2 => {
+                // Signed PrepareRequest from primary for selected view.
+                let view = u.int_in_range(0u8..=2).unwrap_or(0);
+                let primary = ((1u32 + u32::from(view)) % 7) as usize;
+                let (pk, _, ver, acct) = &vals[primary];
+                let mut body = Vec::with_capacity(4 + 32 + 16 + 1);
+                body.extend_from_slice(&0u32.to_le_bytes());
+                body.extend_from_slice(&genesis_hash_le);
+                body.extend_from_slice(&ts.to_le_bytes());
+                body.extend_from_slice(&u.arbitrary::<u64>().unwrap_or(42).to_le_bytes());
+                body.push(0); // 0 txs
+                let data = consensus_body(0x20, 1, primary as u8, view, &body);
+                let (wire, prep_hash) = sign_dbft_extensible(pk, ver, acct, 1, &data);
+                last_prep_hash = prep_hash;
+                let ph = hex::encode(wire);
+                cached_payloads.push(ph.clone());
+                steps.push(json!({ "action": "message", "payload_hex": ph }));
+            }
+            3 => {
+                // Signed PrepareResponse referencing last PrepareRequest hash.
+                let v_idx = u.int_in_range(0usize..=6).unwrap_or(1);
+                let view = u.int_in_range(0u8..=2).unwrap_or(0);
+                let (pk, _, ver, acct) = &vals[v_idx];
+                let data = consensus_body(0x21, 1, v_idx as u8, view, &last_prep_hash);
+                let (wire, _) = sign_dbft_extensible(pk, ver, acct, 1, &data);
+                let ph = hex::encode(wire);
+                cached_payloads.push(ph.clone());
+                steps.push(json!({ "action": "message", "payload_hex": ph }));
+            }
+            4 => {
+                // Signed ChangeView.
+                let v_idx = u.int_in_range(0usize..=6).unwrap_or(2);
+                let view = u.int_in_range(0u8..=1).unwrap_or(0);
+                let reason = u.int_in_range(0u8..=3).unwrap_or(0);
+                let (pk, _, ver, acct) = &vals[v_idx];
+                let mut body = Vec::with_capacity(10);
+                body.extend_from_slice(&ts.to_le_bytes());
+                body.push(reason);
+                body.push(0);
+                let data = consensus_body(0x00, 1, v_idx as u8, view, &body);
+                let (wire, _) = sign_dbft_extensible(pk, ver, acct, 1, &data);
+                let ph = hex::encode(wire);
+                cached_payloads.push(ph.clone());
+                steps.push(json!({ "action": "message", "payload_hex": ph }));
+            }
+            5 => {
+                // Signed Commit.
+                let v_idx = u.int_in_range(0usize..=6).unwrap_or(3);
+                let view = u.int_in_range(0u8..=1).unwrap_or(0);
+                let (pk, _, ver, acct) = &vals[v_idx];
+                let mut sign_data = Vec::with_capacity(4 + 32);
+                sign_data.extend_from_slice(&ORACLE_NETWORK_MAGIC.to_le_bytes());
+                sign_data.extend_from_slice(&last_prep_hash);
+                let sig = Secp256r1Crypto::sign(&sign_data, pk).expect("commit sig");
+                let data = consensus_body(0x30, 1, v_idx as u8, view, &sig);
+                let (wire, _) = sign_dbft_extensible(pk, ver, acct, 1, &data);
+                steps.push(json!({ "action": "message", "payload_hex": hex::encode(wire) }));
+            }
+            6 => {
+                // Signed RecoveryRequest.
+                let v_idx = u.int_in_range(0usize..=6).unwrap_or(4);
+                let view = u.int_in_range(0u8..=1).unwrap_or(0);
+                let (pk, _, ver, acct) = &vals[v_idx];
+                let data = consensus_body(0x40, 1, v_idx as u8, view, &ts.to_le_bytes());
+                let (wire, _) = sign_dbft_extensible(pk, ver, acct, 1, &data);
+                steps.push(json!({ "action": "message", "payload_hex": hex::encode(wire) }));
+            }
+            7 if !cached_payloads.is_empty() => {
+                // Duplicate replay of an earlier signed dBFT message.
+                let idx = u.int_in_range(0usize..=(cached_payloads.len() - 1)).unwrap_or(0);
+                steps.push(json!({ "action": "message", "payload_hex": cached_payloads[idx] }));
+            }
             _ => steps.push(json!({ "action": "snapshot" })),
         }
     }
-
-    let privkeys: Vec<String> = (1u8..=7)
-        .map(|k| {
-            let mut raw = [0u8; 32];
-            raw[31] = k;
-            hex::encode(raw)
-        })
-        .collect();
 
     FuzzExecOutcome {
         new_coverage: new_cov,
@@ -526,52 +1271,137 @@ fn target_dbft_mixed_mesh(u: &mut Unstructured<'_>, bitmap: &CoverageBitmap) -> 
 }
 
 fn target_mempool_and_fees(u: &mut Unstructured<'_>, bitmap: &CoverageBitmap) -> FuzzExecOutcome {
-    let net_fee = u.int_in_range(0i64..=5_000_000).unwrap_or(100_000);
-    let sys_fee = u.int_in_range(0i64..=5_000_000).unwrap_or(100_000);
-    let scope_byte = u.int_in_range(0u8..=1).unwrap_or(1);
-    let cond = if scope_byte == 1 {
-        WitnessCondition::Boolean { value: true }
-    } else {
-        WitnessCondition::CalledByEntry
-    };
-    let mut tx = Transaction::new();
-    tx.set_nonce(u.arbitrary().unwrap_or(42));
-    tx.set_system_fee(sys_fee);
-    tx.set_network_fee(net_fee);
-    tx.set_valid_until_block(u.int_in_range(1u32..=200).unwrap_or(10));
-    tx.set_script(vec![OpCode::RET.byte()]);
-    tx.add_signer(Signer {
-        account: UInt160::zero(),
-        scopes: WitnessScope::CUSTOM_CONTRACTS,
-        allowed_contracts: Vec::new(),
-        allowed_groups: Vec::new(),
-        rules: vec![neo_protocol::payloads::WitnessRule::new(
-            neo_protocol::payloads::WitnessRuleAction::Allow,
-            cond,
-        )],
-    });
-    tx.add_witness(Witness::new_with_scripts(vec![], vec![OpCode::PUSH1.byte()]));
-    let mut attr_choice = 0u64;
-    if u.arbitrary::<bool>().unwrap_or(false) {
-        tx.add_attribute(TransactionAttribute::high_priority());
-        attr_choice = 1;
+    let bft = oracle_bft_account();
+    let gas_hash = GasToken::contract_hash();
+    let priv1 = [0x11u8; 32];
+    let priv2 = [0x22u8; 32];
+    let (_, _, acct1) = account_from_priv(&priv1);
+    let (_, _, acct2) = account_from_priv(&priv2);
+
+    // Block 1 funds both real P-256 test accounts so mempool_sim tests pass balance & witness checks.
+    let mut fund_sb = ScriptBuilder::new();
+    for acct in [acct1, acct2] {
+        fund_sb.emit_opcode(OpCode::PUSHNULL);
+        fund_sb.emit_push_int(100_000_000_000);
+        fund_sb.emit_push_byte_array(&acct.to_bytes());
+        fund_sb.emit_push_byte_array(&bft.to_bytes());
+        fund_sb.emit_push_int(4);
+        fund_sb.emit_opcode(OpCode::PACK);
+        fund_sb.emit_push_int(i64::from(CallFlags::ALL.bits()));
+        fund_sb.emit_push_byte_array(b"transfer");
+        fund_sb.emit_push_byte_array(&gas_hash.to_bytes());
+        let _ = fund_sb.emit_syscall("System.Contract.Call");
+        fund_sb.emit_opcode(OpCode::ASSERT);
     }
+    fund_sb.emit_opcode(OpCode::RET);
+    let fund_tx = build_pusht_tx(
+        1,
+        500_000_000,
+        500_000,
+        100,
+        &[(bft, WitnessScope::CALLED_BY_ENTRY)],
+        &[],
+        &fund_sb.to_array(),
+    );
 
-    let mut w = BinaryWriter::new();
-    let _ = tx.serialize(&mut w);
-    let tx_hex = hex::encode(w.into_bytes());
-    let new_cov = bitmap.record_edge(0x600, attr_choice, 1);
+    let max_txs = u.int_in_range(2u64..=10).unwrap_or(5);
+    let n_steps = u.int_in_range(3usize..=8).unwrap_or(5);
+    let mut steps = Vec::with_capacity(n_steps);
+    let mut seen_txs: Vec<(String, UInt256)> = Vec::new();
+    let mut new_cov = bitmap.record_edge(0x600, max_txs, 1);
 
-    // Sanity-touch native registry & default settings so the target links protocol rules.
-    let _ = (default_native_services(), ProtocolSettings::default());
+    for i in 0..n_steps {
+        let kind = u.int_in_range(0u8..=7).unwrap_or(0);
+        new_cov |= bitmap.record_edge(0x610, u64::from(kind), 1);
+        match kind {
+            0 | 1 => {
+                // Valid funded P-256 signed tx with varied network/system fee.
+                let signer = if kind == 0 { &priv1 } else { &priv2 };
+                let net_fee = u.int_in_range(100_000i64..=5_000_000).unwrap_or(200_000);
+                let sys_fee = u.int_in_range(0i64..=2_000_000).unwrap_or(100_000);
+                let (raw, h) = build_signed_tx(
+                    signer,
+                    100 + i as u32,
+                    sys_fee,
+                    net_fee,
+                    50,
+                    WitnessScope::CALLED_BY_ENTRY,
+                    &[],
+                    &[OpCode::RET.byte()],
+                );
+                let hx = hex::encode(raw);
+                seen_txs.push((hx.clone(), h));
+                steps.push(json!({ "action": "try_add", "tx_hex": hx }));
+            }
+            2 if !seen_txs.is_empty() => {
+                // Conflicts / RBF attempt against a previously admitted tx.
+                let target_idx = u.int_in_range(0usize..=(seen_txs.len() - 1)).unwrap_or(0);
+                let conflict_hash = seen_txs[target_idx].1;
+                let net_fee = u.int_in_range(500_000i64..=10_000_000).unwrap_or(5_000_000);
+                let (raw, h) = build_signed_tx(
+                    &priv1,
+                    200 + i as u32,
+                    100_000,
+                    net_fee,
+                    50,
+                    WitnessScope::CALLED_BY_ENTRY,
+                    &[TransactionAttribute::Conflicts(Conflicts::new(conflict_hash))],
+                    &[OpCode::RET.byte()],
+                );
+                let hx = hex::encode(raw);
+                seen_txs.push((hx.clone(), h));
+                steps.push(json!({ "action": "try_add", "tx_hex": hx }));
+            }
+            3 if !seen_txs.is_empty() => {
+                // Duplicate tx resubmission.
+                let idx = u.int_in_range(0usize..=(seen_txs.len() - 1)).unwrap_or(0);
+                steps.push(json!({ "action": "try_add", "tx_hex": seen_txs[idx].0 }));
+            }
+            4 => {
+                // Expired or zero-fee or HighPriority policy rejection.
+                let valid_until = if u.arbitrary::<bool>().unwrap_or(false) { 1 } else { 50 };
+                let net_fee = if valid_until == 1 { 500_000 } else { 0 };
+                let attrs = if u.arbitrary::<bool>().unwrap_or(false) {
+                    vec![TransactionAttribute::high_priority()]
+                } else {
+                    Vec::new()
+                };
+                let (raw, _) = build_signed_tx(
+                    &priv1,
+                    300 + i as u32,
+                    100_000,
+                    net_fee,
+                    valid_until,
+                    WitnessScope::CALLED_BY_ENTRY,
+                    &attrs,
+                    &[OpCode::RET.byte()],
+                );
+                steps.push(json!({ "action": "try_add", "tx_hex": hex::encode(raw) }));
+            }
+            5 => {
+                steps.push(json!({ "action": "sorted_verified", "max_count": max_txs }));
+            }
+            6 if !seen_txs.is_empty() => {
+                // Confirm one admitted tx in a block to exercise conflict/confirm eviction.
+                let idx = u.int_in_range(0usize..=(seen_txs.len() - 1)).unwrap_or(0);
+                steps.push(json!({ "action": "persist_block", "txs": [seen_txs[idx].0] }));
+            }
+            _ => {
+                steps.push(json!({ "action": "snapshot_state" }));
+            }
+        }
+    }
+    steps.push(json!({ "action": "snapshot_state" }));
 
     FuzzExecOutcome {
         new_coverage: new_cov,
         internal_bug: None,
         oracle_req: Some(json!({
-            "op": "verify_tx",
+            "op": "mempool_sim",
             "hardfork": "huyao",
-            "tx_hex": tx_hex,
+            "max_transactions": max_txs,
+            "blocks": [{ "timestamp": DEFAULT_TIMESTAMP_MS + 15_000, "txs": [hex::encode(fund_tx)] }],
+            "steps": steps,
         })),
     }
 }

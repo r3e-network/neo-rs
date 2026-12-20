@@ -132,8 +132,8 @@
 ### 5.4 `THREE_WAY_SPLIT`（确定性 `3` / 模糊 `3` + `dbft_mixed_mesh` `139`）
 
 1. **`dbft_decode` `case_7725` / `case_7730`（簇 `4b675ebbe54e` ×2）**：`RecoveryMessage` 含两个 `ChangeViewPayloadCompact`（`validator_index` 为 `2`、`0`）且带尾随字节。C#（`D:\Git\neo-node-v3.11.3\plugins\DBFTPlugin\Messages\RecoveryMessage\RecoveryMessage.cs:42,114`）保留 `Dictionary` 插入顺序 `[2, 0]`；`neo-rs`（`neo-consensus/src/messages/recovery.rs:258-259`）解析出完全相同字段后按 `validator_index` 升序序列化为 `[0, 2]`；NeoGo 拒绝尾随字节（`trailing bytes in RecoveryMessage`）。**属重序列化顺序差异，非字段解析差异。**
-2. **`plugins_rpc_batch` `case_7968`（簇 `0684707f1e64` ×1）**：已修复 `neo-vm/src/error.rs:313` `"ABORT is executed."` 末尾句点，`responses[5]` 现已与 C# 完全一致；当前剩余差异前移至 `responses[6]`（循环引用数组触发 `System.Runtime.Notify` 时 C# 返回 `"Specified method is not supported."`，`neo-rs` 返回详细 `"Interop service error: ... Circular reference detected while serializing array"`，NeoGo 缺失 `exception`/`invocations` 字段）。
-3. **模糊 `wire_partition_and_rpc` `rpc_batch` `getstateheight`（×3）**：未挂载 `StateService` 插件的 `rpc_batch` 场景下，C# 返回 `-32601 Method not found`；NeoGo 返回 `validatedrootindex: 0`；`neo-rs` 返回 `validatedrootindex: null`。
+2. **`plugins_rpc_batch` `case_7968`（簇 `0684707f1e64` ×1）**：已修复 `neo-vm/src/error.rs:313` `"ABORT is executed."` 末尾句点及 `System.Runtime.Notify` 循环引用/不支持类型异常对齐（新增 `VmError::NotSupported` `"Specified method is not supported."` 并对齐 `runtime_notify_legacy` 校验序），`responses[5]` 与 `responses[6]` 现均已与 C# 完全一致；当前剩余差异前移至最后的 `responses[23]`（`getnep11properties` 传入非十六进制 tokenId `'dG9rMQ=='` 时 C# 返回 .NET `FormatException` `-2146233033`，`neo-rs` 返回标准 JSON-RPC `-32602 Invalid params`，已在 `parity_plugins_rpc.py:214` 归一化）。
+3. **模糊 `wire_partition_and_rpc` `rpc_batch` `getstateheight`（已清零 `0`）**：修复 `tools/parity-oracle/src/rpc_ops.rs` 仅在 `op == "state_rpc_batch"` 时挂载 `StateService`，与 C# `RpcOps.HandleRpcBatch` 和 Go `handleRpcBatch(req, false, false)` 完全对齐；重跑 `neo-parity-fuzz`（每目标 10,000 次迭代）`wire_partition_and_rpc` `THREE_WAY_SPLIT = 0`。
 4. **模糊 `dbft_mixed_mesh`（`139`）**：均因本地节点作为 `primary`（如 `my_index=1`）时，`cs` 与 `rs` 初始未主动发 `PrepareRequest`，而 `go-oracle` 在初始化后直接触发了 `PrepareRequest` 与 `RecoveryRequest`（测试夹具驱动语义差）。
 
 ### 5.5 `harness_error`（`7`）

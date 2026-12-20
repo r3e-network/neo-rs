@@ -93,20 +93,20 @@ pub(crate) fn handle_rpc_batch(req: &Value, rt: &Runtime) -> Value {
     };
 
     let _guard = rt.enter();
-    let state_settings = StateServiceSettings {
+    let emit_state_root = req.get("op").and_then(Value::as_str) == Some("state_rpc_batch");
+    let state_settings = emit_state_root.then(|| StateServiceSettings {
         full_state: false,
         path: String::new(),
         network: settings.network,
         auto_verify: false,
         max_find_result_items: 100,
         exception_policy: UnhandledExceptionPolicy::StopPlugin,
-    };
-    let (system, _tempdir) = match open_oracle_system(req, settings.clone(), Some(state_settings)) {
+    });
+    let (system, _tempdir) = match open_oracle_system(req, settings.clone(), state_settings) {
         Ok(s) => s,
         Err(e) => return json!({ "harness_error": e }),
     };
 
-    let emit_state_root = req.get("op").and_then(Value::as_str) == Some("state_rpc_batch");
     let genesis_hash = system.genesis_block().hash();
     let mut per_block_meta: Vec<(u32, String)> = vec![(0, genesis_hash.to_string())];
 

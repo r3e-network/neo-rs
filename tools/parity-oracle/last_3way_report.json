@@ -1,5 +1,5 @@
 {
-  "elapsed_seconds": 45.15,
+  "elapsed_seconds": 35.16,
   "seed": 20261220,
   "fuzz_count": 5000,
   "capabilities": {
@@ -28946,7 +28946,7 @@
                 "method": "verifyproof",
                 "params": [
                   "0xedbc10cc0a3638731f2c4fc30021ce185b0629ba6d988947f0a198ad36bb6d45",
-                  "BgEAAABrMgQtAQoBAAAAAAAABgsDA+JU10RItNO361XqPH9cOmBKitZ5rpJbSdEdOj4wiP0JUgAD41yb/peSzIQajb+c/In8C8bbE4GvXZV4WHmAy9vVvCEEBAQEBAQEBAQEBAQEBAM/0PnLIRVSIDMnEOXHgr03SusZRBB2nKwN+AuAiYOIlASyAAQD1SubX5XhFHcUOWdUzg1bXmDwWJwt+wpU3FOdFkU1PXADXC3XwtvEwp1hwn6cQMwxZltGy7nnSXwcaFxiGmXoONIDT3enxfKouwLfOp4MpTV+J0i6WF6fXfWJ6J0Vya+t6+UD6D3dSRNuGf1Imcug1ZKczLFWFu5yQjjp5TuIlWKnVukDCJnfqvPn2KiXz6qn+AyXhXN65sbW8OWmQx3idlxIrqEEBAQEBAQEBAQEBAQCAnYy"
+                  "BgEAAABrMgQEAgJ2MlIAA+Ncm/6XksyEGo2/nPyJ/AvG2xOBr12VeFh5gMvb1bwhBAQEBAQEBAQEBAQEBAQDP9D5yyEVUiAzJxDlx4K9N0rrGUQQdpysDfgLgImDiJQEsgAEA9Urm1+V4RR3FDlnVM4NW15g8FicLfsKVNxTnRZFNT1wA1wt18LbxMKdYcJ+nEDMMWZbRsu550l8HGhcYhpl6DjSA093p8XyqLsC3zqeDKU1fidIulhen131ieidFcmvrevlA+g93UkTbhn9SJnLoNWSnMyxVhbuckI46eU7iJVip1bpAwiZ36rz59iol8+qp/gMl4VzeubG1vDlpkMd4nZcSK6hBAQEBAQEBAQEBAQtAQoBAAAAAAAABgsDA+JU10RItNO361XqPH9cOmBKitZ5rpJbSdEdOj4wiP0J"
                 ]
               },
               {
@@ -28960,7 +28960,7 @@
                 "method": "verifyproof",
                 "params": [
                   "0xfc990b75f9ae84b8335ab3257dbdc33180eb149693898a79a36f1c3dc5fcb3fe",
-                  "BgEAAABrMgQtAQoBAAAAAAAABgsDA9kliJwiCi+Sw2gnj+Kk5Us7XY+jaSQCF6A8oP+rvxYuDAIKdjJfdXBkYXRlZLIABAPVK5tfleEUdxQ5Z1TODVteYPBYnC37ClTcU50WRTU9cAOPIvqTBYN9VP3o6U8ly772JSzyPrb0xJzqdp7sMneJrgQD6D3dSRNuGf1Imcug1ZKczLFWFu5yQjjp5TuIlWKnVukDCJnfqvPn2KiXz6qn+AyXhXN65sbW8OWmQx3idlxIrqEDF8c9/jMNdNSeOA+/joW4PyAkaF1VJ128F3vCKWiX864EBAQEBAQEBAQEUgADDlVD414EaC29lPS6d2eA8NGD+WY24eaF7QEAWXauO3EEBAQEBAQEBAQEBAQEBAOPlHxETOsTbONY2viFYLSJ3otT+98RNmNLIf2L0W8dzQQ="
+                  "BgEAAABrMgQMAgp2Ml91cGRhdGVkLQEKAQAAAAAAAAYLAwPZJYicIgovksNoJ4/ipOVLO12Po2kkAhegPKD/q78WLlIAAw5VQ+NeBGgtvZT0undngPDRg/lmNuHmhe0BAFl2rjtxBAQEBAQEBAQEBAQEBAQDj5R8REzrE2zjWNr4hWC0id6LU/vfETZjSyH9i9FvHc0EsgAEA9Urm1+V4RR3FDlnVM4NW15g8FicLfsKVNxTnRZFNT1wA48i+pMFg31U/ejpTyXLvvYlLPI+tvTEnOp2nuwyd4muBAPoPd1JE24Z/UiZy6DVkpzMsVYW7nJCOOnlO4iVYqdW6QMImd+q8+fYqJfPqqf4DJeFc3rmxtbw5aZDHeJ2XEiuoQMXxz3+Mw101J44D7+Ohbg/ICRoXVUnXbwXe8IpaJfzrgQEBAQEBAQEBAQ="
                 ]
               },
               {
@@ -28974,7 +28974,7 @@
                 "method": "verifyproof",
                 "params": [
                   "0xedbc10cc0a3638731f2c4fc30021ce185b0629ba6d988947f0a198ad36bb6d45",
-                  "BgEAAABrMwQtAQoBAAAAAAAABgsDA+JU10RItNO361XqPH9cOmBKitZ5rpJbSdEdOj4wiP0JBAICdjNSAAPjXJv+l5LMhBqNv5z8ifwLxtsTga9dlXhYeYDL29W8IQQEBAQEBAQEBAQEBAQEAz/Q+cshFVIgMycQ5ceCvTdK6xlEEHacrA34C4CJg4iUBLIABAPVK5tfleEUdxQ5Z1TODVteYPBYnC37ClTcU50WRTU9cANcLdfC28TCnWHCfpxAzDFmW0bLuedJfBxoXGIaZeg40gNPd6fF8qi7At86ngylNX4nSLpYXp9d9YnonRXJr63r5QPoPd1JE24Z/UiZy6DVkpzMsVYW7nJCOOnlO4iVYqdW6QMImd+q8+fYqJfPqqf4DJeFc3rmxtbw5aZDHeJ2XEiuoQQEBAQEBAQEBAQE"
+                  "BgEAAABrMwQEAgJ2My0BCgEAAAAAAAAGCwMD4lTXREi007frVeo8f1w6YEqK1nmukltJ0R06PjCI/QlSAAPjXJv+l5LMhBqNv5z8ifwLxtsTga9dlXhYeYDL29W8IQQEBAQEBAQEBAQEBAQEAz/Q+cshFVIgMycQ5ceCvTdK6xlEEHacrA34C4CJg4iUBLIABAPVK5tfleEUdxQ5Z1TODVteYPBYnC37ClTcU50WRTU9cANcLdfC28TCnWHCfpxAzDFmW0bLuedJfBxoXGIaZeg40gNPd6fF8qi7At86ngylNX4nSLpYXp9d9YnonRXJr63r5QPoPd1JE24Z/UiZy6DVkpzMsVYW7nJCOOnlO4iVYqdW6QMImd+q8+fYqJfPqqf4DJeFc3rmxtbw5aZDHeJ2XEiuoQQEBAQEBAQEBAQE"
                 ]
               },
               {
@@ -29100,14 +29100,14 @@
                 "method": "verifyproof",
                 "params": [
                   "0x22f0b0b8a234e121075d2ad1d12cf4a8112274f5b02f5b712e30627093f2295c",
-                  "BgEAAABrMgQtAQoBAAAAAAAABgsDA+JU10RItNO361XqPH9cOmBKitZ5rpJbSdEdOj4wiP0JUgAD41yb/peSzIQajb+c/In8C8bbE4GvXZV4WHmAy9vVvCEEBAQEBAQEBAQEBAQEBAM/0PnLIRVSIDMnEOXHgr03SusZRBB2nKwN+AuAiYOIlASyAAQD1SubX5XhFHcUOWdUzg1bXmDwWJwt+wpU3FOdFkU1PXADXC3XwtvEwp1hwn6cQMwxZltGy7nnSXwcaFxiGmXoONIDT3enxfKouwLfOp4MpTV+J0i6WF6fXfWJ6J0Vya+t6+UD6D3dSRNuGf1Imcug1ZKczLFWFu5yQjjp5TuIlWKnVukDCJnfqvPn2KiXz6qn+AyXhXN65sbW8OWmQx3idlxIrqEEBAQEBAQEBAQEBAQCAnYy"
+                  "BgEAAABrMgQEAgJ2MlIAA+Ncm/6XksyEGo2/nPyJ/AvG2xOBr12VeFh5gMvb1bwhBAQEBAQEBAQEBAQEBAQDP9D5yyEVUiAzJxDlx4K9N0rrGUQQdpysDfgLgImDiJQEsgAEA9Urm1+V4RR3FDlnVM4NW15g8FicLfsKVNxTnRZFNT1wA1wt18LbxMKdYcJ+nEDMMWZbRsu550l8HGhcYhpl6DjSA093p8XyqLsC3zqeDKU1fidIulhen131ieidFcmvrevlA+g93UkTbhn9SJnLoNWSnMyxVhbuckI46eU7iJVip1bpAwiZ36rz59iol8+qp/gMl4VzeubG1vDlpkMd4nZcSK6hBAQEBAQEBAQEBAQtAQoBAAAAAAAABgsDA+JU10RItNO361XqPH9cOmBKitZ5rpJbSdEdOj4wiP0J"
                 ]
               },
               {
                 "method": "verifyproof",
                 "params": [
                   "0xedbc10cc0a3638731f2c4fc30021ce185b0629ba6d988947f0a198ad36bb6d45",
-                  "BgEAAABrMgQtAQoBAAAAAAAABgsDA+JU10RItNO361XqPH9cOmBKitZ5rpJbSdEdOj4wiP0JUgAD41yb/peSzIQajb+c/In8C8bbE4GvXZV4WHmAy9vVvCEEBAQEBAQEBAQEBAQEBAM/0PnLIRVSIDMnEOXHgr03SusZRBB2nKwN+AuAiYOIlASyAAQD1SubX5XhFHcUOWdUzg1bXmDwWJwt+wpU3FOdFkU1PXADXC3XwtvEwp1hwn6cQMwxZltGy7nnSXwcaFxiGmXoONIDT3enxfKouwLfOp4MpTV+J0i6WF6fXfWJ6J0Vya+t6+UD6D3dSRNuGf1Imcug1ZKczLFWFu5yQjjp5TuIlWKnVukDCJnfqvPn2KiXz6qn+AyXhXN65sbW8OWmQx3idlxIrqEEBAQEBAQEBAQEBAQCAnbN"
+                  "BgEAAABrMgQEAgJ2MlIAA+Ncm/6XksyEGo2/nPyJ/AvG2xOBr12VeFh5gMvb1bwhBAQEBAQEBAQEBAQEBAQDP9D5yyEVUiAzJxDlx4K9N0rrGUQQdpysDfgLgImDiJQEsgAEA9Urm1+V4RR3FDlnVM4NW15g8FicLfsKVNxTnRZFNT1wA1wt18LbxMKdYcJ+nEDMMWZbRsu550l8HGhcYhpl6DjSA093p8XyqLsC3zqeDKU1fidIulhen131ieidFcmvrevlA+g93UkTbhn9SJnLoNWSnMyxVhbuckI46eU7iJVip1bpAwiZ36rz59iol8+qp/gMl4VzeubG1vDlpkMd4nZcSK6hBAQEBAQEBAQEBAQtAQoBAAAAAAAABgsDA+JU10RItNO361XqPH9cOmBKitZ5rpJbSdEdOj4wiP32"
                 ]
               },
               {
@@ -29619,7 +29619,7 @@
           "name": "case_7968",
           "hardfork": "huyao",
           "diffs": {
-            "cs_vs_rs": "$.responses[6].result.executions[0].exception: 'Specified method is not supported.' != 'Interop service error: service System.Runtime.Notify, error: Circular reference detected while serializing array'",
+            "cs_vs_rs": "$.responses[23].error.code: -2146233033 != -32602",
             "cs_vs_go": "$.responses[0].result.executions[0]: keys differ only_cs=[] only_rs=['exception', 'invocations']",
             "rs_vs_go": "$.responses[0].result.executions[0]: keys differ only_cs=[] only_rs=['exception', 'invocations']"
           },
@@ -31351,6 +31351,14 @@
                     "address": "Nh4x1LmHEMAEiiaeodvLoy5jN3HGAYPR3k",
                     "balance": [
                       {
+                        "amount": "750",
+                        "assethash": "0x644e7d93dcae31f79913de7d7894dafdc1e990a7",
+                        "decimals": "8",
+                        "lastupdatedblock": 2,
+                        "name": "MockNep17",
+                        "symbol": "MTK"
+                      },
+                      {
                         "amount": "500",
                         "assethash": "0xef4073a0f2b305a38ec4050e4d3d28bc40ea63f5",
                         "decimals": "0",
@@ -31365,14 +31373,6 @@
                         "lastupdatedblock": 1,
                         "name": "GasToken",
                         "symbol": "GAS"
-                      },
-                      {
-                        "amount": "750",
-                        "assethash": "0x644e7d93dcae31f79913de7d7894dafdc1e990a7",
-                        "decimals": "8",
-                        "lastupdatedblock": 2,
-                        "name": "MockNep17",
-                        "symbol": "MTK"
                       }
                     ]
                   }
@@ -32168,7 +32168,7 @@
                         "vmstate": "FAULT",
                         "gasconsumed": "338341",
                         "stack": [],
-                        "exception": "Interop service error: service System.Runtime.Notify, error: Circular reference detected while serializing array",
+                        "exception": "Specified method is not supported.",
                         "notifications": []
                       }
                     ]
