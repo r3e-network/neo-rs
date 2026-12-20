@@ -82,7 +82,7 @@ impl OfflineBlockSource {
 
     pub(super) fn resume(
         &mut self,
-        checkpoint: &neo_node::validator::state::VerifiedPoint,
+        checkpoint: &neo_validator::state::VerifiedPoint,
         record: &AuditRecord,
     ) -> Result<()> {
         let block_offset = record
@@ -138,7 +138,7 @@ pub(super) fn read_last_audit_record(file: &mut File) -> Result<AuditRecord> {
 fn read_direct_point(
     cache: &neo_storage::persistence::store_cache::StoreCache,
     height: u32,
-) -> Result<neo_node::validator::state::VerifiedPoint> {
+) -> Result<neo_validator::state::VerifiedPoint> {
     use neo_execution::ledger_contract::{HashOrIndex, LedgerContract};
     use neo_system::state_service::commit_handlers::read_state_root_record;
 
@@ -151,7 +151,7 @@ fn read_direct_point(
     let state_root = read_state_root_record(cache, height)
         .map_err(anyhow::Error::msg)?
         .with_context(|| format!("persisted state root {height} is missing"))?;
-    Ok(neo_node::validator::state::VerifiedPoint {
+    Ok(neo_validator::state::VerifiedPoint {
         height,
         block_hash: block.hash(),
         state_root: state_root.root_hash,
@@ -162,7 +162,7 @@ fn open_direct_checkpoint(
     data_path: &Path,
 ) -> Result<(
     neo_storage::persistence::store_cache::StoreCache,
-    neo_node::validator::state::VerifiedPoint,
+    neo_validator::state::VerifiedPoint,
 )> {
     use neo_execution::ledger_contract::LedgerContract;
     use neo_storage::persistence::providers::mdbx::{MdbxConfig, MdbxStoreProvider};

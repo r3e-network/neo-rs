@@ -60,6 +60,8 @@ fn classify(name: &str, relative_manifest: &Path, package: &Value) -> Result<Mem
         ("neo-tests", Some("tests/Cargo.toml")) => MemberKind::Tests,
         ("neo-benches", Some("benches-package/Cargo.toml")) => MemberKind::Bench,
         ("state-root-diff", Some("tools/state-root-diff/Cargo.toml"))
+        | ("neo-anvil", Some("tools/neo-anvil/Cargo.toml"))
+        | ("neo-validator", Some("tools/neo-validator/Cargo.toml"))
         | ("neo-parity-oracle", Some("tools/parity-oracle/Cargo.toml"))
         | ("neo-parity-fuzz", Some("tools/parity-fuzz/Cargo.toml")) => MemberKind::Tool,
         ("neo-rs-fuzz", Some("fuzz/Cargo.toml")) if package["metadata"]["cargo-fuzz"] == true => {
@@ -124,7 +126,7 @@ const ALLOWED_EDGES: &[(&str, &str)] = &[
     ("neo-rpc-server", "neo-p2p"),
     // Phase 1 S3: RPC server state endpoints bind the extracted state service.
     // neo-tee, neo-hsm, and neo-signer-server merged into neo-wallets.
-    // neo-probe and neo-validator merged into neo-node.
+    // neo-probe merged into neo-node; neo-validator extracted to tools/neo-validator.
     // Optional `admin` feature: dependency-free web console mounted by the
     // daemon; the console itself has no internal dependencies.
     ("neo-node", "neo-consensus"),

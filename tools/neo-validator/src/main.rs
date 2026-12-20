@@ -2,14 +2,14 @@
 
 use anyhow::{Context, Result};
 use clap::Parser;
-use neo_node::validator::audit::AuditLog;
-use neo_node::validator::config::{TokenDigest, ValidatorConfig};
-use neo_node::validator::discovery::discover_protocol;
-use neo_node::validator::executor::{BlockExecutor, NeoExecutor};
-use neo_node::validator::gateway::{AdminApi, ProxyGateway};
-use neo_node::validator::state::GateRegistry;
-use neo_node::validator::synchronizer::Synchronizer;
-use neo_node::validator::upstream::{HttpNode, NodeKind, NodeRpc};
+use neo_validator::audit::AuditLog;
+use neo_validator::config::{TokenDigest, ValidatorConfig};
+use neo_validator::discovery::discover_protocol;
+use neo_validator::executor::{BlockExecutor, NeoExecutor};
+use neo_validator::gateway::{AdminApi, ProxyGateway};
+use neo_validator::state::GateRegistry;
+use neo_validator::synchronizer::Synchronizer;
+use neo_validator::upstream::{HttpNode, NodeKind, NodeRpc};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;

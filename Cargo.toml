@@ -37,7 +37,7 @@ members = [
 
     # dBFT 2.0 consensus engine
     "neo-consensus",
-    # Node daemon, detached probe worker, and online state validator
+    # Node daemon and detached probe worker
     "neo-node",
 
     # === Integration Tests ===
@@ -47,6 +47,8 @@ members = [
     "benches-package",
 
     # === Tools ===
+    "tools/neo-anvil",
+    "tools/neo-validator",
     "tools/state-root-diff",
     "tools/parity-oracle",
     "tools/parity-fuzz",
@@ -141,7 +143,7 @@ neo-wallets = { path = "neo-wallets", version = "0.26.0", default-features = fal
 neo-consensus = { path = "neo-consensus", version = "0.26.0" }
 neo-light-client = { path = "neo-light-client", version = "0.26.0" }
 neo-rpc-server = { path = "neo-rpc-server", version = "0.26.0" }
-neo-node = { path = "neo-node", version = "0.26.0" }
+neo-validator = { path = "tools/neo-validator", version = "0.26.0" }
 
 # Application layer
 # neo-cli removed: functionality merged into neo-node

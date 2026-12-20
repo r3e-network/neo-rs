@@ -21,10 +21,6 @@ path = "src/main.rs"
 name = "neo-probe"
 path = "src/bin/neo_probe.rs"
 
-[[bin]]
-name = "neo-validator"
-path = "src/bin/neo_validator.rs"
-
 [features]
 # Persistent MDBX + StaticFiles storage is enabled by default so bare
 # `cargo build --release` produces a runnable full node. Optional surfaces

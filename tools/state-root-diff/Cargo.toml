@@ -14,7 +14,7 @@ neo-system.workspace = true
 # Phase 1 S3: state-service surface bound directly from the extracted crate.
 neo-primitives.workspace = true
 neo-protocol.workspace = true
-neo-node = { workspace = true, features = ["mdbx"] }
+neo-validator = { workspace = true, default-features = false, features = ["mdbx"] }
 neo-vm.workspace = true
 neo-wallets.workspace = true
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }

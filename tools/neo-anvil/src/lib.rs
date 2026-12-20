@@ -4,6 +4,9 @@
 //! `set_gas_balance`, `impersonate_account`, `mine_empty_block`) strictly
 //! isolated from live consensus networks.
 
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
 use anyhow::{Context, Result, bail};
 use neo_execution::native::composition::default_native_services;
 use neo_execution::native::ledger_contract::HashOrIndex;
@@ -24,6 +27,7 @@ use parking_lot::RwLock;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+mod helpers;
 mod remote;
 mod server;
 mod store;
@@ -31,27 +35,27 @@ mod store;
 mod tests;
 
 use remote::RemoteForkSource;
-pub(crate) use server::run_dev_server;
+pub use server::run_dev_server;
 use store::RemoteLazyForkStore;
 
 /// Maximum upstream JSON-RPC response body accepted by [`RemoteForkSource`] (1 MiB).
-pub(super) const MAX_FORK_RPC_RESPONSE_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_FORK_RPC_RESPONSE_BYTES: usize = 1024 * 1024;
 /// Maximum cached `(contract, keyBase64)` entries retained by [`RemoteForkSource`].
-pub(super) const MAX_FORK_STORAGE_CACHE_ENTRIES: usize = 16_384;
+pub(crate) const MAX_FORK_STORAGE_CACHE_ENTRIES: usize = 16_384;
 /// Maximum cached `(contract, prefixBase64)` `findstates` scans retained by [`RemoteForkSource`].
-pub(super) const MAX_FORK_FIND_CACHE_ENTRIES: usize = 512;
+pub(crate) const MAX_FORK_FIND_CACHE_ENTRIES: usize = 512;
 /// Maximum paginated `findstates` RPC calls performed for a single prefix scan.
-pub(super) const MAX_FORK_FIND_PAGES: usize = 16;
+pub(crate) const MAX_FORK_FIND_PAGES: usize = 16;
 /// Maximum total entries returned from a single upstream `findstates` prefix scan.
-pub(super) const MAX_FORK_FIND_RESULTS: usize = 4_096;
+pub(crate) const MAX_FORK_FIND_RESULTS: usize = 4_096;
 /// Maximum decoded key size accepted by `anvil_setStorageAt` / `anvil_getStorageAt` (64 KiB).
-pub(super) const MAX_SANDBOX_KEY_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_SANDBOX_KEY_BYTES: usize = 64 * 1024;
 /// Maximum decoded value size accepted by `anvil_setStorageAt` (1 MiB).
-pub(super) const MAX_SANDBOX_VALUE_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_SANDBOX_VALUE_BYTES: usize = 1024 * 1024;
 /// Maximum encoded base64 length corresponding to [`MAX_SANDBOX_KEY_BYTES`].
-pub(super) const MAX_SANDBOX_KEY_B64_LEN: usize = MAX_SANDBOX_KEY_BYTES.div_ceil(3) * 4;
+pub(crate) const MAX_SANDBOX_KEY_B64_LEN: usize = MAX_SANDBOX_KEY_BYTES.div_ceil(3) * 4;
 /// Maximum encoded base64 length corresponding to [`MAX_SANDBOX_VALUE_BYTES`].
-pub(super) const MAX_SANDBOX_VALUE_B64_LEN: usize = MAX_SANDBOX_VALUE_BYTES.div_ceil(3) * 4;
+pub(crate) const MAX_SANDBOX_VALUE_B64_LEN: usize = MAX_SANDBOX_VALUE_BYTES.div_ceil(3) * 4;
 
 struct PreseededStoreProvider(Arc<dyn Store>);
 
@@ -343,8 +347,8 @@ impl ForkSandbox {
         if let Ok(id) = contract.parse::<i32>() {
             return Some(id);
         }
-        if let Ok(crate::input_format::ParsedIdentifier::Hash160(hash)) =
-            crate::input_format::parse_identifier(contract, self.settings.address_version)
+        if let Ok(crate::helpers::ParsedIdentifier::Hash160(hash)) =
+            crate::helpers::parse_identifier(contract, self.settings.address_version)
         {
             let cm_key = StorageKey::new(
                 neo_execution::native::contract_management::ContractManagement::ID,
@@ -525,9 +529,9 @@ impl ForkSandbox {
                     format!("missing string account parameter at index {index}"),
                 )
             })?;
-        match crate::input_format::parse_identifier(raw, self.settings.address_version) {
-            Ok(crate::input_format::ParsedIdentifier::Hash160(hash)) => Ok(hash),
-            Ok(crate::input_format::ParsedIdentifier::Hash256(_)) => Err((
+        match crate::helpers::parse_identifier(raw, self.settings.address_version) {
+            Ok(crate::helpers::ParsedIdentifier::Hash160(hash)) => Ok(hash),
+            Ok(crate::helpers::ParsedIdentifier::Hash256(_)) => Err((
                 -32602,
                 "expected UInt160 account hash, got UInt256".to_string(),
             )),
@@ -887,7 +891,7 @@ impl ForkSandbox {
     }
 }
 
-pub(super) fn invoke_script_on_system(
+pub(crate) fn invoke_script_on_system(
     system: Arc<NeoSystem>,
     settings: ProtocolSettings,
     impersonated: Arc<RwLock<BTreeSet<UInt160>>>,
@@ -928,7 +932,7 @@ pub(super) fn invoke_script_on_system(
     }))
 }
 
-pub(super) fn parse_upstream_contract_state(
+pub(crate) fn parse_upstream_contract_state(
     obj: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<neo_execution::contract_state::ContractState> {
     use std::str::FromStr;
@@ -993,7 +997,7 @@ pub(super) fn parse_upstream_contract_state(
     })
 }
 
-pub(super) fn stack_item_to_json(item: &neo_vm::StackItem) -> serde_json::Value {
+pub(crate) fn stack_item_to_json(item: &neo_vm::StackItem) -> serde_json::Value {
     match item {
         neo_vm::StackItem::Boolean(b) => serde_json::json!({ "type": "Boolean", "value": b }),
         neo_vm::StackItem::Integer(i) => {

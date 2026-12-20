@@ -1,6 +1,6 @@
 //! Atomic validation watermarks and fail-closed proxy gate state.
 
-use crate::validator::upstream::NodeKind;
+use crate::upstream::NodeKind;
 use anyhow::{Result, bail};
 use neo_primitives::UInt256;
 use neo_primitives::time_provider::unix_millis;

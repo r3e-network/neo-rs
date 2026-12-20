@@ -1,6 +1,6 @@
 //! Strict JSON-RPC upstream adapter. No response field is parsed lossily.
 
-use crate::validator::config::{UpstreamConfig, UpstreamCredentials};
+use crate::config::{UpstreamConfig, UpstreamCredentials};
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use futures::StreamExt;

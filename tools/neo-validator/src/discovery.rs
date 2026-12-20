@@ -1,6 +1,6 @@
 //! Read-only discovery of upstream configuration. Upstream databases are never opened.
 
-use crate::validator::config::ValidatorConfig;
+use crate::config::ValidatorConfig;
 use anyhow::{Context, Result, bail};
 use neo_protocol::ProtocolSettings;
 use std::fs::File;

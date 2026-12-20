@@ -1,6 +1,6 @@
 use super::*;
-use crate::validator::state::{ValidationPhase, VerifiedPoint};
-use crate::validator::upstream::NodeKind;
+use crate::state::{ValidationPhase, VerifiedPoint};
+use crate::upstream::NodeKind;
 use http_body::Frame;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -80,7 +80,7 @@ fn healthy_gates() -> GateRegistry {
 }
 
 fn gateway(gates: GateRegistry, url: &str) -> ProxyGateway {
-    let config = crate::validator::config::UpstreamConfig {
+    let config = crate::config::UpstreamConfig {
         rpc_url: url.to_owned(),
         ..Default::default()
     };

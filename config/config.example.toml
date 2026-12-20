@@ -3,7 +3,7 @@
 # Built-in profiles allow zero-config startup without any TOML file:
 #   neo-node run --network mainnet
 #   neo-node run --network testnet
-#   neo-node dev                               # local Anvil-style sandbox
+#   neo-anvil                                  # local Anvil-style sandbox
 #
 # Copy this file only when overriding defaults, or generate a role-tailored
 # override via: neo-node init --role <full|rpc|validator|archive|dev>

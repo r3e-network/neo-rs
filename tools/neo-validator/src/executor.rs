@@ -1,6 +1,6 @@
 //! Real neo-rs block execution and incremental state-root verification.
 
-use crate::validator::upstream::ExecutionReceipt;
+use crate::upstream::ExecutionReceipt;
 use anyhow::{Context, Result, bail};
 use neo_execution::ledger_contract::{HashOrIndex, LedgerContract};
 use neo_primitives::{TriggerType, UInt256};
@@ -34,7 +34,7 @@ pub trait BlockExecutor: Send + Sync {
     /// Returns the highest persisted block height, or `None` if genesis has not run.
     fn height(&self) -> Result<Option<u32>>;
     /// Returns the latest persisted block hash and state root checkpoint, if available.
-    fn checkpoint(&self) -> Result<Option<crate::validator::state::VerifiedPoint>>;
+    fn checkpoint(&self) -> Result<Option<crate::state::VerifiedPoint>>;
     /// Executes `block` locally and returns its hash, state root, and execution receipts.
     fn execute(&self, block: Block) -> Result<ExecutionOutcome>;
 }
@@ -382,7 +382,7 @@ impl BlockExecutor for NeoExecutor {
             .map_err(|error| anyhow::anyhow!("failed to read validator height: {error}"))
     }
 
-    fn checkpoint(&self) -> Result<Option<crate::validator::state::VerifiedPoint>> {
+    fn checkpoint(&self) -> Result<Option<crate::state::VerifiedPoint>> {
         let Some(height) = self.height()? else {
             return Ok(None);
         };
@@ -396,7 +396,7 @@ impl BlockExecutor for NeoExecutor {
             .get_state_root(height)
             .map(|root| root.root_hash)
             .ok_or_else(|| anyhow::anyhow!("checkpoint state root is missing"))?;
-        Ok(Some(crate::validator::state::VerifiedPoint {
+        Ok(Some(crate::state::VerifiedPoint {
             height,
             block_hash: block.hash(),
             state_root,

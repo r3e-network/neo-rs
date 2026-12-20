@@ -58,36 +58,6 @@ pub(crate) enum NodeCommand {
         #[arg(long, value_name = "DST_DIR")]
         to: PathBuf,
     },
-    /// Start a local in-memory Anvil-style Neo N3 developer sandbox with dev JSON-RPC.
-    Dev {
-        /// JSON-RPC port for the local sandbox (loopback only by default).
-        #[arg(long, default_value_t = 40332, value_name = "PORT")]
-        rpc_port: u16,
-        /// Bind IP address for the sandbox JSON-RPC listener.
-        #[arg(long, default_value = "127.0.0.1", value_name = "ADDR")]
-        bind: String,
-        /// Protocol preset (`testnet` or `mainnet`).
-        #[arg(long, default_value = "testnet", value_name = "NETWORK")]
-        network: String,
-    },
-    /// Fork a live Neo N3 network lazily over JSON-RPC with local Anvil-style dev RPC.
-    Fork {
-        /// Upstream Neo N3 JSON-RPC URL to lazily hydrate storage from.
-        #[arg(long, value_name = "URL")]
-        rpc: String,
-        /// Optional block height label to pin fork metadata against.
-        #[arg(long, value_name = "HEIGHT")]
-        block: Option<u32>,
-        /// JSON-RPC port for the local fork sandbox (loopback only by default).
-        #[arg(long, default_value_t = 40332, value_name = "PORT")]
-        rpc_port: u16,
-        /// Bind IP address for the local fork sandbox listener.
-        #[arg(long, default_value = "127.0.0.1", value_name = "ADDR")]
-        bind: String,
-        /// Protocol preset (`mainnet` or `testnet`).
-        #[arg(long, default_value = "mainnet", value_name = "NETWORK")]
-        network: String,
-    },
     /// Attach a lightweight terminal status dashboard to a running node's JSON-RPC endpoint.
     Tui {
         /// Node JSON-RPC URL.
@@ -1076,26 +1046,6 @@ pub(crate) struct NodeCli {
     #[arg(long, value_name = "PATH", help_heading = "Security & Signers")]
     pub wallet_password_file: Option<PathBuf>,
 
-    /// Internal flag populated by `neo-node dev` to launch the in-memory sandbox.
-    #[arg(long, hide = true)]
-    pub dev_rpc_port: Option<u16>,
-
-    /// Bind address used by `neo-node dev`.
-    #[arg(long, hide = true, default_value = "127.0.0.1")]
-    pub dev_bind: String,
-
-    /// Network preset (`testnet` or `mainnet`) used by `neo-node dev`.
-    #[arg(long, hide = true, default_value = "testnet")]
-    pub dev_network: String,
-
-    /// Optional upstream RPC URL populated by `neo-node fork`.
-    #[arg(long, hide = true)]
-    pub fork_rpc: Option<String>,
-
-    /// Optional pinned block height populated by `neo-node fork`.
-    #[arg(long, hide = true)]
-    pub fork_block: Option<u32>,
-
     /// Internal target RPC URL populated by `neo-node tui`.
     #[arg(long, hide = true)]
     pub tui_rpc: Option<String>,
@@ -1233,28 +1183,6 @@ impl NodeCli {
             NodeCommand::MigrateEngine { from, to } => {
                 self.migrate_engine_from = Some(from);
                 self.migrate_engine_to = Some(to);
-            }
-            NodeCommand::Dev {
-                rpc_port,
-                bind,
-                network,
-            } => {
-                self.dev_rpc_port = Some(rpc_port);
-                self.dev_bind = bind;
-                self.dev_network = network;
-            }
-            NodeCommand::Fork {
-                rpc,
-                block,
-                rpc_port,
-                bind,
-                network,
-            } => {
-                self.fork_rpc = Some(rpc);
-                self.fork_block = block;
-                self.dev_rpc_port = Some(rpc_port);
-                self.dev_bind = bind;
-                self.dev_network = network;
             }
             NodeCommand::Tui {
                 rpc,
@@ -1600,28 +1528,6 @@ mod tests {
         let mut dec = NodeCli::parse_from(["neo-node", "decode-id", "0x00"]);
         dec.normalize_subcommand();
         assert_eq!(dec.decode_id.as_deref(), Some("0x00"));
-
-        let mut dev = NodeCli::parse_from(["neo-node", "dev", "--rpc-port", "40339"]);
-        dev.normalize_subcommand();
-        assert_eq!(dev.dev_rpc_port, Some(40339));
-        assert_eq!(dev.dev_bind, "127.0.0.1");
-        assert_eq!(dev.dev_network, "testnet");
-
-        let mut fork = NodeCli::parse_from([
-            "neo-node",
-            "fork",
-            "--rpc",
-            "https://mainnet1.neo.coz.io:443",
-            "--block",
-            "5000000",
-        ]);
-        fork.normalize_subcommand();
-        assert_eq!(
-            fork.fork_rpc.as_deref(),
-            Some("https://mainnet1.neo.coz.io:443")
-        );
-        assert_eq!(fork.fork_block, Some(5_000_000));
-        assert_eq!(fork.dev_network, "mainnet");
 
         let mut audit = NodeCli::parse_from(["neo-node", "verify-audit", "audit.jsonl"]);
         audit.normalize_subcommand();

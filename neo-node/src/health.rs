@@ -143,17 +143,6 @@ where
     Ok(())
 }
 
-/// Serves `router` using [`Limits::DEFAULT`] until `shutdown` resolves.
-pub(crate) async fn serve_http1_default<F>(
-    listener: tokio::net::TcpListener,
-    router: Router,
-    shutdown: F,
-) where
-    F: Future<Output = ()> + Send + 'static,
-{
-    serve_http1(listener, router, shutdown, Limits::DEFAULT).await;
-}
-
 /// Serves `router` on HTTP/1 connections until `shutdown` resolves, then on
 /// each connection still open until the request it is serving is answered.
 ///

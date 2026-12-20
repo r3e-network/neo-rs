@@ -1,10 +1,10 @@
 //! Fail-closed RPC reverse proxies and a separate capability-scoped admin API.
 
-use crate::validator::audit::AuditLog;
-use crate::validator::config::TokenDigest;
-use crate::validator::executor::BlockExecutor;
-use crate::validator::state::{GateRegistry, ProxyPermit};
-use crate::validator::upstream::{HttpNode, NodeRpc};
+use crate::audit::AuditLog;
+use crate::config::TokenDigest;
+use crate::executor::BlockExecutor;
+use crate::state::{GateRegistry, ProxyPermit};
+use crate::upstream::{HttpNode, NodeRpc};
 use anyhow::{Context, Result};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};

@@ -111,20 +111,6 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
         return crate::tui::run_tui(rpc_url, cli.tui_interval_ms, cli.tui_once).await;
     }
 
-    // Launch zero-config local in-memory Anvil-style dev sandbox directly.
-    if let Some(rpc_port) = cli.dev_rpc_port {
-        let _log =
-            crate::logging::init_tracing(&crate::config::LoggingSection::default(), cli.daemon)?;
-        return crate::fork_sandbox::run_dev_server(
-            &cli.dev_bind,
-            rpc_port,
-            &cli.dev_network,
-            cli.fork_rpc.as_deref(),
-            cli.fork_block,
-        )
-        .await;
-    }
-
     let live_stop_height =
         parse_live_stop_height(std::env::var("NEO_LIVE_STOP_HEIGHT").ok().as_deref())
             .map_err(anyhow::Error::msg)?;

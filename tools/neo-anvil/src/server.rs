@@ -3,8 +3,8 @@ use anyhow::{Context, Result, bail};
 use neo_protocol::ProtocolSettings;
 use std::sync::Arc;
 
-/// Runs the local in-memory `neo-node dev` (or `neo-node fork`) JSON-RPC sandbox until interrupted.
-pub(crate) async fn run_dev_server(
+/// Runs the local in-memory `neo-anvil` JSON-RPC sandbox until interrupted.
+pub async fn run_dev_server(
     bind: &str,
     port: u16,
     network: &str,
@@ -21,7 +21,7 @@ pub(crate) async fn run_dev_server(
         "mainnet" => ProtocolSettings::mainnet(),
         other => bail!("unsupported dev network '{other}' (expected 'testnet' or 'mainnet')"),
     };
-    let addr = crate::health::resolve_bind(bind, port).map_err(anyhow::Error::msg)?;
+    let addr = crate::helpers::resolve_bind(bind, port).map_err(anyhow::Error::msg)?;
     if !addr.ip().is_loopback() {
         tracing::warn!(
             target: "neo::dev",
@@ -87,7 +87,7 @@ pub(crate) async fn run_dev_server(
         .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
         .with_state(sandbox);
 
-    crate::health::serve_http1_default(listener, route, async {
+    crate::helpers::serve_http1_default(listener, route, async {
         let _ = tokio::signal::ctrl_c().await;
     })
     .await;

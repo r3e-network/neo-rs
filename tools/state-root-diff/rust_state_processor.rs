@@ -1,7 +1,7 @@
 //! Replays downloaded RPC blocks through the canonical neo-rs execution pipeline.
 
 use anyhow::{Context, Result, bail};
-use neo_node::validator::executor::{BlockExecutor, NeoExecutor};
+use neo_validator::executor::{BlockExecutor, NeoExecutor};
 mod rpc_block;
 
 use neo_primitives::{BlockLike, UInt256};

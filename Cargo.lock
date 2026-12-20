@@ -2261,6 +2261,31 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9252111cf132ba0929b6f8e030cac2a24b507f3a4d6db6fb2896f27b354c714b"
 
 [[package]]
+name = "neo-anvil"
+version = "0.26.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "clap",
+ "hyper",
+ "hyper-util",
+ "neo-cryptography",
+ "neo-execution",
+ "neo-primitives",
+ "neo-protocol",
+ "neo-storage",
+ "neo-system",
+ "neo-vm",
+ "neo-wallets",
+ "parking_lot",
+ "reqwest",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "neo-benches"
 version = "0.26.0"
 dependencies = [
@@ -2709,6 +2734,38 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "neo-validator"
+version = "0.26.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "bytes",
+ "clap",
+ "futures",
+ "http-body",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "neo-cryptography",
+ "neo-execution",
+ "neo-primitives",
+ "neo-protocol",
+ "neo-storage",
+ "neo-system",
+ "parking_lot",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+ "zeroize",
 ]
 
 [[package]]
@@ -4270,12 +4327,12 @@ dependencies = [
  "clap",
  "neo-cryptography",
  "neo-execution",
- "neo-node",
  "neo-p2p",
  "neo-primitives",
  "neo-protocol",
  "neo-storage",
  "neo-system",
+ "neo-validator",
  "neo-vm",
  "neo-wallets",
  "reqwest",

@@ -1,9 +1,9 @@
 //! Synchronous two-upstream validation state machine.
 
-use crate::validator::audit::AuditLog;
-use crate::validator::executor::{BlockExecutor, ExecutionOutcome};
-use crate::validator::state::{GateRegistry, ValidationPhase, VerifiedPoint};
-use crate::validator::upstream::{BlockEvidence, NodeKind, NodeRpc, validate_protocol_identity};
+use crate::audit::AuditLog;
+use crate::executor::{BlockExecutor, ExecutionOutcome};
+use crate::state::{GateRegistry, ValidationPhase, VerifiedPoint};
+use crate::upstream::{BlockEvidence, NodeKind, NodeRpc, validate_protocol_identity};
 use anyhow::{Context, Result, bail};
 use neo_primitives::UInt256;
 use neo_primitives::codec::{MemoryReader, Serializable};
@@ -312,7 +312,7 @@ impl Synchronizer {
         height: u32,
         cli: &BlockEvidence,
         remote_root: UInt256,
-        remote_receipts: &[crate::validator::upstream::ExecutionReceipt],
+        remote_receipts: &[crate::upstream::ExecutionReceipt],
         outcome: ExecutionOutcome,
     ) -> Result<()> {
         if outcome.block_hash != cli.block_hash {
@@ -400,7 +400,7 @@ fn compare_remote(
 ) -> Result<(
     Block,
     UInt256,
-    Vec<crate::validator::upstream::ExecutionReceipt>,
+    Vec<crate::upstream::ExecutionReceipt>,
 )> {
     if cli.raw_block != go.raw_block {
         bail!("neo-cli and neo-go raw block bytes differ");
