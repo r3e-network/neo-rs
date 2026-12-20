@@ -67,7 +67,7 @@ impl NativeContract for LedgerContract {
                 let snapshot = engine.snapshot_cache();
                 Some(
                     self.current_hash(snapshot.as_ref())
-                        .map(|hash| StackItem::from_byte_string(hash.to_bytes())),
+                        .map(|hash| StackItem::from_byte_string(hash.as_byte_slice().as_slice())),
                 )
             }
             "getBlock" if args.len() == 1 => {
@@ -425,7 +425,7 @@ impl LedgerContract {
         Self::require_no_args("currentHash", args)?;
         let snapshot = engine.snapshot_cache();
         let hash = self.current_hash(snapshot.as_ref())?;
-        Ok(hash.to_bytes().clone())
+        Ok(hash.to_bytes())
     }
 
     pub(super) fn invoke_current_index(

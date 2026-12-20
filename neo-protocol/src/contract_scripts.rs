@@ -169,7 +169,7 @@ fn single_sig_cache_key(
     hasher.update(b"neo-wit-single-v1:");
     hasher.update((hash_data.len() as u64).to_le_bytes());
     hasher.update(hash_data);
-    hasher.update(account.to_bytes());
+    hasher.update(account.as_byte_slice());
     hasher.update(signature);
     hasher.update((public_key.len() as u64).to_le_bytes());
     hasher.update(public_key);
@@ -187,7 +187,7 @@ fn multi_sig_cache_key(
     hasher.update(b"neo-wit-multi-v1:");
     hasher.update((message.len() as u64).to_le_bytes());
     hasher.update(message);
-    hasher.update(account.to_bytes());
+    hasher.update(account.as_byte_slice());
     hasher.update((required_signatures as u64).to_le_bytes());
     hasher.update((public_keys.len() as u64).to_le_bytes());
     for pk in public_keys {

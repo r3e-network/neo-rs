@@ -724,7 +724,7 @@ impl NeoToken {
                 self.hash(),
                 "Vote".to_string(),
                 vec![
-                    StackItem::from_byte_string(account.to_bytes()),
+                    StackItem::from_byte_string(account.as_byte_slice().as_slice()),
                     from.as_ref().map_or_else(StackItem::null, |pk| {
                         StackItem::from_byte_string(pk.as_bytes().to_vec())
                     }),

@@ -116,7 +116,7 @@ impl ApplicationEngine {
         engine: &mut ExecutionEngine,
     ) -> Result<(), String> {
         if let Some(hash) = self.current_script_hash() {
-            vm_push_bytes(engine, hash.to_bytes())
+            vm_push_bytes(engine, hash.as_byte_slice().as_slice())
         } else {
             vm_push_null(engine)
         }
@@ -133,7 +133,7 @@ impl ApplicationEngine {
         engine: &mut ExecutionEngine,
     ) -> Result<(), String> {
         if let Some(hash) = self.get_calling_script_hash() {
-            vm_push_bytes(engine, hash.to_bytes())
+            vm_push_bytes(engine, hash.as_byte_slice().as_slice())
         } else {
             vm_push_null(engine)
         }
@@ -150,7 +150,7 @@ impl ApplicationEngine {
         engine: &mut ExecutionEngine,
     ) -> Result<(), String> {
         if let Some(hash) = self.entry_script_hash() {
-            vm_push_bytes(engine, hash.to_bytes())
+            vm_push_bytes(engine, hash.as_byte_slice().as_slice())
         } else {
             vm_push_null(engine)
         }

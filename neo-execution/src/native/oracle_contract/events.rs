@@ -24,10 +24,10 @@ impl OracleContract {
             .map_err(|_| Error::native_contract("Oracle request id exceeds i64::MAX"))?;
         let state = vec![
             StackItem::from_int(id_i64),
-            StackItem::from_byte_string(contract.to_bytes()),
-            StackItem::from_byte_string(request.url.as_bytes().to_vec()),
+            StackItem::from_byte_string(contract.as_byte_slice().as_slice()),
+            StackItem::from_byte_string(request.url.as_bytes()),
             match &request.filter {
-                Some(filter) => StackItem::from_byte_string(filter.as_bytes().to_vec()),
+                Some(filter) => StackItem::from_byte_string(filter.as_bytes()),
                 None => StackItem::null(),
             },
         ];
@@ -46,7 +46,7 @@ impl OracleContract {
             .map_err(|_| Error::native_contract("Oracle request id exceeds i64::MAX"))?;
         let state = vec![
             StackItem::from_int(id_i64),
-            StackItem::from_byte_string(request.original_tx_id.to_bytes()),
+            StackItem::from_byte_string(request.original_tx_id.as_byte_slice().as_slice()),
         ];
         engine
             .send_notification(self.hash, "OracleResponse".to_string(), state)

@@ -114,7 +114,7 @@ impl Interoperable for NotifyEventArgs {
     fn to_stack_item(&self) -> Result<StackItem, crate::VmError> {
         // Matches C# `NotifyEventArgs.ToStackItem()`: returns `[ScriptHash, EventName, State]`.
         Ok(StackItem::from_array(vec![
-            StackItem::from_byte_string(self.script_hash.to_bytes()),
+            StackItem::from_byte_string(self.script_hash.as_byte_slice().as_slice()),
             StackItem::from_byte_string(self.event_name.as_bytes()),
             self.shared_state_array(),
         ]))

@@ -394,7 +394,7 @@ impl LedgerContract {
         put_item(
             snapshot,
             hash_key,
-            StorageItem::from_bytes(block_hash.to_bytes().clone()),
+            StorageItem::from_slice(block_hash.as_byte_slice()),
         );
 
         let block_key = block_storage_key(self.id, &block_hash);

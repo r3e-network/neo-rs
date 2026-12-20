@@ -484,8 +484,8 @@ impl Notary {
             )?
         } else {
             let transfer_args = vec![
-                StackItem::from_byte_string(contract_hash.to_bytes()),
-                StackItem::from_byte_string(to.to_bytes()),
+                StackItem::from_byte_string(contract_hash.as_byte_slice().as_slice()),
+                StackItem::from_byte_string(to.as_byte_slice().as_slice()),
                 StackItem::from_int(deposit.amount.clone()),
                 StackItem::null(),
             ];

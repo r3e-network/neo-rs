@@ -144,10 +144,10 @@ pub(super) fn make_gas_transfer_notification(
 ) -> Option<NotifyEventArgs> {
     let amount_i64 = i64::try_from(amount).ok()?;
     let from_item = from.map_or_else(StackItem::null, |addr| {
-        StackItem::from_byte_string(addr.to_bytes())
+        StackItem::from_byte_string(addr.as_byte_slice().as_slice())
     });
     let to_item = to.map_or_else(StackItem::null, |addr| {
-        StackItem::from_byte_string(addr.to_bytes())
+        StackItem::from_byte_string(addr.as_byte_slice().as_slice())
     });
     Some(NotifyEventArgs::new_with_optional_container(
         container.cloned(),

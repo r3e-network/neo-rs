@@ -479,7 +479,7 @@ impl ContractState {
         StackValue::Array(vec![
             StackValue::Integer(self.id as i64),
             StackValue::Integer(i64::from(self.update_counter)),
-            StackValue::ByteString(self.hash.to_bytes().clone()),
+            StackValue::ByteString(self.hash.to_bytes()),
             StackValue::ByteString(self.nef.to_bytes()),
             self.manifest.to_stack_value(),
         ])

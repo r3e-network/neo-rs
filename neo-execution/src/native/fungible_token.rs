@@ -51,10 +51,10 @@ pub(crate) fn emit_transfer_notification(
     amount: &BigInt,
 ) -> Result<()> {
     let from_item = from.map_or_else(StackItem::null, |addr| {
-        StackItem::from_byte_string(addr.to_bytes())
+        StackItem::from_byte_string(addr.as_byte_slice().as_slice())
     });
     let to_item = to.map_or_else(StackItem::null, |addr| {
-        StackItem::from_byte_string(addr.to_bytes())
+        StackItem::from_byte_string(addr.as_byte_slice().as_slice())
     });
     let amount_item = match amount.to_i64() {
         Some(v) => StackItem::from_i64(v),
@@ -224,7 +224,7 @@ pub trait FungibleToken: NativeContract {
         let is_contract = engine.is_deployed_contract_cached(to)?;
         if is_contract {
             let from_item = from.map_or_else(StackItem::null, |addr| {
-                StackItem::from_byte_string(addr.to_bytes())
+                StackItem::from_byte_string(addr.as_byte_slice().as_slice())
             });
             let amount_item = match amount.to_i64() {
                 Some(v) => StackItem::from_i64(v),
@@ -269,7 +269,7 @@ pub trait FungibleToken: NativeContract {
         let is_contract = engine.is_deployed_contract_cached(to)?;
         if is_contract {
             let from_item = from.map_or_else(StackItem::null, |addr| {
-                StackItem::from_byte_string(addr.to_bytes())
+                StackItem::from_byte_string(addr.as_byte_slice().as_slice())
             });
             let amount_item = match amount.to_i64() {
                 Some(v) => StackItem::from_i64(v),

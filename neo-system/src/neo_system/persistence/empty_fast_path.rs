@@ -640,7 +640,7 @@ impl EmptyBatchFastState {
                 "Transfer".to_string(),
                 vec![
                     StackItem::null(),
-                    StackItem::from_byte_string(reward_account.to_bytes()),
+                    StackItem::from_byte_string(reward_account.as_byte_slice().as_slice()),
                     amount_item,
                 ],
             )]

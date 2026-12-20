@@ -157,7 +157,7 @@ fn contract_create_standard_account_handler(
         let account = app
             .create_standard_account(&pub_key_bytes)
             .map_err(|e| e.to_string())?;
-        vm_push_bytes(engine, account.to_bytes())
+        vm_push_bytes(engine, account.as_byte_slice().as_slice())
     })();
     interop_service_result("System.Contract.CreateStandardAccount", result)
 }
@@ -216,7 +216,7 @@ fn contract_create_multisig_account_handler(
         let account = app
             .create_multisig_account(m, public_keys_items)
             .map_err(|e| e.to_string())?;
-        vm_push_bytes(engine, account.to_bytes())?;
+        vm_push_bytes(engine, account.as_byte_slice().as_slice())?;
         Ok(())
     })();
     interop_service_result("System.Contract.CreateMultisigAccount", result)

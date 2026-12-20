@@ -289,7 +289,7 @@ impl PolicyContract {
                 self.hash,
                 "WhitelistFeeChanged".to_string(),
                 vec![
-                    StackItem::from_byte_string(contract_hash.to_bytes()),
+                    StackItem::from_byte_string(contract_hash.as_byte_slice().as_slice()),
                     StackItem::from_byte_string(method.as_bytes()),
                     StackItem::from_int(arg_count),
                     fixed_fee,

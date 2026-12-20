@@ -49,10 +49,10 @@ fn emit_gas_transfer_notification_i128(
         StackItem::from_int(BigInt::from(amount))
     };
     let from_item = from.map_or_else(StackItem::null, |addr| {
-        StackItem::from_byte_string(addr.to_bytes())
+        StackItem::from_byte_string(addr.as_byte_slice().as_slice())
     });
     let to_item = to.map_or_else(StackItem::null, |addr| {
-        StackItem::from_byte_string(addr.to_bytes())
+        StackItem::from_byte_string(addr.as_byte_slice().as_slice())
     });
     engine
         .send_notification(
@@ -316,14 +316,14 @@ impl GasToken {
         amount_i64: i64,
         data: &StackItem,
     ) -> CoreResult<()> {
-        let from_item = StackItem::from_byte_string(from.to_bytes());
-        let to_item = StackItem::from_byte_string(to.to_bytes());
+        let from_item = StackItem::from_byte_string(from.as_byte_slice().as_slice());
+        let to_item = StackItem::from_byte_string(to.as_byte_slice().as_slice());
         let amount_item = StackItem::from_i64(amount_i64);
         engine
             .send_notification(
                 contract_hash,
                 "Transfer".to_string(),
-                vec![from_item, to_item, amount_item],
+                vec![from_item.clone(), to_item, amount_item],
             )
             .map_err(CoreError::native_contract)?;
         if engine.is_deployed_contract_cached(to)? {
@@ -332,11 +332,7 @@ impl GasToken {
                 *to,
                 "onNEP17Payment",
                 false,
-                vec![
-                    StackItem::from_byte_string(from.to_bytes()),
-                    StackItem::from_i64(amount_i64),
-                    data.clone(),
-                ],
+                vec![from_item, StackItem::from_i64(amount_i64), data.clone()],
             );
         }
         Ok(())

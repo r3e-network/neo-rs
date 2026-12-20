@@ -155,7 +155,7 @@ pub(super) fn vm_push_boolean(engine: &mut ExecutionEngine, value: bool) -> Resu
 pub(super) fn vm_push_integer(engine: &mut ExecutionEngine, value: i64) -> Result<(), String> {
     vm_push(engine, StackItem::from_int(value))
 }
-pub(super) fn vm_push_bytes(engine: &mut ExecutionEngine, value: Vec<u8>) -> Result<(), String> {
+pub(super) fn vm_push_bytes(engine: &mut ExecutionEngine, value: &[u8]) -> Result<(), String> {
     vm_push(engine, StackItem::from_byte_string(value))
 }
 pub(super) fn vm_push_string(engine: &mut ExecutionEngine, value: String) -> Result<(), String> {
@@ -359,8 +359,8 @@ fn notification_to_stack_item_for_engine(
     };
 
     Ok(StackItem::from_array(vec![
-        StackItem::from_byte_string(notification.script_hash.to_bytes()),
-        StackItem::from_byte_string(notification.event_name.as_bytes().to_vec()),
+        StackItem::from_byte_string(notification.script_hash.as_byte_slice().as_slice()),
+        StackItem::from_byte_string(notification.event_name.as_bytes()),
         state_array,
     ]))
 }
