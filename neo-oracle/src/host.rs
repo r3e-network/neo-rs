@@ -8,14 +8,14 @@
 #[cfg(test)]
 mod response_tx_tests;
 
-pub(super) use neo_oracle::OracleServiceSettings;
+pub(super) use crate::OracleServiceSettings;
 use super::host_adapters::{
     CoreOracleSigner, CoreOracleWallet, CoreResponseTxBuilder, CoreSignatureVerifier, CoreSnapshot,
     CoreSnapshotFactory, CoreTxRelay,
 };
-use crate::neo_system::NeoSystem;
-pub use neo_oracle::OracleServiceError;
-use neo_oracle::OracleEngine as EngineService;
+use neo_system::NeoSystem;
+pub use crate::OracleServiceError;
+use crate::OracleEngine as EngineService;
 use neo_cryptography::ECPoint;
 use neo_wallets::Wallet;
 use neo_keystore::signing::TrustedSignerClient;
@@ -104,7 +104,7 @@ impl OracleService {
 
     /// Returns the current lifecycle status of the underlying Oracle engine.
     #[cfg(test)]
-    pub(crate) fn status(&self) -> neo_oracle::OracleStatus {
+    pub(crate) fn status(&self) -> crate::OracleStatus {
         self.inner.status()
     }
 
@@ -140,7 +140,7 @@ impl OracleService {
     }
 }
 
-impl crate::events::handlers::CommittingHandler for OracleService {
+impl neo_system::events::handlers::CommittingHandler for OracleService {
     fn blockchain_committing_handler(
         &self,
         system: &dyn std::any::Any,
@@ -159,7 +159,7 @@ impl crate::events::handlers::CommittingHandler for OracleService {
     }
 }
 
-impl crate::events::handlers::WalletChangedHandler for OracleService {
+impl neo_system::events::handlers::WalletChangedHandler for OracleService {
     fn wallet_provider_wallet_changed_handler(&self, wallet: Option<Arc<dyn Wallet>>) {
         self.inner
             .handle_wallet_changed(wallet.map(|wallet| Arc::new(CoreOracleWallet::new(wallet))));
@@ -264,7 +264,7 @@ mod task34_signing_tests {
     ) -> OracleSigningHarness {
         let protocol = ProtocolSettings::mainnet();
         let network = protocol.network;
-        let system = crate::neo_system::NeoSystem::new(protocol, None, None).expect("Neo system");
+        let system = neo_system::NeoSystem::new(protocol, None, None).expect("Neo system");
         let service = OracleService::new(
             OracleServiceSettings {
                 network,
@@ -485,13 +485,13 @@ mod task34_signing_tests {
         let harness = signing_harness(registered.clone(), registered, 0x54);
         assert_eq!(
             harness.service.status(),
-            neo_oracle::OracleStatus::Unstarted
+            crate::OracleStatus::Unstarted
         );
         harness.service.on_wallet_changed(None);
         harness.service.stop();
         assert_eq!(
             harness.service.status(),
-            neo_oracle::OracleStatus::Stopped
+            crate::OracleStatus::Stopped
         );
     }
 }

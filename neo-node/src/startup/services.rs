@@ -3,14 +3,15 @@
 use crate::config::NodeConfig;
 use anyhow::{Context, Result};
 use neo_p2p::p2p::ChannelsConfig;
+use neo_oracle::{OracleService, OracleServiceError};
 use neo_rpc_server::application_logs::ApplicationLogsService;
 use neo_rpc_server::tokens_tracker::TokensTrackerService;
 use neo_rpc_server::{
-    RpcServer, RpcServerApplicationLogs, RpcServerBlockchain, RpcServerNode, RpcServerOracle,
-    RpcServerSettings, RpcServerSmartContract, RpcServerState, RpcServerUtilities, RpcServerWallet,
+    OracleResponseSubmitter, OracleSubmissionError, RpcServer, RpcServerApplicationLogs,
+    RpcServerBlockchain, RpcServerNode, RpcServerOracle, RpcServerSettings,
+    RpcServerSmartContract, RpcServerState, RpcServerUtilities, RpcServerWallet,
 };
 use neo_system::NeoSystem;
-use neo_system::oracle::OracleService;
 use parking_lot::RwLock as ParkingRwLock;
 use serde_json::Value;
 use std::sync::Arc;
@@ -101,10 +102,9 @@ pub(crate) async fn start_rpc_server_if_enabled(
         .get_service::<TokensTrackerService>()
         .map_err(|e| anyhow::anyhow!(e.to_string()))?
         .is_some();
-    let has_oracle_service = system
+    let oracle_service = system
         .get_service::<OracleService>()
-        .map_err(|e| anyhow::anyhow!(e.to_string()))?
-        .is_some();
+        .map_err(|e| anyhow::anyhow!(e.to_string()))?;
     let has_state_service = system.state_store().ok().flatten().is_some();
     let has_deferred_relay = system
         .get_service::<crate::deferred_relay::DeferredRelayService>()
@@ -134,7 +134,37 @@ pub(crate) async fn start_rpc_server_if_enabled(
     if has_tokens_tracker {
         server.register_handlers(neo_rpc_server::RpcServerTokensTracker::register_handlers());
     }
-    if has_oracle_service {
+    if let Some(oracle) = oracle_service {
+        struct NodeOracleSubmitter(Arc<OracleService>);
+        impl OracleResponseSubmitter for NodeOracleSubmitter {
+            fn submit_oracle_response(
+                &self,
+                oracle_pub: neo_cryptography::ECPoint,
+                request_id: u64,
+                tx_sign: Vec<u8>,
+                msg_sign: Vec<u8>,
+            ) -> std::result::Result<(), OracleSubmissionError> {
+                self.0
+                    .submit_oracle_response(oracle_pub, request_id, tx_sign, msg_sign)
+                    .map_err(|err| match err {
+                        OracleServiceError::Disabled => OracleSubmissionError::Disabled,
+                        OracleServiceError::NotDesignated(_) => {
+                            OracleSubmissionError::NotDesignated(err.to_string())
+                        }
+                        OracleServiceError::InvalidSignature(_) => {
+                            OracleSubmissionError::InvalidSignature(err.to_string())
+                        }
+                        OracleServiceError::RequestNotFound => {
+                            OracleSubmissionError::RequestNotFound
+                        }
+                        OracleServiceError::RequestFinished => {
+                            OracleSubmissionError::RequestFinished
+                        }
+                        other => OracleSubmissionError::Other(other.to_string()),
+                    })
+            }
+        }
+        server.set_oracle_submitter(Some(Arc::new(NodeOracleSubmitter(oracle))));
         server.register_handlers(RpcServerOracle::register_handlers());
     }
     if has_deferred_relay {

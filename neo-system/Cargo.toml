@@ -11,16 +11,12 @@ license.workspace = true
 keywords.workspace = true
 categories.workspace = true
 readme.workspace = true
-description = "System runtime, blockchain persistence, mempool, state-root service, and oracle host binding for neo-rs"
+description = "System runtime, blockchain persistence, mempool, and state-root service for neo-rs"
 
 [features]
-default = ["oracle"]
+default = []
 # State-root verification service (`state_service::state_verification`).
 state-verifier = []
-# Host-node Oracle service binding (`neo_system::oracle::OracleService` over `neo-oracle`).
-oracle = ["dep:neo-oracle"]
-# NeoFS gRPC client transport through `neo-oracle`.
-neofs-grpc = ["oracle", "neo-oracle/neofs-grpc"]
 # P2P peer discovery UPnP transport support.
 upnp = ["neo-p2p/upnp"]
 # Sandboxed pure-Rust WebAssembly ExEx plugin host (no FS/net/clock capabilities).
@@ -29,7 +25,7 @@ exex-wasm = ["dep:wasmi"]
 quarantine = []
 # Opt-in MDBX backing store support for `sdk::NeoNodeBuilder`.
 mdbx = ["neo-storage/mdbx"]
-full = ["state-verifier", "oracle", "neofs-grpc", "upnp", "exex-wasm", "quarantine", "mdbx"]
+full = ["state-verifier", "upnp", "exex-wasm", "quarantine", "mdbx"]
 
 [dependencies]
 # Internal crates (registered in workspace.dependencies)
@@ -43,7 +39,6 @@ neo-wallets = { workspace = true }
 neo-keystore = { workspace = true }
 neo-execution = { workspace = true }
 neo-protocol = { workspace = true }
-neo-oracle = { workspace = true, optional = true }
 
 # Third-party
 async-trait = { workspace = true }

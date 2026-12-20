@@ -27,9 +27,6 @@ pub mod events;
 pub mod exex_wasm;
 /// Transaction memory pool, quarantine, and preverification router.
 pub mod mempool;
-/// Oracle service runtime, host binding, and NeoFS client (feature `oracle`).
-#[cfg(feature = "oracle")]
-pub mod oracle;
 /// Embeddable Node-as-a-Library SDK (`NeoNodeBuilder`).
 pub mod sdk;
 pub mod services;

@@ -12,6 +12,8 @@
 pub mod dedup;
 pub mod error;
 pub mod filter;
+pub mod host;
+mod host_adapters;
 pub mod https;
 mod jpath;
 pub mod neofs;
@@ -27,6 +29,7 @@ pub use dedup::{
 };
 pub use error::OracleServiceError;
 pub use filter::{FILTER_MAX_NEST, filter_json};
+pub use host::OracleService;
 pub use https::OracleHttpsProtocol;
 pub use neofs::OracleNeoFsProtocol;
 pub use ports::{

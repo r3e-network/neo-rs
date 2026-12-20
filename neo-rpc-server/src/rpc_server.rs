@@ -36,6 +36,7 @@ use super::routes::{
     build_ws_route,
 };
 use super::rpc_error::RpcError;
+use super::rpc_server_oracle::OracleResponseSubmitter;
 use super::rpc_server_privacy::EncryptedTransactionSubmitter;
 use super::rpc_server_settings::RpcServerConfig;
 use super::session::Session;
@@ -178,6 +179,8 @@ pub struct RpcServer {
     /// mode is explicitly enabled in node configuration. While `None` the
     /// encrypted submission endpoint is not registered at all.
     privacy_submitter: Option<Arc<dyn EncryptedTransactionSubmitter>>,
+    /// Host-side oracle response submitter, installed when `OracleService` is active.
+    oracle_submitter: Option<Arc<dyn OracleResponseSubmitter>>,
     /// Per-session mutexes inside a sharded `DashMap` (paired with immutable
     /// `client_key` for lock-free per-client quota accounting) so a slow iterator
     /// traversal on one session never blocks requests on unrelated sessions.
@@ -223,6 +226,7 @@ impl RpcServer {
             wallet_change_callback: None,
             signer_runtime: None,
             privacy_submitter: None,
+            oracle_submitter: None,
             sessions: Arc::new(dashmap::DashMap::new()),
             session_insert_lock: Arc::new(Mutex::new(())),
             server_task: None,
@@ -687,6 +691,20 @@ impl RpcServer {
     #[must_use]
     pub fn is_privacy_submission_enabled(&self) -> bool {
         self.privacy_submitter.is_some()
+    }
+
+    /// Installs the host-side oracle response submitter used by `submitoracleresponse`.
+    pub fn set_oracle_submitter(
+        &mut self,
+        submitter: Option<Arc<dyn OracleResponseSubmitter>>,
+    ) {
+        self.oracle_submitter = submitter;
+    }
+
+    /// Returns the oracle response submitter, if an active `OracleService` installed one.
+    #[must_use]
+    pub fn oracle_submitter(&self) -> Option<Arc<dyn OracleResponseSubmitter>> {
+        self.oracle_submitter.clone()
     }
 
     pub(crate) fn handlers_guard(&self) -> RwLockReadGuard<'_, HashMap<String, Arc<RpcHandler>>> {

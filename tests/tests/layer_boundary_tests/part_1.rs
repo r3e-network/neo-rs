@@ -197,6 +197,10 @@ fn test_strict_l0_l1_l3_production_invariants() {
         "neo-wallets must stay completely free of neo-execution/neo-storage/neo-vm (even dev/optional)"
     );
     assert!(
+        !graph.dependencies("neo-system").contains(&"neo-oracle"),
+        "neo-system must not depend on neo-oracle (inverted plugin edge)"
+    );
+    assert!(
         !graph.dependencies("neo-rpc-server").contains(&"neo-oracle"),
         "neo-rpc-server must not depend directly on neo-oracle"
     );

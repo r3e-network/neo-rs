@@ -23,11 +23,13 @@ neo-primitives = { workspace = true, features = ["time", "random"] }
 neo-cryptography = { workspace = true }
 neo-protocol = { workspace = true }
 neo-vm = { workspace = true }
+neo-storage = { workspace = true }
 neo-execution = { workspace = true }
 neo-p2p = { workspace = true }
 neo-wallets = { workspace = true }
 neo-keystore = { workspace = true }
 neo-neofs = { workspace = true }
+neo-system = { workspace = true }
 
 async-trait = { workspace = true }
 base64 = { workspace = true }

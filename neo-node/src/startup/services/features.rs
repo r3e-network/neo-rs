@@ -11,7 +11,7 @@ use neo_rpc_server::application_logs::ApplicationLogsService;
 use neo_rpc_server::tokens_tracker::{TokensTracker, TokensTrackerService};
 use neo_storage::persistence::Store;
 use neo_system::events::handlers::{CommittedHandler, CommittingHandler, WalletChangedHandler};
-use neo_system::oracle::OracleService;
+use neo_oracle::OracleService;
 use neo_system::state_service::StateServiceSettings;
 use neo_system::{NeoSystem, StateServiceVerification};
 use neo_wallets::WalletProvider;
