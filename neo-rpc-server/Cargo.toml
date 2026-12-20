@@ -17,6 +17,7 @@ description = "RPC server, RPC client, application logs, and token tracker for N
 # Internal crates
 neo-primitives = { workspace = true, features = ["time", "random"] }
 neo-cryptography = { workspace = true }
+neo-mpt = { workspace = true }
 # `application_logs` and `tokens_tracker` bind directly to these leaf crates
 # (task 134, D3=a; task 140).
 neo-storage = { workspace = true }

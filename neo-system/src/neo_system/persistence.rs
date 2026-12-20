@@ -19,7 +19,7 @@ use super::context::{
 };
 use super::core::NeoSystem;
 use super::event_bus::SystemEventBus;
-use neo_cryptography::mpt_trie::MptProfileSnapshot;
+use neo_mpt::MptProfileSnapshot;
 use neo_execution::application_engine::execution_strategy::{
     CanonicalVerificationSource, ExecutionMode, ExecutionReport, ExecutionRequest,
     ExecutionStrategy, ExecutionStrategyObserver, TransferParams, execute_application_script,

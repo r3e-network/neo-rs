@@ -342,7 +342,7 @@ impl StateServiceCommitHandlers {
                 trie_state
                     .current_root_node
                     .as_ref()
-                    .map_or((0, 0), neo_cryptography::Node::resolved_retention_stats),
+                    .map_or((0, 0), neo_mpt::Node::resolved_retention_stats),
             )
         };
         let (hits, misses, hit_rate_percent) =
@@ -597,9 +597,9 @@ impl StateServiceCommitHandlers {
                 let staged = retain_pending_changes.then(|| Arc::new(changes));
                 let empty_hash = Trie::<BlockTrieNodeStore<'_>>::empty_root_hash();
                 let rebuilt_node = if rebuilt_hash.is_zero() || rebuilt_hash == empty_hash {
-                    neo_cryptography::mpt_trie::Node::new()
+                    neo_mpt::Node::new()
                 } else {
-                    neo_cryptography::mpt_trie::Node::new_hash(rebuilt_hash)
+                    neo_mpt::Node::new_hash(rebuilt_hash)
                 };
                 (staged, rebuilt_hash, rebuilt_node, None)
             } else if retain_pending_changes {
@@ -774,13 +774,13 @@ impl StateServiceCommitHandlers {
         &self,
         snapshot: &PersistenceDataCache,
         previous_root: Option<UInt256>,
-        root_node: Option<neo_cryptography::mpt_trie::Node>,
+        root_node: Option<neo_mpt::Node>,
         node_cache: Option<Arc<GlobalNodeCache>>,
         scratch: &mut MptScratch,
         changes: StateRootBatch<'_>,
         profile: Option<Arc<MptProfile>>,
         parallel_hash: bool,
-    ) -> Result<(UInt256, neo_cryptography::mpt_trie::Node), StateServiceError> {
+    ) -> Result<(UInt256, neo_mpt::Node), StateServiceError> {
         if changes.is_empty() {
             return match previous_root {
                 Some(previous_root) => {
@@ -788,16 +788,16 @@ impl StateServiceCommitHandlers {
                         if previous_root.is_zero()
                             || previous_root == Trie::<BlockTrieNodeStore<'_>>::empty_root_hash()
                         {
-                            neo_cryptography::mpt_trie::Node::new()
+                            neo_mpt::Node::new()
                         } else {
-                            neo_cryptography::mpt_trie::Node::new_hash(previous_root)
+                            neo_mpt::Node::new_hash(previous_root)
                         }
                     });
                     Ok((previous_root, root_node))
                 }
                 None => Ok((
                     Trie::<BlockTrieNodeStore<'_>>::empty_root_hash(),
-                    neo_cryptography::mpt_trie::Node::new(),
+                    neo_mpt::Node::new(),
                 )),
             };
         }
@@ -844,13 +844,13 @@ impl StateServiceCommitHandlers {
         // copy-on-write, so historical roots stay immutable; on abort or rollback
         // the baseline is rebuilt lazily from the persisted previous root.
         let root_node = root_node.unwrap_or_else(|| match previous_root {
-            None => neo_cryptography::mpt_trie::Node::new(),
+            None => neo_mpt::Node::new(),
             Some(root)
                 if root.is_zero() || root == Trie::<BlockTrieNodeStore<'_>>::empty_root_hash() =>
             {
-                neo_cryptography::mpt_trie::Node::new()
+                neo_mpt::Node::new()
             }
-            Some(root) => neo_cryptography::mpt_trie::Node::new_hash(root),
+            Some(root) => neo_mpt::Node::new_hash(root),
         });
         let mut trie = Trie::new_with_root_node_and_scratch(
             block_store,

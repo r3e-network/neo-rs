@@ -2,7 +2,7 @@
 //! These exercise the Rust API; they are not extracted Coq proofs or a proof
 //! of MptCache's persisted reference-count semantics.
 
-use neo_cryptography::mpt_trie::{cache::GlobalNodeCache, node::Node};
+use neo_mpt::{cache::GlobalNodeCache, node::Node};
 use neo_primitives::UInt256;
 use std::num::NonZero;
 use std::sync::Arc;

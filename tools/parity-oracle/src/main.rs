@@ -13,7 +13,7 @@ use oracle_ops::{handle_oracle_filter, handle_oracle_policy};
 use plugins_rpc_ops::handle_plugins_rpc_batch;
 use rpc_ops::{build_blocks_from_req, handle_rpc_batch};
 
-use neo_cryptography::mpt_trie::{MemorySnapshot, Trie};
+use neo_mpt::{MemorySnapshot, Trie};
 use neo_cryptography::{ECCurve, ECPoint, MerkleTree};
 use neo_execution::ContractState;
 use neo_execution::application_engine::ApplicationEngine;

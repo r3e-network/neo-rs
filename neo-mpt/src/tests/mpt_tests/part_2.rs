@@ -1,7 +1,7 @@
 #![allow(unused_imports)]
 
 use super::*;
-use crate::mpt_trie::{
+use crate::{
     MptCache, MptResult, MptStoreSnapshot, NODE_KEY_PREFIX, Node, NodeType, Trie, node_key,
 };
 use neo_primitives::UInt256;
@@ -30,7 +30,7 @@ fn test_cache_reference2() {
     assert!(
         resolved
             .as_ref()
-            .is_none_or(crate::mpt_trie::node::Node::is_empty)
+            .is_none_or(crate::node::Node::is_empty)
     );
 }
 
@@ -70,7 +70,7 @@ fn test_leaf_node_serialization_and_hash() {
 
     // Verify hash is Hash256(serialized_without_reference)
     let hash = leaf.hash();
-    let expected_hash = crate::Crypto::hash256(&data);
+    let expected_hash = neo_cryptography::Crypto::hash256(&data);
     assert_eq!(hash.to_bytes(), expected_hash.to_vec());
 }
 
@@ -532,7 +532,7 @@ fn branch_hash_preimage_matches_canonical_child_writer() {
 #[test]
 fn full_state_commit_populates_node_cache_on_demand_only() {
     let store = Arc::new(MockStore::new());
-    let cache = Arc::new(crate::mpt_trie::GlobalNodeCache::with_capacity(
+    let cache = Arc::new(crate::GlobalNodeCache::with_capacity(
         std::num::NonZeroUsize::new(16).unwrap(),
     ));
     let mut initial =
@@ -547,7 +547,7 @@ fn full_state_commit_populates_node_cache_on_demand_only() {
     assert_eq!(reloaded.get(b"alpha").unwrap(), Some(b"one".to_vec()));
     assert!(cache.len() > 0, "a cold read must populate the LRU");
 
-    let reference_counted_cache = Arc::new(crate::mpt_trie::GlobalNodeCache::with_capacity(
+    let reference_counted_cache = Arc::new(crate::GlobalNodeCache::with_capacity(
         std::num::NonZeroUsize::new(16).unwrap(),
     ));
     let mut reference_counted = Trie::new_with_node_cache(
@@ -696,7 +696,7 @@ fn opt_in_profile_observes_node_io_without_changing_the_root() {
     baseline.commit().unwrap();
     let previous_root = baseline.root_hash().unwrap();
 
-    let profile = Arc::new(crate::mpt_trie::MptProfile::default());
+    let profile = Arc::new(crate::MptProfile::default());
     let mut profiled = Trie::new_with_node_cache(store.clone(), Some(previous_root), true, None)
         .with_profile(Arc::clone(&profile));
     let mut canonical = Trie::new_with_node_cache(store, Some(previous_root), true, None);

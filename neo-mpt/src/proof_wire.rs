@@ -151,7 +151,7 @@ impl StateProof {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mpt_trie::{MptStoreSnapshot, Trie, node::Node};
+    use crate::{MptStoreSnapshot, Trie, node::Node};
     use parking_lot::Mutex;
     use std::collections::HashMap;
     use std::sync::Arc;
@@ -357,8 +357,8 @@ mod tests {
 
     #[test]
     fn verify_proof_rejects_deep_hash_chain_and_inline_nested_wire_nodes_without_stack_overflow() {
-        use crate::Crypto;
-        use crate::mpt_trie::node::BRANCH_VALUE_INDEX;
+        use neo_cryptography::Crypto;
+        use crate::node::BRANCH_VALUE_INDEX;
         use neo_primitives::codec::{MemoryReader, Serializable};
 
         // 1. Direct HashNode->HashNode indirection must return Err cleanly.
@@ -375,7 +375,7 @@ mod tests {
         let mut hash_set = std::collections::HashSet::new();
         hash_set.insert(leaf);
         hash_set.insert(hash_node_bytes);
-        assert!(crate::mpt_trie::verify_proof(hash_node_hash, &[0x01], &hash_set).is_err());
+        assert!(crate::verify_proof(hash_node_hash, &[0x01], &hash_set).is_err());
 
         // 2. Branch node serialized child validation test.
         let mut branch_bytes = vec![0x00]; // BranchNode
@@ -405,7 +405,7 @@ mod tests {
         let deep_root = UInt256::from_bytes(&Crypto::hash256(&deep_inline)).unwrap();
         let mut proof_nodes = std::collections::HashSet::new();
         proof_nodes.insert(deep_inline);
-        assert!(crate::mpt_trie::verify_proof(deep_root, &[0x00; 80], &proof_nodes).is_err());
+        assert!(crate::verify_proof(deep_root, &[0x00; 80], &proof_nodes).is_err());
 
         // 4. Chain of 300 BranchNodes linked in store exceeding traversal budget must return Err cleanly.
         let store = Arc::new(MemStore::default());

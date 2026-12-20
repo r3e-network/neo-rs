@@ -26,7 +26,7 @@ use super::error::{MptError, MptResult};
 use super::node::{BRANCH_CHILD_COUNT, BRANCH_VALUE_INDEX, MAX_KEY_LENGTH, MAX_VALUE_LENGTH};
 use super::node_type::NodeType;
 use super::path_trie::{PATH_VALUE_SLOT_SENTINEL, path_node_key};
-use crate::Crypto;
+use neo_cryptography::Crypto;
 use neo_primitives::UInt256;
 use neo_primitives::codec::serializable::helper::get_var_size_bytes;
 use neo_primitives::codec::var_int::write_var_int;
@@ -502,7 +502,7 @@ fn build_path_node(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mpt_trie::{MemorySnapshot, PathTrie, Trie};
+    use crate::{MemorySnapshot, PathTrie, Trie};
     use std::sync::Arc;
 
     #[test]

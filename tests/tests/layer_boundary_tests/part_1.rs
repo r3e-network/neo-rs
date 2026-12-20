@@ -192,6 +192,7 @@ fn test_strict_l0_l1_l3_production_invariants() {
         BTreeSet::from([
             "neo-primitives",
             "neo-cryptography",
+            "neo-mpt",
             "neo-protocol",
             "neo-wallets"
         ]),

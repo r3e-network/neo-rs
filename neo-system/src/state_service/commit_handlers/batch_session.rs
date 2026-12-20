@@ -1,6 +1,6 @@
 use super::trie_stores::{BlockTrieNodeStore, STATE_ROOT_NODE_CACHE_CAPACITY};
 use super::*;
-use neo_cryptography::mpt_trie::Node;
+use neo_mpt::Node;
 
 enum BatchTrie<'s> {
     Hash(Trie<BlockTrieNodeStore<'s>>),

@@ -29,7 +29,7 @@ use crate::state_service::commit_handlers::{
 use crate::state_service::state_root::{CURRENT_VERSION, StateRoot};
 use crate::state_service::store::PREFIX_LOCAL_ROOT_INDEX;
 use neo_cryptography::Crypto;
-use neo_cryptography::mpt_trie::{
+use neo_mpt::{
     BottomUpBuildStats, MAX_KEY_LENGTH, MAX_PROOF_KEY_BYTES, MAX_PROOF_NODE_BYTES, MAX_PROOF_NODES,
     MAX_VALUE_LENGTH, MptEncodedNodes, MptError, MptResult, MptStoreSnapshot, Node, NodeType,
     PATH_NODE_KEY_PREFIX, Trie, build_hash_trie_bottom_up, build_path_trie_bottom_up, node_key,
@@ -1537,7 +1537,7 @@ mod tests {
         }
         let res_raw_k = StorageKey::new(-4, vec![0x09]).to_array();
         let mut res_ref = Trie::new(
-            Arc::new(neo_cryptography::mpt_trie::MemorySnapshot::new()),
+            Arc::new(neo_mpt::MemorySnapshot::new()),
             None,
             true,
         );

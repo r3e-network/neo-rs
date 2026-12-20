@@ -9,6 +9,7 @@ rust-version.workspace = true
 hex.workspace = true
 neo-consensus.workspace = true
 neo-cryptography.workspace = true
+neo-mpt.workspace = true
 neo-execution.workspace = true
 neo-p2p.workspace = true
 neo-primitives.workspace = true

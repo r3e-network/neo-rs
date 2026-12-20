@@ -5,7 +5,7 @@
 //! MPT path have a stable, replayable baseline.
 
 use criterion::{Criterion, black_box};
-use neo_cryptography::mpt_trie::{
+use neo_mpt::{
     MptResult, MptStoreSnapshot, PathTrie, Trie, build_hash_trie_bottom_up,
     build_path_trie_bottom_up,
 };

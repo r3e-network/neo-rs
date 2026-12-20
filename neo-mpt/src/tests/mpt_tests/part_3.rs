@@ -1,7 +1,7 @@
 #![allow(unused_imports)]
 
 use super::*;
-use crate::mpt_trie::{
+use crate::{
     MptCache, MptResult, MptStoreSnapshot, NODE_KEY_PREFIX, Node, NodeType, Trie, node_key,
 };
 use neo_primitives::UInt256;
@@ -49,11 +49,11 @@ fn encode_lookup_key_boundaries_and_extension_split_roundtrip() {
     let mut trie = Trie::new(store, None, false);
 
     assert!(trie.get(&[]).is_err());
-    let max_bytes = vec![0x5Au8; crate::mpt_trie::node::MAX_KEY_LENGTH / 2];
+    let max_bytes = vec![0x5Au8; crate::node::MAX_KEY_LENGTH / 2];
     trie.put(&max_bytes, b"max-ok").unwrap();
     assert_eq!(trie.get(&max_bytes).unwrap(), Some(b"max-ok".to_vec()));
 
-    let too_long = vec![0x5Au8; (crate::mpt_trie::node::MAX_KEY_LENGTH / 2) + 1];
+    let too_long = vec![0x5Au8; (crate::node::MAX_KEY_LENGTH / 2) + 1];
     assert!(trie.get(&too_long).is_err());
     assert!(trie.put(&too_long, b"bad").is_err());
 
@@ -198,7 +198,7 @@ fn prefetch_paths_coalesces_cold_nodes_and_preserves_root() {
 
 #[test]
 fn node_deserialize_rejects_empty_extension_and_deep_nesting_and_find_limited_caps() {
-    use crate::mpt_trie::node_type::NodeType;
+    use crate::node_type::NodeType;
     use neo_primitives::codec::{MemoryReader, Serializable};
 
     // Empty extension node key: type=Extension, varint(0), Empty, ref(1)
@@ -211,7 +211,7 @@ fn node_deserialize_rejects_empty_extension_and_deep_nesting_and_find_limited_ca
     assert!(Node::deserialize(&mut MemoryReader::new(&bad_ext)).is_err());
 
     // Deeply nested extension chain beyond MAX_NODE_DESERIALIZE_DEPTH must fail cleanly.
-    let depth = crate::mpt_trie::node::MAX_NODE_DESERIALIZE_DEPTH + 2;
+    let depth = crate::node::MAX_NODE_DESERIALIZE_DEPTH + 2;
     let mut deep = Vec::with_capacity(depth * 3 + 2);
     for _ in 0..depth {
         deep.extend_from_slice(&[NodeType::ExtensionNode as u8, 0x01, 0x00]); // Extension key=[0x00]
@@ -219,7 +219,7 @@ fn node_deserialize_rejects_empty_extension_and_deep_nesting_and_find_limited_ca
     deep.push(NodeType::Empty as u8);
     assert!(Node::deserialize(&mut MemoryReader::new(&deep)).is_err());
 
-    let store = Arc::new(crate::mpt_trie::MemorySnapshot::new());
+    let store = Arc::new(crate::MemorySnapshot::new());
     let mut trie = Trie::new(store, None, true);
     for i in 0u8..5 {
         trie.put(&[0xAA, i], &[i]).unwrap();
@@ -246,7 +246,7 @@ fn apply_sorted_owned_batch_matches_sequential_puts_and_deletes_bit_for_bit() {
         .collect();
     initial_items.sort_unstable_by(|a, b| a.0.cmp(&b.0));
 
-    let seq_store = Arc::new(crate::mpt_trie::MemorySnapshot::new());
+    let seq_store = Arc::new(crate::MemorySnapshot::new());
     let mut seq_trie = Trie::new_with_node_cache(Arc::clone(&seq_store), None, true, None);
     for (k, v) in &initial_items {
         seq_trie.put(k, v.as_ref().unwrap()).unwrap();
@@ -255,7 +255,7 @@ fn apply_sorted_owned_batch_matches_sequential_puts_and_deletes_bit_for_bit() {
     let expected_root1 = seq_trie.root_hash().unwrap();
 
     for parallel in [false, true] {
-        let batch_store = Arc::new(crate::mpt_trie::MemorySnapshot::new());
+        let batch_store = Arc::new(crate::MemorySnapshot::new());
         let mut batch_trie = Trie::new_with_node_cache(Arc::clone(&batch_store), None, true, None);
         batch_trie
             .apply_sorted_owned_batch(initial_items.clone(), parallel)

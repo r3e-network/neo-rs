@@ -56,7 +56,6 @@ pub mod error;
 pub mod hash;
 /// Merkle tree implementation for computing transaction and block payload roots.
 pub mod merkle_tree;
-pub mod mpt_trie;
 /// Murmur3 hash helpers used by Neo runtime and native contracts.
 #[cfg(feature = "extra-hashes")]
 pub mod murmur;
@@ -77,11 +76,6 @@ pub use encoding::{Base58, Base64, Hex};
 pub use error::{CryptoError, CryptoResult};
 pub use hash::{Crypto, HashAlgorithm, Sha256Hasher, ct_hash_eq, ct_hash_slice_eq};
 pub use merkle_tree::MerkleTree;
-pub use mpt_trie::{
-    Cache, CommittedRoot, MptCache, MptError, MptResult, MptStoreSnapshot, Node, NodeType,
-    ProofBundle, ProofCache, ProofCacheConfig, ProofCacheKey, ProofCacheNamespace, ProofCacheStats,
-    Trie, TrieEntry,
-};
 #[cfg(feature = "extra-hashes")]
 pub use murmur::{murmur32, murmur128};
 pub use named_curve_hash::NamedCurveHash;

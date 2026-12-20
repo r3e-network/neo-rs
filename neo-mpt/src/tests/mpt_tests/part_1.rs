@@ -1,7 +1,7 @@
 #![allow(unused_imports)]
 
 use super::*;
-use crate::mpt_trie::{
+use crate::{
     MptCache, MptResult, MptStoreSnapshot, NODE_KEY_PREFIX, Node, NodeType, Trie, node_key,
 };
 use neo_primitives::UInt256;
@@ -276,7 +276,7 @@ fn test_try_put() {
 
 #[test]
 fn test_put_cant_resolve() {
-    crate::mpt_trie::cache::GLOBAL_NODE_CACHE.clear();
+    crate::cache::GLOBAL_NODE_CACHE.clear();
     let store = Arc::new(MockStore::new());
     let fake_hash = UInt256::from_bytes(&[1u8; 32]).unwrap();
     let mut trie = Trie::new(store, Some(fake_hash), false);
@@ -321,7 +321,7 @@ fn test_delete_remain_can_resolve() {
 
 #[test]
 fn test_delete_remain_cant_resolve() {
-    crate::mpt_trie::cache::GLOBAL_NODE_CACHE.clear();
+    crate::cache::GLOBAL_NODE_CACHE.clear();
     let store = Arc::new(MockStore::new());
     let fake_hash = UInt256::from_bytes(&[1u8; 32]).unwrap();
     let mut trie = Trie::new(store, Some(fake_hash), false);
@@ -348,7 +348,7 @@ fn test_shared_leaf_survives_pruning_across_tries() {
     trie.commit().unwrap();
 
     // The store, not a process-wide cache, must hold every reachable node.
-    crate::mpt_trie::cache::GLOBAL_NODE_CACHE.clear();
+    crate::cache::GLOBAL_NODE_CACHE.clear();
     let mut trie = Trie::new(store, trie.root_hash(), false);
     assert_eq!(trie.get(b"k2").unwrap(), Some(b"shared".to_vec()));
     trie.put(b"k3", b"third").unwrap();
@@ -569,12 +569,12 @@ fn test_max_value_length() {
     assert!(
         trie.put(
             b"keymax",
-            &vec![0u8; crate::mpt_trie::node::MAX_VALUE_LENGTH]
+            &vec![0u8; crate::node::MAX_VALUE_LENGTH]
         )
         .is_ok()
     );
 
-    let large_value = vec![0u8; crate::mpt_trie::node::MAX_VALUE_LENGTH + 1];
+    let large_value = vec![0u8; crate::node::MAX_VALUE_LENGTH + 1];
     let result = trie.put(b"key", &large_value);
     assert!(result.is_err());
 }

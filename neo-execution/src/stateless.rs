@@ -31,7 +31,7 @@ use crate::ledger::persistence::{
     PersistOptions, RuntimeCacheSink, SnapshotStore, StoreTransactionPort, persist_block,
 };
 use neo_cryptography::Crypto;
-use neo_cryptography::mpt_trie::{MptError, MptResult, MptStoreSnapshot, Node, Trie};
+use neo_mpt::{MptError, MptResult, MptStoreSnapshot, Node, Trie};
 use neo_primitives::UInt256;
 use neo_primitives::codec::MemoryReader;
 use neo_primitives::codec::serializable::Serializable;

@@ -6,7 +6,7 @@
 //! future RISC-V zkVM integration.
 
 use crate::state_service::proofs::StateProofError;
-use neo_cryptography::mpt_trie::StateProof;
+use neo_mpt::StateProof;
 use neo_primitives::UInt256;
 use std::collections::BTreeMap;
 
@@ -110,7 +110,7 @@ pub fn verify_and_hydrate_witness(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use neo_cryptography::mpt_trie::{MemorySnapshot, Trie};
+    use neo_mpt::{MemorySnapshot, Trie};
     use neo_storage::types::StorageKey;
     use std::sync::Arc;
 

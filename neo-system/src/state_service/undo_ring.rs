@@ -12,7 +12,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
-use neo_cryptography::mpt_trie::{MptError, MptResult, MptStoreSnapshot, PathTrie, Trie};
+use neo_mpt::{MptError, MptResult, MptStoreSnapshot, PathTrie, Trie};
 use neo_primitives::UInt256;
 use parking_lot::RwLock;
 
@@ -245,7 +245,7 @@ pub fn reconstruct_path_trie_at_root<B: MptStoreSnapshot>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use neo_cryptography::mpt_trie::MemorySnapshot;
+    use neo_mpt::MemorySnapshot;
 
     #[test]
     fn undo_ring_reconstructs_recent_roots_and_evicts_past_depth_cap() {

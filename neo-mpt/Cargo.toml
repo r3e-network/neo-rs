@@ -1,0 +1,46 @@
+[package]
+name = "neo-mpt"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+homepage.workspace = true
+repository.workspace = true
+documentation.workspace = true
+license.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme.workspace = true
+description = "Merkle Patricia Trie (hash-keyed, path-based, bottom-up builder, and proof codec) for neo-rs"
+
+[features]
+default = ["parallel"]
+parallel = ["dep:rayon"]
+
+[dependencies]
+# Internal crates
+neo-primitives = { workspace = true }
+neo-cryptography = { workspace = true, default-features = false }
+
+# Collections and caching
+lru = { workspace = true }
+parking_lot = { workspace = true }
+smallvec = { workspace = true }
+
+# Serialization and errors
+serde = { workspace = true }
+thiserror = { workspace = true }
+
+# Logging
+tracing = { workspace = true }
+
+# Parallel hashing/building
+rayon = { workspace = true, optional = true }
+
+[dev-dependencies]
+hex = { workspace = true }
+proptest = { workspace = true }
+serde_json = { workspace = true }
+
+[lints]
+workspace = true

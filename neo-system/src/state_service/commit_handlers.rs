@@ -36,7 +36,7 @@ use super::context::StateCommitContext;
 use super::state_root::CURRENT_VERSION;
 use super::{PostPersistCommit, StateRoot, ValidatedRootPersisted};
 use crate::state_service::store::PREFIX_LOCAL_ROOT_INDEX;
-use neo_cryptography::mpt_trie::{
+use neo_mpt::{
     GlobalNodeCache, MptError, MptProfile, MptProfileSnapshot, MptResult, MptScratch,
     MptStoreSnapshot, PathTrie, Trie, node_key,
 };
@@ -311,9 +311,9 @@ fn read_length_prefixed(bytes: &[u8], offset: &mut usize) -> Option<Vec<u8>> {
 pub(super) struct TrieCommitState {
     pub(super) current_root: Option<UInt256>,
     pub(super) current_root_index: Option<u32>,
-    pub(super) current_root_node: Option<neo_cryptography::mpt_trie::Node>,
+    pub(super) current_root_node: Option<neo_mpt::Node>,
     pub(super) pending_state_root: Option<StateRoot>,
-    pub(super) pending_root_node: Option<neo_cryptography::mpt_trie::Node>,
+    pub(super) pending_root_node: Option<neo_mpt::Node>,
     pub(super) scratch: MptScratch,
     pub(super) changes_scratch: Vec<(Vec<u8>, Option<Vec<u8>>)>,
     pub(super) highest_persisted_root_index: Option<u32>,

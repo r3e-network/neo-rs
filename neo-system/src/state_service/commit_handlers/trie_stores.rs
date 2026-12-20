@@ -345,7 +345,7 @@ impl MptStoreSnapshot for BlockTrieNodeStore<'_> {
     fn put_full_state_nodes_encoded(
         &self,
         prefix: u8,
-        nodes: &neo_cryptography::mpt_trie::MptEncodedNodes,
+        nodes: &neo_mpt::MptEncodedNodes,
     ) -> MptResult<()> {
         let id_bytes = STATE_ROOT_STORAGE_ID.to_le_bytes();
         let key_prefix = [

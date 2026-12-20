@@ -1,6 +1,6 @@
 use super::*;
-use crate::mpt_trie::Trie;
-use crate::mpt_trie::tests::mpt_tests::MockStore;
+use crate::Trie;
+use crate::tests::mpt_tests::MockStore;
 use std::sync::Barrier;
 use std::sync::atomic::AtomicUsize;
 use std::thread;

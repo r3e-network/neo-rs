@@ -11,7 +11,7 @@ use super::proof_cache::{
     CommittedRoot, ProofBundle, ProofCache, ProofCacheKey, ProofCacheNamespace,
     speculative_root_error,
 };
-use crate::Crypto;
+use neo_cryptography::Crypto;
 use neo_primitives::UInt256;
 use std::cmp::Ordering;
 use std::collections::HashSet;

@@ -28,7 +28,7 @@ use super::node::{BRANCH_CHILD_COUNT, BRANCH_VALUE_INDEX, MAX_KEY_LENGTH, MAX_VA
 use super::node_type::NodeType;
 use super::profile::{MptProfile, MptProfileStage, MptProfileTimer};
 use super::trie::{Trie, TrieEntry};
-use crate::Crypto;
+use neo_cryptography::Crypto;
 use neo_primitives::UInt256;
 use neo_primitives::codec::serializable::helper::get_var_size_bytes;
 use neo_primitives::codec::var_int::write_var_int;
@@ -1371,7 +1371,7 @@ fn common_prefix_len(a: &[u8], b: &[u8]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mpt_trie::verify_proof;
+    use crate::verify_proof;
     use parking_lot::Mutex;
     use std::collections::{BTreeMap, HashMap};
 

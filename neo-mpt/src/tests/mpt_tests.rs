@@ -1,6 +1,6 @@
 #![allow(dead_code, unused_imports)]
 
-use crate::mpt_trie::{
+use crate::{
     MptCache, MptResult, MptStoreSnapshot, NODE_KEY_PREFIX, Node, NodeType, Trie, node_key,
 };
 use neo_primitives::UInt256;
@@ -514,7 +514,7 @@ pub(super) fn seeded_three_thousand_key_trie(
 fn trie_accepts_csharp_empty_root_hash_as_empty_trie() {
     let store = Arc::new(MockStore::new());
     let empty_hash = Trie::<MockStore>::empty_root_hash();
-    assert_eq!(empty_hash, crate::mpt_trie::Node::new().hash());
+    assert_eq!(empty_hash, crate::Node::new().hash());
 
     let mut trie = Trie::new(store.clone(), Some(empty_hash), true);
     assert_eq!(trie.root_hash(), None);

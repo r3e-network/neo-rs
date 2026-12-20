@@ -2,7 +2,7 @@ use super::super::error::MptResult;
 use super::super::node_type::NodeType;
 use super::super::profile::{MptProfile, MptProfileStage, MptProfileTimer};
 use super::{BRANCH_CHILD_COUNT, Node, NodeBody};
-use crate::Crypto;
+use neo_cryptography::Crypto;
 use neo_primitives::UInt256;
 use std::collections::HashSet;
 use std::mem;

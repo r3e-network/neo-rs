@@ -3,8 +3,8 @@
 //! Phase-3 Coq Formal Verification - Module #6
 //! Tests verified against neo-cryptography/src/mpt_trie/trie.rs and node.rs
 
-use neo_cryptography::MptResult;
-use neo_cryptography::Trie;
+use neo_mpt::MptResult;
+use neo_mpt::Trie;
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -22,7 +22,7 @@ impl MockStore {
     }
 }
 
-impl neo_cryptography::mpt_trie::MptStoreSnapshot for MockStore {
+impl neo_mpt::MptStoreSnapshot for MockStore {
     fn try_get(&self, key: &[u8]) -> MptResult<Option<Vec<u8>>> {
         Ok(self.data.lock().get(key).cloned())
     }
@@ -69,7 +69,7 @@ fn test_mpt_single_insert_root_computation() {
     println!("\nTest 2: Single leaf root computation");
 
     let store = create_memory_store();
-    let mut trie = neo_cryptography::Trie::new(Arc::clone(&store), None, false);
+    let mut trie = neo_mpt::Trie::new(Arc::clone(&store), None, false);
 
     let key = vec![0x01, 0x02, 0x03];
     let value = vec![0xAB, 0xCD, 0xEF, 0x12];
@@ -107,8 +107,8 @@ fn test_mpt_root_always_deterministic() {
     let store1 = create_memory_store();
     let store2 = create_memory_store();
 
-    let mut trie1 = neo_cryptography::Trie::new(Arc::clone(&store1), None, false);
-    let mut trie2 = neo_cryptography::Trie::new(Arc::clone(&store2), None, false);
+    let mut trie1 = neo_mpt::Trie::new(Arc::clone(&store1), None, false);
+    let mut trie2 = neo_mpt::Trie::new(Arc::clone(&store2), None, false);
 
     trie1
         .put(key, value)
@@ -137,7 +137,7 @@ fn test_mpt_incremental_updates_root_changes() {
     println!("\nTest 4a: Incremental updates modify root");
 
     let store = create_memory_store();
-    let mut trie = neo_cryptography::Trie::new(Arc::clone(&store), None, false);
+    let mut trie = neo_mpt::Trie::new(Arc::clone(&store), None, false);
 
     let key1 = vec![0x01];
     let value1 = b"value1".as_slice();
@@ -169,7 +169,7 @@ fn test_mpt_deletion_reduces_leaf_count() {
     println!("\nTest 4b: Deletion removes entries properly");
 
     let store = create_memory_store();
-    let mut trie = neo_cryptography::Trie::new(Arc::clone(&store), None, false);
+    let mut trie = neo_mpt::Trie::new(Arc::clone(&store), None, false);
 
     let keys = [vec![0x01], vec![0x02], vec![0x03]];
     let values = [b"v1", b"v2", b"v3"];
@@ -248,9 +248,9 @@ fn test_mpt_multi_key_order_independence() {
     let stores: Vec<_> = (0..3).map(|_| create_memory_store()).collect();
 
     // Insert in different orders
-    let mut trie_a = neo_cryptography::Trie::new(Arc::clone(&stores[0]), None, false);
-    let mut trie_b = neo_cryptography::Trie::new(Arc::clone(&stores[1]), None, false);
-    let mut trie_c = neo_cryptography::Trie::new(Arc::clone(&stores[2]), None, false);
+    let mut trie_a = neo_mpt::Trie::new(Arc::clone(&stores[0]), None, false);
+    let mut trie_b = neo_mpt::Trie::new(Arc::clone(&stores[1]), None, false);
+    let mut trie_c = neo_mpt::Trie::new(Arc::clone(&stores[2]), None, false);
 
     // Order A: k1, k2, k3
     trie_a.put(b"k1", b"v1").unwrap();
@@ -286,7 +286,7 @@ fn test_mpt_collision_resistance() {
     println!("\nTest 6b: Hash collision resistance");
 
     let store = create_memory_store();
-    let mut trie = neo_cryptography::Trie::new(Arc::clone(&store), None, false);
+    let mut trie = neo_mpt::Trie::new(Arc::clone(&store), None, false);
 
     let key = b"collide_test".to_vec();
     let value1 = b"original_value".to_vec();
@@ -580,10 +580,10 @@ mod integration_tests {
 
 #[test]
 fn stored_hash_node_cycle_is_rejected_without_stack_overflow() {
-    use neo_cryptography::MptError;
-    use neo_cryptography::mpt_trie::MptStoreSnapshot as _;
-    use neo_cryptography::mpt_trie::cache::NODE_KEY_PREFIX;
-    use neo_cryptography::mpt_trie::node::Node;
+    use neo_mpt::MptError;
+    use neo_mpt::MptStoreSnapshot as _;
+    use neo_mpt::cache::NODE_KEY_PREFIX;
+    use neo_mpt::node::Node;
     use neo_primitives::UInt256;
     use neo_primitives::codec::{BinaryWriter, Serializable as _};
 

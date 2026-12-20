@@ -36,7 +36,7 @@ impl MemberKind {
 fn classify(name: &str, relative_manifest: &Path, package: &Value) -> Result<MemberKind, String> {
     use Layer::*;
     let production = match name {
-        "neo-primitives" | "neo-cryptography" | "neo-config"
+        "neo-primitives" | "neo-cryptography" | "neo-mpt" | "neo-config"
         | "neo-storage" => Some(Foundation),
         "neo-vm"
         | "neo-protocol"
@@ -89,6 +89,8 @@ fn classify(name: &str, relative_manifest: &Path, package: &Value) -> Result<Mem
 const ALLOWED_EDGES: &[(&str, &str)] = &[
     ("neo-storage", "neo-primitives"),
     ("neo-cryptography", "neo-primitives"),
+    ("neo-mpt", "neo-cryptography"),
+    ("neo-mpt", "neo-primitives"),
     ("neo-vm", "neo-cryptography"),
     ("neo-vm", "neo-primitives"),
     ("neo-protocol", "neo-config"),
@@ -110,6 +112,7 @@ const ALLOWED_EDGES: &[(&str, &str)] = &[
     // neo-rpc-server keeps the shared client + server surface.
     ("neo-rpc-server", "neo-primitives"),
     ("neo-rpc-server", "neo-cryptography"),
+    ("neo-rpc-server", "neo-mpt"),
     ("neo-rpc-server", "neo-protocol"),
     ("neo-rpc-server", "neo-storage"),
     ("neo-rpc-server", "neo-vm"),
@@ -126,6 +129,7 @@ const ALLOWED_EDGES: &[(&str, &str)] = &[
     // daemon; the console itself has no internal dependencies.
     ("neo-node", "neo-consensus"),
     ("neo-node", "neo-cryptography"),
+    ("neo-node", "neo-mpt"),
     // Optional `neofs-sync` feature lives in neo-system::oracle.
     ("neo-node", "neo-p2p"),
     ("neo-node", "neo-rpc-server"),
@@ -144,6 +148,7 @@ const ALLOWED_EDGES: &[(&str, &str)] = &[
     // Decomposed protocol/execution crates (Phase 2), verified one by one
     // against locked `cargo metadata` declarations; downward edges only.
     ("neo-execution", "neo-cryptography"),
+    ("neo-execution", "neo-mpt"),
     ("neo-execution", "neo-primitives"),
     ("neo-execution", "neo-protocol"),
     ("neo-execution", "neo-storage"),
@@ -157,6 +162,7 @@ const ALLOWED_EDGES: &[(&str, &str)] = &[
     ("neo-wallets", "neo-storage"),
     ("neo-wallets", "neo-vm"),
     ("neo-system", "neo-cryptography"),
+    ("neo-system", "neo-mpt"),
     ("neo-system", "neo-execution"),
     ("neo-system", "neo-storage"),
     // Task W3-C2: the moved converters (and NeoSystem unit tests) build
@@ -182,6 +188,7 @@ const ALLOWED_EDGES: &[(&str, &str)] = &[
     // over the execution vocabulary and the core wallet (same-layer edge, same
     // pattern as neo-rpc-client -> neo-wallets).
     ("neo-light-client", "neo-cryptography"),
+    ("neo-light-client", "neo-mpt"),
     ("neo-light-client", "neo-execution"),
     ("neo-light-client", "neo-primitives"),
     ("neo-light-client", "neo-protocol"),

@@ -3,7 +3,7 @@
 
 use crate::coverage::CoverageBitmap;
 use arbitrary::Unstructured;
-use neo_cryptography::mpt_trie::{
+use neo_mpt::{
     MemorySnapshot, Trie, build_hash_trie_bottom_up, build_path_trie_bottom_up,
 };
 use neo_cryptography::{Crypto, ECCurve, ECPoint, Secp256k1Crypto, Secp256r1Crypto};

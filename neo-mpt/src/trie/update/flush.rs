@@ -1,7 +1,7 @@
 //! Dirty-subtree hashing, stack-buffer encoding, and fast full-state flushing helpers.
 
 use super::*;
-use crate::Crypto;
+use neo_cryptography::Crypto;
 use neo_primitives::codec::serializable::helper::get_var_size_bytes;
 use neo_primitives::codec::var_int::write_var_int;
 #[cfg(feature = "parallel")]

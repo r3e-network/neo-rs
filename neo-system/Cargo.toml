@@ -46,6 +46,7 @@ neo-p2p = { workspace = true }
 neo-vm = { workspace = true }
 neo-storage = { workspace = true, features = ["static-file"] }
 neo-cryptography = { workspace = true }
+neo-mpt = { workspace = true }
 neo-wallets = { workspace = true }
 neo-execution = { workspace = true }
 neo-protocol = { workspace = true }

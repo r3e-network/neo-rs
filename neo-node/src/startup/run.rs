@@ -1427,7 +1427,7 @@ fn rebuild_mpt_for_store(
     full_state: bool,
 ) -> Result<(
     neo_system::state_service::StateRoot,
-    neo_cryptography::mpt_trie::BottomUpBuildStats,
+    neo_mpt::BottomUpBuildStats,
 )> {
     let tip_height = match explicit_height {
         Some(h) => h,
@@ -1612,7 +1612,7 @@ fn prune_storage_history_with_static_cfg(
 fn configure_library_runtime_flags() {
     use neo_execution::env_flags::ExecutionRuntimeFlags;
 
-    neo_cryptography::mpt_trie::cache::set_full_state_fast_commit_enabled(
+    neo_mpt::cache::set_full_state_fast_commit_enabled(
         !crate::env::is_set("NEO_RS_DISABLE_FULL_STATE_FAST_COMMIT"),
     );
 

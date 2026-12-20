@@ -29,7 +29,7 @@ use crate::state_service::services::StateStoreService;
 use crate::state_service::state_root::{CURRENT_VERSION, StateRoot};
 use crate::state_service::store::{PREFIX_LOCAL_ROOT_INDEX, lightweight_store_cache};
 use crate::state_service::undo_ring::StateUndoRing;
-use neo_cryptography::mpt_trie::{
+use neo_mpt::{
     GlobalNodeCache, MptScratch, MptStoreSnapshot, Node, PathTrie, Trie, node_key,
 };
 use neo_primitives::UInt256;
@@ -413,7 +413,7 @@ struct WorkerTrieStore<'a> {
 }
 
 impl MptStoreSnapshot for WorkerTrieStore<'_> {
-    fn try_get(&self, key: &[u8]) -> neo_cryptography::mpt_trie::MptResult<Option<Vec<u8>>> {
+    fn try_get(&self, key: &[u8]) -> neo_mpt::MptResult<Option<Vec<u8>>> {
         let storage_key = TrieNodeStore::namespaced_key(key);
         Ok(self
             .snapshot
@@ -425,7 +425,7 @@ impl MptStoreSnapshot for WorkerTrieStore<'_> {
         &self,
         prefix: u8,
         hash: &UInt256,
-    ) -> neo_cryptography::mpt_trie::MptResult<Option<Vec<u8>>> {
+    ) -> neo_mpt::MptResult<Option<Vec<u8>>> {
         let storage_key = TrieNodeStore::namespaced_node_key(prefix, hash);
         Ok(self
             .snapshot
@@ -437,7 +437,7 @@ impl MptStoreSnapshot for WorkerTrieStore<'_> {
         &self,
         prefix: u8,
         hashes: &[UInt256],
-    ) -> neo_cryptography::mpt_trie::MptResult<Vec<Option<Vec<u8>>>> {
+    ) -> neo_mpt::MptResult<Vec<Option<Vec<u8>>>> {
         if hashes.is_empty() {
             return Ok(Vec::new());
         }
@@ -453,7 +453,7 @@ impl MptStoreSnapshot for WorkerTrieStore<'_> {
             .collect())
     }
 
-    fn put(&self, key: Vec<u8>, value: Vec<u8>) -> neo_cryptography::mpt_trie::MptResult<()> {
+    fn put(&self, key: Vec<u8>, value: Vec<u8>) -> neo_mpt::MptResult<()> {
         let storage_key = TrieNodeStore::namespaced_key(&key);
         let item = StorageItem::from_bytes(value);
         let res = if self.snapshot.try_get_uncached(&storage_key).is_some() {
@@ -461,14 +461,14 @@ impl MptStoreSnapshot for WorkerTrieStore<'_> {
         } else {
             self.snapshot.try_add(storage_key, item)
         };
-        res.map_err(|e| neo_cryptography::mpt_trie::MptError::storage(e.to_string()))
+        res.map_err(|e| neo_mpt::MptError::storage(e.to_string()))
     }
 
     fn put_full_state_nodes_encoded(
         &self,
         prefix: u8,
-        nodes: &neo_cryptography::mpt_trie::MptEncodedNodes,
-    ) -> neo_cryptography::mpt_trie::MptResult<()> {
+        nodes: &neo_mpt::MptEncodedNodes,
+    ) -> neo_mpt::MptResult<()> {
         let id_bytes = STATE_ROOT_STORAGE_ID.to_le_bytes();
         let key_prefix = [
             id_bytes[0],
@@ -484,15 +484,15 @@ impl MptStoreSnapshot for WorkerTrieStore<'_> {
                 nodes.total_value_bytes(),
                 nodes.iter().map(|(h, v)| (h.as_ref().as_slice(), v)),
             )
-            .map_err(|e| neo_cryptography::mpt_trie::MptError::storage(e.to_string()))
+            .map_err(|e| neo_mpt::MptError::storage(e.to_string()))
     }
 
-    fn delete(&self, key: Vec<u8>) -> neo_cryptography::mpt_trie::MptResult<()> {
+    fn delete(&self, key: Vec<u8>) -> neo_mpt::MptResult<()> {
         let storage_key = TrieNodeStore::namespaced_key(&key);
         if self.snapshot.try_get_uncached(&storage_key).is_some() {
             self.snapshot
                 .try_delete(&storage_key)
-                .map_err(|e| neo_cryptography::mpt_trie::MptError::storage(e.to_string()))?;
+                .map_err(|e| neo_mpt::MptError::storage(e.to_string()))?;
         }
         Ok(())
     }
@@ -1618,7 +1618,7 @@ mod tests {
 
         // Simulate Stage A committing heights 0..5 with journals, then crashing before Stage B runs.
         let mut expected_trie =
-            PathTrie::new(Arc::new(neo_cryptography::mpt_trie::MemorySnapshot::new()));
+            PathTrie::new(Arc::new(neo_mpt::MemorySnapshot::new()));
         for h in 0..5u32 {
             let changes = sample_changes(h);
             expected_trie.apply_batch(&changes).expect("ref apply");
@@ -1659,7 +1659,7 @@ mod tests {
     fn async_pipeline_catch_up_folding_matches_tip_root_and_eliminates_redundant_writes() {
         let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
         let mut ref_trie =
-            PathTrie::new(Arc::new(neo_cryptography::mpt_trie::MemorySnapshot::new()));
+            PathTrie::new(Arc::new(neo_mpt::MemorySnapshot::new()));
         let mut works = Vec::new();
         for h in 0..20u32 {
             let changes = sample_changes(h);
@@ -1784,7 +1784,7 @@ mod tests {
             .wait_until_height(0, Duration::from_secs(5))
             .expect("height 0 root");
         let mut ref_trie =
-            PathTrie::new(Arc::new(neo_cryptography::mpt_trie::MemorySnapshot::new()));
+            PathTrie::new(Arc::new(neo_mpt::MemorySnapshot::new()));
         ref_trie.put(&dup_key, &[2u8; 4]).expect("ref put");
         ref_trie.commit().expect("ref commit");
         assert_eq!(actual_root, ref_trie.root_hash().expect("ref root"));
@@ -1936,7 +1936,7 @@ mod tests {
                     fn try_get(
                         &self,
                         key: &[u8],
-                    ) -> neo_cryptography::mpt_trie::MptResult<Option<Vec<u8>>>
+                    ) -> neo_mpt::MptResult<Option<Vec<u8>>>
                     {
                         let sk = TrieNodeStore::namespaced_key(key);
                         Ok(self.0.try_get(&sk).map(StorageItem::into_bytes))
@@ -1945,11 +1945,11 @@ mod tests {
                         &self,
                         _key: Vec<u8>,
                         _value: Vec<u8>,
-                    ) -> neo_cryptography::mpt_trie::MptResult<()> {
-                        Err(neo_cryptography::mpt_trie::MptError::invalid("read-only"))
+                    ) -> neo_mpt::MptResult<()> {
+                        Err(neo_mpt::MptError::invalid("read-only"))
                     }
-                    fn delete(&self, _key: Vec<u8>) -> neo_cryptography::mpt_trie::MptResult<()> {
-                        Err(neo_cryptography::mpt_trie::MptError::invalid("read-only"))
+                    fn delete(&self, _key: Vec<u8>) -> neo_mpt::MptResult<()> {
+                        Err(neo_mpt::MptError::invalid("read-only"))
                     }
                 }
                 let mut h1_trie = crate::state_service::undo_ring::reconstruct_path_trie_at_root(

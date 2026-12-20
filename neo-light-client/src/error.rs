@@ -86,7 +86,7 @@ pub enum StateError {
     },
     /// The trie rejected the proof or the stored value is not an account.
     #[error(transparent)]
-    Trie(#[from] neo_cryptography::mpt_trie::MptError),
+    Trie(#[from] neo_mpt::MptError),
     /// The proven value is not a fungible token account.
     #[error("{0}")]
     Account(String),

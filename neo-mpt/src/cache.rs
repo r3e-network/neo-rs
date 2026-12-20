@@ -84,12 +84,12 @@ impl MptTrackable {
 /// Reusable heap allocations for [`super::Trie`] and [`MptCache`] across
 /// consecutive block commits, keeping hash tables and scratch vectors warm.
 pub struct MptScratch {
-    pub(in crate::mpt_trie::cache) entries: HashMap<UInt256, MptTrackable, UInt256HashBuilder>,
-    pub(in crate::mpt_trie::cache) fast_commit_nodes: HashMap<UInt256, Vec<u8>, UInt256HashBuilder>,
-    pub(in crate::mpt_trie::cache) prefetch_seen:
+    pub(in crate::cache) entries: HashMap<UInt256, MptTrackable, UInt256HashBuilder>,
+    pub(in crate::cache) fast_commit_nodes: HashMap<UInt256, Vec<u8>, UInt256HashBuilder>,
+    pub(in crate::cache) prefetch_seen:
         std::collections::HashSet<UInt256, UInt256HashBuilder>,
-    pub(in crate::mpt_trie::cache) prefetch_candidates: Vec<UInt256>,
-    pub(in crate::mpt_trie::cache) prefetch_cold: Vec<UInt256>,
+    pub(in crate::cache) prefetch_candidates: Vec<UInt256>,
+    pub(in crate::cache) prefetch_cold: Vec<UInt256>,
     pub(crate) nibble_arena: Vec<u8>,
     pub(crate) batch_ranges: Vec<(usize, usize)>,
     pub(crate) batch_items: Vec<super::trie::BatchItem>,

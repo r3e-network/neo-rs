@@ -8,6 +8,9 @@ members = [
     # Cryptography (hashing, ECC, signatures)
     "neo-cryptography",
 
+    # Merkle Patricia Trie and state proof verification
+    "neo-mpt",
+
     # Storage traits and abstractions
     "neo-storage",
 
@@ -129,6 +132,7 @@ unused_dependencies = "allow"
 # Foundation layer
 neo-primitives = { path = "neo-primitives", version = "0.26.0" }
 neo-cryptography = { path = "neo-cryptography", version = "0.26.0" }
+neo-mpt = { path = "neo-mpt", version = "0.26.0" }
 neo-storage = { path = "neo-storage", version = "0.26.0" }
 
 # Core layer

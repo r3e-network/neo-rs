@@ -1278,9 +1278,9 @@ async fn state_root_batch_session_matches_single_block_roots_and_proofs_across_b
                 batch_val, single_val,
                 "MPT proven value mismatch at height {h}"
             );
-            let mut batch_decoded = neo_cryptography::mpt_trie::StateProof::decode(&batch_proof)
+            let mut batch_decoded = neo_mpt::StateProof::decode(&batch_proof)
                 .expect("decode batch proof");
-            let mut single_decoded = neo_cryptography::mpt_trie::StateProof::decode(&single_proof)
+            let mut single_decoded = neo_mpt::StateProof::decode(&single_proof)
                 .expect("decode single proof");
             batch_decoded.nodes.sort();
             single_decoded.nodes.sort();
@@ -1804,12 +1804,12 @@ async fn pruned_path_state_service_matches_archive_roots_proofs_and_recovers_aft
         store.find(Some(&p), SeekDirection::Forward).count()
     };
     let archive_hash_nodes =
-        count_prefix(&archive_store, neo_cryptography::mpt_trie::NODE_KEY_PREFIX);
+        count_prefix(&archive_store, neo_mpt::NODE_KEY_PREFIX);
     let pruned_hash_nodes =
-        count_prefix(&pruned_store, neo_cryptography::mpt_trie::NODE_KEY_PREFIX);
+        count_prefix(&pruned_store, neo_mpt::NODE_KEY_PREFIX);
     let pruned_path_nodes = count_prefix(
         &pruned_store,
-        neo_cryptography::mpt_trie::PATH_NODE_KEY_PREFIX,
+        neo_mpt::PATH_NODE_KEY_PREFIX,
     );
     assert_eq!(
         pruned_hash_nodes, 0,

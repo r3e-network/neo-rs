@@ -5,7 +5,7 @@
 //! a future height, differs from the expected hash, or carries an invalid
 //! validator witness.
 
-use neo_cryptography::mpt_trie::{
+use neo_mpt::{
     MAX_PROOF_KEY_BYTES, MAX_PROOF_NODE_BYTES, MAX_PROOF_NODES, MemorySnapshot, Trie,
 };
 use neo_primitives::UInt256;

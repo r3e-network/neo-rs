@@ -11,14 +11,14 @@
 //! path-addressed `0xf1` trie), only the current committed root is provable and
 //! older roots fail closed with [`StateProofError::UnknownStateRoot`].
 //!
-//! The wire format lives in [`neo_cryptography::mpt_trie::StateProof`] so clients can
+//! The wire format lives in [`neo_mpt::StateProof`] so clients can
 //! verify proofs without depending on this crate.
 
 use std::collections::HashSet;
 use std::fmt;
 use std::sync::Arc;
 
-use neo_cryptography::mpt_trie::{
+use neo_mpt::{
     MptResult, MptStoreSnapshot, PathTrie, StateProof, Trie, TrieEntry, node_key,
 };
 use neo_execution::NativeContract;
@@ -254,8 +254,8 @@ pub fn find_states_with_history(
     undo_ring: Option<&StateUndoRing>,
     flat_history: Option<FlatHistoryFallback<'_>>,
 ) -> Result<FoundStates, StateProofError> {
-    if prefix.len().saturating_add(4) > neo_cryptography::mpt_trie::MAX_PROOF_KEY_BYTES
-        || from.len().saturating_add(4) > neo_cryptography::mpt_trie::MAX_PROOF_KEY_BYTES
+    if prefix.len().saturating_add(4) > neo_mpt::MAX_PROOF_KEY_BYTES
+        || from.len().saturating_add(4) > neo_mpt::MAX_PROOF_KEY_BYTES
         || (!from.is_empty() && !from.starts_with(prefix))
     {
         return Err(StateProofError::InvalidKey);
@@ -512,7 +512,7 @@ fn resolve_storage_key_in_trie(
 ) -> Result<StorageKey, StateProofError> {
     // The 4-byte little-endian contract id precedes the key inside the trie,
     // so `contract_id (4) + key.len()` must fit within `MAX_PROOF_KEY_BYTES`.
-    if key.len().saturating_add(4) > neo_cryptography::mpt_trie::MAX_PROOF_KEY_BYTES {
+    if key.len().saturating_add(4) > neo_mpt::MAX_PROOF_KEY_BYTES {
         return Err(StateProofError::InvalidKey);
     }
     let contract_key = StorageKey::create_with_uint160(
@@ -532,7 +532,7 @@ fn resolve_storage_key_in_trie(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use neo_cryptography::mpt_trie::{MAX_PROOF_KEY_BYTES, MptError, Node};
+    use neo_mpt::{MAX_PROOF_KEY_BYTES, MptError, Node};
     use neo_execution::{ContractState, NefFile, manifest::ContractManifest};
     use neo_primitives::UInt160;
     use neo_storage::persistence::providers::memory_store::MemoryStore;

@@ -2293,6 +2293,7 @@ dependencies = [
  "neo-consensus",
  "neo-cryptography",
  "neo-execution",
+ "neo-mpt",
  "neo-p2p",
  "neo-primitives",
  "neo-protocol",
@@ -2343,7 +2344,6 @@ dependencies = [
  "hex",
  "hmac 0.12.1",
  "k256",
- "lru",
  "murmur3",
  "neo-primitives",
  "num-bigint",
@@ -2377,6 +2377,7 @@ dependencies = [
  "lru",
  "memchr",
  "neo-cryptography",
+ "neo-mpt",
  "neo-primitives",
  "neo-protocol",
  "neo-storage",
@@ -2402,6 +2403,7 @@ dependencies = [
  "base64 0.22.1",
  "neo-cryptography",
  "neo-execution",
+ "neo-mpt",
  "neo-primitives",
  "neo-protocol",
  "neo-vm",
@@ -2410,6 +2412,24 @@ dependencies = [
  "parking_lot",
  "serde_json",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "neo-mpt"
+version = "0.26.0"
+dependencies = [
+ "hex",
+ "lru",
+ "neo-cryptography",
+ "neo-primitives",
+ "parking_lot",
+ "proptest",
+ "rayon",
+ "serde",
+ "serde_json",
+ "smallvec",
+ "thiserror 2.0.21",
+ "tracing",
 ]
 
 [[package]]
@@ -2434,6 +2454,7 @@ dependencies = [
  "neo-consensus",
  "neo-cryptography",
  "neo-execution",
+ "neo-mpt",
  "neo-p2p",
  "neo-primitives",
  "neo-protocol",
@@ -2509,6 +2530,7 @@ dependencies = [
  "neo-consensus",
  "neo-cryptography",
  "neo-execution",
+ "neo-mpt",
  "neo-p2p",
  "neo-primitives",
  "neo-protocol",
@@ -2531,6 +2553,7 @@ dependencies = [
  "neo-consensus",
  "neo-cryptography",
  "neo-execution",
+ "neo-mpt",
  "neo-p2p",
  "neo-primitives",
  "neo-protocol",
@@ -2608,6 +2631,7 @@ dependencies = [
  "hyper-util",
  "neo-cryptography",
  "neo-execution",
+ "neo-mpt",
  "neo-p2p",
  "neo-primitives",
  "neo-protocol",
@@ -2683,6 +2707,7 @@ dependencies = [
  "lru",
  "neo-cryptography",
  "neo-execution",
+ "neo-mpt",
  "neo-p2p",
  "neo-primitives",
  "neo-protocol",

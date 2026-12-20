@@ -22,6 +22,7 @@ default = []
 # this crate without pulling in the socket or storage backends of the node.
 neo-primitives = { workspace = true, default-features = false }
 neo-cryptography = { workspace = true, default-features = false }
+neo-mpt = { workspace = true, default-features = false }
 neo-protocol = { workspace = true }
 # Core wallet only: the remote-signer transport is not part of a light client.
 neo-wallets = { workspace = true, default-features = false }
