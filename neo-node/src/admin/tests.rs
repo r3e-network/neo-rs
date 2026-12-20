@@ -11,7 +11,9 @@ use super::AdminNodeFacts;
 use super::actions::{
     PeerBan, configure_role_action, configure_telemetry_action, parse_peer_ban, set_peer_ban_action,
 };
-use super::reports::{AUDIT_TAIL_ENTRIES, read_audit_tail, roles_report, tee_report};
+#[cfg(feature = "ai-diagnostics")]
+use super::reports::{AUDIT_TAIL_ENTRIES, read_audit_tail};
+use super::reports::{roles_report, tee_report};
 use crate::config::NodeConfig;
 
 fn test_validator() -> ConfigValidator {
@@ -122,6 +124,7 @@ fn configure_role_action_rejects_unsupported_value_shapes() {
     assert!(error.contains("unsupported value type"));
 }
 
+#[cfg(feature = "ai-diagnostics")]
 #[test]
 fn configure_role_action_ai_agent_creates_model_provider_with_limits() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -268,6 +271,7 @@ fn roles_report_reflects_profile_and_facts() {
     assert_eq!(find("signer_service")["config"]["enabled"], false);
 }
 
+#[cfg(feature = "ai-diagnostics")]
 #[test]
 fn read_audit_tail_parses_jsonl_and_caps_entries() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -300,6 +304,7 @@ fn read_audit_tail_parses_jsonl_and_caps_entries() {
     assert!(tampered["chain_error"].is_string());
 }
 
+#[cfg(feature = "ai-diagnostics")]
 #[test]
 fn read_audit_tail_missing_file_is_empty_not_fabricated() {
     let tail = read_audit_tail("definitely-missing-audit-file.jsonl");

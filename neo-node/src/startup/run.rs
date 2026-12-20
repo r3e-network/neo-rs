@@ -73,12 +73,22 @@ async fn shut_down(system: Arc<NeoSystem>, tail: &'static str) -> Result<()> {
 pub(crate) async fn run(cli: NodeCli) -> Result<()> {
     // Offline cryptographic audit-chain verification (`neo-node verify-audit <PATH>`).
     if let Some(audit_path) = cli.verify_audit.as_deref() {
-        let count = verify_audit_log_file(audit_path)?;
-        println!(
-            "OK: verified {count} audit event(s) in {}",
-            audit_path.display()
-        );
-        return Ok(());
+        #[cfg(feature = "ai-diagnostics")]
+        {
+            let count = verify_audit_log_file(audit_path)?;
+            println!(
+                "OK: verified {count} audit event(s) in {}",
+                audit_path.display()
+            );
+            return Ok(());
+        }
+        #[cfg(not(feature = "ai-diagnostics"))]
+        {
+            let _ = audit_path;
+            bail!(
+                "AI audit log verification requires building neo-node with --features ai-diagnostics"
+            );
+        }
     }
 
     // Offline wallet metadata & bounded account inspection (`neo-node wallet info`).
@@ -1446,6 +1456,7 @@ fn rebuild_mpt_for_store(
     .with_context(|| format!("failed to rebuild MPT at height {tip_height}"))
 }
 
+#[cfg(feature = "ai-diagnostics")]
 fn verify_audit_log_file(path: &std::path::Path) -> Result<usize> {
     const MAX_AUDIT_FILE_BYTES: u64 = 64 * 1024 * 1024;
     let meta = std::fs::metadata(path)
@@ -1687,7 +1698,9 @@ fn configure_library_runtime_flags() {
 
 #[cfg(test)]
 mod sentinel_decode_tests {
-    use super::{decode_signed_le_u32, inspect_wallet_offline, verify_audit_log_file};
+    use super::{decode_signed_le_u32, inspect_wallet_offline};
+    #[cfg(feature = "ai-diagnostics")]
+    use super::verify_audit_log_file;
 
     #[cfg(feature = "sqlite-wallet")]
     #[test]
@@ -1726,6 +1739,7 @@ mod sentinel_decode_tests {
         );
     }
 
+    #[cfg(feature = "ai-diagnostics")]
     #[test]
     fn verify_audit_log_file_accepts_valid_chain_and_rejects_tamper() {
         let dir = tempfile::tempdir().expect("tempdir");

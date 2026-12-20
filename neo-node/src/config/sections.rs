@@ -2,19 +2,26 @@
 //!
 //! This module contains all config struct definitions used by the Neo N3 node.
 
-// Phase 3 S6d2: diagnostics config sank into neo-ai-agent; re-exported here
-// for NodeConfig and the historical crate::config paths.
+#[cfg(feature = "ai-diagnostics")]
 pub(crate) use neo_probe::ai_agent::DiagnosticsSection;
-#[cfg(test)]
+#[cfg(all(test, feature = "ai-diagnostics"))]
 pub(crate) use neo_probe::ai_agent::ModelProviderSection;
 use neo_primitives::UnhandledExceptionPolicy;
-// Phase 3 S6c: PrivacySection sank into neo-tee::config; re-exported here
-// (used intra-file by NodeConfig and re-exported via `pub use sections::*`) so
-// the historical `crate::config::PrivacySection` path stays valid.
 use neo_keystore::signing::SignerServiceSection;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use zeroize::Zeroizing;
+
+/// Stub `[diagnostics]` TOML section used when `ai-diagnostics` is not compiled in,
+/// allowing profiles with `enabled = false` to load while failing closed if `enabled = true`.
+#[cfg(not(feature = "ai-diagnostics"))]
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct DiagnosticsSection {
+    pub enabled: bool,
+    #[serde(flatten)]
+    _extra: std::collections::BTreeMap<String, toml::Value>,
+}
 
 /// Strictly opt-in encrypted-mempool privacy mode configuration.
 ///

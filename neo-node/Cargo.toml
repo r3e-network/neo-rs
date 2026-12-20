@@ -30,7 +30,7 @@ tss = ["neo-keystore/signer-server", "neo-keystore/tss"]
 admin = ["neo-rpc-server/admin"]
 mcp = ["neo-rpc-server/mcp"]
 # Opt-in AI diagnostics runtime and mempool sender quarantine integration.
-ai-diagnostics = ["neo-system/quarantine"]
+ai-diagnostics = ["dep:neo-probe", "neo-system/quarantine"]
 # NeoFS archive block sync (`--neofs-sync` / `[neofs_sync]`): the ported
 # neo-go helper's gRPC client (object SEARCH/GET + container GET). tonic
 # and prost are optional dependencies of neo-fs, so this mirrors the
@@ -81,7 +81,7 @@ neo-oracle = { workspace = true }
 # explicitly instead of relying on that crate's default.
 neo-wallets = { workspace = true }
 neo-keystore = { workspace = true, features = ["remote"] }
-neo-probe = { workspace = true }
+neo-probe = { workspace = true, optional = true }
 
 # TEMPORARILY DISABLED: neo-plugins being refactored
 # neo-plugins = { path = "../neo-plugins" }

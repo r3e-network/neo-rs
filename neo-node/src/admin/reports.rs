@@ -31,11 +31,11 @@ const LOG_TAIL_ENTRIES: usize = 400;
 
 /// Diagnostics audit trail read budget: the console never pulls the whole
 /// durable JSONL audit log into memory.
-#[cfg(any(feature = "ai-diagnostics", test))]
+#[cfg(feature = "ai-diagnostics")]
 const AUDIT_TAIL_BYTES: u64 = 256 * 1024;
 
 /// Diagnostics audit trail entry cap.
-#[cfg(any(feature = "ai-diagnostics", test))]
+#[cfg(feature = "ai-diagnostics")]
 pub(super) const AUDIT_TAIL_ENTRIES: usize = 200;
 
 /// Reads up to the last `max_bytes` of `path` and returns at most `max_entries`
@@ -459,7 +459,7 @@ pub(super) fn ai_agent_source(profile: &Path, runtime: Arc<AiAgentRuntime>) -> J
 /// Reads the last `AUDIT_TAIL_BYTES` of the durable diagnostics audit
 /// JSONL, returning at most `AUDIT_TAIL_ENTRIES` parsed events. A missing
 /// or unreadable file surfaces as an empty tail, never as a fabricated one.
-#[cfg(any(feature = "ai-diagnostics", test))]
+#[cfg(feature = "ai-diagnostics")]
 pub(super) fn read_audit_tail(path: &str) -> JsonValue {
     let Some((lines, truncated)) = read_bounded_tail(path, AUDIT_TAIL_BYTES, AUDIT_TAIL_ENTRIES)
     else {
