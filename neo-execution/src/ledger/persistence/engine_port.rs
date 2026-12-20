@@ -219,6 +219,12 @@ pub trait ApplicationEnginePort: Send {
         false
     }
 
+    /// Returns the active wall-clock execution deadline, if any.
+    /// Deterministic block persistence requires this to remain `None`.
+    fn execution_deadline(&mut self) -> Option<std::time::Instant> {
+        None
+    }
+
     /// Returns whether `HF_Huyao` is active for the persisting block (step 10).
     ///
     /// Starting from `HF_Huyao`, C# `Blockchain.Persist` immediately persists each

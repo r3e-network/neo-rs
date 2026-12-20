@@ -232,6 +232,17 @@ impl ApplicationEngine {
             limits.max_stack_size as usize,
         )
         .map(|_| ())
+        .map_err(|err| {
+            // C# `BinarySerializer.Serialize` throws `NotSupportedException` for cyclic
+            // graphs and unsupported stack item types.
+            if err.starts_with("Circular reference detected while serializing")
+                || err == "Unsupported stack item type"
+            {
+                "Specified method is not supported.".to_string()
+            } else {
+                err
+            }
+        })
     }
     /// Sends a notification once all validation passes.
     /// The container can be None for system invocations (OnPersist/PostPersist).

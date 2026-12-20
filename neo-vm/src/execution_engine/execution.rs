@@ -42,6 +42,7 @@ impl ExecutionEngine {
         mut host: Option<&mut (dyn InteropHost + 'h)>,
     ) -> bool {
         if self.jit_compiler.is_none()
+            || self.execution_deadline.is_some()
             || self.invocation_stack.len() != 1
             || self.instructions_executed != 0
             || !self.result_stack.is_empty()
@@ -57,6 +58,9 @@ impl ExecutionEngine {
             if context.rvcount() != -1
                 || context.instruction_pointer() != 0
                 || !context.evaluation_stack().is_empty()
+                || context.local_variables().is_some()
+                || context.arguments().is_some()
+                || context.has_static_fields()
                 || context.script().is_empty()
             {
                 return false;
@@ -66,7 +70,8 @@ impl ExecutionEngine {
         let key = crate::jit::JitCacheKey {
             script_hash: script_sha256,
             hardfork_mask: 0,
-            limits_digest: u64::from(self.limits.max_stack_size),
+            limits_digest: (u64::from(self.limits.max_stack_size) << 32)
+                | u64::from(self.limits.max_shift.cast_unsigned()),
         };
         let step_budget = self.limits.max_instructions;
 

@@ -163,7 +163,9 @@ struct ReferenceCounterInner {
     /// `Arc` reference cycles can be broken when the engine tears down.
     tracked_compounds: Mutex<TrackedCompounds>,
     /// Unique identifier for this counter to avoid duplicate tracking on `UNPACK`.
-    engine_id: u64,
+    /// Rotated on `try_reset_in_place` so compounds surviving across pooled engine
+    /// reuse are re-registered if they participate in a new cycle.
+    engine_id: std::sync::atomic::AtomicU64,
 }
 
 /// Tracks references to VM stack items.
@@ -188,7 +190,9 @@ impl ReferenceCounter {
                 references_count: AtomicIsize::new(0),
                 has_tracked_compounds: AtomicBool::new(false),
                 tracked_compounds: Mutex::new(TrackedCompounds::default()),
-                engine_id: NEXT_ENGINE_ID.fetch_add(1, Ordering::Relaxed),
+                engine_id: std::sync::atomic::AtomicU64::new(
+                    NEXT_ENGINE_ID.fetch_add(1, Ordering::Relaxed),
+                ),
             }),
         }
     }
@@ -196,7 +200,7 @@ impl ReferenceCounter {
     /// Registers a compound stack item for cycle breaking on engine teardown.
     #[inline(always)]
     pub(crate) fn track_compound(&self, item: &StackItem) {
-        let engine_id = self.inner.engine_id;
+        let engine_id = self.inner.engine_id.load(Ordering::Relaxed);
         let weak = match item {
             StackItem::Array(array) => {
                 if !array.mark_tracked_for_engine(engine_id) {
@@ -294,6 +298,9 @@ impl ReferenceCounter {
                 guard.next_compact_at = 0;
                 guard.entries.clear();
             }
+            self.inner
+                .engine_id
+                .store(NEXT_ENGINE_ID.fetch_add(1, Ordering::Relaxed), Ordering::Relaxed);
             true
         } else {
             false

@@ -458,5 +458,7 @@ impl ExecutionEngine {
         self.instructions_executed = 0;
         self.gas_consumed = 0;
         self.gas_limit = DEFAULT_GAS_LIMIT;
+        self.execution_deadline = None;
+        self.arena.reset();
     }
 }

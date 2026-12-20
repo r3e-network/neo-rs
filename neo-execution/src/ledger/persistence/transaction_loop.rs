@@ -260,6 +260,10 @@ pub fn execute_serially(
             app_slot = Some(app);
         }
         let app = app_slot.as_mut().expect("application engine present");
+        debug_assert!(
+            app.execution_deadline().is_none(),
+            "deterministic block transaction execution must never carry a wall-clock deadline"
+        );
         let script = tx.script();
         app.load_script_ref(script)?;
         let vm_state = {

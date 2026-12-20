@@ -316,8 +316,8 @@ impl ApplicationEngine {
         event_name_bytes: Vec<u8>,
         state: Vec<StackItem>,
     ) -> Result<(), String> {
-        let event_name = StdString::from_utf8(event_name_bytes)
-            .map_err(|_| "Failed to convert event name to UTF-8 string".to_string())?;
+        // Match C# `ApplicationEngine.RuntimeNotifyV1` check order:
+        // contract presence -> BinarySerializer.Serialize -> ToStrictUtf8String.
         {
             let state_arc = self.current_execution_state().map_err(|e| e.to_string())?;
             let state_guard = state_arc.lock();
@@ -326,6 +326,8 @@ impl ApplicationEngine {
             }
         }
         self.ensure_notification_size(&state)?;
+        let event_name = StdString::from_utf8(event_name_bytes)
+            .map_err(|_| "Failed to convert event name to UTF-8 string".to_string())?;
         let script_hash = self.current_script_hash().unwrap_or_else(UInt160::zero);
         self.send_notification(script_hash, event_name, state)
     }
@@ -622,7 +624,11 @@ fn runtime_notify_handler(
     app: &mut ApplicationEngine,
     engine: &mut ExecutionEngine,
 ) -> VmResult<()> {
-    interop_service_result("System.Runtime.Notify", app.runtime_notify_with_vm(engine))
+    match app.runtime_notify_with_vm(engine) {
+        Ok(()) => Ok(()),
+        Err(error) if error == "Specified method is not supported." => Err(VmError::NotSupported),
+        Err(error) => Err(interop_service_error("System.Runtime.Notify", error)),
+    }
 }
 fn runtime_get_notifications_handler(
     app: &mut ApplicationEngine,

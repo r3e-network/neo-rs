@@ -398,6 +398,10 @@ impl NativeEnginePort for SystemEnginePort {
 }
 
 impl ApplicationEnginePort for SystemEnginePort {
+    fn execution_deadline(&mut self) -> Option<std::time::Instant> {
+        self.engine_mut().execution_deadline()
+    }
+
     fn load_script(&mut self, script: Vec<u8>) -> Result<(), LedgerError> {
         self.verification_error = None;
         if self.execution_mode != ExecutionMode::Canonical {

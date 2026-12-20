@@ -999,5 +999,18 @@ mod execution_engine_tests {
             .unwrap();
         assert_eq!(engine.execute(), VMState::FAULT);
         assert!(engine.instructions_executed >= 1);
+
+        // Pooling reset must clear `execution_deadline` and arena so subsequent
+        // deterministic runs never inherit a stale timeout fault.
+        engine.reset_for_reuse();
+        assert!(engine.execution_deadline().is_none());
+        engine
+            .load_script(
+                Script::new(vec![OpCode::PUSH1.byte(), OpCode::RET.byte()], false).unwrap(),
+                -1,
+                0,
+            )
+            .unwrap();
+        assert_eq!(engine.execute(), VMState::HALT);
     }
 }

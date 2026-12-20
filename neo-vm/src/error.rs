@@ -325,6 +325,10 @@ pub enum VmError {
     #[error("ASSERT is executed with false result: {0}")]
     AssertFailedMsg(String),
 
+    /// Operation is not supported (matches .NET `NotSupportedException.Message`)
+    #[error("Specified method is not supported.")]
+    NotSupported,
+
     /// Implementation provided I/O error (for testing)
     #[cfg(test)]
     #[error("Mock I/O error: {message}")]
@@ -591,6 +595,7 @@ impl VmError {
                 | Self::AbortMsg(_)
                 | Self::AssertFailed
                 | Self::AssertFailedMsg(_)
+                | Self::NotSupported
         )
     }
 
@@ -602,7 +607,8 @@ impl VmError {
             Self::InvalidInstruction { .. } | Self::InvalidOpCode { .. } => "instruction",
             Self::UnsupportedOperation { .. }
             | Self::CatchableException { .. }
-            | Self::InvalidOperation { .. } => "operation",
+            | Self::InvalidOperation { .. }
+            | Self::NotSupported => "operation",
             Self::InvalidOperand { .. } | Self::InvalidParameters { .. } => "operand",
             Self::InvalidScript { .. } => "script",
             Self::StackUnderflow { .. }
