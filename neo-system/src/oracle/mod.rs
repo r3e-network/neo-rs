@@ -9,3 +9,4 @@ pub mod host;
 mod host_adapters;
 
 pub use host::OracleService;
+pub use neo_oracle::{OracleServiceError, OracleServiceSettings};

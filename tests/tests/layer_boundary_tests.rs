@@ -131,7 +131,6 @@ const ALLOWED_EDGES: &[(&str, &str)] = &[
     ("neo-rpc-server", "neo-system"),
     // Phase 1 S1: RPC server relay/session bind the extracted P2P surface.
     ("neo-rpc-server", "neo-p2p"),
-    ("neo-rpc-server", "neo-oracle"),
     // Phase 1 S3: RPC server state endpoints bind the extracted state service.
     // neo-tee, neo-hsm, and neo-signer-server merged into neo-wallets.
     // neo-probe merged into neo-node; neo-validator extracted to tools/neo-validator.
