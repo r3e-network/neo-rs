@@ -35,7 +35,18 @@ pub fn verify_standard_witness(
     witness: &Witness,
     sign_data: &[u8],
 ) -> Result<StandardWitnessVerification, VerifyResult> {
-    evaluate_standard_witness(hash, witness, Some(sign_data))
+    evaluate_standard_witness(hash, witness, Some(sign_data), true)
+}
+
+/// Fast-path verification for standard witnesses without writing into the global
+/// `VerifiedWitnessCache` (used for block headers whose hashes are unique per height
+/// and would otherwise evict reusable mempool transaction witnesses).
+pub fn verify_standard_witness_uncached(
+    hash: &UInt160,
+    witness: &Witness,
+    sign_data: &[u8],
+) -> Result<StandardWitnessVerification, VerifyResult> {
+    evaluate_standard_witness(hash, witness, Some(sign_data), false)
 }
 
 /// Classifies a witness as single-signature, multi-signature, or non-standard without
@@ -46,13 +57,14 @@ pub fn classify_standard_witness(
     hash: &UInt160,
     witness: &Witness,
 ) -> Result<StandardWitnessVerification, VerifyResult> {
-    evaluate_standard_witness(hash, witness, None)
+    evaluate_standard_witness(hash, witness, None, false)
 }
 
 fn evaluate_standard_witness(
     hash: &UInt160,
     witness: &Witness,
     sign_data: Option<&[u8]>,
+    use_witness_cache: bool,
 ) -> Result<StandardWitnessVerification, VerifyResult> {
     // C# v3.11.3 `Transaction.VerifyStateIndependent` checks the witness script hash
     // only for witnesses that match BOTH a standard verification template AND its
@@ -70,13 +82,17 @@ fn evaluate_standard_witness(
             return Err(VerifyResult::Invalid);
         }
         if let Some(sign_data) = sign_data {
-            let cache_key = neo_protocol::contract_scripts::standard_witness_cache_key(
-                sign_data,
-                hash,
-                witness.invocation_script(),
-                witness.verification_script(),
-            );
-            if neo_protocol::contract_scripts::is_verified_witness_cached(&cache_key) {
+            let cache_key = use_witness_cache.then(|| {
+                neo_protocol::contract_scripts::standard_witness_cache_key(
+                    sign_data,
+                    hash,
+                    witness.invocation_script(),
+                    witness.verification_script(),
+                )
+            });
+            if let Some(key) = cache_key.as_ref()
+                && neo_protocol::contract_scripts::is_verified_witness_cached(key)
+            {
                 return Ok(StandardWitnessVerification::Signature);
             }
             let mut signature_bytes = [0u8; 64];
@@ -92,7 +108,9 @@ fn evaluate_standard_witness(
             if !verified {
                 return Err(VerifyResult::InvalidSignature);
             }
-            neo_protocol::contract_scripts::record_verified_witness(cache_key);
+            if let Some(key) = cache_key {
+                neo_protocol::contract_scripts::record_verified_witness(key);
+            }
         }
         return Ok(StandardWitnessVerification::Signature);
     }
@@ -112,13 +130,17 @@ fn evaluate_standard_witness(
         return Err(VerifyResult::Invalid);
     }
     if let Some(sign_data) = sign_data {
-        let cache_key = neo_protocol::contract_scripts::standard_witness_cache_key(
-            sign_data,
-            hash,
-            invocation,
-            witness.verification_script(),
-        );
-        if neo_protocol::contract_scripts::is_verified_witness_cached(&cache_key) {
+        let cache_key = use_witness_cache.then(|| {
+            neo_protocol::contract_scripts::standard_witness_cache_key(
+                sign_data,
+                hash,
+                invocation,
+                witness.verification_script(),
+            )
+        });
+        if let Some(key) = cache_key.as_ref()
+            && neo_protocol::contract_scripts::is_verified_witness_cached(key)
+        {
             return Ok(StandardWitnessVerification::MultiSignature(parameters));
         }
         let total_keys = uncompressed_keys.len();
@@ -154,7 +176,9 @@ fn evaluate_standard_witness(
         if sig_index != m {
             return Err(VerifyResult::InvalidSignature);
         }
-        neo_protocol::contract_scripts::record_verified_witness(cache_key);
+        if let Some(key) = cache_key {
+            neo_protocol::contract_scripts::record_verified_witness(key);
+        }
     }
     Ok(StandardWitnessVerification::MultiSignature(parameters))
 }

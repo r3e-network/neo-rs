@@ -3,21 +3,73 @@ use super::logs::*;
 use crate::sync::import_batching::{BlockMeta, DrainTrigger, ImportDrainPolicy};
 use crate::sync::import_telemetry::ImportCounters;
 use anyhow::{Context, Result, bail};
-use neo_execution::native::LedgerContract;
 use neo_primitives::UInt256;
 use neo_primitives::codec::{MemoryReader, Serializable};
 use neo_protocol::payloads::block::Block;
 use neo_system::NeoSystem;
-use std::fs::File;
-use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::io::Read;
 use std::sync::Arc;
 use std::time::Instant;
 use tracing::info;
+
+/// Stream over an `.acc` payload backed either by a raw file (seekable) or a
+/// streaming entry inside a `.zip`/`.acc.zip` archive (skip by discarding bytes).
+pub(super) enum AccByteStream<'a> {
+    File(std::io::BufReader<std::fs::File>),
+    Zip(std::io::BufReader<&'a mut (dyn Read + Send)>),
+}
+
+impl AccByteStream<'_> {
+    pub(super) fn seek_start(&mut self, offset: u64) -> std::io::Result<()> {
+        use std::io::{Seek, SeekFrom};
+        match self {
+            Self::File(reader) => {
+                reader.seek(SeekFrom::Start(offset))?;
+                Ok(())
+            }
+            Self::Zip(_) => Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "random seek is unsupported on streaming zip archives",
+            )),
+        }
+    }
+
+    pub(super) fn skip_bytes(&mut self, len: u64) -> std::io::Result<()> {
+        match self {
+            Self::File(reader) => reader.seek_relative(i64::try_from(len).map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "skip overflow")
+            })?),
+            Self::Zip(reader) => {
+                let mut limited = reader.by_ref().take(len);
+                let copied = std::io::copy(&mut limited, &mut std::io::sink())?;
+                if copied != len {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "truncated zip stream while skipping block payload",
+                    ));
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+impl Read for AccByteStream<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::File(reader) => reader.read(buf),
+            Self::Zip(reader) => reader.read(buf),
+        }
+    }
+}
 
 /// One decoded archive record that the chain has not accepted yet.
 pub(super) struct DecodedBlock {
     pub(super) meta: BlockMeta,
     pub(super) block: Block,
+    /// `true` when the background Rayon decoder already verified body integrity
+    /// and the BFT multisig header witness against the prior header in the batch.
+    pub(super) header_preverified: bool,
 }
 
 /// What one successful persistence unit accepted.
@@ -234,26 +286,21 @@ impl<'a> ImportRun<'a> {
         let window = self.counters.delta_since(self.progress_window_counters);
         let window_height_delta =
             u64::from(self.current_height).saturating_sub(u64::from(self.progress_window_height));
-        let local_view_height = read_local_checkpoint(self.system).height;
-        let current_hash_written = LedgerContract::new()
-            .get_block_hash_by_index(&self.system.context().store_cache(), self.current_height)
-            .ok()
-            .flatten()
-            .is_some();
         self.progress_emissions += 1;
         let decoded_height = self.decoded_height();
         // `rate_blocks_per_sec` keeps its historical meaning (lifetime average
         // for this run); `window_rate_blocks_per_sec` is the rate since the
         // previous emission only, so a stalled or speeding import is visible
-        // instead of being averaged away.
+        // instead of being averaged away. Durable verification runs in
+        // `checkpoint()`, so progress logging avoids opening extra MDBX snapshots.
         info!(
             target: "neo",
             imported = self.imported,
             skipped = self.skipped,
             current_height = self.current_height,
             decoded_height,
-            local_view_height,
-            current_hash_written,
+            local_view_height = self.current_height,
+            current_hash_written = (self.imported > 0 || self.current_height > 0),
             rate_blocks_per_sec = self.counters.blocks_per_sec(run_elapsed),
             window_rate_blocks_per_sec = window.blocks_per_sec(window_elapsed),
             window_secs = window_elapsed.as_secs_f64(),
@@ -290,7 +337,7 @@ pub(super) const MAX_IMPORT_BLOCK_SIZE: usize = 64 * 1024 * 1024;
 /// Returns `None` for a record the local chain already holds, which is how an
 /// indexed resume skips persisted heights without decoding them.
 pub(super) fn read_decoded_block(
-    reader: &mut BufReader<File>,
+    reader: &mut AccByteStream<'_>,
     payload: &mut Vec<u8>,
     size_buf: &mut [u8; 4],
     declared_start: u32,
@@ -312,11 +359,9 @@ pub(super) fn read_decoded_block(
     };
 
     if declared_index <= run.current_height {
-        let skip_len = i64::try_from(block_size)
-            .with_context(|| format!("block size too large to skip at item {item}"))?;
         reader
-            .seek(SeekFrom::Current(skip_len))
-            .with_context(|| format!("failed to seek past block payload at item {item}"))?;
+            .skip_bytes(block_size as u64)
+            .with_context(|| format!("failed to skip block payload at item {item}"))?;
         run.skipped += 1;
         if run.skipped.is_multiple_of(100_000) {
             info!(
@@ -369,5 +414,6 @@ pub(super) fn read_decoded_block(
             transaction_count,
         },
         block,
+        header_preverified: false,
     }))
 }

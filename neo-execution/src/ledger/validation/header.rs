@@ -1,7 +1,7 @@
 use super::header_cache::{HeaderCache, HeaderCacheTip};
 use super::resolver::LedgerWitnessHashResolver;
 use super::rules::{BlockValidationError, validate_primary_index, validate_timestamp_progression};
-use super::transaction_witness::{StandardWitnessVerification, verify_standard_witness};
+use super::transaction_witness::StandardWitnessVerification;
 use super::witness::load_contract_verification;
 use crate::application_engine::ApplicationEngine;
 use crate::helper::{Helper, MultiSigContractParameters};
@@ -181,7 +181,11 @@ fn verify_header_witness_against_hash_with_fee(
     let verification_gas = gas_limit;
     let sign_result = signing_data::get_sign_data(header, settings.network);
     if let Ok(sign_data) = sign_result {
-        let sw = verify_standard_witness(script_hash, witness, &sign_data);
+        let sw = super::transaction_witness::verify_standard_witness_uncached(
+            script_hash,
+            witness,
+            &sign_data,
+        );
         match sw {
             Ok(StandardWitnessVerification::Signature) => {
                 let (height, exec_fee_factor) =
@@ -419,6 +423,67 @@ pub fn verify_header_after(
     store_cache: &StoreCache,
 ) -> bool {
     verify_header_after_inner(prev_header, header, settings, store_cache, None)
+}
+
+/// Stateless fast-path check for verifying `header` against `prev_header` on
+/// parallel worker threads during offline `.acc` / `.acc.zip` import.
+///
+/// Returns `true` only when self-validation, predecessor linkage, standard
+/// single-/multi-sig ECDSA witness verification (without polluting
+/// `VerifiedWitnessCache`), and the `HEADER_VERIFY_GAS` cost bound all pass
+/// without needing store access. Returns `false` for non-standard witnesses,
+/// `high_pushint8` multisigs, or any failure so the caller falls back to full
+/// store-backed [`verify_header_after`] (which fails closed if invalid).
+#[must_use]
+pub fn verify_header_after_stateless(
+    prev_header: &Header,
+    header: &Header,
+    settings: &ProtocolSettings,
+    exec_fee_factor: i64,
+) -> bool {
+    if validate_self(header, settings).is_err() {
+        return false;
+    }
+    let Ok(prev_hash) = prev_header.try_hash() else {
+        return false;
+    };
+    if validate_header_against_previous(
+        header,
+        settings,
+        prev_header.index(),
+        &prev_hash,
+        prev_header.timestamp(),
+    )
+    .is_err()
+    {
+        return false;
+    }
+    let Ok(sign_data) = signing_data::get_sign_data(header, settings.network) else {
+        return false;
+    };
+    let script_hash = *prev_header.next_consensus();
+    let verify_height = prev_header.index().saturating_add(1);
+    match super::transaction_witness::verify_standard_witness_uncached(
+        &script_hash,
+        &header.witness,
+        &sign_data,
+    ) {
+        Ok(StandardWitnessVerification::Signature) => {
+            Helper::signature_contract_cost(settings, verify_height, exec_fee_factor)
+                <= HEADER_VERIFY_GAS
+        }
+        Ok(StandardWitnessVerification::MultiSignature(parameters))
+            if !header_multisig_uses_high_pushint8(&parameters) =>
+        {
+            Helper::multi_signature_contract_cost(
+                settings,
+                verify_height,
+                exec_fee_factor,
+                &parameters,
+            ) <= HEADER_VERIFY_GAS
+        }
+        _ => false,
+    }
 }
 
 /// Verifies `header` as the successor of `prev_header` using pre-fetched `(current_height, exec_fee_factor)`.

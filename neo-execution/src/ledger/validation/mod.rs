@@ -31,7 +31,8 @@ pub use block::{
 };
 pub use header::{
     HEADER_VERIFY_GAS, header_witness_fee_params, validate_header_against_previous, verify_header,
-    verify_header_after, verify_header_after_with_fee, verify_header_with_cache,
+    verify_header_after, verify_header_after_stateless, verify_header_after_with_fee,
+    verify_header_with_cache,
     verify_header_witness_against_hash,
 };
 pub use header_cache::{HeaderCache, HeaderCacheIter, MAX_HEADERS};

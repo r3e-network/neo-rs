@@ -405,6 +405,63 @@ pub fn parse_multi_sig_contract_full(
     ))
 }
 
+const MULTISIG_SCRIPT_CACHE_CAPACITY: usize = 64;
+
+struct CachedMultiSigScript {
+    script: Box<[u8]>,
+    parameters: MultiSigContractParameters,
+    uncompressed_keys: Box<[[u8; 65]]>,
+}
+
+struct MultiSigScriptCache {
+    entries: parking_lot::RwLock<Vec<CachedMultiSigScript>>,
+}
+
+impl MultiSigScriptCache {
+    fn global() -> &'static Self {
+        static CACHE: OnceLock<MultiSigScriptCache> = OnceLock::new();
+        CACHE.get_or_init(|| Self {
+            entries: parking_lot::RwLock::new(Vec::with_capacity(MULTISIG_SCRIPT_CACHE_CAPACITY)),
+        })
+    }
+
+    fn get(&self, script: &[u8]) -> Option<(MultiSigContractParameters, Vec<[u8; 65]>)> {
+        let entries = self.entries.read();
+        entries
+            .iter()
+            .find(|entry| entry.script.as_ref() == script)
+            .map(|entry| (entry.parameters, entry.uncompressed_keys.to_vec()))
+    }
+
+    fn get_params(&self, script: &[u8]) -> Option<MultiSigContractParameters> {
+        let entries = self.entries.read();
+        entries
+            .iter()
+            .find(|entry| entry.script.as_ref() == script)
+            .map(|entry| entry.parameters)
+    }
+
+    fn insert(
+        &self,
+        script: &[u8],
+        parameters: MultiSigContractParameters,
+        uncompressed_keys: &[[u8; 65]],
+    ) {
+        let mut entries = self.entries.write();
+        if entries.iter().any(|entry| entry.script.as_ref() == script) {
+            return;
+        }
+        if entries.len() >= MULTISIG_SCRIPT_CACHE_CAPACITY {
+            entries.remove(0);
+        }
+        entries.push(CachedMultiSigScript {
+            script: Box::from(script),
+            parameters,
+            uncompressed_keys: Box::from(uncompressed_keys),
+        });
+    }
+}
+
 /// Zero-allocation multi-signature contract parser returning validated
 /// 65-byte uncompressed secp256r1 keys (or skipping key collection when
 /// `collect_uncompressed` is `false`).
@@ -422,13 +479,27 @@ pub fn parse_multi_sig_contract_uncompressed(
         return None;
     }
 
+    // Validator/committee multisig scripts repeat across millions of headers and
+    // transactions; skip secp256r1 curve decompression on exact script matches.
+    let cache = MultiSigScriptCache::global();
+    if script.len() <= 2048 {
+        if collect_uncompressed {
+            if let Some(hit) = cache.get(script) {
+                return Some(hit);
+            }
+        } else if let Some(params) = cache.get_params(script) {
+            return Some((params, Vec::new()));
+        }
+    }
+
     let (m, mut offset) = read_multisig_push(script, 0)?;
     if !(1..=max_keys).contains(&m) {
         return None;
     }
     let m_opcode = script[0];
 
-    let mut uncompressed_keys = if collect_uncompressed {
+    let should_cache = script.len() <= 2048;
+    let mut uncompressed_keys = if collect_uncompressed || should_cache {
         Vec::with_capacity(m)
     } else {
         Vec::new()
@@ -440,7 +511,7 @@ pub fn parse_multi_sig_contract_uncompressed(
         }
         let key = &script[offset + 2..offset + 35];
         let uncompressed = Secp256r1Crypto::decompress_uncompressed(key).ok()?;
-        if collect_uncompressed {
+        if collect_uncompressed || should_cache {
             uncompressed_keys.push(uncompressed);
         }
         offset += 35;
@@ -465,15 +536,20 @@ pub fn parse_multi_sig_contract_uncompressed(
         return None;
     }
 
-    Some((
-        MultiSigContractParameters {
-            m: m as i32,
-            n: n as i32,
-            m_opcode,
-            n_opcode,
-        },
-        uncompressed_keys,
-    ))
+    let params = MultiSigContractParameters {
+        m: m as i32,
+        n: n as i32,
+        m_opcode,
+        n_opcode,
+    };
+    if should_cache {
+        cache.insert(script, params, &uncompressed_keys);
+    }
+    if !collect_uncompressed {
+        uncompressed_keys.clear();
+    }
+
+    Some((params, uncompressed_keys))
 }
 
 /// Validates a multi-signature invocation script without heap allocation.

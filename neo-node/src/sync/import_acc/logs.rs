@@ -159,9 +159,11 @@ pub(super) fn persist_single_block(
     preflight_link(parent, &meta)?;
     // Runs before the persistence unit opens: an archive record that is not a
     // signed block of this chain must leave nothing behind, not even a unit.
-    system
-        .verify_imported_block(None, &decoded.block)
-        .map_err(anyhow::Error::msg)?;
+    if !decoded.header_preverified {
+        system
+            .verify_imported_block(None, &decoded.block)
+            .map_err(anyhow::Error::msg)?;
+    }
     let unit = LogsUnit::begin(system)?;
     match system.persist_block_without_runtime_cache_discarding_receipts(decoded.block) {
         Ok(()) => {
@@ -217,11 +219,15 @@ pub(super) fn persist_empty_run(
 
     // Every header is checked before the persistence layer starts: the first
     // against the store, each later one against the header before it in the run.
+    // Intra-batch blocks whose body integrity and BFT multisig witness were
+    // already verified in parallel on the Rayon producer threads skip re-checking.
     let mut verified_parent = None;
     for decoded in &run {
-        system
-            .verify_imported_block(verified_parent, &decoded.block)
-            .map_err(anyhow::Error::msg)?;
+        if !decoded.header_preverified {
+            system
+                .verify_imported_block(verified_parent, &decoded.block)
+                .map_err(anyhow::Error::msg)?;
+        }
         verified_parent = Some(&decoded.block.header);
     }
     let blocks: Vec<Arc<neo_protocol::payloads::Block>> = run

@@ -50,6 +50,8 @@ impl Serializable for Header {
             return Err(IoError::invalid_data("Invalid witness count for header"));
         }
         let witness = <Witness as Serializable>::deserialize(reader)?;
+        let cached_hash = std::sync::OnceLock::new();
+        let _ = cached_hash.set(fields.hash());
         Ok(Self {
             version: fields.version,
             prev_hash: fields.previous_hash,
@@ -60,7 +62,7 @@ impl Serializable for Header {
             primary_index: fields.primary_index,
             next_consensus: fields.next_consensus,
             witness,
-            _hash: std::sync::OnceLock::new(),
+            _hash: cached_hash,
         })
     }
 }

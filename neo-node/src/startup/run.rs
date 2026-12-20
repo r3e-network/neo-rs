@@ -256,7 +256,7 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
         storage_config,
         &protocol_settings,
         read_only_storage,
-        fast_sync_requested || neofs_sync_requested,
+        fast_sync_requested || neofs_sync_requested || cli.import_acc.is_some(),
     )?;
 
     let state_service_settings =

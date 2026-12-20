@@ -50,13 +50,14 @@ const CATALOG_TIMEOUT: Duration = Duration::from_secs(60);
 const PROGRESS_INTERVAL: Duration = Duration::from_secs(30);
 /// Empty-block write-back batching used for package imports unless the
 /// operator set `NEO_IMPORT_EMPTY_BATCH_SIZE` themselves.
-const FAST_SYNC_EMPTY_BATCH_SIZE: usize = 512;
+const FAST_SYNC_EMPTY_BATCH_SIZE: usize = 2048;
 /// Read chunk for streaming MD5 over large package files.
 const MD5_CHUNK: usize = 4 * 1024 * 1024;
+/// Maximum extracted `.acc` payload size (64 GiB).
+#[cfg(test)]
+const MAX_ACC_EXTRACT_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 /// Maximum size of the NGD fast-sync catalog JSON document (4 MiB).
 const MAX_CATALOG_BYTES: usize = 4 * 1024 * 1024;
-/// Maximum extracted `.acc` payload size (64 GiB).
-const MAX_ACC_EXTRACT_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 
 /// The NGD sync catalog document.
 ///
@@ -191,21 +192,14 @@ pub(crate) async fn run_ngd_fast_sync(
     let zip_path = cache_dir.join(format!("{}.zip", package.md5.to_lowercase()));
     download_package(&package.path, &zip_path, &package.md5).await?;
 
-    let zip_path_for_extract = zip_path.clone();
-    let cache_dir_for_extract = cache_dir.clone();
-    let acc_path = tokio::task::spawn_blocking(move || {
-        extract_acc(&zip_path_for_extract, &cache_dir_for_extract)
-    })
-    .await
-    .context("fast sync: extract task failed")??;
     info!(
         target: "neo::fast_sync",
-        acc = %acc_path.display(),
-        "fast sync: importing the NGD data package"
+        package = %zip_path.display(),
+        "fast sync: streaming NGD data package directly from zip archive"
     );
     let summary = crate::sync::import_acc::import_acc_file_with_default_empty_batch(
         system,
-        &acc_path,
+        &zip_path,
         storage_path,
         FAST_SYNC_EMPTY_BATCH_SIZE,
     )
@@ -220,10 +214,10 @@ pub(crate) async fn run_ngd_fast_sync(
     );
 
     if !settings.keep_package {
-        remove_package_files(&zip_path, &acc_path);
+        let _ = fs::remove_file(&zip_path);
         info!(
             target: "neo::fast_sync",
-            "fast sync: removed package files (set [fast_sync] keep_package = true to keep them)"
+            "fast sync: removed package archive (set [fast_sync] keep_package = true to keep it)"
         );
     }
     Ok(())
@@ -363,6 +357,7 @@ async fn download_attempt(
     if downloaded > MAX_ZIP_DOWNLOAD_BYTES {
         bail!("fast sync resume offset exceeds maximum byte cap");
     }
+    let mut inline_md5 = (!resuming).then(Md5::new);
     let mut interval_bytes: u64 = 0;
     let mut last_log = std::time::Instant::now();
     let mut stream = response.bytes_stream();
@@ -377,6 +372,9 @@ async fn download_attempt(
             .ok_or_else(|| anyhow::anyhow!("fast sync download size overflow"))?;
         if downloaded > MAX_ZIP_DOWNLOAD_BYTES {
             bail!("fast sync package exceeded maximum download cap");
+        }
+        if let Some(hasher) = inline_md5.as_mut() {
+            hasher.update(&chunk);
         }
         file.write_all(&chunk).await?;
         interval_bytes = interval_bytes.saturating_add(len);
@@ -397,8 +395,12 @@ async fn download_attempt(
     file.flush().await?;
     drop(file);
 
-    let path = dest.to_path_buf();
-    let actual = tokio::task::spawn_blocking(move || file_md5_hex(&path)).await??;
+    let actual = if let Some(hasher) = inline_md5 {
+        Hex::encode(hasher.finalize().as_slice())
+    } else {
+        let path = dest.to_path_buf();
+        tokio::task::spawn_blocking(move || file_md5_hex(&path)).await??
+    };
     if !actual.eq_ignore_ascii_case(expected_md5) {
         // A complete-but-corrupt file cannot be repaired by resuming.
         let _ = fs::remove_file(dest);
@@ -418,6 +420,7 @@ async fn download_attempt(
 /// Only the file name of the entry is trusted; directory components of the
 /// archive entry are dropped so a malicious archive cannot write outside
 /// `cache_dir`.
+#[cfg(test)]
 fn extract_acc(zip_path: &Path, cache_dir: &Path) -> Result<PathBuf> {
     let file = fs::File::open(zip_path).with_context(|| format!("open {}", zip_path.display()))?;
     let mut archive = zip::ZipArchive::new(file)?;
@@ -452,6 +455,7 @@ fn extract_acc(zip_path: &Path, cache_dir: &Path) -> Result<PathBuf> {
     Ok(out_path)
 }
 
+#[cfg(test)]
 fn copy_bounded<R: Read, W: std::io::Write>(
     reader: &mut R,
     writer: &mut W,
@@ -466,6 +470,7 @@ fn copy_bounded<R: Read, W: std::io::Write>(
 }
 
 /// Removes the archive, the extracted payload, and the import's offset index.
+#[cfg(test)]
 fn remove_package_files(zip_path: &Path, acc_path: &Path) {
     let _ = fs::remove_file(zip_path);
     let _ = fs::remove_file(acc_path);

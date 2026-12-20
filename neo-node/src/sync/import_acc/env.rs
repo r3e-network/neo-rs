@@ -130,7 +130,7 @@ fn positive_env_u64(name: &str, default: u64) -> u64 {
 }
 
 pub(super) fn import_progress_interval_from_env() -> u64 {
-    positive_env_u64("NEO_IMPORT_PROGRESS_INTERVAL", 1_000)
+    positive_env_u64("NEO_IMPORT_PROGRESS_INTERVAL", 4_096)
 }
 
 pub(super) fn import_progress_heartbeat_secs_from_env() -> u64 {

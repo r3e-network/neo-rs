@@ -14,20 +14,85 @@ use crate::sync::import_telemetry::{
 use anyhow::{Context, Result, bail};
 use neo_rpc_server::application_logs::ApplicationLogsService;
 use neo_system::{NeoSystem, PERSISTENCE_STAGE_NESTING};
+use rayon::prelude::*;
 use std::{
     fs::File,
     io::{BufReader, Read, Seek, SeekFrom},
     path::Path,
-    sync::Arc,
+    sync::{Arc, mpsc},
     time::Instant,
 };
 use tracing::{info, warn};
+
+/// Read buffer size for streaming `.acc` / `.acc.zip` archives (8 MiB).
+const ACC_STREAM_BUFFER_BYTES: usize = 8 * 1024 * 1024;
+/// Raw payload byte cap for one Producer-Consumer read-ahead chunk (32 MiB).
+const MAX_READ_AHEAD_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum transactions coalesced into one mixed write-back batch.
+const MAX_MIXED_BATCH_TXS: usize = 4_096;
+
+enum ProducerMsg {
+    Skipped(u64),
+    Batch(Vec<DecodedBlock>),
+    Error {
+        partial: Vec<DecodedBlock>,
+        err: anyhow::Error,
+    },
+}
+
+fn is_zip_archive(path: &Path, file: &mut File) -> Result<bool> {
+    if path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
+    {
+        return Ok(true);
+    }
+    let mut magic = [0u8; 4];
+    let read = file.read(&mut magic)?;
+    file.seek(SeekFrom::Start(0))?;
+    Ok(read == 4 && magic == *b"PK\x03\x04")
+}
+
+/// Opens either a raw `.acc` file or the first `.acc` entry inside a `.zip` /
+/// `.acc.zip` archive with an 8 MiB buffered reader. Zero `unsafe`.
+fn with_acc_stream<T>(
+    path: &Path,
+    f: impl FnOnce(&mut AccByteStream<'_>, bool) -> Result<T>,
+) -> Result<T> {
+    let mut file = File::open(path)
+        .with_context(|| format!("failed to open import file {}", path.display()))?;
+    if is_zip_archive(path, &mut file)? {
+        let mut archive = zip::ZipArchive::new(file)
+            .with_context(|| format!("failed to open zip archive {}", path.display()))?;
+        let entry_name = archive
+            .file_names()
+            .filter_map(Result::ok)
+            .find(|name| name.to_ascii_lowercase().ends_with(".acc"))
+            .map(std::borrow::Cow::into_owned)
+            .with_context(|| format!("no .acc entry in {}", path.display()))?;
+        let mut entry = archive.by_name(&entry_name).with_context(|| {
+            format!("failed to open .acc entry '{entry_name}' in {}", path.display())
+        })?;
+        let entry_read: &mut (dyn Read + Send) = &mut entry;
+        let mut stream = AccByteStream::Zip(BufReader::with_capacity(
+            ACC_STREAM_BUFFER_BYTES,
+            entry_read,
+        ));
+        f(&mut stream, true)
+    } else {
+        let mut stream =
+            AccByteStream::File(BufReader::with_capacity(ACC_STREAM_BUFFER_BYTES, file));
+        f(&mut stream, false)
+    }
+}
 
 /// Imports `.acc` records until `stop_height` (inclusive) is reached.
 ///
 /// [`import_acc_file`] takes the limit from `NEO_IMPORT_STOP_HEIGHT`; the
 /// explicit parameter keeps the boundary testable without mutating process-wide
 /// environment variables.
+#[cfg(test)]
 pub(super) fn import_acc_file_until(
     system: &Arc<NeoSystem>,
     path: &Path,
@@ -81,21 +146,131 @@ fn import_acc_file_inner(
     if !path.exists() {
         bail!("import file does not exist: {}", path.display());
     }
-    if path
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
-    {
-        bail!(
-            "zip input is not supported directly; unzip first and pass the .acc file path: {}",
-            path.display()
-        );
+
+    with_acc_stream(path, |reader, is_zip| {
+        import_acc_stream_inner(
+            system,
+            path,
+            reader,
+            is_zip,
+            storage_path,
+            stop_height,
+            policy_override,
+            default_empty_batch_size,
+        )
+    })
+}
+
+fn feed_decoded_block(run: &mut ImportRun<'_>, decoded: DecodedBlock) -> Result<bool> {
+    let next_txs = decoded.meta.transaction_count;
+    let mut stopped = false;
+    if !run.pending.is_empty() && run.pending_txs.saturating_add(next_txs) > MAX_MIXED_BATCH_TXS {
+        stopped = run.drain(DrainTrigger::BatchCap)?;
+    }
+    if stopped {
+        return Ok(true);
+    }
+    run.pending_txs = run.pending_txs.saturating_add(next_txs);
+    run.pending.push(decoded);
+    match empty_run_drain_trigger(
+        run.pending.len(),
+        run.imported,
+        run.last_pending_height(),
+        run.stop_height,
+        run.heartbeat_due(),
+        run.policy,
+    ) {
+        Some(trigger) => run.drain(trigger),
+        None => Ok(false),
+    }
+}
+
+fn decode_raw_chunk(
+    raw_chunk: Vec<(u32, u32, Vec<u8>)>,
+    settings: &neo_protocol::ProtocolSettings,
+    fee_upper_bound: i64,
+) -> (Vec<DecodedBlock>, Option<anyhow::Error>) {
+    let decoded_results: Vec<Result<DecodedBlock>> = raw_chunk
+        .into_par_iter()
+        .map(|(item, declared_index, bytes)| {
+            let mut block_reader = neo_primitives::codec::MemoryReader::new(&bytes);
+            let block = <neo_protocol::payloads::block::Block as neo_primitives::codec::Serializable>::deserialize(
+                &mut block_reader,
+            )
+            .with_context(|| format!("failed to deserialize block payload at item {item}"))?;
+            let block_index = block.index();
+            if block_index != declared_index {
+                bail!(
+                    "import block index mismatch at item {item}: declared {declared_index}, decoded {block_index}"
+                );
+            }
+            let transaction_count = block.transactions.len();
+            let hash = block
+                .try_hash()
+                .with_context(|| format!("failed to hash imported block {block_index}"))?;
+            let prev_hash = *block.prev_hash();
+            Ok(DecodedBlock {
+                meta: crate::sync::import_batching::BlockMeta {
+                    index: block_index,
+                    hash,
+                    prev_hash,
+                    transaction_count,
+                },
+                block,
+                header_preverified: false,
+            })
+        })
+        .collect();
+
+    let mut decoded = Vec::with_capacity(decoded_results.len());
+    let mut first_err: Option<anyhow::Error> = None;
+    for result in decoded_results {
+        match result {
+            Ok(block) => decoded.push(block),
+            Err(err) => {
+                first_err = Some(err);
+                break;
+            }
+        }
     }
 
-    let file = File::open(path)
-        .with_context(|| format!("failed to open import file {}", path.display()))?;
-    let mut reader = BufReader::new(file);
+    if decoded.len() >= 2 {
+        let headers_and_flags: Vec<bool> = (1..decoded.len())
+            .into_par_iter()
+            .map(|idx| {
+                let prev = &decoded[idx - 1];
+                let curr = &decoded[idx];
+                curr.meta.index == prev.meta.index.saturating_add(1)
+                    && curr.meta.prev_hash == prev.meta.hash
+                    && curr.block.header.witness.script_hash() == *prev.block.header.next_consensus()
+                    && neo_execution::ledger::verify_block_integrity(&curr.block).is_ok()
+                    && neo_execution::ledger::verify_header_after_stateless(
+                        &prev.block.header,
+                        &curr.block.header,
+                        settings,
+                        fee_upper_bound,
+                    )
+            })
+            .collect();
+        for (idx, preverified) in headers_and_flags.into_iter().enumerate() {
+            decoded[idx + 1].header_preverified = preverified;
+        }
+    }
 
+    (decoded, first_err)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn import_acc_stream_inner(
+    system: &Arc<NeoSystem>,
+    path: &Path,
+    reader: &mut AccByteStream<'_>,
+    is_zip: bool,
+    storage_path: Option<&str>,
+    stop_height: Option<u32>,
+    policy_override: Option<ImportDrainPolicy>,
+    default_empty_batch_size: usize,
+) -> Result<ImportSummary> {
     let mut header = [0u8; 8];
     reader
         .read_exact(&mut header)
@@ -237,11 +412,12 @@ fn import_acc_file_inner(
     let parallel_start = stats.parallel_snapshot();
     let profile_start = stats.profile_snapshot();
 
-    let first_item = if let Some(resume) =
-        indexed_resume_position(path, declared_start, declared_count, current_height)?
+    let first_item = if !is_zip
+        && let Some(resume) =
+            indexed_resume_position(path, declared_start, declared_count, current_height)?
     {
         reader
-            .seek(SeekFrom::Start(resume.offset))
+            .seek_start(resume.offset)
             .context("failed to seek ACC import to the persisted height")?;
         run.skipped = resume.skipped;
         info!(
@@ -262,76 +438,219 @@ fn import_acc_file_inner(
     // persisted before this run; those never reach `counters`, so a resumed
     // import never reports pre-existing blocks as imported, empty, non-empty or
     // transaction-bearing.
-    //
-    // Transaction-free blocks are decoded ahead of the chain and persisted as one
-    // write-back per decoded run. Every run ends on a boundary the single-block
-    // path would have hit on its own: a checkpoint multiple, the stop height, a
-    // progress window, a transaction-bearing successor, the end of the archive or
-    // a record that cannot be read.
     let loop_result: Result<()> = (|| {
-        for i in first_item..declared_count {
-            let decoded = match read_decoded_block(
-                &mut reader,
-                &mut payload,
-                &mut size_buf,
-                declared_start,
-                i,
-                &mut run,
-            ) {
-                Ok(Some(decoded)) => decoded,
-                Ok(None) => continue,
-                Err(err) => {
-                    // A record that cannot be read or decoded ends the decoded
-                    // run. The blocks read before it are still persisted, so a
-                    // failed import leaves exactly the heights the single-block
-                    // path would have left, then reports the failure. A drain
-                    // failure takes precedence: it means the run itself could not
-                    // be persisted.
-                    run.drain(DrainTrigger::ReadFailure)?;
-                    return Err(err);
-                }
-            };
-
-            // Mixed empty and transaction-bearing blocks share one atomic write-back batch
-            // capped at `empty_batch_cap` blocks (<= 512) or 4,096 transactions.
-            const MAX_MIXED_BATCH_TXS: usize = 4_096;
-            let stop = if run.policy.batching_enabled() {
-                let next_txs = decoded.meta.transaction_count;
-                let mut stopped = false;
-                if !run.pending.is_empty()
-                    && run.pending_txs.saturating_add(next_txs) > MAX_MIXED_BATCH_TXS
-                {
-                    stopped = run.drain(DrainTrigger::BatchCap)?;
-                }
-                if stopped {
-                    true
-                } else {
-                    run.pending_txs = run.pending_txs.saturating_add(next_txs);
-                    run.pending.push(decoded);
-                    match empty_run_drain_trigger(
-                        run.pending.len(),
-                        run.imported,
-                        run.last_pending_height(),
-                        run.stop_height,
-                        run.heartbeat_due(),
-                        run.policy,
-                    ) {
-                        Some(trigger) => run.drain(trigger)?,
-                        None => false,
+        if !run.policy.batching_enabled() {
+            for i in first_item..declared_count {
+                let decoded = match read_decoded_block(
+                    reader,
+                    &mut payload,
+                    &mut size_buf,
+                    declared_start,
+                    i,
+                    &mut run,
+                ) {
+                    Ok(Some(decoded)) => decoded,
+                    Ok(None) => continue,
+                    Err(err) => {
+                        run.drain(DrainTrigger::ReadFailure)?;
+                        return Err(err);
                     }
+                };
+                if run.persist_one(decoded)? {
+                    break;
                 }
-            } else {
-                run.persist_one(decoded)?
-            };
-
-            if stop {
-                break;
             }
+            run.drain(DrainTrigger::EndOfArchive)?;
+            return Ok(());
         }
 
-        // The archive ended (EOF or the declared count), so whatever is still
-        // decoded is persisted instead of being carried into the completion
-        // path.
+        let start_height = run.current_height;
+        let chunk_cap = run.policy.empty_batch_cap.max(1);
+        let settings = system.settings().clone();
+        let fee_upper_bound = i64::from(neo_execution::PolicyContract::MAX_EXEC_FEE_FACTOR)
+            * neo_execution::application_engine::FEE_FACTOR;
+        let (tx, rx) = mpsc::sync_channel::<ProducerMsg>(2);
+
+        let result: Result<()> = std::thread::scope(|scope| {
+            let producer = scope.spawn(move || {
+                let mut raw_chunk: Vec<(u32, u32, Vec<u8>)> = Vec::with_capacity(chunk_cap);
+                let mut raw_bytes = 0usize;
+                let mut skipped_pending = 0u64;
+                let mut skipped_total = run.skipped;
+                let mut local_size_buf = [0u8; 4];
+
+                let flush_chunk = |chunk: &mut Vec<(u32, u32, Vec<u8>)>,
+                                   bytes: &mut usize,
+                                   skipped_delta: &mut u64|
+                 -> Option<Option<anyhow::Error>> {
+                    if *skipped_delta > 0 {
+                        let delta = *skipped_delta;
+                        *skipped_delta = 0;
+                        if tx.send(ProducerMsg::Skipped(delta)).is_err() {
+                            return None;
+                        }
+                    }
+                    if chunk.is_empty() {
+                        return Some(None);
+                    }
+                    let taken = std::mem::take(chunk);
+                    *bytes = 0;
+                    let (decoded, decode_err) =
+                        decode_raw_chunk(taken, &settings, fee_upper_bound);
+                    if let Some(err) = decode_err {
+                        let _ = tx.send(ProducerMsg::Error {
+                            partial: decoded,
+                            err,
+                        });
+                        return None;
+                    }
+                    if tx.send(ProducerMsg::Batch(decoded)).is_err() {
+                        return None;
+                    }
+                    Some(None)
+                };
+
+                for i in first_item..declared_count {
+                    let Some(declared_index) = declared_start.checked_add(i) else {
+                        let _ = flush_chunk(&mut raw_chunk, &mut raw_bytes, &mut skipped_pending);
+                        let _ = tx.send(ProducerMsg::Error {
+                            partial: Vec::new(),
+                            err: anyhow::anyhow!("declared block index overflow at item {i}"),
+                        });
+                        return;
+                    };
+                    if let Some(limit) = stop_height
+                        && declared_index > limit
+                    {
+                        break;
+                    }
+                    if let Err(err) = reader
+                        .read_exact(&mut local_size_buf)
+                        .with_context(|| format!("failed to read block size at item {i}"))
+                    {
+                        if flush_chunk(&mut raw_chunk, &mut raw_bytes, &mut skipped_pending)
+                            .is_none()
+                        {
+                            return;
+                        }
+                        let _ = tx.send(ProducerMsg::Error {
+                            partial: Vec::new(),
+                            err,
+                        });
+                        return;
+                    }
+                    let block_size = u32::from_le_bytes(local_size_buf) as usize;
+                    if block_size == 0 || block_size > MAX_IMPORT_BLOCK_SIZE {
+                        if flush_chunk(&mut raw_chunk, &mut raw_bytes, &mut skipped_pending)
+                            .is_none()
+                        {
+                            return;
+                        }
+                        let _ = tx.send(ProducerMsg::Error {
+                            partial: Vec::new(),
+                            err: anyhow::anyhow!(
+                                "invalid block payload size {block_size} at item {i} (max {MAX_IMPORT_BLOCK_SIZE})"
+                            ),
+                        });
+                        return;
+                    }
+                    if declared_index <= start_height {
+                        if let Err(err) = reader
+                            .skip_bytes(block_size as u64)
+                            .with_context(|| format!("failed to skip block payload at item {i}"))
+                        {
+                            let _ = tx.send(ProducerMsg::Error {
+                                partial: Vec::new(),
+                                err,
+                            });
+                            return;
+                        }
+                        skipped_pending += 1;
+                        skipped_total += 1;
+                        if skipped_total.is_multiple_of(100_000) {
+                            info!(
+                                target: "neo",
+                                skipped = skipped_total,
+                                current_height = start_height,
+                                "acc import scan progress"
+                            );
+                        }
+                        continue;
+                    }
+                    let mut buf = vec![0u8; block_size];
+                    if let Err(err) = reader
+                        .read_exact(&mut buf)
+                        .with_context(|| format!("failed to read block payload at item {i}"))
+                    {
+                        if flush_chunk(&mut raw_chunk, &mut raw_bytes, &mut skipped_pending)
+                            .is_none()
+                        {
+                            return;
+                        }
+                        let _ = tx.send(ProducerMsg::Error {
+                            partial: Vec::new(),
+                            err,
+                        });
+                        return;
+                    }
+                    raw_bytes = raw_bytes.saturating_add(block_size);
+                    raw_chunk.push((i, declared_index, buf));
+                    if (raw_chunk.len() >= chunk_cap || raw_bytes >= MAX_READ_AHEAD_BYTES)
+                        && flush_chunk(&mut raw_chunk, &mut raw_bytes, &mut skipped_pending)
+                            .is_none()
+                    {
+                        return;
+                    }
+                }
+                let _ = flush_chunk(&mut raw_chunk, &mut raw_bytes, &mut skipped_pending);
+            });
+
+            let mut consumer_res: Result<()> = Ok(());
+            let mut expected_height = run.next_decoded_height()?;
+            'recv: while let Ok(msg) = rx.recv() {
+                match msg {
+                    ProducerMsg::Skipped(delta) => {
+                        run.skipped = run.skipped.saturating_add(delta);
+                    }
+                    ProducerMsg::Batch(blocks) => {
+                        for decoded in blocks {
+                            if decoded.meta.index != expected_height {
+                                let err = anyhow::anyhow!(
+                                    "import sequence gap: expected block {expected_height}, got {}",
+                                    decoded.meta.index
+                                );
+                                run.drain(DrainTrigger::ReadFailure)?;
+                                consumer_res = Err(err);
+                                break 'recv;
+                            }
+                            expected_height = expected_height.saturating_add(1);
+                            if feed_decoded_block(&mut run, decoded)? {
+                                break 'recv;
+                            }
+                        }
+                    }
+                    ProducerMsg::Error { partial, err } => {
+                        for decoded in partial {
+                            if decoded.meta.index != expected_height {
+                                break;
+                            }
+                            expected_height = expected_height.saturating_add(1);
+                            if feed_decoded_block(&mut run, decoded)? {
+                                break 'recv;
+                            }
+                        }
+                        run.drain(DrainTrigger::ReadFailure)?;
+                        consumer_res = Err(err);
+                        break 'recv;
+                    }
+                }
+            }
+            drop(rx);
+            let _ = producer.join();
+            consumer_res
+        });
+
+        result?;
         run.drain(DrainTrigger::EndOfArchive)?;
         Ok(())
     })();

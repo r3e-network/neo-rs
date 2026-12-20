@@ -432,3 +432,44 @@ async fn acc_importer_rejects_oversized_block_length_before_allocating() {
     assert_eq!(height, 0);
     assert!(!poisoned);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn streaming_acc_zip_batched_import_matches_single_block_acc() {
+    let validator = KeyPair::generate().expect("validator keypair");
+    let root_single = tempfile::tempdir().expect("single tempdir");
+    let root_zip = tempfile::tempdir().expect("zip tempdir");
+    let node_single = TestNode::open_with_logs_store(root_single.path(), validator.clone(), |s| s);
+    let node_zip = TestNode::open_with_logs_store(root_zip.path(), validator, |s| s);
+
+    let acc_path = root_single.path().join("chain.0.acc");
+    let zip_path = root_zip.path().join("chain.0.acc.zip");
+    write_empty_archive(&acc_path, &node_single, 12);
+
+    // Wrap the exact `.acc` bytes in a deflated `.zip` archive.
+    {
+        let raw = std::fs::read(&acc_path).expect("read raw acc");
+        let zip_file = File::create(&zip_path).expect("create zip");
+        let mut writer = zip::ZipWriter::new(zip_file);
+        writer
+            .start_file("chain.0.acc", zip::write::SimpleFileOptions::default())
+            .expect("start zip entry");
+        writer.write_all(&raw).expect("write zip entry");
+        writer.finish().expect("finish zip");
+    }
+
+    let summary_single = node_single
+        .import(&acc_path, None, test_policy(0, 10_000))
+        .expect("single-block acc import");
+    let summary_zip = node_zip
+        .import(&zip_path, None, test_policy(5, 10_000))
+        .expect("streaming zip batched import");
+
+    assert_eq!(summary_single.imported, 12);
+    assert_eq!(summary_zip.imported, 12);
+    assert_eq!(summary_single.final_height, 12);
+    assert_eq!(summary_zip.final_height, 12);
+    assert_eq!(node_single.tip_hash(), node_zip.tip_hash());
+    assert_eq!(node_single.chain_dump(), node_zip.chain_dump());
+    node_single.close().await;
+    node_zip.close().await;
+}
