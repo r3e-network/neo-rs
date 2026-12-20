@@ -43,7 +43,7 @@ impl ApplicationEngine {
 
 impl InteropHost for ApplicationEngine {
     fn invoke_syscall(&mut self, engine: &mut ExecutionEngine, hash: u32) -> VmResult<()> {
-        if let Some(entry) = self.interop_handlers.get(&hash).copied() {
+        if let Some(entry) = self.interop_handlers.get(hash) {
             self.invoke_syscall_entry(engine, hash, entry)
         } else {
             Err(VmError::InteropService {
@@ -59,7 +59,7 @@ impl InteropHost for ApplicationEngine {
         engine: &mut ExecutionEngine,
         hash: u32,
     ) -> Option<VmResult<()>> {
-        let entry = self.interop_handlers.get(&hash).copied()?;
+        let entry = self.interop_handlers.get(hash)?;
         Some(self.invoke_syscall_entry(engine, hash, entry))
     }
     fn on_context_loaded(

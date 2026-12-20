@@ -242,50 +242,137 @@ fn interop_service_error(service: &str, error: String) -> VmError {
 fn interop_service_result(service: &str, result: StdResult<()>) -> VmResult<()> {
     result.map_err(|error| interop_service_error(service, error))
 }
-/// Pre-hashed 32-bit syscall IDs already carry cryptographic SHA-256 entropy.
-/// Spreading the `u32` via a single Fibonacci multiplication populates both low
-/// bucket bits and SwissTable top-7-bit control tags without SipHash overhead
-/// on every VM `SYSCALL` dispatch.
-#[derive(Clone, Copy, Default)]
-struct SyscallHashBuilder;
+const INTEROP_TABLE_BITS: u32 = 8;
+const INTEROP_TABLE_SIZE: usize = 1 << INTEROP_TABLE_BITS;
+const INTEROP_TABLE_MASK: usize = INTEROP_TABLE_SIZE - 1;
+const INTEROP_TABLE_MAX_INLINE: usize = 192;
 
-#[derive(Default)]
-struct SyscallHasher {
-    hash: u64,
+fn noop_interop_handler(_: &mut ApplicationEngine, _: &mut ExecutionEngine) -> VmResult<()> {
+    Ok(())
 }
 
-impl std::hash::Hasher for SyscallHasher {
-    #[inline]
-    fn finish(&self) -> u64 {
-        self.hash
-    }
+#[derive(Clone, Copy)]
+struct InteropSlot {
+    hash: u32,
+    occupied: bool,
+    has_huyao_price: bool,
+    required_call_flags: CallFlags,
+    price: i64,
+    huyao_price: i64,
+    handler: InteropHandler,
+}
 
-    #[inline]
-    fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.hash = self
-                .hash
-                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-                .wrapping_add(u64::from(b));
+impl InteropSlot {
+    const EMPTY: Self = Self {
+        hash: 0,
+        occupied: false,
+        has_huyao_price: false,
+        required_call_flags: CallFlags::NONE,
+        price: 0,
+        huyao_price: 0,
+        handler: noop_interop_handler,
+    };
+
+    #[inline(always)]
+    fn from_entry(hash: u32, entry: HostInteropHandler) -> Self {
+        Self {
+            hash,
+            occupied: true,
+            has_huyao_price: entry.huyao_price.is_some(),
+            required_call_flags: entry.required_call_flags,
+            price: entry.price,
+            huyao_price: entry.huyao_price.unwrap_or(0),
+            handler: entry.handler,
         }
     }
 
-    #[inline]
-    fn write_u32(&mut self, i: u32) {
-        self.hash = u64::from(i).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    #[inline(always)]
+    fn into_entry(self) -> HostInteropHandler {
+        HostInteropHandler {
+            price: self.price,
+            huyao_price: self.has_huyao_price.then_some(self.huyao_price),
+            required_call_flags: self.required_call_flags,
+            handler: self.handler,
+        }
     }
 }
 
-impl std::hash::BuildHasher for SyscallHashBuilder {
-    type Hasher = SyscallHasher;
+/// Flat L1-cache-resident open-addressed table mapping pre-hashed 32-bit
+/// Neo syscall IDs directly to [`HostInteropHandler`] descriptors.
+#[derive(Clone)]
+struct InteropHandlerTable {
+    slots: [InteropSlot; INTEROP_TABLE_SIZE],
+    len: usize,
+    overflow: Vec<(u32, HostInteropHandler)>,
+}
 
-    #[inline]
-    fn build_hasher(&self) -> Self::Hasher {
-        SyscallHasher::default()
+impl InteropHandlerTable {
+    const EMPTY: Self = Self {
+        slots: [InteropSlot::EMPTY; INTEROP_TABLE_SIZE],
+        len: 0,
+        overflow: Vec::new(),
+    };
+
+    #[inline(always)]
+    fn start_index(hash: u32) -> usize {
+        (hash.wrapping_mul(0x9E37_79B9) >> (32 - INTEROP_TABLE_BITS)) as usize
+    }
+
+    #[inline(always)]
+    fn get(&self, hash: u32) -> Option<HostInteropHandler> {
+        let mut idx = Self::start_index(hash);
+        loop {
+            let slot = &self.slots[idx];
+            if !slot.occupied {
+                break;
+            }
+            if slot.hash == hash {
+                return Some(slot.into_entry());
+            }
+            idx = (idx + 1) & INTEROP_TABLE_MASK;
+        }
+        if !self.overflow.is_empty() {
+            return self
+                .overflow
+                .iter()
+                .find(|(h, _)| *h == hash)
+                .map(|(_, entry)| *entry);
+        }
+        None
+    }
+
+    fn insert(&mut self, hash: u32, entry: HostInteropHandler) {
+        let mut idx = Self::start_index(hash);
+        loop {
+            let slot = &mut self.slots[idx];
+            if !slot.occupied {
+                if self.len < INTEROP_TABLE_MAX_INLINE {
+                    *slot = InteropSlot::from_entry(hash, entry);
+                    self.len += 1;
+                    return;
+                }
+                break;
+            }
+            if slot.hash == hash {
+                *slot = InteropSlot::from_entry(hash, entry);
+                return;
+            }
+            idx = (idx + 1) & INTEROP_TABLE_MASK;
+        }
+        if let Some((_, existing)) = self.overflow.iter_mut().find(|(h, _)| *h == hash) {
+            *existing = entry;
+        } else {
+            self.overflow.push((hash, entry));
+            self.len += 1;
+        }
     }
 }
 
-type InteropHandlerMap = HashMap<u32, HostInteropHandler, SyscallHashBuilder>;
+impl Default for InteropHandlerTable {
+    fn default() -> Self {
+        Self::EMPTY
+    }
+}
 
 struct VmEngineHost {
     engine: Option<ExecutionEngine>,
@@ -382,7 +469,7 @@ pub struct ApplicationEngine {
     storage_price: u32,
     call_flags: CallFlags,
     vm_engine: VmEngineHost,
-    interop_handlers: Arc<InteropHandlerMap>,
+    interop_handlers: std::borrow::Cow<'static, InteropHandlerTable>,
     snapshot_cache: Arc<PersistenceDataCache>,
     original_snapshot_cache: Arc<PersistenceDataCache>,
     /// Recycled empty child overlay caches reused across nested `WRITE_STATES`

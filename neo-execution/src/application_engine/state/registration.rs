@@ -27,12 +27,12 @@ pub(crate) trait InteropRegistration {
 
 pub(super) struct DefaultInterops {
     pub(super) service: InteropService,
-    pub(super) handlers: Arc<InteropHandlerMap>,
+    pub(super) handlers: InteropHandlerTable,
 }
 
 struct DefaultInteropBuilder {
     service: InteropService,
-    handlers: InteropHandlerMap,
+    handlers: InteropHandlerTable,
     faun_enabled: bool,
     huyao_enabled: bool,
 }
@@ -131,7 +131,7 @@ impl InteropRegistration for ApplicationEngine {
 /// `System.Storage.Local.*`, Huyao adds `System.Storage.FindWithStart` and
 /// `System.Storage.Local.FindWithStart`). Price-only hardforks stay out of the
 /// key on purpose, because their Huyao prices switch per invocation.
-static DEFAULT_INTEROPS: [OnceLock<Result<Arc<DefaultInterops>>>; 4] = [
+static DEFAULT_INTEROPS: [OnceLock<Result<&'static DefaultInterops>>; 4] = [
     OnceLock::new(),
     OnceLock::new(),
     OnceLock::new(),
@@ -141,24 +141,27 @@ static DEFAULT_INTEROPS: [OnceLock<Result<Arc<DefaultInterops>>>; 4] = [
 pub(super) fn default_interops(
     faun_enabled: bool,
     huyao_enabled: bool,
-) -> Result<Arc<DefaultInterops>> {
+) -> Result<&'static DefaultInterops> {
     DEFAULT_INTEROPS[usize::from(faun_enabled) + 2 * usize::from(huyao_enabled)]
         .get_or_init(|| build_default_interops(faun_enabled, huyao_enabled))
         .clone()
 }
 
-fn build_default_interops(faun_enabled: bool, huyao_enabled: bool) -> Result<Arc<DefaultInterops>> {
+fn build_default_interops(
+    faun_enabled: bool,
+    huyao_enabled: bool,
+) -> Result<&'static DefaultInterops> {
     let mut builder = DefaultInteropBuilder {
         service: InteropService::new(),
-        handlers: InteropHandlerMap::default(),
+        handlers: InteropHandlerTable::EMPTY,
         faun_enabled,
         huyao_enabled,
     };
     register_default_interops(&mut builder)?;
-    Ok(Arc::new(DefaultInterops {
+    Ok(Box::leak(Box::new(DefaultInterops {
         service: builder.service,
-        handlers: Arc::new(builder.handlers),
-    }))
+        handlers: builder.handlers,
+    })))
 }
 
 fn register_default_interops(registry: &mut dyn InteropRegistration) -> Result<()> {
@@ -173,4 +176,55 @@ fn register_default_interops(registry: &mut dyn InteropRegistration) -> Result<(
     register_crypto_interops(registry)
         .map_err(|err| ApplicationEngine::map_vm_error("System.Crypto", err))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod interop_table_tests {
+    use super::*;
+
+    #[test]
+    fn default_interop_tables_resolve_every_syscall_and_cow_override() {
+        for faun in [false, true] {
+            for huyao in [false, true] {
+                let table = default_interops(faun, huyao).expect("default interops");
+                assert!(table.handlers.len > 30);
+                for name in [
+                    "System.Contract.Call",
+                    "System.Contract.CallNative",
+                    "System.Runtime.GetTime",
+                    "System.Storage.Get",
+                    "System.Storage.Put",
+                    "System.Crypto.CheckSig",
+                    "System.Iterator.Next",
+                ] {
+                    let hash = neo_vm::interop_hash(name);
+                    assert!(
+                        table.handlers.get(hash).is_some(),
+                        "missing {name} for faun={faun} huyao={huyao}"
+                    );
+                }
+                let local_get = neo_vm::interop_hash("System.Storage.Local.Get");
+                assert_eq!(table.handlers.get(local_get).is_some(), faun);
+                let find_with_start = neo_vm::interop_hash("System.Storage.FindWithStart");
+                assert_eq!(table.handlers.get(find_with_start).is_some(), huyao);
+
+                let mut owned = std::borrow::Cow::Borrowed(&table.handlers);
+                let custom_hash = 0xDEAD_BEEF;
+                assert!(owned.get(custom_hash).is_none());
+                owned.to_mut().insert(
+                    custom_hash,
+                    HostInteropHandler {
+                        price: 42,
+                        huyao_price: Some(99),
+                        required_call_flags: CallFlags::READ_STATES,
+                        handler: noop_interop_handler,
+                    },
+                );
+                let entry = owned.get(custom_hash).expect("custom entry");
+                assert_eq!(entry.price, 42);
+                assert_eq!(entry.huyao_price, Some(99));
+                assert!(table.handlers.get(custom_hash).is_none());
+            }
+        }
+    }
 }

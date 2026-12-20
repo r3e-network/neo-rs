@@ -205,7 +205,7 @@ fn registered_huyao_prices_match_csharp() {
         let hash = neo_vm::interop_hash(name);
         let handler = registry
             .handlers
-            .get(&hash)
+            .get(hash)
             .unwrap_or_else(|| panic!("handler for {name}"));
         assert_eq!(
             handler.huyao_price,
@@ -226,7 +226,7 @@ fn registered_huyao_prices_match_csharp() {
         let hash = neo_vm::interop_hash(name);
         let handler = registry
             .handlers
-            .get(&hash)
+            .get(hash)
             .unwrap_or_else(|| panic!("handler for {name}"));
         assert_eq!(
             handler.huyao_price, None,
@@ -271,7 +271,7 @@ fn find_with_start_registered_only_since_huyao() {
         let hash = neo_vm::interop_hash(name);
         let handler = registry
             .handlers
-            .get(&hash)
+            .get(hash)
             .unwrap_or_else(|| panic!("handler for {name}"));
         assert_eq!(
             handler.huyao_price,

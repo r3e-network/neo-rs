@@ -119,7 +119,7 @@ impl ApplicationEngine {
         } else {
             JumpTable::static_not_huyao()
         };
-        static EMPTY_INTEROPS: OnceLock<Arc<InteropHandlerMap>> = OnceLock::new();
+        static EMPTY_INTEROP_TABLE: InteropHandlerTable = InteropHandlerTable::EMPTY;
         let engine = ExecutionEngine::new_without_interops_static(jump_table);
         let policy_contract_id = native_services
             .registry
@@ -157,9 +157,7 @@ impl ApplicationEngine {
             active_context_state: None,
             cached_ref_counter: engine.reference_counter().clone(),
             vm_engine: VmEngineHost::new(engine),
-            interop_handlers: Arc::clone(
-                EMPTY_INTEROPS.get_or_init(|| Arc::new(InteropHandlerMap::default())),
-            ),
+            interop_handlers: std::borrow::Cow::Borrowed(&EMPTY_INTEROP_TABLE),
             snapshot_cache,
             original_snapshot_cache,
             recycled_overlays: Vec::new(),
@@ -612,7 +610,7 @@ impl ApplicationEngine {
         self.vm_engine
             .engine_mut()
             .set_interop_service(shared.service.clone());
-        self.interop_handlers = Arc::clone(&shared.handlers);
+        self.interop_handlers = std::borrow::Cow::Borrowed(&shared.handlers);
         Ok(())
     }
     pub(super) fn map_vm_error(context: &str, error: VmError) -> Error {
@@ -662,7 +660,7 @@ impl ApplicationEngine {
             .interop_service_mut()
             .ok_or_else(|| VmError::invalid_operation_msg("Interop service not configured"))?;
         let hash = interop_service.register_host_descriptor(name, price, call_flags)?;
-        Arc::make_mut(&mut self.interop_handlers).insert(
+        self.interop_handlers.to_mut().insert(
             hash,
             HostInteropHandler {
                 price,
