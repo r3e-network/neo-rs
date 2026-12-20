@@ -2,17 +2,14 @@
 
 #![allow(unsafe_code)]
 
-use super::codec::{
-    MdbxTables, bounded_reverse_interval, decode_tagged_value, tables_for_prefix, with_logical_key,
-};
+use super::codec::{MdbxTables, bounded_reverse_interval, prefix_successor};
 use super::store::{
-    MdbxStore, ReadCursor, fetch_range_chunk, get_logical_with_tables, seek_limited_from_ro_txn,
+    MdbxStore, fetch_range_chunk, get_logical_with_tables, seek_limited_from_ro_txn,
     with_logical_with_tables,
 };
 use crate::error::StorageResult;
 use crate::persistence::{
     commit_profile::StoreCommitProfiler,
-    data_cache::trackable::FastStorageHashBuilder,
     providers::static_file::StaticFileStore,
     read_only_store::ReadOnlyStoreGeneric,
     store::Store,
@@ -20,10 +17,10 @@ use crate::persistence::{
     write_store::WriteStore,
 };
 use crate::types::SeekDirection;
-use hashbrown::HashMap as FastHashMap;
 use libmdbx::{Database, NoWriteMap, RO, Transaction};
 use parking_lot::Mutex;
 use std::collections::BTreeMap;
+use std::ops::Bound;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -33,7 +30,7 @@ pub struct MdbxSnapshot {
     tx: Mutex<Option<(Transaction<'static, RO, NoWriteMap>, Instant)>>,
     mvcc_id: AtomicU64,
     tables: MdbxTables,
-    pending_changes: Mutex<FastHashMap<Vec<u8>, Option<Vec<u8>>, FastStorageHashBuilder>>,
+    pending_changes: Mutex<BTreeMap<Vec<u8>, Option<Vec<u8>>>>,
     has_pending_changes: AtomicBool,
     db: Arc<Database<NoWriteMap>>,
     store: Arc<MdbxStore>,
@@ -71,7 +68,7 @@ impl MdbxSnapshot {
             tx: Mutex::new(Some((tx_static, Instant::now()))),
             mvcc_id: AtomicU64::new(mvcc_id),
             tables,
-            pending_changes: Mutex::new(FastHashMap::with_hasher(FastStorageHashBuilder)),
+            pending_changes: Mutex::new(BTreeMap::new()),
             has_pending_changes: AtomicBool::new(false),
             db,
             store,
@@ -125,87 +122,23 @@ impl MdbxSnapshot {
         self.pending_changes.lock().get(key).cloned()
     }
 
-    fn scan_tx_bounded(
+    fn pending_range_entries(
         &self,
         key_prefix: Option<&[u8]>,
         upper_exclusive: Option<&[u8]>,
         direction: SeekDirection,
-    ) -> Vec<(Vec<u8>, Vec<u8>)> {
-        let mut merged = BTreeMap::<Vec<u8>, Vec<u8>>::new();
-        self.with_ro_txn(|tx_ref| {
-            let selected = tables_for_prefix(key_prefix);
-            for &table in selected.as_slice() {
-                let cursor = ReadCursor::open(tx_ref.txn().0, self.tables.dbi(table));
-                let mut item = if table == super::codec::DataTable::LedgerHashIdx {
-                    match key_prefix.filter(|p| !p.is_empty()) {
-                        Some(p) => match super::codec::hash_idx_lower_inclusive(p) {
-                            Some(h) => cursor.set_range(&h.to_ne_bytes()),
-                            None => None,
-                        },
-                        None => cursor.first(),
-                    }
-                } else {
-                    match key_prefix.filter(|p| !p.is_empty()) {
-                        Some(p) => cursor.set_range(p),
-                        None => cursor.first(),
-                    }
-                };
-                while let Some((phys_key, tagged)) = item {
-                    let mut stop = false;
-                    let mut key_out = None;
-                    with_logical_key(table, phys_key, |key| {
-                        if let Some(p) = key_prefix
-                            && !p.is_empty()
-                            && !key.starts_with(p)
-                        {
-                            stop = true;
-                            return;
-                        }
-                        if let Some(u) = upper_exclusive
-                            && key >= u
-                        {
-                            stop = true;
-                            return;
-                        }
-                        key_out = Some(key.to_vec());
-                    });
-                    if stop {
-                        break;
-                    }
-                    let val = decode_tagged_value(tagged, &self.static_files).expect("decode");
-                    merged.insert(key_out.expect("key"), val);
-                    item = cursor.next();
-                }
-            }
-        });
-
-        if self.has_pending_changes.load(Ordering::Acquire) {
-            let pending = self.pending_changes.lock();
-            for (k, v) in pending.iter() {
-                if let Some(p) = key_prefix
-                    && !k.starts_with(p)
-                {
-                    continue;
-                }
-                if let Some(u) = upper_exclusive
-                    && k.as_slice() >= u
-                {
-                    continue;
-                }
-                match v {
-                    Some(bytes) => {
-                        merged.insert(k.clone(), bytes.clone());
-                    }
-                    None => {
-                        merged.remove(k);
-                    }
-                }
-            }
+    ) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
+        if !self.has_pending_changes.load(Ordering::Acquire) {
+            return Vec::new();
         }
-
+        let Some((lower, upper)) = compute_range_bounds(key_prefix, upper_exclusive) else {
+            return Vec::new();
+        };
+        let pending = self.pending_changes.lock();
+        let range = pending.range::<Vec<u8>, _>((lower, upper));
         match direction {
-            SeekDirection::Forward => merged.into_iter().collect(),
-            SeekDirection::Backward => merged.into_iter().rev().collect(),
+            SeekDirection::Forward => range.map(|(k, v)| (k.clone(), v.clone())).collect(),
+            SeekDirection::Backward => range.rev().map(|(k, v)| (k.clone(), v.clone())).collect(),
         }
     }
 
@@ -218,12 +151,14 @@ impl MdbxSnapshot {
             return Ok(());
         }
 
+        // `BTreeMap` iteration is already in exact lexicographic byte order,
+        // avoiding a separate sort pass before committing to MDBX.
         let drained: Vec<(Vec<u8>, Option<Vec<u8>>)> = {
             let mut pending = self.pending_changes.lock();
             if pending.is_empty() {
                 Vec::new()
             } else {
-                pending.drain().collect()
+                std::mem::take(&mut *pending).into_iter().collect()
             }
         };
 
@@ -234,11 +169,10 @@ impl MdbxSnapshot {
             return Ok(());
         }
 
-        let mut refs: Vec<(&[u8], Option<&[u8]>)> = drained
+        let refs: Vec<(&[u8], Option<&[u8]>)> = drained
             .iter()
             .map(|(k, v)| (k.as_slice(), v.as_deref()))
             .collect();
-        refs.sort_unstable_by_key(|(lhs, _)| *lhs);
 
         if let Err(err) = self.store.apply_sorted_mutations(&refs, durable, profiler) {
             let mut pending = self.pending_changes.lock();
@@ -250,6 +184,73 @@ impl MdbxSnapshot {
         }
         Ok(())
     }
+}
+
+fn compute_range_bounds(
+    prefix: Option<&[u8]>,
+    upper_exclusive: Option<&[u8]>,
+) -> Option<(Bound<Vec<u8>>, Bound<Vec<u8>>)> {
+    if let Some(p) = prefix.filter(|p| !p.is_empty()) {
+        let upper_bytes = match (prefix_successor(p), upper_exclusive) {
+            (Some(pu), Some(ue)) => Some(if pu.as_slice() <= ue { pu } else { ue.to_vec() }),
+            (Some(pu), None) => Some(pu),
+            (None, Some(ue)) => Some(ue.to_vec()),
+            (None, None) => None,
+        };
+        if let Some(ref u) = upper_bytes
+            && u.as_slice() <= p
+        {
+            return None;
+        }
+        let upper = upper_bytes.map_or(Bound::Unbounded, Bound::Excluded);
+        Some((Bound::Included(p.to_vec()), upper))
+    } else {
+        let upper = upper_exclusive.map_or(Bound::Unbounded, |ue| Bound::Excluded(ue.to_vec()));
+        Some((Bound::Unbounded, upper))
+    }
+}
+
+fn compute_seek_bounds(
+    prefix: Option<&[u8]>,
+    start: Option<&[u8]>,
+    direction: SeekDirection,
+) -> Option<(Bound<Vec<u8>>, Bound<Vec<u8>>)> {
+    let (mut lower, mut upper) = compute_range_bounds(prefix, None)?;
+    if let Some(cursor_key) = start {
+        match direction {
+            SeekDirection::Forward => {
+                let tighten = match &lower {
+                    Bound::Unbounded => true,
+                    Bound::Included(l) => cursor_key >= l.as_slice(),
+                    Bound::Excluded(l) => cursor_key > l.as_slice(),
+                };
+                if tighten {
+                    if let Bound::Excluded(ref u) = upper
+                        && cursor_key >= u.as_slice()
+                    {
+                        return None;
+                    }
+                    lower = Bound::Excluded(cursor_key.to_vec());
+                }
+            }
+            SeekDirection::Backward => {
+                let tighten = match &upper {
+                    Bound::Unbounded => true,
+                    Bound::Excluded(u) => cursor_key < u.as_slice(),
+                    Bound::Included(u) => cursor_key <= u.as_slice(),
+                };
+                if tighten {
+                    if let Bound::Included(ref l) = lower
+                        && cursor_key <= l.as_slice()
+                    {
+                        return None;
+                    }
+                    upper = Bound::Excluded(cursor_key.to_vec());
+                }
+            }
+        }
+    }
+    Some((lower, upper))
 }
 
 impl ReadOnlyStoreGeneric<Vec<u8>, Vec<u8>> for MdbxSnapshot {
@@ -267,16 +268,17 @@ impl ReadOnlyStoreGeneric<Vec<u8>, Vec<u8>> for MdbxSnapshot {
         key_prefix: Option<&Vec<u8>>,
         direction: SeekDirection,
     ) -> Box<dyn Iterator<Item = (Vec<u8>, Vec<u8>)> + '_> {
-        if !self.has_pending_changes.load(Ordering::Acquire) {
-            return Box::new(MdbxBorrowedRangeIter::new(
-                self,
-                key_prefix.map(Vec::as_slice),
-                None,
-                direction,
-            ));
+        let prefix = key_prefix.map(Vec::as_slice);
+        let db_iter = MdbxBorrowedRangeIter::new(self, prefix, None, direction);
+        let dirty = self.pending_range_entries(prefix, None, direction);
+        if dirty.is_empty() {
+            return Box::new(db_iter);
         }
-        let entries = self.scan_tx_bounded(key_prefix.map(Vec::as_slice), None, direction);
-        Box::new(entries.into_iter())
+        Box::new(MdbxMergedRangeIter {
+            db: db_iter.peekable(),
+            dirty: dirty.into_iter().peekable(),
+            direction,
+        })
     }
 
     fn find_backward_from(
@@ -290,16 +292,64 @@ impl ReadOnlyStoreGeneric<Vec<u8>, Vec<u8>> for MdbxSnapshot {
             return Box::new(std::iter::empty());
         };
         let lower_opt = (!lower.is_empty()).then_some(lower.as_slice());
-        if !self.has_pending_changes.load(Ordering::Acquire) {
-            return Box::new(MdbxBorrowedRangeIter::new(
-                self,
-                lower_opt,
-                upper.as_deref(),
-                SeekDirection::Backward,
-            ));
+        let db_iter =
+            MdbxBorrowedRangeIter::new(self, lower_opt, upper.as_deref(), SeekDirection::Backward);
+        let dirty = self.pending_range_entries(lower_opt, upper.as_deref(), SeekDirection::Backward);
+        if dirty.is_empty() {
+            return Box::new(db_iter);
         }
-        let entries = self.scan_tx_bounded(lower_opt, upper.as_deref(), SeekDirection::Backward);
-        Box::new(entries.into_iter())
+        Box::new(MdbxMergedRangeIter {
+            db: db_iter.peekable(),
+            dirty: dirty.into_iter().peekable(),
+            direction: SeekDirection::Backward,
+        })
+    }
+}
+
+struct MdbxMergedRangeIter<'a> {
+    db: std::iter::Peekable<MdbxBorrowedRangeIter<'a>>,
+    dirty: std::iter::Peekable<std::vec::IntoIter<(Vec<u8>, Option<Vec<u8>>)>>,
+    direction: SeekDirection,
+}
+
+impl Iterator for MdbxMergedRangeIter<'_> {
+    type Item = (Vec<u8>, Vec<u8>);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            match (self.db.peek(), self.dirty.peek()) {
+                (None, None) => return None,
+                (Some(_), None) => return self.db.next(),
+                (None, Some(_)) => {
+                    let (k, v) = self.dirty.next()?;
+                    if let Some(val) = v {
+                        return Some((k, val));
+                    }
+                }
+                (Some((db_k, _)), Some((dirty_k, _))) => {
+                    let ord = match self.direction {
+                        SeekDirection::Forward => db_k.as_slice().cmp(dirty_k.as_slice()),
+                        SeekDirection::Backward => dirty_k.as_slice().cmp(db_k.as_slice()),
+                    };
+                    match ord {
+                        std::cmp::Ordering::Less => return self.db.next(),
+                        std::cmp::Ordering::Equal => {
+                            let _ = self.db.next();
+                            let (k, v) = self.dirty.next()?;
+                            if let Some(val) = v {
+                                return Some((k, val));
+                            }
+                        }
+                        std::cmp::Ordering::Greater => {
+                            let (k, v) = self.dirty.next()?;
+                            if let Some(val) = v {
+                                return Some((k, val));
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -551,27 +601,16 @@ impl StoreSnapshot for MdbxSnapshot {
             });
         }
 
-        // Fast bounded merge: count matching pending deletes so we request at most
-        // `limit + matching_deletes` rows from MDBX without scanning the whole prefix.
+        // Fast bounded range merge over ordered `pending_changes`:
+        // O(log W + W_matching) instead of scanning the entire dirty map.
         let (matching_puts, matching_deletes) = {
+            let Some((lower, upper)) = compute_seek_bounds(key_prefix, start, direction) else {
+                return Vec::new();
+            };
             let pending = self.pending_changes.lock();
             let mut puts = BTreeMap::<Vec<u8>, Vec<u8>>::new();
             let mut deletes = BTreeMap::<Vec<u8>, ()>::new();
-            for (k, v) in pending.iter() {
-                if let Some(p) = key_prefix
-                    && !k.starts_with(p)
-                {
-                    continue;
-                }
-                if let Some(cursor_key) = start {
-                    let inside = match direction {
-                        SeekDirection::Forward => k.as_slice() > cursor_key,
-                        SeekDirection::Backward => k.as_slice() < cursor_key,
-                    };
-                    if !inside {
-                        continue;
-                    }
-                }
+            for (k, v) in pending.range::<Vec<u8>, _>((lower, upper)) {
                 match v {
                     Some(val) => {
                         puts.insert(k.clone(), val.clone());

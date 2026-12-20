@@ -1157,3 +1157,102 @@ fn mdbx_snapshot_mvcc_epoch_clears_on_mutation_and_pin_release() {
     assert!(pinned_b.release_read_pin_if_older_than(std::time::Duration::ZERO));
     assert_eq!(pinned_b.mvcc_epoch(), None);
 }
+
+#[test]
+fn mdbx_snapshot_dirty_lazy_merge_matches_forward_backward_and_seek_limited() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = MdbxStore::open(&test_config(dir.path())).expect("open v2");
+    {
+        let mut seed = store.snapshot();
+        let writer = Arc::get_mut(&mut seed).expect("unique snapshot handle");
+        for k in [
+            (vec![0x01, 0x00, 0x00, 0x00, 0x10], vec![1]),
+            (vec![0x01, 0x00, 0x00, 0x00, 0x20], vec![2]),
+            (vec![0x01, 0x00, 0x00, 0x00, 0x30], vec![3]),
+            (vec![0x01, 0x00, 0x00, 0x00, 0x40], vec![4]),
+            (vec![0x01, 0x00, 0x00, 0x00, 0x50], vec![5]),
+            (vec![0xff, 0xff, 0x01], vec![0xaa]),
+            (vec![0x02, 0x00, 0x00, 0x00, 0x10], vec![9]),
+        ] {
+            writer.put(k.0, k.1).expect("seed put");
+        }
+        writer.commit();
+    }
+
+    let mut snap = store.snapshot();
+    let writer = Arc::get_mut(&mut snap).expect("unique snapshot handle");
+    // Overwrite 0x20, delete 0x30, insert 0x25 and 0x60, plus unrelated 0x02/0xff dirty keys.
+    writer
+        .put(vec![0x01, 0x00, 0x00, 0x00, 0x20], vec![22])
+        .unwrap();
+    writer.delete(vec![0x01, 0x00, 0x00, 0x00, 0x30]).unwrap();
+    writer
+        .put(vec![0x01, 0x00, 0x00, 0x00, 0x25], vec![25])
+        .unwrap();
+    writer
+        .put(vec![0x01, 0x00, 0x00, 0x00, 0x60], vec![60])
+        .unwrap();
+    writer.put(vec![0xff, 0xff, 0x02], vec![0xbb]).unwrap();
+    writer
+        .put(vec![0x02, 0x00, 0x00, 0x00, 0x05], vec![95])
+        .unwrap();
+
+    let prefix = vec![0x01, 0x00, 0x00, 0x00];
+    let expected_fwd = vec![
+        (vec![0x01, 0x00, 0x00, 0x00, 0x10], vec![1]),
+        (vec![0x01, 0x00, 0x00, 0x00, 0x20], vec![22]),
+        (vec![0x01, 0x00, 0x00, 0x00, 0x25], vec![25]),
+        (vec![0x01, 0x00, 0x00, 0x00, 0x40], vec![4]),
+        (vec![0x01, 0x00, 0x00, 0x00, 0x50], vec![5]),
+        (vec![0x01, 0x00, 0x00, 0x00, 0x60], vec![60]),
+    ];
+    let got_fwd: Vec<_> = snap.find(Some(&prefix), SeekDirection::Forward).collect();
+    assert_eq!(got_fwd, expected_fwd);
+
+    let mut expected_bwd = expected_fwd.clone();
+    expected_bwd.reverse();
+    let got_bwd: Vec<_> = snap.find(Some(&prefix), SeekDirection::Backward).collect();
+    assert_eq!(got_bwd, expected_bwd);
+
+    // Bounded reverse scan includes keys matching upper_bound_prefix (0x40) and excludes > prefix_successor(0x40).
+    let upper = vec![0x01, 0x00, 0x00, 0x00, 0x40];
+    let got_bwd_from: Vec<_> = snap.find_backward_from(Some(&prefix), &upper).collect();
+    assert_eq!(
+        got_bwd_from,
+        vec![
+            (vec![0x01, 0x00, 0x00, 0x00, 0x40], vec![4]),
+            (vec![0x01, 0x00, 0x00, 0x00, 0x25], vec![25]),
+            (vec![0x01, 0x00, 0x00, 0x00, 0x20], vec![22]),
+            (vec![0x01, 0x00, 0x00, 0x00, 0x10], vec![1]),
+        ]
+    );
+
+    // All-0xff prefix upper bound stays unbounded safely.
+    let ff_prefix = vec![0xff, 0xff];
+    assert_eq!(
+        snap.find(Some(&ff_prefix), SeekDirection::Forward)
+            .collect::<Vec<_>>(),
+        vec![
+            (vec![0xff, 0xff, 0x01], vec![0xaa]),
+            (vec![0xff, 0xff, 0x02], vec![0xbb]),
+        ]
+    );
+
+    // seek_limited_bytes respects deleted key at 0x30 and strictly excludes cursor key.
+    let start = vec![0x01, 0x00, 0x00, 0x00, 0x20];
+    assert_eq!(
+        snap.seek_limited_bytes(Some(&prefix), Some(&start), SeekDirection::Forward, 2),
+        vec![
+            (vec![0x01, 0x00, 0x00, 0x00, 0x25], vec![25]),
+            (vec![0x01, 0x00, 0x00, 0x00, 0x40], vec![4]),
+        ]
+    );
+    let bwd_start = vec![0x01, 0x00, 0x00, 0x00, 0x40];
+    assert_eq!(
+        snap.seek_limited_bytes(Some(&prefix), Some(&bwd_start), SeekDirection::Backward, 2),
+        vec![
+            (vec![0x01, 0x00, 0x00, 0x00, 0x25], vec![25]),
+            (vec![0x01, 0x00, 0x00, 0x00, 0x20], vec![22]),
+        ]
+    );
+}
