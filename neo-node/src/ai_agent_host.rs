@@ -6,19 +6,19 @@ use neo_system::mempool::{
     QuarantineConfig as MempoolQuarantineConfig, QuarantineMetadata as MempoolQuarantineMetadata,
 };
 use neo_cryptography::{Crypto, Hex};
-use neo_node::probe::ai_agent::{
+use neo_probe::ai_agent::{
     AdmissionVerdict, ChainBlockHash, ChainHost, DiagnosticsSection, DurableActionStore,
     ExecutionObservation, ExecutionObservationHost, MempoolHost, PeerObservation, ProbeCompletion,
     ProbeControl, ProbeHost, ProbeJob, ProbeSession, ProbeSessionConfig, ProbeSubmissionError,
     QuarantineConfig, QuarantineExpiryReview, QuarantineMetadata, RuntimeHost, SenderQuarantine,
     UnsignedTransaction, is_sender_authorized_failure,
 };
-use neo_node::probe::containment::NativeProbeContainment;
-use neo_node::probe::controller::{
+use neo_probe::containment::NativeProbeContainment;
+use neo_probe::controller::{
     ProbeContextRechecker, ProbeController, ProbeControllerConfig, ProbeControllerResult,
     ProbeVerdict, probe_context_matches, validate_probe_startup,
 };
-use neo_node::probe::{ProbeRequestFrame, SnapshotInput};
+use neo_probe::{ProbeRequestFrame, SnapshotInput};
 use neo_primitives::codec::BinaryWriter;
 use neo_primitives::{UInt160, UInt256};
 use neo_system::{NeoSystem, TransactionExecutionObservation};

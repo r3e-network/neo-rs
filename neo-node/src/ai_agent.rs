@@ -1,13 +1,13 @@
 //! Compatibility paths and real-system integration tests for AI diagnostics.
 
-pub(crate) use neo_node::probe::ai_agent::AiAgentRuntime;
+pub(crate) use neo_probe::ai_agent::AiAgentRuntime;
 
 #[cfg(test)]
 pub(crate) use crate::ai_agent_host::{canonical_block_hash, probe_session_config, runtime_host};
 #[cfg(test)]
 pub(crate) use async_trait::async_trait;
 #[cfg(test)]
-pub(crate) use neo_node::probe::ai_agent::{
+pub(crate) use neo_probe::ai_agent::{
     ActionBinding, ActionResult, ActionState, AdmitOutcome, AnthropicProvider, AuditEventKind,
     AuditInput, AuditLog, AuthorizerMetadata, DiagnosisValidator, DiagnosticAgent,
     DiagnosticsSection, DurableActionStore, EvidenceAuthority, EvidenceBundle, EvidenceExporter,
@@ -24,7 +24,7 @@ pub(crate) use neo_node::probe::ai_agent::{
     advance_last_progress, build_model_provider, receive_worker_event, unix_time_ms,
 };
 #[cfg(test)]
-pub(crate) use neo_node::probe::controller::ProbeControllerConfig;
+pub(crate) use neo_probe::controller::ProbeControllerConfig;
 #[cfg(test)]
 pub(crate) use neo_primitives::UInt256;
 #[cfg(test)]

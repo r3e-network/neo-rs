@@ -1465,7 +1465,7 @@ fn verify_audit_log_file(path: &std::path::Path) -> Result<usize> {
         if trimmed.is_empty() {
             continue;
         }
-        let event: neo_node::probe::ai_agent::AuditEvent = serde_json::from_str(trimmed)
+        let event: neo_probe::ai_agent::AuditEvent = serde_json::from_str(trimmed)
             .with_context(|| {
                 format!(
                     "invalid JSON audit event at line {} in {}",
@@ -1475,7 +1475,7 @@ fn verify_audit_log_file(path: &std::path::Path) -> Result<usize> {
             })?;
         events.push(event);
     }
-    neo_node::probe::ai_agent::verify_audit_chain(&events)
+    neo_probe::ai_agent::verify_audit_chain(&events)
         .map_err(|e| anyhow::anyhow!("audit hash-chain verification failed: {e}"))?;
     Ok(events.len())
 }
@@ -1730,7 +1730,7 @@ mod sentinel_decode_tests {
     fn verify_audit_log_file_accepts_valid_chain_and_rejects_tamper() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("audit.jsonl");
-        let log = neo_node::probe::ai_agent::FileAuditLog::open(&path).expect("open audit log");
+        let log = neo_probe::ai_agent::FileAuditLog::open(&path).expect("open audit log");
         let _ = log; // Empty/new file has zero events and passes hash-chain check.
         assert_eq!(verify_audit_log_file(&path).expect("verify empty"), 0);
 

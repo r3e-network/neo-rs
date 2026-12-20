@@ -2525,6 +2525,7 @@ dependencies = [
  "neo-oracle",
  "neo-p2p",
  "neo-primitives",
+ "neo-probe",
  "neo-protocol",
  "neo-rpc-server",
  "neo-storage",
@@ -2695,6 +2696,32 @@ dependencies = [
  "thiserror 2.0.21",
  "tracing",
  "zstd",
+]
+
+[[package]]
+name = "neo-probe"
+version = "0.26.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "neo-cryptography",
+ "neo-execution",
+ "neo-primitives",
+ "neo-protocol",
+ "neo-storage",
+ "neo-vm",
+ "parking_lot",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "url",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

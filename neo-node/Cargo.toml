@@ -17,10 +17,6 @@ description = "AI-driven Neo N3 blockchain full node"
 name = "neo-node"
 path = "src/main.rs"
 
-[[bin]]
-name = "neo-probe"
-path = "src/bin/neo_probe.rs"
-
 [features]
 # Persistent MDBX + StaticFiles storage is enabled by default so bare
 # `cargo build --release` produces a runnable full node. Optional surfaces
@@ -85,6 +81,7 @@ neo-oracle = { workspace = true }
 # explicitly instead of relying on that crate's default.
 neo-wallets = { workspace = true, features = ["remote", "tx-builder"] }
 neo-keystore = { workspace = true }
+neo-probe = { workspace = true }
 
 # TEMPORARILY DISABLED: neo-plugins being refactored
 # neo-plugins = { path = "../neo-plugins" }
@@ -156,8 +153,6 @@ tracing-flame = { workspace = true, optional = true }
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
-    "Win32_Security",
-    "Win32_System_JobObjects",
     "Win32_System_ProcessStatus",
     "Win32_System_Threading",
 ] }

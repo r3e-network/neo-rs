@@ -7,7 +7,7 @@ use neo_execution::native::AccountState;
 use neo_execution::native::NativeContract;
 use neo_execution::native::fungible_token::PREFIX_ACCOUNT;
 use neo_execution::native::gas_token::GasToken;
-use neo_node::probe::ai_agent::{
+use neo_probe::ai_agent::{
     ActionEvidence, AuditError, AuditEvent, AuthorizerMetadata, ModelProviderSection, ProbeAction,
     ProbeBudget, ProbeBuild, ProbeContext, ProbeJob, ProbeOutcome, ProbeOutcomeStatus,
     ProbeResultValidator, ProbeTransaction, ProviderKind, RunId, RuntimeLimits,
@@ -364,12 +364,12 @@ async fn node_openai_provider_performs_bounded_real_http_request() {
         endpoint,
         model: "local-diagnostic-model".to_owned(),
         credential_env: Some(
-            neo_node::probe::ai_agent::CredentialEnv::new(&credential_name)
+            neo_probe::ai_agent::CredentialEnv::new(&credential_name)
                 .expect("credential name"),
         ),
-        limits: neo_node::probe::ai_agent::RuntimeLimits {
+        limits: neo_probe::ai_agent::RuntimeLimits {
             max_retries: 0,
-            ..neo_node::probe::ai_agent::RuntimeLimits::default()
+            ..neo_probe::ai_agent::RuntimeLimits::default()
         },
     }))
     .expect("build node provider");

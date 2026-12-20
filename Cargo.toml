@@ -46,7 +46,9 @@ members = [
 
     # dBFT 2.0 consensus engine
     "neo-consensus",
-    # Node daemon and detached probe worker
+    # Isolated transaction prevalidation probe worker and AI diagnostics runtime
+    "neo-probe",
+    # Node daemon
     "neo-node",
 
     # === Integration Tests ===
@@ -156,6 +158,7 @@ neo-keystore = { path = "neo-keystore", version = "0.26.0" }
 neo-consensus = { path = "neo-consensus", version = "0.26.0" }
 neo-light-client = { path = "neo-light-client", version = "0.26.0" }
 neo-rpc-server = { path = "neo-rpc-server", version = "0.26.0" }
+neo-probe = { path = "neo-probe", version = "0.26.0" }
 neo-validator = { path = "tools/neo-validator", version = "0.26.0" }
 
 # Application layer

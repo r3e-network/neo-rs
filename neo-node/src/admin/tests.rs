@@ -289,7 +289,7 @@ fn read_audit_tail_parses_jsonl_and_caps_entries() {
 
     // Untruncated valid audit file reports chain_valid=true; tampered reports false.
     let valid_path = dir.path().join("valid-audit.jsonl");
-    let _ = neo_node::probe::ai_agent::FileAuditLog::open(&valid_path).expect("open valid");
+    let _ = neo_probe::ai_agent::FileAuditLog::open(&valid_path).expect("open valid");
     let valid = read_audit_tail(&valid_path.to_string_lossy());
     assert_eq!(valid["chain_valid"], true);
     assert_eq!(valid["verified_events"], 0);

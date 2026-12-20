@@ -7,7 +7,7 @@ use neo_execution::native::AccountState;
 use neo_execution::native::NativeContract;
 use neo_execution::native::fungible_token::PREFIX_ACCOUNT;
 use neo_execution::native::gas_token::GasToken;
-use neo_node::probe::ai_agent::{
+use neo_probe::ai_agent::{
     ActionEvidence, AuditError, AuditEvent, AuthorizerMetadata, ModelProviderSection, ProbeAction,
     ProbeBudget, ProbeBuild, ProbeContext, ProbeJob, ProbeOutcome, ProbeOutcomeStatus,
     ProbeResultValidator, ProbeTransaction, ProviderKind, RunId, RuntimeLimits,

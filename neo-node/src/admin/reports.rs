@@ -489,7 +489,7 @@ pub(super) fn read_audit_tail(path: &str) -> JsonValue {
             if trimmed.is_empty() {
                 continue;
             }
-            match serde_json::from_str::<neo_node::probe::ai_agent::AuditEvent>(trimmed) {
+            match serde_json::from_str::<neo_probe::ai_agent::AuditEvent>(trimmed) {
                 Ok(ev) => parsed.push(ev),
                 Err(err) => {
                     parse_err = Some(format!("invalid audit event at entry {}: {err}", idx + 1));
@@ -500,7 +500,7 @@ pub(super) fn read_audit_tail(path: &str) -> JsonValue {
         if let Some(err) = parse_err {
             (json!(false), JsonValue::Null, json!(err))
         } else {
-            match neo_node::probe::ai_agent::verify_audit_chain(&parsed) {
+            match neo_probe::ai_agent::verify_audit_chain(&parsed) {
                 Ok(()) => (json!(true), json!(parsed.len()), JsonValue::Null),
                 Err(err) => (json!(false), JsonValue::Null, json!(err.to_string())),
             }

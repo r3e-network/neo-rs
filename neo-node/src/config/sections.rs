@@ -4,9 +4,9 @@
 
 // Phase 3 S6d2: diagnostics config sank into neo-ai-agent; re-exported here
 // for NodeConfig and the historical crate::config paths.
-pub(crate) use neo_node::probe::ai_agent::DiagnosticsSection;
+pub(crate) use neo_probe::ai_agent::DiagnosticsSection;
 #[cfg(test)]
-pub(crate) use neo_node::probe::ai_agent::ModelProviderSection;
+pub(crate) use neo_probe::ai_agent::ModelProviderSection;
 use neo_primitives::UnhandledExceptionPolicy;
 // Phase 3 S6c: PrivacySection sank into neo-tee::config; re-exported here
 // (used intra-file by NodeConfig and re-exported via `pub use sections::*`) so

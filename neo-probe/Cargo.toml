@@ -1,0 +1,53 @@
+[package]
+name = "neo-probe"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+homepage.workspace = true
+repository.workspace = true
+documentation.workspace = true
+license.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme.workspace = true
+description = "Capability-restricted detached transaction prevalidation worker and AI diagnostics controller for neo-rs"
+
+[[bin]]
+name = "neo-probe"
+path = "src/bin/neo_probe.rs"
+
+[dependencies]
+neo-primitives = { workspace = true, features = ["time", "random"] }
+neo-cryptography = { workspace = true }
+neo-protocol = { workspace = true }
+neo-storage = { workspace = true }
+neo-vm = { workspace = true }
+neo-execution = { workspace = true }
+
+anyhow = { workspace = true }
+async-trait = { workspace = true }
+parking_lot = { workspace = true }
+reqwest = { workspace = true, features = ["rustls-tls"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["process"] }
+tokio-util = { workspace = true, features = ["rt"] }
+tracing = { workspace = true }
+url = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[lints]
+workspace = true
