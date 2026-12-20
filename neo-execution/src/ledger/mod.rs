@@ -74,6 +74,7 @@ pub use validation::{
     verify_transaction_state_dependent_preverified,
     verify_transaction_state_dependent_preverified_refs,
     verify_transaction_state_dependent_preverified_refs_with_deadline,
+    verify_transaction_state_dependent_preverified_refs_with_gate,
     verify_transaction_state_dependent_refs, verify_transaction_state_independent,
     verify_transaction_witness, verify_transaction_witness_with_deadline, verify_witness,
     verify_witness_multi_signature, verify_witness_signature, verify_witnesses,

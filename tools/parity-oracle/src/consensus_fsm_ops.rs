@@ -166,13 +166,12 @@ pub(crate) fn handle_consensus_fsm(req: &Value, rt: &Runtime) -> Value {
     service.set_nonce_source(Some(Arc::new(|| 0u64)));
     service.set_expected_block_time(u64::from(settings.milliseconds_per_block));
     service.set_max_transactions_per_block(settings.max_transactions_per_block as usize);
-    service.set_prev_timestamp(prev_timestamp);
-    service.set_next_consensus(next_consensus_val);
-
     if let Err(e) = service.start(current_height + 1, start_ts, prev_hash, 0) {
         let _ = rt.block_on(system.shutdown());
         return json!({ "harness_error": format!("consensus start: {e}") });
     }
+    service.set_prev_timestamp(prev_timestamp);
+    service.set_next_consensus(next_consensus_val);
     // Drain any startup events before stepping.
     while rx.try_recv().is_ok() {}
 
@@ -199,8 +198,15 @@ pub(crate) fn handle_consensus_fsm(req: &Value, rt: &Runtime) -> Value {
                         .get("timestamp")
                         .and_then(Value::as_u64)
                         .unwrap_or(start_ts);
-                    clock_ms.store(ts, Ordering::Relaxed);
-                    let _ = service.on_timer_tick(ts);
+                    let deadline = service
+                        .context()
+                        .view_start_time
+                        .saturating_add(service.context().get_timeout());
+                    // C# `OnTimer` and Go `OnTimeout` fire the active round timer
+                    // directly without checking wall-clock drift against backoff.
+                    let effective_ts = ts.max(deadline.saturating_add(1));
+                    clock_ms.store(effective_ts, Ordering::Relaxed);
+                    let _ = service.on_timer_tick(effective_ts);
                 }
                 "message" => {
                     let payload_hex = step

@@ -16,8 +16,8 @@ use arbitrary::Unstructured;
 use neo_cryptography::MerkleTree;
 use neo_cryptography::{ECCurve, ECPoint};
 use neo_execution::contract_state::{ContractState, NefFile};
-use neo_execution::native::NativeHelpers;
-use neo_execution::{ContractManagement, GasToken, NeoToken};
+use neo_execution::native::{NativeContract, NativeHelpers};
+use neo_execution::{ContractManagement, GasToken, NeoToken, TemporaryStorage};
 use neo_primitives::codec::{BinaryWriter, MemoryReader, Serializable};
 use neo_primitives::{CallFlags, UInt160, UInt256, WitnessScope};
 use neo_protocol::payloads::{Block, Header, Transaction, Witness};
@@ -27,7 +27,9 @@ use neo_storage::persistence::StoreProvider;
 use neo_storage::persistence::providers::mdbx::{MdbxConfig, MdbxStoreProvider, TieringPolicy};
 use neo_storage::persistence::storage::StorageConfig;
 use neo_system::state_service::commit_handlers::read_state_root_record;
-use neo_system::state_service::{StateServiceSettings, UnhandledExceptionPolicy};
+use neo_system::state_service::{
+    AsyncStateRootConfig, StateServiceSettings, UnhandledExceptionPolicy,
+};
 use neo_system::{ExecutionMode, NeoSystem};
 use neo_vm::{OpCode, ScriptBuilder};
 use serde_json::{Value, json};
@@ -404,18 +406,24 @@ fn build_blocks(
 /// Deep Probe 2: Pure in-process 4-way equivalence check:
 /// - Stack A: `ExecutionMode::Canonical` (serial) + `MemoryStore` + archive `HashTrie` (`full_state=true`)
 /// - Stack B: `ExecutionMode::Auto` (Block-STM + fast-ops) + `MdbxStore` (`HybridDefault`) + pruned `PathTrie`
-///   with random `catchup_defer_mpt` gap + atomic rebuild mid-chain.
+///   with random `catchup_defer_mpt` gap + atomic rebuild mid-chain, OR `persist_block_batch`,
+///   OR `persist_block_batch` + `AsyncStateRootPipeline`.
 pub(crate) fn target_internal_4way_self_diff(
     u: &mut Unstructured<'_>,
     bitmap: &CoverageBitmap,
 ) -> FuzzExecOutcome {
     let raw_blocks = build_lifecycle_tx_matrix(u);
-    let defer_until = u
-        .int_in_range(0usize..=(raw_blocks.len().saturating_sub(2)))
-        .unwrap_or(0);
+    let mode_sel = u.int_in_range(0u8..=2).unwrap_or(0);
+    let defer_until = if mode_sel == 0 {
+        u.int_in_range(0usize..=(raw_blocks.len().saturating_sub(2)))
+            .unwrap_or(0)
+    } else {
+        0
+    };
     let settings = build_settings_dynamic_hardforks();
     let mut new_cov = bitmap.record_edge(0x900, raw_blocks.len() as u64, 1);
     new_cov |= bitmap.record_edge(0x901, defer_until as u64, 1);
+    new_cov |= bitmap.record_edge(0x902, u64::from(mode_sel), 1);
 
     let rt = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -511,30 +519,56 @@ pub(crate) fn target_internal_4way_self_diff(
     };
 
     let tip = blocks.len() as u32;
-    for (idx, block) in blocks.iter().enumerate() {
-        let h = block.index();
-        if let Err(e) =
-            sys_a.persist_block_with_execution_mode(block.clone(), ExecutionMode::Canonical)
-        {
-            internal_bug = Some(format!("sys_a persist block {h}: {e}"));
-            break;
+    if mode_sel == 2 {
+        sys_b.set_block_stm_execution(true);
+        if let Err(e) = sys_b.enable_async_state_root_pipeline(AsyncStateRootConfig::default()) {
+            internal_bug = Some(format!("sys_b enable_async_state_root_pipeline: {e}"));
         }
-        if defer_until > 0
-            && idx == 0
-            && let Some(handlers) = sys_b.state_commit_handlers()
-        {
-            handlers.set_catchup_defer_mpt(true);
+    }
+    if internal_bug.is_none() {
+        for block in &blocks {
+            let h = block.index();
+            if let Err(e) =
+                sys_a.persist_block_with_execution_mode(block.clone(), ExecutionMode::Canonical)
+            {
+                internal_bug = Some(format!("sys_a persist block {h}: {e}"));
+                break;
+            }
         }
-        if let Err(e) = sys_b.persist_block_with_execution_mode(block.clone(), ExecutionMode::Auto)
-        {
-            internal_bug = Some(format!("sys_b persist block {h}: {e}"));
-            break;
-        }
-        if defer_until > 0
-            && idx + 1 == defer_until
-            && let Some(handlers) = sys_b.state_commit_handlers()
-        {
-            let _ = handlers.rebuild_deferred_mpt_at_tip(&sys_b.store(), None, h);
+    }
+    if internal_bug.is_none() {
+        if mode_sel == 0 {
+            for (idx, block) in blocks.iter().enumerate() {
+                let h = block.index();
+                if defer_until > 0
+                    && idx == 0
+                    && let Some(handlers) = sys_b.state_commit_handlers()
+                {
+                    handlers.set_catchup_defer_mpt(true);
+                }
+                if let Err(e) =
+                    sys_b.persist_block_with_execution_mode(block.clone(), ExecutionMode::Auto)
+                {
+                    internal_bug = Some(format!("sys_b persist block {h}: {e}"));
+                    break;
+                }
+                if defer_until > 0
+                    && idx + 1 == defer_until
+                    && let Some(handlers) = sys_b.state_commit_handlers()
+                {
+                    let _ = handlers.rebuild_deferred_mpt_at_tip(&sys_b.store(), None, h);
+                }
+            }
+        } else {
+            sys_b.set_block_stm_execution(true);
+            if let Err(e) = sys_b.persist_block_batch(blocks.clone()) {
+                internal_bug = Some(format!("sys_b persist_block_batch (mode={mode_sel}): {e}"));
+            } else if mode_sel == 2
+                && let Err(e) =
+                    sys_b.wait_until_state_root_height(tip, std::time::Duration::from_secs(30))
+            {
+                internal_bug = Some(format!("sys_b wait_until_state_root_height({tip}): {e}"));
+            }
         }
     }
 
@@ -551,7 +585,7 @@ pub(crate) fn target_internal_4way_self_diff(
             .map(|r| r.root_hash);
         if root_a.is_none() || root_a != root_b {
             internal_bug = Some(format!(
-                "4-way StateRoot mismatch at tip {tip} (defer_until={defer_until}): archive_canonical={root_a:?} vs pruned_mdbx_auto={root_b:?}"
+                "4-way StateRoot mismatch at tip {tip} (mode_sel={mode_sel}, defer_until={defer_until}): archive_canonical={root_a:?} vs pruned_mdbx_auto={root_b:?}"
             ));
         } else {
             // Compare all live non-StateService storage key/value pairs byte-for-byte.
@@ -568,7 +602,7 @@ pub(crate) fn target_internal_4way_self_diff(
                 .collect();
             if kv_a != kv_b {
                 internal_bug = Some(format!(
-                    "4-way final storage mismatch at tip {tip}: len {} vs {}",
+                    "4-way final storage mismatch at tip {tip} (mode_sel={mode_sel}): len {} vs {}",
                     kv_a.len(),
                     kv_b.len()
                 ));
@@ -586,5 +620,629 @@ pub(crate) fn target_internal_4way_self_diff(
         new_coverage: new_cov,
         internal_bug,
         oracle_req: None,
+    }
+}
+
+fn build_wave3_receiver_deploy_tx(bft: &UInt160, nonce: u32) -> (Vec<u8>, UInt160) {
+    let temp_hash = NativeContract::hash(&TemporaryStorage::new());
+
+    // Method 0: `onNEP17Payment(from, amount, data)` — increments key 0x20 by 1.
+    let mut pay_code = ScriptBuilder::new();
+    pay_code.emit_opcode(OpCode::INITSLOT);
+    pay_code.emit_raw(&[0, 3]);
+    pay_code.emit_push_byte_array(&[0x20]);
+    let _ = pay_code.emit_syscall("System.Storage.Local.Get");
+    pay_code.emit_opcode(OpCode::DUP);
+    let jmp_init = pay_code.len();
+    pay_code.emit_opcode(OpCode::ISNULL);
+    pay_code.emit_opcode(OpCode::JMPIFNOT);
+    let jmp_init_off = pay_code.len();
+    pay_code.emit_raw(&[0]);
+    pay_code.emit_opcode(OpCode::DROP);
+    pay_code.emit_push_int(0);
+    let after_init = pay_code.len();
+    pay_code.emit_opcode(OpCode::INC);
+    pay_code.emit_push_byte_array(&[0x20]);
+    let _ = pay_code.emit_syscall("System.Storage.Local.Put");
+    pay_code.emit_opcode(OpCode::RET);
+    let mut pay_bytes = pay_code.to_array();
+    pay_bytes[jmp_init_off] = (after_init - (jmp_init + 1)) as u8;
+
+    // Method 1: `tempPut(key, val, lifetime)` — writes ephemeral entry via TemporaryStorage.put.
+    let mut temp_code = ScriptBuilder::new();
+    temp_code.emit_opcode(OpCode::INITSLOT);
+    temp_code.emit_raw(&[0, 3]);
+    temp_code.emit_opcode(OpCode::LDARG2);
+    temp_code.emit_opcode(OpCode::LDARG1);
+    temp_code.emit_opcode(OpCode::LDARG0);
+    temp_code.emit_push_int(3);
+    temp_code.emit_opcode(OpCode::PACK);
+    temp_code.emit_push_int(i64::from(CallFlags::ALL.bits()));
+    temp_code.emit_push_byte_array(b"put");
+    temp_code.emit_push_byte_array(&temp_hash.to_bytes());
+    let _ = temp_code.emit_syscall("System.Contract.Call");
+    temp_code.emit_opcode(OpCode::RET);
+    let temp_bytes = temp_code.to_array();
+
+    // Method 2: `putGet(key, val)` — Local.Put then Local.Get.
+    let mut pg_code = ScriptBuilder::new();
+    pg_code.emit_opcode(OpCode::INITSLOT);
+    pg_code.emit_raw(&[0, 2]);
+    pg_code.emit_opcode(OpCode::LDARG1);
+    pg_code.emit_opcode(OpCode::LDARG0);
+    let _ = pg_code.emit_syscall("System.Storage.Local.Put");
+    pg_code.emit_opcode(OpCode::LDARG0);
+    let _ = pg_code.emit_syscall("System.Storage.Local.Get");
+    pg_code.emit_opcode(OpCode::RET);
+    let pg_bytes = pg_code.to_array();
+
+    let temp_offset = pay_bytes.len();
+    let pg_offset = temp_offset + temp_bytes.len();
+    let mut code = pay_bytes;
+    code.extend_from_slice(&temp_bytes);
+    code.extend_from_slice(&pg_bytes);
+
+    let nef = NefFile::new("parity-wave3".to_string(), code);
+    let mut nef_w = BinaryWriter::new();
+    let _ = nef.serialize(&mut nef_w);
+    let nef_bytes = nef_w.into_bytes();
+
+    let manifest = json!({
+        "name": "Wave3Receiver",
+        "groups": [],
+        "features": {},
+        "supportedstandards": [],
+        "abi": {
+            "methods": [
+                {
+                    "name": "onNEP17Payment",
+                    "parameters": [
+                        { "name": "from", "type": "Hash160" },
+                        { "name": "amount", "type": "Integer" },
+                        { "name": "data", "type": "Any" }
+                    ],
+                    "returntype": "Void",
+                    "offset": 0,
+                    "safe": false
+                },
+                {
+                    "name": "tempPut",
+                    "parameters": [
+                        { "name": "key", "type": "ByteArray" },
+                        { "name": "value", "type": "ByteArray" },
+                        { "name": "lifetime", "type": "Integer" }
+                    ],
+                    "returntype": "Void",
+                    "offset": temp_offset,
+                    "safe": false
+                },
+                {
+                    "name": "putGet",
+                    "parameters": [
+                        { "name": "key", "type": "ByteArray" },
+                        { "name": "value", "type": "ByteArray" }
+                    ],
+                    "returntype": "Any",
+                    "offset": pg_offset,
+                    "safe": false
+                }
+            ],
+            "events": []
+        },
+        "permissions": [{ "contract": "*", "methods": "*" }],
+        "trusts": [],
+        "extra": Value::Null
+    });
+    let manifest_bytes = serde_json::to_vec(&manifest).expect("manifest json");
+    let contract_hash = ContractState::calculate_hash(bft, nef.checksum, "Wave3Receiver");
+    let cm_hash = ContractManagement::contract_hash();
+    let mut sb = ScriptBuilder::new();
+    sb.emit_push_byte_array(&manifest_bytes);
+    sb.emit_push_byte_array(&nef_bytes);
+    sb.emit_push_int(2);
+    sb.emit_opcode(OpCode::PACK);
+    sb.emit_push_int(i64::from(CallFlags::ALL.bits()));
+    sb.emit_push_byte_array(b"deploy");
+    sb.emit_push_byte_array(&cm_hash.to_bytes());
+    let _ = sb.emit_syscall("System.Contract.Call");
+    sb.emit_opcode(OpCode::RET);
+    let tx = build_pusht_tx(
+        nonce,
+        1_500_000_000,
+        500_000,
+        200,
+        &[(*bft, WitnessScope::CALLED_BY_ENTRY)],
+        &[],
+        &sb.to_array(),
+    );
+    (tx, contract_hash)
+}
+
+/// Builds a `GasToken.transfer` script exercising `RelaxedTransferParams` / `TransferTail`.
+fn build_relaxed_gas_transfer_script(
+    from: &UInt160,
+    to: &UInt160,
+    amount: i64,
+    data_kind: u8,
+    tail_kind: u8,
+) -> Vec<u8> {
+    let gas_hash = GasToken::contract_hash();
+    let mut sb = ScriptBuilder::new();
+    match data_kind {
+        0 => {
+            sb.emit_opcode(OpCode::PUSHNULL);
+        }
+        1 => {
+            sb.emit_opcode(OpCode::PUSHM1);
+        }
+        2 => {
+            sb.emit_push_int(0);
+        }
+        3 => {
+            sb.emit_push_int(7);
+        }
+        4 => {
+            sb.emit_push_int(16);
+        }
+        _ => {
+            // Empty PUSHDATA1 (`0x0c 0x00`).
+            sb.emit_opcode(OpCode::PUSHDATA1);
+            sb.emit_raw(&[0x00]);
+        }
+    }
+    sb.emit_push_int(amount);
+    sb.emit_push_byte_array(&to.to_bytes());
+    sb.emit_push_byte_array(&from.to_bytes());
+    sb.emit_push_int(4);
+    sb.emit_opcode(OpCode::PACK);
+    sb.emit_push_int(i64::from(CallFlags::ALL.bits()));
+    sb.emit_push_byte_array(b"transfer");
+    sb.emit_push_byte_array(&gas_hash.to_bytes());
+    let _ = sb.emit_syscall("System.Contract.Call");
+    match tail_kind {
+        0 => {} // bare syscall
+        1 => {
+            sb.emit_opcode(OpCode::RET);
+        }
+        2 => {
+            sb.emit_opcode(OpCode::ASSERT);
+        }
+        _ => {
+            sb.emit_opcode(OpCode::ASSERT);
+            sb.emit_opcode(OpCode::RET);
+        }
+    }
+    sb.to_array()
+}
+
+fn build_wave3_tx_matrix(u: &mut Unstructured<'_>, bitmap: &CoverageBitmap) -> (Vec<Vec<Vec<u8>>>, bool) {
+    let bft = oracle_bft_account();
+    let gas_hash = GasToken::contract_hash();
+    let neo_hash = NeoToken::contract_hash();
+    let users = [
+        UInt160::from_bytes(&[0xC1; 20]).expect("u0"),
+        UInt160::from_bytes(&[0xC2; 20]).expect("u1"),
+        UInt160::from_bytes(&[0xC3; 20]).expect("u2"),
+    ];
+    let mut nonce = u.int_in_range(1u32..=100_000).unwrap_or(1);
+    let mut out_blocks: Vec<Vec<Vec<u8>>> = Vec::new();
+    let mut new_cov = false;
+
+    // Block 1: deploy Wave3Receiver and fund users[0] with GAS and NEO.
+    let (deploy_tx, recv_hash) = build_wave3_receiver_deploy_tx(&bft, nonce);
+    nonce = nonce.wrapping_add(1);
+    let fund_gas = build_transfer_script(&gas_hash, &bft, &users[0], 50_000_000_000);
+    let fund_gas_tx = build_pusht_tx(
+        nonce,
+        100_000_000,
+        500_000,
+        200,
+        &[(bft, WitnessScope::CALLED_BY_ENTRY)],
+        &[],
+        &fund_gas,
+    );
+    nonce = nonce.wrapping_add(1);
+    let fund_neo = build_transfer_script(&neo_hash, &bft, &users[0], 100);
+    let fund_neo_tx = build_pusht_tx(
+        nonce,
+        100_000_000,
+        500_000,
+        200,
+        &[(bft, WitnessScope::CALLED_BY_ENTRY)],
+        &[],
+        &fund_neo,
+    );
+    nonce = nonce.wrapping_add(1);
+    out_blocks.push(vec![deploy_tx, fund_gas_tx, fund_neo_tx]);
+
+    let extra_blocks = u.int_in_range(4usize..=9).unwrap_or(6);
+    for b_idx in 0..extra_blocks {
+        let block_kind = u.int_in_range(0u8..=4).unwrap_or(1);
+        new_cov |= bitmap.record_edge(0xA00 + b_idx as u64, u64::from(block_kind), 1);
+        match block_kind {
+            0 => {
+                // Empty block -> exercises `EmptyBatchFastState` in mixed batches.
+                out_blocks.push(Vec::new());
+            }
+            1 | 2 => {
+                // Pure SimpleTx block of 1..=6 relaxed plain-account GasToken transfers.
+                let n = u.int_in_range(1usize..=6).unwrap_or(3);
+                let mut txs = Vec::with_capacity(n);
+                for _ in 0..n {
+                    let from_sel = u.int_in_range(0u8..=3).unwrap_or(0);
+                    let from = if from_sel == 0 { &bft } else { &users[0] };
+                    let to_sel = u.int_in_range(0u8..=3).unwrap_or(1);
+                    let to = if to_sel == 3 {
+                        from // self-transfer
+                    } else {
+                        &users[usize::from(to_sel)]
+                    };
+                    let amt = match u.int_in_range(0u8..=5).unwrap_or(0) {
+                        0 => 0,
+                        1 => 1,
+                        2 => 100_000,
+                        3 => -1,                      // invalid negative amount
+                        4 => 999_999_999_999_999i64,  // over-balance -> FAULT/false
+                        _ => i64::from(u.int_in_range(1u32..=500_000).unwrap_or(1000)),
+                    };
+                    let data_kind = u.int_in_range(0u8..=5).unwrap_or(0);
+                    let tail_kind = u.int_in_range(0u8..=3).unwrap_or(3);
+                    new_cov |= bitmap.record_edge(0xA20, u64::from(data_kind * 4 + tail_kind), 1);
+                    let script = build_relaxed_gas_transfer_script(from, to, amt, data_kind, tail_kind);
+                    let signer = if u.int_in_range(0u8..=15).unwrap_or(1) == 0 {
+                        // Wrong signer -> CheckWitness failure inside fast-path!
+                        users[1]
+                    } else {
+                        *from
+                    };
+                    txs.push(build_pusht_tx(
+                        nonce,
+                        100_000_000,
+                        200_000,
+                        200,
+                        &[(signer, WitnessScope::CALLED_BY_ENTRY)],
+                        &[],
+                        &script,
+                    ));
+                    nonce = nonce.wrapping_add(1);
+                }
+                out_blocks.push(txs);
+            }
+            _ => {
+                // Hybrid block: relaxed transfers + onNEP17Payment contract call + TemporaryStorage + NEO + putGet.
+                let n = u.int_in_range(1usize..=5).unwrap_or(3);
+                let mut txs = Vec::with_capacity(n);
+                for _ in 0..n {
+                    let op = u.int_in_range(0u8..=4).unwrap_or(0);
+                    new_cov |= bitmap.record_edge(0xA40, u64::from(op), 1);
+                    let tx = match op {
+                        0 => {
+                            // Relaxed GasToken.transfer between plain accounts (hybrid_fast_op).
+                            let data_kind = u.int_in_range(0u8..=5).unwrap_or(0);
+                            let tail_kind = u.int_in_range(0u8..=3).unwrap_or(3);
+                            let to = &users[u.int_in_range(0usize..=2).unwrap_or(1)];
+                            let script = build_relaxed_gas_transfer_script(
+                                &users[0], to, 1_000, data_kind, tail_kind,
+                            );
+                            build_pusht_tx(
+                                nonce,
+                                100_000_000,
+                                200_000,
+                                200,
+                                &[(users[0], WitnessScope::CALLED_BY_ENTRY)],
+                                &[],
+                                &script,
+                            )
+                        }
+                        1 => {
+                            // Transfer TO Wave3Receiver contract -> MUST run onNEP17Payment!
+                            let data_kind = u.int_in_range(0u8..=5).unwrap_or(0);
+                            let tail_kind = u.int_in_range(0u8..=3).unwrap_or(3);
+                            let script = build_relaxed_gas_transfer_script(
+                                &users[0], &recv_hash, 100, data_kind, tail_kind,
+                            );
+                            build_pusht_tx(
+                                nonce,
+                                100_000_000,
+                                200_000,
+                                200,
+                                &[(users[0], WitnessScope::CALLED_BY_ENTRY)],
+                                &[],
+                                &script,
+                            )
+                        }
+                        2 => {
+                            // TemporaryStorage.put with short TTL (1..=3 blocks) to toggle EMPTY_TEMP_STORAGE_EPOCH.
+                            let k = [0x30, u.int_in_range(0u8..=3).unwrap_or(0)];
+                            let v = [u.arbitrary::<u8>().unwrap_or(0x77); 4];
+                            let life = i64::from(u.int_in_range(1u8..=3).unwrap_or(1));
+                            let mut sb = ScriptBuilder::new();
+                            sb.emit_push_int(life);
+                            sb.emit_push_byte_array(&v);
+                            sb.emit_push_byte_array(&k);
+                            sb.emit_push_int(3);
+                            sb.emit_opcode(OpCode::PACK);
+                            sb.emit_push_int(i64::from(CallFlags::ALL.bits()));
+                            sb.emit_push_byte_array(b"tempPut");
+                            sb.emit_push_byte_array(&recv_hash.to_bytes());
+                            let _ = sb.emit_syscall("System.Contract.Call");
+                            sb.emit_opcode(OpCode::RET);
+                            build_pusht_tx(
+                                nonce,
+                                100_000_000,
+                                200_000,
+                                200,
+                                &[(bft, WitnessScope::CALLED_BY_ENTRY)],
+                                &[],
+                                &sb.to_array(),
+                            )
+                        }
+                        3 => {
+                            // NEO transfer triggering GAS reward distribution.
+                            let to = &users[u.int_in_range(0usize..=2).unwrap_or(1)];
+                            let amt = i64::from(u.int_in_range(1u8..=3).unwrap_or(1));
+                            let script = build_transfer_script(&neo_hash, &users[0], to, amt);
+                            build_pusht_tx(
+                                nonce,
+                                100_000_000,
+                                200_000,
+                                200,
+                                &[(users[0], WitnessScope::CALLED_BY_ENTRY)],
+                                &[],
+                                &script,
+                            )
+                        }
+                        _ => {
+                            // Wave3Receiver.putGet.
+                            let k = [0x40, u.int_in_range(0u8..=3).unwrap_or(0)];
+                            let v = [u.arbitrary::<u8>().unwrap_or(0x55); 3];
+                            let mut sb = ScriptBuilder::new();
+                            sb.emit_push_byte_array(&v);
+                            sb.emit_push_byte_array(&k);
+                            sb.emit_push_int(2);
+                            sb.emit_opcode(OpCode::PACK);
+                            sb.emit_push_int(i64::from(CallFlags::ALL.bits()));
+                            sb.emit_push_byte_array(b"putGet");
+                            sb.emit_push_byte_array(&recv_hash.to_bytes());
+                            let _ = sb.emit_syscall("System.Contract.Call");
+                            sb.emit_opcode(OpCode::RET);
+                            build_pusht_tx(
+                                nonce,
+                                100_000_000,
+                                200_000,
+                                200,
+                                &[(bft, WitnessScope::CALLED_BY_ENTRY)],
+                                &[],
+                                &sb.to_array(),
+                            )
+                        }
+                    };
+                    nonce = nonce.wrapping_add(1);
+                    txs.push(tx);
+                }
+                out_blocks.push(txs);
+            }
+        }
+    }
+    (out_blocks, new_cov)
+}
+
+fn build_settings_huyao_oracle() -> ProtocolSettings {
+    let standby_committee = MAINNET_COMMITTEE_HEX
+        .iter()
+        .map(|h| {
+            let bytes = hex::decode(h).expect("hex");
+            ECPoint::from_bytes_with_curve(ECCurve::secp256r1(), &bytes).expect("ecpoint")
+        })
+        .collect();
+    let mut settings = ProtocolSettings::default_settings();
+    settings.network = 860_833_102;
+    settings.address_version = 0x35;
+    settings.standby_committee = standby_committee;
+    settings.validators_count = 7;
+    settings.milliseconds_per_block = 15_000;
+    settings.max_transactions_per_block = 512;
+    settings.max_valid_until_block_increment = 5_760;
+    settings.memory_pool_max_transactions = 50_000;
+    settings.hardforks.clear();
+    for hf in [
+        Hardfork::HfAspidochelone,
+        Hardfork::HfBasilisk,
+        Hardfork::HfCockatrice,
+        Hardfork::HfDomovoi,
+        Hardfork::HfEchidna,
+        Hardfork::HfFaun,
+        Hardfork::HfGorgon,
+        Hardfork::HfHuyao,
+    ] {
+        settings.hardforks.insert(hf, 0);
+    }
+    settings
+}
+
+/// Deep Probe 3 (`wave3_fastpath_and_governance`):
+/// Cross-checks **3 internal `neo-rs` execution/storage pipelines**
+/// (`Canonical + MemoryStore + Archive HashTrie` vs `Auto + Block-STM + persist_block_batch + MDBX`
+/// vs `Auto + Block-STM + persist_block_batch + MDBX + AsyncStateRootPipeline`)
+/// AND emits the exact same chain as an `exec_blocks` request for 3-way
+/// `neo-cli (C# v3.11.3) vs neo-go (v0.124.0) vs neo-rs` verification.
+pub(crate) fn target_wave3_fastpath_and_governance(
+    u: &mut Unstructured<'_>,
+    bitmap: &CoverageBitmap,
+) -> FuzzExecOutcome {
+    let (raw_blocks, mut new_cov) = build_wave3_tx_matrix(u, bitmap);
+    let settings = build_settings_huyao_oracle();
+
+    let mut internal_bug = None;
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(r) => r,
+        Err(e) => {
+            return FuzzExecOutcome {
+                new_coverage: new_cov,
+                internal_bug: Some(format!("wave3 runtime init: {e}")),
+                oracle_req: None,
+            };
+        }
+    };
+    let _guard = rt.enter();
+
+    let open_stack = |archive: bool, use_mdbx: bool, use_async: bool| -> Result<(Arc<NeoSystem>, Option<tempfile::TempDir>), String> {
+        let state_cfg = StateServiceSettings {
+            full_state: archive,
+            path: String::new(),
+            network: settings.network,
+            auto_verify: false,
+            max_find_result_items: 100,
+            exception_policy: UnhandledExceptionPolicy::StopPlugin,
+        };
+        let (sys, tmp) = if use_mdbx {
+            let dir = tempfile::tempdir().map_err(|e| format!("tempdir: {e}"))?;
+            let db_path = dir.path().join("chain");
+            let db_path_str = db_path.to_string_lossy().into_owned();
+            let cfg = MdbxConfig::from_storage_config(StorageConfig {
+                path: db_path,
+                ..StorageConfig::default()
+            })
+            .with_tiering(TieringPolicy::HybridDefault {
+                inline_threshold_bytes: 32,
+                cold_ledger_min_bytes: 32,
+            });
+            let provider: Arc<dyn StoreProvider> = Arc::new(MdbxStoreProvider::new(cfg));
+            let s = NeoSystem::new_with_state_service(
+                settings.clone(),
+                Some(provider),
+                Some(db_path_str),
+                Some(state_cfg),
+            )
+            .map_err(|e| format!("mdbx NeoSystem init: {e}"))?;
+            (s, Some(dir))
+        } else {
+            let s = NeoSystem::new_with_state_service(settings.clone(), None, None, Some(state_cfg))
+                .map_err(|e| format!("mem NeoSystem init: {e}"))?;
+            (s, None)
+        };
+        if use_async {
+            sys.set_block_stm_execution(true);
+            sys.enable_async_state_root_pipeline(AsyncStateRootConfig::default())
+                .map_err(|e| format!("enable_async_state_root_pipeline: {e}"))?;
+        }
+        Ok((sys, tmp))
+    };
+
+    if let (Ok((sys_a, _)), Ok((sys_b, _tmp_b)), Ok((sys_c, _tmp_c))) = (
+        open_stack(true, false, false),
+        open_stack(false, true, false),
+        open_stack(false, true, true),
+    ) {
+        let genesis_hash = sys_a.genesis_block().hash();
+        match build_blocks(&raw_blocks, genesis_hash, &settings) {
+            Ok(blocks) => {
+                let tip = blocks.len() as u32;
+                for block in &blocks {
+                    if let Err(e) = sys_a.persist_block_with_execution_mode(
+                        block.clone(),
+                        ExecutionMode::Canonical,
+                    ) {
+                        internal_bug = Some(format!("wave3 sys_a block {}: {e}", block.index()));
+                        break;
+                    }
+                }
+                if internal_bug.is_none() {
+                    sys_b.set_block_stm_execution(true);
+                    if let Err(e) = sys_b.persist_block_batch(blocks.clone()) {
+                        internal_bug = Some(format!("wave3 sys_b batch: {e}"));
+                    }
+                }
+                if internal_bug.is_none() {
+                    if let Err(e) = sys_c.persist_block_batch(blocks) {
+                        internal_bug = Some(format!("wave3 sys_c async batch: {e}"));
+                    } else if let Err(e) =
+                        sys_c.wait_until_state_root_height(tip, std::time::Duration::from_secs(30))
+                    {
+                        internal_bug = Some(format!("wave3 sys_c wait_until({tip}): {e}"));
+                    }
+                }
+                if internal_bug.is_none() {
+                    let cache_a = sys_a.store_cache();
+                    let cache_b = sys_b.store_cache();
+                    let cache_c = sys_c.store_cache();
+                    let root_a = read_state_root_record(&cache_a, tip)
+                        .ok()
+                        .flatten()
+                        .map(|r| r.root_hash);
+                    let root_b = read_state_root_record(&cache_b, tip)
+                        .ok()
+                        .flatten()
+                        .map(|r| r.root_hash);
+                    let root_c = read_state_root_record(&cache_c, tip)
+                        .ok()
+                        .flatten()
+                        .map(|r| r.root_hash);
+                    if root_a.is_none() || root_a != root_b || root_a != root_c {
+                        internal_bug = Some(format!(
+                            "wave3 StateRoot mismatch at tip {tip}: canonical={root_a:?} batch_mdbx={root_b:?} async_mdbx={root_c:?}"
+                        ));
+                    } else {
+                        let state_ns = neo_system::state_service::record_schema::namespace_id();
+                        let collect_kv = |cache: &neo_storage::persistence::StoreCache| -> Vec<(Vec<u8>, Vec<u8>)> {
+                            cache
+                                .find(None, SeekDirection::Forward)
+                                .filter(|(k, _)| k.id != state_ns)
+                                .map(|(k, v)| (k.to_array(), v.value_bytes().into_owned()))
+                                .collect()
+                        };
+                        let kv_a = collect_kv(&cache_a);
+                        let kv_b = collect_kv(&cache_b);
+                        let kv_c = collect_kv(&cache_c);
+                        if kv_a != kv_b || kv_a != kv_c {
+                            internal_bug = Some(format!(
+                                "wave3 final storage mismatch at tip {tip}: canonical={} batch_mdbx={} async_mdbx={}",
+                                kv_a.len(),
+                                kv_b.len(),
+                                kv_c.len()
+                            ));
+                        } else if let Some(root) = root_a {
+                            new_cov |= bitmap.record_edge(0xA80, u64::from(root.to_array()[0]), 1);
+                            new_cov |= bitmap.record_edge(0xA81, kv_a.len() as u64, 1);
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                internal_bug = Some(format!("wave3 build_blocks: {e}"));
+            }
+        }
+        let _ = rt.block_on(sys_a.shutdown());
+        let _ = rt.block_on(sys_b.shutdown());
+        let _ = rt.block_on(sys_c.shutdown());
+    } else {
+        internal_bug = Some("wave3 failed to open one of the 3 comparison stacks".to_string());
+    }
+
+    let mut oracle_blocks = Vec::with_capacity(raw_blocks.len());
+    for (idx, txs) in raw_blocks.iter().enumerate() {
+        let block_index = (idx + 1) as u32;
+        let hex_txs: Vec<String> = txs.iter().map(hex::encode).collect();
+        oracle_blocks.push(json!({
+            "block_index": block_index,
+            "timestamp": DEFAULT_TIMESTAMP_MS + u64::from(block_index) * 15_000,
+            "primary_index": idx % 7,
+            "txs": hex_txs,
+        }));
+    }
+
+    FuzzExecOutcome {
+        new_coverage: new_cov,
+        internal_bug,
+        oracle_req: Some(json!({
+            "op": "exec_blocks",
+            "hardfork": "huyao",
+            "include_mpt": true,
+            "mode": "single",
+            "blocks": oracle_blocks,
+        })),
     }
 }

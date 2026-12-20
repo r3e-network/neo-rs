@@ -61,7 +61,7 @@ pub(crate) const ALL_TARGETS: &[&str] = &[
     "wire_partition_and_rpc",
 ];
 
-/// Full 9-target set used by continuous `soak` runs.
+/// Full 10-target set used by continuous `soak` runs.
 pub(crate) const SOAK_TARGETS: &[&str] = &[
     "vm_cfg_and_compounds",
     "stdlib_crypto_json",
@@ -72,6 +72,7 @@ pub(crate) const SOAK_TARGETS: &[&str] = &[
     "wire_partition_and_rpc",
     "lifecycle_hardfork_crossing",
     "internal_4way_self_diff",
+    "wave3_fastpath_and_governance",
 ];
 
 /// Outcome of executing one fuzz iteration in-process inside `neo-rs`.
@@ -102,6 +103,9 @@ pub(crate) fn run_target(target: &str, data: &[u8], bitmap: &CoverageBitmap) -> 
         }
         "internal_4way_self_diff" => {
             crate::soak_probes::target_internal_4way_self_diff(&mut u, bitmap)
+        }
+        "wave3_fastpath_and_governance" => {
+            crate::soak_probes::target_wave3_fastpath_and_governance(&mut u, bitmap)
         }
         _ => FuzzExecOutcome {
             new_coverage: false,

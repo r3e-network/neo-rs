@@ -271,13 +271,10 @@ impl ConsensusContext {
     /// shortened by this operation.
     pub fn extend_timer_by_factor(&mut self, current_time: u64, factor: u64) {
         // C# only extends an active normal-round timer. Once this node has
-        // requested a view change or sent Commit, the deadline is governed by
+        // requested a view change or sent Commit (including buffered pre-proposal
+        // commits in `pending_commit_validators`), the deadline is governed by
         // the recovery/view-change path and must remain unchanged.
-        if self.view_changing()
-            || self
-                .my_index
-                .is_some_and(|idx| self.commits.contains_key(&idx))
-        {
+        if self.view_changing() || self.has_sent_commit() {
             return;
         }
         let elapsed = current_time.saturating_sub(self.view_start_time);

@@ -410,7 +410,13 @@ pub(crate) fn run_soak(repo_root: &Path, cfg: &SoakConfig) -> Result<(), String>
                 let heavy_worker = w_id % 8 == 0;
                 while !st.stop.load(Ordering::Acquire) {
                     let t_name = if heavy_worker && rng.range(3) == 0 {
-                        "internal_4way_self_diff"
+                        if rng.range(2) == 0 {
+                            "wave3_fastpath_and_governance"
+                        } else {
+                            "internal_4way_self_diff"
+                        }
+                    } else if rng.range(12) == 0 {
+                        "wave3_fastpath_and_governance"
                     } else if rng.range(16) == 0 {
                         "lifecycle_hardfork_crossing"
                     } else {

@@ -144,6 +144,7 @@ impl SnapshotValidationCache {
             None,
             Some(self),
             None,
+            None,
         )
     }
 
@@ -173,6 +174,7 @@ impl SnapshotValidationCache {
             prefetched_presence,
             Some(self),
             None,
+            None,
         )
     }
 
@@ -197,6 +199,7 @@ impl SnapshotValidationCache {
             None,
             None,
             Some(self),
+            None,
             None,
         )
     }
@@ -225,6 +228,7 @@ pub fn verify_transaction(
         conflicts_list.iter(),
         false,
         Some(&classified),
+        None,
         None,
         None,
         None,
@@ -270,6 +274,7 @@ pub fn verify_transaction_state_dependent_preverified(
         context,
         conflicts_list.iter(),
         false,
+        None,
         None,
         None,
         None,
@@ -328,6 +333,34 @@ pub fn verify_transaction_state_dependent_preverified_refs_with_deadline(
     conflicts_list: &[&Transaction],
     witness_deadline: Option<std::time::Instant>,
 ) -> VerifyResult {
+    verify_transaction_state_dependent_preverified_refs_with_gate(
+        transaction,
+        settings,
+        snapshot,
+        context,
+        conflicts_list,
+        witness_deadline,
+        None,
+    )
+}
+
+/// Variant of [`verify_transaction_state_dependent_preverified_refs_with_deadline`]
+/// accepting an optional `before_custom_witness` gate invoked once right before
+/// the first non-standard custom-contract witness VM execution.
+///
+/// Allows full mempool admission to return exact C# v3.11.3 pre-VM `VerifyResult`
+/// errors (`Expired`, `NotYetValid`, `AlreadyExists`, `HasConflicts`, `PolicyFail`,
+/// `InvalidAttribute`, `InsufficientFunds`) on full pools without spinning up a
+/// custom-witness VM for transactions that cannot beat the pool eviction floor.
+pub fn verify_transaction_state_dependent_preverified_refs_with_gate(
+    transaction: &Transaction,
+    settings: &ProtocolSettings,
+    snapshot: &PersistenceDataCache,
+    context: Option<&TransactionVerificationContext>,
+    conflicts_list: &[&Transaction],
+    witness_deadline: Option<std::time::Instant>,
+    before_custom_witness: Option<&dyn Fn() -> Result<(), VerifyResult>>,
+) -> VerifyResult {
     let height = LedgerContract::new().current_index(snapshot).unwrap_or(0);
     verify_transaction_state_dependent_core(
         transaction,
@@ -342,6 +375,7 @@ pub fn verify_transaction_state_dependent_preverified_refs_with_deadline(
         None,
         None,
         witness_deadline,
+        before_custom_witness,
     )
 }
 
@@ -390,6 +424,7 @@ where
         None,
         None,
         None,
+        None,
     )
 }
 
@@ -407,6 +442,7 @@ fn verify_transaction_state_dependent_core<'a, I>(
     prefetched_presence: Option<TransactionPresence>,
     mut batch_cache: Option<&mut SnapshotValidationCache>,
     witness_deadline: Option<std::time::Instant>,
+    mut before_custom_witness: Option<&dyn Fn() -> Result<(), VerifyResult>>,
 ) -> VerifyResult
 where
     I: IntoIterator<Item = &'a Transaction>,
@@ -582,6 +618,11 @@ where
                     ));
             }
             Ok(StandardWitnessVerification::NonStandard) => {
+                if let Some(gate) = before_custom_witness.take()
+                    && let Err(early) = gate()
+                {
+                    return early;
+                }
                 let mut fee = 0i64;
                 if !verify_transaction_witness_with_deadline(
                     transaction,

@@ -488,8 +488,8 @@ fn full_pool_low_fee_tx_rejects_with_out_of_memory_before_state_dependent_check(
         &settings,
     );
 
-    // System fee exceeds the mock 50 GAS balance, so reaching state-dependent verification
-    // would return `InsufficientFunds` rather than `OutOfMemory`.
+    // System fee exceeds the mock 50 GAS balance. Match C# v3.11.3 and NeoGo v0.124.0
+    // by running O(1) non-VM state-dependent validation before returning `OutOfMemory`.
     let low_fee_unpayable = build_signed_transaction(
         &settings,
         [3u8; 32],
@@ -500,6 +500,15 @@ fn full_pool_low_fee_tx_rejects_with_out_of_memory_before_state_dependent_check(
     assert_add_result(
         &mut pool,
         low_fee_unpayable,
+        &snapshot,
+        &settings,
+        VerifyResult::InsufficientFunds,
+    );
+    // A payable low-fee tx that cannot beat the pool floor still returns `OutOfMemory`.
+    let low_fee_payable = signed_tx(&settings, 4, 1_000_000);
+    assert_add_result(
+        &mut pool,
+        low_fee_payable,
         &snapshot,
         &settings,
         VerifyResult::OutOfMemory,

@@ -52,6 +52,7 @@ pub use transaction::{
     verify_transaction_state_dependent_preverified,
     verify_transaction_state_dependent_preverified_refs,
     verify_transaction_state_dependent_preverified_refs_with_deadline,
+    verify_transaction_state_dependent_preverified_refs_with_gate,
     verify_transaction_state_dependent_refs, verify_transaction_state_independent,
 };
 pub use transaction_context::TransactionVerificationContext;

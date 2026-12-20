@@ -687,6 +687,15 @@ impl MemoryPool {
             return VerifyResult::Expired;
         }
 
+        // Evaluate capacity/fee eligibility up front, but defer returning `OutOfMemory`
+        // until after cheap O(1) non-VM state-dependent validation so full pools match
+        // C# v3.11.3 and NeoGo (`Expired`, `NotYetValid`, `AlreadyExists`, `HasConflicts`,
+        // `PolicyFail`, `InvalidAttribute`, `InsufficientFunds`) while still gating
+        // expensive custom-contract witness VM execution behind `OutOfMemory`.
+        let pool_full_and_unfit = self.count().saturating_sub(conflicts_to_remove.len())
+            >= self.capacity
+            && !self.can_transaction_fit_in_pool(&tx);
+
         // Local adaptive spam-defense fee floor (inactive at default 10_000 bps = 1.0x).
         if self.ai_fee_floor_bps > 10_000 {
             let base_fee = PolicyContract::new()
@@ -697,15 +706,6 @@ impl MemoryPool {
             if (tx.fee_per_byte().max(0) as u128) < required_fee {
                 return VerifyResult::PolicyFail;
             }
-        }
-
-        // Fee-per-byte eviction gate BEFORE expensive witness/state-dependent work:
-        // when the pool is full (after conflict replacements) and this tx
-        // cannot beat the lowest-priority item, reject immediately.
-        if self.count().saturating_sub(conflicts_to_remove.len()) >= self.capacity
-            && !self.can_transaction_fit_in_pool(&tx)
-        {
-            return VerifyResult::OutOfMemory;
         }
 
         let conflict_transactions: Vec<&Transaction> = conflicts_to_remove
@@ -720,17 +720,29 @@ impl MemoryPool {
         let witness_deadline = Some(
             std::time::Instant::now() + neo_execution::ledger::DEFAULT_MEMPOOL_WITNESS_TIMEOUT,
         );
+        let custom_witness_gate = || {
+            if pool_full_and_unfit {
+                Err(VerifyResult::OutOfMemory)
+            } else {
+                Ok(())
+            }
+        };
         let result =
-            neo_execution::ledger::verify_transaction_state_dependent_preverified_refs_with_deadline(
+            neo_execution::ledger::verify_transaction_state_dependent_preverified_refs_with_gate(
                 &tx,
                 settings,
                 snapshot,
                 Some(&self.verification_context),
                 &conflict_transactions,
                 witness_deadline,
+                Some(&custom_witness_gate),
             );
         if result != VerifyResult::Succeed {
             return result;
+        }
+
+        if pool_full_and_unfit {
+            return VerifyResult::OutOfMemory;
         }
 
         let replaced_conflict_fee = (!conflicts_to_remove.is_empty()).then(|| {
