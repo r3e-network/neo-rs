@@ -163,8 +163,8 @@ pub(super) fn persist_single_block(
         .verify_imported_block(None, &decoded.block)
         .map_err(anyhow::Error::msg)?;
     let unit = LogsUnit::begin(system)?;
-    match system.persist_block_without_runtime_cache(decoded.block) {
-        Ok(_) => {
+    match system.persist_block_without_runtime_cache_discarding_receipts(decoded.block) {
+        Ok(()) => {
             unit.finish()
                 .with_context(|| format!("failed to record the logs of block {}", meta.index))?;
             Ok(UnitOutcome {
@@ -224,10 +224,13 @@ pub(super) fn persist_empty_run(
             .map_err(anyhow::Error::msg)?;
         verified_parent = Some(&decoded.block.header);
     }
-    let blocks = run.into_iter().map(|decoded| decoded.block).collect();
+    let blocks: Vec<Arc<neo_protocol::payloads::Block>> = run
+        .into_iter()
+        .map(|decoded| Arc::new(decoded.block))
+        .collect();
 
     let unit = LogsUnit::begin(system)?;
-    match system.persist_block_batch_without_runtime_cache(blocks) {
+    match system.persist_block_batch_arcs_without_runtime_cache(blocks) {
         Ok(_) => {
             unit.finish().with_context(|| {
                 format!(

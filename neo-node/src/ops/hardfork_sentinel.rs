@@ -101,6 +101,10 @@ impl HardforkSentinel {
 }
 
 impl CommittedHandler for HardforkSentinel {
+    fn needs_runtime_block_cache_on_commit(&self) -> bool {
+        false
+    }
+
     fn blockchain_committed_handler(&self, _sender: Option<&NeoSystem>, block: &Block) {
         for alert in self.observe_height(block.index()) {
             if alert.blocks_remaining == 0 {

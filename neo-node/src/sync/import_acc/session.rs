@@ -197,6 +197,15 @@ fn import_acc_file_inner(
     }
 
     system.store().enable_fast_sync_mode();
+    if let Ok(Some(logs)) = system.get_service::<ApplicationLogsService>() {
+        logs.store().enable_fast_sync_mode();
+    }
+    if let Ok(Some(tracker)) =
+        system.get_service::<neo_rpc_server::tokens_tracker::TokensTrackerService>()
+    {
+        tracker.store().enable_fast_sync_mode();
+        tracker.begin_batch_session();
+    }
 
     info!(
         target: "neo",
@@ -330,6 +339,21 @@ fn import_acc_file_inner(
     // Restore write mode before the checkpoint work, so the completion path
     // never leaves the store configured for offline-only writes.
     system.store().disable_fast_sync_mode();
+    if let Ok(Some(logs)) = system.get_service::<ApplicationLogsService>() {
+        logs.store().disable_fast_sync_mode();
+    }
+    if let Ok(Some(tracker)) =
+        system.get_service::<neo_rpc_server::tokens_tracker::TokensTrackerService>()
+    {
+        if let Err(err) = tracker.end_batch_session() {
+            warn!(
+                target: "neo",
+                error = %err,
+                "failed to commit batched token tracker writes at end of .acc import"
+            );
+        }
+        tracker.store().disable_fast_sync_mode();
+    }
     if !was_fast_sync {
         system.context().disable_fast_sync_mode();
     }
@@ -551,6 +575,13 @@ fn import_acc_file_inner(
         if let Ok(Some(tracker)) =
             system.get_service::<neo_rpc_server::tokens_tracker::TokensTrackerService>()
         {
+            if let Err(err) = tracker.end_batch_session() {
+                warn!(
+                    target: "neo",
+                    error = %err,
+                    "failed to flush batched token tracker writes after an import error"
+                );
+            }
             tracker.flush();
         }
         info!(

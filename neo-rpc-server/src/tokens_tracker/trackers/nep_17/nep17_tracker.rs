@@ -5,6 +5,7 @@
 use super::super::tracker_base::{ContractCall, Tracker, TrackerBase, TransferRecord};
 use super::nep17_balance_key::Nep17BalanceKey;
 use super::nep17_transfer_key::Nep17TransferKey;
+use neo_execution::NativeContract;
 use neo_execution::ledger::ApplicationExecuted;
 use neo_primitives::UInt160;
 use neo_storage::persistence::PersistenceDataCache;
@@ -75,42 +76,64 @@ impl Nep17Tracker {
         );
     }
 
-    fn save_balance(&mut self, record: &BalanceChangeRecord, snapshot: &PersistenceDataCache) {
+    fn save_balance(
+        &mut self,
+        record: &BalanceChangeRecord,
+        block: Option<&neo_protocol::payloads::Block>,
+        snapshot: &PersistenceDataCache,
+    ) {
         let key = Nep17BalanceKey::new(record.user, record.asset);
 
-        let Some(engine) = self.base.call_contract(
-            snapshot,
-            record.asset,
-            NEP17_BALANCE_OF_GAS,
-            &[ContractCall {
-                method: "balanceOf",
-                args: vec![record.user.to_bytes()],
-            }],
-        ) else {
-            return;
+        // Read native GAS/NEO balances directly from the state snapshot without
+        // booting an ApplicationEngine VM.
+        let native_balance = if record.asset == neo_execution::native::GasToken::new().hash() {
+            Some(neo_execution::native::GasToken::new().balance_of_snapshot(snapshot, &record.user))
+        } else if record.asset == neo_execution::native::NeoToken::new().hash() {
+            neo_execution::native::NeoToken::new()
+                .balance_of_snapshot(snapshot, &record.user)
+                .ok()
+        } else {
+            None
         };
 
-        if engine.state().contains(VmState::FAULT) || engine.result_stack().is_empty() {
-            warn!(
-                target: "neo::tokens_tracker",
-                track = self.track_name(),
-                "balanceOf faulted or returned empty stack"
-            );
-            return;
-        }
+        let balance = if let Some(balance) = native_balance {
+            balance
+        } else {
+            let Some(engine) = self.base.call_contract(
+                snapshot,
+                block,
+                record.asset,
+                NEP17_BALANCE_OF_GAS,
+                &[ContractCall {
+                    method: "balanceOf",
+                    args: vec![record.user.to_bytes()],
+                }],
+            ) else {
+                return;
+            };
 
-        let Ok(balance_item) = engine.result_stack().peek(0) else {
-            return;
+            if engine.state().contains(VmState::FAULT) || engine.result_stack().is_empty() {
+                warn!(
+                    target: "neo::tokens_tracker",
+                    track = self.track_name(),
+                    "balanceOf faulted or returned empty stack"
+                );
+                return;
+            }
+
+            let Ok(balance_item) = engine.result_stack().peek(0) else {
+                return;
+            };
+            let neo_vm::StackItem::Integer(balance) = balance_item else {
+                warn!(
+                    target: "neo::tokens_tracker",
+                    track = self.track_name(),
+                    "balanceOf returned non-integer"
+                );
+                return;
+            };
+            balance.to_bigint()
         };
-        let neo_vm::StackItem::Integer(balance) = balance_item else {
-            warn!(
-                target: "neo::tokens_tracker",
-                track = self.track_name(),
-                "balanceOf returned non-integer"
-            );
-            return;
-        };
-        let balance = balance.to_bigint();
 
         if balance.is_zero() {
             let _ = self.base.delete(NEP17_BALANCE_PREFIX, &key);
@@ -142,6 +165,7 @@ impl Tracker for Nep17Tracker {
 
     fn index_block(
         &mut self,
+        block: Option<&neo_protocol::payloads::Block>,
         snapshot: &PersistenceDataCache,
         executed_list: &[ApplicationExecuted],
     ) {
@@ -157,7 +181,7 @@ impl Tracker for Nep17Tracker {
         );
 
         for record in balance_records {
-            self.save_balance(&record, snapshot);
+            self.save_balance(&record, block, snapshot);
         }
     }
 }

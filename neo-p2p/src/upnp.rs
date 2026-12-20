@@ -297,11 +297,9 @@ impl UPnP {
             "<?xml version=\"1.0\"?>\
             <s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\">\
             <s:Body>\
-            <u:{cmd} xmlns:u=\"urn:schemas-upnp-org:service:WANIPConnection:1\">{args}</u:{cmd}>\
+            <u:{command} xmlns:u=\"urn:schemas-upnp-org:service:WANIPConnection:1\">{args}</u:{command}>\
             </s:Body>\
-            </s:Envelope>",
-            cmd = command,
-            args = args
+            </s:Envelope>"
         );
 
         let mut headers = HeaderMap::new();

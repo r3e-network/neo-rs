@@ -295,7 +295,11 @@ pub(crate) fn maybe_enable_tokens_tracker(
     ));
     register_block_persistence_handler(system, &tracker, "TokensTracker")?;
 
-    let service = Arc::new(TokensTrackerService::new(settings.clone(), store));
+    let service = Arc::new(TokensTrackerService::with_runtime(
+        settings.clone(),
+        store,
+        tracker,
+    ));
     add_service::<TokensTrackerService, _>(system, Arc::clone(&service), "TokensTracker service")?;
 
     info!(

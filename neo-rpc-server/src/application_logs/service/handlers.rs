@@ -52,6 +52,10 @@ impl CommittingHandler for ApplicationLogsService {
 }
 
 impl CommittedHandler for ApplicationLogsService {
+    fn needs_runtime_block_cache_on_commit(&self) -> bool {
+        false
+    }
+
     fn blockchain_committed_handler(&self, system: Option<&NeoSystem>, _block: &ExecutionBlock) {
         if self.disabled.load(Ordering::Relaxed) {
             return;

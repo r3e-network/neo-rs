@@ -164,6 +164,13 @@ pub(super) fn flush_and_verify_checkpoint(
         .map_err(|err| anyhow::anyhow!(err.to_string()))
         .with_context(|| format!("durable chain-store flush failed ({reason})"))?;
 
+    if let Some(handlers) = system.state_commit_handlers() {
+        handlers
+            .sync_flat_history()
+            .map_err(|err| anyhow::anyhow!(err))
+            .with_context(|| format!("durable flat-history sync failed ({reason})"))?;
+    }
+
     // State roots are staged into the same backend store instance by this
     // assembly, so the durable flush above already covers their memtable. The
     // state-store port exposes no fallible flush, so this call stays best effort
@@ -192,6 +199,10 @@ pub(super) fn flush_and_verify_checkpoint(
     if let Ok(Some(tracker)) =
         system.get_service::<neo_rpc_server::tokens_tracker::TokensTrackerService>()
     {
+        tracker
+            .flush_batch_session()
+            .map_err(|err| anyhow::anyhow!(err))
+            .with_context(|| format!("token-tracker batch commit failed ({reason})"))?;
         // The token tracker does expose its backend, so its checkpoint is
         // durable rather than best effort.
         tracker

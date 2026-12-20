@@ -124,6 +124,16 @@ impl StateServiceCommitHandlers {
         self.trie_state.lock().current_root_index
     }
 
+    /// Durably syncs the attached `FlatHistoryStore`, if any.
+    pub fn sync_flat_history(&self) -> Result<(), StateServiceError> {
+        if let Some(history) = self.flat_history() {
+            history
+                .sync_durable()
+                .map_err(|err| StateServiceError::new(format!("flat history sync failed: {err}")))?;
+        }
+        Ok(())
+    }
+
     /// Rebuilds the pruned `PathTrie` bottom-up from live plain state at `tip_height`,
     /// refreshes this handler's in-memory root baseline, advances `state_store`'s
     /// local cursor when attached, and exits deferred catch-up mode.

@@ -103,6 +103,7 @@ pub trait Tracker: Send + Sync {
     /// [`TrackerBase::begin_block`] has made that block current.
     fn index_block(
         &mut self,
+        block: Option<&Block>,
         snapshot: &PersistenceDataCache,
         executed_list: &[ApplicationExecuted],
     );
@@ -115,7 +116,7 @@ pub trait Tracker: Send + Sync {
         executed_list: &[ApplicationExecuted],
     ) {
         self.base_mut().begin_block(block);
-        self.index_block(snapshot, executed_list);
+        self.index_block(Some(block), snapshot, executed_list);
     }
 
     /// Resets the current batch (starts a new snapshot).
@@ -141,8 +142,12 @@ pub struct TrackerBase {
     snapshot: Option<Arc<dyn StoreSnapshot>>,
     /// Reference to the Neo system.
     pub neo_system: Arc<NeoSystem>,
-    /// Block being indexed by the current batch.
-    current_block: Option<Block>,
+    /// Index of the block being indexed by the current batch.
+    current_height: u32,
+    /// Timestamp (ms) of the block being indexed by the current batch.
+    current_timestamp_ms: u64,
+    /// Whether `begin_block` has been called at least once.
+    has_current_block: bool,
 }
 
 impl std::fmt::Debug for TrackerBase {
@@ -151,7 +156,7 @@ impl std::fmt::Debug for TrackerBase {
             .field("should_track_history", &self.should_track_history)
             .field("max_results", &self.max_results)
             .field("has_snapshot", &self.snapshot.is_some())
-            .field("has_current_block", &self.current_block.is_some())
+            .field("has_current_block", &self.has_current_block)
             .finish_non_exhaustive()
     }
 }
@@ -170,19 +175,27 @@ impl TrackerBase {
             db,
             snapshot: None,
             neo_system,
-            current_block: None,
+            current_height: 0,
+            current_timestamp_ms: 0,
+            has_current_block: false,
         }
     }
 
-    /// Starts indexing `block`: contract calls run against it and every write
-    /// of the batch is stamped with its index.
+    /// Starts indexing `block` without cloning the block payload.
     pub fn begin_block(&mut self, block: &Block) {
-        self.current_block = Some(block.clone());
+        self.current_height = block.index();
+        self.current_timestamp_ms = block.header.timestamp();
+        self.has_current_block = true;
     }
 
     /// Index of the block being indexed, or `0` before the first one.
     pub fn current_height(&self) -> u32 {
-        self.current_block.as_ref().map_or(0, Block::index)
+        self.current_height
+    }
+
+    /// Returns whether an uncommitted batch snapshot is currently open.
+    pub fn has_open_snapshot(&self) -> bool {
+        self.snapshot.is_some()
     }
 
     /// Wraps `balance` as the stored value of a token account, stamped with the
@@ -199,10 +212,10 @@ impl TrackerBase {
         self.snapshot = Some(self.db.snapshot());
     }
 
-    /// Commits the current snapshot to the database.
+    /// Commits the current snapshot to the database and clears it.
     pub fn commit(&mut self) -> Result<(), crate::rpc_error::RpcError> {
-        match self.snapshot.as_mut() {
-            Some(snapshot) => commit_snapshot(snapshot, "snapshot commit")
+        match self.snapshot.take() {
+            Some(mut snapshot) => commit_snapshot(&mut snapshot, "snapshot commit")
                 .map_err(|e| crate::rpc_error::RpcError::internal_server_error().with_data(e)),
             None => Ok(()),
         }
@@ -291,6 +304,7 @@ impl TrackerBase {
     pub fn call_contract(
         &self,
         snapshot: &PersistenceDataCache,
+        block: Option<&Block>,
         asset: UInt160,
         gas_limit: i64,
         calls: &[ContractCall<'_>],
@@ -298,7 +312,7 @@ impl TrackerBase {
         let script = Self::call_script(&asset, calls)?;
         Self::run_script(
             snapshot,
-            self.current_block.as_ref(),
+            block,
             self.neo_system.settings(),
             gas_limit,
             &script,
@@ -525,15 +539,15 @@ impl TrackerBase {
             return;
         }
         let (timestamp_ms, block_index, tx_hash) = {
-            let Some(block) = self.current_block.as_ref() else {
+            if !self.has_current_block {
                 return;
-            };
+            }
             let Some(tx) =
                 container.and_then(|container| container.as_any().downcast_ref::<Transaction>())
             else {
                 return;
             };
-            (block.header.timestamp(), block.index(), tx.hash())
+            (self.current_timestamp_ms, self.current_height, tx.hash())
         };
 
         let index = *transfer_index;

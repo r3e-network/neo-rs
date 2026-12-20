@@ -28,6 +28,7 @@ pub struct TokensTracker {
     settings: TokensTrackerSettings,
     trackers: RwLock<Vec<Box<dyn Tracker>>>,
     disabled: AtomicBool,
+    batch_session_active: AtomicBool,
 }
 
 impl std::fmt::Debug for TokensTracker {
@@ -76,7 +77,37 @@ impl TokensTracker {
             settings,
             trackers: RwLock::new(trackers),
             disabled: AtomicBool::new(false),
+            batch_session_active: AtomicBool::new(false),
         }
+    }
+
+    /// Begins a multi-block batch commit session so writes accumulate in one snapshot per tracker.
+    pub fn begin_batch_session(&self) {
+        self.batch_session_active.store(true, Ordering::Release);
+    }
+
+    /// Commits pending batched writes on every tracker while keeping batch mode active.
+    pub fn flush_batch_session(&self) -> Result<(), String> {
+        let mut first_err: Option<String> = None;
+        let mut trackers = self.trackers.write();
+        for tracker in trackers.iter_mut() {
+            if let Err(err) = tracker.commit()
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
+        }
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// Commits pending batched writes on every tracker and exits batch mode.
+    pub fn end_batch_session(&self) -> Result<(), String> {
+        let result = self.flush_batch_session();
+        self.batch_session_active.store(false, Ordering::Release);
+        result
     }
 
     /// Returns a reference to the settings.
@@ -162,6 +193,10 @@ impl TokensTracker {
 }
 
 impl CommittingHandler for TokensTracker {
+    fn run_during_fast_sync(&self) -> bool {
+        true
+    }
+
     fn blockchain_committing_handler(
         &self,
         system: Option<&NeoSystem>,
@@ -173,21 +208,35 @@ impl CommittingHandler for TokensTracker {
             return;
         }
 
+        let batch_active = self.batch_session_active.load(Ordering::Acquire);
         self.for_each_tracker(|track_name, tracker| {
-            self.run_tracker_step(track_name, "reset_batch", || {
-                tracker.reset_batch();
-                Ok(())
-            }) && self.run_tracker_step(track_name, "on_persist", || {
-                tracker.on_persist(block, snapshot, application_executed_list);
-                Ok(())
-            })
+            let reset_ok = if batch_active && tracker.base_mut().has_open_snapshot() {
+                true
+            } else {
+                self.run_tracker_step(track_name, "reset_batch", || {
+                    tracker.reset_batch();
+                    Ok(())
+                })
+            };
+            reset_ok
+                && self.run_tracker_step(track_name, "on_persist", || {
+                    tracker.on_persist(block, snapshot, application_executed_list);
+                    Ok(())
+                })
         });
     }
 }
 
 impl CommittedHandler for TokensTracker {
+    fn needs_runtime_block_cache_on_commit(&self) -> bool {
+        false
+    }
+
     fn blockchain_committed_handler(&self, system: Option<&NeoSystem>, _block: &Block) {
         if self.active_system(system).is_none() {
+            return;
+        }
+        if self.batch_session_active.load(Ordering::Acquire) {
             return;
         }
 
@@ -210,6 +259,7 @@ mod tests {
             },
             trackers: RwLock::new(Vec::new()),
             disabled: AtomicBool::new(false),
+            batch_session_active: AtomicBool::new(false),
         }
     }
 

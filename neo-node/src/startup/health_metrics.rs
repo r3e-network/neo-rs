@@ -185,6 +185,16 @@ pub(crate) fn spawn_metrics_pump(
                     // The store keeps its WAL: a catch-up may be interrupted at
                     // any moment, and the blocks already persisted must survive.
                     metrics_system.store().enable_catch_up_mode();
+                    if let Ok(Some(logs)) = metrics_system
+                        .get_service::<neo_rpc_server::application_logs::ApplicationLogsService>()
+                    {
+                        logs.store().enable_catch_up_mode();
+                    }
+                    if let Ok(Some(tracker)) = metrics_system
+                        .get_service::<neo_rpc_server::tokens_tracker::TokensTrackerService>()
+                    {
+                        tracker.store().enable_catch_up_mode();
+                    }
                     info!(
                         target: "neo",
                         header_lag,
@@ -195,6 +205,16 @@ pub(crate) fn spawn_metrics_pump(
                 } else {
                     metrics_system.context().disable_fast_sync_mode();
                     metrics_system.store().disable_catch_up_mode();
+                    if let Ok(Some(logs)) = metrics_system
+                        .get_service::<neo_rpc_server::application_logs::ApplicationLogsService>()
+                    {
+                        logs.store().disable_catch_up_mode();
+                    }
+                    if let Ok(Some(tracker)) = metrics_system
+                        .get_service::<neo_rpc_server::tokens_tracker::TokensTrackerService>()
+                    {
+                        tracker.store().disable_catch_up_mode();
+                    }
                     info!(
                         target: "neo",
                         header_lag,

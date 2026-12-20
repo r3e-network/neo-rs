@@ -151,7 +151,9 @@ impl WasmExExHost {
                     if caller.data().logs.len() >= MAX_PLUGIN_LOGS_PER_EVENT {
                         return;
                     }
-                    let Some(mem) = caller.get_export("memory").and_then(|e| e.into_memory())
+                    let Some(mem) = caller
+                        .get_export("memory")
+                        .and_then(wasmi::Extern::into_memory)
                     else {
                         return;
                     };

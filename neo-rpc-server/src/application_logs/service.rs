@@ -83,6 +83,11 @@ impl ApplicationLogsService {
         &self.settings
     }
 
+    /// Returns a handle to the backing store.
+    pub fn store(&self) -> Arc<dyn Store> {
+        Arc::clone(&self.store)
+    }
+
     /// Returns the stored block log JSON, if present.
     pub fn get_block_log(&self, hash: &UInt256) -> Option<Value> {
         self.read_log(Self::PREFIX_BLOCK, hash)
@@ -589,9 +594,7 @@ impl ApplicationLogsService {
             }
             let rendered = stack_item_rpc_json(item, Some(self.settings.max_stack_size))
                 .unwrap_or_else(|err| Value::String(format!("error: {err}")));
-            let cost = serde_json::to_string(&rendered)
-                .map_or(128, |s| s.len())
-                .max(1);
+            let cost = estimated_json_len(&rendered).max(1);
             remaining_budget = remaining_budget.saturating_sub(cost);
             stack.push(rendered);
         }
@@ -617,9 +620,7 @@ impl ApplicationLogsService {
             }
             let rendered =
                 notification_to_json(event, remaining_budget.min(usize::from(u16::MAX) * 4));
-            let cost = serde_json::to_string(&rendered)
-                .map_or(128, |s| s.len())
-                .max(1);
+            let cost = estimated_json_len(&rendered).max(1);
             remaining_budget = remaining_budget.saturating_sub(cost);
             notifications.push(rendered);
         }
@@ -645,5 +646,23 @@ impl ApplicationLogsService {
         }
 
         Value::Object(trigger)
+    }
+}
+
+/// Zero-allocation recursive upper-bound byte estimate for a rendered JSON value.
+fn estimated_json_len(value: &Value) -> usize {
+    match value {
+        Value::Null => 4,
+        Value::Bool(true) => 4,
+        Value::Bool(false) => 5,
+        Value::Number(_) => 16,
+        Value::String(s) => s.len().saturating_add(2),
+        Value::Array(items) => items
+            .iter()
+            .fold(2usize, |acc, item| acc.saturating_add(estimated_json_len(item) + 1)),
+        Value::Object(map) => map.iter().fold(2usize, |acc, (k, v)| {
+            acc.saturating_add(k.len().saturating_add(4))
+                .saturating_add(estimated_json_len(v))
+        }),
     }
 }

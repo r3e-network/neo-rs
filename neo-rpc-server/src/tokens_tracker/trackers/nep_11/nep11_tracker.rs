@@ -61,6 +61,7 @@ impl Nep11Tracker {
         &mut self,
         record: &TransferRecord,
         container: Option<&Arc<dyn neo_primitives::Verifiable>>,
+        block: Option<&neo_protocol::payloads::Block>,
         snapshot: &PersistenceDataCache,
         divisibility: &mut HashMap<UInt160, bool>,
         transfer_index: &mut u32,
@@ -102,7 +103,7 @@ impl Nep11Tracker {
         };
 
         if divisible {
-            self.save_divisible_nft_balance(record, &token_id, snapshot);
+            self.save_divisible_nft_balance(record, &token_id, block, snapshot);
         } else {
             self.save_nft_balance(record, &token_id);
         }
@@ -112,6 +113,7 @@ impl Nep11Tracker {
         &mut self,
         record: &TransferRecord,
         token_id: &[u8],
+        block: Option<&neo_protocol::payloads::Block>,
         snapshot: &PersistenceDataCache,
     ) {
         let mut calls: Vec<(UInt160, ContractCall<'_>)> = Vec::with_capacity(2);
@@ -150,6 +152,7 @@ impl Nep11Tracker {
         // answer sits deeper on the result stack.
         let Some(engine) = self.base.call_contract(
             snapshot,
+            block,
             record.asset,
             NEP11_BALANCE_OF_GAS,
             &contract_calls,
@@ -229,6 +232,7 @@ impl Tracker for Nep11Tracker {
 
     fn index_block(
         &mut self,
+        block: Option<&neo_protocol::payloads::Block>,
         snapshot: &PersistenceDataCache,
         executed_list: &[ApplicationExecuted],
     ) {
@@ -242,6 +246,7 @@ impl Tracker for Nep11Tracker {
                 self.index_transfer(
                     record,
                     container,
+                    block,
                     snapshot,
                     &mut divisibility,
                     transfer_index,
@@ -361,6 +366,7 @@ mod tests {
                 amount: BigInt::from(5),
             },
             &token_id,
+            None,
             &snapshot,
         );
         tracker.base_mut().commit().expect("commit");
@@ -398,6 +404,7 @@ mod tests {
                 amount: BigInt::from(2),
             },
             &token_id,
+            None,
             &snapshot,
         );
         tracker.base_mut().commit().expect("commit transfer");
@@ -426,6 +433,7 @@ mod tests {
                 amount: BigInt::from(1),
             },
             &token_id,
+            None,
             &snapshot,
         );
         tracker.base_mut().commit().expect("commit burn");
