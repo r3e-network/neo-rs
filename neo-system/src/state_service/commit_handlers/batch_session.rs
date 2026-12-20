@@ -241,7 +241,9 @@ impl StateServiceCommitHandlers {
         } else {
             let empty_hash = Trie::<BlockTrieNodeStore<'_>>::empty_root_hash();
             let path_trie = match root_node {
-                Some(node) => PathTrie::from_root_node(block_store, node).with_verify_on_load(false),
+                Some(node) => {
+                    PathTrie::from_root_node(block_store, node).with_verify_on_load(false)
+                }
                 None => match previous_root {
                     None => PathTrie::new(block_store).with_verify_on_load(false),
                     Some(root) if root.is_zero() || root == empty_hash => {

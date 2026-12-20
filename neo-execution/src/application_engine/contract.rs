@@ -445,7 +445,12 @@ fn contract_call_native_handler(
                 if let (Some(profiler), Some(started), Some(m)) =
                     (profiler, started, call_method.as_ref())
                 {
-                    profiler.record_contract_call(script_hash, &m.name, arg_count, started.elapsed());
+                    profiler.record_contract_call(
+                        script_hash,
+                        &m.name,
+                        arg_count,
+                        started.elapsed(),
+                    );
                 }
                 let result_bytes = call_result.map_err(|e| e.to_string())?;
                 if trace_enabled {

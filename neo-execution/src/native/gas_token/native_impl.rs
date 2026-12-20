@@ -856,11 +856,8 @@ impl NativeContract for GasToken {
                 let amount = i128::from(total_network_fee);
                 let mut folded_supply = false;
                 if !watched_enabled {
-                    let acct_key = StorageKey::create_with_uint160(
-                        Self::ID,
-                        ACCOUNT_PREFIX,
-                        &primary_account,
-                    );
+                    let acct_key =
+                        StorageKey::create_with_uint160(Self::ID, ACCOUNT_PREFIX, &primary_account);
                     let snap = engine.snapshot_cache();
                     let (acct_existed, acct_bal_opt) = match snap.try_get(&acct_key) {
                         Some(item) => (

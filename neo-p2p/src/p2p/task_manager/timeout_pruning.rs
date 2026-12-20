@@ -302,7 +302,9 @@ impl TaskManager {
                 break;
             }
         }
-        let recover_count = recovered_heights.len().clamp(1, BLOCK_INDEX_REQUEST_BATCH as usize) as u32;
+        let recover_count = recovered_heights
+            .len()
+            .clamp(1, BLOCK_INDEX_REQUEST_BATCH as usize) as u32;
         for &peer_id in ordered {
             if !self.global_index_tasks.has_capacity_for(&frontier) {
                 break;

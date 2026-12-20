@@ -72,7 +72,10 @@ fn with_acc_stream<T>(
             .map(std::borrow::Cow::into_owned)
             .with_context(|| format!("no .acc entry in {}", path.display()))?;
         let mut entry = archive.by_name(&entry_name).with_context(|| {
-            format!("failed to open .acc entry '{entry_name}' in {}", path.display())
+            format!(
+                "failed to open .acc entry '{entry_name}' in {}",
+                path.display()
+            )
         })?;
         let entry_read: &mut (dyn Read + Send) = &mut entry;
         let mut stream = AccByteStream::Zip(BufReader::with_capacity(
@@ -242,7 +245,8 @@ fn decode_raw_chunk(
                 let curr = &decoded[idx];
                 curr.meta.index == prev.meta.index.saturating_add(1)
                     && curr.meta.prev_hash == prev.meta.hash
-                    && curr.block.header.witness.script_hash() == *prev.block.header.next_consensus()
+                    && curr.block.header.witness.script_hash()
+                        == *prev.block.header.next_consensus()
                     && neo_execution::ledger::verify_block_integrity(&curr.block).is_ok()
                     && neo_execution::ledger::verify_header_after_stateless(
                         &prev.block.header,

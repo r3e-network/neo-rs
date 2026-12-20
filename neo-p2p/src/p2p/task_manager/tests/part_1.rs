@@ -426,7 +426,12 @@ fn streaming_peer_keeps_the_requests_waiting_behind_its_answer() {
     // behind that stream at the peer.
     for index in [1, 2, BLOCK_INDEX_REQUEST_BATCH] {
         let block = block_with_index_and_nonce(index, index as u64);
-        manager.complete_inventory(&actor, block_hash(&block), Some(Arc::new(block)), Some(index));
+        manager.complete_inventory(
+            &actor,
+            block_hash(&block),
+            Some(Arc::new(block)),
+            Some(index),
+        );
     }
     manager.answer_timeout = Duration::from_secs(5);
     manager.with_session_mut(path, |entry, _| {
@@ -563,7 +568,12 @@ fn peer_going_silent_after_first_block_times_out_and_releases_queued_requests() 
     // than the queued second request's `sent_at`, then simulate the peer going silent.
     for index in [1, BLOCK_INDEX_REQUEST_BATCH] {
         let block = block_with_index_and_nonce(index, index as u64);
-        manager.complete_inventory(&actor, block_hash(&block), Some(Arc::new(block)), Some(index));
+        manager.complete_inventory(
+            &actor,
+            block_hash(&block),
+            Some(Arc::new(block)),
+            Some(index),
+        );
     }
     manager.answer_timeout = Duration::from_secs(5);
     manager.with_session_mut(path, |entry, _| {

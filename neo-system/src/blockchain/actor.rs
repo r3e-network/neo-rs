@@ -99,7 +99,9 @@ pub(super) async fn run_blockchain(
             state.dispatch(next_cmd, &self_tx).await;
         }
         state.pipeline_perf.handled(started.elapsed());
-        state.pipeline_perf.report_due(state.ledger.current_height());
+        state
+            .pipeline_perf
+            .report_due(state.ledger.current_height());
     }
 }
 

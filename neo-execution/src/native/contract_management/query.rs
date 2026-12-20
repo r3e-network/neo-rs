@@ -75,7 +75,9 @@ impl ContractManagement {
         let (&len_tag, rest) = rest.split_first()?;
         let (count, mut cursor) = match len_tag {
             0..=0xfc => (len_tag as usize, rest),
-            0xfd if rest.len() >= 2 => (u16::from_le_bytes([rest[0], rest[1]]) as usize, &rest[2..]),
+            0xfd if rest.len() >= 2 => {
+                (u16::from_le_bytes([rest[0], rest[1]]) as usize, &rest[2..])
+            }
             _ => return None,
         };
         if count < 2 {
@@ -457,5 +459,33 @@ impl ContractManagement {
             return Err(VerifyMethodError::NotBoolean(*hash, method.return_type));
         }
         Ok(ContractVerifyMethod { contract, method })
+    }
+}
+
+#[cfg(test)]
+mod prefix_decoder_tests {
+    use super::*;
+
+    #[test]
+    fn decode_contract_id_and_counter_prefix_matches_binary_serializer() {
+        for (id, counter) in [(0i32, 0u16), (1, 0), (42, 7), (123_456, 65_535), (-7, 3)] {
+            let value = StackValue::Struct(vec![
+                StackValue::Integer(i64::from(id)),
+                StackValue::Integer(i64::from(counter)),
+                StackValue::ByteString(vec![0xaa; 20]),
+                StackValue::ByteString(vec![0xbb; 64]),
+                StackValue::ByteString(vec![0xcc; 32]),
+            ]);
+            let encoded = BinarySerializer::serialize_stack_value(
+                &value,
+                &neo_vm::ExecutionEngineLimits::default(),
+            )
+            .expect("encode");
+            assert_eq!(
+                ContractManagement::decode_contract_id_and_counter_prefix(&encoded),
+                Some((id, counter)),
+                "id={id} counter={counter}"
+            );
+        }
     }
 }

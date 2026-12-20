@@ -657,9 +657,9 @@ fn estimated_json_len(value: &Value) -> usize {
         Value::Bool(false) => 5,
         Value::Number(_) => 16,
         Value::String(s) => s.len().saturating_add(2),
-        Value::Array(items) => items
-            .iter()
-            .fold(2usize, |acc, item| acc.saturating_add(estimated_json_len(item) + 1)),
+        Value::Array(items) => items.iter().fold(2usize, |acc, item| {
+            acc.saturating_add(estimated_json_len(item) + 1)
+        }),
         Value::Object(map) => map.iter().fold(2usize, |acc, (k, v)| {
             acc.saturating_add(k.len().saturating_add(4))
                 .saturating_add(estimated_json_len(v))

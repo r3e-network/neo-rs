@@ -473,3 +473,185 @@ async fn streaming_acc_zip_batched_import_matches_single_block_acc() {
     node_single.close().await;
     node_zip.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn streaming_acc_zip_mixed_tx_and_empty_batches_match_canonical_single_block() {
+    use neo_cryptography::MerkleTree;
+    use neo_execution::{GasToken, NativeContract, NeoToken};
+    use neo_primitives::WitnessScope;
+    use neo_protocol::payloads::{Signer, Transaction};
+    use neo_vm::ScriptBuilder;
+
+    let build_transfer_tx = |signer: &KeyPair,
+                             consensus: UInt160,
+                             network: u32,
+                             nonce: u32,
+                             valid_until: u32,
+                             contract: UInt160,
+                             to: UInt160,
+                             amount: i64| {
+        let mut sb = ScriptBuilder::new();
+        sb.emit_opcode(OpCode::PUSHNULL);
+        sb.emit_push_int(amount);
+        sb.emit_push(to.as_byte_slice());
+        sb.emit_push(consensus.as_byte_slice());
+        sb.emit_push_int(4);
+        sb.emit_opcode(OpCode::PACK);
+        sb.emit_push_int(neo_primitives::CallFlags::ALL.bits() as i64);
+        sb.emit_push(b"transfer");
+        sb.emit_push(contract.as_byte_slice());
+        sb.emit_syscall("System.Contract.Call").expect("syscall");
+        sb.emit_opcode(OpCode::ASSERT);
+
+        let mut tx = Transaction::new();
+        tx.set_nonce(nonce);
+        tx.set_valid_until_block(valid_until);
+        tx.set_system_fee(10_000_000);
+        tx.set_network_fee(1_000_000);
+        tx.set_script(sb.to_array());
+        tx.set_signers(vec![Signer::new(consensus, WitnessScope::CALLED_BY_ENTRY)]);
+        let mut sign_data = Vec::with_capacity(36);
+        sign_data.extend_from_slice(&network.to_le_bytes());
+        sign_data.extend_from_slice(&tx.hash().to_bytes());
+        let sig = signer.sign(&sign_data).expect("sign tx");
+        let mut invocation = vec![OpCode::PUSHDATA1.byte(), sig.len() as u8];
+        invocation.extend_from_slice(&sig);
+        let pubkey = signer.get_public_key_point().expect("validator pubkey");
+        tx.set_witnesses(vec![Witness::new_with_scripts(
+            invocation,
+            Contract::create_multi_sig_redeem_script(1, std::slice::from_ref(&pubkey)),
+        )]);
+        tx
+    };
+
+    let sign_block = |signer: &KeyPair,
+                      network: u32,
+                      consensus: UInt160,
+                      index: u32,
+                      prev_hash: UInt256,
+                      txs: Vec<Transaction>| {
+        let mut header = Header::new();
+        header.set_index(index);
+        header.set_prev_hash(prev_hash);
+        header.set_next_consensus(consensus);
+        header.set_timestamp(GENESIS_TIMESTAMP_MS + u64::from(index) * 15_000);
+        if !txs.is_empty() {
+            let hashes: Vec<UInt256> = txs.iter().map(Transaction::hash).collect();
+            let root = MerkleTree::compute_root(&hashes).expect("merkle root");
+            header.set_merkle_root(root);
+        }
+        let mut sign_data = Vec::with_capacity(36);
+        sign_data.extend_from_slice(&network.to_le_bytes());
+        sign_data.extend_from_slice(&header.hash().to_bytes());
+        let sig = signer.sign(&sign_data).expect("sign header");
+        let mut invocation = vec![OpCode::PUSHDATA1.byte(), sig.len() as u8];
+        invocation.extend_from_slice(&sig);
+        let pubkey = signer.get_public_key_point().expect("validator pubkey");
+        header.witness = Witness::new_with_scripts(
+            invocation,
+            Contract::create_multi_sig_redeem_script(1, std::slice::from_ref(&pubkey)),
+        );
+        Block {
+            header,
+            transactions: txs,
+        }
+    };
+
+    let validator = KeyPair::generate().expect("validator keypair");
+    let root_single = tempfile::tempdir().expect("single tempdir");
+    let root_zip = tempfile::tempdir().expect("zip tempdir");
+    let node_single = TestNode::open_with_logs_store(root_single.path(), validator.clone(), |s| s);
+    let node_zip = TestNode::open_with_logs_store(root_zip.path(), validator.clone(), |s| s);
+
+    node_single
+        .system
+        .set_execution_mode(neo_system::ExecutionMode::Canonical);
+    node_zip
+        .system
+        .set_execution_mode(neo_system::ExecutionMode::Auto);
+
+    let alice = UInt160::from_bytes(&[0x11; 20]).expect("alice");
+    let bob = UInt160::from_bytes(&[0x22; 20]).expect("bob");
+    let gas_hash = GasToken::new().hash();
+    let neo_hash = NeoToken::new().hash();
+
+    let mut prev_hash = node_single.tip_hash();
+    let mut blocks = Vec::new();
+    for height in 1..=8u32 {
+        let txs = match height {
+            // Empty blocks exercising EmptyBatchFastState + StateRootBatchSession
+            1 | 2 | 5 | 8 => Vec::new(),
+            // GasToken.transfer block exercising SimpleTxFastState
+            3 | 6 => vec![build_transfer_tx(
+                &validator,
+                node_single.consensus,
+                node_single.network,
+                height * 10,
+                height + 10,
+                gas_hash,
+                alice,
+                50_000_000,
+            )],
+            // NeoToken.transfer block triggering GAS bonus claim + canonical VM handoff
+            4 | 7 => vec![build_transfer_tx(
+                &validator,
+                node_single.consensus,
+                node_single.network,
+                height * 10,
+                height + 10,
+                neo_hash,
+                bob,
+                1_000,
+            )],
+            _ => unreachable!(),
+        };
+        let block = sign_block(
+            &validator,
+            node_single.network,
+            node_single.consensus,
+            height,
+            prev_hash,
+            txs,
+        );
+        prev_hash = block.hash();
+        blocks.push(block);
+    }
+
+    let acc_path = root_single.path().join("mixed.0.acc");
+    let zip_path = root_zip.path().join("mixed.0.acc.zip");
+    write_archive(&acc_path, 1, &blocks);
+    {
+        let raw = std::fs::read(&acc_path).expect("read mixed acc");
+        let zip_file = File::create(&zip_path).expect("create mixed zip");
+        let mut writer = zip::ZipWriter::new(zip_file);
+        writer
+            .start_file("mixed.0.acc", zip::write::SimpleFileOptions::default())
+            .expect("start zip entry");
+        writer.write_all(&raw).expect("write zip entry");
+        writer.finish().expect("finish zip");
+    }
+
+    let summary_single = node_single
+        .import(&acc_path, None, test_policy(0, 10_000))
+        .expect("canonical single-block mixed import");
+    let summary_zip = node_zip
+        .import(&zip_path, None, test_policy(4, 10_000))
+        .expect("pipelined zip batched mixed import");
+
+    assert_eq!(summary_single.imported, 8);
+    assert_eq!(summary_zip.imported, 8);
+    assert_eq!(node_single.tip_hash(), node_zip.tip_hash());
+    assert_eq!(
+        node_single.chain_dump(),
+        node_zip.chain_dump(),
+        "mixed empty/GAS/NEO batched zip import must produce bit-identical ledger, balances, and StateRoots"
+    );
+    assert_eq!(
+        node_single.logs_dump(),
+        node_zip.logs_dump(),
+        "application logs must match identically across batched zip and canonical single-block imports"
+    );
+
+    node_single.close().await;
+    node_zip.close().await;
+}

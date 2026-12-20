@@ -127,9 +127,9 @@ impl StateServiceCommitHandlers {
     /// Durably syncs the attached `FlatHistoryStore`, if any.
     pub fn sync_flat_history(&self) -> Result<(), StateServiceError> {
         if let Some(history) = self.flat_history() {
-            history
-                .sync_durable()
-                .map_err(|err| StateServiceError::new(format!("flat history sync failed: {err}")))?;
+            history.sync_durable().map_err(|err| {
+                StateServiceError::new(format!("flat history sync failed: {err}"))
+            })?;
         }
         Ok(())
     }

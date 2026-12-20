@@ -370,10 +370,8 @@ impl PeerConnection {
                 NetworkMessage::from_bytes_with_handshake(&owned, handshake_complete)
             })
             .await
-            .map_err(|err| {
-                NetworkError::ProtocolError {
-                    message: format!("message decode task failed: {err}"),
-                }
+            .map_err(|err| NetworkError::ProtocolError {
+                message: format!("message decode task failed: {err}"),
             })??
         } else {
             NetworkMessage::from_bytes_with_handshake(&message_bytes, handshake_complete)?
@@ -424,10 +422,8 @@ impl PeerConnection {
                         NetworkMessage::from_bytes_with_handshake(&bytes, handshake_complete)
                     })
                     .await
-                    .map_err(|err| {
-                        NetworkError::ProtocolError {
-                    message: format!("message decode task failed: {err}"),
-                }
+                    .map_err(|err| NetworkError::ProtocolError {
+                        message: format!("message decode task failed: {err}"),
                     })??
                 } else {
                     NetworkMessage::from_bytes_with_handshake(&bytes, handshake_complete)?
@@ -646,10 +642,8 @@ impl PeerReader {
                 NetworkMessage::from_bytes_with_handshake(&owned, handshake_complete)
             })
             .await
-            .map_err(|err| {
-                NetworkError::ProtocolError {
-                    message: format!("message decode task failed: {err}"),
-                }
+            .map_err(|err| NetworkError::ProtocolError {
+                message: format!("message decode task failed: {err}"),
             })??
         } else {
             NetworkMessage::from_bytes_with_handshake(&message_bytes, handshake_complete)?

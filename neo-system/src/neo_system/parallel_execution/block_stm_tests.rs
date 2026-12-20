@@ -249,6 +249,39 @@ fn dag_partition_groups_hot_dynamic_contract_calls_and_separates_disjoint_contra
 }
 
 #[test]
+fn dag_partition_splits_disjoint_user_token_transfers_and_groups_conflicting_accounts() {
+    let user_token = UInt160::from_bytes(&[0xD4; 20]).expect("user_token");
+    let neo = NeoToken::new().hash();
+    let a = account(0x11);
+    let b = account(0x12);
+    let c = account(0x13);
+    let d = account(0x14);
+
+    let txs = vec![
+        make_tx(1, a, token_transfer_script(user_token, a, b, 10)),
+        make_tx(2, c, token_transfer_script(user_token, c, d, 20)),
+        make_tx(3, b, token_transfer_script(user_token, b, d, 5)),
+        make_tx(4, a, token_transfer_script(neo, a, b, 1)),
+    ];
+
+    let part = DagPartition::analyze(&txs);
+    assert_eq!(part.components.len(), 2);
+    assert_eq!(part.components[0], vec![0, 1, 2]);
+    assert_eq!(part.components[1], vec![3]);
+    assert_eq!(part.non_fast_count, 4);
+
+    let disjoint = vec![
+        make_tx(1, a, token_transfer_script(user_token, a, b, 10)),
+        make_tx(2, c, token_transfer_script(user_token, c, d, 20)),
+    ];
+    let disjoint_part = DagPartition::analyze(&disjoint);
+    assert_eq!(disjoint_part.components.len(), 2);
+    assert_eq!(disjoint_part.components[0], vec![0]);
+    assert_eq!(disjoint_part.components[1], vec![1]);
+    assert_eq!(disjoint_part.non_fast_count, 2);
+}
+
+#[test]
 fn mv_memory_tracks_versions_estimates_and_foreign_prefix_conflicts() {
     let mv = MvMemory::new();
     let key_a = RwKey::from_contract_and_suffix(-6, &[20, 1, 2, 3]);

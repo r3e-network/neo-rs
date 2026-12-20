@@ -684,3 +684,47 @@ fn called_by_entry_tracks_nested_calls_without_initialize_and_runtime_load_scrip
     engine.execute_until_invocation_stack_depth(2);
     assert!(engine.check_witness(&signer_account).unwrap());
 }
+
+#[test]
+fn lazy_storage_find_promotes_prior_reads_for_live_cell_aliasing() {
+    let base = Arc::new(PersistenceDataCache::new(false));
+    let ctx = StorageContext {
+        id: 7,
+        is_read_only: false,
+    };
+    let key = StorageKey::from_slice(ctx.id, b"p_alpha");
+    base.add(key.clone(), StorageItem::from_bytes(b"v1".to_vec()));
+
+    let tx_cache = Arc::new(base.clone_cache_from_arc());
+    let mut engine = ApplicationEngine::new(
+        TriggerType::Application,
+        None,
+        tx_cache,
+        None,
+        ProtocolSettings::default(),
+        TEST_MODE_GAS,
+        None,
+        test_services(),
+    )
+    .unwrap();
+
+    // 1. Read before any Storage.Find (lazy path: no live cell yet).
+    assert_eq!(
+        engine.get_storage_item(&ctx, b"p_alpha"),
+        Some(b"v1".to_vec())
+    );
+    // 2. Open Storage.Find — must promote `p_alpha` into live_cells before scanning.
+    let iter = engine
+        .find_storage_entries(&ctx, b"p_", FindOptions::ValuesOnly)
+        .unwrap();
+    let iter_id = engine.store_storage_iterator(iter).unwrap();
+    // 3. Mutate `p_alpha` after Find and before Next() (C# DataCache.Seek aliasing).
+    engine
+        .put_storage_item(&ctx, b"p_alpha", b"v2_updated")
+        .unwrap();
+    assert!(engine.iterator_next_internal(iter_id).unwrap());
+    assert_eq!(
+        engine.iterator_value(iter_id).unwrap(),
+        StackItem::from_byte_string(b"v2_updated".as_slice())
+    );
+}

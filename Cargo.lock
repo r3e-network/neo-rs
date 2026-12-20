@@ -2537,6 +2537,7 @@ dependencies = [
  "parking_lot",
  "percent-encoding",
  "prometheus",
+ "rayon",
  "reqwest",
  "serde",
  "serde_json",
