@@ -147,6 +147,8 @@ pub struct MemoryPool {
     /// Maximum number of transactions the pool accepts at once.
     pub capacity: usize,
     max_transactions_per_sender: Option<usize>,
+    /// Local adaptive spam-defense fee floor multiplier in basis points (`10_000` = `1.0x`).
+    ai_fee_floor_bps: u32,
     witness_tickets: crate::mempool::witness_ticket::WitnessTicketCache,
 }
 
@@ -210,6 +212,7 @@ impl MemoryPool {
             proposal_last_scan_count: 0,
             capacity,
             max_transactions_per_sender: None,
+            ai_fee_floor_bps: 10_000,
             witness_tickets: crate::mempool::witness_ticket::WitnessTicketCache::new(
                 capacity.max(1),
             ),
@@ -257,6 +260,19 @@ impl MemoryPool {
     /// account fill the whole pool.
     pub fn set_max_transactions_per_sender(&mut self, limit: Option<usize>) {
         self.max_transactions_per_sender = limit;
+    }
+
+    /// Returns the local adaptive unconfirmed fee-floor multiplier in basis points (`10_000` = `1.0x`).
+    #[must_use]
+    pub const fn ai_fee_floor_bps(&self) -> u32 {
+        self.ai_fee_floor_bps
+    }
+
+    /// Updates the local adaptive unconfirmed fee-floor multiplier, clamped strictly to `10_000..=50_000`.
+    pub fn set_ai_fee_floor_bps(&mut self, bps: u32) -> u32 {
+        let clamped = bps.clamp(10_000, 50_000);
+        self.ai_fee_floor_bps = clamped;
+        clamped
     }
 
     /// Returns the currently configured optional per-sender transaction limit.
@@ -558,6 +574,18 @@ impl MemoryPool {
             && tx.valid_until_block() <= height
         {
             return VerifyResult::Expired;
+        }
+
+        // Local adaptive spam-defense fee floor (inactive at default 10_000 bps = 1.0x).
+        if self.ai_fee_floor_bps > 10_000 {
+            let base_fee = PolicyContract::new()
+                .get_fee_per_byte_snapshot(snapshot)
+                .unwrap_or(PolicyContract::DEFAULT_FEE_PER_BYTE as i64)
+                .max(0) as u128;
+            let required_fee = (base_fee * u128::from(self.ai_fee_floor_bps)).div_ceil(10_000);
+            if (tx.fee_per_byte().max(0) as u128) < required_fee {
+                return VerifyResult::PolicyFail;
+            }
         }
 
         // Fee-per-byte eviction gate BEFORE expensive witness/state-dependent work:

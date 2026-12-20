@@ -578,6 +578,11 @@ pub(crate) fn build_discovery_and_mcp_routes(
                         .get(AUTHORIZATION)
                         .and_then(|v| v.to_str().ok())
                         .map(str::to_owned);
+                    let agent_capability = req
+                        .headers()
+                        .get(crate::mcp::MCP_CAPABILITY_HEADER)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned);
                     if let Some(credentials) = auth.as_ref()
                         && !cors::verify_basic_auth(authorization.as_deref(), credentials)
                     {
@@ -672,8 +677,14 @@ pub(crate) fn build_discovery_and_mcp_routes(
                                 let _heavy_scope = heavy_permit
                                     .as_ref()
                                     .map(|_| super::rpc_transport::enter_heavy_permit_held());
-                                let (block_count, mempool_counts, peer_count, state_heights) =
-                                    blocking_handle
+                                let (
+                                    block_count,
+                                    mempool_counts,
+                                    peer_count,
+                                    state_heights,
+                                    ai_bridge,
+                                    defender_authorized,
+                                ) = blocking_handle
                                         .upgrade()
                                         .and_then(|srv| {
                                             srv.try_read().map(|g| {
@@ -706,15 +717,22 @@ pub(crate) fn build_discovery_and_mcp_routes(
                                                             s.validated_root_index_opt(),
                                                         )
                                                     });
+                                                let ai_bridge = g.mcp_ai_bridge();
+                                                let defender_authorized = g
+                                                    .verify_mcp_capability_token(
+                                                        agent_capability.as_deref(),
+                                                    );
                                                 (
                                                     block_count,
                                                     mempool_counts,
                                                     peer_count,
                                                     state_heights,
+                                                    ai_bridge,
+                                                    defender_authorized,
                                                 )
                                             })
                                         })
-                                        .unwrap_or((0, None, None, None));
+                                        .unwrap_or((0, None, None, None, None, false));
                                 let reader = LiveMcpReader {
                                     block_count,
                                     node_version,
@@ -726,7 +744,12 @@ pub(crate) fn build_discovery_and_mcp_routes(
                                     rate_limiter: blocking_limiter,
                                     client_ip,
                                 };
-                                let mcp_resp = crate::mcp::handle_mcp_request(&req, &reader);
+                                let mcp_resp = crate::mcp::handle_mcp_request_with_ai(
+                                    &req,
+                                    &reader,
+                                    ai_bridge.as_deref(),
+                                    defender_authorized,
+                                );
                                 serde_json::to_vec(&mcp_resp).unwrap_or_else(|_| b"{}".to_vec())
                             })
                             .await

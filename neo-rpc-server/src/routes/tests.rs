@@ -385,7 +385,9 @@ async fn mcp_route_enforces_disabled_methods_and_batch_budget_halts_excess() {
     }
 
     // 2. HeavyCallLimiter waits asynchronously without blocking OS threads and times out when saturated.
-    let heavy = HeavyCallLimiter::new(1);
+    let heavy = Arc::new(HeavyCallLimiter::new(2));
+    assert_eq!(heavy.set_effective_cap(1), 1);
+    assert_eq!(heavy.stats(), (0, 1, 2, 0));
     let guard = heavy
         .acquire_timeout(Duration::from_millis(50))
         .await
@@ -397,7 +399,9 @@ async fn mcp_route_enforces_disabled_methods_and_batch_budget_halts_excess() {
             .await
             .is_none()
     );
+    assert_eq!(heavy.stats().3, 2);
     drop(guard);
+    assert_eq!(heavy.set_effective_cap(99), 2);
     assert!(
         heavy
             .acquire_timeout(Duration::from_millis(50))

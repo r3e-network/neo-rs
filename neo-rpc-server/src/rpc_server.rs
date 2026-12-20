@@ -204,6 +204,12 @@ pub struct RpcServer {
     policy_vault_now_override_ms: Arc<std::sync::atomic::AtomicI64>,
     /// Shared heavy-RPC concurrency limiter protecting CPU/MDBX across HTTP and `/mcp`.
     heavy_rpc_limiter: Arc<HeavyCallLimiter>,
+    /// Optional AI-first autonomous ops bridge exposed via MCP 2.0.
+    #[cfg(feature = "mcp")]
+    mcp_ai_bridge: Arc<RwLock<Option<Arc<dyn crate::mcp::McpAiOpsBridge>>>>,
+    /// Optional SHA-256 digest of the capability token required for `neo_ai_propose_defense`.
+    #[cfg(feature = "mcp")]
+    mcp_capability_digest: Arc<RwLock<Option<[u8; 32]>>>,
 }
 
 impl std::fmt::Debug for RpcServer {
@@ -243,11 +249,61 @@ impl RpcServer {
             #[cfg(test)]
             policy_vault_now_override_ms: Arc::new(std::sync::atomic::AtomicI64::new(-1)),
             heavy_rpc_limiter: Arc::new(HeavyCallLimiter::new(DEFAULT_MAX_CONCURRENT_HEAVY_RPCS)),
+            #[cfg(feature = "mcp")]
+            mcp_ai_bridge: Arc::new(RwLock::new(None)),
+            #[cfg(feature = "mcp")]
+            mcp_capability_digest: Arc::new(RwLock::new(None)),
         }
     }
 
     pub(crate) fn heavy_rpc_limiter(&self) -> Arc<HeavyCallLimiter> {
         Arc::clone(&self.heavy_rpc_limiter)
+    }
+
+    /// Returns the shared adaptive heavy-RPC concurrency limiter.
+    #[must_use]
+    pub fn heavy_call_limiter(&self) -> Arc<HeavyCallLimiter> {
+        Arc::clone(&self.heavy_rpc_limiter)
+    }
+
+    /// Returns `(total_requests, total_errors, active_ws_sessions)` for AI perception telemetry.
+    #[must_use]
+    pub fn rpc_telemetry_counts(&self) -> (u64, u64, usize) {
+        let ws = self.ws_bridge.as_ref().map_or(0, |b| b.receiver_count());
+        (RPC_REQ_TOTAL.get() as u64, RPC_ERR_TOTAL.get() as u64, ws)
+    }
+
+    /// Attaches an optional MCP 2.0 AI operations bridge and capability token SHA-256 digest.
+    #[cfg(feature = "mcp")]
+    pub fn set_mcp_ai_bridge(
+        &self,
+        bridge: Option<Arc<dyn crate::mcp::McpAiOpsBridge>>,
+        capability_token_sha256: Option<[u8; 32]>,
+    ) {
+        *self.mcp_ai_bridge.write() = bridge;
+        *self.mcp_capability_digest.write() = capability_token_sha256;
+    }
+
+    /// Returns the currently attached MCP 2.0 AI operations bridge, if any.
+    #[cfg(feature = "mcp")]
+    #[must_use]
+    pub fn mcp_ai_bridge(&self) -> Option<Arc<dyn crate::mcp::McpAiOpsBridge>> {
+        self.mcp_ai_bridge.read().clone()
+    }
+
+    /// Verifies a presented `X-Neo-Agent-Capability` token in constant time against the
+    /// configured SHA-256 digest. Always returns `false` when unconfigured or empty.
+    #[cfg(feature = "mcp")]
+    #[must_use]
+    pub fn verify_mcp_capability_token(&self, presented: Option<&str>) -> bool {
+        let Some(token) = presented.filter(|s| !s.trim().is_empty()) else {
+            return false;
+        };
+        let Some(expected) = *self.mcp_capability_digest.read() else {
+            return false;
+        };
+        let actual = neo_cryptography::Crypto::sha256(token.as_bytes());
+        neo_cryptography::ct_hash_slice_eq(&actual, &expected)
     }
 
     /// Returns the active server configuration.

@@ -38,6 +38,19 @@ pub(super) fn test_balance_pool(settings: &ProtocolSettings) -> MemoryPool {
     pool
 }
 
+#[test]
+fn ai_fee_floor_bps_defaults_and_clamps_to_constitutional_range() {
+    let settings = ProtocolSettings::default();
+    let mut pool = MemoryPool::new(&settings);
+    assert_eq!(pool.ai_fee_floor_bps(), 10_000);
+    assert_eq!(pool.set_ai_fee_floor_bps(1), 10_000);
+    assert_eq!(pool.set_ai_fee_floor_bps(25_000), 25_000);
+    assert_eq!(pool.ai_fee_floor_bps(), 25_000);
+    assert_eq!(pool.set_ai_fee_floor_bps(999_999), 50_000);
+    assert_eq!(pool.ai_fee_floor_bps(), 50_000);
+    assert_eq!(pool.set_ai_fee_floor_bps(10_000), 10_000);
+}
+
 pub(super) fn set_gas_balance(snapshot: &PersistenceDataCache, account: UInt160, amount: i64) {
     let key = StorageKey::create_with_uint160(GasToken::new().id(), PREFIX_ACCOUNT, &account);
     let state = AccountState::with_balance(BigInt::from(amount));

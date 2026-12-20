@@ -6,11 +6,12 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
 use tracing::{debug, error, warn};
 
@@ -27,10 +28,29 @@ pub(crate) const DEFAULT_MAX_CONCURRENT_HEAVY_RPCS: usize = 8;
 /// How long a heavy RPC waits for a concurrency slot before returning `-32000 Server busy`.
 pub(crate) const HEAVY_RPC_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Async concurrency limiter for CPU/I/O-heavy RPC methods shared across
+/// Async adaptive concurrency limiter for CPU/I/O-heavy RPC methods shared across
 /// HTTP (`POST`/`GET`) and `/mcp` before entering Tokio's blocking thread pool.
-pub(crate) struct HeavyCallLimiter {
-    semaphore: Arc<Semaphore>,
+#[derive(Debug)]
+pub struct HeavyCallLimiter {
+    max_cap: usize,
+    effective_cap: AtomicUsize,
+    in_flight: AtomicUsize,
+    rejected_total: AtomicU64,
+    notify: Arc<Notify>,
+}
+
+/// Owned RAII concurrency slot returned by [`HeavyCallLimiter::acquire_timeout`] and
+/// [`HeavyCallLimiter::try_acquire`].
+#[derive(Debug)]
+pub struct OwnedHeavyCallPermit {
+    limiter: Arc<HeavyCallLimiter>,
+}
+
+impl Drop for OwnedHeavyCallPermit {
+    fn drop(&mut self) {
+        self.limiter.in_flight.fetch_sub(1, Ordering::AcqRel);
+        self.limiter.notify.notify_one();
+    }
 }
 
 thread_local! {
@@ -38,7 +58,7 @@ thread_local! {
 }
 
 /// RAII marker recording that the current blocking RPC task already acquired a
-/// heavy-RPC semaphore permit asynchronously before entering `spawn_blocking`.
+/// heavy-RPC permit asynchronously before entering `spawn_blocking`.
 pub(crate) struct HeavyPermitScope {
     prev: bool,
 }
@@ -63,24 +83,100 @@ pub(crate) fn heavy_permit_held() -> bool {
 }
 
 impl HeavyCallLimiter {
-    pub(crate) fn new(max_concurrent: usize) -> Self {
+    /// Creates a new limiter with configured maximum concurrency `max_concurrent` (`>= 1`).
+    #[must_use]
+    pub fn new(max_concurrent: usize) -> Self {
+        let max_cap = max_concurrent.max(1);
         Self {
-            semaphore: Arc::new(Semaphore::new(max_concurrent.max(1))),
+            max_cap,
+            effective_cap: AtomicUsize::new(max_cap),
+            in_flight: AtomicUsize::new(0),
+            rejected_total: AtomicU64::new(0),
+            notify: Arc::new(Notify::new()),
+        }
+    }
+
+    fn try_claim(&self) -> bool {
+        let mut current = self.in_flight.load(Ordering::Acquire);
+        loop {
+            let cap = self.effective_cap.load(Ordering::Acquire);
+            if current >= cap {
+                return false;
+            }
+            match self.in_flight.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => current = actual,
+            }
         }
     }
 
     /// Acquires a permit asynchronously with zero OS blocking thread occupancy.
-    pub(crate) async fn acquire_timeout(&self, timeout: Duration) -> Option<OwnedSemaphorePermit> {
-        tokio::time::timeout(timeout, Arc::clone(&self.semaphore).acquire_owned())
-            .await
-            .ok()
-            .and_then(Result::ok)
+    pub async fn acquire_timeout(self: &Arc<Self>, timeout: Duration) -> Option<OwnedHeavyCallPermit> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            if self.try_claim() {
+                return Some(OwnedHeavyCallPermit {
+                    limiter: Arc::clone(self),
+                });
+            }
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.try_claim() {
+                return Some(OwnedHeavyCallPermit {
+                    limiter: Arc::clone(self),
+                });
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline || tokio::time::timeout(deadline - now, notified).await.is_err() {
+                if self.try_claim() {
+                    return Some(OwnedHeavyCallPermit {
+                        limiter: Arc::clone(self),
+                    });
+                }
+                self.rejected_total.fetch_add(1, Ordering::Relaxed);
+                return None;
+            }
+        }
     }
 
     /// Non-blocking fallback permit check for synchronous callers that did not
     /// pre-acquire asynchronously (never sleeps inside `spawn_blocking`).
-    pub(crate) fn try_acquire(&self) -> Option<OwnedSemaphorePermit> {
-        Arc::clone(&self.semaphore).try_acquire_owned().ok()
+    pub fn try_acquire(self: &Arc<Self>) -> Option<OwnedHeavyCallPermit> {
+        if self.try_claim() {
+            Some(OwnedHeavyCallPermit {
+                limiter: Arc::clone(self),
+            })
+        } else {
+            self.rejected_total.fetch_add(1, Ordering::Relaxed);
+            None
+        }
+    }
+
+    /// Returns `(in_flight, effective_cap, max_cap, rejected_total)`.
+    #[must_use]
+    pub fn stats(&self) -> (usize, usize, usize, u64) {
+        (
+            self.in_flight.load(Ordering::Acquire),
+            self.effective_cap.load(Ordering::Acquire),
+            self.max_cap,
+            self.rejected_total.load(Ordering::Relaxed),
+        )
+    }
+
+    /// Dynamically updates the effective concurrency cap (clamped strictly to `1..=max_cap`).
+    pub fn set_effective_cap(&self, cap: usize) -> usize {
+        let clamped = cap.clamp(1, self.max_cap);
+        let prev = self.effective_cap.swap(clamped, Ordering::AcqRel);
+        if clamped > prev {
+            self.notify.notify_waiters();
+        }
+        clamped
     }
 }
 

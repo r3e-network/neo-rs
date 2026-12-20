@@ -190,6 +190,32 @@ impl PeerReputationTracker {
         reputation.is_misbehaving(threshold)
     }
 
+    /// Returns up to `limit` peers whose reputation score is at or below `threshold`,
+    /// sorted worst-first (ascending score, then descending violation count).
+    pub async fn misbehaving_peers(
+        &self,
+        threshold: i32,
+        limit: usize,
+    ) -> Vec<(IpAddr, i32, u32)> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let reputations = self.reputations.read().await;
+        collect_misbehaving(&reputations, threshold, limit)
+    }
+
+    /// Non-blocking snapshot variant of [`Self::misbehaving_peers`] for synchronous
+    /// telemetry paths; returns an empty vector if the lock is currently contended.
+    pub fn try_misbehaving_peers(&self, threshold: i32, limit: usize) -> Vec<(IpAddr, i32, u32)> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let Ok(reputations) = self.reputations.try_read() else {
+            return Vec::new();
+        };
+        collect_misbehaving(&reputations, threshold, limit)
+    }
+
     /// Returns the number of tracked IP addresses.
     pub async fn tracked_count(&self) -> usize {
         self.reputations.read().await.len()
@@ -206,6 +232,21 @@ impl PeerReputationTracker {
         });
         before - reputations.len()
     }
+}
+
+fn collect_misbehaving(
+    reputations: &HashMap<IpAddr, PeerReputation>,
+    threshold: i32,
+    limit: usize,
+) -> Vec<(IpAddr, i32, u32)> {
+    let mut entries: Vec<(IpAddr, i32, u32)> = reputations
+        .iter()
+        .filter(|(_, rep)| rep.is_misbehaving(threshold))
+        .map(|(ip, rep)| (*ip, rep.score, rep.violations))
+        .collect();
+    entries.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| b.2.cmp(&a.2)));
+    entries.truncate(limit);
+    entries
 }
 
 #[cfg(test)]
@@ -324,5 +365,30 @@ mod peer_reputation_tracker_tests {
         assert_eq!(tracker.tracked_count().await, 2);
         assert_eq!(tracker.get_reputation(v4).await.violations, 1);
         assert_eq!(tracker.get_reputation(v4_compatible_v6).await.violations, 1);
+    }
+
+    #[tokio::test]
+    async fn misbehaving_peers_sorts_worst_first_and_truncates() {
+        let tracker = PeerReputationTracker::new();
+        let mild = peer_ip(20);
+        let severe = peer_ip(21);
+        let worst = peer_ip(22);
+
+        tracker.record_fault(mild, PeerFault::ProtocolViolation).await; // -50
+        tracker.record_fault(severe, PeerFault::ProtocolViolation).await;
+        tracker.record_fault(severe, PeerFault::ProtocolViolation).await; // -100
+        for _ in 0..3 {
+            tracker.record_fault(worst, PeerFault::ProtocolViolation).await; // -150
+        }
+
+        let top_two = tracker.misbehaving_peers(-50, 2).await;
+        assert_eq!(top_two.len(), 2);
+        assert_eq!(top_two[0].0, worst);
+        assert_eq!(top_two[0].1, -150);
+        assert_eq!(top_two[1].0, severe);
+        assert_eq!(top_two[1].1, -100);
+
+        let sync_two = tracker.try_misbehaving_peers(-50, 2);
+        assert_eq!(sync_two, top_two);
     }
 }

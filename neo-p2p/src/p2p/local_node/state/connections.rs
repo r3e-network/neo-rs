@@ -210,6 +210,20 @@ impl LocalNode {
         Arc::clone(&self.reputation_tracker)
     }
 
+    /// Returns `(inbound_count, outbound_count)` across currently registered peers.
+    pub fn connection_direction_counts(&self) -> (usize, usize) {
+        let mut inbound = 0_usize;
+        let mut outbound = 0_usize;
+        for entry in self.read_remote_nodes().values() {
+            if entry.inbound {
+                inbound = inbound.saturating_add(1);
+            } else {
+                outbound = outbound.saturating_add(1);
+            }
+        }
+        (inbound, outbound)
+    }
+
     /// Validates if a connection should be accepted based on all security checks.
     /// Returns Ok(()) if the connection is allowed, Err(reason) if rejected.
     pub fn validate_inbound_connection(&self, remote: &SocketAddr) -> Result<(), &'static str> {
