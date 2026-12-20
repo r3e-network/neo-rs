@@ -170,6 +170,16 @@ impl Blockchain {
                     );
             }
             context.forget_rejections();
+            if !block.transactions.is_empty() && context.tx_firewall().active_count() > 0 {
+                let committed_hashes: Vec<_> = block
+                    .transactions
+                    .iter()
+                    .map(neo_protocol::payloads::Transaction::hash)
+                    .collect();
+                context
+                    .tx_firewall()
+                    .prune_committed_hashes(committed_hashes.iter());
+            }
 
             // Single-block transitions across `CATCHUP_REBUILD_MPT_WITHIN_BLOCKS`
             // (including emptying the header cache at tip) also trigger bottom-up
@@ -264,6 +274,21 @@ impl Blockchain {
                 );
             }
             context.forget_rejections();
+            if context.tx_firewall().active_count() > 0 {
+                let committed_hashes: Vec<_> = blocks
+                    .iter()
+                    .flat_map(|b| {
+                        b.transactions
+                            .iter()
+                            .map(neo_protocol::payloads::Transaction::hash)
+                    })
+                    .collect();
+                if !committed_hashes.is_empty() {
+                    context
+                        .tx_firewall()
+                        .prune_committed_hashes(committed_hashes.iter());
+                }
+            }
             let bus = context.event_bus();
             for block in blocks {
                 bus.publish_persist_completed(PersistCompleted {

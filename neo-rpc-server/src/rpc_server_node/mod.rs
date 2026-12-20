@@ -240,6 +240,16 @@ impl RpcServerNode {
         }
         let transaction = Transaction::from_bytes(&raw)
             .map_err(|err| invalid_params(format!("Invalid transaction: {err}")))?;
+        if let Some(matched) = server
+            .system()
+            .tx_firewall()
+            .check_transaction(&transaction, neo_primitives::time_provider::unix_millis())
+        {
+            return Err(RpcError::policy_failed().with_data(format!(
+                "Transaction blocked by anomaly firewall ({}): {}",
+                matched.target_display, matched.reason
+            )));
+        }
         let relay_result = rpc_relay::with_relay_responder(server, move |reply| {
             server
                 .system()

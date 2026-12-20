@@ -258,6 +258,73 @@ impl NeoSystem {
         self.context.memory_pool()
     }
 
+    /// Provides access to the pre-consensus multi-dimensional anomalous transaction firewall.
+    #[must_use]
+    pub fn tx_firewall(&self) -> &Arc<crate::mempool::TxAnomalyFirewall> {
+        self.context.tx_firewall()
+    }
+
+    /// Installs a TTL-leased blacklist rule in [`TxAnomalyFirewall`] and immediately
+    /// evicts matching unconfirmed transactions from the local memory pool.
+    ///
+    /// Canonical committed blocks are **never** affected by this firewall.
+    pub fn blacklist_and_evict(
+        &self,
+        dimension: crate::mempool::BlacklistDimension,
+        ttl_ms: u64,
+        reason: impl Into<String>,
+        origin: impl Into<String>,
+        block_rpc_invoke: bool,
+        now_ms: u64,
+    ) -> crate::mempool::BlacklistEntry {
+        let entry = self.context.tx_firewall().blacklist(
+            dimension,
+            ttl_ms,
+            reason,
+            origin,
+            block_rpc_invoke,
+            now_ms,
+        );
+        let evicted = {
+            let mempool = self.mempool();
+            let mut pool = mempool.lock();
+            match dimension {
+                crate::mempool::BlacklistDimension::TxHash(hash) => {
+                    let removed = usize::from(pool.evict_transaction(
+                        &hash,
+                        neo_primitives::TransactionRemovalReason::NoLongerValid,
+                    ));
+                    if removed > 0 {
+                        self.context
+                            .remember_rejection(hash, neo_primitives::VerifyResult::PolicyFail);
+                    }
+                    removed
+                }
+                crate::mempool::BlacklistDimension::Sender(sender) => pool.evict_by_sender(
+                    &sender,
+                    neo_primitives::TransactionRemovalReason::NoLongerValid,
+                ),
+                crate::mempool::BlacklistDimension::ScriptHash(sh) => pool.evict_by_script_hash(
+                    &sh,
+                    neo_primitives::TransactionRemovalReason::NoLongerValid,
+                ),
+                crate::mempool::BlacklistDimension::TargetContract(contract) => pool
+                    .evict_by_target_contract(
+                        &contract,
+                        neo_primitives::TransactionRemovalReason::NoLongerValid,
+                    ),
+            }
+        };
+        if evicted > 0 {
+            self.context
+                .tx_firewall()
+                .add_evicted_count(&dimension, evicted);
+        }
+        let mut updated = entry;
+        updated.evicted_count = evicted;
+        updated
+    }
+
     /// Returns the current best block index tracked by the system.
     pub fn current_block_index(&self) -> u32 {
         self.context.current_block_index()
@@ -567,6 +634,9 @@ impl NeoSystem {
             state_store: state_store.clone(),
             memory_pool: memory_pool.clone(),
             recent_rejects: Mutex::new(HashSetCache::new(RECENT_REJECTS_CAPACITY)),
+            tx_firewall: Arc::new(crate::mempool::TxAnomalyFirewall::new()),
+            admission_failures_total: std::sync::atomic::AtomicU64::new(0),
+            witness_timeouts_total: std::sync::atomic::AtomicU64::new(0),
             header_cache: header_cache.clone(),
             local_node_state: local_node_state.clone(),
             relay_cache: relay_cache.clone(),

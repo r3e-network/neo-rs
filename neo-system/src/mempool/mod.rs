@@ -19,6 +19,8 @@ pub mod pool_item;
 pub mod services;
 pub mod transaction_removed_event_args;
 pub mod transaction_router;
+/// Pre-consensus multi-dimensional anomalous transaction firewall.
+pub mod tx_firewall;
 /// Epoch-scoped verified witness ticket cache for zero-repeat validation.
 pub mod witness_ticket;
 
@@ -39,6 +41,11 @@ pub use pool_item::PoolItem;
 pub use services::MempoolService;
 pub use transaction_removed_event_args::TransactionRemovedEventArgs;
 pub use transaction_router::TransactionRouter;
+pub use tx_firewall::{
+    BlacklistDimension, BlacklistEntry, BlacklistMatch, DEFAULT_AUTO_STRIKE_TTL_MS,
+    MAX_BLACKLIST_ENTRIES_PER_DIM, MAX_BLACKLIST_TTL_MS, MIN_BLACKLIST_TTL_MS, STRIKE_WINDOW_MS,
+    TxAnomalyFirewall, extract_called_contracts, script_sha256,
+};
 pub use witness_ticket::{
     DEFAULT_WITNESS_TICKET_CAPACITY, VerifiedWitnessTicket, WitnessTicketCache,
 };

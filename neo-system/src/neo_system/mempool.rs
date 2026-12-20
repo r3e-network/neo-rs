@@ -16,12 +16,13 @@ use neo_p2p::p2p::payloads::transaction::Transaction;
 
 /// Attaches callbacks to the mempool to surface events and relay transactions.
 pub(crate) fn attach_mempool_callbacks(
-    _context: &Arc<NeoSystemContext>,
+    context: &Arc<NeoSystemContext>,
     memory_pool: &Arc<Mutex<crate::mempool::MemoryPool>>,
     local_node: LocalNodeHandle,
     blockchain: BlockchainHandle,
 ) {
     let mut pool = memory_pool.lock();
+    pool.set_tx_firewall(Some(Arc::clone(context.tx_firewall())));
     pool.transaction_added = Some(Box::new(|_sender, tx| {
         if tracing::enabled!(target: "neo::events", tracing::Level::DEBUG) {
             debug!(

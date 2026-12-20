@@ -8,9 +8,11 @@ use crate::p2p::payloads::inv_payload::{InvPayload, MAX_HASHES_COUNT};
 use crate::p2p::payloads::merkle_block_payload::MerkleBlockPayload;
 use crate::p2p::payloads::transaction::{MAX_TRANSACTION_SIZE, Transaction};
 use crate::p2p::payloads::{block::Block, extensible_payload::ExtensiblePayload};
+use crate::p2p::peer_policy::PeerFault;
 use crate::p2p::task_manager::BLOCK_INDEX_LOOKAHEAD;
 use crate::p2p::{ChannelResult, PeerRef};
 use neo_primitives::ContainsTransactionType;
+use neo_primitives::VerifyResult;
 use neo_primitives::UInt160;
 use neo_primitives::UInt256;
 use neo_primitives::codec::{HashSetCache, Serializable};
@@ -97,6 +99,9 @@ impl RemoteNode {
                 InventoryType::Transaction => {
                     self.system.contains_ledger_transaction(&hash)
                         || self.system.is_recently_rejected(&hash)
+                        || self.system.is_transaction_hash_blacklisted(&hash)
+                        || self.system.contains_transaction(&hash)
+                            != ContainsTransactionType::NotExist
                 }
                 _ => false,
             };
@@ -277,6 +282,20 @@ impl RemoteNode {
                 hash = %hash,
                 "transaction skipped because it conflicts on-chain"
             );
+            return Ok(());
+        }
+
+        if let Some(verdict) = self.system.precheck_transaction_ingress(&transaction) {
+            trace!(
+                target: "neo",
+                endpoint = %self.endpoint,
+                hash = %hash,
+                verdict = ?verdict,
+                "transaction dropped at P2P ingress before preverification"
+            );
+            if verdict == VerifyResult::PolicyFail {
+                self.record_fault(PeerFault::InvalidTransaction).await;
+            }
             return Ok(());
         }
 

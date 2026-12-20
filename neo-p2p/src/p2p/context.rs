@@ -124,6 +124,18 @@ pub trait P2PContext: Send + Sync + std::fmt::Debug {
     /// requested or verified again until then.
     fn is_recently_rejected(&self, hash: &UInt256) -> bool;
 
+    /// Returns true when the transaction hash is actively blocked by the
+    /// node-local pre-consensus anomaly firewall.
+    fn is_transaction_hash_blacklisted(&self, _hash: &UInt256) -> bool {
+        false
+    }
+
+    /// Cheap pre-consensus ingress screen executed before Rayon ECDSA
+    /// preverification. Returns `Some(verdict)` to drop/reject immediately.
+    fn precheck_transaction_ingress(&self, _tx: &Transaction) -> Option<neo_primitives::VerifyResult> {
+        None
+    }
+
     /// Returns the hashes of all relayable mempool transactions.
     fn mempool_transaction_hashes(&self) -> Vec<UInt256>;
 

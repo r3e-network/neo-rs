@@ -77,7 +77,15 @@ impl MempoolCandidateSource {
             return Self::tee_ordered_candidates(&runtime, &pool, limit);
         }
 
-        pool.lock().get_sorted_verified_transactions(limit)
+        #[cfg(any(feature = "ai-diagnostics", feature = "tee"))]
+        {
+            pool.lock()
+                .local_proposal_transactions(limit, ConsensusActor::current_time_ms())
+        }
+        #[cfg(not(any(feature = "ai-diagnostics", feature = "tee")))]
+        {
+            pool.lock().get_sorted_verified_transactions(limit)
+        }
     }
 
     /// TEE ordered hash table intersected with the bounded local-only
@@ -161,8 +169,10 @@ impl ProposalCandidateSource for MempoolCandidateSource {
         let settings = self.system.settings();
         let mut kept = Vec::with_capacity(transactions.len());
         let mut hashes = Vec::with_capacity(transactions.len());
-        let mut evicted_hashes = Vec::new();
+        let mut evicted_entries: Vec<(UInt256, [u8; 32])> = Vec::new();
         let mut dropped_slow = 0usize;
+        let firewall = self.system.tx_firewall();
+        let now_unix_ms = ConsensusActor::current_time_ms();
 
         let total = transactions.len();
         for (idx, tx) in transactions.into_iter().enumerate() {
@@ -170,6 +180,14 @@ impl ProposalCandidateSource for MempoolCandidateSource {
             if now >= deadline {
                 dropped_slow += total - idx;
                 break;
+            }
+            if firewall.check_transaction(tx.as_ref(), now_unix_ms).is_some() {
+                evicted_entries.push((
+                    tx.hash(),
+                    neo_system::mempool::script_sha256(tx.script()),
+                ));
+                dropped_slow += 1;
+                continue;
             }
             let has_non_standard_witness =
                 tx.signers().iter().zip(tx.witnesses().iter()).any(|(s, w)| {
@@ -191,7 +209,10 @@ impl ProposalCandidateSource for MempoolCandidateSource {
                     Some(tx_deadline),
                 );
                 if res != VerifyResult::Succeed {
-                    evicted_hashes.push(tx.hash());
+                    evicted_entries.push((
+                        tx.hash(),
+                        neo_system::mempool::script_sha256(tx.script()),
+                    ));
                     dropped_slow += 1;
                     continue;
                 }
@@ -200,11 +221,20 @@ impl ProposalCandidateSource for MempoolCandidateSource {
             kept.push((tx.hash(), tx));
         }
 
-        if !evicted_hashes.is_empty() {
+        if !evicted_entries.is_empty() {
             let mempool = self.system.mempool();
             let mut pool = mempool.lock();
-            for tx_hash in &evicted_hashes {
-                pool.try_remove_verified_tx(tx_hash);
+            for (tx_hash, script_hash) in &evicted_entries {
+                pool.evict_transaction(
+                    tx_hash,
+                    neo_primitives::TransactionRemovalReason::NoLongerValid,
+                );
+                let _ = firewall.record_script_anomaly_strike(
+                    *script_hash,
+                    "proposal_witness_failure",
+                    now_unix_ms,
+                    2,
+                );
             }
         }
 
@@ -282,13 +312,25 @@ impl ConsensusActor {
         rejected: &HashSet<UInt256>,
     ) -> (Vec<UInt256>, HashMap<UInt256, Transaction>) {
         let block_index = self.current_block_index;
-        let verified_revision = self.system.mempool().lock().verified_revision();
+        let (verified_revision, quarantine_revision) = {
+            let pool = self.system.mempool();
+            let guard = pool.lock();
+            (guard.verified_revision(), guard.quarantine_revision())
+        };
+        let firewall_revision = self.system.tx_firewall().revision();
         let cacheable = !Self::is_tee_privacy_active();
 
         if cacheable
             && let Some(idx) = block_index
             && let Some(template) = self.candidate_template.as_ref()
-            && template.matches(idx, verified_revision, max_count, rejected)
+            && template.matches(
+                idx,
+                verified_revision,
+                quarantine_revision,
+                firewall_revision,
+                max_count,
+                rejected,
+            )
         {
             return (template.hashes.clone(), template.transactions.clone());
         }
@@ -316,6 +358,8 @@ impl ConsensusActor {
             self.candidate_template = Some(CandidateBlockTemplate {
                 block_index: idx,
                 verified_revision,
+                quarantine_revision,
+                firewall_revision,
                 max_count,
                 rejected_hashes: rejected.clone(),
                 hashes: hashes.clone(),
@@ -345,12 +389,22 @@ impl ConsensusActor {
         }) else {
             return;
         };
-        let verified_revision = self.system.mempool().lock().verified_revision();
-        if self
-            .candidate_template
-            .as_ref()
-            .is_some_and(|tpl| tpl.matches(block_index, verified_revision, max_count, &rejected))
-        {
+        let (verified_revision, quarantine_revision) = {
+            let pool = self.system.mempool();
+            let guard = pool.lock();
+            (guard.verified_revision(), guard.quarantine_revision())
+        };
+        let firewall_revision = self.system.tx_firewall().revision();
+        if self.candidate_template.as_ref().is_some_and(|tpl| {
+            tpl.matches(
+                block_index,
+                verified_revision,
+                quarantine_revision,
+                firewall_revision,
+                max_count,
+                &rejected,
+            )
+        }) {
             return;
         }
         let _ = self.select_or_reuse_candidate_template(max_count, &rejected);

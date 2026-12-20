@@ -141,6 +141,8 @@ pub struct MemoryPool {
     pub(crate) quarantine_config: QuarantineConfig,
     #[cfg(feature = "quarantine")]
     pub(crate) proposal_scan_cursor: Option<PriorityKey>,
+    #[cfg(feature = "quarantine")]
+    pub(crate) quarantine_revision: u64,
     #[cfg(all(test, feature = "quarantine"))]
     pub(crate) proposal_last_scan_count: usize,
 
@@ -149,6 +151,8 @@ pub struct MemoryPool {
     max_transactions_per_sender: Option<usize>,
     /// Local adaptive spam-defense fee floor multiplier in basis points (`10_000` = `1.0x`).
     ai_fee_floor_bps: u32,
+    /// Optional shared pre-consensus anomaly firewall enforced on direct `MemoryPool` calls.
+    tx_firewall: Option<Arc<crate::mempool::TxAnomalyFirewall>>,
     witness_tickets: crate::mempool::witness_ticket::WitnessTicketCache,
 }
 
@@ -208,11 +212,14 @@ impl MemoryPool {
             quarantine_config: QuarantineConfig::default(),
             #[cfg(feature = "quarantine")]
             proposal_scan_cursor: None,
+            #[cfg(feature = "quarantine")]
+            quarantine_revision: 0,
             #[cfg(all(test, feature = "quarantine"))]
             proposal_last_scan_count: 0,
             capacity,
             max_transactions_per_sender: None,
             ai_fee_floor_bps: 10_000,
+            tx_firewall: None,
             witness_tickets: crate::mempool::witness_ticket::WitnessTicketCache::new(
                 capacity.max(1),
             ),
@@ -268,6 +275,20 @@ impl MemoryPool {
         self.ai_fee_floor_bps
     }
 
+    /// Returns the current revision counter for local quarantine mutations.
+    #[cfg(feature = "quarantine")]
+    #[must_use]
+    pub const fn quarantine_revision(&self) -> u64 {
+        self.quarantine_revision
+    }
+
+    /// Returns the current revision counter for local quarantine mutations (`0` when disabled).
+    #[cfg(not(feature = "quarantine"))]
+    #[must_use]
+    pub const fn quarantine_revision(&self) -> u64 {
+        0
+    }
+
     /// Updates the local adaptive unconfirmed fee-floor multiplier, clamped strictly to `10_000..=50_000`.
     pub fn set_ai_fee_floor_bps(&mut self, bps: u32) -> u32 {
         let clamped = bps.clamp(10_000, 50_000);
@@ -278,6 +299,12 @@ impl MemoryPool {
     /// Returns the currently configured optional per-sender transaction limit.
     pub fn max_transactions_per_sender(&self) -> Option<usize> {
         self.max_transactions_per_sender
+    }
+
+    /// Attaches (or removes with `None`) a shared [`TxAnomalyFirewall`] enforced on
+    /// direct `try_add` and `reverify_unverified_transactions` calls.
+    pub fn set_tx_firewall(&mut self, firewall: Option<Arc<crate::mempool::TxAnomalyFirewall>>) {
+        self.tx_firewall = firewall;
     }
 
     /// Installs (or with `None` removes) the read-only admission verdict observer.
@@ -447,7 +474,12 @@ impl MemoryPool {
         }
     }
 
-    fn effective_sender(tx: &Transaction) -> Option<UInt160> {
+    /// Returns the effective sender for policy/rate-limit/blacklist attribution.
+    ///
+    /// For `NotaryAssisted` transactions whose primary sender is the `Notary`
+    /// native contract, attributes the transaction to the payer (`signers[1]`).
+    #[must_use]
+    pub fn effective_sender(tx: &Transaction) -> Option<UInt160> {
         let primary = tx.sender()?;
         if primary == Notary::new().hash()
             && tx
@@ -523,6 +555,14 @@ impl MemoryPool {
                 return VerifyResult::Invalid;
             }
         };
+
+        if let Some(fw) = &self.tx_firewall
+            && fw
+                .check_transaction(&tx, neo_primitives::time_provider::unix_millis())
+                .is_some()
+        {
+            return VerifyResult::PolicyFail;
+        }
 
         if let Some(handler) = &self.new_transaction {
             let mut args = NewTransactionEventArgs {

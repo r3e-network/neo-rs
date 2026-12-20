@@ -146,7 +146,9 @@ impl MemoryPool {
                 .into_iter()
                 .take(self.quarantine.len() - config.max_entries)
             {
-                self.quarantine.remove(&hash);
+                if self.quarantine.remove(&hash).is_some() {
+                    self.quarantine_revision = self.quarantine_revision.wrapping_add(1);
+                }
             }
         }
         Ok(())
@@ -227,6 +229,7 @@ impl MemoryPool {
         metadata.episode = history.episodes;
         metadata.cumulative_active_ms = history.cumulative_ms;
         self.quarantine.insert(metadata.transaction_hash, metadata);
+        self.quarantine_revision = self.quarantine_revision.wrapping_add(1);
         Ok(())
     }
 
@@ -250,7 +253,7 @@ impl MemoryPool {
         let candidates = self
             .verified
             .by_priority_descending()
-            .filter(|item| item.transaction.sender() == Some(*sender))
+            .filter(|item| Self::effective_sender(&item.transaction) == Some(*sender))
             .filter_map(|item| item.transaction.try_hash().ok())
             .take(limit)
             .collect::<Vec<_>>();
@@ -277,7 +280,11 @@ impl MemoryPool {
 
     /// Removes a node-local quarantine label without touching transaction state.
     pub fn release_quarantine(&mut self, hash: &UInt256) -> bool {
-        self.quarantine.remove(hash).is_some()
+        let removed = self.quarantine.remove(hash).is_some();
+        if removed {
+            self.quarantine_revision = self.quarantine_revision.wrapping_add(1);
+        }
+        removed
     }
 
     /// Returns live metadata, automatically removing an expired record.
@@ -408,7 +415,9 @@ impl MemoryPool {
             .map(|(hash, metadata)| (*hash, metadata.clone()))
             .collect::<Vec<_>>();
         for (hash, metadata) in expired {
-            self.quarantine.remove(&hash);
+            if self.quarantine.remove(&hash).is_some() {
+                self.quarantine_revision = self.quarantine_revision.wrapping_add(1);
+            }
             let review_limit = self
                 .quarantine_config
                 .max_entries

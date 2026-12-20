@@ -137,6 +137,8 @@ pub(crate) fn ensure_wallet_can_validate(
 struct CandidateBlockTemplate {
     block_index: u32,
     verified_revision: u64,
+    quarantine_revision: u64,
+    firewall_revision: u64,
     max_count: usize,
     rejected_hashes: HashSet<UInt256>,
     hashes: Vec<UInt256>,
@@ -148,11 +150,15 @@ impl CandidateBlockTemplate {
         &self,
         block_index: u32,
         verified_revision: u64,
+        quarantine_revision: u64,
+        firewall_revision: u64,
         max_count: usize,
         rejected_hashes: &HashSet<UInt256>,
     ) -> bool {
         self.block_index == block_index
             && self.verified_revision == verified_revision
+            && self.quarantine_revision == quarantine_revision
+            && self.firewall_revision == firewall_revision
             && self.max_count == max_count
             && &self.rejected_hashes == rejected_hashes
     }

@@ -164,12 +164,17 @@ impl MemoryPool {
 
     #[cfg(feature = "quarantine")]
     fn remove_quarantine_state(&mut self, hash: &UInt256) {
-        self.quarantine.remove(hash);
+        if self.quarantine.remove(hash).is_some() {
+            self.quarantine_revision = self.quarantine_revision.wrapping_add(1);
+        }
         self.quarantine_history.remove(hash);
     }
 
     #[cfg(feature = "quarantine")]
     pub(super) fn clear_quarantine_state(&mut self) {
+        if !self.quarantine.is_empty() {
+            self.quarantine_revision = self.quarantine_revision.wrapping_add(1);
+        }
         self.quarantine.clear();
         self.quarantine_history.clear();
         self.quarantine_expiry_reviews.clear();
@@ -287,6 +292,15 @@ impl MemoryPool {
         };
 
         let mut validation_cache = SnapshotValidationCache::new(snapshot, settings);
+        let required_fee_per_byte = if self.ai_fee_floor_bps > 10_000 {
+            let base_fee = PolicyContract::new()
+                .get_fee_per_byte_snapshot(snapshot)
+                .unwrap_or(PolicyContract::DEFAULT_FEE_PER_BYTE as i64)
+                .max(0) as u128;
+            Some((base_fee * u128::from(self.ai_fee_floor_bps)).div_ceil(10_000))
+        } else {
+            None
+        };
         let mut reverified_hashes = Vec::with_capacity(candidates.len());
         let mut invalidated = Vec::new();
 
@@ -299,6 +313,24 @@ impl MemoryPool {
 
             let hash = item.priority.hash;
             if !self.unverified.contains_key(&hash) {
+                continue;
+            }
+
+            if let Some(required_fee) = required_fee_per_byte
+                && (item.transaction.fee_per_byte().max(0) as u128) < required_fee
+            {
+                let _ = self.try_remove_unverified(hash);
+                invalidated.push(Arc::unwrap_or_clone(item.transaction));
+                continue;
+            }
+
+            if let Some(fw) = &self.tx_firewall
+                && fw
+                    .check_transaction(&item.transaction, neo_primitives::time_provider::unix_millis())
+                    .is_some()
+            {
+                let _ = self.try_remove_unverified(hash);
+                invalidated.push(Arc::unwrap_or_clone(item.transaction));
                 continue;
             }
 
@@ -432,6 +464,129 @@ impl MemoryPool {
     /// Removes `hash` from the unverified set if present, returning `true` when removed.
     pub fn try_remove_unverified_tx(&mut self, hash: &UInt256) -> bool {
         self.try_remove_unverified(*hash).is_some()
+    }
+
+    fn emit_removed(&self, transactions: Vec<Transaction>, reason: TransactionRemovalReason) {
+        if !transactions.is_empty()
+            && let Some(handler) = &self.transaction_removed
+        {
+            handler(
+                self,
+                &TransactionRemovedEventArgs {
+                    transactions,
+                    reason,
+                },
+            );
+        }
+    }
+
+    /// Actively evicts a transaction by hash from either `verified` or `unverified`
+    /// and notifies `transaction_removed` listeners.
+    pub fn evict_transaction(&mut self, hash: &UInt256, reason: TransactionRemovalReason) -> bool {
+        let removed = self
+            .try_remove_verified(*hash)
+            .or_else(|| self.try_remove_unverified(*hash));
+        if let Some(item) = removed {
+            self.emit_removed(vec![Arc::unwrap_or_clone(item.transaction)], reason);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn evict_matching<F>(&mut self, reason: TransactionRemovalReason, mut predicate: F) -> usize
+    where
+        F: FnMut(&Transaction) -> bool,
+    {
+        let mut hashes = Vec::new();
+        for item in self.verified.values() {
+            if predicate(&item.transaction) {
+                hashes.push((item.priority.hash, true));
+            }
+        }
+        for item in self.unverified.values() {
+            if predicate(&item.transaction) {
+                hashes.push((item.priority.hash, false));
+            }
+        }
+        if hashes.is_empty() {
+            return 0;
+        }
+        let mut removed = Vec::with_capacity(hashes.len());
+        for (hash, from_verified) in hashes {
+            let item = if from_verified {
+                self.try_remove_verified(hash)
+            } else {
+                self.try_remove_unverified(hash)
+            };
+            if let Some(item) = item {
+                removed.push(Arc::unwrap_or_clone(item.transaction));
+            }
+        }
+        let count = removed.len();
+        self.emit_removed(removed, reason);
+        count
+    }
+
+    /// Actively evicts all pooled transactions attributed to `sender` (Notary-aware).
+    pub fn evict_by_sender(&mut self, sender: &UInt160, reason: TransactionRemovalReason) -> usize {
+        self.evict_matching(reason, |tx| Self::effective_sender(tx) == Some(*sender))
+    }
+
+    /// Actively evicts all pooled transactions whose script matches `script_hash` (SHA-256).
+    pub fn evict_by_script_hash(
+        &mut self,
+        script_hash: &[u8; 32],
+        reason: TransactionRemovalReason,
+    ) -> usize {
+        self.evict_matching(reason, |tx| {
+            crate::mempool::tx_firewall::script_sha256(tx.script()) == *script_hash
+        })
+    }
+
+    /// Actively evicts all pooled transactions statically referencing `contract`.
+    pub fn evict_by_target_contract(
+        &mut self,
+        contract: &UInt160,
+        reason: TransactionRemovalReason,
+    ) -> usize {
+        self.evict_matching(reason, |tx| {
+            crate::mempool::tx_firewall::extract_called_contracts(tx.script()).contains(contract)
+        })
+    }
+
+    /// Purges all pooled transactions whose `fee_per_byte()` is strictly below `min_fee_per_byte`.
+    pub fn purge_below_fee_per_byte(&mut self, min_fee_per_byte: i64) -> usize {
+        self.evict_matching(TransactionRemovalReason::CapacityExceeded, |tx| {
+            tx.fee_per_byte() < min_fee_per_byte
+        })
+    }
+
+    /// Evicts up to `max_evict` lowest-priority transactions (unverified first, then verified).
+    pub fn evict_lowest_fee_batch(&mut self, max_evict: usize) -> usize {
+        if max_evict == 0 {
+            return 0;
+        }
+        let mut removed = Vec::with_capacity(max_evict.min(self.count()));
+        while removed.len() < max_evict {
+            let Some(hash) = self.unverified.lowest().map(|item| item.priority.hash) else {
+                break;
+            };
+            if let Some(item) = self.try_remove_unverified(hash) {
+                removed.push(Arc::unwrap_or_clone(item.transaction));
+            }
+        }
+        while removed.len() < max_evict {
+            let Some(hash) = self.verified.lowest().map(|item| item.priority.hash) else {
+                break;
+            };
+            if let Some(item) = self.try_remove_verified(hash) {
+                removed.push(Arc::unwrap_or_clone(item.transaction));
+            }
+        }
+        let count = removed.len();
+        self.emit_removed(removed, TransactionRemovalReason::CapacityExceeded);
+        count
     }
 
     fn try_remove_unverified(&mut self, hash: UInt256) -> Option<PoolItem> {

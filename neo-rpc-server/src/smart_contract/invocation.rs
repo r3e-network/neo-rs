@@ -287,6 +287,16 @@ fn execute_script_with_diagnostic(
     witnesses: Option<Vec<Witness>>,
     diagnostic: Option<Diagnostic>,
 ) -> Result<Value, RpcError> {
+    if let Some(matched) = server
+        .system()
+        .tx_firewall()
+        .check_script_invocation(&script, neo_primitives::time_provider::unix_millis())
+    {
+        return Err(RpcError::access_denied().with_data(format!(
+            "Script blocked by anomaly firewall ({}): {}",
+            matched.target_display, matched.reason
+        )));
+    }
     let session = Session::new(
         server.system(),
         script,

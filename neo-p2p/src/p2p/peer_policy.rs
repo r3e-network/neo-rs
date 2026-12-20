@@ -52,6 +52,8 @@ pub mod reputation {
     pub const INVALID_DATA: i32 = -30;
     /// Reputation penalty for relaying a block that fails verification.
     pub const INVALID_BLOCK: i32 = -50;
+    /// Reputation penalty for relaying a clearly malformed/blacklisted transaction.
+    pub const INVALID_TRANSACTION: i32 = -10;
     /// Reputation reward for successful handshake.
     pub const SUCCESSFUL_HANDSHAKE: i32 = 10;
     /// Minimum interval between handshake reputation credits for the same IP.
@@ -79,6 +81,8 @@ pub enum PeerFault {
     InvalidMessage,
     /// The peer relayed a block that failed verification.
     InvalidBlock,
+    /// The peer relayed a malformed or anomaly-blacklisted transaction.
+    InvalidTransaction,
 }
 
 impl PeerFault {
@@ -88,6 +92,7 @@ impl PeerFault {
             Self::ProtocolViolation => reputation::PROTOCOL_VIOLATION,
             Self::InvalidMessage => reputation::INVALID_DATA,
             Self::InvalidBlock => reputation::INVALID_BLOCK,
+            Self::InvalidTransaction => reputation::INVALID_TRANSACTION,
         }
     }
 
@@ -97,6 +102,7 @@ impl PeerFault {
             Self::ProtocolViolation => "protocol violation",
             Self::InvalidMessage => "invalid message",
             Self::InvalidBlock => "invalid block",
+            Self::InvalidTransaction => "invalid transaction",
         }
     }
 }

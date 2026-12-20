@@ -87,6 +87,12 @@ pub struct NeoSystemContext {
     pub(crate) memory_pool: Arc<Mutex<MemoryPool>>,
     /// Hashes of transactions refused since the last block was persisted.
     pub(crate) recent_rejects: Mutex<HashSetCache<UInt256>>,
+    /// Pre-consensus multi-dimensional anomalous transaction firewall.
+    pub(crate) tx_firewall: Arc<crate::mempool::TxAnomalyFirewall>,
+    /// Monotonic count of rejected mempool admissions.
+    pub(crate) admission_failures_total: AtomicU64,
+    /// Monotonic count of custom-contract witness timeouts.
+    pub(crate) witness_timeouts_total: AtomicU64,
     pub(crate) header_cache: Arc<HeaderCache>,
     pub(crate) local_node_state: Arc<LocalNode>,
     pub(crate) settings: Arc<ProtocolSettings>,
@@ -216,6 +222,24 @@ impl NeoSystemContext {
     /// Access the registered local node state service if present.
     pub fn local_node_service(&self) -> CoreResult<Option<Arc<LocalNode>>> {
         Ok(Some(self.local_node_state.clone()))
+    }
+
+    /// Access the pre-consensus multi-dimensional anomalous transaction firewall.
+    #[must_use]
+    pub fn tx_firewall(&self) -> &Arc<crate::mempool::TxAnomalyFirewall> {
+        &self.tx_firewall
+    }
+
+    /// Monotonic count of rejected mempool admissions.
+    #[must_use]
+    pub fn admission_failures_total(&self) -> u64 {
+        self.admission_failures_total.load(Ordering::Relaxed)
+    }
+
+    /// Monotonic count of witness timeouts observed during mempool admission.
+    #[must_use]
+    pub fn witness_timeouts_total(&self) -> u64 {
+        self.witness_timeouts_total.load(Ordering::Relaxed)
     }
 
     /// Check if fast sync mode is enabled (skips expensive event publishing).
@@ -494,6 +518,27 @@ impl P2PContext for NeoSystemContext {
 
     fn is_recently_rejected(&self, hash: &UInt256) -> bool {
         NeoSystemContext::is_recently_rejected(self, hash)
+    }
+
+    fn is_transaction_hash_blacklisted(&self, hash: &UInt256) -> bool {
+        self.tx_firewall
+            .is_tx_hash_blacklisted(hash, neo_primitives::time_provider::unix_millis())
+    }
+
+    fn precheck_transaction_ingress(
+        &self,
+        tx: &Transaction,
+    ) -> Option<neo_primitives::VerifyResult> {
+        let now_ms = neo_primitives::time_provider::unix_millis();
+        if self.tx_firewall.check_transaction(tx, now_ms).is_some() {
+            self.admission_failures_total
+                .fetch_add(1, Ordering::Relaxed);
+            return Some(neo_primitives::VerifyResult::PolicyFail);
+        }
+        if tx.valid_until_block() <= self.current_block_index() {
+            return Some(neo_primitives::VerifyResult::Expired);
+        }
+        None
     }
 
     fn mempool_transaction_hashes(&self) -> Vec<UInt256> {

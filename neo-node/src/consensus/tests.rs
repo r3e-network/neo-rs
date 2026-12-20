@@ -901,14 +901,18 @@ fn candidate_block_template_invalidates_on_height_revision_cap_and_rejected() {
     let tpl = CandidateBlockTemplate {
         block_index: 100,
         verified_revision: 7,
+        quarantine_revision: 3,
+        firewall_revision: 2,
         max_count: 50,
         rejected_hashes: rejected.clone(),
         hashes: vec![h2],
         transactions: HashMap::new(),
     };
-    assert!(tpl.matches(100, 7, 50, &rejected));
-    assert!(!tpl.matches(101, 7, 50, &rejected));
-    assert!(!tpl.matches(100, 8, 50, &rejected));
-    assert!(!tpl.matches(100, 7, 51, &rejected));
-    assert!(!tpl.matches(100, 7, 50, &HashSet::new()));
+    assert!(tpl.matches(100, 7, 3, 2, 50, &rejected));
+    assert!(!tpl.matches(101, 7, 3, 2, 50, &rejected));
+    assert!(!tpl.matches(100, 8, 3, 2, 50, &rejected));
+    assert!(!tpl.matches(100, 7, 4, 2, 50, &rejected));
+    assert!(!tpl.matches(100, 7, 3, 3, 50, &rejected));
+    assert!(!tpl.matches(100, 7, 3, 2, 51, &rejected));
+    assert!(!tpl.matches(100, 7, 3, 2, 50, &HashSet::new()));
 }

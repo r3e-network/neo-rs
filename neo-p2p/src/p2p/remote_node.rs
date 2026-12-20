@@ -822,6 +822,18 @@ fn relay_fault(inventory_type: InventoryType, result: VerifyResult) -> Option<Pe
     );
     match inventory_type {
         InventoryType::Block if content_rejected => Some(PeerFault::InvalidBlock),
+        // Penalize peers flooding clearly invalid transactions (never benign
+        // timing/duplicate/capacity verdicts such as Expired, AlreadyInPool, OutOfMemory).
+        InventoryType::Transaction
+            if matches!(
+                result,
+                VerifyResult::InvalidSignature
+                    | VerifyResult::InvalidScript
+                    | VerifyResult::OverSize
+            ) =>
+        {
+            Some(PeerFault::InvalidTransaction)
+        }
         // Extensible payloads (dBFT, StateService, etc.) are routinely rejected on
         // valid block boundaries (late/early windows or validator rotation). Matching
         // C# TaskManager (`rr.Inventory is Block && rr.Result == VerifyResult.Invalid`),

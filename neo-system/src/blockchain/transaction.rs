@@ -96,15 +96,33 @@ impl Blockchain {
             return VerifyResult::Invalid;
         };
 
+        // Pre-consensus anomaly firewall check (never applied to committed blocks).
+        if context
+            .tx_firewall()
+            .check_transaction(transaction, neo_primitives::time_provider::unix_millis())
+            .is_some()
+        {
+            context
+                .admission_failures_total
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return VerifyResult::PolicyFail;
+        }
+
         let store_cache = context.store_cache();
         let settings = context.protocol_settings();
         let chain = PersistedChain::new(&store_cache, &settings);
         let memory_pool = context.memory_pool_handle();
         let mut pool = memory_pool.lock();
-        if preverified {
+        let result = if preverified {
             crate::mempool::admit_preverified_transaction(&mut pool, transaction, &chain, &settings)
         } else {
             crate::mempool::admit_transaction(&mut pool, transaction, &chain, &settings)
+        };
+        if result != VerifyResult::Succeed {
+            context
+                .admission_failures_total
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
+        result
     }
 }
