@@ -95,7 +95,7 @@ impl CommittingHandler for WsBlockEventHandler {
                     .collect();
                 captured.push(PendingWsNotification {
                     contract: notif.script_hash,
-                    event_name: notif.event_name.clone(),
+                    event_name: notif.event_name.clone().into_owned(),
                     state: serde_json::Value::Array(state_items),
                 });
             }

@@ -210,7 +210,7 @@ impl ExecutionFingerprint {
                 .map(|event| {
                     (
                         event.script_hash,
-                        event.event_name.clone(),
+                        event.event_name.clone().into_owned(),
                         event.state.clone(),
                     )
                 })

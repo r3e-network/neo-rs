@@ -129,7 +129,7 @@ impl PolicyContract {
         engine
             .send_notification(
                 self.hash,
-                Self::MILLISECONDS_PER_BLOCK_CHANGED_EVENT_NAME.to_string(),
+                Self::MILLISECONDS_PER_BLOCK_CHANGED_EVENT_NAME,
                 vec![
                     StackItem::from_int(old_time as i64),
                     StackItem::from_int(value as i64),
@@ -287,7 +287,7 @@ impl PolicyContract {
         engine
             .send_notification(
                 self.hash,
-                "WhitelistFeeChanged".to_string(),
+                "WhitelistFeeChanged",
                 vec![
                     StackItem::from_byte_string(contract_hash.as_byte_slice().as_slice()),
                     StackItem::from_byte_string(method.as_bytes()),

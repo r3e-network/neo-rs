@@ -152,7 +152,7 @@ fn neo_transfer_emits_neo_transfer_and_invokes_payment_before_gas_mints() {
     let names: Vec<(&str, UInt160)> = engine2
         .notifications()
         .iter()
-        .map(|n| (n.event_name.as_str(), n.script_hash))
+        .map(|n| (n.event_name.as_ref(), n.script_hash))
         .collect();
     let gas_hash = crate::native::gas_token::GasToken::new().hash();
     assert_eq!(

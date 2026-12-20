@@ -32,7 +32,7 @@ impl OracleContract {
             },
         ];
         engine
-            .send_notification(self.hash, "OracleRequest".to_string(), state)
+            .send_notification(self.hash, "OracleRequest", state)
             .map_err(Error::native_contract)
     }
 
@@ -49,7 +49,7 @@ impl OracleContract {
             StackItem::from_byte_string(request.original_tx_id.as_byte_slice().as_slice()),
         ];
         engine
-            .send_notification(self.hash, "OracleResponse".to_string(), state)
+            .send_notification(self.hash, "OracleResponse", state)
             .map_err(Error::native_contract)
     }
 }

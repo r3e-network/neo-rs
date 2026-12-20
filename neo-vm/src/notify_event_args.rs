@@ -3,6 +3,7 @@
 use crate::StackItem;
 use crate::interoperable::Interoperable;
 use neo_primitives::{UInt160, Verifiable};
+use std::borrow::Cow;
 use std::fmt;
 use std::sync::{Arc, OnceLock};
 
@@ -16,7 +17,7 @@ pub struct NotifyEventArgs {
     pub script_hash: UInt160,
 
     /// The name of the event
-    pub event_name: String,
+    pub event_name: Cow<'static, str>,
 
     /// The arguments of the event
     pub state: Vec<StackItem>,
@@ -47,13 +48,13 @@ impl NotifyEventArgs {
     pub fn new(
         container: Arc<dyn Verifiable>,
         script_hash: UInt160,
-        event_name: String,
+        event_name: impl Into<Cow<'static, str>>,
         state: Vec<StackItem>,
     ) -> Self {
         Self {
             script_container: Some(container),
             script_hash,
-            event_name,
+            event_name: event_name.into(),
             state,
             state_array: OnceLock::new(),
         }
@@ -63,13 +64,13 @@ impl NotifyEventArgs {
     pub fn new_with_optional_container(
         container: Option<Arc<dyn Verifiable>>,
         script_hash: UInt160,
-        event_name: String,
+        event_name: impl Into<Cow<'static, str>>,
         state: Vec<StackItem>,
     ) -> Self {
         Self {
             script_container: container,
             script_hash,
-            event_name,
+            event_name: event_name.into(),
             state,
             state_array: OnceLock::new(),
         }

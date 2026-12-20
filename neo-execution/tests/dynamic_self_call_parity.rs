@@ -370,7 +370,7 @@ fn caught_exception_in_dynamic_self_call_rolls_back_inner_storage_and_notificati
     let event_names: Vec<&str> = engine
         .notifications()
         .iter()
-        .map(|n| n.event_name.as_str())
+        .map(|n| n.event_name.as_ref())
         .collect();
     assert_eq!(event_names, vec!["outer_event"]);
 }

@@ -226,13 +226,13 @@ impl NativeContract for NeoToken {
                 let new_array = StackItem::from_array(
                     new_keys
                         .iter()
-                        .map(|pk| StackItem::from_byte_string(pk.as_bytes().to_vec()))
+                        .map(|pk| StackItem::from_byte_string(pk.as_bytes()))
                         .collect::<Vec<_>>(),
                 );
                 engine
                     .send_notification(
                         self.hash(),
-                        "CommitteeChanged".to_string(),
+                        "CommitteeChanged",
                         vec![old_array, new_array],
                     )
                     .native_err()?;

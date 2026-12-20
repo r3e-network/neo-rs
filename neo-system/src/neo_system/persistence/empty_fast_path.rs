@@ -637,7 +637,7 @@ impl EmptyBatchFastState {
             vec![NotifyEventArgs::new_with_optional_container(
                 None,
                 self.gas.hash(),
-                "Transfer".to_string(),
+                "Transfer",
                 vec![
                     StackItem::null(),
                     StackItem::from_byte_string(reward_account.as_byte_slice().as_slice()),

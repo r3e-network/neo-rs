@@ -249,7 +249,7 @@ impl ApplicationEngine {
     pub fn send_notification(
         &mut self,
         script_hash: UInt160,
-        event_name: String,
+        event_name: impl Into<std::borrow::Cow<'static, str>>,
         state: Vec<StackItem>,
     ) -> Result<(), String> {
         self.send_notification_counted(script_hash, event_name, state)
@@ -260,7 +260,7 @@ impl ApplicationEngine {
     pub fn send_notification_counted(
         &mut self,
         script_hash: UInt160,
-        event_name: String,
+        event_name: impl Into<std::borrow::Cow<'static, str>>,
         state: Vec<StackItem>,
     ) -> Result<i64, String> {
         if self.is_hardfork_enabled(Hardfork::HfEchidna)

@@ -162,13 +162,13 @@ impl RoleManagement {
             let new_nodes = StackItem::from_array(
                 public_keys
                     .iter()
-                    .map(|key| StackItem::from_byte_string(key.as_bytes().to_vec()))
+                    .map(|key| StackItem::from_byte_string(key.as_bytes()))
                     .collect::<Vec<_>>(),
             );
             engine
                 .send_notification(
                     self.hash,
-                    "Designation".to_string(),
+                    "Designation",
                     vec![
                         StackItem::from_int(role as i64),
                         StackItem::from_int(persisting_index as i64),
@@ -181,7 +181,7 @@ impl RoleManagement {
             engine
                 .send_notification(
                     self.hash,
-                    "Designation".to_string(),
+                    "Designation",
                     vec![
                         StackItem::from_int(role as i64),
                         StackItem::from_int(persisting_index as i64),

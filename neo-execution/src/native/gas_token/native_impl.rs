@@ -57,7 +57,7 @@ fn emit_gas_transfer_notification_i128(
     engine
         .send_notification(
             contract_hash,
-            "Transfer".to_string(),
+            "Transfer",
             vec![from_item, to_item, amount_item],
         )
         .map_err(CoreError::native_contract)
@@ -322,7 +322,7 @@ impl GasToken {
         engine
             .send_notification(
                 contract_hash,
-                "Transfer".to_string(),
+                "Transfer",
                 vec![from_item.clone(), to_item, amount_item],
             )
             .map_err(CoreError::native_contract)?;

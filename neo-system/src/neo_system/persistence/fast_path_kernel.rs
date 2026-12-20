@@ -152,7 +152,7 @@ pub(super) fn make_gas_transfer_notification(
     Some(NotifyEventArgs::new_with_optional_container(
         container.cloned(),
         gas_hash,
-        "Transfer".to_string(),
+        "Transfer",
         vec![from_item, to_item, StackItem::from_i64(amount_i64)],
     ))
 }

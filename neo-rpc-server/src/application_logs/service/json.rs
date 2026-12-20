@@ -41,7 +41,7 @@ pub(super) fn notification_to_json(event: &NotifyEventArgs, max_stack_size: usiz
     );
     notification.insert(
         "eventname".to_string(),
-        Value::String(event.event_name.clone()),
+        Value::String(event.event_name.clone().into_owned()),
     );
 
     let state_values = event

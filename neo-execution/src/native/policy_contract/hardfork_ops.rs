@@ -345,7 +345,7 @@ impl PolicyContract {
         engine
             .send_notification(
                 self.hash,
-                Self::HARDFORK_ACTIVATION_SCHEDULED_EVENT_NAME.to_string(),
+                Self::HARDFORK_ACTIVATION_SCHEDULED_EVENT_NAME,
                 vec![
                     StackItem::from_byte_string(name),
                     StackItem::from_int(i64::from(activation_height)),

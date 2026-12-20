@@ -345,7 +345,7 @@ impl PolicyContract {
             engine
                 .send_notification(
                     self.hash,
-                    "RecoveredFund".to_string(),
+                    "RecoveredFund",
                     vec![StackItem::from_byte_string(account.as_byte_slice().as_slice())],
                 )
                 .native_err()?;

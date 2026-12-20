@@ -64,7 +64,7 @@ pub(crate) fn emit_transfer_notification(
     engine
         .send_notification(
             contract_hash,
-            "Transfer".to_string(),
+            "Transfer",
             vec![from_item, to_item, amount_item],
         )
         .map_err(Error::native_contract)?;

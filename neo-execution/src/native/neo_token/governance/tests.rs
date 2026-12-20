@@ -237,7 +237,7 @@ fn vote_emits_vote_notification_before_gas_transfer() {
     let names: Vec<(&str, UInt160)> = engine2
         .notifications()
         .iter()
-        .map(|n| (n.event_name.as_str(), n.script_hash))
+        .map(|n| (n.event_name.as_ref(), n.script_hash))
         .collect();
     assert_eq!(names, vec![("Vote", neo.hash()), ("Transfer", gas.hash())]);
 }

@@ -504,9 +504,9 @@ impl NeoToken {
         engine
             .send_notification(
                 self.hash(),
-                "CandidateStateChanged".to_string(),
+                "CandidateStateChanged",
                 vec![
-                    StackItem::from_byte_string(pubkey.as_bytes().to_vec()),
+                    StackItem::from_byte_string(pubkey.as_bytes()),
                     StackItem::from_bool(true),
                     StackItem::from_int(state.votes.clone()),
                 ],
@@ -549,9 +549,9 @@ impl NeoToken {
         engine
             .send_notification(
                 self.hash(),
-                "CandidateStateChanged".to_string(),
+                "CandidateStateChanged",
                 vec![
-                    StackItem::from_byte_string(pubkey.as_bytes().to_vec()),
+                    StackItem::from_byte_string(pubkey.as_bytes()),
                     StackItem::from_bool(false),
                     StackItem::from_int(state.votes.clone()),
                 ],
@@ -722,14 +722,14 @@ impl NeoToken {
         engine
             .send_notification(
                 self.hash(),
-                "Vote".to_string(),
+                "Vote",
                 vec![
                     StackItem::from_byte_string(account.as_byte_slice().as_slice()),
                     from.as_ref().map_or_else(StackItem::null, |pk| {
-                        StackItem::from_byte_string(pk.as_bytes().to_vec())
+                        StackItem::from_byte_string(pk.as_bytes())
                     }),
                     vote_to.as_ref().map_or_else(StackItem::null, |pk| {
-                        StackItem::from_byte_string(pk.as_bytes().to_vec())
+                        StackItem::from_byte_string(pk.as_bytes())
                     }),
                     StackItem::from_int(state_account.balance),
                 ],
