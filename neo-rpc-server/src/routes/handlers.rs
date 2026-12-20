@@ -238,10 +238,49 @@ fn heavy_rpc_busy_error() -> RpcError {
     )
 }
 
+#[inline]
+fn starts_with_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack
+        .get(..needle.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(needle))
+}
+
+/// Single-pass zero-allocation pre-check that returns `false` only when `body`
+/// contains no JSON escapes and none of the ASCII substrings matched by
+/// [`is_heavy_rpc_method`] (case-insensitively), allowing light RPC requests to
+/// skip the preliminary `MethodPeek` JSON parse completely.
+pub(super) fn body_contains_heavy_method_hint(body: &[u8]) -> bool {
+    for (idx, &byte) in body.iter().enumerate() {
+        if byte == b'\\' {
+            return true;
+        }
+        let rest = &body[idx..];
+        let matched = match byte | 0x20 {
+            b'i' => {
+                starts_with_ascii_ci(rest, b"invokescript")
+                    || starts_with_ascii_ci(rest, b"invokefunction")
+                    || starts_with_ascii_ci(rest, b"invokecontractverify")
+            }
+            b'g' => starts_with_ascii_ci(rest, b"getproof"),
+            b'f' => starts_with_ascii_ci(rest, b"findstates"),
+            b'd' => starts_with_ascii_ci(rest, b"debugtrace"),
+            b'e' => starts_with_ascii_ci(rest, b"experimental_agentsimulatetransaction"),
+            _ => false,
+        };
+        if matched {
+            return true;
+        }
+    }
+    false
+}
+
 /// Zero-`Value` JSON scanner that counts heavy RPC invocations in a POST body
 /// (single object or batch array), handling JSON escapes and tolerating
 /// non-string `"method"` fields without aborting the scan of later entries.
 pub(super) fn count_heavy_rpc_invocations(body: &[u8]) -> usize {
+    if !body_contains_heavy_method_hint(body) {
+        return 0;
+    }
     struct MethodString(Option<String>);
 
     impl<'de> serde::Deserialize<'de> for MethodString {

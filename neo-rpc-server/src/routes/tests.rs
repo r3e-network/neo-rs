@@ -459,3 +459,37 @@ fn heavy_rpc_scanner_tolerates_non_string_method_and_counts_entries() {
         0
     );
 }
+
+#[test]
+fn heavy_rpc_byte_precheck_skips_light_requests_and_keeps_escapes_and_mixed_case() {
+    assert!(!handlers::body_contains_heavy_method_hint(
+        br#"{"jsonrpc":"2.0","id":1,"method":"getblockcount","params":[]}"#
+    ));
+    assert!(!handlers::body_contains_heavy_method_hint(
+        br#"{"jsonrpc":"2.0","id":2,"method":"sendrawtransaction","params":["AA=="]}"#
+    ));
+    assert!(!handlers::body_may_invoke_heavy_rpc(
+        br#"[{"jsonrpc":"2.0","id":1,"method":"getbestblockhash","params":[]}]"#
+    ));
+
+    // Mixed-case heavy method must hit the hint and be counted.
+    let mixed = br#"{"jsonrpc":"2.0","id":3,"method":"InVoKeFuNcTiOn","params":[]}"#;
+    assert!(handlers::body_contains_heavy_method_hint(mixed));
+    assert_eq!(handlers::count_heavy_rpc_invocations(mixed), 1);
+
+    // Prefix match for debugtrace* and full match for agent simulation.
+    let trace = br#"{"jsonrpc":"2.0","id":4,"method":"DebugTraceTransaction","params":[]}"#;
+    assert!(handlers::body_contains_heavy_method_hint(trace));
+    assert_eq!(handlers::count_heavy_rpc_invocations(trace), 1);
+
+    // Unicode-escaped heavy method must bypass the fast skip via the backslash check.
+    let escaped = br#"{"jsonrpc":"2.0","id":5,"method":"\u0069nvokescript","params":[]}"#;
+    assert!(handlers::body_contains_heavy_method_hint(escaped));
+    assert_eq!(handlers::count_heavy_rpc_invocations(escaped), 1);
+
+    // Non-heavy mention inside params sets the hint safely, then JSON scan returns 0.
+    let params_only =
+        br#"{"jsonrpc":"2.0","id":6,"method":"getblockcount","params":["findstates"]}"#;
+    assert!(handlers::body_contains_heavy_method_hint(params_only));
+    assert_eq!(handlers::count_heavy_rpc_invocations(params_only), 0);
+}
