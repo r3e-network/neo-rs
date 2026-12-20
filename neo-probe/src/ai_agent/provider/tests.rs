@@ -254,5 +254,8 @@ fn hermes_json_payload_strips_think_blocks_and_unwraps_tool_calls() {
     );
 
     let plain = "  {\"status\":\"healthy\"}  ";
-    assert_eq!(extract_hermes_json_payload(plain), "{\"status\":\"healthy\"}");
+    assert_eq!(
+        extract_hermes_json_payload(plain),
+        "{\"status\":\"healthy\"}"
+    );
 }

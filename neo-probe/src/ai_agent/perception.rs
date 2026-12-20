@@ -1,7 +1,9 @@
 //! Five-plane autonomous perception snapshots, SLI scoring, and deterministic anomaly detectors.
 
 use crate::ai_agent::constitution::AiConstitution;
-use crate::ai_agent::evidence::{EvidenceAuthority, EvidenceItem, EvidenceKind, EvidenceRecord, EvidenceSource};
+use crate::ai_agent::evidence::{
+    EvidenceAuthority, EvidenceItem, EvidenceKind, EvidenceRecord, EvidenceSource,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -165,7 +167,11 @@ pub fn compute_sli(snap: &NodePerceptionSnapshot) -> NodeSliScore {
     } else {
         0
     };
-    let root_penalty = snap.chain.state_root_lag_blocks.saturating_mul(50).min(2_000);
+    let root_penalty = snap
+        .chain
+        .state_root_lag_blocks
+        .saturating_mul(50)
+        .min(2_000);
     let sync_bps = 10_000u32
         .saturating_sub(lag_penalty)
         .saturating_sub(stall_penalty)
@@ -205,7 +211,9 @@ pub fn compute_sli(snap: &NodePerceptionSnapshot) -> NodeSliScore {
         .saturating_sub(err_penalty) as u16;
 
     let fill_penalty = if snap.mempool.fill_ratio_bps > 7_000 {
-        u32::from(snap.mempool.fill_ratio_bps - 7_000).saturating_mul(2).min(5_000)
+        u32::from(snap.mempool.fill_ratio_bps - 7_000)
+            .saturating_mul(2)
+            .min(5_000)
     } else {
         0
     };
@@ -347,7 +355,11 @@ impl AnomalyDetectorSuite {
         let height = snap.chain.local_height;
         let now = snap.captured_at_unix_ms.max(1);
 
-        let mint = |suffix: &str, kind: AnomalyKind, target: Option<String>, summary: String, extra: BTreeMap<String, serde_json::Value>| {
+        let mint = |suffix: &str,
+                    kind: AnomalyKind,
+                    target: Option<String>,
+                    summary: String,
+                    extra: BTreeMap<String, serde_json::Value>| {
             let mut fields = extra;
             fields.insert("rule_version".to_string(), json!(PERCEPTION_RULE_VERSION));
             fields.insert("anomaly".to_string(), json!(kind.as_str()));
@@ -384,8 +396,14 @@ impl AnomalyDetectorSuite {
             && snap.chain.header_lag_blocks > 0
         {
             let mut fields = BTreeMap::new();
-            fields.insert("ms_since_last_block".to_string(), json!(snap.chain.ms_since_last_block));
-            fields.insert("header_lag_blocks".to_string(), json!(snap.chain.header_lag_blocks));
+            fields.insert(
+                "ms_since_last_block".to_string(),
+                json!(snap.chain.ms_since_last_block),
+            );
+            fields.insert(
+                "header_lag_blocks".to_string(),
+                json!(snap.chain.header_lag_blocks),
+            );
             if let Some(a) = mint(
                 "stall",
                 AnomalyKind::ConsensusStall,
@@ -441,9 +459,18 @@ impl AnomalyDetectorSuite {
 
         if snap.rpc.heavy_rejected_delta >= thresholds.rpc_saturation_reject_threshold {
             let mut fields = BTreeMap::new();
-            fields.insert("heavy_rejected_delta".to_string(), json!(snap.rpc.heavy_rejected_delta));
-            fields.insert("heavy_in_flight".to_string(), json!(snap.rpc.heavy_in_flight));
-            fields.insert("heavy_effective_cap".to_string(), json!(snap.rpc.heavy_effective_cap));
+            fields.insert(
+                "heavy_rejected_delta".to_string(),
+                json!(snap.rpc.heavy_rejected_delta),
+            );
+            fields.insert(
+                "heavy_in_flight".to_string(),
+                json!(snap.rpc.heavy_in_flight),
+            );
+            fields.insert(
+                "heavy_effective_cap".to_string(),
+                json!(snap.rpc.heavy_effective_cap),
+            );
             if let Some(a) = mint(
                 "rpc",
                 AnomalyKind::RpcHeavySaturation,
@@ -462,8 +489,14 @@ impl AnomalyDetectorSuite {
             && snap.mempool.fill_ratio_bps >= thresholds.mempool_spam_fill_bps
         {
             let mut fields = BTreeMap::new();
-            fields.insert("fill_ratio_bps".to_string(), json!(snap.mempool.fill_ratio_bps));
-            fields.insert("verified_count".to_string(), json!(snap.mempool.verified_count));
+            fields.insert(
+                "fill_ratio_bps".to_string(),
+                json!(snap.mempool.fill_ratio_bps),
+            );
+            fields.insert(
+                "verified_count".to_string(),
+                json!(snap.mempool.verified_count),
+            );
             fields.insert("capacity".to_string(), json!(snap.mempool.capacity));
             if let Some(a) = mint(
                 "mempool",
@@ -586,6 +619,10 @@ mod tests {
         assert!(kinds.contains(&AnomalyKind::RpcHeavySaturation));
         assert!(kinds.contains(&AnomalyKind::MempoolSpamFlood));
         assert!(kinds.contains(&AnomalyKind::ExecutionFaultSpike));
-        assert!(findings.iter().all(|f| f.evidence.verify_integrity().is_ok()));
+        assert!(
+            findings
+                .iter()
+                .all(|f| f.evidence.verify_integrity().is_ok())
+        );
     }
 }

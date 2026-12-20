@@ -649,11 +649,21 @@ pub fn handle_mcp_request_with_ai(
                 })
             };
             let payload = match uri {
-                "neo://node/constitution" => Ok(ai_bridge.map_or_else(unavailable, McpAiOpsBridge::constitution)),
-                "neo://node/perception/live" => Ok(ai_bridge.map_or_else(unavailable, McpAiOpsBridge::perceive_node)),
-                "neo://node/defenses/active" => Ok(ai_bridge.map_or_else(unavailable, McpAiOpsBridge::active_defenses)),
-                "neo://node/memory/episodic" => Ok(ai_bridge.map_or_else(unavailable, |b| b.query_episodic_memory("", 20))),
-                "neo://node/skills/catalog" => Ok(ai_bridge.map_or_else(unavailable, McpAiOpsBridge::list_learned_skills)),
+                "neo://node/constitution" => {
+                    Ok(ai_bridge.map_or_else(unavailable, McpAiOpsBridge::constitution))
+                }
+                "neo://node/perception/live" => {
+                    Ok(ai_bridge.map_or_else(unavailable, McpAiOpsBridge::perceive_node))
+                }
+                "neo://node/defenses/active" => {
+                    Ok(ai_bridge.map_or_else(unavailable, McpAiOpsBridge::active_defenses))
+                }
+                "neo://node/memory/episodic" => {
+                    Ok(ai_bridge.map_or_else(unavailable, |b| b.query_episodic_memory("", 20)))
+                }
+                "neo://node/skills/catalog" => {
+                    Ok(ai_bridge.map_or_else(unavailable, McpAiOpsBridge::list_learned_skills))
+                }
                 other => Err(format!("unknown MCP resource URI: '{other}'")),
             };
             match payload {
@@ -714,15 +724,14 @@ pub fn handle_mcp_request_with_ai(
                     jsonrpc: "2.0",
                     id,
                     result: None,
-                    error: Some(json!({ "code": -32602, "message": format!("unknown prompt: '{name}'") })),
+                    error: Some(
+                        json!({ "code": -32602, "message": format!("unknown prompt: '{name}'") }),
+                    ),
                 },
             }
         }
         "tools/list" => {
-            let mut tools = mcp_tool_catalog()
-                .as_array()
-                .cloned()
-                .unwrap_or_default();
+            let mut tools = mcp_tool_catalog().as_array().cloned().unwrap_or_default();
             if ai_bridge.is_some() {
                 tools.extend(ai_tool_catalog());
             }
@@ -1292,7 +1301,13 @@ mod tests {
             Some(&bridge),
             false,
         );
-        assert_eq!(res_list.result.unwrap()["resources"].as_array().unwrap().len(), 5);
+        assert_eq!(
+            res_list.result.unwrap()["resources"]
+                .as_array()
+                .unwrap()
+                .len(),
+            5
+        );
 
         let res_read = handle_mcp_request_with_ai(
             &McpRequest {
@@ -1322,7 +1337,13 @@ mod tests {
             Some(&bridge),
             false,
         );
-        assert_eq!(prompts.result.unwrap()["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            prompts.result.unwrap()["messages"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
 
         // Unauthorized defense proposal returns -32001.
         let unauth = handle_mcp_request_with_ai(

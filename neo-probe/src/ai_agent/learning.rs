@@ -1,6 +1,8 @@
 //! Hash-chained episodic memory ledger and constitutionally bounded policy self-tuner.
 
-use crate::ai_agent::chain_journal::{ChainedRecord, ChainJournal, GENESIS_HASH, RotationCheckpoint, RotationPolicy};
+use crate::ai_agent::chain_journal::{
+    ChainJournal, ChainedRecord, GENESIS_HASH, RotationCheckpoint, RotationPolicy,
+};
 use crate::ai_agent::defense::DecisionOrigin;
 use crate::ai_agent::operations::OperationalAction;
 use crate::ai_agent::perception::{AdaptiveThresholds, AnomalyKind};
@@ -456,10 +458,7 @@ impl EpisodicMemoryLedger {
                     if tf == 0.0 {
                         continue;
                     }
-                    let df = docs
-                        .iter()
-                        .filter(|d| d.contains(term.as_str()))
-                        .count() as f64;
+                    let df = docs.iter().filter(|d| d.contains(term.as_str())).count() as f64;
                     let idf = ((n - df + 0.5) / (df + 0.5) + 1.0).ln();
                     score += idf * (tf * (k1 + 1.0)) / (tf + k1 * (1.0 - b + b * dl / avg_dl));
                 }
@@ -468,7 +467,11 @@ impl EpisodicMemoryLedger {
             .collect();
 
         scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-        scored.into_iter().take(cap).map(|(_, _, r)| r.clone()).collect()
+        scored
+            .into_iter()
+            .take(cap)
+            .map(|(_, _, r)| r.clone())
+            .collect()
     }
 
     /// Returns aggregate summary statistics for the episodic memory ledger.
@@ -544,9 +547,8 @@ impl AdaptivePolicyTuner {
                             thresholds.mempool_defense_fee_bps.saturating_sub(500);
                     }
                     AnomalyKind::RpcHeavySaturation => {
-                        thresholds.rpc_saturation_reject_threshold = thresholds
-                            .rpc_saturation_reject_threshold
-                            .saturating_add(1);
+                        thresholds.rpc_saturation_reject_threshold =
+                            thresholds.rpc_saturation_reject_threshold.saturating_add(1);
                     }
                     AnomalyKind::ConsensusStall
                     | AnomalyKind::ExecutionFaultSpike
@@ -563,9 +565,8 @@ impl AdaptivePolicyTuner {
                             thresholds.mempool_defense_fee_bps.saturating_add(500);
                     }
                     AnomalyKind::RpcHeavySaturation => {
-                        thresholds.rpc_saturation_reject_threshold = thresholds
-                            .rpc_saturation_reject_threshold
-                            .saturating_sub(1);
+                        thresholds.rpc_saturation_reject_threshold =
+                            thresholds.rpc_saturation_reject_threshold.saturating_sub(1);
                     }
                     AnomalyKind::ConsensusStall
                     | AnomalyKind::ExecutionFaultSpike
@@ -581,7 +582,11 @@ impl AdaptivePolicyTuner {
 
     /// Returns the recorded stats for `(anomaly, action)` if present.
     #[must_use]
-    pub fn arm_stats(&self, anomaly: AnomalyKind, action: OperationalAction) -> Option<PlaybookArmStats> {
+    pub fn arm_stats(
+        &self,
+        anomaly: AnomalyKind,
+        action: OperationalAction,
+    ) -> Option<PlaybookArmStats> {
         let key = (format!("{anomaly:?}"), format!("{action:?}"));
         self.arms.get(&key).copied()
     }
@@ -666,7 +671,8 @@ mod tests {
             );
         }
         assert!(
-            thresholds.mempool_defense_fee_bps <= AiConstitution::ABSOLUTE_MAX_MEMPOOL_FEE_FLOOR_BPS
+            thresholds.mempool_defense_fee_bps
+                <= AiConstitution::ABSOLUTE_MAX_MEMPOOL_FEE_FLOOR_BPS
         );
 
         for _ in 0..500 {

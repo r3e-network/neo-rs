@@ -6,11 +6,12 @@ use neo_cryptography::{Crypto, Hex};
 use neo_primitives::codec::BinaryWriter;
 use neo_primitives::{UInt160, UInt256};
 use neo_probe::ai_agent::{
-    AdmissionVerdict, ChainBlockHash, ChainHost, DiagnosticsSection, DurableActionStore,
-    ExecutionObservation, ExecutionObservationHost, MempoolHost, PeerObservation, ProbeCompletion,
+    AdmissionVerdict, AiConstitution, ChainBlockHash, ChainHost, DiagnosticsSection,
+    DurableActionStore, ExecutionObservation, ExecutionObservationHost, MempoolHost,
+    NetworkDefenseHost, P2pThreatPlane, PeerObservation, PeerThreatSample, ProbeCompletion,
     ProbeControl, ProbeHost, ProbeJob, ProbeSession, ProbeSessionConfig, ProbeSubmissionError,
-    QuarantineConfig, QuarantineExpiryReview, QuarantineMetadata, RuntimeHost, SenderQuarantine,
-    UnsignedTransaction, is_sender_authorized_failure,
+    QuarantineConfig, QuarantineExpiryReview, QuarantineMetadata, RpcPressurePlane, RpcShieldHost,
+    RuntimeHost, SenderQuarantine, UnsignedTransaction, is_sender_authorized_failure,
 };
 use neo_probe::containment::NativeProbeContainment;
 use neo_probe::controller::{
@@ -22,26 +23,261 @@ use neo_system::mempool::{
     QuarantineConfig as MempoolQuarantineConfig, QuarantineMetadata as MempoolQuarantineMetadata,
 };
 use neo_system::{NeoSystem, TransactionExecutionObservation};
+use parking_lot::{Mutex as ParkingMutex, RwLock as ParkingRwLock};
+use std::net::IpAddr;
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, Weak};
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
+
+/// Late-bound bridge giving [`RpcShieldHost`] live telemetry and cap control
+/// once the RPC server listener finishes starting.
+#[derive(Debug, Default)]
+pub(crate) struct RpcShieldBinding {
+    server: OnceLock<Weak<ParkingRwLock<neo_rpc_server::RpcServer>>>,
+    prev_sample: ParkingMutex<Option<(Instant, u64, u64, u64)>>,
+}
+
+impl RpcShieldBinding {
+    pub(crate) fn bind(&self, server: &Arc<ParkingRwLock<neo_rpc_server::RpcServer>>) {
+        let _ = self.server.set(Arc::downgrade(server));
+    }
+
+    fn server(&self) -> Option<Arc<ParkingRwLock<neo_rpc_server::RpcServer>>> {
+        self.server.get().and_then(Weak::upgrade)
+    }
+}
+
+impl RpcShieldHost for RpcShieldBinding {
+    fn rpc_pressure_snapshot(&self) -> RpcPressurePlane {
+        let Some(server) = self.server() else {
+            return RpcPressurePlane::default();
+        };
+        let Some(guard) = server.try_read() else {
+            return RpcPressurePlane::default();
+        };
+        let (req_total, err_total, active_ws) = guard.rpc_telemetry_counts();
+        let (in_flight, effective_cap, configured_max, rejected_total) =
+            guard.heavy_call_limiter().stats();
+        drop(guard);
+
+        let now = Instant::now();
+        let (requests_per_sec, errors_per_sec, heavy_rejected_delta) = {
+            let mut prev = self.prev_sample.lock();
+            if let Some((prev_t, prev_req, prev_err, prev_rej)) = *prev {
+                let elapsed = now.saturating_duration_since(prev_t).as_secs_f64();
+                if elapsed > 0.05 {
+                    let rps = (req_total.saturating_sub(prev_req) as f64 / elapsed).round() as u64;
+                    let eps = (err_total.saturating_sub(prev_err) as f64 / elapsed).round() as u64;
+                    let rej_delta = rejected_total.saturating_sub(prev_rej);
+                    *prev = Some((now, req_total, err_total, rejected_total));
+                    (rps, eps, rej_delta)
+                } else {
+                    (0, 0, 0)
+                }
+            } else {
+                *prev = Some((now, req_total, err_total, rejected_total));
+                (0, 0, 0)
+            }
+        };
+
+        RpcPressurePlane {
+            requests_per_sec,
+            errors_per_sec,
+            heavy_in_flight: in_flight,
+            heavy_effective_cap: effective_cap,
+            heavy_configured_max: configured_max,
+            heavy_rejected_delta,
+            active_ws_sessions: active_ws,
+        }
+    }
+
+    fn set_heavy_rpc_cap(&self, cap: usize) -> Result<usize, String> {
+        let Some(server) = self.server() else {
+            return Err("RPC server not yet bound".to_owned());
+        };
+        let limiter = server.read().heavy_call_limiter();
+        Ok(limiter.set_effective_cap(cap))
+    }
+
+    fn restore_heavy_rpc_cap(&self) -> Result<usize, String> {
+        let Some(server) = self.server() else {
+            return Err("RPC server not yet bound".to_owned());
+        };
+        let limiter = server.read().heavy_call_limiter();
+        let (_, _, max_cap, _) = limiter.stats();
+        Ok(limiter.set_effective_cap(max_cap))
+    }
+}
 
 struct SystemAiAgentHost {
     system: Arc<NeoSystem>,
     /// Node task registry: the two forwarding tasks of this host are tracked
     /// and stop on the node's cooperative shutdown signal.
     tasks: BackgroundTasks,
+    /// Seed and trusted peer IPs constitutionally shielded from AI bans.
+    protected_peers: Vec<IpAddr>,
 }
 
+#[cfg(test)]
 pub(crate) fn runtime_host(system: Arc<NeoSystem>, tasks: BackgroundTasks) -> RuntimeHost {
-    let host = Arc::new(SystemAiAgentHost { system, tasks });
-    RuntimeHost {
+    runtime_host_with_defense(system, tasks, Vec::new()).0
+}
+
+pub(crate) fn runtime_host_with_defense(
+    system: Arc<NeoSystem>,
+    tasks: BackgroundTasks,
+    protected_peers: Vec<IpAddr>,
+) -> (RuntimeHost, Arc<RpcShieldBinding>) {
+    let shield = Arc::new(RpcShieldBinding::default());
+    let host = Arc::new(SystemAiAgentHost {
+        system,
+        tasks,
+        protected_peers,
+    });
+    let runtime_host = RuntimeHost {
         chain: host.clone(),
         mempool: host.clone(),
         execution: host.clone(),
-        probe: host,
-        network_defense: Arc::new(neo_probe::ai_agent::NoopNetworkDefenseHost),
-        rpc_shield: Arc::new(neo_probe::ai_agent::NoopRpcShieldHost),
+        probe: host.clone(),
+        network_defense: host,
+        rpc_shield: shield.clone(),
+    };
+    (runtime_host, shield)
+}
+
+impl NetworkDefenseHost for SystemAiAgentHost {
+    fn peer_threat_snapshot(&self, misbehavior_threshold: i32) -> P2pThreatPlane {
+        let Ok(Some(node)) = self.system.context().local_node_service() else {
+            return P2pThreatPlane::default();
+        };
+        let (inbound_peers, outbound_peers) = node.connection_direction_counts();
+        let connected_peers = node.connected_peers_count();
+        let active_bans = node.active_ban_count();
+        let misbehaving_peers = node
+            .reputation_tracker()
+            .try_misbehaving_peers(misbehavior_threshold, 16)
+            .into_iter()
+            .map(|(ip, score, violations)| PeerThreatSample {
+                ip: ip.to_string(),
+                reputation_score: score,
+                violations,
+            })
+            .collect();
+        P2pThreatPlane {
+            connected_peers: u32::try_from(connected_peers).unwrap_or(u32::MAX),
+            inbound_peers: u32::try_from(inbound_peers).unwrap_or(u32::MAX),
+            outbound_peers: u32::try_from(outbound_peers).unwrap_or(u32::MAX),
+            active_bans,
+            misbehaving_peers,
+        }
+    }
+
+    fn protected_peers(&self) -> Vec<IpAddr> {
+        self.protected_peers.clone()
+    }
+
+    fn quarantine_peer_ip(&self, ip: IpAddr, ttl_ms: u64, reason: &str) -> Result<(), String> {
+        if AiConstitution::is_protected_ip(ip, &self.protected_peers) {
+            return Err(format!("refused to ban constitutionally protected IP {ip}"));
+        }
+        let Ok(Some(node)) = self.system.context().local_node_service() else {
+            return Err("P2P local node service unavailable".to_owned());
+        };
+        let connected = u32::try_from(node.connected_peers_count()).unwrap_or(u32::MAX);
+        if connected <= AiConstitution::ABSOLUTE_MIN_HEALTHY_PEERS {
+            return Err("anti-eclipse floor prevents banning additional peers".to_owned());
+        }
+        let clamped_ttl = AiConstitution::clamp_lease_ttl_ms(ttl_ms);
+        node.ban_peer(ip, Duration::from_millis(clamped_ttl), reason.to_owned());
+        Ok(())
+    }
+
+    fn release_peer_ip(&self, ip: IpAddr) -> bool {
+        self.system
+            .context()
+            .local_node_service()
+            .ok()
+            .flatten()
+            .is_some_and(|node| node.unban_peer(&ip))
+    }
+}
+
+/// Decoupled MCP 2.0 AI operations bridge backed by [`neo_probe::ai_agent::AiAgentRuntime`].
+#[cfg(feature = "mcp")]
+pub(crate) struct NodeMcpAiOpsBridge {
+    runtime: Arc<neo_probe::ai_agent::AiAgentRuntime>,
+}
+
+#[cfg(feature = "mcp")]
+impl NodeMcpAiOpsBridge {
+    pub(crate) fn new(runtime: Arc<neo_probe::ai_agent::AiAgentRuntime>) -> Self {
+        Self { runtime }
+    }
+}
+
+#[cfg(feature = "mcp")]
+impl neo_rpc_server::mcp::McpAiOpsBridge for NodeMcpAiOpsBridge {
+    fn constitution(&self) -> serde_json::Value {
+        AiConstitution::manifest_json()
+    }
+
+    fn perceive_node(&self) -> serde_json::Value {
+        if let Some(snapshot) = self.runtime.latest_perception() {
+            return serde_json::to_value(snapshot).unwrap_or(serde_json::Value::Null);
+        }
+        let rt = Arc::clone(&self.runtime);
+        let sampled = std::thread::scope(|s| {
+            s.spawn(move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .ok()
+                    .map(|tokio_rt| tokio_rt.block_on(rt.sample_perception()))
+            })
+            .join()
+            .ok()
+            .flatten()
+        });
+        sampled.map_or(serde_json::Value::Null, |snap| {
+            serde_json::to_value(snap).unwrap_or(serde_json::Value::Null)
+        })
+    }
+
+    fn active_defenses(&self) -> serde_json::Value {
+        serde_json::to_value(self.runtime.active_defense_leases()).unwrap_or_default()
+    }
+
+    fn query_episodic_memory(&self, query: &str, limit: usize) -> serde_json::Value {
+        serde_json::to_value(self.runtime.query_episodes(query, limit)).unwrap_or_default()
+    }
+
+    fn list_learned_skills(&self) -> serde_json::Value {
+        serde_json::to_value(self.runtime.list_learned_skills()).unwrap_or_default()
+    }
+
+    fn read_learned_skill(&self, slug: &str) -> Option<String> {
+        self.runtime.read_learned_skill(slug)
+    }
+
+    fn propose_defense(&self, proposal: serde_json::Value) -> Result<serde_json::Value, String> {
+        let parsed: neo_probe::ai_agent::DefenseProposal = serde_json::from_value(proposal)
+            .map_err(|err| format!("invalid defense proposal: {err}"))?;
+        let rt = Arc::clone(&self.runtime);
+        let outcome = std::thread::scope(|s| {
+            s.spawn(move || {
+                let tokio_rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|err| format!("failed to build proposal runtime: {err}"))?;
+                tokio_rt
+                    .block_on(rt.submit_defense_proposal(parsed))
+                    .map_err(|rej| format!("{}: {}", rej.code, rej.reason))
+            })
+            .join()
+            .map_err(|_| "defense proposal worker panicked".to_owned())?
+        })?;
+        serde_json::to_value(outcome).map_err(|err| format!("serialization error: {err}"))
     }
 }
 
@@ -63,7 +299,8 @@ impl ChainHost for SystemAiAgentHost {
     }
 
     async fn peer_observation(&self) -> Option<PeerObservation> {
-        let peers = self.system.remote_node_snapshots().await.ok()?;
+        let node = self.system.context().local_node_service().ok().flatten()?;
+        let peers = node.remote_nodes();
         Some(PeerObservation {
             connected_peers: u64::try_from(peers.len()).unwrap_or(u64::MAX),
             max_peer_height: peers
@@ -235,6 +472,28 @@ impl MempoolHost for SystemAiAgentHost {
                 rule_version: review.rule_version,
             })
             .collect()
+    }
+
+    fn pool_counts(&self) -> Option<(usize, usize, usize)> {
+        let pool = self.system.mempool();
+        let guard = pool.try_lock()?;
+        Some((
+            guard.verified_count(),
+            guard.unverified_count(),
+            guard.capacity,
+        ))
+    }
+
+    fn ai_fee_floor_bps(&self) -> u32 {
+        self.system
+            .mempool()
+            .try_lock()
+            .map_or(10_000, |pool| pool.ai_fee_floor_bps())
+    }
+
+    fn set_ai_fee_floor_bps(&self, bps: u32) -> Result<u32, String> {
+        let clamped = AiConstitution::clamp_fee_floor_bps(bps);
+        Ok(self.system.mempool().lock().set_ai_fee_floor_bps(clamped))
     }
 }
 

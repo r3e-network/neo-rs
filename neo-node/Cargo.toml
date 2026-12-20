@@ -31,6 +31,8 @@ admin = ["neo-rpc-server/admin"]
 mcp = ["neo-rpc-server/mcp"]
 # Opt-in AI diagnostics runtime and mempool sender quarantine integration.
 ai-diagnostics = ["dep:neo-probe", "neo-system/quarantine"]
+# Complete AI-first autonomous node bundle (MDBX + OODA defense + MCP 2.0 + admin UI).
+ai-first = ["mdbx", "ai-diagnostics", "mcp", "admin"]
 # NeoFS archive block sync (`--neofs-sync` / `[neofs_sync]`): the ported
 # neo-go helper's gRPC client (object SEARCH/GET + container GET). tonic
 # and prost are optional dependencies of neo-fs, so this mirrors the

@@ -450,11 +450,21 @@ pub(super) fn ai_agent_source(profile: &Path, runtime: Arc<AiAgentRuntime>) -> J
             })
         });
         json!({
+            "constitution_version": neo_probe::ai_agent::CONSTITUTION_VERSION,
             "status": serde_json::to_value(runtime.status()).unwrap_or_default(),
+            "latest_perception": serde_json::to_value(runtime.latest_perception()).unwrap_or_default(),
+            "active_defense_leases": serde_json::to_value(runtime.active_defense_leases()).unwrap_or_default(),
+            "adaptive_thresholds": serde_json::to_value(runtime.adaptive_thresholds()).unwrap_or_default(),
+            "episodic_stats": serde_json::to_value(runtime.episodic_stats()).unwrap_or_default(),
+            "learned_skills": serde_json::to_value(runtime.list_learned_skills()).unwrap_or_default(),
             "config": {
                 "enabled": diagnostics.enabled,
                 "observe_only": diagnostics.observe_only,
                 "kill_switch": diagnostics.kill_switch,
+                "allow_peer_quarantine": diagnostics.allow_peer_quarantine,
+                "allow_rpc_shield": diagnostics.allow_rpc_shield,
+                "allow_mempool_fee_tuning": diagnostics.allow_mempool_fee_tuning,
+                "allow_autonomous_tuning": diagnostics.allow_autonomous_tuning,
                 "audit_enabled": diagnostics.audit_enabled,
                 "audit_path": diagnostics.audit_path,
                 "sampling_interval_ms": diagnostics.sampling_interval_ms,

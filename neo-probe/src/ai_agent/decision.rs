@@ -119,8 +119,10 @@ fn execute_defense_action(
             let snap = runtime.inner.host.rpc_shield.rpc_pressure_snapshot();
             let configured_max = snap.heavy_configured_max.max(1);
             let default_tightened = (configured_max / 2).max(1);
-            let target_cap =
-                AiConstitution::clamp_heavy_rpc_cap(heavy_rpc_cap.unwrap_or(default_tightened), configured_max);
+            let target_cap = AiConstitution::clamp_heavy_rpc_cap(
+                heavy_rpc_cap.unwrap_or(default_tightened),
+                configured_max,
+            );
             let _ = runtime
                 .inner
                 .host
@@ -181,19 +183,17 @@ impl AiAgentRuntime {
         let last_progress = self.inner.last_progress_unix_ms.load(Ordering::Acquire);
         let peer_obs = self.inner.host.chain.peer_observation().await;
         let max_peer_height = peer_obs.map_or_else(
-            || {
-                u32::try_from(self.inner.observed_peer_height.load(Ordering::Acquire))
-                    .unwrap_or(0)
-            },
+            || u32::try_from(self.inner.observed_peer_height.load(Ordering::Acquire)).unwrap_or(0),
             |p| u32::try_from(p.max_peer_height).unwrap_or(u32::MAX),
         );
         let (view_number, _, _) = self.latest_consensus_context().unwrap_or((0, 0, 0));
 
-        let mut p2p = self
-            .inner
-            .host
-            .network_defense
-            .peer_threat_snapshot(self.inner.adaptive_thresholds.lock().peer_misbehavior_score_threshold);
+        let mut p2p = self.inner.host.network_defense.peer_threat_snapshot(
+            self.inner
+                .adaptive_thresholds
+                .lock()
+                .peer_misbehavior_score_threshold,
+        );
         if let Some(obs) = peer_obs
             && p2p.connected_peers == 0
         {
@@ -201,12 +201,8 @@ impl AiAgentRuntime {
         }
 
         let rpc = self.inner.host.rpc_shield.rpc_pressure_snapshot();
-        let (verified_count, unverified_count, capacity) = self
-            .inner
-            .host
-            .mempool
-            .pool_counts()
-            .unwrap_or((0, 0, 0));
+        let (verified_count, unverified_count, capacity) =
+            self.inner.host.mempool.pool_counts().unwrap_or((0, 0, 0));
         let total = verified_count.saturating_add(unverified_count);
         let fill_ratio_bps = total
             .saturating_mul(10_000)
@@ -220,9 +216,9 @@ impl AiAgentRuntime {
 
         let stats = self.inner.evidence_ingress.stats();
         let queue_cap = self.inner.config.evidence_queue_capacity.max(1);
-        let queue_fill_bps =
-            ((stats.enqueued as usize % queue_cap).saturating_mul(10_000) / queue_cap).min(10_000)
-                as u16;
+        let queue_fill_bps = ((stats.enqueued as usize % queue_cap).saturating_mul(10_000)
+            / queue_cap)
+            .min(10_000) as u16;
 
         let snapshot = NodePerceptionSnapshot {
             captured_at_unix_ms: now,
@@ -331,7 +327,14 @@ impl AiAgentRuntime {
                     if decision != OperationalDecision::ObserveOnly {
                         rejections.push(format!("{action:?}: {decision:?}"));
                     }
-                    let _ = self.audit_action(&request, std::slice::from_ref(&anomaly.evidence), "evaluated", false).await;
+                    let _ = self
+                        .audit_action(
+                            &request,
+                            std::slice::from_ref(&anomaly.evidence),
+                            "evaluated",
+                            false,
+                        )
+                        .await;
                     continue;
                 }
                 let grant = self.inner.defense_leases.lock().try_grant(
@@ -423,7 +426,10 @@ impl AiAgentRuntime {
         else {
             return Err(DefenseProposalRejection {
                 code: "unknown_evidence",
-                reason: format!("evidence '{}' not found in live registry", proposal.evidence_id),
+                reason: format!(
+                    "evidence '{}' not found in live registry",
+                    proposal.evidence_id
+                ),
             });
         };
         if record.verify_integrity().is_err() || record.content_hash != proposal.evidence_hash {
@@ -456,7 +462,12 @@ impl AiAgentRuntime {
         match decision {
             OperationalDecision::ObserveOnly => {
                 let _ = self
-                    .audit_action(&request, std::slice::from_ref(&record), "observe_only", false)
+                    .audit_action(
+                        &request,
+                        std::slice::from_ref(&record),
+                        "observe_only",
+                        false,
+                    )
                     .await;
                 Ok(DefenseProposalReceipt {
                     executed: false,
@@ -469,9 +480,12 @@ impl AiAgentRuntime {
                 let snapshot = self.sample_perception().await;
                 let protected = self.inner.host.network_defense.protected_peers();
                 let ttl_ms = AiConstitution::clamp_lease_ttl_ms(proposal.lease_ttl_ms);
-                let fee_bps = proposal
-                    .fee_floor_bps
-                    .unwrap_or_else(|| self.inner.adaptive_thresholds.lock().mempool_defense_fee_bps);
+                let fee_bps = proposal.fee_floor_bps.unwrap_or_else(|| {
+                    self.inner
+                        .adaptive_thresholds
+                        .lock()
+                        .mempool_defense_fee_bps
+                });
                 let clean_rationale =
                     crate::ai_agent::taint::redact_secrets_in_text(&proposal.rationale);
                 let lease = self
@@ -569,7 +583,10 @@ impl AiAgentRuntime {
         query: &str,
         limit: usize,
     ) -> Vec<crate::ai_agent::learning::EpisodicRecord> {
-        self.inner.episodic_ledger.lock().query_episodes(query, limit)
+        self.inner
+            .episodic_ledger
+            .lock()
+            .query_episodes(query, limit)
     }
 
     /// Returns aggregate episodic memory ledger statistics.
@@ -602,7 +619,9 @@ impl AiAgentRuntime {
     ) {
         let reward_bps = i32::from(current_sli.overall_bps) - i32::from(lease.pre_sli.overall_bps);
         let verdict = match reason {
-            RollbackReason::SliRegression => crate::ai_agent::learning::EpisodeVerdict::DegradedAutoRolledBack,
+            RollbackReason::SliRegression => {
+                crate::ai_agent::learning::EpisodeVerdict::DegradedAutoRolledBack
+            }
             RollbackReason::KillSwitch => crate::ai_agent::learning::EpisodeVerdict::KillSwitched,
             RollbackReason::Expired => {
                 if reward_bps > 50 {
@@ -682,8 +701,8 @@ impl AiAgentRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ai_agent::runtime::test_support::{enabled_section, host, runtime};
     use crate::ai_agent::EvidenceItem;
+    use crate::ai_agent::runtime::test_support::{enabled_section, host, runtime};
     use crate::ai_agent::{EvidenceAuthority, EvidenceKind, EvidenceSource};
     use serde_json::json;
     use std::collections::BTreeMap;

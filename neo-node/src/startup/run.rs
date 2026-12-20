@@ -26,8 +26,6 @@ use super::signal::parse_live_stop_height;
 use super::tasks::BackgroundTasks;
 #[cfg(feature = "ai-diagnostics")]
 use crate::ai_agent::AiAgentRuntime;
-#[cfg(feature = "ai-diagnostics")]
-use crate::ai_agent_host::runtime_host;
 use crate::cli::NodeCli;
 use crate::config::NodeConfig;
 use anyhow::{Context, Result, bail};
@@ -349,12 +347,26 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
     #[cfg(feature = "ai-diagnostics")]
     let diagnostics_config = node_config.diagnostics.clone().unwrap_or_default();
     #[cfg(feature = "ai-diagnostics")]
+    let protected_peer_ips: Vec<std::net::IpAddr> = protocol_settings
+        .seed_list
+        .iter()
+        .filter_map(|seed| {
+            seed.parse::<std::net::SocketAddr>()
+                .ok()
+                .map(|addr| addr.ip())
+                .or_else(|| seed.parse::<std::net::IpAddr>().ok())
+        })
+        .collect();
+    #[cfg(feature = "ai-diagnostics")]
+    let (ai_runtime_host, rpc_shield_binding) = crate::ai_agent_host::runtime_host_with_defense(
+        system.clone(),
+        background_tasks.clone(),
+        protected_peer_ips,
+    );
+    #[cfg(feature = "ai-diagnostics")]
     let ai_agent_runtime = Arc::new(
-        AiAgentRuntime::new_with_host(
-            &diagnostics_config,
-            runtime_host(system.clone(), background_tasks.clone()),
-        )
-        .context("failed to initialize AI diagnostics runtime")?,
+        AiAgentRuntime::new_with_host(&diagnostics_config, ai_runtime_host)
+            .context("failed to initialize AI diagnostics runtime")?,
     );
     #[cfg(feature = "ai-diagnostics")]
     ai_agent_runtime
@@ -526,6 +538,34 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
     )
     .await
     .context("failed to start RPC server")?;
+
+    #[cfg(feature = "ai-diagnostics")]
+    if let Some(ref srv) = rpc_server {
+        rpc_shield_binding.bind(srv);
+        #[cfg(feature = "mcp")]
+        {
+            use zeroize::Zeroize as _;
+            let cap_digest = diagnostics_config
+                .agent_capability_token_env
+                .as_ref()
+                .and_then(|env_var| {
+                    let mut raw = std::env::var(env_var.name()).ok()?;
+                    if raw.trim().is_empty() {
+                        raw.zeroize();
+                        return None;
+                    }
+                    let digest = neo_cryptography::Crypto::sha256(raw.trim().as_bytes());
+                    raw.zeroize();
+                    Some(digest)
+                });
+            srv.read().set_mcp_ai_bridge(
+                Some(Arc::new(crate::ai_agent_host::NodeMcpAiOpsBridge::new(
+                    ai_agent_runtime.clone(),
+                ))),
+                cap_digest,
+            );
+        }
+    }
 
     #[cfg_attr(not(feature = "admin"), allow(unused_variables))]
     let signing = initialize_signing_and_roles(RoleInitContext {

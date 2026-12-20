@@ -363,9 +363,7 @@ impl OperationalPolicy {
         {
             return OperationalDecision::MissingTarget;
         }
-        if request.action == OperationalAction::TightenRpcShield
-            && !self.config.allow_rpc_shield
-        {
+        if request.action == OperationalAction::TightenRpcShield && !self.config.allow_rpc_shield {
             return OperationalDecision::RpcShieldDisabled;
         }
         if request.action == OperationalAction::RaiseMempoolFeeFloor

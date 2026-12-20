@@ -61,8 +61,8 @@ impl HermesSkillDistiller {
             return Err("skills_dir must not be a symlink".to_owned());
         }
         fs::create_dir_all(dir).map_err(|e| format!("failed to create skills_dir: {e}"))?;
-        let canonical = fs::canonicalize(dir)
-            .map_err(|e| format!("failed to canonicalize skills_dir: {e}"))?;
+        let canonical =
+            fs::canonicalize(dir).map_err(|e| format!("failed to canonicalize skills_dir: {e}"))?;
         Ok(Self {
             root_dir: Some(canonical),
             skills: BTreeMap::new(),
@@ -205,7 +205,9 @@ pub fn validate_slug(slug: &str) -> Result<(), String> {
         .iter()
         .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
     {
-        return Err("skill slug must contain only lowercase ASCII letters, digits, or '-'".to_owned());
+        return Err(
+            "skill slug must contain only lowercase ASCII letters, digits, or '-'".to_owned(),
+        );
     }
     Ok(())
 }
@@ -255,9 +257,12 @@ fn write_jailed_skill(root: &Path, slug: &str, markdown: &str) -> Result<(), Str
 
 fn write_jailed_file(root: &Path, rel: &Path, content: &str) -> Result<(), String> {
     if rel.is_absolute()
-        || rel
-            .components()
-            .any(|c| matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_)))
+        || rel.components().any(|c| {
+            matches!(
+                c,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        })
     {
         return Err("relative path escapes skills root".to_owned());
     }

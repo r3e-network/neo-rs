@@ -20,16 +20,16 @@ pub mod defense;
 mod diagnosis;
 mod durable_actions;
 mod evidence;
+/// Hash-chained episodic memory ledger and constitutionally bounded policy self-tuner.
+pub mod learning;
 mod operations;
 /// Five-plane autonomous perception snapshots, SLI scoring, and anomaly detectors.
 pub mod perception;
-/// Hash-chained episodic memory ledger and constitutionally bounded policy self-tuner.
-pub mod learning;
-/// `agentskills.io`-compliant Hermes `SKILL.md` and `MEMORY.md` distiller.
-pub mod skills;
 mod probe;
 mod provider;
 mod runtime;
+/// `agentskills.io`-compliant Hermes `SKILL.md` and `MEMORY.md` distiller.
+pub mod skills;
 mod stall;
 mod store_files;
 /// Prompt-injection taint isolation helpers.
@@ -62,16 +62,6 @@ pub use defense::{
     DecisionOrigin, DefenseLease, DefenseLeaseManager, DefenseRejection, LeaseRollback,
     RollbackReason, inverse_action,
 };
-pub use learning::{
-    AdaptivePolicyTuner, EpisodeInput, EpisodeVerdict, EpisodicError, EpisodicMemoryLedger,
-    EpisodicRecord, EpisodicStats, MAX_MEMORY_EPISODES, PlaybookArmStats,
-};
-pub use skills::{HermesSkillDistiller, MIN_TRIALS_FOR_SKILL, SkillSummary, validate_slug};
-pub use perception::{
-    AdaptiveThresholds, AnomalyDetectorSuite, AnomalyKind, ChainConsensusPlane, DetectedAnomaly,
-    MempoolExecutionPlane, NodePerceptionSnapshot, NodeSliScore, P2pThreatPlane,
-    PERCEPTION_RULE_VERSION, PeerThreatSample, ResourceHealthPlane, RpcPressurePlane, compute_sli,
-};
 pub use diagnosis::{
     ACTION_CATALOG, ActionId, ActionPolicy, ActionRecommendation, Diagnosis, DiagnosisError,
     DiagnosisValidator,
@@ -86,10 +76,19 @@ pub use evidence::{
     EVIDENCE_SCHEMA_VERSION, EvidenceAuthority, EvidenceBundle, EvidenceError, EvidenceItem,
     EvidenceKind, EvidenceRecord, EvidenceSource,
 };
+pub use learning::{
+    AdaptivePolicyTuner, EpisodeInput, EpisodeVerdict, EpisodicError, EpisodicMemoryLedger,
+    EpisodicRecord, EpisodicStats, MAX_MEMORY_EPISODES, PlaybookArmStats,
+};
 pub use operations::{
     ActionEvidence, EvidenceExportError, EvidenceExportStats, EvidenceExporter, EvidenceReceiver,
     ExportResult, OperationalAction, OperationalActionRequest, OperationalDecision,
     OperationalPolicy, OperationalPolicyConfig, OperationalSafetyState,
+};
+pub use perception::{
+    AdaptiveThresholds, AnomalyDetectorSuite, AnomalyKind, ChainConsensusPlane, DetectedAnomaly,
+    MempoolExecutionPlane, NodePerceptionSnapshot, NodeSliScore, P2pThreatPlane,
+    PERCEPTION_RULE_VERSION, PeerThreatSample, ResourceHealthPlane, RpcPressurePlane, compute_sli,
 };
 pub use probe::{
     AuthorizerMetadata, FailClosedProbe, MAX_PROBE_DURATION_MS, MAX_PROBE_OBSERVATIONS,
@@ -122,6 +121,7 @@ pub use runtime::{
     EvidenceRegistry, NodeModelProvider, RuntimeConfig, RuntimeInner, WorkerEvent, WorkerInput,
     WorkerState, action_request, advance_last_progress, build_model_provider, receive_worker_event,
 };
+pub use skills::{HermesSkillDistiller, MIN_TRIALS_FOR_SKILL, SkillSummary, validate_slug};
 pub use stall::{
     ConsensusObservation, DetectionResult, StallDetector, StallLevel, StallPolicy,
     StallPolicyError, UnknownReason,

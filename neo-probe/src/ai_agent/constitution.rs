@@ -204,7 +204,10 @@ mod tests {
         assert_eq!(AiConstitution::clamp_fee_floor_bps(999_999), 50_000);
         assert_eq!(AiConstitution::clamp_heavy_rpc_cap(0, 8), 1);
         assert_eq!(AiConstitution::clamp_heavy_rpc_cap(99, 8), 8);
-        assert_eq!(AiConstitution::manifest_json()["version"], CONSTITUTION_VERSION);
+        assert_eq!(
+            AiConstitution::manifest_json()["version"],
+            CONSTITUTION_VERSION
+        );
     }
 
     #[test]
@@ -214,16 +217,40 @@ mod tests {
         let mapped_loopback = IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped());
         let mapped_trusted = IpAddr::V6(Ipv4Addr::new(198, 51, 100, 42).to_ipv6_mapped());
 
-        assert!(AiConstitution::is_protected_ip(IpAddr::V4(Ipv4Addr::LOCALHOST), &[]));
-        assert!(AiConstitution::is_protected_ip(IpAddr::V6(Ipv6Addr::LOCALHOST), &[]));
+        assert!(AiConstitution::is_protected_ip(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            &[]
+        ));
+        assert!(AiConstitution::is_protected_ip(
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+            &[]
+        ));
         assert!(AiConstitution::is_protected_ip(mapped_loopback, &[]));
-        assert!(AiConstitution::is_protected_ip("10.0.0.1".parse().unwrap(), &[]));
-        assert!(AiConstitution::is_protected_ip("192.168.1.5".parse().unwrap(), &[]));
-        assert!(AiConstitution::is_protected_ip("169.254.169.254".parse().unwrap(), &[]));
-        assert!(AiConstitution::is_protected_ip("fd00::1".parse().unwrap(), &[]));
-        assert!(AiConstitution::is_protected_ip("fe80::1".parse().unwrap(), &[]));
+        assert!(AiConstitution::is_protected_ip(
+            "10.0.0.1".parse().unwrap(),
+            &[]
+        ));
+        assert!(AiConstitution::is_protected_ip(
+            "192.168.1.5".parse().unwrap(),
+            &[]
+        ));
+        assert!(AiConstitution::is_protected_ip(
+            "169.254.169.254".parse().unwrap(),
+            &[]
+        ));
+        assert!(AiConstitution::is_protected_ip(
+            "fd00::1".parse().unwrap(),
+            &[]
+        ));
+        assert!(AiConstitution::is_protected_ip(
+            "fe80::1".parse().unwrap(),
+            &[]
+        ));
         assert!(AiConstitution::is_protected_ip(trusted, &[trusted]));
         assert!(AiConstitution::is_protected_ip(mapped_trusted, &[trusted]));
-        assert!(!AiConstitution::is_protected_ip(public_attacker, &[trusted]));
+        assert!(!AiConstitution::is_protected_ip(
+            public_attacker,
+            &[trusted]
+        ));
     }
 }

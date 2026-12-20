@@ -192,11 +192,7 @@ impl PeerReputationTracker {
 
     /// Returns up to `limit` peers whose reputation score is at or below `threshold`,
     /// sorted worst-first (ascending score, then descending violation count).
-    pub async fn misbehaving_peers(
-        &self,
-        threshold: i32,
-        limit: usize,
-    ) -> Vec<(IpAddr, i32, u32)> {
+    pub async fn misbehaving_peers(&self, threshold: i32, limit: usize) -> Vec<(IpAddr, i32, u32)> {
         if limit == 0 {
             return Vec::new();
         }
@@ -374,11 +370,19 @@ mod peer_reputation_tracker_tests {
         let severe = peer_ip(21);
         let worst = peer_ip(22);
 
-        tracker.record_fault(mild, PeerFault::ProtocolViolation).await; // -50
-        tracker.record_fault(severe, PeerFault::ProtocolViolation).await;
-        tracker.record_fault(severe, PeerFault::ProtocolViolation).await; // -100
+        tracker
+            .record_fault(mild, PeerFault::ProtocolViolation)
+            .await; // -50
+        tracker
+            .record_fault(severe, PeerFault::ProtocolViolation)
+            .await;
+        tracker
+            .record_fault(severe, PeerFault::ProtocolViolation)
+            .await; // -100
         for _ in 0..3 {
-            tracker.record_fault(worst, PeerFault::ProtocolViolation).await; // -150
+            tracker
+                .record_fault(worst, PeerFault::ProtocolViolation)
+                .await; // -150
         }
 
         let top_two = tracker.misbehaving_peers(-50, 2).await;

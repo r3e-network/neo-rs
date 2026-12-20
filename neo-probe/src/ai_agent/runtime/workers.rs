@@ -193,7 +193,9 @@ impl AiAgentRuntime {
                                         && let Some(inner) = diag_weak.upgrade()
                                     {
                                         let mut ring = inner.recent_diagnoses.lock();
-                                        if ring.len() >= crate::ai_agent::decision::MAX_RECENT_DIAGNOSES {
+                                        if ring.len()
+                                            >= crate::ai_agent::decision::MAX_RECENT_DIAGNOSES
+                                        {
                                             ring.pop_front();
                                         }
                                         ring.push_back(diagnosis);

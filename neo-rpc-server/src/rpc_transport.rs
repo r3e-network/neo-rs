@@ -116,7 +116,10 @@ impl HeavyCallLimiter {
     }
 
     /// Acquires a permit asynchronously with zero OS blocking thread occupancy.
-    pub async fn acquire_timeout(self: &Arc<Self>, timeout: Duration) -> Option<OwnedHeavyCallPermit> {
+    pub async fn acquire_timeout(
+        self: &Arc<Self>,
+        timeout: Duration,
+    ) -> Option<OwnedHeavyCallPermit> {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
             if self.try_claim() {
@@ -133,7 +136,11 @@ impl HeavyCallLimiter {
                 });
             }
             let now = tokio::time::Instant::now();
-            if now >= deadline || tokio::time::timeout(deadline - now, notified).await.is_err() {
+            if now >= deadline
+                || tokio::time::timeout(deadline - now, notified)
+                    .await
+                    .is_err()
+            {
                 if self.try_claim() {
                     return Some(OwnedHeavyCallPermit {
                         limiter: Arc::clone(self),

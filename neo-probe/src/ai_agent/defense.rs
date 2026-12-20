@@ -179,7 +179,11 @@ impl DefenseLeaseManager {
         }
 
         let key = format!("{action:?}:{}", target.as_deref().unwrap_or("*"));
-        if self.cooldowns.get(&key).is_some_and(|&until| now_unix_ms < until) {
+        if self
+            .cooldowns
+            .get(&key)
+            .is_some_and(|&until| now_unix_ms < until)
+        {
             return Err(DefenseRejection::TargetOnCooldown);
         }
 
@@ -201,7 +205,8 @@ impl DefenseLeaseManager {
             .retain(|l| !(l.action == lease.action && l.target == lease.target));
         self.leases.push(lease.clone());
         self.recent_grants_ms.push_back(now_unix_ms);
-        self.cooldowns.insert(key, now_unix_ms.saturating_add(ttl_ms));
+        self.cooldowns
+            .insert(key, now_unix_ms.saturating_add(ttl_ms));
         Ok(lease)
     }
 
