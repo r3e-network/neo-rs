@@ -22,10 +22,6 @@ fn plugins_directory() -> PathBuf {
     }
 }
 
-pub(super) fn config_directory() -> PathBuf {
-    plugin_directory("RpcServer")
-}
-
 /// Data directory of `plugin` below the plugins root.
 fn plugin_directory(plugin: &str) -> PathBuf {
     plugins_directory().join(plugin)
@@ -529,13 +525,13 @@ fn apply_neofs_settings(settings: &mut OracleServiceSettings, neofs: OracleServi
         settings.neofs_timeout = Duration::from_millis(timeout);
     }
     if let Some(token) = neofs.bearer_token {
-        settings.neofs_bearer_token = Some(token);
+        settings.neofs_bearer_token = Some(token.to_string());
     }
     if let Some(signature) = neofs.bearer_signature {
-        settings.neofs_bearer_signature = Some(signature);
+        settings.neofs_bearer_signature = Some(signature.to_string());
     }
     if let Some(key) = neofs.bearer_signature_key {
-        settings.neofs_bearer_signature_key = Some(key);
+        settings.neofs_bearer_signature_key = Some(key.to_string());
     }
     if let Some(wallet_connect) = neofs.wallet_connect {
         settings.neofs_wallet_connect = wallet_connect;

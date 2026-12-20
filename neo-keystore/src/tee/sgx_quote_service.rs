@@ -1,3 +1,7 @@
+#![cfg_attr(
+    any(not(target_os = "linux"), feature = "tee-sgx-sim"),
+    allow(dead_code, unused_imports)
+)]
 //! Operator-side SGX quote service handshake (strict hardware mode).
 //!
 //! Fresh SGX quotes can only be produced inside an enclave (`EREPORT` is an

@@ -150,7 +150,7 @@ fn resolve_secret_from_file_or_cred(
     label: &str,
 ) -> Result<Option<String>> {
     if let Some(path) = explicit_file {
-        return read_labeled_secret_file(path, label).map(Some);
+        return read_labeled_secret_file(path, label).map(|s| Some(s.to_string()));
     }
     if has_inline {
         return Ok(None);
@@ -158,7 +158,7 @@ fn resolve_secret_from_file_or_cred(
     if let Some(dir) = cred_dir {
         let candidate = PathBuf::from(dir).join(cred_name);
         if candidate.is_file() {
-            return read_labeled_secret_file(&candidate, label).map(Some);
+            return read_labeled_secret_file(&candidate, label).map(|s| Some(s.to_string()));
         }
     }
     Ok(None)

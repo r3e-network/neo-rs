@@ -232,7 +232,10 @@ impl Nep6Wallet {
                 .any(|account| account.inner.nep2_key().is_some());
             if has_encrypted {
                 if let Some(expected) = self.stored_password() {
-                    if expected.as_str() != pw {
+                    if !neo_cryptography::ct_hash_slice_eq(
+                        expected.as_bytes(),
+                        pw.as_bytes(),
+                    ) {
                         return Err(WalletError::InvalidPassword);
                     }
                 } else {

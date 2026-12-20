@@ -260,7 +260,7 @@ impl Default for ExecutionSection {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Default, Serialize)]
+#[derive(Clone, Deserialize, Default, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct RpcSection {
     #[serde(alias = "Enabled")]
@@ -326,6 +326,28 @@ pub(crate) struct RpcSection {
     pub trusted_authorities: Vec<String>,
     #[serde(alias = "DisabledMethods")]
     pub disabled_methods: Vec<String>,
+}
+
+impl fmt::Debug for RpcSection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RpcSection")
+            .field("enabled", &self.enabled)
+            .field("bind_address", &self.bind_address)
+            .field("port", &self.port)
+            .field("cors_enabled", &self.cors_enabled)
+            .field("allow_origins", &self.allow_origins)
+            .field("max_connections", &self.max_connections)
+            .field("auth_enabled", &self.auth_enabled)
+            .field("rpc_user", &self.rpc_user.as_ref().map(|_| "[REDACTED]"))
+            .field("rpc_pass", &self.rpc_pass.as_ref().map(|_| "[REDACTED]"))
+            .field("tls_cert_file", &self.tls_cert_file)
+            .field(
+                "tls_cert_password",
+                &self.tls_cert_password.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("disabled_methods", &self.disabled_methods)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -419,7 +441,7 @@ pub(crate) struct OracleServiceHttpsSection {
     pub max_redirects: Option<i64>,
 }
 
-#[derive(Debug, Clone, Deserialize, Default)]
+#[derive(Clone, Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct OracleServiceNeoFsSection {
     #[serde(alias = "EndPoint")]
@@ -427,17 +449,41 @@ pub(crate) struct OracleServiceNeoFsSection {
     #[serde(alias = "Timeout")]
     pub timeout: Option<u64>,
     #[serde(alias = "BearerToken")]
-    pub bearer_token: Option<String>,
+    pub bearer_token: Option<Zeroizing<String>>,
     #[serde(alias = "BearerSignature")]
-    pub bearer_signature: Option<String>,
+    pub bearer_signature: Option<Zeroizing<String>>,
     #[serde(alias = "BearerSignatureKey")]
-    pub bearer_signature_key: Option<String>,
+    pub bearer_signature_key: Option<Zeroizing<String>>,
     #[serde(alias = "WalletConnect")]
     pub wallet_connect: Option<bool>,
     #[serde(alias = "AutoSignBearer")]
     pub auto_sign_bearer: Option<bool>,
     #[serde(alias = "UseGrpc")]
     pub use_grpc: Option<bool>,
+}
+
+impl fmt::Debug for OracleServiceNeoFsSection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OracleServiceNeoFsSection")
+            .field("endpoint", &self.endpoint)
+            .field("timeout", &self.timeout)
+            .field(
+                "bearer_token",
+                &self.bearer_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "bearer_signature",
+                &self.bearer_signature.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "bearer_signature_key",
+                &self.bearer_signature_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("wallet_connect", &self.wallet_connect)
+            .field("auto_sign_bearer", &self.auto_sign_bearer)
+            .field("use_grpc", &self.use_grpc)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -504,15 +550,25 @@ impl Default for LoggingSection {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Default)]
+#[derive(Clone, Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct UnlockWalletSection {
     #[serde(alias = "Path")]
     pub path: Option<String>,
     #[serde(alias = "Password")]
-    pub password: Option<String>,
+    pub password: Option<Zeroizing<String>>,
     #[serde(alias = "IsActive")]
     pub is_active: bool,
+}
+
+impl fmt::Debug for UnlockWalletSection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UnlockWalletSection")
+            .field("path", &self.path)
+            .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
+            .field("is_active", &self.is_active)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]

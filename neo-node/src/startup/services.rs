@@ -75,24 +75,21 @@ pub(crate) async fn start_rpc_server_if_enabled(
     node_config: &NodeConfig,
     system: Arc<NeoSystem>,
     network: u32,
-    rpc_config_path: Option<&str>,
+    rpc_config_json: Option<&Value>,
 ) -> Result<Option<Arc<ParkingRwLock<RpcServer>>>> {
     if !node_config.rpc.enabled {
         return Ok(None);
     }
 
-    let mut settings_json: Option<Value> = None;
-    if let Some(path) = rpc_config_path {
-        let raw = tokio::fs::read_to_string(path)
-            .await
-            .with_context(|| format!("failed to read rpc config at {path}"))?;
-        settings_json = Some(serde_json::from_str(&raw).context("invalid rpc config json")?);
-    }
-    let parsed_settings = RpcServerSettings::parse(settings_json.as_ref())
+    let parsed_settings = RpcServerSettings::parse(rpc_config_json)
         .map_err(|e| anyhow::anyhow!(e.to_string()))
         .context("failed to load rpc server settings")?;
 
-    let settings = resolve_server_config_for_startup(&parsed_settings, network, rpc_config_path)?;
+    let settings = resolve_server_config_for_startup(
+        &parsed_settings,
+        network,
+        rpc_config_json.map(|_| "<in-memory>"),
+    )?;
 
     let has_application_logs = system
         .get_service::<ApplicationLogsService>()

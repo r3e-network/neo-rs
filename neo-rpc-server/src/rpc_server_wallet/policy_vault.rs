@@ -6,7 +6,6 @@
 //! adding mutating tools to the read-only `/mcp` endpoint.
 
 use std::collections::BTreeSet;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use neo_keystore::signing::{PasskeyApproval, SessionPolicy, VaultDecision, VaultRequest};
 use serde_json::{Value, json};
@@ -19,14 +18,6 @@ use crate::rpc_server::RpcServer;
 const MAX_SESSION_ID_LEN: usize = 128;
 const MAX_ALLOWED_CONTRACTS: usize = 256;
 const MAX_AUDIT_PAGE: usize = 500;
-
-fn current_unix_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|d| i64::try_from(d.as_millis()).ok())
-        .unwrap_or(0)
-}
 
 fn parse_fixed_hex<const N: usize>(raw: &str, label: &str) -> Result<[u8; N], RpcError> {
     let trimmed = raw.trim();
@@ -210,10 +201,12 @@ impl RpcServerWallet {
         let script_hash = Self::parse_script_hash(server, script_hash_str)?;
         let fee_datoshi = parse_u64_field(obj, "feeDatoshi")?;
         let spend_datoshi = parse_u64_field(obj, "spendDatoshi")?;
-        let now_ms = match obj.get("nowMs") {
-            None | Some(Value::Null) => current_unix_ms(),
-            Some(_) => parse_i64_field(obj, "nowMs")?,
-        };
+        if obj.get("nowMs").is_some_and(|v| !v.is_null()) {
+            return Err(invalid_params(
+                "caller-supplied 'nowMs' is forbidden; server clock is authoritative",
+            ));
+        }
+        let now_ms = server.policy_vault_now_ms();
         let simulation_ticket = match obj.get("simulationTicket") {
             None | Some(Value::Null) => None,
             Some(v) => {
@@ -399,7 +392,26 @@ mod tests {
         );
         assert_eq!(reg["registered"], true);
 
+        // 2b. Caller-supplied nowMs must be rejected unconditionally.
+        let handler = server
+            .handlers_guard()
+            .get("experimental_agentpolicyevaluate")
+            .cloned()
+            .expect("evaluate handler");
+        let now_ms_err = (handler.callback())(
+            &server,
+            &[json!({
+                "sessionId": "ai-ops-1",
+                "scriptHash": sim_hash,
+                "feeDatoshi": sim_fee,
+                "spendDatoshi": 1,
+                "nowMs": 0,
+            })],
+        );
+        assert!(now_ms_err.is_err(), "caller-supplied nowMs must be rejected");
+
         // 3. Missing ticket is denied unconditionally.
+        server.set_policy_vault_now_ms_for_test(1_000);
         let denied = call(
             &server,
             "experimental_agentpolicyevaluate",
@@ -408,12 +420,12 @@ mod tests {
                 "scriptHash": sim_hash,
                 "feeDatoshi": sim_fee,
                 "spendDatoshi": 100,
-                "nowMs": 1_000,
             }]),
         );
         assert_eq!(denied["decision"], "denied");
 
         // 4. Real ticket within caps is approved.
+        server.set_policy_vault_now_ms_for_test(1_100);
         let approved = call(
             &server,
             "experimental_agentpolicyevaluate",
@@ -423,13 +435,13 @@ mod tests {
                 "feeDatoshi": sim_fee,
                 "spendDatoshi": 400,
                 "simulationTicket": ticket_hex,
-                "nowMs": 1_100,
             }]),
         );
         assert_eq!(approved["decision"], "approved");
         assert_eq!(approved["approved"], true);
 
         // 5. Over rolling window escalates with exact challengeExpiresAtMs & digest.
+        server.set_policy_vault_now_ms_for_test(1_200);
         let escalated = call(
             &server,
             "experimental_agentpolicyevaluate",
@@ -439,7 +451,6 @@ mod tests {
                 "feeDatoshi": sim_fee,
                 "spendDatoshi": 400,
                 "simulationTicket": ticket_hex,
-                "nowMs": 1_200,
             }]),
         );
         assert_eq!(escalated["decision"], "require_human_approval");
@@ -465,6 +476,7 @@ mod tests {
         );
 
         // 6. Sign the exact challenge with the P-256 Passkey -> approved ONCE.
+        server.set_policy_vault_now_ms_for_test(1_250);
         let sig = approver.sign(&challenge).expect("sign challenge");
         let sig_hex = neo_cryptography::Hex::encode(&sig);
         let escalated_ok = call(
@@ -476,7 +488,6 @@ mod tests {
                 "feeDatoshi": sim_fee,
                 "spendDatoshi": 400,
                 "simulationTicket": ticket_hex,
-                "nowMs": 1_250,
                 "humanApproval": {
                     "signature": sig_hex,
                     "expiresAtMs": exp,
@@ -486,6 +497,7 @@ mod tests {
         assert_eq!(escalated_ok["decision"], "approved");
 
         // 7. Replay of the same approval is rejected.
+        server.set_policy_vault_now_ms_for_test(1_251);
         let replay = call(
             &server,
             "experimental_agentpolicyevaluate",
@@ -495,7 +507,6 @@ mod tests {
                 "feeDatoshi": sim_fee,
                 "spendDatoshi": 400,
                 "simulationTicket": ticket_hex,
-                "nowMs": 1_251,
                 "humanApproval": {
                     "signature": sig_hex,
                     "expiresAtMs": exp,
@@ -517,6 +528,7 @@ mod tests {
             json!(["ai-ops-1"]),
         );
         assert_eq!(revoked["revoked"], true);
+        server.set_policy_vault_now_ms_for_test(1_300);
         let after_revoke = call(
             &server,
             "experimental_agentpolicyevaluate",
@@ -526,7 +538,6 @@ mod tests {
                 "feeDatoshi": sim_fee,
                 "spendDatoshi": 1,
                 "simulationTicket": ticket_hex,
-                "nowMs": 1_300,
             }]),
         );
         assert_eq!(after_revoke["decision"], "denied");

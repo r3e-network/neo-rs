@@ -169,12 +169,19 @@ pub fn build_approval_challenge(
     buf
 }
 
+/// Maximum accepted lifetime for a human Passkey approval signature (5 minutes).
+pub const MAX_APPROVAL_TTL_MS: i64 = 300_000;
+/// Maximum audit records retained in memory inside [`PolicyVault`].
+pub const MAX_AUDIT_RECORDS: usize = 10_000;
+
 #[derive(Default)]
 struct VaultState {
     policies: BTreeMap<String, SessionPolicy>,
     spend_windows: BTreeMap<String, VecDeque<(i64, u64)>>,
-    consumed_approvals: BTreeSet<[u8; 32]>,
-    audit_log: Vec<VaultAuditRecord>,
+    consumed_approvals: BTreeMap<[u8; 32], i64>,
+    audit_log: VecDeque<VaultAuditRecord>,
+    next_audit_seq: u64,
+    last_audit_hash: [u8; 32],
 }
 
 /// Thread-safe policy engine guarding AI-Agent session keys.
@@ -227,11 +234,8 @@ impl PolicyVault {
                 ("require_human_approval", reason.clone())
             }
         };
-        let prev_hash = guard
-            .audit_log
-            .last()
-            .map_or([0u8; 32], |entry| entry.entry_hash);
-        let seq = guard.audit_log.len() as u64;
+        let prev_hash = guard.last_audit_hash;
+        let seq = guard.next_audit_seq;
         let mut record = VaultAuditRecord {
             seq,
             prev_hash,
@@ -246,7 +250,12 @@ impl PolicyVault {
             timestamp_ms: req.now_ms,
         };
         record.entry_hash = record.compute_hash();
-        guard.audit_log.push(record);
+        guard.last_audit_hash = record.entry_hash;
+        guard.next_audit_seq = seq.saturating_add(1);
+        guard.audit_log.push_back(record);
+        while guard.audit_log.len() > MAX_AUDIT_RECORDS {
+            guard.audit_log.pop_front();
+        }
         decision
     }
 
@@ -333,6 +342,13 @@ impl PolicyVault {
                     reason: "human approval signature expired".to_string(),
                 };
             }
+            if approval.expires_at_ms > req.now_ms.saturating_add(MAX_APPROVAL_TTL_MS) {
+                return VaultDecision::Denied {
+                    reason: "human approval expiry exceeds maximum allowed TTL".to_string(),
+                };
+            }
+            // Prune expired approval nonces so replay protection stays bounded.
+            state.consumed_approvals.retain(|_, exp| *exp >= req.now_ms);
             let challenge = build_approval_challenge(
                 &req.session_id,
                 &req.script_hash,
@@ -342,7 +358,7 @@ impl PolicyVault {
                 approval.expires_at_ms,
             );
             let approval_id = Crypto::sha256(&challenge);
-            if state.consumed_approvals.contains(&approval_id) {
+            if state.consumed_approvals.contains_key(&approval_id) {
                 return VaultDecision::Denied {
                     reason: "human approval signature already consumed (replay rejected)"
                         .to_string(),
@@ -354,7 +370,9 @@ impl PolicyVault {
                     reason: "invalid P-256 human approval signature".to_string(),
                 };
             }
-            state.consumed_approvals.insert(approval_id);
+            state
+                .consumed_approvals
+                .insert(approval_id, approval.expires_at_ms);
         }
 
         state
@@ -368,23 +386,34 @@ impl PolicyVault {
     /// Returns a cloned snapshot of the hash-chained audit ledger.
     #[must_use]
     pub fn audit_log(&self) -> Vec<VaultAuditRecord> {
-        self.state.lock().audit_log.clone()
+        self.state.lock().audit_log.iter().cloned().collect()
     }
 
     /// Verifies sequence monotonicity, `prev_hash` links, and entry digests over
     /// every record in the audit ledger.
     #[must_use]
     pub fn verify_audit_chain(&self) -> bool {
-        verify_audit_records(&self.state.lock().audit_log)
+        let records = self.audit_log();
+        verify_audit_records(&records)
     }
 }
 
 /// Pure verifier for an exported slice of [`VaultAuditRecord`] entries.
 #[must_use]
 pub fn verify_audit_records(records: &[VaultAuditRecord]) -> bool {
-    let mut expected_prev = [0u8; 32];
-    for (idx, record) in records.iter().enumerate() {
-        if record.seq != idx as u64 || record.prev_hash != expected_prev {
+    let Some(first) = records.first() else {
+        return true;
+    };
+    let mut expected_seq = first.seq;
+    // A full chain starts at seq 0 with a zero prev_hash; a bounded retained tail
+    // starts at its oldest retained record's prev_hash anchor.
+    let mut expected_prev = if first.seq == 0 {
+        [0u8; 32]
+    } else {
+        first.prev_hash
+    };
+    for record in records {
+        if record.seq != expected_seq || record.prev_hash != expected_prev {
             return false;
         }
         let digest = record.compute_hash();
@@ -392,6 +421,7 @@ pub fn verify_audit_records(records: &[VaultAuditRecord]) -> bool {
             return false;
         }
         expected_prev = digest;
+        expected_seq = expected_seq.saturating_add(1);
     }
     true
 }

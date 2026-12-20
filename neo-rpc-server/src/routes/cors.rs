@@ -13,6 +13,23 @@ pub(crate) struct BasicAuth {
     pub(super) pass: Vec<u8>,
 }
 
+impl std::fmt::Debug for BasicAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BasicAuth")
+            .field("user", &"[REDACTED]")
+            .field("pass", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl Drop for BasicAuth {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.user.zeroize();
+        self.pass.zeroize();
+    }
+}
+
 impl BasicAuth {
     pub(crate) fn from_settings(settings: &RpcServerConfig) -> Option<Self> {
         if settings.rpc_user.trim().is_empty() {

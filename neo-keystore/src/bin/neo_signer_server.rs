@@ -131,8 +131,16 @@ async fn main() -> Result<()> {
         attest_delay_ms: args.attest_delay_ms,
         hold_dispatch: args.hold_dispatch,
     };
+    let env_truthy = |name: &str| {
+        std::env::var_os(name).is_some_and(|v| {
+            matches!(
+                v.to_str(),
+                Some("1" | "true" | "TRUE" | "True" | "yes" | "YES" | "Yes")
+            )
+        })
+    };
     if (args.attest_clock_skew_ms != 0 || args.attest_delay_ms != 0 || args.hold_dispatch)
-        && std::env::var_os("NEO_SIGNER_SERVER_ALLOW_FAULTS").is_none()
+        && !env_truthy("NEO_SIGNER_SERVER_ALLOW_FAULTS")
     {
         bail!(
             "fault-injection flags require NEO_SIGNER_SERVER_ALLOW_FAULTS=1; \
@@ -190,12 +198,17 @@ async fn main() -> Result<()> {
 
     #[cfg(feature = "signclient-grpc")]
     let grpc_handle = if let Some(grpc_bind) = args.signclient_grpc_bind {
-        let allow_plaintext = std::env::var_os("NEO_SIGNCLIENT_ALLOW_PLAINTEXT").is_some();
+        let allow_plaintext = env_truthy("NEO_SIGNCLIENT_ALLOW_PLAINTEXT");
+        if allow_plaintext && !grpc_bind.ip().is_loopback() {
+            bail!(
+                "NEO_SIGNCLIENT_ALLOW_PLAINTEXT is only permitted on loopback binds, refusing {grpc_bind}"
+            );
+        }
         let service_ref = server.service();
         let cfg = service_ref.config();
         let tls_config = if allow_plaintext {
             tracing::warn!(
-                "SignClient gRPC starting WITHOUT mTLS because NEO_SIGNCLIENT_ALLOW_PLAINTEXT is set"
+                "SignClient gRPC starting WITHOUT mTLS on loopback {grpc_bind} because NEO_SIGNCLIENT_ALLOW_PLAINTEXT=1"
             );
             None
         } else {
@@ -207,16 +220,15 @@ async fn main() -> Result<()> {
         let network = args.signclient_network.ok_or_else(|| {
             anyhow::anyhow!("--signclient-network is required when --signclient-grpc-bind is set")
         })?;
-        let allow_block = cfg.is_purpose_authorized(&SignPurpose::Consensus);
-        let allow_extensible = cfg.is_purpose_authorized(&SignPurpose::Consensus)
-            || cfg.is_purpose_authorized(&SignPurpose::StateRoot);
+        let allow_consensus = cfg.is_purpose_authorized(&SignPurpose::Consensus);
+        let allow_stateroot = cfg.is_purpose_authorized(&SignPurpose::StateRoot);
         let backend = neo_keystore::signer_server::signclient_grpc::SealedKeySignClientBackend::new(
             service_ref.sealed_key(),
             network,
         )
         .with_block_guard(&cfg.sealed_data_dir)
         .context("failed to initialize SignClient gRPC anti-double-sign journal")?
-        .with_purpose_flags(allow_block, allow_extensible);
+        .with_split_purpose_flags(allow_consensus, allow_consensus, allow_stateroot);
         let grpc_service = neo_keystore::signer_server::signclient_grpc::SignClientGrpcService::new(
             std::sync::Arc::new(backend),
         )

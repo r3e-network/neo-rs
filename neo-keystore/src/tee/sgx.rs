@@ -1,4 +1,8 @@
 #![allow(unsafe_code)]
+#![cfg_attr(
+    any(not(target_os = "linux"), feature = "tee-sgx-sim"),
+    allow(dead_code, unused_imports)
+)]
 //! SGX hardware attestation and evidence helpers.
 //!
 //! This module provides strict, fail-closed SGX evidence loading for `tee-sgx` mode.

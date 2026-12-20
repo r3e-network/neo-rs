@@ -307,8 +307,13 @@ enum SessionCommand {
     },
 }
 
+struct ActiveTssSession {
+    sender: mpsc::Sender<SessionCommand>,
+    owner_cn: Option<String>,
+}
+
 struct SessionsState {
-    active: BTreeMap<Vec<u8>, mpsc::Sender<SessionCommand>>,
+    active: BTreeMap<Vec<u8>, ActiveTssSession>,
     used_set: BTreeSet<Vec<u8>>,
     used_order: VecDeque<(u64, Vec<u8>)>,
 }
@@ -343,6 +348,12 @@ impl SessionsState {
         self.used_set.insert(sign_id);
         Ok(())
     }
+    fn unrecord_used(&mut self, sign_id: &[u8]) {
+        self.used_set.remove(sign_id);
+        if let Some(pos) = self.used_order.iter().position(|(_, id)| id == sign_id) {
+            self.used_order.remove(pos);
+        }
+    }
 }
 
 /// Single-share remote TSS signing participant service.
@@ -354,6 +365,8 @@ impl SessionsState {
 pub struct TssPartyService {
     party: Arc<Party>,
     allowed_clients: BTreeSet<String>,
+    allowed_purposes: BTreeSet<SignPurpose>,
+    expected_network: Option<u32>,
     watermark: Arc<DoubleSignGuard>,
     sessions: Arc<Mutex<SessionsState>>,
 }
@@ -364,6 +377,8 @@ impl std::fmt::Debug for TssPartyService {
             .field("party_index", &self.party.party_index.as_u8())
             .field("threshold", &self.party.parameters.threshold)
             .field("share_count", &self.party.parameters.share_count)
+            .field("allowed_purposes", &self.allowed_purposes)
+            .field("expected_network", &self.expected_network)
             .field("active_sessions", &self.sessions.lock().active.len())
             .field("tracked_watermark_slots", &self.watermark.tracked_slots())
             .finish_non_exhaustive()
@@ -380,9 +395,14 @@ impl TssPartyService {
         allowed_clients: BTreeSet<String>,
         watermark: Arc<DoubleSignGuard>,
     ) -> Self {
+        let mut allowed_purposes = BTreeSet::new();
+        allowed_purposes.insert(SignPurpose::Consensus);
+        allowed_purposes.insert(SignPurpose::StateRoot);
         Self {
             party: Arc::new(party),
             allowed_clients,
+            allowed_purposes,
+            expected_network: None,
             watermark,
             sessions: Arc::new(Mutex::new(SessionsState {
                 active: BTreeMap::new(),
@@ -390,6 +410,20 @@ impl TssPartyService {
                 used_order: VecDeque::new(),
             })),
         }
+    }
+
+    /// Overrides the allowed [`SignPurpose`] set (defaults to `{Consensus, StateRoot}`).
+    #[must_use]
+    pub fn with_allowed_purposes(mut self, purposes: BTreeSet<SignPurpose>) -> Self {
+        self.allowed_purposes = purposes;
+        self
+    }
+
+    /// Pins the Neo network magic this TSS party is permitted to sign for.
+    #[must_use]
+    pub const fn with_expected_network(mut self, network_id: u32) -> Self {
+        self.expected_network = Some(network_id);
+        self
     }
 
     /// Returns this server's `1..=n` participant index.
@@ -414,9 +448,35 @@ impl TssPartyService {
     }
 
     /// Starts a fresh isolated signing session for `req.sign_id` after verifying
-    /// the raw canonical payload, enforcing the party-local [`DoubleSignGuard`],
-    /// and reserving the epoch-bounded `sign_id`.
+    /// purpose/network policy, capacity/replay limits, the raw canonical payload,
+    /// and the party-local [`DoubleSignGuard`].
     pub async fn phase1(&self, req: TssPhase1Request) -> Result<TssPhase1Response, String> {
+        self.phase1_for_client(req, None).await
+    }
+
+    /// Client-bound variant of [`Self::phase1`] pinning phases 2–4 to `owner_cn`.
+    pub async fn phase1_for_client(
+        &self,
+        req: TssPhase1Request,
+        owner_cn: Option<String>,
+    ) -> Result<TssPhase1Response, String> {
+        if !self.allowed_purposes.contains(&req.purpose) {
+            return Err(format!(
+                "TSS party {} refused disallowed purpose {:?}",
+                self.party_index(),
+                req.purpose
+            ));
+        }
+        if let Some(expected) = self.expected_network
+            && req.network_id != expected
+        {
+            return Err(format!(
+                "TSS party {} refused network magic mismatch (got {}, expected {})",
+                self.party_index(),
+                req.network_id,
+                expected
+            ));
+        }
         let epoch_ms = parse_sign_id_epoch_ms(&req.sign_id)?;
         if req.counterparties.is_empty() {
             return Err("counterparties must not be empty".to_string());
@@ -433,24 +493,34 @@ impl TssPartyService {
             counterparties.push(parsed);
         }
 
-        // Enforce durable local anti-equivocation on every party machine before
-        // allocating a DKLs23 session (blocks compromised-coordinator double-signing).
-        if let Some(slot) = watermark_slot {
-            self.watermark
-                .check_and_record(slot, message_hash)
-                .map_err(|err| err.to_string())?;
-        }
-
         let (cmd_tx, mut cmd_rx) = mpsc::channel::<SessionCommand>(4);
         let (init_tx, init_rx) = oneshot::channel::<Result<Vec<TransmitPhase1to2>, String>>();
+        // Reserve capacity and `sign_id` replay slot BEFORE mutating the durable
+        // watermark so over-capacity or replayed requests never advance it.
         {
             let mut state = self.sessions.lock();
             if state.active.len() >= MAX_TSS_SESSIONS {
                 return Err("TSS party session capacity exceeded".to_string());
             }
             state.record_used(epoch_ms, req.sign_id.clone())?;
-            state.active.insert(req.sign_id.clone(), cmd_tx);
         }
+
+        // Enforce durable local anti-equivocation on every party machine before
+        // allocating a DKLs23 session (blocks compromised-coordinator double-signing).
+        if let Some(slot) = watermark_slot
+            && let Err(err) = self.watermark.check_and_record(slot, message_hash)
+        {
+            self.sessions.lock().unrecord_used(&req.sign_id);
+            return Err(err.to_string());
+        }
+
+        self.sessions.lock().active.insert(
+            req.sign_id.clone(),
+            ActiveTssSession {
+                sender: cmd_tx,
+                owner_cn,
+            },
+        );
 
         let party = Arc::clone(&self.party);
         let sessions_ref = Arc::clone(&self.sessions);
@@ -536,18 +606,36 @@ impl TssPartyService {
         })
     }
 
-    fn session_sender(&self, sign_id: &[u8]) -> Result<mpsc::Sender<SessionCommand>, String> {
-        self.sessions
-            .lock()
+    fn session_sender(
+        &self,
+        sign_id: &[u8],
+        caller_cn: Option<&str>,
+    ) -> Result<mpsc::Sender<SessionCommand>, String> {
+        let guard = self.sessions.lock();
+        let session = guard
             .active
             .get(sign_id)
-            .cloned()
-            .ok_or_else(|| "unknown, expired, or completed TSS sign_id".to_string())
+            .ok_or_else(|| "unknown, expired, or completed TSS sign_id".to_string())?;
+        if let Some(expected_cn) = session.owner_cn.as_deref()
+            && caller_cn != Some(expected_cn)
+        {
+            return Err("TSS session belongs to a different mTLS client identity".to_string());
+        }
+        Ok(session.sender.clone())
     }
 
     /// Advances `req.sign_id` through phase 2.
     pub async fn phase2(&self, req: TssPhase2Request) -> Result<TssPhase2Response, String> {
-        let sender = self.session_sender(&req.sign_id)?;
+        self.phase2_for_client(req, None).await
+    }
+
+    /// Client-bound variant of [`Self::phase2`].
+    pub async fn phase2_for_client(
+        &self,
+        req: TssPhase2Request,
+        caller_cn: Option<&str>,
+    ) -> Result<TssPhase2Response, String> {
+        let sender = self.session_sender(&req.sign_id, caller_cn)?;
         let (reply_tx, reply_rx) = oneshot::channel();
         sender
             .send(SessionCommand::Phase2 {
@@ -567,7 +655,16 @@ impl TssPartyService {
 
     /// Advances `req.sign_id` through phase 3.
     pub async fn phase3(&self, req: TssPhase3Request) -> Result<TssPhase3Response, String> {
-        let sender = self.session_sender(&req.sign_id)?;
+        self.phase3_for_client(req, None).await
+    }
+
+    /// Client-bound variant of [`Self::phase3`].
+    pub async fn phase3_for_client(
+        &self,
+        req: TssPhase3Request,
+        caller_cn: Option<&str>,
+    ) -> Result<TssPhase3Response, String> {
+        let sender = self.session_sender(&req.sign_id, caller_cn)?;
         let (reply_tx, reply_rx) = oneshot::channel();
         sender
             .send(SessionCommand::Phase3 {
@@ -587,7 +684,16 @@ impl TssPartyService {
 
     /// Finalizes `req.sign_id` through phase 4 and consumes the session.
     pub async fn phase4(&self, req: TssPhase4Request) -> Result<TssPhase4Response, String> {
-        let sender = self.session_sender(&req.sign_id)?;
+        self.phase4_for_client(req, None).await
+    }
+
+    /// Client-bound variant of [`Self::phase4`].
+    pub async fn phase4_for_client(
+        &self,
+        req: TssPhase4Request,
+        caller_cn: Option<&str>,
+    ) -> Result<TssPhase4Response, String> {
+        let sender = self.session_sender(&req.sign_id, caller_cn)?;
         let (reply_tx, reply_rx) = oneshot::channel();
         sender
             .send(SessionCommand::Phase4 {
@@ -717,30 +823,34 @@ pub async fn route_tss_request(
         Ok(b) => b,
         Err(rej) => return rej.into_response(),
     };
+    let caller_cn = identity.as_ref().map(|i| i.common_name());
     match path.as_str() {
         "/v1/tss/sign/phase1" => match serde_json::from_slice::<TssPhase1Request>(&body) {
-            Ok(req) => match service.phase1(req).await {
+            Ok(req) => match service
+                .phase1_for_client(req, caller_cn.map(str::to_string))
+                .await
+            {
                 Ok(resp) => json_response(StatusCode::OK, &resp),
                 Err(msg) => error_response(StatusCode::BAD_REQUEST, msg),
             },
             Err(e) => error_response(StatusCode::BAD_REQUEST, format!("invalid phase1 body: {e}")),
         },
         "/v1/tss/sign/phase2" => match serde_json::from_slice::<TssPhase2Request>(&body) {
-            Ok(req) => match service.phase2(req).await {
+            Ok(req) => match service.phase2_for_client(req, caller_cn).await {
                 Ok(resp) => json_response(StatusCode::OK, &resp),
                 Err(msg) => error_response(StatusCode::BAD_REQUEST, msg),
             },
             Err(e) => error_response(StatusCode::BAD_REQUEST, format!("invalid phase2 body: {e}")),
         },
         "/v1/tss/sign/phase3" => match serde_json::from_slice::<TssPhase3Request>(&body) {
-            Ok(req) => match service.phase3(req).await {
+            Ok(req) => match service.phase3_for_client(req, caller_cn).await {
                 Ok(resp) => json_response(StatusCode::OK, &resp),
                 Err(msg) => error_response(StatusCode::BAD_REQUEST, msg),
             },
             Err(e) => error_response(StatusCode::BAD_REQUEST, format!("invalid phase3 body: {e}")),
         },
         "/v1/tss/sign/phase4" => match serde_json::from_slice::<TssPhase4Request>(&body) {
-            Ok(req) => match service.phase4(req).await {
+            Ok(req) => match service.phase4_for_client(req, caller_cn).await {
                 Ok(resp) => json_response(StatusCode::OK, &resp),
                 Err(msg) => error_response(StatusCode::BAD_REQUEST, msg),
             },
@@ -1089,5 +1199,85 @@ mod tests {
 
         h1.shutdown().await;
         h3.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn tss_party_rejects_transaction_purpose_wrong_network_and_mismatched_owner() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wm = Arc::new(
+            DoubleSignGuard::open(&dir.path().join("wm.jsonl")).expect("open watermark"),
+        );
+        let dkg = crate::tss::run_local_dkg(2, 3, b"neo-rs-tss-sec-test").expect("keygen");
+        let svc = TssPartyService::new(
+            dkg.parties[0].clone(),
+            BTreeSet::from(["alice".to_string(), "mallory".to_string()]),
+            Arc::clone(&wm),
+        )
+        .with_expected_network(860_833_102);
+
+        let sign_id = make_tss_sign_id(b"sec-test-1");
+        let tx_req = TssPhase1Request {
+            sign_id: sign_id.clone(),
+            counterparties: vec![2],
+            network_id: 860_833_102,
+            purpose: SignPurpose::Transaction,
+            payload: SignPayload::Canonical {
+                encoding: "neo-n3-sign-data-v1".to_string(),
+                bytes: vec![1, 2, 3, 4],
+            },
+        };
+        assert!(
+            svc.phase1_for_client(tx_req, Some("alice".to_string()))
+                .await
+                .is_err(),
+            "Transaction purpose must be denied by default"
+        );
+
+        let mut consensus_bytes = vec![0, 0, 0, 50, 0];
+        consensus_bytes.extend_from_slice(b"prepare-50");
+        let wrong_net = TssPhase1Request {
+            sign_id: sign_id.clone(),
+            counterparties: vec![2],
+            network_id: 999,
+            purpose: SignPurpose::Consensus,
+            payload: SignPayload::Canonical {
+                encoding: "neo-consensus/v1/commit".to_string(),
+                bytes: consensus_bytes.clone(),
+            },
+        };
+        assert!(
+            svc.phase1_for_client(wrong_net, Some("alice".to_string()))
+                .await
+                .is_err(),
+            "wrong network must be rejected"
+        );
+        assert_eq!(wm.tracked_slots(), 0, "denied calls must not touch watermark");
+
+        // Start valid session owned by "alice".
+        let ok_req = TssPhase1Request {
+            sign_id: sign_id.clone(),
+            counterparties: vec![2],
+            network_id: 860_833_102,
+            purpose: SignPurpose::Consensus,
+            payload: SignPayload::Canonical {
+                encoding: "neo-consensus/v1/commit".to_string(),
+                bytes: consensus_bytes,
+            },
+        };
+        svc.phase1_for_client(ok_req, Some("alice".to_string()))
+            .await
+            .expect("alice phase1 succeeds");
+
+        // "mallory" must be rejected on phase2 of alice's session.
+        let hijack = TssPhase2Request {
+            sign_id,
+            inbound: Vec::new(),
+        };
+        assert!(
+            svc.phase2_for_client(hijack, Some("mallory"))
+                .await
+                .is_err(),
+            "mismatched mTLS owner CN must be rejected"
+        );
     }
 }

@@ -18,7 +18,7 @@ pub use serde_json::Value as JsonValue;
 pub const SNAPSHOT_STALE_AFTER_SECS: u64 = 10;
 
 /// Configuration for one console instance.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AdminServerConfig {
     /// Address to bind. Loopback by default; non-loopback binds require a token.
     pub bind: std::net::IpAddr,
@@ -38,6 +38,17 @@ pub struct AdminServerConfig {
     /// all of its clients share one throttling window and a single attacker
     /// can hold the operator out of it.
     pub trusted_proxy: Option<std::net::IpAddr>,
+}
+
+impl std::fmt::Debug for AdminServerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AdminServerConfig")
+            .field("bind", &self.bind)
+            .field("port", &self.port)
+            .field("token", &self.token.as_ref().map(|_| "[REDACTED]"))
+            .field("trusted_proxy", &self.trusted_proxy)
+            .finish()
+    }
 }
 
 /// Static token requirements enforced by [`validate_admin_config`].

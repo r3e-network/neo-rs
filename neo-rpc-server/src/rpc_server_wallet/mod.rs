@@ -166,7 +166,8 @@ impl RpcServerWallet {
                 RpcError::wallet_not_supported().with_data("Invalid password.")
             }
             WalletError::WalletFileNotFound(path) => {
-                RpcError::wallet_not_found().with_data(path)
+                tracing::warn!(target: "neo::rpc::wallet", %path, "wallet file not found");
+                RpcError::wallet_not_found().with_data("Wallet file not found.")
             }
             WalletError::AccountNotFound(hash) => {
                 RpcError::unknown_account().with_data(format!("{hash}"))
@@ -174,7 +175,10 @@ impl RpcServerWallet {
             WalletError::InsufficientFunds => {
                 RpcError::insufficient_funds_wallet()
             }
-            WalletError::Io(err) => internal_error(err.to_string()),
+            WalletError::Io(err) => {
+                tracing::warn!(target: "neo::rpc::wallet", error = %err, "wallet I/O error");
+                internal_error("Wallet I/O failure.")
+            }
             other => Self::wallet_internal_failure(other),
         }
     }

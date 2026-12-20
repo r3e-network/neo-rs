@@ -536,11 +536,28 @@ fn format_log_fields(value: &serde_json::Value) -> String {
 
     let formatted_extras: Vec<String> = extras
         .into_iter()
-        .map(|(k, v)| match v {
-            serde_json::Value::String(s) if !s.is_empty() && !s.contains(char::is_whitespace) => {
-                format!("{k}={s}")
+        .map(|(k, v)| {
+            let lk = k.to_ascii_lowercase();
+            let is_secret = lk.contains("password")
+                || lk.contains("pass")
+                || lk.contains("token")
+                || lk.contains("secret")
+                || lk.contains("private_key")
+                || lk.contains("bearer")
+                || lk == "wif"
+                || lk == "pin"
+                || lk == "seed";
+            if is_secret {
+                return format!("{k}=[REDACTED]");
             }
-            _ => format!("{k}={v}"),
+            match v {
+                serde_json::Value::String(s)
+                    if !s.is_empty() && !s.contains(char::is_whitespace) =>
+                {
+                    format!("{k}={s}")
+                }
+                _ => format!("{k}={v}"),
+            }
         })
         .collect();
     let suffix = formatted_extras.join(" ");

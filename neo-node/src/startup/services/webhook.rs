@@ -196,11 +196,11 @@ fn parse_webhook_config_from(
     };
 
     let secret = if let Some(path) = secret_file {
-        Zeroizing::new(read_labeled_secret_file(path, "webhook secret file")?)
+        read_labeled_secret_file(path, "webhook secret file")?
     } else if let Some(dir) = cred_dir {
         let cred_path = dir.join(SYSTEMD_WEBHOOK_CREDENTIAL_NAME);
         if cred_path.is_file() {
-            Zeroizing::new(read_labeled_secret_file(&cred_path, "webhook secret file")?)
+            read_labeled_secret_file(&cred_path, "webhook secret file")?
         } else if let Some(s) = secret_env.filter(|s| !s.is_empty()) {
             Zeroizing::new(s.to_string())
         } else {

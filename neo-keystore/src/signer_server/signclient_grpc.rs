@@ -59,6 +59,19 @@ pub trait SignClientBackend: Send + Sync + 'static {
         network: u32,
     ) -> Result<[u8; 64], Status>;
 
+    /// Pre-validates an `ExtensiblePayload` signing request before any durable
+    /// anti-double-sign watermark is advanced so malformed or unauthorized
+    /// requests cannot permanently brick the validator height watermark.
+    #[allow(clippy::result_large_err)]
+    fn validate_extensible_request(
+        &self,
+        _category: &str,
+        _script_hashes: &[[u8; 20]],
+        _network: u32,
+    ) -> Result<(), Status> {
+        Ok(())
+    }
+
     /// Produces `AccountSigns` entries corresponding 1:1 with `script_hashes`.
     async fn sign_extensible_payload(
         &self,
@@ -441,7 +454,8 @@ pub struct SealedKeySignClientBackend {
     script_hash: [u8; 20],
     block_guard: Option<Arc<Mutex<BlockSignGuard>>>,
     allow_block_sign: bool,
-    allow_extensible_sign: bool,
+    allow_consensus_extensible: bool,
+    allow_stateroot_extensible: bool,
 }
 
 impl SealedKeySignClientBackend {
@@ -457,7 +471,8 @@ impl SealedKeySignClientBackend {
             script_hash,
             block_guard: None,
             allow_block_sign: true,
-            allow_extensible_sign: true,
+            allow_consensus_extensible: true,
+            allow_stateroot_extensible: true,
         }
     }
 
@@ -476,7 +491,23 @@ impl SealedKeySignClientBackend {
         allow_extensible_sign: bool,
     ) -> Self {
         self.allow_block_sign = allow_block_sign;
-        self.allow_extensible_sign = allow_extensible_sign;
+        self.allow_consensus_extensible = allow_extensible_sign;
+        self.allow_stateroot_extensible = allow_extensible_sign;
+        self
+    }
+
+    /// Restricts block, `"dBFT"` consensus extensible, and `"StateService"`
+    /// state-root extensible signing independently.
+    #[must_use]
+    pub const fn with_split_purpose_flags(
+        mut self,
+        allow_block_sign: bool,
+        allow_consensus_extensible: bool,
+        allow_stateroot_extensible: bool,
+    ) -> Self {
+        self.allow_block_sign = allow_block_sign;
+        self.allow_consensus_extensible = allow_consensus_extensible;
+        self.allow_stateroot_extensible = allow_stateroot_extensible;
         self
     }
 
@@ -545,13 +576,50 @@ impl SignClientBackend for SealedKeySignClientBackend {
             .map_err(|err| Status::internal(format!("signing failed: {err}")))
     }
 
+    #[allow(clippy::result_large_err)]
+    fn validate_extensible_request(
+        &self,
+        category: &str,
+        script_hashes: &[[u8; 20]],
+        network: u32,
+    ) -> Result<(), Status> {
+        if network != self.network {
+            return Err(Status::permission_denied("network magic mismatch"));
+        }
+        match category {
+            "dBFT" if self.allow_consensus_extensible => {}
+            "StateService" if self.allow_stateroot_extensible => {}
+            "dBFT" => {
+                return Err(Status::permission_denied(
+                    "dBFT extensible payload signing is not authorized on this signer",
+                ));
+            }
+            "StateService" => {
+                return Err(Status::permission_denied(
+                    "StateService extensible payload signing is not authorized on this signer",
+                ));
+            }
+            _ => {
+                return Err(Status::permission_denied(format!(
+                    "extensible payload category '{category}' is not authorized"
+                )));
+            }
+        }
+        if script_hashes.is_empty() || !script_hashes.iter().any(|h| h == &self.script_hash) {
+            return Err(Status::invalid_argument(
+                "script_hashes must include this signer's account script hash",
+            ));
+        }
+        Ok(())
+    }
+
     async fn sign_extensible_payload(
         &self,
         script_hashes: &[[u8; 20]],
         sign_data: [u8; 36],
         network: u32,
     ) -> Result<Vec<AccountSigns>, Status> {
-        if !self.allow_extensible_sign {
+        if !self.allow_consensus_extensible && !self.allow_stateroot_extensible {
             return Err(Status::permission_denied(
                 "extensible payload signing is not authorized on this signer",
             ));
@@ -808,11 +876,13 @@ impl SignClientGrpcClient {
 pub struct SignClientGrpcService<B> {
     backend: Arc<B>,
     extensible_guard: Option<Arc<Mutex<ExtensibleSignGuard>>>,
+    allowed_client_cns: Option<Arc<std::collections::BTreeSet<String>>>,
 }
 
 impl<B> std::fmt::Debug for SignClientGrpcService<B> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SignClientGrpcService")
+            .field("mtls_cn_restricted", &self.allowed_client_cns.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -824,6 +894,7 @@ impl<B: SignClientBackend> SignClientGrpcService<B> {
         Self {
             backend,
             extensible_guard: None,
+            allowed_client_cns: None,
         }
     }
 
@@ -833,6 +904,42 @@ impl<B: SignClientBackend> SignClientGrpcService<B> {
         let guard = ExtensibleSignGuard::open(sealed_data_dir)?;
         self.extensible_guard = Some(Arc::new(Mutex::new(guard)));
         Ok(self)
+    }
+
+    /// Restricts gRPC RPCs to mTLS clients whose leaf certificate CN is in `allowed`.
+    #[must_use]
+    pub fn with_allowed_client_cns(
+        mut self,
+        allowed: std::collections::BTreeSet<String>,
+    ) -> Self {
+        self.allowed_client_cns = Some(Arc::new(allowed));
+        self
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn check_peer_cert_auth<T>(&self, request: &Request<T>) -> Result<(), Status> {
+        let Some(ref allowed) = self.allowed_client_cns else {
+            return Ok(());
+        };
+        let Some(certs) = request.peer_certs() else {
+            return Err(Status::unauthenticated(
+                "mTLS client certificate is required for SignClient gRPC",
+            ));
+        };
+        let Some(leaf) = certs.first() else {
+            return Err(Status::unauthenticated(
+                "mTLS client certificate chain is empty",
+            ));
+        };
+        let identity = super::identity::ClientIdentity::from_certificate_der(leaf.as_ref())
+            .ok_or_else(|| Status::unauthenticated("invalid client certificate DER"))?;
+        if !allowed.contains(identity.common_name()) {
+            return Err(Status::permission_denied(format!(
+                "client '{}' is not authorized for SignClient gRPC",
+                identity.common_name()
+            )));
+        }
+        Ok(())
     }
 
     /// Converts this service into a tonic [`SecureSignServer`].
@@ -848,10 +955,25 @@ impl<B: SignClientBackend> SecureSign for SignClientGrpcService<B> {
         &self,
         request: Request<SignExtensiblePayloadRequest>,
     ) -> Result<Response<SignExtensiblePayloadResponse>, Status> {
+        self.check_peer_cert_auth(&request)?;
         let req = request.into_inner();
         let payload = req
             .payload
             .ok_or_else(|| Status::invalid_argument("missing ExtensiblePayload"))?;
+
+        // Validate script hashes, network magic, and payload category BEFORE
+        // advancing the durable watermark so malformed or unauthorized requests
+        // can never permanently brick the validator at height u32::MAX.
+        let mut script_hashes = Vec::with_capacity(req.script_hashes.len());
+        for raw in req.script_hashes {
+            let hash: [u8; 20] = raw
+                .try_into()
+                .map_err(|_| Status::invalid_argument("script_hash must be 20 bytes"))?;
+            script_hashes.push(hash);
+        }
+        self.backend
+            .validate_extensible_request(&payload.category, &script_hashes, req.network)?;
+
         let unsigned =
             encode_unsigned_extensible_payload(&payload).map_err(Status::invalid_argument)?;
         let sign_data = neo_sign_data(req.network, &unsigned);
@@ -866,14 +988,6 @@ impl<B: SignClientBackend> SecureSign for SignClientGrpcService<B> {
                 .map_err(Status::failed_precondition)?;
         }
 
-        let mut script_hashes = Vec::with_capacity(req.script_hashes.len());
-        for raw in req.script_hashes {
-            let hash: [u8; 20] = raw
-                .try_into()
-                .map_err(|_| Status::invalid_argument("script_hash must be 20 bytes"))?;
-            script_hashes.push(hash);
-        }
-
         let signs = self
             .backend
             .sign_extensible_payload(&script_hashes, sign_data, req.network)
@@ -885,6 +999,7 @@ impl<B: SignClientBackend> SecureSign for SignClientGrpcService<B> {
         &self,
         request: Request<SignBlockRequest>,
     ) -> Result<Response<SignBlockResponse>, Status> {
+        self.check_peer_cert_auth(&request)?;
         let req = request.into_inner();
         let block = req
             .block
@@ -1478,5 +1593,93 @@ mod tests {
                 .check_and_record(860_833_102, "dbft-commit", 789, 4, sd_b)
                 .is_ok()
         );
+    }
+
+    #[tokio::test]
+    async fn invalid_extensible_request_does_not_advance_watermark_and_splits_categories() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let key = Arc::new(
+            SealedSigningKey::load_or_generate(
+                dir.path(),
+                &dir.path().join("signer.key"),
+                "test-label",
+            )
+                .expect("generate sealed key"),
+        );
+        // Authorize StateService only — dBFT MUST be rejected.
+        let backend = Arc::new(
+            SealedKeySignClientBackend::new(key, 860_833_102)
+                .with_split_purpose_flags(false, false, true),
+        );
+        let svc = SignClientGrpcService::new(Arc::clone(&backend))
+            .with_extensible_guard(dir.path())
+            .expect("guard");
+
+        // Send a malicious u32::MAX height Vote payload with wrong script_hashes.
+        let mut vote = vec![0x00];
+        vote.extend_from_slice(&0i32.to_le_bytes());
+        vote.extend_from_slice(&u32::MAX.to_le_bytes());
+        let bad_req = SignExtensiblePayloadRequest {
+            payload: Some(ExtensiblePayload {
+                category: "StateService".to_string(),
+                valid_block_start: 0,
+                valid_block_end: 100,
+                sender: vec![0x11; 20],
+                data: vote.clone(),
+            }),
+            script_hashes: vec![vec![0x99; 20]],
+            network: 860_833_102,
+        };
+        assert!(
+            svc.sign_extensible_payload(Request::new(bad_req))
+                .await
+                .is_err(),
+            "wrong script_hash must fail"
+        );
+
+        // dBFT payload must be denied when only StateService is authorized.
+        let mut commit = vec![0x30];
+        commit.extend_from_slice(&5u32.to_le_bytes());
+        commit.push(0);
+        commit.push(0);
+        let dbft_req = SignExtensiblePayloadRequest {
+            payload: Some(ExtensiblePayload {
+                category: "dBFT".to_string(),
+                valid_block_start: 0,
+                valid_block_end: 100,
+                sender: vec![0x11; 20],
+                data: commit,
+            }),
+            script_hashes: vec![backend.script_hash().to_vec()],
+            network: 860_833_102,
+        };
+        assert!(
+            svc.sign_extensible_payload(Request::new(dbft_req))
+                .await
+                .is_err(),
+            "dBFT must be denied when only StateService is allowed"
+        );
+
+        // Valid StateService vote at height 10 MUST still succeed (watermark was NOT poisoned to u32::MAX!).
+        let mut valid_vote = vec![0x00];
+        valid_vote.extend_from_slice(&0i32.to_le_bytes());
+        valid_vote.extend_from_slice(&10u32.to_le_bytes());
+        let ok_req = SignExtensiblePayloadRequest {
+            payload: Some(ExtensiblePayload {
+                category: "StateService".to_string(),
+                valid_block_start: 0,
+                valid_block_end: 100,
+                sender: vec![0x11; 20],
+                data: valid_vote,
+            }),
+            script_hashes: vec![backend.script_hash().to_vec()],
+            network: 860_833_102,
+        };
+        let resp = svc
+            .sign_extensible_payload(Request::new(ok_req))
+            .await
+            .expect("valid vote at height 10 must succeed")
+            .into_inner();
+        assert_eq!(resp.signs.len(), 1);
     }
 }

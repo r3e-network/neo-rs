@@ -15,14 +15,12 @@ use neo_system::state_service::StateServiceSettings;
 use serde_json::{Value, json};
 use std::{
     fs,
-    fs::OpenOptions,
-    io::Write,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
 };
 
 use super::plugin_settings::{
-    application_logs_section_settings, config_directory, dbft_section_settings,
+    application_logs_section_settings, dbft_section_settings,
     load_application_logs_plugin_settings, load_dbft_plugin_settings,
     load_oracle_service_plugin_settings, load_state_service_plugin_settings,
     load_tokens_tracker_plugin_settings, oracle_service_section_settings,
@@ -421,11 +419,12 @@ impl NodeConfig {
         None
     }
 
-    /// Writes the RPC server configuration JSON consumed by the RpcServer plugin.
-    pub(crate) fn write_rpc_server_plugin_config(
+    /// Builds the RPC server configuration JSON in memory so plaintext
+    /// credentials (`rpc_pass`, `ssl_cert_password`) are never spilled to disk.
+    pub(crate) fn build_rpc_server_plugin_config_value(
         &self,
         settings: &ProtocolSettings,
-    ) -> Result<Option<PathBuf>> {
+    ) -> Result<Option<Value>> {
         if !self.rpc.enabled {
             return Ok(None);
         }
@@ -434,16 +433,7 @@ impl NodeConfig {
             bail!("{problem}");
         }
 
-        let config_dir = config_directory();
-        fs::create_dir_all(&config_dir).with_context(|| {
-            format!(
-                "failed to create config directory at {}",
-                config_dir.display()
-            )
-        })?;
-
-        let config_path = config_dir.join("RpcServer.json");
-        let payload = json!({
+        Ok(Some(json!({
             "PluginConfiguration": {
                 "Servers": [self.build_rpc_server_entry(settings)],
                 "UnhandledExceptionPolicy": self
@@ -452,46 +442,7 @@ impl NodeConfig {
                     .clone()
                     .unwrap_or_else(|| "Ignore".to_string())
             }
-        });
-
-        let json = serde_json::to_string_pretty(&payload)?;
-        let mut options = OpenOptions::new();
-        options.create(true).write(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-
-        let mut file = options.open(&config_path).with_context(|| {
-            format!(
-                "failed to open RPC server configuration at {}",
-                config_path.display()
-            )
-        })?;
-
-        file.write_all(json.as_bytes()).with_context(|| {
-            format!(
-                "failed to write RPC server configuration to {}",
-                config_path.display()
-            )
-        })?;
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-
-            fs::set_permissions(&config_path, fs::Permissions::from_mode(0o600)).with_context(
-                || {
-                    format!(
-                        "failed to set permissions on RPC server configuration at {}",
-                        config_path.display()
-                    )
-                },
-            )?;
-        }
-
-        Ok(Some(config_path))
+        })))
     }
 
     fn build_rpc_server_entry(&self, settings: &ProtocolSettings) -> Value {

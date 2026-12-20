@@ -30,10 +30,12 @@ const SECRET_FRAGMENTS: &[&str] = &[
     "signing_key",
     "key_hex",
     "epoch_key",
+    "bearer",
+    "seed",
 ];
 
 /// Whole key words that denote key material unless the key says it is public.
-const SECRET_WORDS: &[&str] = &["key", "wif"];
+const SECRET_WORDS: &[&str] = &["key", "wif", "pin"];
 
 /// Returns `true` when a key name denotes a secret that must be masked.
 fn is_secret_key(key: &str) -> bool {

@@ -46,30 +46,58 @@ pub(crate) fn write_owner_only(path: &Path, data: &[u8]) -> io::Result<()> {
 
     #[cfg(not(unix))]
     {
-        {
-            let mut file = fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .open(path)?;
-            file.write_all(data)?;
+        // Write to a sibling temp file, lock down its ACL before moving it into
+        // place, and remove the temp file on any error so plaintext never lingers
+        // under inherited parent permissions.
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        let file_name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "secret".to_string());
+        let tmp_path = parent.join(format!(".{file_name}.{}.tmp", std::process::id()));
+        let result = (|| -> io::Result<()> {
+            {
+                let mut file = fs::OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .open(&tmp_path)?;
+                file.write_all(data)?;
+                let _ = file.sync_all();
+            }
+            restrict_owner_only(&tmp_path)?;
+            fs::rename(&tmp_path, path)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&tmp_path);
         }
-        restrict_owner_only(path)
+        result
     }
 }
 
 #[cfg(windows)]
 fn current_windows_user() -> io::Result<String> {
-    let user = std::env::var("USERNAME").map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::NotFound,
-            "USERNAME environment variable is required to set Windows ACLs",
-        )
-    })?;
-    Ok(match std::env::var("USERDOMAIN") {
-        Ok(domain) if !domain.is_empty() => format!("{domain}\\{user}"),
-        _ => user,
-    })
+    if let Ok(user) = std::env::var("USERNAME")
+        && !user.trim().is_empty()
+    {
+        return Ok(match std::env::var("USERDOMAIN") {
+            Ok(domain) if !domain.trim().is_empty() => format!("{domain}\\{user}"),
+            _ => user,
+        });
+    }
+    // Service accounts may omit USERNAME; fall back to `whoami`.
+    let output = Command::new("whoami").output()?;
+    if output.status.success() {
+        let user = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if !user.is_empty() {
+            return Ok(user);
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        "unable to determine current Windows user to set owner-only ACLs",
+    ))
 }
 
 #[cfg(windows)]
@@ -105,9 +133,10 @@ fn restrict_windows_acl(path: &Path) -> io::Result<()> {
     // Re-assert the owner grant after inheritance conversion (explicit ACE set).
     run_icacls(&[path_str.as_ref(), "/grant:r", &grant])?;
 
-    // Best-effort removal of broad principals that may remain as explicit ACEs.
-    for principal in ["Everyone", "BUILTIN\\Users", "Authenticated Users"] {
-        let _ = run_icacls(&[path_str.as_ref(), "/remove:g", principal]);
+    // Remove broad principals via locale-independent well-known SIDs:
+    // Everyone (S-1-1-0), BUILTIN\Users (S-1-5-32-545), Authenticated Users (S-1-5-11).
+    for sid in ["*S-1-1-0", "*S-1-5-32-545", "*S-1-5-11"] {
+        let _ = run_icacls(&[path_str.as_ref(), "/remove:g", sid]);
     }
     Ok(())
 }

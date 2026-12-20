@@ -16,8 +16,9 @@ use p256::ecdsa::Signature as P256Signature;
 use parking_lot::Mutex;
 use windows_sys::Win32::Security::Cryptography::{
     BCRYPT_ECCPUBLIC_BLOB, BCRYPT_ECDSA_P256_ALGORITHM, MS_PLATFORM_CRYPTO_PROVIDER,
-    NCRYPT_KEY_HANDLE, NCRYPT_PROV_HANDLE, NCryptCreatePersistedKey, NCryptExportKey,
-    NCryptFinalizeKey, NCryptFreeObject, NCryptOpenKey, NCryptOpenStorageProvider, NCryptSignHash,
+    NCRYPT_KEY_HANDLE, NCRYPT_PERSIST_FLAG, NCRYPT_PROV_HANDLE, NCryptCreatePersistedKey,
+    NCryptExportKey, NCryptFinalizeKey, NCryptFreeObject, NCryptOpenKey, NCryptOpenStorageProvider,
+    NCryptSetProperty, NCryptSignHash,
 };
 
 use crate::signing::{SignError, SignErrorCode, SignResult};
@@ -209,6 +210,22 @@ impl WindowsCngTpmProvider {
                 return Err(ncrypt_err("NCryptCreatePersistedKey", create_status));
             }
             let handle = KeyHandle(key);
+            // Explicitly enforce non-exportable key policy (0 = disallow export) before finalizing.
+            let export_policy = 0u32.to_le_bytes();
+            let prop_name = to_wide_null("Export Policy");
+            // SAFETY: `handle.0` is an unfinalized persisted key handle, `prop_name` is NUL-terminated UTF-16, and `export_policy` is a 4-byte DWORD.
+            let policy_status = unsafe {
+                NCryptSetProperty(
+                    handle.0,
+                    prop_name.as_ptr(),
+                    export_policy.as_ptr(),
+                    export_policy.len() as u32,
+                    NCRYPT_PERSIST_FLAG,
+                )
+            };
+            if policy_status != 0 {
+                return Err(ncrypt_err("NCryptSetProperty(Export Policy)", policy_status));
+            }
             // SAFETY: `handle.0` is a freshly created unfinalized persisted key handle.
             let finalize_status = unsafe { NCryptFinalizeKey(handle.0, 0) };
             if finalize_status != 0 {

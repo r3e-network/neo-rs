@@ -236,11 +236,12 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
         .is_some_and(|s| s.auto_verify);
     let dbft_settings = node_config.dbft_settings(&protocol_settings)?;
 
-    let rpc_plugin_config_path = node_config
-        .write_rpc_server_plugin_config(&protocol_settings)?
-        .map(|path| path.to_string_lossy().to_string());
-    if let Some(path) = rpc_plugin_config_path.as_deref() {
-        info!(target: "neo", path, "rpc server configuration emitted");
+    let rpc_plugin_config_json = node_config.build_rpc_server_plugin_config_value(&protocol_settings)?;
+    if rpc_plugin_config_json.is_some() {
+        info!(
+            target: "neo",
+            "rpc server configuration prepared in memory (no plaintext secrets written to disk)"
+        );
     }
 
     if let Some(mode) = cli.execution_mode.as_deref() {
@@ -487,7 +488,7 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
         &node_config,
         system.clone(),
         protocol_settings.network,
-        rpc_plugin_config_path.as_deref(),
+        rpc_plugin_config_json.as_ref(),
     )
     .await
     .context("failed to start RPC server")?;
@@ -1497,14 +1498,12 @@ fn resolve_offline_wallet_password(
     password_file: Option<&std::path::Path>,
 ) -> Result<zeroize::Zeroizing<String>> {
     if let Some(path) = password_file {
-        return super::services::read_labeled_secret_file(path, "wallet password file")
-            .map(zeroize::Zeroizing::new);
+        return super::services::read_labeled_secret_file(path, "wallet password file");
     }
     if let Some(cred_dir) = std::env::var_os("CREDENTIALS_DIRECTORY") {
         let cred_path = std::path::PathBuf::from(cred_dir).join("neo_wallet_password");
         if cred_path.is_file() {
-            return super::services::read_labeled_secret_file(&cred_path, "wallet password file")
-                .map(zeroize::Zeroizing::new);
+            return super::services::read_labeled_secret_file(&cred_path, "wallet password file");
         }
     }
     if let Ok(pw) = std::env::var("NEO_WALLET_PASSWORD")

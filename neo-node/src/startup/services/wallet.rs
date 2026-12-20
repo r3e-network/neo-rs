@@ -102,7 +102,10 @@ const SYSTEMD_WALLET_CREDENTIAL_NAME: &str = "neo_wallet_password";
 
 /// Reads a single-line secret from `path` (bounded to 4 KiB) without leaking
 /// secret bytes in error messages.
-pub(crate) fn read_labeled_secret_file(path: &std::path::Path, label: &str) -> Result<String> {
+pub(crate) fn read_labeled_secret_file(
+    path: &std::path::Path,
+    label: &str,
+) -> Result<zeroize::Zeroizing<String>> {
     use zeroize::Zeroizing;
     let meta = std::fs::metadata(path)
         .with_context(|| format!("failed to stat {label} {}", path.display()))?;
@@ -123,19 +126,19 @@ pub(crate) fn read_labeled_secret_file(path: &std::path::Path, label: &str) -> R
     if trimmed.is_empty() {
         anyhow::bail!("{label} {} is empty", path.display());
     }
-    Ok(trimmed.to_string())
+    Ok(Zeroizing::new(trimmed.to_string()))
 }
 
-fn read_secret_file(path: &std::path::Path) -> Result<String> {
+fn read_secret_file(path: &std::path::Path) -> Result<zeroize::Zeroizing<String>> {
     read_labeled_secret_file(path, "wallet password file")
 }
 
-fn resolve_cli_or_systemd_password(cli: &NodeCli) -> Result<Option<String>> {
+fn resolve_cli_or_systemd_password(cli: &NodeCli) -> Result<Option<zeroize::Zeroizing<String>>> {
     if let Some(path) = cli.wallet_password_file.as_deref() {
         return read_secret_file(path).map(Some);
     }
     if let Some(pw) = cli.wallet_password.clone() {
-        return Ok(Some(pw));
+        return Ok(Some(zeroize::Zeroizing::new(pw)));
     }
     if let Some(cred_dir) = std::env::var_os("CREDENTIALS_DIRECTORY") {
         let cred_path = PathBuf::from(cred_dir).join(SYSTEMD_WALLET_CREDENTIAL_NAME);
@@ -158,7 +161,7 @@ pub(crate) fn resolve_wallet_config(
                     "wallet password required (--wallet-password-file, --wallet-password, NEO_WALLET_PASSWORD, or $CREDENTIALS_DIRECTORY/neo_wallet_password)"
                 )
             })?;
-        return Ok(Some((path, password)));
+        return Ok(Some((path, password.to_string())));
     }
 
     if node_config.unlock_wallet.is_active {
@@ -183,7 +186,7 @@ pub(crate) fn resolve_wallet_config(
                      via --wallet-password-file / NEO_WALLET_PASSWORD / $CREDENTIALS_DIRECTORY/neo_wallet_password)"
                 )
             })?;
-        return Ok(Some((PathBuf::from(path), password)));
+        return Ok(Some((PathBuf::from(path), password.to_string())));
     }
 
     Ok(None)
@@ -308,11 +311,11 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let lf = dir.path().join("pw_lf");
         std::fs::write(&lf, "s3cr3t\n").expect("write");
-        assert_eq!(read_secret_file(&lf).expect("read lf"), "s3cr3t");
+        assert_eq!(read_secret_file(&lf).expect("read lf").as_str(), "s3cr3t");
 
         let crlf = dir.path().join("pw_crlf");
         std::fs::write(&crlf, "s3cr3t!\r\n").expect("write");
-        assert_eq!(read_secret_file(&crlf).expect("read crlf"), "s3cr3t!");
+        assert_eq!(read_secret_file(&crlf).expect("read crlf").as_str(), "s3cr3t!");
 
         let empty = dir.path().join("pw_empty");
         std::fs::write(&empty, "\n").expect("write");

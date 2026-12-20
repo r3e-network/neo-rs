@@ -32,7 +32,7 @@ where
 }
 
 /// Represents a single RPC server configuration block (`RpcServersSettings`).
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Deserialize, PartialEq, Eq)]
 pub struct RpcServerConfig {
     /// Neo network magic number.
     #[serde(default = "RpcServerConfig::default_network", alias = "Network")]
@@ -219,6 +219,43 @@ pub struct RpcServerConfig {
         alias = "UnhandledExceptionPolicy"
     )]
     pub exception_policy: UnhandledExceptionPolicy,
+}
+
+impl std::fmt::Debug for RpcServerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RpcServerConfig")
+            .field("network", &self.network)
+            .field("bind_address", &self.bind_address)
+            .field("port", &self.port)
+            .field("ssl_cert", &self.ssl_cert)
+            .field(
+                "ssl_cert_password",
+                &if self.ssl_cert_password.is_empty() {
+                    ""
+                } else {
+                    "[REDACTED]"
+                },
+            )
+            .field(
+                "rpc_user",
+                &if self.rpc_user.is_empty() {
+                    ""
+                } else {
+                    "[REDACTED]"
+                },
+            )
+            .field(
+                "rpc_pass",
+                &if self.rpc_pass.is_empty() {
+                    ""
+                } else {
+                    "[REDACTED]"
+                },
+            )
+            .field("enable_cors", &self.enable_cors)
+            .field("allow_origins", &self.allow_origins)
+            .finish_non_exhaustive()
+    }
 }
 
 impl RpcServerConfig {

@@ -195,10 +195,19 @@ where
         Some(token) => token.to_string(),
         None => {
             let token = ephemeral_token();
+            // Never log plaintext bearer tokens into tracing/log files (which are
+            // served via GET /api/logs). Emit once directly to stderr for the
+            // interactive operator and log only a non-secret notice.
+            let _ = std::io::Write::write_all(
+                &mut std::io::stderr(),
+                format!(
+                    "neo-admin: generated ephemeral loopback token (valid for this boot only): {token}\n"
+                )
+                .as_bytes(),
+            );
             tracing::info!(
                 target: "neo::admin",
-                token = %token,
-                "admin console: generated ephemeral token (loopback bind, valid for this boot only)"
+                "admin console: generated ephemeral loopback token (written to stderr; not persisted to logs)"
             );
             token
         }

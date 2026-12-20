@@ -200,6 +200,8 @@ pub struct RpcServer {
     ws_subscription_mgr: Option<Arc<super::ws::SubscriptionManager>>,
     /// AI-Agent session-key policy vault (deny-all until sessions are registered).
     policy_vault: Arc<neo_keystore::signing::PolicyVault>,
+    #[cfg(test)]
+    policy_vault_now_override_ms: Arc<std::sync::atomic::AtomicI64>,
     /// Shared heavy-RPC concurrency limiter protecting CPU/MDBX across HTTP and `/mcp`.
     heavy_rpc_limiter: Arc<HeavyCallLimiter>,
 }
@@ -238,6 +240,8 @@ impl RpcServer {
             ws_bridge: None,
             ws_subscription_mgr: None,
             policy_vault: Arc::new(neo_keystore::signing::PolicyVault::new()),
+            #[cfg(test)]
+            policy_vault_now_override_ms: Arc::new(std::sync::atomic::AtomicI64::new(-1)),
             heavy_rpc_limiter: Arc::new(HeavyCallLimiter::new(DEFAULT_MAX_CONCURRENT_HEAVY_RPCS)),
         }
     }
@@ -272,6 +276,32 @@ impl RpcServer {
     /// Replaces the server's AI-Agent [`PolicyVault`](neo_keystore::signing::PolicyVault).
     pub fn set_policy_vault(&mut self, vault: Arc<neo_keystore::signing::PolicyVault>) {
         self.policy_vault = vault;
+    }
+
+    /// Returns the authoritative server clock (Unix ms) used by [`PolicyVault`].
+    #[must_use]
+    pub fn policy_vault_now_ms(&self) -> i64 {
+        #[cfg(test)]
+        {
+            let override_ms = self
+                .policy_vault_now_override_ms
+                .load(std::sync::atomic::Ordering::Acquire);
+            if override_ms >= 0 {
+                return override_ms;
+            }
+        }
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .and_then(|d| i64::try_from(d.as_millis()).ok())
+            .unwrap_or(0)
+    }
+
+    /// Overrides the server's [`PolicyVault`] clock for deterministic unit tests.
+    #[cfg(test)]
+    pub fn set_policy_vault_now_ms_for_test(&self, now_ms: i64) {
+        self.policy_vault_now_override_ms
+            .store(now_ms, std::sync::atomic::Ordering::Release);
     }
 
     /// Enable WebSocket subscriptions

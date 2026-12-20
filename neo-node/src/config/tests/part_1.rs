@@ -127,7 +127,7 @@ fn mempool_max_transactions_override_applies_to_protocol_settings() {
 }
 
 #[test]
-fn writes_rpc_config_with_restricted_permissions() {
+fn builds_rpc_config_in_memory_without_writing_secrets_to_disk() {
     let _guard = ENV_LOCK.lock().expect("env lock");
     let tmp = TempDir::new().expect("temp dir");
     set_env_var("NEO_PLUGINS_DIR", tmp.path());
@@ -135,30 +135,30 @@ fn writes_rpc_config_with_restricted_permissions() {
     let mut config = NodeConfig::default();
     config.rpc.enabled = true;
     config.rpc.port = Some(12345);
+    config.rpc.auth_enabled = true;
+    config.rpc.rpc_user = Some("neo".to_string().into());
+    config.rpc.rpc_pass = Some("super-secret-rpc-pass".to_string().into());
 
     let settings = ProtocolSettings::mainnet();
-    let path = config
-        .write_rpc_server_plugin_config(&settings)
-        .expect("write rpc config")
-        .expect("path returned");
+    let value = config
+        .build_rpc_server_plugin_config_value(&settings)
+        .expect("build rpc config")
+        .expect("value returned");
 
     assert!(
-        path.starts_with(tmp.path()),
-        "rpc config should be written under NEO_PLUGINS_DIR"
-    );
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let metadata = fs::metadata(&path).expect("metadata");
-        assert_eq!(metadata.mode() & 0o777, 0o600);
-    }
-
-    let contents = fs::read_to_string(&path).expect("contents");
-    assert!(
-        contents.contains("\"Servers\""),
+        value.pointer("/PluginConfiguration/Servers/0").is_some(),
         "config should contain Servers array"
     );
+    assert!(
+        !tmp.path().join("RpcServer.json").exists(),
+        "plaintext RpcServer.json must never be written to disk"
+    );
+    let debug_out = format!("{:?}", config.rpc);
+    assert!(
+        !debug_out.contains("super-secret-rpc-pass"),
+        "RpcSection Debug leaked rpc_pass: {debug_out}"
+    );
+    assert!(debug_out.contains("[REDACTED]"), "{debug_out}");
 
     remove_env_var("NEO_PLUGINS_DIR");
 }
@@ -300,7 +300,7 @@ fn rpc_auth_rejects_blank_and_template_credentials() {
         ),
     ] {
         let err = config(user, pass)
-            .write_rpc_server_plugin_config(&settings)
+            .build_rpc_server_plugin_config_value(&settings)
             .expect_err("unusable credentials must be refused");
         assert!(
             format!("{err:#}").contains(expected),
@@ -315,9 +315,9 @@ fn rpc_auth_rejects_blank_and_template_credentials() {
     // A real credential, and auth switched off with the placeholder still in
     // the file, are both fine.
     config("neo", "s3cret")
-        .write_rpc_server_plugin_config(&settings)
+        .build_rpc_server_plugin_config_value(&settings)
         .expect("real credentials are accepted")
-        .expect("path returned");
+        .expect("value returned");
     let mut disabled = config("neo", "CHANGE_ME");
     disabled.rpc.auth_enabled = false;
     crate::startup::validate_node_config(&disabled, None, None, &settings, false)
@@ -342,12 +342,10 @@ fn rpc_fractional_gas_settings_preserve_datoshi_precision() {
     )
     .expect("config should parse");
 
-    let settings_path = cfg
-        .write_rpc_server_plugin_config(&ProtocolSettings::mainnet())
-        .expect("config should write")
-        .expect("rpc enabled returns path");
-    let json = fs::read_to_string(settings_path).expect("read RpcServer config");
-    let root: serde_json::Value = serde_json::from_str(&json).expect("parse RpcServer JSON");
+    let root = cfg
+        .build_rpc_server_plugin_config_value(&ProtocolSettings::mainnet())
+        .expect("config should build")
+        .expect("rpc enabled returns value");
     let server_val = root
         .pointer("/PluginConfiguration/Servers/0")
         .expect("server object present")
@@ -369,13 +367,10 @@ fn rpc_rate_limits_reach_the_server_config() {
     set_env_var("NEO_PLUGINS_DIR", tmp.path());
 
     let server_entry = |config: &NodeConfig| {
-        let path = config
-            .write_rpc_server_plugin_config(&ProtocolSettings::mainnet())
-            .expect("write rpc config")
-            .expect("path returned");
-        let json: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(&path).expect("contents"))
-                .expect("valid json");
+        let json = config
+            .build_rpc_server_plugin_config_value(&ProtocolSettings::mainnet())
+            .expect("build rpc config")
+            .expect("value returned");
         json["PluginConfiguration"]["Servers"][0].clone()
     };
 

@@ -133,7 +133,7 @@ mod tests {
         let mut node_config = crate::config::NodeConfig::default();
         node_config.unlock_wallet.is_active = true;
         node_config.unlock_wallet.path = Some(missing_wallet.to_string_lossy().to_string());
-        node_config.unlock_wallet.password = Some("password".to_string());
+        node_config.unlock_wallet.password = Some("password".to_string().into());
 
         let system = NeoSystem::new(ProtocolSettings::default(), None, None).expect("neo system");
         let provider = crate::startup::services::setup_wallet_provider(&None, &system, true)
