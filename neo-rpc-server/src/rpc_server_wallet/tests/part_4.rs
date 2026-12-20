@@ -82,7 +82,7 @@ async fn cancel_transaction_ignores_extra_fee_when_mempool_conflict_exists() {
     let signers = [Signer::new(keypair.get_script_hash(), WitnessScope::NONE)];
     let conflict = TransactionAttribute::Conflicts(Conflicts::new(txid));
     let snapshot_arc = Arc::new(store_cache.data_cache().clone());
-    let base_tx = Helper::make_transaction(
+    let base_tx = tx_builder::make_transaction(
         server.wallet().expect("wallet").as_ref(),
         snapshot_arc.as_ref(),
         &[OpCode::RET.byte()],

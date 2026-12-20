@@ -23,9 +23,9 @@ bip39-all-languages = ["bip39/all-languages"]
 # Disabling default features (`--no-default-features`) keeps the wallet core
 # usable without linking a TLS stack (used by neo-light-client / neo-web).
 remote = ["dep:reqwest"]
-# Snapshot-backed transaction construction, network-fee pricing, and strict
-# script validation (`helper::{network_fee,transfer}`, `TransactionAuthorizer::validate_structure`).
-tx-builder = ["dep:neo-storage", "dep:neo-execution", "dep:neo-vm"]
+# Snapshot-backed transaction construction, network-fee pricing, and script
+# validation live in `neo-rpc-server::tx_builder` so `neo-wallets` stays free
+# of `neo-execution`, `neo-storage`, and `neo-vm` under every feature set.
 # Official Neo C# v3.11.3 SQLiteWallet (.db3) compatibility (non-wasm targets).
 sqlite = ["dep:rusqlite", "dep:cbc"]
 
@@ -34,9 +34,6 @@ sqlite = ["dep:rusqlite", "dep:cbc"]
 neo-primitives = { workspace = true, features = ["time", "random"] }
 neo-protocol = { workspace = true }
 neo-cryptography = { workspace = true, default-features = false }
-neo-vm = { workspace = true, optional = true }
-neo-storage = { workspace = true, optional = true }
-neo-execution = { workspace = true, default-features = false, optional = true }
 
 # Serialization / error handling
 serde = { workspace = true }
@@ -81,7 +78,6 @@ chrono = { workspace = true }
 http-body-util = { workspace = true }
 hyper = { workspace = true }
 hyper-util = { workspace = true }
-neo-vm = { workspace = true }
 tempfile = { workspace = true }
 
 [lints]

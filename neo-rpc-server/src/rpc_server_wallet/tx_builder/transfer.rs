@@ -1,6 +1,5 @@
-use super::{Helper, emit_transfer};
-use crate::transfer_output::TransferOutput;
-use crate::wallet::{Wallet, WalletError};
+use super::emit_transfer;
+use neo_wallets::{TransferOutput, Wallet, WalletError};
 use neo_execution::application_engine::ApplicationEngine;
 use neo_execution::{
     GasToken, LedgerContract, NativeContract, PolicyContract, composition::default_native_services,
@@ -14,14 +13,13 @@ use neo_vm::{OpCode, ScriptBuilder, VmState};
 use num_bigint::{BigInt, Sign};
 use std::sync::Arc;
 
-impl Helper {
-    /// Builds a NEP-17 transfer transaction matching the C# wallet implementation.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`WalletError`] when accounts lack funds or the transaction cannot
-    /// be assembled / priced.
-    pub fn make_transfer_transaction(
+/// Builds a NEP-17 transfer transaction matching the C# wallet implementation.
+///
+/// # Errors
+///
+/// Returns [`WalletError`] when accounts lack funds or the transaction cannot
+/// be assembled / priced.
+pub fn make_transfer_transaction(
         wallet: &dyn Wallet,
         snapshot: &PersistenceDataCache,
         outputs: &[TransferOutput],
@@ -225,7 +223,6 @@ impl Helper {
 
         Err(WalletError::InsufficientFunds)
     }
-}
 
 /// Accounts allowed to sign and pay for a new transaction: the explicit sender,
 /// or every unlocked non-watch-only account (C# `GetAccounts().Where(p => !p.Lock && !p.WatchOnly)`).
@@ -315,9 +312,14 @@ fn price_transaction(
     }
     tx.set_system_fee(engine.fee_consumed());
 
-    let network_fee =
-        Helper::calculate_network_fee_with_wallet(tx, snapshot, settings, Some(wallet), max_gas)
-            .map_err(WalletError::TransactionCreationFailed)?;
+    let network_fee = super::calculate_network_fee_with_wallet(
+        tx,
+        snapshot,
+        settings,
+        Some(wallet),
+        max_gas,
+    )
+    .map_err(WalletError::TransactionCreationFailed)?;
     tx.set_network_fee(network_fee);
     Ok(())
 }

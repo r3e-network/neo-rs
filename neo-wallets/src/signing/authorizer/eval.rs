@@ -327,29 +327,6 @@ impl TransactionAuthorizer {
         Ok(self.tx)
     }
 
-    /// Validates structure, fee shape and the configured network-fee ceiling.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`TransactionAuthorizationError::InvalidTransaction`] for a
-    /// malformed transaction and
-    /// [`TransactionAuthorizationError::FeeLimitExceeded`] above the ceiling.
-    #[cfg(feature = "tx-builder")]
-    pub fn validate_structure(&self) -> Result<(), TransactionAuthorizationError> {
-        self.validate_fees()?;
-        if self.tx.script().is_empty() {
-            return Err(TransactionAuthorizationError::InvalidTransaction(
-                "Transaction script cannot be empty".to_string(),
-            ));
-        }
-        neo_vm::validate_strict_script(self.tx.script()).map_err(|err| {
-            TransactionAuthorizationError::InvalidTransaction(format!(
-                "Invalid transaction script: {err}"
-            ))
-        })?;
-        Ok(())
-    }
-
     /// Validates the fee shape, the sender's presence and the fee ceiling.
     ///
     /// Version and signer checks belong here because they decide who pays and

@@ -70,7 +70,7 @@ pub use rpc_server_settings::{RpcServerConfig, RpcServerSettings};
 pub use rpc_server_state::RpcServerState;
 pub use rpc_server_tokens_tracker::RpcServerTokensTracker;
 pub use rpc_server_utilities::{RpcServerUtilities, configure_list_plugins};
-pub use rpc_server_wallet::RpcServerWallet;
+pub use rpc_server_wallet::{RpcServerWallet, tx_builder};
 pub use rpc_tls::build_tls_config_from_settings;
 pub use session::Session;
 

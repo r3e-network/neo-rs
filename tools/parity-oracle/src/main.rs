@@ -827,7 +827,7 @@ fn handle_verify_tx(req: &Value) -> Value {
     };
 
     let network_fee =
-        match neo_wallets::Helper::calculate_network_fee(&tx, &cache, &settings, None, 20_00000000)
+        match neo_rpc_server::tx_builder::calculate_network_fee(&tx, &cache, &settings, None, 20_00000000)
         {
             Ok(fee) => json!(fee),
             Err(_) => json!("error"),

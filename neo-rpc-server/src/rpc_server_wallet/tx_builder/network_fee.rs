@@ -1,5 +1,4 @@
-use super::Helper;
-use crate::wallet::Wallet;
+use neo_wallets::{Helper, Wallet};
 use neo_execution::application_engine::{ApplicationEngine, FEE_FACTOR};
 use neo_execution::helper::Helper as ContractHelper;
 use neo_execution::{
@@ -23,60 +22,58 @@ const SIGNATURE_INVOCATION_SCRIPT_LENGTH: usize = 2 + 64;
 /// Resolves the verification script bytes for an account script hash, if available.
 pub type AccountScriptResolver<'a> = dyn Fn(&UInt160) -> Option<Vec<u8>> + 'a;
 
-impl Helper {
-    /// Calculates the network fee for the specified transaction, resolving
-    /// verification scripts from a wallet when available (C# `CalculateNetworkFee`).
-    ///
-    /// # Errors
-    ///
-    /// Returns a human readable error when a witness cannot be priced.
-    pub fn calculate_network_fee_with_wallet(
-        tx: &Transaction,
-        snapshot: &PersistenceDataCache,
-        settings: &ProtocolSettings,
-        wallet: Option<&dyn Wallet>,
-        max_execution_cost: i64,
-    ) -> Result<i64, String> {
-        match wallet {
-            Some(wallet) => {
-                let resolver: Box<AccountScriptResolver<'_>> = Box::new(move |hash: &UInt160| {
-                    wallet
-                        .get_account(hash)
-                        .and_then(|account| account.contract().map(|c| c.script.clone()))
-                });
-                calculate_network_fee_impl(
-                    tx,
-                    snapshot,
-                    settings,
-                    Some(resolver.as_ref()),
-                    max_execution_cost,
-                )
-            }
-            None => calculate_network_fee_impl(tx, snapshot, settings, None, max_execution_cost),
+/// Calculates the network fee for the specified transaction, resolving
+/// verification scripts from a wallet when available (C# `CalculateNetworkFee`).
+///
+/// # Errors
+///
+/// Returns a human readable error when a witness cannot be priced.
+pub fn calculate_network_fee_with_wallet(
+    tx: &Transaction,
+    snapshot: &PersistenceDataCache,
+    settings: &ProtocolSettings,
+    wallet: Option<&dyn Wallet>,
+    max_execution_cost: i64,
+) -> Result<i64, String> {
+    match wallet {
+        Some(wallet) => {
+            let resolver: Box<AccountScriptResolver<'_>> = Box::new(move |hash: &UInt160| {
+                wallet
+                    .get_account(hash)
+                    .and_then(|account| account.contract().map(|c| c.script.clone()))
+            });
+            calculate_network_fee_impl(
+                tx,
+                snapshot,
+                settings,
+                Some(resolver.as_ref()),
+                max_execution_cost,
+            )
         }
+        None => calculate_network_fee_impl(tx, snapshot, settings, None, max_execution_cost),
     }
+}
 
-    /// Calculates the network fee for the specified transaction using an
-    /// explicit account-script resolver (C# `CalculateNetworkFee`).
-    ///
-    /// # Errors
-    ///
-    /// Returns a human readable error when a witness cannot be priced.
-    pub fn calculate_network_fee(
-        tx: &Transaction,
-        snapshot: &PersistenceDataCache,
-        settings: &ProtocolSettings,
-        account_script: Option<Box<AccountScriptResolver<'_>>>,
-        max_execution_cost: i64,
-    ) -> Result<i64, String> {
-        calculate_network_fee_impl(
-            tx,
-            snapshot,
-            settings,
-            account_script.as_deref(),
-            max_execution_cost,
-        )
-    }
+/// Calculates the network fee for the specified transaction using an
+/// explicit account-script resolver (C# `CalculateNetworkFee`).
+///
+/// # Errors
+///
+/// Returns a human readable error when a witness cannot be priced.
+pub fn calculate_network_fee(
+    tx: &Transaction,
+    snapshot: &PersistenceDataCache,
+    settings: &ProtocolSettings,
+    account_script: Option<Box<AccountScriptResolver<'_>>>,
+    max_execution_cost: i64,
+) -> Result<i64, String> {
+    calculate_network_fee_impl(
+        tx,
+        snapshot,
+        settings,
+        account_script.as_deref(),
+        max_execution_cost,
+    )
 }
 
 fn calculate_network_fee_impl(

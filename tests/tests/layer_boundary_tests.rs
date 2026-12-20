@@ -171,10 +171,6 @@ const ALLOWED_EDGES: &[(&str, &str)] = &[
     ("neo-wallets", "neo-cryptography"),
     ("neo-wallets", "neo-primitives"),
     ("neo-wallets", "neo-protocol"),
-    // Wallet helpers construct and sign transactions/contracts; downward edges.
-    ("neo-wallets", "neo-execution"),
-    ("neo-wallets", "neo-storage"),
-    ("neo-wallets", "neo-vm"),
     ("neo-keystore", "neo-cryptography"),
     ("neo-keystore", "neo-primitives"),
     ("neo-keystore", "neo-protocol"),

@@ -133,22 +133,6 @@ pub fn emit_transfer_bytes(
     Ok(())
 }
 
-/// Appends a NEP-17 `transfer` invocation followed by `ASSERT` to `builder`.
-#[cfg(feature = "tx-builder")]
-pub fn emit_transfer(
-    builder: &mut neo_vm::ScriptBuilder,
-    asset_id: &UInt160,
-    from: &UInt160,
-    to: &UInt160,
-    amount: &BigInt,
-    data: Option<&dyn std::any::Any>,
-) -> Result<(), WalletError> {
-    let mut bytes = Vec::with_capacity(96);
-    emit_transfer_bytes(&mut bytes, asset_id, from, to, amount, data)?;
-    builder.emit_raw(&bytes);
-    Ok(())
-}
-
 /// Builds the complete NeoVM bytecode script for a single NEP-17 `transfer`
 /// call without depending on `neo-vm`.
 pub fn build_transfer_script(
@@ -160,49 +144,4 @@ pub fn build_transfer_script(
     let mut script = Vec::with_capacity(96);
     emit_transfer_bytes(&mut script, asset_id, from, to, amount, None)?;
     Ok(script)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use neo_vm::{OpCode, ScriptBuilder};
-
-    #[test]
-    fn pure_transfer_script_matches_script_builder_byte_for_byte() {
-        let asset = UInt160::from([0x11; 20]);
-        let from = UInt160::from([0x22; 20]);
-        let to = UInt160::from([0x33; 20]);
-        let amounts = [
-            BigInt::from(-1),
-            BigInt::from(0),
-            BigInt::from(1),
-            BigInt::from(16),
-            BigInt::from(17),
-            BigInt::from(127),
-            BigInt::from(128),
-            BigInt::from(-128),
-            BigInt::from(-129),
-            BigInt::from(i64::MAX),
-            BigInt::from(i64::MIN),
-            BigInt::from(i128::MAX),
-            BigInt::from(1u8) << 200,
-        ];
-        for amount in amounts {
-            let pure = build_transfer_script(&asset, &from, &to, &amount).expect("pure script");
-
-            let mut builder = ScriptBuilder::new();
-            builder.emit_opcode(OpCode::PUSHNULL);
-            builder.emit_push_bigint(amount.clone()).expect("bigint");
-            builder.emit_push(to.as_byte_slice());
-            builder.emit_push(from.as_byte_slice());
-            builder.emit_push_int(4);
-            builder.emit_opcode(OpCode::PACK);
-            builder.emit_push_int(CallFlags::ALL.bits() as i64);
-            builder.emit_push(b"transfer");
-            builder.emit_push(asset.as_byte_slice());
-            builder.emit_syscall("System.Contract.Call").expect("syscall");
-            builder.emit_opcode(OpCode::ASSERT);
-            assert_eq!(pure, builder.to_array(), "mismatch for amount={amount}");
-        }
-    }
 }

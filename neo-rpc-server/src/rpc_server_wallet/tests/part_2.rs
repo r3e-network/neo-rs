@@ -551,7 +551,7 @@ async fn cancel_transaction_applies_extra_fee() {
     let signers = vec![Signer::new(keypair.get_script_hash(), WitnessScope::NONE)];
     let snapshot = server.system().store_cache();
     let snapshot_arc = Arc::new(snapshot.data_cache().clone());
-    let base_tx = Helper::make_transaction(
+    let base_tx = tx_builder::make_transaction(
         server.wallet().expect("wallet").as_ref(),
         snapshot_arc.as_ref(),
         &[OpCode::RET.byte()],

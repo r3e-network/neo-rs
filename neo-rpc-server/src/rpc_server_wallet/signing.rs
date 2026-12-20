@@ -110,17 +110,25 @@ impl RpcServerWallet {
     }
 
     /// Applies the wallets authorization rules against the local ledger.
-    ///
-    /// Structure, fee shape and the `MaxFee` ceiling come from
-    /// [`TransactionAuthorizer::validate_structure`]; the valid-until window
-    /// and the sender's GAS balance are resolved through the ledger port.
     fn validate_with_chain(
         authorizer: &TransactionAuthorizer,
         snapshot: &PersistenceDataCache,
     ) -> Result<(), RpcError> {
         authorizer
-            .validate_structure()
+            .validate_fees()
             .map_err(Self::authorization_failure)?;
+        if authorizer.tx().script().is_empty() {
+            return Err(Self::authorization_failure(
+                TransactionAuthorizationError::InvalidTransaction(
+                    "Transaction script cannot be empty".to_string(),
+                ),
+            ));
+        }
+        neo_vm::validate_strict_script(authorizer.tx().script()).map_err(|err| {
+            Self::authorization_failure(TransactionAuthorizationError::InvalidTransaction(
+                format!("Invalid transaction script: {err}"),
+            ))
+        })?;
         let chain = LedgerChainQuery::new(snapshot.clone());
         Self::drive(authorizer.ensure_valid_until_window(&chain))
             .map_err(Self::authorization_failure)?;

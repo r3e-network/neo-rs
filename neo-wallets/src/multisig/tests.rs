@@ -172,7 +172,7 @@ fn context_reads_threshold_from_canonical_push_opcodes() {
     let contract = multisig_contract(2, &keys);
     let account = contract.script_hash();
     // The threshold push is PUSH2 (0x12), not the legacy 0x51..=0x60 range.
-    assert_eq!(contract.script[0], neo_vm::OpCode::PUSH2.byte());
+    assert_eq!(contract.script[0], 0x12); // OpCode::PUSH2
 
     let mut context = ContractSignatureContext::from_contract(&contract);
     assert_eq!(context.required(), 2, "2-of-3 must not fall back to one");

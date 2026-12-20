@@ -19,7 +19,7 @@ impl RpcServerWallet {
         let store = system.store_cache();
         // Keep fee estimation stateless so an unauthenticated `calculatenetworkfee`
         // caller cannot probe keys held by the node's open wallet.
-        let fee = WalletHelper::calculate_network_fee_with_wallet(
+        let fee = tx_builder::calculate_network_fee_with_wallet(
             &transaction,
             store.data_cache(),
             system.settings(),
@@ -151,7 +151,7 @@ impl RpcServerWallet {
         let conflict_attr = TransactionAttribute::Conflicts(Conflicts::new(txid));
         let script = vec![OpCode::RET.byte()];
         let snapshot_arc = Arc::new(snapshot.clone());
-        let mut tx = Helper::make_transaction(
+        let mut tx = tx_builder::make_transaction(
             wallet.as_ref(),
             snapshot_arc.as_ref(),
             &script,
@@ -299,7 +299,7 @@ impl RpcServerWallet {
     ) -> Result<Value, RpcError> {
         let store = server.system().store_cache();
         let snapshot_arc = Arc::new(store.data_cache().clone());
-        let tx = Helper::make_transfer_transaction(
+        let tx = tx_builder::make_transfer_transaction(
             wallet.as_ref(),
             snapshot_arc.as_ref(),
             outputs,

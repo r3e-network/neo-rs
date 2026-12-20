@@ -10,19 +10,9 @@
 //! keeps a full `Helper` surface without depending on the `neo-core` monolith.
 
 mod base58;
-#[cfg(feature = "tx-builder")]
-mod network_fee;
-#[cfg(all(test, feature = "tx-builder"))]
-mod tests;
-#[cfg(feature = "tx-builder")]
-mod transfer;
 mod transfer_script;
 
 pub use base58::Base58CheckDecode;
-#[cfg(feature = "tx-builder")]
-pub use network_fee::AccountScriptResolver;
-#[cfg(feature = "tx-builder")]
-pub use transfer_script::emit_transfer;
 pub use transfer_script::{build_transfer_script, emit_transfer_bytes};
 
 use crate::key_pair::KeyPair;

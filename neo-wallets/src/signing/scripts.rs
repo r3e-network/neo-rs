@@ -39,7 +39,6 @@ pub fn witness_from_signature(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use neo_vm::OpCode;
 
     #[test]
     fn signature_invocation_uses_neo_pushdata1_form() {
@@ -47,7 +46,7 @@ mod tests {
         let invocation = signature_invocation(&signature).expect("invocation script");
 
         assert_eq!(invocation.len(), 66);
-        assert_eq!(invocation[0], OpCode::PUSHDATA1.byte());
+        assert_eq!(invocation[0], 0x0C); // OpCode::PUSHDATA1
         assert_eq!(invocation[1], 0x40);
         assert_eq!(&invocation[2..], signature);
     }

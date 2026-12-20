@@ -17,13 +17,14 @@ use neo_storage::persistence::PersistenceDataCache;
 use neo_vm::OpCode;
 use neo_vm::ScriptBuilder;
 use neo_vm::VmState as VMState;
+pub mod tx_builder;
 use neo_wallets::helper::Helper as WalletHelper;
 use neo_wallets::signing::{
     FrozenSignIntent, ProtocolContext, SIGNING_SCHEMA_VERSION, SignPayload, SignPurpose,
     SignResponse, SignResult,
 };
 use neo_wallets::{
-    AccountSignature, AuthorizationLimits, ContractSignatureContext, Helper, KeyPair, Nep6Wallet,
+    AccountSignature, AuthorizationLimits, ContractSignatureContext, KeyPair, Nep6Wallet,
     TransactionAuthorizationError, TransactionAuthorizer, TransactionChainQuery, TransferOutput,
     Wallet as CoreWallet, WalletAccount, WalletError, WalletResult,
 };
