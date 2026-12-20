@@ -1,14 +1,15 @@
 use crate::mempool::pool_item::{PoolItem, PriorityKey};
 use neo_primitives::UInt256;
 use neo_protocol::payloads::Transaction;
-use std::collections::{BTreeSet, HashMap};
+use rustc_hash::FxHashMap;
+use std::collections::BTreeSet;
 #[cfg(feature = "quarantine")]
 use std::ops::Bound::{Excluded, Included, Unbounded};
 use std::sync::Arc;
 
 #[derive(Default)]
 pub(super) struct PoolIndex {
-    transactions: HashMap<UInt256, PoolItem>,
+    transactions: FxHashMap<UInt256, PoolItem>,
     sorted: BTreeSet<PriorityKey>,
     revision: u64,
 }
@@ -16,7 +17,7 @@ pub(super) struct PoolIndex {
 impl PoolIndex {
     pub(super) fn with_capacity(capacity: usize) -> Self {
         Self {
-            transactions: HashMap::with_capacity(capacity),
+            transactions: FxHashMap::with_capacity_and_hasher(capacity, Default::default()),
             sorted: BTreeSet::new(),
             revision: 0,
         }

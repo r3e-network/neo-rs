@@ -32,7 +32,8 @@ use neo_protocol::payloads::{Signer, Transaction, conflicts::Conflicts};
 use neo_protocol::protocol_settings::ProtocolSettings;
 use neo_storage::persistence::PersistenceDataCache;
 use rayon::prelude::*;
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap, FxHashSet};
+use std::collections::HashMap;
 #[cfg(feature = "quarantine")]
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -125,15 +126,15 @@ pub struct MemoryPool {
 
     verified: PoolIndex,
     unverified: PoolIndex,
-    pub(crate) conflicts: HashMap<UInt256, HashSet<UInt256>>,
-    unverified_conflicts: HashMap<UInt256, HashSet<UInt256>>,
+    pub(crate) conflicts: FxHashMap<UInt256, FxHashSet<UInt256>>,
+    unverified_conflicts: FxHashMap<UInt256, FxHashSet<UInt256>>,
     sender_counts: HashMap<UInt160, usize>,
 
     pub(crate) verification_context: TransactionVerificationContext,
     #[cfg(feature = "quarantine")]
-    pub(crate) quarantine: HashMap<UInt256, QuarantineMetadata>,
+    pub(crate) quarantine: FxHashMap<UInt256, QuarantineMetadata>,
     #[cfg(feature = "quarantine")]
-    quarantine_history: HashMap<UInt256, QuarantineHistory>,
+    quarantine_history: FxHashMap<UInt256, QuarantineHistory>,
     #[cfg(feature = "quarantine")]
     pub(crate) quarantine_expiry_reviews: VecDeque<QuarantineExpiryReview>,
     #[cfg(feature = "quarantine")]
@@ -185,14 +186,14 @@ impl MemoryPool {
             // as the logical upper bound.
             verified: PoolIndex::with_capacity(capacity.min(256)),
             unverified: PoolIndex::with_capacity((capacity / 4).min(64)),
-            conflicts: HashMap::with_capacity((capacity / 2).min(128)),
-            unverified_conflicts: HashMap::with_capacity((capacity / 8).min(64)),
+            conflicts: FxHashMap::with_capacity_and_hasher((capacity / 2).min(128), Default::default()),
+            unverified_conflicts: FxHashMap::with_capacity_and_hasher((capacity / 8).min(64), Default::default()),
             sender_counts: HashMap::with_capacity((capacity / 2).min(128)),
             verification_context: TransactionVerificationContext::new(),
             #[cfg(feature = "quarantine")]
-            quarantine: HashMap::new(),
+            quarantine: FxHashMap::default(),
             #[cfg(feature = "quarantine")]
-            quarantine_history: HashMap::new(),
+            quarantine_history: FxHashMap::default(),
             #[cfg(feature = "quarantine")]
             quarantine_expiry_reviews: VecDeque::new(),
             #[cfg(feature = "quarantine")]
@@ -302,7 +303,7 @@ impl MemoryPool {
             return Ok((to_remove, 0));
         }
 
-        let mut seen_hashes: Option<HashSet<UInt256>> = None;
+        let mut seen_hashes: Option<FxHashSet<UInt256>> = None;
         let mut push_unique = |item: &PoolItem, has_common: bool| {
             let item_hash = item.priority.hash;
             if let Some(seen) = seen_hashes.as_mut() {
@@ -388,7 +389,7 @@ impl MemoryPool {
     }
 
     fn register_conflicts_in(
-        map: &mut HashMap<UInt256, HashSet<UInt256>>,
+        map: &mut FxHashMap<UInt256, FxHashSet<UInt256>>,
         tx_hash: UInt256,
         tx: &Transaction,
     ) {
@@ -408,7 +409,7 @@ impl MemoryPool {
     }
 
     fn unregister_conflicts_in(
-        map: &mut HashMap<UInt256, HashSet<UInt256>>,
+        map: &mut FxHashMap<UInt256, FxHashSet<UInt256>>,
         tx_hash: &UInt256,
         tx: &Transaction,
     ) {

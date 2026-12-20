@@ -368,7 +368,7 @@ fn invalidate_verified_resets_state_even_when_verified_is_empty() {
     let conflicting_hash = signed_tx(&settings, 83, 2_0000_0000).hash();
 
     pool.conflicts
-        .insert(hash, HashSet::from([conflicting_hash]));
+        .insert(hash, rustc_hash::FxHashSet::from_iter([conflicting_hash]));
     pool.verification_context.add_transaction(&tx);
 
     assert_eq!(pool.verified_count(), 0);

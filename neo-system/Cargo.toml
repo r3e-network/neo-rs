@@ -52,6 +52,7 @@ indexmap = { workspace = true }
 lru = { workspace = true }
 parking_lot = { workspace = true }
 rayon = { workspace = true }
+rustc-hash = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
