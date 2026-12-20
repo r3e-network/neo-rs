@@ -45,6 +45,9 @@ use super::{
 /// Default minimum block size above which dynamic DAG Block-STM engages.
 const DEFAULT_MIN_BLOCK_STM_TXS: usize = 2;
 
+/// Minimum transaction count required when parallel scheduling is not forced.
+const MIN_UNFORCED_PARALLEL_TXS: usize = 10;
+
 /// Fast-op-dominated blocks at or below this count run faster inline on the
 /// caller thread (avoiding Rayon wakeup, overlay, and RwSet overhead).
 const INLINE_FAST_OP_THRESHOLD: usize = 48;
@@ -126,7 +129,7 @@ impl BlockStmTransactionLoop {
                 })
                 .count();
             if partition.components.len() <= 1
-                || transactions.len() < 10
+                || transactions.len() < MIN_UNFORCED_PARALLEL_TXS
                 || (transactions.len() <= INLINE_FAST_OP_THRESHOLD
                     && (partition.all_fast_eligible
                         || partition.non_fast_count <= 2
@@ -134,6 +137,9 @@ impl BlockStmTransactionLoop {
             {
                 return Ok(false);
             }
+        }
+        if !*recorded_block {
+            super::prewarm::prewarm_block_snapshot(context);
         }
 
         const CONTRACT_MANAGEMENT_ID: i32 = -1;
@@ -459,12 +465,16 @@ impl TransactionLoopStrategy for BlockStmTransactionLoop {
         transaction_states: LedgerTransactionStates,
     ) -> LedgerResult<TransactionLoopOutcome> {
         let transactions = &context.block.transactions;
-        if transactions.len() < self.min_transactions {
+        let effective_min = if self.force_parallel {
+            self.min_transactions
+        } else {
+            self.min_transactions.max(MIN_UNFORCED_PARALLEL_TXS)
+        };
+        if transactions.len() < effective_min {
             return self.run_serially(engines, context, transaction_states);
         }
 
         let started = Instant::now();
-        super::prewarm::prewarm_block_snapshot(context);
         let tx_count = transactions.len();
         let mut states = transaction_states;
         let mut outcome = TransactionLoopOutcome::default();

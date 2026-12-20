@@ -351,6 +351,19 @@ impl EmptyBatchFastState {
             && self.dirty_committee_balances.iter().all(|&dirty| !dirty)
     }
 
+    /// Invalidates cached GAS account/supply and voter-reward balances after
+    /// another block path mutated `GasToken` or `LedgerContract` in the batch.
+    /// Caller must call `flush_deferred_writes(..., false)` first so no dirty
+    /// writes are lost.
+    pub(super) fn invalidate_cached_gas_and_voter_state(&mut self) {
+        debug_assert!(self.is_clean_for_reuse());
+        self.committee_balances.fill(None);
+        self.total_supply = None;
+        for (_, _, _, cached) in &mut self.voter_rewards {
+            *cached = None;
+        }
+    }
+
     #[inline]
     fn has_hardfork_activation_at(&self, block_height: u32) -> bool {
         if block_height == 0 {

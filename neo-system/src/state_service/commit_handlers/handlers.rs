@@ -39,7 +39,7 @@ impl StateServiceCommitHandlers {
         state_root_enabled: bool,
         full_state: bool,
     ) -> Result<Self, StateServiceError> {
-        let node_cache = (state_root_enabled && full_state).then(|| {
+        let node_cache = state_root_enabled.then(|| {
             Arc::new(GlobalNodeCache::with_capacity(
                 NonZeroUsize::new(STATE_ROOT_NODE_CACHE_CAPACITY)
                     .expect("state-root node cache capacity is nonzero"),
@@ -71,6 +71,8 @@ impl StateServiceCommitHandlers {
             async_pipeline: Arc::new(Mutex::new(None)),
             has_async_pipeline: Arc::new(AtomicBool::new(false)),
             pending_async_work: Arc::new(Mutex::new(None)),
+            async_batch_depth: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            pending_batch_async_work: Arc::new(Mutex::new(Vec::new())),
             catchup_defer_mpt: Arc::new(AtomicBool::new(false)),
             catchup_deferred_dirty: Arc::new(AtomicBool::new(false)),
         })
@@ -303,6 +305,63 @@ impl StateServiceCommitHandlers {
         );
         *self.async_pipeline.lock() = Some(pipeline);
         self.has_async_pipeline.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    /// Begins a physical write-back batch scope that defers Stage-B async MPT
+    /// submissions until the outermost Stage-A store transaction commits.
+    pub fn begin_async_batch(&self) {
+        let _guard = self.pending_batch_async_work.lock();
+        self.async_batch_depth.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Ends a physical write-back batch scope. On `committed == true` at depth 0,
+    /// submits all buffered `AsyncBlockWork` entries in strict height order via
+    /// [`AsyncStateRootPipeline::submit_batch`](crate::state_service::async_pipeline::AsyncStateRootPipeline::submit_batch).
+    pub fn finish_async_batch(&self, committed: bool) -> Result<(), StateServiceError> {
+        let works = {
+            let mut pending = self.pending_batch_async_work.lock();
+            let depth = self.async_batch_depth.load(Ordering::Acquire);
+            if depth == 0 {
+                return Ok(());
+            }
+            let next = depth - 1;
+            self.async_batch_depth.store(next, Ordering::Release);
+            if next > 0 {
+                return Ok(());
+            }
+            if !committed {
+                pending.clear();
+                return Ok(());
+            }
+            std::mem::take(&mut *pending)
+        };
+        if works.is_empty() {
+            return Ok(());
+        }
+        let pipeline = self.async_pipeline.lock().clone();
+        if let Some(pipeline) = pipeline {
+            pipeline.submit_batch(works)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn submit_or_stage_async_work(
+        &self,
+        work: crate::state_service::async_pipeline::AsyncBlockWork,
+        allow_defer: bool,
+    ) -> Result<(), StateServiceError> {
+        if allow_defer {
+            let mut pending = self.pending_batch_async_work.lock();
+            if self.async_batch_depth.load(Ordering::Acquire) > 0 {
+                pending.push(work);
+                return Ok(());
+            }
+        }
+        let pipeline = self.async_pipeline.lock().clone();
+        if let Some(pipeline) = pipeline {
+            pipeline.submit(work)?;
+        }
         Ok(())
     }
 
@@ -901,7 +960,8 @@ impl StateServiceCommitHandlers {
                             ))
                         })?,
                 },
-            };
+            }
+            .with_node_cache(node_cache);
             if let Some(profile) = profile {
                 trie = trie.with_profile(profile);
             }

@@ -23,6 +23,9 @@ use neo_primitives::UInt256;
 pub(crate) const MAX_EMPTY_BATCH_SIZE: usize =
     neo_system::NeoSystem::MAX_EMPTY_BLOCK_WRITE_BACK_BLOCKS;
 
+/// Default periodic durable checkpoint interval for `.acc` imports.
+pub(crate) const DEFAULT_IMPORT_FLUSH_INTERVAL: u64 = 100_000;
+
 /// Numbers that decide when decoded transaction-free blocks are persisted.
 ///
 /// `empty_batch_cap` mirrors `NEO_IMPORT_EMPTY_BATCH_SIZE`: `0` (the default)
@@ -70,7 +73,7 @@ impl Default for ImportDrainPolicy {
     fn default() -> Self {
         Self {
             empty_batch_cap: 0,
-            flush_interval: 10_000,
+            flush_interval: DEFAULT_IMPORT_FLUSH_INTERVAL,
             progress_interval: 1_000,
             progress_heartbeat_secs: 60,
         }

@@ -48,6 +48,14 @@ where
     ) -> MptResult<()> {
         let _timer = MptProfileTimer::new(profile, MptProfileStage::Hash);
         #[cfg(feature = "parallel")]
+        let should_parallel = Self::count_dirty_nodes_up_to(node, PARALLEL_HASH_MIN_DIRTY_NODES)
+            >= PARALLEL_HASH_MIN_DIRTY_NODES;
+        #[cfg(not(feature = "parallel"))]
+        let should_parallel = false;
+        if !should_parallel {
+            return Self::serial_hash_subtrees_depth(node, profile);
+        }
+        #[cfg(feature = "parallel")]
         let budget = rayon::current_num_threads().saturating_mul(4).max(8);
         #[cfg(not(feature = "parallel"))]
         let budget = 0;

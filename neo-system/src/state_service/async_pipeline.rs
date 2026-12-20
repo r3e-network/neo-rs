@@ -47,10 +47,10 @@ use tracing::{debug, error, warn};
 pub const PREFIX_PENDING_CHANGESET: u8 = 0xf5;
 
 /// Default bounded Stage-A -> Stage-B queue capacity (blocks).
-pub const DEFAULT_ASYNC_QUEUE_CAPACITY: usize = 256;
+pub const DEFAULT_ASYNC_QUEUE_CAPACITY: usize = 4_096;
 
 /// Default maximum queued blocks drained into a single Stage-B atomic commit.
-pub const DEFAULT_ASYNC_MAX_BATCH_SIZE: usize = 64;
+pub const DEFAULT_ASYNC_MAX_BATCH_SIZE: usize = 512;
 
 /// Default bounded pending-changeset memory cap between Stage A and Stage B (256 MiB).
 pub const DEFAULT_ASYNC_MAX_QUEUED_BYTES: usize = 256 * 1024 * 1024;
@@ -543,11 +543,9 @@ impl StageBWorker {
             None
         };
 
-        let node_cache = config.full_state.then(|| {
-            Arc::new(GlobalNodeCache::with_capacity(
-                NonZeroUsize::new(ASYNC_NODE_CACHE_CAPACITY).expect("nonzero cache cap"),
-            ))
-        });
+        let node_cache = Some(Arc::new(GlobalNodeCache::with_capacity(
+            NonZeroUsize::new(ASYNC_NODE_CACHE_CAPACITY).expect("nonzero cache cap"),
+        )));
 
         let expected_next_height = match recovered_height {
             Some(h) => h.checked_add(1).ok_or_else(|| {
@@ -727,6 +725,84 @@ impl StageBWorker {
             stage_state_root_record(snapshot, &state_root)?;
             committed_roots.push(state_root);
             root_node
+        } else if !self.config.full_state {
+            // Pruned PathTrie canonical mode: keep ONE `PathTrie` open across the entire
+            // Stage-B batch, computing exact canonical `StateRoot(h)` at every height while
+            // flushing dirty `[0xf1, path...]` nodes to MDBX only once per batch.
+            let empty_hash = Trie::<WorkerTrieStore<'_>>::empty_root_hash();
+            let worker_store = Arc::new(WorkerTrieStore { snapshot });
+            let mut trie = match self.current_root_node.take() {
+                Some(node) => PathTrie::from_root_node(worker_store, node),
+                None => match self.current_root {
+                    None => PathTrie::new(worker_store),
+                    Some(r) if r.is_zero() || r == empty_hash => PathTrie::new(worker_store),
+                    Some(r) => PathTrie::open_verified(worker_store, r)
+                        .map_err(|e| {
+                            StateServiceError::new(format!("async path MPT open failed: {e}"))
+                        })?
+                        .ok_or_else(|| {
+                            StateServiceError::new(format!(
+                                "async path MPT root {r} missing from storage"
+                            ))
+                        })?,
+                },
+            }
+            .with_node_cache(self.node_cache.clone())
+            .with_verify_on_load(false);
+            let mut working_root_hash = self.current_root;
+            let mut trie_mutated = false;
+            for work in batch.iter_mut() {
+                let prev_root = working_root_hash.unwrap_or_else(UInt256::zero);
+                let mut changes = std::mem::take(&mut work.changeset);
+                if changes.len() > 1 {
+                    changes.sort_by(|a, b| a.0.cmp(&b.0));
+                    coalesce_sorted_last_write_wins(&mut changes);
+                }
+                let root_hash = if changes.is_empty() {
+                    working_root_hash.unwrap_or(empty_hash)
+                } else {
+                    trie_mutated = true;
+                    let parallel = changes.len() >= 64;
+                    trie.apply_batch(&changes).map_err(|e| {
+                        StateServiceError::new(format!("async path MPT batch failed: {e}"))
+                    })?;
+                    if trie.root().is_empty() {
+                        empty_hash
+                    } else {
+                        trie.rehash_in_memory_with_parallelism(parallel)
+                            .map_err(|e| {
+                                StateServiceError::new(format!(
+                                    "async path MPT rehash failed: {e}"
+                                ))
+                            })?
+                    }
+                };
+                let state_root = StateRoot::new_current(work.height, root_hash);
+                stage_state_root_record(snapshot, &state_root)?;
+                if self.flat_history.is_some() && root_hash != prev_root {
+                    crate::state_service::commit_handlers::stage_root_height_in_snapshot(
+                        snapshot,
+                        &root_hash,
+                        work.height,
+                    )?;
+                }
+                if self.undo_ring.is_some() || self.flat_history.is_some() {
+                    undo_records.push((
+                        work.height,
+                        prev_root,
+                        root_hash,
+                        work.reverse_changes.take(),
+                    ));
+                }
+                committed_roots.push(state_root);
+                working_root_hash = Some(root_hash);
+            }
+            if trie_mutated {
+                trie.flush_dirty_nodes().map_err(|e| {
+                    StateServiceError::new(format!("async path MPT batch flush failed: {e}"))
+                })?;
+            }
+            trie.into_root()
         } else {
             // Canonical per-block mode: exact StateRoot(h) computed and staged for EVERY block.
             let mut working_root_node = self.current_root_node.take();
@@ -856,18 +932,18 @@ impl StageBWorker {
         self.expected_next_height = expected;
         self.current_root = Some(last_root.root_hash);
         self.blocks_since_dehydration = self.blocks_since_dehydration.saturating_add(batch.len());
-        let mut retained = next_root_node;
+            let mut retained = next_root_node;
         if self.blocks_since_dehydration >= 64 {
             self.blocks_since_dehydration = 0;
             if retained.exceeds_resolved_nodes(ASYNC_NODE_CACHE_CAPACITY) {
                 if let Some(ref cache) = self.node_cache {
                     let mut collapsed_nodes = Vec::new();
-                    retained.dehydrate_beyond_depth_with_visitor(4, &mut |hash, collapsed| {
+                    retained.dehydrate_beyond_depth_with_visitor(6, &mut |hash, collapsed| {
                         collapsed_nodes.push((hash, Arc::new(collapsed.to_cached_node(hash))));
                     });
                     cache.put_batch(collapsed_nodes);
                 } else {
-                    retained.dehydrate_beyond_depth(4);
+                    retained.dehydrate_beyond_depth(6);
                 }
             }
         }
@@ -959,7 +1035,9 @@ impl StageBWorker {
                             ))
                         })?,
                 },
-            };
+            }
+            .with_node_cache(self.node_cache.clone())
+            .with_verify_on_load(false);
             trie.apply_batch(changes)
                 .map_err(|e| StateServiceError::new(format!("async path MPT batch failed: {e}")))?;
             trie.commit().map_err(|e| {
@@ -1296,6 +1374,19 @@ impl AsyncStateRootPipeline {
     /// the bounded queue is full (backpressure), and fails closed if the
     /// Stage-B worker has encountered an error.
     pub fn submit(&self, work: AsyncBlockWork) -> Result<(), StateServiceError> {
+        self.submit_batch(std::vec::Vec::from([work]))
+    }
+
+    /// Submits a contiguous batch of Stage-A committed blocks to Stage B after
+    /// the physical Stage-A transaction has durably committed.
+    ///
+    /// Acquires byte-budget backpressure per item (never deadlocking even if
+    /// the batch's aggregate bytes exceed `max_queued_bytes`) while validating
+    /// strict contiguity across the entire batch before sending.
+    pub fn submit_batch(&self, works: Vec<AsyncBlockWork>) -> Result<(), StateServiceError> {
+        if works.is_empty() {
+            return Ok(());
+        }
         if let Some(ref err) = self.shared.state.lock().failed_error {
             return Err(err.clone());
         }
@@ -1304,58 +1395,63 @@ impl AsyncStateRootPipeline {
             .as_ref()
             .ok_or_else(|| StateServiceError::new("async MPT pipeline already shut down"))?;
         let mut expected_height = self.submit_next_height.lock();
-        let height = work.height;
-        if height != *expected_height {
-            return Err(StateServiceError::new(format!(
-                "async MPT pipeline received out-of-order height {height} (expected {})",
-                *expected_height
-            )));
+        let mut check = *expected_height;
+        for work in &works {
+            if work.height != check {
+                return Err(StateServiceError::new(format!(
+                    "async MPT pipeline received out-of-order height {} (expected {check})",
+                    work.height
+                )));
+            }
+            check = check.checked_add(1).ok_or_else(|| {
+                StateServiceError::new("async MPT pipeline height overflowed u32")
+            })?;
         }
-        let next_height = height
-            .checked_add(1)
-            .ok_or_else(|| StateServiceError::new("async MPT pipeline height overflowed u32"))?;
-        let work_bytes = estimate_changeset_bytes(&work.changeset);
         let max_bytes = self.config.max_queued_bytes as u64;
-        {
-            let mut guard = self.shared.state.lock();
-            while !guard.closed
-                && guard.failed_error.is_none()
-                && guard.queued_bytes > 0
-                && guard.queued_bytes.saturating_add(work_bytes) > max_bytes
+        for work in works {
+            let height = work.height;
+            let work_bytes = estimate_changeset_bytes(&work.changeset);
             {
-                self.shared.condvar.wait(&mut guard);
+                let mut guard = self.shared.state.lock();
+                while !guard.closed
+                    && guard.failed_error.is_none()
+                    && guard.queued_bytes > 0
+                    && guard.queued_bytes.saturating_add(work_bytes) > max_bytes
+                {
+                    self.shared.condvar.wait(&mut guard);
+                }
+                if let Some(ref err) = guard.failed_error {
+                    return Err(err.clone());
+                }
+                if guard.closed {
+                    return Err(StateServiceError::new(
+                        "async MPT worker closed before accepting block",
+                    ));
+                }
+                guard.queued_bytes = guard.queued_bytes.saturating_add(work_bytes);
             }
-            if let Some(ref err) = guard.failed_error {
-                return Err(err.clone());
-            }
-            if guard.closed {
-                return Err(StateServiceError::new(
-                    "async MPT worker closed before accepting block",
-                ));
-            }
-            guard.queued_bytes = guard.queued_bytes.saturating_add(work_bytes);
-        }
-        self.shared.queued_blocks.fetch_add(1, Ordering::AcqRel);
-        let prev_submitted = self
-            .shared
-            .submitted_height
-            .fetch_max(encode_opt_u32(Some(height)), Ordering::AcqRel);
-        if let Err(err) = sender.send((work, work_bytes)) {
-            self.shared.queued_blocks.fetch_sub(1, Ordering::AcqRel);
-            self.shared
+            self.shared.queued_blocks.fetch_add(1, Ordering::AcqRel);
+            let prev_submitted = self
+                .shared
                 .submitted_height
-                .store(prev_submitted, Ordering::Release);
-            let mut guard = self.shared.state.lock();
-            guard.queued_bytes = guard.queued_bytes.saturating_sub(work_bytes);
-            self.shared.condvar.notify_all();
-            if let Some(ref worker_err) = guard.failed_error {
-                return Err(worker_err.clone());
+                .fetch_max(encode_opt_u32(Some(height)), Ordering::AcqRel);
+            if let Err(err) = sender.send((work, work_bytes)) {
+                self.shared.queued_blocks.fetch_sub(1, Ordering::AcqRel);
+                self.shared
+                    .submitted_height
+                    .store(prev_submitted, Ordering::Release);
+                let mut guard = self.shared.state.lock();
+                guard.queued_bytes = guard.queued_bytes.saturating_sub(work_bytes);
+                self.shared.condvar.notify_all();
+                if let Some(ref worker_err) = guard.failed_error {
+                    return Err(worker_err.clone());
+                }
+                return Err(StateServiceError::new(format!(
+                    "async MPT worker channel disconnected before accepting height {height}: {err}"
+                )));
             }
-            return Err(StateServiceError::new(format!(
-                "async MPT worker channel disconnected before accepting height {height}: {err}"
-            )));
+            *expected_height = height.saturating_add(1);
         }
-        *expected_height = next_height;
         Ok(())
     }
 

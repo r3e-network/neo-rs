@@ -31,6 +31,9 @@ pub(super) struct BlockWriteBack {
     logical_overlay: Arc<PersistenceDataCache>,
     committed_blocks: AtomicU64,
     expected_blocks: usize,
+    last_logical_native_writes_mask: std::sync::atomic::AtomicU32,
+    capture_logical_mpt_changes: std::sync::atomic::AtomicBool,
+    captured_logical_mpt_changes: Mutex<Vec<(Vec<u8>, Option<Vec<u8>>)>>,
 }
 
 impl BlockWriteBack {
@@ -54,7 +57,27 @@ impl BlockWriteBack {
             logical_overlay,
             committed_blocks: AtomicU64::new(0),
             expected_blocks,
+            last_logical_native_writes_mask: std::sync::atomic::AtomicU32::new(0),
+            capture_logical_mpt_changes: std::sync::atomic::AtomicBool::new(false),
+            captured_logical_mpt_changes: Mutex::new(Vec::new()),
         }
+    }
+
+    pub(super) fn arm_logical_mpt_changes_capture(&self) {
+        self.captured_logical_mpt_changes.lock().clear();
+        self.capture_logical_mpt_changes
+            .store(true, Ordering::Release);
+    }
+
+    pub(super) fn take_captured_logical_mpt_changes(&self) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
+        self.capture_logical_mpt_changes
+            .store(false, Ordering::Release);
+        std::mem::take(&mut *self.captured_logical_mpt_changes.lock())
+    }
+
+    pub(super) fn take_last_logical_native_writes_mask(&self) -> u32 {
+        self.last_logical_native_writes_mask
+            .swap(0, Ordering::AcqRel)
     }
 
     pub(super) fn cumulative_snapshot(&self) -> Arc<PersistenceDataCache> {
@@ -79,6 +102,27 @@ impl BlockWriteBack {
         &self,
         block_snapshot: &PersistenceDataCache,
     ) -> Result<(), String> {
+        self.last_logical_native_writes_mask.store(
+            block_snapshot.own_pending_native_writes_mask(),
+            Ordering::Release,
+        );
+        if self
+            .capture_logical_mpt_changes
+            .swap(false, Ordering::AcqRel)
+        {
+            let mut buf = self.captured_logical_mpt_changes.lock();
+            buf.clear();
+            block_snapshot.extract_raw_changes_excluding_contracts_into(
+                &[
+                    -4,
+                    crate::state_service::commit_handlers::STATE_ROOT_STORAGE_ID,
+                ],
+                &mut buf,
+            );
+            if buf.len() > 1 {
+                buf.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            }
+        }
         self.cumulative.merge_from_child(block_snapshot);
         if block_snapshot.has_pending_changes() {
             return Err("logical block batch commit left pending changes".to_string());

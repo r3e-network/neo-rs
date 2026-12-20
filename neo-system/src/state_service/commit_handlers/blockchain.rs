@@ -219,9 +219,11 @@ impl StateServiceCommitHandlers {
 
         if self.has_async_pipeline.load(Ordering::Acquire) {
             let work = self.pending_async_work.lock().take();
-            let pipeline = self.async_pipeline.lock().clone();
-            if let (Some(pipeline), Some(work)) = (pipeline, work) {
-                if let Err(err) = pipeline.submit(work) {
+            if let Some(work) = work {
+                let need_sync_root = context
+                    .is_some_and(StateCommitContext::has_post_persist_subscribers)
+                    || self.event_sink.is_some();
+                if let Err(err) = self.submit_or_stage_async_work(work, !need_sync_root) {
                     error!(
                         target: "neo::state_service",
                         index,
@@ -230,10 +232,11 @@ impl StateServiceCommitHandlers {
                     );
                     return;
                 }
-                let need_sync_root = context
-                    .is_some_and(StateCommitContext::has_post_persist_subscribers)
-                    || self.event_sink.is_some();
                 if need_sync_root {
+                    let pipeline = self.async_pipeline.lock().clone();
+                    let Some(pipeline) = pipeline else {
+                        return;
+                    };
                     match pipeline.wait_until_height(index, std::time::Duration::from_secs(30)) {
                         Ok(root_hash) => {
                             let state_root = StateRoot::new_current(index, root_hash);

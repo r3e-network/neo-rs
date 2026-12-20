@@ -148,7 +148,10 @@ pub(super) fn import_empty_batch_size_from_env_or(default: usize) -> usize {
 }
 
 pub(super) fn import_flush_interval_from_env() -> u64 {
-    positive_env_u64("NEO_IMPORT_FLUSH_INTERVAL", 10_000)
+    positive_env_u64(
+        "NEO_IMPORT_FLUSH_INTERVAL",
+        crate::sync::import_batching::DEFAULT_IMPORT_FLUSH_INTERVAL,
+    )
 }
 
 /// Returns whether persistence-stage profiling was requested for this import.

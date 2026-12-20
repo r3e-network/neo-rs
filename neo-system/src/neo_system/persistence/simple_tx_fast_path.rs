@@ -175,6 +175,7 @@ pub(super) struct SimpleTxFastState {
     committee_reward: i128,
     exec_fee_factor: u32,
     storage_price: u32,
+    faun_enabled: bool,
     huyao_enabled: bool,
     temp_storage_empty: bool,
     gas_transfer_cpu_fee: i64,
@@ -399,6 +400,7 @@ impl SimpleTxFastState {
             committee_reward,
             exec_fee_factor,
             storage_price,
+            faun_enabled,
             huyao_enabled,
             temp_storage_empty,
             gas_transfer_cpu_fee: method_meta.cpu_fee,
@@ -430,6 +432,62 @@ impl SimpleTxFastState {
     #[inline]
     pub(super) fn last_block_parallel_conflicts(&self) -> u64 {
         self.last_block_parallel_conflicts
+    }
+
+    #[inline]
+    pub(super) fn has_deferred_writes(&self) -> bool {
+        !self.pending_raw_ledger_writes.is_empty()
+            || self.last_current_block.is_some()
+            || !self.dirty_account_addrs.is_empty()
+            || self.dirty_total_supply
+            || self.dirty_committee_refresh.is_some()
+            || !self.dirty_voter_rewards.is_empty()
+    }
+
+    #[inline]
+    pub(super) fn can_reuse_at_height(&self, height: u32) -> bool {
+        height > 0
+            && !GasToken::has_watched_account()
+            && is_hardfork_enabled_precomputed(
+                &self.config_hardfork_heights,
+                &self.policy_hardfork_heights,
+                self.last_config_managed_height,
+                Hardfork::HfFaun,
+                height,
+            ) == self.faun_enabled
+            && is_hardfork_enabled_precomputed(
+                &self.config_hardfork_heights,
+                &self.policy_hardfork_heights,
+                self.last_config_managed_height,
+                Hardfork::HfHuyao,
+                height,
+            ) == self.huyao_enabled
+            && (!self.huyao_enabled || self.temp_storage_empty)
+    }
+
+    /// Invalidates cached GAS balances and voter rewards after another block
+    /// path mutated `GasToken` or `LedgerContract` in the same batch, reloading
+    /// `total_supply` from `snapshot`. Caller must flush deferred writes first.
+    pub(super) fn invalidate_cached_gas_and_voter_state(
+        &mut self,
+        snapshot: &PersistenceDataCache,
+    ) -> bool {
+        debug_assert!(!self.has_deferred_writes());
+        self.accounts.clear();
+        self.dirty_account_addrs.clear();
+        self.voter_rewards.clear();
+        self.dirty_voter_rewards.clear();
+        self.dirty_committee_refresh = None;
+        self.dirty_total_supply = false;
+        self.seen_tx_hashes.clear();
+        let Some(supply) = self.gas.total_supply_i128_snapshot(snapshot) else {
+            return false;
+        };
+        if supply < 0 {
+            return false;
+        }
+        self.total_supply = supply;
+        true
     }
 
     fn is_plain_account(
@@ -490,6 +548,7 @@ impl SimpleTxFastState {
         block: &Block,
         capture_receipts: bool,
         check_seen_tx_hashes: bool,
+        state_root_session: Option<&mut crate::state_service::StateRootBatchSession<'_, '_>>,
     ) -> Result<bool, String> {
         let block_index = block.index();
         let has_activation = block_index <= self.max_activation_height
@@ -498,6 +557,13 @@ impl SimpleTxFastState {
             || block.transactions.is_empty()
             || usize::from(block.header.primary_index()) >= self.validators_script_hashes.len()
             || has_activation
+            || is_hardfork_enabled_precomputed(
+                &self.config_hardfork_heights,
+                &self.policy_hardfork_heights,
+                self.last_config_managed_height,
+                Hardfork::HfFaun,
+                block_index,
+            ) != self.faun_enabled
             || is_hardfork_enabled_precomputed(
                 &self.config_hardfork_heights,
                 &self.policy_hardfork_heights,
@@ -794,6 +860,53 @@ impl SimpleTxFastState {
             scratch_supply = next_sup;
         }
 
+        if let Some(session) = state_root_session {
+            let mut changes: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::with_capacity(
+                self.scratch_accounts.len() + 2 + self.scratch_voter_deltas.len(),
+            );
+            for (addr, entry) in &self.scratch_accounts {
+                if !entry.dirty {
+                    continue;
+                }
+                let prev_balance = self.accounts.get(addr).map_or(0, |slot| slot.balance);
+                if entry.balance == prev_balance {
+                    continue;
+                }
+                if entry.balance == 0 {
+                    changes.push((GasToken::raw_account_key(addr).to_vec(), None));
+                } else {
+                    let (buf, len) = GasToken::encode_account_state_i128_fast(entry.balance);
+                    changes.push((
+                        GasToken::raw_account_key(addr).to_vec(),
+                        Some(buf[..len].to_vec()),
+                    ));
+                }
+            }
+            if scratch_supply != self.total_supply {
+                let (buf, len) = GasToken::encode_i128_signed_le(scratch_supply);
+                changes.push((
+                    GasToken::raw_total_supply_key().to_vec(),
+                    Some(buf[..len].to_vec()),
+                ));
+            }
+            if let Some((ref committee_key, ref encoded_committee)) = new_committee_write {
+                changes.push((committee_key.to_array(), Some(encoded_committee.clone())));
+            }
+            for (reward_key, updated) in &self.scratch_voter_deltas {
+                let (buf, len) = GasToken::encode_i128_signed_le(*updated);
+                changes.push((reward_key.to_array(), Some(buf[..len].to_vec())));
+            }
+            if changes.len() > 1 {
+                changes.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            }
+            if !session
+                .advance_block_changes(block_index, &changes, false)
+                .map_err(|error| error.to_string())?
+            {
+                return Ok(false);
+            }
+        }
+
         if let Some(write) = new_committee_write {
             self.dirty_committee_refresh = Some(write);
         }
@@ -856,18 +969,7 @@ impl SimpleTxFastState {
         Ok(required_instructions <= self.max_instructions)
     }
 
-    pub(super) fn apply_block_deferred(
-        &mut self,
-        snapshot: &PersistenceDataCache,
-        native_services: &EngineNativeServices,
-        block: &Block,
-        block_hash: &UInt256,
-        execution_stats: &ExecutionStats,
-    ) -> Result<bool, String> {
-        if !self.prepare_and_simulate_block(snapshot, native_services, block, false, true)? {
-            return Ok(false);
-        }
-
+    fn stage_deferred_ledger_writes(&mut self, block: &Block, block_hash: &UInt256) -> Result<(), String> {
         let tx_vm_state = if self.huyao_enabled {
             VmState::HALT
         } else {
@@ -891,7 +993,49 @@ impl SimpleTxFastState {
         self.seen_tx_hashes
             .extend(self.scratch_tx_hashes.iter().copied());
         self.last_current_block = Some((*block_hash, block.index()));
+        Ok(())
+    }
 
+    pub(super) fn apply_block_for_state_root_session(
+        &mut self,
+        snapshot: &PersistenceDataCache,
+        native_services: &EngineNativeServices,
+        session: &mut crate::state_service::StateRootBatchSession<'_, '_>,
+        block: &Block,
+        block_hash: &UInt256,
+        execution_stats: &ExecutionStats,
+    ) -> Result<bool, String> {
+        if !self.prepare_and_simulate_block(
+            snapshot,
+            native_services,
+            block,
+            false,
+            true,
+            Some(session),
+        )? {
+            return Ok(false);
+        }
+        self.stage_deferred_ledger_writes(block, block_hash)?;
+        for (_, _, _, action) in &self.scratch_actions {
+            if matches!(action, ParsedTxAction::SimpleGasTransfer { .. }) {
+                execution_stats.record_direct_transfer_attempt();
+            }
+        }
+        Ok(true)
+    }
+
+    pub(super) fn apply_block_deferred(
+        &mut self,
+        snapshot: &PersistenceDataCache,
+        native_services: &EngineNativeServices,
+        block: &Block,
+        block_hash: &UInt256,
+        execution_stats: &ExecutionStats,
+    ) -> Result<bool, String> {
+        if !self.prepare_and_simulate_block(snapshot, native_services, block, false, true, None)? {
+            return Ok(false);
+        }
+        self.stage_deferred_ledger_writes(block, block_hash)?;
         for (_, _, _, action) in &self.scratch_actions {
             if matches!(action, ParsedTxAction::SimpleGasTransfer { .. }) {
                 execution_stats.record_direct_transfer_attempt();
@@ -916,6 +1060,7 @@ impl SimpleTxFastState {
             block,
             capture_receipts,
             false,
+            None,
         )? {
             return Ok(None);
         }

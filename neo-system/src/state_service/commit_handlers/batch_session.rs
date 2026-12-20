@@ -15,11 +15,22 @@ impl BatchTrie<'_> {
         }
     }
 
-    fn commit(&mut self) -> MptResult<()> {
+    fn apply_changes(
+        &mut self,
+        changes: &[(Vec<u8>, Option<Vec<u8>>)],
+        parallel: bool,
+    ) -> MptResult<()> {
         match self {
-            Self::Hash(t) => t.commit_with_parallelism(false),
+            Self::Hash(t) => t.apply_sorted_batch(changes, parallel),
+            Self::Path(t) => t.apply_batch(changes),
+        }
+    }
+
+    fn commit(&mut self, parallel: bool) -> MptResult<()> {
+        match self {
+            Self::Hash(t) => t.commit_with_parallelism(parallel),
             Self::Path(t) => {
-                let _ = t.rehash_in_memory()?;
+                let _ = t.rehash_in_memory_with_parallelism(parallel)?;
                 Ok(())
             }
         }
@@ -257,7 +268,8 @@ impl StateServiceCommitHandlers {
                         }
                     },
                 },
-            };
+            }
+            .with_node_cache(node_cache);
             self.trie_state.lock().scratch = scratch;
             BatchTrie::Path(path_trie)
         };
@@ -285,9 +297,30 @@ impl StateServiceCommitHandlers {
 }
 
 impl<'h, 's> StateRootBatchSession<'h, 's> {
+    /// Returns whether `height` is strictly above both persisted and validated
+    /// state-root horizons and has no preexisting staged record in the snapshot.
+    #[must_use]
+    pub fn can_advance_height(&self, height: u32) -> bool {
+        if self.highest_persisted.is_some_and(|max| height <= max) {
+            return false;
+        }
+        if let Some(ref store) = self.state_store
+            && store
+                .validated_root_index_opt()
+                .is_some_and(|max| height <= max)
+        {
+            return false;
+        }
+        let raw_root_key = state_root_record_raw_key(height);
+        !(self.has_preexisting_state_root_staged
+            && self
+                .snapshot
+                .contains_state_root_key_cached(PREFIX_STATE_ROOT, &raw_root_key))
+    }
+
     /// Applies one block's non-ledger contract storage `(raw_key, raw_value)` puts
-    /// directly onto the open full-state MPT, flushes all dirty nodes for `height`
-    /// into the cumulative snapshot, and stages the canonical 34-byte `StateRoot(height)`.
+    /// directly onto the open MPT, flushes all dirty nodes for `height` into the
+    /// cumulative snapshot, and stages the canonical 34-byte `StateRoot(height)`.
     ///
     /// Returns `Ok(false)` without mutating the trie if `height` collides with a
     /// concurrently observed validated root or existing staged root record, signaling
@@ -297,24 +330,10 @@ impl<'h, 's> StateRootBatchSession<'h, 's> {
         height: u32,
         puts: &[(&[u8], &[u8])],
     ) -> Result<bool, StateServiceError> {
-        if self.highest_persisted.is_some_and(|max| height <= max) {
-            return Ok(false);
-        }
-        if let Some(ref store) = self.state_store
-            && store
-                .validated_root_index_opt()
-                .is_some_and(|max| height <= max)
-        {
+        if !self.can_advance_height(height) {
             return Ok(false);
         }
         let raw_root_key = state_root_record_raw_key(height);
-        if self.has_preexisting_state_root_staged
-            && self
-                .snapshot
-                .contains_state_root_key_cached(PREFIX_STATE_ROOT, &raw_root_key)
-        {
-            return Ok(false);
-        }
 
         let prev_root = self
             .last_state_root
@@ -356,11 +375,12 @@ impl<'h, 's> StateRootBatchSession<'h, 's> {
                 .as_mut()
                 .ok_or_else(|| StateServiceError::new("state-root batch session already closed"))?;
             self.trie_mutated = true;
+            let parallel = puts.len() >= 64;
             for &(key, value) in puts {
                 trie.put_slice_in_place(key, value)
                     .map_err(|e| StateServiceError::new(format!("MPT update failed: {e}")))?;
             }
-            trie.commit()
+            trie.commit(parallel)
                 .map_err(|e| StateServiceError::new(format!("MPT commit failed: {e}")))?;
             trie.root_hash()
                 .unwrap_or_else(Trie::<BlockTrieNodeStore<'_>>::empty_root_hash)
@@ -378,6 +398,138 @@ impl<'h, 's> StateRootBatchSession<'h, 's> {
                     "failed to stage state root at index {height}: {error}"
                 ))
             })?;
+
+        if let Some(reverse) = staged_reverse {
+            if self.handlers.has_flat_history.load(Ordering::Acquire) && root_hash != prev_root {
+                stage_root_height_in_snapshot(self.snapshot, &root_hash, height)?;
+            }
+            self.pending_undo_blocks
+                .push((height, prev_root, root_hash, reverse));
+        }
+        self.last_state_root = Some(state_root);
+        self.highest_persisted = Some(height);
+        self.blocks_applied += 1;
+        if height.trailing_zeros() >= 6 {
+            self.crossed_dehydration_boundary = true;
+        }
+        Ok(true)
+    }
+
+    /// Applies one block's sorted, unique non-ledger contract storage changes
+    /// (`Some(val)` upsert / `None` delete) directly onto the open MPT while
+    /// keeping `PathTrie` dirty nodes buffered until batch commit.
+    pub fn advance_block_changes(
+        &mut self,
+        height: u32,
+        changes: &[(Vec<u8>, Option<Vec<u8>>)],
+        allow_existing_validated_check: bool,
+    ) -> Result<bool, StateServiceError> {
+        if self.highest_persisted.is_some_and(|max| height <= max) {
+            return Ok(false);
+        }
+        let fast_horizon_ok = self.can_advance_height(height);
+        if !allow_existing_validated_check && !fast_horizon_ok {
+            return Ok(false);
+        }
+
+        let prev_root = self
+            .last_state_root
+            .as_ref()
+            .map(|r| r.root_hash)
+            .or(self.previous_root)
+            .unwrap_or_else(UInt256::zero);
+        let staged_reverse = if let Some(ref mut prev_map) = self.batch_prev_values {
+            let mut reverse = Vec::with_capacity(changes.len());
+            for (key, value) in changes {
+                let prev = if let Some(tracked) = prev_map.get(key.as_slice()) {
+                    tracked.clone()
+                } else {
+                    let sk = StorageKey::from_bytes(key);
+                    self.snapshot
+                        .try_get_backing(&sk)
+                        .map(|item| item.value_bytes().into_owned())
+                };
+                reverse.push((key.clone(), prev));
+                prev_map.insert(key.clone(), value.clone());
+            }
+            if reverse.len() > 1 {
+                reverse.reverse();
+            }
+            Some(reverse)
+        } else {
+            None
+        };
+
+        let root_hash = if changes.is_empty() {
+            self.last_state_root
+                .as_ref()
+                .map(|r| r.root_hash)
+                .or(self.previous_root)
+                .unwrap_or_else(Trie::<BlockTrieNodeStore<'_>>::empty_root_hash)
+        } else {
+            let trie = self
+                .trie
+                .as_mut()
+                .ok_or_else(|| StateServiceError::new("state-root batch session already closed"))?;
+            self.trie_mutated = true;
+            let parallel = changes.len() >= 64;
+            trie.apply_changes(changes, parallel)
+                .map_err(|e| StateServiceError::new(format!("MPT batch update failed: {e}")))?;
+            trie.commit(parallel)
+                .map_err(|e| StateServiceError::new(format!("MPT commit failed: {e}")))?;
+            trie.root_hash()
+                .unwrap_or_else(Trie::<BlockTrieNodeStore<'_>>::empty_root_hash)
+        };
+
+        let state_root = StateRoot::new_current(height, root_hash);
+        let raw_root_key = state_root_record_raw_key(height);
+        if fast_horizon_ok {
+            let mut root_val = [0u8; 34];
+            root_val[..32].copy_from_slice(state_root.root_hash.as_ref());
+            root_val[32] = state_root.version;
+            root_val[33] = 0;
+            self.snapshot
+                .stage_bulk_raw_slice(&raw_root_key, &root_val)
+                .map_err(|error| {
+                    StateServiceError::new(format!(
+                        "failed to stage state root at index {height}: {error}"
+                    ))
+                })?;
+        } else {
+            let key = state_root_record_key(height);
+            if let Some(existing) = self.snapshot.try_get_uncached(&key) {
+                let decoded = deserialize_state_root_record(height, existing.value())
+                    .ok_or_else(|| {
+                        StateServiceError::new(format!(
+                            "corrupt existing state root at height {height}"
+                        ))
+                    })?;
+                if decoded.version != state_root.version
+                    || decoded.root_hash != state_root.root_hash
+                {
+                    return Err(StateServiceError::new(format!(
+                        "state root conflict at height {height}: existing {} != computed {}",
+                        decoded.root_hash, state_root.root_hash
+                    )));
+                }
+                if decoded.witness.is_none() {
+                    self.snapshot
+                        .try_update(
+                            key,
+                            StorageItem::from_bytes(serialize_state_root_record(&state_root)),
+                        )
+                        .map_err(|e| StateServiceError::new(format!("update state root: {e}")))?;
+                }
+            } else {
+                let mut root_val = [0u8; 34];
+                root_val[..32].copy_from_slice(state_root.root_hash.as_ref());
+                root_val[32] = state_root.version;
+                root_val[33] = 0;
+                self.snapshot
+                    .stage_bulk_raw_slice(&raw_root_key, &root_val)
+                    .map_err(|e| StateServiceError::new(format!("stage state root: {e}")))?;
+            }
+        }
 
         if let Some(reverse) = staged_reverse {
             if self.handlers.has_flat_history.load(Ordering::Acquire) && root_hash != prev_root {
@@ -520,12 +672,12 @@ impl StagedStateRootBatchCommit<'_> {
         if let Some(mut node) = dehydrate_node {
             if let Some(ref cache) = dehydrate_cache {
                 let mut collapsed_nodes = Vec::new();
-                node.dehydrate_beyond_depth_with_visitor(4, &mut |hash, collapsed| {
+                node.dehydrate_beyond_depth_with_visitor(6, &mut |hash, collapsed| {
                     collapsed_nodes.push((hash, Arc::new(collapsed.to_cached_node(hash))));
                 });
                 cache.put_batch(collapsed_nodes);
             } else {
-                node.dehydrate_beyond_depth(4);
+                node.dehydrate_beyond_depth(6);
             }
             let mut trie_state = self.handlers.trie_state.lock();
             if trie_state.current_root == Some(last_root.root_hash)

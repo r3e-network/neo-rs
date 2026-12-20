@@ -69,6 +69,40 @@ impl Drop for FlatHistoryBatchGuard {
     }
 }
 
+/// RAII scope deferring Stage-B async MPT submissions until the outermost
+/// Stage-A physical write-back transaction commits.
+struct AsyncStateRootBatchGuard {
+    handlers: Option<Arc<crate::state_service::StateServiceCommitHandlers>>,
+}
+
+impl AsyncStateRootBatchGuard {
+    fn enter(handlers: Option<Arc<crate::state_service::StateServiceCommitHandlers>>) -> Self {
+        if let Some(ref h) = handlers {
+            h.begin_async_batch();
+        }
+        Self { handlers }
+    }
+
+    fn commit(mut self) -> Result<(), String> {
+        if let Some(h) = self.handlers.take() {
+            h.finish_async_batch(true).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for AsyncStateRootBatchGuard {
+    fn drop(&mut self) {
+        if let Some(h) = self.handlers.take() {
+            let _ = h.finish_async_batch(false);
+        }
+    }
+}
+
+const ALLOWED_FAST_NATIVE_MASK: u32 =
+    PersistenceDataCache::native_contract_mask_bit(neo_execution::LedgerContract::ID)
+        | PersistenceDataCache::native_contract_mask_bit(neo_execution::GasToken::ID);
+
 #[inline]
 fn unwrap_or_clone_block(block: Arc<Block>) -> Block {
     Arc::try_unwrap(block).unwrap_or_else(|arc| (*arc).clone())
@@ -356,28 +390,54 @@ impl NeoSystem {
             None
         };
         let mut last_simple_fast_block: Option<(u32, UInt256)> = None;
+        let mut empty_ran_since_simple = false;
+        let mut simple_ran_since_empty = false;
         let mut raw_ledger_for_empty_batch = false;
         let mut staged: Vec<usize> = Vec::with_capacity(batch_participants.len());
         let mut state_advanced = false;
+        let state_handlers = self.state_commit_handlers();
 
         let result = (|| {
             let physical_batch_guard =
                 PhysicalBatchGuard::enter(context.state_store().ok().flatten());
             let flat_history_guard =
-                FlatHistoryBatchGuard::enter(self.state_commit_handlers(), !fast_sync);
+                FlatHistoryBatchGuard::enter(state_handlers.clone(), !fast_sync);
+            let async_batch_guard = AsyncStateRootBatchGuard::enter(state_handlers);
             let (staged_state_root, retained_empty_state, retained_simple_state) = {
                 let batch_cumulative = store.block_batch().map(|b| b.cumulative_snapshot());
                 let mut state_root_session: Option<
                     crate::state_service::StateRootBatchSession<'_, '_>,
-                > = None;
+                > = if let (Some(handlers), Some(cumulative), Some(first_block)) = (
+                    sole_state_handlers.as_ref(),
+                    batch_cumulative.as_deref(),
+                    blocks.first(),
+                ) {
+                    handlers.try_begin_batch_session(
+                        cumulative,
+                        sole_state_store.clone(),
+                        first_block.index(),
+                    )
+                } else {
+                    None
+                };
                 for (idx, block) in blocks.into_iter().enumerate() {
                     if allow_empty_fast_path
                         && block.transactions.is_empty()
                         && block.index() > 0
                         && let Some(batch) = store.block_batch()
                     {
-                        if let Some(mut st) = simple_fast_state.take() {
+                        if let Some(st) = simple_fast_state.as_mut() {
                             st.flush_deferred_writes(&batch.cumulative_snapshot(), false)?;
+                        }
+                        if simple_ran_since_empty {
+                            if let Some(st) = fast_state.as_mut() {
+                                if st.can_reuse_for_range(block.index(), max_height) {
+                                    st.invalidate_cached_gas_and_voter_state();
+                                } else {
+                                    fast_state = None;
+                                }
+                            }
+                            simple_ran_since_empty = false;
                         }
                         if fast_state.is_none() {
                             fast_state = cached_empty
@@ -431,18 +491,13 @@ impl NeoSystem {
                                             .push((block_hash, unwrap_or_clone_block(block)));
                                     }
                                     last_empty_fast_block = Some((block_idx, block_hash));
+                                    last_simple_fast_block = None;
+                                    empty_ran_since_simple = true;
                                     continue;
                                 }
-                            } else if let (Some(handlers), Some(cumulative)) =
+                            } else if let (Some(_), Some(cumulative)) =
                                 (sole_state_handlers.as_ref(), batch_cumulative.as_deref())
                             {
-                                if state_root_session.is_none() {
-                                    state_root_session = handlers.try_begin_batch_session(
-                                        cumulative,
-                                        sole_state_store.clone(),
-                                        block.index(),
-                                    );
-                                }
                                 if let Some(session) = state_root_session.as_mut() {
                                     if state.apply_block_for_state_root_session(
                                         cumulative,
@@ -464,6 +519,8 @@ impl NeoSystem {
                                                 .push((block_hash, unwrap_or_clone_block(block)));
                                         }
                                         last_empty_fast_block = Some((block_idx, block_hash));
+                                        last_simple_fast_block = None;
+                                        empty_ran_since_simple = true;
                                         continue;
                                     }
                                     // Concurrent validated root or conflict detected: flush deferred
@@ -504,6 +561,8 @@ impl NeoSystem {
                                         &mut deferred_runtime_blocks,
                                     )?;
                                     last_empty_fast_block = Some((block_idx, block_hash));
+                                    last_simple_fast_block = None;
+                                    empty_ran_since_simple = true;
                                     state_advanced = true;
                                     continue;
                                 } else if raw_ledger_for_empty_batch && state_advanced {
@@ -541,6 +600,8 @@ impl NeoSystem {
                                         &mut deferred_runtime_blocks,
                                     )?;
                                     last_empty_fast_block = Some((block_idx, block_hash));
+                                    last_simple_fast_block = None;
+                                    empty_ran_since_simple = true;
                                     state_advanced = true;
                                     continue;
                                 } else if raw_ledger_for_empty_batch && state_advanced {
@@ -558,18 +619,23 @@ impl NeoSystem {
                         && let Some(batch) = store.block_batch()
                     {
                         last_empty_fast_block = None;
-                        if let Some(mut st) = fast_state.take() {
-                            st.flush_deferred_writes(&batch.cumulative_snapshot(), false)?;
+                        let cumulative = batch.cumulative_snapshot();
+                        if let Some(st) = fast_state.as_mut() {
+                            st.flush_deferred_writes(&cumulative, false)?;
                         }
-                        if let Some(session) = state_root_session.take() {
-                            session
-                                .finish_for_handoff()
-                                .map_err(|error| error.to_string())?;
-                            state_advanced = true;
+                        if empty_ran_since_simple {
+                            if let Some(st) = simple_fast_state.as_mut() {
+                                let reusable = st.can_reuse_at_height(block.index())
+                                    && st.invalidate_cached_gas_and_voter_state(&cumulative);
+                                if !reusable {
+                                    simple_fast_state = None;
+                                }
+                            }
+                            empty_ran_since_simple = false;
                         }
                         if simple_fast_state.is_none() {
                             simple_fast_state = SimpleTxFastState::try_init(
-                                &batch.cumulative_snapshot(),
+                                &cumulative,
                                 &context.settings(),
                                 &self.native_services,
                                 &self.native_method_cache,
@@ -582,7 +648,6 @@ impl NeoSystem {
                             let tx_count = block.transactions.len();
                             let parallel_started = parallel_enabled.then(std::time::Instant::now);
                             if !has_active_committing {
-                                let cumulative = batch.cumulative_snapshot();
                                 if state.apply_block_deferred(
                                     &cumulative,
                                     &self.native_services,
@@ -606,8 +671,40 @@ impl NeoSystem {
                                             .push((block_hash, unwrap_or_clone_block(block)));
                                     }
                                     last_simple_fast_block = Some((block_idx, block_hash));
+                                    simple_ran_since_empty = true;
                                     continue;
                                 }
+                            } else if let Some(session) = state_root_session.as_mut() {
+                                if state.apply_block_for_state_root_session(
+                                    &cumulative,
+                                    &self.native_services,
+                                    session,
+                                    &block,
+                                    &block_hash,
+                                    self.execution_stats.as_ref(),
+                                )? {
+                                    batch.record_direct_committed_block();
+                                    if let Some(started) = parallel_started {
+                                        self.record_fast_parallel_stats(
+                                            tx_count,
+                                            state.last_block_parallel_conflicts(),
+                                            started.elapsed(),
+                                        );
+                                    }
+                                    if !sole_state_post_observers.is_empty() {
+                                        deferred_sole_state_blocks.push(Arc::clone(&block));
+                                    }
+                                    if defer_runtime_cache {
+                                        deferred_runtime_blocks
+                                            .push((block_hash, unwrap_or_clone_block(block)));
+                                    }
+                                    last_simple_fast_block = Some((block_idx, block_hash));
+                                    simple_ran_since_empty = true;
+                                    continue;
+                                }
+                                // Keep `state_root_session` open for the fallback contract block below
+                                // if this tx only declined SimpleTxFastState eligibility.
+                                state.flush_deferred_writes(&cumulative, false)?;
                             } else {
                                 let block_snapshot = batch.open_logical_snapshot();
                                 if state
@@ -646,6 +743,7 @@ impl NeoSystem {
                                         );
                                     }
                                     last_simple_fast_block = Some((block_idx, block_hash));
+                                    simple_ran_since_empty = true;
                                     state_advanced = true;
                                     continue;
                                 }
@@ -655,38 +753,101 @@ impl NeoSystem {
 
                     last_empty_fast_block = None;
                     last_simple_fast_block = None;
-                    if let Some(mut state) = fast_state.take()
-                        && let Some(batch) = store.block_batch()
-                    {
-                        state.flush_deferred_writes(&batch.cumulative_snapshot(), false)?;
-                    }
-                    if let Some(session) = state_root_session.take() {
-                        session
-                            .finish_for_handoff()
-                            .map_err(|error| error.to_string())?;
-                        state_advanced = true;
-                    }
-                    if let Some(mut state) = simple_fast_state.take()
-                        && let Some(batch) = store.block_batch()
-                    {
-                        state.flush_deferred_writes(&batch.cumulative_snapshot(), false)?;
+                    let fallback_height = block.index();
+                    if let Some(batch) = store.block_batch() {
+                        let cumulative = batch.cumulative_snapshot();
+                        if let Some(state) = fast_state.as_mut() {
+                            state.flush_deferred_writes(&cumulative, false)?;
+                        }
+                        if let Some(state) = simple_fast_state.as_mut() {
+                            state.flush_deferred_writes(&cumulative, false)?;
+                        }
                     }
                     if !deferred_runtime_blocks.is_empty() {
                         state_advanced = true;
                         context.record_blocks_batch(std::mem::take(&mut deferred_runtime_blocks));
                     }
                     batch_recorder.reset_for_next_block();
-                    self.persist_block_with_store_and_resources_arc(
-                        block,
-                        update_runtime_cache,
-                        execution_mode,
-                        &store,
-                        false,
-                        Some(&batch_recorder),
-                        Some(&batch_participants),
-                        Some(&native_engine_pool),
-                    )?;
+                    let use_session_for_fallback = state_root_session
+                        .as_ref()
+                        .is_some_and(|session| session.can_advance_height(fallback_height));
+                    if use_session_for_fallback && let Some(batch) = store.block_batch() {
+                        batch.arm_logical_mpt_changes_capture();
+                        let observer_block =
+                            (!sole_state_post_observers.is_empty()).then(|| Arc::clone(&block));
+                        self.persist_block_with_store_and_resources_arc(
+                            block,
+                            update_runtime_cache,
+                            execution_mode,
+                            &store,
+                            false,
+                            Some(&batch_recorder),
+                            Some(&[]),
+                            Some(&native_engine_pool),
+                        )?;
+                        let captured_changes = batch.take_captured_logical_mpt_changes();
+                        let session = state_root_session
+                            .as_mut()
+                            .expect("state_root_session checked above");
+                        if !session
+                            .advance_block_changes(fallback_height, &captured_changes, true)
+                            .map_err(|error| error.to_string())?
+                        {
+                            return Err(format!(
+                                "state-root batch session rejected height {fallback_height}"
+                            ));
+                        }
+                        if let Some(obs_block) = observer_block {
+                            deferred_sole_state_blocks.push(obs_block);
+                        }
+                    } else {
+                        if let Some(session) = state_root_session.take() {
+                            session
+                                .finish_for_handoff()
+                                .map_err(|error| error.to_string())?;
+                            state_advanced = true;
+                        }
+                        self.persist_block_with_store_and_resources_arc(
+                            block,
+                            update_runtime_cache,
+                            execution_mode,
+                            &store,
+                            false,
+                            Some(&batch_recorder),
+                            Some(&batch_participants),
+                            Some(&native_engine_pool),
+                        )?;
+                    }
                     state_advanced = true;
+                    if let Some(batch) = store.block_batch() {
+                        let mask = batch.take_last_logical_native_writes_mask();
+                        let next_h = fallback_height.saturating_add(1);
+                        if (mask & !ALLOWED_FAST_NATIVE_MASK) != 0 {
+                            fast_state = None;
+                            simple_fast_state = None;
+                        } else {
+                            if let Some(st) = fast_state.as_mut() {
+                                if st.can_reuse_for_range(next_h, max_height) {
+                                    st.invalidate_cached_gas_and_voter_state();
+                                } else {
+                                    fast_state = None;
+                                }
+                            }
+                            if let Some(st) = simple_fast_state.as_mut() {
+                                let cumulative = batch.cumulative_snapshot();
+                                let reusable = st.can_reuse_at_height(next_h)
+                                    && st.invalidate_cached_gas_and_voter_state(&cumulative);
+                                if !reusable {
+                                    simple_fast_state = None;
+                                }
+                            }
+                        }
+                    } else {
+                        fast_state = None;
+                        simple_fast_state = None;
+                    }
+                    empty_ran_since_simple = false;
+                    simple_ran_since_empty = false;
                 }
                 let mut retained_empty_state = None;
                 if let Some(mut state) = fast_state.take()
@@ -701,6 +862,7 @@ impl NeoSystem {
                     }
                     if state.is_clean_for_reuse()
                         && let Some((last_height, last_hash)) = last_empty_fast_block
+                        && last_height == max_height
                     {
                         retained_empty_state = Some(SingleEmptyFastCache::from_state(
                             state,
@@ -718,7 +880,10 @@ impl NeoSystem {
                         &batch.cumulative_snapshot(),
                         !participants_require_ledger,
                     )?;
-                    if let Some((last_height, last_hash)) = last_simple_fast_block {
+                    if !state.has_deferred_writes()
+                        && let Some((last_height, last_hash)) = last_simple_fast_block
+                        && last_height == max_height
+                    {
                         retained_simple_state = Some(SingleSimpleTxFastCache::from_state(
                             state,
                             last_height,
@@ -747,6 +912,7 @@ impl NeoSystem {
                 staged_root.commit();
             }
             flat_history_guard.commit();
+            async_batch_guard.commit()?;
             if let Some(mut retained) = retained_empty_state {
                 retained.set_store_generation(self.store().state_generation());
                 *self.empty_fast_cache.lock() = Some(retained);
@@ -849,10 +1015,12 @@ impl NeoSystem {
         let result = (|| {
             let physical_batch_guard =
                 PhysicalBatchGuard::enter(context.state_store().ok().flatten());
+            let state_handlers = self.state_commit_handlers();
             let flat_history_guard = FlatHistoryBatchGuard::enter(
-                self.state_commit_handlers(),
+                state_handlers.clone(),
                 !context.is_fast_sync_mode(),
             );
+            let async_batch_guard = AsyncStateRootBatchGuard::enter(state_handlers);
             let mut executions = Vec::with_capacity(blocks.len());
             for block in blocks {
                 batch_recorder.reset_for_next_block();
@@ -870,6 +1038,7 @@ impl NeoSystem {
             store.finish_block_batch()?;
             physical_batch_guard.commit();
             flat_history_guard.commit();
+            async_batch_guard.commit()?;
             Ok(executions)
         })();
         if result.is_err() {

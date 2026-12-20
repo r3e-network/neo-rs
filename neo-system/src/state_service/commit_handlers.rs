@@ -387,6 +387,12 @@ pub struct StateServiceCommitHandlers {
     has_async_pipeline: Arc<AtomicBool>,
     /// Block changeset staged during committing while `async_pipeline` is enabled.
     pending_async_work: Arc<Mutex<Option<crate::state_service::async_pipeline::AsyncBlockWork>>>,
+    /// Active physical write-back batch nesting depth for deferring async MPT submission
+    /// until Stage A's physical store commit completes.
+    async_batch_depth: Arc<std::sync::atomic::AtomicUsize>,
+    /// Coalesced Stage-A block changesets buffered until `finish_async_batch(true)`.
+    pending_batch_async_work:
+        Arc<Mutex<Vec<crate::state_service::async_pipeline::AsyncBlockWork>>>,
     /// When `true` in pruned mode (`full_state = false`) without sinks/flat-history/async,
     /// per-block MPT updates are deferred during deep catch-up and rebuilt bottom-up near tip.
     catchup_defer_mpt: Arc<AtomicBool>,

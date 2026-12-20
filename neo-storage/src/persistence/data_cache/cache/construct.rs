@@ -387,6 +387,27 @@ impl PersistenceDataCache {
         ((-32..=-1).contains(&contract_id)).then(|| 1u32 << ((-contract_id - 1) as u32))
     }
 
+    /// Returns the bitmask slot assigned to a native contract id (`-32..=-1`), or `0`.
+    #[inline]
+    #[must_use]
+    pub const fn native_contract_mask_bit(contract_id: i32) -> u32 {
+        if contract_id >= -32 && contract_id <= -1 {
+            1u32 << ((-contract_id - 1) as u32)
+        } else {
+            0
+        }
+    }
+
+    /// Returns the native-contract write bitmask staged directly in this cache
+    /// overlay (excluding any `commit_parent` writes).
+    #[inline]
+    #[must_use]
+    pub fn own_pending_native_writes_mask(&self) -> u32 {
+        self.shared
+            .pending_native_writes_mask
+            .load(Ordering::Acquire)
+    }
+
     #[inline]
     pub(super) fn mark_pending_contract_write(&self, contract_id: i32) {
         if let Some(bit) = Self::native_contract_bit(contract_id) {

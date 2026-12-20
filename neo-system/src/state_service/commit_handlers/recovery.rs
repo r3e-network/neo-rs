@@ -358,12 +358,12 @@ impl StateServiceCommitHandlers {
             let root_node = root_node.map(|mut node| {
                 if let Some(ref cache) = dehydrate_cache {
                     let mut collapsed_nodes = Vec::new();
-                    node.dehydrate_beyond_depth_with_visitor(4, &mut |hash, collapsed| {
+                    node.dehydrate_beyond_depth_with_visitor(6, &mut |hash, collapsed| {
                         collapsed_nodes.push((hash, Arc::new(collapsed.to_cached_node(hash))));
                     });
                     cache.put_batch(collapsed_nodes);
                 } else {
-                    node.dehydrate_beyond_depth(4);
+                    node.dehydrate_beyond_depth(6);
                 }
                 node
             });

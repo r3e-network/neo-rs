@@ -592,3 +592,97 @@ fn validated_horizon_retains_conflict_check_and_sequential_commits_reuse_scratch
         Some(b"v1".to_vec())
     );
 }
+
+#[test]
+fn async_batch_submission_matches_sync_roots_and_drains_pending_journals() {
+    use crate::state_service::async_pipeline::{AsyncStateRootConfig, PREFIX_PENDING_CHANGESET};
+    use neo_storage::persistence::{ReadOnlyStoreGeneric, SeekDirection};
+
+    let sync_store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let async_store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+
+    let sync_handlers = StateServiceCommitHandlers::new_with_full_state(
+        Arc::new(StoreCache::new(Arc::clone(&sync_store))),
+        true,
+        false,
+    )
+    .unwrap();
+    let async_handlers = StateServiceCommitHandlers::new_with_full_state(
+        Arc::new(StoreCache::new(Arc::clone(&async_store))),
+        true,
+        false,
+    )
+    .unwrap();
+    assert!(async_handlers.node_cache_stats().enabled);
+
+    async_handlers
+        .enable_async_pipeline(
+            Arc::clone(&async_store),
+            None,
+            AsyncStateRootConfig {
+                full_state: false,
+                queue_capacity: 64,
+                max_batch_size: 8,
+                fold_batch_roots: false,
+                journal_changesets: true,
+                ..Default::default()
+            },
+        )
+        .expect("enable async pipeline");
+
+    // Stage 16 blocks inside a single deferred async batch: Stage B must not
+    // receive any work until `finish_async_batch(true)` runs post-commit.
+    async_handlers.begin_async_batch();
+    let mut expected_roots = Vec::new();
+    for h in 0..16u32 {
+        let changes = [(1, b"hot".to_vec(), h.to_le_bytes().to_vec())];
+        let sync_snap = snapshot_with_changes(&changes);
+        sync_handlers.commit_block(h, &sync_snap).unwrap();
+        let root = pending_root(&sync_handlers);
+        expected_roots.push(root);
+        finish_commit(&sync_handlers, h, &sync_snap);
+
+        let mut async_cache = StoreCache::new_from_store(Arc::clone(&async_store), false);
+        let async_snap = async_cache.data_cache();
+        for (cid, k, v) in &changes {
+            let sk = StorageKey::new(*cid, k.clone());
+            let item = StorageItem::from_bytes(v.clone());
+            if async_snap.try_get_uncached(&sk).is_some() {
+                async_snap.try_update(sk, item).unwrap();
+            } else {
+                async_snap.try_add(sk, item).unwrap();
+            }
+        }
+        let blk = block_at(h);
+        async_handlers
+            .try_blockchain_committing_handler(None, &blk, async_snap, &[])
+            .unwrap();
+        async_cache.try_commit().unwrap();
+        async_handlers.blockchain_committed_handler(None, &blk);
+    }
+    assert_eq!(
+        async_handlers
+            .async_pipeline_stats()
+            .unwrap()
+            .submitted_height,
+        None,
+        "deferred async batch must not submit work before Stage-A commit"
+    );
+    async_handlers.finish_async_batch(true).unwrap();
+
+    for (h, expected) in expected_roots.iter().enumerate() {
+        let got = async_handlers
+            .wait_until_height(h as u32, std::time::Duration::from_secs(10))
+            .unwrap()
+            .expect("async root");
+        assert_eq!(got, *expected, "state root mismatch at height {h}");
+    }
+
+    let journal_prefix =
+        StorageKey::new(STATE_ROOT_STORAGE_ID, vec![PREFIX_PENDING_CHANGESET]).to_array();
+    let leftover_journals = async_store
+        .snapshot()
+        .find(Some(&journal_prefix), SeekDirection::Forward)
+        .count();
+    assert_eq!(leftover_journals, 0, "all 0xf5 journals must be drained");
+}

@@ -22,7 +22,7 @@
 //!   their physical key prefix, keeping B+Tree (`MDBX`) reads and writes
 //!   tightly clustered.
 
-use super::cache::{MptEncodedPathNodes, MptStoreSnapshot};
+use super::cache::{GlobalNodeCache, MptEncodedPathNodes, MptStoreSnapshot};
 use super::error::{MptError, MptResult};
 use super::node::{BRANCH_CHILD_COUNT, BRANCH_VALUE_INDEX, MAX_KEY_LENGTH, MAX_VALUE_LENGTH, Node};
 use super::node_type::NodeType;
@@ -80,6 +80,7 @@ where
 {
     store: Arc<S>,
     root: Node,
+    node_cache: Option<Arc<GlobalNodeCache>>,
     pending_deletes: HashSet<Vec<u8>>,
     encoded_writes: MptEncodedPathNodes,
     profile: Option<Arc<MptProfile>>,
@@ -108,6 +109,7 @@ where
         Self {
             store,
             root: Node::new(),
+            node_cache: None,
             pending_deletes: HashSet::new(),
             encoded_writes: MptEncodedPathNodes::new(),
             profile: None,
@@ -122,11 +124,20 @@ where
         Self {
             store,
             root,
+            node_cache: None,
             pending_deletes: HashSet::new(),
             encoded_writes: MptEncodedPathNodes::new(),
             profile: None,
             verify_on_load: true,
         }
+    }
+
+    /// Attaches an optional bounded compact-node cache used when resolving
+    /// collapsed `HashNode` stubs back into memory.
+    #[must_use]
+    pub fn with_node_cache(mut self, node_cache: Option<Arc<GlobalNodeCache>>) -> Self {
+        self.node_cache = node_cache;
+        self
     }
 
     /// Configures whether cold node reads verify `node.try_hash() == expected_hash`.
@@ -221,6 +232,7 @@ where
         let mut cur_path = NibblePathBuf::new();
         Self::put_at(
             &self.store,
+            self.node_cache.as_deref(),
             self.profile.as_deref(),
             &mut self.root,
             &mut cur_path,
@@ -238,6 +250,7 @@ where
         let mut cur_path = NibblePathBuf::new();
         Self::delete_at(
             &self.store,
+            self.node_cache.as_deref(),
             &mut self.pending_deletes,
             self.profile.as_deref(),
             &mut self.root,
@@ -260,16 +273,25 @@ where
         Ok(())
     }
 
-    /// Recomputes dirty subtree hashes in memory (parallelized across top dirty
-    /// branches when the `parallel` feature is enabled) without serializing or
-    /// persisting `[0xf1]` nodes yet.
+    /// Recomputes dirty subtree hashes in memory (optionally parallelized when
+    /// dirty node count warrants Rayon wakeup) without serializing or persisting
+    /// `[0xf1]` nodes yet.
     pub fn rehash_in_memory(&mut self) -> MptResult<UInt256> {
+        self.rehash_in_memory_with_parallelism(true)
+    }
+
+    /// Variant of [`Self::rehash_in_memory`] with explicit control over parallel hashing.
+    pub fn rehash_in_memory_with_parallelism(&mut self, parallel: bool) -> MptResult<UInt256> {
         let _timer = MptProfileTimer::new(self.profile.as_deref(), MptProfileStage::RootHash);
         if self.root.is_empty() {
             return Ok(UInt256::zero());
         }
         if self.root.is_dirty() {
-            Trie::<S>::parallel_hash_subtrees(&self.root, self.profile.as_deref())?;
+            if parallel {
+                Trie::<S>::parallel_hash_subtrees(&self.root, self.profile.as_deref())?;
+            } else {
+                Trie::<S>::serial_hash_subtrees(&self.root, self.profile.as_deref())?;
+            }
         }
         Ok(self.root.hash())
     }
@@ -338,6 +360,7 @@ where
                 NodeType::HashNode => {
                     let resolved = Self::resolve_at(
                         &self.store,
+                        self.node_cache.as_deref(),
                         self.profile.as_deref(),
                         &cur_path,
                         node.hash(),
@@ -403,6 +426,7 @@ where
                 NodeType::HashNode => {
                     let resolved = Self::resolve_at(
                         &self.store,
+                        self.node_cache.as_deref(),
                         self.profile.as_deref(),
                         &cur_path,
                         node.hash(),
@@ -472,6 +496,7 @@ where
         let mut cur_path = NibblePathBuf::new();
         let (resolved_path, start) = Self::seek_node(
             &self.store,
+            self.node_cache.as_deref(),
             self.profile.as_deref(),
             &mut self.root,
             &mut cur_path,
@@ -505,6 +530,7 @@ where
         let mut store_path = start_store_path;
         Self::traverse(
             &self.store,
+            self.node_cache.as_deref(),
             self.profile.as_deref(),
             start_node,
             resolved_path,
@@ -520,10 +546,19 @@ where
 
     fn resolve_at(
         store: &S,
+        node_cache: Option<&GlobalNodeCache>,
         profile: Option<&MptProfile>,
         cur_path: &[u8],
         expected_hash: UInt256,
     ) -> MptResult<Node> {
+        if let Some(cache) = node_cache
+            && !expected_hash.is_zero()
+        {
+            let _timer = MptProfileTimer::new(profile, MptProfileStage::NodeCache);
+            if let Some(cached) = cache.get(&expected_hash) {
+                return Ok((*cached).clone());
+            }
+        }
         let bytes = {
             let _timer = MptProfileTimer::new(profile, MptProfileStage::NodeRead);
             with_path_node_key(cur_path, |k| store.try_get(k))?
@@ -555,12 +590,18 @@ where
         }
         node.clear_dirty();
         node.set_cached_hash_mut(expected_hash);
+        if let Some(cache) = node_cache
+            && !expected_hash.is_zero()
+        {
+            cache.put(expected_hash, Arc::new(node.to_cached_node(expected_hash)));
+        }
         Ok(node)
     }
 
     #[allow(clippy::too_many_arguments)]
     fn put_at(
         store: &S,
+        node_cache: Option<&GlobalNodeCache>,
         profile: Option<&MptProfile>,
         node: &mut Node,
         cur_path: &mut NibblePathBuf,
@@ -582,9 +623,18 @@ where
                 Ok(())
             }
             NodeType::HashNode => {
-                let resolved = Self::resolve_at(store, profile, cur_path, node.hash())?;
+                let resolved = Self::resolve_at(store, node_cache, profile, cur_path, node.hash())?;
                 *node = resolved;
-                Self::put_at(store, profile, node, cur_path, rem, value, depth + 1)
+                Self::put_at(
+                    store,
+                    node_cache,
+                    profile,
+                    node,
+                    cur_path,
+                    rem,
+                    value,
+                    depth + 1,
+                )
             }
             NodeType::LeafNode => {
                 if rem.is_empty() {
@@ -621,6 +671,7 @@ where
                         .ok_or_else(|| MptError::invalid("extension node missing child"))?;
                     let res = Self::put_at(
                         store,
+                        node_cache,
                         profile,
                         next,
                         cur_path,
@@ -696,7 +747,16 @@ where
                 let child = node
                     .get_child_mut(index)
                     .ok_or_else(|| MptError::invalid("branch child index out of bounds"))?;
-                let res = Self::put_at(store, profile, child, cur_path, sub_rem, value, depth + 1);
+                let res = Self::put_at(
+                    store,
+                    node_cache,
+                    profile,
+                    child,
+                    cur_path,
+                    sub_rem,
+                    value,
+                    depth + 1,
+                );
                 cur_path.pop();
                 res?;
                 if node.child(index).is_some_and(|c| c.is_dirty()) {
@@ -710,6 +770,7 @@ where
     #[allow(clippy::too_many_arguments)]
     fn delete_at(
         store: &S,
+        node_cache: Option<&GlobalNodeCache>,
         pending_deletes: &mut HashSet<Vec<u8>>,
         profile: Option<&MptProfile>,
         node: &mut Node,
@@ -723,10 +784,11 @@ where
         match node.node_type {
             NodeType::Empty => Ok(false),
             NodeType::HashNode => {
-                let resolved = Self::resolve_at(store, profile, cur_path, node.hash())?;
+                let resolved = Self::resolve_at(store, node_cache, profile, cur_path, node.hash())?;
                 *node = resolved;
                 Self::delete_at(
                     store,
+                    node_cache,
                     pending_deletes,
                     profile,
                     node,
@@ -756,6 +818,7 @@ where
                         .ok_or_else(|| MptError::invalid("extension node missing child"))?;
                     Self::delete_at(
                         store,
+                        node_cache,
                         pending_deletes,
                         profile,
                         next,
@@ -821,6 +884,7 @@ where
                         .ok_or_else(|| MptError::invalid("branch child index out of bounds"))?;
                     Self::delete_at(
                         store,
+                        node_cache,
                         pending_deletes,
                         profile,
                         child,
@@ -871,7 +935,13 @@ where
                     // Promote slot-16 leaf from `cur_path || [16]` up to `cur_path`.
                     cur_path.push(PATH_VALUE_SLOT_SENTINEL);
                     let mut last_child = if last_child_arc.node_type == NodeType::HashNode {
-                        Self::resolve_at(store, profile, cur_path, last_child_arc.hash())?
+                        Self::resolve_at(
+                            store,
+                            node_cache,
+                            profile,
+                            cur_path,
+                            last_child_arc.hash(),
+                        )?
                     } else {
                         match Arc::try_unwrap(last_child_arc) {
                             Ok(n) => n,
@@ -893,7 +963,7 @@ where
 
                 cur_path.push(last_index);
                 let mut last_child = if last_child_arc.node_type == NodeType::HashNode {
-                    Self::resolve_at(store, profile, cur_path, last_child_arc.hash())?
+                    Self::resolve_at(store, node_cache, profile, cur_path, last_child_arc.hash())?
                 } else {
                     match Arc::try_unwrap(last_child_arc) {
                         Ok(n) => n,
@@ -1075,9 +1145,10 @@ where
         Ok(hash)
     }
 
-    #[allow(clippy::type_complexity)]
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
     fn seek_node(
         store: &S,
+        node_cache: Option<&GlobalNodeCache>,
         profile: Option<&MptProfile>,
         node: &mut Node,
         cur_path: &mut NibblePathBuf,
@@ -1097,9 +1168,9 @@ where
             }
             NodeType::Empty => Ok((Vec::new(), None)),
             NodeType::HashNode => {
-                let resolved = Self::resolve_at(store, profile, cur_path, node.hash())?;
+                let resolved = Self::resolve_at(store, node_cache, profile, cur_path, node.hash())?;
                 *node = resolved;
-                Self::seek_node(store, profile, node, cur_path, rem, depth + 1)
+                Self::seek_node(store, node_cache, profile, node, cur_path, rem, depth + 1)
             }
             NodeType::BranchNode => {
                 if rem.is_empty() {
@@ -1113,8 +1184,15 @@ where
                     let child = node
                         .get_child_mut(nibble as usize)
                         .ok_or_else(|| MptError::invalid("branch child index out of bounds"))?;
-                    let res =
-                        Self::seek_node(store, profile, child, cur_path, &rem[1..], depth + 1);
+                    let res = Self::seek_node(
+                        store,
+                        node_cache,
+                        profile,
+                        child,
+                        cur_path,
+                        &rem[1..],
+                        depth + 1,
+                    );
                     cur_path.pop();
                     let (mut suffix, start) = res?;
                     if start.is_none() && suffix.is_empty() {
@@ -1143,6 +1221,7 @@ where
                         .ok_or_else(|| MptError::invalid("extension node missing child"))?;
                     let res = Self::seek_node(
                         store,
+                        node_cache,
                         profile,
                         next,
                         cur_path,
@@ -1169,6 +1248,7 @@ where
     #[allow(clippy::too_many_arguments)]
     fn traverse(
         store: &S,
+        node_cache: Option<&GlobalNodeCache>,
         profile: Option<&MptProfile>,
         node: Node,
         key_nibbles: Vec<u8>,
@@ -1197,9 +1277,11 @@ where
             }
             NodeType::Empty => {}
             NodeType::HashNode => {
-                let resolved = Self::resolve_at(store, profile, store_path, node.hash())?;
+                let resolved =
+                    Self::resolve_at(store, node_cache, profile, store_path, node.hash())?;
                 Self::traverse(
                     store,
+                    node_cache,
                     profile,
                     resolved,
                     key_nibbles,
@@ -1233,6 +1315,7 @@ where
                         store_path.push(nibble);
                         let res = Self::traverse(
                             store,
+                            node_cache,
                             profile,
                             child_arc.as_ref().clone(),
                             next_key,
@@ -1251,6 +1334,7 @@ where
                         store_path.push(PATH_VALUE_SLOT_SENTINEL);
                         let res = Self::traverse(
                             store,
+                            node_cache,
                             profile,
                             child_arc.as_ref().clone(),
                             key_nibbles.clone(),
@@ -1278,6 +1362,7 @@ where
                         store_path.push(nibble);
                         let res = Self::traverse(
                             store,
+                            node_cache,
                             profile,
                             child_arc.as_ref().clone(),
                             next_key,
@@ -1303,6 +1388,7 @@ where
                     if let Some(child) = node.next() {
                         Self::traverse(
                             store,
+                            node_cache,
                             profile,
                             child.as_ref().clone(),
                             next_key,
@@ -1321,6 +1407,7 @@ where
                     if let Some(child) = node.next() {
                         Self::traverse(
                             store,
+                            node_cache,
                             profile,
                             child.as_ref().clone(),
                             next_key,
