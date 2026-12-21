@@ -259,3 +259,37 @@ fn hermes_json_payload_strips_think_blocks_and_unwraps_tool_calls() {
         "{\"status\":\"healthy\"}"
     );
 }
+
+#[tokio::test]
+async fn governed_provider_resets_budget_after_sliding_window_elapses() {
+    struct OkProvider;
+
+    #[async_trait]
+    impl ModelProvider for OkProvider {
+        async fn complete(&self, _request: ModelRequest) -> Result<ModelResponse, ProviderError> {
+            Ok(ModelResponse {
+                content: "ok".to_owned(),
+                input_tokens: Some(1),
+                output_tokens: Some(1),
+            })
+        }
+    }
+
+    let limits = RuntimeLimits {
+        request_timeout_ms: 500,
+        max_concurrency: 1,
+        request_budget: 1,
+        token_budget: 100_000,
+        budget_window_ms: 25,
+        max_retries: 0,
+        ..Default::default()
+    };
+    let provider = GovernedProvider::new(OkProvider, limits).unwrap();
+    assert!(provider.complete(request()).await.is_ok());
+    assert!(matches!(
+        provider.complete(request()).await,
+        Err(ProviderError::BudgetExhausted)
+    ));
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert!(provider.complete(request()).await.is_ok());
+}

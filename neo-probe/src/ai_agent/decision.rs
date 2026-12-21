@@ -490,6 +490,7 @@ impl AiAgentRuntime {
             } else {
                 crate::ai_agent::learning::EpisodeVerdict::Neutral
             };
+            let reward_bps = i32::from(snapshot.sli.overall_bps) - i32::from(outcome.pre_sli_bps);
             let _ = self.inner.episodic_ledger.lock().append_outcome(
                 crate::ai_agent::learning::EpisodeInput {
                     timestamp_unix_ms: now,
@@ -498,11 +499,30 @@ impl AiAgentRuntime {
                     action: outcome.action,
                     origin: DecisionOrigin::DeterministicDetector,
                     lease_duration_ms: crate::ai_agent::DEFAULT_VERIFICATION_DELAY_MS,
-                    pre_sli_bps: snapshot.sli.overall_bps,
+                    pre_sli_bps: outcome.pre_sli_bps,
                     post_sli_bps: snapshot.sli.overall_bps,
                     verdict,
                     summary: outcome.summary.clone(),
                 },
+            );
+            let arm_stats = {
+                let mut thresholds = self.inner.adaptive_thresholds.lock();
+                self.inner.policy_tuner.lock().record_outcome(
+                    outcome.anomaly,
+                    outcome.action,
+                    reward_bps,
+                    verdict,
+                    self.inner.config.allow_autonomous_tuning,
+                    &mut thresholds,
+                )
+            };
+            let _ = self.inner.skill_distiller.lock().maybe_distill(
+                outcome.anomaly,
+                outcome.action,
+                arm_stats,
+                snapshot.chain.local_height,
+                now,
+                &outcome.summary,
             );
             let _ = self
                 .inner

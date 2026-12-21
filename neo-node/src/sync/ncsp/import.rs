@@ -26,7 +26,7 @@ use std::io::{BufReader, Read};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tracing::info;
+use tracing::{info, warn};
 
 const MAX_MIXED_BATCH_ITEMS: usize = 2_048;
 const MAX_MIXED_BATCH_TXS: usize = 4_096;
@@ -111,12 +111,22 @@ fn read_section3_frame(r: &mut impl Read) -> Result<TraceableFrameData> {
     TraceableFrameData::decode_columns(frame_start_height, frame_block_count, raw_nonces, &raw_cols)
 }
 
-fn verify_epoch_anchor(system: &NeoSystem, anchor: &EpochRootAnchor) -> Result<()> {
+fn verify_epoch_anchor(system: &NeoSystem, anchor: &EpochRootAnchor) -> Result<bool> {
     let Some(handlers) = system.state_commit_handlers() else {
-        return Ok(());
+        warn!(
+            target: "neo::ncsp",
+            height = anchor.height,
+            "skipping NCSP epoch StateRoot verification: StateService is not initialized"
+        );
+        return Ok(false);
     };
     if !handlers.is_state_root_enabled() {
-        return Ok(());
+        warn!(
+            target: "neo::ncsp",
+            height = anchor.height,
+            "skipping NCSP epoch StateRoot verification: StateRoot calculation is disabled"
+        );
+        return Ok(false);
     }
     if handlers.is_async_pipeline_enabled() {
         handlers
@@ -151,7 +161,7 @@ fn verify_epoch_anchor(system: &NeoSystem, anchor: &EpochRootAnchor) -> Result<(
             );
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 fn verify_tip_header_witness(
@@ -421,8 +431,9 @@ pub(crate) fn import_ncsp_file(system: &Arc<NeoSystem>, path: &Path) -> Result<I
 
             if epoch_map.contains_key(&span_end) || pending.len() >= MAX_MIXED_BATCH_ITEMS {
                 flush_mixed_batch(system, pending, pending_txs, pending_headers, true)?;
-                if let Some(anchor) = epoch_map.get(&span_end) {
-                    verify_epoch_anchor(system, anchor)?;
+                if let Some(anchor) = epoch_map.get(&span_end)
+                    && verify_epoch_anchor(system, anchor)?
+                {
                     summary.epoch_roots_verified += 1;
                 }
             }
@@ -473,8 +484,9 @@ pub(crate) fn import_ncsp_file(system: &Arc<NeoSystem>, path: &Path) -> Result<I
                                 }
                                 expected_height = 1;
                                 prev_known_hash = Some(h);
-                                if let Some(anchor) = epoch_map.get(&0) {
-                                    verify_epoch_anchor(system, anchor)?;
+                                if let Some(anchor) = epoch_map.get(&0)
+                                    && verify_epoch_anchor(system, anchor)?
+                                {
                                     summary.epoch_roots_verified += 1;
                                 }
                             }
@@ -603,8 +615,9 @@ pub(crate) fn import_ncsp_file(system: &Arc<NeoSystem>, path: &Path) -> Result<I
                                         &mut pending_headers,
                                         true,
                                     )?;
-                                    if let Some(anchor) = epoch_map.get(&block_idx) {
-                                        verify_epoch_anchor(system, anchor)?;
+                                    if let Some(anchor) = epoch_map.get(&block_idx)
+                                        && verify_epoch_anchor(system, anchor)?
+                                    {
                                         summary.epoch_roots_verified += 1;
                                     }
                                 }
@@ -886,8 +899,9 @@ pub(crate) fn import_ncsp_file(system: &Arc<NeoSystem>, path: &Path) -> Result<I
                                     &mut pending_headers,
                                     false,
                                 )?;
-                                if let Some(anchor) = epoch_map.get(&run_end_h) {
-                                    verify_epoch_anchor(system, anchor)?;
+                                if let Some(anchor) = epoch_map.get(&run_end_h)
+                                    && verify_epoch_anchor(system, anchor)?
+                                {
                                     summary.epoch_roots_verified += 1;
                                 }
                             }
@@ -930,8 +944,9 @@ pub(crate) fn import_ncsp_file(system: &Arc<NeoSystem>, path: &Path) -> Result<I
                                     &mut pending_headers,
                                     false,
                                 )?;
-                                if let Some(anchor) = epoch_map.get(&h0) {
-                                    verify_epoch_anchor(system, anchor)?;
+                                if let Some(anchor) = epoch_map.get(&h0)
+                                    && verify_epoch_anchor(system, anchor)?
+                                {
                                     summary.epoch_roots_verified += 1;
                                 }
                             }
@@ -1014,7 +1029,7 @@ pub(crate) fn import_ncsp_file(system: &Arc<NeoSystem>, path: &Path) -> Result<I
                 .map_err(|e| anyhow::anyhow!("wait Stage-B MPT tip: {e}"))?;
         }
         if let Some(anchor) = epoch_map.get(&manifest.tip_height) {
-            verify_epoch_anchor(system, anchor)?;
+            let _ = verify_epoch_anchor(system, anchor)?;
         }
 
         match system.store().try_flush_durable() {

@@ -55,8 +55,8 @@ COPY tools/ tools/
 COPY scripts/ scripts/
 COPY config/config.example.toml ./config/config.example.toml
 
-# Build the node daemon with MDBX + full sync features and the opt-in admin console.
-RUN cargo build --release --locked -p neo-node --features full,admin
+# Build the node daemon with MDBX + full sync, AI-first autonomous runtime, and TEE support.
+RUN cargo build --release --locked -p neo-node --features full,ai-first,tee
 
 # Runtime stage
 FROM debian:bookworm-slim

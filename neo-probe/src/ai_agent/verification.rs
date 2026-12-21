@@ -51,6 +51,9 @@ pub struct VerificationOutcome {
     pub step: u8,
     /// Whether domain-specific recovery criteria were satisfied.
     pub resolved: bool,
+    /// Node composite SLI score (basis points) captured before the action executed.
+    #[serde(default)]
+    pub pre_sli_bps: u16,
     /// Next escalated action to attempt if `!resolved && step < MAX_ESCALATION_STEP`.
     pub escalate_to: Option<OperationalAction>,
     /// Human-readable verification summary.
@@ -148,6 +151,7 @@ impl OutcomeVerifier {
                 target: item.target,
                 step: item.step,
                 resolved,
+                pre_sli_bps: item.baseline.sli.overall_bps,
                 escalate_to,
                 summary: detail,
                 verified_at_unix_ms: now_unix_ms,
@@ -332,6 +336,7 @@ mod tests {
         let mut base = NodePerceptionSnapshot::default();
         base.chain.local_height = 100;
         base.chain.header_lag_blocks = 20;
+        base.sli.overall_bps = 6_200;
         v.track(
             AnomalyKind::SyncFrontierStall,
             OperationalAction::RefreshPeerSwarm,
@@ -343,6 +348,7 @@ mod tests {
         let outcomes = v.evaluate_due(&base, 7_000);
         assert_eq!(outcomes.len(), 1);
         assert!(!outcomes[0].resolved);
+        assert_eq!(outcomes[0].pre_sli_bps, 6_200);
         assert_eq!(
             outcomes[0].escalate_to,
             Some(OperationalAction::BreakSyncStall)

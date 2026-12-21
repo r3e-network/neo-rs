@@ -97,10 +97,12 @@ pub struct RuntimeLimits {
     pub request_timeout_ms: u64,
     /// Maximum number of concurrent in-flight provider calls.
     pub max_concurrency: usize,
-    /// Maximum total requests permitted over the provider's lifetime.
+    /// Maximum total requests permitted per [`Self::budget_window_ms`] window.
     pub request_budget: u64,
-    /// Maximum cumulative estimated tokens permitted over the provider's lifetime.
+    /// Maximum cumulative estimated tokens permitted per [`Self::budget_window_ms`] window.
     pub token_budget: u64,
+    /// Sliding budget reset window in milliseconds (`0` enforces a lifetime budget).
+    pub budget_window_ms: u64,
     /// Maximum retry attempts after a retryable failure (at most 5).
     pub max_retries: u8,
     /// Linear backoff base in milliseconds between retry attempts.
@@ -116,6 +118,7 @@ impl Default for RuntimeLimits {
             max_concurrency: 2,
             request_budget: 100,
             token_budget: 100_000,
+            budget_window_ms: 3_600_000,
             max_retries: 2,
             retry_backoff_ms: 100,
             circuit_breaker: CircuitBreakerConfig::default(),
@@ -300,6 +303,7 @@ impl ProviderError {
 struct RuntimeState {
     requests_used: u64,
     tokens_reserved: u64,
+    window_started_at: Option<Instant>,
     consecutive_failures: u32,
     open_until: Option<Instant>,
 }
@@ -327,12 +331,25 @@ impl<P> GovernedProvider<P> {
 
     fn reserve(&self, request: &ModelRequest) -> Result<(), ProviderError> {
         let mut state = self.state.lock();
-        if state.open_until.is_some_and(|until| until > Instant::now()) {
+        let now = Instant::now();
+        if state.open_until.is_some_and(|until| until > now) {
             return Err(ProviderError::CircuitOpen);
         }
         if state.open_until.is_some() {
             state.open_until = None;
             state.consecutive_failures = 0;
+        }
+        if self.limits.budget_window_ms > 0 {
+            let window = Duration::from_millis(self.limits.budget_window_ms);
+            match state.window_started_at {
+                Some(started) if now.duration_since(started) >= window => {
+                    state.requests_used = 0;
+                    state.tokens_reserved = 0;
+                    state.window_started_at = Some(now);
+                }
+                None => state.window_started_at = Some(now),
+                Some(_) => {}
+            }
         }
         let tokens = request.estimated_tokens();
         if state.requests_used >= self.limits.request_budget

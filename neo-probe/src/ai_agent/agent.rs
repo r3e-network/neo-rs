@@ -417,6 +417,7 @@ mod tests {
             max_concurrency: 1,
             request_budget: 10,
             token_budget: 100_000,
+            budget_window_ms: 0,
             max_retries: 0,
             retry_backoff_ms: 1,
             circuit_breaker: CircuitBreakerConfig {
