@@ -12,6 +12,36 @@ AI-driven Neo N3 blockchain full node and CLI tools, written in Rust.
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Rust Version](https://img.shields.io/badge/rust-1.100+-blue.svg)](https://www.rust-lang.org)
 
+## Cross-Client Performance Benchmark (`neo-rs` vs `neo-go` vs `neo-cli`)
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/three_way_benchmark_dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/three_way_benchmark_light.svg">
+    <img src="assets/three_way_benchmark_light.svg" alt="Neo N3 3-Way Performance Benchmark: neo-rs vs neo-go vs neo-cli" width="100%">
+  </picture>
+</p>
+
+Head-to-head warmed-up incremental slope (`ΔWork / ΔT`) benchmark on the same x86_64 workstation comparing **`neo-rs` (`--release`)**, **`neo-go v0.124.0` (Release)**, and **`neo-cli` / Neo C# `v3.11.3` (`.NET 10.0` Release)**. Measuring incremental delta throughput cancels fixed process startup and genesis setup overhead; all 9 workloads assert strict 3-way equivalence (`HALT` / stack / gas for VM benchmarks, byte-exact `StateRoot` for block benchmarks, admission outcomes for mempool benchmarks, and proof verification equality for RPC benchmarks).
+
+| ID | Workload (Unit) | 3-Way Parity Check | `neo-cli` (C# `v3.11.3`) | `neo-go` (`v0.124.0`) | `neo-rs` (Same-Harness Mode) | `neo-rs` Extra Modes | Speedup (`vs C#` / `vs Go`) |
+| :--- | :--- | :--- | ---: | ---: | ---: | :--- | :---: |
+| **BM-1** | NeoVM Compute Loop (`MIPS`, 19 ops/iter) | `HALT` / `gas=40716040` | `23.72` (`42,162.1 µs`) | `27.58` (`36,253.3 µs`) | **`152.71`** (`6,548.2 µs`) | — | **`6.44x` / `5.54x`** |
+| **BM-2** | `StdLib` Serialize + Deserialize (`ops/s`) | `HALT` / `gas=898129444` | `34,657` (`28.85 µs`) | **`211,421`** (`4.73 µs`) | `205,706` (`4.86 µs`) | — | **`5.94x` / `0.97x`** |
+| **BM-3** | On-Chain P-256 ECDSA + SHA256 (`verifies/s`) | `HALT` / `gas=498592593` | `7,514` (`133.09 µs`) | `21,485` (`46.54 µs`) | **`27,275`** (`36.66 µs`) | — | **`3.63x` / `1.27x`** |
+| **BM-4** | Empty Block Persist + MPT `StateRoot` (`blk/s`) | `3c9a6631f6..` | `1,812` (`551.73 µs`) | `26,276` (`38.06 µs`) | **`69,068`** (`14.48 µs`) | Canonical: `57,489` (`17.39 µs`); Batch Fast: **`81,845`** (`12.22 µs`) | **`38.11x` (`45.16x` Batch) / `2.63x` (`3.11x` Batch)** |
+| **BM-5** | NEP-17 `GasToken.transfer` + MPT (`TPS`, 20 tx/blk) | `9e13a80378..` | `15,179` (`65.88 µs`) | `90,065` (`11.10 µs`) | **`277,942`** (`3.60 µs`) | Canonical\*: `88,453` (`11.31 µs`); Batch Fast\*: `94,653` (`10.56 µs`); Batch MDBX\*: `62,933` (`15.89 µs`) | **`18.31x` / `3.09x`** |
+| **BM-6** | Contract Storage + Iterator + MPT (`TPS`, 12 tx/blk) | `8eb83a758e..` | `4,581` (`218.27 µs`) | `17,463` (`57.26 µs`) | **`49,562`** (`20.18 µs`) | Canonical\*: `47,316` (`21.14 µs`); Batch+Block-STM\*: `32,185` (`31.07 µs`) | **`10.82x` / `2.84x`** |
+| **BM-7a** | Mempool Cold ECDSA + Sort (`tx/s`, unseen sigs) | `230/230`, 0 hits | `8,067` (`123.96 µs`) | `21,865` (`45.74 µs`) | **`25,766`** (`38.81 µs`) | — | **`3.19x` / `1.18x`** |
+| **BM-7b** | Mempool Warm `SignatureCache` + Sort (`tx/s`) | `230/230`, hit | `9,143` (`109.37 µs`) | `22,175` (`45.09 µs`) | **`213,015`** (`4.70 µs`) | — | **`23.30x` / `9.61x`** |
+| **BM-8** | MPT Proof `getproof` + `verifyproof` RPC (`QPS`) | `440/440` proofs | `12,620` (`79.24 µs`) | `67,582` (`14.80 µs`) | **`69,956`** (`14.29 µs`) | — | **`5.54x` / `1.04x`** |
+
+**Key Takeaways & Measurement Notes:**
+- **Where `neo-rs` leads decisively**: NeoVM tight compute loops (`6.44x` vs C# / `5.54x` vs Go via `fast_loop` dispatch and 32-byte inline `StackItem`), empty block persistence + MPT (`38.11x–45.16x` vs C# / `2.63x–3.11x` vs Go), NEP-17 `GasToken.transfer` blocks (`18.31x` vs C# / `3.09x` vs Go via zero-VM `SimpleTx` fast path), smart contract storage + iterator blocks (`10.82x` vs C# / `2.84x` vs Go), and warm mempool/replay verification (`23.30x` vs C# / `9.61x` vs Go).
+- **Near-parity workloads**: On `BM-2` (`StdLib` binary serialize/deserialize), `neo-rs` is `5.94x` faster than `neo-cli` C# and virtually tied with `neo-go` (`0.97x`, `4.86 µs` vs `4.73 µs`). On cold cryptography and MPT proof RPC (`BM-3`, `BM-7a`, `BM-8`), `neo-rs` leads `neo-cli` by `3.19x–5.54x` and `neo-go` by `1.04x–1.27x`.
+- **Cold vs. warm mempool separation**: `BM-7a` feeds 5 disjoint batches of never-seen P-256 signatures (0 cache hits), isolating pure verification + sorting cost (`25,766 tx/s`). `BM-7b` reflects repeated verification (e.g., mempool-to-block replay), where `neo-rs`'s `SignatureCache` reaches `213,015 tx/s`; neither `neo-cli` nor `neo-go` maintains an equivalent verified-signature cache.
+- **\* `exec_blocks` IPC overhead disclosure**: Extra modes marked `*` in `BM-5`/`BM-6` (`Canonical*`, `Batch Fast*`, `Batch MDBX*`, `Batch+Block-STM*`) run through the `exec_blocks` oracle op, which serializes every `final_storage` KV entry as hex JSON at the end of the call (`~4–6 µs/tx` extra overhead compared to the same-harness `state_rpc_batch` path with `calls: []`). Even including that JSON dump and real disk persistence, `neo-rs` `Batch MDBX*` (`62,933 TPS`) still runs **`4.15x` faster** than in-memory `neo-cli` C# (`15,179 TPS`).
+
 ## v0.26.0 Performance & Quality Showcase
 
 ### Generational Performance (`v0.25.0` → `v0.26.0` Historical Baseline)
