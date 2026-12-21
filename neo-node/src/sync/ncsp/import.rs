@@ -311,9 +311,21 @@ pub(crate) fn import_ncsp_file(system: &Arc<NeoSystem>, path: &Path) -> Result<I
     let file = File::open(path).with_context(|| format!("open NCSP file {}", path.display()))?;
     let mut reader = BufReader::with_capacity(8 * 1024 * 1024, file);
     let (_file_hdr, manifest) = read_manifest(&mut reader)?;
-    if manifest.zk_empty_chain_proof.is_some() {
-        bail!(
-            "NCSP package sets FLAG_HAS_ZK_PROOF, but zkVM empty-chain proof verification is not enabled in this build"
+    if let Some(ref raw_proof) = manifest.zk_empty_chain_proof {
+        let env_verifier = super::zk_verifier::ExternalSp1HostVerifier::from_env();
+        let header = super::zk_verifier::verify_ncsp_zk_proof(
+            &manifest,
+            raw_proof,
+            env_verifier
+                .as_ref()
+                .map(|v| v as &dyn super::zk_verifier::NcspZkProofVerifier),
+            &super::zk_verifier::PINNED_SP1_VKEY_HASH,
+        )?;
+        info!(
+            target: "neo::ncsp",
+            journal_version = header.version,
+            post_state_root = %header.post_state_root,
+            "NCSP SP1 ZK proof verified"
         );
     }
 

@@ -14,6 +14,7 @@
 mod export;
 mod format;
 mod import;
+mod zk_verifier;
 
 #[cfg(test)]
 mod tests;
