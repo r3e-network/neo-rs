@@ -254,3 +254,71 @@ mod tests {
         ));
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    #[kani::proof]
+    fn prove_lease_ttl_always_clamped_within_constitution() {
+        let requested: u64 = kani::any();
+        let clamped = AiConstitution::clamp_lease_ttl_ms(requested);
+        assert!(clamped >= AiConstitution::ABSOLUTE_MIN_LEASE_TTL_MS);
+        assert!(clamped <= AiConstitution::ABSOLUTE_MAX_LEASE_TTL_MS);
+    }
+
+    #[kani::proof]
+    fn prove_fee_floor_always_clamped_within_constitution() {
+        let requested: u32 = kani::any();
+        let clamped = AiConstitution::clamp_fee_floor_bps(requested);
+        assert!(clamped >= AiConstitution::BASELINE_MEMPOOL_FEE_FLOOR_BPS);
+        assert!(clamped <= AiConstitution::ABSOLUTE_MAX_MEMPOOL_FEE_FLOOR_BPS);
+    }
+
+    #[kani::proof]
+    fn prove_heavy_rpc_cap_never_drops_below_floor_or_exceeds_ceiling() {
+        let requested: usize = kani::any();
+        let configured_max: usize = kani::any();
+        let clamped = AiConstitution::clamp_heavy_rpc_cap(requested, configured_max);
+        let expected_ceil = if configured_max < AiConstitution::ABSOLUTE_MIN_HEAVY_RPC_CONCURRENCY {
+            AiConstitution::ABSOLUTE_MIN_HEAVY_RPC_CONCURRENCY
+        } else {
+            configured_max
+        };
+        assert!(clamped >= AiConstitution::ABSOLUTE_MIN_HEAVY_RPC_CONCURRENCY);
+        assert!(clamped <= expected_ceil);
+    }
+
+    #[kani::proof]
+    fn prove_loopback_and_ipv4_mapped_loopback_always_protected() {
+        let b: u8 = kani::any();
+        let c: u8 = kani::any();
+        let d: u8 = kani::any();
+        let v4 = Ipv4Addr::new(127, b, c, d);
+        assert!(AiConstitution::is_protected_ip(IpAddr::V4(v4), &[]));
+        assert!(AiConstitution::is_protected_ip(
+            IpAddr::V6(v4.to_ipv6_mapped()),
+            &[]
+        ));
+    }
+
+    #[kani::proof]
+    fn prove_rfc1918_and_link_local_never_bannable() {
+        let oct2: u8 = kani::any();
+        let oct3: u8 = kani::any();
+        let oct4: u8 = kani::any();
+        assert!(AiConstitution::is_protected_ip(
+            IpAddr::V4(Ipv4Addr::new(10, oct2, oct3, oct4)),
+            &[]
+        ));
+        assert!(AiConstitution::is_protected_ip(
+            IpAddr::V4(Ipv4Addr::new(169, 254, oct3, oct4)),
+            &[]
+        ));
+        assert!(AiConstitution::is_protected_ip(
+            IpAddr::V4(Ipv4Addr::new(192, 168, oct3, oct4)),
+            &[]
+        ));
+    }
+}

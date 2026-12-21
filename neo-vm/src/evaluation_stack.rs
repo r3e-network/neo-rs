@@ -170,28 +170,27 @@ impl EvaluationStack {
     /// stack (0-based) without removing it.
     #[inline(always)]
     pub fn peek(&self, index_from_top: usize) -> VmResult<&StackItem> {
-        // Fast path: bounds check and index calculation
-        if index_from_top >= self.stack.len() {
-            return Err(VmError::stack_underflow_msg(0, 0));
-        }
-        // SAFETY: We just verified the index is within bounds
-        unsafe {
-            Ok(self
-                .stack
-                .get_unchecked(self.stack.len() - index_from_top - 1))
-        }
+        let len = self.stack.len();
+        let idx = len
+            .checked_sub(index_from_top)
+            .and_then(|v| v.checked_sub(1))
+            .ok_or_else(|| VmError::stack_underflow_msg(0, 0))?;
+        self.stack
+            .get(idx)
+            .ok_or_else(|| VmError::stack_underflow_msg(0, 0))
     }
 
     /// Mutable version of [`Self::peek`].
     #[inline(always)]
     pub fn peek_mut(&mut self, index_from_top: usize) -> VmResult<&mut StackItem> {
-        // Fast path: bounds check and index calculation
-        if index_from_top >= self.stack.len() {
-            return Err(VmError::stack_underflow_msg(0, 0));
-        }
-        let idx = self.stack.len() - index_from_top - 1;
-        // SAFETY: We just verified the index is within bounds
-        unsafe { Ok(self.stack.get_unchecked_mut(idx)) }
+        let len = self.stack.len();
+        let idx = len
+            .checked_sub(index_from_top)
+            .and_then(|v| v.checked_sub(1))
+            .ok_or_else(|| VmError::stack_underflow_msg(0, 0))?;
+        self.stack
+            .get_mut(idx)
+            .ok_or_else(|| VmError::stack_underflow_msg(0, 0))
     }
 
     /// Inserts an item at the specified index counting from the top of the

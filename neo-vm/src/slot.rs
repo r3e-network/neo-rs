@@ -93,14 +93,11 @@ impl Slot {
     /// public `StackItem` this[int index] { internal set }
     #[inline]
     pub fn set(&mut self, index: usize, value: StackItem) -> VmResult<()> {
-        if index >= self.items.len() {
+        let Some(slot_item) = self.items.get_mut(index) else {
             return Err(VmError::invalid_operation_msg(format!(
                 "Index out of range: {index}"
             )));
-        }
-
-        // SAFETY: Bounds checked above
-        let slot_item = unsafe { self.items.get_unchecked_mut(index) };
+        };
         self.reference_counter.remove_stack_reference(slot_item);
         *slot_item = value;
         self.reference_counter.add_stack_reference(slot_item, 1);

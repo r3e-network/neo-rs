@@ -325,3 +325,25 @@ mod tests {
         );
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn prove_gf256_inverse_identity_all_nonzero() {
+        let a: u8 = kani::any();
+        kani::assume(a != 0);
+        assert_eq!(gf_mul(a, gf_inv(a)), 1);
+    }
+
+    #[kani::proof]
+    fn prove_gf256_mul_commutative_and_zero_annihilation() {
+        let a: u8 = kani::any();
+        let b: u8 = kani::any();
+        assert_eq!(gf_mul(a, b), gf_mul(b, a));
+        assert_eq!(gf_mul(a, 0), 0);
+        assert_eq!(gf_mul(0, b), 0);
+        assert_eq!(gf_mul(a, 1), a);
+    }
+}

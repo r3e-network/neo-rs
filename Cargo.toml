@@ -109,6 +109,7 @@ missing_debug_implementations = "warn"
 unsafe_op_in_unsafe_fn = "deny"
 unused_import_braces = "warn"
 trivial_numeric_casts = "warn"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
 
 [workspace.lints.rustdoc]
 missing_crate_level_docs = "warn"
