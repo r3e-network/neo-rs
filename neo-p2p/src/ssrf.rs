@@ -94,11 +94,21 @@ pub fn is_internal_ip(ip: IpAddr) -> bool {
                 || ((segments[0] & 0xfe00) == 0xfc00) // fc00::/7 (unique local)
                 || ((segments[0] & 0xffc0) == 0xfe80) // fe80::/10 (link-local)
                 || ((segments[0] & 0xffc0) == 0xfec0) // fec0::/10 (site-local)
-                || (segments[0] == 0x0064 && segments[1] == 0xff9b && segments[2..6] == [0; 4]) // 64:ff9b::/96 (NAT64)
+                || (segments[0] == 0x0064 && segments[1] == 0xff9b && segments[2] == 0x0001) // 64:ff9b:1::/48 (local-use NAT64)
                 || (segments[0..6] == [0; 6])
             // ::/96 (deprecated IPv4-compatible, loopback, unspecified)
             {
                 return true;
+            }
+            // Handle well-known NAT64 prefix (64:ff9b::/96) embedding an IPv4 address (bytes 12..16).
+            if segments[0] == 0x0064 && segments[1] == 0xff9b && segments[2..6] == [0; 4] {
+                let embedded = Ipv4Addr::new(
+                    (segments[6] >> 8) as u8,
+                    segments[6] as u8,
+                    (segments[7] >> 8) as u8,
+                    segments[7] as u8,
+                );
+                return is_internal_ip(IpAddr::V4(embedded));
             }
             // Handle 6to4 prefix (2002::/16) embedding an IPv4 address (bytes 2..6).
             if segments[0] == 0x2002 {
@@ -165,7 +175,10 @@ mod tests {
             "fc00::1",
             "fe80::1",
             "fec0::1",
+            "64:ff9b:1::a00:5",
             "64:ff9b::127.0.0.1",
+            "64:ff9b::a9fe:a9fe",
+            "64:ff9b::",
             "::127.0.0.1",
             "::ffff:169.254.169.254",
             "2002:7f00:0001::",
@@ -180,6 +193,7 @@ mod tests {
             "198.60.0.1",
             "2001:4860:4860::8888",
             "2002:0808:0808::",
+            "64:ff9b::808:808",
         ] {
             let ip: IpAddr = allowed.parse().unwrap();
             assert!(!is_internal_ip(ip), "expected allowed: {allowed}");

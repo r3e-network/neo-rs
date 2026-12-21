@@ -173,7 +173,8 @@ fn is_valid_md5_hex(value: &str) -> bool {
 }
 
 fn validate_http_url(raw: &str, label: &str) -> Result<reqwest::Url> {
-    let parsed = reqwest::Url::parse(raw).with_context(|| format!("{label}: invalid URL '{raw}'"))?;
+    let parsed =
+        reqwest::Url::parse(raw).with_context(|| format!("{label}: invalid URL '{raw}'"))?;
     match parsed.scheme() {
         "http" | "https" => {}
         other => bail!("{label}: unsupported URL scheme '{other}' (expected http or https)"),
@@ -188,9 +189,16 @@ fn url_is_json_catalog(parsed: &reqwest::Url) -> bool {
     parsed.path().to_ascii_lowercase().ends_with(".json")
 }
 
-fn direct_package_file_name(parsed: &reqwest::Url, url: &str, expected_md5: Option<&str>) -> String {
-    let ext = if parsed.path().to_ascii_lowercase().ends_with(".zip") {
+fn direct_package_file_name(
+    parsed: &reqwest::Url,
+    url: &str,
+    expected_md5: Option<&str>,
+) -> String {
+    let lower_path = parsed.path().to_ascii_lowercase();
+    let ext = if lower_path.ends_with(".zip") {
         "zip"
+    } else if lower_path.ends_with(".ncsp") {
+        "ncsp"
     } else {
         "acc"
     };
@@ -219,10 +227,17 @@ fn resolve_download_target(settings: &FastSyncSection) -> Result<DownloadTarget>
         });
     }
 
-    let expected_md5 = match settings.md5.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let expected_md5 = match settings
+        .md5
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         Some(md5) => {
             if !is_valid_md5_hex(md5) {
-                bail!("fast sync: invalid --fast-sync-md5 / [fast_sync].md5 '{md5}' (expected 32 hex chars)");
+                bail!(
+                    "fast sync: invalid --fast-sync-md5 / [fast_sync].md5 '{md5}' (expected 32 hex chars)"
+                );
             }
             Some(md5.to_ascii_lowercase())
         }
@@ -362,22 +377,37 @@ pub(crate) async fn run_ngd_fast_sync(
         package = %package_path.display(),
         "fast sync: streaming package directly into accelerated importer"
     );
-    let summary = crate::sync::import_acc::import_acc_file_with_default_empty_batch(
-        system,
-        &package_path,
-        storage_path,
-        FAST_SYNC_EMPTY_BATCH_SIZE,
-    )
-    .context("fast sync: failed to import the data package")?;
-    crate::startup::log_acc_import_summary(&summary);
-    info!(
-        target: "neo::fast_sync",
-        imported = summary.imported,
-        skipped = summary.skipped,
-        final_height = summary.final_height,
-        elapsed_secs = summary.elapsed_secs,
-        "fast sync: import complete"
-    );
+    if crate::sync::ncsp::is_ncsp_file(&package_path)? {
+        let summary = crate::sync::ncsp::import_ncsp_file(system, &package_path)
+            .context("fast sync: failed to verify and import the NCSP v1 package")?;
+        info!(
+            target: "neo::fast_sync",
+            final_height = summary.final_height,
+            ancient_empty_blocks_folded = summary.ancient_empty_blocks_folded,
+            traceable_empty_blocks_folded = summary.traceable_empty_blocks_folded,
+            epoch_roots_verified = summary.epoch_roots_verified,
+            tip_witness_verified = summary.tip_witness_verified,
+            elapsed_secs = summary.elapsed_secs,
+            "fast sync: NCSP v1 import complete"
+        );
+    } else {
+        let summary = crate::sync::import_acc::import_acc_file_with_default_empty_batch(
+            system,
+            &package_path,
+            storage_path,
+            FAST_SYNC_EMPTY_BATCH_SIZE,
+        )
+        .context("fast sync: failed to import the data package")?;
+        crate::startup::log_acc_import_summary(&summary);
+        info!(
+            target: "neo::fast_sync",
+            imported = summary.imported,
+            skipped = summary.skipped,
+            final_height = summary.final_height,
+            elapsed_secs = summary.elapsed_secs,
+            "fast sync: import complete"
+        );
+    }
 
     if !settings.keep_package {
         let _ = fs::remove_file(&package_path);
@@ -516,6 +546,10 @@ fn verify_package_archive_header(path: &Path) -> Result<()> {
     file.read_exact(&mut magic)?;
     file.seek(SeekFrom::Start(0))?;
 
+    if magic == *b"NCSP" {
+        return crate::sync::ncsp::verify_ncsp_file_header(path);
+    }
+
     if magic == *b"PK\x03\x04" {
         let archive = zip::ZipArchive::new(file)
             .with_context(|| format!("invalid zip archive {}", path.display()))?;
@@ -633,10 +667,9 @@ async fn fetch_segment_with_retry(
             }
             let mut buf = Vec::with_capacity(expected_len);
             let mut stream = response.bytes_stream();
-            while let Some(chunk) =
-                tokio::time::timeout(DOWNLOAD_CHUNK_IDLE_TIMEOUT, stream.next())
-                    .await
-                    .map_err(|_| anyhow::anyhow!("segment {seg_idx} stalled while reading chunk"))?
+            while let Some(chunk) = tokio::time::timeout(DOWNLOAD_CHUNK_IDLE_TIMEOUT, stream.next())
+                .await
+                .map_err(|_| anyhow::anyhow!("segment {seg_idx} stalled while reading chunk"))?
             {
                 let chunk = chunk?;
                 if buf.len().saturating_add(chunk.len()) > expected_len {
@@ -665,8 +698,9 @@ async fn fetch_segment_with_retry(
         }
     }
 
-    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("segment {seg_idx} failed")))
-        .with_context(|| format!("fast sync: failed downloading segment {seg_idx} ({range_header})"))
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("segment {seg_idx} failed"))).with_context(
+        || format!("fast sync: failed downloading segment {seg_idx} ({range_header})"),
+    )
 }
 
 /// Downloads `url` to `dest` concurrently across `opts.connections` HTTP `Range`
@@ -681,7 +715,8 @@ async fn download_parallel_ranges(
 ) -> Result<()> {
     let part_path = part_data_path(dest);
     let meta_path = part_meta_path(dest);
-    let (mut meta, resumed) = load_or_init_part_meta(&meta_path, url, total_len, opts.segment_bytes);
+    let (mut meta, resumed) =
+        load_or_init_part_meta(&meta_path, url, total_len, opts.segment_bytes);
 
     let part_valid = resumed && part_path.metadata().is_ok_and(|m| m.len() == total_len);
     if !part_valid {

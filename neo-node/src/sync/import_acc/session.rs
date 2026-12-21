@@ -26,8 +26,8 @@ use tracing::{info, warn};
 
 /// Read buffer size for streaming `.acc` / `.acc.zip` archives (8 MiB).
 const ACC_STREAM_BUFFER_BYTES: usize = 8 * 1024 * 1024;
-/// Raw payload byte cap for one Producer-Consumer read-ahead chunk (32 MiB).
-const MAX_READ_AHEAD_BYTES: usize = 32 * 1024 * 1024;
+/// Raw payload byte cap for one Producer-Consumer read-ahead chunk (64 MiB).
+const MAX_READ_AHEAD_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum transactions coalesced into one mixed write-back batch.
 const MAX_MIXED_BATCH_TXS: usize = 4_096;
 
@@ -476,7 +476,7 @@ fn import_acc_stream_inner(
         let settings = system.settings().clone();
         let fee_upper_bound = i64::from(neo_execution::PolicyContract::MAX_EXEC_FEE_FACTOR)
             * neo_execution::application_engine::FEE_FACTOR;
-        let (tx, rx) = mpsc::sync_channel::<ProducerMsg>(2);
+        let (tx, rx) = mpsc::sync_channel::<ProducerMsg>(4);
 
         let result: Result<()> = std::thread::scope(|scope| {
             let producer = scope.spawn(move || {

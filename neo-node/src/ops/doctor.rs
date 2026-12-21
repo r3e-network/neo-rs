@@ -382,8 +382,12 @@ pub(crate) fn run_local_diagnostics(
 
     // 7) Unhandled crash forensics / stale boot lock check.
     if let Some(dir) = storage_path {
-        let has_crash = dir.join(crate::ops::crash_recovery::CRASH_LATEST_FILE).exists();
-        let has_lock = dir.join(crate::ops::crash_recovery::RUNNING_LOCK_FILE).exists();
+        let has_crash = dir
+            .join(crate::ops::crash_recovery::CRASH_LATEST_FILE)
+            .exists();
+        let has_lock = dir
+            .join(crate::ops::crash_recovery::RUNNING_LOCK_FILE)
+            .exists();
         if has_crash || has_lock {
             checks.push(DoctorCheck {
                 name: "crash_state",

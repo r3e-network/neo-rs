@@ -280,7 +280,11 @@ pub fn compute_sli(snap: &NodePerceptionSnapshot) -> NodeSliScore {
         0
     };
     let fault_penalty = u32::from(snap.mempool.recent_vm_fault_ratio_bps) / 2;
-    let churn_penalty = snap.mempool.micro_bump_events_delta.saturating_mul(100).min(3_500) as u32;
+    let churn_penalty = snap
+        .mempool
+        .micro_bump_events_delta
+        .saturating_mul(100)
+        .min(3_500) as u32;
     let mempool_bps = 10_000u32
         .saturating_sub(fill_penalty)
         .saturating_sub(fault_penalty)
@@ -292,8 +296,14 @@ pub fn compute_sli(snap: &NodePerceptionSnapshot) -> NodeSliScore {
     let disk_penalty = u32::from(snap.resources.disk_pressure_level)
         .saturating_mul(1_500)
         .min(3_000);
-    let task_penalty = snap.resources.unhealthy_tasks.saturating_mul(1_000).min(3_000);
-    let resource_penalty = mem_penalty.saturating_add(disk_penalty).saturating_add(task_penalty);
+    let task_penalty = snap
+        .resources
+        .unhealthy_tasks
+        .saturating_mul(1_000)
+        .min(3_000);
+    let resource_penalty = mem_penalty
+        .saturating_add(disk_penalty)
+        .saturating_add(task_penalty);
 
     let overall_bps = ((u32::from(sync_bps) * 35
         + u32::from(p2p_bps) * 25
@@ -767,9 +777,7 @@ impl AnomalyDetectorSuite {
                 None,
                 format!(
                     "distributed RPC flood detected (rate_limited_delta={}, rps={}, err_rps={})",
-                    snap.rpc.rate_limited_delta,
-                    snap.rpc.requests_per_sec,
-                    snap.rpc.errors_per_sec
+                    snap.rpc.rate_limited_delta, snap.rpc.requests_per_sec, snap.rpc.errors_per_sec
                 ),
                 fields,
             ) {
@@ -865,8 +873,7 @@ impl AnomalyDetectorSuite {
                 None,
                 format!(
                     "mempool micro-fee-escalation sorting churn detected (micro_bumps={}, rbf_replacements={})",
-                    snap.mempool.micro_bump_events_delta,
-                    snap.mempool.conflict_replacements_delta
+                    snap.mempool.micro_bump_events_delta, snap.mempool.conflict_replacements_delta
                 ),
                 fields,
             ) {

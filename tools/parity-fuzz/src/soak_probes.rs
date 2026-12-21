@@ -816,7 +816,10 @@ fn build_relaxed_gas_transfer_script(
     sb.to_array()
 }
 
-fn build_wave3_tx_matrix(u: &mut Unstructured<'_>, bitmap: &CoverageBitmap) -> (Vec<Vec<Vec<u8>>>, bool) {
+fn build_wave3_tx_matrix(
+    u: &mut Unstructured<'_>,
+    bitmap: &CoverageBitmap,
+) -> (Vec<Vec<Vec<u8>>>, bool) {
     let bft = oracle_bft_account();
     let gas_hash = GasToken::contract_hash();
     let neo_hash = NeoToken::contract_hash();
@@ -893,14 +896,15 @@ fn build_wave3_tx_matrix(u: &mut Unstructured<'_>, bitmap: &CoverageBitmap) -> (
                         0 => 0,
                         1 => 1,
                         2 => 100_000,
-                        3 => -1,                      // invalid negative amount
-                        4 => 999_999_999_999_999i64,  // over-balance -> FAULT/false
+                        3 => -1,                     // invalid negative amount
+                        4 => 999_999_999_999_999i64, // over-balance -> FAULT/false
                         _ => i64::from(u.int_in_range(1u32..=500_000).unwrap_or(1000)),
                     };
                     let data_kind = u.int_in_range(0u8..=5).unwrap_or(0);
                     let tail_kind = u.int_in_range(0u8..=3).unwrap_or(3);
                     new_cov |= bitmap.record_edge(0xA20, u64::from(data_kind * 4 + tail_kind), 1);
-                    let script = build_relaxed_gas_transfer_script(from, to, amt, data_kind, tail_kind);
+                    let script =
+                        build_relaxed_gas_transfer_script(from, to, amt, data_kind, tail_kind);
                     let signer = if u.int_in_range(0u8..=15).unwrap_or(1) == 0 {
                         // Wrong signer -> CheckWitness failure inside fast-path!
                         users[1]
@@ -1101,7 +1105,10 @@ pub(crate) fn target_wave3_fastpath_and_governance(
     };
     let _guard = rt.enter();
 
-    let open_stack = |archive: bool, use_mdbx: bool, use_async: bool| -> Result<(Arc<NeoSystem>, Option<tempfile::TempDir>), String> {
+    let open_stack = |archive: bool,
+                      use_mdbx: bool,
+                      use_async: bool|
+     -> Result<(Arc<NeoSystem>, Option<tempfile::TempDir>), String> {
         let state_cfg = StateServiceSettings {
             full_state: archive,
             path: String::new(),
@@ -1133,8 +1140,9 @@ pub(crate) fn target_wave3_fastpath_and_governance(
             .map_err(|e| format!("mdbx NeoSystem init: {e}"))?;
             (s, Some(dir))
         } else {
-            let s = NeoSystem::new_with_state_service(settings.clone(), None, None, Some(state_cfg))
-                .map_err(|e| format!("mem NeoSystem init: {e}"))?;
+            let s =
+                NeoSystem::new_with_state_service(settings.clone(), None, None, Some(state_cfg))
+                    .map_err(|e| format!("mem NeoSystem init: {e}"))?;
             (s, None)
         };
         if use_async {
@@ -1155,10 +1163,9 @@ pub(crate) fn target_wave3_fastpath_and_governance(
             Ok(blocks) => {
                 let tip = blocks.len() as u32;
                 for block in &blocks {
-                    if let Err(e) = sys_a.persist_block_with_execution_mode(
-                        block.clone(),
-                        ExecutionMode::Canonical,
-                    ) {
+                    if let Err(e) = sys_a
+                        .persist_block_with_execution_mode(block.clone(), ExecutionMode::Canonical)
+                    {
                         internal_bug = Some(format!("wave3 sys_a block {}: {e}", block.index()));
                         break;
                     }
@@ -1256,6 +1263,1764 @@ pub(crate) fn target_wave3_fastpath_and_governance(
             "include_mpt": true,
             "mode": "single",
             "blocks": oracle_blocks,
+        })),
+    }
+}
+
+fn build_settings_from_schedule(sched: &[(Hardfork, u32)]) -> ProtocolSettings {
+    let standby_committee = MAINNET_COMMITTEE_HEX
+        .iter()
+        .map(|h| {
+            let bytes = hex::decode(h).expect("hex");
+            ECPoint::from_bytes_with_curve(ECCurve::secp256r1(), &bytes).expect("ecpoint")
+        })
+        .collect();
+    let mut settings = ProtocolSettings::default_settings();
+    settings.network = 860_833_102;
+    settings.address_version = 0x35;
+    settings.standby_committee = standby_committee;
+    settings.validators_count = 7;
+    settings.milliseconds_per_block = 15_000;
+    settings.max_transactions_per_block = 512;
+    settings.max_valid_until_block_increment = 5_760;
+    settings.memory_pool_max_transactions = 50_000;
+    settings.hardforks.clear();
+    for hf in [
+        Hardfork::HfAspidochelone,
+        Hardfork::HfBasilisk,
+        Hardfork::HfCockatrice,
+        Hardfork::HfDomovoi,
+        Hardfork::HfEchidna,
+        Hardfork::HfFaun,
+        Hardfork::HfGorgon,
+        Hardfork::HfHuyao,
+    ] {
+        settings.hardforks.insert(hf, u32::MAX);
+    }
+    for &(hf, h) in sched {
+        settings.hardforks.insert(hf, h);
+    }
+    settings
+}
+
+/// Deep Probe 4 (`midchain_hardfork_and_committee_turnover`):
+/// Exercises dynamic mid-chain `hardfork_schedule` (`echidna -> faun -> gorgon -> huyao`)
+/// crossing a `% 21 == 0` committee refresh with pre- and post-turnover `GasToken.transfer`s,
+/// verifying 4-way in-process `neo-rs` equivalence (`Canonical` vs `Auto+MDBX+batch` vs
+/// `persist_ncsp_mixed_batch(fold=false)` vs `persist_ncsp_mixed_batch(fold=true)`) AND
+/// emitting the exact same scheduled chain to `CS` × `GO` × `RS`.
+pub(crate) fn target_midchain_hardfork_and_committee_turnover(
+    u: &mut Unstructured<'_>,
+    bitmap: &CoverageBitmap,
+) -> FuzzExecOutcome {
+    let bft = oracle_bft_account();
+    let gas_hash = GasToken::contract_hash();
+    let neo_hash = NeoToken::contract_hash();
+    let recipient = UInt160::from_bytes(&[0x77; 20]).expect("recipient");
+    let mut nonce = u.int_in_range(1u32..=50_000).unwrap_or(1);
+
+    let faun_h = u.int_in_range(2u32..=5).unwrap_or(3);
+    let gorgon_h = faun_h + u.int_in_range(1u32..=5).unwrap_or(3);
+    let huyao_h = gorgon_h + u.int_in_range(1u32..=6).unwrap_or(4);
+    let sched_vec = vec![
+        (Hardfork::HfAspidochelone, 0),
+        (Hardfork::HfBasilisk, 0),
+        (Hardfork::HfCockatrice, 0),
+        (Hardfork::HfDomovoi, 0),
+        (Hardfork::HfEchidna, 0),
+        (Hardfork::HfFaun, faun_h),
+        (Hardfork::HfGorgon, gorgon_h),
+        (Hardfork::HfHuyao, huyao_h),
+    ];
+    let sched_json = json!({
+        "aspidochelone": 0,
+        "basilisk": 0,
+        "cockatrice": 0,
+        "domovoi": 0,
+        "echidna": 0,
+        "faun": faun_h,
+        "gorgon": gorgon_h,
+        "huyao": huyao_h,
+    });
+    let activation_heights: std::collections::BTreeSet<u32> =
+        [faun_h, gorgon_h, huyao_h].into_iter().collect();
+    let settings = build_settings_from_schedule(&sched_vec);
+
+    let total_blocks = 26u32;
+    let mut raw_blocks: Vec<Vec<Vec<u8>>> = Vec::with_capacity(total_blocks as usize);
+    let mut new_cov = bitmap.record_edge(0xB00, u64::from(faun_h), 1);
+    new_cov |= bitmap.record_edge(0xB01, u64::from(gorgon_h), 1);
+    new_cov |= bitmap.record_edge(0xB02, u64::from(huyao_h), 1);
+
+    let mut gas_before_turn = 18u32;
+    if activation_heights.contains(&gas_before_turn) {
+        gas_before_turn = 19;
+    }
+    for h in 1..=total_blocks {
+        if h == 1 {
+            // Seed a plain GasToken transfer (and optional NEO transfer).
+            let mut txs = vec![build_pusht_tx(
+                nonce,
+                100_000_000,
+                300_000,
+                200,
+                &[(bft, WitnessScope::CALLED_BY_ENTRY)],
+                &[],
+                &build_transfer_script(&gas_hash, &bft, &recipient, 10_000),
+            )];
+            nonce = nonce.wrapping_add(1);
+            if u.arbitrary::<bool>().unwrap_or(false) {
+                txs.push(build_pusht_tx(
+                    nonce,
+                    100_000_000,
+                    300_000,
+                    200,
+                    &[(bft, WitnessScope::CALLED_BY_ENTRY)],
+                    &[],
+                    &build_transfer_script(&neo_hash, &bft, &recipient, 1),
+                ));
+                nonce = nonce.wrapping_add(1);
+            }
+            raw_blocks.push(txs);
+        } else if h == gas_before_turn || h == 23 || h == 26 {
+            let amt = i64::from(u.int_in_range(1u32..=5_000).unwrap_or(500));
+            let net_fee = i64::from(u.int_in_range(200_000u32..=900_000).unwrap_or(350_000));
+            let tx = build_pusht_tx(
+                nonce,
+                100_000_000,
+                net_fee,
+                200,
+                &[(bft, WitnessScope::CALLED_BY_ENTRY)],
+                &[],
+                &build_transfer_script(&gas_hash, &bft, &recipient, amt),
+            );
+            nonce = nonce.wrapping_add(1);
+            raw_blocks.push(vec![tx]);
+        } else {
+            raw_blocks.push(Vec::new());
+        }
+    }
+
+    let mut internal_bug = None;
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(r) => r,
+        Err(e) => {
+            return FuzzExecOutcome {
+                new_coverage: new_cov,
+                internal_bug: Some(format!("turnover runtime init: {e}")),
+                oracle_req: None,
+            };
+        }
+    };
+    let _guard = rt.enter();
+
+    let open_stack = |archive: bool,
+                      use_mdbx: bool|
+     -> Result<(Arc<NeoSystem>, Option<tempfile::TempDir>), String> {
+        let state_cfg = StateServiceSettings {
+            full_state: archive,
+            path: String::new(),
+            network: settings.network,
+            auto_verify: false,
+            max_find_result_items: 100,
+            exception_policy: UnhandledExceptionPolicy::StopPlugin,
+        };
+        if use_mdbx {
+            let dir = tempfile::tempdir().map_err(|e| format!("tempdir: {e}"))?;
+            let db_path = dir.path().join("chain");
+            let db_path_str = db_path.to_string_lossy().into_owned();
+            let cfg = MdbxConfig::from_storage_config(StorageConfig {
+                path: db_path,
+                ..StorageConfig::default()
+            })
+            .with_max_map_size(64 * 1024 * 1024);
+            let provider: Arc<dyn StoreProvider> = Arc::new(MdbxStoreProvider::new(cfg));
+            let s = NeoSystem::new_with_state_service(
+                settings.clone(),
+                Some(provider),
+                Some(db_path_str),
+                Some(state_cfg),
+            )
+            .map_err(|e| format!("mdbx init: {e}"))?;
+            Ok((s, Some(dir)))
+        } else {
+            let s =
+                NeoSystem::new_with_state_service(settings.clone(), None, None, Some(state_cfg))
+                    .map_err(|e| format!("mem init: {e}"))?;
+            Ok((s, None))
+        }
+    };
+
+    if let (Ok((sys_a, _)), Ok((sys_b, _tb)), Ok((sys_c, _tc)), Ok((sys_d, _td))) = (
+        open_stack(true, false),
+        open_stack(false, true),
+        open_stack(false, true),
+        open_stack(false, true),
+    ) {
+        let genesis_hash = sys_a.genesis_block().hash();
+        match build_blocks(&raw_blocks, genesis_hash, &settings) {
+            Ok(blocks) => {
+                // Build NCSP mixed batch splitting empty spans at hardfork activation heights.
+                let mut mixed_items: Vec<neo_system::NcspBatchItem> = Vec::new();
+                let mut idx = 0usize;
+                while idx < blocks.len() {
+                    let h = blocks[idx].index();
+                    if blocks[idx].transactions.is_empty() && !activation_heights.contains(&h) {
+                        let start_idx = idx;
+                        let start_h = h;
+                        let mut end_hash = blocks[idx].hash();
+                        idx += 1;
+                        while idx < blocks.len()
+                            && blocks[idx].transactions.is_empty()
+                            && !activation_heights.contains(&blocks[idx].index())
+                        {
+                            end_hash = blocks[idx].hash();
+                            idx += 1;
+                        }
+                        let hdrs: Vec<(Header, UInt256)> = blocks[start_idx..idx]
+                            .iter()
+                            .map(|b| (b.header.clone(), b.hash()))
+                            .collect();
+                        mixed_items.push(neo_system::NcspBatchItem::EmptySpan {
+                            start_height: start_h,
+                            count: (idx - start_idx) as u32,
+                            end_block_hash: end_hash,
+                            traceable_headers: Some(hdrs),
+                        });
+                    } else {
+                        mixed_items.push(neo_system::NcspBatchItem::Block(Arc::new(
+                            blocks[idx].clone(),
+                        )));
+                        idx += 1;
+                    }
+                }
+
+                for block in &blocks {
+                    if let Err(e) = sys_a
+                        .persist_block_with_execution_mode(block.clone(), ExecutionMode::Canonical)
+                    {
+                        internal_bug = Some(format!("turnover sys_a block {}: {e}", block.index()));
+                        break;
+                    }
+                }
+                if internal_bug.is_none()
+                    && let Err(e) = sys_b.persist_block_batch(blocks)
+                {
+                    internal_bug = Some(format!("turnover sys_b batch: {e}"));
+                }
+                if internal_bug.is_none()
+                    && let Err(e) = sys_c.persist_ncsp_mixed_batch(mixed_items.clone(), false)
+                {
+                    internal_bug = Some(format!("turnover sys_c ncsp(fold=false): {e}"));
+                }
+                if internal_bug.is_none()
+                    && let Err(e) = sys_d.persist_ncsp_mixed_batch(mixed_items, true)
+                {
+                    internal_bug = Some(format!("turnover sys_d ncsp(fold=true): {e}"));
+                }
+                if internal_bug.is_none() {
+                    let ra = read_state_root_record(&sys_a.store_cache(), total_blocks)
+                        .ok()
+                        .flatten()
+                        .map(|r| r.root_hash);
+                    let rb = read_state_root_record(&sys_b.store_cache(), total_blocks)
+                        .ok()
+                        .flatten()
+                        .map(|r| r.root_hash);
+                    let rc = read_state_root_record(&sys_c.store_cache(), total_blocks)
+                        .ok()
+                        .flatten()
+                        .map(|r| r.root_hash);
+                    let rd = read_state_root_record(&sys_d.store_cache(), total_blocks)
+                        .ok()
+                        .flatten()
+                        .map(|r| r.root_hash);
+                    if ra.is_none() || ra != rb || ra != rc || ra != rd {
+                        internal_bug = Some(format!(
+                            "turnover 4-way StateRoot mismatch at {total_blocks}: canon={ra:?} batch={rb:?} ncsp_nofold={rc:?} ncsp_fold={rd:?}"
+                        ));
+                    } else if let Some(root) = ra {
+                        new_cov |= bitmap.record_edge(0xB10, u64::from(root.to_array()[0]), 1);
+                    }
+                }
+            }
+            Err(e) => {
+                internal_bug = Some(format!("turnover build_blocks: {e}"));
+            }
+        }
+        let _ = rt.block_on(sys_a.shutdown());
+        let _ = rt.block_on(sys_b.shutdown());
+        let _ = rt.block_on(sys_c.shutdown());
+        let _ = rt.block_on(sys_d.shutdown());
+    } else {
+        internal_bug = Some("turnover failed to open 4 comparison stacks".to_string());
+    }
+
+    let mut oracle_blocks = Vec::with_capacity(raw_blocks.len());
+    for (idx, txs) in raw_blocks.iter().enumerate() {
+        let block_index = (idx + 1) as u32;
+        oracle_blocks.push(json!({
+            "block_index": block_index,
+            "timestamp": DEFAULT_TIMESTAMP_MS + u64::from(block_index) * 15_000,
+            "primary_index": idx % 7,
+            "txs": txs.iter().map(hex::encode).collect::<Vec<_>>(),
+        }));
+    }
+
+    FuzzExecOutcome {
+        new_coverage: new_cov,
+        internal_bug,
+        oracle_req: Some(json!({
+            "op": "exec_blocks",
+            "hardfork": "huyao",
+            "hardfork_schedule": sched_json,
+            "include_mpt": true,
+            "mode": "single",
+            "blocks": oracle_blocks,
+        })),
+    }
+}
+
+fn build_reentrancy_pair_deploy_txs(
+    bft: &UInt160,
+    nonce: &mut u32,
+) -> (Vec<u8>, UInt160, Vec<u8>, UInt160) {
+    // CalleeB: `checkAndStore(signer, flag, key, val)` -> CheckWitness + Local.Put + Notify.
+    let mut b_code = ScriptBuilder::new();
+    b_code.emit_opcode(OpCode::INITSLOT);
+    b_code.emit_raw(&[0, 3]); // signer, key, val
+    b_code.emit_opcode(OpCode::LDARG2);
+    b_code.emit_opcode(OpCode::LDARG1);
+    let _ = b_code.emit_syscall("System.Storage.Local.Put");
+    b_code.emit_opcode(OpCode::LDARG0);
+    let _ = b_code.emit_syscall("System.Runtime.CheckWitness");
+    b_code.emit_opcode(OpCode::RET);
+    let b_bytes = b_code.to_array();
+    let b_nef = NefFile::new("parity-callee-b".to_string(), b_bytes);
+    let mut bw = BinaryWriter::new();
+    let _ = b_nef.serialize(&mut bw);
+    let b_nef_bytes = bw.into_bytes();
+    let b_manifest = serde_json::to_vec(&json!({
+        "name": "CalleeB",
+        "groups": [],
+        "features": {},
+        "supportedstandards": [],
+        "abi": {
+            "methods": [{
+                "name": "checkAndStore",
+                "parameters": [
+                    { "name": "signer", "type": "Hash160" },
+                    { "name": "key", "type": "ByteArray" },
+                    { "name": "val", "type": "ByteArray" }
+                ],
+                "returntype": "Boolean",
+                "offset": 0,
+                "safe": false
+            }],
+            "events": []
+        },
+        "permissions": [{ "contract": "*", "methods": "*" }],
+        "trusts": [],
+        "extra": Value::Null
+    }))
+    .expect("b manifest");
+    let b_hash = ContractState::calculate_hash(bft, b_nef.checksum, "CalleeB");
+
+    // CallerA: `relay(target, signer, flags, key, val)` -> calls target.checkAndStore with `flags`.
+    let mut a_code = ScriptBuilder::new();
+    a_code.emit_opcode(OpCode::INITSLOT);
+    a_code.emit_raw(&[0, 5]);
+    a_code.emit_opcode(OpCode::LDARG4);
+    a_code.emit_opcode(OpCode::LDARG3);
+    a_code.emit_opcode(OpCode::LDARG1);
+    a_code.emit_push_int(3);
+    a_code.emit_opcode(OpCode::PACK);
+    a_code.emit_opcode(OpCode::LDARG2); // flags
+    a_code.emit_push_byte_array(b"checkAndStore");
+    a_code.emit_opcode(OpCode::LDARG0); // target
+    let _ = a_code.emit_syscall("System.Contract.Call");
+    a_code.emit_opcode(OpCode::RET);
+    let a_bytes = a_code.to_array();
+    let a_nef = NefFile::new("parity-caller-a".to_string(), a_bytes);
+    let mut aw = BinaryWriter::new();
+    let _ = a_nef.serialize(&mut aw);
+    let a_nef_bytes = aw.into_bytes();
+    let a_manifest = serde_json::to_vec(&json!({
+        "name": "CallerA",
+        "groups": [],
+        "features": {},
+        "supportedstandards": [],
+        "abi": {
+            "methods": [{
+                "name": "relay",
+                "parameters": [
+                    { "name": "target", "type": "Hash160" },
+                    { "name": "signer", "type": "Hash160" },
+                    { "name": "flags", "type": "Integer" },
+                    { "name": "key", "type": "ByteArray" },
+                    { "name": "val", "type": "ByteArray" }
+                ],
+                "returntype": "Any",
+                "offset": 0,
+                "safe": false
+            }],
+            "events": []
+        },
+        "permissions": [{ "contract": "*", "methods": "*" }],
+        "trusts": [],
+        "extra": Value::Null
+    }))
+    .expect("a manifest");
+    let a_hash = ContractState::calculate_hash(bft, a_nef.checksum, "CallerA");
+
+    let cm_hash = ContractManagement::contract_hash();
+    let make_deploy = |manifest: &[u8], nef_b: &[u8], n: u32| -> Vec<u8> {
+        let mut sb = ScriptBuilder::new();
+        sb.emit_push_byte_array(manifest);
+        sb.emit_push_byte_array(nef_b);
+        sb.emit_push_int(2);
+        sb.emit_opcode(OpCode::PACK);
+        sb.emit_push_int(i64::from(CallFlags::ALL.bits()));
+        sb.emit_push_byte_array(b"deploy");
+        sb.emit_push_byte_array(&cm_hash.to_bytes());
+        let _ = sb.emit_syscall("System.Contract.Call");
+        sb.emit_opcode(OpCode::RET);
+        build_pusht_tx(
+            n,
+            1_200_000_000,
+            500_000,
+            200,
+            &[(*bft, WitnessScope::CALLED_BY_ENTRY)],
+            &[],
+            &sb.to_array(),
+        )
+    };
+    let tx_b = make_deploy(&b_manifest, &b_nef_bytes, *nonce);
+    *nonce = nonce.wrapping_add(1);
+    let tx_a = make_deploy(&a_manifest, &a_nef_bytes, *nonce);
+    *nonce = nonce.wrapping_add(1);
+    (tx_a, a_hash, tx_b, b_hash)
+}
+
+/// Deep Probe 5 (`witness_scopes_reentrancy_and_conflicts`):
+/// Exercises cross-contract `CallerA -> CalleeB` calls with varied `CallFlags`
+/// (`ALL`, `STATES`, `READ_STATES`, `NONE` inside `TRY/CATCH`) and `WitnessScope`
+/// (`None`, `CalledByEntry`, `Global`).
+pub(crate) fn target_witness_scopes_reentrancy_and_conflicts(
+    u: &mut Unstructured<'_>,
+    bitmap: &CoverageBitmap,
+) -> FuzzExecOutcome {
+    let bft = oracle_bft_account();
+    let mut nonce = u.int_in_range(1u32..=50_000).unwrap_or(1);
+    let (tx_a, a_hash, tx_b, b_hash) = build_reentrancy_pair_deploy_txs(&bft, &mut nonce);
+
+    const CALL_FLAGS_MATRIX: &[u8] = &[0x0F, 0x03, 0x01, 0x00];
+    const SCOPES_MATRIX: &[WitnessScope] = &[
+        WitnessScope::NONE,
+        WitnessScope::CALLED_BY_ENTRY,
+        WitnessScope::GLOBAL,
+    ];
+    let flag_sel = u
+        .int_in_range(0usize..=(CALL_FLAGS_MATRIX.len() - 1))
+        .unwrap_or(0);
+    let scope_sel = u
+        .int_in_range(0usize..=(SCOPES_MATRIX.len() - 1))
+        .unwrap_or(1);
+    let flags = i64::from(CALL_FLAGS_MATRIX[flag_sel]);
+    let scope = SCOPES_MATRIX[scope_sel];
+    let mut new_cov = bitmap.record_edge(0xC00, u64::from(CALL_FLAGS_MATRIX[flag_sel]), 1);
+    new_cov |= bitmap.record_edge(0xC01, u64::from(scope.bits()), 1);
+
+    let key = [0x61u8, u.arbitrary().unwrap_or(0x01)];
+    let val = [u.arbitrary().unwrap_or(0x09); 4];
+    let mut call_sb = ScriptBuilder::new();
+    call_sb.emit_opcode(OpCode::TRY);
+    let catch_patch = call_sb.len();
+    call_sb.emit_raw(&[0, 0]);
+    call_sb.emit_push_byte_array(&val);
+    call_sb.emit_push_byte_array(&key);
+    call_sb.emit_push_int(flags);
+    call_sb.emit_push_byte_array(&bft.to_bytes());
+    call_sb.emit_push_byte_array(&b_hash.to_bytes());
+    call_sb.emit_push_int(5);
+    call_sb.emit_opcode(OpCode::PACK);
+    call_sb.emit_push_int(i64::from(CallFlags::ALL.bits()));
+    call_sb.emit_push_byte_array(b"relay");
+    call_sb.emit_push_byte_array(&a_hash.to_bytes());
+    let _ = call_sb.emit_syscall("System.Contract.Call");
+    let end_pos = call_sb.len();
+    call_sb.emit_opcode(OpCode::ENDTRY);
+    call_sb.emit_raw(&[3]);
+    let catch_pos = call_sb.len();
+    call_sb.emit_opcode(OpCode::DROP);
+    call_sb.emit_push_int(-1);
+    let exit_pos = call_sb.len();
+    call_sb.emit_opcode(OpCode::RET);
+    let mut arr = call_sb.to_array();
+    arr[catch_patch] = (catch_pos - (catch_patch - 1)) as u8;
+    arr[end_pos + 1] = (exit_pos - end_pos) as u8;
+
+    let tx_call = build_pusht_tx(nonce, 300_000_000, 300_000, 200, &[(bft, scope)], &[], &arr);
+    nonce = nonce.wrapping_add(1);
+
+    let mut b2_txs = vec![tx_call];
+    if u.arbitrary::<bool>().unwrap_or(false) {
+        let mut s2 = ScriptBuilder::new();
+        s2.emit_push_byte_array(&[0x62]);
+        s2.emit_push_byte_array(&bft.to_bytes());
+        s2.emit_push_int(2);
+        s2.emit_opcode(OpCode::PACK);
+        let _ = s2.emit_syscall("System.Runtime.CheckWitness");
+        s2.emit_opcode(OpCode::RET);
+        b2_txs.push(build_pusht_tx(
+            nonce,
+            100_000_000,
+            200_000,
+            200,
+            &[(bft, WitnessScope::CALLED_BY_ENTRY)],
+            &[],
+            &s2.to_array(),
+        ));
+    }
+
+    FuzzExecOutcome {
+        new_coverage: new_cov,
+        internal_bug: None,
+        oracle_req: Some(json!({
+            "op": "exec_blocks",
+            "hardfork": "huyao",
+            "include_mpt": true,
+            "mode": "single",
+            "blocks": [
+                {
+                    "block_index": 1u32,
+                    "timestamp": DEFAULT_TIMESTAMP_MS + 15_000,
+                    "primary_index": 0,
+                    "txs": [hex::encode(tx_b), hex::encode(tx_a)],
+                },
+                {
+                    "block_index": 2u32,
+                    "timestamp": DEFAULT_TIMESTAMP_MS + 30_000,
+                    "primary_index": 1,
+                    "txs": b2_txs.iter().map(hex::encode).collect::<Vec<_>>(),
+                }
+            ],
+        })),
+    }
+}
+
+/// Deep Probe 6 (`plugins_indexer_and_session_rpc`):
+/// Alternates between session-iterator RPC (`invokefunction` -> `traverseiterator` ->
+/// `terminatesession`) and multi-block `GAS`/`NEO` transfers queried through `rpc_batch`.
+pub(crate) fn target_plugins_indexer_and_session_rpc(
+    u: &mut Unstructured<'_>,
+    bitmap: &CoverageBitmap,
+) -> FuzzExecOutcome {
+    let bft = oracle_bft_account();
+    let gas_hash = GasToken::contract_hash();
+    let recipient = UInt160::from_bytes(&[0xD1; 20]).expect("recipient");
+    let sub = u.int_in_range(0u8..=1).unwrap_or(0);
+    let mut new_cov = bitmap.record_edge(0xD00, u64::from(sub), 1);
+
+    if sub == 0 {
+        // Session iterator flow: invoke `ContractManagement.getContractHashes` (returns iterator)
+        // -> traverseiterator via `$SESSION:0` & `$ITER:0` -> terminatesession.
+        let cm_display = ContractManagement::contract_hash().to_string();
+        let count = u.int_in_range(1usize..=8).unwrap_or(4);
+        new_cov |= bitmap.record_edge(0xD01, count as u64, 1);
+        FuzzExecOutcome {
+            new_coverage: new_cov,
+            internal_bug: None,
+            oracle_req: Some(json!({
+                "op": "rpc_batch",
+                "hardfork": "huyao",
+                "blocks": [],
+                "calls": [
+                    { "method": "invokefunction", "params": [cm_display, "getContractHashes", []] },
+                    { "method": "traverseiterator", "params": ["$SESSION:0", "$ITER:0", count] },
+                    { "method": "terminatesession", "params": ["$SESSION:0"] },
+                ],
+            })),
+        }
+    } else {
+        // Multi-block GAS transfer + rpc_batch `getblockcount` / `getbestblockhash` / `getblockheader`.
+        let nonce = u.int_in_range(1u32..=50_000).unwrap_or(1);
+        let amt = i64::from(u.int_in_range(0u32..=50_000).unwrap_or(1_000));
+        let tx = build_pusht_tx(
+            nonce,
+            100_000_000,
+            250_000,
+            200,
+            &[(bft, WitnessScope::CALLED_BY_ENTRY)],
+            &[],
+            &build_transfer_script(&gas_hash, &bft, &recipient, amt),
+        );
+        FuzzExecOutcome {
+            new_coverage: new_cov,
+            internal_bug: None,
+            oracle_req: Some(json!({
+                "op": "rpc_batch",
+                "hardfork": "huyao",
+                "blocks": [{
+                    "block_index": 1u32,
+                    "timestamp": DEFAULT_TIMESTAMP_MS + 15_000,
+                    "primary_index": 0,
+                    "txs": [hex::encode(tx)],
+                }],
+                "calls": [
+                    { "method": "getblockcount", "params": [] },
+                    { "method": "getbestblockhash", "params": [] },
+                    { "method": "getblockheader", "params": [1, 1] },
+                    { "method": "getnativecontracts", "params": [] },
+                ],
+            })),
+        }
+    }
+}
+
+fn build_contract_call_script(
+    contract: &UInt160,
+    method: &str,
+    push_args: impl FnOnce(&mut ScriptBuilder),
+    arg_count: i64,
+) -> Vec<u8> {
+    let mut sb = ScriptBuilder::new();
+    push_args(&mut sb);
+    sb.emit_push_int(arg_count);
+    sb.emit_opcode(OpCode::PACK);
+    sb.emit_push_int(i64::from(CallFlags::ALL.bits()));
+    sb.emit_push_byte_array(method.as_bytes());
+    sb.emit_push_byte_array(&contract.to_bytes());
+    let _ = sb.emit_syscall("System.Contract.Call");
+    sb.emit_opcode(OpCode::RET);
+    sb.to_array()
+}
+
+/// Deep Probe 7 (`block_stm_high_contention_and_policy`):
+/// Constructs blocks with `14..=20` transactions across multiple disjoint DAG
+/// components (`>= 12` dynamic contract/policy/callback calls) so
+/// `BlockStmTransactionLoop` genuinely activates parallel Rayon `MvMemory`
+/// speculation and `prewarm_block_snapshot`. Cross-checks `Canonical` +
+/// `MemoryStore` against `Auto` + `Block-STM` + `MdbxStore` on `StateRoot`,
+/// full KV storage, AND per-block `ApplicationExecuted` receipts (`vm_state`,
+/// `gas_consumed`, `notifications.len()`), while emitting `exec_blocks` to
+/// `C# v3.11.3` × `NeoGo v0.124.0` × `neo-rs`.
+pub(crate) fn target_block_stm_high_contention_and_policy(
+    u: &mut Unstructured<'_>,
+    bitmap: &CoverageBitmap,
+) -> FuzzExecOutcome {
+    let bft = oracle_bft_account();
+    let comm = crate::targets::oracle_committee_account();
+    let gas_hash = GasToken::contract_hash();
+    let neo_hash = NeoToken::contract_hash();
+    let policy_hash = neo_execution::PolicyContract::new().hash();
+    let users = [
+        UInt160::from_bytes(&[0xE1; 20]).expect("u0"),
+        UInt160::from_bytes(&[0xE2; 20]).expect("u1"),
+        UInt160::from_bytes(&[0xE3; 20]).expect("u2"),
+        UInt160::from_bytes(&[0xE4; 20]).expect("u3"),
+    ];
+    let mut nonce = u.int_in_range(1u32..=100_000).unwrap_or(1);
+    let mut new_cov = false;
+
+    // Block 1: deploy Wave3Receiver + FuzzProbe and fund u0..u3 with GAS and u0/u1 with NEO.
+    let (dep_recv, recv_hash) = build_wave3_receiver_deploy_tx(&bft, nonce);
+    nonce = nonce.wrapping_add(1);
+    let (dep_probe, probe_hash) = crate::targets::build_probe_contract_deploy_tx(&bft, nonce);
+    nonce = nonce.wrapping_add(1);
+    let mut b1 = vec![dep_recv, dep_probe];
+    for acct in &users {
+        b1.push(build_pusht_tx(
+            nonce,
+            100_000_000,
+            300_000,
+            200,
+            &[(bft, WitnessScope::CALLED_BY_ENTRY)],
+            &[],
+            &build_transfer_script(&gas_hash, &bft, acct, 20_000_000_000),
+        ));
+        nonce = nonce.wrapping_add(1);
+    }
+    for acct in &users[..2] {
+        b1.push(build_pusht_tx(
+            nonce,
+            100_000_000,
+            300_000,
+            200,
+            &[(bft, WitnessScope::CALLED_BY_ENTRY)],
+            &[],
+            &build_transfer_script(&neo_hash, &bft, acct, 20),
+        ));
+        nonce = nonce.wrapping_add(1);
+    }
+
+    let mut raw_blocks = vec![b1];
+    let n_heavy_blocks = u.int_in_range(2usize..=3).unwrap_or(2);
+    for b_i in 0..n_heavy_blocks {
+        let mut txs = Vec::with_capacity(18);
+        // 12 dynamic non-fast contract calls across distinct accounts/keys to force Block-STM wakeup.
+        for j in 0..12usize {
+            let sender = users[j % users.len()];
+            let kind = u.int_in_range(0u8..=4).unwrap_or(0);
+            new_cov |= bitmap.record_edge(0xE00 + b_i as u64, u64::from(kind), 1);
+            let tx = match kind {
+                0 => {
+                    let k = [0x90, u.int_in_range(0u8..=3).unwrap_or(j as u8 % 4)];
+                    let dk = [0x90, u.int_in_range(0u8..=3).unwrap_or((j + 1) as u8 % 4)];
+                    let v = [u.arbitrary::<u8>().unwrap_or(0x33); 4];
+                    let script = build_contract_call_script(
+                        &probe_hash,
+                        "mutate",
+                        |sb| {
+                            sb.emit_push_byte_array(&dk);
+                            sb.emit_push_byte_array(&v);
+                            sb.emit_push_byte_array(&k);
+                        },
+                        3,
+                    );
+                    build_pusht_tx(
+                        nonce,
+                        200_000_000,
+                        300_000,
+                        200,
+                        &[(sender, WitnessScope::CALLED_BY_ENTRY)],
+                        &[],
+                        &script,
+                    )
+                }
+                1 => {
+                    let k = [0xA0, u.int_in_range(0u8..=3).unwrap_or(j as u8 % 4)];
+                    let v = [u.arbitrary::<u8>().unwrap_or(0x55); 3];
+                    let script = build_contract_call_script(
+                        &recv_hash,
+                        "putGet",
+                        |sb| {
+                            sb.emit_push_byte_array(&v);
+                            sb.emit_push_byte_array(&k);
+                        },
+                        2,
+                    );
+                    build_pusht_tx(
+                        nonce,
+                        200_000_000,
+                        300_000,
+                        200,
+                        &[(sender, WitnessScope::CALLED_BY_ENTRY)],
+                        &[],
+                        &script,
+                    )
+                }
+                2 => {
+                    let k = [0xB0, u.int_in_range(0u8..=3).unwrap_or(0)];
+                    let v = [u.arbitrary::<u8>().unwrap_or(0x66); 4];
+                    let life = i64::from(u.int_in_range(1u8..=2).unwrap_or(1));
+                    let script = build_contract_call_script(
+                        &recv_hash,
+                        "tempPut",
+                        |sb| {
+                            sb.emit_push_int(life);
+                            sb.emit_push_byte_array(&v);
+                            sb.emit_push_byte_array(&k);
+                        },
+                        3,
+                    );
+                    build_pusht_tx(
+                        nonce,
+                        200_000_000,
+                        300_000,
+                        200,
+                        &[(sender, WitnessScope::CALLED_BY_ENTRY)],
+                        &[],
+                        &script,
+                    )
+                }
+                3 => {
+                    // Transfer GAS into Wave3Receiver triggering onNEP17Payment.
+                    let script = build_transfer_script(&gas_hash, &sender, &recv_hash, 500);
+                    build_pusht_tx(
+                        nonce,
+                        200_000_000,
+                        300_000,
+                        200,
+                        &[(sender, WitnessScope::CALLED_BY_ENTRY)],
+                        &[],
+                        &script,
+                    )
+                }
+                _ => {
+                    // TRY/CATCH around putGet or intentional fault.
+                    let mut sb = ScriptBuilder::new();
+                    sb.emit_opcode(OpCode::TRY);
+                    let catch_patch = sb.len();
+                    sb.emit_raw(&[0, 0]);
+                    sb.emit_push_byte_array(&[0x77, j as u8]);
+                    sb.emit_push_byte_array(&[0xC0, (j % 3) as u8]);
+                    sb.emit_push_int(2);
+                    sb.emit_opcode(OpCode::PACK);
+                    sb.emit_push_int(i64::from(CallFlags::ALL.bits()));
+                    sb.emit_push_byte_array(b"putGet");
+                    sb.emit_push_byte_array(&recv_hash.to_bytes());
+                    let _ = sb.emit_syscall("System.Contract.Call");
+                    if u.arbitrary::<bool>().unwrap_or(false) {
+                        sb.emit_push_byte_array(b"abort");
+                        sb.emit_opcode(OpCode::THROW);
+                    }
+                    let end_pos = sb.len();
+                    sb.emit_opcode(OpCode::ENDTRY);
+                    sb.emit_raw(&[3]);
+                    let catch_pos = sb.len();
+                    sb.emit_opcode(OpCode::DROP);
+                    sb.emit_push_int(-1);
+                    let exit_pos = sb.len();
+                    sb.emit_opcode(OpCode::RET);
+                    let mut arr = sb.to_array();
+                    arr[catch_patch] = (catch_pos - (catch_patch - 1)) as u8;
+                    arr[end_pos + 1] = (exit_pos - end_pos) as u8;
+                    build_pusht_tx(
+                        nonce,
+                        200_000_000,
+                        300_000,
+                        200,
+                        &[(sender, WitnessScope::CALLED_BY_ENTRY)],
+                        &[],
+                        &arr,
+                    )
+                }
+            };
+            nonce = nonce.wrapping_add(1);
+            txs.push(tx);
+        }
+
+        // Mid-block PolicyContract mutation signed by 4-of-7 committee account!
+        let pol_kind = u.int_in_range(0u8..=3).unwrap_or(0);
+        new_cov |= bitmap.record_edge(0xE20, u64::from(pol_kind), 1);
+        let pol_script = match pol_kind {
+            0 => {
+                // Under Faun/Huyao, execFeeFactor is pico-scaled (1..=100 * 10_000).
+                let factor = i64::from(u.int_in_range(20u32..=60).unwrap_or(30)) * 10_000;
+                build_contract_call_script(
+                    &policy_hash,
+                    "setExecFeeFactor",
+                    |sb| {
+                        sb.emit_push_int(factor);
+                    },
+                    1,
+                )
+            }
+            1 => {
+                let price = i64::from(u.int_in_range(50_000u32..=150_000).unwrap_or(100_000));
+                build_contract_call_script(
+                    &policy_hash,
+                    "setStoragePrice",
+                    |sb| {
+                        sb.emit_push_int(price);
+                    },
+                    1,
+                )
+            }
+            2 => build_contract_call_script(
+                &policy_hash,
+                if b_i == 0 {
+                    "blockAccount"
+                } else {
+                    "unblockAccount"
+                },
+                |sb| {
+                    sb.emit_push_byte_array(&users[2].to_bytes());
+                },
+                1,
+            ),
+            _ => build_contract_call_script(
+                &policy_hash,
+                "setWhitelistFeeContract",
+                |sb| {
+                    sb.emit_push_int(50_000);
+                    sb.emit_push_int(2);
+                    sb.emit_push_byte_array(b"putGet");
+                    sb.emit_push_byte_array(&recv_hash.to_bytes());
+                },
+                4,
+            ),
+        };
+        let insert_at = u.int_in_range(2usize..=(txs.len() - 2)).unwrap_or(6);
+        txs.insert(
+            insert_at,
+            build_pusht_tx(
+                nonce,
+                300_000_000,
+                400_000,
+                200,
+                &[
+                    (bft, WitnessScope::CALLED_BY_ENTRY),
+                    (comm, WitnessScope::GLOBAL),
+                ],
+                &[],
+                &pol_script,
+            ),
+        );
+        nonce = nonce.wrapping_add(1);
+
+        // Plain GAS / NEO transfers interleaved with policy mutation (touching u2 before & after!).
+        for acct_idx in [2usize, 0, 1] {
+            let from = users[acct_idx];
+            let to = users[(acct_idx + 1) % users.len()];
+            let asset = if acct_idx == 0 && u.arbitrary::<bool>().unwrap_or(false) {
+                &neo_hash
+            } else {
+                &gas_hash
+            };
+            let amt = if asset == &neo_hash { 1 } else { 10_000 };
+            let tx = build_pusht_tx(
+                nonce,
+                150_000_000,
+                300_000,
+                200,
+                &[(from, WitnessScope::CALLED_BY_ENTRY)],
+                &[],
+                &build_transfer_script(asset, &from, &to, amt),
+            );
+            nonce = nonce.wrapping_add(1);
+            txs.push(tx);
+        }
+
+        raw_blocks.push(txs);
+    }
+
+    let settings = build_settings_huyao_oracle();
+    let mut internal_bug = None;
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(r) => r,
+        Err(e) => {
+            return FuzzExecOutcome {
+                new_coverage: new_cov,
+                internal_bug: Some(format!("stm runtime init: {e}")),
+                oracle_req: None,
+            };
+        }
+    };
+    let _guard = rt.enter();
+
+    let open_stack =
+        |use_mdbx: bool| -> Result<(Arc<NeoSystem>, Option<tempfile::TempDir>), String> {
+            let state_cfg = StateServiceSettings {
+                full_state: !use_mdbx,
+                path: String::new(),
+                network: settings.network,
+                auto_verify: false,
+                max_find_result_items: 100,
+                exception_policy: UnhandledExceptionPolicy::StopPlugin,
+            };
+            if use_mdbx {
+                let dir = tempfile::tempdir().map_err(|e| format!("tempdir: {e}"))?;
+                let db_path = dir.path().join("chain");
+                let db_path_str = db_path.to_string_lossy().into_owned();
+                let cfg = MdbxConfig::from_storage_config(StorageConfig {
+                    path: db_path,
+                    ..StorageConfig::default()
+                })
+                .with_max_map_size(64 * 1024 * 1024);
+                let provider: Arc<dyn StoreProvider> = Arc::new(MdbxStoreProvider::new(cfg));
+                let s = NeoSystem::new_with_state_service(
+                    settings.clone(),
+                    Some(provider),
+                    Some(db_path_str),
+                    Some(state_cfg),
+                )
+                .map_err(|e| format!("stm mdbx init: {e}"))?;
+                Ok((s, Some(dir)))
+            } else {
+                let s = NeoSystem::new_with_state_service(
+                    settings.clone(),
+                    None,
+                    None,
+                    Some(state_cfg),
+                )
+                .map_err(|e| format!("stm mem init: {e}"))?;
+                Ok((s, None))
+            }
+        };
+
+    if let (Ok((sys_a, _)), Ok((sys_b, _tmp_b))) = (open_stack(false), open_stack(true)) {
+        sys_b.set_block_stm_execution(true);
+        let genesis_hash = sys_a.genesis_block().hash();
+        match build_blocks(&raw_blocks, genesis_hash, &settings) {
+            Ok(blocks) => {
+                let tip = blocks.len() as u32;
+                for block in &blocks {
+                    let h = block.index();
+                    let ra = sys_a.persist_block_with_receipts_and_execution_mode(
+                        block.clone(),
+                        ExecutionMode::Canonical,
+                    );
+                    let rb = sys_b.persist_block_with_receipts(block.clone());
+                    match (ra, rb) {
+                        (Ok(ea), Ok(eb)) => {
+                            if ea.len() != eb.len() {
+                                internal_bug = Some(format!(
+                                    "stm block {h} receipt count mismatch: canon={} stm={}",
+                                    ea.len(),
+                                    eb.len()
+                                ));
+                                break;
+                            }
+                            for (ri, (a, b)) in ea.iter().zip(eb.iter()).enumerate() {
+                                if a.vm_state != b.vm_state
+                                    || a.gas_consumed != b.gas_consumed
+                                    || a.notifications.len() != b.notifications.len()
+                                {
+                                    internal_bug = Some(format!(
+                                        "stm block {h} receipt[{ri}] mismatch: canon=({:?}, gas={}, notif={}) stm=({:?}, gas={}, notif={})",
+                                        a.vm_state,
+                                        a.gas_consumed,
+                                        a.notifications.len(),
+                                        b.vm_state,
+                                        b.gas_consumed,
+                                        b.notifications.len()
+                                    ));
+                                    break;
+                                }
+                            }
+                            if internal_bug.is_some() {
+                                break;
+                            }
+                        }
+                        (Err(e), _) => {
+                            internal_bug = Some(format!("stm canon block {h}: {e}"));
+                            break;
+                        }
+                        (_, Err(e)) => {
+                            internal_bug = Some(format!("stm parallel block {h}: {e}"));
+                            break;
+                        }
+                    }
+                }
+                if internal_bug.is_none() {
+                    let ps = sys_b.execution_stats().parallel_snapshot();
+                    new_cov |= bitmap.record_edge(0xE40, ps.speculative_blocks, 1);
+                    new_cov |= bitmap.record_edge(0xE41, ps.conflicts, 1);
+                    new_cov |= bitmap.record_edge(0xE42, ps.reexecutions, 1);
+
+                    let cache_a = sys_a.store_cache();
+                    let cache_b = sys_b.store_cache();
+                    let root_a = read_state_root_record(&cache_a, tip)
+                        .ok()
+                        .flatten()
+                        .map(|r| r.root_hash);
+                    let root_b = read_state_root_record(&cache_b, tip)
+                        .ok()
+                        .flatten()
+                        .map(|r| r.root_hash);
+                    if root_a.is_none() || root_a != root_b {
+                        internal_bug = Some(format!(
+                            "stm StateRoot mismatch at tip {tip}: canon={root_a:?} stm={root_b:?}"
+                        ));
+                    } else {
+                        let state_ns = neo_system::state_service::record_schema::namespace_id();
+                        let kv_a: Vec<(Vec<u8>, Vec<u8>)> = cache_a
+                            .find(None, SeekDirection::Forward)
+                            .filter(|(k, _)| k.id != state_ns)
+                            .map(|(k, v)| (k.to_array(), v.value_bytes().into_owned()))
+                            .collect();
+                        let kv_b: Vec<(Vec<u8>, Vec<u8>)> = cache_b
+                            .find(None, SeekDirection::Forward)
+                            .filter(|(k, _)| k.id != state_ns)
+                            .map(|(k, v)| (k.to_array(), v.value_bytes().into_owned()))
+                            .collect();
+                        if kv_a != kv_b {
+                            internal_bug = Some(format!(
+                                "stm final storage mismatch at tip {tip}: canon={} stm={}",
+                                kv_a.len(),
+                                kv_b.len()
+                            ));
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                internal_bug = Some(format!("stm build_blocks: {e}"));
+            }
+        }
+        let _ = rt.block_on(sys_a.shutdown());
+        let _ = rt.block_on(sys_b.shutdown());
+    } else {
+        internal_bug = Some("stm failed to open comparison stacks".to_string());
+    }
+
+    let mut oracle_blocks = Vec::with_capacity(raw_blocks.len());
+    for (idx, txs) in raw_blocks.iter().enumerate() {
+        let block_index = (idx + 1) as u32;
+        oracle_blocks.push(json!({
+            "block_index": block_index,
+            "timestamp": DEFAULT_TIMESTAMP_MS + u64::from(block_index) * 15_000,
+            "primary_index": idx % 7,
+            "txs": txs.iter().map(hex::encode).collect::<Vec<_>>(),
+        }));
+    }
+
+    FuzzExecOutcome {
+        new_coverage: new_cov,
+        internal_bug,
+        oracle_req: Some(json!({
+            "op": "exec_blocks",
+            "hardfork": "huyao",
+            "include_mpt": true,
+            "mode": "single",
+            "blocks": oracle_blocks,
+        })),
+    }
+}
+
+/// Deep Probe 8 (`governance_election_and_fastpath_turnover`):
+/// Exercises `NeoToken.registerCandidate`, `vote`, `setGasPerBlock`, `unclaimedGas`,
+/// and `Huyao` `PolicyContract.blockAccount` (redirecting blocked voter unclaimed GAS
+/// to `Treasury`) across dynamic hardfork activations (`faun -> gorgon -> huyao`)
+/// and a `% 21 == 0` committee turnover boundary combined with `EmptySpan` +
+/// `SimpleTxFastState` 4-way in-process checks and 3-way external verification.
+pub(crate) fn target_governance_election_and_fastpath_turnover(
+    u: &mut Unstructured<'_>,
+    bitmap: &CoverageBitmap,
+) -> FuzzExecOutcome {
+    let bft = oracle_bft_account();
+    let comm = crate::targets::oracle_committee_account();
+    let gas_hash = GasToken::contract_hash();
+    let neo_hash = NeoToken::contract_hash();
+    let policy_hash = neo_execution::PolicyContract::new().hash();
+
+    let (pub_c1, _, acct_c1) = crate::targets::account_from_priv(&[0x41u8; 32]);
+    let (_, _, voter) = crate::targets::account_from_priv(&[0x42u8; 32]);
+    let recipient = UInt160::from_bytes(&[0x43; 20]).expect("recipient");
+    let mut nonce = u.int_in_range(1u32..=50_000).unwrap_or(1);
+
+    let sched_vec = vec![
+        (Hardfork::HfAspidochelone, 0),
+        (Hardfork::HfBasilisk, 0),
+        (Hardfork::HfCockatrice, 0),
+        (Hardfork::HfDomovoi, 0),
+        (Hardfork::HfEchidna, 0),
+        (Hardfork::HfFaun, 2),
+        (Hardfork::HfGorgon, 4),
+        (Hardfork::HfHuyao, 6),
+    ];
+    let sched_json = json!({
+        "aspidochelone": 0,
+        "basilisk": 0,
+        "cockatrice": 0,
+        "domovoi": 0,
+        "echidna": 0,
+        "faun": 2,
+        "gorgon": 4,
+        "huyao": 6,
+    });
+    let activation_heights: std::collections::BTreeSet<u32> = [2, 4, 6].into_iter().collect();
+    let settings = build_settings_from_schedule(&sched_vec);
+
+    let block_voter = u.arbitrary::<bool>().unwrap_or(true);
+    let change_gas_per_block = u.arbitrary::<bool>().unwrap_or(true);
+    let new_gpb = i64::from(u.int_in_range(3u32..=8).unwrap_or(6)) * 1_0000_0000;
+    let mut new_cov = bitmap.record_edge(0xF00, u64::from(block_voter), 1);
+    new_cov |= bitmap.record_edge(0xF01, u64::from(change_gas_per_block), 1);
+
+    let total_blocks = 24u32;
+    let mut raw_blocks: Vec<Vec<Vec<u8>>> = Vec::with_capacity(total_blocks as usize);
+    for h in 1..=total_blocks {
+        match h {
+            1 => {
+                let mut txs = vec![
+                    build_pusht_tx(
+                        nonce,
+                        100_000_000,
+                        300_000,
+                        200,
+                        &[(bft, WitnessScope::CALLED_BY_ENTRY)],
+                        &[],
+                        &build_transfer_script(&gas_hash, &bft, &acct_c1, 200_000_000_000),
+                    ),
+                    build_pusht_tx(
+                        nonce.wrapping_add(1),
+                        100_000_000,
+                        300_000,
+                        200,
+                        &[(bft, WitnessScope::CALLED_BY_ENTRY)],
+                        &[],
+                        &build_transfer_script(&gas_hash, &bft, &voter, 50_000_000_000),
+                    ),
+                    build_pusht_tx(
+                        nonce.wrapping_add(2),
+                        100_000_000,
+                        300_000,
+                        200,
+                        &[(bft, WitnessScope::CALLED_BY_ENTRY)],
+                        &[],
+                        &build_transfer_script(&neo_hash, &bft, &voter, 250),
+                    ),
+                ];
+                nonce = nonce.wrapping_add(3);
+                if change_gas_per_block {
+                    let s = build_contract_call_script(
+                        &neo_hash,
+                        "setGasPerBlock",
+                        |sb| {
+                            sb.emit_push_int(new_gpb);
+                        },
+                        1,
+                    );
+                    txs.push(build_pusht_tx(
+                        nonce,
+                        200_000_000,
+                        300_000,
+                        200,
+                        &[
+                            (bft, WitnessScope::CALLED_BY_ENTRY),
+                            (comm, WitnessScope::GLOBAL),
+                        ],
+                        &[],
+                        &s,
+                    ));
+                    nonce = nonce.wrapping_add(1);
+                }
+                raw_blocks.push(txs);
+            }
+            3 => {
+                // Register candidate & cast vote (post-Echidna CandidateStateChanged event).
+                let reg_s = build_contract_call_script(
+                    &neo_hash,
+                    "registerCandidate",
+                    |sb| {
+                        sb.emit_push_byte_array(&pub_c1);
+                    },
+                    1,
+                );
+                let vote_s = build_contract_call_script(
+                    &neo_hash,
+                    "vote",
+                    |sb| {
+                        sb.emit_push_byte_array(&pub_c1);
+                        sb.emit_push_byte_array(&voter.to_bytes());
+                    },
+                    2,
+                );
+                let txs = vec![
+                    build_pusht_tx(
+                        nonce,
+                        150_000_000_000,
+                        300_000,
+                        200,
+                        &[(acct_c1, WitnessScope::CALLED_BY_ENTRY)],
+                        &[],
+                        &reg_s,
+                    ),
+                    build_pusht_tx(
+                        nonce.wrapping_add(1),
+                        200_000_000,
+                        300_000,
+                        200,
+                        &[(voter, WitnessScope::CALLED_BY_ENTRY)],
+                        &[],
+                        &vote_s,
+                    ),
+                ];
+                nonce = nonce.wrapping_add(2);
+                raw_blocks.push(txs);
+            }
+            7 => {
+                // Post-Huyao: blockAccount(voter) redirects accrued unclaimed GAS to Treasury!
+                let mut txs = Vec::new();
+                if block_voter {
+                    let s = build_contract_call_script(
+                        &policy_hash,
+                        "blockAccount",
+                        |sb| {
+                            sb.emit_push_byte_array(&voter.to_bytes());
+                        },
+                        1,
+                    );
+                    txs.push(build_pusht_tx(
+                        nonce,
+                        200_000_000,
+                        300_000,
+                        200,
+                        &[
+                            (bft, WitnessScope::CALLED_BY_ENTRY),
+                            (comm, WitnessScope::GLOBAL),
+                        ],
+                        &[],
+                        &s,
+                    ));
+                    nonce = nonce.wrapping_add(1);
+                } else {
+                    let s = build_contract_call_script(
+                        &neo_hash,
+                        "unclaimedGas",
+                        |sb| {
+                            sb.emit_push_int(i64::from(h));
+                            sb.emit_push_byte_array(&voter.to_bytes());
+                        },
+                        2,
+                    );
+                    txs.push(build_pusht_tx(
+                        nonce,
+                        200_000_000,
+                        300_000,
+                        200,
+                        &[(voter, WitnessScope::CALLED_BY_ENTRY)],
+                        &[],
+                        &s,
+                    ));
+                    nonce = nonce.wrapping_add(1);
+                }
+                raw_blocks.push(txs);
+            }
+            15 | 23 => {
+                // Pure SimpleTxFastState GasToken transfer before & after % 21 committee refresh.
+                let amt = i64::from(u.int_in_range(1u32..=10_000).unwrap_or(777));
+                let tx = build_pusht_tx(
+                    nonce,
+                    100_000_000,
+                    250_000,
+                    200,
+                    &[(bft, WitnessScope::CALLED_BY_ENTRY)],
+                    &[],
+                    &build_transfer_script(&gas_hash, &bft, &recipient, amt),
+                );
+                nonce = nonce.wrapping_add(1);
+                raw_blocks.push(vec![tx]);
+            }
+            _ => raw_blocks.push(Vec::new()),
+        }
+    }
+
+    let mut internal_bug = None;
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(r) => r,
+        Err(e) => {
+            return FuzzExecOutcome {
+                new_coverage: new_cov,
+                internal_bug: Some(format!("gov runtime init: {e}")),
+                oracle_req: None,
+            };
+        }
+    };
+    let _guard = rt.enter();
+
+    let open_stack = |archive: bool,
+                      use_mdbx: bool|
+     -> Result<(Arc<NeoSystem>, Option<tempfile::TempDir>), String> {
+        let state_cfg = StateServiceSettings {
+            full_state: archive,
+            path: String::new(),
+            network: settings.network,
+            auto_verify: false,
+            max_find_result_items: 100,
+            exception_policy: UnhandledExceptionPolicy::StopPlugin,
+        };
+        if use_mdbx {
+            let dir = tempfile::tempdir().map_err(|e| format!("tempdir: {e}"))?;
+            let db_path = dir.path().join("chain");
+            let db_path_str = db_path.to_string_lossy().into_owned();
+            let cfg = MdbxConfig::from_storage_config(StorageConfig {
+                path: db_path,
+                ..StorageConfig::default()
+            })
+            .with_max_map_size(64 * 1024 * 1024);
+            let provider: Arc<dyn StoreProvider> = Arc::new(MdbxStoreProvider::new(cfg));
+            let s = NeoSystem::new_with_state_service(
+                settings.clone(),
+                Some(provider),
+                Some(db_path_str),
+                Some(state_cfg),
+            )
+            .map_err(|e| format!("gov mdbx init: {e}"))?;
+            Ok((s, Some(dir)))
+        } else {
+            let s =
+                NeoSystem::new_with_state_service(settings.clone(), None, None, Some(state_cfg))
+                    .map_err(|e| format!("gov mem init: {e}"))?;
+            Ok((s, None))
+        }
+    };
+
+    if let (Ok((sys_a, _)), Ok((sys_b, _tb)), Ok((sys_c, _tc))) = (
+        open_stack(true, false),
+        open_stack(false, true),
+        open_stack(false, true),
+    ) {
+        let genesis_hash = sys_a.genesis_block().hash();
+        match build_blocks(&raw_blocks, genesis_hash, &settings) {
+            Ok(blocks) => {
+                let mut mixed_items = Vec::new();
+                let mut idx = 0usize;
+                while idx < blocks.len() {
+                    let h = blocks[idx].index();
+                    if blocks[idx].transactions.is_empty() && !activation_heights.contains(&h) {
+                        let start_idx = idx;
+                        let start_h = h;
+                        let mut end_hash = blocks[idx].hash();
+                        idx += 1;
+                        while idx < blocks.len()
+                            && blocks[idx].transactions.is_empty()
+                            && !activation_heights.contains(&blocks[idx].index())
+                        {
+                            end_hash = blocks[idx].hash();
+                            idx += 1;
+                        }
+                        let hdrs: Vec<(Header, UInt256)> = blocks[start_idx..idx]
+                            .iter()
+                            .map(|b| (b.header.clone(), b.hash()))
+                            .collect();
+                        mixed_items.push(neo_system::NcspBatchItem::EmptySpan {
+                            start_height: start_h,
+                            count: (idx - start_idx) as u32,
+                            end_block_hash: end_hash,
+                            traceable_headers: Some(hdrs),
+                        });
+                    } else {
+                        mixed_items.push(neo_system::NcspBatchItem::Block(Arc::new(
+                            blocks[idx].clone(),
+                        )));
+                        idx += 1;
+                    }
+                }
+                for block in &blocks {
+                    if let Err(e) = sys_a
+                        .persist_block_with_execution_mode(block.clone(), ExecutionMode::Canonical)
+                    {
+                        internal_bug = Some(format!("gov sys_a block {}: {e}", block.index()));
+                        break;
+                    }
+                }
+                if internal_bug.is_none()
+                    && let Err(e) = sys_b.persist_block_batch(blocks)
+                {
+                    internal_bug = Some(format!("gov sys_b batch: {e}"));
+                }
+                if internal_bug.is_none()
+                    && let Err(e) = sys_c.persist_ncsp_mixed_batch(mixed_items, true)
+                {
+                    internal_bug = Some(format!("gov sys_c ncsp(fold=true): {e}"));
+                }
+                if internal_bug.is_none() {
+                    let ra = read_state_root_record(&sys_a.store_cache(), total_blocks)
+                        .ok()
+                        .flatten()
+                        .map(|r| r.root_hash);
+                    let rb = read_state_root_record(&sys_b.store_cache(), total_blocks)
+                        .ok()
+                        .flatten()
+                        .map(|r| r.root_hash);
+                    let rc = read_state_root_record(&sys_c.store_cache(), total_blocks)
+                        .ok()
+                        .flatten()
+                        .map(|r| r.root_hash);
+                    if ra.is_none() || ra != rb || ra != rc {
+                        internal_bug = Some(format!(
+                            "gov 3-way StateRoot mismatch at {total_blocks}: canon={ra:?} batch={rb:?} ncsp={rc:?}"
+                        ));
+                    } else if let Some(root) = ra {
+                        new_cov |= bitmap.record_edge(0xF10, u64::from(root.to_array()[0]), 1);
+                    }
+                }
+            }
+            Err(e) => {
+                internal_bug = Some(format!("gov build_blocks: {e}"));
+            }
+        }
+        let _ = rt.block_on(sys_a.shutdown());
+        let _ = rt.block_on(sys_b.shutdown());
+        let _ = rt.block_on(sys_c.shutdown());
+    } else {
+        internal_bug = Some("gov failed to open 3 comparison stacks".to_string());
+    }
+
+    let mut oracle_blocks = Vec::with_capacity(raw_blocks.len());
+    for (idx, txs) in raw_blocks.iter().enumerate() {
+        let block_index = (idx + 1) as u32;
+        oracle_blocks.push(json!({
+            "block_index": block_index,
+            "timestamp": DEFAULT_TIMESTAMP_MS + u64::from(block_index) * 15_000,
+            "primary_index": idx % 7,
+            "txs": txs.iter().map(hex::encode).collect::<Vec<_>>(),
+        }));
+    }
+
+    FuzzExecOutcome {
+        new_coverage: new_cov,
+        internal_bug,
+        oracle_req: Some(json!({
+            "op": "exec_blocks",
+            "hardfork": "huyao",
+            "hardfork_schedule": sched_json,
+            "include_mpt": true,
+            "mode": "single",
+            "blocks": oracle_blocks,
+        })),
+    }
+}
+
+fn build_callback_vault_deploy_tx(bft: &UInt160, nonce: u32) -> (Vec<u8>, UInt160) {
+    let gas_hash = GasToken::contract_hash();
+    // `onNEP17Payment(from, amount, data)`:
+    // - writes amount to key 0x31
+    // - if data == 1 (Integer), calls GasToken.transfer(self, from, amount/2, 0) (reentrant callback!)
+    // - if data == 2 (Integer), THROWs (rollback inside TRY/CATCH or outer fault!)
+    // - checks CheckWitness(from) and writes boolean result to key 0x32
+    let mut code = ScriptBuilder::new();
+    code.emit_opcode(OpCode::INITSLOT);
+    code.emit_raw(&[0, 3]); // from, amount, data
+    code.emit_opcode(OpCode::LDARG1);
+    code.emit_push_byte_array(&[0x31]);
+    let _ = code.emit_syscall("System.Storage.Local.Put");
+    code.emit_opcode(OpCode::LDARG0);
+    let _ = code.emit_syscall("System.Runtime.CheckWitness");
+    code.emit_push_byte_array(&[0x32]);
+    let _ = code.emit_syscall("System.Storage.Local.Put");
+    // if data == 2 -> THROW
+    code.emit_opcode(OpCode::LDARG2);
+    code.emit_push_int(2);
+    code.emit_opcode(OpCode::NUMEQUAL);
+    let jmp_not_throw = code.len();
+    code.emit_opcode(OpCode::JMPIFNOT);
+    code.emit_raw(&[0]);
+    code.emit_push_byte_array(b"cb_throw");
+    code.emit_opcode(OpCode::THROW);
+    let after_throw = code.len();
+    // if data == 1 -> GasToken.transfer(ExecutingScriptHash, from, amount / 2, 0)
+    code.emit_opcode(OpCode::LDARG2);
+    code.emit_push_int(1);
+    code.emit_opcode(OpCode::NUMEQUAL);
+    let jmp_ret = code.len();
+    code.emit_opcode(OpCode::JMPIFNOT);
+    code.emit_raw(&[0]);
+    code.emit_push_int(0);
+    code.emit_opcode(OpCode::LDARG1);
+    code.emit_push_int(2);
+    code.emit_opcode(OpCode::DIV);
+    code.emit_opcode(OpCode::LDARG0);
+    let _ = code.emit_syscall("System.Runtime.GetExecutingScriptHash");
+    code.emit_push_int(4);
+    code.emit_opcode(OpCode::PACK);
+    code.emit_push_int(i64::from(CallFlags::ALL.bits()));
+    code.emit_push_byte_array(b"transfer");
+    code.emit_push_byte_array(&gas_hash.to_bytes());
+    let _ = code.emit_syscall("System.Contract.Call");
+    code.emit_opcode(OpCode::DROP);
+    let ret_pos = code.len();
+    code.emit_opcode(OpCode::RET);
+
+    let mut code_bytes = code.to_array();
+    code_bytes[jmp_not_throw + 1] = (after_throw - jmp_not_throw) as u8;
+    code_bytes[jmp_ret + 1] = (ret_pos - jmp_ret) as u8;
+
+    let nef = NefFile::new("parity-cb-vault".to_string(), code_bytes);
+    let mut w = BinaryWriter::new();
+    let _ = nef.serialize(&mut w);
+    let nef_bytes = w.into_bytes();
+    let manifest = serde_json::to_vec(&json!({
+        "name": "CallbackVault",
+        "groups": [],
+        "features": {},
+        "supportedstandards": [],
+        "abi": {
+            "methods": [{
+                "name": "onNEP17Payment",
+                "parameters": [
+                    { "name": "from", "type": "Hash160" },
+                    { "name": "amount", "type": "Integer" },
+                    { "name": "data", "type": "Any" }
+                ],
+                "returntype": "Void",
+                "offset": 0,
+                "safe": false
+            }],
+            "events": []
+        },
+        "permissions": [{ "contract": "*", "methods": "*" }],
+        "trusts": [],
+        "extra": Value::Null
+    }))
+    .expect("vault manifest");
+    let vault_hash = ContractState::calculate_hash(bft, nef.checksum, "CallbackVault");
+    let cm_hash = ContractManagement::contract_hash();
+    let script = build_contract_call_script(
+        &cm_hash,
+        "deploy",
+        |sb| {
+            sb.emit_push_byte_array(&manifest);
+            sb.emit_push_byte_array(&nef_bytes);
+        },
+        2,
+    );
+    let tx = build_pusht_tx(
+        nonce,
+        1_500_000_000,
+        400_000,
+        200,
+        &[(*bft, WitnessScope::CALLED_BY_ENTRY)],
+        &[],
+        &script,
+    );
+    (tx, vault_hash)
+}
+
+/// Deep Probe 9 (`witness_rules_and_nep_callbacks`):
+/// Tests nested boolean `WitnessScope::WITNESS_RULES` (`And`, `Or`, `Not`,
+/// `CalledByEntry`, `ScriptHash`, `CalledByContract`, `Boolean` up to nesting
+/// depth 2) combined with `CUSTOM_CONTRACTS`, cross-contract relays, and
+/// reentrant `onNEP17Payment` callbacks (including rollback on `THROW` inside
+/// `TRY/CATCH`), alternating between `exec_blocks` and `plugins_rpc_batch`.
+pub(crate) fn target_witness_rules_and_nep_callbacks(
+    u: &mut Unstructured<'_>,
+    bitmap: &CoverageBitmap,
+) -> FuzzExecOutcome {
+    use neo_primitives::{WitnessCondition, WitnessRule, WitnessRuleAction};
+    use neo_protocol::payloads::Signer;
+
+    let bft = oracle_bft_account();
+    let gas_hash = GasToken::contract_hash();
+    let mut nonce = u.int_in_range(1u32..=50_000).unwrap_or(1);
+
+    let (dep_vault, vault_hash) = build_callback_vault_deploy_tx(&bft, nonce);
+    nonce = nonce.wrapping_add(1);
+    let (dep_a, a_hash, dep_b, b_hash) = build_reentrancy_pair_deploy_txs(&bft, &mut nonce);
+
+    let rule_kind = u.int_in_range(0u8..=5).unwrap_or(0);
+    let action = if u.arbitrary::<bool>().unwrap_or(false) {
+        WitnessRuleAction::Deny
+    } else {
+        WitnessRuleAction::Allow
+    };
+    let cond = match rule_kind {
+        0 => WitnessCondition::And {
+            conditions: vec![
+                WitnessCondition::CalledByEntry,
+                WitnessCondition::Not {
+                    condition: Box::new(WitnessCondition::ScriptHash { hash: b_hash }),
+                },
+            ],
+        },
+        1 => WitnessCondition::Or {
+            conditions: vec![
+                WitnessCondition::CalledByContract { hash: a_hash },
+                WitnessCondition::ScriptHash { hash: gas_hash },
+            ],
+        },
+        2 => WitnessCondition::Not {
+            condition: Box::new(WitnessCondition::And {
+                conditions: vec![
+                    WitnessCondition::Boolean { value: true },
+                    WitnessCondition::CalledByContract { hash: vault_hash },
+                ],
+            }),
+        },
+        3 => WitnessCondition::ScriptHash { hash: vault_hash },
+        4 => WitnessCondition::CalledByContract { hash: a_hash },
+        _ => WitnessCondition::Boolean { value: true },
+    };
+    let mut signer = Signer::new(bft, WitnessScope::WITNESS_RULES);
+    signer.rules = vec![WitnessRule::new(action, cond)];
+    if u.arbitrary::<bool>().unwrap_or(false) {
+        signer.scopes |= WitnessScope::CUSTOM_CONTRACTS;
+        signer.allowed_contracts = vec![gas_hash];
+    }
+
+    let cb_data = i64::from(u.int_in_range(0u8..=2).unwrap_or(0));
+    let mut new_cov = bitmap.record_edge(0xFA0, u64::from(rule_kind), 1);
+    new_cov |= bitmap.record_edge(0xFA1, u64::from(cb_data as u8), 1);
+
+    let b2_kind = u.int_in_range(0u8..=1).unwrap_or(0);
+    let tx_b2 = if b2_kind == 0 {
+        // GasToken.transfer(bft, vault, 10_000, cb_data) wrapped in TRY/CATCH.
+        let mut sb = ScriptBuilder::new();
+        sb.emit_opcode(OpCode::TRY);
+        let catch_patch = sb.len();
+        sb.emit_raw(&[0, 0]);
+        sb.emit_push_int(cb_data);
+        sb.emit_push_int(10_000);
+        sb.emit_push_byte_array(&vault_hash.to_bytes());
+        sb.emit_push_byte_array(&bft.to_bytes());
+        sb.emit_push_int(4);
+        sb.emit_opcode(OpCode::PACK);
+        sb.emit_push_int(i64::from(CallFlags::ALL.bits()));
+        sb.emit_push_byte_array(b"transfer");
+        sb.emit_push_byte_array(&gas_hash.to_bytes());
+        let _ = sb.emit_syscall("System.Contract.Call");
+        let end_pos = sb.len();
+        sb.emit_opcode(OpCode::ENDTRY);
+        sb.emit_raw(&[3]);
+        let catch_pos = sb.len();
+        sb.emit_opcode(OpCode::DROP);
+        sb.emit_push_int(-1);
+        let exit_pos = sb.len();
+        sb.emit_opcode(OpCode::RET);
+        let mut arr = sb.to_array();
+        arr[catch_patch] = (catch_pos - (catch_patch - 1)) as u8;
+        arr[end_pos + 1] = (exit_pos - end_pos) as u8;
+        crate::targets::build_pusht_tx_with_signers(
+            nonce,
+            400_000_000,
+            400_000,
+            200,
+            &[signer],
+            &[],
+            &arr,
+        )
+    } else {
+        // CallerA.relay(CalleeB, bft, CallFlags::ALL, key, val) under complex WitnessRule!
+        let script = build_contract_call_script(
+            &a_hash,
+            "relay",
+            |sb| {
+                sb.emit_push_byte_array(&[0xDE, 0xAD]);
+                sb.emit_push_byte_array(&[0x71, rule_kind]);
+                sb.emit_push_int(i64::from(CallFlags::ALL.bits()));
+                sb.emit_push_byte_array(&bft.to_bytes());
+                sb.emit_push_byte_array(&b_hash.to_bytes());
+            },
+            5,
+        );
+        crate::targets::build_pusht_tx_with_signers(
+            nonce,
+            400_000_000,
+            400_000,
+            200,
+            &[signer],
+            &[],
+            &script,
+        )
+    };
+
+    let blocks = json!([
+        {
+            "block_index": 1u32,
+            "timestamp": DEFAULT_TIMESTAMP_MS + 15_000,
+            "primary_index": 0,
+            "txs": [hex::encode(dep_vault), hex::encode(dep_b), hex::encode(dep_a)],
+        },
+        {
+            "block_index": 2u32,
+            "timestamp": DEFAULT_TIMESTAMP_MS + 30_000,
+            "primary_index": 1,
+            "txs": [hex::encode(tx_b2)],
+        }
+    ]);
+
+    FuzzExecOutcome {
+        new_coverage: new_cov,
+        internal_bug: None,
+        oracle_req: Some(json!({
+            "op": "exec_blocks",
+            "hardfork": "huyao",
+            "include_mpt": true,
+            "mode": "single",
+            "blocks": blocks,
         })),
     }
 }

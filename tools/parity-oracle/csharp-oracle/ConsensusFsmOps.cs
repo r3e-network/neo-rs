@@ -81,6 +81,7 @@ internal static class ConsensusFsmOps
     }
 
     private sealed record Barrier;
+    private sealed record ManualTimer(object InnerTimer);
 
     private sealed class HarnessConsensusService : ConsensusService
     {
@@ -98,6 +99,16 @@ internal static class ConsensusFsmOps
             if (message is Barrier)
             {
                 Sender.Tell("ok");
+                return;
+            }
+            if (message is ManualTimer mt)
+            {
+                base.OnReceive(mt.InnerTimer);
+                return;
+            }
+            // Ignore Akka's wall-clock background scheduler timers so stepping is 100% deterministic.
+            if (message.GetType() == TimerType)
+            {
                 return;
             }
             base.OnReceive(message);
@@ -232,7 +243,7 @@ internal static class ConsensusFsmOps
                             var ts = step.GetProperty("timestamp").GetUInt64();
                             fakeTime.Now = DateTimeOffset.FromUnixTimeMilliseconds((long)ts).UtcDateTime;
                             var timerObj = MakeTimer(ctx.Block.Index, ctx.ViewNumber);
-                            serviceRef.Tell(timerObj);
+                            serviceRef.Tell(new ManualTimer(timerObj));
                             Sync();
                             break;
                         }

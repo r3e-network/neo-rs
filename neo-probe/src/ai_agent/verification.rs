@@ -294,10 +294,7 @@ fn check_domain_recovery(
             let ok = curr.sli.overall_bps >= base.sli.overall_bps;
             (
                 ok,
-                format!(
-                    "sli_bps {}->{}",
-                    base.sli.overall_bps, curr.sli.overall_bps
-                ),
+                format!("sli_bps {}->{}", base.sli.overall_bps, curr.sli.overall_bps),
             )
         }
     }
@@ -320,9 +317,7 @@ pub const fn next_escalation_action(
         (AnomalyKind::DistributedRpcDos, 1) => Some(OperationalAction::TightenRpcShield),
         (AnomalyKind::ToxicScriptBurst, 1) => Some(OperationalAction::RaiseMempoolFeeFloor),
         (AnomalyKind::MempoolFeeEscalationDos, 1) => Some(OperationalAction::RaiseMempoolFeeFloor),
-        (AnomalyKind::MempoolFeeEscalationDos, 2) => {
-            Some(OperationalAction::RelieveMemoryPressure)
-        }
+        (AnomalyKind::MempoolFeeEscalationDos, 2) => Some(OperationalAction::RelieveMemoryPressure),
         _ => None,
     }
 }
@@ -348,7 +343,10 @@ mod tests {
         let outcomes = v.evaluate_due(&base, 7_000);
         assert_eq!(outcomes.len(), 1);
         assert!(!outcomes[0].resolved);
-        assert_eq!(outcomes[0].escalate_to, Some(OperationalAction::BreakSyncStall));
+        assert_eq!(
+            outcomes[0].escalate_to,
+            Some(OperationalAction::BreakSyncStall)
+        );
         assert_eq!(v.escalation_step(AnomalyKind::SyncFrontierStall), 1);
 
         v.track(

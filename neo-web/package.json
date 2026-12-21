@@ -1,6 +1,6 @@
 {
   "name": "@neo-rs/web-light-client",
-  "version": "0.26.0",
+  "version": "1.0.0",
   "description": "Zero-trust Neo N3 browser light client powered by Rust + WebAssembly (header chain verification, MPT state proofs, and local signing)",
   "type": "module",
   "main": "./web/neo-web.js",

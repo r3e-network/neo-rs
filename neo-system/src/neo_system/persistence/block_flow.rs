@@ -8,19 +8,19 @@ use neo_execution::ledger::persistence::{CommitContext, StageContext};
 /// RAII scope bracketing a coalesced physical write-back batch so `StateStoreService`
 /// defers advancing `local_root_index` and promoting buffered future validated roots
 /// until `store.finish_block_batch()?` durably commits storage.
-struct PhysicalBatchGuard {
+pub(super) struct PhysicalBatchGuard {
     state_store: Option<Arc<dyn crate::services::StateStoreService>>,
 }
 
 impl PhysicalBatchGuard {
-    fn enter(state_store: Option<Arc<dyn crate::services::StateStoreService>>) -> Self {
+    pub(super) fn enter(state_store: Option<Arc<dyn crate::services::StateStoreService>>) -> Self {
         if let Some(ref store) = state_store {
             store.begin_physical_batch();
         }
         Self { state_store }
     }
 
-    fn commit(mut self) {
+    pub(super) fn commit(mut self) {
         if let Some(store) = self.state_store.take() {
             store.finish_physical_batch(true);
         }
@@ -38,13 +38,13 @@ impl Drop for PhysicalBatchGuard {
 /// RAII scope coalescing `FlatHistoryStore` reverse-changeset writes across an
 /// entire physical write-back batch (empty and non-empty blocks alike) into a
 /// single `append_blocks_batch` call, using non-durable appends during fast sync.
-struct FlatHistoryBatchGuard {
+pub(super) struct FlatHistoryBatchGuard {
     handlers: Option<Arc<crate::state_service::StateServiceCommitHandlers>>,
     durable: bool,
 }
 
 impl FlatHistoryBatchGuard {
-    fn enter(
+    pub(super) fn enter(
         handlers: Option<Arc<crate::state_service::StateServiceCommitHandlers>>,
         durable: bool,
     ) -> Self {
@@ -54,7 +54,7 @@ impl FlatHistoryBatchGuard {
         Self { handlers, durable }
     }
 
-    fn commit(mut self) {
+    pub(super) fn commit(mut self) {
         if let Some(h) = self.handlers.take() {
             h.finish_flat_history_batch(true, self.durable);
         }
@@ -71,19 +71,21 @@ impl Drop for FlatHistoryBatchGuard {
 
 /// RAII scope deferring Stage-B async MPT submissions until the outermost
 /// Stage-A physical write-back transaction commits.
-struct AsyncStateRootBatchGuard {
+pub(super) struct AsyncStateRootBatchGuard {
     handlers: Option<Arc<crate::state_service::StateServiceCommitHandlers>>,
 }
 
 impl AsyncStateRootBatchGuard {
-    fn enter(handlers: Option<Arc<crate::state_service::StateServiceCommitHandlers>>) -> Self {
+    pub(super) fn enter(
+        handlers: Option<Arc<crate::state_service::StateServiceCommitHandlers>>,
+    ) -> Self {
         if let Some(ref h) = handlers {
             h.begin_async_batch();
         }
         Self { handlers }
     }
 
-    fn commit(mut self) -> Result<(), String> {
+    pub(super) fn commit(mut self) -> Result<(), String> {
         if let Some(h) = self.handlers.take() {
             h.finish_async_batch(true).map_err(|e| e.to_string())?;
         }
@@ -1110,10 +1112,8 @@ impl NeoSystem {
             let physical_batch_guard =
                 PhysicalBatchGuard::enter(context.state_store().ok().flatten());
             let state_handlers = self.state_commit_handlers();
-            let flat_history_guard = FlatHistoryBatchGuard::enter(
-                state_handlers.clone(),
-                !context.is_fast_sync_mode(),
-            );
+            let flat_history_guard =
+                FlatHistoryBatchGuard::enter(state_handlers.clone(), !context.is_fast_sync_mode());
             let async_batch_guard = AsyncStateRootBatchGuard::enter(state_handlers);
             let mut executions = Vec::with_capacity(blocks.len());
             for block in blocks {
@@ -1636,7 +1636,7 @@ impl NeoSystem {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn persist_block_with_store_and_resources_arc(
+    pub(super) fn persist_block_with_store_and_resources_arc(
         &self,
         block: Arc<Block>,
         update_runtime_cache: bool,
@@ -1747,7 +1747,7 @@ impl NeoSystem {
     /// active committing participant (pure post-commit `CommittedHandler` observers
     /// such as `HardforkSentinel`, `ColdSegmentHeightTracker`, and `DeferredRelayService`
     /// run right after physical batch commit and do not block `StateRootBatchSession`).
-    fn sole_state_service_handlers(
+    pub(super) fn sole_state_service_handlers(
         &self,
         context: &NeoSystemContext,
     ) -> Option<Arc<crate::state_service::StateServiceCommitHandlers>> {
@@ -1781,7 +1781,7 @@ impl NeoSystem {
         Some(handlers)
     }
 
-    fn commit_participants(
+    pub(super) fn commit_participants(
         &self,
         recorder: Arc<ExecutionRecorder>,
     ) -> Result<Vec<Arc<dyn CommitParticipant>>, String> {

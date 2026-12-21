@@ -210,11 +210,7 @@ fn execute_defense_action(
             Ok(())
         }
         OperationalAction::TightenRpcRateLimits => {
-            let _ = runtime
-                .inner
-                .host
-                .rpc_shield
-                .set_rate_limit_multiplier(4)?;
+            let _ = runtime.inner.host.rpc_shield.set_rate_limit_multiplier(4)?;
             Ok(())
         }
         OperationalAction::RelaxRpcRateLimits => {
@@ -388,8 +384,8 @@ impl AiAgentRuntime {
         let analyzed = self.inner.analyzed_events.load(Ordering::Acquire);
         let queue_cap = self.inner.config.evidence_queue_capacity.max(1);
         let in_queue = stats.enqueued.saturating_sub(analyzed) as usize;
-        let queue_fill_bps = (in_queue.min(queue_cap).saturating_mul(10_000) / queue_cap)
-            .min(10_000) as u16;
+        let queue_fill_bps =
+            (in_queue.min(queue_cap).saturating_mul(10_000) / queue_cap).min(10_000) as u16;
         let resources = self.inner.host.resource_health.resource_health_snapshot();
         let state_root_lag_blocks = self.inner.host.chain.state_root_lag_blocks();
 
@@ -538,7 +534,10 @@ impl AiAgentRuntime {
                     escalated_action,
                     outcome.target.as_deref(),
                     self.inner.adaptive_thresholds.lock().default_lease_ttl_ms,
-                    self.inner.adaptive_thresholds.lock().mempool_defense_fee_bps,
+                    self.inner
+                        .adaptive_thresholds
+                        .lock()
+                        .mempool_defense_fee_bps,
                     None,
                     "autonomous escalation after unresolved outcome verification",
                 );
@@ -956,12 +955,11 @@ impl AiAgentRuntime {
         let now = unix_time_ms();
         let clamped_ttl = AiConstitution::clamp_lease_ttl_ms(ttl_ms);
         let clean_reason = crate::ai_agent::taint::redact_secrets_in_text(reason);
-        let evicted = self.inner.host.mempool.blacklist_target(
-            trimmed,
-            clamped_ttl,
-            &clean_reason,
-            now,
-        )?;
+        let evicted =
+            self.inner
+                .host
+                .mempool
+                .blacklist_target(trimmed, clamped_ttl, &clean_reason, now)?;
         Ok(serde_json::json!({
             "blocked": true,
             "target": trimmed,
@@ -1167,7 +1165,10 @@ impl AiAgentRuntime {
                     "quarantined_targets".to_owned(),
                     serde_json::json!(quarantined_targets),
                 ),
-                ("repaired_files".to_owned(), serde_json::json!(repaired_files)),
+                (
+                    "repaired_files".to_owned(),
+                    serde_json::json!(repaired_files),
+                ),
             ]),
         );
         let (refs, hashes) = if let Ok(item) = item
@@ -1179,8 +1180,7 @@ impl AiAgentRuntime {
                 block_height,
                 None,
                 self.inner.config.rule_version.clone(),
-            )
-        {
+            ) {
             let r = vec![record.id.clone()];
             let h = vec![record.content_hash.clone()];
             self.inner.registry.lock().insert(record);

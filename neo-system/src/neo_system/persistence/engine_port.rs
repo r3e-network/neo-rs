@@ -43,8 +43,8 @@ impl SystemEngineFactory {
             stats: Arc::clone(&self.stats),
             script: None,
             script_deferred: false,
-            transfer: None,
-            has_transfer: false,
+            relaxed_transfer: None,
+            has_relaxed_transfer: false,
             trivial_ret: None,
             verification: None,
             verification_error: None,
@@ -298,8 +298,8 @@ struct SystemEnginePort {
     stats: Arc<ExecutionStats>,
     script: Option<Vec<u8>>,
     script_deferred: bool,
-    transfer: Option<Box<TransferParams>>,
-    has_transfer: bool,
+    relaxed_transfer: Option<Box<neo_execution::application_engine::RelaxedTransferParams>>,
+    has_relaxed_transfer: bool,
     trivial_ret: Option<neo_execution::application_engine::TrivialRetParams>,
     verification: Option<VerificationContext>,
     verification_error: Option<String>,
@@ -337,22 +337,36 @@ impl SystemEnginePort {
             .unwrap_or_else(|| LedgerTransactionStates::new(Vec::new()))
     }
 
-    fn store_transfer_params(&mut self, params: TransferParams) {
-        if let Some(slot) = &mut self.transfer {
+    fn store_relaxed_transfer_params(
+        &mut self,
+        params: neo_execution::application_engine::RelaxedTransferParams,
+    ) {
+        if let Some(slot) = &mut self.relaxed_transfer {
             **slot = params;
         } else {
-            self.transfer = Some(Box::new(params));
+            self.relaxed_transfer = Some(Box::new(params));
         }
-        self.has_transfer = true;
+        self.has_relaxed_transfer = true;
+    }
+
+    fn load_uncached_script(&mut self, script: Vec<u8>) -> Result<(), LedgerError> {
+        self.has_relaxed_transfer = false;
+        self.trivial_ret = None;
+        self.script = None;
+        self.script_deferred = false;
+        self.engine_mut()
+            .load_script(script, CallFlags::ALL, None)
+            .map_err(engine_error)
     }
 
     fn execute_application(&mut self, borrowed_script: Option<&[u8]>) -> VmState {
         let effective_script = self.script.as_deref().or(borrowed_script);
         let request = ExecutionRequest {
             mode: self.execution_mode,
-            transfer: self
-                .has_transfer
-                .then_some(self.transfer.as_deref())
+            transfer: None,
+            relaxed_transfer: self
+                .has_relaxed_transfer
+                .then_some(self.relaxed_transfer.as_deref())
                 .flatten(),
             trivial_ret: self.trivial_ret,
             script: effective_script,
@@ -425,6 +439,12 @@ impl NativeEnginePort for SystemEnginePort {
     }
 }
 
+#[inline]
+fn is_native_nep17_hash(bytes: &[u8]) -> bool {
+    bytes == neo_execution::GasToken::contract_hash().as_bytes()
+        || bytes == neo_execution::NeoToken::contract_hash().as_bytes()
+}
+
 impl ApplicationEnginePort for SystemEnginePort {
     fn execution_deadline(&mut self) -> Option<std::time::Instant> {
         self.engine_mut().execution_deadline()
@@ -436,50 +456,52 @@ impl ApplicationEnginePort for SystemEnginePort {
             if let Some(params) =
                 neo_execution::application_engine::parse_trivial_ret_script(&script)
             {
-                self.has_transfer = false;
+                self.has_relaxed_transfer = false;
                 self.trivial_ret = Some(params);
                 self.script = Some(script);
                 self.script_deferred = true;
                 return Ok(());
             }
-            if let Some(params) = parse_fast_path_candidate(&script) {
-                self.store_transfer_params(params);
+            if let Some(params) =
+                neo_execution::application_engine::parse_relaxed_fast_path_candidate(&script)
+                && is_native_nep17_hash(params.contract_hash_bytes())
+            {
+                self.store_relaxed_transfer_params(params);
                 self.trivial_ret = None;
                 self.script = Some(script);
                 self.script_deferred = true;
                 return Ok(());
             }
         }
-        self.has_transfer = false;
-        self.trivial_ret = None;
-        self.script = None;
-        self.script_deferred = false;
-        self.engine_mut()
-            .load_script(script, CallFlags::ALL, None)
-            .map_err(engine_error)
+        self.load_uncached_script(script)
     }
 
     fn load_script_ref(&mut self, script: &[u8]) -> Result<(), LedgerError> {
         self.verification_error = None;
-        if self.execution_mode == ExecutionMode::Auto {
+        if self.execution_mode != ExecutionMode::Canonical {
             if let Some(params) =
                 neo_execution::application_engine::parse_trivial_ret_script(script)
             {
-                self.has_transfer = false;
+                self.has_relaxed_transfer = false;
                 self.trivial_ret = Some(params);
-                self.script = None;
+                self.script =
+                    (self.execution_mode == ExecutionMode::Verify).then(|| script.to_vec());
                 self.script_deferred = true;
                 return Ok(());
             }
-            if let Some(params) = parse_fast_path_candidate(script) {
-                self.store_transfer_params(params);
+            if let Some(params) =
+                neo_execution::application_engine::parse_relaxed_fast_path_candidate(script)
+                && is_native_nep17_hash(params.contract_hash_bytes())
+            {
+                self.store_relaxed_transfer_params(params);
                 self.trivial_ret = None;
-                self.script = None;
+                self.script =
+                    (self.execution_mode == ExecutionMode::Verify).then(|| script.to_vec());
                 self.script_deferred = true;
                 return Ok(());
             }
         }
-        self.load_script(script.to_vec())
+        self.load_uncached_script(script.to_vec())
     }
 
     fn execute_allow_fault(&mut self) -> VmState {
@@ -532,7 +554,7 @@ impl ApplicationEnginePort for SystemEnginePort {
         }
         self.script = None;
         self.script_deferred = false;
-        self.has_transfer = false;
+        self.has_relaxed_transfer = false;
         self.trivial_ret = None;
         self.verification_error = None;
         self.pending_capture = None;
@@ -558,7 +580,7 @@ impl ApplicationEnginePort for SystemEnginePort {
         }
         self.script = None;
         self.script_deferred = false;
-        self.has_transfer = false;
+        self.has_relaxed_transfer = false;
         self.trivial_ret = None;
         self.verification_error = None;
         self.pending_capture = None;
@@ -585,7 +607,7 @@ impl ApplicationEnginePort for SystemEnginePort {
         }
         self.script = None;
         self.script_deferred = false;
-        self.has_transfer = false;
+        self.has_relaxed_transfer = false;
         self.trivial_ret = None;
         self.verification_error = None;
         self.pending_capture = None;

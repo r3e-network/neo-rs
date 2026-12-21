@@ -7,7 +7,7 @@
 AI-driven Neo N3 blockchain full node and CLI tools, written in Rust.
 
 [![Build Status](https://github.com/r3e-network/neo-rs/workflows/CI/badge.svg)](https://github.com/r3e-network/neo-rs/actions)
-[![Release](https://img.shields.io/badge/release-v0.26.0-brightgreen.svg)](https://github.com/r3e-network/neo-rs/releases/tag/v0.26.0)
+[![Release](https://img.shields.io/badge/release-v1.0.0-brightgreen.svg)](https://github.com/r3e-network/neo-rs/releases/tag/v1.0.0)
 [![Neo N3 Parity](https://img.shields.io/badge/Neo%20N3-v3.11.3%20parity-blue.svg)](https://github.com/neo-project/neo/releases/tag/v3.11.3)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Rust Version](https://img.shields.io/badge/rust-1.100+-blue.svg)](https://www.rust-lang.org)
@@ -41,6 +41,14 @@ Head-to-head warmed-up incremental slope (`ΔWork / ΔT`) benchmark on the same 
 - **Near-parity workloads**: On `BM-2` (`StdLib` binary serialize/deserialize), `neo-rs` is `5.94x` faster than `neo-cli` C# and virtually tied with `neo-go` (`0.97x`, `4.86 µs` vs `4.73 µs`). On cold cryptography and MPT proof RPC (`BM-3`, `BM-7a`, `BM-8`), `neo-rs` leads `neo-cli` by `3.19x–5.54x` and `neo-go` by `1.04x–1.27x`.
 - **Cold vs. warm mempool separation**: `BM-7a` feeds 5 disjoint batches of never-seen P-256 signatures (0 cache hits), isolating pure verification + sorting cost (`25,766 tx/s`). `BM-7b` reflects repeated verification (e.g., mempool-to-block replay), where `neo-rs`'s `SignatureCache` reaches `213,015 tx/s`; neither `neo-cli` nor `neo-go` maintains an equivalent verified-signature cache.
 - **\* `exec_blocks` IPC overhead disclosure**: Extra modes marked `*` in `BM-5`/`BM-6` (`Canonical*`, `Batch Fast*`, `Batch MDBX*`, `Batch+Block-STM*`) run through the `exec_blocks` oracle op, which serializes every `final_storage` KV entry as hex JSON at the end of the call (`~4–6 µs/tx` extra overhead compared to the same-harness `state_rpc_batch` path with `calls: []`). Even including that JSON dump and real disk persistence, `neo-rs` `Batch MDBX*` (`62,933 TPS`) still runs **`4.15x` faster** than in-memory `neo-cli` C# (`15,179 TPS`).
+
+## v1.0.0 Production GA Highlights
+
+- **Clean-Slate 5-Layer Architecture**: Consolidated 31+ legacy crates into **18 orthogonal production crates + 5 dev/verification tools** (45,000+ LOC removed; RocksDB, `neo-actors`, `neo-json`, duplicate VM engines retired; `37/37` acyclic `layer_boundary_tests` enforced).
+- **`MDBX + StaticFiles` Default Storage Engine**: Multi-DBI v2 layout (`INTEGERKEY + APPEND`), `512 MiB` growth step, cold `StaticFileStore` & `FlatHistoryStore` tiering, lock-free online backup/restore, and `O(1)` clean-restart hydration.
+- **`NCSP v1/v2` Compact Fast Sync & Built-In Parallel `.acc.zip`**: Zero-trust `EpochRootAnchor`-verified compact sync with algebraic empty-block span folding (~90% smaller than `chain.0.acc.zip`, **`0..=2,000,000` MainNet blocks in `363.52s`**, `41/41` anchors bit-exact), plus built-in parallel HTTP Range NGD downloader (`--fast-sync-url` custom override) and 2,048-block coalesced Stage-B async MPT batches.
+- **AI-First Autonomous Self-Healing Node & DoS Defense**: Immutable `AiConstitution`, crate-isolated `neo-probe`, Base58Check secret redaction, closed-loop OODA SRE playbooks, `--supervise` watchdog, opt-in MCP 2.0 Hermes Agent gateway (`--features mcp`), multi-dimensional `TxAnomalyFirewall`, and `O(min(|V|, |U|))` anti-churn mempool merge defeating incremental fee-bump sorting DoS.
+- **Enterprise `neo-keystore` & 16-Target 3-Way Verification**: Unified dBFT signer across multi-TEE (`SGX` / `TDX` / `SEV-SNP` / `Nitro`), TPM 2.0 Low-S, MPC-TSS, and mTLS `SignClient`; NAT64/DNS-pinning SSRF guards; **`24,409+`** deterministic parity checks + 24-core 3-way continuous soak fuzzing (`neo-rs` vs `neo-csharp v3.11.3` vs `neo-go v0.124.0`).
 
 ## v0.26.0 Performance & Quality Showcase
 
@@ -196,29 +204,31 @@ what is trusted and how to embed the module.
 ## Architecture
 
 ```
-┌─────────────────────────────────────────────────────────────┐
-│                    Application Layer                        │
-│  neo-node (Node Daemon)   neo-web (browser light client)   │
-├─────────────────────────────────────────────────────────────┤
-│              Services & Infrastructure Layer                │
-│  neo-rpc │ neo-admin │ neo-tee │ neo-hsm                   │
-├─────────────────────────────────────────────────────────────┤
-│                 VM & Protocol Layer                          │
-│  neo-vm │ neo-smart-contract │ neo-ledger │ neo-p2p          │
-│  neo-native-contracts │ neo-consensus │ neo-system          │
-├─────────────────────────────────────────────────────────────┤
-│                    Crypto Layer                             │
-│  neo-crypto                                                 │
-├─────────────────────────────────────────────────────────────┤
-│                    Foundation Layer                         │
-│  neo-primitives │ neo-json │ neo-storage │ neo-io │ neo-config│
-└─────────────────────────────────────────────────────────────┘
+┌─────────────────────────────────────────────────────────────────────────┐
+│                    L4 Daemon, AI Runtime & Tooling                      │
+│  neo-node (default: mdbx)  ·  neo-probe (opt-in)  ·  tools/*  ·  zkvm   │
+├─────────────────────────────────────────────────────────────────────────┤
+│                    L3 Services, Networking & Security                   │
+│  neo-rpc-server · neo-system · neo-consensus · neo-p2p · neo-oracle     │
+│  neo-neofs · neo-wallets · neo-keystore · neo-light-client · neo-web    │
+├─────────────────────────────────────────────────────────────────────────┤
+│                      L2 Deterministic Core Kernel                       │
+│  neo-execution (12 natives + ledger) · neo-vm (32B StackItem)           │
+│  neo-storage (MDBX + StaticFiles) · neo-mpt (StateRoot & Proofs)        │
+├─────────────────────────────────────────────────────────────────────────┤
+│                           L1 Protocol Layer                             │
+│  neo-protocol (Block/Tx/Witness/Hardfork/Scripts, zero neo-vm dep)      │
+├─────────────────────────────────────────────────────────────────────────┤
+│                      L0 Foundation (#![no_std])                         │
+│  neo-primitives (20B/32B UInt, Codec) · neo-cryptography (ECC/BLS/Hash) │
+└─────────────────────────────────────────────────────────────────────────┘
 ```
 
 ## Compatibility
 
 | neo-rs Version | Neo N3 Version | C# Reference                                                                                      |
 | -------------- | -------------- | ------------------------------------------------------------------------------------------------- |
+| **1.0.0**      | 3.11.3         | [v3.11.3](https://github.com/neo-project/neo/releases/tag/v3.11.3) with NeoVM [v3.11.3](https://github.com/neo-project/neo-vm/releases/tag/v3.11.3) (**Production GA**: 5-layer 18-crate architecture, `MDBX + StaticFiles` default, `NCSP v1/v2` compact fast sync, AI self-healing node, enterprise `neo-keystore`, 16-target 3-way parity) |
 | 0.26.0         | 3.11.3         | [v3.11.3](https://github.com/neo-project/neo/releases/tag/v3.11.3) with NeoVM [v3.11.3](https://github.com/neo-project/neo-vm/releases/tag/v3.11.3) (up to 359x persistence speedup, 129 security/DoS & parity fixes, 11,189-case differential oracle & 32,832-vector 3-way fuzzing) |
 | 0.25.0         | 3.11.3         | [v3.11.3](https://github.com/neo-project/neo/releases/tag/v3.11.3) with NeoVM [v3.11.3](https://github.com/neo-project/neo-vm/releases/tag/v3.11.3) (full 12-native-contract / 196-opcode / 43-syscall v3.11.3 alignment & modularization) |
 | 0.24.0         | 3.11.2         | [v3.11.2](https://github.com/neo-project/neo/releases/tag/v3.11.2) with NeoVM [v3.11.3](https://github.com/neo-project/neo-vm/releases/tag/v3.11.3) (security hardening, admin console, browser light client, Rust API guidelines) |
@@ -277,14 +287,14 @@ All native contract hashes match the C# reference implementation:
 
 ### Test Coverage
 
-Last verified 2026-12-16 on `v0.26.0` (`cargo test --workspace --no-fail-fast`, `cargo test -p neo-storage --features rocksdb --lib`, and `tools/parity-oracle/run_parity_suite.py --suite all --fuzz-count 3000`):
+Last verified 2026-12-21 on `v1.0.0` (`cargo clippy --workspace --all-targets --profile test` with `CARGO_BUILD_WARNINGS=deny`, `neo-node` / `neo-rpc-server` / `neo-consensus` / `neo-cryptography` / `neo-p2p` / `neo-tests` boundary gates, `tools/parity-oracle/run_parity_suite.py`, and `tools/parity-oracle/run_3way_check.py`):
 
 ```
-✅ 6,339 workspace tests passed across 216 test suites (0 failed, 46 ignored)
-✅ 273 RocksDB storage provider tests passed (0 failed)
-✅ 11,189 / 11,189 C# v3.11.3 differential parity oracle cases passed (0 failed)
-✅ 32,832 3-way differential fuzz vectors & 1,482 persisted blocks (0 C# diffs)
-✅ 100% dynamic execution coverage: 196/196 opcodes, 43/43 syscalls, 127/127 native methods
+✅ 5-layer acyclic workspace boundary gate: 37/37 passed
+✅ 0 Clippy warnings across entire workspace (--all-targets --profile test, CARGO_BUILD_WARNINGS=deny)
+✅ 24,409+ C# v3.11.3 differential parity oracle cases passed (0 failed; 196/196 opcodes, 43/43 syscalls, 127/127 natives)
+✅ 16-target 3-way continuous soak engine (neo-rs vs neo-csharp v3.11.3 vs neo-go v0.124.0): 266/266 Base64UrlDecode, 0 dbft_decode splits
+✅ NCSP v1/v2 MainNet fast sync: 0..=2,000,000 blocks in 363.52s (41/41 EpochRootAnchors bit-exact)
 ```
 
 Test counts drift as tests are added — treat the commands above, not these

@@ -49,20 +49,8 @@ const MAINNET_COMMITTEE_HEX: [&str; 7] = [
     "02486fd15702c4490a26703112a5cc1d0923fd697a33406bd5a1c00e0013b09a70",
 ];
 
-/// All 7 burst-mode targets (plus `lifecycle_hardfork_crossing` and
-/// `internal_4way_self_diff` included in [`SOAK_TARGETS`]).
+/// All 16 burst-mode and soak targets.
 pub(crate) const ALL_TARGETS: &[&str] = &[
-    "vm_cfg_and_compounds",
-    "stdlib_crypto_json",
-    "stateful_multiblock",
-    "mpt_trie_and_proofs",
-    "dbft_mixed_mesh",
-    "mempool_and_fees",
-    "wire_partition_and_rpc",
-];
-
-/// Full 10-target set used by continuous `soak` runs.
-pub(crate) const SOAK_TARGETS: &[&str] = &[
     "vm_cfg_and_compounds",
     "stdlib_crypto_json",
     "stateful_multiblock",
@@ -73,7 +61,16 @@ pub(crate) const SOAK_TARGETS: &[&str] = &[
     "lifecycle_hardfork_crossing",
     "internal_4way_self_diff",
     "wave3_fastpath_and_governance",
+    "midchain_hardfork_and_committee_turnover",
+    "witness_scopes_reentrancy_and_conflicts",
+    "plugins_indexer_and_session_rpc",
+    "block_stm_high_contention_and_policy",
+    "governance_election_and_fastpath_turnover",
+    "witness_rules_and_nep_callbacks",
 ];
+
+/// Full 16-target set used by continuous `soak` runs.
+pub(crate) const SOAK_TARGETS: &[&str] = ALL_TARGETS;
 
 /// Outcome of executing one fuzz iteration in-process inside `neo-rs`.
 #[derive(Debug)]
@@ -107,6 +104,24 @@ pub(crate) fn run_target(target: &str, data: &[u8], bitmap: &CoverageBitmap) -> 
         "wave3_fastpath_and_governance" => {
             crate::soak_probes::target_wave3_fastpath_and_governance(&mut u, bitmap)
         }
+        "midchain_hardfork_and_committee_turnover" => {
+            crate::soak_probes::target_midchain_hardfork_and_committee_turnover(&mut u, bitmap)
+        }
+        "witness_scopes_reentrancy_and_conflicts" => {
+            crate::soak_probes::target_witness_scopes_reentrancy_and_conflicts(&mut u, bitmap)
+        }
+        "plugins_indexer_and_session_rpc" => {
+            crate::soak_probes::target_plugins_indexer_and_session_rpc(&mut u, bitmap)
+        }
+        "block_stm_high_contention_and_policy" => {
+            crate::soak_probes::target_block_stm_high_contention_and_policy(&mut u, bitmap)
+        }
+        "governance_election_and_fastpath_turnover" => {
+            crate::soak_probes::target_governance_election_and_fastpath_turnover(&mut u, bitmap)
+        }
+        "witness_rules_and_nep_callbacks" => {
+            crate::soak_probes::target_witness_rules_and_nep_callbacks(&mut u, bitmap)
+        }
         _ => FuzzExecOutcome {
             new_coverage: false,
             internal_bug: Some(format!("unknown target: {target}")),
@@ -135,6 +150,34 @@ pub(crate) fn oracle_bft_account() -> UInt160 {
     })
 }
 
+pub(crate) fn oracle_committee_account() -> UInt160 {
+    static COMM: OnceLock<UInt160> = OnceLock::new();
+    *COMM.get_or_init(|| {
+        let mut points: Vec<ECPoint> = MAINNET_COMMITTEE_HEX
+            .iter()
+            .map(|h| {
+                let bytes = hex::decode(h).expect("committee hex");
+                ECPoint::from_bytes_with_curve(ECCurve::secp256r1(), &bytes).expect("ecpoint")
+            })
+            .collect();
+        points.sort_by(|a, b| {
+            let ab = a.as_bytes();
+            let bb = b.as_bytes();
+            ab[1..].cmp(&bb[1..]).then_with(|| ab[0].cmp(&bb[0]))
+        });
+        let n = points.len();
+        let m = n - (n - 1) / 2;
+        let mut sb = ScriptBuilder::new();
+        sb.emit_push_int(m as i64);
+        for p in &points {
+            sb.emit_push_byte_array(p.as_bytes());
+        }
+        sb.emit_push_int(n as i64);
+        let _ = sb.emit_syscall("System.Crypto.CheckMultisig");
+        UInt160::from_bytes(&Crypto::hash160(&sb.to_array())).expect("committee hash160")
+    })
+}
+
 fn checksig_verification_script(pubkey: &[u8]) -> Vec<u8> {
     let mut sb = ScriptBuilder::new();
     sb.emit_push_byte_array(pubkey);
@@ -142,7 +185,7 @@ fn checksig_verification_script(pubkey: &[u8]) -> Vec<u8> {
     sb.to_array()
 }
 
-fn account_from_priv(priv_key: &[u8; 32]) -> (Vec<u8>, Vec<u8>, UInt160) {
+pub(crate) fn account_from_priv(priv_key: &[u8; 32]) -> (Vec<u8>, Vec<u8>, UInt160) {
     let pub_key = Secp256r1Crypto::derive_public_key(priv_key).expect("derive pubkey");
     let ver = checksig_verification_script(&pub_key);
     let acct = UInt160::from_bytes(&Crypto::hash160(&ver)).expect("hash160");
@@ -198,6 +241,38 @@ pub(crate) fn build_pusht_tx(
     }
     buf.extend_from_slice(&w.into_bytes());
     buf
+}
+
+pub(crate) fn build_pusht_tx_with_signers(
+    nonce: u32,
+    sys_fee: i64,
+    net_fee: i64,
+    valid_until: u32,
+    signers: &[neo_protocol::payloads::Signer],
+    attrs: &[TransactionAttribute],
+    script: &[u8],
+) -> Vec<u8> {
+    let mut w = BinaryWriter::new();
+    let _ = w.write_u8(0);
+    let _ = w.write_u32(nonce);
+    let _ = w.write_i64(sys_fee);
+    let _ = w.write_i64(net_fee);
+    let _ = w.write_u32(valid_until);
+    let _ = w.write_var_int(signers.len() as u64);
+    for signer in signers {
+        let _ = signer.serialize(&mut w);
+    }
+    let _ = w.write_var_int(attrs.len() as u64);
+    for attr in attrs {
+        let _ = attr.serialize(&mut w);
+    }
+    let _ = w.write_var_bytes(script);
+    let _ = w.write_var_int(signers.len() as u64);
+    for _ in signers {
+        let _ = w.write_var_bytes(&[]);
+        let _ = w.write_var_bytes(&[OpCode::PUSHT.byte()]);
+    }
+    w.into_bytes()
 }
 
 fn build_signed_tx(
@@ -257,7 +332,33 @@ pub(crate) fn build_transfer_script(
     sb.to_array()
 }
 
-fn build_probe_contract_deploy_tx(bft: &UInt160, nonce: u32) -> (Vec<u8>, UInt160) {
+fn b64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    let mut i = 0usize;
+    while i < input.len() {
+        let b0 = input[i];
+        let b1 = if i + 1 < input.len() { input[i + 1] } else { 0 };
+        let b2 = if i + 2 < input.len() { input[i + 2] } else { 0 };
+        let triple = (u32::from(b0) << 16) | (u32::from(b1) << 8) | u32::from(b2);
+        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        if i + 1 < input.len() {
+            out.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if i + 2 < input.len() {
+            out.push(TABLE[(triple & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        i += 3;
+    }
+    out
+}
+
+pub(crate) fn build_probe_contract_deploy_tx(bft: &UInt160, nonce: u32) -> (Vec<u8>, UInt160) {
     // Minimal contract exposing `mutate(key, val, del_key)` -> Put, Delete, FindWithStart.
     let mut code = ScriptBuilder::new();
     code.emit_opcode(OpCode::INITSLOT);
@@ -1133,16 +1234,84 @@ fn target_mpt_trie_and_proofs(
         }
     }
 
+    // Build a real 2..=4 block chain deploying FuzzProbe and mutating shared-prefix keys
+    // so `state_rpc_batch` tests `getstate`, `getproof`, `findstates`, and 6-way `verifyproof`.
+    let bft = oracle_bft_account();
+    let mut nonce = u.int_in_range(1u32..=50_000).unwrap_or(1);
+    let (deploy_tx, probe_hash) = build_probe_contract_deploy_tx(&bft, nonce);
+    nonce = nonce.wrapping_add(1);
+    let mut blocks = vec![json!({
+        "block_index": 1u32,
+        "timestamp": DEFAULT_TIMESTAMP_MS + 15_000,
+        "primary_index": 0,
+        "txs": [hex::encode(deploy_tx)],
+    })];
+    let n_mut_blocks = u.int_in_range(1usize..=3).unwrap_or(2);
+    let mut last_key = vec![0xAAu8, 0x10u8, 0x01u8];
+    let mut prev_ts = DEFAULT_TIMESTAMP_MS + 15_000;
+    let probe_prefixes: &[&[u8]] = &[
+        &[0xAA, 0x10, 0x01],
+        &[0xAA, 0x10, 0x02],
+        &[0xAA, 0x1F, 0x03],
+        &[0xAA, 0x20, 0x04],
+    ];
+    for bi in 0..n_mut_blocks {
+        prev_ts += 15_000;
+        let k = probe_prefixes[u
+            .int_in_range(0usize..=(probe_prefixes.len() - 1))
+            .unwrap_or(bi % probe_prefixes.len())];
+        let dk = probe_prefixes[u
+            .int_in_range(0usize..=(probe_prefixes.len() - 1))
+            .unwrap_or((bi + 1) % probe_prefixes.len())];
+        last_key = k.to_vec();
+        let val = [u.arbitrary::<u8>().unwrap_or(0x5A); 4];
+        let mut sb = ScriptBuilder::new();
+        sb.emit_push_byte_array(dk);
+        sb.emit_push_byte_array(&val);
+        sb.emit_push_byte_array(k);
+        sb.emit_push_int(3);
+        sb.emit_opcode(OpCode::PACK);
+        sb.emit_push_int(i64::from(CallFlags::ALL.bits()));
+        sb.emit_push_byte_array(b"mutate");
+        sb.emit_push_byte_array(&probe_hash.to_bytes());
+        let _ = sb.emit_syscall("System.Contract.Call");
+        sb.emit_opcode(OpCode::RET);
+        let tx = build_pusht_tx(
+            nonce,
+            200_000_000,
+            200_000,
+            100,
+            &[(bft, WitnessScope::CALLED_BY_ENTRY)],
+            &[],
+            &sb.to_array(),
+        );
+        nonce = nonce.wrapping_add(1);
+        blocks.push(json!({
+            "block_index": (bi + 2) as u32,
+            "timestamp": prev_ts,
+            "primary_index": (bi + 1) % 7,
+            "txs": [hex::encode(tx)],
+        }));
+    }
+    let tip = blocks.len();
+    let root_ref = format!("$ROOT:{tip}");
+    let probe_display = probe_hash.to_string();
+    let find_prefix_b64 = b64_encode(&[0xAA]);
+    let key_b64 = b64_encode(&last_key);
+
     FuzzExecOutcome {
         new_coverage: new_cov,
         internal_bug,
         oracle_req: Some(json!({
             "op": "state_rpc_batch",
             "hardfork": "huyao",
-            "blocks": [],
+            "blocks": blocks,
             "calls": [
                 { "method": "getstateheight", "params": [] },
-                { "method": "getstateroot", "params": [0] },
+                { "method": "getstateroot", "params": [tip] },
+                { "method": "getstate", "params": [root_ref, probe_display, key_b64] },
+                { "method": "getproof", "params": [root_ref, probe_display, key_b64] },
+                { "method": "findstates", "params": [root_ref, probe_display, find_prefix_b64, "", 2] },
             ],
         })),
     }
@@ -1382,6 +1551,7 @@ fn target_mempool_and_fees(u: &mut Unstructured<'_>, bitmap: &CoverageBitmap) ->
     let mut steps = Vec::with_capacity(n_steps);
     let mut seen_txs: Vec<(String, UInt256)> = Vec::new();
     let mut block_candidates: Vec<(String, UInt256, Option<UInt256>)> = Vec::new();
+    let mut persisted_hashes: std::collections::HashSet<UInt256> = std::collections::HashSet::new();
     let mut new_cov = bitmap.record_edge(0x600, max_txs, 1);
 
     for i in 0..n_steps {
@@ -1427,7 +1597,9 @@ fn target_mempool_and_fees(u: &mut Unstructured<'_>, bitmap: &CoverageBitmap) ->
                 );
                 let hx = hex::encode(raw);
                 seen_txs.push((hx.clone(), h));
-                block_candidates.push((hx.clone(), h, Some(conflict_hash)));
+                if !persisted_hashes.contains(&conflict_hash) {
+                    block_candidates.push((hx.clone(), h, Some(conflict_hash)));
+                }
                 steps.push(json!({ "action": "try_add", "tx_hex": hx }));
             }
             3 if !seen_txs.is_empty() => {
@@ -1470,8 +1642,13 @@ fn target_mempool_and_fees(u: &mut Unstructured<'_>, bitmap: &CoverageBitmap) ->
                     .int_in_range(0usize..=(block_candidates.len() - 1))
                     .unwrap_or(0);
                 let (hx, tx_h, conflict_opt) = block_candidates.swap_remove(idx);
-                block_candidates
-                    .retain(|(_, h, c)| *h != tx_h && Some(*h) != conflict_opt && *c != Some(tx_h));
+                persisted_hashes.insert(tx_h);
+                block_candidates.retain(|(_, h, c)| {
+                    *h != tx_h
+                        && Some(*h) != conflict_opt
+                        && *c != Some(tx_h)
+                        && !persisted_hashes.contains(h)
+                });
                 steps.push(json!({ "action": "persist_block", "txs": [hx] }));
             }
             _ => {

@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+mod analysis;
 mod coverage;
 mod oracle_pool;
 mod shrink;
@@ -96,6 +97,16 @@ enum Commands {
         #[arg(long, default_value = "tools/parity-oracle/divergences")]
         output_dir: PathBuf,
     },
+    /// Runs deep 3-way forensics (causal blame, decoded Neo N3 storage diffs,
+    /// and instruction-level `exec_trace` alignment) on a request or divergence JSON.
+    Analyze {
+        /// Path to a divergence JSON (with `req`) or a raw oracle request JSON.
+        #[arg(long)]
+        input: PathBuf,
+        /// Optional path to write the enriched JSON forensics report.
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
 }
 
 fn main() {
@@ -145,6 +156,74 @@ fn main() {
             if let Err(err) = shrink::shrink_divergence(&repo_root, &input, &output_dir) {
                 eprintln!("shrink failed: {err}");
                 std::process::exit(1);
+            }
+        }
+        Commands::Analyze { input, output } => {
+            let raw = match std::fs::read_to_string(&input) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("read {} failed: {e}", input.display());
+                    std::process::exit(1);
+                }
+            };
+            let doc: Value = match serde_json::from_str(&raw) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("parse {} failed: {e}", input.display());
+                    std::process::exit(1);
+                }
+            };
+            let target_name = doc
+                .get("target")
+                .and_then(Value::as_str)
+                .unwrap_or("analyze")
+                .to_string();
+            let req = doc.get("req").cloned().unwrap_or(doc);
+            let mut trio = match ThreeWayTrio::spawn_from_repo(&repo_root) {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!("failed to spawn 3-way oracle trio: {e}");
+                    std::process::exit(1);
+                }
+            };
+            let (st, r_cs, r_go, r_rs) = match trio.evaluate(&req) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("3-way evaluate failed: {e}");
+                    std::process::exit(1);
+                }
+            };
+            let forensics = analysis::build_forensics_report(
+                Some(&mut trio),
+                &target_name,
+                st,
+                &req,
+                &r_cs,
+                &r_go,
+                &r_rs,
+            );
+            println!("{}", analysis::format_forensics_summary(&forensics));
+            if let Some(out_path) = output {
+                let enriched = json!({
+                    "target": target_name,
+                    "classification": st.label(),
+                    "forensics": forensics,
+                    "req": req,
+                    "responses": { "cs": r_cs, "go": r_go, "rs": r_rs },
+                });
+                if let Some(parent) = out_path.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                if let Err(e) = std::fs::write(
+                    &out_path,
+                    serde_json::to_string_pretty(&enriched).unwrap_or_default(),
+                ) {
+                    eprintln!("write {} failed: {e}", out_path.display());
+                    std::process::exit(1);
+                }
+                println!("Forensics written to {}", out_path.display());
             }
         }
         Commands::Fuzz {
@@ -277,25 +356,46 @@ fn main() {
                                 TriState::RsOutlier => {
                                     rs_n += 1;
                                     let _ = save_divergence(
-                                        &out_dir, t_name, st, req, &r_cs, &r_go, &r_rs,
+                                        &out_dir,
+                                        t_name,
+                                        st,
+                                        req,
+                                        &r_cs,
+                                        &r_go,
+                                        &r_rs,
+                                        Some(pool),
                                     );
                                 }
                                 TriState::GoOutlier => {
                                     go_n += 1;
                                     let _ = save_divergence(
-                                        &out_dir, t_name, st, req, &r_cs, &r_go, &r_rs,
+                                        &out_dir, t_name, st, req, &r_cs, &r_go, &r_rs, None,
                                     );
                                 }
                                 TriState::CsOutlier => {
                                     cs_n += 1;
                                     let _ = save_divergence(
-                                        &out_dir, t_name, st, req, &r_cs, &r_go, &r_rs,
+                                        &out_dir,
+                                        t_name,
+                                        st,
+                                        req,
+                                        &r_cs,
+                                        &r_go,
+                                        &r_rs,
+                                        Some(pool),
                                     );
                                 }
                                 TriState::ThreeWaySplit => {
                                     split_n += 1;
                                     let _ = save_divergence(
-                                        &out_dir, t_name, st, req, &r_cs, &r_go, &r_rs,
+                                        &out_dir,
+                                        t_name,
+                                        st,
+                                        req,
+                                        &r_cs,
+                                        &r_go,
+                                        &r_rs,
+                                        Some(pool),
                                     );
                                 }
                                 TriState::HarnessError => herr_n += 1,

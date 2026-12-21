@@ -21,8 +21,7 @@ use super::core::NeoSystem;
 use super::event_bus::SystemEventBus;
 use neo_execution::application_engine::execution_strategy::{
     CanonicalVerificationSource, ExecutionMode, ExecutionReport, ExecutionRequest,
-    ExecutionStrategy, ExecutionStrategyObserver, TransferParams, execute_application_script,
-    parse_fast_path_candidate,
+    ExecutionStrategy, ExecutionStrategyObserver, execute_application_script,
 };
 use neo_execution::application_engine::{
     ApplicationEngine, DirectTransferDeclineReason, EngineNativeServices, LedgerTransactionStates,
@@ -50,6 +49,7 @@ use parking_lot::Mutex;
 
 mod block_flow;
 mod empty_fast_path;
+mod empty_span_folder;
 mod engine_port;
 mod fast_path_kernel;
 mod hybrid_fast_op;
@@ -64,6 +64,7 @@ mod write_back;
 
 pub(crate) use block_flow::install_state_root_profile_sink;
 pub(crate) use empty_fast_path::SingleEmptyFastCache;
+pub use empty_span_folder::NcspBatchItem;
 pub use profile::{
     EmptyBlockProfileSnapshot, ExecutionProfileSnapshot, ExecutionStats, FastPathStatsSnapshot,
     ParallelExecutionSnapshot,

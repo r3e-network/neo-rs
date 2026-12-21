@@ -117,8 +117,9 @@ impl NodeConfig {
         if loaded.rpc.max_iterator_result_items.is_none() {
             loaded.rpc.max_iterator_result_items = base.rpc.max_iterator_result_items;
         }
-        let rpc_has_disabled = raw_rpc
-            .is_some_and(|t| t.contains_key("disabled_methods") || t.contains_key("DisabledMethods"));
+        let rpc_has_disabled = raw_rpc.is_some_and(|t| {
+            t.contains_key("disabled_methods") || t.contains_key("DisabledMethods")
+        });
         if !rpc_has_disabled {
             loaded.rpc.disabled_methods = base.rpc.disabled_methods;
         }

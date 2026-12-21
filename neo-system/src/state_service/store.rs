@@ -538,6 +538,59 @@ impl StateStoreService for StateRootStore {
         true
     }
 
+    fn on_local_roots_batch_committed(&self, state_roots: &[StateRoot]) -> bool {
+        if state_roots.is_empty() {
+            return true;
+        }
+        if state_roots
+            .iter()
+            .any(|sr| sr.version != CURRENT_VERSION || sr.witness.is_some())
+        {
+            return false;
+        }
+        let last = state_roots.last().expect("non-empty state_roots");
+        let ready = {
+            let mut staged_local_roots = self.write_lock.lock();
+            if staged_local_roots.physical_batch_depth > 0 {
+                for state_root in state_roots {
+                    if let Some(expected) = staged_local_roots.remove(state_root.index) {
+                        if expected != state_root.root_hash {
+                            return false;
+                        }
+                        staged_local_roots
+                            .deferred_batch_local_roots
+                            .push(DeferredBatchLocalRoot::Staged(state_root.index));
+                    } else {
+                        staged_local_roots
+                            .deferred_batch_local_roots
+                            .push(DeferredBatchLocalRoot::Unstaged(state_root.clone()));
+                    }
+                }
+                return true;
+            }
+            let mut last_was_staged = false;
+            for state_root in state_roots {
+                if let Some(expected) = staged_local_roots.remove(state_root.index) {
+                    if expected != state_root.root_hash {
+                        return false;
+                    }
+                    if state_root.index == last.index {
+                        last_was_staged = true;
+                    }
+                }
+            }
+            if last_was_staged {
+                self.local_root_index
+                    .fetch_max(encode_root_index(Some(last.index)), Ordering::AcqRel);
+            } else if !self.accept_local_root(last) {
+                return false;
+            }
+            staged_local_roots.drain_ready_future_roots(last.index)
+        };
+        self.promote_ready_future_roots(ready);
+        true
+    }
+
     fn discard_staged_local_root(&self, index: u32) {
         self.write_lock.lock().remove(index);
     }

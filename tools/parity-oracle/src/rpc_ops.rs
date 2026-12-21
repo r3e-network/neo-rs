@@ -1,7 +1,7 @@
 //! JSON-RPC differential handler calling `neo-rpc-server` production handlers
 //! against an in-memory `NeoSystem` populated identically to C# `RpcOps`.
 
-use crate::{DEFAULT_TIMESTAMP_MS, build_settings, open_oracle_system};
+use crate::{DEFAULT_TIMESTAMP_MS, build_settings_from_req, open_oracle_system};
 use neo_cryptography::MerkleTree;
 use neo_execution::native::NativeHelpers;
 use neo_primitives::UInt256;
@@ -83,11 +83,7 @@ pub(crate) fn build_blocks_from_req(
 }
 
 pub(crate) fn handle_rpc_batch(req: &Value, rt: &Runtime) -> Value {
-    let hardfork = req
-        .get("hardfork")
-        .and_then(Value::as_str)
-        .unwrap_or("huyao");
-    let (settings, _) = match build_settings(hardfork) {
+    let (settings, _) = match build_settings_from_req(req) {
         Ok(v) => v,
         Err(e) => return json!({ "harness_error": e }),
     };
@@ -147,6 +143,7 @@ pub(crate) fn handle_rpc_batch(req: &Value, rt: &Runtime) -> Value {
         server.register_handlers(RpcServerState::register_handlers());
     }
 
+    let mut root_displays: Vec<String> = Vec::with_capacity(per_block_meta.len());
     let per_block_json: Vec<Value> = per_block_meta
         .into_iter()
         .map(|(h, b_hash)| {
@@ -156,12 +153,17 @@ pub(crate) fn handle_rpc_batch(req: &Value, rt: &Runtime) -> Value {
             });
             if emit_state_root {
                 let root_resp = server.dispatch_jsonrpc_call(None, "getstateroot", &[json!(h)]);
-                let root_le = root_resp
+                let display = root_resp
                     .get("result")
                     .and_then(|r| r.get("roothash"))
                     .and_then(Value::as_str)
-                    .and_then(|s| s.parse::<UInt256>().ok())
+                    .unwrap_or("0x0000000000000000000000000000000000000000000000000000000000000000")
+                    .to_string();
+                let root_le = display
+                    .parse::<UInt256>()
+                    .ok()
                     .map_or_else(|| "00".repeat(32), |u| hex::encode(u.to_array()));
+                root_displays.push(display);
                 entry["state_root"] = json!(root_le);
             }
             entry
@@ -178,7 +180,11 @@ pub(crate) fn handle_rpc_batch(req: &Value, rt: &Runtime) -> Value {
                     .map_or_default(|arr| {
                         arr.iter()
                             .map(|v| match v.as_str() {
-                                Some(s) => Value::String(resolve_placeholder(s, &responses)),
+                                Some(s) => Value::String(resolve_placeholder(
+                                    s,
+                                    &responses,
+                                    &root_displays,
+                                )),
                                 None => v.clone(),
                             })
                             .collect()
@@ -199,7 +205,13 @@ pub(crate) fn handle_rpc_batch(req: &Value, rt: &Runtime) -> Value {
     })
 }
 
-fn resolve_placeholder(value: &str, responses: &[Value]) -> String {
+fn resolve_placeholder(value: &str, responses: &[Value], roots: &[String]) -> String {
+    if let Some(rest) = value.strip_prefix("$ROOT:")
+        && let Ok(idx) = rest.parse::<usize>()
+        && let Some(r) = roots.get(idx)
+    {
+        return r.clone();
+    }
     if let Some(rest) = value.strip_prefix("$SESSION:")
         && let Ok(idx) = rest.parse::<usize>()
         && let Some(resp) = responses.get(idx)

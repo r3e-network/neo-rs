@@ -1025,7 +1025,10 @@ fn merge_from_children_preserves_delete_then_readd_on_backing_key() {
 
     assert_eq!(state_of(&parent, &key), Some(TrackState::Changed));
     assert_eq!(
-        parent.try_get(&key).expect("re-added key must survive").to_value(),
+        parent
+            .try_get(&key)
+            .expect("re-added key must survive")
+            .to_value(),
         b"v1-readded"
     );
     assert_eq!(
@@ -1037,8 +1040,14 @@ fn merge_from_children_preserves_delete_then_readd_on_backing_key() {
     let parent_batch = make_parent();
     parent_batch.merge_entries_batch(
         vec![
-            (key.clone(), Trackable::new(StorageItem::default(), TrackState::Deleted)),
-            (key.clone(), Trackable::new(item(b"v2-batch"), TrackState::Added)),
+            (
+                key.clone(),
+                Trackable::new(StorageItem::default(), TrackState::Deleted),
+            ),
+            (
+                key.clone(),
+                Trackable::new(item(b"v2-batch"), TrackState::Added),
+            ),
         ],
         2,
     );
@@ -1125,7 +1134,9 @@ fn delete_unchecked_deletes_backing_entry_without_prior_read() {
         false,
         Some(Arc::new(move |k| {
             reads_ref.fetch_add(1, Ordering::Relaxed);
-            store_read.try_get(&k.to_array()).map(StorageItem::from_bytes)
+            store_read
+                .try_get(&k.to_array())
+                .map(StorageItem::from_bytes)
         })),
         None,
         untracked_read_config(),

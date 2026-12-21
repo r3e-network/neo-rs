@@ -22,8 +22,9 @@ pub use validation::{HeaderCache, HeaderCacheIter};
 
 // Re-export the ledger-owned hydration surface
 pub use hydration::{
-    LedgerHydrationError, LedgerHydrationResult, PointerField, hydrate_ledger,
-    hydrate_ledger_tip_for_checkpoint_replay, hydrate_ledger_trailing_window,
+    LedgerHydrationError, LedgerHydrationResult, PREFIX_TRACEABLE_LEDGER_FLOOR, PointerField,
+    hydrate_ledger, hydrate_ledger_tip_for_checkpoint_replay, hydrate_ledger_trailing_window,
+    read_traceable_ledger_floor,
 };
 
 // Re-export blockchain types

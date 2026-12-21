@@ -10,6 +10,8 @@ pub(crate) fn csharp_fault_exception_message(message: &str) -> String {
         "Insufficient GAS.".to_string()
     } else if stripped == "ASSERT is executed with false result" {
         "ASSERT is executed with false result.".to_string()
+    } else if let Some(reason) = stripped.strip_prefix("ABORT is executed: ") {
+        format!("ABORTMSG is executed. Reason: {reason}")
     } else if let Some(missing_method) = csharp_missing_contract_method(stripped) {
         missing_method
     } else {
@@ -50,7 +52,7 @@ fn csharp_missing_contract_method(message: &str) -> Option<String> {
     ))
 }
 
-fn unwrap_interop_service_error(message: &str) -> &str {
+pub(crate) fn unwrap_interop_service_error(message: &str) -> &str {
     const PREFIX: &str = "Interop service error: service ";
     const MARKER: &str = ", error: ";
     let Some(rest) = message.strip_prefix(PREFIX) else {

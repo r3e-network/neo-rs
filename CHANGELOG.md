@@ -2,6 +2,56 @@
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-21
+
+**Production GA** — Clean-slate 5-layer workspace architecture across **18 orthogonal production crates + 5 dev/verification tools** (195+ commits since `v0.26.0`), default **`MDBX + StaticFiles`** storage engine, zero-trust **`NCSP v1/v2`** compact fast sync (`2M` MainNet blocks in **`363.52s`**), **AI-First autonomous OODA self-healing & anti-churn mempool DoS defense**, enterprise **`neo-keystore`** (multi-TEE / HSM / TPM 2.0 / MPC-TSS), and **16-target 3-way differential verification** (`neo-rs` vs `neo-csharp v3.11.3` vs `neo-go v0.124.0`).
+
+### Architecture & Workspace Consolidation (5-Layer Acyclic DAG)
+
+- Consolidated 31+ legacy crates into **18 orthogonal production crates + 5 verification/dev tools**, removing **45,000+ LOC** of legacy/duplicate code: retired `RocksDB`, `neo-actors`, `neo-json`, `neo-codec`, duplicate VM `interpreter` / `external_vm` / Cranelift JIT, embedded RPC client SDK, unregistered `TokenManagement`, divergent native reentrancy locks, `ServiceRegistry` `dyn Any` reflection, `StackItemExt`, `StorageItem` `CacheProvider` (`-16B`), `ContractManagement` shadow cache, and hand-written `unsafe sha256_ni.rs`.
+- Enforced strict acyclic 5-layer dependency invariants (`37/37` `layer_boundary_tests`):
+  - **L0 Foundation (`#![no_std] + alloc`)**: `neo-primitives` (`20B` zero-padding `UInt160([u8; 20])`, `32B` `UInt256([u8; 32])`, zero-alloc `as_byte_slice()`, unified binary codec) and `neo-cryptography` (stateless ECC/BLS/hashing, pure-Rust `p256` on `wasm32`, `ring`/`sha2` hardware acceleration).
+  - **L1 Protocol**: `neo-protocol` (severed `neo-vm` dependency; shared contract/multisig scripts, lock-free `Header` hash, 64-shard `VerifiedWitnessCache`).
+  - **L2 Deterministic Kernel**: `neo-mpt` (`13k` LOC MPT & state-proof engine), `neo-storage` (default `MDBX` multi-DBI v2 `INTEGERKEY + APPEND` + `StaticFileStore` & `FlatHistoryStore` cold tiering), `neo-vm` (`32B` `StackItem` with sealed `24B` inline/zero-copy `VmBytes` & inline `i128` `VmInteger`, lock-free inline compound IDs, Wave-2 `fast_loop`), and `neo-execution` (static L1 open-addressed `InteropHandlerTable`, 100% direct `StackItem` native dispatch across all 12 native contracts, 64-entry `PagedLiveCursor` streaming `StorageIterator`).
+  - **L3 Services & Security**: `neo-p2p` (severed `neo-execution`), `neo-neofs`, `neo-oracle`, `neo-wallets` (severed `neo-execution`/`neo-storage`/`neo-vm`), `neo-keystore` (unified HSM/TEE/TPM/TSS/SignClient, `33k+` LOC), `neo-consensus` (pure dBFT 2.0), `neo-system` (extracted `MemoryPool`, Block-STM, async state-root pipeline), `neo-rpc-server`, and pure-WASM `neo-light-client` & `neo-web`.
+  - **L4 Daemon, AI Runtime & Tooling**: `neo-node` (defaulting to `mdbx`), opt-in `neo-probe` (`--features ai-diagnostics`), `tools/{neo-anvil, neo-validator, state-root-diff, parity-oracle, parity-fuzz}`, and `zkvm/neo-zk-guest` + SP1 `v6.10.0` NeoVM+MPT prover.
+
+### Cross-Client Performance & Ultra-Fast Sync (`NCSP v1/v2` + `.acc.zip` + Online Catch-Up)
+
+- **3-Way Warmed-Up Incremental Benchmarks** (`neo-rs v1.0.0` vs `neo-go v0.124.0` vs `neo-cli` C# `v3.11.3`, exact 3-way state/gas parity):
+  - NeoVM Compute Loop (`BM-1`): **`152.71 MIPS`** (**`6.44x`** vs C# / **`5.54x`** vs Go).
+  - Empty Block Persist + MPT `StateRoot` (`BM-4`): **`69,068 blk/s`** (**`81,845 blk/s`** batch; **`38.11x–45.16x`** vs C# / **`2.63x–3.11x`** vs Go).
+  - NEP-17 `GasToken.transfer` + MPT (`BM-5`): **`277,942 TPS`** (**`18.31x`** vs C# / **`3.09x`** vs Go).
+  - Smart Contract Storage + Iterator + MPT (`BM-6`): **`49,562 TPS`** (**`10.82x`** vs C# / **`2.84x`** vs Go).
+  - Mempool Cold ECDSA + Sort (`BM-7a`): **`25,766 tx/s`** (**`3.19x`** vs C# / **`1.18x`** vs Go); Warm `SignatureCache` (`BM-7b`): **`213,015 tx/s`** (**`23.30x`** vs C# / **`9.61x`** vs Go).
+  - MPT Proof `getproof` + `verifyproof` RPC (`BM-8`): **`69,956 QPS`** (**`5.54x`** vs C# / **`1.04x`** vs Go).
+- **`NCSP v1/v2` Compact Fast Sync (`export-ncsp` / `import-ncsp`)**: Zero-trust `EpochRootAnchor`-verified compact sync package using algebraic empty-block span folding (`EmptySpanFolder`: `O(1)` 21-committee reward & voter RPS folding + exact `LedgerContract` records, ~90% smaller than `chain.0.acc.zip`) and 512-block / 4,096-tx coalesced mixed-batch execution (`0..=2,000,000` MainNet blocks imported & verified in **`363.52s`**, `41/41` `EpochRootAnchor`s bit-exact).
+- **Streaming Sync & Execution Throughput**: Built-in parallel HTTP Range NGD `chain.0.acc.zip` downloader (`--fast-sync-url` override), 2-stage Rayon streaming zip decode + batch ECDSA pipeline, `O(1)` clean-restart hydration, 2,048-block coalesced Stage-B async MPT batches (with dedicated Rayon pool avoiding `Condvar` deadlock), deferred catch-up `PathTrie` with gap-safe atomic rebuild, Block-STM static `System.Contract.Call` DAG grouping, zero-DOM `RawCallback` & inline read RPCs, and HoL-free staggered P2P block streaming.
+- **Storage Engine (`MDBX + StaticFiles`)**: Multi-DBI v2 layout with `INTEGERKEY + APPEND`, `512 MiB` growth step, `delete_unchecked`, bounded `seek_limited_bytes` dirty-range scans, `FlatHistoryStore` batched flushes, and re-anchored runtime ledger/header caches across offline-to-P2P handoff.
+
+### AI-First Autonomous Self-Healing Node & Multi-Vector DoS Defense
+
+- **Constitutional Safety & Hermes MCP 2.0**: Immutable `AiConstitution`, crate-level key isolation (`neo-probe` has zero wallet/keystore dependencies), Base58Check WIF/NEP-2 secret redaction firewall, reversible time-bounded defense leases, hash-chained episodic memory, constitutional policy self-tuner, Hermes `SKILL.md` distiller, and opt-in MCP 2.0 gateway (`--features mcp`) with capability authz and `untrusted_onchain_data` prompt-injection fencing.
+- **Autonomous SRE & Observability**: Closed-loop OODA playbooks (`OutcomeVerifier` escalation, live peer recovery), `--supervise` watchdog & task supervisor, panic forensics (`RUNNING.lock`, poison-pill quarantine, torn-JSONL repair, AI postmortem ingestion), `/livez` + `/readyz` probes, and OpenMetrics SLIs.
+- **Anti-Churn Mempool & Multi-Vector DoS Defense**: `O(min(|V|, |U|))` mempool merge + tail-churn template reuse + dynamic anti-churn hysteresis defeating incremental fee-bump sorting DoS; multi-dimensional `TxAnomalyFirewall`, dynamic rate limiting, automatic tx/sender/script blocking, `400ms` consensus proposal budget with slow-tx eviction, and non-replay VM wall-clock deadlines.
+
+### Enterprise Keystore, Security Hardening & Rust 2024 Standards
+
+- Unified `neo-keystore` signer wired directly into dBFT consensus, multi-TEE (`SGX` / `Intel TDX` / `AMD SEV-SNP` / `AWS Nitro` with full 64-byte `report_data` nonce check & attestation-bound ephemeral CVM session keys), Windows TPM 2.0 Low-S, `RemoteTssSigningProvider` MPC-TSS, mTLS `SignClient` & `PolicyVault`, lock-free MDBX online backup/restore, and `NCON v1` compact binary consensus state codec.
+- Hardened P2P inbound/outbound slot isolation, refcounted `connected_endpoint_index` with `remote_endpoint` duplicate checks & `O(1)` `IndexSet` eviction, dBFT equivocation `ChangeView` trigger, WebSocket slow-consumer isolation, async `Semaphore` heavy-RPC gate (0 OS threads blocked), `/mcp` `disabled_methods` enforcement, PEM-only TLS (dropped `p12`/`sha1`), and unified URL / DNS-pinning / NAT64 (`64:ff9b:1::/48` blocked, `64:ff9b::/96` embedded IPv4 checked) SSRF guards.
+- Workspace-wide Rust Edition 2024 idioms, LF line endings, 40+ strict workspace lint gates (`CARGO_BUILD_WARNINGS=deny`), crate-root `unsafe` policies, and strongly-typed `RpcError` / `ClientRpcError` across all 84 public RPC signatures.
+
+### 16-Target 3-Way Differential Verification & C# `v3.11.3` Parity Fixes
+
+- Expanded `tools/parity-oracle` (`18` symmetric ops incl. instruction-level `exec_trace`, `consensus_fsm`, `mempool_sim`, `oracle_filter`/`oracle_policy`, 6-way Merkle proof cross-verification, MDBX+StaticFile & Block-STM — **`24,409+` deterministic parity cases, `0` failures**) and `tools/parity-fuzz` (24-core streaming soak engine with 8 persistent `ThreeWayTrio` pools, semantic storage forensics, and delta-debugging shrinker).
+- **Double-Confirmed & Fixed `neo-rs` Parity/Runtime Issues**:
+  - `StdLib.base64UrlDecode`: matched `.NET Base64UrlEncoder.DecodeBytes` `%`-padding and `len % 4 == 0` ASCII-whitespace standard fallback (**`266/266`** live vectors vs C# `v3.11.3`).
+  - `RecoveryMessage`: preserved wire insertion order on `serialize()`, enforced `validate()` (duplicate `validator_index` rejection) on `deserialize()`, and sorted `preparation_messages` in `build_recovery_message()` (`dbft_decode` `THREE_WAY_SPLIT` **`5 → 0`**, `CS == RS`).
+  - `is_internal_ip` NAT64 parity: blocked RFC 8215 `64:ff9b:1::/48` and delegated RFC 6052 `64:ff9b::/96` to embedded IPv4 checks (matching C# `#1169` & NeoGo `#4565`).
+  - RPC `result.exception` normalization: reused `csharp_fault_exception_message` + `unwrap_interop_service_error` across `invokescript`/`invokefunction`/`invokecontractverify`, and mapped `ABORT is executed: <reason>` → `ABORTMSG is executed. Reason: <reason>`.
+  - `RpcServer::terminate_session`: restored lazy `is_expired` check on session removal (`smart_contract` **`54/54`**).
+  - Full-pool `MemoryPool` `VerifyResult` ordering, dBFT `CommitSent` timer & pre-proposal guards, `TokensTracker` `balanceOf` stack & transfer ordering, `OracleService` quoted `charset` & `https`-only parity, and dedicated Stage-B MPT Rayon pool isolation.
+
 ## [0.26.0] - 2026-12-16
 
 ### Performance (`v0.25.0` → `v0.26.0`)

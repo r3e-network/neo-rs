@@ -225,7 +225,10 @@ impl ProbeDeterministicRule {
                     && preflight.get("classification").and_then(Value::as_str)
                         == Some("deterministic_attack_transaction")
                     && (preflight.get("vm_state").and_then(Value::as_str) != Some("FAULT")
-                        || preflight.get("attack_kind").and_then(Value::as_str).is_some());
+                        || preflight
+                            .get("attack_kind")
+                            .and_then(Value::as_str)
+                            .is_some());
                 if is_deterministic_attack {
                     ProbeRuleFindingKind::TransactionIsolationCandidate
                 } else {

@@ -128,6 +128,8 @@ func handleRequestSafe(req map[string]any) (resp map[string]any) {
 		return handleNativeSurface(req)
 	case "exec_script":
 		return handleExecScript(req)
+	case "exec_trace":
+		return handleExecTrace(req)
 	case "exec_block":
 		return handleExecBlock(req)
 	case "exec_blocks":
@@ -229,6 +231,80 @@ func buildConfig(hardfork string) (config.Blockchain, bool, error) {
 		},
 	}
 	return cfg, activateIara, nil
+}
+
+func buildConfigFromReq(req map[string]any) (config.Blockchain, bool, error) {
+	hf := getString(req, "hardfork", "huyao")
+	cfg, activateIara, err := buildConfig(hf)
+	if err != nil {
+		return cfg, false, err
+	}
+	if sched, ok := req["hardfork_schedule"].(map[string]any); ok {
+		allConfigForks := []config.Hardfork{
+			config.HFAspidochelone,
+			config.HFBasilisk,
+			config.HFCockatrice,
+			config.HFDomovoi,
+			config.HFEchidna,
+			config.HFFaun,
+			config.HFGorgon,
+			config.HFHuyao,
+		}
+		hfs := make(map[string]uint32, len(allConfigForks))
+		for _, f := range allConfigForks {
+			hfs[f.String()] = ^uint32(0)
+		}
+		for name, rawVal := range sched {
+			var hfEnum config.Hardfork
+			switch name {
+			case "aspidochelone":
+				hfEnum = config.HFAspidochelone
+			case "basilisk":
+				hfEnum = config.HFBasilisk
+			case "cockatrice":
+				hfEnum = config.HFCockatrice
+			case "domovoi":
+				hfEnum = config.HFDomovoi
+			case "echidna":
+				hfEnum = config.HFEchidna
+			case "faun":
+				hfEnum = config.HFFaun
+			case "gorgon":
+				hfEnum = config.HFGorgon
+			case "huyao":
+				hfEnum = config.HFHuyao
+			default:
+				return cfg, false, fmt.Errorf("unknown hardfork in hardfork_schedule: %s", name)
+			}
+			fVal, ok := rawVal.(float64)
+			if !ok || fVal < 0 || fVal > float64(^uint32(0)) {
+				return cfg, false, fmt.Errorf("invalid activation height for %s: %v", name, rawVal)
+			}
+			hfs[hfEnum.String()] = uint32(fVal)
+		}
+		cfg.Hardforks = hfs
+		activateIara = false
+	}
+	return cfg, activateIara, nil
+}
+
+func newChainFromReq(req map[string]any) (*core.Blockchain, *storage.MemoryStore, config.Blockchain, bool, error) {
+	cfg, activateIara, err := buildConfigFromReq(req)
+	if err != nil {
+		return nil, nil, cfg, false, err
+	}
+	mem := storage.NewMemoryStore()
+	bc, err := core.NewBlockchain(mem, cfg, nopLogger)
+	if err != nil {
+		return nil, nil, cfg, false, err
+	}
+	if activateIara {
+		b1 := buildPersistingBlock(cfg, bc.GetHeaderHash(0), 1, defaultTimestampMs)
+		if err := persistEmptyWithIara(bc, mem, b1, cfg); err != nil {
+			return nil, nil, cfg, false, err
+		}
+	}
+	return bc, mem, cfg, activateIara, nil
 }
 
 func newChain(hardfork string) (*core.Blockchain, *storage.MemoryStore, config.Blockchain, bool, error) {
@@ -546,7 +622,14 @@ func reverseBytes(in []byte) []byte {
 }
 
 func handleExecScript(req map[string]any) map[string]any {
-	hf := getString(req, "hardfork", "huyao")
+	return handleExecScriptInner(req, false)
+}
+
+func handleExecTrace(req map[string]any) map[string]any {
+	return handleExecScriptInner(req, true)
+}
+
+func handleExecScriptInner(req map[string]any, trace bool) map[string]any {
 	scriptHex := getString(req, "script_hex", "")
 	scriptBytes, err := hex.DecodeString(scriptHex)
 	if err != nil {
@@ -556,8 +639,14 @@ func handleExecScript(req map[string]any) map[string]any {
 	blockIndex := uint32(getInt64(req, "block_index", 1))
 	ts := uint64(getInt64(req, "timestamp", int64(defaultTimestampMs)))
 	withContainer := getBool(req, "with_container", true)
+	maxSteps := int(getInt64(req, "max_steps", 512))
+	if maxSteps < 1 {
+		maxSteps = 1
+	} else if maxSteps > 4096 {
+		maxSteps = 4096
+	}
 
-	bc, _, cfg, _, err := newChain(hf)
+	bc, _, cfg, _, err := newChainFromReq(req)
 	if err != nil {
 		return map[string]any{"harness_error": err.Error()}
 	}
@@ -584,7 +673,65 @@ func handleExecScript(req map[string]any) map[string]any {
 	ic.DAO = execDAO
 	ic.VM.SetGasLimit(gasLimit)
 	ic.VM.LoadScriptWithFlags(scriptBytes, callflag.All)
-	execErr := ic.Exec()
+	var execErr error
+	traceSteps := make([]any, 0)
+	traceTruncated := false
+	if trace {
+		for stepIdx := 0; stepIdx < maxSteps; stepIdx++ {
+			if ic.VM.HasHalted() || ic.VM.HasFailed() {
+				break
+			}
+			ctx := ic.VM.Context()
+			if ctx == nil || len(ic.VM.Istack()) == 0 {
+				break
+			}
+			ip, op := ctx.NextInstr()
+			callDepth := len(ic.VM.Istack())
+			gasBefore := ic.VM.GasConsumed()
+			stepErr := ic.VM.Step()
+			gasAfter := ic.VM.GasConsumed()
+			stAfter := "NONE"
+			estackDepth := 0
+			var topItem any
+			if stepErr != nil || ic.VM.HasFailed() {
+				stAfter = "FAULT"
+				execErr = stepErr
+			} else if ic.VM.HasHalted() {
+				stAfter = "HALT"
+				estackDepth = ic.VM.Estack().Len()
+				if estackDepth > 0 {
+					topItem = encodeTraceItem(ic.VM.Estack().Top().Item(), 2)
+				}
+			} else {
+				if c := ic.VM.Context(); c != nil {
+					estackDepth = c.Estack().Len()
+					if estackDepth > 0 {
+						topItem = encodeTraceItem(c.Estack().Top().Item(), 2)
+					}
+				}
+			}
+			traceSteps = append(traceSteps, map[string]any{
+				"step":         stepIdx,
+				"ip":           ip,
+				"opcode":       int(op),
+				"call_depth":   callDepth,
+				"gas_before":   gasBefore,
+				"gas_after":    gasAfter,
+				"estack_depth": estackDepth,
+				"top_item":     topItem,
+				"state_after":  stAfter,
+			})
+			if stepErr != nil || ic.VM.HasFailed() {
+				break
+			}
+		}
+		if !ic.VM.HasHalted() && !ic.VM.HasFailed() {
+			traceTruncated = true
+			execErr = ic.Exec()
+		}
+	} else {
+		execErr = ic.Exec()
+	}
 
 	stateStr := "NONE"
 	if ic.VM.HasHalted() {
@@ -634,7 +781,7 @@ func handleExecScript(req map[string]any) map[string]any {
 		gasLeft = gl.Int64()
 	}
 
-	return map[string]any{
+	out := map[string]any{
 		"vm_state":      stateStr,
 		"fee_consumed":  ic.VM.GasConsumed(),
 		"gas_left":      gasLeft,
@@ -643,6 +790,11 @@ func handleExecScript(req map[string]any) map[string]any {
 		"notifications": notifOut,
 		"storage_diff":  diffOut,
 	}
+	if trace {
+		out["truncated"] = traceTruncated
+		out["steps"] = traceSteps
+	}
+	return out
 }
 
 func collectStorageDiff(cache *storage.MemCachedStore, prefix storage.KeyPrefix) []any {
@@ -707,10 +859,161 @@ func handleExecBlocks(req map[string]any) map[string]any {
 }
 
 func execBlocksInternal(req map[string]any, single bool) map[string]any {
-	hf := getString(req, "hardfork", "huyao")
+	mode := getString(req, "mode", "single")
 	withMpt := getBool(req, "include_mpt", getBool(req, "with_mpt", false))
-	includeTxResults := getBool(req, "include_tx_results", false)
-	bc, _, cfg, _, err := newChain(hf)
+	includeTxResults := getBool(req, "include_tx_results", mode != "batch")
+
+	var blockSpecs []map[string]any
+	if !single {
+		raw, _ := req["blocks"].([]any)
+		for _, x := range raw {
+			if m, ok := x.(map[string]any); ok {
+				blockSpecs = append(blockSpecs, m)
+			}
+		}
+	}
+
+	_, hasSeedStorage := req["seed_storage"]
+	_, hasSeedBalances := req["seed_balances"]
+	_, hasSeedBlocks := req["seed_blocks"]
+	if !single && !hasSeedStorage && !hasSeedBalances && !hasSeedBlocks {
+		cfg, activateIara, err := buildConfigFromReq(req)
+		if err != nil {
+			return map[string]any{"harness_error": err.Error()}
+		}
+		if !activateIara {
+			cfg.SkipBlockVerification = true
+			cfg.VerifyTransactions = false
+			cfg.StateRootInHeader = false
+			cfg.KeepOnlyLatestState = false
+
+			mem := storage.NewMemoryStore()
+			bc, err := core.NewBlockchain(mem, cfg, nopLogger)
+			if err != nil {
+				return map[string]any{"harness_error": err.Error()}
+			}
+			go bc.Run()
+			defer bc.Close()
+
+			zeroRoot := strings.Repeat("00", 32)
+			rootHex := func(h uint32) string {
+				if !withMpt {
+					return zeroRoot
+				}
+				if sr, srErr := bc.GetStateRoot(h); srErr == nil && sr != nil {
+					return hex.EncodeToString(sr.Root.BytesBE())
+				}
+				return zeroRoot
+			}
+
+			prevHash := bc.GetHeaderHash(0)
+			perBlock := make([]any, 0, len(blockSpecs)+1)
+			perBlock = append(perBlock, map[string]any{
+				"index":      0,
+				"hash":       uint256ToDisplay(prevHash),
+				"state_root": rootHex(0),
+			})
+			for i, spec := range blockSpecs {
+				idx := uint32(getInt64(spec, "block_index", int64(i+1)))
+				ts := uint64(getInt64(spec, "timestamp", int64(defaultTimestampMs+uint64(i+1)*15000)))
+				primaryIdx := byte(getInt64(spec, "primary_index", 0))
+				b := buildPersistingBlock(cfg, prevHash, idx, ts)
+				b.PrimaryIndex = primaryIdx
+
+				txField := "txs"
+				if _, ok := spec["txs"]; !ok {
+					if _, ok2 := spec["txs_hex"]; ok2 {
+						txField = "txs_hex"
+					}
+				}
+				if txHexes, ok := spec[txField].([]any); ok {
+					txHashes := make([]util.Uint256, 0, len(txHexes))
+					for _, x := range txHexes {
+						raw, err := hex.DecodeString(x.(string))
+						if err != nil {
+							return map[string]any{"harness_error": err.Error()}
+						}
+						tx := &transaction.Transaction{}
+						br := gio.NewBinReaderFromBuf(raw)
+						tx.DecodeBinary(br)
+						if br.Err != nil {
+							return map[string]any{"harness_error": br.Err.Error()}
+						}
+						b.Transactions = append(b.Transactions, tx)
+						txHashes = append(txHashes, tx.Hash())
+					}
+					if len(txHashes) > 0 {
+						b.MerkleRoot = hash.CalcMerkleRoot(txHashes)
+					}
+				}
+				if err := bc.AddBlock(b); err != nil {
+					return map[string]any{"harness_error": err.Error()}
+				}
+				prevHash = b.Hash()
+				blkObj := map[string]any{
+					"index":      int(idx),
+					"hash":       uint256ToDisplay(prevHash),
+					"state_root": rootHex(idx),
+				}
+				if includeTxResults {
+					blockTxResults := make([]any, 0, len(b.Transactions))
+					for _, tx := range b.Transactions {
+						aers, aerErr := bc.GetAppExecResults(tx.Hash(), trigger.Application)
+						if aerErr != nil || len(aers) == 0 {
+							return map[string]any{"harness_error": fmt.Sprintf("GetAppExecResults(%s): %v", tx.Hash().StringLE(), aerErr)}
+						}
+						aer := aers[0]
+						stateStr := "FAULT"
+						if aer.VMState == vmstate.Halt {
+							stateStr = "HALT"
+						}
+						stackOut := make([]any, 0)
+						notifOut := make([]any, 0)
+						if stateStr == "HALT" {
+							for _, item := range aer.Stack {
+								stackOut = append(stackOut, encodeStackItem(item))
+							}
+							for _, ev := range aer.Events {
+								rawArgs := ev.Item.Value().([]stackitem.Item)
+								args := make([]any, 0, len(rawArgs))
+								for _, a := range rawArgs {
+									args = append(args, encodeStackItem(a))
+								}
+								notifOut = append(notifOut, map[string]any{
+									"hash":       uint160ToDisplay(ev.ScriptHash),
+									"event_name": ev.Name,
+									"state":      args,
+								})
+							}
+						}
+						var faultVal any
+						if stateStr == "FAULT" && aer.FaultException != "" {
+							faultVal = aer.FaultException
+						}
+						blockTxResults = append(blockTxResults, map[string]any{
+							"vm_state":      stateStr,
+							"fee_consumed":  aer.GasConsumed,
+							"fault":         faultVal,
+							"result_stack":  stackOut,
+							"notifications": notifOut,
+						})
+					}
+					blkObj["tx_results"] = blockTxResults
+				}
+				perBlock = append(perBlock, blkObj)
+			}
+			icEnd, err := bc.GetTestVM(trigger.Application, nil, nil)
+			if err != nil {
+				return map[string]any{"harness_error": err.Error()}
+			}
+			return map[string]any{
+				"per_block":     perBlock,
+				"final_storage": dumpContractStorage(icEnd.DAO.GetPrivate().Store, icEnd.DAO.Version.StoragePrefix),
+			}
+		}
+	}
+
+	bc, _, cfg, _, err := newChainFromReq(req)
 	if err != nil {
 		return map[string]any{"harness_error": err.Error()}
 	}
@@ -726,16 +1029,8 @@ func execBlocksInternal(req map[string]any, single bool) map[string]any {
 		return map[string]any{"harness_error": err.Error()}
 	}
 
-	var blockSpecs []map[string]any
 	if single {
 		blockSpecs = []map[string]any{req}
-	} else {
-		raw, _ := req["blocks"].([]any)
-		for _, x := range raw {
-			if m, ok := x.(map[string]any); ok {
-				blockSpecs = append(blockSpecs, m)
-			}
-		}
 	}
 	var mptStore *storage.MemCachedStore
 	var mptRoot util.Uint256
@@ -886,36 +1181,38 @@ func execBlocksInternal(req map[string]any, single bool) map[string]any {
 		return map[string]any{
 			"tx_results": allTxResults,
 			"state_root": hex.EncodeToString(mptRoot.BytesBE()),
-			"storage":    dumpContractStorage(baseDAO),
+			"storage":    dumpContractStorage(baseDAO.Store, baseDAO.Version.StoragePrefix),
 		}
 	}
 
 	return map[string]any{
 		"per_block":     perBlock,
-		"final_storage": dumpContractStorage(baseDAO),
+		"final_storage": dumpContractStorage(baseDAO.Store, baseDAO.Version.StoragePrefix),
 	}
 }
 
-func dumpContractStorage(d interface {
-	Seek(id int32, rng storage.SeekRange, f func(k, v []byte) bool)
-}) []any {
+func dumpContractStorage(st storage.Store, prefix storage.KeyPrefix) []any {
 	type kvRow struct {
 		id  int32
 		key string
 		val string
 	}
 	kvs := make([]kvRow, 0, 64)
-	for id := int32(-1); id >= -20; id-- {
-		cid := id
-		d.Seek(cid, storage.SeekRange{}, func(k, v []byte) bool {
-			kvs = append(kvs, kvRow{
-				id:  cid,
-				key: hex.EncodeToString(k),
-				val: hex.EncodeToString(v),
-			})
+	st.Seek(storage.SeekRange{Prefix: []byte{byte(prefix)}}, func(k, v []byte) bool {
+		if len(k) < 5 {
 			return true
+		}
+		cid := int32(binary.LittleEndian.Uint32(k[1:5]))
+		if cid == -4 {
+			return true
+		}
+		kvs = append(kvs, kvRow{
+			id:  cid,
+			key: hex.EncodeToString(k[5:]),
+			val: hex.EncodeToString(v),
 		})
-	}
+		return true
+	})
 	sort.Slice(kvs, func(i, j int) bool {
 		if kvs[i].id != kvs[j].id {
 			return kvs[i].id < kvs[j].id
@@ -1140,6 +1437,68 @@ func handleParseManifest(req map[string]any) map[string]any {
 		return map[string]any{"ok": false, "error": err.Error()}
 	}
 	return map[string]any{"ok": true, "stack_item_hex": hex.EncodeToString(b)}
+}
+
+func encodeTraceItem(item stackitem.Item, depth int) map[string]any {
+	if item == nil {
+		return map[string]any{"t": "Null"}
+	}
+	switch v := item.(type) {
+	case stackitem.Null:
+		return map[string]any{"t": "Null"}
+	case stackitem.Bool:
+		return map[string]any{"t": "Boolean", "v": bool(v)}
+	case *stackitem.BigInteger:
+		bi, _ := v.TryInteger()
+		return map[string]any{"t": "Integer", "v": bi.String()}
+	case *stackitem.ByteArray:
+		b := *v
+		if len(b) > 64 {
+			b = b[:64]
+		}
+		return map[string]any{"t": "ByteString", "v": hex.EncodeToString(b)}
+	case *stackitem.Buffer:
+		b := *v
+		if len(b) > 64 {
+			b = b[:64]
+		}
+		return map[string]any{"t": "Buffer", "v": hex.EncodeToString(b)}
+	case *stackitem.Struct:
+		elems := v.Value().([]stackitem.Item)
+		if depth <= 0 {
+			return map[string]any{"t": "Struct", "len": len(elems)}
+		}
+		n := len(elems)
+		if n > 8 {
+			n = 8
+		}
+		out := make([]any, 0, n)
+		for i := 0; i < n; i++ {
+			out = append(out, encodeTraceItem(elems[i], depth-1))
+		}
+		return map[string]any{"t": "Struct", "v": out}
+	case *stackitem.Array:
+		elems := v.Value().([]stackitem.Item)
+		if depth <= 0 {
+			return map[string]any{"t": "Array", "len": len(elems)}
+		}
+		n := len(elems)
+		if n > 8 {
+			n = 8
+		}
+		out := make([]any, 0, n)
+		for i := 0; i < n; i++ {
+			out = append(out, encodeTraceItem(elems[i], depth-1))
+		}
+		return map[string]any{"t": "Array", "v": out}
+	case *stackitem.Map:
+		elems := v.Value().([]stackitem.MapElement)
+		return map[string]any{"t": "Map", "len": len(elems)}
+	case *stackitem.Pointer:
+		return map[string]any{"t": "Pointer", "v": v.Position()}
+	default:
+		return map[string]any{"t": "Interop"}
+	}
 }
 
 func encodeStackItem(item stackitem.Item) map[string]any {

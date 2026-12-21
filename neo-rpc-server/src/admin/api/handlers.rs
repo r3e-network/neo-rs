@@ -419,7 +419,7 @@ mod scorecard_tests {
 
     fn base_snapshot() -> NodeSnapshot {
         NodeSnapshot {
-            version: "0.26.0".to_string(),
+            version: "1.0.0".to_string(),
             network_name: "mainnet".to_string(),
             network_magic: "0x334f454e".to_string(),
             started_at_unix: 1,

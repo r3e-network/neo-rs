@@ -3,6 +3,7 @@
 #![allow(unsafe_code)]
 
 use super::codec::{MdbxTables, bounded_reverse_interval, prefix_successor};
+use super::store::MdbxMapMode;
 use super::store::{
     MdbxStore, fetch_range_chunk, get_logical_with_tables, seek_limited_from_ro_txn,
     with_logical_with_tables,
@@ -17,18 +18,23 @@ use crate::persistence::{
     write_store::WriteStore,
 };
 use crate::types::SeekDirection;
-use super::store::MdbxMapMode;
 use libmdbx::{Database, RO, Transaction};
 use parking_lot::Mutex;
 use std::collections::BTreeMap;
+use std::hash::{Hash, Hasher};
 use std::ops::Bound;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
+
+const SECONDARY_RO_SHARDS: usize = 16;
+type SecondaryRoShard = Mutex<Option<Transaction<'static, RO, MdbxMapMode>>>;
 
 /// Point-in-time writable MVCC snapshot over an [`MdbxStore`].
 pub struct MdbxSnapshot {
     tx: Mutex<Option<(Transaction<'static, RO, MdbxMapMode>, Instant)>>,
+    secondary_txs: OnceLock<Box<[SecondaryRoShard; SECONDARY_RO_SHARDS]>>,
+    secondary_unavailable: AtomicBool,
     mvcc_id: AtomicU64,
     tables: MdbxTables,
     pending_changes: Mutex<BTreeMap<Vec<u8>, Option<Vec<u8>>>>,
@@ -69,6 +75,8 @@ impl MdbxSnapshot {
         let store_view: Arc<dyn Store> = Arc::clone(&store) as Arc<dyn Store>;
         Self {
             tx: Mutex::new(Some((tx_static, Instant::now()))),
+            secondary_txs: OnceLock::new(),
+            secondary_unavailable: AtomicBool::new(false),
             mvcc_id: AtomicU64::new(mvcc_id),
             tables,
             pending_changes: Mutex::new(BTreeMap::new()),
@@ -83,7 +91,59 @@ impl MdbxSnapshot {
     }
 
     #[inline]
+    fn current_thread_shard_index() -> usize {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        std::thread::current().id().hash(&mut hasher);
+        (hasher.finish() as usize) & (SECONDARY_RO_SHARDS - 1)
+    }
+
+    fn release_secondary_txs(&self) {
+        if let Some(shards) = self.secondary_txs.get() {
+            for shard in shards.as_ref() {
+                let _ = shard.lock().take();
+            }
+        }
+    }
+
+    #[inline]
     fn with_ro_txn<R>(&self, f: impl FnOnce(&Transaction<'_, RO, MdbxMapMode>) -> R) -> R {
+        if let Some(guard) = self.tx.try_lock() {
+            if let Some((txn, _opened_at)) = guard.as_ref() {
+                return f(txn);
+            }
+            drop(guard);
+            let fresh = MdbxStore::begin_ro_txn_resilient(&self.db)
+                .expect("MDBX begin_ro_txn after release_read_pin");
+            return f(&fresh);
+        }
+
+        let pinned_id = self.mvcc_id.load(Ordering::Acquire);
+        if pinned_id != 0 && !self.secondary_unavailable.load(Ordering::Relaxed) {
+            let shards = self
+                .secondary_txs
+                .get_or_init(|| Box::new(std::array::from_fn(|_| Mutex::new(None))));
+            let idx = Self::current_thread_shard_index();
+            let mut slot = shards[idx].lock();
+            if let Some(ref sec_tx) = *slot {
+                return f(sec_tx);
+            }
+            if !self.secondary_unavailable.load(Ordering::Acquire) {
+                let fresh = MdbxStore::begin_ro_txn_resilient(&self.db)
+                    .expect("MDBX secondary begin_ro_txn");
+                if fresh.id() == pinned_id && self.mvcc_id.load(Ordering::Acquire) == pinned_id {
+                    // SAFETY: `self.db` outlives all secondary transactions because `Drop`
+                    // clears every slot in `self.secondary_txs` before dropping `self.db`.
+                    let sec_static: Transaction<'static, RO, MdbxMapMode> =
+                        unsafe { std::mem::transmute(fresh) };
+                    *slot = Some(sec_static);
+                    return f(slot.as_ref().expect("secondary tx just inserted"));
+                }
+                self.secondary_unavailable.store(true, Ordering::Release);
+                drop(fresh);
+            }
+            drop(slot);
+        }
+
         let guard = self.tx.lock();
         if let Some((txn, _opened_at)) = guard.as_ref() {
             f(txn)
@@ -112,8 +172,11 @@ impl MdbxSnapshot {
         if let Some((_, opened)) = guard.as_ref()
             && opened.elapsed() >= max_age
         {
-            let _ = guard.take();
             self.mvcc_id.store(0, Ordering::Release);
+            self.secondary_unavailable.store(true, Ordering::Release);
+            let _ = guard.take();
+            drop(guard);
+            self.release_secondary_txs();
             return true;
         }
         false
@@ -700,7 +763,12 @@ impl StoreSnapshot for MdbxSnapshot {
 
 impl Drop for MdbxSnapshot {
     fn drop(&mut self) {
-        // Explicitly release the MVCC read transaction before dropping `self.db`.
+        // Explicitly release all MVCC read transactions before dropping `self.db`.
+        if let Some(shards) = self.secondary_txs.get_mut() {
+            for shard in shards.as_mut() {
+                let _ = shard.get_mut().take();
+            }
+        }
         let _ = self.tx.get_mut().take();
         let _ = &self.db;
     }

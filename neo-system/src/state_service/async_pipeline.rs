@@ -47,7 +47,7 @@ use tracing::{debug, error, warn};
 pub const PREFIX_PENDING_CHANGESET: u8 = 0xf5;
 
 /// Default bounded Stage-A -> Stage-B queue capacity (blocks).
-pub const DEFAULT_ASYNC_QUEUE_CAPACITY: usize = 8_192;
+pub const DEFAULT_ASYNC_QUEUE_CAPACITY: usize = 4_096;
 
 /// Default maximum queued blocks drained into a single Stage-B atomic commit.
 pub const DEFAULT_ASYNC_MAX_BATCH_SIZE: usize = 2_048;
@@ -55,7 +55,7 @@ pub const DEFAULT_ASYNC_MAX_BATCH_SIZE: usize = 2_048;
 /// Default bounded pending-changeset memory cap between Stage A and Stage B (256 MiB).
 pub const DEFAULT_ASYNC_MAX_QUEUED_BYTES: usize = 256 * 1024 * 1024;
 
-const ASYNC_NODE_CACHE_CAPACITY: usize = 65_536;
+const ASYNC_NODE_CACHE_CAPACITY: usize = 262_144;
 const MAX_JOURNAL_ENTRIES: usize = 1_000_000;
 const MAX_JOURNAL_ENTRY_BYTES: usize = 16 * 1024 * 1024;
 
@@ -109,12 +109,14 @@ fn estimate_changeset_bytes(changeset: &[(Vec<u8>, Option<Vec<u8>>)]) -> u64 {
     })
 }
 
-/// One block's contract-storage changeset handed from Stage A to Stage B.
+/// One block's (or folded empty-block span's) contract-storage changeset handed from Stage A to Stage B.
 #[derive(Debug, Clone)]
 pub struct AsyncBlockWork {
-    /// Block height (`>= 0`).
+    /// First block height represented by this work item (`== height` for single blocks).
+    pub span_start_height: u32,
+    /// Last (inclusive) block height represented by this work item (`>= span_start_height`).
     pub height: u32,
-    /// Block hash (for diagnostics and downstream observers).
+    /// Block hash of `height` (for diagnostics and downstream observers).
     pub block_hash: UInt256,
     /// Contract storage changes (excluding Ledger `-4` and StateService `i32::MIN`).
     /// `Some(bytes)` = upsert, `None` = delete.
@@ -327,8 +329,7 @@ pub fn decode_changeset_journal(
 fn stage_b_rayon_pool() -> Option<&'static rayon::ThreadPool> {
     static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
     POOL.get_or_init(|| {
-        let threads = std::thread::available_parallelism()
-            .map_or(2, |n| n.get().clamp(2, 4));
+        let threads = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4));
         rayon::ThreadPoolBuilder::new()
             .num_threads(threads)
             .thread_name(|idx| format!("neo-mpt-stage-b-hash-{idx}"))
@@ -433,6 +434,7 @@ struct StageBWorker {
     state_store: Option<Arc<dyn StateStoreService>>,
     config: AsyncStateRootConfig,
     expected_next_height: u32,
+    recovered_horizon: Option<u32>,
     current_root: Option<UInt256>,
     current_root_node: Option<Node>,
     node_cache: Option<Arc<GlobalNodeCache>>,
@@ -599,6 +601,7 @@ impl StageBWorker {
             state_store,
             config,
             expected_next_height,
+            recovered_horizon: None,
             current_root: recovered_root,
             current_root_node: None,
             node_cache,
@@ -613,6 +616,7 @@ impl StageBWorker {
         } else {
             (recovered_height, recovered_root)
         };
+        worker.recovered_horizon = height;
         Ok((worker, height, root))
     }
 
@@ -667,6 +671,7 @@ impl StageBWorker {
                         }
                         let changeset = decode_changeset_journal(item.value())?;
                         chunk.push(AsyncBlockWork {
+                            span_start_height: height,
                             height,
                             block_hash: UInt256::zero(),
                             changeset,
@@ -718,14 +723,17 @@ impl StageBWorker {
         debug_assert!(!batch.is_empty());
         // Fail closed on any gap, duplicate, or out-of-order height before mutating state.
         let mut expected = self.expected_next_height;
+        let mut logical_blocks_processed = 0u64;
         for work in batch.iter() {
-            if work.height != expected {
+            if work.span_start_height > work.height || work.span_start_height != expected {
                 return Err(StateServiceError::new(format!(
-                    "async MPT Stage-B received non-contiguous height {} (expected {expected})",
-                    work.height
+                    "async MPT Stage-B received non-contiguous span {}..={} (expected {expected})",
+                    work.span_start_height, work.height
                 )));
             }
-            expected = expected.checked_add(1).ok_or_else(|| {
+            logical_blocks_processed = logical_blocks_processed
+                .saturating_add(u64::from(work.height - work.span_start_height) + 1);
+            expected = work.height.checked_add(1).ok_or_else(|| {
                 StateServiceError::new("async MPT Stage-B block height overflowed u32")
             })?;
         }
@@ -733,6 +741,14 @@ impl StageBWorker {
         let mut cache = StoreCache::new_from_snapshot(self.store.snapshot());
         let snapshot = cache.data_cache();
         let mut committed_roots: Vec<StateRoot> = Vec::with_capacity(batch.len());
+        let batch_has_folded_span = batch.iter().any(|w| w.span_start_height < w.height);
+        if batch_has_folded_span && self.flat_history.is_some() {
+            debug!(
+                target: "neo::state_service",
+                "detaching flat history store during non-contiguous folded-span import"
+            );
+            self.flat_history = None;
+        }
         let mut undo_records: Vec<(
             u32,
             UInt256,
@@ -763,7 +779,8 @@ impl StageBWorker {
             let mut changes: Vec<(Vec<u8>, Option<Vec<u8>>)> = folded.into_iter().collect();
             let (root_hash, root_node) = self.apply_single_changeset(snapshot, &mut changes)?;
             let state_root = StateRoot::new_current(tip.height, root_hash);
-            stage_state_root_record(snapshot, &state_root)?;
+            let known_fresh = self.recovered_horizon.is_none_or(|h| tip.height > h);
+            stage_state_root_record(snapshot, &state_root, known_fresh)?;
             committed_roots.push(state_root);
             root_node
         } else if !self.config.full_state {
@@ -795,7 +812,7 @@ impl StageBWorker {
             for work in batch.iter_mut() {
                 let prev_root = working_root_hash.unwrap_or_else(UInt256::zero);
                 let mut changes = std::mem::take(&mut work.changeset);
-                if changes.len() > 1 {
+                if changes.len() > 1 && !changes.windows(2).all(|w| w[0].0 < w[1].0) {
                     changes.sort_by(|a, b| a.0.cmp(&b.0));
                     coalesce_sorted_last_write_wins(&mut changes);
                 }
@@ -812,16 +829,15 @@ impl StageBWorker {
                     } else {
                         trie.rehash_in_memory_with_parallelism(parallel)
                             .map_err(|e| {
-                                StateServiceError::new(format!(
-                                    "async path MPT rehash failed: {e}"
-                                ))
+                                StateServiceError::new(format!("async path MPT rehash failed: {e}"))
                             })?
                     }
                 };
                 let state_root = StateRoot::new_current(work.height, root_hash);
-                stage_state_root_record(snapshot, &state_root)?;
+                let known_fresh = self.recovered_horizon.is_none_or(|h| work.height > h);
+                stage_state_root_record(snapshot, &state_root, known_fresh)?;
                 if self.flat_history.is_some() && root_hash != prev_root {
-                    crate::state_service::commit_handlers::stage_root_height_in_snapshot(
+                    crate::state_service::commit_handlers::stage_root_height_raw_in_snapshot(
                         snapshot,
                         &root_hash,
                         work.height,
@@ -851,7 +867,7 @@ impl StageBWorker {
             for work in batch.iter_mut() {
                 let prev_root = working_root_hash.unwrap_or_else(UInt256::zero);
                 let mut changes = std::mem::take(&mut work.changeset);
-                if changes.len() > 1 {
+                if changes.len() > 1 && !changes.windows(2).all(|w| w[0].0 < w[1].0) {
                     // Stable sort preserves last-write-wins ordering if a caller submits
                     // multiple mutations for the same key within one changeset.
                     changes.sort_by(|a, b| a.0.cmp(&b.0));
@@ -864,9 +880,10 @@ impl StageBWorker {
                     &mut changes,
                 )?;
                 let state_root = StateRoot::new_current(work.height, root_hash);
-                stage_state_root_record(snapshot, &state_root)?;
+                let known_fresh = self.recovered_horizon.is_none_or(|h| work.height > h);
+                stage_state_root_record(snapshot, &state_root, known_fresh)?;
                 if self.flat_history.is_some() {
-                    crate::state_service::commit_handlers::stage_root_height_in_snapshot(
+                    crate::state_service::commit_handlers::stage_root_height_raw_in_snapshot(
                         snapshot,
                         &root_hash,
                         work.height,
@@ -890,18 +907,12 @@ impl StageBWorker {
         let last_root = committed_roots.last().expect("non-empty roots").clone();
 
         // Atomically advance `PREFIX_LOCAL_ROOT_INDEX` and remove processed journal entries.
-        let cursor_key = StorageKey::create(STATE_ROOT_STORAGE_ID, PREFIX_LOCAL_ROOT_INDEX);
-        let cursor_item =
-            StorageItem::from_bytes(u64::from(last_root.index).to_be_bytes().to_vec());
-        if snapshot.try_get_uncached(&cursor_key).is_some() {
-            snapshot
-                .try_update(cursor_key, cursor_item)
-                .map_err(|e| StateServiceError::new(format!("update local root cursor: {e}")))?;
-        } else {
-            snapshot
-                .try_add(cursor_key, cursor_item)
-                .map_err(|e| StateServiceError::new(format!("add local root cursor: {e}")))?;
-        }
+        let mut cursor_raw_key = [0u8; 5];
+        cursor_raw_key[..4].copy_from_slice(&STATE_ROOT_STORAGE_ID.to_le_bytes());
+        cursor_raw_key[4] = PREFIX_LOCAL_ROOT_INDEX;
+        snapshot
+            .stage_bulk_raw_slice(&cursor_raw_key, &u64::from(last_root.index).to_be_bytes())
+            .map_err(|e| StateServiceError::new(format!("stage local root cursor: {e}")))?;
 
         if self.config.journal_changesets {
             for work in batch.iter().filter(|w| w.journaled) {
@@ -929,10 +940,23 @@ impl StageBWorker {
                 }
             } else {
                 let mut history_batch = Vec::with_capacity(undo_records.len());
-                for (h, prev_root, new_root, reverse_opt) in undo_records {
+                let total_undo = undo_records.len();
+                let ring_keep_from = self.undo_ring.as_ref().map_or(total_undo, |ring| {
+                    total_undo.saturating_sub(ring.max_depth())
+                });
+                if let Some(ref ring) = self.undo_ring
+                    && ring_keep_from > 0
+                {
+                    ring.clear();
+                }
+                let has_history = self.flat_history.is_some();
+                for (idx, (h, prev_root, new_root, reverse_opt)) in
+                    undo_records.into_iter().enumerate()
+                {
                     match reverse_opt {
                         Some(reverse) => {
-                            if self.flat_history.is_some() {
+                            let need_ring = self.undo_ring.is_some() && idx >= ring_keep_from;
+                            if has_history && need_ring {
                                 history_batch.push(
                                     neo_storage::persistence::providers::static_file::FlatHistoryRecord {
                                         height: h,
@@ -941,8 +965,19 @@ impl StageBWorker {
                                         reverse_changes: reverse.clone(),
                                     },
                                 );
-                            }
-                            if let Some(ref ring) = self.undo_ring {
+                                if let Some(ref ring) = self.undo_ring {
+                                    ring.record_block(h, prev_root, new_root, reverse);
+                                }
+                            } else if has_history {
+                                history_batch.push(
+                                    neo_storage::persistence::providers::static_file::FlatHistoryRecord {
+                                        height: h,
+                                        prev_root: prev_root.to_array(),
+                                        new_root: new_root.to_array(),
+                                        reverse_changes: reverse,
+                                    },
+                                );
+                            } else if need_ring && let Some(ref ring) = self.undo_ring {
                                 ring.record_block(h, prev_root, new_root, reverse);
                             }
                         }
@@ -958,12 +993,22 @@ impl StageBWorker {
                 {
                     let durable = history_batch.len() == 1;
                     if let Err(err) = history.append_blocks_batch(&history_batch, durable) {
-                        warn!(
-                            target: "neo::state_service",
-                            count = history_batch.len(),
-                            error = %err,
-                            "failed to append async flat history reverse changesets"
-                        );
+                        if err.to_string().contains("not contiguous") {
+                            debug!(
+                                target: "neo::state_service",
+                                count = history_batch.len(),
+                                error = %err,
+                                "detaching flat history store after non-contiguous height jump"
+                            );
+                            self.flat_history = None;
+                        } else {
+                            warn!(
+                                target: "neo::state_service",
+                                count = history_batch.len(),
+                                error = %err,
+                                "failed to append async flat history reverse changesets"
+                            );
+                        }
                     }
                 }
             }
@@ -972,8 +1017,10 @@ impl StageBWorker {
         // Update warm root baseline only AFTER physical commit succeeded.
         self.expected_next_height = expected;
         self.current_root = Some(last_root.root_hash);
-        self.blocks_since_dehydration = self.blocks_since_dehydration.saturating_add(batch.len());
-            let mut retained = next_root_node;
+        self.blocks_since_dehydration = self
+            .blocks_since_dehydration
+            .saturating_add(logical_blocks_processed.min(usize::MAX as u64) as usize);
+        let mut retained = next_root_node;
         if self.blocks_since_dehydration >= 64 {
             self.blocks_since_dehydration = 0;
             if retained.exceeds_resolved_nodes(ASYNC_NODE_CACHE_CAPACITY) {
@@ -991,19 +1038,24 @@ impl StageBWorker {
         let (warm_nodes, warm_bytes) = retained.resolved_retention_stats();
         self.current_root_node = Some(retained);
 
-        if let Some(ref state_store) = self.state_store {
-            for sr in &committed_roots {
-                if !state_store.on_local_root_committed(sr) {
-                    warn!(
-                        target: "neo::state_service",
-                        index = sr.index,
-                        "state store service rejected async Stage-B committed root"
-                    );
-                }
-            }
+        if let Some(ref state_store) = self.state_store
+            && !state_store.on_local_roots_batch_committed(&committed_roots)
+        {
+            warn!(
+                target: "neo::state_service",
+                count = committed_roots.len(),
+                last_index = last_root.index,
+                "state store service rejected async Stage-B committed root batch"
+            );
         }
 
-        Ok((last_root.index, last_root.root_hash, folded_away, warm_nodes as u64, warm_bytes as u64))
+        Ok((
+            last_root.index,
+            last_root.root_hash,
+            folded_away,
+            warm_nodes as u64,
+            warm_bytes as u64,
+        ))
     }
 
     fn apply_single_changeset(
@@ -1094,8 +1146,19 @@ impl StageBWorker {
 fn stage_state_root_record(
     snapshot: &PersistenceDataCache,
     state_root: &StateRoot,
+    known_fresh: bool,
 ) -> Result<(), StateServiceError> {
     let raw_key = state_root_record_raw_key(state_root.index);
+    if known_fresh && state_root.witness.is_none() {
+        let mut root_val = [0u8; 34];
+        root_val[..32].copy_from_slice(state_root.root_hash.as_ref());
+        root_val[32] = state_root.version;
+        root_val[33] = 0;
+        snapshot
+            .stage_bulk_raw_slice(&raw_key, &root_val)
+            .map_err(|e| StateServiceError::new(format!("stage state root: {e}")))?;
+        return Ok(());
+    }
     let key = state_root_record_key(state_root.index);
     if let Some(existing) = snapshot.try_get_uncached(&key) {
         let decoded = deserialize_state_root_record(state_root.index, existing.value())
@@ -1288,7 +1351,14 @@ impl AsyncStateRootPipeline {
             Arc<neo_storage::persistence::providers::static_file::FlatHistoryStore>,
         >,
     ) -> Result<Self, StateServiceError> {
-        Self::start_with_history_and_cache(store, state_store, config, undo_ring, flat_history, None)
+        Self::start_with_history_and_cache(
+            store,
+            state_store,
+            config,
+            undo_ring,
+            flat_history,
+            None,
+        )
     }
 
     /// Variant of [`Self::start_with_history`] sharing an existing `GlobalNodeCache`
@@ -1498,13 +1568,13 @@ impl AsyncStateRootPipeline {
         let mut expected_height = self.submit_next_height.lock();
         let mut check = *expected_height;
         for work in &works {
-            if work.height != check {
+            if work.span_start_height > work.height || work.span_start_height != check {
                 return Err(StateServiceError::new(format!(
-                    "async MPT pipeline received out-of-order height {} (expected {check})",
-                    work.height
+                    "async MPT pipeline received out-of-order span {}..={} (expected {check})",
+                    work.span_start_height, work.height
                 )));
             }
-            check = check.checked_add(1).ok_or_else(|| {
+            check = work.height.checked_add(1).ok_or_else(|| {
                 StateServiceError::new("async MPT pipeline height overflowed u32")
             })?;
         }
@@ -1548,13 +1618,17 @@ impl AsyncStateRootPipeline {
                 }
                 guard.queued_bytes = guard.queued_bytes.saturating_add(chunk_bytes);
             }
-            self.shared.queued_blocks.fetch_add(chunk_len, Ordering::AcqRel);
+            self.shared
+                .queued_blocks
+                .fetch_add(chunk_len, Ordering::AcqRel);
             let prev_submitted = self
                 .shared
                 .submitted_height
                 .fetch_max(encode_opt_u32(Some(chunk_last_height)), Ordering::AcqRel);
             if let Err(err) = sender.send(chunk) {
-                self.shared.queued_blocks.fetch_sub(chunk_len, Ordering::AcqRel);
+                self.shared
+                    .queued_blocks
+                    .fetch_sub(chunk_len, Ordering::AcqRel);
                 self.shared
                     .submitted_height
                     .store(prev_submitted, Ordering::Release);
@@ -1814,6 +1888,7 @@ mod tests {
 
                 pipeline
                     .submit(AsyncBlockWork {
+                        span_start_height: h,
                         height: h,
                         block_hash: UInt256::zero(),
                         changeset: changes,
@@ -1904,6 +1979,7 @@ mod tests {
             let changes = sample_changes(h);
             ref_trie.apply_batch(&changes).expect("ref apply");
             works.push(AsyncBlockWork {
+                span_start_height: h,
                 height: h,
                 block_hash: UInt256::zero(),
                 changeset: changes,
@@ -1990,6 +2066,7 @@ mod tests {
         let dup_key = StorageKey::new(7, vec![0xAA]).to_array();
         pipeline
             .submit(AsyncBlockWork {
+                span_start_height: 0,
                 height: 0,
                 block_hash: UInt256::zero(),
                 changeset: vec![
@@ -2004,6 +2081,7 @@ mod tests {
         assert!(
             pipeline
                 .submit(AsyncBlockWork {
+                    span_start_height: 2,
                     height: 2,
                     block_hash: UInt256::zero(),
                     changeset: Vec::new(),
@@ -2015,6 +2093,7 @@ mod tests {
         assert!(
             pipeline
                 .submit(AsyncBlockWork {
+                    span_start_height: 0,
                     height: 0,
                     block_hash: UInt256::zero(),
                     changeset: Vec::new(),

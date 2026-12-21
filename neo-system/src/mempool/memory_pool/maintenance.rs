@@ -326,7 +326,10 @@ impl MemoryPool {
 
             if let Some(fw) = &self.tx_firewall
                 && fw
-                    .check_transaction(&item.transaction, neo_primitives::time_provider::unix_millis())
+                    .check_transaction(
+                        &item.transaction,
+                        neo_primitives::time_provider::unix_millis(),
+                    )
                     .is_some()
             {
                 let _ = self.try_remove_unverified(hash);

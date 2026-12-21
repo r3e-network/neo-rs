@@ -183,8 +183,7 @@ impl DefenseLeaseManager {
                 if connected_peers <= AiConstitution::ABSOLUTE_MIN_HEALTHY_PEERS {
                     return Err(DefenseRejection::MinHealthyPeersViolation);
                 }
-                if self.active_peer_ban_count()
-                    >= AiConstitution::ABSOLUTE_MAX_CONCURRENT_PEER_BANS
+                if self.active_peer_ban_count() >= AiConstitution::ABSOLUTE_MAX_CONCURRENT_PEER_BANS
                 {
                     return Err(DefenseRejection::MaxPeerBansReached);
                 }
@@ -269,7 +268,11 @@ impl DefenseLeaseManager {
     pub fn abort_grant(&mut self, lease_id: &str) -> Option<DefenseLease> {
         let pos = self.leases.iter().position(|l| l.lease_id == lease_id)?;
         let removed = self.leases.remove(pos);
-        let key = format!("{:?}:{}", removed.action, removed.target.as_deref().unwrap_or("*"));
+        let key = format!(
+            "{:?}:{}",
+            removed.action,
+            removed.target.as_deref().unwrap_or("*")
+        );
         self.cooldowns.remove(&key);
         if let Some(ts_pos) = self
             .recent_grants_ms

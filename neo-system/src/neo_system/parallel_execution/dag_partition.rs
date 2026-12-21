@@ -18,7 +18,7 @@
 
 use hashbrown::HashMap;
 use neo_execution::application_engine::execution_strategy::{
-    parse_fast_path_candidate, parse_trivial_ret_script,
+    parse_relaxed_fast_path_candidate, parse_trivial_ret_script,
 };
 use neo_execution::{GasToken, NeoToken};
 use neo_primitives::UInt160;
@@ -144,6 +144,7 @@ impl DagPartition {
         let mut last_touch: HashMap<(i32, UInt160), usize> = HashMap::with_capacity(len * 2);
         let mut last_user_token_touch: HashMap<(UInt160, UInt160), usize> = HashMap::new();
         let mut last_contract_touch: HashMap<UInt160, usize> = HashMap::new();
+        let mut last_opaque_sender_touch: HashMap<UInt160, usize> = HashMap::new();
         let mut predecessor = vec![None; len];
         let mut has_dynamic = false;
         let mut all_fast_eligible = true;
@@ -155,7 +156,7 @@ impl DagPartition {
                 footprints.push(TxFootprint::Pure);
                 continue;
             }
-            if let Some(params) = parse_fast_path_candidate(script)
+            if let Some(params) = parse_relaxed_fast_path_candidate(script)
                 && let (Ok(contract_hash), Ok(from), Ok(to)) = (
                     UInt160::from_bytes(params.contract_hash_bytes()),
                     UInt160::from_bytes(params.from_bytes()),
@@ -241,9 +242,18 @@ impl DagPartition {
             dynamic_indices.push(idx);
             footprints.push(TxFootprint::Dynamic);
             // Group dynamic transactions that statically target the same contract
-            // (`PUSHDATA1(20B) + SYSCALL(System.Contract.Call)`) into one ordered
-            // component so hot DEX/dApp contracts run without speculative rollbacks.
-            for target in scan_static_contract_calls(script) {
+            // (`PUSHDATA1(20B) + SYSCALL(System.Contract.Call)` or multi-call router /
+            // slot-staged scripts) into one ordered component so hot DEX/dApp contracts
+            // run without speculative rollbacks.
+            let static_targets = scan_static_contract_calls_for_tx(tx);
+            if static_targets.is_empty()
+                && let Some(sender) = tx.signers().first().map(|s| s.account)
+                && let Some(prev) = last_opaque_sender_touch.insert(sender, idx)
+            {
+                uf.union(prev, idx);
+                predecessor[idx] = predecessor[idx].map_or(Some(prev), |cur| Some(cur.max(prev)));
+            }
+            for target in static_targets {
                 if let Some(prev) = last_contract_touch.insert(target, idx) {
                     uf.union(prev, idx);
                     predecessor[idx] =
@@ -292,12 +302,127 @@ impl DagPartition {
     }
 }
 
+/// Scans a transaction's bytecode for literal contract targets invoked via
+/// `System.Contract.Call`, handling both direct `PUSHDATA1(20B) + SYSCALL` pairs
+/// and multi-call router / slot-staged scripts (`PUSHDATA1(20B) + STLOC* ...
+/// LDLOC* + SYSCALL`). Non-signer 20-byte literals are only included when the
+/// script contains more `System.Contract.Call` syscalls than direct pairs, capped
+/// at 8 extra literals to avoid over-merging pathological data scripts.
+pub(super) fn scan_static_contract_calls_for_tx(tx: &Transaction) -> Vec<UInt160> {
+    const MAX_EXTRA_ROUTER_TARGETS: usize = 8;
+    let script = tx.script();
+    let call_hash = contract_call_hash();
+    let mut direct_targets = Vec::new();
+    let mut other_20b_literals = Vec::new();
+    let mut syscall_call_count = 0usize;
+    let mut ip = 0usize;
+    while ip < script.len() {
+        let op = script[ip];
+        if op == OP_PUSHDATA1 {
+            let Some(&data_len) = script.get(ip + 1) else {
+                break;
+            };
+            let len = usize::from(data_len);
+            let data_start = ip + 2;
+            let Some(data_end) = data_start.checked_add(len) else {
+                break;
+            };
+            if data_end > script.len() {
+                break;
+            }
+            if len == UInt160::LENGTH
+                && let Ok(hash) = UInt160::from_bytes(&script[data_start..data_end])
+            {
+                if script.get(data_end) == Some(&OP_SYSCALL)
+                    && script.get(data_end + 1..data_end + 5) == Some(call_hash.as_slice())
+                {
+                    syscall_call_count += 1;
+                    if !direct_targets.contains(&hash) {
+                        direct_targets.push(hash);
+                    }
+                    ip = data_end + 5;
+                    continue;
+                }
+                if !tx.signers().iter().any(|s| s.account == hash)
+                    && !other_20b_literals.contains(&hash)
+                {
+                    other_20b_literals.push(hash);
+                }
+            }
+            ip = data_end;
+            continue;
+        }
+        if op == OP_SYSCALL && script.get(ip + 1..ip + 5) == Some(call_hash.as_slice()) {
+            syscall_call_count += 1;
+            ip += 5;
+            continue;
+        }
+        let step = match op {
+            0x00 | 0x22 | 0x24 | 0x26 | 0x28 | 0x2A | 0x2C | 0x2E | 0x30 | 0x32 | 0x34 | 0x3D
+            | 0x56 | 0x5F | 0x67 | 0x6F | 0x77 | 0x7F | 0x87 | 0xDB | 0xDC => 2,
+            0x01 | 0x37 | 0x3B | 0x57 => 3,
+            0x02 | 0x0A | 0x23 | 0x25 | 0x27 | 0x29 | 0x2B | 0x2D | 0x2F | 0x31 | 0x33 | 0x35
+            | 0x3E | 0x41 => 5,
+            0x03 | 0x3C => 9,
+            0x04 => 17,
+            0x05 => 33,
+            0x0D => {
+                let Some(len_bytes) = script.get(ip + 1..ip + 3) else {
+                    break;
+                };
+                let data_len = u16::from_le_bytes([len_bytes[0], len_bytes[1]]) as usize;
+                match (ip + 3).checked_add(data_len) {
+                    Some(next) if next <= script.len() => {
+                        ip = next;
+                        continue;
+                    }
+                    _ => break,
+                }
+            }
+            0x0E => {
+                let Some(len_bytes) = script.get(ip + 1..ip + 5) else {
+                    break;
+                };
+                let data_len =
+                    u32::from_le_bytes([len_bytes[0], len_bytes[1], len_bytes[2], len_bytes[3]])
+                        as usize;
+                match (ip + 5).checked_add(data_len) {
+                    Some(next) if next <= script.len() => {
+                        ip = next;
+                        continue;
+                    }
+                    _ => break,
+                }
+            }
+            _ => 1,
+        };
+        ip = match ip.checked_add(step) {
+            Some(next) if next <= script.len() => next,
+            _ => break,
+        };
+    }
+    if syscall_call_count > direct_targets.len() {
+        let mut added = 0usize;
+        for hash in other_20b_literals {
+            if !direct_targets.contains(&hash) {
+                direct_targets.push(hash);
+                added += 1;
+                if added >= MAX_EXTRA_ROUTER_TARGETS {
+                    break;
+                }
+            }
+        }
+    }
+    direct_targets
+}
+
 /// Scans NeoVM bytecode for literal `PUSHDATA1(20B) + SYSCALL(System.Contract.Call)`
 /// sequences so dynamic calls targeting the same contract share a scheduling component.
 ///
 /// Only acts as a conservative scheduling hint; `MvMemory` still verifies exact runtime
 /// read/write sets before committing.
-fn scan_static_contract_calls(script: &[u8]) -> Vec<UInt160> {
+#[allow(dead_code)]
+pub(crate) fn scan_static_contract_calls(script: &[u8]) -> Vec<UInt160> {
     let call_hash = contract_call_hash();
     let mut targets = Vec::new();
     let mut ip = 0usize;

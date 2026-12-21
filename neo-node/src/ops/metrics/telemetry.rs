@@ -268,7 +268,7 @@ mod tests {
 
     #[test]
     fn exports_state_lag_and_deferred_relay_only_when_enabled() {
-        let tel = Telemetry::new("neo-node", "0.26.0");
+        let tel = Telemetry::new("neo-node", "1.0.0");
         let base = tel.export_prometheus();
         assert!(!base.contains("neo_state_lag"));
         assert!(!base.contains("neo_deferred_relay_pending"));

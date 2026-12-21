@@ -10,6 +10,7 @@ pub(crate) mod import_acc;
 // tested for every feature set.
 pub(crate) mod import_batching;
 pub(crate) mod import_telemetry;
+pub(crate) mod ncsp;
 #[cfg(any(feature = "full", feature = "mdbx", test))]
 pub(crate) mod snapshot_bundle;
 pub(crate) mod state_sync_sidecar;

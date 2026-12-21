@@ -41,6 +41,30 @@ pub(crate) enum NodeCommand {
         #[arg(long, value_name = "START..=END")]
         range: String,
     },
+    /// Export an `NCSP v1` compact verifiable sync package (`.ncsp`).
+    ExportNcsp {
+        /// Output `.ncsp` file path.
+        #[arg(long, value_name = "PATH")]
+        output: PathBuf,
+        /// Optional inclusive height range `START..=END` (defaults to `0..=tip`).
+        #[arg(long, value_name = "START..=END")]
+        range: Option<String>,
+        /// Trailing blocks retained as residual traceable headers (defaults to `max_traceable_blocks`).
+        #[arg(long, value_name = "BLOCKS")]
+        traceable_window: Option<u32>,
+        /// Interval between embedded `StateRoot` epoch anchors (`0` = tip only).
+        #[arg(long, default_value_t = crate::sync::ncsp::DEFAULT_EPOCH_INTERVAL, value_name = "BLOCKS")]
+        epoch_interval: u32,
+        /// Zstd compression level (`1..=22`).
+        #[arg(long, default_value_t = crate::sync::ncsp::DEFAULT_ZSTD_LEVEL, value_name = "LEVEL")]
+        zstd_level: i32,
+    },
+    /// Verify and import an `NCSP v1` compact verifiable sync package (`.ncsp`).
+    ImportNcsp {
+        /// Input `.ncsp` file path.
+        #[arg(long, value_name = "PATH")]
+        input: PathBuf,
+    },
     /// Stream live contract storage entries to JSONL or CSV.
     DumpStorage {
         /// Output file path.
@@ -236,6 +260,24 @@ pub(crate) enum DbCommand {
         /// Inclusive height range `START..=END` (e.g. `0..=1000`).
         #[arg(long, value_name = "START..=END")]
         range: String,
+    },
+    /// Export an `NCSP v1` compact verifiable sync package (`.ncsp`).
+    ExportNcsp {
+        /// Output `.ncsp` file path.
+        #[arg(long, value_name = "PATH")]
+        output: PathBuf,
+        /// Optional inclusive height range `START..=END` (defaults to `0..=tip`).
+        #[arg(long, value_name = "START..=END")]
+        range: Option<String>,
+        /// Trailing blocks retained as residual traceable headers (defaults to `max_traceable_blocks`).
+        #[arg(long, value_name = "BLOCKS")]
+        traceable_window: Option<u32>,
+        /// Interval between embedded `StateRoot` epoch anchors (`0` = tip only).
+        #[arg(long, default_value_t = crate::sync::ncsp::DEFAULT_EPOCH_INTERVAL, value_name = "BLOCKS")]
+        epoch_interval: u32,
+        /// Zstd compression level (`1..=22`).
+        #[arg(long, default_value_t = crate::sync::ncsp::DEFAULT_ZSTD_LEVEL, value_name = "LEVEL")]
+        zstd_level: i32,
     },
     /// Stream live contract storage entries to JSONL or CSV.
     DumpStorage {
@@ -805,6 +847,63 @@ pub(crate) struct NodeCli {
     )]
     pub import_acc: Option<PathBuf>,
 
+    /// Verify and import an `NCSP v1` compact verifiable sync package (`.ncsp`) before networking.
+    #[arg(
+        long,
+        value_name = "PATH",
+        env = "NEO_IMPORT_NCSP",
+        conflicts_with = "import_acc",
+        help_heading = "Sync & Maintenance"
+    )]
+    pub import_ncsp: Option<PathBuf>,
+
+    /// Export an `NCSP v1` compact verifiable sync package (`.ncsp`), then exit.
+    #[arg(
+        long,
+        value_name = "PATH",
+        conflicts_with_all = ["import_acc", "import_ncsp"],
+        help_heading = "Sync & Maintenance"
+    )]
+    pub export_ncsp: Option<PathBuf>,
+
+    /// Optional inclusive height range `START..=END` for `--export-ncsp` (defaults to `0..=tip`).
+    #[arg(
+        long,
+        value_name = "START..=END",
+        requires = "export_ncsp",
+        help_heading = "Sync & Maintenance"
+    )]
+    pub export_ncsp_range: Option<String>,
+
+    /// Trailing blocks preserved as residual traceable headers for `--export-ncsp`.
+    #[arg(
+        long,
+        value_name = "BLOCKS",
+        requires = "export_ncsp",
+        help_heading = "Sync & Maintenance"
+    )]
+    pub export_ncsp_traceable_window: Option<u32>,
+
+    /// Interval between embedded `StateRoot` epoch anchors for `--export-ncsp` (`0` = tip only).
+    #[arg(
+        long,
+        value_name = "BLOCKS",
+        default_value_t = crate::sync::ncsp::DEFAULT_EPOCH_INTERVAL,
+        requires = "export_ncsp",
+        help_heading = "Sync & Maintenance"
+    )]
+    pub export_ncsp_epoch_interval: u32,
+
+    /// Zstd compression level (`1..=22`) for `--export-ncsp`.
+    #[arg(
+        long,
+        value_name = "LEVEL",
+        default_value_t = crate::sync::ncsp::DEFAULT_ZSTD_LEVEL,
+        requires = "export_ncsp",
+        help_heading = "Sync & Maintenance"
+    )]
+    pub export_ncsp_zstd_level: i32,
+
     /// Exit after finishing `--import-acc`, `--fast-sync`, `--fast-sync-url`, or `--neofs-sync` instead of starting the node.
     #[arg(long, help_heading = "Sync & Maintenance")]
     pub import_only: bool,
@@ -1271,6 +1370,22 @@ impl NodeCli {
                 self.export_acc = Some(output);
                 self.export_range = Some(range);
             }
+            NodeCommand::ExportNcsp {
+                output,
+                range,
+                traceable_window,
+                epoch_interval,
+                zstd_level,
+            } => {
+                self.export_ncsp = Some(output);
+                self.export_ncsp_range = range;
+                self.export_ncsp_traceable_window = traceable_window;
+                self.export_ncsp_epoch_interval = epoch_interval;
+                self.export_ncsp_zstd_level = zstd_level;
+            }
+            NodeCommand::ImportNcsp { input } => {
+                self.import_ncsp = Some(input);
+            }
             NodeCommand::DumpStorage {
                 output,
                 format,
@@ -1305,6 +1420,19 @@ impl NodeCli {
                 DbCommand::ExportAcc { output, range } => {
                     self.export_acc = Some(output);
                     self.export_range = Some(range);
+                }
+                DbCommand::ExportNcsp {
+                    output,
+                    range,
+                    traceable_window,
+                    epoch_interval,
+                    zstd_level,
+                } => {
+                    self.export_ncsp = Some(output);
+                    self.export_ncsp_range = range;
+                    self.export_ncsp_traceable_window = traceable_window;
+                    self.export_ncsp_epoch_interval = epoch_interval;
+                    self.export_ncsp_zstd_level = zstd_level;
                 }
                 DbCommand::DumpStorage {
                     output,
@@ -1643,6 +1771,25 @@ mod tests {
         let mut dec = NodeCli::parse_from(["neo-node", "decode-id", "0x00"]);
         dec.normalize_subcommand();
         assert_eq!(dec.decode_id.as_deref(), Some("0x00"));
+
+        let mut encsp = NodeCli::parse_from([
+            "neo-node",
+            "export-ncsp",
+            "--output",
+            "chain.ncsp",
+            "--range",
+            "0..=2000000",
+            "--traceable-window",
+            "200000",
+        ]);
+        encsp.normalize_subcommand();
+        assert_eq!(encsp.export_ncsp, Some(PathBuf::from("chain.ncsp")));
+        assert_eq!(encsp.export_ncsp_range.as_deref(), Some("0..=2000000"));
+        assert_eq!(encsp.export_ncsp_traceable_window, Some(200_000));
+
+        let mut incsp = NodeCli::parse_from(["neo-node", "import-ncsp", "--input", "chain.ncsp"]);
+        incsp.normalize_subcommand();
+        assert_eq!(incsp.import_ncsp, Some(PathBuf::from("chain.ncsp")));
 
         let mut audit = NodeCli::parse_from(["neo-node", "verify-audit", "audit.jsonl"]);
         audit.normalize_subcommand();

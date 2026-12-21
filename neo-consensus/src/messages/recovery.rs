@@ -254,10 +254,9 @@ impl RecoveryMessage {
     pub fn serialize(&self) -> Vec<u8> {
         let mut writer = BinaryWriter::new();
 
-        // ChangeViewMessages (serializable array)
-        let mut cvs = self.change_view_messages.clone();
-        cvs.sort_by_key(|p| p.validator_index);
-        let _ = serialize_array(&cvs, &mut writer);
+        // ChangeViewMessages (serializable array), preserving insertion/wire order
+        // to match C# `Dictionary<byte, ...>.Values.ToArray()`.
+        let _ = serialize_array(&self.change_view_messages, &mut writer);
 
         // PrepareRequestMessage presence flag + value OR PreparationHash var-bytes.
         let has_prepare_request = self.prepare_request_message.is_some();
@@ -279,14 +278,10 @@ impl RecoveryMessage {
         }
 
         // PreparationMessages (serializable array)
-        let mut preps = self.preparation_messages.clone();
-        preps.sort_by_key(|p| p.validator_index);
-        let _ = serialize_array(&preps, &mut writer);
+        let _ = serialize_array(&self.preparation_messages, &mut writer);
 
         // CommitMessages (serializable array)
-        let mut commits = self.commit_messages.clone();
-        commits.sort_by_key(|p| p.validator_index);
-        let _ = serialize_array(&commits, &mut writer);
+        let _ = serialize_array(&self.commit_messages, &mut writer);
 
         writer.into_bytes()
     }
@@ -337,9 +332,9 @@ impl RecoveryMessage {
             deserialize_array::<CommitPayloadCompact>(&mut reader, u8::MAX as usize)
                 .map_err(|_| crate::ConsensusError::invalid_proposal("RecoveryMessage commits"))?;
 
-        // C# `ConsensusMessage.DeserializeFrom` ignores bytes after the body.
-
-        Ok(Self {
+        // C# `ConsensusMessage.DeserializeFrom` ignores bytes after the body,
+        // and `.ToDictionary(p => p.ValidatorIndex)` rejects duplicate validators.
+        let msg = Self {
             block_index,
             view_number,
             validator_index,
@@ -348,7 +343,9 @@ impl RecoveryMessage {
             preparation_hash,
             preparation_messages,
             commit_messages,
-        })
+        };
+        msg.validate()?;
+        Ok(msg)
     }
 
     /// Validates that each compact validator set contains no duplicates.
@@ -552,5 +549,113 @@ mod tests {
         let mut msg_commit = RecoveryMessage::new(100, 0, 1);
         msg_commit.commit_messages.push(commit);
         assert!(RecoveryMessage::deserialize(&msg_commit.serialize(), 100, 0, 1).is_err());
+    }
+
+    #[test]
+    fn recovery_message_preserves_wire_order_on_roundtrip() {
+        let mut msg = RecoveryMessage::new(5, 0, 1);
+        msg.change_view_messages.push(ChangeViewPayloadCompact {
+            validator_index: 2,
+            original_view_number: 0,
+            timestamp: 5,
+            invocation_script: vec![0x0C, 0x01, 0xAA],
+        });
+        msg.change_view_messages.push(ChangeViewPayloadCompact {
+            validator_index: 0,
+            original_view_number: 0,
+            timestamp: 6,
+            invocation_script: vec![0x0C, 0x01, 0xBB],
+        });
+        msg.preparation_messages.push(PreparationPayloadCompact {
+            validator_index: 3,
+            invocation_script: vec![0x0C, 0x01, 0xCC],
+        });
+        msg.preparation_messages.push(PreparationPayloadCompact {
+            validator_index: 1,
+            invocation_script: vec![0x0C, 0x01, 0xDD],
+        });
+        msg.commit_messages.push(CommitPayloadCompact {
+            view_number: 0,
+            validator_index: 4,
+            signature: vec![0x11; 64],
+            invocation_script: vec![0x0C, 0x01, 0xEE],
+        });
+        msg.commit_messages.push(CommitPayloadCompact {
+            view_number: 0,
+            validator_index: 2,
+            signature: vec![0x22; 64],
+            invocation_script: vec![0x0C, 0x01, 0xFF],
+        });
+
+        let wire = msg.serialize();
+        let parsed = RecoveryMessage::deserialize(&wire, 5, 0, 1).expect("deserialize");
+        assert_eq!(
+            parsed
+                .change_view_messages
+                .iter()
+                .map(|m| m.validator_index)
+                .collect::<Vec<_>>(),
+            vec![2, 0]
+        );
+        assert_eq!(
+            parsed
+                .preparation_messages
+                .iter()
+                .map(|m| m.validator_index)
+                .collect::<Vec<_>>(),
+            vec![3, 1]
+        );
+        assert_eq!(
+            parsed
+                .commit_messages
+                .iter()
+                .map(|m| m.validator_index)
+                .collect::<Vec<_>>(),
+            vec![4, 2]
+        );
+        assert_eq!(parsed.serialize(), wire);
+    }
+
+    #[test]
+    fn recovery_message_deserialize_rejects_duplicate_validators() {
+        let cv = ChangeViewPayloadCompact {
+            validator_index: 2,
+            original_view_number: 0,
+            timestamp: 5,
+            invocation_script: vec![0x0C, 0x01, 0xAA],
+        };
+        let mut msg_cv = RecoveryMessage::new(5, 0, 1);
+        msg_cv.change_view_messages.push(cv.clone());
+        msg_cv.change_view_messages.push(cv);
+        assert!(matches!(
+            RecoveryMessage::deserialize(&msg_cv.serialize(), 5, 0, 1),
+            Err(crate::ConsensusError::DuplicateValidator(2))
+        ));
+
+        let prep = PreparationPayloadCompact {
+            validator_index: 3,
+            invocation_script: vec![0x0C, 0x01, 0xBB],
+        };
+        let mut msg_prep = RecoveryMessage::new(5, 0, 1);
+        msg_prep.preparation_messages.push(prep.clone());
+        msg_prep.preparation_messages.push(prep);
+        assert!(matches!(
+            RecoveryMessage::deserialize(&msg_prep.serialize(), 5, 0, 1),
+            Err(crate::ConsensusError::DuplicateValidator(3))
+        ));
+
+        let commit = CommitPayloadCompact {
+            view_number: 0,
+            validator_index: 4,
+            signature: vec![0x11; 64],
+            invocation_script: vec![0x0C, 0x01, 0xCC],
+        };
+        let mut msg_commit = RecoveryMessage::new(5, 0, 1);
+        msg_commit.commit_messages.push(commit.clone());
+        msg_commit.commit_messages.push(commit);
+        assert!(matches!(
+            RecoveryMessage::deserialize(&msg_commit.serialize(), 5, 0, 1),
+            Err(crate::ConsensusError::DuplicateValidator(4))
+        ));
     }
 }

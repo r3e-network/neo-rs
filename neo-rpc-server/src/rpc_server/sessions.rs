@@ -125,9 +125,15 @@ impl RpcServer {
         Some(func(&mut guard))
     }
 
-    /// Terminates and removes the session identified by `id`, returning `true` if it existed.
+    /// Terminates and removes the session identified by `id`, returning `true`
+    /// if a non-expired session existed.
     #[must_use]
     pub fn terminate_session(&self, id: &Uuid) -> bool {
-        self.sessions.remove(id).is_some()
+        let expiration = self.session_expiration();
+        let max_lifetime = self.session_max_lifetime();
+        let Some((_, (_, session_arc))) = self.sessions.remove(id) else {
+            return false;
+        };
+        !session_arc.lock().is_expired(expiration, max_lifetime)
     }
 }

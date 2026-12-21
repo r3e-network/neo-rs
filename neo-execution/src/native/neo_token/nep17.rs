@@ -160,6 +160,106 @@ impl NeoToken {
         Ok(true)
     }
 
+    pub(super) fn try_direct_transfer_plain_i128_inner(
+        &self,
+        engine: &mut ApplicationEngine,
+        from: &UInt160,
+        to: &UInt160,
+        amount: i128,
+        witness_prechecked: bool,
+    ) -> CoreResult<Option<bool>> {
+        if amount < 0
+            || GasToken::has_watched_account()
+            || engine.notifications().len().saturating_add(3)
+                > crate::application_engine::MAX_NOTIFICATION_COUNT
+        {
+            return Ok(None);
+        }
+        let contract_hash = self.hash();
+        if !witness_prechecked
+            && engine.check_witness_hash_direct_entry(from, &contract_hash) != Some(true)
+        {
+            return Ok(None);
+        }
+
+        let amount_big = BigInt::from(amount);
+        let from_state_opt = self.get_account_state(engine.snapshot_cache().as_ref(), from)?;
+        if amount > 0
+            && !from_state_opt
+                .as_ref()
+                .is_some_and(|state| state.balance >= amount_big)
+        {
+            return Ok(None);
+        }
+
+        let context = engine.get_native_storage_context(&contract_hash)?;
+        let mut distributions: Vec<(UInt160, BigInt)> = Vec::new();
+        if amount == 0 {
+            if let Some(mut state_from) = from_state_opt {
+                self.on_balance_changing(
+                    engine,
+                    from,
+                    &mut state_from,
+                    &BigInt::zero(),
+                    &context,
+                    &mut distributions,
+                    true,
+                )?;
+            }
+        } else {
+            let mut state_from = from_state_opt.expect("from balance verified above");
+            if from == to {
+                self.on_balance_changing(
+                    engine,
+                    from,
+                    &mut state_from,
+                    &BigInt::zero(),
+                    &context,
+                    &mut distributions,
+                    true,
+                )?;
+            } else {
+                let neg_amount = -amount_big.clone();
+                self.on_balance_changing(
+                    engine,
+                    from,
+                    &mut state_from,
+                    &neg_amount,
+                    &context,
+                    &mut distributions,
+                    false,
+                )?;
+                state_from.balance = SafeArithmetic::safe_sub(&state_from.balance, &amount_big)?;
+                if state_from.balance.is_zero() {
+                    self.delete_account_state(&context, engine, from)?;
+                } else {
+                    self.write_account_state(&context, engine, from, &state_from)?;
+                }
+
+                let mut state_to = self
+                    .get_account_state(engine.snapshot_cache().as_ref(), to)?
+                    .unwrap_or_default();
+                self.on_balance_changing(
+                    engine,
+                    to,
+                    &mut state_to,
+                    &amount_big,
+                    &context,
+                    &mut distributions,
+                    false,
+                )?;
+                state_to.balance = SafeArithmetic::safe_add(&state_to.balance, &amount_big)?;
+                self.write_account_state(&context, engine, to, &state_to)?;
+            }
+        }
+
+        self.ft_emit_transfer(engine, Some(from), Some(to), &amount_big)?;
+        for (account, reward) in distributions {
+            self.distribute_gas_reward_with_vm(engine, None, &account, &reward)?;
+        }
+        Ok(Some(true))
+    }
+
     fn distribute_gas_reward_with_vm(
         &self,
         engine: &mut ApplicationEngine,

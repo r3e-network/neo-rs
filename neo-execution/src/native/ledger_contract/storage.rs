@@ -437,6 +437,32 @@ impl LedgerContract {
         Ok(writer.into_bytes())
     }
 
+    /// Encodes the `PREFIX_BLOCK_HASH` index entry for `index -> block_hash`.
+    pub fn encode_block_hash_entry(
+        &self,
+        index: u32,
+        block_hash: &UInt256,
+    ) -> (StorageKey, StorageItem) {
+        (
+            block_hash_storage_key(self.id, index),
+            StorageItem::from_bytes(block_hash.as_ref().to_vec()),
+        )
+    }
+
+    /// Encodes an empty block's `PREFIX_BLOCK` trimmed payload entry keyed by `block_hash`.
+    pub fn encode_trimmed_block_entry(
+        &self,
+        header: &neo_protocol::payloads::Header,
+        block_hash: &UInt256,
+        tx_hashes: &[UInt256],
+    ) -> Result<(StorageKey, StorageItem)> {
+        let block_bytes = Self::encode_block_trimmed_bytes(header, tx_hashes)?;
+        Ok((
+            block_storage_key(self.id, block_hash),
+            StorageItem::from_bytes(block_bytes),
+        ))
+    }
+
     /// Serializes the two unique storage entries (`block_hash`, `trimmed_block`) for an empty block
     /// without touching the cache lock.
     pub fn encode_empty_block_entries(

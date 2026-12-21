@@ -1096,7 +1096,7 @@ mod tests {
             1234
         }
         fn node_version(&self) -> &str {
-            "neo-rs/0.26.0"
+            "neo-rs/1.0.0"
         }
         fn mempool_counts(&self) -> Option<(usize, usize)> {
             Some((7, 2))

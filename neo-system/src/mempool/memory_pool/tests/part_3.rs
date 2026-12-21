@@ -885,7 +885,8 @@ fn anti_churn_hysteresis_blocks_penny_bump_rbf_and_restores_csharp_baseline() {
     let priv_key = [0x44u8; 32];
 
     // Seed original tx with fee 500_000.
-    let base = build_signed_transaction_with_valid_until(&settings, priv_key, 500_000, 0, vec![], 20);
+    let base =
+        build_signed_transaction_with_valid_until(&settings, priv_key, 500_000, 0, vec![], 20);
     let base_hash = base.hash();
     add_succeed(&mut pool, base, &snapshot, &settings);
 

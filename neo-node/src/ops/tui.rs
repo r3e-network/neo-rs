@@ -192,7 +192,7 @@ mod tests {
     #[test]
     fn render_dashboard_frame_handles_populated_and_partial_snapshots() {
         let full = NodeStatusSnapshot {
-            user_agent: Some("/neo-rs:0.26.0/".to_string()),
+            user_agent: Some("/neo-rs:1.0.0/".to_string()),
             network: Some(860_833_102),
             block_count: Some(101),
             peer_count: Some(12),

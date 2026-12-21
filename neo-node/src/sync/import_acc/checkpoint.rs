@@ -168,8 +168,8 @@ pub(super) fn flush_and_verify_checkpoint(
     }
 
     // Fail closed: a checkpoint is only reported successful after a *fallible*
-    // durable flush. `flush()` swallows backend errors, so it cannot back a
-    // success report under the WAL-less import profile.
+    // durable flush. Run chain-store and flat-history fsync barriers
+    // sequentially to avoid contending on the NTFS volume journal flush barrier.
     system
         .store()
         .try_flush_durable()

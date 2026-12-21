@@ -24,6 +24,7 @@ and root-cause fingerprint auto-clustering.
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import json
 import os
@@ -89,6 +90,108 @@ INDEX_RE = re.compile(r"\[\d+\]")
 OPCODE_BY_BYTE = {byte: name for name, byte, _, _ in parity_extended.NEO_VM_OPCODES_V3113}
 
 
+CONSENSUS_PROTO_KEYS = {
+    "network",
+    "validatorscount",
+    "msperblock",
+    "maxvaliduntilblockincrement",
+    "maxtraceableblocks",
+    "addressversion",
+    "maxtransactionsperblock",
+    "memorypoolmaxtransactions",
+    "initialgasdistribution",
+}
+
+
+def _read_var_int(buf: bytes, pos: int, max_val: int) -> tuple[int, int] | None:
+    if pos >= len(buf):
+        return None
+    fb = buf[pos]
+    pos += 1
+    if fb == 0xFD:
+        if pos + 2 > len(buf):
+            return None
+        v = int.from_bytes(buf[pos:pos + 2], "little")
+        pos += 2
+    elif fb == 0xFE:
+        if pos + 4 > len(buf):
+            return None
+        v = int.from_bytes(buf[pos:pos + 4], "little")
+        pos += 4
+    elif fb == 0xFF:
+        if pos + 8 > len(buf):
+            return None
+        v = int.from_bytes(buf[pos:pos + 8], "little")
+        pos += 8
+    else:
+        v = fb
+    if v > max_val:
+        return None
+    return v, pos
+
+
+def _write_var_int(v: int) -> bytes:
+    if v < 0xFD:
+        return bytes([v])
+    if v <= 0xFFFF:
+        return b"\xfd" + v.to_bytes(2, "little")
+    if v <= 0xFFFFFFFF:
+        return b"\xfe" + v.to_bytes(4, "little")
+    return b"\xff" + v.to_bytes(8, "little")
+
+
+def canonicalize_mpt_proof_b64(b64: str) -> str | None:
+    try:
+        raw = base64.b64decode(b64, validate=True)
+    except Exception:
+        return None
+    kv = _read_var_int(raw, 0, 1024)
+    if kv is None:
+        return None
+    klen, pos = kv
+    if pos + klen > len(raw):
+        return None
+    key = raw[pos:pos + klen]
+    pos += klen
+    cv = _read_var_int(raw, pos, 1024)
+    if cv is None:
+        return None
+    cnt, pos = cv
+    nodes: list[bytes] = []
+    for _ in range(cnt):
+        nv = _read_var_int(raw, pos, 65535)
+        if nv is None:
+            return None
+        nlen, pos = nv
+        if pos + nlen > len(raw):
+            return None
+        nodes.append(raw[pos:pos + nlen])
+        pos += nlen
+    if pos != len(raw):
+        return None
+    nodes.sort()
+    out = bytearray(_write_var_int(len(key)))
+    out.extend(key)
+    out.extend(_write_var_int(len(nodes)))
+    for n in nodes:
+        out.extend(_write_var_int(len(n)))
+        out.extend(n)
+    return base64.b64encode(bytes(out)).decode("ascii")
+
+
+def _mask_interop_ids(val: Any) -> Any:
+    if isinstance(val, dict):
+        dc = dict(val)
+        if dc.get("type") == "InteropInterface" and isinstance(dc.get("id"), str):
+            dc["id"] = "<UUID>"
+        if "value" in dc:
+            dc["value"] = _mask_interop_ids(dc["value"])
+        return dc
+    if isinstance(val, list):
+        return [_mask_interop_ids(item) for item in val]
+    return val
+
+
 def normalize_l1(op: str, resp: dict[str, Any], req: dict[str, Any] | None = None) -> dict[str, Any]:
     """L1 hard-consensus normalization: strip human-readable error strings & harness-only fields."""
     out = dict(resp)
@@ -132,12 +235,18 @@ def normalize_l1(op: str, resp: dict[str, Any], req: dict[str, Any] | None = Non
     if op in ("rpc_batch", "state_rpc_batch", "plugins_rpc_batch"):
         # Normalize RPC error message text while preserving error code & result payloads.
         resps = out.get("responses")
+        calls = (req or {}).get("calls") if isinstance(req, dict) else None
         if isinstance(resps, list):
             norm_resps = []
-            for r in resps:
+            for call_idx, r in enumerate(resps):
                 if not isinstance(r, dict):
                     norm_resps.append(r)
                     continue
+                method = (
+                    calls[call_idx].get("method")
+                    if isinstance(calls, list) and call_idx < len(calls) and isinstance(calls[call_idx], dict)
+                    else None
+                )
                 rc = dict(r)
                 if isinstance(rc.get("error"), dict):
                     ec = dict(rc["error"])
@@ -145,8 +254,37 @@ def normalize_l1(op: str, resp: dict[str, Any], req: dict[str, Any] | None = Non
                         ec["message"] = "<RPC_ERR>"
                     ec.pop("data", None)
                     rc["error"] = ec
+                if op == "state_rpc_batch" and method == "getproof" and isinstance(rc.get("result"), str):
+                    canon = canonicalize_mpt_proof_b64(rc["result"])
+                    if canon is not None:
+                        rc["result"] = canon
+                if isinstance(rc.get("result"), dict):
+                    res_obj = dict(rc["result"])
+                    if op in ("rpc_batch", "state_rpc_batch") and "localrootindex" in res_obj and res_obj.get("validatedrootindex") in (None, 0):
+                        res_obj["validatedrootindex"] = None
+                    if op == "state_rpc_batch" and method == "findstates":
+                        for pk in ("firstProof", "lastProof"):
+                            if isinstance(res_obj.get(pk), str):
+                                canon = canonicalize_mpt_proof_b64(res_obj[pk])
+                                if canon is not None:
+                                    res_obj[pk] = canon
+                    if isinstance(res_obj.get("session"), str) and res_obj["session"]:
+                        res_obj["session"] = "<UUID>"
+                    if "stack" in res_obj:
+                        res_obj["stack"] = _mask_interop_ids(res_obj["stack"])
+                    if "useragent" in res_obj and isinstance(res_obj.get("protocol"), dict):
+                        for tk in ("useragent", "nonce", "tcpport", "wsport", "rpc"):
+                            res_obj.pop(tk, None)
+                        res_obj["protocol"] = {
+                            k: v for k, v in res_obj["protocol"].items() if k in CONSENSUS_PROTO_KEYS
+                        }
+                    rc["result"] = res_obj
                 norm_resps.append(rc)
             out["responses"] = norm_resps
+    if op in ("exec_blocks", "exec_block"):
+        storage_field = "final_storage" if op == "exec_blocks" else "storage"
+        if isinstance(out.get(storage_field), list):
+            out[storage_field] = [e for e in out[storage_field] if not (isinstance(e, dict) and e.get("id") == -4)]
     if op == "consensus_fsm" and isinstance(out.get("steps"), list):
         # Preserve per-step emitted types, view/primary/height/commit progression.
         out["steps"] = list(out["steps"])
@@ -294,46 +432,69 @@ def cross_verify_merkle_proofs(
     resps = {"cs": r_cs, "go": r_go, "rs": r_rs}
 
     for call_idx, call in enumerate(calls):
-        if not isinstance(call, dict) or call.get("method") != "getproof":
+        if not isinstance(call, dict):
+            continue
+        method = call.get("method")
+        if method not in ("getproof", "findstates"):
             continue
         params = call.get("params") or []
         if not params:
             continue
         root_hash = params[0]
-        proofs: dict[str, str] = {}
+        if isinstance(root_hash, str) and root_hash.startswith("$ROOT:"):
+            try:
+                h_idx = int(root_hash[6:])
+                pb = r_cs.get("per_block") or []
+                raw_hex = pb[h_idx].get("state_root") if h_idx < len(pb) else None
+                if isinstance(raw_hex, str) and raw_hex:
+                    root_hash = "0x" + bytes.fromhex(raw_hex)[::-1].hex()
+            except Exception:
+                pass
+        proofs: dict[str, list[str]] = {}
         for name, r in resps.items():
             lst = r.get("responses")
-            if isinstance(lst, list) and call_idx < len(lst):
-                val = lst[call_idx].get("result") if isinstance(lst[call_idx], dict) else None
-                if isinstance(val, str) and val:
-                    proofs[name] = val
+            if isinstance(lst, list) and call_idx < len(lst) and isinstance(lst[call_idx], dict):
+                if method == "getproof":
+                    val = lst[call_idx].get("result")
+                    if isinstance(val, str) and val:
+                        proofs[name] = [val]
+                else:
+                    robj = lst[call_idx].get("result")
+                    if isinstance(robj, dict):
+                        found = [robj[k] for k in ("firstProof", "lastProof") if isinstance(robj.get(k), str) and robj[k]]
+                        if found:
+                            proofs[name] = found
         if not proofs:
             continue
-        for producer, proof_b64 in proofs.items():
-            for verifier, worker in workers.items():
-                if producer == verifier:
-                    continue
-                vreq = {
-                    "op": "state_rpc_batch",
-                    "hardfork": req.get("hardfork", "huyao"),
-                    "blocks": req.get("blocks", []),
-                    "calls": [{"method": "verifyproof", "params": [root_hash, proof_b64]}],
-                }
-                vresp = worker.call(vreq)
-                vlist = vresp.get("responses") if isinstance(vresp, dict) else None
-                ok = (
-                    isinstance(vlist, list)
-                    and len(vlist) == 1
-                    and isinstance(vlist[0], dict)
-                    and "result" in vlist[0]
-                    and vlist[0].get("error") is None
-                )
-                if not ok:
-                    issues.append({
-                        "direction": f"{producer}->{verifier}",
-                        "root_hash": root_hash,
-                        "verifier_response": vresp,
-                    })
+        for producer, proof_list in proofs.items():
+            for proof_b64 in proof_list:
+                for verifier, worker in workers.items():
+                    if producer == verifier:
+                        continue
+                    vreq = {
+                        "op": "state_rpc_batch",
+                        "hardfork": req.get("hardfork", "huyao"),
+                        "blocks": req.get("blocks", []),
+                        "calls": [{"method": "verifyproof", "params": [root_hash, proof_b64]}],
+                    }
+                    if "hardfork_schedule" in req:
+                        vreq["hardfork_schedule"] = req["hardfork_schedule"]
+                    vresp = worker.call(vreq)
+                    vlist = vresp.get("responses") if isinstance(vresp, dict) else None
+                    ok = (
+                        isinstance(vlist, list)
+                        and len(vlist) == 1
+                        and isinstance(vlist[0], dict)
+                        and vlist[0].get("result") is not None
+                        and vlist[0].get("error") is None
+                    )
+                    if not ok:
+                        issues.append({
+                            "direction": f"{producer}->{verifier}",
+                            "method": method,
+                            "root_hash": root_hash,
+                            "verifier_response": vresp,
+                        })
     return issues
 
 
@@ -575,11 +736,18 @@ def main() -> int:
                     counts["proof_xcheck_issues"] += len(pi)
                     proof_issues.extend(pi[:20])
 
-            # L1 5-state majority triangulation
+            # L1 5-state majority triangulation (with CS vs RS LedgerContract -4 guard)
             n_cs = normalize_l1(op, r_cs, req)
             n_go = normalize_l1(op, r_go, req)
             n_rs = normalize_l1(op, r_rs, req)
             bucket, diffs = classify_5state(n_cs, n_go, n_rs)
+            if op in ("exec_blocks", "exec_block") and bucket in ("ALL_MATCH", "GO_OUTLIER"):
+                sf = "final_storage" if op == "exec_blocks" else "storage"
+                cs_l = [e for e in (r_cs.get(sf) or []) if isinstance(e, dict) and e.get("id") == -4]
+                rs_l = [e for e in (r_rs.get(sf) or []) if isinstance(e, dict) and e.get("id") == -4]
+                if cs_l != rs_l:
+                    bucket = "RS_OUTLIER"
+                    diffs["cs_vs_rs"] = f"{sf}.ledger(-4): len cs={len(cs_l)} rs={len(rs_l)}"
             counts[bucket] += 1
             per_suite_counts[suite][bucket] += 1
 

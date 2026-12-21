@@ -14,6 +14,7 @@ pub mod signing_data;
 pub mod witness;
 
 pub use hardfork::{Hardfork, HardforkManager, HardforkParseError};
+pub use header_wire::UnsignedHeader;
 pub use oracle_request::OracleRequest;
 pub use protocol_settings::ProtocolSettings;
 pub use signing_data::{SIGN_DATA_LENGTH, get_sign_data, get_sign_data_vec};

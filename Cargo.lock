@@ -2262,7 +2262,7 @@ checksum = "9252111cf132ba0929b6f8e030cac2a24b507f3a4d6db6fb2896f27b354c714b"
 
 [[package]]
 name = "neo-anvil"
-version = "0.26.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -2287,7 +2287,7 @@ dependencies = [
 
 [[package]]
 name = "neo-benches"
-version = "0.26.0"
+version = "1.0.0"
 dependencies = [
  "criterion",
  "neo-consensus",
@@ -2307,7 +2307,7 @@ dependencies = [
 
 [[package]]
 name = "neo-consensus"
-version = "0.26.0"
+version = "1.0.0"
 dependencies = [
  "async-trait",
  "lru",
@@ -2330,7 +2330,7 @@ dependencies = [
 
 [[package]]
 name = "neo-cryptography"
-version = "0.26.0"
+version = "1.0.0"
 dependencies = [
  "base64 0.22.1",
  "bitvec",
@@ -2368,7 +2368,7 @@ dependencies = [
 
 [[package]]
 name = "neo-execution"
-version = "0.26.0"
+version = "1.0.0"
 dependencies = [
  "base64 0.22.1",
  "blst",
@@ -2398,7 +2398,7 @@ dependencies = [
 
 [[package]]
 name = "neo-keystore"
-version = "0.26.0"
+version = "1.0.0"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -2450,7 +2450,7 @@ dependencies = [
 
 [[package]]
 name = "neo-light-client"
-version = "0.26.0"
+version = "1.0.0"
 dependencies = [
  "base64 0.22.1",
  "neo-cryptography",
@@ -2468,7 +2468,7 @@ dependencies = [
 
 [[package]]
 name = "neo-mpt"
-version = "0.26.0"
+version = "1.0.0"
 dependencies = [
  "hex",
  "lru",
@@ -2486,7 +2486,7 @@ dependencies = [
 
 [[package]]
 name = "neo-neofs"
-version = "0.26.0"
+version = "1.0.0"
 dependencies = [
  "neo-cryptography",
  "prost",
@@ -2500,7 +2500,7 @@ dependencies = [
 
 [[package]]
 name = "neo-node"
-version = "0.26.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2562,7 +2562,7 @@ dependencies = [
 
 [[package]]
 name = "neo-oracle"
-version = "0.26.0"
+version = "1.0.0"
 dependencies = [
  "async-trait",
  "futures",
@@ -2594,7 +2594,7 @@ dependencies = [
 
 [[package]]
 name = "neo-p2p"
-version = "0.26.0"
+version = "1.0.0"
 dependencies = [
  "async-trait",
  "bitvec",
@@ -2674,7 +2674,7 @@ dependencies = [
 
 [[package]]
 name = "neo-primitives"
-version = "0.26.0"
+version = "1.0.0"
 dependencies = [
  "bitflags 2.13.2",
  "bs58",
@@ -2703,7 +2703,7 @@ dependencies = [
 
 [[package]]
 name = "neo-probe"
-version = "0.26.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2729,7 +2729,7 @@ dependencies = [
 
 [[package]]
 name = "neo-protocol"
-version = "0.26.0"
+version = "1.0.0"
 dependencies = [
  "neo-cryptography",
  "neo-primitives",
@@ -2744,7 +2744,7 @@ dependencies = [
 
 [[package]]
 name = "neo-rpc-server"
-version = "0.26.0"
+version = "1.0.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -2801,7 +2801,7 @@ dependencies = [
 
 [[package]]
 name = "neo-storage"
-version = "0.26.0"
+version = "1.0.0"
 dependencies = [
  "hashbrown 0.14.5",
  "libmdbx",
@@ -2823,7 +2823,7 @@ dependencies = [
 
 [[package]]
 name = "neo-system"
-version = "0.26.0"
+version = "1.0.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2862,7 +2862,7 @@ dependencies = [
 
 [[package]]
 name = "neo-tests"
-version = "0.26.0"
+version = "1.0.0"
 dependencies = [
  "criterion",
  "neo-consensus",
@@ -2886,7 +2886,7 @@ dependencies = [
 
 [[package]]
 name = "neo-validator"
-version = "0.26.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2918,7 +2918,7 @@ dependencies = [
 
 [[package]]
 name = "neo-vm"
-version = "0.26.0"
+version = "1.0.0"
 dependencies = [
  "bitflags 2.13.2",
  "neo-cryptography",
@@ -2936,7 +2936,7 @@ dependencies = [
 
 [[package]]
 name = "neo-wallets"
-version = "0.26.0"
+version = "1.0.0"
 dependencies = [
  "aes",
  "async-trait",
@@ -2962,7 +2962,7 @@ dependencies = [
 
 [[package]]
 name = "neo-web"
-version = "0.26.0"
+version = "1.0.0"
 dependencies = [
  "base64 0.22.1",
  "getrandom 0.2.17",

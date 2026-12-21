@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"strconv"
 	"strings"
 
@@ -12,12 +13,12 @@ import (
 	"github.com/nspcc-dev/neo-go/pkg/core/storage"
 	"github.com/nspcc-dev/neo-go/pkg/encoding/fixedn"
 	"github.com/nspcc-dev/neo-go/pkg/neorpc"
+	"github.com/nspcc-dev/neo-go/pkg/network"
 	"github.com/nspcc-dev/neo-go/pkg/services/rpcsrv"
 )
 
 func handleRpcBatch(req map[string]any, withStateRoot bool, pluginsMode bool) map[string]any {
-	hf := getString(req, "hardfork", "huyao")
-	cfg, _, err := buildConfig(hf)
+	cfg, _, err := buildConfigFromReq(req)
 	if err != nil {
 		return map[string]any{"harness_error": err.Error()}
 	}
@@ -34,16 +35,20 @@ func handleRpcBatch(req map[string]any, withStateRoot bool, pluginsMode bool) ma
 
 	genesisHash := bc.GetHeaderHash(0)
 	perBlock := make([]any, 0)
+	rootDisplays := make([]string, 0)
 	zeroRoot := strings.Repeat("00", 32)
+	zeroDisplay := "0x" + zeroRoot
 	addPerBlock := func(idx uint32, hStr string) {
 		entry := map[string]any{
 			"index": int(idx),
 			"hash":  hStr,
 		}
+		rootDisp := zeroDisplay
 		if !pluginsMode {
 			if withStateRoot {
 				if sr, err := bc.GetStateRoot(idx); err == nil && sr != nil {
 					entry["state_root"] = hex.EncodeToString(sr.Root.BytesBE())
+					rootDisp = uint256ToDisplay(sr.Root)
 				} else {
 					entry["state_root"] = zeroRoot
 				}
@@ -51,6 +56,7 @@ func handleRpcBatch(req map[string]any, withStateRoot bool, pluginsMode bool) ma
 				entry["state_root"] = zeroRoot
 			}
 		}
+		rootDisplays = append(rootDisplays, rootDisp)
 		perBlock = append(perBlock, entry)
 	}
 
@@ -90,7 +96,16 @@ func handleRpcBatch(req map[string]any, withStateRoot bool, pluginsMode bool) ma
 		MempoolSubscriptionsEnabled: true,
 	}
 	errCh := make(chan error, 4)
-	srv := rpcsrv.New(bc, rpcCfg, nil, nil, nopLogger, errCh)
+	srvCfg := network.ServerConfig{
+		UserAgent: "/neo-go:0.124.0/",
+		Net:       cfg.Magic,
+		Addresses: []config.AnnounceableAddress{{Address: "127.0.0.1:0"}},
+	}
+	coreSrv, err := network.NewServer(srvCfg, bc, bc.GetStateSyncModule(), nopLogger)
+	if err != nil {
+		return map[string]any{"harness_error": err.Error()}
+	}
+	srv := rpcsrv.New(bc, rpcCfg, coreSrv, nil, nopLogger, errCh)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	events := make(chan neorpc.Notification, 16)
@@ -105,19 +120,23 @@ func handleRpcBatch(req map[string]any, withStateRoot bool, pluginsMode bool) ma
 			}
 			method := getString(call, "method", "")
 			paramsRaw, _ := call["params"].([]any)
-			resolved := resolveRpcPlaceholders(paramsRaw, responses)
+			resolved := resolveRpcPlaceholders(paramsRaw, responses, rootDisplays)
 			rpcReq := &neorpc.Request{
 				JSONRPC: neorpc.JSONRPCVersion,
 				Method:  method,
 				Params:  resolved,
 				ID:      uint64(idx + 1),
 			}
-			resp, derr := dispatch(rpcReq)
+			resp, derr := safeDispatchRpc(dispatch, rpcReq)
 			if derr != nil {
+				code := -32000
+				if strings.HasPrefix(derr.Error(), "neogo_rpc_panic:") {
+					code = -32603
+				}
 				responses = append(responses, map[string]any{
 					"jsonrpc": "2.0",
 					"id":      idx + 1,
-					"error":   map[string]any{"code": -32000, "message": derr.Error()},
+					"error":   map[string]any{"code": code, "message": derr.Error()},
 				})
 				continue
 			}
@@ -138,7 +157,17 @@ func handleRpcBatch(req map[string]any, withStateRoot bool, pluginsMode bool) ma
 	}
 }
 
-func resolveRpcPlaceholders(params []any, responses []any) []any {
+func safeDispatchRpc(dispatch func(*neorpc.Request) (*neorpc.Response, error), req *neorpc.Request) (resp *neorpc.Response, derr error) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			resp = nil
+			derr = fmt.Errorf("neogo_rpc_panic: %v", rec)
+		}
+	}()
+	return dispatch(req)
+}
+
+func resolveRpcPlaceholders(params []any, responses []any, rootDisplays []string) []any {
 	out := make([]any, 0, len(params))
 	for _, p := range params {
 		s, ok := p.(string)
@@ -146,7 +175,14 @@ func resolveRpcPlaceholders(params []any, responses []any) []any {
 			out = append(out, p)
 			continue
 		}
-		if strings.HasPrefix(s, "$SESSION:") {
+		if strings.HasPrefix(s, "$ROOT:") {
+			idx, err := strconv.Atoi(strings.TrimPrefix(s, "$ROOT:"))
+			val := ""
+			if err == nil && idx >= 0 && idx < len(rootDisplays) {
+				val = rootDisplays[idx]
+			}
+			out = append(out, val)
+		} else if strings.HasPrefix(s, "$SESSION:") {
 			idx, err := strconv.Atoi(strings.TrimPrefix(s, "$SESSION:"))
 			val := ""
 			if err == nil && idx >= 0 && idx < len(responses) {

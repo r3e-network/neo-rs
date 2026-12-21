@@ -181,11 +181,11 @@ impl ProposalCandidateSource for MempoolCandidateSource {
                 dropped_slow += total - idx;
                 break;
             }
-            if firewall.check_transaction(tx.as_ref(), now_unix_ms).is_some() {
-                evicted_entries.push((
-                    tx.hash(),
-                    neo_system::mempool::script_sha256(tx.script()),
-                ));
+            if firewall
+                .check_transaction(tx.as_ref(), now_unix_ms)
+                .is_some()
+            {
+                evicted_entries.push((tx.hash(), neo_system::mempool::script_sha256(tx.script())));
                 dropped_slow += 1;
                 continue;
             }
@@ -209,10 +209,8 @@ impl ProposalCandidateSource for MempoolCandidateSource {
                     Some(tx_deadline),
                 );
                 if res != VerifyResult::Succeed {
-                    evicted_entries.push((
-                        tx.hash(),
-                        neo_system::mempool::script_sha256(tx.script()),
-                    ));
+                    evicted_entries
+                        .push((tx.hash(), neo_system::mempool::script_sha256(tx.script())));
                     dropped_slow += 1;
                     continue;
                 }

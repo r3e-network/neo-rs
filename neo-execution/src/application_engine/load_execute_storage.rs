@@ -142,6 +142,34 @@ impl ApplicationEngine {
         }
         state
     }
+
+    /// Executes exactly one NeoVM instruction with `self` wired as `InteropHost`,
+    /// returning the updated [`VMState`]. Used by differential trace diagnostics.
+    pub fn step_one_instruction(&mut self) -> VMState {
+        let current = self.vm_engine.engine().state();
+        if current == VMState::HALT || current == VMState::FAULT {
+            if current == VMState::FAULT {
+                self.capture_fault_exception_from_vm();
+            }
+            return current;
+        }
+        let state = {
+            let mut vm = self.vm_engine.take();
+            self.sync_cached_vm_state(&vm);
+            if let Err(err) = vm.execute_next_with_host(Some(self)) {
+                self.set_fault_exception(err.to_string());
+                vm.set_state(VMState::FAULT);
+            }
+            let st = vm.state();
+            self.sync_cached_vm_state(&vm);
+            self.vm_engine.restore(vm);
+            st
+        };
+        if state == VMState::FAULT {
+            self.capture_fault_exception_from_vm();
+        }
+        state
+    }
     /// Executes instructions until the invocation stack depth returns to `target_depth`
     /// or the VM halts/faults. Intended for native contract helpers that need to run
     /// a nested contract call synchronously.

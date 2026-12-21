@@ -101,6 +101,7 @@ fn handle_request(req: &Value, rt: &Runtime) -> Value {
         "capabilities" => handle_capabilities(),
         "native_surface" => handle_native_surface(req),
         "exec_script" => handle_exec_script(req),
+        "exec_trace" => handle_exec_trace(req),
         "exec_block" => handle_exec_block(req),
         "exec_blocks" => handle_exec_blocks(req, rt),
         "parse_manifest" => handle_parse_manifest(req),
@@ -123,12 +124,13 @@ fn handle_capabilities() -> Value {
     json!({
         "client": "neo-rs",
         "version": env!("CARGO_PKG_VERSION"),
+        "hardfork_schedule": true,
         "hardforks": [
             "pre_aspidochelone", "aspidochelone", "basilisk", "cockatrice",
             "domovoi", "echidna", "faun", "gorgon", "huyao", "iara"
         ],
         "ops": [
-            "capabilities", "native_surface", "exec_script", "exec_block", "exec_blocks",
+            "capabilities", "native_surface", "exec_script", "exec_trace", "exec_block", "exec_blocks",
             "parse_manifest", "verify_signer", "verify_tx", "verify_header",
             "p2p_decode", "dbft_decode", "consensus_fsm", "mempool_sim",
             "oracle_filter", "oracle_policy", "rpc_batch", "state_rpc_batch",
@@ -194,6 +196,52 @@ pub(crate) fn build_settings(hardfork: &str) -> Result<(ProtocolSettings, bool),
     settings.hardforks = hardforks;
 
     Ok((settings, hardfork == "iara"))
+}
+
+pub(crate) fn build_settings_from_req(req: &Value) -> Result<(ProtocolSettings, bool), String> {
+    let hardfork = req
+        .get("hardfork")
+        .and_then(Value::as_str)
+        .unwrap_or("huyao");
+    let (mut settings, mut activate_iara) = build_settings(hardfork)?;
+    if let Some(sched) = req.get("hardfork_schedule").and_then(Value::as_object) {
+        let all_config_forks = [
+            Hardfork::HfAspidochelone,
+            Hardfork::HfBasilisk,
+            Hardfork::HfCockatrice,
+            Hardfork::HfDomovoi,
+            Hardfork::HfEchidna,
+            Hardfork::HfFaun,
+            Hardfork::HfGorgon,
+            Hardfork::HfHuyao,
+        ];
+        settings.hardforks.clear();
+        for &hf in &all_config_forks {
+            settings.hardforks.insert(hf, u32::MAX);
+        }
+        activate_iara = false;
+        for (name, val) in sched {
+            let hf = match name.as_str() {
+                "aspidochelone" => Hardfork::HfAspidochelone,
+                "basilisk" => Hardfork::HfBasilisk,
+                "cockatrice" => Hardfork::HfCockatrice,
+                "domovoi" => Hardfork::HfDomovoi,
+                "echidna" => Hardfork::HfEchidna,
+                "faun" => Hardfork::HfFaun,
+                "gorgon" => Hardfork::HfGorgon,
+                "huyao" => Hardfork::HfHuyao,
+                other => {
+                    return Err(format!("unknown hardfork in hardfork_schedule: {other}"));
+                }
+            };
+            let height = val
+                .as_u64()
+                .and_then(|v| u32::try_from(v).ok())
+                .ok_or_else(|| format!("invalid activation height for {name}: {val}"))?;
+            settings.hardforks.insert(hf, height);
+        }
+    }
+    Ok((settings, activate_iara))
 }
 
 fn create_genesis_cache(
@@ -375,10 +423,14 @@ fn handle_native_surface(req: &Value) -> Value {
 }
 
 fn handle_exec_script(req: &Value) -> Value {
-    let hardfork = req
-        .get("hardfork")
-        .and_then(Value::as_str)
-        .unwrap_or("huyao");
+    handle_exec_script_inner(req, false)
+}
+
+fn handle_exec_trace(req: &Value) -> Value {
+    handle_exec_script_inner(req, true)
+}
+
+fn handle_exec_script_inner(req: &Value, trace: bool) -> Value {
     let script_hex = req.get("script_hex").and_then(Value::as_str).unwrap_or("");
     let script_bytes = match hex::decode(script_hex) {
         Ok(b) => b,
@@ -401,8 +453,12 @@ fn handle_exec_script(req: &Value) -> Value {
         .get("with_container")
         .and_then(Value::as_bool)
         .unwrap_or(true);
+    let max_steps = req
+        .get("max_steps")
+        .and_then(Value::as_u64)
+        .map_or(512usize, |v| (v as usize).clamp(1, 4096));
 
-    let (settings, activate_iara) = match build_settings(hardfork) {
+    let (settings, activate_iara) = match build_settings_from_req(req) {
         Ok(v) => v,
         Err(e) => return json!({ "harness_error": e }),
     };
@@ -574,9 +630,77 @@ fn handle_exec_script(req: &Value) -> Value {
             state.call_flags = CallFlags::ALL;
         })
         .err();
+    let mut trace_steps: Vec<Value> = Vec::new();
+    let mut trace_truncated = false;
     let vm_state = if let Some(err) = load_err {
         engine.set_fault_exception(err.to_string());
         VmState::FAULT
+    } else if trace {
+        let mut step_idx = 0usize;
+        let mut st = engine.state();
+        while st != VmState::HALT && st != VmState::FAULT {
+            if step_idx >= max_steps {
+                trace_truncated = true;
+                st = engine.execute_allow_fault();
+                break;
+            }
+            let call_depth = engine.invocation_stack().len();
+            if call_depth == 0 {
+                st = engine.step_one_instruction();
+                break;
+            }
+            let (ip, opcode_byte) =
+                engine
+                    .current_context()
+                    .map_or((0usize, OpCode::RET.byte()), |ctx| {
+                        let cur_ip = ctx.instruction_pointer();
+                        let op_b = ctx.current_instruction().map_or_else(
+                            |_| ctx.script().get_byte(cur_ip).unwrap_or(OpCode::RET.byte()),
+                            |ins| ins.opcode().byte(),
+                        );
+                        (cur_ip, op_b)
+                    });
+            let gas_before = engine.fee_consumed();
+            st = engine.step_one_instruction();
+            let gas_after = engine.fee_consumed();
+            let (estack_depth, top_item) = if st == VmState::FAULT {
+                (0usize, Value::Null)
+            } else if let Some(ctx) = engine.current_context() {
+                let estack = ctx.evaluation_stack();
+                let depth = estack.len();
+                let top = estack
+                    .peek(0)
+                    .ok()
+                    .map_or(Value::Null, |item| encode_trace_item(item, 2));
+                (depth, top)
+            } else {
+                let rstack = engine.result_stack();
+                let depth = rstack.len();
+                let top = rstack
+                    .peek(0)
+                    .ok()
+                    .map_or(Value::Null, |item| encode_trace_item(item, 2));
+                (depth, top)
+            };
+            let st_after_str = match st {
+                VmState::HALT => "HALT",
+                VmState::FAULT => "FAULT",
+                VmState::BREAK | VmState::NONE => "NONE",
+            };
+            trace_steps.push(json!({
+                "step": step_idx,
+                "ip": ip,
+                "opcode": opcode_byte,
+                "call_depth": call_depth,
+                "gas_before": gas_before,
+                "gas_after": gas_after,
+                "estack_depth": estack_depth,
+                "top_item": top_item,
+                "state_after": st_after_str,
+            }));
+            step_idx += 1;
+        }
+        st
     } else {
         engine.execute_allow_fault()
     };
@@ -637,7 +761,7 @@ fn handle_exec_script(req: &Value) -> Value {
         })
         .collect();
 
-    json!({
+    let mut out = json!({
         "vm_state": state_str,
         "fee_consumed": engine.fee_consumed(),
         "gas_left": engine.gas_left(),
@@ -649,7 +773,12 @@ fn handle_exec_script(req: &Value) -> Value {
         "result_stack": stack_json,
         "notifications": notif_json,
         "storage_diff": diff_json,
-    })
+    });
+    if trace {
+        out["truncated"] = json!(trace_truncated);
+        out["steps"] = Value::Array(trace_steps);
+    }
+    out
 }
 
 fn handle_parse_manifest(req: &Value) -> Value {
@@ -937,10 +1066,6 @@ fn decode_balance_from_account_item(raw: &[u8]) -> BigInt {
 }
 
 fn handle_exec_block(req: &Value) -> Value {
-    let hardfork = req
-        .get("hardfork")
-        .and_then(Value::as_str)
-        .unwrap_or("huyao");
     let block_index = req
         .get("block_index")
         .and_then(Value::as_u64)
@@ -956,7 +1081,7 @@ fn handle_exec_block(req: &Value) -> Value {
         .and_then(|v| u8::try_from(v).ok())
         .unwrap_or(0);
 
-    let (settings, activate_iara) = match build_settings(hardfork) {
+    let (settings, activate_iara) = match build_settings_from_req(req) {
         Ok(v) => v,
         Err(e) => return json!({ "harness_error": e }),
     };
@@ -1442,12 +1567,8 @@ pub(crate) fn open_oracle_system(
 }
 
 fn handle_exec_blocks(req: &Value, rt: &Runtime) -> Value {
-    let hardfork = req
-        .get("hardfork")
-        .and_then(Value::as_str)
-        .unwrap_or("huyao");
     let mode = req.get("mode").and_then(Value::as_str).unwrap_or("single");
-    let (settings, _) = match build_settings(hardfork) {
+    let (settings, _) = match build_settings_from_req(req) {
         Ok(v) => v,
         Err(e) => return json!({ "harness_error": e }),
     };
@@ -1637,6 +1758,44 @@ fn handle_exec_blocks(req: &Value, rt: &Runtime) -> Value {
         "per_block": per_block_json,
         "final_storage": storage_json,
     })
+}
+
+fn encode_trace_item(item: &StackItem, depth: u8) -> Value {
+    match item {
+        StackItem::Null => json!({ "t": "Null" }),
+        StackItem::Boolean(b) => json!({ "t": "Boolean", "v": b }),
+        StackItem::Integer(i) => json!({ "t": "Integer", "v": i.to_string() }),
+        StackItem::ByteString(b) => {
+            json!({ "t": "ByteString", "v": hex::encode(&b[..b.len().min(64)]) })
+        }
+        StackItem::Buffer(b) => json!({
+            "t": "Buffer",
+            "v": b.with_data(|bytes| hex::encode(&bytes[..bytes.len().min(64)])),
+        }),
+        StackItem::Array(a) => {
+            if depth == 0 {
+                json!({ "t": "Array", "len": a.len() })
+            } else {
+                json!({
+                    "t": "Array",
+                    "v": a.items().iter().take(8).map(|c| encode_trace_item(c, depth - 1)).collect::<Vec<_>>(),
+                })
+            }
+        }
+        StackItem::Struct(s) => {
+            if depth == 0 {
+                json!({ "t": "Struct", "len": s.len() })
+            } else {
+                json!({
+                    "t": "Struct",
+                    "v": s.items().iter().take(8).map(|c| encode_trace_item(c, depth - 1)).collect::<Vec<_>>(),
+                })
+            }
+        }
+        StackItem::Map(m) => json!({ "t": "Map", "len": m.len() }),
+        StackItem::Pointer(p) => json!({ "t": "Pointer", "v": p.position() }),
+        StackItem::InteropInterface(_) => json!({ "t": "Interop" }),
+    }
 }
 
 fn encode_stack_item(item: &StackItem) -> Value {

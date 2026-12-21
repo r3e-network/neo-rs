@@ -366,10 +366,7 @@ impl GovernorRateLimiter {
         self.last_access.insert(ip, Instant::now());
         let multiplier = self.cost_multiplier();
         let allowed = if multiplier > 1 && tier != RateLimitTier::Cheap {
-            let max_burst = self
-                .tier_configs
-                .get(&tier)
-                .map_or(1, |c| c.burst.max(1));
+            let max_burst = self.tier_configs.get(&tier).map_or(1, |c| c.burst.max(1));
             let cost = NonZeroU32::new(multiplier.min(max_burst)).unwrap_or(NonZeroU32::MIN);
             matches!(tier_limiter.limiter.check_key_n(&ip, cost), Ok(Ok(())))
         } else {

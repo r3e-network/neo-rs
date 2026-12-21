@@ -62,6 +62,13 @@ impl StateUndoRing {
         }
     }
 
+    /// Returns the maximum number of recent blocks retained in this undo ring.
+    #[inline]
+    #[must_use]
+    pub const fn max_depth(&self) -> usize {
+        self.max_depth
+    }
+
     /// Records the reverse pre-image changes that roll `new_root` back to `prev_root`.
     ///
     /// Evicts oldest blocks once either `max_depth` or `max_bytes` would be exceeded.

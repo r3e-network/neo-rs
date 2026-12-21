@@ -915,6 +915,12 @@ fn csharp_fault_exception_message_matches_addfee_text() {
     );
     assert_eq!(
         csharp_fault_exception_message(
+            "ABORT is executed: rpc-boom [ip=2 opcode=ABORTMSG eval_depth=0]"
+        ),
+        "ABORTMSG is executed. Reason: rpc-boom"
+    );
+    assert_eq!(
+        csharp_fault_exception_message(
             "Interop service error: service System.Contract.Call, error: Invalid operation: Method 'pause' with 0 parameter(s) doesn't exist in the contract UInt160(0x385501cb0288b2953db767b0dc971478539456cb)."
         ),
         "Method \"pause\" with 0 parameter(s) doesn't exist in the contract 0x385501cb0288b2953db767b0dc971478539456cb."

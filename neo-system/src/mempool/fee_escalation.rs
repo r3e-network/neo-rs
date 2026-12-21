@@ -199,13 +199,7 @@ mod tests {
         for i in 0..4 {
             let old = 500_000 + i * 100;
             let new = old + 100;
-            if det.record_verified_admission(
-                s2,
-                new,
-                1_000,
-                Some(old),
-                2_000 + (i as u64) * 100,
-            ) {
+            if det.record_verified_admission(s2, new, 1_000, Some(old), 2_000 + (i as u64) * 100) {
                 rbf_flagged = true;
             }
         }

@@ -53,6 +53,14 @@ pub trait StateStoreService: Send + Sync {
     /// Finishes a staged root after the block transaction commits successfully.
     fn on_local_root_committed(&self, state_root: &StateRoot) -> bool;
 
+    /// Finishes a contiguous batch of already-committed local roots, letting
+    /// implementations verify the durable record once at the batch tip.
+    fn on_local_roots_batch_committed(&self, state_roots: &[StateRoot]) -> bool {
+        state_roots
+            .iter()
+            .all(|sr| self.on_local_root_committed(sr))
+    }
+
     /// Discards a staged marker when the surrounding block transaction rolls back.
     fn discard_staged_local_root(&self, index: u32);
 

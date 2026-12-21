@@ -30,10 +30,8 @@ mod json;
 mod tests;
 mod types;
 
-use fault_messages::{
-    csharp_fault_exception_message, normalize_stored_fault_exceptions,
-    promote_native_persist_vmstate,
-};
+pub(crate) use fault_messages::{csharp_fault_exception_message, unwrap_interop_service_error};
+use fault_messages::{normalize_stored_fault_exceptions, promote_native_persist_vmstate};
 use json::{notification_to_json, trigger_to_string, vm_state_to_string};
 pub use types::{
     AcceptedFlush, DEFAULT_ACCEPTED_BYTE_CAP, ImportSessionOutcome, LogsFlushTelemetry,

@@ -189,10 +189,7 @@ internal static class StateOps
 
     internal static JsonObject HandleStateRpcBatch(JsonElement req)
     {
-        var hardfork = req.TryGetProperty("hardfork", out var hfEl)
-            ? (hfEl.GetString() ?? "huyao")
-            : "huyao";
-        var (settings, _) = Program.BuildSettings(hardfork);
+        var (settings, _) = Program.BuildSettingsFromReq(req);
 
         var store = new MemoryStore();
         var mptStore = new MemoryStore();
@@ -214,7 +211,7 @@ internal static class StateOps
         return new JsonObject
         {
             ["per_block"] = perBlockJson,
-            ["responses"] = RpcOps.ExecuteRpcCalls(rpc, req),
+            ["responses"] = RpcOps.ExecuteRpcCalls(rpc, req, rootsByHeight),
         };
     }
 }

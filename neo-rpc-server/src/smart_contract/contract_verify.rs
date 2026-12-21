@@ -113,9 +113,9 @@ pub(super) fn invoke_contract_verify(
     engine.execute_allow_fault();
 
     let state = final_rpc_vm_state_string(engine.state())?;
-    let exception = engine
-        .fault_exception()
-        .map_or(Value::Null, |message| Value::String(message.to_string()));
+    let exception = engine.fault_exception().map_or(Value::Null, |message| {
+        Value::String(super::invocation::normalize_fault_message(message))
+    });
 
     let mut stack_items = Vec::new();
     let mut response_budget = DEFAULT_RESPONSE_BUDGET_BYTES;

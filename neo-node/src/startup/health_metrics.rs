@@ -191,209 +191,216 @@ pub(crate) fn spawn_metrics_pump(
                     }
                     hb.beat();
 
-            let block_height = metrics_system.current_block_index();
-            let header_height = metrics_system.ledger_context().highest_header_index();
-            let header_lag = header_height.saturating_sub(block_height);
-            let max_peer_height = metrics_system.max_peer_block_height().await.unwrap_or(0);
-            let peer_lag = max_peer_height.saturating_sub(block_height);
-            let effective_sync_lag = header_lag.max(peer_lag);
-            let should_enable_fast_sync = if fast_sync_enabled {
-                effective_sync_lag > FAST_SYNC_DISABLE_LAG
-            } else {
-                effective_sync_lag > FAST_SYNC_ENABLE_LAG
-            };
-            if should_enable_fast_sync != fast_sync_enabled {
-                if should_enable_fast_sync {
-                    metrics_system.context().enable_fast_sync_mode();
-                    // The store keeps its WAL: a catch-up may be interrupted at
-                    // any moment, and the blocks already persisted must survive.
-                    metrics_system.store().enable_catch_up_mode();
-                    if let Ok(Some(logs)) = metrics_system
+                    let block_height = metrics_system.current_block_index();
+                    let header_height = metrics_system.ledger_context().highest_header_index();
+                    let header_lag = header_height.saturating_sub(block_height);
+                    let max_peer_height = metrics_system.max_peer_block_height().await.unwrap_or(0);
+                    let peer_lag = max_peer_height.saturating_sub(block_height);
+                    let effective_sync_lag = header_lag.max(peer_lag);
+                    let should_enable_fast_sync = if fast_sync_enabled {
+                        effective_sync_lag > FAST_SYNC_DISABLE_LAG
+                    } else {
+                        effective_sync_lag > FAST_SYNC_ENABLE_LAG
+                    };
+                    if should_enable_fast_sync != fast_sync_enabled {
+                        if should_enable_fast_sync {
+                            metrics_system.context().enable_fast_sync_mode();
+                            // The store keeps its WAL: a catch-up may be interrupted at
+                            // any moment, and the blocks already persisted must survive.
+                            metrics_system.store().enable_catch_up_mode();
+                            if let Ok(Some(logs)) = metrics_system
                         .get_service::<neo_rpc_server::application_logs::ApplicationLogsService>(
                     ) {
                         logs.store().enable_catch_up_mode();
                     }
-                    if let Ok(Some(tracker)) = metrics_system
+                            if let Ok(Some(tracker)) = metrics_system
                         .get_service::<neo_rpc_server::tokens_tracker::TokensTrackerService>(
                     ) {
                         tracker.store().enable_catch_up_mode();
                     }
-                    info!(
-                        target: "neo",
-                        header_lag,
-                        peer_lag,
-                        max_peer_height,
-                        "fast sync mode enabled"
-                    );
-                } else {
-                    metrics_system.context().disable_fast_sync_mode();
-                    if let Some(handlers) = metrics_system.state_commit_handlers() {
-                        let _ = handlers.sync_flat_history();
-                    }
-                    metrics_system.store().disable_catch_up_mode();
-                    if let Ok(Some(logs)) = metrics_system
+                            info!(
+                                target: "neo",
+                                header_lag,
+                                peer_lag,
+                                max_peer_height,
+                                "fast sync mode enabled"
+                            );
+                        } else {
+                            metrics_system.context().disable_fast_sync_mode();
+                            if let Some(handlers) = metrics_system.state_commit_handlers() {
+                                let _ = handlers.sync_flat_history();
+                            }
+                            metrics_system.store().disable_catch_up_mode();
+                            if let Ok(Some(logs)) = metrics_system
                         .get_service::<neo_rpc_server::application_logs::ApplicationLogsService>(
                     ) {
                         logs.store().disable_catch_up_mode();
                     }
-                    if let Ok(Some(tracker)) = metrics_system
+                            if let Ok(Some(tracker)) = metrics_system
                         .get_service::<neo_rpc_server::tokens_tracker::TokensTrackerService>(
                     ) {
                         tracker.store().disable_catch_up_mode();
                     }
-                    info!(
-                        target: "neo",
-                        header_lag,
-                        peer_lag,
-                        max_peer_height,
-                        "fast sync mode disabled"
+                            info!(
+                                target: "neo",
+                                header_lag,
+                                peer_lag,
+                                max_peer_height,
+                                "fast sync mode disabled"
+                            );
+                        }
+                        fast_sync_enabled = should_enable_fast_sync;
+                    }
+
+                    let peer_count = metrics_system.peer_count().await.unwrap_or(0);
+                    let (mempool_verified, mempool_unverified) = {
+                        // Bind the Arc before locking: the guard must not outlive the
+                        // temporary returned by `mempool()`.
+                        let pool = metrics_system.mempool();
+                        let pool = pool.lock();
+                        (pool.verified_count(), pool.unverified_count())
+                    };
+                    let mempool_size = (mempool_verified + mempool_unverified) as u32;
+
+                    // Ingest the real P2P timeout counters instead of dropping the
+                    // snapshot that was previously computed and discarded.
+                    let timeouts = neo_p2p::p2p::timeouts::stats();
+                    crate::ops::metrics::update_timeout_metrics(
+                        peer_count,
+                        timeouts.handshake + timeouts.read + timeouts.write,
                     );
-                }
-                fast_sync_enabled = should_enable_fast_sync;
-            }
 
-            let peer_count = metrics_system.peer_count().await.unwrap_or(0);
-            let (mempool_verified, mempool_unverified) = {
-                // Bind the Arc before locking: the guard must not outlive the
-                // temporary returned by `mempool()`.
-                let pool = metrics_system.mempool();
-                let pool = pool.lock();
-                (pool.verified_count(), pool.unverified_count())
-            };
-            let mempool_size = (mempool_verified + mempool_unverified) as u32;
-
-            // Ingest the real P2P timeout counters instead of dropping the
-            // snapshot that was previously computed and discarded.
-            let timeouts = neo_p2p::p2p::timeouts::stats();
-            crate::ops::metrics::update_timeout_metrics(
-                peer_count,
-                timeouts.handshake + timeouts.read + timeouts.write,
-            );
-
-            if let Some(storage_path) = canonical_storage_path.clone()
-                && last_storage_sample.is_none_or(|sampled_at| {
-                    sampled_at.elapsed() >= STORAGE_METRICS_SAMPLE_INTERVAL
-                })
-            {
-                let system = std::sync::Arc::clone(&disk_system);
-                if let Ok(Some((available, total))) = tokio::task::spawn_blocking(move || {
-                    let target = crate::ops::doctor::normalize_disk_match_path(&storage_path);
-                    let mut sys = system.lock();
-                    sys.refresh_disks_list();
-                    sys.disks()
-                        .iter()
-                        .filter(|disk| {
-                            target.starts_with(crate::ops::doctor::normalize_disk_match_path(
-                                disk.mount_point(),
-                            ))
+                    if let Some(storage_path) = canonical_storage_path.clone()
+                        && last_storage_sample.is_none_or(|sampled_at| {
+                            sampled_at.elapsed() >= STORAGE_METRICS_SAMPLE_INTERVAL
                         })
-                        .max_by_key(|disk| {
-                            crate::ops::doctor::normalize_disk_match_path(disk.mount_point())
-                                .as_os_str()
-                                .len()
-                        })
-                        .map(|disk| (disk.available_space(), disk.total_space()))
-                })
-                .await
-                {
-                    crate::ops::metrics::update_storage_metrics(available, total);
-                }
-                if let Some(mdbx_stats) = metrics_system.store().mdbx_stats() {
-                    crate::ops::metrics::update_mdbx_metrics(&mdbx_stats);
-                }
-                last_storage_sample = Some(Instant::now());
-            }
+                    {
+                        let system = std::sync::Arc::clone(&disk_system);
+                        if let Ok(Some((available, total))) =
+                            tokio::task::spawn_blocking(move || {
+                                let target =
+                                    crate::ops::doctor::normalize_disk_match_path(&storage_path);
+                                let mut sys = system.lock();
+                                sys.refresh_disks_list();
+                                sys.disks()
+                                    .iter()
+                                    .filter(|disk| {
+                                        target.starts_with(
+                                            crate::ops::doctor::normalize_disk_match_path(
+                                                disk.mount_point(),
+                                            ),
+                                        )
+                                    })
+                                    .max_by_key(|disk| {
+                                        crate::ops::doctor::normalize_disk_match_path(
+                                            disk.mount_point(),
+                                        )
+                                        .as_os_str()
+                                        .len()
+                                    })
+                                    .map(|disk| (disk.available_space(), disk.total_space()))
+                            })
+                            .await
+                        {
+                            crate::ops::metrics::update_storage_metrics(available, total);
+                        }
+                        if let Some(mdbx_stats) = metrics_system.store().mdbx_stats() {
+                            crate::ops::metrics::update_mdbx_metrics(&mdbx_stats);
+                        }
+                        last_storage_sample = Some(Instant::now());
+                    }
 
-            // Acceleration telemetry: fast-path counters, the store's read
-            // cache and write buffer, the state-root node cache, and the
-            // opt-in MPT timings. Every value below is read from a counter the
-            // execution or persistence layer already maintains; a component
-            // that is not running reports zero with its `*_enabled` gauge at
-            // zero instead of a fabricated number.
-            crate::ops::metrics::update_acceleration_metrics(collect_acceleration_snapshot(
-                &metrics_system,
-            ));
+                    // Acceleration telemetry: fast-path counters, the store's read
+                    // cache and write buffer, the state-root node cache, and the
+                    // opt-in MPT timings. Every value below is read from a counter the
+                    // execution or persistence layer already maintains; a component
+                    // that is not running reports zero with its `*_enabled` gauge at
+                    // zero instead of a fabricated number.
+                    crate::ops::metrics::update_acceleration_metrics(
+                        collect_acceleration_snapshot(&metrics_system),
+                    );
 
-            // Enabled with `[execution] profiling`: where the persisting
-            // thread spent the last ~5 seconds. Intermediate 1s ticks preserve
-            // the baseline until the 5s window elapses.
-            let profile = metrics_system.execution_stats().profile_snapshot();
-            if let Some((interval, delta)) = sample_persist_profile_delta(
-                &mut previous_profile,
-                &mut profile_reported_at,
-                &profile,
-                Instant::now(),
-            ) {
-                info!(
-                    target: "neo",
-                    height = block_height,
-                    interval_ms = interval.as_millis() as u64,
-                    blocks = delta.blocks,
-                    snapshot_open_ms = delta.snapshot_open_ms,
-                    hash_ms = delta.transaction_hash_ms,
-                    on_persist_ms = delta.on_persist_ms,
-                    tx_loop_ms = delta.transaction_loop_ms,
-                    post_persist_ms = delta.post_persist_ms,
-                    precommit_ms = delta.participant_precommit_ms,
-                    change_extraction_ms = delta.state_change_extraction_ms,
-                    mpt_ms = delta.mpt_ms,
-                    store_commit_ms = delta.store_commit_ms,
-                    change_application_ms = delta.store_change_application_ms,
-                    batch_build_ms = delta.store_write_batch_build_ms,
-                    db_write_ms = delta.store_database_write_ms,
-                    runtime_update_ms = delta.runtime_update_ms,
-                    post_commit_ms = delta.post_commit_ms,
-                    "block persist profile"
-                );
-            }
+                    // Enabled with `[execution] profiling`: where the persisting
+                    // thread spent the last ~5 seconds. Intermediate 1s ticks preserve
+                    // the baseline until the 5s window elapses.
+                    let profile = metrics_system.execution_stats().profile_snapshot();
+                    if let Some((interval, delta)) = sample_persist_profile_delta(
+                        &mut previous_profile,
+                        &mut profile_reported_at,
+                        &profile,
+                        Instant::now(),
+                    ) {
+                        info!(
+                            target: "neo",
+                            height = block_height,
+                            interval_ms = interval.as_millis() as u64,
+                            blocks = delta.blocks,
+                            snapshot_open_ms = delta.snapshot_open_ms,
+                            hash_ms = delta.transaction_hash_ms,
+                            on_persist_ms = delta.on_persist_ms,
+                            tx_loop_ms = delta.transaction_loop_ms,
+                            post_persist_ms = delta.post_persist_ms,
+                            precommit_ms = delta.participant_precommit_ms,
+                            change_extraction_ms = delta.state_change_extraction_ms,
+                            mpt_ms = delta.mpt_ms,
+                            store_commit_ms = delta.store_commit_ms,
+                            change_application_ms = delta.store_change_application_ms,
+                            batch_build_ms = delta.store_write_batch_build_ms,
+                            db_write_ms = delta.store_database_write_ms,
+                            runtime_update_ms = delta.runtime_update_ms,
+                            post_commit_ms = delta.post_commit_ms,
+                            "block persist profile"
+                        );
+                    }
 
-            // Honest metrics: every reported value is backed by a real data
-            // source. No verified-height tracker exists in this build, so the
-            // `neo_verified_height` gauge stays at its not-collected initial
-            // value instead of echoing `block_height`, which would fabricate
-            // full verification at the chain tip.
-            const VERIFIED_HEIGHT_NOT_COLLECTED: u32 = 0;
-            crate::ops::metrics::update_node_metrics(
-                block_height,
-                header_height,
-                VERIFIED_HEIGHT_NOT_COLLECTED,
-                mempool_verified,
-                mempool_unverified,
-                peer_count,
-            );
-            let (state_local_root_index, state_validated_root_index) = metrics_system
-                .state_store_typed()
-                .ok()
-                .flatten()
-                .map_or((None, None), |s| {
-                    (
-                        s.local_root_index_opt().map(u64::from),
-                        s.validated_root_index_opt().map(u64::from),
-                    )
-                });
-            let deferred_relay_pending = metrics_system
-                .get_service::<crate::deferred_relay::DeferredRelayService>()
-                .ok()
-                .flatten()
-                .map(|svc| svc.len() as u64);
-            crate::ops::metrics::update_state_and_deferred_metrics(
-                state_local_root_index,
-                state_validated_root_index,
-                deferred_relay_pending,
-            );
+                    // Honest metrics: every reported value is backed by a real data
+                    // source. No verified-height tracker exists in this build, so the
+                    // `neo_verified_height` gauge stays at its not-collected initial
+                    // value instead of echoing `block_height`, which would fabricate
+                    // full verification at the chain tip.
+                    const VERIFIED_HEIGHT_NOT_COLLECTED: u32 = 0;
+                    crate::ops::metrics::update_node_metrics(
+                        block_height,
+                        header_height,
+                        VERIFIED_HEIGHT_NOT_COLLECTED,
+                        mempool_verified,
+                        mempool_unverified,
+                        peer_count,
+                    );
+                    let (state_local_root_index, state_validated_root_index) = metrics_system
+                        .state_store_typed()
+                        .ok()
+                        .flatten()
+                        .map_or((None, None), |s| {
+                            (
+                                s.local_root_index_opt().map(u64::from),
+                                s.validated_root_index_opt().map(u64::from),
+                            )
+                        });
+                    let deferred_relay_pending = metrics_system
+                        .get_service::<crate::deferred_relay::DeferredRelayService>()
+                        .ok()
+                        .flatten()
+                        .map(|svc| svc.len() as u64);
+                    crate::ops::metrics::update_state_and_deferred_metrics(
+                        state_local_root_index,
+                        state_validated_root_index,
+                        deferred_relay_pending,
+                    );
 
-            {
-                let mut state = pump_health_state.write().await;
-                // Readiness compares the header height with the persisted
-                // height. Leaving `current_height` at its default reported a
-                // fully synced node as lagging behind genesis forever.
-                state.current_height = block_height;
-                state.block_height = block_height;
-                state.header_height = header_height;
-                state.peer_count = peer_count as u32;
-                state.mempool_size = mempool_size;
-                state.is_syncing = metrics_system.context().is_fast_sync_mode() || header_lag > 0;
-            }
+                    {
+                        let mut state = pump_health_state.write().await;
+                        // Readiness compares the header height with the persisted
+                        // height. Leaving `current_height` at its default reported a
+                        // fully synced node as lagging behind genesis forever.
+                        state.current_height = block_height;
+                        state.block_height = block_height;
+                        state.header_height = header_height;
+                        state.peer_count = peer_count as u32;
+                        state.mempool_size = mempool_size;
+                        state.is_syncing =
+                            metrics_system.context().is_fast_sync_mode() || header_lag > 0;
+                    }
                 }
             }
         },

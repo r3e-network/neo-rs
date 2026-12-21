@@ -1,6 +1,6 @@
 //! `ApplicationLogs` + `TokensTracker` plugin RPC differential handler.
 
-use crate::build_settings;
+use crate::build_settings_from_req;
 use crate::rpc_ops::build_blocks_from_req;
 use neo_rpc_server::application_logs::{ApplicationLogsService, ApplicationLogsSettings};
 use neo_rpc_server::tokens_tracker::{TokensTracker, TokensTrackerService, TokensTrackerSettings};
@@ -15,11 +15,7 @@ use std::sync::Arc;
 use tokio::runtime::Runtime;
 
 pub(crate) fn handle_plugins_rpc_batch(req: &Value, rt: &Runtime) -> Value {
-    let hardfork = req
-        .get("hardfork")
-        .and_then(Value::as_str)
-        .unwrap_or("huyao");
-    let (settings, _) = match build_settings(hardfork) {
+    let (settings, _) = match build_settings_from_req(req) {
         Ok(v) => v,
         Err(e) => return json!({ "harness_error": e }),
     };

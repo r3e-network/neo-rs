@@ -52,7 +52,8 @@ pub enum DirectTransferDeclineReason {
 pub(super) struct DirectTransferFeeCacheKey {
     native_id: i32,
     contract_hash: UInt160,
-    entry_opcodes: [u8; fast_path::nep17_parser::NEP17_ENTRY_INSTRUCTION_COUNT],
+    entry_opcodes: [u8; fast_path::nep17_parser::MAX_RELAXED_NEP17_ENTRY_INSTRUCTION_COUNT],
+    entry_len: u8,
     hardfork_mask: u32,
     exec_fee_factor: u32,
     storage_price: u32,
@@ -107,13 +108,180 @@ impl ApplicationEngine {
         self.prepare_direct_transfer_deferred(params).err()
     }
 
-    /// Validates deferred direct NEP-17 dispatch once and returns precomputed
-    /// dispatch inputs so execution skips duplicate native/fee lookups.
+    /// Pre-validated inputs for deferred direct NEP-17 transfer dispatch.
     pub(crate) fn prepare_direct_transfer_deferred(
         &mut self,
         params: &TransferParams,
     ) -> std::result::Result<PreparedDirectTransfer, DirectTransferDeclineReason> {
         self.direct_transfer_validate_inner(params, true)
+    }
+
+    /// Returns the first engine-side eligibility check that declines relaxed `params`.
+    pub fn direct_relaxed_transfer_decline_reason_deferred(
+        &mut self,
+        params: &RelaxedTransferParams,
+    ) -> Option<DirectTransferDeclineReason> {
+        self.prepare_direct_relaxed_transfer_deferred(params).err()
+    }
+
+    /// Validates deferred direct relaxed NEP-17 dispatch once and returns precomputed inputs.
+    pub(crate) fn prepare_direct_relaxed_transfer_deferred(
+        &mut self,
+        params: &RelaxedTransferParams,
+    ) -> std::result::Result<PreparedDirectTransfer, DirectTransferDeclineReason> {
+        self.direct_relaxed_transfer_validate_inner(params)
+    }
+
+    fn direct_relaxed_transfer_validate_inner(
+        &mut self,
+        params: &RelaxedTransferParams,
+    ) -> std::result::Result<PreparedDirectTransfer, DirectTransferDeclineReason> {
+        if self.state() != VMState::BREAK {
+            return Err(DirectTransferDeclineReason::EngineState);
+        }
+        let (Ok(contract_hash), Ok(sender), Ok(recipient)) = (
+            UInt160::from_bytes(params.contract_hash_bytes()),
+            UInt160::from_bytes(params.from_bytes()),
+            UInt160::from_bytes(params.to_bytes()),
+        ) else {
+            return Err(DirectTransferDeclineReason::EngineState);
+        };
+        if !self.vm_engine.engine().invocation_stack().is_empty() {
+            return Err(DirectTransferDeclineReason::EngineState);
+        }
+        let mut entry_witness_authorized = false;
+        if let Some(container) = self.script_container.as_ref() {
+            let Some(tx) = container.as_any().downcast_ref::<Transaction>() else {
+                return Err(DirectTransferDeclineReason::EngineState);
+            };
+            if tx
+                .attributes()
+                .iter()
+                .any(|attr| matches!(attr, TransactionAttribute::OracleResponse(_)))
+            {
+                return Err(DirectTransferDeclineReason::EngineState);
+            }
+            let mut sender_signer = None;
+            for signer in tx.signers() {
+                if signer.scopes().contains(WitnessScope::WITNESS_RULES) {
+                    return Err(DirectTransferDeclineReason::EngineState);
+                }
+                if sender_signer.is_none() && signer.account == sender {
+                    sender_signer = Some(signer);
+                }
+            }
+            if let Some(signer) = sender_signer {
+                let scopes = signer.scopes();
+                entry_witness_authorized = scopes == WitnessScope::GLOBAL
+                    || scopes.contains(WitnessScope::CALLED_BY_ENTRY)
+                    || (scopes.contains(WitnessScope::CUSTOM_CONTRACTS)
+                        && signer.allowed_contracts.contains(&contract_hash));
+            }
+        }
+        let block_height = self.persisting_index();
+        let Some(native) = self.native_registry.get(&contract_hash) else {
+            return Err(DirectTransferDeclineReason::NativeUnavailable);
+        };
+        if !matches!(native.name(), "NeoToken" | "GasToken")
+            || !native.is_active_with(&|hf, h| self.is_hardfork_enabled_at(hf, h), block_height)
+        {
+            return Err(DirectTransferDeclineReason::NativeUnavailable);
+        }
+        let is_neo_token = native.name() == "NeoToken";
+        let is_gas_token = native.name() == "GasToken";
+        let faun_enabled = self.is_hardfork_enabled(Hardfork::HfFaun);
+        let huyao_enabled = self.is_hardfork_enabled(Hardfork::HfHuyao);
+        let zero_vm_amount = params.amount_i128().filter(|&amount| amount >= 0);
+        let notif_headroom = if is_neo_token { 3 } else { 1 };
+        let zero_vm_ready = (is_gas_token || is_neo_token)
+            && !crate::GasToken::has_watched_account()
+            && self.profiler.is_none()
+            && self.diagnostic.is_none()
+            && !self.whitelisted
+            && self.notifications().len().saturating_add(notif_headroom) <= MAX_NOTIFICATION_COUNT
+            && zero_vm_amount.is_some();
+
+        let (
+            parts,
+            cached_whitelist,
+            cached_contract_unblocked,
+            cached_sender_blocked,
+            cached_recipient_blocked,
+        ) = self.probe_direct_transfer_eligibility_caches(
+            &contract_hash,
+            &sender,
+            &recipient,
+            faun_enabled,
+            is_neo_token && huyao_enabled,
+            zero_vm_ready,
+        );
+        if !matches!(parts, Ok(true)) {
+            return Err(DirectTransferDeclineReason::ParticipantKind);
+        }
+        if is_neo_token && huyao_enabled {
+            for (participant, cached) in [
+                (&sender, cached_sender_blocked),
+                (&recipient, cached_recipient_blocked),
+            ] {
+                let blocked = match cached {
+                    Some(b) => {
+                        self.record_rw_blocked_account_read(participant, b);
+                        Ok(b)
+                    }
+                    None => self.is_account_blocked_cached(participant),
+                };
+                if !matches!(blocked, Ok(false)) {
+                    return Err(DirectTransferDeclineReason::ParticipantKind);
+                }
+            }
+        }
+        if faun_enabled {
+            let fee_decision = match cached_whitelist {
+                Some(decision) => {
+                    self.record_rw_whitelist_read(&contract_hash);
+                    Ok(decision)
+                }
+                None => self.whitelisted_native_fee(contract_hash, "transfer", 4),
+            };
+            if !matches!(fee_decision, Ok(None)) {
+                return Err(DirectTransferDeclineReason::FixedFeeWhitelist);
+            }
+        }
+        let required_instructions =
+            params.entry_instruction_count as u64 + NATIVE_METHOD_ENTRY_INSTRUCTIONS;
+        if self.direct_transfer_instruction_budget() < required_instructions {
+            return Err(DirectTransferDeclineReason::InstructionBudget);
+        }
+        let Some(total) =
+            self.zero_vm_relaxed_gas_transfer_total_femto(params, contract_hash, &native)
+        else {
+            return Err(DirectTransferDeclineReason::EngineState);
+        };
+        if self.fee_amount.saturating_sub(self.fee_consumed) < total {
+            return Err(DirectTransferDeclineReason::EngineState);
+        }
+        let zero_vm_contract_unblocked = if zero_vm_ready {
+            match cached_contract_unblocked {
+                Some(blocked) => {
+                    self.record_rw_blocked_account_read(&contract_hash, blocked);
+                    !blocked
+                }
+                None => matches!(self.is_account_blocked_cached(&contract_hash), Ok(false)),
+            }
+        } else {
+            false
+        };
+        Ok(PreparedDirectTransfer {
+            contract_hash,
+            sender,
+            recipient,
+            native,
+            required_instructions,
+            total_femto: total,
+            entry_witness_authorized,
+            zero_vm_contract_unblocked,
+            zero_vm_amount,
+        })
     }
 
     fn direct_transfer_decline_reason_with_mode(
@@ -212,12 +380,14 @@ impl ApplicationEngine {
         let faun_enabled = self.is_hardfork_enabled(Hardfork::HfFaun);
         let huyao_enabled = self.is_hardfork_enabled(Hardfork::HfHuyao);
         let zero_vm_amount = params.amount_i128().filter(|&amount| amount >= 0);
+        let notif_headroom = if is_neo_token { 3 } else { 1 };
         let zero_vm_ready = deferred_entry
-            && is_gas_token
+            && (is_gas_token || is_neo_token)
+            && !crate::GasToken::has_watched_account()
             && self.profiler.is_none()
             && self.diagnostic.is_none()
             && !self.whitelisted
-            && self.notifications().len() < MAX_NOTIFICATION_COUNT
+            && self.notifications().len().saturating_add(notif_headroom) <= MAX_NOTIFICATION_COUNT
             && zero_vm_amount.is_some();
 
         let (
@@ -579,13 +749,144 @@ impl ApplicationEngine {
         state
     }
 
+    /// Executes a relaxed NEP-17 transfer without pre-loading the entry script.
+    pub fn execute_direct_relaxed_nep17_transfer_deferred(
+        &mut self,
+        params: &RelaxedTransferParams,
+        deferred_script: &[u8],
+    ) -> VMState {
+        match self.prepare_direct_relaxed_transfer_deferred(params) {
+            Ok(prepared) => self.execute_prepared_direct_relaxed_nep17_transfer_deferred(
+                params,
+                &prepared,
+                deferred_script,
+            ),
+            Err(_) => self
+                .execute_direct_relaxed_nep17_transfer_deferred_fallback(params, deferred_script),
+        }
+    }
+
+    /// Executes a pre-validated relaxed NEP-17 transfer, using zero-VM for plain
+    /// `GasToken` transfers and deferred native stub execution for `NeoToken`.
+    pub(crate) fn execute_prepared_direct_relaxed_nep17_transfer_deferred(
+        &mut self,
+        params: &RelaxedTransferParams,
+        prepared: &PreparedDirectTransfer,
+        deferred_script: &[u8],
+    ) -> VMState {
+        if let Some(state) =
+            self.try_execute_zero_vm_gas_transfer_prepared_tail(prepared, params.tail)
+        {
+            return state;
+        }
+        self.execute_direct_relaxed_nep17_transfer_deferred_fallback(params, deferred_script)
+    }
+
+    fn execute_direct_relaxed_nep17_transfer_deferred_fallback(
+        &mut self,
+        params: &RelaxedTransferParams,
+        deferred_script: &[u8],
+    ) -> VMState {
+        let mut fault_ip = 0usize;
+        let result = self.execute_direct_relaxed_nep17_transfer_deferred_inner(
+            params,
+            deferred_script,
+            &mut fault_ip,
+        );
+        if let Err(error) = result {
+            if self.vm_engine.engine().current_context().is_none()
+                && self
+                    .load_script(deferred_script.to_vec(), CallFlags::ALL, None)
+                    .is_ok()
+            {
+                let _ = self.set_direct_instruction_pointer(fault_ip);
+            }
+            self.vm_engine.engine_mut().fault(error);
+        }
+        let state = self.state();
+        if state == VMState::FAULT {
+            self.capture_fault_exception_from_vm();
+        }
+        state
+    }
+
+    fn zero_vm_relaxed_gas_transfer_total_femto(
+        &mut self,
+        params: &RelaxedTransferParams,
+        contract_hash: UInt160,
+        native: &Arc<dyn NativeContract>,
+    ) -> Option<i128> {
+        let mut entry_opcodes =
+            [0u8; fast_path::nep17_parser::MAX_RELAXED_NEP17_ENTRY_INSTRUCTION_COUNT];
+        for (slot, instruction) in entry_opcodes
+            .iter_mut()
+            .zip(params.entry_instructions().iter())
+        {
+            *slot = instruction.opcode.byte();
+        }
+        let key = DirectTransferFeeCacheKey {
+            native_id: native.id(),
+            contract_hash,
+            entry_opcodes,
+            entry_len: params.entry_instruction_count as u8,
+            hardfork_mask: self.active_hardfork_mask(),
+            exec_fee_factor: self.exec_fee_factor,
+            storage_price: self.storage_price,
+            call_flags: self.call_flags.bits(),
+            use_dynamic_pricing: self.use_dynamic_pricing,
+        };
+        if let Some(cache) = self.direct_transfer_fee_cache.as_ref()
+            && cache.key == key
+        {
+            return Some(cache.total_femto);
+        }
+
+        let huyao_enabled = self.is_hardfork_enabled(Hardfork::HfHuyao);
+        let contract_call_flags = self.call_flags;
+        let exec_fee_factor = self.exec_fee_factor;
+        let storage_price = self.storage_price;
+        let use_dynamic_pricing = self.use_dynamic_pricing;
+
+        let block_height = self.persisting_index();
+        let method_meta = {
+            let cache_arc = self.native_contract_cache();
+            let mut cache = cache_arc.lock();
+            cache
+                .get_or_build(native.as_ref())
+                .get_method_shared_with(
+                    "transfer",
+                    4,
+                    |hf, h| self.is_hardfork_enabled_at(hf, h),
+                    block_height,
+                )
+                .ok()??
+        };
+        let required_flags = CallFlags::from_bits(method_meta.required_call_flags)?;
+        if !contract_call_flags.contains(required_flags) {
+            return None;
+        }
+        let total_femto = compute_relaxed_nep17_transfer_femto(
+            params,
+            method_meta.cpu_fee,
+            method_meta.storage_fee,
+            exec_fee_factor,
+            storage_price,
+            huyao_enabled,
+            use_dynamic_pricing,
+        )?;
+
+        self.direct_transfer_fee_cache = Some(DirectTransferFeeCache { key, total_femto });
+        Some(total_femto)
+    }
+
     fn zero_vm_gas_transfer_total_femto(
         &mut self,
         params: &TransferParams,
         contract_hash: UInt160,
         native: &Arc<dyn NativeContract>,
     ) -> Option<i128> {
-        let mut entry_opcodes = [0u8; fast_path::nep17_parser::NEP17_ENTRY_INSTRUCTION_COUNT];
+        let mut entry_opcodes =
+            [0u8; fast_path::nep17_parser::MAX_RELAXED_NEP17_ENTRY_INSTRUCTION_COUNT];
         for (slot, instruction) in entry_opcodes
             .iter_mut()
             .zip(params.entry_instructions.iter())
@@ -596,6 +897,7 @@ impl ApplicationEngine {
             native_id: native.id(),
             contract_hash,
             entry_opcodes,
+            entry_len: params.entry_instructions.len() as u8,
             hardfork_mask: self.active_hardfork_mask(),
             exec_fee_factor: self.exec_fee_factor,
             storage_price: self.storage_price,
@@ -651,11 +953,26 @@ impl ApplicationEngine {
         _params: &TransferParams,
         prepared: &PreparedDirectTransfer,
     ) -> Option<VMState> {
+        self.try_execute_zero_vm_gas_transfer_prepared_tail(prepared, TransferTail::Assert)
+    }
+
+    fn try_execute_zero_vm_gas_transfer_prepared_tail(
+        &mut self,
+        prepared: &PreparedDirectTransfer,
+        tail: TransferTail,
+    ) -> Option<VMState> {
+        let name = prepared.native.name();
+        let max_emitted = if name == "NeoToken" {
+            3
+        } else if name == "GasToken" {
+            1
+        } else {
+            return None;
+        };
         if self.profiler.is_some()
             || self.diagnostic.is_some()
             || self.whitelisted
-            || self.notifications().len() >= MAX_NOTIFICATION_COUNT
-            || prepared.native.name() != "GasToken"
+            || self.notifications().len().saturating_add(max_emitted) > MAX_NOTIFICATION_COUNT
         {
             return None;
         }
@@ -679,6 +996,13 @@ impl ApplicationEngine {
         self.charge_direct_instructions(prepared.required_instructions)
             .ok()?;
         self.increment_invocation_counter(&prepared.contract_hash);
+        if !tail.has_assert() {
+            self.vm_engine
+                .engine_mut()
+                .result_stack_mut()
+                .push(StackItem::from_bool(true))
+                .ok()?;
+        }
         self.vm_engine.engine_mut().set_state(VMState::HALT);
         Some(VMState::HALT)
     }
@@ -696,7 +1020,15 @@ impl ApplicationEngine {
         let sender = UInt160::from_bytes(params.from_bytes()).ok()?;
         let recipient = UInt160::from_bytes(params.to_bytes()).ok()?;
         let native = self.native_registry.get(&contract_hash)?;
-        if native.name() != "GasToken" {
+        let name = native.name();
+        let max_emitted = if name == "NeoToken" {
+            3
+        } else if name == "GasToken" {
+            1
+        } else {
+            return None;
+        };
+        if self.notifications().len().saturating_add(max_emitted) > MAX_NOTIFICATION_COUNT {
             return None;
         }
         if !matches!(self.is_account_blocked_cached(&contract_hash), Ok(false)) {
@@ -789,6 +1121,72 @@ impl ApplicationEngine {
                 Ok(())
             }
         }
+    }
+
+    fn execute_direct_relaxed_nep17_transfer_deferred_inner(
+        &mut self,
+        params: &RelaxedTransferParams,
+        deferred_script: &[u8],
+        fault_ip: &mut usize,
+    ) -> VmResult<()> {
+        let entry_hash = UInt160::from_script(deferred_script);
+        let mut native_overlay = None;
+        for instruction in params.entry_instructions() {
+            *fault_ip = instruction.offset;
+            self.charge_direct_instructions(1)?;
+            match instruction.opcode {
+                OpCode::SYSCALL => {
+                    self.charge_direct_instruction(OpCode::SYSCALL, &RunStats::new())?;
+                    native_overlay =
+                        self.direct_native_contract_call_deferred_relaxed(params, entry_hash)?;
+                }
+                OpCode::ASSERT => {
+                    let before = self.vm_engine.engine().reference_counter().signed_count() as i64;
+                    let assertion = self.vm_engine.engine_mut().result_stack_mut().pop()?;
+                    let succeeded = assertion.as_boolean()?;
+                    let mut stats = RunStats::new();
+                    if succeeded {
+                        stats.collect_ref_delta(
+                            (before
+                                - self.vm_engine.engine().reference_counter().signed_count() as i64)
+                                as i32,
+                        );
+                    }
+                    self.charge_direct_instruction(OpCode::ASSERT, &stats)?;
+                    if !succeeded {
+                        drop(native_overlay.take());
+                        let _ = self.load_script(deferred_script.to_vec(), CallFlags::ALL, None);
+                        let _ = self.set_direct_instruction_pointer(instruction.offset);
+                        return Err(VmError::AssertFailed);
+                    }
+                    if let Some(overlay) = native_overlay.take() {
+                        overlay.commit_and_drain().map_err(|error| {
+                            VmError::invalid_operation_msg(format!(
+                                "cross-contract snapshot commit failed: {error}"
+                            ))
+                        })?;
+                    }
+                }
+                OpCode::RET => {
+                    self.charge_direct_instruction(OpCode::RET, &RunStats::new())?;
+                }
+                opcode => {
+                    let mut stats = RunStats::new();
+                    if opcode == OpCode::PACK {
+                        stats.collect_op_length(TEMPLATE_PACKED_ITEMS);
+                    }
+                    self.charge_direct_instruction(opcode, &stats)?;
+                }
+            }
+        }
+        if let Some(overlay) = native_overlay.take() {
+            overlay.commit_and_drain().map_err(|error| {
+                VmError::invalid_operation_msg(format!(
+                    "cross-contract snapshot commit failed: {error}"
+                ))
+            })?;
+        }
+        Ok(())
     }
 
     fn execute_direct_nep17_transfer_deferred_inner(
@@ -920,6 +1318,44 @@ impl ApplicationEngine {
             StackItem::null(),
         ];
         Ok((contract_hash, args))
+    }
+
+    fn prepare_direct_native_relaxed_transfer_call(
+        &mut self,
+        params: &RelaxedTransferParams,
+    ) -> VmResult<(UInt160, Vec<StackItem>)> {
+        if self.is_hardfork_enabled(Hardfork::HfHuyao) {
+            let femto_gas = op_code_prices_v1::CONTRACT_CALL_PRICE
+                .checked_mul(i64::from(self.exec_fee_factor))
+                .ok_or_else(|| VmError::invalid_operation_msg("Syscall price overflow"))?;
+            self.add_femto_gas(femto_gas, true)
+                .map_err(map_core_error_to_vm_error)?;
+        } else {
+            self.add_cpu_fee(SYSTEM_CONTRACT_CALL_PRICE)
+                .map_err(map_core_error_to_vm_error)?;
+        }
+        let contract_hash = UInt160::from_bytes(params.contract_hash_bytes())
+            .map_err(|error| contract_call_vm_error(error.to_string()))?;
+        let args = vec![
+            StackItem::from_byte_string(params.from.to_vec()),
+            StackItem::from_byte_string(params.to.to_vec()),
+            params.amount_stack_item(),
+            params.data_stack_item(),
+        ];
+        Ok((contract_hash, args))
+    }
+
+    fn direct_native_contract_call_deferred_relaxed(
+        &mut self,
+        params: &RelaxedTransferParams,
+        entry_hash: UInt160,
+    ) -> VmResult<Option<Arc<PersistenceDataCache>>> {
+        let (contract_hash, args) = self.prepare_direct_native_relaxed_transfer_call(params)?;
+        let overlay = self
+            .call_direct_native_transfer_deferred(&contract_hash, args, entry_hash)
+            .map_err(|error| contract_call_vm_error(error.to_string()))?;
+        self.run_direct_native_transfer_stub()?;
+        Ok(overlay)
     }
 
     fn direct_native_contract_call_deferred(
@@ -1242,8 +1678,8 @@ mod relaxed_nep17_tests {
     use super::*;
     use crate::native::{GasToken, NativeContract, PolicyContract};
     use neo_primitives::WitnessScope;
-    use neo_protocol::payloads::{Block, Header, Signer, Witness};
     use neo_protocol::ProtocolSettings;
+    use neo_protocol::payloads::{Block, Header, Signer, Witness};
     use neo_vm::ScriptBuilder;
 
     fn build_relaxed_script(
@@ -1342,8 +1778,8 @@ mod relaxed_nep17_tests {
                     );
                     let script =
                         build_relaxed_script(data_kind, &sender, &recipient, 100, &gas_hash, tail);
-                    let params = Nep17Parser::parse_relaxed_transfer_script(&script)
-                        .expect("parse relaxed");
+                    let params =
+                        Nep17Parser::parse_relaxed_transfer_script(&script).expect("parse relaxed");
                     assert_eq!(params.tail, tail);
 
                     let mut tx = Transaction::new();
@@ -1417,6 +1853,336 @@ mod relaxed_nep17_tests {
                         engine.vm_engine.engine().instructions_executed,
                         "instruction count mismatch for {label} tail={tail:?} data_kind={data_kind}"
                     );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn relaxed_direct_dispatch_matches_canonical_for_gas_and_neo_in_verify_mode() {
+        use crate::application_engine::execution_strategy::{
+            CanonicalVerificationSource, ExecutionMode, ExecutionRequest,
+            execute_application_script,
+        };
+        use crate::native::NeoToken;
+
+        struct LocalVerifySource {
+            snapshot: Arc<PersistenceDataCache>,
+            block: Arc<Block>,
+            settings: Arc<ProtocolSettings>,
+            tx: Arc<dyn Verifiable>,
+            system_fee: i64,
+        }
+
+        impl CanonicalVerificationSource for LocalVerifySource {
+            fn execute_canonical(
+                &self,
+                script: &[u8],
+            ) -> std::result::Result<ApplicationEngine, String> {
+                let mut engine = ApplicationEngine::new_with_shared_block(
+                    TriggerType::Application,
+                    Some(Arc::clone(&self.tx)),
+                    Arc::new(self.snapshot.fork_isolated()),
+                    Some(Arc::clone(&self.block)),
+                    Arc::clone(&self.settings),
+                    self.system_fee,
+                    None,
+                    crate::default_native_services(),
+                )
+                .map_err(|e| e.to_string())?;
+                engine
+                    .load_script(script.to_vec(), CallFlags::ALL, None)
+                    .map_err(|e| e.to_string())?;
+                engine.execute_allow_fault();
+                Ok(engine)
+            }
+        }
+
+        let gas = GasToken::new();
+        let neo = NeoToken::new();
+        let gas_hash = gas.hash();
+        let neo_hash = neo.hash();
+        let sender = UInt160::from([0x31; 20]);
+        let recipient = UInt160::from([0x42; 20]);
+        let settings = Arc::new(ProtocolSettings::testnet());
+        let mut header = Header::new();
+        header.set_index(10);
+        header.witness = Witness::new();
+        let block = Arc::new(Block::from_parts(header, Vec::new()));
+
+        for (label, contract_hash, is_neo) in [("GAS", gas_hash, false), ("NEO", neo_hash, true)] {
+            for tail in [
+                TransferTail::None,
+                TransferTail::Ret,
+                TransferTail::Assert,
+                TransferTail::AssertRet,
+            ] {
+                for (data_kind, amount) in [(0u8, 100i64), (1u8, 0i64), (2u8, 50i64)] {
+                    let snapshot = Arc::new(PersistenceDataCache::new(false));
+                    if is_neo {
+                        let s_key = neo_storage::StorageKey::create_with_uint160(
+                            NeoToken::ID,
+                            crate::native::fungible_token::PREFIX_ACCOUNT,
+                            &sender,
+                        );
+                        let value = neo_vm::StackValue::Struct(vec![
+                            neo_vm::StackValue::BigInteger(1_000i64.to_le_bytes().to_vec()),
+                            neo_vm::StackValue::Integer(1),
+                            neo_vm::StackValue::Null,
+                            neo_vm::StackValue::BigInteger(vec![]),
+                        ]);
+                        let bytes = crate::native::helpers::serialize_stack_value_native(&value)
+                            .expect("encode neo account");
+                        snapshot.add(s_key, neo_storage::StorageItem::from_bytes(bytes));
+                        let (ts_key, ts_item) = GasToken::encode_total_supply_entry_i128(0);
+                        snapshot.add(ts_key, ts_item);
+                        let gas_per_block_key = neo_storage::StorageKey::create_with_bytes(
+                            NeoToken::ID,
+                            29,
+                            &0u32.to_be_bytes(),
+                        );
+                        snapshot.add(
+                            gas_per_block_key,
+                            neo_storage::StorageItem::from_bytes(
+                                500_000_000i64.to_le_bytes().to_vec(),
+                            ),
+                        );
+                    } else {
+                        let (s_key, s_item) =
+                            GasToken::encode_account_entry_i128(&sender, 1_000_000_000);
+                        snapshot.add(s_key, s_item);
+                        let (ts_key, ts_item) =
+                            GasToken::encode_total_supply_entry_i128(1_000_000_000);
+                        snapshot.add(ts_key, ts_item);
+                    }
+
+                    let script = build_relaxed_script(
+                        data_kind,
+                        &sender,
+                        &recipient,
+                        amount,
+                        &contract_hash,
+                        tail,
+                    );
+                    let params =
+                        Nep17Parser::parse_relaxed_transfer_script(&script).expect("parse relaxed");
+                    let mut tx = Transaction::new();
+                    tx.set_system_fee(100_000_000);
+                    tx.set_valid_until_block(100);
+                    tx.set_signers(vec![Signer::new(sender, WitnessScope::CALLED_BY_ENTRY)]);
+                    tx.set_witnesses(vec![Witness::new()]);
+                    tx.set_script(script.clone());
+                    let tx_arc: Arc<dyn Verifiable> = Arc::new(tx);
+
+                    let source = LocalVerifySource {
+                        snapshot: Arc::clone(&snapshot),
+                        block: Arc::clone(&block),
+                        settings: Arc::clone(&settings),
+                        tx: Arc::clone(&tx_arc),
+                        system_fee: 100_000_000,
+                    };
+                    let mut engine = ApplicationEngine::new_with_shared_block(
+                        TriggerType::Application,
+                        Some(tx_arc),
+                        snapshot,
+                        Some(Arc::clone(&block)),
+                        Arc::clone(&settings),
+                        100_000_000,
+                        None,
+                        crate::default_native_services(),
+                    )
+                    .expect("engine");
+                    let req = ExecutionRequest::new(ExecutionMode::Verify)
+                        .with_relaxed_transfer(Some(&params))
+                        .with_script(Some(&script))
+                        .with_deferred_script(Some(&script))
+                        .with_canonical_source(Some(&source));
+                    let report = execute_application_script(&mut engine, &req);
+                    assert!(
+                        report.verification_error.is_none(),
+                        "{label} tail={tail:?} data={data_kind} amt={amount} diverged: {:?}",
+                        report.verification_error
+                    );
+                    assert!(
+                        report.strategy.is_direct(),
+                        "{label} tail={tail:?} data={data_kind} amt={amount} should use direct dispatch"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn zero_vm_neo_transfer_matches_canonical_across_edge_cases() {
+        use crate::application_engine::execution_strategy::{
+            CanonicalVerificationSource, ExecutionMode, ExecutionRequest,
+            execute_application_script,
+        };
+        use crate::native::NeoToken;
+
+        struct LocalVerifySource {
+            snapshot: Arc<PersistenceDataCache>,
+            block: Arc<Block>,
+            settings: Arc<ProtocolSettings>,
+            tx: Arc<dyn Verifiable>,
+            system_fee: i64,
+        }
+
+        impl CanonicalVerificationSource for LocalVerifySource {
+            fn execute_canonical(
+                &self,
+                script: &[u8],
+            ) -> std::result::Result<ApplicationEngine, String> {
+                let mut engine = ApplicationEngine::new_with_shared_block(
+                    TriggerType::Application,
+                    Some(Arc::clone(&self.tx)),
+                    Arc::new(self.snapshot.fork_isolated()),
+                    Some(Arc::clone(&self.block)),
+                    Arc::clone(&self.settings),
+                    self.system_fee,
+                    None,
+                    crate::default_native_services(),
+                )
+                .map_err(|e| e.to_string())?;
+                engine
+                    .load_script(script.to_vec(), CallFlags::ALL, None)
+                    .map_err(|e| e.to_string())?;
+                engine.execute_allow_fault();
+                Ok(engine)
+            }
+        }
+
+        let settings = Arc::new(ProtocolSettings::testnet());
+        let sender = UInt160::from_bytes(&[0x31; 20]).expect("sender");
+        let recipient = UInt160::from_bytes(&[0x32; 20]).expect("recipient");
+        let contract_hash = NeoToken::contract_hash();
+        let mut header = neo_protocol::payloads::Header::new();
+        header.set_index(10);
+        header.set_prev_hash(UInt256::zero());
+        header.set_next_consensus(UInt160::zero());
+        header.set_timestamp(10_000);
+        header.witness = Witness::new();
+        let block = Arc::new(neo_protocol::payloads::Block {
+            header,
+            transactions: Vec::new(),
+        });
+
+        let candidate_pk = settings.standby_committee[0].clone();
+        let value = neo_vm::StackValue::Struct(vec![
+            neo_vm::StackValue::Boolean(true),
+            neo_vm::StackValue::BigInteger(1_000i64.to_le_bytes().to_vec()),
+        ]);
+        let candidate_bytes =
+            crate::native::helpers::serialize_stack_value_native(&value).expect("encode candidate");
+
+        for tail in [
+            TransferTail::None,
+            TransferTail::Ret,
+            TransferTail::Assert,
+            TransferTail::AssertRet,
+        ] {
+            for (case_label, to, amount, with_vote) in [
+                ("zero", recipient, 0i64, false),
+                ("self", sender, 50i64, true),
+                ("normal_vote_bonus", recipient, 200i64, true),
+                ("insufficient_fallback", recipient, 5_000i64, false),
+            ] {
+                let snapshot = Arc::new(PersistenceDataCache::new(false));
+                let s_key = neo_storage::StorageKey::create_with_uint160(
+                    NeoToken::ID,
+                    crate::native::fungible_token::PREFIX_ACCOUNT,
+                    &sender,
+                );
+                let vote_field = if with_vote {
+                    neo_vm::StackValue::ByteString(candidate_pk.as_bytes().to_vec())
+                } else {
+                    neo_vm::StackValue::Null
+                };
+                let value = neo_vm::StackValue::Struct(vec![
+                    neo_vm::StackValue::BigInteger(1_000i64.to_le_bytes().to_vec()),
+                    neo_vm::StackValue::Integer(1),
+                    vote_field,
+                    neo_vm::StackValue::BigInteger(vec![]),
+                ]);
+                let bytes = crate::native::helpers::serialize_stack_value_native(&value)
+                    .expect("encode neo account");
+                snapshot.add(s_key, neo_storage::StorageItem::from_bytes(bytes));
+                if with_vote {
+                    let cand_key = neo_storage::StorageKey::create_with_bytes(
+                        NeoToken::ID,
+                        33,
+                        candidate_pk.as_bytes(),
+                    );
+                    snapshot.add(
+                        cand_key,
+                        neo_storage::StorageItem::from_bytes(candidate_bytes.clone()),
+                    );
+                    let voters_key = neo_storage::StorageKey::create(NeoToken::ID, 1);
+                    snapshot.add(
+                        voters_key,
+                        neo_storage::StorageItem::from_bytes(1_000i64.to_le_bytes().to_vec()),
+                    );
+                }
+                let (ts_key, ts_item) = GasToken::encode_total_supply_entry_i128(0);
+                snapshot.add(ts_key, ts_item);
+                let gas_per_block_key = neo_storage::StorageKey::create_with_bytes(
+                    NeoToken::ID,
+                    29,
+                    &0u32.to_be_bytes(),
+                );
+                snapshot.add(
+                    gas_per_block_key,
+                    neo_storage::StorageItem::from_bytes(500_000_000i64.to_le_bytes().to_vec()),
+                );
+
+                let script = build_relaxed_script(0, &sender, &to, amount, &contract_hash, tail);
+                let params =
+                    Nep17Parser::parse_relaxed_transfer_script(&script).expect("parse relaxed");
+                let mut tx = Transaction::new();
+                tx.set_system_fee(100_000_000);
+                tx.set_valid_until_block(100);
+                tx.set_signers(vec![Signer::new(sender, WitnessScope::CALLED_BY_ENTRY)]);
+                tx.set_witnesses(vec![Witness::new()]);
+                tx.set_script(script.clone());
+                let tx_arc: Arc<dyn Verifiable> = Arc::new(tx);
+
+                let source = LocalVerifySource {
+                    snapshot: Arc::clone(&snapshot),
+                    block: Arc::clone(&block),
+                    settings: Arc::clone(&settings),
+                    tx: Arc::clone(&tx_arc),
+                    system_fee: 100_000_000,
+                };
+                let mut engine = ApplicationEngine::new_with_shared_block(
+                    TriggerType::Application,
+                    Some(tx_arc),
+                    snapshot,
+                    Some(Arc::clone(&block)),
+                    Arc::clone(&settings),
+                    100_000_000,
+                    None,
+                    crate::default_native_services(),
+                )
+                .expect("engine");
+                let req = ExecutionRequest::new(ExecutionMode::Verify)
+                    .with_relaxed_transfer(Some(&params))
+                    .with_script(Some(&script))
+                    .with_deferred_script(Some(&script))
+                    .with_canonical_source(Some(&source));
+                let report = execute_application_script(&mut engine, &req);
+                assert!(
+                    report.verification_error.is_none(),
+                    "neo zero-vm {case_label} tail={tail:?} diverged: {:?}",
+                    report.verification_error
+                );
+                assert!(report.strategy.is_direct());
+                if case_label != "insufficient_fallback" {
+                    assert!(
+                        engine.vm_engine.engine().invocation_stack().is_empty(),
+                        "neo zero-vm {case_label} tail={tail:?} should not push VM frames"
+                    );
+                    assert_eq!(engine.get_invocation_counter(&contract_hash), 1);
+                    assert_eq!(report.state, VMState::HALT);
                 }
             }
         }

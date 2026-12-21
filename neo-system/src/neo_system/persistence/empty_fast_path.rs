@@ -936,8 +936,7 @@ impl EmptyBatchFastState {
         } else {
             0
         };
-        let mut entries: Vec<(Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>)> =
-            Vec::with_capacity(cap);
+        let mut entries: Vec<(Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>)> = Vec::with_capacity(cap);
         let mut new_acct_bytes: Option<Vec<u8>> = None;
         let mut new_supply_bytes: Option<Vec<u8>> = None;
         if let (Some(new_balance), Some(new_supply)) = (prepared.next_balance, prepared.next_supply)
@@ -990,8 +989,9 @@ impl EmptyBatchFastState {
                 new_voter_bytes.reserve(self.voter_rewards.len());
             }
             for (idx, (_, raw_key, delta, cached)) in self.voter_rewards.iter().enumerate() {
-                let (buf, len) =
-                    GasToken::encode_i128_signed_le(cached.expect("preloaded voter reward") + *delta);
+                let (buf, len) = GasToken::encode_i128_signed_le(
+                    cached.expect("preloaded voter reward") + *delta,
+                );
                 let val_vec = buf[..len].to_vec();
                 let prev_voter = if need_reverse {
                     new_voter_bytes.push(Some(val_vec.clone()));
@@ -1015,7 +1015,10 @@ impl EmptyBatchFastState {
             }
             (ch, Some(rev))
         } else {
-            let ch = entries.into_iter().map(|(k, new_v, _)| (k, new_v)).collect();
+            let ch = entries
+                .into_iter()
+                .map(|(k, new_v, _)| (k, new_v))
+                .collect();
             (ch, None)
         };
 

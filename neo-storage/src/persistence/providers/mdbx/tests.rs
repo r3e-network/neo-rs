@@ -685,9 +685,9 @@ fn mdbx_prune_refuses_hybrid_default_and_allows_cold_ledger_only() {
 #[test]
 fn mdbx_validates_schema_version_and_keeps_unpinned_iterator_isolated() {
     use super::codec::{META_KEY_VERSION, META_TABLE_NAME};
+    use super::store::MdbxMapMode;
     use crate::persistence::write_store::WriteStore;
     use libmdbx::{Database, DatabaseOptions, Mode, WriteFlags};
-    use super::store::MdbxMapMode;
 
     // 1. Unsupported / corrupt schema version fails closed in both RW and RO modes.
     let ver_dir = tempfile::tempdir().expect("ver_dir");
@@ -790,10 +790,10 @@ fn mdbx_v2_routes_multi_dbi_integer_key_and_matches_memory_store() {
         MPT_TABLE_NAME, OTHER_TABLE_NAME, SCHEMA_VERSION, STATE_TABLE_NAME,
         hash_idx_lower_inclusive, hash_idx_upper_exclusive, tables_for_prefix,
     };
+    use super::store::MdbxMapMode;
     use crate::persistence::providers::MemoryStore;
     use crate::persistence::write_store::WriteStore;
     use libmdbx::{Database, DatabaseOptions, Mode, WriteFlags};
-    use super::store::MdbxMapMode;
 
     // Pure range-bound boundary checks for `ledger_hash_idx`.
     let h0 = StorageKey::new(-4, [vec![0x09u8], 0u32.to_be_bytes().to_vec()].concat()).to_array();
@@ -1497,7 +1497,10 @@ fn mdbx_store_token_and_mvcc_epoch_for_contract() {
 
     // Mutating Ledger (-4) in a child and merging into parent preserves -1, -5, and -12 epochs.
     let child_ledger = parent.clone_cache_from_arc();
-    child_ledger.add(StorageKey::new(-4, vec![0x01]), StorageItem::from_bytes(vec![1]));
+    child_ledger.add(
+        StorageKey::new(-4, vec![0x01]),
+        StorageItem::from_bytes(vec![1]),
+    );
     parent.merge_from_child(&child_ledger);
     assert_eq!(parent.mvcc_epoch_for_contract(-1), Some(ep_cm));
     assert_eq!(parent.mvcc_epoch_for_contract(-5), Some(ep_cm));
@@ -1506,11 +1509,85 @@ fn mdbx_store_token_and_mvcc_epoch_for_contract() {
 
     // Mutating NeoToken (-5) directly invalidates only -5, leaving -1 and -12 valid.
     let child_neo = parent.clone_cache_from_arc();
-    child_neo.add(StorageKey::new(-5, vec![0x14]), StorageItem::from_bytes(vec![2]));
+    child_neo.add(
+        StorageKey::new(-5, vec![0x14]),
+        StorageItem::from_bytes(vec![2]),
+    );
     assert_eq!(child_neo.mvcc_epoch_for_contract(-5), None);
     assert_eq!(child_neo.mvcc_epoch_for_contract(-1), Some(ep_cm));
     parent.merge_from_child(&child_neo);
     assert_eq!(parent.mvcc_epoch_for_contract(-5), None);
     assert_eq!(parent.mvcc_epoch_for_contract(-1), Some(ep_cm));
     assert_eq!(parent.mvcc_epoch_for_contract(-12), Some(ep_cm));
+}
+
+#[test]
+fn sharded_ro_snapshot_serves_16_concurrent_readers_and_releases_slots() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let provider = MdbxStoreProvider::new(test_config(dir.path()));
+    let store = provider.open_mdbx_store("").expect("open");
+
+    let key = StorageKey::new(7, vec![0x01, 0x02]);
+    let initial_val = vec![0x11; 64];
+    {
+        let mut snap = store.snapshot();
+        let snap_mut = Arc::get_mut(&mut snap).expect("exclusive");
+        snap_mut
+            .put(key.to_array(), initial_val.clone())
+            .expect("put initial");
+        snap_mut.try_commit().expect("commit initial");
+    }
+
+    let pinned = store.snapshot();
+    // Commit a newer value after pinning to verify all shards preserve exact MVCC isolation.
+    {
+        let mut writer = store.snapshot();
+        let writer_mut = Arc::get_mut(&mut writer).expect("exclusive");
+        writer_mut
+            .put(key.to_array(), vec![0x22; 64])
+            .expect("put newer");
+        writer_mut.try_commit().expect("commit newer");
+    }
+
+    let barrier = Arc::new(std::sync::Barrier::new(16));
+    let handles: Vec<_> = (0..16)
+        .map(|_| {
+            let snap = Arc::clone(&pinned);
+            let k = key.to_array();
+            let expected = initial_val.clone();
+            let b = Arc::clone(&barrier);
+            thread::spawn(move || {
+                b.wait();
+                for _ in 0..200 {
+                    assert_eq!(snap.try_get(&k).as_deref(), Some(expected.as_slice()));
+                }
+            })
+        })
+        .collect();
+    for handle in handles {
+        handle.join().expect("reader thread");
+    }
+    drop(pinned);
+
+    let stats = store.env_stats().expect("env stats");
+    let slots_after_first = stats.readers_used;
+    assert!(
+        slots_after_first <= 17,
+        "reader slots must be bounded by primary + 16 shards, got {slots_after_first}"
+    );
+    // Run 50 additional pinned snapshots to verify secondary RO transactions never leak slots.
+    for _ in 0..50 {
+        let extra = store.snapshot();
+        assert_eq!(
+            extra.try_get(&key.to_array()).as_deref(),
+            Some(&[0x22; 64][..])
+        );
+        drop(extra);
+    }
+    let stats_after_50 = store.env_stats().expect("env stats after 50");
+    assert_eq!(
+        stats_after_50.readers_used, slots_after_first,
+        "repeated snapshots must reuse released reader slots without leaking"
+    );
+    assert_eq!(store.try_get(&key).expect("new val").value(), &[0x22; 64]);
 }

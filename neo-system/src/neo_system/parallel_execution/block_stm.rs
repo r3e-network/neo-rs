@@ -46,11 +46,11 @@ use super::{
 const DEFAULT_MIN_BLOCK_STM_TXS: usize = 2;
 
 /// Minimum transaction count required when parallel scheduling is not forced.
-const MIN_UNFORCED_PARALLEL_TXS: usize = 10;
+const MIN_UNFORCED_PARALLEL_TXS: usize = 12;
 
 /// Minimum non-fast (smart-contract / `NeoToken`) transaction count that
 /// justifies waking Block-STM even on blocks shorter than [`MIN_UNFORCED_PARALLEL_TXS`].
-const MIN_DYNAMIC_PARALLEL_TXS: usize = 8;
+const MIN_DYNAMIC_PARALLEL_TXS: usize = 12;
 
 /// Fast-op-dominated blocks at or below this count run faster inline on the
 /// caller thread (avoiding Rayon wakeup, overlay, and RwSet overhead).

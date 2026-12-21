@@ -58,6 +58,7 @@ pub use neo_execution::application_engine::execution_strategy::ExecutionMode;
 pub use parallel_execution::{
     BlockStmTransactionLoop, DagPartition, MvMemory, TxFootprint, block_stm_execute_block,
 };
+pub use persistence::NcspBatchItem;
 pub use persistence::{
     EmptyBlockProfileSnapshot, ExecutionProfileSnapshot, ExecutionStats, FastPathStatsSnapshot,
     PERSISTENCE_STAGE_NESTING, ParallelExecutionSnapshot,

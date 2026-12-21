@@ -1210,16 +1210,28 @@ async fn simple_tx_fast_path_single_and_batch_match_canonical_byte_for_byte() {
 async fn persist_block_batch_async_direct_fast_path_matches_sync_roots_and_undo() {
     use neo_execution::{GasToken, NativeContract};
     use neo_primitives::{UInt160, WitnessScope};
-    use neo_protocol::payloads::{Block as PayloadBlock, Header as PayloadHeader, Signer, Transaction, Witness};
+    use neo_protocol::payloads::{
+        Block as PayloadBlock, Header as PayloadHeader, Signer, Transaction, Witness,
+    };
     use neo_vm::{OpCode, ScriptBuilder};
 
     fn run_case(full_state: bool) {
         let mut settings = ProtocolSettings::testnet();
-        settings.hardforks.insert(neo_protocol::Hardfork::HfAspidochelone, 0);
-        settings.hardforks.insert(neo_protocol::Hardfork::HfBasilisk, 0);
-        settings.hardforks.insert(neo_protocol::Hardfork::HfCockatrice, 0);
-        settings.hardforks.insert(neo_protocol::Hardfork::HfDomovoi, 0);
-        settings.hardforks.insert(neo_protocol::Hardfork::HfEchidna, 0);
+        settings
+            .hardforks
+            .insert(neo_protocol::Hardfork::HfAspidochelone, 0);
+        settings
+            .hardforks
+            .insert(neo_protocol::Hardfork::HfBasilisk, 0);
+        settings
+            .hardforks
+            .insert(neo_protocol::Hardfork::HfCockatrice, 0);
+        settings
+            .hardforks
+            .insert(neo_protocol::Hardfork::HfDomovoi, 0);
+        settings
+            .hardforks
+            .insert(neo_protocol::Hardfork::HfEchidna, 0);
         settings.hardforks.insert(neo_protocol::Hardfork::HfFaun, 0);
 
         let state_settings = crate::state_service::StateServiceSettings {
@@ -1237,13 +1249,9 @@ async fn persist_block_batch_async_direct_fast_path_matches_sync_roots_and_undo(
             Some(state_settings.clone()),
         )
         .expect("sync system");
-        let async_sys = NeoSystem::new_with_state_service(
-            settings.clone(),
-            None,
-            None,
-            Some(state_settings),
-        )
-        .expect("async system");
+        let async_sys =
+            NeoSystem::new_with_state_service(settings.clone(), None, None, Some(state_settings))
+                .expect("async system");
         sync_sys.set_execution_mode(crate::ExecutionMode::Auto);
         async_sys.set_execution_mode(crate::ExecutionMode::Auto);
         async_sys
@@ -1268,7 +1276,8 @@ async fn persist_block_batch_async_direct_fast_path_matches_sync_roots_and_undo(
             .wait_until_height(0, std::time::Duration::from_secs(10))
             .expect("wait genesis");
 
-        let bft_hash = neo_execution::NativeHelpers::get_bft_address(&settings.standby_validators());
+        let bft_hash =
+            neo_execution::NativeHelpers::get_bft_address(&settings.standby_validators());
         let recipient = UInt160::from([0x55; 20]);
         let gas_hash = GasToken::new().hash();
 
@@ -1289,7 +1298,9 @@ async fn persist_block_batch_async_direct_fast_path_matches_sync_roots_and_undo(
                 builder.emit_push_int(15);
                 builder.emit_push(b"transfer");
                 builder.emit_push(&gas_hash.to_bytes());
-                builder.emit_syscall("System.Contract.Call").expect("syscall");
+                builder
+                    .emit_syscall("System.Contract.Call")
+                    .expect("syscall");
                 builder.emit_opcode(OpCode::ASSERT);
                 let mut tx = Transaction::new();
                 tx.set_nonce(height);
@@ -1333,9 +1344,7 @@ async fn persist_block_batch_async_direct_fast_path_matches_sync_roots_and_undo(
         sync_sys
             .persist_block_batch(blocks.clone())
             .expect("sync batch");
-        async_sys
-            .persist_block_batch(blocks)
-            .expect("async batch");
+        async_sys.persist_block_batch(blocks).expect("async batch");
 
         let sync_handlers = sync_sys.state_commit_handlers().unwrap();
         let async_handlers = async_sys.state_commit_handlers().unwrap();

@@ -130,9 +130,7 @@ impl MemoryPool {
         if lowest > tx_priority {
             return false;
         }
-        if self.ai_min_eviction_bump_bps > 0
-            && !tx_priority.high_priority
-            && !lowest.high_priority
+        if self.ai_min_eviction_bump_bps > 0 && !tx_priority.high_priority && !lowest.high_priority
         {
             let base = i128::from(lowest.fee_per_byte.max(0));
             let min_fpb_bump =

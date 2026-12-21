@@ -46,7 +46,7 @@ pub fn parse_fast_path_candidate(script: &[u8]) -> Option<TransferParams> {
 
 /// Parses a single-call NEP-17 transfer allowing relaxed `data` push and tail shapes.
 pub fn parse_relaxed_fast_path_candidate(script: &[u8]) -> Option<RelaxedTransferParams> {
-    Nep17Parser::parse_relaxed_transfer_script(script).ok()
+    Nep17Parser::parse_relaxed_transfer_script_opt(script)
 }
 
 /// Selects the transaction execution engine used by block persistence.
@@ -251,6 +251,8 @@ pub struct ExecutionRequest<'a> {
     pub mode: ExecutionMode,
     /// Parsed strict NEP-17 transfer, when the loaded script matched the template.
     pub transfer: Option<&'a TransferParams>,
+    /// Parsed relaxed NEP-17 transfer (`PUSHNULL`/`PUSH0`/empty data, optional `ASSERT`/`RET`).
+    pub relaxed_transfer: Option<&'a RelaxedTransferParams>,
     /// Parsed trivial `[]` / `RET` / `NOP* [RET]` script, when eligible.
     pub trivial_ret: Option<TrivialRetParams>,
     /// Loaded script bytes; read only by [`ExecutionMode::Verify`].
@@ -287,6 +289,7 @@ impl<'a> ExecutionRequest<'a> {
         Self {
             mode,
             transfer: None,
+            relaxed_transfer: None,
             trivial_ret: None,
             script: None,
             deferred_script: None,
@@ -298,6 +301,15 @@ impl<'a> ExecutionRequest<'a> {
     /// Attaches the parsed NEP-17 transfer candidate.
     pub const fn with_transfer(mut self, transfer: Option<&'a TransferParams>) -> Self {
         self.transfer = transfer;
+        self
+    }
+
+    /// Attaches the parsed relaxed NEP-17 transfer candidate.
+    pub const fn with_relaxed_transfer(
+        mut self,
+        relaxed_transfer: Option<&'a RelaxedTransferParams>,
+    ) -> Self {
+        self.relaxed_transfer = relaxed_transfer;
         self
     }
 
@@ -474,6 +486,30 @@ fn run_direct_or_canonical(
             verification_error: None,
         };
     }
+    if let (Some(params), Some(deferred)) = (request.relaxed_transfer, request.deferred_script) {
+        match engine.prepare_direct_relaxed_transfer_deferred(params) {
+            Ok(prepared) => {
+                let state = engine.execute_prepared_direct_relaxed_nep17_transfer_deferred(
+                    params, &prepared, deferred,
+                );
+                if let Some(observer) = request.observer {
+                    observer.record_direct_transfer_attempt();
+                }
+                return ExecutionReport {
+                    state,
+                    strategy: ExecutionStrategy::DirectTransfer,
+                    verification_error: None,
+                };
+            }
+            Err(reason) => {
+                if let Some(observer) = request.observer {
+                    observer.record_fast_path_decline(reason);
+                }
+                ensure_deferred_script_loaded(engine, request);
+                return canonical_only(engine);
+            }
+        }
+    }
     if let (Some(params), Some(deferred)) = (request.transfer, request.deferred_script) {
         match engine.prepare_direct_transfer_deferred(params) {
             Ok(prepared) => {
@@ -530,6 +566,43 @@ fn run_verified(engine: &mut ApplicationEngine, request: &ExecutionRequest<'_>) 
             ensure_deferred_script_loaded(engine, request);
             return canonical_only(engine);
         };
+        let expected = ExecutionFingerprint::capture(&canonical);
+        let actual = ExecutionFingerprint::capture(engine);
+        drop(canonical);
+        return ExecutionReport {
+            state,
+            strategy: ExecutionStrategy::DirectTransfer,
+            verification_error: ExecutionFingerprint::divergence(&expected, &actual),
+        };
+    }
+    if let (Some(params), Some(deferred)) = (request.relaxed_transfer, request.deferred_script) {
+        if let Some(reason) = engine.direct_relaxed_transfer_decline_reason_deferred(params) {
+            if let Some(observer) = request.observer {
+                observer.record_fast_path_decline(reason);
+            }
+            ensure_deferred_script_loaded(engine, request);
+            return canonical_only(engine);
+        }
+        let Some(source) = request.canonical_source else {
+            return canonical_fallback(engine, request, "missing isolated verification context");
+        };
+        let Some(script) = request.script.or(request.deferred_script) else {
+            return canonical_fallback(engine, request, "missing script for isolated verification");
+        };
+        let canonical = match source.execute_canonical(script) {
+            Ok(canonical) => canonical,
+            Err(error) => {
+                return canonical_fallback(
+                    engine,
+                    request,
+                    format!("failed to construct isolated canonical verification: {error}"),
+                );
+            }
+        };
+        let state = engine.execute_direct_relaxed_nep17_transfer_deferred(params, deferred);
+        if let Some(observer) = request.observer {
+            observer.record_direct_transfer_attempt();
+        }
         let expected = ExecutionFingerprint::capture(&canonical);
         let actual = ExecutionFingerprint::capture(engine);
         drop(canonical);

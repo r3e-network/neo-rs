@@ -1,0 +1,331 @@
+//! Unit and tamper-rejection tests for `NCSP v1` (`.ncsp`).
+
+use super::*;
+use neo_execution::LedgerContract;
+use neo_execution::native::helpers::NativeHelpers;
+use neo_execution::native::ledger_contract::HashOrIndex;
+use neo_primitives::constants::TESTNET_MAGIC;
+use neo_primitives::{UInt160, UInt256, WitnessScope};
+use neo_protocol::ProtocolSettings;
+use neo_protocol::payloads::signer::Signer;
+use neo_protocol::payloads::{Block, Header, Transaction};
+use neo_protocol::signing_data::get_sign_data_vec;
+use neo_protocol::witness::Witness;
+use neo_storage::persistence::StoreProvider;
+use neo_storage::persistence::providers::MemoryStoreProvider;
+use neo_system::NeoSystem;
+use neo_system::state_service::StateServiceSettings;
+use neo_system::state_service::commit_handlers::read_state_root_record;
+use neo_vm::{OpCode, ScriptBuilder};
+use neo_wallets::KeyPair;
+use std::sync::Arc;
+
+fn make_single_validator_settings() -> (ProtocolSettings, KeyPair, UInt160) {
+    let mut secret_bytes = [0u8; 32];
+    secret_bytes[31] = 7;
+    let key_pair = KeyPair::from_private_key(&secret_bytes).expect("key pair");
+    let pk = key_pair.get_public_key_point().expect("ecpoint");
+    let bft_addr = NativeHelpers::get_bft_address(std::slice::from_ref(&pk));
+
+    let mut settings = ProtocolSettings::testnet();
+    settings.network = TESTNET_MAGIC;
+    settings.validators_count = 1;
+    settings.standby_committee = vec![pk];
+    settings.hardforks.clear();
+    (settings, key_pair, bft_addr)
+}
+
+fn sign_header_witness(header: &Header, network: u32, key_pair: &KeyPair) -> Witness {
+    let pk = key_pair.get_public_key_point().expect("pk");
+    let sign_data = get_sign_data_vec(header, network).expect("sign data");
+    let sig_bytes = key_pair.sign(&sign_data).expect("sign");
+
+    let mut inv_sb = ScriptBuilder::new();
+    inv_sb.emit_push_byte_array(&sig_bytes);
+    let ver_script = neo_execution::contract::Contract::create_multi_sig_redeem_script(1, &[pk]);
+    Witness::new_with_scripts(inv_sb.to_array(), ver_script)
+}
+
+fn make_test_system(settings: ProtocolSettings) -> Arc<NeoSystem> {
+    let provider: Arc<dyn StoreProvider> = Arc::new(MemoryStoreProvider::new());
+    let state_settings = StateServiceSettings {
+        full_state: false,
+        path: String::new(),
+        network: settings.network,
+        auto_verify: false,
+        max_find_result_items: 100,
+        exception_policy: neo_primitives::UnhandledExceptionPolicy::StopNode,
+    };
+    NeoSystem::new_with_state_service(settings, Some(provider), None, Some(state_settings))
+        .expect("system")
+}
+
+fn make_empty_block(prev: UInt256, index: u32, ts: u64, next_cons: UInt160) -> Block {
+    let header = Header::from_parts(
+        0,
+        prev,
+        UInt256::zero(),
+        ts,
+        u64::from(index).wrapping_mul(0x9E37_79B9),
+        index,
+        0,
+        next_cons,
+        Witness::new(),
+        None,
+    );
+    Block {
+        header,
+        transactions: Vec::new(),
+    }
+}
+
+fn make_nop_tx_block(
+    prev: UInt256,
+    index: u32,
+    ts: u64,
+    next_cons: UInt160,
+    sender: UInt160,
+    network: u32,
+    key_pair: &KeyPair,
+) -> Block {
+    let mut tx = Transaction::new();
+    tx.set_version(0);
+    tx.set_nonce(index.wrapping_add(100));
+    tx.set_system_fee(100_000);
+    tx.set_network_fee(1_000_000);
+    tx.set_valid_until_block(index + 100);
+    tx.set_script(vec![OpCode::RET.byte()]);
+    tx.add_signer(Signer::new(sender, WitnessScope::CALLED_BY_ENTRY));
+    let pk = key_pair.get_public_key_point().expect("pk");
+    let sign_data = get_sign_data_vec(&tx, network).expect("tx sign data");
+    let sig_bytes = key_pair.sign(&sign_data).expect("tx sign");
+    let mut inv_sb = ScriptBuilder::new();
+    inv_sb.emit_push_byte_array(&sig_bytes);
+    let ver_script = neo_execution::contract::Contract::create_multi_sig_redeem_script(1, &[pk]);
+    tx.add_witness(Witness::new_with_scripts(inv_sb.to_array(), ver_script));
+
+    let merkle = neo_cryptography::MerkleTree::compute_root(&[tx.hash()]).expect("merkle");
+    let header = Header::from_parts(
+        0,
+        prev,
+        merkle,
+        ts,
+        u64::from(index).wrapping_add(999),
+        index,
+        0,
+        next_cons,
+        Witness::new(),
+        None,
+    );
+    Block {
+        header,
+        transactions: vec![tx],
+    }
+}
+
+fn build_hybrid_chain(
+    settings: &ProtocolSettings,
+    key_pair: &KeyPair,
+    bft_addr: UInt160,
+) -> (Arc<NeoSystem>, Vec<Block>) {
+    let src = make_test_system(settings.clone());
+    let genesis = src.genesis_block();
+    let mut prev = genesis.hash();
+    let mut ts = genesis.header.timestamp();
+    let mut blocks = Vec::new();
+    // 1..=60 with tx blocks at 10 and 48 (crossing ancient empty spans + traceable window 40..=60).
+    for h in 1..=60u32 {
+        ts += 15_000;
+        let mut block = if h == 10 || h == 48 {
+            make_nop_tx_block(prev, h, ts, bft_addr, bft_addr, settings.network, key_pair)
+        } else {
+            make_empty_block(prev, h, ts, bft_addr)
+        };
+        if h == 60 {
+            block.header.witness = sign_header_witness(&block.header, settings.network, key_pair);
+        }
+        prev = block.hash();
+        src.persist_block(block.clone())
+            .expect("persist source block");
+        blocks.push(block);
+    }
+    (src, blocks)
+}
+
+#[tokio::test]
+async fn ncsp_hybrid_roundtrip_verifies_state_roots_witness_and_restart_hydration() {
+    let (settings, signing_key, bft_addr) = make_single_validator_settings();
+    let (src, blocks) = build_hybrid_chain(&settings, &signing_key, bft_addr);
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let pkg = tmp.path().join("chain.0-60.ncsp");
+
+    let report = export_ncsp_range(
+        src.store().as_ref(),
+        &settings,
+        ExportNcspOptions {
+            start: 0,
+            end: 60,
+            traceable_window: Some(21), // 0..=39 ancient, 40..=60 traceable
+            epoch_interval: 20,
+            zstd_level: 3,
+        },
+        &pkg,
+    )
+    .expect("export ncsp");
+    assert_eq!(report.traceable_window_start, 40);
+    assert!(report.ancient_empty_blocks_folded >= 30);
+    assert_eq!(report.ancient_tx_blocks, 1);
+    assert_eq!(report.traceable_blocks, 21);
+    assert_eq!(report.traceable_tx_blocks, 1);
+    assert!(is_ncsp_file(&pkg).expect("is_ncsp"));
+    verify_ncsp_file_header(&pkg).expect("verify header");
+
+    let expected_root_60 = read_state_root_record(&src.store_cache(), 60)
+        .expect("read src root")
+        .expect("root 60")
+        .root_hash;
+    let expected_hash_60 = blocks.last().unwrap().hash();
+
+    let dst = make_test_system(settings.clone());
+    let summary = import_ncsp_file(&dst, &pkg).expect("import ncsp");
+    assert_eq!(summary.final_height, 60);
+    assert!(summary.tip_witness_verified);
+    assert!(summary.epoch_roots_verified >= 3);
+
+    let actual_root_60 = read_state_root_record(&dst.store_cache(), 60)
+        .expect("read dst root")
+        .expect("root 60")
+        .root_hash;
+    assert_eq!(actual_root_60, expected_root_60);
+
+    let ledger = LedgerContract::new();
+    let dcache = dst.store_cache();
+    assert_eq!(ledger.current_index(&dcache).expect("idx"), 60);
+    assert_eq!(
+        ledger.current_hash(&dcache).expect("hash"),
+        expected_hash_60
+    );
+    assert!(
+        ledger
+            .get_block(&dcache, HashOrIndex::Index(45))
+            .expect("get 45")
+            .is_some()
+    );
+    assert!(
+        ledger
+            .get_block(&dcache, HashOrIndex::Index(60))
+            .expect("get 60")
+            .is_some()
+    );
+
+    // Verify floor-aware trailing-window AND full hydration both succeed cleanly!
+    let ledger_ctx = Arc::new(neo_execution::ledger::LedgerContext::new());
+    let header_cache = Arc::new(neo_execution::ledger::HeaderCache::new());
+    neo_execution::ledger::hydrate_ledger_trailing_window(&dcache, &ledger_ctx, &header_cache)
+        .expect("trailing hydration");
+    let ledger_ctx2 = Arc::new(neo_execution::ledger::LedgerContext::new());
+    let header_cache2 = Arc::new(neo_execution::ledger::HeaderCache::new());
+    neo_execution::ledger::hydrate_ledger(&dcache, &ledger_ctx2, &header_cache2)
+        .expect("full hydration with floor");
+
+    src.shutdown().await.expect("shutdown src");
+    dst.shutdown().await.expect("shutdown dst");
+}
+
+#[tokio::test]
+async fn ncsp_rejects_tampered_nonce_and_tampered_state_root_and_bad_witness() {
+    let (settings, signing_key, bft_addr) = make_single_validator_settings();
+    let (src, _blocks) = build_hybrid_chain(&settings, &signing_key, bft_addr);
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let pkg = tmp.path().join("clean.ncsp");
+
+    export_ncsp_range(
+        src.store().as_ref(),
+        &settings,
+        ExportNcspOptions {
+            start: 0,
+            end: 60,
+            traceable_window: Some(21),
+            epoch_interval: 20,
+            zstd_level: 3,
+        },
+        &pkg,
+    )
+    .expect("export clean");
+
+    // 1) Flip 1 byte in Section 3 nonce region (near tail of file) -> digest/chain must reject.
+    let mut raw = std::fs::read(&pkg).expect("read pkg");
+    let tag_pos = raw
+        .windows(1)
+        .enumerate()
+        .skip(format::NCSP_HEADER_SIZE)
+        .find_map(|(i, w)| (w[0] == format::TAG_SECTION3_FRAME && i + 50 < raw.len()).then_some(i))
+        .expect("find section 3 tag");
+    let mut bad_nonce = raw.clone();
+    bad_nonce[tag_pos + 45] ^= 0x01;
+    let bad_nonce_path = tmp.path().join("bad_nonce.ncsp");
+    std::fs::write(&bad_nonce_path, &bad_nonce).expect("write bad nonce");
+    let dst1 = make_test_system(settings.clone());
+    assert!(import_ncsp_file(&dst1, &bad_nonce_path).is_err());
+    dst1.shutdown().await.expect("shutdown dst1");
+
+    // 2) Flip 1 byte inside compressed manifest -> manifest SHA-256 tag must reject.
+    raw[format::NCSP_HEADER_SIZE + 2] ^= 0x80;
+    let bad_manifest_path = tmp.path().join("bad_manifest.ncsp");
+    std::fs::write(&bad_manifest_path, &raw).expect("write bad manifest");
+    let dst2 = make_test_system(settings.clone());
+    assert!(import_ncsp_file(&dst2, &bad_manifest_path).is_err());
+    dst2.shutdown().await.expect("shutdown dst2");
+
+    // 3) Re-export with corrupted EpochRootAnchor root_hash -> fail closed on anchor check.
+    let bad_root_path = tmp.path().join("bad_root.ncsp");
+    let mut f = std::fs::File::open(&pkg).expect("open clean");
+    let (_h, mut manifest) = format::read_manifest(&mut f).expect("read manifest");
+    manifest.epoch_roots[0].root_hash = UInt256::from([0xAA; 32]);
+    let mut rest = Vec::new();
+    std::io::Read::read_to_end(&mut f, &mut rest).expect("read rest");
+    let mut out = std::fs::File::create(&bad_root_path).expect("create bad root");
+    format::write_manifest(
+        &mut out,
+        &manifest,
+        format::FLAG_HAS_ANCIENT_SECTION | format::FLAG_HAS_TRACEABLE_SECTION,
+        3,
+    )
+    .expect("write bad manifest");
+    std::io::Write::write_all(&mut out, &rest).expect("write rest");
+    drop(out);
+    let dst3 = make_test_system(settings.clone());
+    let err = import_ncsp_file(&dst3, &bad_root_path).expect_err("bad anchor must fail");
+    assert!(
+        err.to_string().contains("StateRoot mismatch"),
+        "unexpected err: {err}"
+    );
+    dst3.shutdown().await.expect("shutdown dst3");
+
+    // 4) Re-export with flipped tip_header witness -> fail closed on BFT multi-sig verification.
+    let bad_sig_path = tmp.path().join("bad_sig.ncsp");
+    let mut f = std::fs::File::open(&pkg).expect("open clean");
+    let (_h, mut manifest) = format::read_manifest(&mut f).expect("read manifest");
+    let mut inv = manifest.tip_header.witness.invocation_script().to_vec();
+    let ver = manifest.tip_header.witness.verification_script().to_vec();
+    *inv.last_mut().expect("non-empty sig") ^= 0x01;
+    manifest.tip_header.witness = Witness::new_with_scripts(inv, ver);
+    let mut rest = Vec::new();
+    std::io::Read::read_to_end(&mut f, &mut rest).expect("read rest");
+    let mut out = std::fs::File::create(&bad_sig_path).expect("create bad sig");
+    format::write_manifest(
+        &mut out,
+        &manifest,
+        format::FLAG_HAS_ANCIENT_SECTION | format::FLAG_HAS_TRACEABLE_SECTION,
+        3,
+    )
+    .expect("write bad sig manifest");
+    std::io::Write::write_all(&mut out, &rest).expect("write rest");
+    drop(out);
+    let dst4 = make_test_system(settings.clone());
+    let err = import_ncsp_file(&dst4, &bad_sig_path).expect_err("bad witness must fail");
+    assert!(err.to_string().contains("witness"), "unexpected err: {err}");
+    dst4.shutdown().await.expect("shutdown dst4");
+
+    src.shutdown().await.expect("shutdown src");
+}

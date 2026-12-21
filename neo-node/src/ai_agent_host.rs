@@ -832,9 +832,9 @@ impl MempoolHost for SystemAiAgentHost {
         now_unix_ms: u64,
     ) -> Result<usize, String> {
         let dim = neo_system::mempool::BlacklistDimension::parse_spec(target_spec)?;
-        let entry = self
-            .system
-            .blacklist_and_evict(dim, ttl_ms, reason, "ai_agent", false, now_unix_ms);
+        let entry =
+            self.system
+                .blacklist_and_evict(dim, ttl_ms, reason, "ai_agent", false, now_unix_ms);
         Ok(entry.evicted_count)
     }
 

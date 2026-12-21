@@ -95,6 +95,34 @@ impl Header {
         }
     }
 
+    /// Returns the unsigned 109-byte header projection (block-hash preimage fields).
+    #[inline]
+    pub fn to_unsigned(&self) -> crate::header_wire::UnsignedHeader {
+        self.unsigned()
+    }
+
+    /// Constructs a [`Header`] from an [`UnsignedHeader`](crate::header_wire::UnsignedHeader),
+    /// a witness, and an optional precomputed single-SHA256 hash.
+    #[inline]
+    pub fn from_unsigned(
+        unsigned: crate::header_wire::UnsignedHeader,
+        witness: Witness,
+        cached_hash: Option<UInt256>,
+    ) -> Self {
+        Self::from_parts(
+            unsigned.version,
+            unsigned.previous_hash,
+            unsigned.merkle_root,
+            unsigned.timestamp,
+            unsigned.nonce,
+            unsigned.index,
+            unsigned.primary_index,
+            unsigned.next_consensus,
+            witness,
+            cached_hash,
+        )
+    }
+
     /// Creates a default header.
     pub fn new() -> Self {
         Self {

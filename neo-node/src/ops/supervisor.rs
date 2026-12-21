@@ -73,7 +73,8 @@ pub(crate) fn record_crash_and_check_limit(
     now: Instant,
     max_restarts: u32,
 ) -> std::result::Result<Duration, u32> {
-    if uptime >= HEALTHY_UPTIME_RESET || now.saturating_duration_since(*window_start) > CRASH_LOOP_WINDOW
+    if uptime >= HEALTHY_UPTIME_RESET
+        || now.saturating_duration_since(*window_start) > CRASH_LOOP_WINDOW
     {
         *streak = 0;
         *window_start = now;

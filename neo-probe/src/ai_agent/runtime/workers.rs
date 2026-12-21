@@ -103,145 +103,157 @@ impl AiAgentRuntime {
                 let runtime = AiAgentRuntime { inner };
                 let step = CatchUnwindStep {
                     inner: Box::pin(async {
-                let record = match input {
-                    WorkerInput::Evidence(record) => record,
-                    WorkerInput::ProbeCompletion(completion) => {
-                        // Real production consumption path: the controller's
-                        // bounded non-blocking completion stream reaches the
-                        // trusted result policy here, not only from tests.
-                        let _ = runtime.apply_probe_completion(completion).await;
-                        return;
-                    }
-                    WorkerInput::AdmissionBurst(burst, observed_at) => {
-                        // Same fixed, model-free path as the transaction
-                        // validation rule: evidence first, effect only on opt-in.
+                        let record = match input {
+                            WorkerInput::Evidence(record) => record,
+                            WorkerInput::ProbeCompletion(completion) => {
+                                // Real production consumption path: the controller's
+                                // bounded non-blocking completion stream reaches the
+                                // trusted result policy here, not only from tests.
+                                let _ = runtime.apply_probe_completion(completion).await;
+                                return;
+                            }
+                            WorkerInput::AdmissionBurst(burst, observed_at) => {
+                                // Same fixed, model-free path as the transaction
+                                // validation rule: evidence first, effect only on opt-in.
+                                runtime
+                                    .inner
+                                    .received_events
+                                    .fetch_add(1, Ordering::Relaxed);
+                                runtime.handle_sender_burst(&burst, observed_at).await;
+                                return;
+                            }
+                            WorkerInput::Execution(observation) => {
+                                runtime.observe_toxic_script_fault(&observation).await;
+                                let Some(record) =
+                                    runtime.execution_observation_record(&observation)
+                                else {
+                                    return;
+                                };
+                                record
+                            }
+                        };
                         runtime
                             .inner
                             .received_events
                             .fetch_add(1, Ordering::Relaxed);
-                        runtime.handle_sender_burst(&burst, observed_at).await;
-                        return;
-                    }
-                    WorkerInput::Execution(observation) => {
-                        runtime.observe_toxic_script_fault(&observation).await;
-                        let Some(record) = runtime.execution_observation_record(&observation)
-                        else {
+                        if runtime.validate_record(&record, false).is_err() {
                             return;
-                        };
-                        record
-                    }
-                };
-                runtime
-                    .inner
-                    .received_events
-                    .fetch_add(1, Ordering::Relaxed);
-                if runtime.validate_record(&record, false).is_err() {
-                    return;
-                }
+                        }
 
-                let item = record.item.clone();
-                let observed_at = record.observed_at_unix_ms;
-                runtime.inner.registry.lock().insert(record.clone());
+                        let item = record.item.clone();
+                        let observed_at = record.observed_at_unix_ms;
+                        runtime.inner.registry.lock().insert(record.clone());
 
-                // Model output remains available as advisory evidence, but it must
-                // terminate before any local state update, fixed detector, or action chain.
-                if record.authority == EvidenceAuthority::Model {
-                    if runtime
-                        .audit_detector_rejection(&record, "model_authority_rejected")
-                        .await
-                        .is_err()
-                    {
-                        // The rejection itself stands (model evidence never
-                        // proceeds), but the undurable audit append is counted
-                        // instead of silently dropped.
-                        runtime
-                            .inner
-                            .audit_append_failures
-                            .fetch_add(1, Ordering::Relaxed);
-                    }
-                    return;
-                }
-                if let Some(candidate) = runtime.reproducible_execution_candidate(&record) {
-                    runtime.inner.registry.lock().insert(candidate.clone());
-                    // Plan §38 closed loop: the candidate finding is consumed
-                    // through the controlled probe submission path, not merely
-                    // recorded.
-                    runtime.handle_restricted_probe_candidate(&candidate);
-                }
-                // Fixed deterministic transaction-validation detector: only
-                // trusted local Observation-authority records reach it (model
-                // records terminated above), and it alone constructs the
-                // transaction-bound deterministic finding for the bounded
-                // local mempool quarantine contract.
-                if item.kind == EvidenceKind::TransactionValidation
-                    && record.authority == EvidenceAuthority::Observation
-                    && item.source == EvidenceSource::NodeRuntime
-                {
-                    runtime.handle_transaction_validation(&record).await;
-                }
-                if item.kind == EvidenceKind::ChainCommit
-                    && record.authority == EvidenceAuthority::Observation
-                    && item.source == EvidenceSource::NodeRuntime
-                {
-                    advance_last_progress(&runtime.inner.last_progress_unix_ms, observed_at);
-                }
+                        // Model output remains available as advisory evidence, but it must
+                        // terminate before any local state update, fixed detector, or action chain.
+                        if record.authority == EvidenceAuthority::Model {
+                            if runtime
+                                .audit_detector_rejection(&record, "model_authority_rejected")
+                                .await
+                                .is_err()
+                            {
+                                // The rejection itself stands (model evidence never
+                                // proceeds), but the undurable audit append is counted
+                                // instead of silently dropped.
+                                runtime
+                                    .inner
+                                    .audit_append_failures
+                                    .fetch_add(1, Ordering::Relaxed);
+                            }
+                            return;
+                        }
+                        if let Some(candidate) = runtime.reproducible_execution_candidate(&record) {
+                            runtime.inner.registry.lock().insert(candidate.clone());
+                            // Plan §38 closed loop: the candidate finding is consumed
+                            // through the controlled probe submission path, not merely
+                            // recorded.
+                            runtime.handle_restricted_probe_candidate(&candidate);
+                        }
+                        // Fixed deterministic transaction-validation detector: only
+                        // trusted local Observation-authority records reach it (model
+                        // records terminated above), and it alone constructs the
+                        // transaction-bound deterministic finding for the bounded
+                        // local mempool quarantine contract.
+                        if item.kind == EvidenceKind::TransactionValidation
+                            && record.authority == EvidenceAuthority::Observation
+                            && item.source == EvidenceSource::NodeRuntime
+                        {
+                            runtime.handle_transaction_validation(&record).await;
+                        }
+                        if item.kind == EvidenceKind::ChainCommit
+                            && record.authority == EvidenceAuthority::Observation
+                            && item.source == EvidenceSource::NodeRuntime
+                        {
+                            advance_last_progress(
+                                &runtime.inner.last_progress_unix_ms,
+                                observed_at,
+                            );
+                        }
 
-                if item.kind == EvidenceKind::ConsensusState
-                    && record.authority == EvidenceAuthority::Observation
-                    && item.source == EvidenceSource::ConsensusSnapshot
-                    && let Some(observation) = consensus_observation(&item, observed_at)
-                    && let Ok(bundle) =
-                        EvidenceBundle::new(observed_at, item.observed_height, vec![item.clone()])
-                {
-                    runtime
-                        .inner
-                        .analyzed_events
-                        .fetch_add(1, Ordering::Relaxed);
-                    // The deterministic classification is acted on at once. The
-                    // advisory model diagnosis runs on a task of its own, so a
-                    // slow or unreachable provider cannot hold back the other
-                    // inputs of this worker.
-                    if let Ok((detection, evidence_refs, evidence_hashes)) =
-                        agent.detect(&observation, &bundle).await
-                    {
-                        if detection.stall_level().is_some() {
+                        if item.kind == EvidenceKind::ConsensusState
+                            && record.authority == EvidenceAuthority::Observation
+                            && item.source == EvidenceSource::ConsensusSnapshot
+                            && let Some(observation) = consensus_observation(&item, observed_at)
+                            && let Ok(bundle) = EvidenceBundle::new(
+                                observed_at,
+                                item.observed_height,
+                                vec![item.clone()],
+                            )
+                        {
                             runtime
-                                .apply_stall_detection(&record, &item, observed_at, &detection)
-                                .await;
-                            if let (Ok(permit), Ok(agent)) = (
-                                diagnosis_permits.clone().try_acquire_owned(),
-                                new_agent(provider.clone(), Arc::clone(&audit)),
-                            ) {
-                                let diag_weak = Arc::downgrade(&runtime.inner);
-                                tokio::spawn(async move {
-                                    if let Ok(report) = agent
-                                        .diagnose(
-                                            &observation,
-                                            &bundle,
-                                            detection,
-                                            evidence_refs,
-                                            evidence_hashes,
+                                .inner
+                                .analyzed_events
+                                .fetch_add(1, Ordering::Relaxed);
+                            // The deterministic classification is acted on at once. The
+                            // advisory model diagnosis runs on a task of its own, so a
+                            // slow or unreachable provider cannot hold back the other
+                            // inputs of this worker.
+                            if let Ok((detection, evidence_refs, evidence_hashes)) =
+                                agent.detect(&observation, &bundle).await
+                            {
+                                if detection.stall_level().is_some() {
+                                    runtime
+                                        .apply_stall_detection(
+                                            &record,
+                                            &item,
+                                            observed_at,
+                                            &detection,
                                         )
-                                        .await
-                                        && let Some(diagnosis) = report.diagnosis
-                                        && let Some(inner) = diag_weak.upgrade()
-                                    {
-                                        let mut ring = inner.recent_diagnoses.lock();
-                                        if ring.len()
+                                        .await;
+                                    if let (Ok(permit), Ok(agent)) = (
+                                        diagnosis_permits.clone().try_acquire_owned(),
+                                        new_agent(provider.clone(), Arc::clone(&audit)),
+                                    ) {
+                                        let diag_weak = Arc::downgrade(&runtime.inner);
+                                        tokio::spawn(async move {
+                                            if let Ok(report) = agent
+                                                .diagnose(
+                                                    &observation,
+                                                    &bundle,
+                                                    detection,
+                                                    evidence_refs,
+                                                    evidence_hashes,
+                                                )
+                                                .await
+                                                && let Some(diagnosis) = report.diagnosis
+                                                && let Some(inner) = diag_weak.upgrade()
+                                            {
+                                                let mut ring = inner.recent_diagnoses.lock();
+                                                if ring.len()
                                             >= crate::ai_agent::decision::MAX_RECENT_DIAGNOSES
                                         {
                                             ring.pop_front();
                                         }
-                                        ring.push_back(diagnosis);
+                                                ring.push_back(diagnosis);
+                                            }
+                                            drop(permit);
+                                        });
                                     }
-                                    drop(permit);
-                                });
+                                } else {
+                                    runtime.restore_sampling_interval(&detection);
+                                }
                             }
-                        } else {
-                            runtime.restore_sampling_interval(&detection);
                         }
-                    }
-                }
                     }),
                 };
                 if let Err(err) = step.await {
@@ -332,7 +344,10 @@ impl AiAgentRuntime {
             ),
         ]);
         let Ok(item) = EvidenceItem::new(
-            format!("toxic-script:{now}:{}", &script_hash[..script_hash.len().min(16)]),
+            format!(
+                "toxic-script:{now}:{}",
+                &script_hash[..script_hash.len().min(16)]
+            ),
             EvidenceKind::DetectorFinding,
             EvidenceSource::DeterministicDetector,
             observation.block_height,

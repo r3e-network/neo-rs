@@ -82,6 +82,15 @@ impl NeoToken {
             })
     }
 
+    /// Returns `true` if any `PREFIX_GAS_PER_BLOCK` governance record exists at `index`.
+    #[inline]
+    pub fn has_gas_per_block_record_at<S>(&self, snapshot: &S, index: u32) -> bool
+    where
+        S: ReadOnlyStoreGeneric<StorageKey, StorageItem>,
+    {
+        snapshot.try_get(&Self::gas_per_block_key(index)).is_some()
+    }
+
     /// Storage key of the GAS-per-block record written for `index`.
     fn gas_per_block_key(index: u32) -> StorageKey {
         StorageKey::create_with_bytes(Self::ID, Self::PREFIX_GAS_PER_BLOCK, &index.to_be_bytes())

@@ -15,12 +15,11 @@ import (
 )
 
 func handleMempoolSim(req map[string]any) map[string]any {
-	hf := getString(req, "hardfork", "huyao")
 	maxTx := int(getInt64(req, "max_transactions", 50_000))
 	if maxTx <= 0 {
 		maxTx = 50_000
 	}
-	bc, _, cfg, _, err := newChain(hf)
+	bc, _, cfg, _, err := newChainFromReq(req)
 	if err != nil {
 		return map[string]any{"harness_error": err.Error()}
 	}

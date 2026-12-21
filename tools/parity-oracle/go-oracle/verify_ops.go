@@ -22,14 +22,15 @@ import (
 
 func handleCapabilities() map[string]any {
 	return map[string]any{
-		"client":  "neo-go",
-		"version": "0.124.0",
+		"client":            "neo-go",
+		"version":           "0.124.0",
+		"hardfork_schedule": true,
 		"hardforks": []string{
 			"pre_aspidochelone", "aspidochelone", "basilisk", "cockatrice",
 			"domovoi", "echidna", "faun", "gorgon", "huyao",
 		},
 		"ops": []string{
-			"capabilities", "native_surface", "exec_script", "exec_block", "exec_blocks",
+			"capabilities", "native_surface", "exec_script", "exec_trace", "exec_block", "exec_blocks",
 			"parse_manifest", "verify_signer", "verify_tx", "verify_header",
 			"p2p_decode", "dbft_decode", "consensus_fsm", "mempool_sim",
 			"oracle_filter", "oracle_policy", "rpc_batch", "state_rpc_batch",

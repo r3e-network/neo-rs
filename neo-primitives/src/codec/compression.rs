@@ -103,6 +103,13 @@ pub fn compress(data: &[u8], algorithm: CompressionAlgorithm) -> CodecResult<Vec
     }
 }
 
+/// Compresses data with Zstandard at an explicit compression level (`1..=22`, or `0` for default).
+#[cfg(feature = "zstd")]
+pub fn compress_zstd_level(data: &[u8], level: i32) -> CodecResult<Vec<u8>> {
+    zstd::stream::encode_all(Cursor::new(data), level)
+        .map_err(|e| CodecError::io(format!("ZSTD compression failed: {e}")))
+}
+
 /// Decompresses data using the specified algorithm, enforcing an output budget.
 ///
 /// `max_output_bytes` bounds how many bytes this call may materialise. The bound

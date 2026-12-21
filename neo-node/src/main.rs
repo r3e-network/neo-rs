@@ -62,7 +62,7 @@ fn main() -> Result<()> {
 }
 
 fn maybe_enable_import_batch_profile(cli: &NodeCli) {
-    if cli.import_acc.is_none() {
+    if cli.import_acc.is_none() && cli.import_ncsp.is_none() {
         return;
     }
     if !crate::env::is_set("NEO_MDBX_SYNC_PROFILE") {

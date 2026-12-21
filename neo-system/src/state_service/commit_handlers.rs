@@ -153,6 +153,34 @@ pub(crate) fn stage_root_height_in_snapshot(
     })
 }
 
+/// Builds the fixed 37-byte raw store key for a `root_hash -> height (u32 BE)` index entry.
+#[inline]
+pub(crate) fn root_height_raw_key(root_hash: &UInt256) -> [u8; 37] {
+    let mut raw = [0u8; 37];
+    raw[..4].copy_from_slice(&STATE_ROOT_STORAGE_ID.to_le_bytes());
+    raw[4] = PREFIX_ROOT_HEIGHT;
+    raw[5..37].copy_from_slice(root_hash.as_ref());
+    raw
+}
+
+/// Stages a `root_hash -> height (u32 BE)` index entry directly via commit-only raw staging
+/// without allocating a heap key/value or issuing a random B+Tree point-GET.
+#[inline]
+pub(crate) fn stage_root_height_raw_in_snapshot(
+    snapshot: &PersistenceDataCache,
+    root_hash: &UInt256,
+    height: u32,
+) -> Result<(), StateServiceError> {
+    let raw_key = root_height_raw_key(root_hash);
+    snapshot
+        .stage_bulk_raw_slice(&raw_key, &height.to_be_bytes())
+        .map_err(|e| {
+            StateServiceError::new(format!(
+                "failed to stage raw root-height index for {root_hash} at height {height}: {e}"
+            ))
+        })
+}
+
 /// Reads the block height recorded for `root_hash` under [`PREFIX_ROOT_HEIGHT`].
 pub(crate) fn read_root_height(store_cache: &StoreCache, root_hash: &UInt256) -> Option<u32> {
     let item = store_cache.get(&root_height_key(root_hash))?;
@@ -398,8 +426,7 @@ pub struct StateServiceCommitHandlers {
     /// until Stage A's physical store commit completes.
     async_batch_depth: Arc<std::sync::atomic::AtomicUsize>,
     /// Coalesced Stage-A block changesets buffered until `finish_async_batch(true)`.
-    pending_batch_async_work:
-        Arc<Mutex<Vec<crate::state_service::async_pipeline::AsyncBlockWork>>>,
+    pending_batch_async_work: Arc<Mutex<Vec<crate::state_service::async_pipeline::AsyncBlockWork>>>,
     /// When `true` in pruned mode (`full_state = false`) without sinks/flat-history/async,
     /// per-block MPT updates are deferred during deep catch-up and rebuilt bottom-up near tip.
     catchup_defer_mpt: Arc<AtomicBool>,

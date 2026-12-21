@@ -498,8 +498,8 @@ impl<'h, 's> StateRootBatchSession<'h, 's> {
         } else {
             let key = state_root_record_key(height);
             if let Some(existing) = self.snapshot.try_get_uncached(&key) {
-                let decoded = deserialize_state_root_record(height, existing.value())
-                    .ok_or_else(|| {
+                let decoded =
+                    deserialize_state_root_record(height, existing.value()).ok_or_else(|| {
                         StateServiceError::new(format!(
                             "corrupt existing state root at height {height}"
                         ))

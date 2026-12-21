@@ -78,6 +78,26 @@ impl TemporaryStorage {
             .is_some()
     }
 
+    /// Returns the earliest `valid_till` expiration timestamp (ms) stored under
+    /// `PREFIX_VALID_TILL`, or `None` if no temporary-storage entries exist.
+    ///
+    /// Keys are ordered by big-endian `u64` timestamp, so this performs a single
+    /// forward seek (`O(1)`).
+    pub fn earliest_valid_till_ms<S>(snapshot: &S) -> Option<u64>
+    where
+        S: neo_storage::persistence::ReadOnlyStoreGeneric<StorageKey, StorageItem>,
+    {
+        let prefix = StorageKey::create(Self::ID, PREFIX_VALID_TILL);
+        for (key, _) in snapshot.find(Some(&prefix), SeekDirection::Forward) {
+            let suffix = key.suffix();
+            if suffix.first().copied() == Some(PREFIX_VALID_TILL) && suffix.len() >= 9 {
+                let bytes: [u8; 8] = suffix[1..9].try_into().ok()?;
+                return Some(u64::from_be_bytes(bytes));
+            }
+        }
+        None
+    }
+
     /// Declares the TemporaryStorage method table in C# declaration order.
     fn native_methods() -> Vec<NativeMethod> {
         neo_native_methods![
@@ -633,9 +653,7 @@ impl NativeContract for TemporaryStorage {
             }
         }
 
-        if !saw_any_record
-            && let Some(ep) = epoch
-        {
+        if !saw_any_record && let Some(ep) = epoch {
             *EMPTY_TEMP_STORAGE_EPOCH.write() = Some(ep);
         }
 

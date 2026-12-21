@@ -1107,7 +1107,9 @@ async fn ooda_throttles_rpc_flood_protects_loopback_and_handles_sre_chaos() {
             .is_tx_hash_blacklisted(&committed_hash, unix_time_ms())
     );
     assert_eq!(
-        system.tx_firewall().prune_committed_hashes([&committed_hash]),
+        system
+            .tx_firewall()
+            .prune_committed_hashes([&committed_hash]),
         1
     );
     assert!(

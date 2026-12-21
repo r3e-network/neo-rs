@@ -24,6 +24,26 @@ impl NativeContract for NeoToken {
         Self::ID
     }
 
+    fn try_direct_transfer_plain_i128(
+        &self,
+        engine: &mut ApplicationEngine,
+        from: &UInt160,
+        to: &UInt160,
+        amount: i128,
+    ) -> CoreResult<Option<bool>> {
+        self.try_direct_transfer_plain_i128_inner(engine, from, to, amount, false)
+    }
+
+    fn try_direct_transfer_plain_i128_preauthorized(
+        &self,
+        engine: &mut ApplicationEngine,
+        from: &UInt160,
+        to: &UInt160,
+        amount: i128,
+    ) -> CoreResult<Option<bool>> {
+        self.try_direct_transfer_plain_i128_inner(engine, from, to, amount, true)
+    }
+
     fn invoke_with_vm(
         &self,
         engine: &mut ApplicationEngine,

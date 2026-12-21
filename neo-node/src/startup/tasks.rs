@@ -105,7 +105,10 @@ impl std::fmt::Debug for TaskHealthRegistry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TaskHealthRegistry")
             .field("tasks", &self.entries.lock().len())
-            .field("total_restarts", &self.total_restarts.load(Ordering::Acquire))
+            .field(
+                "total_restarts",
+                &self.total_restarts.load(Ordering::Acquire),
+            )
             .field("unhealthy", &self.unhealthy_count.load(Ordering::Acquire))
             .finish_non_exhaustive()
     }
@@ -249,7 +252,10 @@ impl TaskHealthRegistry {
         if let Some(cb) = self.on_crash.lock().clone() {
             cb(name, &scrubbed, window_restarts);
         }
-        if trip_circuit && critical && let Some(cb) = self.on_fatal.lock().clone() {
+        if trip_circuit
+            && critical
+            && let Some(cb) = self.on_fatal.lock().clone()
+        {
             cb(name, &scrubbed);
         }
         (trip_circuit, window_restarts)
@@ -410,7 +416,8 @@ impl BackgroundTasks {
                 }
                 health.mark_running(name);
                 let run_started = Instant::now();
-                let outcome = CatchUnwindFuture::new(factory(cancel.clone(), heartbeat.clone())).await;
+                let outcome =
+                    CatchUnwindFuture::new(factory(cancel.clone(), heartbeat.clone())).await;
                 if cancel.is_cancelled() {
                     health.mark_stopped(name);
                     trace!(target: "neo", task = name, "supervised task stopped on shutdown");

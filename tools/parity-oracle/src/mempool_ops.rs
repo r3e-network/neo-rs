@@ -1,7 +1,7 @@
 //! Mempool behavioral, conflict, eviction, and ordering differential handler.
 
 use crate::rpc_ops::build_blocks_from_req;
-use crate::{DEFAULT_TIMESTAMP_MS, build_settings, open_oracle_system};
+use crate::{DEFAULT_TIMESTAMP_MS, build_settings_from_req, open_oracle_system};
 use neo_cryptography::MerkleTree;
 use neo_execution::{LedgerContract, NativeHelpers};
 use neo_primitives::codec::{MemoryReader, Serializable};
@@ -78,11 +78,7 @@ fn verify_result_name(r: VerifyResult) -> &'static str {
 }
 
 pub(crate) fn handle_mempool_sim(req: &Value, rt: &Runtime) -> Value {
-    let hardfork = req
-        .get("hardfork")
-        .and_then(Value::as_str)
-        .unwrap_or("huyao");
-    let (mut settings, _) = match build_settings(hardfork) {
+    let (mut settings, _) = match build_settings_from_req(req) {
         Ok(v) => v,
         Err(e) => return json!({ "harness_error": e }),
     };

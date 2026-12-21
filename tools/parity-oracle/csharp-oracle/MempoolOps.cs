@@ -30,9 +30,8 @@ internal static class MempoolOps
 
     internal static JsonObject HandleMempoolSim(JsonElement req)
     {
-        var hardfork = req.TryGetProperty("hardfork", out var hfEl) ? (hfEl.GetString() ?? "huyao") : "huyao";
         var maxTransactions = req.TryGetProperty("max_transactions", out var capEl) ? capEl.GetInt32() : 50_000;
-        var (baseSettings, _) = Program.BuildSettings(hardfork);
+        var (baseSettings, _) = Program.BuildSettingsFromReq(req);
         var settings = baseSettings with { MemoryPoolMaxTransactions = maxTransactions };
 
         var store = new MemoryStore();

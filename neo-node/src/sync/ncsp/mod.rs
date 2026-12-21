@@ -1,0 +1,29 @@
+//! `NCSP v1` (`Neo Compact Verifiable Sync Package`, `.ncsp`) format, exporter, and importer.
+//!
+//! Combines:
+//! - **Section 1**: Cryptographic trust anchor & epoch `StateRoot` manifest (with optional
+//!   slot reserved for a Phase-2 SP1 Groth16 empty-chain proof);
+//! - **Section 2**: Ancient zero-empty-block event stream (`start_height .. traceable_window_start`),
+//!   folding contiguous empty spans into 16-byte `EmptySpan` records and executing them in
+//!   closed-form `O(M)` time;
+//! - **Section 3**: Traceable window (`traceable_window_start ..= tip_height`) columnar residual
+//!   self-verifying chain (~10.5B/empty block header residuals + raw incompressible nonces),
+//!   authenticated end-to-end by a continuous single-`SHA256` recurrence terminating at the
+//!   consensus-signed `tip_header`.
+
+mod export;
+mod format;
+mod import;
+
+#[cfg(test)]
+mod tests;
+
+#[cfg(test)]
+pub(crate) use export::ExportNcspReport;
+pub(crate) use export::{ExportNcspOptions, export_ncsp_range};
+pub(crate) use format::{
+    DEFAULT_EPOCH_INTERVAL, DEFAULT_ZSTD_LEVEL, is_ncsp_file, verify_ncsp_file_header,
+};
+#[cfg(test)]
+pub(crate) use import::ImportNcspSummary;
+pub(crate) use import::import_ncsp_file;

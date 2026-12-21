@@ -952,6 +952,9 @@ impl Store for MdbxStore {
     }
 
     fn flush(&self) {
+        if !self.dirty_since_sync.load(Ordering::Acquire) {
+            return;
+        }
         if let Err(err) = self.try_flush_durable() {
             tracing::error!(
                 target: "neo::storage",

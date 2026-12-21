@@ -51,8 +51,7 @@ internal static class PluginsRpcOps
 
     internal static JsonObject HandlePluginsRpcBatch(JsonElement req)
     {
-        var hardfork = req.TryGetProperty("hardfork", out var hfEl) ? (hfEl.GetString() ?? "huyao") : "huyao";
-        var (settings, _) = Program.BuildSettings(hardfork);
+        var (settings, _) = Program.BuildSettingsFromReq(req);
 
         var config = new ConfigurationBuilder()
             .AddInMemoryCollection(new Dictionary<string, string?>

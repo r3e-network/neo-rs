@@ -462,6 +462,9 @@ impl ConsensusService {
                     invocation_script: invocation_script.clone(),
                 });
         }
+        recovery
+            .preparation_messages
+            .sort_by_key(|p| p.validator_index);
 
         // C# includes stored commits only after this node has sent its own Commit
         // (`CommitSent`), skipping any entry without a witness invocation script.

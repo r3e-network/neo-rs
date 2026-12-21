@@ -441,7 +441,7 @@ async fn block_stm_executes_chains_with_zero_aborts_and_catches_dynamic_cross_co
         make_dynamic_gas_transfer_tx(15, d, f, 500_000),
         make_dynamic_gas_transfer_tx(16, e, f, 500_000),
     ];
-    for i in 0..4u32 {
+    for i in 0..5u32 {
         mixed_conflict_txs.push(make_tx(200 + i, x, vec![OpCode::RET.byte()]));
     }
     for mode in [ExecutionMode::Canonical, ExecutionMode::Auto] {
@@ -812,8 +812,8 @@ async fn block_stm_isolates_policy_deploy_and_oracle_side_effects() {
         make_dynamic_gas_transfer_tx(4, a, c, 1_000_000),
         make_dynamic_gas_transfer_tx(5, c, b, 500_000),
     ];
-    // Pad to >= 10 transactions so Block-STM engages past the small-block inline gate.
-    for i in 0..5u32 {
+    // Pad to >= 12 transactions so Block-STM engages past the small-block inline gate.
+    for i in 0..7u32 {
         policy_txs.push(make_tx(50 + i, c, vec![OpCode::RET.byte()]));
     }
     let policy_funds = [
@@ -932,6 +932,10 @@ async fn block_stm_engages_for_small_multi_dynamic_block() {
         account(0x36),
         account(0x37),
         account(0x38),
+        account(0x39),
+        account(0x3A),
+        account(0x3B),
+        account(0x3C),
     ];
     let funds: Vec<(UInt160, i64)> = accounts.iter().map(|&a| (a, 200_000_000_000)).collect();
     let dynamic_script = vec![
@@ -955,13 +959,61 @@ async fn block_stm_engages_for_small_multi_dynamic_block() {
     assert_eq!(p_store, s_store);
     assert_eq!(
         p_stats.speculative_blocks, 1,
-        "8-tx dynamic block should engage Block-STM without waiting for 10 txs"
+        "12-tx dynamic block should engage Block-STM"
     );
     assert_eq!(p_stats.conflicts, 0);
 
     let (tiny_obs, tiny_store, tiny_stats) =
-        run_with_strategy(settings, ExecutionMode::Auto, &funds[..4], &txs[..4], true).await;
+        run_with_strategy(settings, ExecutionMode::Auto, &funds[..8], &txs[..8], true).await;
     assert_eq!(tiny_stats.speculative_blocks, 0);
-    assert_eq!(tiny_obs.len(), 6);
+    assert_eq!(tiny_obs.len(), 10);
     assert!(!tiny_store.is_empty());
+}
+
+#[test]
+fn dag_partition_groups_slot_staged_router_calls_without_merging_signers() {
+    let router = account(0x9A);
+    let other_contract = account(0x9B);
+    let signer_a = account(0xA1);
+    let signer_b = account(0xA2);
+    let signer_c = account(0xA3);
+    let call_hash = neo_protocol::contract_scripts::contract_call_hash();
+
+    let make_slot_router_tx = |nonce: u32, signer: UInt160, target: UInt160| {
+        let mut script = vec![
+            OpCode::INITSLOT.byte(),
+            1, // 1 local
+            0, // 0 args
+            // PUSHDATA1(20B) signer (must be ignored as signer literal)
+            OpCode::PUSHDATA1.byte(),
+            20,
+        ];
+        script.extend_from_slice(&signer.as_bytes());
+        script.push(OpCode::DROP.byte());
+        // PUSHDATA1(20B) target -> STLOC0 ... LDLOC0 -> SYSCALL(System.Contract.Call)
+        script.push(OpCode::PUSHDATA1.byte());
+        script.push(20);
+        script.extend_from_slice(&target.as_bytes());
+        script.push(OpCode::STLOC0.byte());
+        script.push(OpCode::LDLOC0.byte());
+        script.push(OpCode::SYSCALL.byte());
+        script.extend_from_slice(&call_hash);
+        script.push(OpCode::RET.byte());
+        make_tx(nonce, signer, script)
+    };
+
+    let txs = vec![
+        make_slot_router_tx(1, signer_a, router),
+        make_slot_router_tx(2, signer_b, router),
+        make_slot_router_tx(3, signer_c, other_contract),
+    ];
+    let partition = super::dag_partition::DagPartition::analyze(&txs);
+    assert_eq!(
+        partition.tx_component[0], partition.tx_component[1],
+        "slot-staged router calls targeting the same contract must share one component"
+    );
+    assert_ne!(
+        partition.tx_component[0], partition.tx_component[2],
+        "slot-staged router calls targeting distinct contracts must remain disjoint"
+    );
 }

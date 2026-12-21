@@ -313,8 +313,10 @@ pub(crate) fn handle_consensus_fsm(req: &Value, rt: &Runtime) -> Value {
                         block_committed = true;
                         step_committed = true;
                     }
-                    ConsensusEvent::RequestTransactions { .. }
-                    | ConsensusEvent::ViewChanged { .. } => {}
+                    ConsensusEvent::RequestTransactions { .. } => {
+                        let _ = service.on_transactions_received(Vec::new());
+                    }
+                    ConsensusEvent::ViewChanged { .. } => {}
                 }
             }
 

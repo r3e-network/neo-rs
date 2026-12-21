@@ -218,6 +218,27 @@ impl fmt::Display for LedgerHydrationError {
 
 impl std::error::Error for LedgerHydrationError {}
 
+/// Key prefix under `STATE_ROOT_STORAGE_ID` (`i32::MIN`) recording the first
+/// block height stored in full by a compact `.ncsp` import (`traceable_window_start`).
+///
+/// Heights in `1..floor` were folded algebraically during bootstrap and only
+/// transaction records (plus sparse referenced headers) remain; height `0`
+/// (genesis) and `floor..=tip` remain present in `LedgerContract`. Because this
+/// key lives under `STATE_ROOT_STORAGE_ID`, it is excluded from MPT `StateRoot`.
+pub const PREFIX_TRACEABLE_LEDGER_FLOOR: u8 = 0xf7;
+
+/// Reads the optional compact-sync traceable ledger floor from `store_cache`.
+pub fn read_traceable_ledger_floor(store_cache: &StoreCache) -> Option<u32> {
+    let key = neo_storage::StorageKey::create(
+        crate::stateless::STATE_ROOT_STORAGE_ID,
+        PREFIX_TRACEABLE_LEDGER_FLOOR,
+    );
+    let item = store_cache.get(&key)?;
+    let bytes: [u8; 4] = item.value().try_into().ok()?;
+    let floor = u32::from_be_bytes(bytes);
+    (floor > 1).then_some(floor)
+}
+
 /// Reads the persisted current-block pointer.
 fn read_pointer(
     ledger_contract: &LedgerContract,
@@ -293,7 +314,9 @@ pub fn hydrate_ledger(
     }
 
     let mut previous_hash = UInt256::zero();
-    for index in 0..=current_height {
+    let floor = read_traceable_ledger_floor(store_cache);
+    let mut index = 0u32;
+    while index <= current_height {
         let indexed_hash = ledger_contract
             .get_block_hash_by_index(store_cache, index)
             .map_err(|error| LedgerHydrationError::HashRead {
@@ -332,6 +355,28 @@ pub fn hydrate_ledger(
         }
 
         previous_hash = block_hash;
+        if index == 0
+            && let Some(floor_h) = floor
+            && floor_h > 1
+            && floor_h <= current_height
+        {
+            let parent_index = floor_h - 1;
+            previous_hash = ledger_contract
+                .get_block_hash_by_index(store_cache, parent_index)
+                .map_err(|error| LedgerHydrationError::HashRead {
+                    index: parent_index,
+                    message: error.to_string(),
+                })?
+                .ok_or(LedgerHydrationError::MissingBlock {
+                    index: parent_index,
+                })?;
+            index = floor_h;
+            continue;
+        }
+        if index == u32::MAX {
+            break;
+        }
+        index += 1;
     }
 
     if current_hash != previous_hash {
@@ -346,7 +391,10 @@ pub fn hydrate_ledger(
     // so `header_cache.last()` is always the chain tip without buffering the
     // entire historical chain in RAM.
     let window = u32::try_from(crate::ledger::DEFAULT_BLOCK_CACHE_CAPACITY).unwrap_or(u32::MAX);
-    let start_index = current_height.saturating_add(1).saturating_sub(window);
+    let mut start_index = current_height.saturating_add(1).saturating_sub(window);
+    if let Some(floor_h) = floor {
+        start_index = start_index.max(floor_h.min(current_height));
+    }
     for index in start_index..=current_height {
         let block = ledger_contract
             .get_block(store_cache, HashOrIndex::Index(index))
@@ -429,7 +477,10 @@ pub fn hydrate_ledger_trailing_window(
     }
 
     let window = u32::try_from(crate::ledger::DEFAULT_BLOCK_CACHE_CAPACITY).unwrap_or(u32::MAX);
-    let start_index = current_height.saturating_add(1).saturating_sub(window);
+    let mut start_index = current_height.saturating_add(1).saturating_sub(window);
+    if let Some(floor_h) = read_traceable_ledger_floor(store_cache) {
+        start_index = start_index.max(floor_h.min(current_height));
+    }
     let mut previous_hash = if start_index == 0 {
         UInt256::zero()
     } else {
@@ -869,11 +920,11 @@ mod tests {
             crate::ledger::DEFAULT_BLOCK_CACHE_CAPACITY
         );
         assert!(!large_headers.full());
+        assert_eq!(large_headers.first_index(), Some(24));
         assert_eq!(
-            large_headers.first_index(),
-            Some(24)
+            large_headers.last().map(|h| h.index()),
+            Some((total - 1) as u32)
         );
-        assert_eq!(large_headers.last().map(|h| h.index()), Some((total - 1) as u32));
     }
 
     #[test]
@@ -888,7 +939,10 @@ mod tests {
         let headers = Arc::new(HeaderCache::new());
         let err = hydrate_ledger_trailing_window(&store_cache, &ledger, &headers)
             .expect_err("broken trailing link must fail closed");
-        assert!(matches!(err, LedgerHydrationError::BrokenLink { index: 2, .. }));
+        assert!(matches!(
+            err,
+            LedgerHydrationError::BrokenLink { index: 2, .. }
+        ));
         assert_eq!(headers.count(), 0);
         assert!(ledger.block_hash_at(0).is_none());
     }

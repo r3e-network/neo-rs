@@ -421,7 +421,7 @@ impl BlockTrieNodeStore<'_> {
 ///
 /// This is deliberately store-scoped rather than process-global: independent
 /// chains cannot share entries, and a restart always begins with a cold cache.
-pub(super) const STATE_ROOT_NODE_CACHE_CAPACITY: usize = 65_536;
+pub(super) const STATE_ROOT_NODE_CACHE_CAPACITY: usize = 262_144;
 
 /// Observation-only snapshot of a state-service store's compact-node cache.
 ///

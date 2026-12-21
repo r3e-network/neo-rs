@@ -307,7 +307,7 @@ async fn mcp_route_enforces_shared_rate_limiter() {
         Weak::new(),
         Arc::new(HashSet::new()),
         Arc::new(None),
-        "0.26.0",
+        "1.0.0",
         1024 * 1024,
         limiter,
     );
@@ -362,7 +362,7 @@ async fn mcp_route_enforces_disabled_methods_and_batch_budget_halts_excess() {
             Arc::downgrade(&server),
             Arc::new(disabled),
             Arc::new(None),
-            "0.26.0",
+            "1.0.0",
             1024 * 1024,
             None,
         );

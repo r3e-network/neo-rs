@@ -57,27 +57,27 @@ pub(crate) fn spawn_memory_pressure_monitor(
                 let recommended = guard.recommended_prefetch_window(64);
                 match level {
                     MemoryPressureLevel::Normal => info!(
-                    target: "neo::memory_guard",
-                    rss_mib,
-                    budget_mib,
-                    recommended_prefetch = recommended,
-                    "RSS pressure returned to Normal"
-                ),
-                MemoryPressureLevel::Elevated => warn!(
-                    target: "neo::memory_guard",
-                    rss_mib,
-                    budget_mib,
-                    recommended_prefetch = recommended,
-                    "RSS pressure Elevated (>=75% of budget); reduce prefetch/sync concurrency"
-                ),
-                MemoryPressureLevel::Critical => error!(
-                    target: "neo::memory_guard",
-                    rss_mib,
-                    budget_mib,
-                    recommended_prefetch = recommended,
-                    "RSS pressure Critical (>=90% of budget); OOM risk — shrink caches/prefetch"
-                ),
-            }
+                        target: "neo::memory_guard",
+                        rss_mib,
+                        budget_mib,
+                        recommended_prefetch = recommended,
+                        "RSS pressure returned to Normal"
+                    ),
+                    MemoryPressureLevel::Elevated => warn!(
+                        target: "neo::memory_guard",
+                        rss_mib,
+                        budget_mib,
+                        recommended_prefetch = recommended,
+                        "RSS pressure Elevated (>=75% of budget); reduce prefetch/sync concurrency"
+                    ),
+                    MemoryPressureLevel::Critical => error!(
+                        target: "neo::memory_guard",
+                        rss_mib,
+                        budget_mib,
+                        recommended_prefetch = recommended,
+                        "RSS pressure Critical (>=90% of budget); OOM risk — shrink caches/prefetch"
+                    ),
+                }
                 last = level;
             }
         },

@@ -228,6 +228,7 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
         backend_name.as_deref(),
         storage_path.as_deref(),
         read_only_storage,
+        &protocol_settings,
     )? {
         return Ok(());
     }
@@ -258,7 +259,10 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
         storage_config,
         &protocol_settings,
         read_only_storage,
-        fast_sync_requested || neofs_sync_requested || cli.import_acc.is_some(),
+        fast_sync_requested
+            || neofs_sync_requested
+            || cli.import_acc.is_some()
+            || cli.import_ncsp.is_some(),
     )?;
 
     let state_service_settings =
@@ -293,7 +297,13 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
         state_service_settings.clone(),
     )?;
 
-    if let Some(handlers) = system.state_commit_handlers()
+    let importing_ncsp = cli.import_ncsp.is_some()
+        || cli
+            .import_acc
+            .as_deref()
+            .is_some_and(|p| crate::sync::ncsp::is_ncsp_file(p).unwrap_or(false));
+    if !importing_ncsp
+        && let Some(handlers) = system.state_commit_handlers()
         && !handlers.is_full_state()
         && let Some(storage_dir) = storage_path.as_deref()
     {
@@ -323,8 +333,10 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
         }
     }
 
-    let auto_async_bootstrap =
-        fast_sync_requested || neofs_sync_requested || cli.import_acc.is_some();
+    let auto_async_bootstrap = fast_sync_requested
+        || neofs_sync_requested
+        || cli.import_acc.is_some()
+        || cli.import_ncsp.is_some();
     if (cli.state_root_async || auto_async_bootstrap)
         && !cli.state_root_sync
         && let Some(settings) = state_service_settings.as_ref()
@@ -537,7 +549,9 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
             target: "neo",
             "bootstrap sync completed and --import-only is set; shutting down"
         );
-        background_tasks.shutdown(std::time::Duration::from_secs(5)).await;
+        background_tasks
+            .shutdown(std::time::Duration::from_secs(5))
+            .await;
         shut_down(Arc::clone(&system), "after bootstrap import").await?;
         return Ok(());
     }
@@ -811,6 +825,7 @@ fn handle_early_cli_checks(
     backend_name: Option<&str>,
     storage_path: Option<&str>,
     read_only_storage: bool,
+    protocol_settings: &ProtocolSettings,
 ) -> Result<bool> {
     if cli.check_all {
         check_storage_access(backend_name, storage_path, read_only_storage)?;
@@ -1212,6 +1227,68 @@ fn handle_early_cli_checks(
     }
 
     #[cfg_attr(not(any(feature = "full", feature = "mdbx")), allow(unused_variables))]
+    if let Some(out_path) = &cli.export_ncsp {
+        #[cfg(not(any(feature = "full", feature = "mdbx")))]
+        anyhow::bail!("--export-ncsp requires a build with 'full' or 'mdbx' storage support");
+        #[cfg(any(feature = "full", feature = "mdbx"))]
+        {
+            let Some(path) = storage_path else {
+                anyhow::bail!(
+                    "--export-ncsp requires a storage path (--storage or [storage.path])"
+                );
+            };
+            let store = open_read_only_store(path)?;
+            let (start, end) = if let Some(range_str) = cli.export_ncsp_range.as_deref() {
+                let (start_s, end_s) = range_str.split_once("..=").ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "invalid --export-ncsp-range '{range_str}'; expected START..=END"
+                    )
+                })?;
+                (
+                    start_s.trim().parse().context("invalid start height")?,
+                    end_s.trim().parse().context("invalid end height")?,
+                )
+            } else {
+                let cache =
+                    neo_storage::persistence::StoreCache::new_from_snapshot(store.snapshot());
+                let tip = neo_execution::LedgerContract::new()
+                    .current_index(&cache)
+                    .map_err(|e| anyhow::anyhow!("read tip height for export-ncsp: {e}"))?;
+                (0, tip)
+            };
+            let report = crate::sync::ncsp::export_ncsp_range(
+                store.as_ref(),
+                protocol_settings,
+                crate::sync::ncsp::ExportNcspOptions {
+                    start,
+                    end,
+                    traceable_window: cli.export_ncsp_traceable_window,
+                    epoch_interval: cli.export_ncsp_epoch_interval,
+                    zstd_level: cli.export_ncsp_zstd_level,
+                },
+                out_path,
+            )?;
+            println!(
+                "Exported NCSP v1 {}..={} (traceable_start={}, ancient_folded={}, ancient_spans={}, ancient_tx_blocks={}, traceable_blocks={}, traceable_tx_blocks={}, epoch_anchors={}, bytes={} [{:.2} MiB], elapsed={:.2}s) to {}.",
+                report.start_height,
+                report.end_height,
+                report.traceable_window_start,
+                report.ancient_empty_blocks_folded,
+                report.ancient_empty_spans,
+                report.ancient_tx_blocks,
+                report.traceable_blocks,
+                report.traceable_tx_blocks,
+                report.epoch_anchors,
+                report.bytes_written,
+                report.bytes_written as f64 / (1024.0 * 1024.0),
+                report.elapsed_secs,
+                out_path.display()
+            );
+            return Ok(true);
+        }
+    }
+
+    #[cfg_attr(not(any(feature = "full", feature = "mdbx")), allow(unused_variables))]
     if let (Some(out_path), Some(range_str)) = (&cli.export_acc, &cli.export_range) {
         #[cfg(not(any(feature = "full", feature = "mdbx")))]
         anyhow::bail!("--export-acc requires a build with 'full' or 'mdbx' storage support");
@@ -1307,10 +1384,10 @@ fn resolve_bootstrap_sync_modes(
         .url
         .as_deref()
         .is_some_and(|u| !u.trim().is_empty());
-    let fast_sync_requested = (cli.fast_sync
-        || node_config.fast_sync.enabled
-        || custom_fast_sync_url)
-        && cli.import_acc.is_none();
+    let fast_sync_requested =
+        (cli.fast_sync || node_config.fast_sync.enabled || custom_fast_sync_url)
+            && cli.import_acc.is_none()
+            && cli.import_ncsp.is_none();
     if fast_sync_requested {
         let backend = backend_name.unwrap_or("memory");
         if backend.eq_ignore_ascii_case("memory") {
@@ -1324,8 +1401,9 @@ fn resolve_bootstrap_sync_modes(
     // NeoFS archive block sync (`--neofs-sync` or `[neofs_sync] enabled`):
     // the same pre-P2P bootstrap shape as fast sync, streaming the archive
     // container's block objects instead of an NGD data package.
-    let neofs_sync_requested =
-        (cli.neofs_sync || node_config.neofs_sync.enabled) && cli.import_acc.is_none();
+    let neofs_sync_requested = (cli.neofs_sync || node_config.neofs_sync.enabled)
+        && cli.import_acc.is_none()
+        && cli.import_ncsp.is_none();
     if neofs_sync_requested {
         let backend = backend_name.unwrap_or("memory");
         if backend.eq_ignore_ascii_case("memory") {
@@ -1338,9 +1416,15 @@ fn resolve_bootstrap_sync_modes(
         }
     }
 
-    if cli.import_only && cli.import_acc.is_none() && !fast_sync_requested && !neofs_sync_requested
+    if cli.import_only
+        && cli.import_acc.is_none()
+        && cli.import_ncsp.is_none()
+        && !fast_sync_requested
+        && !neofs_sync_requested
     {
-        bail!("--import-only requires --import-acc, --fast-sync, --fast-sync-url, or --neofs-sync");
+        bail!(
+            "--import-only requires --import-acc, --import-ncsp, --fast-sync, --fast-sync-url, or --neofs-sync"
+        );
     }
 
     Ok((fast_sync_requested, neofs_sync_requested))
@@ -1409,8 +1493,10 @@ fn initialize_neo_system(
         .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"));
     let unclean_marker = storage_path.as_deref().is_some_and(|dir| {
         let p = std::path::Path::new(dir);
-        p.join(crate::ops::crash_recovery::RUNNING_LOCK_FILE).exists()
-            || p.join(crate::ops::crash_recovery::CRASH_LATEST_FILE).exists()
+        p.join(crate::ops::crash_recovery::RUNNING_LOCK_FILE)
+            .exists()
+            || p.join(crate::ops::crash_recovery::CRASH_LATEST_FILE)
+                .exists()
     });
     let hydration_mode = if !force_full_verify && !unclean_marker {
         "trailing_window"
@@ -1623,10 +1709,54 @@ async fn handle_post_genesis_maintenance(
         return Ok(true);
     }
 
+    if let Some(import_path) = cli.import_ncsp.as_ref() {
+        let summary = crate::sync::ncsp::import_ncsp_file(system, import_path)
+            .context("failed to verify and import NCSP v1 package")?;
+        info!(
+            target: "neo",
+            start_height = summary.start_height,
+            final_height = summary.final_height,
+            traceable_window_start = summary.traceable_window_start,
+            ancient_empty_spans = summary.ancient_empty_spans,
+            ancient_empty_blocks_folded = summary.ancient_empty_blocks_folded,
+            ancient_tx_blocks = summary.ancient_tx_blocks,
+            traceable_empty_blocks_folded = summary.traceable_empty_blocks_folded,
+            traceable_tx_blocks = summary.traceable_tx_blocks,
+            epoch_roots_verified = summary.epoch_roots_verified,
+            tip_witness_verified = summary.tip_witness_verified,
+            elapsed_secs = format_args!("{:.2}", summary.elapsed_secs),
+            "NCSP v1 import completed"
+        );
+        if cli.import_only {
+            info!(
+                target: "neo",
+                "NCSP import completed and --import-only is set; shutting down"
+            );
+            shut_down(Arc::clone(system), "after NCSP import").await?;
+            return Ok(true);
+        }
+    }
+
     if let Some(import_path) = cli.import_acc.as_ref() {
-        let summary = crate::sync::import_acc::import_acc_file(system, import_path, storage_path)
-            .context("failed to import blocks from .acc file")?;
-        import_summary::log_acc_import_summary(&summary);
+        if crate::sync::ncsp::is_ncsp_file(import_path)? {
+            let summary = crate::sync::ncsp::import_ncsp_file(system, import_path)
+                .context("failed to verify and import NCSP v1 package")?;
+            info!(
+                target: "neo",
+                final_height = summary.final_height,
+                ancient_empty_blocks_folded = summary.ancient_empty_blocks_folded,
+                traceable_empty_blocks_folded = summary.traceable_empty_blocks_folded,
+                epoch_roots_verified = summary.epoch_roots_verified,
+                tip_witness_verified = summary.tip_witness_verified,
+                elapsed_secs = format_args!("{:.2}", summary.elapsed_secs),
+                "NCSP v1 import completed (auto-detected via --import-acc)"
+            );
+        } else {
+            let summary =
+                crate::sync::import_acc::import_acc_file(system, import_path, storage_path)
+                    .context("failed to import blocks from .acc file")?;
+            import_summary::log_acc_import_summary(&summary);
+        }
         if cli.import_only {
             info!(
                 target: "neo",

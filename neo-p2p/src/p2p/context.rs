@@ -132,7 +132,10 @@ pub trait P2PContext: Send + Sync + std::fmt::Debug {
 
     /// Cheap pre-consensus ingress screen executed before Rayon ECDSA
     /// preverification. Returns `Some(verdict)` to drop/reject immediately.
-    fn precheck_transaction_ingress(&self, _tx: &Transaction) -> Option<neo_primitives::VerifyResult> {
+    fn precheck_transaction_ingress(
+        &self,
+        _tx: &Transaction,
+    ) -> Option<neo_primitives::VerifyResult> {
         None
     }
 

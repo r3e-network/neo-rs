@@ -21,10 +21,7 @@ internal static class RpcOps
 {
     internal static JsonObject HandleRpcBatch(JsonElement req)
     {
-        var hardfork = req.TryGetProperty("hardfork", out var hfEl)
-            ? (hfEl.GetString() ?? "huyao")
-            : "huyao";
-        var (settings, _) = Program.BuildSettings(hardfork);
+        var (settings, _) = Program.BuildSettingsFromReq(req);
 
         var store = new MemoryStore();
         var (perBlockJson, _) = Program.PersistChainIntoStore(store, settings, req, includeMpt: false, includeTxResults: false);
@@ -45,7 +42,7 @@ internal static class RpcOps
         };
     }
 
-    internal static JsonArray ExecuteRpcCalls(RpcServer rpc, JsonElement req)
+    internal static JsonArray ExecuteRpcCalls(RpcServer rpc, JsonElement req, List<UInt256?>? rootsByHeight = null)
     {
         var responses = new JsonArray();
         if (req.TryGetProperty("calls", out var callsEl) && callsEl.ValueKind == JsonValueKind.Array)
@@ -63,7 +60,7 @@ internal static class RpcOps
                         if (p.ValueKind == JsonValueKind.String)
                         {
                             var s = p.GetString() ?? "";
-                            var replaced = ResolvePlaceholder(s, rawResponses);
+                            var replaced = ResolvePlaceholder(s, rawResponses, rootsByHeight);
                             paramsArray.Add(JsonValue.Create(replaced));
                         }
                         else
@@ -92,8 +89,16 @@ internal static class RpcOps
         return responses;
     }
 
-    private static string ResolvePlaceholder(string value, List<JsonObject> responses)
+    private static string ResolvePlaceholder(string value, List<JsonObject> responses, List<UInt256?>? rootsByHeight)
     {
+        if (value.StartsWith("$ROOT:", StringComparison.Ordinal)
+            && int.TryParse(value.AsSpan(6), out int rIdx)
+            && rootsByHeight is not null
+            && rIdx >= 0 && rIdx < rootsByHeight.Count
+            && rootsByHeight[rIdx] is not null)
+        {
+            return rootsByHeight[rIdx]!.ToString();
+        }
         if (value.StartsWith("$SESSION:", StringComparison.Ordinal)
             && int.TryParse(value.AsSpan(9), out int sIdx)
             && sIdx >= 0 && sIdx < responses.Count)

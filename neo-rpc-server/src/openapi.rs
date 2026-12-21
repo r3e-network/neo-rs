@@ -164,7 +164,7 @@ mod tests {
 
     #[test]
     fn openapi_and_llms_txt_describe_core_endpoints() {
-        let spec = openapi_spec("0.26.0");
+        let spec = openapi_spec("1.0.0");
         assert_eq!(spec["openapi"], "3.1.0");
         assert_eq!(spec["paths"]["/mcp"].is_object(), cfg!(feature = "mcp"));
         assert!(spec["paths"]["/openapi.json"].is_object());
@@ -173,7 +173,7 @@ mod tests {
         assert!(spec["paths"]["/api/v1/validators"].is_object());
         assert!(spec["paths"]["/api/v1/contracts/{hash}"].is_object());
         assert!(spec["paths"]["/api/v1/blocks/{id}"].is_object());
-        let txt = llms_txt("0.26.0");
+        let txt = llms_txt("1.0.0");
         assert!(txt.contains("untrusted_onchain_data"));
         assert_eq!(txt.contains("/mcp"), cfg!(feature = "mcp"));
         assert_eq!(txt.contains("neo-node mcp --rpc"), cfg!(feature = "mcp"));

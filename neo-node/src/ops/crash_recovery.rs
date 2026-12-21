@@ -204,7 +204,14 @@ pub(crate) fn redact_crash_text(raw: &str) -> String {
 #[cfg(not(feature = "ai-diagnostics"))]
 fn fallback_redact(input: &str) -> String {
     let mut out = input.to_owned();
-    for needle in ["password=", "passwd=", "secret=", "token=", "api_key=", "apikey="] {
+    for needle in [
+        "password=",
+        "passwd=",
+        "secret=",
+        "token=",
+        "api_key=",
+        "apikey=",
+    ] {
         let lower = out.to_ascii_lowercase();
         if let Some(pos) = lower.find(needle) {
             let start = pos + needle.len();
@@ -381,7 +388,10 @@ pub(crate) fn reconcile_previous_boot(
                     let entry = system.blacklist_and_evict(
                         BlacklistDimension::ScriptHash(arr),
                         POISON_PILL_TTL_MS,
-                        format!("poison-pill script quarantined after crash: {}", bundle.message),
+                        format!(
+                            "poison-pill script quarantined after crash: {}",
+                            bundle.message
+                        ),
                         "crash_recovery_poison_pill",
                         true,
                         now_ms,
@@ -389,7 +399,11 @@ pub(crate) fn reconcile_previous_boot(
                     quarantined_targets.push(entry.target_display);
                 }
             }
-            (bundle.kind, redact_crash_text(&bundle.message), bundle.block_height)
+            (
+                bundle.kind,
+                redact_crash_text(&bundle.message),
+                bundle.block_height,
+            )
         } else {
             (
                 "corrupt_crash_bundle".to_owned(),

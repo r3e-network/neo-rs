@@ -990,9 +990,8 @@ impl SimpleTxFastState {
                             cached.clone()
                         } else {
                             let key = StorageKey::from_bytes(&GasToken::raw_total_supply_key());
-                            let loaded = snapshot
-                                .try_get(&key)
-                                .map(|i| i.value_bytes().into_owned());
+                            let loaded =
+                                snapshot.try_get(&key).map(|i| i.value_bytes().into_owned());
                             self.total_supply_prev_raw = Some(loaded.clone());
                             loaded
                         }
@@ -1034,7 +1033,8 @@ impl SimpleTxFastState {
                             let loaded = snapshot
                                 .try_get(reward_key)
                                 .map(|i| i.value_bytes().into_owned());
-                            self.voter_prev_raw.insert(reward_key.clone(), loaded.clone());
+                            self.voter_prev_raw
+                                .insert(reward_key.clone(), loaded.clone());
                             loaded
                         }
                     } else {
@@ -1058,7 +1058,10 @@ impl SimpleTxFastState {
                     }
                     (ch, Some(rev))
                 } else {
-                    let ch = entries.into_iter().map(|(k, new_v, _)| (k, new_v)).collect();
+                    let ch = entries
+                        .into_iter()
+                        .map(|(k, new_v, _)| (k, new_v))
+                        .collect();
                     (ch, None)
                 };
                 handlers
@@ -1169,7 +1172,11 @@ impl SimpleTxFastState {
         Ok(required_instructions <= self.max_instructions)
     }
 
-    fn stage_deferred_ledger_writes(&mut self, block: &Block, block_hash: &UInt256) -> Result<(), String> {
+    fn stage_deferred_ledger_writes(
+        &mut self,
+        block: &Block,
+        block_hash: &UInt256,
+    ) -> Result<(), String> {
         let tx_vm_state = if self.huyao_enabled {
             VmState::HALT
         } else {
@@ -1562,9 +1569,11 @@ impl SimpleTxFastState {
         for (idx, tx) in block.transactions.iter().enumerate() {
             let mut shared_tx: Option<Arc<neo_protocol::payloads::Transaction>> = None;
             let (gas_consumed, result_stack, notifications) = match &self.scratch_actions[idx].3 {
-                ParsedTxAction::TrivialRet { required_femto } => {
-                    (femto_to_datoshi_ceil(*required_femto), Vec::new(), Vec::new())
-                }
+                ParsedTxAction::TrivialRet { required_femto } => (
+                    femto_to_datoshi_ceil(*required_femto),
+                    Vec::new(),
+                    Vec::new(),
+                ),
                 ParsedTxAction::SimpleGasTransfer {
                     from,
                     to,

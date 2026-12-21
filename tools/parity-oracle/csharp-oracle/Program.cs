@@ -91,6 +91,7 @@ internal static class Program
             "capabilities" => HandleCapabilities(),
             "native_surface" => HandleNativeSurface(req),
             "exec_script" => HandleExecScript(req),
+            "exec_trace" => HandleExecTrace(req),
             "exec_block" => HandleExecBlock(req),
             "exec_blocks" => HandleExecBlocks(req),
             "parse_manifest" => HandleParseManifest(req),
@@ -115,12 +116,13 @@ internal static class Program
     {
         ["client"] = "csharp-neo",
         ["version"] = "3.11.3",
+        ["hardfork_schedule"] = true,
         ["hardforks"] = new JsonArray(
             "pre_aspidochelone", "aspidochelone", "basilisk", "cockatrice",
             "domovoi", "echidna", "faun", "gorgon", "huyao", "iara"
         ),
         ["ops"] = new JsonArray(
-            "capabilities", "native_surface", "exec_script", "exec_block", "exec_blocks",
+            "capabilities", "native_surface", "exec_script", "exec_trace", "exec_block", "exec_blocks",
             "parse_manifest", "verify_signer", "verify_tx", "verify_header",
             "p2p_decode", "dbft_decode", "consensus_fsm", "mempool_sim",
             "oracle_filter", "oracle_policy", "rpc_batch", "state_rpc_batch",
@@ -171,6 +173,37 @@ internal static class Program
             Hardforks = forks.ToImmutable(),
         };
         return (settings, hardfork == "iara");
+    }
+
+    internal static (ProtocolSettings settings, bool activateIara) BuildSettingsFromReq(JsonElement req)
+    {
+        var hardfork = req.TryGetProperty("hardfork", out var hfEl) ? (hfEl.GetString() ?? "huyao") : "huyao";
+        var (settings, activateIara) = BuildSettings(hardfork);
+        if (req.TryGetProperty("hardfork_schedule", out var schedEl) && schedEl.ValueKind == JsonValueKind.Object)
+        {
+            var forks = ImmutableDictionary.CreateBuilder<Hardfork, uint>();
+            for (int i = 0; i <= (int)Hardfork.HF_Huyao; i++)
+                forks[(Hardfork)i] = uint.MaxValue;
+            foreach (var prop in schedEl.EnumerateObject())
+            {
+                var hf = prop.Name switch
+                {
+                    "aspidochelone" => Hardfork.HF_Aspidochelone,
+                    "basilisk" => Hardfork.HF_Basilisk,
+                    "cockatrice" => Hardfork.HF_Cockatrice,
+                    "domovoi" => Hardfork.HF_Domovoi,
+                    "echidna" => Hardfork.HF_Echidna,
+                    "faun" => Hardfork.HF_Faun,
+                    "gorgon" => Hardfork.HF_Gorgon,
+                    "huyao" => Hardfork.HF_Huyao,
+                    _ => throw new ArgumentException($"unknown hardfork in hardfork_schedule: {prop.Name}"),
+                };
+                forks[hf] = prop.Value.GetUInt32();
+            }
+            settings = settings with { Hardforks = forks.ToImmutable() };
+            activateIara = false;
+        }
+        return (settings, activateIara);
     }
 
     private static (MemoryStore store, Block genesis) CreateGenesisStore(
@@ -290,16 +323,119 @@ internal static class Program
         };
     }
 
-    private static JsonObject HandleExecScript(JsonElement req)
+    private static JsonObject HandleExecScript(JsonElement req) => HandleExecScriptInner(req, trace: false);
+
+    private static JsonObject HandleExecTrace(JsonElement req) => HandleExecScriptInner(req, trace: true);
+
+    private sealed class TraceEngine : ApplicationEngine
     {
-        var hardfork = req.TryGetProperty("hardfork", out var hfEl) ? (hfEl.GetString() ?? "huyao") : "huyao";
+        private readonly int _maxSteps;
+        private readonly JsonArray _steps = new();
+        private JsonObject? _pending;
+        internal bool Truncated { get; private set; }
+        internal JsonArray Steps => _steps;
+
+        internal TraceEngine(TriggerType trigger, IVerifiable? container, DataCache snapshot, Block? persistingBlock,
+            ProtocolSettings settings, long gas, IDiagnostic? diagnostic, JumpTable jumpTable, int maxSteps)
+            : base(trigger, container, snapshot, persistingBlock, settings, gas, diagnostic, jumpTable)
+        {
+            _maxSteps = maxSteps;
+        }
+
+        protected override void PreExecuteInstruction(Instruction instruction)
+        {
+            if (_steps.Count < _maxSteps)
+            {
+                _pending = new JsonObject
+                {
+                    ["step"] = _steps.Count,
+                    ["ip"] = CurrentContext?.InstructionPointer ?? 0,
+                    ["opcode"] = (int)(byte)instruction.OpCode,
+                    ["call_depth"] = InvocationStack.Count,
+                    ["gas_before"] = FeeConsumed,
+                };
+            }
+            else
+            {
+                Truncated = true;
+                _pending = null;
+            }
+            base.PreExecuteInstruction(instruction);
+        }
+
+        protected override void PostExecuteInstruction(Instruction? instruction, RunStats priceArgs)
+        {
+            base.PostExecuteInstruction(instruction, priceArgs);
+            if (_pending is not null)
+            {
+                var p = _pending;
+                _pending = null;
+                p["gas_after"] = FeeConsumed;
+                if (State == VMState.FAULT)
+                {
+                    p["estack_depth"] = 0;
+                    p["top_item"] = null;
+                }
+                else if (CurrentContext is not null)
+                {
+                    p["estack_depth"] = CurrentContext.EvaluationStack.Count;
+                    p["top_item"] = CurrentContext.EvaluationStack.Count > 0
+                        ? EncodeTraceItem(CurrentContext.EvaluationStack.Peek(0), 2)
+                        : null;
+                }
+                else
+                {
+                    p["estack_depth"] = ResultStack.Count;
+                    p["top_item"] = ResultStack.Count > 0
+                        ? EncodeTraceItem(ResultStack.Peek(0), 2)
+                        : null;
+                }
+                p["state_after"] = State switch
+                {
+                    VMState.HALT => "HALT",
+                    VMState.FAULT => "FAULT",
+                    VMState.BREAK => "BREAK",
+                    _ => "NONE",
+                };
+                _steps.Add(p);
+            }
+        }
+
+        protected override void OnFault(Exception ex)
+        {
+            base.OnFault(ex);
+            if (_pending is not null)
+            {
+                var p = _pending;
+                _pending = null;
+                p["gas_after"] = FeeConsumed;
+                p["estack_depth"] = 0;
+                p["top_item"] = null;
+                p["state_after"] = "FAULT";
+                _steps.Add(p);
+            }
+        }
+    }
+
+    private sealed class TraceEngineProvider(int maxSteps) : IApplicationEngineProvider
+    {
+        public ApplicationEngine Create(TriggerType trigger, IVerifiable? container, DataCache snapshot, Block? persistingBlock,
+            ProtocolSettings settings, long gas, IDiagnostic? diagnostic, JumpTable jumpTable)
+            => new TraceEngine(trigger, container, snapshot, persistingBlock, settings, gas, diagnostic, jumpTable, maxSteps);
+    }
+
+    private static JsonObject HandleExecScriptInner(JsonElement req, bool trace)
+    {
         var scriptBytes = Convert.FromHexString(req.GetProperty("script_hex").GetString() ?? "");
         var gasLimit = req.TryGetProperty("gas_limit", out var gasEl) ? gasEl.GetInt64() : DefaultGasLimit;
         var blockIndex = req.TryGetProperty("block_index", out var idxEl) ? idxEl.GetUInt32() : 1u;
         var timestamp = req.TryGetProperty("timestamp", out var tsEl) ? tsEl.GetUInt64() : DefaultTimestampMs;
         var withContainer = !req.TryGetProperty("with_container", out var wcEl) || wcEl.GetBoolean();
+        var maxSteps = req.TryGetProperty("max_steps", out var msEl)
+            ? Math.Clamp(msEl.GetInt32(), 1, 4096)
+            : 512;
 
-        var (settings, activateIara) = BuildSettings(hardfork);
+        var (settings, activateIara) = BuildSettingsFromReq(req);
         var (store, genesis) = CreateGenesisStore(settings, activateIara);
 
         if (req.TryGetProperty("pre_storage", out var preEl) && preEl.ValueKind == JsonValueKind.Array)
@@ -383,13 +519,26 @@ internal static class Program
         var block = BuildPersistingBlock(settings, genesis.Hash, blockIndex, timestamp);
         var execCache = new StoreCache(store.GetSnapshot());
 
-        using var engine = ApplicationEngine.Create(
-            TriggerType.Application,
-            tx,
-            execCache,
-            block,
-            settings,
-            gasLimit);
+        var prevProvider = ApplicationEngine.Provider;
+        ApplicationEngine engine;
+        if (trace)
+            ApplicationEngine.Provider = new TraceEngineProvider(maxSteps);
+        try
+        {
+            engine = ApplicationEngine.Create(
+                TriggerType.Application,
+                tx,
+                execCache,
+                block,
+                settings,
+                gasLimit);
+        }
+        finally
+        {
+            if (trace)
+                ApplicationEngine.Provider = prevProvider;
+        }
+        using var _engineDispose = engine;
         engine.LoadScript(new Script(scriptBytes), -1, 0);
         var vmState = engine.Execute();
 
@@ -449,7 +598,7 @@ internal static class Program
             }
         }
 
-        return new JsonObject
+        var resultObj = new JsonObject
         {
             ["vm_state"] = stateStr,
             ["fee_consumed"] = engine.FeeConsumed,
@@ -461,6 +610,12 @@ internal static class Program
             ["notifications"] = notifJson,
             ["storage_diff"] = diffJson,
         };
+        if (trace && engine is TraceEngine te)
+        {
+            resultObj["truncated"] = te.Truncated;
+            resultObj["steps"] = te.Steps;
+        }
+        return resultObj;
     }
 
     private static JsonObject HandleParseManifest(JsonElement req)
@@ -750,7 +905,7 @@ internal static class Program
         var timestamp = req.TryGetProperty("timestamp", out var tsEl) ? tsEl.GetUInt64() : DefaultTimestampMs;
         var primaryIndex = req.TryGetProperty("primary_index", out var piEl) ? piEl.GetByte() : (byte)0;
 
-        var (settings, activateIara) = BuildSettings(hardfork);
+        var (settings, activateIara) = BuildSettingsFromReq(req);
         var store = new MemoryStore();
         var mptStore = new MemoryStore();
         UInt256? mptRoot = null;
@@ -1032,7 +1187,7 @@ internal static class Program
     {
         var hardfork = req.TryGetProperty("hardfork", out var hfEl) ? (hfEl.GetString() ?? "huyao") : "huyao";
         var mode = req.TryGetProperty("mode", out var modeEl) ? (modeEl.GetString() ?? "single") : "single";
-        var (settings, _) = BuildSettings(hardfork);
+        var (settings, _) = BuildSettingsFromReq(req);
 
         var store = new MemoryStore();
         var (perBlockJson, _) = PersistChainIntoStore(store, settings, req, includeMpt: true, includeTxResults: mode != "batch");
@@ -1266,6 +1421,41 @@ internal static class Program
             blockCache.Commit();
         }
         return (txResultsJson, mptRoot);
+    }
+
+    private static JsonNode EncodeTraceItem(StackItem item, int depth)
+    {
+        switch (item)
+        {
+            case Neo.VM.Types.Null:
+                return new JsonObject { ["t"] = "Null" };
+            case Boolean b:
+                return new JsonObject { ["t"] = "Boolean", ["v"] = b.GetBoolean() };
+            case Integer i:
+                return new JsonObject { ["t"] = "Integer", ["v"] = i.GetInteger().ToString() };
+            case ByteString bs:
+            {
+                var span = bs.GetSpan();
+                return new JsonObject { ["t"] = "ByteString", ["v"] = ToHex(span[..Math.Min(span.Length, 64)]) };
+            }
+            case Neo.VM.Types.Buffer buf:
+            {
+                var span = buf.GetSpan();
+                return new JsonObject { ["t"] = "Buffer", ["v"] = ToHex(span[..Math.Min(span.Length, 64)]) };
+            }
+            case Struct s:
+                if (depth <= 0) return new JsonObject { ["t"] = "Struct", ["len"] = s.Count };
+                return new JsonObject { ["t"] = "Struct", ["v"] = new JsonArray(s.Take(8).Select(c => EncodeTraceItem(c, depth - 1)).ToArray()) };
+            case VMArray a:
+                if (depth <= 0) return new JsonObject { ["t"] = "Array", ["len"] = a.Count };
+                return new JsonObject { ["t"] = "Array", ["v"] = new JsonArray(a.Take(8).Select(c => EncodeTraceItem(c, depth - 1)).ToArray()) };
+            case Map m:
+                return new JsonObject { ["t"] = "Map", ["len"] = m.Count };
+            case Pointer p:
+                return new JsonObject { ["t"] = "Pointer", ["v"] = p.Position };
+            default:
+                return new JsonObject { ["t"] = "Interop" };
+        }
     }
 
     private static JsonNode EncodeStackItem(StackItem item)

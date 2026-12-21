@@ -110,39 +110,29 @@ impl Base64 {
     }
 
     /// Decodes URL-safe Base64 matching C# `Microsoft.IdentityModel.Tokens.Base64UrlEncoder.DecodeBytes`:
-    /// strips ASCII whitespace (`' '`, `'\t'`, `'\r'`, `'\n'`), requires standard padded syntax
-    /// when `'+'` or `'/'` appears, otherwise translates `-`/`_` and appends `=`/`==` padding,
-    /// and rejects mixed alphabets, invalid padding, non-canonical trailing bits, and `len % 4 == 1`.
+    /// 1. Strips ASCII whitespace (`' '`, `'\t'`, `'\r'`, `'\n'`), trims trailing `'='` / `'%'` padding
+    ///    up to `(4 - (trimmed.len() % 4)) % 4` characters, and decodes strict URL-safe unpadded Base64.
+    /// 2. If step 1 fails and `s.len()` (before whitespace stripping) is a multiple of 4, falls back to
+    ///    strict padded standard Base64 (`Convert.FromBase64String` semantics).
     pub fn url_decode_no_pad_lenient(s: &str) -> CryptoResult<Vec<u8>> {
         use crate::encoding_utils::map_encoding_error;
-        if s.contains('+') || s.contains('/') {
+        let stripped = strip_ascii_whitespace(s);
+        let trimmed = stripped.trim_end_matches(['=', '%']);
+        let pad_len = stripped.len() - trimmed.len();
+        let max_pad = (4 - (trimmed.len() % 4)) % 4;
+        if pad_len <= max_pad
+            && let Ok(bytes) = general_purpose::URL_SAFE_NO_PAD.decode(trimmed.as_bytes())
+        {
+            return Ok(bytes);
+        }
+        if s.len().is_multiple_of(4) {
             return general_purpose::STANDARD
-                .decode(s.as_bytes())
+                .decode(stripped.as_bytes())
                 .map_err(|e| map_encoding_error(e, "Base64Url decode error"));
         }
-        let normalized = strip_ascii_whitespace(s);
-
-        let mut translated = String::with_capacity(normalized.len() + 2);
-        for ch in normalized.chars() {
-            match ch {
-                '-' => translated.push('+'),
-                '_' => translated.push('/'),
-                _ => translated.push(ch),
-            }
-        }
-        match translated.len() % 4 {
-            0 => {}
-            2 => translated.push_str("=="),
-            3 => translated.push('='),
-            _ => {
-                return Err(CryptoError::encoding_error(
-                    "Base64Url decode error: invalid length",
-                ));
-            }
-        }
-        general_purpose::STANDARD
-            .decode(translated.as_bytes())
-            .map_err(|e| map_encoding_error(e, "Base64Url decode error"))
+        Err(CryptoError::encoding_error(
+            "Base64Url decode error: invalid format",
+        ))
     }
 }
 
@@ -333,11 +323,36 @@ mod tests {
         assert!(Base64::url_decode_no_pad_lenient("+_8").is_err());
         assert!(Base64::url_decode_no_pad_lenient("SGVs\u{00A0}bG8").is_err());
         assert!(Base64::url_decode_no_pad_lenient("AB==").is_err());
-        // Whitespace alongside '+' or '/' is rejected by C# Base64UrlEncoder.DecodeBytes.
-        for whitespace_with_standard in ["+/8= ", " +/8=", "+/ 8=", "A+B=\n", "A/B=\r"] {
+        // Whitespace alongside '+' or '/' is rejected unless original length is a multiple of 4.
+        assert_eq!(
+            Base64::url_decode_no_pad_lenient("Pj4+    YQ==").unwrap(),
+            b">>>a"
+        );
+        for percent_padded in ["YQ%", "YQ%%", "YQ=%", "YQ%="] {
+            assert_eq!(
+                Base64::url_decode_no_pad_lenient(percent_padded).unwrap(),
+                b"a",
+                "expected 'a' for {percent_padded:?}"
+            );
+        }
+        assert_eq!(Base64::url_decode_no_pad_lenient("YWI%").unwrap(), b"ab");
+        for rejected in [
+            "+/8= ",
+            " +/8=",
+            "+/ 8=",
+            "A+B=\n",
+            "A/B=\r",
+            "====",
+            "%",
+            "YWI==",
+            "YQ====",
+            "AR==",
+            "Pj4+ YQ==",
+            "+/8 ",
+        ] {
             assert!(
-                Base64::url_decode_no_pad_lenient(whitespace_with_standard).is_err(),
-                "must reject standard base64 with whitespace: {whitespace_with_standard:?}"
+                Base64::url_decode_no_pad_lenient(rejected).is_err(),
+                "must reject invalid base64url input: {rejected:?}"
             );
         }
     }

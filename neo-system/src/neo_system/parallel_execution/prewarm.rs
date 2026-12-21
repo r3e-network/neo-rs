@@ -5,12 +5,12 @@
 //! threads fork their overlays, eliminating serialized store misses across
 //! parallel transactions.
 
-use neo_execution::application_engine::execution_strategy::parse_fast_path_candidate;
+use neo_execution::application_engine::execution_strategy::parse_relaxed_fast_path_candidate;
 use neo_execution::ledger::persistence::TransactionLoopContext;
 use neo_execution::{ContractManagement, GasToken, NeoToken, PREFIX_ACCOUNT};
 use neo_primitives::UInt160;
 use neo_storage::StorageKey;
-use std::collections::HashSet;
+use rustc_hash::FxHashSet;
 
 const PREFIX_CONTRACT: u8 = 8;
 
@@ -31,7 +31,8 @@ pub(super) fn prewarm_block_snapshot(context: &TransactionLoopContext<'_>) {
     let neo_hash = NeoToken::contract_hash();
     let contract_mgmt_clean = !context.base_snapshot.has_pending_contract_writes(mgmt_id);
 
-    let mut seen: HashSet<StorageKey> = HashSet::with_capacity(transactions.len() * 2);
+    let mut seen: FxHashSet<StorageKey> =
+        FxHashSet::with_capacity_and_hasher(transactions.len() * 2, Default::default());
     let native_cache = contract_mgmt_clean.then(|| context.native_cache.lock());
 
     for tx in transactions {
@@ -44,7 +45,7 @@ pub(super) fn prewarm_block_snapshot(context: &TransactionLoopContext<'_>) {
             ));
         }
 
-        if let Some(params) = parse_fast_path_candidate(tx.script())
+        if let Some(params) = parse_relaxed_fast_path_candidate(tx.script())
             && let Ok(contract_hash) = UInt160::from_bytes(params.contract_hash_bytes())
         {
             if contract_hash == gas_hash || contract_hash == neo_hash {
@@ -90,6 +91,19 @@ pub(super) fn prewarm_block_snapshot(context: &TransactionLoopContext<'_>) {
                         mgmt_id,
                         PREFIX_CONTRACT,
                         &contract_hash,
+                    ));
+                }
+            }
+        } else {
+            for target in super::dag_partition::scan_static_contract_calls_for_tx(tx) {
+                let presence_cached = native_cache
+                    .as_ref()
+                    .is_some_and(|cache| cache.contract_presence_cached(&target).is_some());
+                if !presence_cached {
+                    seen.insert(StorageKey::create_with_uint160(
+                        mgmt_id,
+                        PREFIX_CONTRACT,
+                        &target,
                     ));
                 }
             }

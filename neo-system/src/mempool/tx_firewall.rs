@@ -95,12 +95,16 @@ impl BlacklistDimension {
             return Ok(Self::TargetContract(contract));
         }
         if let Some(rest) = trimmed.strip_prefix("script:") {
-            let hex = rest.trim().strip_prefix("0x").or_else(|| rest.trim().strip_prefix("0X")).unwrap_or(rest.trim());
+            let hex = rest
+                .trim()
+                .strip_prefix("0x")
+                .or_else(|| rest.trim().strip_prefix("0X"))
+                .unwrap_or(rest.trim());
             let bytes = neo_cryptography::Hex::decode(hex)
                 .map_err(|e| format!("invalid script sha256 hex '{trimmed}': {e}"))?;
-            let arr: [u8; 32] = bytes
-                .try_into()
-                .map_err(|_| format!("script sha256 must be 32 bytes (64 hex chars): '{trimmed}'"))?;
+            let arr: [u8; 32] = bytes.try_into().map_err(|_| {
+                format!("script sha256 must be 32 bytes (64 hex chars): '{trimmed}'")
+            })?;
             return Ok(Self::ScriptHash(arr));
         }
         if let Ok(hash) = UInt256::parse(trimmed) {
@@ -451,13 +455,15 @@ impl TxAnomalyFirewall {
         } {
             Some(BlacklistDimension::ScriptHash(script_sha256(tx.script())))
         } else if !guard.target_contracts.is_empty() {
-            extract_called_contracts(tx.script()).into_iter().find_map(|c| {
-                guard
-                    .target_contracts
-                    .get(&c)
-                    .filter(|e| e.expires_at_ms > now_ms)
-                    .map(|_| BlacklistDimension::TargetContract(c))
-            })
+            extract_called_contracts(tx.script())
+                .into_iter()
+                .find_map(|c| {
+                    guard
+                        .target_contracts
+                        .get(&c)
+                        .filter(|e| e.expires_at_ms > now_ms)
+                        .map(|_| BlacklistDimension::TargetContract(c))
+                })
         } else {
             None
         };
@@ -648,12 +654,7 @@ impl TxAnomalyFirewall {
     /// Uses `try_write()` so it can never deadlock while the mempool lock is held.
     /// Records the sender into the pending offender queue once `threshold` strikes
     /// accumulate inside `STRIKE_WINDOW_MS`, leaving enforcement policy to OODA.
-    pub fn try_record_sender_strike_signal(
-        &self,
-        sender: UInt160,
-        now_ms: u64,
-        threshold: usize,
-    ) {
+    pub fn try_record_sender_strike_signal(&self, sender: UInt160, now_ms: u64, threshold: usize) {
         let Some(mut guard) = self.state.try_write() else {
             return;
         };
@@ -703,7 +704,10 @@ impl TxAnomalyFirewall {
     }
 
     /// Prunes blacklisted transaction hashes that were included in a committed canonical block.
-    pub fn prune_committed_hashes<'a>(&self, hashes: impl IntoIterator<Item = &'a UInt256>) -> usize {
+    pub fn prune_committed_hashes<'a>(
+        &self,
+        hashes: impl IntoIterator<Item = &'a UInt256>,
+    ) -> usize {
         if self.active_entries.load(Ordering::Acquire) == 0 {
             return 0;
         }
@@ -799,7 +803,10 @@ mod tests {
         tx.set_nonce(nonce);
         tx.set_valid_until_block(100);
         tx.set_script(script);
-        tx.add_signer(Signer::new(sender, neo_primitives::WitnessScope::CALLED_BY_ENTRY));
+        tx.add_signer(Signer::new(
+            sender,
+            neo_primitives::WitnessScope::CALLED_BY_ENTRY,
+        ));
         tx.add_witness(Witness::new());
         tx
     }
@@ -890,8 +897,14 @@ mod tests {
     fn script_strike_tracker_auto_blacklists_at_threshold() {
         let fw = TxAnomalyFirewall::new();
         let sh = [0x42; 32];
-        assert!(fw.record_script_anomaly_strike(sh, "timeout", 1_000, 3).is_none());
-        assert!(fw.record_script_anomaly_strike(sh, "timeout", 2_000, 3).is_none());
+        assert!(
+            fw.record_script_anomaly_strike(sh, "timeout", 1_000, 3)
+                .is_none()
+        );
+        assert!(
+            fw.record_script_anomaly_strike(sh, "timeout", 2_000, 3)
+                .is_none()
+        );
         let entry = fw
             .record_script_anomaly_strike(sh, "timeout", 3_000, 3)
             .expect("third strike should blacklist");

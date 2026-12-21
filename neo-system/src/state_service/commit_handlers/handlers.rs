@@ -146,8 +146,7 @@ impl StateServiceCommitHandlers {
     /// [`Self::finish_flat_history_batch`] runs.
     pub fn begin_flat_history_batch(&self) {
         let _guard = self.pending_batch_flat_history.lock();
-        self.flat_history_batch_depth
-            .fetch_add(1, Ordering::AcqRel);
+        self.flat_history_batch_depth.fetch_add(1, Ordering::AcqRel);
     }
 
     /// Ends a physical write-back batch scope. When the outermost batch commits,
@@ -376,6 +375,207 @@ impl StateServiceCommitHandlers {
         Ok(())
     }
 
+    /// Stages a pre-extracted folded-span changeset directly for the Stage-B async
+    /// MPT worker without re-scanning the cumulative snapshot or capturing undo deltas.
+    pub(crate) fn stage_folded_span_changes(
+        &self,
+        start_height: u32,
+        end_height: u32,
+        end_block_hash: UInt256,
+        cumulative_for_reverse: &PersistenceDataCache,
+        mut changes: Vec<(Vec<u8>, Option<Vec<u8>>)>,
+    ) -> Result<(), StateServiceError> {
+        if start_height > end_height {
+            return Err(StateServiceError::new(format!(
+                "invalid folded span {start_height}..={end_height}"
+            )));
+        }
+        if !self.state_root_enabled || !self.has_async_pipeline.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        if changes.len() > 1 {
+            changes.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+        }
+        let reverse_changes = (start_height == end_height && self.async_needs_reverse_changes())
+            .then(|| capture_reverse_changes(cumulative_for_reverse, &changes));
+        self.submit_or_stage_async_work(
+            crate::state_service::async_pipeline::AsyncBlockWork {
+                span_start_height: start_height,
+                height: end_height,
+                block_hash: end_block_hash,
+                changeset: changes,
+                reverse_changes,
+                journaled: false,
+            },
+            true,
+        )
+    }
+
+    /// Commits (or stages for Stage-B async MPT) a folded empty-block span
+    /// `[start_height, end_height]` whose net contract storage deltas are already
+    /// staged inside `snapshot`.
+    ///
+    /// Because Neo's MPT excludes `LedgerContract (-4)` and `STATE_ROOT_STORAGE_ID`,
+    /// applying the folded net contract writes once at `end_height` produces the
+    /// exact bit-for-bit identical `StateRoot(end_height)` as stepping through
+    /// every empty block individually.
+    pub(crate) fn stage_folded_span(
+        &self,
+        start_height: u32,
+        end_height: u32,
+        end_block_hash: UInt256,
+        snapshot: &PersistenceDataCache,
+        state_store: Option<&dyn crate::state_service::StateStoreService>,
+    ) -> Result<Option<StateRoot>, StateServiceError> {
+        if start_height > end_height {
+            return Err(StateServiceError::new(format!(
+                "invalid folded span {start_height}..={end_height}"
+            )));
+        }
+        if !self.state_root_enabled {
+            return Ok(None);
+        }
+        let mut changes =
+            snapshot.extract_raw_changes_excluding_contracts(&[-4, STATE_ROOT_STORAGE_ID]);
+        if changes.len() > 1 {
+            changes.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+        }
+        if self.has_async_pipeline.load(Ordering::Acquire) {
+            let need_reverse = start_height == end_height && self.async_needs_reverse_changes();
+            let reverse_changes = need_reverse.then(|| capture_reverse_changes(snapshot, &changes));
+            self.submit_or_stage_async_work(
+                crate::state_service::async_pipeline::AsyncBlockWork {
+                    span_start_height: start_height,
+                    height: end_height,
+                    block_hash: end_block_hash,
+                    changeset: changes,
+                    reverse_changes,
+                    journaled: false,
+                },
+                true,
+            )?;
+            return Ok(None);
+        }
+        let cache_enabled = self.node_cache_enabled.load(Ordering::Relaxed);
+        let (previous_root, root_node, node_cache, mut scratch, committed_index) = {
+            let mut trie_state = self.trie_state.lock();
+            if trie_state.pending_state_root.is_some() {
+                return Err(StateServiceError::new(
+                    "cannot apply folded span while another state root is pending",
+                ));
+            }
+            let node_cache = cache_enabled
+                .then(|| trie_state.node_cache.as_ref().map(Arc::clone))
+                .flatten();
+            (
+                trie_state.current_root,
+                trie_state.current_root_node.take(),
+                node_cache,
+                std::mem::take(&mut trie_state.scratch),
+                trie_state.current_root_index,
+            )
+        };
+        let effective_committed_index = if !self.full_state && committed_index.is_none() {
+            self.recoverable_local_root_index().ok().flatten()
+        } else {
+            committed_index
+        };
+        let expected_prev = start_height.checked_sub(1);
+        if !self.full_state && start_height > 0 && effective_committed_index != expected_prev {
+            self.trie_state.lock().scratch = scratch;
+            return Err(StateServiceError::new(format!(
+                "folded span {start_height}..={end_height} is not contiguous with committed state root {effective_committed_index:?}"
+            )));
+        }
+        let (root_hash, next_node) = match self.compute_state_root_from_state(
+            snapshot,
+            previous_root,
+            root_node,
+            node_cache,
+            &mut scratch,
+            StateRootBatch::OwnedMut(&mut changes),
+            None,
+            false,
+        ) {
+            Ok(ok) => ok,
+            Err(err) => {
+                self.trie_state.lock().scratch = scratch;
+                return Err(err);
+            }
+        };
+        let state_root = StateRoot::new_current(end_height, root_hash);
+        let root_key = state_root_record_key(end_height);
+        let encoded_root = StorageItem::from_bytes(serialize_state_root_record(&state_root));
+        if let Some(existing) = snapshot.try_get_uncached(&root_key) {
+            let decoded =
+                deserialize_state_root_record(end_height, existing.value()).ok_or_else(|| {
+                    StateServiceError::new(format!(
+                        "corrupt existing state root at height {end_height}"
+                    ))
+                })?;
+            if decoded.version != state_root.version || decoded.root_hash != root_hash {
+                self.trie_state.lock().scratch = scratch;
+                return Err(StateServiceError::new(format!(
+                    "state root conflict at folded span tip {end_height}: existing {} != computed {root_hash}",
+                    decoded.root_hash
+                )));
+            }
+        } else {
+            snapshot
+                .try_add(root_key, encoded_root)
+                .map_err(|e| StateServiceError::new(format!("stage folded state root: {e}")))?;
+        }
+        let mut cursor_raw_key = [0u8; 5];
+        cursor_raw_key[..4].copy_from_slice(&STATE_ROOT_STORAGE_ID.to_le_bytes());
+        cursor_raw_key[4] = PREFIX_LOCAL_ROOT_INDEX;
+        snapshot
+            .stage_bulk_raw_slice(&cursor_raw_key, &u64::from(end_height).to_be_bytes())
+            .map_err(|e| StateServiceError::new(format!("stage folded local root cursor: {e}")))?;
+        if !self.full_state && self.has_flat_history.load(Ordering::Acquire) {
+            stage_root_height_raw_in_snapshot(snapshot, &root_hash, end_height)?;
+        }
+        {
+            let mut trie_state = self.trie_state.lock();
+            trie_state.scratch = scratch;
+            trie_state.pending_state_root = Some(state_root.clone());
+            trie_state.pending_root_node = Some(next_node);
+        }
+        if let Some(ss) = state_store {
+            // Notify caller to commit after physical store commit via `finish_folded_span`.
+            let _ = ss;
+        }
+        Ok(Some(state_root))
+    }
+
+    /// Commits (when `committed == true`) or rolls back the baseline staged by
+    /// [`Self::stage_folded_span`] after the physical MDBX batch transaction finishes.
+    pub(crate) fn finish_folded_span(
+        &self,
+        committed: bool,
+        state_store: Option<&dyn crate::state_service::StateStoreService>,
+    ) {
+        let pending_root = {
+            let mut trie_state = self.trie_state.lock();
+            let pending = trie_state.pending_state_root.take();
+            let node = trie_state.pending_root_node.take();
+            if committed && let Some(ref root) = pending {
+                trie_state.current_root = Some(root.root_hash);
+                trie_state.current_root_index = Some(root.index);
+                trie_state.current_root_node = node;
+                trie_state.highest_persisted_root_index = Some(
+                    trie_state
+                        .highest_persisted_root_index
+                        .map_or(root.index, |cur| cur.max(root.index)),
+                );
+                trie_state.root_horizon_initialized = true;
+            }
+            pending
+        };
+        if committed && let (Some(root), Some(ss)) = (pending_root, state_store) {
+            let _ = ss.on_local_root_committed(&root);
+        }
+    }
+
     /// Returns whether the non-blocking Stage-B MPT worker pipeline is enabled.
     #[inline]
     #[must_use]
@@ -412,8 +612,7 @@ impl StateServiceCommitHandlers {
         let write_journal = self.async_journals_changesets.load(Ordering::Acquire)
             && !self.async_fast_sync_skip_journal.load(Ordering::Acquire);
         if write_journal {
-            let payload =
-                crate::state_service::async_pipeline::encode_changeset_journal(&changes)?;
+            let payload = crate::state_service::async_pipeline::encode_changeset_journal(&changes)?;
             let raw_key = crate::state_service::async_pipeline::pending_changeset_raw_key(height);
             cumulative_snapshot
                 .stage_bulk_raw_slice(&raw_key, &payload)
@@ -425,6 +624,7 @@ impl StateServiceCommitHandlers {
         }
         self.submit_or_stage_async_work(
             crate::state_service::async_pipeline::AsyncBlockWork {
+                span_start_height: height,
                 height,
                 block_hash,
                 changeset: changes,
@@ -495,6 +695,7 @@ impl StateServiceCommitHandlers {
         let reverse_changes = need_reverse.then(|| capture_reverse_changes(snapshot, &changes));
         *self.pending_async_work.lock() =
             Some(crate::state_service::async_pipeline::AsyncBlockWork {
+                span_start_height: height,
                 height,
                 block_hash,
                 changeset: changes,

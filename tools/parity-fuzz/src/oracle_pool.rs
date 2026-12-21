@@ -1,6 +1,7 @@
 //! Persistent 3-way NDJSON oracle worker wrapper with watchdog timeouts,
 //! automatic crash restart, graceful rotation, and clustered divergence archive.
 
+use neo_primitives::codec::{BinaryWriter, MemoryReader};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, BufWriter, Write};
@@ -252,13 +253,13 @@ impl ThreeWayTrio {
         {
             return Ok((TriState::HarnessError, r_cs, r_go, r_rs));
         }
-        let n_cs = normalize_l1(op, &r_cs);
-        let n_go = normalize_l1(op, &r_go);
-        let n_rs = normalize_l1(op, &r_rs);
+        let n_cs = normalize_l1_with_req(op, Some(req), &r_cs);
+        let n_go = normalize_l1_with_req(op, Some(req), &r_go);
+        let n_rs = normalize_l1_with_req(op, Some(req), &r_rs);
         let eq_cs_rs = n_cs == n_rs;
         let eq_cs_go = n_cs == n_go;
         let eq_rs_go = n_rs == n_go;
-        let state = if eq_cs_rs && eq_cs_go {
+        let mut state = if eq_cs_rs && eq_cs_go {
             TriState::AllMatch
         } else if eq_cs_go {
             TriState::RsOutlier
@@ -269,7 +270,152 @@ impl ThreeWayTrio {
         } else {
             TriState::ThreeWaySplit
         };
+        if matches!(state, TriState::AllMatch | TriState::GoOutlier)
+            && crate::analysis::check_cs_rs_ledger_storage(op, &r_cs, &r_rs).is_some()
+        {
+            state = TriState::RsOutlier;
+        }
+        if op == "state_rpc_batch" && state != TriState::HarnessError {
+            let xcheck_issues = self.cross_verify_state_proofs(req, &r_cs, &r_go, &r_rs);
+            if !xcheck_issues.is_empty() {
+                let rs_failed = xcheck_issues.iter().any(|issue| {
+                    let dir = issue.get("direction").and_then(Value::as_str).unwrap_or("");
+                    dir.ends_with("->rs") || dir.starts_with("rs->")
+                });
+                if rs_failed {
+                    state = TriState::RsOutlier;
+                } else if state == TriState::AllMatch {
+                    state = TriState::ThreeWaySplit;
+                }
+            }
+        }
         Ok((state, r_cs, r_go, r_rs))
+    }
+
+    /// Runs 6-way cross-client Merkle proof verification for every `getproof` and
+    /// `findstates` (`firstProof`/`lastProof`) result inside a `state_rpc_batch` response.
+    fn cross_verify_state_proofs(
+        &mut self,
+        req: &Value,
+        r_cs: &Value,
+        r_go: &Value,
+        r_rs: &Value,
+    ) -> Vec<Value> {
+        let Some(calls) = req.get("calls").and_then(Value::as_array) else {
+            return Vec::new();
+        };
+        let mut issues = Vec::new();
+        let blocks = req.get("blocks").cloned().unwrap_or_else(|| json!([]));
+        let hardfork = req
+            .get("hardfork")
+            .and_then(Value::as_str)
+            .unwrap_or("huyao");
+        let hardfork_schedule = req.get("hardfork_schedule").cloned();
+
+        for (call_idx, call) in calls.iter().enumerate() {
+            let method = call.get("method").and_then(Value::as_str).unwrap_or("");
+            if method != "getproof" && method != "findstates" {
+                continue;
+            }
+            let Some(root_param) = call
+                .get("params")
+                .and_then(Value::as_array)
+                .and_then(|p| p.first())
+                .and_then(Value::as_str)
+            else {
+                continue;
+            };
+            let root_hash = if let Some(rest) = root_param.strip_prefix("$ROOT:")
+                && let Ok(h_idx) = rest.parse::<usize>()
+                && let Some(raw_hex) = r_cs
+                    .get("per_block")
+                    .and_then(Value::as_array)
+                    .and_then(|pb| pb.get(h_idx))
+                    .and_then(|b| b.get("state_root"))
+                    .and_then(Value::as_str)
+                && let Ok(raw_bytes) = hex::decode(raw_hex)
+            {
+                let mut be = raw_bytes;
+                be.reverse();
+                format!("0x{}", hex::encode(be))
+            } else {
+                root_param.to_string()
+            };
+
+            let extract_proofs = |resp: &Value| -> Vec<String> {
+                let Some(entry) = resp
+                    .get("responses")
+                    .and_then(Value::as_array)
+                    .and_then(|a| a.get(call_idx))
+                else {
+                    return Vec::new();
+                };
+                if method == "getproof" {
+                    entry
+                        .get("result")
+                        .and_then(Value::as_str)
+                        .map_or_else(Vec::new, |s| vec![s.to_string()])
+                } else {
+                    let mut out = Vec::new();
+                    if let Some(obj) = entry.get("result").and_then(Value::as_object) {
+                        for k in ["firstProof", "lastProof"] {
+                            if let Some(s) = obj.get(k).and_then(Value::as_str)
+                                && !s.is_empty()
+                            {
+                                out.push(s.to_string());
+                            }
+                        }
+                    }
+                    out
+                }
+            };
+
+            let producer_sets = [
+                ("cs", extract_proofs(r_cs)),
+                ("go", extract_proofs(r_go)),
+                ("rs", extract_proofs(r_rs)),
+            ];
+            for (producer, proofs) in &producer_sets {
+                for proof_b64 in proofs {
+                    for verifier in ["cs", "go", "rs"] {
+                        if *producer == verifier {
+                            continue;
+                        }
+                        let mut vreq = json!({
+                            "op": "state_rpc_batch",
+                            "hardfork": hardfork,
+                            "blocks": blocks,
+                            "calls": [{ "method": "verifyproof", "params": [root_hash, proof_b64] }],
+                        });
+                        if let Some(ref sched) = hardfork_schedule {
+                            vreq["hardfork_schedule"] = sched.clone();
+                        }
+                        let vresp = match verifier {
+                            "cs" => self.cs.call(&vreq),
+                            "go" => self.go.call(&vreq),
+                            _ => self.rs.call(&vreq),
+                        };
+                        let ok = vresp.as_ref().is_ok_and(|vr| {
+                            vr.get("responses")
+                                .and_then(Value::as_array)
+                                .and_then(|a| a.first())
+                                .is_some_and(|item| {
+                                    item.get("result").is_some_and(|v| !v.is_null())
+                                        && item.get("error").is_none_or(Value::is_null)
+                                })
+                        });
+                        if !ok {
+                            issues.push(json!({
+                                "direction": format!("{producer}->{verifier}"),
+                                "method": method,
+                                "root_hash": root_hash,
+                            }));
+                        }
+                    }
+                }
+            }
+        }
+        issues
     }
 }
 
@@ -317,9 +463,164 @@ impl TriState {
     }
 }
 
+/// Returns true if `CS` and `RS` disagree under L1 normalization (including `LedgerContract -4`).
+#[must_use]
+pub(crate) fn has_cs_rs_divergence(op: &str, req: &Value, r_cs: &Value, r_rs: &Value) -> bool {
+    normalize_l1_with_req(op, Some(req), r_cs) != normalize_l1_with_req(op, Some(req), r_rs)
+        || crate::analysis::check_cs_rs_ledger_storage(op, r_cs, r_rs).is_some()
+}
+
 /// Normalizes L1 consensus fields by masking human-readable fault/error strings.
 #[must_use]
 pub(crate) fn normalize_l1(op: &str, resp: &Value) -> Value {
+    normalize_l1_with_req(op, None, resp)
+}
+
+fn b64_decode_std(input: &str) -> Option<Vec<u8>> {
+    fn val(b: u8) -> Option<u32> {
+        match b {
+            b'A'..=b'Z' => Some(u32::from(b - b'A')),
+            b'a'..=b'z' => Some(u32::from(b - b'a') + 26),
+            b'0'..=b'9' => Some(u32::from(b - b'0') + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let bytes: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
+        return None;
+    }
+    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
+    let (chunks, _) = bytes.as_chunks::<4>();
+    for chunk in chunks {
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
+        let pad_c = chunk[2] == b'=';
+        let pad_d = chunk[3] == b'=';
+        if pad_c && !pad_d {
+            return None;
+        }
+        let c = if pad_c { 0 } else { val(chunk[2])? };
+        let d = if pad_d { 0 } else { val(chunk[3])? };
+        let triple = (a << 18) | (b << 12) | (c << 6) | d;
+        out.push((triple >> 16) as u8);
+        if !pad_c {
+            out.push((triple >> 8) as u8);
+        }
+        if !pad_d {
+            out.push(triple as u8);
+        }
+    }
+    Some(out)
+}
+
+fn b64_encode_std(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = if chunk.len() > 1 {
+            u32::from(chunk[1])
+        } else {
+            0
+        };
+        let b2 = if chunk.len() > 2 {
+            u32::from(chunk[2])
+        } else {
+            0
+        };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+/// Canonicalizes a Neo N3 MPT proof base64 string by sorting its proof node set
+/// lexicographically so `HashSet` iteration order differences never mask real bugs.
+/// Returns `None` on malformed input so invalid proof strings are never altered.
+#[must_use]
+pub(crate) fn canonicalize_mpt_proof_b64(b64: &str) -> Option<String> {
+    let raw = b64_decode_std(b64)?;
+    let mut reader = MemoryReader::new(&raw);
+    let key = reader.read_var_bytes(1024).ok()?;
+    let count = usize::try_from(reader.read_var_int(1024).ok()?).ok()?;
+    let mut nodes: Vec<Vec<u8>> = Vec::with_capacity(count.min(64));
+    for _ in 0..count {
+        nodes.push(reader.read_var_bytes(65_535).ok()?);
+    }
+    if reader.position() != raw.len() {
+        return None;
+    }
+    nodes.sort();
+    let mut writer = BinaryWriter::new();
+    writer.write_var_bytes(&key).ok()?;
+    writer.write_var_int(nodes.len() as u64).ok()?;
+    for node in &nodes {
+        writer.write_var_bytes(node).ok()?;
+    }
+    Some(b64_encode_std(&writer.into_bytes()))
+}
+
+fn mask_interop_ids(val: &mut Value) {
+    match val {
+        Value::Object(map) => {
+            if map.get("type").and_then(Value::as_str) == Some("InteropInterface")
+                && map.get("id").is_some_and(Value::is_string)
+            {
+                map.insert("id".to_string(), json!("<UUID>"));
+            }
+            if let Some(inner) = map.get_mut("value") {
+                mask_interop_ids(inner);
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                mask_interop_ids(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn normalize_getversion_result(res_obj: &mut serde_json::Map<String, Value>) {
+    if !res_obj.contains_key("useragent") || !res_obj.get("protocol").is_some_and(Value::is_object)
+    {
+        return;
+    }
+    for transport_key in ["useragent", "nonce", "tcpport", "wsport", "rpc"] {
+        res_obj.remove(transport_key);
+    }
+    const CONSENSUS_PROTO_KEYS: &[&str] = &[
+        "network",
+        "validatorscount",
+        "msperblock",
+        "maxvaliduntilblockincrement",
+        "maxtraceableblocks",
+        "addressversion",
+        "maxtransactionsperblock",
+        "memorypoolmaxtransactions",
+        "initialgasdistribution",
+    ];
+    if let Some(Value::Object(proto)) = res_obj.get_mut("protocol") {
+        proto.retain(|k, _| CONSENSUS_PROTO_KEYS.contains(&k.as_str()));
+    }
+}
+
+/// Normalizes L1 consensus fields using optional request context (for method-gated proof sorting).
+#[must_use]
+pub(crate) fn normalize_l1_with_req(op: &str, req: Option<&Value>, resp: &Value) -> Value {
     let mut out = resp.clone();
     if let Some(obj) = out.as_object_mut() {
         if obj.get("fault").is_some_and(|v| !v.is_null()) {
@@ -352,13 +653,65 @@ pub(crate) fn normalize_l1(op: &str, resp: &Value) -> Value {
         if matches!(op, "rpc_batch" | "state_rpc_batch" | "plugins_rpc_batch")
             && let Some(resps) = obj.get_mut("responses").and_then(Value::as_array_mut)
         {
-            for r in resps {
+            let calls = req.and_then(|rq| rq.get("calls")).and_then(Value::as_array);
+            for (call_idx, r) in resps.iter_mut().enumerate() {
+                let method = calls
+                    .and_then(|arr| arr.get(call_idx))
+                    .and_then(|c| c.get("method"))
+                    .and_then(Value::as_str);
                 if let Some(err) = r.get_mut("error").and_then(Value::as_object_mut) {
                     if err.contains_key("message") {
                         err.insert("message".to_string(), json!("<RPC_ERR>"));
                     }
                     err.remove("data");
                 }
+                if op == "state_rpc_batch"
+                    && method == Some("getproof")
+                    && let Some(proof_b64) = r.get("result").and_then(Value::as_str)
+                    && let Some(canon) = canonicalize_mpt_proof_b64(proof_b64)
+                {
+                    r["result"] = Value::String(canon);
+                }
+                if let Some(res_obj) = r.get_mut("result").and_then(Value::as_object_mut) {
+                    if matches!(op, "rpc_batch" | "state_rpc_batch")
+                        && res_obj.contains_key("localrootindex")
+                    {
+                        let vr = res_obj.get("validatedrootindex");
+                        if vr.is_none() || vr == Some(&Value::Null) || vr == Some(&json!(0)) {
+                            res_obj.insert("validatedrootindex".to_string(), Value::Null);
+                        }
+                    }
+                    if op == "state_rpc_batch" && method == Some("findstates") {
+                        for k in ["firstProof", "lastProof"] {
+                            if let Some(proof_b64) = res_obj.get(k).and_then(Value::as_str)
+                                && let Some(canon) = canonicalize_mpt_proof_b64(proof_b64)
+                            {
+                                res_obj.insert(k.to_string(), Value::String(canon));
+                            }
+                        }
+                    }
+                    if res_obj
+                        .get("session")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.is_empty())
+                    {
+                        res_obj.insert("session".to_string(), json!("<UUID>"));
+                    }
+                    if let Some(stk) = res_obj.get_mut("stack") {
+                        mask_interop_ids(stk);
+                    }
+                    normalize_getversion_result(res_obj);
+                }
+            }
+        }
+        if matches!(op, "exec_blocks" | "exec_block") {
+            let field = if op == "exec_blocks" {
+                "final_storage"
+            } else {
+                "storage"
+            };
+            if let Some(arr) = obj.get_mut(field).and_then(Value::as_array_mut) {
+                arr.retain(|entry| entry.get("id").and_then(Value::as_i64) != Some(-4));
             }
         }
         if op == "exec_blocks"
@@ -457,18 +810,8 @@ impl ClusterLedger {
         r_go: &Value,
         r_rs: &Value,
     ) -> (String, bool, bool) {
-        let op = req.get("op").and_then(Value::as_str).unwrap_or("");
-        let diff_path = first_diff_path(&normalize_l1(op, r_cs), &normalize_l1(op, r_rs))
-            .or_else(|| first_diff_path(&normalize_l1(op, r_cs), &normalize_l1(op, r_go)))
-            .unwrap_or_else(|| "$".to_string());
-        let fp_raw = format!("{target}|{}|{op}|{diff_path}", state.label());
-        let digest = neo_cryptography::Crypto::sha256(fp_raw.as_bytes());
-        let key = format!(
-            "{target}:{}:{}:{}",
-            state.label(),
-            op,
-            hex::encode(&digest[..5])
-        );
+        let (key, _sig) =
+            crate::analysis::semantic_cluster_fingerprint(target, state, req, r_cs, r_go, r_rs);
         let entry = self.counts.entry(key.clone()).or_insert(0);
         let is_new = *entry == 0;
         *entry += 1;
@@ -500,54 +843,8 @@ impl ClusterLedger {
     }
 }
 
-fn first_diff_path(a: &Value, b: &Value) -> Option<String> {
-    if a == b {
-        return None;
-    }
-    match (a, b) {
-        (Value::Object(ma), Value::Object(mb)) => {
-            let mut keys: Vec<&String> = ma.keys().chain(mb.keys()).collect();
-            keys.sort();
-            keys.dedup();
-            for k in keys {
-                match (ma.get(k), mb.get(k)) {
-                    (Some(va), Some(vb)) if va != vb => {
-                        let sub = first_diff_path(va, vb).unwrap_or_default();
-                        return Some(if sub.is_empty() || sub == "$" {
-                            format!("$.{k}")
-                        } else {
-                            format!("$.{k}{}", sub.trim_start_matches('$'))
-                        });
-                    }
-                    (Some(_), None) | (None, Some(_)) => {
-                        return Some(format!("$.{k}(missing)"));
-                    }
-                    _ => {}
-                }
-            }
-            Some("$".to_string())
-        }
-        (Value::Array(aa), Value::Array(ab)) => {
-            if aa.len() != ab.len() {
-                return Some("$.len".to_string());
-            }
-            for (va, vb) in aa.iter().zip(ab.iter()) {
-                if va != vb {
-                    let sub = first_diff_path(va, vb).unwrap_or_default();
-                    return Some(if sub.is_empty() || sub == "$" {
-                        "$[*]".to_string()
-                    } else {
-                        format!("$[*]{}", sub.trim_start_matches('$'))
-                    });
-                }
-            }
-            Some("$".to_string())
-        }
-        _ => Some("$".to_string()),
-    }
-}
-
-/// Archives a discovered divergence JSON artifact into `base_dir/<bucket_dir>/`.
+/// Archives a discovered divergence JSON artifact into `base_dir/<bucket_dir>/`
+/// enriched with semantic forensics (and 3-way `exec_trace` when `trio_opt` is provided).
 pub(crate) fn save_divergence(
     base_dir: &Path,
     target: &str,
@@ -556,6 +853,7 @@ pub(crate) fn save_divergence(
     r_cs: &Value,
     r_go: &Value,
     r_rs: &Value,
+    trio_opt: Option<&mut ThreeWayTrio>,
 ) -> Result<PathBuf, String> {
     let dir = base_dir.join(state.bucket_dir());
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -567,9 +865,12 @@ pub(crate) fn save_divergence(
         .as_millis();
     let filename = format!("{target}_{}_{}.json", hex::encode(&digest[..6]), ts);
     let path = dir.join(filename);
+    let forensics =
+        crate::analysis::build_forensics_report(trio_opt, target, state, req, r_cs, r_go, r_rs);
     let record = json!({
         "target": target,
         "classification": state.label(),
+        "forensics": forensics,
         "req": req,
         "responses": {
             "cs": r_cs,

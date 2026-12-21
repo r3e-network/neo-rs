@@ -235,8 +235,8 @@ pub fn execute_serially(
             }
             continue;
         }
-        let tx_overlay = tx_overlay
-            .get_or_insert_with(|| engines.acquire_child_overlay(context.base_snapshot));
+        let tx_overlay =
+            tx_overlay.get_or_insert_with(|| engines.acquire_child_overlay(context.base_snapshot));
         let reused = app_slot.as_mut().is_some_and(|app| {
             app.try_reset_for_next_transaction(
                 Arc::clone(&container),

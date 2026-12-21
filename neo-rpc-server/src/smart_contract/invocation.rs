@@ -541,12 +541,9 @@ fn trace_contains_dynamic_call(node: &Value) -> bool {
     false
 }
 
-fn normalize_fault_message(message: &str) -> String {
-    if message.contains("Gas exhausted") || message.contains("Gas limit exceeded") {
-        "Insufficient GAS".to_string()
-    } else {
-        message.to_string()
-    }
+pub(super) fn normalize_fault_message(message: &str) -> String {
+    let normalized = crate::application_logs::csharp_fault_exception_message(message);
+    crate::application_logs::unwrap_interop_service_error(&normalized).to_string()
 }
 
 #[cfg(test)]
@@ -627,6 +624,28 @@ mod firewall_tests {
         assert_eq!(
             inspect_transfer_firewall_risks(&snapshot, &[risky_nep11]),
             vec!["recipient_contract_missing_on_nep11_payment"]
+        );
+    }
+
+    #[test]
+    fn normalize_fault_message_unwraps_interop_wrapper_and_strips_diagnostics() {
+        assert_eq!(
+            normalize_fault_message(
+                "Interop service error: service System.Runtime.Notify, error: Notifications are not allowed in dynamic scripts. [ip=61 opcode=SYSCALL eval_depth=0]"
+            ),
+            "Notifications are not allowed in dynamic scripts."
+        );
+        assert_eq!(
+            normalize_fault_message(
+                "Gas exhausted: used 30, limit 1 [ip=0 opcode=PUSH1 eval_depth=0]"
+            ),
+            "Insufficient GAS."
+        );
+        assert_eq!(
+            normalize_fault_message(
+                "ABORT is executed: rpc-boom [ip=2 opcode=ABORTMSG eval_depth=0]"
+            ),
+            "ABORTMSG is executed. Reason: rpc-boom"
         );
     }
 

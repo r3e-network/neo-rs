@@ -80,9 +80,11 @@ impl TestHttpServer {
                         let e = (end as usize).min(body.len().saturating_sub(1));
                         ("206 Partial Content", s, e)
                     }
-                    Some((start, None)) => {
-                        ("206 Partial Content", start as usize, body.len().saturating_sub(1))
-                    }
+                    Some((start, None)) => (
+                        "206 Partial Content",
+                        start as usize,
+                        body.len().saturating_sub(1),
+                    ),
                     None => ("200 OK", 0usize, body.len().saturating_sub(1)),
                 };
                 let served = if status.starts_with("416") {
@@ -429,7 +431,10 @@ fn copy_bounded_accepts_exact_limit_and_rejects_oversized_stream() {
 
 #[test]
 fn parse_content_range_total_parses_valid_and_rejects_unknown() {
-    assert_eq!(parse_content_range_total("bytes 0-0/7121838240"), Some(7_121_838_240));
+    assert_eq!(
+        parse_content_range_total("bytes 0-0/7121838240"),
+        Some(7_121_838_240)
+    );
     assert_eq!(parse_content_range_total("bytes 0-10/11"), Some(11));
     assert_eq!(parse_content_range_total("bytes 0-0/*"), None);
     assert_eq!(parse_content_range_total("items 0-0/10"), None);
@@ -505,7 +510,9 @@ fn resolve_download_target_defaults_to_ngd_catalog_and_supports_custom_urls() {
 #[tokio::test(flavor = "multi_thread")]
 async fn download_parallel_ranges_reassembles_segments_and_verifies_md5() {
     let dir = TempDir::new().expect("temp dir");
-    let body: Vec<u8> = (0..5500usize).map(|i| ((i * 31 + 7) & 0xff) as u8).collect();
+    let body: Vec<u8> = (0..5500usize)
+        .map(|i| ((i * 31 + 7) & 0xff) as u8)
+        .collect();
     let digest = md5_hex(&body);
     // 1 probe + 6 segments (segment_bytes = 1024 for 5500 bytes)
     let server = TestHttpServer::serve(Arc::new(body.clone()), 10);
@@ -528,7 +535,9 @@ async fn download_parallel_ranges_reassembles_segments_and_verifies_md5() {
 #[tokio::test(flavor = "multi_thread")]
 async fn download_parallel_ranges_resumes_only_missing_segments() {
     let dir = TempDir::new().expect("temp dir");
-    let body: Vec<u8> = (0..4096usize).map(|i| ((i * 17 + 3) & 0xff) as u8).collect();
+    let body: Vec<u8> = (0..4096usize)
+        .map(|i| ((i * 17 + 3) & 0xff) as u8)
+        .collect();
     let digest = md5_hex(&body);
     // 1 probe + 2 missing segments (indices 1 and 3)
     let server = TestHttpServer::serve(Arc::new(body.clone()), 5);

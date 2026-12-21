@@ -8,7 +8,9 @@
 //! `Ctrl+C` shutdown.
 
 use crate::coverage::{CoverageBitmap, FuzzRng, mutate_seed};
-use crate::oracle_pool::{ClusterLedger, ThreeWayTrio, TriState, save_divergence};
+use crate::oracle_pool::{
+    ClusterLedger, ThreeWayTrio, TriState, has_cs_rs_divergence, save_divergence,
+};
 use crate::shrink::shrink_divergence_with_trio;
 use crate::targets::{SOAK_TARGETS, run_target};
 use serde_json::{Value, json};
@@ -80,6 +82,7 @@ struct SharedSoakState {
     oracle_checked: AtomicU64,
     all_match: AtomicU64,
     rs_outliers: AtomicU64,
+    cs_ne_rs: AtomicU64,
     cs_outliers: AtomicU64,
     go_outliers: AtomicU64,
     splits: AtomicU64,
@@ -131,6 +134,7 @@ impl SharedSoakState {
             oracle_checked: AtomicU64::new(0),
             all_match: AtomicU64::new(0),
             rs_outliers: AtomicU64::new(0),
+            cs_ne_rs: AtomicU64::new(0),
             cs_outliers: AtomicU64::new(0),
             go_outliers: AtomicU64::new(0),
             splits: AtomicU64::new(0),
@@ -181,6 +185,7 @@ impl SharedSoakState {
             "oracle_checked": self.oracle_checked.load(Ordering::Relaxed),
             "ALL_MATCH": self.all_match.load(Ordering::Relaxed),
             "RS_OUTLIER": self.rs_outliers.load(Ordering::Relaxed),
+            "cs_ne_rs": self.cs_ne_rs.load(Ordering::Relaxed),
             "CS_OUTLIER": self.cs_outliers.load(Ordering::Relaxed),
             "GO_OUTLIER": self.go_outliers.load(Ordering::Relaxed),
             "THREE_WAY_SPLIT": self.splits.load(Ordering::Relaxed),
@@ -213,13 +218,14 @@ impl SharedSoakState {
         let secs = elapsed.as_secs().max(1);
         let execs = self.total_execs.load(Ordering::Relaxed);
         println!(
-            "[soak {:>5}s] execs={execs} ({}/s) 3way={} edges={} corpus=+{} int_bugs={} clusters(RS={u_rs} CS={u_cs} GO={u_go} SPLIT={u_split}) herr={} restarts={} shrunk={}",
+            "[soak {:>5}s] execs={execs} ({}/s) 3way={} edges={} corpus=+{} int_bugs={} cs!=rs={} clusters(RS={u_rs} CS={u_cs} GO={u_go} SPLIT={u_split}) herr={} restarts={} shrunk={}",
             secs,
             execs / secs,
             self.oracle_checked.load(Ordering::Relaxed),
             self.bitmap.active_edges(),
             self.corpus_added.load(Ordering::Relaxed),
             self.internal_bugs.load(Ordering::Relaxed),
+            self.cs_ne_rs.load(Ordering::Relaxed),
             self.harness_errors.load(Ordering::Relaxed),
             self.oracle_restarts.load(Ordering::Relaxed),
             self.shrunk_count.load(Ordering::Relaxed),
@@ -328,6 +334,12 @@ pub(crate) fn run_soak(repo_root: &Path, cfg: &SoakConfig) -> Result<(), String>
                         match res {
                             Ok((cls, r_cs, r_go, r_rs)) => {
                                 st.oracle_checked.fetch_add(1, Ordering::Relaxed);
+                                let op = req.get("op").and_then(Value::as_str).unwrap_or("");
+                                if cls != TriState::HarnessError
+                                    && has_cs_rs_divergence(op, &req, &r_cs, &r_rs)
+                                {
+                                    st.cs_ne_rs.fetch_add(1, Ordering::Relaxed);
+                                }
                                 match cls {
                                     TriState::AllMatch => {
                                         st.all_match.fetch_add(1, Ordering::Relaxed);
@@ -363,7 +375,18 @@ pub(crate) fn run_soak(repo_root: &Path, cfg: &SoakConfig) -> Result<(), String>
                                             );
                                         if should_save
                                             && let Ok(saved_path) = save_divergence(
-                                                &od, t_name, cls, &req, &r_cs, &r_go, &r_rs,
+                                                &od,
+                                                t_name,
+                                                cls,
+                                                &req,
+                                                &r_cs,
+                                                &r_go,
+                                                &r_rs,
+                                                if is_new && cls != TriState::GoOutlier {
+                                                    Some(&mut trio)
+                                                } else {
+                                                    None
+                                                },
                                             )
                                             && is_new
                                             && cls != TriState::GoOutlier
@@ -409,16 +432,21 @@ pub(crate) fn run_soak(repo_root: &Path, cfg: &SoakConfig) -> Result<(), String>
                 // so fast stateless targets never starve deep state-machine checking.
                 let heavy_worker = w_id % 8 == 0;
                 while !st.stop.load(Ordering::Acquire) {
-                    let t_name = if heavy_worker && rng.range(3) == 0 {
-                        if rng.range(2) == 0 {
-                            "wave3_fastpath_and_governance"
-                        } else {
-                            "internal_4way_self_diff"
+                    let t_name = if heavy_worker && rng.range(2) == 0 {
+                        match rng.range(6) {
+                            0 => "block_stm_high_contention_and_policy",
+                            1 => "governance_election_and_fastpath_turnover",
+                            2 => "witness_rules_and_nep_callbacks",
+                            3 => "midchain_hardfork_and_committee_turnover",
+                            4 => "wave3_fastpath_and_governance",
+                            _ => "internal_4way_self_diff",
                         }
-                    } else if rng.range(12) == 0 {
-                        "wave3_fastpath_and_governance"
-                    } else if rng.range(16) == 0 {
-                        "lifecycle_hardfork_crossing"
+                    } else if rng.range(8) == 0 {
+                        match rng.range(3) {
+                            0 => "block_stm_high_contention_and_policy",
+                            1 => "governance_election_and_fastpath_turnover",
+                            _ => "witness_rules_and_nep_callbacks",
+                        }
                     } else {
                         SOAK_TARGETS[rng.range(SOAK_TARGETS.len())]
                     };
@@ -491,7 +519,7 @@ pub(crate) fn run_soak(repo_root: &Path, cfg: &SoakConfig) -> Result<(), String>
                             let _ = tx.try_send((t_name, req));
                         }
                     } else if !no_oracle
-                        && iter.is_multiple_of(128)
+                        && iter.is_multiple_of(4)
                         && let Some(req) = outcome.oracle_req
                     {
                         match tx.try_send((t_name, req)) {
