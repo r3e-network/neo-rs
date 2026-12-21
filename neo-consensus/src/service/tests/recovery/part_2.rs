@@ -867,3 +867,78 @@ async fn pre_proposal_self_commit_locks_commit_sent_and_responds_with_recovery_m
         "RecoveryMessage must include pending pre-proposal commit from validator 0"
     );
 }
+
+#[tokio::test]
+async fn same_view_pre_proposal_self_commit_reconciles_and_emits_prepare_response() {
+    let network = 0x4E454F;
+    let (validators, keys) = create_validators_with_keys(7);
+
+    // Block 1 view 0 primary is (1 - 0) % 7 = 1; test from backup validator 0.
+    for valid_sig in [true, false] {
+        let (tx, mut rx) = mpsc::channel(100);
+        let mut service =
+            ConsensusService::new(network, validators.clone(), Some(0), keys[0].to_vec(), tx);
+        service.start(1, 1_000, UInt256::zero(), 0).unwrap();
+        while rx.try_recv().is_ok() {}
+
+        let req_msg = PrepareRequestMessage::new(1, 0, 1, 0, UInt256::zero(), 1_500, 42, vec![]);
+        let mut req_payload = ConsensusPayload::new(
+            network,
+            1,
+            1,
+            0,
+            ConsensusMessageType::PrepareRequest,
+            req_msg.serialize(),
+        );
+        sign_payload(&service, &mut req_payload, &keys[1]);
+
+        let expected_hash = compute_header_hash(
+            service.context.version,
+            service.context.prev_hash,
+            compute_merkle_root(&[]),
+            1_500,
+            42,
+            1,
+            1,
+            service.context.next_consensus_address(),
+        );
+        let commit_hash = if valid_sig {
+            expected_hash
+        } else {
+            UInt256::from([0x99; 32])
+        };
+        let sig = sign_commit(network, &commit_hash, &keys[0]);
+        let mut self_commit = ConsensusPayload::new(
+            network,
+            1,
+            0,
+            0,
+            ConsensusMessageType::Commit,
+            CommitMessage::new(1, 0, 0, sig).serialize(),
+        );
+        sign_payload(&service, &mut self_commit, &keys[0]);
+
+        service.process_message(self_commit).unwrap();
+        assert!(service.pending_commits.contains_key(&0));
+        assert!(service.context().has_sent_commit());
+
+        service.process_message(req_payload).unwrap();
+
+        let emitted: Vec<ConsensusMessageType> = std::iter::from_fn(|| rx.try_recv().ok())
+            .filter_map(|ev| match ev {
+                ConsensusEvent::BroadcastMessage(p) => Some(p.message_type),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            emitted.contains(&ConsensusMessageType::PrepareResponse),
+            "valid_sig={valid_sig}: expected PrepareResponse matching C# v3.11.3 / NeoGo, got {emitted:?}"
+        );
+        assert!(
+            !emitted.contains(&ConsensusMessageType::Commit),
+            "valid_sig={valid_sig}: must not emit duplicate Commit"
+        );
+        assert_eq!(service.context().commits.contains_key(&0), valid_sig);
+        assert!(service.pending_commits.is_empty());
+    }
+}

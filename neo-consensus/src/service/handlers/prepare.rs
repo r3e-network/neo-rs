@@ -198,18 +198,26 @@ impl ConsensusService {
         );
         self.context.proposed_block_hash = Some(block_hash);
 
-        // If there are no transactions and we haven't committed yet, respond immediately.
-        if self.context.proposed_tx_hashes.is_empty() && !self.context.has_sent_commit() {
+        // Reconcile and verify pre-proposal commits against the newly installed
+        // block hash before deciding whether to emit `PrepareResponse`, matching
+        // Neo C# v3.11.3 (`ReconcilePreProposalPayloads` -> `CheckPrepareResponse`)
+        // and NeoGo `dbft`. An invalid buffered self-commit must be evicted first,
+        // and a valid same-view self-commit still allows our `PrepareResponse`
+        // for the identical proposal (while earlier-view commits stay locked).
+        self.reconcile_current_view_commits();
+        self.promote_pending_commits()?;
+
+        // If there are no transactions and we are not already finalized, respond immediately.
+        if self.context.proposed_tx_hashes.is_empty()
+            && self.context.state != ConsensusState::Committed
+        {
             self.send_prepare_response()?;
         }
 
         // Buffered early PrepareResponses may now form a quorum.
         self.check_prepare_responses()?;
 
-        // Commits that arrived before this proposal can now be authenticated
-        // against the block hash. If they already form M, finalize immediately.
-        self.reconcile_current_view_commits();
-        self.promote_pending_commits()?;
+        // Reconciled pre-proposal commits may already form M; ensure finalization is retried.
         self.check_commits()?;
 
         Ok(())
@@ -306,7 +314,16 @@ impl ConsensusService {
             return Ok(());
         };
 
-        if self.context.has_sent_commit() || self.context.prepare_responses.contains_key(&my_index)
+        if self.context.prepare_responses.contains_key(&my_index) {
+            return Ok(());
+        }
+
+        // Never emit a PrepareResponse if we already committed in a different view
+        // (protects against cross-view equivocation). A verified commit in the
+        // *same* view binds to this exact proposal, matching C# v3.11.3 / NeoGo.
+        if self.context.has_sent_commit()
+            && self.context.commit_view_numbers.get(&my_index).copied()
+                != Some(self.context.view_number)
         {
             return Ok(());
         }
