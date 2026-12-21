@@ -3075,7 +3075,10 @@ pub(crate) fn target_plugins_logs_tokens_3way(
     let mut calls = vec![
         json!({ "method": "getapplicationlog", "params": [tx1_hash] }),
         json!({ "method": "getnep17balances", "params": [recipient.to_string()] }),
-        json!({ "method": "getnep17transfers", "params": [recipient.to_string(), 0] }),
+        json!({
+            "method": "getnep17transfers",
+            "params": [recipient.to_string(), 1, DEFAULT_TIMESTAMP_MS + 60_000]
+        }),
         json!({ "method": "getnep11balances", "params": [recipient.to_string()] }),
     ];
 

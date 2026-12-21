@@ -681,6 +681,21 @@ pub(crate) fn normalize_l1_with_req(op: &str, req: Option<&Value>, resp: &Value)
                             res_obj.insert("validatedrootindex".to_string(), Value::Null);
                         }
                     }
+                    if op == "plugins_rpc_batch"
+                        && method == Some("getapplicationlog")
+                        && let Some(execs) =
+                            res_obj.get_mut("executions").and_then(Value::as_array_mut)
+                    {
+                        // NeoGo always emits optional `"invocations": null`; strip only null so
+                        // non-null invocation records still surface as diffs.
+                        for exec in execs {
+                            if let Some(eo) = exec.as_object_mut()
+                                && eo.get("invocations") == Some(&Value::Null)
+                            {
+                                eo.remove("invocations");
+                            }
+                        }
+                    }
                     if op == "state_rpc_batch" && method == Some("findstates") {
                         for k in ["firstProof", "lastProof"] {
                             if let Some(proof_b64) = res_obj.get(k).and_then(Value::as_str)

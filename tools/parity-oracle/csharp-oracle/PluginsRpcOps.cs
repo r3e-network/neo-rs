@@ -71,8 +71,8 @@ internal static class PluginsRpcOps
         // sees Ledger.Initialized == true and does not re-persist genesis (which would double-apply
         // HF_Faun's 10,000x ExecFeeFactor scaling!).
         var genesis = NeoSystem.CreateGenesisBlock(settings);
+        var genesisExecs = new List<Blockchain.ApplicationExecuted>();
         {
-            var genesisExecs = new List<Blockchain.ApplicationExecuted>();
             using var gCache = new StoreCache(chainStore.GetSnapshot());
             using (var onPersist = ApplicationEngine.Create(TriggerType.OnPersist, null, gCache, genesis, settings, 0))
             {
@@ -97,6 +97,17 @@ internal static class PluginsRpcOps
         using var system = new NeoSystem(settings, new SingleMemoryStoreProvider(chainStore));
         var nep17 = new Nep17Tracker(tokensStore, 1000, true, system);
         var nep11 = new Nep11Tracker(tokensStore, 1000, true, system);
+        // Replay genesis notifications into the token trackers so genesis NEO/GAS
+        // balances match NeoGo and neo-rs (which attach trackers before genesis persist).
+        using (var genesisTrackerCache = new StoreCache(chainStore.GetSnapshot()))
+        {
+            nep17.ResetBatch();
+            nep17.OnPersist(system, genesis, genesisTrackerCache.CloneCache(), genesisExecs);
+            nep11.ResetBatch();
+            nep11.OnPersist(system, genesis, genesisTrackerCache.CloneCache(), genesisExecs);
+            nep17.Commit();
+            nep11.Commit();
+        }
         using var logReader = new LogReader();
         typeof(LogReader).GetField("_neostore", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(logReader, neoStore);
         typeof(LogReader).GetField("_neosystem", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(logReader, system);
@@ -181,7 +192,10 @@ internal static class PluginsRpcOps
                     foreach (var t in txsEl.EnumerateArray())
                         txList.Add(Convert.FromHexString(t.GetString() ?? "").AsSerializable<Transaction>());
                 }
-                var block = Program.BuildBlock(settings, prevHash, blockIndex, timestamp, 0, txList.ToArray());
+                var primaryIndex = bSpec.TryGetProperty("primary_index", out var piEl)
+                    ? piEl.GetByte()
+                    : (byte)0;
+                var block = Program.BuildBlock(settings, prevHash, blockIndex, timestamp, primaryIndex, txList.ToArray());
                 PersistWithPlugins(block);
                 perBlockJson.Add(new JsonObject
                 {
