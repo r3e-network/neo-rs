@@ -890,6 +890,51 @@ impl PersistenceDataCache {
         Ok(())
     }
 
+    /// Records a deletion tombstone for `key` on a root store cache without
+    /// issuing a backing-store point read first.
+    ///
+    /// On child overlays (`commit_parent.is_some()`), delegates to [`Self::try_delete`]
+    /// to preserve nested delete-then-readd merge semantics.
+    pub fn delete_unchecked(&self, key: StorageKey) -> DataCacheResult {
+        if self.read_only {
+            return Err(DataCacheError::ReadOnly);
+        }
+        if self.commit_parent.is_some() {
+            return self.try_delete(&key);
+        }
+        let mut state = self.shared.inner.write();
+        if !state.live_cells.is_empty() {
+            state.live_cells.remove(&key);
+        }
+        let current_state = state.dictionary.get(&key).map(|t| t.state);
+        match current_state {
+            Some(TrackState::Added) => {
+                state.dictionary.remove(&key);
+                if state.dictionary.is_empty() {
+                    self.shared
+                        .dictionary_non_empty
+                        .store(false, Ordering::Release);
+                }
+            }
+            Some(TrackState::Deleted) => {}
+            Some(TrackState::Changed | TrackState::None | TrackState::NotFound) | None => {
+                let contract_id = key.id;
+                if contract_id == i32::MIN {
+                    state.state_root_dict_prefix_mask |= Self::storage_key_raw_prefix_bit(&key);
+                }
+                state.dictionary.insert(
+                    key,
+                    Trackable::new(StorageItem::default(), TrackState::Deleted),
+                );
+                self.shared
+                    .dictionary_non_empty
+                    .store(true, Ordering::Release);
+                self.mark_pending_contract_write(contract_id);
+            }
+        }
+        Ok(())
+    }
+
     /// Commits tracked changes into the parent overlay (draining the local
     /// dictionary without cloning entries) or into a custom `commit_apply`.
     pub fn commit_and_drain(&self) -> DataCacheResult {

@@ -35,8 +35,8 @@ fn crud_tier_routing_overwrite_and_delete() {
     let large_val = vec![0xBB; 1024];
 
     // 3. Ledger block key ([-4, 0x05, 32B]):
-    //    - Tiny empty-like block (128B < 512B default) stays inline in MDBX,
-    //    - Full block (>= 512B) offloads to StaticFileStore.
+    //    Under default `cold_ledger_min_bytes: 0`, all canonical 37-byte ledger block
+    //    records offload to cold `StaticFileStore` regardless of payload size.
     let small_ledger_block_key = StorageKey::new(-4, [vec![0x05u8], vec![0x41u8; 32]].concat());
     let small_ledger_block_val = vec![0xC1; 128];
     let ledger_block_key = StorageKey::new(-4, [vec![0x05u8], vec![0x42u8; 32]].concat());
@@ -64,8 +64,8 @@ fn crud_tier_routing_overwrite_and_delete() {
     }
 
     let stats = store.tier_stats();
-    assert_eq!(stats.inline_entries_written, 2);
-    assert_eq!(stats.cold_entries_written, 2);
+    assert_eq!(stats.inline_entries_written, 1);
+    assert_eq!(stats.cold_entries_written, 3);
     assert!(stats.static_file_bytes > 0);
     assert_eq!(
         store
@@ -686,7 +686,8 @@ fn mdbx_prune_refuses_hybrid_default_and_allows_cold_ledger_only() {
 fn mdbx_validates_schema_version_and_keeps_unpinned_iterator_isolated() {
     use super::codec::{META_KEY_VERSION, META_TABLE_NAME};
     use crate::persistence::write_store::WriteStore;
-    use libmdbx::{Database, DatabaseOptions, Mode, NoWriteMap, WriteFlags};
+    use libmdbx::{Database, DatabaseOptions, Mode, WriteFlags};
+    use super::store::MdbxMapMode;
 
     // 1. Unsupported / corrupt schema version fails closed in both RW and RO modes.
     let ver_dir = tempfile::tempdir().expect("ver_dir");
@@ -700,7 +701,7 @@ fn mdbx_validates_schema_version_and_keeps_unpinned_iterator_isolated() {
             mode: Mode::ReadWrite(Default::default()),
             ..Default::default()
         };
-        let db = Database::<NoWriteMap>::open_with_options(ver_dir.path(), options)
+        let db = Database::<MdbxMapMode>::open_with_options(ver_dir.path(), options)
             .expect("open raw mdbx");
         let txn = db.begin_rw_txn().expect("rw txn");
         let meta = txn.open_table(META_TABLE_NAME).expect("meta table");
@@ -791,7 +792,8 @@ fn mdbx_v2_routes_multi_dbi_integer_key_and_matches_memory_store() {
     };
     use crate::persistence::providers::MemoryStore;
     use crate::persistence::write_store::WriteStore;
-    use libmdbx::{Database, DatabaseOptions, Mode, NoWriteMap, WriteFlags};
+    use libmdbx::{Database, DatabaseOptions, Mode, WriteFlags};
+    use super::store::MdbxMapMode;
 
     // Pure range-bound boundary checks for `ledger_hash_idx`.
     let h0 = StorageKey::new(-4, [vec![0x09u8], 0u32.to_be_bytes().to_vec()].concat()).to_array();
@@ -914,7 +916,7 @@ fn mdbx_v2_routes_multi_dbi_integer_key_and_matches_memory_store() {
     // Inspect raw named DBIs on disk to prove physical routing and `MDBX_INTEGERKEY` encoding.
     drop(mdbx);
     {
-        let db = Database::<NoWriteMap>::open_with_options(
+        let db = Database::<MdbxMapMode>::open_with_options(
             dir.path(),
             DatabaseOptions {
                 max_tables: Some(8),
@@ -1393,10 +1395,11 @@ fn mdbx_pruned_cold_segment_returns_none_and_skips_in_scans_without_panicking() 
     let store = MdbxStore::open(&cfg).expect("open cold ledger store");
     let mut ledger_prefix = [0u8; 5];
     ledger_prefix[..4].copy_from_slice(&(-4i32).to_le_bytes());
-    ledger_prefix[4] = 0x01; // LEDGER_PREFIX_BLOCK
+    ledger_prefix[4] = 0x05; // LEDGER_PREFIX_BLOCK
     let block_key = |h: u32| {
-        let mut key = Vec::with_capacity(9);
+        let mut key = Vec::with_capacity(37);
         key.extend_from_slice(&ledger_prefix);
+        key.extend_from_slice(&[0u8; 28]);
         key.extend_from_slice(&h.to_be_bytes());
         key
     };

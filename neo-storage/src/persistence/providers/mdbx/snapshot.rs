@@ -17,7 +17,8 @@ use crate::persistence::{
     write_store::WriteStore,
 };
 use crate::types::SeekDirection;
-use libmdbx::{Database, NoWriteMap, RO, Transaction};
+use super::store::MdbxMapMode;
+use libmdbx::{Database, RO, Transaction};
 use parking_lot::Mutex;
 use std::collections::BTreeMap;
 use std::ops::Bound;
@@ -27,12 +28,12 @@ use std::time::{Duration, Instant};
 
 /// Point-in-time writable MVCC snapshot over an [`MdbxStore`].
 pub struct MdbxSnapshot {
-    tx: Mutex<Option<(Transaction<'static, RO, NoWriteMap>, Instant)>>,
+    tx: Mutex<Option<(Transaction<'static, RO, MdbxMapMode>, Instant)>>,
     mvcc_id: AtomicU64,
     tables: MdbxTables,
     pending_changes: Mutex<BTreeMap<Vec<u8>, Option<Vec<u8>>>>,
     has_pending_changes: AtomicBool,
-    db: Arc<Database<NoWriteMap>>,
+    db: Arc<Database<MdbxMapMode>>,
     store: Arc<MdbxStore>,
     static_files: Arc<StaticFileStore>,
     store_view: Arc<dyn Store>,
@@ -54,17 +55,17 @@ impl std::fmt::Debug for MdbxSnapshot {
 
 impl MdbxSnapshot {
     pub(crate) fn new(
-        db: Arc<Database<NoWriteMap>>,
+        db: Arc<Database<MdbxMapMode>>,
         tables: MdbxTables,
         store: Arc<MdbxStore>,
         static_files: Arc<StaticFileStore>,
-        tx: Transaction<'_, RO, NoWriteMap>,
+        tx: Transaction<'_, RO, MdbxMapMode>,
         store_token: usize,
     ) -> Self {
         let mvcc_id = tx.id();
         // SAFETY: `self.db` outlives `self.tx` because `Drop` explicitly takes and drops
         // the `Transaction` inside `self.tx` before `self.db` is dropped.
-        let tx_static: Transaction<'static, RO, NoWriteMap> = unsafe { std::mem::transmute(tx) };
+        let tx_static: Transaction<'static, RO, MdbxMapMode> = unsafe { std::mem::transmute(tx) };
         let store_view: Arc<dyn Store> = Arc::clone(&store) as Arc<dyn Store>;
         Self {
             tx: Mutex::new(Some((tx_static, Instant::now()))),
@@ -82,7 +83,7 @@ impl MdbxSnapshot {
     }
 
     #[inline]
-    fn with_ro_txn<R>(&self, f: impl FnOnce(&Transaction<'_, RO, NoWriteMap>) -> R) -> R {
+    fn with_ro_txn<R>(&self, f: impl FnOnce(&Transaction<'_, RO, MdbxMapMode>) -> R) -> R {
         let guard = self.tx.lock();
         if let Some((txn, _opened_at)) = guard.as_ref() {
             f(txn)
@@ -366,7 +367,7 @@ struct MdbxBorrowedRangeIter<'a> {
     snapshot: &'a MdbxSnapshot,
     /// Lazily acquired if `snapshot.tx` was released via `release_read_pin_if_older_than`,
     /// preserving single-point MVCC snapshot isolation across all chunks of this scan.
-    unpinned_tx: Option<Transaction<'static, RO, NoWriteMap>>,
+    unpinned_tx: Option<Transaction<'static, RO, MdbxMapMode>>,
     prefix: Option<Vec<u8>>,
     upper_exclusive: Option<Vec<u8>>,
     direction: SeekDirection,
@@ -436,7 +437,7 @@ impl<'a> MdbxBorrowedRangeIter<'a> {
                     .expect("MDBX begin_ro_txn for unpinned snapshot iterator");
                 // SAFETY: `self.snapshot.db` is held alive by `self.snapshot: &'a MdbxSnapshot`
                 // and `Drop` explicitly drops `unpinned_tx` before the iterator finishes.
-                let tx_static: Transaction<'static, RO, NoWriteMap> =
+                let tx_static: Transaction<'static, RO, MdbxMapMode> =
                     unsafe { std::mem::transmute(fresh) };
                 let tx_ref = self.unpinned_tx.insert(tx_static);
                 fetch_range_chunk(

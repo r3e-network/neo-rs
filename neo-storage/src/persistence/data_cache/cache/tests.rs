@@ -1105,3 +1105,35 @@ fn observed_empty_backing_find_notifies_access_observer() {
     assert_eq!(recorded[0].0.as_ref(), Some(&prefix));
     assert!(recorded[0].1.is_empty());
 }
+
+#[test]
+fn delete_unchecked_deletes_backing_entry_without_prior_read() {
+    use crate::persistence::providers::MemoryStore;
+    use crate::persistence::write_store::WriteStore;
+    use std::sync::atomic::AtomicUsize;
+
+    let mut store = MemoryStore::new();
+    let key = StorageKey::new(i32::MIN, vec![0xf5, 0, 0, 0, 1]);
+    store
+        .put(key.to_array(), b"journal".to_vec())
+        .expect("seed backing store");
+
+    let reads = Arc::new(AtomicUsize::new(0));
+    let reads_ref = Arc::clone(&reads);
+    let store_read = store.clone();
+    let cache = PersistenceDataCache::new_with_config(
+        false,
+        Some(Arc::new(move |k| {
+            reads_ref.fetch_add(1, Ordering::Relaxed);
+            store_read.try_get(&k.to_array()).map(StorageItem::from_bytes)
+        })),
+        None,
+        untracked_read_config(),
+    );
+
+    cache
+        .delete_unchecked(key.clone())
+        .expect("delete_unchecked");
+    assert_eq!(reads.load(Ordering::Relaxed), 0);
+    assert_eq!(state_of(&cache, &key), Some(TrackState::Deleted));
+}

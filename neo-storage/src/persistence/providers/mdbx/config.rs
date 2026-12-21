@@ -135,7 +135,7 @@ impl MdbxConfig {
         let growth_step = storage
             .mdbx_growth_step_bytes
             .filter(|&v| v > 0)
-            .unwrap_or(128 * 1024 * 1024); // 128 MiB growth step
+            .unwrap_or(512 * 1024 * 1024); // 512 MiB growth step
         let max_readers = storage.mdbx_max_readers.filter(|&v| v > 0).unwrap_or(1024);
 
         Self {

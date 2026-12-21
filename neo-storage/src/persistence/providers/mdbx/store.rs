@@ -30,9 +30,18 @@ use crate::persistence::{
 };
 use crate::types::{SeekDirection, StorageItem, StorageKey};
 use libmdbx::{
-    Database, DatabaseOptions, Mode, NoWriteMap, PageSize, RO, ReadWriteOptions, SyncMode,
-    TableFlags, Transaction, WriteFlags,
+    Database, DatabaseOptions, Mode, PageSize, RO, ReadWriteOptions, SyncMode, TableFlags,
+    Transaction, WriteFlags,
 };
+
+/// Platform-tuned `libmdbx` map mode:
+/// - Linux: `WriteMap` (`MDBX_WRITEMAP`) mutates `MAP_SHARED` pages in-place without `pwrite`.
+/// - Windows / non-Linux: `NoWriteMap` avoids Windows NT writable-section `MmAccessFault`
+///   and `FlushViewOfFile` full-VAD stalls (measured 1.70x faster on MainNet 0..2M replay).
+#[cfg(target_os = "linux")]
+pub(crate) type MdbxMapMode = libmdbx::WriteMap;
+#[cfg(not(target_os = "linux"))]
+pub(crate) type MdbxMapMode = libmdbx::NoWriteMap;
 use parking_lot::Mutex;
 use std::borrow::Cow;
 use std::ffi::{c_int, c_void};
@@ -96,7 +105,7 @@ unsafe impl Send for TrackedSpan {}
 /// an append-only [`StaticFileStore`] cold payload tier.
 pub struct MdbxStore {
     path: PathBuf,
-    db: Arc<Database<NoWriteMap>>,
+    db: Arc<Database<MdbxMapMode>>,
     tables: MdbxTables,
     static_files: Arc<StaticFileStore>,
     tiering: TieringPolicy,
@@ -180,7 +189,7 @@ impl MdbxStore {
         };
 
         let db = Arc::new(
-            Database::<NoWriteMap>::open_with_options(&config.storage.path, options).map_err(
+            Database::<MdbxMapMode>::open_with_options(&config.storage.path, options).map_err(
                 |err| {
                     StorageError::io(format!(
                         "failed to open MDBX environment at {}: {err}",
@@ -297,8 +306,8 @@ impl MdbxStore {
     }
 
     pub(crate) fn begin_ro_txn_resilient(
-        db: &Database<NoWriteMap>,
-    ) -> libmdbx::Result<Transaction<'_, RO, NoWriteMap>> {
+        db: &Database<MdbxMapMode>,
+    ) -> libmdbx::Result<Transaction<'_, RO, MdbxMapMode>> {
         let mut attempts = 0u32;
         let mut checked_stale = false;
         loop {
@@ -1244,7 +1253,7 @@ fn validate_schema_version_bytes(bytes: &[u8]) -> StorageResult<()> {
 }
 
 fn init_tables_and_head(
-    db: &Database<NoWriteMap>,
+    db: &Database<MdbxMapMode>,
     read_only: bool,
     opening_tiering: TieringPolicy,
 ) -> StorageResult<(MdbxTables, StaticFileHead, Option<u8>)> {
@@ -1419,7 +1428,7 @@ fn init_tables_and_head(
 }
 
 fn read_static_head<K: libmdbx::TransactionKind>(
-    txn: &Transaction<'_, K, NoWriteMap>,
+    txn: &Transaction<'_, K, MdbxMapMode>,
 ) -> StorageResult<StaticFileHead> {
     let meta_tbl = match txn.open_table(META_TABLE_NAME) {
         Ok(tbl) => tbl,
@@ -2005,7 +2014,7 @@ impl Drop for ReadCursor {
 }
 
 fn seek_table_chunk(
-    txn: &Transaction<'_, RO, NoWriteMap>,
+    txn: &Transaction<'_, RO, MdbxMapMode>,
     table: DataTable,
     dbi: mdbx_sys::MDBX_dbi,
     static_files: &StaticFileStore,
@@ -2233,7 +2242,7 @@ fn seek_table_chunk(
 }
 
 pub(crate) fn seek_limited_from_ro_txn(
-    txn: &Transaction<'_, RO, NoWriteMap>,
+    txn: &Transaction<'_, RO, MdbxMapMode>,
     tables: MdbxTables,
     static_files: &StaticFileStore,
     key_prefix: Option<&[u8]>,
@@ -2260,7 +2269,7 @@ pub(crate) fn seek_limited_from_ro_txn(
 /// Fetches up to `chunk_limit` `(logical_key, decoded_value)` pairs across the
 /// minimal matching subset of v2 `MDBX` tables, returning `(rows, exhausted)`.
 pub(crate) fn fetch_range_chunk(
-    tx: &Transaction<'_, RO, NoWriteMap>,
+    tx: &Transaction<'_, RO, MdbxMapMode>,
     tables: MdbxTables,
     static_files: &StaticFileStore,
     prefix: Option<&[u8]>,
@@ -2324,7 +2333,7 @@ pub(crate) fn fetch_range_chunk(
 /// Opens an `RO` transaction only per chunk refill and drops it immediately so
 /// unexhausted iterators never pin `max_readers` slots or MVCC pages.
 pub(crate) struct MdbxRangeIter {
-    db: Arc<Database<NoWriteMap>>,
+    db: Arc<Database<MdbxMapMode>>,
     tables: MdbxTables,
     static_files: Arc<StaticFileStore>,
     prefix: Option<Vec<u8>>,
@@ -2338,7 +2347,7 @@ pub(crate) struct MdbxRangeIter {
 
 impl MdbxRangeIter {
     pub(crate) fn new(
-        db: Arc<Database<NoWriteMap>>,
+        db: Arc<Database<MdbxMapMode>>,
         tables: MdbxTables,
         static_files: Arc<StaticFileStore>,
         prefix: Option<&[u8]>,
