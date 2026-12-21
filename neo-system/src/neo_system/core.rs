@@ -55,6 +55,7 @@ use parking_lot::{Mutex, RwLock};
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LedgerHydration {
     Complete,
+    TrailingWindow,
     CheckpointTip,
 }
 
@@ -479,6 +480,24 @@ impl NeoSystem {
         )
     }
 
+    /// Opens a NeoSystem without persisting genesis, using O(1) trailing-window
+    /// ledger hydration after a verified clean shutdown.
+    pub fn new_with_state_service_deferring_genesis_fast_hydration(
+        settings: ProtocolSettings,
+        storage_provider: Option<Arc<dyn StoreProvider>>,
+        storage_path: Option<String>,
+        state_service_settings: Option<crate::state_service::StateServiceSettings>,
+    ) -> CoreResult<Arc<Self>> {
+        Self::open_with_genesis_policy_and_hydration(
+            settings,
+            storage_provider,
+            storage_path,
+            state_service_settings,
+            false,
+            LedgerHydration::TrailingWindow,
+        )
+    }
+
     /// Opens a checkpoint-gated offline replay without re-reading every historical block.
     ///
     /// Online nodes must use the ordinary constructors, which fully hydrate and
@@ -559,6 +578,14 @@ impl NeoSystem {
         match hydration {
             LedgerHydration::Complete => {
                 neo_execution::ledger::hydrate_ledger(
+                    &store_cache_for_hydration,
+                    &ledger,
+                    &header_cache,
+                )
+                .map_err(hydration_error)?;
+            }
+            LedgerHydration::TrailingWindow => {
+                neo_execution::ledger::hydrate_ledger_trailing_window(
                     &store_cache_for_hydration,
                     &ledger,
                     &header_cache,

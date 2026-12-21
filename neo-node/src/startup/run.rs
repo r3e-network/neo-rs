@@ -1405,14 +1405,42 @@ fn initialize_neo_system(
             "[storage.prefetch] is deprecated and ignored; the layered ReadCache has been removed in favor of MDBX mmap and HotKeyCache"
         );
     }
-    let system = NeoSystem::new_with_state_service_deferring_genesis(
-        protocol_settings.clone(),
-        store_provider,
-        storage_path,
-        state_service_settings,
-    )
+    let force_full_verify = std::env::var("NEO_VERIFY_FULL_CHAIN_ON_STARTUP")
+        .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"));
+    let unclean_marker = storage_path.as_deref().is_some_and(|dir| {
+        let p = std::path::Path::new(dir);
+        p.join(crate::ops::crash_recovery::RUNNING_LOCK_FILE).exists()
+            || p.join(crate::ops::crash_recovery::CRASH_LATEST_FILE).exists()
+    });
+    let hydration_mode = if !force_full_verify && !unclean_marker {
+        "trailing_window"
+    } else {
+        "full_chain"
+    };
+    let system = if !force_full_verify && !unclean_marker {
+        NeoSystem::new_with_state_service_deferring_genesis_fast_hydration(
+            protocol_settings.clone(),
+            store_provider,
+            storage_path,
+            state_service_settings,
+        )
+    } else {
+        NeoSystem::new_with_state_service_deferring_genesis(
+            protocol_settings.clone(),
+            store_provider,
+            storage_path,
+            state_service_settings,
+        )
+    }
     .map_err(|e| anyhow::anyhow!(e.to_string()))
     .context("failed to initialise NeoSystem")?;
+    info!(
+        target: "neo",
+        hydration_mode,
+        force_full_verify,
+        unclean_marker,
+        "ledger hydration mode selected"
+    );
     let execution_mode: ExecutionMode = node_config
         .execution
         .mode

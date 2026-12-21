@@ -376,6 +376,9 @@ fn import_acc_stream_inner(
     }
 
     system.store().enable_fast_sync_mode();
+    if let Some(handlers) = system.state_commit_handlers() {
+        handlers.set_async_fast_sync_skip_journal(true);
+    }
     if let Ok(Some(logs)) = system.get_service::<ApplicationLogsService>() {
         logs.store().enable_fast_sync_mode();
     }
@@ -722,6 +725,10 @@ fn import_acc_stream_inner(
                 )?;
         }
 
+        if let Some(handlers) = system.state_commit_handlers() {
+            handlers.set_async_fast_sync_skip_journal(false);
+        }
+
         // Close the session. Everything the final checkpoint left pending is
         // committed here, so the summary reports a settled logs store instead of
         // records that would only ever exist in memory.
@@ -879,6 +886,9 @@ fn import_acc_stream_inner(
     })();
 
     if outcome.is_err() {
+        if let Some(handlers) = system.state_commit_handlers() {
+            handlers.set_async_fast_sync_skip_journal(false);
+        }
         // Best effort only: this path never reports the import as complete, so
         // the fail-closed durable flush above remains the only success gate.
         system.store().flush();

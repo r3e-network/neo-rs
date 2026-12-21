@@ -72,6 +72,7 @@ impl StateServiceCommitHandlers {
             has_async_pipeline: Arc::new(AtomicBool::new(false)),
             async_folds_batch_roots: Arc::new(AtomicBool::new(false)),
             async_journals_changesets: Arc::new(AtomicBool::new(false)),
+            async_fast_sync_skip_journal: Arc::new(AtomicBool::new(false)),
             pending_async_work: Arc::new(Mutex::new(None)),
             async_batch_depth: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             pending_batch_async_work: Arc::new(Mutex::new(Vec::new())),
@@ -298,13 +299,15 @@ impl StateServiceCommitHandlers {
         config.full_state = self.full_state;
         let fold_batch_roots = config.fold_batch_roots;
         let journal_changesets = config.journal_changesets;
+        let shared_node_cache = self.trie_state.lock().node_cache.clone();
         let pipeline = Arc::new(
-            crate::state_service::async_pipeline::AsyncStateRootPipeline::start_with_history(
+            crate::state_service::async_pipeline::AsyncStateRootPipeline::start_with_history_and_cache(
                 store,
                 state_store,
                 config,
                 (!self.full_state).then(|| Arc::clone(&self.undo_ring)),
                 (!self.full_state).then(|| self.flat_history()).flatten(),
+                shared_node_cache,
             )?,
         );
         self.async_folds_batch_roots
@@ -389,6 +392,13 @@ impl StateServiceCommitHandlers {
                 || !self.async_folds_batch_roots.load(Ordering::Acquire))
     }
 
+    /// Toggles skipping per-block `0xf5` crash-recovery journal rows during
+    /// checkpoint-gated offline fast-sync imports.
+    pub fn set_async_fast_sync_skip_journal(&self, skip: bool) {
+        self.async_fast_sync_skip_journal
+            .store(skip, Ordering::Release);
+    }
+
     /// Stages a direct zero-overlay block changeset (and optional `0xf5` recovery
     /// journal written via commit-only raw staging) for the Stage-B async pipeline.
     pub(crate) fn stage_direct_async_block(
@@ -399,7 +409,9 @@ impl StateServiceCommitHandlers {
         changes: Vec<(Vec<u8>, Option<Vec<u8>>)>,
         reverse_changes: Option<Vec<(Vec<u8>, Option<Vec<u8>>)>>,
     ) -> Result<(), StateServiceError> {
-        if self.async_journals_changesets.load(Ordering::Acquire) {
+        let write_journal = self.async_journals_changesets.load(Ordering::Acquire)
+            && !self.async_fast_sync_skip_journal.load(Ordering::Acquire);
+        if write_journal {
             let payload =
                 crate::state_service::async_pipeline::encode_changeset_journal(&changes)?;
             let raw_key = crate::state_service::async_pipeline::pending_changeset_raw_key(height);
@@ -417,6 +429,7 @@ impl StateServiceCommitHandlers {
                 block_hash,
                 changeset: changes,
                 reverse_changes,
+                journaled: write_journal,
             },
             true,
         )
@@ -467,9 +480,13 @@ impl StateServiceCommitHandlers {
         if changes.len() > 1 {
             changes.sort_unstable_by(|left, right| left.0.cmp(&right.0));
         }
-        crate::state_service::async_pipeline::AsyncStateRootPipeline::stage_journal_in_snapshot(
-            snapshot, height, &changes,
-        )?;
+        let write_journal = self.async_journals_changesets.load(Ordering::Acquire)
+            && !self.async_fast_sync_skip_journal.load(Ordering::Acquire);
+        if write_journal {
+            crate::state_service::async_pipeline::AsyncStateRootPipeline::stage_journal_in_snapshot(
+                snapshot, height, &changes,
+            )?;
+        }
         if retain_pending_changes {
             *self.pending_changes.lock() = Some(Arc::new(changes.clone()));
             self.has_pending_changes.store(true, Ordering::Release);
@@ -482,6 +499,7 @@ impl StateServiceCommitHandlers {
                 block_hash,
                 changeset: changes,
                 reverse_changes,
+                journaled: write_journal,
             });
         Ok(())
     }
@@ -519,7 +537,7 @@ impl StateServiceCommitHandlers {
     /// Returns cache activity without changing execution or eviction state.
     #[must_use]
     pub fn node_cache_stats(&self) -> StateRootNodeCacheStats {
-        let (cache, (warm_root_nodes, warm_root_estimated_bytes)) = {
+        let (cache, (mut warm_root_nodes, mut warm_root_estimated_bytes)) = {
             let trie_state = self.trie_state.lock();
             (
                 trie_state.node_cache.clone(),
@@ -529,6 +547,12 @@ impl StateServiceCommitHandlers {
                     .map_or((0, 0), neo_mpt::Node::resolved_retention_stats),
             )
         };
+        if warm_root_nodes == 0
+            && self.has_async_pipeline.load(Ordering::Acquire)
+            && let Some(ref pipeline) = *self.async_pipeline.lock()
+        {
+            (warm_root_nodes, warm_root_estimated_bytes) = pipeline.warm_root_retention_stats();
+        }
         let (hits, misses, hit_rate_percent) =
             cache.as_ref().map_or((0, 0, 0.0), |cache| cache.stats());
         StateRootNodeCacheStats {

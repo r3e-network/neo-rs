@@ -47,10 +47,10 @@ use tracing::{debug, error, warn};
 pub const PREFIX_PENDING_CHANGESET: u8 = 0xf5;
 
 /// Default bounded Stage-A -> Stage-B queue capacity (blocks).
-pub const DEFAULT_ASYNC_QUEUE_CAPACITY: usize = 4_096;
+pub const DEFAULT_ASYNC_QUEUE_CAPACITY: usize = 8_192;
 
 /// Default maximum queued blocks drained into a single Stage-B atomic commit.
-pub const DEFAULT_ASYNC_MAX_BATCH_SIZE: usize = 512;
+pub const DEFAULT_ASYNC_MAX_BATCH_SIZE: usize = 2_048;
 
 /// Default bounded pending-changeset memory cap between Stage A and Stage B (256 MiB).
 pub const DEFAULT_ASYNC_MAX_QUEUED_BYTES: usize = 256 * 1024 * 1024;
@@ -122,6 +122,9 @@ pub struct AsyncBlockWork {
     /// Optional pre-Stage-A reverse deltas for pruned-mode (`full_state = false`)
     /// `StateUndoRing` population. `None` clears the undo ring after commit.
     pub reverse_changes: Option<Vec<(Vec<u8>, Option<Vec<u8>>)>>,
+    /// `true` when Stage A wrote a `0xf5` crash-recovery journal row that Stage B
+    /// must delete atomically upon commit.
+    pub journaled: bool,
 }
 
 /// Observation-only telemetry for [`AsyncStateRootPipeline`].
@@ -342,6 +345,8 @@ struct PipelineShared {
     batches_committed: AtomicU64,
     blocks_processed: AtomicU64,
     keys_folded_away: AtomicU64,
+    warm_root_nodes: AtomicU64,
+    warm_root_bytes: AtomicU64,
     state: Mutex<PipelineGateState>,
     condvar: Condvar,
 }
@@ -364,6 +369,8 @@ impl PipelineShared {
             batches_committed: AtomicU64::new(0),
             blocks_processed: AtomicU64::new(0),
             keys_folded_away: AtomicU64::new(0),
+            warm_root_nodes: AtomicU64::new(0),
+            warm_root_bytes: AtomicU64::new(0),
             state: Mutex::new(PipelineGateState {
                 computed_height: initial_height,
                 last_root_hash: initial_root,
@@ -550,6 +557,7 @@ impl StageBWorker {
         flat_history: Option<
             Arc<neo_storage::persistence::providers::static_file::FlatHistoryStore>,
         >,
+        shared_node_cache: Option<Arc<GlobalNodeCache>>,
     ) -> Result<(Self, Option<u32>, Option<UInt256>), StateServiceError> {
         let cache = lightweight_store_cache(Arc::clone(&store), true);
         let recovered_height = read_local_cursor(&cache)?;
@@ -573,9 +581,11 @@ impl StageBWorker {
             None
         };
 
-        let node_cache = Some(Arc::new(GlobalNodeCache::with_capacity(
-            NonZeroUsize::new(ASYNC_NODE_CACHE_CAPACITY).expect("nonzero cache cap"),
-        )));
+        let node_cache = shared_node_cache.or_else(|| {
+            Some(Arc::new(GlobalNodeCache::with_capacity(
+                NonZeroUsize::new(ASYNC_NODE_CACHE_CAPACITY).expect("nonzero cache cap"),
+            )))
+        });
 
         let expected_next_height = match recovered_height {
             Some(h) => h.checked_add(1).ok_or_else(|| {
@@ -661,6 +671,7 @@ impl StageBWorker {
                             block_hash: UInt256::zero(),
                             changeset,
                             reverse_changes: None,
+                            journaled: true,
                         });
                     }
                 }
@@ -680,7 +691,7 @@ impl StageBWorker {
 
             if !chunk.is_empty() {
                 total_replayed = total_replayed.saturating_add(chunk.len());
-                let (h, r, _) = self.process_batch(&mut chunk)?;
+                let (h, r, _, _, _) = self.process_batch(&mut chunk)?;
                 last_height = Some(h);
                 last_root = Some(r);
             }
@@ -703,7 +714,7 @@ impl StageBWorker {
     fn process_batch(
         &mut self,
         batch: &mut [AsyncBlockWork],
-    ) -> Result<(u32, UInt256, u64), StateServiceError> {
+    ) -> Result<(u32, UInt256, u64, u64, u64), StateServiceError> {
         debug_assert!(!batch.is_empty());
         // Fail closed on any gap, duplicate, or out-of-order height before mutating state.
         let mut expected = self.expected_next_height;
@@ -893,9 +904,9 @@ impl StageBWorker {
         }
 
         if self.config.journal_changesets {
-            for work in batch.iter() {
+            for work in batch.iter().filter(|w| w.journaled) {
                 let jkey = pending_changeset_key(work.height);
-                snapshot.try_delete(&jkey).map_err(|e| {
+                snapshot.delete_unchecked(jkey).map_err(|e| {
                     StateServiceError::new(format!(
                         "delete processed journal at height {}: {e}",
                         work.height
@@ -977,6 +988,7 @@ impl StageBWorker {
                 }
             }
         }
+        let (warm_nodes, warm_bytes) = retained.resolved_retention_stats();
         self.current_root_node = Some(retained);
 
         if let Some(ref state_store) = self.state_store {
@@ -991,7 +1003,7 @@ impl StageBWorker {
             }
         }
 
-        Ok((last_root.index, last_root.root_hash, folded_away))
+        Ok((last_root.index, last_root.root_hash, folded_away, warm_nodes as u64, warm_bytes as u64))
     }
 
     fn apply_single_changeset(
@@ -1226,7 +1238,7 @@ impl Drop for WorkerPanicGuard {
 
 /// Non-blocking Stage-A -> Stage-B asynchronous state-root pipeline handle.
 pub struct AsyncStateRootPipeline {
-    sender: Option<SyncSender<(AsyncBlockWork, u64)>>,
+    sender: Option<SyncSender<Vec<(AsyncBlockWork, u64)>>>,
     submit_next_height: Mutex<u32>,
     worker: Option<JoinHandle<()>>,
     shared: Arc<PipelineShared>,
@@ -1276,6 +1288,21 @@ impl AsyncStateRootPipeline {
             Arc<neo_storage::persistence::providers::static_file::FlatHistoryStore>,
         >,
     ) -> Result<Self, StateServiceError> {
+        Self::start_with_history_and_cache(store, state_store, config, undo_ring, flat_history, None)
+    }
+
+    /// Variant of [`Self::start_with_history`] sharing an existing `GlobalNodeCache`
+    /// with `StateServiceCommitHandlers` so Prometheus cache metrics reflect live Stage-B activity.
+    pub fn start_with_history_and_cache(
+        store: Arc<dyn Store>,
+        state_store: Option<Arc<dyn StateStoreService>>,
+        config: AsyncStateRootConfig,
+        undo_ring: Option<Arc<StateUndoRing>>,
+        flat_history: Option<
+            Arc<neo_storage::persistence::providers::static_file::FlatHistoryStore>,
+        >,
+        shared_node_cache: Option<Arc<GlobalNodeCache>>,
+    ) -> Result<Self, StateServiceError> {
         if config.full_state && config.fold_batch_roots {
             return Err(StateServiceError::new(
                 "async MPT pipeline cannot enable fold_batch_roots in full_state archive mode",
@@ -1297,10 +1324,12 @@ impl AsyncStateRootPipeline {
             config,
             undo_ring,
             flat_history,
+            shared_node_cache,
         )?;
         let next_submit_height = worker.expected_next_height;
         let shared = Arc::new(PipelineShared::new(recovered_height, recovered_root));
-        let (tx, rx) = mpsc::sync_channel::<(AsyncBlockWork, u64)>(queue_cap);
+        let channel_cap = queue_cap.clamp(4, 4096);
+        let (tx, rx) = mpsc::sync_channel::<Vec<(AsyncBlockWork, u64)>>(channel_cap);
 
         let shared_for_worker = Arc::clone(&shared);
         let handle = thread::Builder::new()
@@ -1308,18 +1337,43 @@ impl AsyncStateRootPipeline {
             .spawn(move || {
                 let mut panic_guard = WorkerPanicGuard::new(Arc::clone(&shared_for_worker));
                 let mut batch = Vec::with_capacity(max_batch);
+                let mut pending_overflow: std::collections::VecDeque<(AsyncBlockWork, u64)> =
+                    std::collections::VecDeque::new();
                 loop {
                     batch.clear();
-                    let Ok((first, first_bytes)) = rx.recv() else {
-                        break;
-                    };
-                    let mut batch_bytes = first_bytes;
-                    batch.push(first);
+                    let mut batch_bytes = 0u64;
+                    if let Some((first, first_bytes)) = pending_overflow.pop_front() {
+                        batch_bytes = first_bytes;
+                        batch.push(first);
+                    } else {
+                        let Ok(chunk) = rx.recv() else {
+                            break;
+                        };
+                        for (item, item_bytes) in chunk {
+                            if batch.len() < max_batch {
+                                batch_bytes = batch_bytes.saturating_add(item_bytes);
+                                batch.push(item);
+                            } else {
+                                pending_overflow.push_back((item, item_bytes));
+                            }
+                        }
+                    }
                     while batch.len() < max_batch {
+                        if let Some((item, item_bytes)) = pending_overflow.pop_front() {
+                            batch_bytes = batch_bytes.saturating_add(item_bytes);
+                            batch.push(item);
+                            continue;
+                        }
                         match rx.try_recv() {
-                            Ok((more, more_bytes)) => {
-                                batch_bytes = batch_bytes.saturating_add(more_bytes);
-                                batch.push(more);
+                            Ok(chunk) => {
+                                for (item, item_bytes) in chunk {
+                                    if batch.len() < max_batch {
+                                        batch_bytes = batch_bytes.saturating_add(item_bytes);
+                                        batch.push(item);
+                                    } else {
+                                        pending_overflow.push_back((item, item_bytes));
+                                    }
+                                }
                             }
                             Err(_) => break,
                         }
@@ -1331,7 +1385,13 @@ impl AsyncStateRootPipeline {
                         None => worker.process_batch(&mut batch),
                     };
                     match batch_result {
-                        Ok((tip_height, tip_root, folded)) => {
+                        Ok((tip_height, tip_root, folded, warm_nodes, warm_bytes)) => {
+                            shared_for_worker
+                                .warm_root_nodes
+                                .store(warm_nodes, Ordering::Relaxed);
+                            shared_for_worker
+                                .warm_root_bytes
+                                .store(warm_bytes, Ordering::Relaxed);
                             shared_for_worker
                                 .queued_blocks
                                 .fetch_sub(batch_len, Ordering::AcqRel);
@@ -1449,15 +1509,32 @@ impl AsyncStateRootPipeline {
             })?;
         }
         let max_bytes = self.config.max_queued_bytes as u64;
-        for work in works {
-            let height = work.height;
-            let work_bytes = estimate_changeset_bytes(&work.changeset);
+        let max_chunk = self.config.max_batch_size.max(1);
+        let mut iter = works.into_iter().peekable();
+        while iter.peek().is_some() {
+            let mut chunk: Vec<(AsyncBlockWork, u64)> = Vec::with_capacity(max_chunk);
+            let mut chunk_bytes = 0u64;
+            let mut chunk_last_height = *expected_height;
+            while let Some(next_ref) = iter.peek() {
+                if chunk.len() >= max_chunk {
+                    break;
+                }
+                let next_bytes = estimate_changeset_bytes(&next_ref.changeset);
+                if !chunk.is_empty() && chunk_bytes.saturating_add(next_bytes) > max_bytes {
+                    break;
+                }
+                let work = iter.next().expect("peeked item exists");
+                chunk_last_height = work.height;
+                chunk_bytes = chunk_bytes.saturating_add(next_bytes);
+                chunk.push((work, next_bytes));
+            }
+            let chunk_len = chunk.len() as u64;
             {
                 let mut guard = self.shared.state.lock();
                 while !guard.closed
                     && guard.failed_error.is_none()
                     && guard.queued_bytes > 0
-                    && guard.queued_bytes.saturating_add(work_bytes) > max_bytes
+                    && guard.queued_bytes.saturating_add(chunk_bytes) > max_bytes
                 {
                     self.shared.condvar.wait(&mut guard);
                 }
@@ -1469,29 +1546,29 @@ impl AsyncStateRootPipeline {
                         "async MPT worker closed before accepting block",
                     ));
                 }
-                guard.queued_bytes = guard.queued_bytes.saturating_add(work_bytes);
+                guard.queued_bytes = guard.queued_bytes.saturating_add(chunk_bytes);
             }
-            self.shared.queued_blocks.fetch_add(1, Ordering::AcqRel);
+            self.shared.queued_blocks.fetch_add(chunk_len, Ordering::AcqRel);
             let prev_submitted = self
                 .shared
                 .submitted_height
-                .fetch_max(encode_opt_u32(Some(height)), Ordering::AcqRel);
-            if let Err(err) = sender.send((work, work_bytes)) {
-                self.shared.queued_blocks.fetch_sub(1, Ordering::AcqRel);
+                .fetch_max(encode_opt_u32(Some(chunk_last_height)), Ordering::AcqRel);
+            if let Err(err) = sender.send(chunk) {
+                self.shared.queued_blocks.fetch_sub(chunk_len, Ordering::AcqRel);
                 self.shared
                     .submitted_height
                     .store(prev_submitted, Ordering::Release);
                 let mut guard = self.shared.state.lock();
-                guard.queued_bytes = guard.queued_bytes.saturating_sub(work_bytes);
+                guard.queued_bytes = guard.queued_bytes.saturating_sub(chunk_bytes);
                 self.shared.condvar.notify_all();
                 if let Some(ref worker_err) = guard.failed_error {
                     return Err(worker_err.clone());
                 }
                 return Err(StateServiceError::new(format!(
-                    "async MPT worker channel disconnected before accepting height {height}: {err}"
+                    "async MPT worker channel disconnected before accepting height {chunk_last_height}: {err}"
                 )));
             }
-            *expected_height = height.saturating_add(1);
+            *expected_height = chunk_last_height.saturating_add(1);
         }
         Ok(())
     }
@@ -1607,6 +1684,15 @@ impl AsyncStateRootPipeline {
             keys_folded_away: self.shared.keys_folded_away.load(Ordering::Relaxed),
             last_root_hash: guard.last_root_hash,
         }
+    }
+
+    /// Returns `(resolved_nodes, estimated_bytes)` retained by the Stage-B worker's warm root.
+    #[must_use]
+    pub fn warm_root_retention_stats(&self) -> (usize, usize) {
+        (
+            self.shared.warm_root_nodes.load(Ordering::Relaxed) as usize,
+            self.shared.warm_root_bytes.load(Ordering::Relaxed) as usize,
+        )
     }
 
     /// Gracefully drains all queued work and stops the Stage-B worker thread.
@@ -1732,6 +1818,7 @@ mod tests {
                         block_hash: UInt256::zero(),
                         changeset: changes,
                         reverse_changes: None,
+                        journaled: true,
                     })
                     .expect("submit");
             }
@@ -1821,6 +1908,7 @@ mod tests {
                 block_hash: UInt256::zero(),
                 changeset: changes,
                 reverse_changes: None,
+                journaled: false,
             });
         }
         ref_trie.commit().expect("ref commit");
@@ -1909,6 +1997,7 @@ mod tests {
                     (dup_key.clone(), Some(vec![2u8; 4])),
                 ],
                 reverse_changes: None,
+                journaled: false,
             })
             .expect("submit height 0");
         // Height 2 (gap) and height 0 (duplicate) must be rejected.
@@ -1919,6 +2008,7 @@ mod tests {
                     block_hash: UInt256::zero(),
                     changeset: Vec::new(),
                     reverse_changes: None,
+                    journaled: false,
                 })
                 .is_err()
         );
@@ -1929,6 +2019,7 @@ mod tests {
                     block_hash: UInt256::zero(),
                     changeset: Vec::new(),
                     reverse_changes: None,
+                    journaled: false,
                 })
                 .is_err()
         );

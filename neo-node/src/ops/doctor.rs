@@ -4,7 +4,7 @@
 //! hints covering storage layout (`RocksDB` vs `MDBX + StaticFiles`), system
 //! clock sanity (critical for dBFT consensus), and Linux kernel `vm.max_map_count`.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Severity of one diagnostic check.
@@ -579,17 +579,41 @@ pub(crate) fn check_storage_free_bytes(free_bytes: u64) -> DoctorCheck {
     }
 }
 
-pub(crate) fn probe_storage_free_bytes(path: &Path) -> Option<u64> {
+/// Strips Windows verbatim path prefixes (`\\?\` / `\\?\UNC\`) so canonicalized
+/// paths match `sysinfo` mount points (`D:\`, `\\server\share`).
+pub(crate) fn normalize_disk_match_path(path: &Path) -> PathBuf {
+    let Some(s) = path.to_str() else {
+        return path.to_path_buf();
+    };
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+pub(crate) fn probe_storage_space_bytes(path: &Path) -> Option<(u64, u64)> {
     use sysinfo::{DiskExt, System, SystemExt};
     let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let target = normalize_disk_match_path(&canonical);
     let mut system = System::new();
     system.refresh_disks_list();
     let disk = system
         .disks()
         .iter()
-        .filter(|disk| canonical.starts_with(disk.mount_point()))
-        .max_by_key(|disk| disk.mount_point().as_os_str().len())?;
-    Some(disk.available_space())
+        .filter(|disk| target.starts_with(normalize_disk_match_path(disk.mount_point())))
+        .max_by_key(|disk| {
+            normalize_disk_match_path(disk.mount_point())
+                .as_os_str()
+                .len()
+        })?;
+    Some((disk.available_space(), disk.total_space()))
+}
+
+pub(crate) fn probe_storage_free_bytes(path: &Path) -> Option<u64> {
+    probe_storage_space_bytes(path).map(|(available, _)| available)
 }
 
 /// Minimum recommended `/dev/shm` free capacity (256 MiB) for large Linux deployments.
@@ -849,5 +873,14 @@ Max open files            1024                 1048576              files
             check_nofile_soft_limit(u64::MAX).severity,
             CheckSeverity::Ok
         );
+    }
+
+    #[test]
+    fn doctor_normalizes_windows_verbatim_paths_for_disk_matching() {
+        let normalized = normalize_disk_match_path(Path::new(r"\\?\D:\tmp\mainnet-full-sync\data"));
+        assert!(normalized.starts_with(Path::new(r"D:\")));
+        assert_eq!(normalized, Path::new(r"D:\tmp\mainnet-full-sync\data"));
+        let unc = normalize_disk_match_path(Path::new(r"\\?\UNC\server\share\neo"));
+        assert_eq!(unc, Path::new(r"\\server\share\neo"));
     }
 }

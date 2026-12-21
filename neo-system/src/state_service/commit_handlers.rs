@@ -389,6 +389,9 @@ pub struct StateServiceCommitHandlers {
     async_folds_batch_roots: Arc<AtomicBool>,
     /// Lock-free mirror of `AsyncStateRootConfig::journal_changesets`.
     async_journals_changesets: Arc<AtomicBool>,
+    /// When `true` (offline `.acc` fast-sync with explicit checkpoint barriers),
+    /// skips writing and deleting per-block `0xf5` crash-recovery journal rows.
+    async_fast_sync_skip_journal: Arc<AtomicBool>,
     /// Block changeset staged during committing while `async_pipeline` is enabled.
     pending_async_work: Arc<Mutex<Option<crate::state_service::async_pipeline::AsyncBlockWork>>>,
     /// Active physical write-back batch nesting depth for deferring async MPT submission

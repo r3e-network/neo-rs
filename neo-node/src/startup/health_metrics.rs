@@ -277,12 +277,21 @@ pub(crate) fn spawn_metrics_pump(
             {
                 let system = std::sync::Arc::clone(&disk_system);
                 if let Ok(Some((available, total))) = tokio::task::spawn_blocking(move || {
+                    let target = crate::ops::doctor::normalize_disk_match_path(&storage_path);
                     let mut sys = system.lock();
                     sys.refresh_disks_list();
                     sys.disks()
                         .iter()
-                        .filter(|disk| storage_path.starts_with(disk.mount_point()))
-                        .max_by_key(|disk| disk.mount_point().as_os_str().len())
+                        .filter(|disk| {
+                            target.starts_with(crate::ops::doctor::normalize_disk_match_path(
+                                disk.mount_point(),
+                            ))
+                        })
+                        .max_by_key(|disk| {
+                            crate::ops::doctor::normalize_disk_match_path(disk.mount_point())
+                                .as_os_str()
+                                .len()
+                        })
                         .map(|disk| (disk.available_space(), disk.total_space()))
                 })
                 .await

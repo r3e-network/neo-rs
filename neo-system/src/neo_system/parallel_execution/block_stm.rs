@@ -48,6 +48,10 @@ const DEFAULT_MIN_BLOCK_STM_TXS: usize = 2;
 /// Minimum transaction count required when parallel scheduling is not forced.
 const MIN_UNFORCED_PARALLEL_TXS: usize = 10;
 
+/// Minimum non-fast (smart-contract / `NeoToken`) transaction count that
+/// justifies waking Block-STM even on blocks shorter than [`MIN_UNFORCED_PARALLEL_TXS`].
+const MIN_DYNAMIC_PARALLEL_TXS: usize = 8;
+
 /// Fast-op-dominated blocks at or below this count run faster inline on the
 /// caller thread (avoiding Rayon wakeup, overlay, and RwSet overhead).
 const INLINE_FAST_OP_THRESHOLD: usize = 48;
@@ -117,25 +121,34 @@ impl BlockStmTransactionLoop {
         let mut partition = DagPartition::analyze(transactions);
 
         // Cost-aware gate: skip Rayon wakeup + MVCC overlay overhead when the
-        // block has no cross-component parallelism, fewer than 10 transactions,
-        // or small fast-op/single-component dominance.
+        // block has no cross-component parallelism, or when a short block lacks
+        // multi-contract dynamic work.
         if !self.force_parallel {
             let non_pure_components = partition
                 .components
                 .iter()
                 .filter(|comp| {
-                    comp.iter()
-                        .any(|&i| !matches!(partition.footprints[i], super::dag_partition::TxFootprint::Pure))
+                    comp.iter().any(|&i| {
+                        !matches!(
+                            partition.footprints[i],
+                            super::dag_partition::TxFootprint::Pure
+                        )
+                    })
                 })
                 .count();
-            if partition.components.len() <= 1
-                || transactions.len() < MIN_UNFORCED_PARALLEL_TXS
-                || (transactions.len() <= INLINE_FAST_OP_THRESHOLD
-                    && (partition.all_fast_eligible
-                        || partition.non_fast_count <= 2
-                        || non_pure_components <= 1))
-            {
+            if partition.components.len() <= 1 || non_pure_components <= 1 {
                 return Ok(false);
+            }
+            let has_multi_dynamic_work = partition.non_fast_count >= MIN_DYNAMIC_PARALLEL_TXS;
+            if !has_multi_dynamic_work {
+                if transactions.len() < MIN_UNFORCED_PARALLEL_TXS {
+                    return Ok(false);
+                }
+                if transactions.len() <= INLINE_FAST_OP_THRESHOLD
+                    && (partition.all_fast_eligible || partition.non_fast_count <= 1)
+                {
+                    return Ok(false);
+                }
             }
         }
         if !*recorded_block {
@@ -468,7 +481,7 @@ impl TransactionLoopStrategy for BlockStmTransactionLoop {
         let effective_min = if self.force_parallel {
             self.min_transactions
         } else {
-            self.min_transactions.max(MIN_UNFORCED_PARALLEL_TXS)
+            self.min_transactions.max(MIN_DYNAMIC_PARALLEL_TXS)
         };
         if transactions.len() < effective_min {
             return self.run_serially(engines, context, transaction_states);

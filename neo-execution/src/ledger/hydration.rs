@@ -374,6 +374,150 @@ pub fn hydrate_ledger(
     Ok(())
 }
 
+/// Hydrates only the bounded trailing window after a clean shutdown.
+///
+/// Verifies the tip pointer, genesis integrity (when `current_height > 0`), and
+/// full continuity/hash linkage of the trailing `DEFAULT_BLOCK_CACHE_CAPACITY`
+/// window in O(1) time before touching runtime caches.
+pub fn hydrate_ledger_trailing_window(
+    store_cache: &StoreCache,
+    ledger: &Arc<LedgerContext>,
+    header_cache: &Arc<HeaderCache>,
+) -> LedgerHydrationResult<()> {
+    let ledger_contract = LedgerContract::new();
+    let (current_height, current_hash) = read_pointer(&ledger_contract, store_cache)?;
+    if !has_genesis(&ledger_contract, store_cache, current_height, &current_hash)? {
+        return Ok(());
+    }
+
+    if current_height > 0 {
+        let genesis_indexed = ledger_contract
+            .get_block_hash_by_index(store_cache, 0)
+            .map_err(|error| LedgerHydrationError::HashRead {
+                index: 0,
+                message: error.to_string(),
+            })?
+            .ok_or(LedgerHydrationError::MissingBlock { index: 0 })?;
+        let genesis = ledger_contract
+            .get_block(store_cache, HashOrIndex::Index(0))
+            .map_err(|error| LedgerHydrationError::BlockRead {
+                index: 0,
+                message: error.to_string(),
+            })?
+            .ok_or(LedgerHydrationError::MissingBlock { index: 0 })?;
+        if genesis.index() != 0 {
+            return Err(LedgerHydrationError::IndexMismatch {
+                index: 0,
+                actual: genesis.index(),
+            });
+        }
+        if genesis.prev_hash() != &UInt256::zero() {
+            return Err(LedgerHydrationError::BrokenLink {
+                index: 0,
+                expected: UInt256::zero(),
+                actual: *genesis.prev_hash(),
+            });
+        }
+        let genesis_hash = genesis.hash();
+        if genesis_hash != genesis_indexed {
+            return Err(LedgerHydrationError::HashMismatch {
+                index: 0,
+                indexed: genesis_indexed,
+                computed: genesis_hash,
+            });
+        }
+    }
+
+    let window = u32::try_from(crate::ledger::DEFAULT_BLOCK_CACHE_CAPACITY).unwrap_or(u32::MAX);
+    let start_index = current_height.saturating_add(1).saturating_sub(window);
+    let mut previous_hash = if start_index == 0 {
+        UInt256::zero()
+    } else {
+        let parent_index = start_index - 1;
+        ledger_contract
+            .get_block_hash_by_index(store_cache, parent_index)
+            .map_err(|error| LedgerHydrationError::HashRead {
+                index: parent_index,
+                message: error.to_string(),
+            })?
+            .ok_or(LedgerHydrationError::MissingBlock {
+                index: parent_index,
+            })?
+    };
+
+    let count = current_height.saturating_sub(start_index).saturating_add(1) as usize;
+    let mut validated = Vec::with_capacity(count);
+    for index in start_index..=current_height {
+        let indexed_hash = ledger_contract
+            .get_block_hash_by_index(store_cache, index)
+            .map_err(|error| LedgerHydrationError::HashRead {
+                index,
+                message: error.to_string(),
+            })?
+            .ok_or(LedgerHydrationError::MissingBlock { index })?;
+        let block = ledger_contract
+            .get_block(store_cache, HashOrIndex::Index(index))
+            .map_err(|error| LedgerHydrationError::BlockRead {
+                index,
+                message: error.to_string(),
+            })?
+            .ok_or(LedgerHydrationError::MissingBlock { index })?;
+
+        if block.index() != index {
+            return Err(LedgerHydrationError::IndexMismatch {
+                index,
+                actual: block.index(),
+            });
+        }
+        let block_hash = block.hash();
+        if block_hash != indexed_hash {
+            return Err(LedgerHydrationError::HashMismatch {
+                index,
+                indexed: indexed_hash,
+                computed: block_hash,
+            });
+        }
+        if block.prev_hash() != &previous_hash {
+            return Err(LedgerHydrationError::BrokenLink {
+                index,
+                expected: previous_hash,
+                actual: *block.prev_hash(),
+            });
+        }
+        previous_hash = block_hash;
+        validated.push(block);
+    }
+
+    if current_hash != previous_hash {
+        return Err(LedgerHydrationError::TipHashMismatch {
+            pointer: current_hash,
+            tip: previous_hash,
+        });
+    }
+
+    for block in validated {
+        let index = block.index();
+        let header = block.header.clone();
+        ledger
+            .insert_block(block)
+            .map_err(|error| LedgerHydrationError::CacheInsert {
+                index,
+                message: error.to_string(),
+            })?;
+        header_cache.add(header);
+    }
+    ledger.record_tip(current_height);
+
+    tracing::info!(
+        target: "neo::ledger",
+        height = current_height,
+        window_start = start_index,
+        window_blocks = count,
+        "Trailing-window storage hydration completed successfully"
+    );
+    Ok(())
+}
+
 /// Hydrates only the persisted tip for a checkpoint-gated offline replay.
 ///
 /// This deliberately does not replace full chain hydration for online nodes. The
@@ -698,5 +842,54 @@ mod tests {
             header_cache.last().map(|h| h.index()),
             Some((total - 1) as u32)
         );
+    }
+
+    #[test]
+    fn trailing_window_hydrates_small_and_large_chains() {
+        let mut small_cache = empty_cache();
+        let small = chain(5);
+        persist_blocks(&mut small_cache, &small);
+        let ledger = Arc::new(LedgerContext::default());
+        let headers = Arc::new(HeaderCache::new());
+        hydrate_ledger_trailing_window(&small_cache, &ledger, &headers).expect("small trailing");
+        assert_eq!(ledger.current_height(), 4);
+        assert_eq!(headers.count(), 5);
+
+        let mut large_cache = empty_cache();
+        let total = crate::ledger::DEFAULT_BLOCK_CACHE_CAPACITY + 24;
+        let large = chain(total as u32);
+        persist_blocks(&mut large_cache, &large);
+        let large_ledger = Arc::new(LedgerContext::default());
+        let large_headers = Arc::new(HeaderCache::new());
+        hydrate_ledger_trailing_window(&large_cache, &large_ledger, &large_headers)
+            .expect("large trailing");
+        assert_eq!(large_ledger.current_height(), (total - 1) as u32);
+        assert_eq!(
+            large_headers.count(),
+            crate::ledger::DEFAULT_BLOCK_CACHE_CAPACITY
+        );
+        assert!(!large_headers.full());
+        assert_eq!(
+            large_headers.first_index(),
+            Some(24)
+        );
+        assert_eq!(large_headers.last().map(|h| h.index()), Some((total - 1) as u32));
+    }
+
+    #[test]
+    fn trailing_window_rejects_broken_link_without_partial_mutation() {
+        let mut store_cache = empty_cache();
+        let genesis = block(0, UInt256::zero());
+        let b1 = block(1, genesis.hash());
+        let broken = block(2, UInt256::from([9u8; 32]));
+        persist_blocks(&mut store_cache, &[genesis, b1, broken]);
+
+        let ledger = Arc::new(LedgerContext::default());
+        let headers = Arc::new(HeaderCache::new());
+        let err = hydrate_ledger_trailing_window(&store_cache, &ledger, &headers)
+            .expect_err("broken trailing link must fail closed");
+        assert!(matches!(err, LedgerHydrationError::BrokenLink { index: 2, .. }));
+        assert_eq!(headers.count(), 0);
+        assert!(ledger.block_hash_at(0).is_none());
     }
 }

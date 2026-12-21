@@ -919,3 +919,49 @@ async fn block_stm_isolates_policy_deploy_and_oracle_side_effects() {
         }
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn block_stm_engages_for_small_multi_dynamic_block() {
+    let settings = ProtocolSettings::testnet();
+    let accounts = [
+        account(0x31),
+        account(0x32),
+        account(0x33),
+        account(0x34),
+        account(0x35),
+        account(0x36),
+        account(0x37),
+        account(0x38),
+    ];
+    let funds: Vec<(UInt160, i64)> = accounts.iter().map(|&a| (a, 200_000_000_000)).collect();
+    let dynamic_script = vec![
+        OpCode::PUSH1.byte(),
+        OpCode::PUSH2.byte(),
+        OpCode::ADD.byte(),
+        OpCode::DROP.byte(),
+        OpCode::RET.byte(),
+    ];
+    let txs: Vec<Transaction> = accounts
+        .iter()
+        .enumerate()
+        .map(|(i, &a)| make_tx(50 + i as u32, a, dynamic_script.clone()))
+        .collect();
+
+    let (s_obs, s_store, _) =
+        run_with_strategy(settings.clone(), ExecutionMode::Auto, &funds, &txs, false).await;
+    let (p_obs, p_store, p_stats) =
+        run_with_strategy(settings.clone(), ExecutionMode::Auto, &funds, &txs, true).await;
+    assert_eq!(p_obs, s_obs);
+    assert_eq!(p_store, s_store);
+    assert_eq!(
+        p_stats.speculative_blocks, 1,
+        "8-tx dynamic block should engage Block-STM without waiting for 10 txs"
+    );
+    assert_eq!(p_stats.conflicts, 0);
+
+    let (tiny_obs, tiny_store, tiny_stats) =
+        run_with_strategy(settings, ExecutionMode::Auto, &funds[..4], &txs[..4], true).await;
+    assert_eq!(tiny_stats.speculative_blocks, 0);
+    assert_eq!(tiny_obs.len(), 6);
+    assert!(!tiny_store.is_empty());
+}

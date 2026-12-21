@@ -24,7 +24,7 @@ pub(crate) const MAX_EMPTY_BATCH_SIZE: usize =
     neo_system::NeoSystem::MAX_EMPTY_BLOCK_WRITE_BACK_BLOCKS;
 
 /// Default periodic durable checkpoint interval for `.acc` imports.
-pub(crate) const DEFAULT_IMPORT_FLUSH_INTERVAL: u64 = 100_000;
+pub(crate) const DEFAULT_IMPORT_FLUSH_INTERVAL: u64 = 1_000_000;
 
 /// Numbers that decide when decoded transaction-free blocks are persisted.
 ///
