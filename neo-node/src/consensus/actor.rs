@@ -109,6 +109,8 @@ impl ConsensusActor {
         self.pending_block = None;
         self.missing_transactions = None;
         self.proposal_rejected = false;
+        #[cfg(feature = "ai-diagnostics")]
+        crate::ai_agent_host::set_unpersisted_commit(false);
     }
 
     pub(super) fn sync_view_from_service(&mut self) {
@@ -425,6 +427,8 @@ impl ConsensusActor {
         // that were built before this node finished persisting the parent.
         let prev_timestamp = block.header.timestamp();
         self.candidate_template = None;
+        #[cfg(feature = "ai-diagnostics")]
+        crate::ai_agent_host::set_unpersisted_commit(false);
         self.start_round(next_index, hash, prev_timestamp);
     }
 
@@ -501,6 +505,8 @@ impl ConsensusActor {
                 if !self.authorize_block_commit(&block_data) {
                     return;
                 }
+                #[cfg(feature = "ai-diagnostics")]
+                crate::ai_agent_host::set_unpersisted_commit(true);
                 self.pending_block = Some(block_data);
                 self.try_finalize_pending_block(Self::current_time_ms());
             }
@@ -576,6 +582,11 @@ impl ConsensusActor {
             return;
         }
 
+        #[cfg(feature = "ai-diagnostics")]
+        if payload.message_type == ConsensusMessageType::Commit {
+            crate::ai_agent_host::set_unpersisted_commit(true);
+        }
+
         if payload.message_type == neo_consensus::ConsensusMessageType::PrepareRequest
             && let Ok(req) = neo_consensus::messages::PrepareRequestMessage::deserialize_body(
                 &payload.data,
@@ -599,6 +610,8 @@ impl ConsensusActor {
     pub(super) async fn run(mut self, cancel: CancellationToken, manual_start: bool) {
         let mut persist_rx = self.system.event_bus().subscribe_persist_completed();
         let mut relay_rx = self.system.event_bus().subscribe_relay_outcome();
+        #[cfg(feature = "ai-diagnostics")]
+        let recovery_notify = crate::ai_agent_host::consensus_recovery_notify();
         let mut timer = tokio::time::interval_at(
             tokio::time::Instant::now() + Duration::from_secs(1),
             Duration::from_secs(1),
@@ -610,9 +623,19 @@ impl ConsensusActor {
         }
 
         loop {
+            #[cfg(feature = "ai-diagnostics")]
+            let recovery_wait = recovery_notify.notified();
+            #[cfg(not(feature = "ai-diagnostics"))]
+            let recovery_wait = std::future::pending::<()>();
             tokio::select! {
                 biased;
                 () = cancel.cancelled() => break,
+                () = recovery_wait => {
+                    warn!(target: "neo::consensus", "autonomous recovery signal received; refreshing consensus timers and recovery state");
+                    self.recovery_requested = false;
+                    self.request_recovery_on_start();
+                    self.on_timer_tick();
+                }
                 evt = async {
                     match self.event_rx.as_mut() {
                         Some(rx) => rx.recv().await,

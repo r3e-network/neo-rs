@@ -22,16 +22,21 @@ pub(crate) use neo_keystore::tee_runtime::{
 /// service so submissions are answered with an attestation report containing
 /// the enclave measurements.
 pub(crate) struct PrivacySubmitter {
+    runtime: Arc<TeeRuntime>,
     kem: Arc<KeyEncapsulation>,
     attestation: AttestationService,
 }
 
 /// Builds the host-side submitter for the encrypted RPC submission endpoint.
 /// Returns `None` when privacy mode is off (no intake KEM is installed).
-pub(crate) fn privacy_submitter(runtime: &TeeRuntime) -> Option<Arc<PrivacySubmitter>> {
+pub(crate) fn privacy_submitter(runtime: &Arc<TeeRuntime>) -> Option<Arc<PrivacySubmitter>> {
     let kem = runtime.intake_kem().cloned()?;
     let attestation = AttestationService::new(runtime.enclave.clone()).ok()?;
-    Some(Arc::new(PrivacySubmitter { kem, attestation }))
+    Some(Arc::new(PrivacySubmitter {
+        runtime: Arc::clone(runtime),
+        kem,
+        attestation,
+    }))
 }
 
 impl neo_rpc_server::EncryptedTransactionSubmitter for PrivacySubmitter {
@@ -61,6 +66,51 @@ impl neo_rpc_server::EncryptedTransactionSubmitter for PrivacySubmitter {
             .generate_report(b"neo-node-privacy-submission")
             .map_err(|err| err.to_string())?;
         Ok(report.to_bytes())
+    }
+
+    fn submit_ciphertext(
+        &self,
+        tx_hash: &neo_primitives::UInt256,
+        ciphertext: &neo_rpc_server::MempoolCiphertext,
+    ) -> Result<(), String> {
+        let tx = self.open_encrypted(tx_hash, ciphertext)?;
+        let mut sender = [0u8; 20];
+        if let Some(script_hash) = tx.sender() {
+            sender.copy_from_slice(script_hash.as_bytes().as_ref());
+        }
+        let hash_bytes = tx_hash.as_bytes();
+        let network_fee = tx.network_fee();
+        let system_fee = tx.system_fee();
+        // Drop decoded plaintext before inserting the encrypted envelope only.
+        drop(tx);
+        self.runtime
+            .mempool
+            .add_ciphertext(
+                hash_bytes,
+                ciphertext.as_bytes().to_vec(),
+                network_fee,
+                system_fee,
+                sender,
+            )
+            .map(|_| ())
+            .map_err(|err| err.to_string())
+    }
+
+    fn privacy_info(&self) -> Result<serde_json::Value, String> {
+        let report = self.attestation_report()?;
+        let kem_mode = match self.kem.mode_byte() {
+            neo_keystore::tee_mempool::MODE_COMMITTEE_KEY => "committee_key",
+            neo_keystore::tee_mempool::MODE_TEE_SEALED_KEY => "tee_sealed_key",
+            _ => "unknown",
+        };
+        Ok(serde_json::json!({
+            "enabled": true,
+            "kemmode": kem_mode,
+            "epochid": self.kem.epoch_id(),
+            "hardwareattested": self.runtime.hardware_attested(),
+            "poolsize": self.runtime.mempool.len(),
+            "attestationreport": neo_cryptography::Base64::encode(report),
+        }))
     }
 }
 
@@ -112,8 +162,10 @@ mod tests {
     #[test]
     fn privacy_disabled_by_default_keeps_plaintext_runtime() {
         let temp = tempdir().unwrap();
-        let runtime = TeeRuntime::new(temp.path().to_path_buf(), "batched", 1000)
-            .expect("TEE runtime (privacy off)");
+        let runtime = Arc::new(
+            TeeRuntime::new(temp.path().to_path_buf(), "batched", 1000)
+                .expect("TEE runtime (privacy off)"),
+        );
 
         // No encryption engine is installed: no privacy flag, no intake KEM,
         // no encrypted-submission submitter.
@@ -135,16 +187,18 @@ mod tests {
     #[test]
     fn privacy_mode_committee_intake_kem_uses_configured_secret() {
         let temp = tempdir().unwrap();
-        let runtime = TeeRuntime::with_privacy(
-            temp.path().to_path_buf(),
-            "batched",
-            1000,
-            PrivacyEncryption::CommitteeKey {
-                epoch_id: 9,
-                secret: [0x21u8; 32].into(),
-            },
-        )
-        .expect("TEE runtime with committee privacy");
+        let runtime = Arc::new(
+            TeeRuntime::with_privacy(
+                temp.path().to_path_buf(),
+                "batched",
+                1000,
+                PrivacyEncryption::CommitteeKey {
+                    epoch_id: 9,
+                    secret: [0x21u8; 32].into(),
+                },
+            )
+            .expect("TEE runtime with committee privacy"),
+        );
 
         assert!(runtime.privacy_enabled());
         let submitter = privacy_submitter(&runtime).expect("privacy submitter");
@@ -179,5 +233,24 @@ mod tests {
         let parsed = AttestationReport::from_bytes(&report).expect("parse report");
         assert_ne!(parsed.mrenclave, [0u8; 32]);
         assert_ne!(parsed.mrsigner, [0u8; 32]);
+
+        // Sealed intake admits ciphertext directly into TeeMempool with shared
+        // committee KEM so resolve_pending decrypts it for proposal extraction.
+        submitter
+            .submit_ciphertext(&tx.hash(), &wire_ciphertext)
+            .expect("submit ciphertext");
+        assert_eq!(runtime.mempool.len(), 1);
+        let summary = runtime.mempool.resolve_pending();
+        assert_eq!(summary.resolved, 1);
+        assert_eq!(summary.rejected, 0);
+        let ordered = runtime.mempool.get_ordered_transactions(1);
+        assert_eq!(ordered.len(), 1);
+        assert_eq!(ordered[0].0, tx.hash().as_bytes());
+        assert_eq!(ordered[0].1, tx.to_bytes());
+
+        let info = submitter.privacy_info().expect("privacy info");
+        assert_eq!(info["enabled"], serde_json::json!(true));
+        assert_eq!(info["kemmode"], serde_json::json!("committee_key"));
+        assert_eq!(info["epochid"], serde_json::json!(9));
     }
 }

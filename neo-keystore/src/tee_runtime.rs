@@ -11,8 +11,7 @@ use crate::tee::{
     wallet::TeeWalletProvider,
 };
 use crate::tee_mempool::{
-    CommitteeEpochKey, ContentEncryptionConfig, EncryptionMode, FairOrderingPolicy,
-    KeyEncapsulation, TeeMempool, TeeMempoolConfig,
+    CommitteeEpochKey, FairOrderingPolicy, KeyEncapsulation, TeeMempool, TeeMempoolConfig,
 };
 use neo_cryptography::Hex;
 use parking_lot::RwLock;
@@ -424,22 +423,8 @@ impl TeeRuntime {
             batch_interval: Duration::from_millis(100),
             encrypt_contents: privacy.is_some(),
         };
-        let mempool = match privacy {
-            Some(PrivacyEncryption::CommitteeKey { epoch_id, .. }) => {
-                TeeMempool::with_content_encryption(
-                    enclave.clone(),
-                    mempool_config,
-                    ContentEncryptionConfig {
-                        mode: EncryptionMode::CommitteeKey {
-                            epoch_id: *epoch_id,
-                        },
-                    },
-                )?
-            }
-            _ => TeeMempool::new(enclave.clone(), mempool_config)?,
-        };
-
-        // Client-facing intake KEM for the encrypted submission endpoint.
+        // Client-facing intake KEM shared with the TEE mempool so submitted
+        // encrypted envelopes and deferred `resolve_pending` use the same key.
         let intake_kem = privacy.map(|mode| match mode {
             PrivacyEncryption::CommitteeKey { epoch_id, secret } => Arc::new(
                 KeyEncapsulation::CommitteeKey(CommitteeEpochKey::from_secret(*epoch_id, **secret)),
@@ -448,6 +433,10 @@ impl TeeRuntime {
                 Arc::new(KeyEncapsulation::TeeSealed(enclave.clone()))
             }
         });
+        let mempool = match &intake_kem {
+            Some(kem) => TeeMempool::with_kem(enclave.clone(), mempool_config, Arc::clone(kem))?,
+            None => TeeMempool::new(enclave.clone(), mempool_config)?,
+        };
 
         // Create wallet provider
         let wallet_provider = TeeWalletProvider::new(enclave.clone())?;

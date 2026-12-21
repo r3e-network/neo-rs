@@ -176,7 +176,13 @@ async fn tee_ordered_candidates_fail_closed_against_local_view() {
 
     // ...but the local isolation view never verified it, so the
     // intersection is empty and no candidate is produced.
-    let candidates = MempoolCandidateSource::tee_ordered_candidates(&runtime, &pool, 10);
+    let candidates = MempoolCandidateSource::tee_ordered_candidates(
+        &runtime,
+        &pool,
+        system.tx_firewall(),
+        system.current_block_index(),
+        10,
+    );
     assert!(
         candidates.is_empty(),
         "TEE-ordered hashes must fail closed against the local isolation view"

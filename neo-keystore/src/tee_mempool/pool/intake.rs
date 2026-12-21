@@ -13,12 +13,24 @@ impl TeeMempool {
     pub fn new(enclave: Arc<TeeEnclave>, config: TeeMempoolConfig) -> TeeResult<Self> {
         let encryption = if config.encrypt_contents {
             Some(ContentEncryption {
-                kem: KeyEncapsulation::TeeSealed(enclave.clone()),
+                kem: Arc::new(KeyEncapsulation::TeeSealed(enclave.clone())),
             })
         } else {
             None
         };
         Self::with_encryption(enclave, config, encryption)
+    }
+
+    /// Create a new TEE mempool sharing an explicit [`KeyEncapsulation`] handle
+    /// so client-facing intake envelopes and deferred `resolve_pending` share
+    /// the exact same epoch key.
+    pub fn with_kem(
+        enclave: Arc<TeeEnclave>,
+        mut config: TeeMempoolConfig,
+        kem: Arc<KeyEncapsulation>,
+    ) -> TeeResult<Self> {
+        config.encrypt_contents = true;
+        Self::with_encryption(enclave, config, Some(ContentEncryption { kem }))
     }
 
     /// Create a new TEE mempool with encrypted contents (Privacy Mode Phase A).
@@ -38,10 +50,10 @@ impl TeeMempool {
         encryption: ContentEncryptionConfig,
     ) -> TeeResult<Self> {
         let kem = match encryption.mode {
-            EncryptionMode::CommitteeKey { epoch_id } => {
-                KeyEncapsulation::CommitteeKey(CommitteeEpochKey::generate(epoch_id))
-            }
-            EncryptionMode::TeeSealedKey => KeyEncapsulation::TeeSealed(enclave.clone()),
+            EncryptionMode::CommitteeKey { epoch_id } => Arc::new(KeyEncapsulation::CommitteeKey(
+                CommitteeEpochKey::generate(epoch_id),
+            )),
+            EncryptionMode::TeeSealedKey => Arc::new(KeyEncapsulation::TeeSealed(enclave.clone())),
         };
         let mut config = config;
         config.encrypt_contents = true;
@@ -203,6 +215,98 @@ impl TeeMempool {
             Hex::encode(&tx_hash[..8])
         );
 
+        Ok(sequence)
+    }
+
+    /// Insert an already-encrypted [`MempoolCiphertext`] envelope directly as
+    /// [`ContentState::Encrypted`] without storing or broadcasting plaintext.
+    ///
+    /// Fails closed when content encryption is not enabled, capacity is full,
+    /// or `tx_hash` is already present.
+    pub fn add_ciphertext(
+        &self,
+        tx_hash: [u8; 32],
+        ciphertext_bytes: Vec<u8>,
+        network_fee: i64,
+        system_fee: i64,
+        sender: [u8; 20],
+    ) -> TeeResult<u64> {
+        if self.content_encryption.is_none() {
+            return Err(TeeError::Other(
+                "add_ciphertext requires content encryption to be enabled".to_string(),
+            ));
+        }
+        if ciphertext_bytes.len() > MAX_TEE_TX_DATA_BYTES.saturating_add(4096) {
+            return Err(TeeError::Other(
+                "Encrypted transaction envelope exceeds maximum size".to_string(),
+            ));
+        }
+        // Validate wire envelope header before accepting into pool.
+        let _ = MempoolCiphertext::decode(&ciphertext_bytes)?;
+
+        {
+            let transactions = self.transactions.read();
+            if transactions.len() >= self.config.capacity {
+                return Err(TeeError::MempoolFull);
+            }
+            if transactions.contains_key(&tx_hash) {
+                return Err(TeeError::Other("Transaction already in pool".to_string()));
+            }
+        }
+
+        let sequence = {
+            let mut counter = self.sequence_counter.write();
+            *counter += 1;
+            *counter
+        };
+        self.maybe_rotate_batch();
+        let batch_id = *self.current_batch.read();
+        let timing = TransactionTiming::new(sequence).with_batch(batch_id);
+        let reference_fee = if matches!(
+            self.config.ordering_policy,
+            FairOrderingPolicy::FcfsWithGasCap { .. }
+        ) {
+            self.fee_tracker.read().median()
+        } else {
+            0
+        };
+        let ordering_key = compute_ordering_key(
+            self.config.ordering_policy,
+            &timing,
+            &tx_hash,
+            network_fee,
+            reference_fee,
+        );
+        let entry = TeeMempoolEntry {
+            hash: tx_hash,
+            data: ciphertext_bytes,
+            timing,
+            ordering_key: ordering_key.clone(),
+            network_fee,
+            system_fee,
+            sender,
+            content_state: ContentState::Encrypted,
+            resolved_data: None,
+        };
+
+        let mut transactions = self.transactions.write();
+        let mut ordered = self.ordered.write();
+        if transactions.len() >= self.config.capacity {
+            return Err(TeeError::MempoolFull);
+        }
+        if transactions.contains_key(&tx_hash) {
+            return Err(TeeError::Other("Transaction already in pool".to_string()));
+        }
+        transactions.insert(tx_hash, entry);
+        if let Some(replaced_hash) = ordered.insert(ordering_key, tx_hash)
+            && replaced_hash != tx_hash
+        {
+            transactions.remove(&tx_hash);
+            return Err(TeeError::Other(
+                "Ordering index collision while inserting ciphertext".to_string(),
+            ));
+        }
+        self.fee_tracker.write().insert(network_fee);
         Ok(sequence)
     }
 

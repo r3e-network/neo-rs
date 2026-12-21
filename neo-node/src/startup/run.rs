@@ -400,7 +400,22 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
     );
 
     #[cfg(feature = "ai-diagnostics")]
-    let diagnostics_config = node_config.diagnostics.clone().unwrap_or_default();
+    let mut diagnostics_config = node_config.diagnostics.clone().unwrap_or_default();
+    #[cfg(feature = "ai-diagnostics")]
+    if cli.autopilot {
+        diagnostics_config.enabled = true;
+        diagnostics_config.observe_only = false;
+        diagnostics_config.allow_self_healing_sre = true;
+        diagnostics_config.allow_peer_quarantine = true;
+        diagnostics_config.allow_rpc_shield = true;
+        diagnostics_config.allow_mempool_fee_tuning = true;
+        diagnostics_config.allow_tx_blacklist = true;
+        diagnostics_config.allow_autonomous_tuning = true;
+        info!(
+            target: "neo::ai_agent",
+            "autopilot enabled: constitutionally clamped autonomous SRE & DoS defense active (consensus_restart remains opt-in)"
+        );
+    }
     #[cfg(feature = "ai-diagnostics")]
     let protected_peer_ips: Vec<std::net::IpAddr> = protocol_settings
         .seed_list
@@ -437,9 +452,9 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
         .configure_mempool(&diagnostics_config)
         .context("failed to configure diagnostics quarantine")?;
     #[cfg(not(feature = "ai-diagnostics"))]
-    if node_config.diagnostics.as_ref().is_some_and(|d| d.enabled) {
+    if cli.autopilot || node_config.diagnostics.as_ref().is_some_and(|d| d.enabled) {
         anyhow::bail!(
-            "AI diagnostics requested, but this neo-node binary was built without `--features ai-diagnostics`"
+            "AI diagnostics / --autopilot requested, but this neo-node binary was built without `--features ai-diagnostics`"
         );
     }
 

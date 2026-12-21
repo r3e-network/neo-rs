@@ -45,6 +45,8 @@ async fn privacy_rpc_endpoint_absent_without_runtime() {
         "no TEE runtime must not register the privacy endpoint"
     );
     assert!(!server.is_method_registered("sendrawtransactionencrypted"));
+    assert!(!server.is_method_registered("getprivacyinfo"));
+    assert!(!server.is_method_registered("getteeattestation"));
     assert!(!server.is_privacy_submission_enabled());
 
     system.shutdown().await.expect("shutdown");
@@ -66,6 +68,8 @@ async fn privacy_rpc_endpoint_absent_when_privacy_disabled() {
         "a privacy-disabled runtime must not register the privacy endpoint"
     );
     assert!(!server.is_method_registered("sendrawtransactionencrypted"));
+    assert!(!server.is_method_registered("getprivacyinfo"));
+    assert!(!server.is_method_registered("getteeattestation"));
     assert!(!server.is_privacy_submission_enabled());
 
     runtime.shutdown().expect("runtime shutdown");
@@ -95,6 +99,8 @@ async fn privacy_rpc_endpoint_registered_when_privacy_enabled() {
         "a privacy-enabled runtime must register the encrypted endpoint"
     );
     assert!(server.is_method_registered("sendrawtransactionencrypted"));
+    assert!(server.is_method_registered("getprivacyinfo"));
+    assert!(server.is_method_registered("getteeattestation"));
     assert!(server.is_privacy_submission_enabled());
 
     runtime.shutdown().expect("runtime shutdown");

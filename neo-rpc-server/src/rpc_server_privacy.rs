@@ -23,7 +23,6 @@ use crate::rpc_error::RpcError;
 use crate::rpc_helpers::{
     expect_base64_param_with_decode_message, expect_hash_param, internal_error, invalid_params,
 };
-use crate::rpc_relay;
 use crate::rpc_server::{RpcHandler, RpcServer};
 use neo_cryptography::Base64;
 use neo_primitives::UInt256;
@@ -92,6 +91,30 @@ pub trait EncryptedTransactionSubmitter: Send + Sync {
     /// Serialized enclave attestation report (including measurements) returned
     /// to submitting clients.
     fn attestation_report(&self) -> Result<Vec<u8>, String>;
+
+    /// Admits an encrypted envelope into the private TEE mempool without
+    /// inserting plaintext into the public mempool or broadcasting it over P2P.
+    ///
+    /// Returns the transaction hash on admission. Default implementation falls
+    /// back to validating via [`Self::open_encrypted`].
+    fn submit_ciphertext(
+        &self,
+        tx_hash: &UInt256,
+        ciphertext: &MempoolCiphertext,
+    ) -> Result<(), String> {
+        let _ = self.open_encrypted(tx_hash, ciphertext)?;
+        Ok(())
+    }
+
+    /// Returns client-facing privacy-mode metadata (KEM mode, epoch id,
+    /// attestation report) so callers can construct valid encrypted envelopes.
+    fn privacy_info(&self) -> Result<Value, String> {
+        let report = self.attestation_report()?;
+        Ok(json!({
+            "enabled": true,
+            "attestationreport": Base64::encode(report),
+        }))
+    }
 }
 
 /// Privacy-mode RPC method registration.
@@ -99,11 +122,34 @@ pub trait EncryptedTransactionSubmitter: Send + Sync {
 pub struct RpcServerPrivacy;
 
 impl RpcServerPrivacy {
-    /// Handlers for the opt-in encrypted submission endpoint.
+    /// Handlers for the opt-in encrypted submission and privacy-info endpoints.
     pub fn register_handlers() -> Vec<RpcHandler> {
         super::rpc_handlers![
             "sendrawtransactionencrypted" => Self::send_raw_transaction_encrypted,
+            "getprivacyinfo" => Self::get_privacy_info,
+            "getteeattestation" => Self::get_tee_attestation,
         ]
+    }
+
+    fn get_privacy_info(server: &RpcServer, _params: &[Value]) -> Result<Value, RpcError> {
+        let submitter = server
+            .privacy_submitter()
+            .ok_or_else(|| invalid_params("getprivacyinfo requires privacy mode to be enabled"))?;
+        submitter
+            .privacy_info()
+            .map_err(|err| internal_error(format!("Privacy info unavailable: {err}")))
+    }
+
+    fn get_tee_attestation(server: &RpcServer, _params: &[Value]) -> Result<Value, RpcError> {
+        let submitter = server.privacy_submitter().ok_or_else(|| {
+            invalid_params("getteeattestation requires privacy mode to be enabled")
+        })?;
+        let report = submitter
+            .attestation_report()
+            .map_err(|err| internal_error(format!("Attestation report unavailable: {err}")))?;
+        Ok(json!({
+            "attestationreport": Base64::encode(report),
+        }))
     }
 
     fn send_raw_transaction_encrypted(
@@ -127,29 +173,21 @@ impl RpcServerPrivacy {
             invalid_params(format!("Invalid encrypted transaction payload: {err}"))
         })?;
 
-        let transaction = submitter
-            .open_encrypted(&tx_hash, &ciphertext)
+        // Admit strictly into the encrypted TEE mempool — NEVER relay decrypted
+        // plaintext through the public tx_router_actor / P2P gossip layer.
+        submitter
+            .submit_ciphertext(&tx_hash, &ciphertext)
             .map_err(|err| invalid_params(format!("Encrypted transaction rejected: {err}")))?;
-
-        let relay_result = rpc_relay::with_relay_responder(server, move |reply| {
-            server
-                .system()
-                .tx_router_actor()
-                .try_enqueue_preverify_from((*transaction).clone(), true, Some(reply))
-                .map_err(|err| internal_error(err.clone()))
-        })?;
-        let mut result = rpc_relay::map_relay_result(relay_result)?;
 
         let report = submitter
             .attestation_report()
             .map_err(|err| internal_error(format!("Attestation report unavailable: {err}")))?;
-        if let Some(object) = result.as_object_mut() {
-            object.insert(
-                "attestationreport".to_string(),
-                json!(Base64::encode(report)),
-            );
-        }
 
-        Ok(result)
+        Ok(json!({
+            "hash": tx_hash.to_string(),
+            "privacy": true,
+            "relayed": false,
+            "attestationreport": Base64::encode(report),
+        }))
     }
 }

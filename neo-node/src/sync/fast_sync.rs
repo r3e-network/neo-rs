@@ -156,20 +156,48 @@ struct NgdNetworkPackages {
 struct NgdPackage {
     path: String,
     md5: String,
+    sha256: String,
     start: u32,
     end: u32,
 }
 
 impl NgdPackage {
-    /// A package is usable only when the catalog filled every field the
-    /// bootstrap depends on and `md5` is a 32-character hexadecimal digest.
+    /// A package is usable when the catalog filled every required field and
+    /// supplies either a 64-hex `sha256` digest or a 32-hex `md5` digest.
     fn is_usable(&self) -> bool {
-        !self.path.is_empty() && is_valid_md5_hex(&self.md5) && self.end > self.start
+        !self.path.is_empty()
+            && (is_valid_sha256_hex(&self.sha256) || is_valid_md5_hex(&self.md5))
+            && self.end > self.start
+    }
+
+    /// Preferred verification digest (`sha256` over `md5`).
+    fn preferred_checksum(&self) -> String {
+        if is_valid_sha256_hex(&self.sha256) {
+            self.sha256.to_ascii_lowercase()
+        } else {
+            self.md5.to_ascii_lowercase()
+        }
     }
 }
 
 fn is_valid_md5_hex(value: &str) -> bool {
     value.len() == 32 && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn is_valid_sha256_hex(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn catalog_package_file_name(package: &NgdPackage) -> String {
+    let lower_path = package.path.to_ascii_lowercase();
+    let ext = if lower_path.ends_with(".ncsp") {
+        "ncsp"
+    } else if lower_path.ends_with(".acc") {
+        "acc"
+    } else {
+        "zip"
+    };
+    format!("{}.{ext}", package.preferred_checksum())
 }
 
 fn validate_http_url(raw: &str, label: &str) -> Result<reqwest::Url> {
@@ -349,8 +377,12 @@ pub(crate) async fn run_ngd_fast_sync(
                 connections = opts.connections,
                 "fast sync: selected data package from catalog"
             );
-            let dest = cache_dir.join(format!("{}.zip", package.md5.to_lowercase()));
-            (package.path.clone(), dest, Some(package.md5.clone()))
+            let dest = cache_dir.join(catalog_package_file_name(package));
+            (
+                package.path.clone(),
+                dest,
+                Some(package.preferred_checksum()),
+            )
         }
         DownloadTarget::DirectPackage {
             url,
@@ -580,9 +612,16 @@ fn verify_package_archive_header(path: &Path) -> Result<()> {
     Ok(())
 }
 
-async fn verify_downloaded_file(path: &Path, expected_md5: Option<&str>) -> Result<()> {
-    if let Some(expected) = expected_md5 {
+async fn verify_downloaded_file(path: &Path, expected_checksum: Option<&str>) -> Result<()> {
+    if let Some(expected) = expected_checksum {
         let owned = path.to_path_buf();
+        if is_valid_sha256_hex(expected) {
+            let actual = tokio::task::spawn_blocking(move || file_sha256_hex(&owned)).await??;
+            if !actual.eq_ignore_ascii_case(expected) {
+                bail!("SHA-256 mismatch: expected {expected}, got {actual}");
+            }
+            return Ok(());
+        }
         let actual = tokio::task::spawn_blocking(move || file_md5_hex(&owned)).await??;
         if !actual.eq_ignore_ascii_case(expected) {
             bail!("MD5 mismatch: expected {expected}, got {actual}");
@@ -892,21 +931,32 @@ async fn download_package_with_options(
     opts: DownloadOptions,
 ) -> Result<()> {
     if dest.is_file() {
-        if let Some(md5) = expected_md5 {
+        if let Some(expected) = expected_md5 {
             let path = dest.to_path_buf();
-            let existing = tokio::task::spawn_blocking(move || file_md5_hex(&path)).await??;
-            if existing.eq_ignore_ascii_case(md5) {
+            let is_sha256 = is_valid_sha256_hex(expected);
+            let existing = tokio::task::spawn_blocking(move || {
+                if is_sha256 {
+                    file_sha256_hex(&path)
+                } else {
+                    file_md5_hex(&path)
+                }
+            })
+            .await??;
+            let label = if is_sha256 { "SHA-256" } else { "MD5" };
+            if existing.eq_ignore_ascii_case(expected) {
                 info!(
                     target: "neo::fast_sync",
                     path = %dest.display(),
-                    "fast sync: package archive already verified (MD5); reusing it"
+                    digest = label,
+                    "fast sync: package archive already verified; reusing it"
                 );
                 return Ok(());
             }
             warn!(
                 target: "neo::fast_sync",
                 path = %dest.display(),
-                "fast sync: local package archive does not match expected MD5; re-downloading"
+                digest = label,
+                "fast sync: local package archive does not match expected checksum; re-downloading"
             );
         } else if check_verified_marker(dest, url) {
             info!(
@@ -1053,7 +1103,9 @@ async fn download_attempt_single(
     if downloaded > MAX_DOWNLOAD_BYTES {
         bail!("fast sync resume offset exceeds maximum byte cap");
     }
-    let mut inline_md5 = (!resuming && expected_md5.is_some()).then(Md5::new);
+    let use_inline_sha256 = !resuming && expected_md5.is_some_and(is_valid_sha256_hex);
+    let mut inline_md5 = (!resuming && expected_md5.is_some() && !use_inline_sha256).then(Md5::new);
+    let mut inline_sha256 = use_inline_sha256.then(neo_cryptography::Sha256Hasher::new);
     let mut interval_bytes: u64 = 0;
     let mut last_log = Instant::now();
     let mut stream = response.bytes_stream();
@@ -1070,6 +1122,9 @@ async fn download_attempt_single(
             bail!("fast sync package exceeded maximum download cap");
         }
         if let Some(hasher) = inline_md5.as_mut() {
+            hasher.update(&chunk);
+        }
+        if let Some(hasher) = inline_sha256.as_mut() {
             hasher.update(&chunk);
         }
         file.write_all(&chunk).await?;
@@ -1092,15 +1147,26 @@ async fn download_attempt_single(
     drop(file);
 
     if let Some(expected) = expected_md5 {
-        let actual = if let Some(hasher) = inline_md5 {
+        let is_sha256 = is_valid_sha256_hex(expected);
+        let actual = if let Some(hasher) = inline_sha256 {
+            Hex::encode(hasher.finalize().as_slice())
+        } else if let Some(hasher) = inline_md5 {
             Hex::encode(hasher.finalize().as_slice())
         } else {
             let path = dest.to_path_buf();
-            tokio::task::spawn_blocking(move || file_md5_hex(&path)).await??
+            tokio::task::spawn_blocking(move || {
+                if is_sha256 {
+                    file_sha256_hex(&path)
+                } else {
+                    file_md5_hex(&path)
+                }
+            })
+            .await??
         };
+        let label = if is_sha256 { "SHA-256" } else { "MD5" };
         if !actual.eq_ignore_ascii_case(expected) {
             let _ = fs::remove_file(dest);
-            bail!("MD5 mismatch: expected {expected}, got {actual}");
+            bail!("{label} mismatch: expected {expected}, got {actual}");
         }
     } else if let Err(err) = verify_downloaded_file(dest, None).await {
         let _ = fs::remove_file(dest);
@@ -1183,6 +1249,22 @@ fn remove_package_files(zip_path: &Path, acc_path: &Path) {
 fn file_md5_hex(path: &Path) -> Result<String> {
     let mut file = fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
     let mut hasher = Md5::new();
+    let mut chunk = vec![0u8; MD5_CHUNK];
+    loop {
+        let read = file.read(&mut chunk)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&chunk[..read]);
+    }
+    let digest = hasher.finalize();
+    Ok(Hex::encode(digest.as_slice()))
+}
+
+/// Streaming SHA-256 hex digest of a (potentially multi-GiB) file.
+fn file_sha256_hex(path: &Path) -> Result<String> {
+    let mut file = fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let mut hasher = neo_cryptography::Sha256Hasher::new();
     let mut chunk = vec![0u8; MD5_CHUNK];
     loop {
         let read = file.read(&mut chunk)?;

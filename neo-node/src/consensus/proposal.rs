@@ -74,7 +74,13 @@ impl MempoolCandidateSource {
                     "privacy mode: rejected encrypted mempool entries are excluded from proposal candidates"
                 );
             }
-            return Self::tee_ordered_candidates(&runtime, &pool, limit);
+            return Self::tee_ordered_candidates(
+                &runtime,
+                &pool,
+                self.system.tx_firewall(),
+                self.system.current_block_index(),
+                limit,
+            );
         }
 
         #[cfg(any(feature = "ai-diagnostics", feature = "tee"))]
@@ -89,22 +95,21 @@ impl MempoolCandidateSource {
     }
 
     /// TEE ordered hash table intersected with the bounded local-only
-    /// isolation view. Network receive and external proposal paths never call
-    /// this API.
+    /// isolation view, plus resolved encrypted-intake transactions that were
+    /// never placed in the public plaintext mempool.
     #[cfg(feature = "tee")]
     pub(super) fn tee_ordered_candidates(
         runtime: &crate::keystore::tee_integration::TeeRuntime,
         pool: &std::sync::Arc<Mutex<neo_system::mempool::MemoryPool>>,
+        firewall: &neo_system::mempool::TxAnomalyFirewall,
+        current_height: u32,
         limit: usize,
     ) -> Vec<Arc<Transaction>> {
-        let tee_hashes = runtime
-            .mempool
-            .get_ordered_hashes(limit.saturating_mul(4).max(limit));
+        let scan = limit.saturating_mul(4).max(limit);
+        let resolved_entries = runtime.mempool.get_ordered_transactions(scan);
         let mut pool_guard = pool.lock();
-        let locally_allowed = pool_guard.local_proposal_transactions(
-            limit.saturating_mul(4).max(limit),
-            ConsensusActor::current_time_ms(),
-        );
+        let now_ms = ConsensusActor::current_time_ms();
+        let locally_allowed = pool_guard.local_proposal_transactions(scan, now_ms);
 
         let mut verified_by_hash = HashMap::new();
         for tx in &locally_allowed {
@@ -114,7 +119,7 @@ impl MempoolCandidateSource {
         let mut candidates = Vec::with_capacity(limit);
         let mut seen = HashSet::with_capacity(limit.saturating_mul(2));
 
-        for hash_bytes in tee_hashes {
+        for (hash_bytes, resolved_bytes) in resolved_entries {
             if candidates.len() >= limit {
                 break;
             }
@@ -122,13 +127,30 @@ impl MempoolCandidateSource {
             let Ok(hash) = UInt256::from_bytes(&hash_bytes) else {
                 continue;
             };
-            let Some(tx) = verified_by_hash.get(&hash) else {
+            if let Some(tx) = verified_by_hash.get(&hash) {
+                if seen.insert(tx.hash()) {
+                    candidates.push(Arc::clone(tx));
+                }
+                continue;
+            }
+
+            // Sealed privacy transaction submitted via sendrawtransactionencrypted:
+            // ONLY consider entries absent from the public pool so quarantined
+            // public-pool transactions can never bypass local isolation checks.
+            if pool_guard.contains_key(&hash) {
+                continue;
+            }
+            let Ok(tx) = Transaction::from_bytes(&resolved_bytes) else {
                 continue;
             };
-
-            let tx_hash = tx.hash();
-            if seen.insert(tx_hash) {
-                candidates.push(Arc::clone(tx));
+            if tx.hash() != hash || tx.valid_until_block() <= current_height {
+                continue;
+            }
+            if firewall.check_transaction(&tx, now_ms).is_some() {
+                continue;
+            }
+            if seen.insert(hash) {
+                candidates.push(Arc::new(tx));
             }
         }
 

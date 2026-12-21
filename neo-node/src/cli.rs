@@ -959,6 +959,10 @@ pub(crate) struct NodeCli {
     #[arg(long, default_value_t = false, help_heading = "Sync & Maintenance")]
     pub supervise: bool,
 
+    /// Enable the constitutionally clamped local autonomous self-healing SRE runtime (`ai-diagnostics` feature).
+    #[arg(long, default_value_t = false, help_heading = "Sync & Maintenance")]
+    pub autopilot: bool,
+
     /// Maximum consecutive crash restarts permitted by `--supervise` before circuit-breaking.
     #[arg(long, default_value_t = crate::ops::supervisor::DEFAULT_MAX_CRASH_RESTARTS, help_heading = "Sync & Maintenance")]
     pub max_crash_restarts: u32,

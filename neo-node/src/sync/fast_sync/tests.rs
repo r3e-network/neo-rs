@@ -394,6 +394,7 @@ fn ngd_package_is_usable_rejects_non_hex_or_path_traversal_md5() {
     let valid = super::NgdPackage {
         path: "https://sync.ngd.network/mainnet/full.zip".to_string(),
         md5: "0123456789abcdefABCDEF0123456789".to_string(),
+        sha256: String::new(),
         start: 0,
         end: 100,
     };
@@ -413,6 +414,19 @@ fn ngd_package_is_usable_rejects_non_hex_or_path_traversal_md5() {
         };
         assert!(!pkg.is_usable(), "accepted invalid md5 {bad_md5:?}");
     }
+
+    let ncsp_pkg = super::NgdPackage {
+        path: "https://mirror.example.org/neo/mainnet-2m.ncsp".to_string(),
+        md5: String::new(),
+        sha256: "a".repeat(64),
+        start: 0,
+        end: 2_000_000,
+    };
+    assert!(ncsp_pkg.is_usable());
+    assert_eq!(
+        super::catalog_package_file_name(&ncsp_pkg),
+        format!("{}.ncsp", "a".repeat(64))
+    );
 }
 
 #[test]

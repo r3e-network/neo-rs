@@ -26,7 +26,6 @@ mod pool;
 
 #[cfg(test)]
 pub use batcher::{ContractBatchScheduler, ExecBatch, SchedulingMetrics};
-#[cfg(test)]
 pub use crypto::{
     CIPHERTEXT_VERSION, MODE_COMMITTEE_KEY, MODE_TEE_SEALED_KEY, TEE_SEALED_EPOCH_ID,
 };

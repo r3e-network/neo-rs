@@ -255,7 +255,7 @@ impl Drop for TeeMempoolEntry {
 /// Internal content-encryption engine handle for an encrypted mempool.
 struct ContentEncryption {
     /// KEM provider used to wrap/unwrap per-payload data keys.
-    kem: KeyEncapsulation,
+    kem: Arc<KeyEncapsulation>,
 }
 
 /// TEE-protected mempool
@@ -355,6 +355,11 @@ impl TeeMempool {
         self.ordered.write().clear();
         self.fee_tracker.write().clear();
         info!("TEE mempool cleared");
+    }
+
+    /// Check if content encryption is enabled on this pool.
+    pub fn is_encrypted(&self) -> bool {
+        self.content_encryption.is_some()
     }
 
     /// Check if a transaction exists

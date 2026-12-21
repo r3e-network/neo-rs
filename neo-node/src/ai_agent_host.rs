@@ -329,15 +329,30 @@ impl ResourceHealthHost for SystemAiAgentHost {
     }
 }
 
+static HAS_UNPERSISTED_COMMIT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static CONSENSUS_RECOVERY_NOTIFY: OnceLock<Arc<tokio::sync::Notify>> = OnceLock::new();
+
+pub(crate) fn set_unpersisted_commit(pending: bool) {
+    HAS_UNPERSISTED_COMMIT.store(pending, std::sync::atomic::Ordering::Release);
+}
+
+pub(crate) fn consensus_recovery_notify() -> Arc<tokio::sync::Notify> {
+    Arc::clone(CONSENSUS_RECOVERY_NOTIFY.get_or_init(|| Arc::new(tokio::sync::Notify::new())))
+}
+
 impl ConsensusHost for SystemAiAgentHost {
     fn has_unpersisted_commit(&self) -> bool {
-        false
+        HAS_UNPERSISTED_COMMIT.load(std::sync::atomic::Ordering::Acquire)
     }
 
     fn recover_consensus(&self) -> Result<(), String> {
-        // Trigger a peer/frontier nudge so stalled consensus rounds re-sync cleanly.
+        // Trigger both sync/peer recovery and live ConsensusActor wake-up.
         let _ = self.system.task_manager_handle().recover_stalled_sync();
         let _ = self.system.local_node_handle().rebootstrap_seeds();
+        if let Some(notify) = CONSENSUS_RECOVERY_NOTIFY.get() {
+            notify.notify_one();
+        }
         Ok(())
     }
 }
