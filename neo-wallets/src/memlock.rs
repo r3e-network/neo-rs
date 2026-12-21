@@ -288,9 +288,7 @@ mod platform {
                     0,
                 )
             };
-            if raw == libc::MAP_FAILED {
-                panic!("mmap failed for LockedSecret");
-            }
+            assert!(raw != libc::MAP_FAILED, "mmap failed for LockedSecret");
             let ptr = NonNull::new(raw.cast::<[u8; N]>()).expect("mmap returned null");
             // SAFETY: `raw` is non-null, page-aligned, writable, and at least `N` bytes.
             unsafe {
@@ -300,6 +298,7 @@ mod platform {
             // SAFETY: `raw` is a live page-aligned mapping of `alloc_len` bytes.
             let locked = unsafe { libc::mlock(raw, alloc_len) == 0 };
             #[cfg(any(target_os = "linux", target_os = "android"))]
+            // SAFETY: `raw` is a valid anonymous mapping of `alloc_len` bytes.
             unsafe {
                 // Best-effort exclusion from core dumps (`MADV_DONTDUMP`).
                 let _ = libc::madvise(raw, alloc_len, libc::MADV_DONTDUMP);

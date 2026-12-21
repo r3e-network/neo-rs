@@ -1,18 +1,65 @@
 name: Release
+
 on:
   push:
     tags:
-    - v*
+      - 'v*'
   workflow_dispatch:
     inputs:
+      release_tag:
+        description: 'Target release tag to build and upload assets to (e.g. v1.0.0)'
+        required: false
+        type: string
+      skip_docker:
+        description: 'Skip Docker image build/push (useful when backfilling binary assets)'
+        required: false
+        default: false
+        type: boolean
       image_tag:
         description: 'Override Docker image tag (default: ref name or latest)'
         required: false
+        type: string
+
 env:
   REGISTRY: ghcr.io
   IMAGE_NAME: ${{ github.repository_owner }}/neo-rs
+  CARGO_INCREMENTAL: 0
+  CARGO_TERM_COLOR: always
+
 jobs:
+  resolve-tag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      release_tag: ${{ steps.resolve.outputs.release_tag }}
+      checkout_ref: ${{ steps.resolve.outputs.checkout_ref }}
+      publish_release: ${{ steps.resolve.outputs.publish_release }}
+    steps:
+      - name: Resolve release tag and checkout ref
+        id: resolve
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG_INPUT="${{ inputs.release_tag }}"
+          if [ -n "${TAG_INPUT}" ]; then
+            echo "release_tag=${TAG_INPUT}" >> "$GITHUB_OUTPUT"
+            echo "checkout_ref=${TAG_INPUT}" >> "$GITHUB_OUTPUT"
+            echo "publish_release=true" >> "$GITHUB_OUTPUT"
+          elif [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            REF_NAME="${GITHUB_REF##*/}"
+            echo "release_tag=${REF_NAME}" >> "$GITHUB_OUTPUT"
+            echo "checkout_ref=${GITHUB_REF}" >> "$GITHUB_OUTPUT"
+            echo "publish_release=true" >> "$GITHUB_OUTPUT"
+          else
+            SHORT_SHA="${GITHUB_SHA::7}"
+            echo "release_tag=dev-${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+            echo "checkout_ref=${GITHUB_REF}" >> "$GITHUB_OUTPUT"
+            echo "publish_release=false" >> "$GITHUB_OUTPUT"
+          fi
+
   docker-release:
+    needs: resolve-tag
+    if: ${{ github.event_name != 'workflow_dispatch' || !inputs.skip_docker }}
     runs-on: ubuntu-latest
     # The one job that may run past fifteen minutes, and only on a tag: a cold
     # fat-LTO build of the whole workspace does not fit the cap, and a release
@@ -24,39 +71,277 @@ jobs:
       # build provenance is signed with the job's OIDC token
       id-token: write
     steps:
-    - name: Checkout
-      uses: actions/checkout@v4
-    - name: Set up QEMU
-      uses: docker/setup-qemu-action@v3
-    - name: Set up Docker Buildx
-      uses: docker/setup-buildx-action@v3
-    - name: Log in to registry
-      uses: docker/login-action@v3
-      with:
-        registry: ${{ env.REGISTRY }}
-        username: ${{ github.actor }}
-        password: ${{ secrets.GITHUB_TOKEN }}
-    - name: Prepare tags
-      id: prep
-      run: "TAG_INPUT=\"${{ github.event.inputs.image_tag }}\"\nif [ -n \"$TAG_INPUT\"\
-        \ ]; then\n  echo \"tags=${REGISTRY}/${IMAGE_NAME}:${TAG_INPUT}\" >> \"$GITHUB_OUTPUT\"\
-        \nelif [[ \"${GITHUB_REF}\" == refs/tags/* ]]; then\n  REF_NAME=\"${GITHUB_REF##*/}\"\
-        \n  echo \"tags=${REGISTRY}/${IMAGE_NAME}:${REF_NAME},${REGISTRY}/${IMAGE_NAME}:latest\"\
-        \ >> \"$GITHUB_OUTPUT\"\nelse\n  echo \"tags=${REGISTRY}/${IMAGE_NAME}:latest\"\
-        \ >> \"$GITHUB_OUTPUT\"\nfi\n"
-    - name: Build and push
-      uses: docker/build-push-action@v6
-      with:
-        context: .
-        push: true
-        tags: ${{ steps.prep.outputs.tags }}
-        platforms: linux/amd64
-        # The image is a cold fat-LTO build of the whole workspace. Without
-        # layer caching it overran the previous 15-minute budget and the
-        # release silently never published.
-        cache-from: type=gha,scope=neo-rs-release
-        cache-to: type=gha,mode=max,scope=neo-rs-release
-        # SLSA build provenance and an SBOM are attached to the image as
-        # OCI attestations (`docker buildx imagetools inspect <ref>`).
-        provenance: true
-        sbom: true
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve-tag.outputs.checkout_ref }}
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+      - name: Log in to registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Prepare tags
+        id: prep
+        shell: bash
+        run: |
+          TAG_INPUT="${{ inputs.image_tag }}"
+          if [ -n "$TAG_INPUT" ]; then
+            echo "tags=${REGISTRY}/${IMAGE_NAME}:${TAG_INPUT}" >> "$GITHUB_OUTPUT"
+          elif [ "${{ needs.resolve-tag.outputs.publish_release }}" = "true" ]; then
+            REF_NAME="${{ needs.resolve-tag.outputs.release_tag }}"
+            echo "tags=${REGISTRY}/${IMAGE_NAME}:${REF_NAME},${REGISTRY}/${IMAGE_NAME}:latest" >> "$GITHUB_OUTPUT"
+          else
+            echo "tags=${REGISTRY}/${IMAGE_NAME}:latest" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.prep.outputs.tags }}
+          platforms: linux/amd64
+          # The image is a cold fat-LTO build of the whole workspace. Without
+          # layer caching it overran the previous 15-minute budget and the
+          # release silently never published.
+          cache-from: type=gha,scope=neo-rs-release
+          cache-to: type=gha,mode=max,scope=neo-rs-release
+          # SLSA build provenance and an SBOM are attached to the image as
+          # OCI attestations (`docker buildx imagetools inspect <ref>`).
+          provenance: true
+          sbom: true
+
+  build-binaries:
+    needs: resolve-tag
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            archive: tar.gz
+            ext: ""
+            node_features: full,ai-first
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+            archive: tar.gz
+            ext: ""
+            node_features: full,ai-first
+          - target: aarch64-apple-darwin
+            os: macos-14
+            archive: tar.gz
+            ext: ""
+            node_features: full,ai-first
+          - target: x86_64-apple-darwin
+            os: macos-14
+            archive: tar.gz
+            ext: ""
+            node_features: full,ai-first
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            archive: zip
+            ext: ".exe"
+            node_features: full,ai-first,windows-tpm
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve-tag.outputs.checkout_ref }}
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential clang cmake libclang-dev pkg-config
+      - name: Install Rust 1.100.0
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.0"
+          targets: ${{ matrix.target }}
+      - name: Cache cargo registry & build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-${{ matrix.target }}
+      - name: Build release binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${RUNNER_OS}" = "macOS" ]; then
+            export MACOSX_DEPLOYMENT_TARGET=11.0
+          fi
+          cargo build --release --locked --target "${{ matrix.target }}" -p neo-node --features "${{ matrix.node_features }}"
+          cargo build --release --locked --target "${{ matrix.target }}" -p neo-anvil -p neo-validator
+      - name: Smoke-test binaries
+        if: ${{ !(matrix.target == 'x86_64-apple-darwin' && runner.arch == 'ARM64') }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN_DIR="target/${{ matrix.target }}/release"
+          EXT="${{ matrix.ext }}"
+          "${BIN_DIR}/neo-node${EXT}" --version
+          "${BIN_DIR}/neo-anvil${EXT}" --help >/dev/null
+          "${BIN_DIR}/neo-validator${EXT}" --help >/dev/null
+      - name: Package release archive and SHA-256
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ needs.resolve-tag.outputs.release_tag }}"
+          TARGET="${{ matrix.target }}"
+          EXT="${{ matrix.ext }}"
+          ARCHIVE="${{ matrix.archive }}"
+          PKG_NAME="neo-rs-${TAG}-${TARGET}"
+          BIN_DIR="target/${TARGET}/release"
+          STAGE_DIR="dist/${PKG_NAME}"
+
+          rm -rf dist
+          mkdir -p "${STAGE_DIR}/config"
+          cp "${BIN_DIR}/neo-node${EXT}" "${STAGE_DIR}/"
+          cp "${BIN_DIR}/neo-anvil${EXT}" "${STAGE_DIR}/"
+          cp "${BIN_DIR}/neo-validator${EXT}" "${STAGE_DIR}/"
+          if [ "${RUNNER_OS}" != "Windows" ]; then
+            chmod 0755 "${STAGE_DIR}/neo-node${EXT}" "${STAGE_DIR}/neo-anvil${EXT}" "${STAGE_DIR}/neo-validator${EXT}"
+          fi
+          cp LICENSE README.md "${STAGE_DIR}/"
+          cp config/config.example.toml "${STAGE_DIR}/config/config.example.toml"
+
+          OUT_FILE="dist/${PKG_NAME}.${ARCHIVE}"
+          if [ "${ARCHIVE}" = "tar.gz" ]; then
+            tar -C dist -czf "${OUT_FILE}" "${PKG_NAME}"
+          else
+            powershell.exe -NoProfile -Command "Compress-Archive -Path 'dist/${PKG_NAME}' -DestinationPath '${OUT_FILE}' -Force"
+          fi
+
+          (
+            cd dist
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum "${PKG_NAME}.${ARCHIVE}" > "${PKG_NAME}.${ARCHIVE}.sha256"
+            else
+              shasum -a 256 "${PKG_NAME}.${ARCHIVE}" > "${PKG_NAME}.${ARCHIVE}.sha256"
+            fi
+            cat "${PKG_NAME}.${ARCHIVE}.sha256"
+          )
+      - name: Upload binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
+            dist/*.sha256
+          if-no-files-found: error
+
+  build-wasm:
+    needs: resolve-tag
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve-tag.outputs.checkout_ref }}
+      - name: Install Rust 1.100.0 (wasm32-unknown-unknown)
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.0"
+          targets: wasm32-unknown-unknown
+      - name: Cache cargo registry & build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-wasm32-unknown-unknown
+      - name: Build neo-web WebAssembly module
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --target wasm32-unknown-unknown -p neo-web
+      - name: Package browser light-client bundle and SHA-256
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ needs.resolve-tag.outputs.release_tag }}"
+          PKG_NAME="neo-rs-${TAG}-wasm32-web-light-client"
+          STAGE_DIR="dist/${PKG_NAME}"
+
+          rm -rf dist
+          mkdir -p "${STAGE_DIR}/web"
+          cp target/wasm32-unknown-unknown/release/neo_web.wasm "${STAGE_DIR}/web/neo_web.wasm"
+          cp neo-web/web/neo-web.js "${STAGE_DIR}/web/neo-web.js"
+          cp neo-web/web/neo-web.d.ts "${STAGE_DIR}/web/neo-web.d.ts"
+          cp neo-web/web/index.html "${STAGE_DIR}/web/index.html"
+          cp neo-web/package.json "${STAGE_DIR}/package.json"
+          if [ -f neo-web/README.md ]; then
+            cp neo-web/README.md "${STAGE_DIR}/README.md"
+          else
+            cp README.md "${STAGE_DIR}/README.md"
+          fi
+          cp LICENSE "${STAGE_DIR}/LICENSE"
+
+          tar -C dist -czf "dist/${PKG_NAME}.tar.gz" "${PKG_NAME}"
+          (
+            cd dist
+            zip -r -q "${PKG_NAME}.zip" "${PKG_NAME}"
+            sha256sum "${PKG_NAME}.tar.gz" > "${PKG_NAME}.tar.gz.sha256"
+            sha256sum "${PKG_NAME}.zip" > "${PKG_NAME}.zip.sha256"
+            cat "${PKG_NAME}.tar.gz.sha256" "${PKG_NAME}.zip.sha256"
+          )
+      - name: Upload WASM artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-wasm32-web-light-client
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
+            dist/*.sha256
+          if-no-files-found: error
+
+  publish-assets:
+    needs: [resolve-tag, build-binaries, build-wasm]
+    if: ${{ always() && needs.resolve-tag.outputs.publish_release == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Download built release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: release-assets
+      - name: Generate unified SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-assets
+          shopt -s nullglob
+          archives=( *.tar.gz *.zip )
+          if [ "${#archives[@]}" -eq 0 ]; then
+            echo "::error::No release archives were downloaded"
+            exit 1
+          fi
+          LC_ALL=C sha256sum "${archives[@]}" | sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Upload assets to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.resolve-tag.outputs.release_tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --generate-notes --title "neo-rs $TAG"
+          fi
+          gh release upload "$TAG" release-assets/* --clobber
+      - name: Assert all build jobs succeeded
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ needs.build-binaries.result }}" != "success" ] || [ "${{ needs.build-wasm.result }}" != "success" ]; then
+            echo "::error::build-binaries=${{ needs.build-binaries.result }}, build-wasm=${{ needs.build-wasm.result }}"
+            exit 1
+          fi
