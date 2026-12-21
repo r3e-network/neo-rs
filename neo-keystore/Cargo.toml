@@ -27,6 +27,10 @@ required-features = ["tee"]
 name = "signer_e2e_mtls"
 required-features = ["signer-server", "tee-sgx-sim"]
 
+[[test]]
+name = "privacy_threshold_e2e"
+required-features = ["tee-sgx-sim"]
+
 [features]
 default = []
 # Hardware Security Module signing (Ledger / PKCS#11).

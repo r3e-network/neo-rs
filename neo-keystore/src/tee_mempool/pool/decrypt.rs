@@ -20,6 +20,18 @@ impl TeeMempool {
         let Some(encryption) = &self.content_encryption else {
             return ResolveSummary::default();
         };
+        self.resolve_pending_with_kem(&encryption.kem)
+    }
+
+    /// Resolve every `Encrypted` entry using an explicit [`KeyEncapsulation`]
+    /// (e.g., a [`CommitteeEpochKey`] just reconstructed by a `t-of-n`
+    /// threshold quorum via [`crate::tee_mempool::ThresholdShareCollector`]).
+    ///
+    /// In plaintext mode this is a no-op returning an empty summary.
+    pub fn resolve_pending_with_kem(&self, kem: &KeyEncapsulation) -> ResolveSummary {
+        if self.content_encryption.is_none() {
+            return ResolveSummary::default();
+        }
 
         // Snapshot encrypted ciphertexts under a short read lock so decryption / KEM
         // opening never stalls mempool writers under global write locks.
@@ -36,8 +48,7 @@ impl TeeMempool {
             .into_iter()
             .map(|(hash, data)| {
                 let res = MempoolCiphertext::decode(&data).and_then(|ciphertext| {
-                    ContentCipher::open(&ciphertext, &hash, &encryption.kem)
-                        .map(|plaintext| plaintext.to_vec())
+                    ContentCipher::open(&ciphertext, &hash, kem).map(|plaintext| plaintext.to_vec())
                 });
                 (hash, res)
             })

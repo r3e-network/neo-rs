@@ -23,6 +23,7 @@ mod batcher;
 mod crypto;
 mod fair_ordering;
 mod pool;
+mod relay;
 mod threshold;
 
 #[cfg(test)]
@@ -32,7 +33,10 @@ pub use crypto::{
 };
 pub use crypto::{CommitteeEpochKey, ContentCipher, KeyEncapsulation, MempoolCiphertext};
 pub use fair_ordering::FairOrderingPolicy;
-pub use pool::{ContentEncryptionConfig, EncryptionMode, TeeMempool, TeeMempoolConfig};
 #[cfg(test)]
-pub use pool::{ContentState, ResolveSummary};
+pub use pool::ContentState;
+pub use pool::{
+    ContentEncryptionConfig, EncryptionMode, ResolveSummary, TeeMempool, TeeMempoolConfig,
+};
+pub use relay::{EpochShareGrant, PrivacyRelayEnvelope, ThresholdShareCollector};
 pub use threshold::EpochKeyShare;
