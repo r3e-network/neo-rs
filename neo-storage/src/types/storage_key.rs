@@ -769,3 +769,49 @@ mod tests {
         );
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn prove_storage_key_serialized_layout_and_equality() {
+        let id: i32 = kani::any();
+        let prefix: u8 = kani::any();
+        let suffix: [u8; 4] = kani::any();
+        let key = StorageKey::from_prefix_and_suffix(id, prefix, &suffix);
+        assert_eq!(key.length(), 4 + 1 + 4);
+
+        let mut expected = [0u8; 9];
+        expected[..4].copy_from_slice(&id.to_le_bytes());
+        expected[4] = prefix;
+        expected[5..9].copy_from_slice(&suffix);
+
+        key.with_serialized_bytes(|bytes| {
+            assert_eq!(bytes, &expected);
+        });
+        assert!(key.serialized_equals(&expected));
+        assert!(key.starts_with_serialized(&expected[..5]));
+    }
+
+    #[kani::proof]
+    fn prove_storage_key_compare_serialized_matches_byte_order() {
+        let id_a: i32 = kani::any();
+        let id_b: i32 = kani::any();
+        let p_a: u8 = kani::any();
+        let p_b: u8 = kani::any();
+        let a = StorageKey::create(id_a, p_a);
+        let b = StorageKey::create(id_b, p_b);
+
+        let mut raw_a = [0u8; 5];
+        raw_a[..4].copy_from_slice(&id_a.to_le_bytes());
+        raw_a[4] = p_a;
+        let mut raw_b = [0u8; 5];
+        raw_b[..4].copy_from_slice(&id_b.to_le_bytes());
+        raw_b[4] = p_b;
+
+        assert_eq!(a.compare_serialized(&b), raw_a.cmp(&raw_b));
+        assert_eq!(b.compare_serialized(&a), raw_b.cmp(&raw_a));
+        assert_eq!(a.compare_serialized(&a), std::cmp::Ordering::Equal);
+    }
+}

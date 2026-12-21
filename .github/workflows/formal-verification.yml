@@ -131,9 +131,10 @@ jobs:
   # REQUIRED gate 3: Kani bit-exact bounded model checking directly
   # against production crates (no detached /tmp mirror copies):
   #   - neo-primitives: canonical varint codec round-trip / truncation
+  #   - neo-storage:    StorageKey serialized layout & byte ordering
   #   - neo-execution:  femtoGAS -> datoshi ceil arithmetic & bounds
   #   - neo-probe:      AiConstitution clamping & protected-IP bounds
-  #   - neo-keystore:   GF(256) Shamir finite-field identities
+  #   - neo-keystore:   GF(256) identities & double-sign watermark floor
   # ------------------------------------------------------------------
   kani-production:
     runs-on: ubuntu-24.04
@@ -151,6 +152,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo kani -p neo-primitives --lib
+          cargo kani -p neo-storage --lib
           cargo kani -p neo-execution --lib --no-default-features
           cargo kani -p neo-probe --lib
           cargo kani -p neo-keystore --lib --features tee

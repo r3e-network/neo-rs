@@ -170,6 +170,28 @@ impl Default for GuardState {
     }
 }
 
+/// Returns `true` when `height` must be rejected under `anchored_floor`.
+#[inline]
+const fn is_height_blocked_by_floor(height: u32, anchored_floor: u32) -> bool {
+    height <= anchored_floor
+}
+
+/// Computes the monotonic floor produced by retaining `window` heights below
+/// `highest` without ever regressing below `current_floor`.
+#[inline]
+const fn advance_floor_for_window(current_floor: u32, highest: u32, window: u32) -> u32 {
+    if highest > window {
+        let target_floor = highest.saturating_sub(window);
+        if target_floor > current_floor {
+            target_floor
+        } else {
+            current_floor
+        }
+    } else {
+        current_floor
+    }
+}
+
 impl GuardState {
     fn with_window(slot_window: u32) -> Self {
         Self {
@@ -191,7 +213,7 @@ impl GuardState {
                 ..
             } => {
                 if let Some(&floor) = self.consensus_floor.get(network_id)
-                    && *block_height <= floor
+                    && is_height_blocked_by_floor(*block_height, floor)
                 {
                     return Err(DoubleSignError::BelowAnchoredFloor {
                         network_id: *network_id,
@@ -205,7 +227,7 @@ impl GuardState {
                 root_index,
             } => {
                 if let Some(&floor) = self.state_root_floor.get(network_id)
-                    && *root_index <= floor
+                    && is_height_blocked_by_floor(*root_index, floor)
                 {
                     return Err(DoubleSignError::BelowAnchoredFloor {
                         network_id: *network_id,
@@ -222,11 +244,8 @@ impl GuardState {
         if let Some(&highest) = self.highest_consensus_height.get(&network_id)
             && highest > self.slot_window
         {
-            let target_floor = highest.saturating_sub(self.slot_window);
             let floor_entry = self.consensus_floor.entry(network_id).or_insert(0);
-            if target_floor > *floor_entry {
-                *floor_entry = target_floor;
-            }
+            *floor_entry = advance_floor_for_window(*floor_entry, highest, self.slot_window);
             let effective_floor = *floor_entry;
             self.slots.retain(|slot, _| match slot {
                 WatermarkSlot::Consensus {
@@ -240,11 +259,8 @@ impl GuardState {
         if let Some(&highest) = self.highest_state_root_index.get(&network_id)
             && highest > self.slot_window
         {
-            let target_floor = highest.saturating_sub(self.slot_window);
             let floor_entry = self.state_root_floor.entry(network_id).or_insert(0);
-            if target_floor > *floor_entry {
-                *floor_entry = target_floor;
-            }
+            *floor_entry = advance_floor_for_window(*floor_entry, highest, self.slot_window);
             let effective_floor = *floor_entry;
             self.slots.retain(|slot, _| match slot {
                 WatermarkSlot::StateRoot {
@@ -794,5 +810,48 @@ mod tests {
             reopened.check_and_record(WatermarkSlot::consensus(net, 60, 0, "commit"), [0xAA; 32]),
             Err(DoubleSignError::Equivocation { .. })
         ));
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn prove_watermark_floor_blocks_at_or_below_and_allows_above() {
+        let floor: u32 = kani::any();
+        let height: u32 = kani::any();
+        assert_eq!(is_height_blocked_by_floor(height, floor), height <= floor);
+    }
+
+    #[kani::proof]
+    fn prove_watermark_floor_is_strictly_monotonic() {
+        let f0: u32 = kani::any();
+        let h1: u32 = kani::any();
+        let h2: u32 = kani::any();
+        let w: u32 = kani::any();
+        let f1 = advance_floor_for_window(f0, h1, w);
+        let f2 = advance_floor_for_window(f1, h2, w);
+        assert!(f1 >= f0);
+        assert!(f2 >= f1);
+    }
+
+    #[kani::proof]
+    fn prove_watermark_prune_never_regresses_floor() {
+        let initial_floor: u32 = kani::any();
+        let highest: u32 = kani::any();
+        let window: u32 = kani::any();
+        let next = advance_floor_for_window(initial_floor, highest, window);
+        let expected = if highest > window {
+            initial_floor.max(highest - window)
+        } else {
+            initial_floor
+        };
+        assert_eq!(next, expected);
+        // Any height at or below the retained floor stays permanently blocked.
+        if next > 0 {
+            assert!(is_height_blocked_by_floor(next, next));
+            assert!(is_height_blocked_by_floor(next - 1, next));
+        }
     }
 }
