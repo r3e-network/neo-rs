@@ -307,16 +307,29 @@ jobs:
     permissions:
       contents: write
     steps:
+      - name: Checkout installer scripts
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve-tag.outputs.checkout_ref }}
+          sparse-checkout: |
+            install.sh
+            install.ps1
+          sparse-checkout-cone-mode: false
       - name: Download built release artifacts
         uses: actions/download-artifact@v4
         with:
           pattern: release-*
           merge-multiple: true
           path: release-assets
-      - name: Generate unified SHA256SUMS.txt
+      - name: Bundle installer scripts and generate unified SHA256SUMS.txt
         shell: bash
         run: |
           set -euo pipefail
+          for f in install.sh install.ps1; do
+            if [ -f "$f" ]; then
+              cp "$f" "release-assets/$f"
+            fi
+          done
           cd release-assets
           shopt -s nullglob
           archives=( *.tar.gz *.zip )

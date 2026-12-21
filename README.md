@@ -12,6 +12,22 @@ AI-driven Neo N3 blockchain full node and CLI tools, written in Rust.
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Rust Version](https://img.shields.io/badge/rust-1.100+-blue.svg)](https://www.rust-lang.org)
 
+## Quick Install
+
+**Linux / macOS / WSL:**
+
+```bash
+curl -fsSL https://github.com/r3e-network/neo-rs/releases/latest/download/install.sh | bash
+```
+
+**Windows (PowerShell):**
+
+```powershell
+irm https://github.com/r3e-network/neo-rs/releases/latest/download/install.ps1 | iex
+```
+
+Installs precompiled `neo-node` (`MDBX + StaticFiles`, `NCSP` fast sync, AI OODA defense), `neo-anvil` (local/fork sandbox), and `neo-validator` (online state-root safety gateway) with automatic SHA-256 verification. On platforms without a prebuilt archive (e.g. macOS prior to Darwin CI artifacts), `install.sh` automatically falls back to building from source when `cargo` is installed.
+
 ## Cross-Client Performance Benchmark (`neo-rs` vs `neo-go` vs `neo-cli`)
 
 <p align="center">
@@ -110,28 +126,50 @@ Criterion release medians (`lto = "fat"`, `codegen-units = 1`) measured head-to-
 
 ### Installation
 
+#### Option 1: One-Line Binary Install (Recommended)
+
+```bash
+# Linux / macOS / WSL (latest release)
+curl -fsSL https://github.com/r3e-network/neo-rs/releases/latest/download/install.sh | bash
+
+# Pin a specific version or custom directory
+curl -fsSL https://github.com/r3e-network/neo-rs/releases/latest/download/install.sh | bash -s -- --version v1.0.0 --install-dir /usr/local/bin
+```
+
+```powershell
+# Windows PowerShell (includes native Windows TPM 2.0 support)
+irm https://github.com/r3e-network/neo-rs/releases/latest/download/install.ps1 | iex
+```
+
+You can also inspect the installer directly at [`install.sh`](./install.sh) or [`install.ps1`](./install.ps1), or run the attested container image:
+
+```bash
+docker pull ghcr.io/r3e-network/neo-rs:v1.0.0
+```
+
+#### Option 2: Build from Source
+
 ```bash
 # Clone the repository
 git clone https://github.com/r3e-network/neo-rs.git
 cd neo-rs
 
-# Build all components. `--features full` enables the production MDBX +
-# StaticFiles storage engine, NeoFS sync, and SQLite wallet support.
-cargo build --release --features full
+# Build the full-node daemon with MDBX + StaticFiles, NeoFS sync, SQLite wallet, and AI-first bundle.
+cargo build --release --locked -p neo-node --features full,ai-first
 ```
 
 ### Running a Node
 
 #### Simple Usage
 ```bash
-# MainNet node (default config)
-./target/release/neo-node --config neo_mainnet_node.toml
+# MainNet node (built-in profile)
+neo-node --network mainnet
 
 # TestNet node
-./target/release/neo-node --config neo_testnet_node.toml
+neo-node --network testnet
 
-# Validate config before starting
-./target/release/neo-node --config neo_mainnet_node.toml --check-config
+# Or run with a custom TOML config and validate it before starting
+neo-node --config config/config.example.toml --check-config
 ```
 
 #### Advanced Usage
