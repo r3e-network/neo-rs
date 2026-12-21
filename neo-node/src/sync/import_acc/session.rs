@@ -713,6 +713,15 @@ fn import_acc_stream_inner(
             )?
         };
 
+        if run.imported > 0 {
+            system
+                .reanchor_runtime_caches_to_store_tip()
+                .map_err(anyhow::Error::msg)
+                .context(
+                    "failed to re-anchor runtime ledger and header caches after .acc import",
+                )?;
+        }
+
         // Close the session. Everything the final checkpoint left pending is
         // committed here, so the summary reports a settled logs store instead of
         // records that would only ever exist in memory.

@@ -345,7 +345,7 @@ pub fn hydrate_ledger(
     // cache. Populate only the bounded trailing window ending at `current_height`
     // so `header_cache.last()` is always the chain tip without buffering the
     // entire historical chain in RAM.
-    let window = u32::try_from(crate::ledger::validation::MAX_HEADERS).unwrap_or(u32::MAX);
+    let window = u32::try_from(crate::ledger::DEFAULT_BLOCK_CACHE_CAPACITY).unwrap_or(u32::MAX);
     let start_index = current_height.saturating_add(1).saturating_sub(window);
     for index in start_index..=current_height {
         let block = ledger_contract
@@ -675,5 +675,28 @@ mod tests {
 
         assert_eq!(error, LedgerHydrationError::PointerWithoutGenesis);
         assert_eq!(header_cache.count(), 0);
+    }
+
+    #[test]
+    fn hydrate_large_chain_leaves_header_cache_headroom() {
+        let mut store_cache = empty_cache();
+        let total = crate::ledger::DEFAULT_BLOCK_CACHE_CAPACITY + 16;
+        let blocks = chain(total as u32);
+        persist_blocks(&mut store_cache, &blocks);
+
+        let ledger = Arc::new(LedgerContext::default());
+        let header_cache = Arc::new(HeaderCache::new());
+        hydrate_ledger(&store_cache, &ledger, &header_cache).expect("hydrate large chain");
+
+        assert_eq!(ledger.current_height(), (total - 1) as u32);
+        assert_eq!(
+            header_cache.count(),
+            crate::ledger::DEFAULT_BLOCK_CACHE_CAPACITY
+        );
+        assert!(!header_cache.full());
+        assert_eq!(
+            header_cache.last().map(|h| h.index()),
+            Some((total - 1) as u32)
+        );
     }
 }

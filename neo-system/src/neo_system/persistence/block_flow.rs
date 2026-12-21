@@ -114,6 +114,33 @@ impl NeoSystem {
         self.persist_block_arc(Arc::new(block))
     }
 
+    /// Re-anchors in-memory [`LedgerContext`] and [`HeaderCache`] windows to the
+    /// current persisted `LedgerContract` tip after an offline archive import.
+    pub fn reanchor_runtime_caches_to_store_tip(&self) -> Result<(), String> {
+        let store_cache = self.store_cache();
+        let ledger_contract = neo_execution::LedgerContract::new();
+        let current_height = ledger_contract
+            .current_index(&store_cache)
+            .map_err(|e| e.to_string())?;
+        let Some(tip_block) = ledger_contract
+            .get_block(
+                &store_cache,
+                neo_execution::native::ledger_contract::HashOrIndex::Index(current_height),
+            )
+            .map_err(|e| e.to_string())?
+        else {
+            return Ok(());
+        };
+        let tip_header = tip_block.header.clone();
+        let context = self.context();
+        context
+            .ledger_handle()
+            .reanchor_to_tip(tip_block)
+            .map_err(|e| e.to_string())?;
+        context.header_cache().reset_to_tip(Some(tip_header));
+        Ok(())
+    }
+
     /// Zero-clone `Arc<Block>` entry point for [`Self::persist_block`].
     pub fn persist_block_arc(&self, block: Arc<Block>) -> Result<(), String> {
         self.persist_block_internal_arc(block, true, self.execution_mode(), false)

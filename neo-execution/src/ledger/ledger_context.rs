@@ -171,6 +171,13 @@ impl<T: Clone> HeightWindow<T> {
     fn capacity_span(&self) -> u32 {
         u32::try_from(self.capacity.saturating_sub(1)).unwrap_or(u32::MAX)
     }
+
+    /// Clears the window and re-anchors `entries[0]` at `index` with `value`.
+    fn reanchor(&mut self, index: u32, value: T) {
+        self.entries.clear();
+        self.base = index;
+        self.entries.push_back(value);
+    }
 }
 
 /// A cached block body together with the budget bytes it pays for.
@@ -556,6 +563,23 @@ impl LedgerContext {
             }
         }
 
+        Ok(hash)
+    }
+
+    /// Re-anchors the bounded height and header windows to a durably persisted
+    /// chain tip after an offline archive or fast-sync jump that bypassed
+    /// runtime cache insertion.
+    ///
+    /// Preserves lock ordering: `hashes_by_index` -> `headers_by_index` -> `blocks_by_hash`.
+    pub fn reanchor_to_tip(&self, block: Block) -> IoResult<UInt256> {
+        let header = block.header.clone();
+        let index = header.index();
+        let hash = block.try_hash()?;
+
+        self.hashes_by_index.write().reanchor(index, hash);
+        self.headers_by_index.write().reanchor(index, Some(header));
+        let _ = self.blocks_by_hash.write().insert(hash, block);
+        self.record_tip(index);
         Ok(hash)
     }
 

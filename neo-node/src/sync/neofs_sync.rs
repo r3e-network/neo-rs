@@ -216,6 +216,13 @@ pub(crate) async fn run_neofs_block_sync(
         }
     }
 
+    if applied_total > 0 {
+        system
+            .reanchor_runtime_caches_to_store_tip()
+            .map_err(anyhow::Error::msg)
+            .context("neofs sync: failed to re-anchor runtime ledger and header caches")?;
+    }
+
     info!(
         target: "neo::neofs_sync",
         applied = applied_total,

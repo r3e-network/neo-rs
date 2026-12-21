@@ -16,7 +16,7 @@ pub use block_cache_budget::{
     DEFAULT_BLOCK_CACHE_BUDGET_BYTES, block_cache_cost, execution_block_cache_cost,
     payload_block_cache_cost,
 };
-pub use ledger_context::LedgerContext;
+pub use ledger_context::{DEFAULT_BLOCK_CACHE_CAPACITY, LedgerContext};
 pub use services::LedgerService;
 pub use validation::{HeaderCache, HeaderCacheIter};
 

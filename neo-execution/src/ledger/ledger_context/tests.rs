@@ -320,6 +320,26 @@ fn dropping_the_context_returns_every_byte() {
 }
 
 #[test]
+fn reanchor_to_tip_slides_window_past_offline_import_jump() {
+    let context = LedgerContext::with_capacities(4, 4);
+    context.insert_block(block_with_index(0)).expect("genesis");
+    assert_eq!(context.current_height(), 0);
+
+    let jump_block = block_with_index(20_000);
+    let jump_hash = context
+        .reanchor_to_tip(jump_block)
+        .expect("reanchor to jump tip");
+    assert_eq!(context.current_height(), 20_000);
+    assert_eq!(context.block_hash_at(20_000), Some(jump_hash));
+    assert!(context.block_hash_at(0).is_none());
+
+    let next_block = block_with_index(20_001);
+    let next_hash = context.insert_block(next_block).expect("insert next block");
+    assert_eq!(context.current_height(), 20_001);
+    assert_eq!(context.block_hash_at(20_001), Some(next_hash));
+}
+
+#[test]
 fn contexts_sharing_a_budget_stay_within_it_under_concurrent_inserts() {
     let cost = payload_block_cache_cost(&block_with_body(0, 400));
     let budget = BlockCacheBudget::new(cost * 5);

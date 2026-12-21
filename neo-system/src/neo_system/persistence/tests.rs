@@ -1895,3 +1895,82 @@ async fn pruned_path_state_service_matches_archive_roots_proofs_and_recovers_aft
         .await
         .expect("reopened pruned shutdown");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn offline_import_past_window_reanchors_for_online_p2p_handoff() {
+    let system = NeoSystem::new(ProtocolSettings::default(), None, None).expect("system");
+    let jump = neo_execution::ledger::DEFAULT_BLOCK_CACHE_CAPACITY as u32 + 12;
+    let mut prev_hash = system.genesis_block().hash();
+
+    let mut offline_blocks = Vec::with_capacity(jump as usize);
+    for index in 1..=jump {
+        let mut header = Header::new();
+        header.set_index(index);
+        header.set_prev_hash(prev_hash);
+        header.set_next_consensus(UInt160::zero());
+        header.set_timestamp(u64::from(index));
+        header.witness = Witness::new();
+        let block = neo_protocol::payloads::Block {
+            header,
+            transactions: Vec::new(),
+        };
+        prev_hash = block.hash();
+        offline_blocks.push(Arc::new(block));
+    }
+
+    system
+        .persist_block_batch_arcs_without_runtime_cache(offline_blocks)
+        .expect("offline batch import past window");
+
+    // Simulate pre-reanchor stale HeaderCache holding only genesis.
+    assert!(
+        system
+            .context()
+            .header_cache()
+            .add(system.genesis_block().header.clone())
+    );
+    assert_eq!(
+        system.context().header_cache().last().map(|h| h.index()),
+        Some(0)
+    );
+
+    system
+        .reanchor_runtime_caches_to_store_tip()
+        .expect("reanchor runtime caches to persisted tip");
+
+    assert_eq!(system.current_block_index(), jump);
+    assert_eq!(
+        system.context().ledger_handle().block_hash_at(jump),
+        Some(prev_hash)
+    );
+    assert_eq!(
+        system.context().header_cache().last().map(|h| h.index()),
+        Some(jump)
+    );
+    assert_eq!(system.context().header_cache().count(), 1);
+
+    // Next online header & block must be accepted contiguously without stalling.
+    let mut next_header = Header::new();
+    next_header.set_index(jump + 1);
+    next_header.set_prev_hash(prev_hash);
+    next_header.set_next_consensus(UInt160::zero());
+    next_header.set_timestamp(u64::from(jump + 1));
+    next_header.witness = Witness::new();
+    assert!(system.context().header_cache().add(next_header.clone()));
+
+    let next_block = neo_protocol::payloads::Block {
+        header: next_header,
+        transactions: Vec::new(),
+    };
+    let next_hash = next_block.hash();
+    system
+        .persist_block(next_block)
+        .expect("online persist after reanchor");
+    assert_eq!(system.current_block_index(), jump + 1);
+    assert_eq!(
+        system.context().ledger_handle().block_hash_at(jump + 1),
+        Some(next_hash)
+    );
+
+    system.shutdown().await.expect("shutdown");
+}

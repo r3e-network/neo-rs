@@ -281,16 +281,34 @@ impl NeoSystemContext {
         &self,
         block: neo_execution::ledger::Block,
     ) -> neo_execution::error::CoreResult<UInt256> {
-        self.ledger.insert_block(block).map_err(|e| {
+        let index = block.index();
+        let hash = self.ledger.insert_block(block.clone()).map_err(|e| {
             neo_execution::error::CoreError::invalid_operation(format!(
                 "Failed to insert block: {e}"
             ))
-        })
+        })?;
+        if self.ledger.current_height() < index {
+            self.ledger.reanchor_to_tip(block).map_err(|e| {
+                neo_execution::error::CoreError::invalid_operation(format!(
+                    "Failed to re-anchor ledger tip at {index}: {e}"
+                ))
+            })?;
+        }
+        Ok(hash)
     }
 
     /// Registers a batch of persisted `(hash, block)` entries in the ledger cache.
     pub fn record_blocks_batch(&self, blocks: Vec<(UInt256, neo_execution::ledger::Block)>) {
+        let tip_block = blocks
+            .iter()
+            .max_by_key(|(_, block)| block.index())
+            .map(|(_, block)| block.clone());
         self.ledger.insert_blocks_batch(blocks);
+        if let Some(tip) = tip_block
+            && self.ledger.current_height() < tip.index()
+        {
+            let _ = self.ledger.reanchor_to_tip(tip);
+        }
     }
 
     /// Registers an extensible payload with the in-memory ledger cache.

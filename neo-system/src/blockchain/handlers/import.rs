@@ -15,9 +15,16 @@ impl Blockchain {
         let store_cache = context.store_cache();
         let settings = context.settings();
         let current_height = context.ledger().current_height();
+        if header_cache
+            .last()
+            .is_some_and(|header| header.index() < current_height)
+        {
+            header_cache.remove_up_to(current_height);
+        }
         let header_height = header_cache
             .last()
-            .map_or(current_height, |header| header.index());
+            .map_or(current_height, |header| header.index())
+            .max(current_height);
 
         // Collect the contiguous run that extends the header chain. Each header
         // is the predecessor of the next one, so the whole run can be verified

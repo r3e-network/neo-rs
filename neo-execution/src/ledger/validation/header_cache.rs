@@ -146,6 +146,15 @@ impl HeaderCache {
         removed
     }
 
+    /// Clears all cached headers and optionally seeds the cache with `tip`.
+    pub fn reset_to_tip(&self, tip: Option<Header>) {
+        let mut headers = self.write();
+        headers.clear();
+        if let Some(header) = tip {
+            headers.push_back(header);
+        }
+    }
+
     fn read(&self) -> RwLockReadGuard<'_, VecDeque<Header>> {
         self.headers.read()
     }
