@@ -604,6 +604,34 @@ impl AdaptivePolicyTuner {
         let key = (format!("{anomaly:?}"), format!("{action:?}"));
         self.arms.get(&key).copied()
     }
+
+    /// Selects the highest-EWMA-reward candidate action with at least `min_trials`
+    /// observed outcomes, excluding arms with `auto_rollbacks > 0` and non-positive reward.
+    #[must_use]
+    pub fn best_action(
+        &self,
+        anomaly: AnomalyKind,
+        candidates: &[OperationalAction],
+        min_trials: u64,
+    ) -> Option<OperationalAction> {
+        let mut best: Option<(i32, u64, OperationalAction)> = None;
+        for &action in candidates {
+            let Some(stats) = self.arm_stats(anomaly, action) else {
+                continue;
+            };
+            if stats.trials < min_trials {
+                continue;
+            }
+            if stats.auto_rollbacks > 0 && stats.ewma_reward_bps <= 0 {
+                continue;
+            }
+            let key = (stats.ewma_reward_bps, stats.trials);
+            if best.is_none_or(|(b_rew, b_trials, _)| key > (b_rew, b_trials)) {
+                best = Some((stats.ewma_reward_bps, stats.trials, action));
+            }
+        }
+        best.map(|(_, _, action)| action)
+    }
 }
 
 #[cfg(test)]
@@ -703,5 +731,44 @@ mod tests {
             thresholds.mempool_defense_fee_bps >= AiConstitution::BASELINE_MEMPOOL_FEE_FLOOR_BPS
         );
         assert!(thresholds.mempool_spam_fill_bps <= 9_800);
+    }
+
+    #[test]
+    fn adaptive_tuner_best_action_prefers_higher_reward_and_avoids_rolled_back_arms() {
+        let mut tuner = AdaptivePolicyTuner::default();
+        let mut thresholds = AdaptiveThresholds::default();
+        let candidates = [
+            OperationalAction::BreakSyncStall,
+            OperationalAction::RefreshPeerSwarm,
+        ];
+
+        assert_eq!(
+            tuner.best_action(AnomalyKind::SyncFrontierStall, &candidates, 2),
+            None
+        );
+
+        for _ in 0..2 {
+            tuner.record_outcome(
+                AnomalyKind::SyncFrontierStall,
+                OperationalAction::BreakSyncStall,
+                -500,
+                EpisodeVerdict::DegradedAutoRolledBack,
+                false,
+                &mut thresholds,
+            );
+            tuner.record_outcome(
+                AnomalyKind::SyncFrontierStall,
+                OperationalAction::RefreshPeerSwarm,
+                400,
+                EpisodeVerdict::Improved,
+                false,
+                &mut thresholds,
+            );
+        }
+
+        assert_eq!(
+            tuner.best_action(AnomalyKind::SyncFrontierStall, &candidates, 2),
+            Some(OperationalAction::RefreshPeerSwarm)
+        );
     }
 }

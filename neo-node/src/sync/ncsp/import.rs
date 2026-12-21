@@ -160,6 +160,12 @@ fn verify_epoch_anchor(system: &NeoSystem, anchor: &EpochRootAnchor) -> Result<b
                 anchor.height
             );
         }
+    } else {
+        warn!(
+            target: "neo::ncsp",
+            height = anchor.height,
+            "NCSP epoch anchor carries no committee StateRoot witness; verified against local MPT recomputation only"
+        );
     }
     Ok(true)
 }
@@ -305,6 +311,11 @@ pub(crate) fn import_ncsp_file(system: &Arc<NeoSystem>, path: &Path) -> Result<I
     let file = File::open(path).with_context(|| format!("open NCSP file {}", path.display()))?;
     let mut reader = BufReader::with_capacity(8 * 1024 * 1024, file);
     let (_file_hdr, manifest) = read_manifest(&mut reader)?;
+    if manifest.zk_empty_chain_proof.is_some() {
+        bail!(
+            "NCSP package sets FLAG_HAS_ZK_PROOF, but zkVM empty-chain proof verification is not enabled in this build"
+        );
+    }
 
     let settings = system.settings().clone();
     if manifest.network_magic != settings.network {

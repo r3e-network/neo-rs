@@ -317,6 +317,46 @@ fn default_action_for_anomaly(
     }
 }
 
+fn candidate_actions_for_anomaly(anomaly: &DetectedAnomaly) -> &'static [OperationalAction] {
+    match anomaly.kind {
+        AnomalyKind::SyncFrontierStall => &[
+            OperationalAction::BreakSyncStall,
+            OperationalAction::RefreshPeerSwarm,
+        ],
+        AnomalyKind::MemoryPressureHigh => &[
+            OperationalAction::RelieveMemoryPressure,
+            OperationalAction::RaiseMempoolFeeFloor,
+        ],
+        AnomalyKind::RpcHeavySaturation => &[
+            OperationalAction::TightenRpcShield,
+            OperationalAction::TightenRpcRateLimits,
+        ],
+        AnomalyKind::MempoolFeeEscalationDos if anomaly.target.is_none() => &[
+            OperationalAction::EnableMempoolAntiChurn,
+            OperationalAction::RaiseMempoolFeeFloor,
+            OperationalAction::RelieveMemoryPressure,
+        ],
+        _ => &[],
+    }
+}
+
+fn select_action_for_anomaly(
+    anomaly: &DetectedAnomaly,
+    thresholds: &AdaptiveThresholds,
+    tuner: &crate::ai_agent::learning::AdaptivePolicyTuner,
+) -> Option<(OperationalAction, Option<String>, u32)> {
+    let (default_action, target, fee_bps) = default_action_for_anomaly(anomaly, thresholds)?;
+    let candidates = candidate_actions_for_anomaly(anomaly);
+    let chosen = if candidates.is_empty() {
+        default_action
+    } else {
+        tuner
+            .best_action(anomaly.kind, candidates, 2)
+            .unwrap_or(default_action)
+    };
+    Some((chosen, target, fee_bps))
+}
+
 impl AiAgentRuntime {
     /// Captures a five-plane [`NodePerceptionSnapshot`] from the injected host ports.
     pub async fn sample_perception(&self) -> NodePerceptionSnapshot {
@@ -575,9 +615,11 @@ impl AiAgentRuntime {
         if self.inner.config.enabled && !self.inner.config.policy.kill_switch {
             let protected = self.inner.host.network_defense.protected_peers();
             for anomaly in &anomalies {
-                let Some((action, target, fee_bps)) =
-                    default_action_for_anomaly(anomaly, &thresholds)
-                else {
+                let Some((action, target, fee_bps)) = select_action_for_anomaly(
+                    anomaly,
+                    &thresholds,
+                    &self.inner.policy_tuner.lock(),
+                ) else {
                     continue;
                 };
                 let request = OperationalActionRequest {
