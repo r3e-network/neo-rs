@@ -128,10 +128,14 @@ jobs:
           if-no-files-found: error
 
   # ------------------------------------------------------------------
-  # REQUIRED gate 3: Kani bit-exact bounded model checking on Neo N3
-  # varint codec and Huyao / TemporaryStorage arithmetic invariants.
+  # REQUIRED gate 3: Kani bit-exact bounded model checking directly
+  # against production crates (no detached /tmp mirror copies):
+  #   - neo-primitives: canonical varint codec round-trip / truncation
+  #   - neo-execution:  femtoGAS -> datoshi ceil arithmetic & bounds
+  #   - neo-probe:      AiConstitution clamping & protected-IP bounds
+  #   - neo-keystore:   GF(256) Shamir finite-field identities
   # ------------------------------------------------------------------
-  kani-arithmetic:
+  kani-production:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -143,12 +147,13 @@ jobs:
           cargo install --locked kani-verifier --version 0.68.0
           cargo kani setup
 
-      - name: Verify arithmetic and codec harnesses
+      - name: Verify production crate Kani harnesses
         run: |
           set -euo pipefail
-          cp formal/kani/neo_arithmetic_proofs.rs /tmp/neo_arithmetic_proofs.rs
-          cd /tmp
-          kani neo_arithmetic_proofs.rs
+          cargo kani -p neo-primitives --lib
+          cargo kani -p neo-execution --lib --no-default-features
+          cargo kani -p neo-probe --lib
+          cargo kani -p neo-keystore --lib --features tee
 
   # ------------------------------------------------------------------
   # Final required gate: all verification jobs must have succeeded.
@@ -156,7 +161,7 @@ jobs:
   verification-gate:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
-    needs: [coq-full, tlc-bounded, kani-arithmetic]
+    needs: [coq-full, tlc-bounded, kani-production]
     if: always()
     steps:
       - name: Assert all verification jobs passed
@@ -164,10 +169,10 @@ jobs:
           set -euo pipefail
           echo "coq-full result:        ${{ needs.coq-full.result }}"
           echo "tlc-bounded result:     ${{ needs.tlc-bounded.result }}"
-          echo "kani-arithmetic result: ${{ needs.kani-arithmetic.result }}"
+          echo "kani-production result: ${{ needs.kani-production.result }}"
           if [ "${{ needs.coq-full.result }}" != "success" ] \
             || [ "${{ needs.tlc-bounded.result }}" != "success" ] \
-            || [ "${{ needs.kani-arithmetic.result }}" != "success" ]; then
+            || [ "${{ needs.kani-production.result }}" != "success" ]; then
             echo "Formal verification gate failed: every job must succeed" >&2
             exit 1
           fi

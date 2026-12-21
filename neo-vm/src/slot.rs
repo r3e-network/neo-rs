@@ -1,4 +1,3 @@
-#![allow(unsafe_code)]
 //! Slot implementation.
 //!
 //! This module provides the Slot functionality exactly matching C# Neo.VM.Slot.

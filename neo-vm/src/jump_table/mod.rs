@@ -1,4 +1,3 @@
-#![allow(unsafe_code)]
 //! Jump table module for the Neo Virtual Machine.
 //!
 //! This module provides the jump table implementation used in the Neo VM.
@@ -228,11 +227,7 @@ impl JumpTable {
     #[inline]
     pub fn register(&mut self, opcode: OpCode, handler: InstructionHandler) {
         let idx = usize::from(opcode.byte());
-        debug_assert!(idx < self.handlers.len());
-        // SAFETY: OpCode::byte() returns a u8 (0..=255) and handlers has 256 entries.
-        unsafe {
-            *self.handlers.get_unchecked_mut(idx) = Some(handler);
-        }
+        self.handlers[idx] = Some(handler);
     }
 
     /// Gets the handler for an opcode.
@@ -252,10 +247,7 @@ impl JumpTable {
     #[must_use]
     pub fn get_handler_by_u8(&self, opcode_byte: u8) -> Option<InstructionHandler> {
         let idx = usize::from(opcode_byte);
-        debug_assert!(idx < self.handlers.len());
-        // SAFETY: opcode_byte is u8 (0..=255) and handlers has exactly 256 entries,
-        // so the index is always in bounds.
-        unsafe { *self.handlers.get_unchecked(idx) }
+        self.handlers[idx]
     }
 
     /// Executes an instruction.

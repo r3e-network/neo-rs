@@ -211,6 +211,50 @@ pub fn femto_to_datoshi_ceil(femto: i128) -> i64 {
     let consumed = femto.saturating_add(FEMTO_PER_DATOSHI - 1) / FEMTO_PER_DATOSHI;
     consumed.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn prove_femto_to_datoshi_ceil_extremes() {
+        assert_eq!(femto_to_datoshi_ceil(0), 0);
+        assert_eq!(femto_to_datoshi_ceil(1), 1);
+        assert_eq!(femto_to_datoshi_ceil(FEMTO_PER_DATOSHI - 1), 1);
+        assert_eq!(femto_to_datoshi_ceil(FEMTO_PER_DATOSHI), 1);
+        assert_eq!(femto_to_datoshi_ceil(FEMTO_PER_DATOSHI + 1), 2);
+        assert_eq!(femto_to_datoshi_ceil(-1), 0);
+        assert_eq!(femto_to_datoshi_ceil(-FEMTO_PER_DATOSHI), 0);
+        assert_eq!(femto_to_datoshi_ceil(-FEMTO_PER_DATOSHI - 1), 0);
+        assert_eq!(femto_to_datoshi_ceil(i128::MAX), i64::MAX);
+        assert_eq!(femto_to_datoshi_ceil(i128::MIN), i64::MIN);
+    }
+
+    #[kani::proof]
+    fn prove_femto_to_datoshi_ceil_exact_non_negative_step() {
+        // Test full symbolic remainder across [0, FEMTO_PER_DATOSHI) for a
+        // representative 8-bit datoshi quotient (covers 0, 1, ..., 255).
+        let q: u8 = kani::any();
+        let rem: u32 = kani::any();
+        kani::assume(i128::from(rem) < FEMTO_PER_DATOSHI);
+        let femto = i128::from(q) * FEMTO_PER_DATOSHI + i128::from(rem);
+        let expected = if rem > 0 {
+            i64::from(q) + 1
+        } else {
+            i64::from(q)
+        };
+        assert_eq!(femto_to_datoshi_ceil(femto), expected);
+    }
+
+    #[kani::proof]
+    fn prove_femto_to_datoshi_ceil_local_monotonic() {
+        let x: u32 = kani::any();
+        let lo = femto_to_datoshi_ceil(i128::from(x));
+        let hi = femto_to_datoshi_ceil(i128::from(x) + 1);
+        assert!(lo <= hi);
+        assert!(hi - lo <= 1);
+    }
+}
 pub(crate) type InteropHandler = fn(&mut ApplicationEngine, &mut ExecutionEngine) -> VmResult<()>;
 type StdResult<T> = std::result::Result<T, String>;
 #[derive(Clone, Copy)]

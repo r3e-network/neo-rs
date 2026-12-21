@@ -1,4 +1,3 @@
-#![allow(unsafe_code)]
 //
 // tests.rs - Unit tests for ExecutionEngine
 //

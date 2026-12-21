@@ -206,3 +206,59 @@ mod tests {
         assert_eq!(encoded, vec![0x02, 0xAA, 0xBB]);
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn prove_var_int_roundtrip_and_encoded_len() {
+        let v: u64 = kani::any();
+        let mut buf = Vec::with_capacity(9);
+        write_var_int(v, &mut buf);
+        let expected_len = encoded_len(v);
+        assert_eq!(buf.len(), expected_len);
+        assert!(expected_len == 1 || expected_len == 3 || expected_len == 5 || expected_len == 9);
+        assert_eq!(read_var_int_prefix(&buf), Some((v, expected_len)));
+    }
+
+    #[kani::proof]
+    fn prove_var_int_truncated_returns_none() {
+        let v: u64 = kani::any();
+        let mut buf = Vec::with_capacity(9);
+        write_var_int(v, &mut buf);
+        let cut: usize = kani::any();
+        kani::assume(cut < buf.len());
+        assert_eq!(read_var_int_prefix(&buf[..cut]), None);
+    }
+
+    #[kani::proof]
+    fn prove_var_int_decoder_never_panics() {
+        let raw: [u8; 9] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= raw.len());
+        if let Some((_, width)) = read_var_int_prefix(&raw[..len]) {
+            assert!(width >= 1 && width <= len);
+        }
+    }
+
+    #[kani::proof]
+    fn prove_var_int_canonical_prefix_bounds() {
+        let v: u64 = kani::any();
+        let mut buf = Vec::with_capacity(9);
+        write_var_int(v, &mut buf);
+        if v < u64::from(VAR_INT_U16_MARKER) {
+            assert_eq!(buf.len(), 1);
+            assert_eq!(buf[0], v as u8);
+        } else if v <= 0xFFFF {
+            assert_eq!(buf.len(), 3);
+            assert_eq!(buf[0], VAR_INT_U16_MARKER);
+        } else if v <= 0xFFFF_FFFF {
+            assert_eq!(buf.len(), 5);
+            assert_eq!(buf[0], VAR_INT_U32_MARKER);
+        } else {
+            assert_eq!(buf.len(), 9);
+            assert_eq!(buf[0], VAR_INT_U64_MARKER);
+        }
+    }
+}
