@@ -188,12 +188,27 @@ impl PersistenceDataCache {
         let mut deferred_deletes: Vec<StorageKey> = Vec::new();
         {
             let mut state = self.shared.inner.write();
-            self.merge_entries_into_locked_state(
-                &mut state,
-                entries,
-                reserve_hint,
-                &mut deferred_deletes,
-            );
+            if reserve_hint > 0 {
+                state.dictionary.reserve(reserve_hint);
+            }
+            for (key, trackable) in entries {
+                if !deferred_deletes.is_empty()
+                    && matches!(trackable.state, TrackState::Added | TrackState::Changed)
+                    && deferred_deletes.contains(&key)
+                {
+                    drop(state);
+                    for pending_key in deferred_deletes.drain(..) {
+                        self.apply_delete(&pending_key);
+                    }
+                    state = self.shared.inner.write();
+                }
+                self.merge_entries_into_locked_state(
+                    &mut state,
+                    std::iter::once((key, trackable)),
+                    0,
+                    &mut deferred_deletes,
+                );
+            }
         }
 
         for key in deferred_deletes {

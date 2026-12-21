@@ -978,3 +978,130 @@ fn merge_from_child_and_children_ignore_cloned_self_handle() {
         b"intact"
     );
 }
+
+#[test]
+fn merge_from_children_preserves_delete_then_readd_on_backing_key() {
+    use crate::persistence::providers::MemoryStore;
+    use crate::persistence::write_store::WriteStore;
+
+    let mut store = MemoryStore::new();
+    let key = StorageKey::new(-5, [vec![0x14], vec![0xab; 20]].concat());
+    store
+        .put(key.to_array(), b"v0-initial".to_vec())
+        .expect("seed backing store");
+
+    let make_parent = || {
+        let store = store.clone();
+        Arc::new(PersistenceDataCache::new_with_config(
+            false,
+            Some(Arc::new(move |k| {
+                store.try_get(&k.to_array()).map(StorageItem::from_bytes)
+            })),
+            None,
+            untracked_read_config(),
+        ))
+    };
+    let parent = make_parent();
+
+    // Mirror Block-STM: `child_1` deletes the backing-store key without mirroring
+    // `TrackState::None` in `parent.dictionary`.
+    let child_1 = Arc::new(parent.clone_cache_from_arc());
+    child_1.delete(&key);
+    assert_eq!(state_of(&child_1, &key), Some(TrackState::Deleted));
+    assert_eq!(state_of(&parent, &key), None);
+
+    // `child_2` executes against `comp_state` after `child_1`, observes absence,
+    // and records `TrackState::Added` with `v1-readded`.
+    let comp_state = Arc::new(parent.clone_cache_from_arc());
+    comp_state.merge_tracked_items(&child_1.tracked_items());
+    let child_2 = Arc::new(comp_state.clone_cache_from_arc());
+    assert!(child_2.try_get(&key).is_none());
+    child_2.add(key.clone(), item(b"v1-readded"));
+    assert_eq!(state_of(&child_2, &key), Some(TrackState::Added));
+
+    // Merging `[child_1, child_2]` must drain `child_1`'s deferred delete BEFORE
+    // merging `child_2`'s `Added`, leaving `TrackState::Changed` with `v1-readded`.
+    parent.merge_from_children(&[child_1, child_2]);
+
+    assert_eq!(state_of(&parent, &key), Some(TrackState::Changed));
+    assert_eq!(
+        parent.try_get(&key).expect("re-added key must survive").to_value(),
+        b"v1-readded"
+    );
+    assert_eq!(
+        parent.extract_raw_changes(),
+        vec![(key.to_array(), Some(b"v1-readded".to_vec()))]
+    );
+
+    // Also verify `merge_entries_batch` respects delete-then-readd order on a fresh parent.
+    let parent_batch = make_parent();
+    parent_batch.merge_entries_batch(
+        vec![
+            (key.clone(), Trackable::new(StorageItem::default(), TrackState::Deleted)),
+            (key.clone(), Trackable::new(item(b"v2-batch"), TrackState::Added)),
+        ],
+        2,
+    );
+    assert_eq!(state_of(&parent_batch, &key), Some(TrackState::Changed));
+    assert_eq!(
+        parent_batch
+            .try_get(&key)
+            .expect("batch re-added key must survive")
+            .to_value(),
+        b"v2-batch"
+    );
+}
+
+#[test]
+fn observed_empty_backing_find_notifies_access_observer() {
+    use crate::persistence::ReadOnlyStore;
+    use crate::persistence::providers::MemoryStore;
+
+    struct RecordingObserver {
+        finds: parking_lot::Mutex<Vec<(Option<StorageKey>, Vec<StorageKey>)>>,
+    }
+
+    impl StorageAccessObserver for RecordingObserver {
+        fn on_read(&self, _key: &StorageKey, _present: bool) {}
+        fn on_find(&self, prefix: Option<&StorageKey>, returned_keys: &[StorageKey]) {
+            self.finds
+                .lock()
+                .push((prefix.cloned(), returned_keys.to_vec()));
+        }
+        fn on_write(&self, _key: &StorageKey) {}
+    }
+
+    let store = MemoryStore::new();
+    let mut parent = PersistenceDataCache::new_with_config(
+        false,
+        {
+            let store = store.clone();
+            Some(Arc::new(move |key| {
+                store.try_get(&key.to_array()).map(StorageItem::from_bytes)
+            }))
+        },
+        None,
+        DataCacheConfig::default(),
+    );
+    parent.set_store_seek(move |prefix, start, direction, limit| {
+        store.seek_limited(prefix, start, direction, limit)
+    });
+    let parent = Arc::new(parent);
+
+    let observer = Arc::new(RecordingObserver {
+        finds: parking_lot::Mutex::new(Vec::new()),
+    });
+    let child = parent.clone_cache_from_arc();
+    child.set_access_observer(Some(observer.clone()));
+
+    let prefix = StorageKey::new(42, vec![0xaa, 0xbb]);
+    let rows = child
+        .fetch_backing_page(Some(&prefix), None, None, SeekDirection::Forward, 64)
+        .expect("backing seek should succeed");
+    assert!(rows.is_empty());
+
+    let recorded = observer.finds.lock();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].0.as_ref(), Some(&prefix));
+    assert!(recorded[0].1.is_empty());
+}

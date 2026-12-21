@@ -604,7 +604,7 @@ impl PersistenceDataCache {
                     .filter(|(k, _)| key_matches_prefix(k, prefix_bytes.as_deref())),
             );
         }
-        if !rows.is_empty() {
+        if !observed_layers.is_empty() {
             for layer in observed_layers {
                 layer.notify_observed_find(key_prefix, &rows);
             }

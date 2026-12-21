@@ -1055,6 +1055,17 @@ impl PersistenceDataCache {
                     .singleton_raw_prefix_mask
                     .fetch_or(singleton_mask, Ordering::Release);
             }
+            drop(child_state);
+            // Drain deferred deletes before merging the next child so a later
+            // child's re-add of the same backing-store key transitions
+            // `Deleted -> Changed` instead of being wiped by an out-of-order delete.
+            if !deferred_deletes.is_empty() {
+                drop(state);
+                for key in deferred_deletes.drain(..) {
+                    self.apply_delete(&key);
+                }
+                state = self.shared.inner.write();
+            }
         }
         drop(state);
         for key in deferred_deletes {
