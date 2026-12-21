@@ -914,6 +914,77 @@ impl AiAgentRuntime {
         }
     }
 
+    /// Queries the built-in [`ModelProvider`] with redacted anomaly evidence,
+    /// distilled Hermes skills, and historical bandit arm stats, then routes
+    /// the returned structured [`DefenseProposal`] through the exact same
+    /// zero-trust [`Self::submit_defense_proposal`] gate (`AiConstitution` ->
+    /// reversible `DefenseLease` -> `OutcomeVerifier`).
+    pub async fn propose_with_model<P: crate::ai_agent::provider::ModelProvider>(
+        &self,
+        provider: &P,
+        anomaly: &DetectedAnomaly,
+    ) -> Result<DefenseProposalReceipt, DefenseProposalRejection> {
+        const MODEL_PROPOSAL_INSTRUCTION: &str = "Return one bare JSON DefenseProposal object only. Cite the exact supplied evidence_id and evidence_hash. Do not invent keys, URLs, wallets, or evidence. Propose only reversible lease-governed actions.";
+
+        let skills = self.list_learned_skills();
+        let candidates = candidate_actions_for_anomaly(anomaly);
+        let arm_stats: Vec<serde_json::Value> = {
+            let tuner = self.inner.policy_tuner.lock();
+            candidates
+                .iter()
+                .filter_map(|&act| {
+                    tuner.arm_stats(anomaly.kind, act).map(|stats| {
+                        serde_json::json!({
+                            "action": act,
+                            "trials": stats.trials,
+                            "ewma_reward_bps": stats.ewma_reward_bps,
+                            "auto_rollbacks": stats.auto_rollbacks,
+                        })
+                    })
+                })
+                .collect()
+        };
+        let evidence_payload = serde_json::json!({
+            "anomaly": anomaly.kind,
+            "target": anomaly.target,
+            "summary": anomaly.summary,
+            "evidence_id": anomaly.evidence.id,
+            "evidence_hash": anomaly.evidence.content_hash,
+            "candidate_actions": candidates,
+            "learned_skills": skills,
+            "bandit_arm_stats": arm_stats,
+        });
+        let redacted =
+            crate::ai_agent::taint::redact_secrets_in_text(&evidence_payload.to_string());
+        let response = provider
+            .complete(crate::ai_agent::provider::ModelRequest {
+                system_instruction: MODEL_PROPOSAL_INSTRUCTION.to_owned(),
+                evidence_json: redacted,
+                max_output_tokens: 512,
+            })
+            .await
+            .map_err(|err| DefenseProposalRejection {
+                code: "provider_error",
+                reason: err.to_string(),
+            })?;
+        let json_slice = crate::ai_agent::provider::extract_hermes_json_payload(&response.content);
+        let proposal: DefenseProposal =
+            serde_json::from_str(json_slice).map_err(|err| DefenseProposalRejection {
+                code: "invalid_model_proposal",
+                reason: format!("model did not return a valid DefenseProposal JSON: {err}"),
+            })?;
+        if proposal.evidence_id != anomaly.evidence.id
+            || proposal.evidence_hash != anomaly.evidence.content_hash
+        {
+            return Err(DefenseProposalRejection {
+                code: "evidence_binding_mismatch",
+                reason: "model proposal evidence_id/evidence_hash did not match target anomaly"
+                    .to_owned(),
+            });
+        }
+        self.submit_defense_proposal(proposal).await
+    }
+
     /// Returns a comprehensive JSON status of the living self-healing SRE runtime
     /// (supervisor tasks, active tx/sender/script/contract blacklists, pending/recent
     /// outcome verifications, and active defense leases).
@@ -1455,5 +1526,108 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(tainted.code, "prompt_injection_tainted");
+    }
+
+    #[tokio::test]
+    async fn built_in_model_proposal_executes_valid_lease_and_rejects_mismatched_evidence() {
+        use crate::ai_agent::evidence::{
+            EvidenceAuthority, EvidenceItem, EvidenceKind, EvidenceSource,
+        };
+        use crate::ai_agent::provider::{
+            ModelProvider, ModelRequest, ModelResponse, ProviderError,
+        };
+        use async_trait::async_trait;
+        use std::sync::Mutex;
+
+        struct CaptureProvider {
+            reply: String,
+            captured: Mutex<Option<String>>,
+        }
+
+        #[async_trait]
+        impl ModelProvider for CaptureProvider {
+            async fn complete(&self, req: ModelRequest) -> Result<ModelResponse, ProviderError> {
+                *self.captured.lock().unwrap() = Some(req.evidence_json);
+                Ok(ModelResponse {
+                    content: self.reply.clone(),
+                    input_tokens: Some(32),
+                    output_tokens: Some(32),
+                })
+            }
+        }
+
+        let mut section = enabled_section();
+        section.observe_only = false;
+        section.allow_rpc_shield = true;
+        let rt = runtime(&section, host(42, None));
+        let item = EvidenceItem::new(
+            "ev-model-1",
+            EvidenceKind::DetectorFinding,
+            EvidenceSource::DeterministicDetector,
+            42,
+            BTreeMap::from([("rule_version".to_string(), json!("neo-ai-perception-v1"))]),
+        )
+        .unwrap();
+        let rec = EvidenceRecord::new_with_context(
+            item,
+            EvidenceAuthority::DeterministicRule,
+            unix_time_ms(),
+            None,
+            42,
+            None,
+            "neo-ai-perception-v1",
+        )
+        .unwrap();
+        let anomaly = DetectedAnomaly {
+            kind: AnomalyKind::RpcHeavySaturation,
+            target: None,
+            summary: "heavy RPC saturation detected".to_owned(),
+            evidence: rec.clone(),
+        };
+        rt.inner.registry.lock().insert(rec.clone());
+
+        let valid_reply = serde_json::json!({
+            "action": "tighten_rpc_shield",
+            "target": null,
+            "anomaly": "rpc_heavy_saturation",
+            "evidence_id": rec.id,
+            "evidence_hash": rec.content_hash,
+            "lease_ttl_ms": 30_000,
+            "confidence_bps": 9_000,
+            "rationale": "tighten heavy RPC cap during saturation"
+        });
+        let provider = CaptureProvider {
+            reply: format!("<think>evaluating</think>\n{valid_reply}"),
+            captured: Mutex::new(None),
+        };
+        let receipt = rt
+            .propose_with_model(&provider, &anomaly)
+            .await
+            .expect("valid proposal");
+        assert!(receipt.executed);
+        assert!(receipt.lease.is_some());
+        let seen_prompt = provider.captured.lock().unwrap().clone().unwrap();
+        assert!(seen_prompt.contains("learned_skills"));
+        assert!(seen_prompt.contains("bandit_arm_stats"));
+
+        let bad_reply = serde_json::json!({
+            "action": "tighten_rpc_shield",
+            "target": null,
+            "anomaly": "rpc_heavy_saturation",
+            "evidence_id": rec.id,
+            "evidence_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+            "lease_ttl_ms": 30_000,
+            "confidence_bps": 9_000,
+            "rationale": "spoofed hash"
+        });
+        let bad_provider = CaptureProvider {
+            reply: bad_reply.to_string(),
+            captured: Mutex::new(None),
+        };
+        let err = rt
+            .propose_with_model(&bad_provider, &anomaly)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "evidence_binding_mismatch");
     }
 }
