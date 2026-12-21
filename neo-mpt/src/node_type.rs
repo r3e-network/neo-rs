@@ -19,21 +19,46 @@ pub enum NodeType {
 }
 
 impl NodeType {
+    /// Convert from byte representation without heap-allocating an error message.
+    #[must_use]
+    pub const fn from_byte_checked(b: u8) -> Option<Self> {
+        match b {
+            0x00 => Some(Self::BranchNode),
+            0x01 => Some(Self::ExtensionNode),
+            0x02 => Some(Self::LeafNode),
+            0x03 => Some(Self::HashNode),
+            0x04 => Some(Self::Empty),
+            _ => None,
+        }
+    }
+
     /// Convert from byte representation
     pub fn from_byte(b: u8) -> Result<Self, String> {
-        match b {
-            0x00 => Ok(Self::BranchNode),
-            0x01 => Ok(Self::ExtensionNode),
-            0x02 => Ok(Self::LeafNode),
-            0x03 => Ok(Self::HashNode),
-            0x04 => Ok(Self::Empty),
-            _ => Err(format!("Invalid NodeType byte: {b}")),
-        }
+        Self::from_byte_checked(b).ok_or_else(|| format!("Invalid NodeType byte: {b}"))
     }
 
     /// Convert to byte representation
     #[must_use]
     pub const fn to_byte(self) -> u8 {
         self as u8
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn prove_node_type_roundtrip_and_invalid_rejected() {
+        let b: u8 = kani::any();
+        match NodeType::from_byte_checked(b) {
+            Some(nt) => {
+                assert!(b <= 0x04);
+                assert!(nt.to_byte() == b);
+            }
+            None => {
+                assert!(b > 0x04);
+            }
+        }
     }
 }

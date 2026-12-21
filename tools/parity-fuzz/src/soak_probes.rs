@@ -3024,3 +3024,339 @@ pub(crate) fn target_witness_rules_and_nep_callbacks(
         })),
     }
 }
+
+/// Deep Probe 10 (`plugins_logs_tokens_3way`):
+/// Synthesizes multi-block `GAS`/`NEO` transfers and optional contract calls,
+/// then cross-checks `ApplicationLogs` (`getapplicationlog`) and `TokensTracker`
+/// (`getnep17balances`, `getnep17transfers`, `getnep11balances`) across
+/// `C# v3.11.3` × `NeoGo v0.124.0` × `neo-rs`.
+pub(crate) fn target_plugins_logs_tokens_3way(
+    u: &mut Unstructured<'_>,
+    bitmap: &CoverageBitmap,
+) -> FuzzExecOutcome {
+    let bft = oracle_bft_account();
+    let gas_hash = GasToken::contract_hash();
+    let neo_hash = NeoToken::contract_hash();
+    let recipient_seed = u.int_in_range(0xA0u8..=0xAF).unwrap_or(0xA1);
+    let recipient = UInt160::from_bytes(&[recipient_seed; 20]).expect("recipient");
+    let use_neo = u.arbitrary::<bool>().unwrap_or(false);
+    let include_second_block = u.arbitrary::<bool>().unwrap_or(true);
+    let gas_amt = i64::from(u.int_in_range(1u32..=25_000).unwrap_or(1_000));
+    let neo_amt = i64::from(u.int_in_range(1u32..=10).unwrap_or(1));
+    let nonce = u.int_in_range(1u32..=100_000).unwrap_or(1);
+    let mut new_cov = bitmap.record_edge(
+        0xF10,
+        (u64::from(use_neo) << 1) | u64::from(include_second_block),
+        1,
+    );
+    new_cov |= bitmap.record_edge(0xF11, u64::from(recipient_seed), 1);
+
+    let tx1_bytes = build_pusht_tx(
+        nonce,
+        100_000_000,
+        250_000,
+        200,
+        &[(bft, WitnessScope::CALLED_BY_ENTRY)],
+        &[],
+        &build_transfer_script(&gas_hash, &bft, &recipient, gas_amt),
+    );
+    let tx1_hash = {
+        let mut r = MemoryReader::new(&tx1_bytes);
+        <Transaction as Serializable>::deserialize(&mut r).map_or_default(|t| t.hash().to_string())
+    };
+
+    let mut blocks = vec![json!({
+        "block_index": 1u32,
+        "timestamp": DEFAULT_TIMESTAMP_MS + 15_000,
+        "primary_index": 0,
+        "txs": [hex::encode(tx1_bytes)],
+    })];
+
+    let mut calls = vec![
+        json!({ "method": "getapplicationlog", "params": [tx1_hash] }),
+        json!({ "method": "getnep17balances", "params": [recipient.to_string()] }),
+        json!({ "method": "getnep17transfers", "params": [recipient.to_string(), 0] }),
+        json!({ "method": "getnep11balances", "params": [recipient.to_string()] }),
+    ];
+
+    if include_second_block {
+        let token = if use_neo { &neo_hash } else { &gas_hash };
+        let amt = if use_neo { neo_amt } else { gas_amt / 2 + 1 };
+        let tx2_bytes = build_pusht_tx(
+            nonce.wrapping_add(1),
+            100_000_000,
+            250_000,
+            200,
+            &[(bft, WitnessScope::CALLED_BY_ENTRY)],
+            &[],
+            &build_transfer_script(token, &bft, &recipient, amt),
+        );
+        let tx2_hash = {
+            let mut r = MemoryReader::new(&tx2_bytes);
+            <Transaction as Serializable>::deserialize(&mut r)
+                .map_or_default(|t| t.hash().to_string())
+        };
+        blocks.push(json!({
+            "block_index": 2u32,
+            "timestamp": DEFAULT_TIMESTAMP_MS + 30_000,
+            "primary_index": 1,
+            "txs": [hex::encode(tx2_bytes)],
+        }));
+        calls.push(json!({ "method": "getapplicationlog", "params": [tx2_hash] }));
+        calls.push(json!({ "method": "getnep17balances", "params": [bft.to_string()] }));
+    }
+
+    FuzzExecOutcome {
+        new_coverage: new_cov,
+        internal_bug: None,
+        oracle_req: Some(json!({
+            "op": "plugins_rpc_batch",
+            "hardfork": "huyao",
+            "blocks": blocks,
+            "calls": calls,
+        })),
+    }
+}
+
+/// Deep Probe 11 (`mdbx_multiblock_reopen_recovery`):
+/// Persists a randomized multi-block chain (empty blocks, GAS transfers, and
+/// stateful contract deploy/writes) onto a real on-disk `MdbxStoreProvider`
+/// (covering both archive `HashTrie` and pruned `PathTrie`), shuts down and
+/// completely reopens the database mid-chain, continues persisting additional
+/// blocks, and asserts byte-for-byte identical `StateRoot` and full live KV
+/// storage against an uninterrupted canonical `MemoryStore` run.
+pub(crate) fn target_mdbx_multiblock_reopen_recovery(
+    u: &mut Unstructured<'_>,
+    bitmap: &CoverageBitmap,
+) -> FuzzExecOutcome {
+    let bft = oracle_bft_account();
+    let gas_hash = GasToken::contract_hash();
+    let archive = u.arbitrary::<bool>().unwrap_or(false);
+    let pre_blocks = u.int_in_range(2u32..=4).unwrap_or(2);
+    let post_blocks = u.int_in_range(1u32..=3).unwrap_or(2);
+    let write_count = i64::from(u.int_in_range(1u8..=8).unwrap_or(3));
+    let recipient_seed = u.int_in_range(0xB0u8..=0xBF).unwrap_or(0xB2);
+    let recipient = UInt160::from_bytes(&[recipient_seed; 20]).expect("recipient");
+    let mode_tag =
+        (u64::from(archive) << 4) | (u64::from(pre_blocks) << 2) | u64::from(post_blocks);
+    let new_cov = bitmap.record_edge(0xF20, mode_tag, 1);
+
+    let settings = build_settings_dynamic_hardforks();
+    let (dep_tx, contract_hash) = build_lifecycle_contract_deploy_tx(&bft, 9_001);
+    let total_blocks = pre_blocks + post_blocks;
+
+    // Build raw tx lists once (chained by real previous block hash via `build_blocks`).
+    let mut raw_blocks: Vec<Vec<Vec<u8>>> = Vec::with_capacity(total_blocks as usize);
+    for h in 1..=total_blocks {
+        let mut txs = Vec::new();
+        if h == 1 {
+            txs.push(dep_tx.clone());
+        } else if h == pre_blocks + 1 {
+            // Post-reopen contract mutation (`bulkPut`).
+            let script = build_contract_call_script(
+                &contract_hash,
+                "bulkPut",
+                |sb| {
+                    sb.emit_push_int(write_count);
+                },
+                1,
+            );
+            txs.push(build_pusht_tx(
+                9_000 + h,
+                200_000_000,
+                300_000,
+                200,
+                &[(bft, WitnessScope::CALLED_BY_ENTRY)],
+                &[],
+                &script,
+            ));
+        } else if h % 2 == 0 {
+            let amt = i64::from(100 + h * 17);
+            txs.push(build_pusht_tx(
+                9_000 + h,
+                100_000_000,
+                250_000,
+                200,
+                &[(bft, WitnessScope::CALLED_BY_ENTRY)],
+                &[],
+                &build_transfer_script(&gas_hash, &bft, &recipient, amt),
+            ));
+        }
+        // Remaining heights are intentionally empty blocks to exercise gap/empty persistence.
+        raw_blocks.push(txs);
+    }
+
+    let make_state_cfg = || StateServiceSettings {
+        full_state: archive,
+        path: String::new(),
+        network: settings.network,
+        auto_verify: false,
+        max_find_result_items: 100,
+        exception_policy: UnhandledExceptionPolicy::StopPlugin,
+    };
+
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(r) => r,
+        Err(e) => {
+            return FuzzExecOutcome {
+                new_coverage: new_cov,
+                internal_bug: Some(format!("mdbx_reopen tokio rt: {e}")),
+                oracle_req: None,
+            };
+        }
+    };
+    let _guard = rt.enter();
+
+    // 1. Canonical uninterrupted MemoryStore run.
+    let mem_sys = match NeoSystem::new_with_state_service(
+        settings.clone(),
+        None,
+        None,
+        Some(make_state_cfg()),
+    ) {
+        Ok(s) => s,
+        Err(e) => {
+            return FuzzExecOutcome {
+                new_coverage: new_cov,
+                internal_bug: Some(format!("mdbx_reopen mem init: {e}")),
+                oracle_req: None,
+            };
+        }
+    };
+    let blocks = match build_blocks(&raw_blocks, mem_sys.genesis_block().hash(), &settings) {
+        Ok(b) => b,
+        Err(e) => {
+            let _ = rt.block_on(mem_sys.shutdown());
+            return FuzzExecOutcome {
+                new_coverage: new_cov,
+                internal_bug: Some(format!("mdbx_reopen build_blocks: {e}")),
+                oracle_req: None,
+            };
+        }
+    };
+    for blk in &blocks {
+        if let Err(e) =
+            mem_sys.persist_block_with_execution_mode(blk.clone(), ExecutionMode::Canonical)
+        {
+            let _ = rt.block_on(mem_sys.shutdown());
+            return FuzzExecOutcome {
+                new_coverage: new_cov,
+                internal_bug: Some(format!("mdbx_reopen mem persist {}: {e}", blk.index())),
+                oracle_req: None,
+            };
+        }
+    }
+    let mem_cache = mem_sys.store_cache();
+    let expected_root = read_state_root_record(&mem_cache, total_blocks)
+        .ok()
+        .flatten()
+        .map(|r| r.root_hash);
+    let state_ns = neo_system::state_service::record_schema::namespace_id();
+    let expected_kv: Vec<(Vec<u8>, Vec<u8>)> = mem_cache
+        .find(None, SeekDirection::Forward)
+        .filter(|(k, _)| k.id != state_ns)
+        .map(|(k, v)| (k.to_array(), v.value_bytes().into_owned()))
+        .collect();
+    let _ = rt.block_on(mem_sys.shutdown());
+
+    // 2. Real on-disk MdbxStoreProvider run with full shutdown + drop + reopen mid-chain.
+    let dir = match tempfile::tempdir() {
+        Ok(d) => d,
+        Err(e) => {
+            return FuzzExecOutcome {
+                new_coverage: new_cov,
+                internal_bug: Some(format!("mdbx_reopen tempdir: {e}")),
+                oracle_req: None,
+            };
+        }
+    };
+    let db_path = dir.path().join("chain");
+    let db_path_str = db_path.to_string_lossy().into_owned();
+    let open_mdbx = || {
+        let cfg = MdbxConfig::from_storage_config(StorageConfig {
+            path: db_path.clone(),
+            ..StorageConfig::default()
+        })
+        .with_max_map_size(64 * 1024 * 1024);
+        let provider: Arc<dyn StoreProvider> = Arc::new(MdbxStoreProvider::new(cfg));
+        NeoSystem::new_with_state_service(
+            settings.clone(),
+            Some(provider),
+            Some(db_path_str.clone()),
+            Some(make_state_cfg()),
+        )
+    };
+
+    let mut bug = None;
+    {
+        match open_mdbx() {
+            Ok(sys1) => {
+                for blk in blocks.iter().take(pre_blocks as usize) {
+                    if let Err(e) =
+                        sys1.persist_block_with_execution_mode(blk.clone(), ExecutionMode::Auto)
+                    {
+                        bug = Some(format!("mdbx_reopen phase1 persist {}: {e}", blk.index()));
+                        break;
+                    }
+                }
+                if let Err(e) = rt.block_on(sys1.shutdown()) {
+                    bug.get_or_insert_with(|| format!("mdbx_reopen phase1 shutdown: {e}"));
+                }
+            }
+            Err(e) => bug = Some(format!("mdbx_reopen phase1 open: {e}")),
+        }
+    }
+
+    if bug.is_none() {
+        match open_mdbx() {
+            Ok(sys2) => {
+                for blk in blocks.iter().skip(pre_blocks as usize) {
+                    if let Err(e) =
+                        sys2.persist_block_with_execution_mode(blk.clone(), ExecutionMode::Auto)
+                    {
+                        bug = Some(format!("mdbx_reopen phase2 persist {}: {e}", blk.index()));
+                        break;
+                    }
+                }
+                if bug.is_none() {
+                    let mdbx_cache = sys2.store_cache();
+                    let actual_root = read_state_root_record(&mdbx_cache, total_blocks)
+                        .ok()
+                        .flatten()
+                        .map(|r| r.root_hash);
+                    if expected_root.is_none() || expected_root != actual_root {
+                        bug = Some(format!(
+                            "mdbx_reopen StateRoot mismatch (archive={archive}, pre={pre_blocks}, post={post_blocks}): mem={expected_root:?} vs mdbx={actual_root:?}"
+                        ));
+                    } else {
+                        let actual_kv: Vec<(Vec<u8>, Vec<u8>)> = mdbx_cache
+                            .find(None, SeekDirection::Forward)
+                            .filter(|(k, _)| k.id != state_ns)
+                            .map(|(k, v)| (k.to_array(), v.value_bytes().into_owned()))
+                            .collect();
+                        if expected_kv != actual_kv {
+                            bug = Some(format!(
+                                "mdbx_reopen KV mismatch (archive={archive}, pre={pre_blocks}, post={post_blocks}): mem={} vs mdbx={}",
+                                expected_kv.len(),
+                                actual_kv.len()
+                            ));
+                        }
+                    }
+                }
+                if let Err(e) = rt.block_on(sys2.shutdown()) {
+                    bug.get_or_insert_with(|| format!("mdbx_reopen phase2 shutdown: {e}"));
+                }
+            }
+            Err(e) => bug = Some(format!("mdbx_reopen phase2 open: {e}")),
+        }
+    }
+
+    FuzzExecOutcome {
+        new_coverage: new_cov,
+        internal_bug: bug,
+        oracle_req: None,
+    }
+}

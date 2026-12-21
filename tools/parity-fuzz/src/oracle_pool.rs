@@ -843,6 +843,127 @@ impl ClusterLedger {
     }
 }
 
+/// Returns a stable bucket label when `(cls, op, req, r_cs, r_go, r_rs)` matches
+/// one of the explicitly audited, intentional `neo-rs` hardening differences so
+/// continuous soak runs do not drown novel bugs in known noise:
+///
+/// 1. `p2p_decode` `Ping` (`0x18`) / `Pong` (`0x19`) with extra trailing bytes.
+/// 2. `consensus_fsm` `CommitSent` timeout emitting `RecoveryRequest` alongside
+///    `RecoveryMessage` (liveness hardening, `lifecycle.rs`).
+/// 3. `consensus_fsm` suppressing `PrepareResponse` while holding an unverified
+///    future-view self-`Commit` (`commit_view > current_view`, cross-view lock).
+#[must_use]
+pub(crate) fn known_intentional_neors_policy(
+    op: &str,
+    req: &Value,
+    r_cs: &Value,
+    r_go: &Value,
+    r_rs: &Value,
+) -> Option<&'static str> {
+    if op == "p2p_decode" {
+        let hex_s = req.get("msg_hex").and_then(Value::as_str).unwrap_or("");
+        if hex_s.len() >= 4
+            && matches!(hex_s.get(2..4), Some("18" | "19"))
+            && r_rs.get("ok").and_then(Value::as_bool) == Some(false)
+            && r_cs.get("ok").and_then(Value::as_bool) == Some(true)
+        {
+            return Some("p2p_ping_pong_trailing_bytes");
+        }
+        return None;
+    }
+    if op == "consensus_fsm" {
+        let cs_steps = r_cs.get("steps").and_then(Value::as_array)?;
+        let go_steps = r_go.get("steps").and_then(Value::as_array)?;
+        let rs_steps = r_rs.get("steps").and_then(Value::as_array)?;
+        if cs_steps.len() != rs_steps.len() || cs_steps.len() != go_steps.len() {
+            return None;
+        }
+        let my_idx = req.get("my_index").and_then(Value::as_u64)?;
+        let req_steps = req.get("steps").and_then(Value::as_array)?;
+        let mut saw_recovery_liveness = false;
+        let mut saw_future_commit_lock = false;
+
+        let has_future_self_commit = |before_step: usize, cur_view: u64| -> bool {
+            req_steps.iter().take(before_step).any(|st| {
+                if st.get("action").and_then(Value::as_str) != Some("message") {
+                    return false;
+                }
+                let Some(hex_s) = st.get("payload_hex").and_then(Value::as_str) else {
+                    return false;
+                };
+                let Ok(b) = hex::decode(hex_s) else {
+                    return false;
+                };
+                // ExtensiblePayload: category(varstr "dBFT"=5B) + valid_start(4B) +
+                // valid_end(4B) + sender(20B) = 33B header before `data` varbytes.
+                if b.len() < 34 + 7 {
+                    return false;
+                }
+                let dlen = usize::from(b[33]);
+                if b.len() < 34 + dlen || dlen < 7 {
+                    return false;
+                }
+                let data = &b[34..34 + dlen];
+                data[0] == 0x30 && u64::from(data[5]) == my_idx && u64::from(data[6]) > cur_view
+            })
+        };
+
+        fn emit_strs(v: &Value) -> Option<Vec<&str>> {
+            v.get("emitted_types")?
+                .as_array()?
+                .iter()
+                .map(Value::as_str)
+                .collect()
+        }
+
+        for (i, ((c, g), r)) in cs_steps
+            .iter()
+            .zip(go_steps.iter())
+            .zip(rs_steps.iter())
+            .enumerate()
+        {
+            let core_same = c.get("view_number") == r.get("view_number")
+                && c.get("block_committed") == r.get("block_committed")
+                && c.get("request_received") == r.get("request_received")
+                && c.get("commit_count") == r.get("commit_count")
+                && c.get("view_changing") == r.get("view_changing");
+            if !core_same {
+                return None;
+            }
+            let ce = emit_strs(c)?;
+            let ge = emit_strs(g)?;
+            let re = emit_strs(r)?;
+            if ce == re && c.get("response_count") == r.get("response_count") {
+                continue;
+            }
+            if ce == ["RecoveryMessage"] && re == ["RecoveryMessage", "RecoveryRequest"] {
+                saw_recovery_liveness = true;
+                continue;
+            }
+            let cur_view = c.get("view_number").and_then(Value::as_u64)?;
+            let c_resp = c.get("response_count").and_then(Value::as_u64)?;
+            let r_resp = r.get("response_count").and_then(Value::as_u64)?;
+            if ce == ["PrepareResponse"]
+                && ge == ["PrepareResponse"]
+                && re.is_empty()
+                && c_resp == r_resp.saturating_add(1)
+                && has_future_self_commit(i, cur_view)
+            {
+                saw_future_commit_lock = true;
+                continue;
+            }
+            return None;
+        }
+        if saw_future_commit_lock {
+            return Some("consensus_future_view_self_commit_lock");
+        }
+        if saw_recovery_liveness {
+            return Some("consensus_recovery_request_liveness");
+        }
+    }
+    None
+}
+
 /// Archives a discovered divergence JSON artifact into `base_dir/<bucket_dir>/`
 /// enriched with semantic forensics (and 3-way `exec_trace` when `trio_opt` is provided).
 pub(crate) fn save_divergence(
@@ -881,4 +1002,82 @@ pub(crate) fn save_divergence(
     let text = serde_json::to_string_pretty(&record).map_err(|e| e.to_string())?;
     std::fs::write(&path, text).map_err(|e| e.to_string())?;
     Ok(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn known_intentional_policy_filters_only_audited_cases() {
+        // 1. Ping/Pong trailing bytes.
+        let ping_req = json!({ "op": "p2p_decode", "msg_hex": "0018010203" });
+        let ok = json!({ "ok": true });
+        let err = json!({ "ok": false });
+        assert_eq!(
+            known_intentional_neors_policy("p2p_decode", &ping_req, &ok, &ok, &err),
+            Some("p2p_ping_pong_trailing_bytes")
+        );
+        // Other P2P command must NOT be suppressed.
+        let other_req = json!({ "op": "p2p_decode", "msg_hex": "001100" });
+        assert_eq!(
+            known_intentional_neors_policy("p2p_decode", &other_req, &ok, &ok, &err),
+            None
+        );
+
+        // 2. Consensus RecoveryMessage + RecoveryRequest liveness hardening.
+        let rec_req =
+            json!({ "op": "consensus_fsm", "my_index": 0, "steps": [{ "action": "timer" }] });
+        let cs_rec = json!({ "steps": [{
+            "view_number": 0, "block_committed": false, "request_received": false,
+            "commit_count": 1, "response_count": 0, "view_changing": false,
+            "emitted_types": ["RecoveryMessage"]
+        }]});
+        let rs_rec = json!({ "steps": [{
+            "view_number": 0, "block_committed": false, "request_received": false,
+            "commit_count": 1, "response_count": 0, "view_changing": false,
+            "emitted_types": ["RecoveryMessage", "RecoveryRequest"]
+        }]});
+        assert_eq!(
+            known_intentional_neors_policy("consensus_fsm", &rec_req, &cs_rec, &cs_rec, &rs_rec),
+            Some("consensus_recovery_request_liveness")
+        );
+        // Commit count mismatch must NEVER be suppressed.
+        let rs_bad = json!({ "steps": [{
+            "view_number": 0, "block_committed": false, "request_received": false,
+            "commit_count": 2, "response_count": 0, "view_changing": false,
+            "emitted_types": ["RecoveryMessage", "RecoveryRequest"]
+        }]});
+        assert_eq!(
+            known_intentional_neors_policy("consensus_fsm", &rec_req, &cs_rec, &cs_rec, &rs_bad),
+            None
+        );
+
+        // 3. Future-view self-Commit suppressing view-0 PrepareResponse.
+        let mut payload = vec![0u8; 34 + 7];
+        payload[33] = 7;
+        payload[34] = 0x30; // Commit
+        payload[39] = 3; // my_index
+        payload[40] = 1; // view 1 > cur_view 0
+        let fv_req = json!({
+            "op": "consensus_fsm",
+            "my_index": 3,
+            "steps": [
+                { "action": "message", "payload_hex": hex::encode(&payload) },
+                { "action": "message", "payload_hex": "00" },
+            ]
+        });
+        let cs_fv = json!({ "steps": [
+            { "view_number": 0, "block_committed": false, "request_received": false, "commit_count": 1, "response_count": 0, "view_changing": false, "emitted_types": [] },
+            { "view_number": 0, "block_committed": false, "request_received": true,  "commit_count": 1, "response_count": 2, "view_changing": false, "emitted_types": ["PrepareResponse"] },
+        ]});
+        let rs_fv = json!({ "steps": [
+            { "view_number": 0, "block_committed": false, "request_received": false, "commit_count": 1, "response_count": 0, "view_changing": false, "emitted_types": [] },
+            { "view_number": 0, "block_committed": false, "request_received": true,  "commit_count": 1, "response_count": 1, "view_changing": false, "emitted_types": [] },
+        ]});
+        assert_eq!(
+            known_intentional_neors_policy("consensus_fsm", &fv_req, &cs_fv, &cs_fv, &rs_fv),
+            Some("consensus_future_view_self_commit_lock")
+        );
+    }
 }

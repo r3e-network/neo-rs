@@ -426,3 +426,36 @@ pub(crate) fn append_reference(mut body: Vec<u8>, node_type: NodeType, reference
     }
     body
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn prove_append_reference_matches_node_type() {
+        let tag: u8 = kani::any();
+        kani::assume(tag <= 0x04);
+        let Some(nt) = NodeType::from_byte_checked(tag) else {
+            unreachable!();
+        };
+        let reference: u32 = kani::any();
+        let mut body = Vec::with_capacity(10);
+        body.push(tag);
+        let encoded = append_reference(body, nt, reference);
+        assert!(encoded[0] == tag);
+        match nt {
+            NodeType::BranchNode | NodeType::ExtensionNode | NodeType::LeafNode => {
+                let expected_var_len =
+                    neo_primitives::codec::var_int::encoded_len(u64::from(reference));
+                assert!(encoded.len() == 1 + expected_var_len);
+                assert!(
+                    neo_primitives::codec::var_int::read_var_int_prefix(&encoded[1..])
+                        == Some((u64::from(reference), expected_var_len))
+                );
+            }
+            NodeType::HashNode | NodeType::Empty => {
+                assert!(encoded.len() == 1);
+            }
+        }
+    }
+}

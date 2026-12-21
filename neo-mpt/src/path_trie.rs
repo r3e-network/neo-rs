@@ -1708,3 +1708,36 @@ mod tests {
         );
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn prove_path_node_key_prefix_and_injectivity() {
+        let p1: [u8; 4] = kani::any();
+        let p2: [u8; 4] = kani::any();
+        let k1 = path_node_key(&p1);
+        let k2 = path_node_key(&p2);
+        assert!(k1.len() == 5);
+        assert!(k1[0] == PATH_NODE_KEY_PREFIX);
+        assert!(k1[1] == p1[0] && k1[2] == p1[1] && k1[3] == p1[2] && k1[4] == p1[3]);
+        assert!((k1 == k2) == (p1 == p2));
+    }
+
+    #[kani::proof]
+    fn prove_with_path_node_key_matches_heap_key() {
+        let p: [u8; 4] = kani::any();
+        let expected = path_node_key(&p);
+        with_path_node_key(&p, |stack_bytes| {
+            assert!(stack_bytes.len() == expected.len());
+            assert!(
+                stack_bytes[0] == expected[0]
+                    && stack_bytes[1] == expected[1]
+                    && stack_bytes[2] == expected[2]
+                    && stack_bytes[3] == expected[3]
+                    && stack_bytes[4] == expected[4]
+            );
+        });
+    }
+}

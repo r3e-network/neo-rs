@@ -9,7 +9,8 @@
 
 use crate::coverage::{CoverageBitmap, FuzzRng, mutate_seed};
 use crate::oracle_pool::{
-    ClusterLedger, ThreeWayTrio, TriState, has_cs_rs_divergence, save_divergence,
+    ClusterLedger, ThreeWayTrio, TriState, has_cs_rs_divergence, known_intentional_neors_policy,
+    save_divergence,
 };
 use crate::shrink::shrink_divergence_with_trio;
 use crate::targets::{SOAK_TARGETS, run_target};
@@ -81,6 +82,7 @@ struct SharedSoakState {
     internal_bugs: AtomicU64,
     oracle_checked: AtomicU64,
     all_match: AtomicU64,
+    known_policy: AtomicU64,
     rs_outliers: AtomicU64,
     cs_ne_rs: AtomicU64,
     cs_outliers: AtomicU64,
@@ -133,6 +135,7 @@ impl SharedSoakState {
             internal_bugs: AtomicU64::new(0),
             oracle_checked: AtomicU64::new(0),
             all_match: AtomicU64::new(0),
+            known_policy: AtomicU64::new(0),
             rs_outliers: AtomicU64::new(0),
             cs_ne_rs: AtomicU64::new(0),
             cs_outliers: AtomicU64::new(0),
@@ -184,6 +187,7 @@ impl SharedSoakState {
             "internal_bugs": self.internal_bugs.load(Ordering::Relaxed),
             "oracle_checked": self.oracle_checked.load(Ordering::Relaxed),
             "ALL_MATCH": self.all_match.load(Ordering::Relaxed),
+            "KNOWN_POLICY": self.known_policy.load(Ordering::Relaxed),
             "RS_OUTLIER": self.rs_outliers.load(Ordering::Relaxed),
             "cs_ne_rs": self.cs_ne_rs.load(Ordering::Relaxed),
             "CS_OUTLIER": self.cs_outliers.load(Ordering::Relaxed),
@@ -218,13 +222,14 @@ impl SharedSoakState {
         let secs = elapsed.as_secs().max(1);
         let execs = self.total_execs.load(Ordering::Relaxed);
         println!(
-            "[soak {:>5}s] execs={execs} ({}/s) 3way={} edges={} corpus=+{} int_bugs={} cs!=rs={} clusters(RS={u_rs} CS={u_cs} GO={u_go} SPLIT={u_split}) herr={} restarts={} shrunk={}",
+            "[soak {:>5}s] execs={execs} ({}/s) 3way={} edges={} corpus=+{} int_bugs={} known={} cs!=rs={} clusters(RS={u_rs} CS={u_cs} GO={u_go} SPLIT={u_split}) herr={} restarts={} shrunk={}",
             secs,
             execs / secs,
             self.oracle_checked.load(Ordering::Relaxed),
             self.bitmap.active_edges(),
             self.corpus_added.load(Ordering::Relaxed),
             self.internal_bugs.load(Ordering::Relaxed),
+            self.known_policy.load(Ordering::Relaxed),
             self.cs_ne_rs.load(Ordering::Relaxed),
             self.harness_errors.load(Ordering::Relaxed),
             self.oracle_restarts.load(Ordering::Relaxed),
@@ -351,6 +356,17 @@ pub(crate) fn run_soak(repo_root: &Path, cfg: &SoakConfig) -> Result<(), String>
                                     | TriState::CsOutlier
                                     | TriState::GoOutlier
                                     | TriState::ThreeWaySplit => {
+                                        if matches!(
+                                            cls,
+                                            TriState::RsOutlier | TriState::ThreeWaySplit
+                                        ) && known_intentional_neors_policy(
+                                            op, &req, &r_cs, &r_go, &r_rs,
+                                        )
+                                        .is_some()
+                                        {
+                                            st.known_policy.fetch_add(1, Ordering::Relaxed);
+                                            continue;
+                                        }
                                         match cls {
                                             TriState::RsOutlier => {
                                                 st.rs_outliers.fetch_add(1, Ordering::Relaxed);

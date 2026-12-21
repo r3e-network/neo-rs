@@ -49,7 +49,7 @@ const MAINNET_COMMITTEE_HEX: [&str; 7] = [
     "02486fd15702c4490a26703112a5cc1d0923fd697a33406bd5a1c00e0013b09a70",
 ];
 
-/// All 16 burst-mode and soak targets.
+/// All 18 burst-mode and soak targets.
 pub(crate) const ALL_TARGETS: &[&str] = &[
     "vm_cfg_and_compounds",
     "stdlib_crypto_json",
@@ -67,6 +67,8 @@ pub(crate) const ALL_TARGETS: &[&str] = &[
     "block_stm_high_contention_and_policy",
     "governance_election_and_fastpath_turnover",
     "witness_rules_and_nep_callbacks",
+    "plugins_logs_tokens_3way",
+    "mdbx_multiblock_reopen_recovery",
 ];
 
 /// Full 16-target set used by continuous `soak` runs.
@@ -121,6 +123,12 @@ pub(crate) fn run_target(target: &str, data: &[u8], bitmap: &CoverageBitmap) -> 
         }
         "witness_rules_and_nep_callbacks" => {
             crate::soak_probes::target_witness_rules_and_nep_callbacks(&mut u, bitmap)
+        }
+        "plugins_logs_tokens_3way" => {
+            crate::soak_probes::target_plugins_logs_tokens_3way(&mut u, bitmap)
+        }
+        "mdbx_multiblock_reopen_recovery" => {
+            crate::soak_probes::target_mdbx_multiblock_reopen_recovery(&mut u, bitmap)
         }
         _ => FuzzExecOutcome {
             new_coverage: false,
