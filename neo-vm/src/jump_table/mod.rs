@@ -332,15 +332,14 @@ mod tests {
         }
 
         // Register the custom handler
-        jump_table.register(OpCode::NOP, custom_handler);
+        let expected: InstructionHandler = custom_handler;
+        jump_table.register(OpCode::NOP, expected);
 
         // Check that the handler was registered
-        assert_eq!(
-            jump_table
-                .get_handler(OpCode::NOP)
-                .ok_or("Index out of bounds")? as *const () as usize,
-            custom_handler as *const () as usize
-        );
+        let registered = jump_table
+            .get_handler(OpCode::NOP)
+            .ok_or("Index out of bounds")?;
+        assert!(std::ptr::fn_addr_eq(registered, expected));
         Ok(())
     }
 
