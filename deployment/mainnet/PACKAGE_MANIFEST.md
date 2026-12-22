@@ -80,7 +80,7 @@ deployment/mainnet/
    - Metrics validation
 
 3. `scripts/backup.sh` - Backup automation
-   - Store backup (one RocksDB checkpoint per store; `BACKUP_MODE=offline` or `online`)
+   - Store backup (one consistent MDBX snapshot per store; `BACKUP_MODE=offline` or `online`)
    - Config backup
    - Backup layout verification
    - Retention policy (7 days)
@@ -134,8 +134,7 @@ deployment/mainnet/
 ## Build Status
 
 The binary is not committed to the repository. Build it on Linux (the
-Dockerfile, recommended) or on Windows with the MSVC toolchain; MinGW is not
-supported by `librocksdb-sys`.
+Dockerfile, recommended) or on Windows with the MSVC toolchain.
 
 **Build Options** (see BUILD_NOTES.md):
 1. Docker image (recommended, reproducible)
@@ -154,7 +153,7 @@ supported by `librocksdb-sys`.
 
 ### Software Dependencies
 - Rust 1.100.0, pinned by `rust-toolchain.toml` (for building)
-- C++ compiler (GCC 11+/Clang 15+ on Linux, MSVC 2022+ on Windows); RocksDB is compiled from source and linked statically
+- C/C++ compiler (GCC 11+/Clang 15+ on Linux, MSVC 2022+ on Windows); `libmdbx` is compiled from source and linked statically
 - OpenSSL 3.0+ (build headers)
 
 ## Configuration Highlights
@@ -172,7 +171,7 @@ supported by `librocksdb-sys`.
 - Predictive prefetch enabled
 - Tiered cache system (512MB tier3)
 - Parallel processing (rayon)
-- Optimized RocksDB settings
+- Optimized MDBX + StaticFiles storage engine
 - 50,000 mempool capacity
 
 ### Network Configuration
@@ -297,9 +296,8 @@ sha256sum -c CHECKSUMS.sha256
 
 ## Known Limitations
 
-### Build Issues
-- ⚠️ RocksDB fails to compile on Windows with MinGW
-- ✅ Solution: Use Linux build or Windows MSVC toolchain
+### Build Notes
+- ✅ Use Linux (Docker/GCC/Clang) or Windows MSVC toolchain with pinned Rust `1.100.0`
 
 ### Runtime Considerations
 - Initial sync: 2-3 days from genesis (use snapshot instead)

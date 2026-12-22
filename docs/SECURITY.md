@@ -802,9 +802,9 @@ Day 37:  Public disclosure (7 days after fix)
 
 ## Additional Resources
 
-- [Security Patches](../SECURITY_PATCHES.md) - Recent security fixes
+- [Security Policy](../SECURITY.md) - Vulnerability disclosure policy
 - [RPC Hardening](./RPC_HARDENING.md) - RPC security configuration
-- [Architecture](./ARCHITECTURE.md) - System architecture overview
+- [Architecture](../ARCHITECTURE.md) - System architecture overview
 - [Neo N3 Documentation](https://developers.neo.org/) - Official Neo documentation
 
 ---

@@ -25,11 +25,9 @@ enabled = true
 
 Requirements (fail fast, before networking starts):
 
-- the `rocksdb` storage backend with a storage path (`--storage` or
+- the `mdbx` storage backend with a storage path (`--storage` or
   `[storage.path]`); fast sync cannot run in the in-memory backend;
-- a MainNet or TestNet network magic (private networks have no NGD packages);
-- the `full` cargo feature (the importer's RocksDB checkpoint verification
-  lives there).
+- a MainNet or TestNet network magic (or a configured NCSP catalog mirror).
 
 An explicit `--import-acc PATH` takes precedence: the operator already
 supplied a package, so no automatic selection runs.
@@ -66,14 +64,10 @@ overridden:
 
 | Setting | Fast-sync default | Override |
 |---------|-------------------|----------|
-| `NEO_ROCKSDB_BATCH_PROFILE` | `high_throughput` | set the env var |
 | `NEO_IMPORT_EMPTY_BATCH_SIZE` | `512` (empty-block write-back batching) | set the env var |
-| `[storage] write_buffer_size` | `16` (MiB RocksDB memtable) | set the value in `[storage]` |
+| `NEO_IMPORT_FLUSH_INTERVAL` | `10000` (blocks per durable MDBX checkpoint) | set the env var |
 
-The memtable default applies to every package import, `--fast-sync` and
-`--import-acc` alike, and only while `[storage] write_buffer_size` is unset. A
-small memtable inserts random state keys faster and shortens the flush each
-checkpoint waits for. The node keeps that memtable size until it restarts.
+When importing signed `.ncsp` packages, `neo-node` verifies the detached `ML-DSA-65` `.ncsp.sig` envelope before touching disk and checks every `EpochRootAnchor` against a temporary pruned MPT `StateService` during streaming replay.
 
 The importer's fast-sync execution mode (no mempool, no relay, batched state
 commits) is engaged automatically for package imports — the same path used by

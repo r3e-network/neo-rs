@@ -101,10 +101,10 @@ pub(super) fn collect_manifests(dir: &Path, manifests: &mut Vec<PathBuf>) {
         let name = name.to_string_lossy();
 
         // Scratch and tooling directories are never workspace members. Beyond
-        // `target` and the C# reference checkout this covers dot-prefixed build
-        // snapshots (`--target-dir .target-*`), agent worktrees and `.verify-*`
-        // source snapshots; walking them surfaces stale duplicate manifests.
-        if name == "target" || name == "neo_csharp" || name.starts_with('.') {
+        // `target` this covers dot-prefixed build snapshots (`--target-dir .target-*`),
+        // agent worktrees and `.verify-*` source snapshots; walking them surfaces
+        // stale duplicate manifests.
+        if name == "target" || name.starts_with('.') {
             continue;
         }
 

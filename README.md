@@ -228,9 +228,9 @@ what is trusted and how to embed the module.
 
 | Document | Description |
 |----------|-------------|
-| [Architecture](./ARCHITECTURE.md) | Comprehensive architecture guide with diagrams, dependency rules, and design principles |
-| [Architecture Details](./docs/ARCHITECTURE.md) | Layering and service boundaries |
-| [Architecture Comparison](./docs/ARCHITECTURE_COMPARISON.md) | C# vs Rust implementation differences |
+| [Architecture](./ARCHITECTURE.md) | Comprehensive 5-layer architecture guide, dependency rules, and crate boundaries |
+| [Three-Way Parity Audit](./docs/THREE_WAY_PARITY_AUDIT.md) | Differential parity verification against Neo C# v3.11.3 and NeoGo v0.124.0 |
+| [Fast Sync](./docs/fast-sync.md) | NCSP v1/v2 ML-DSA-65 signed compact state sync and NGD `.acc` bootstrap |
 | [Style Guide](./docs/STYLE.md) | Code organization, naming conventions, and standards |
 | [Toolchain Policy](./docs/TOOLCHAIN.md) | Pinned Rust version, MSRV, lint policy, compiler-level performance |
 | [Plugin System](./docs/PLUGIN_SYSTEM.md) | Plugin architecture and adding new services |
@@ -336,11 +336,9 @@ Last verified 2026-12-21 on `v1.0.0` (`cargo clippy --workspace --all-targets --
 ```
 
 Test counts drift as tests are added — treat the commands above, not these
-numbers, as the source of truth. Protocol/gas conformance vectors run in the
-v3.10.1 compatibility workflow (`.github/workflows/compatibility-v3101.yml`);
-note that push/PR lanes execute with a gas tolerance of 1,000,000 — exact-vector
-mode (tolerance 0) currently requires a manual workflow dispatch. The
-full-feature build is gated by the `node-full` CI job.
+numbers, as the source of truth. Exact NeoVM and protocol conformance vectors run on
+every push via `neo-vm/tests/vm_vector_regression.rs` and `ci.yml`, while full-feature
+builds and tests are gated by the `node-full-check` and `node-full-tests` CI jobs.
 
 ## Prerequisites
 
@@ -522,25 +520,18 @@ For faster iterations you can target a specific crate or test:
 cargo test -p neo-vm
 ```
 
-## Neo v3.10.1 Consistency Validation
+## Neo N3 v3.11.3 Parity Validation
 
-Run continuous protocol/vector compatibility checks locally:
+Run protocol surface, opcode/syscall/native parity, and state-root checks locally:
 
 ```bash
-bash scripts/validate-v3101-consistency.sh --network all
+python3 scripts/verify-opcode-parity.py
+python3 scripts/verify-syscall-parity.py
+python3 scripts/verify-native-parity.py
+python3 scripts/verify-protocol-consistency.py compare-goldens --local http://127.0.0.1:10332
 ```
 
-Key checks performed:
-
-- Local `neo-node` `getversion.protocol` parity vs live C# (`Neo:3.10.1`) and NeoGo endpoints.
-- Full execution-spec vector run against local `neo-node` for MainNet/TestNet.
-- Optional C# vs NeoGo baseline compatibility to detect reference endpoint drift.
-
-CI automation:
-
-- Workflow: `.github/workflows/compatibility-v3101.yml`
-- Triggers: schedule every 12 hours, `workflow_dispatch`, and PR/push affecting core protocol paths.
-- Artifacts: `reports/compat-v3101/**` with protocol snapshots, logs, and vector reports.
+For full differential execution against official Neo C# `v3.11.3` and NeoGo `v0.124.0`, run `cargo run -p parity-oracle` (see [docs/THREE_WAY_PARITY_AUDIT.md](docs/THREE_WAY_PARITY_AUDIT.md)).
 
 ## Linting & formatting
 

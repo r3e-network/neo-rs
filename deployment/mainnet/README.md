@@ -46,7 +46,7 @@ cargo build --profile production --features "full" --package neo-node --target x
 - **Logs**: `journalctl -u neo-node -f`
 
 ## Maintenance
-- **Backup**: `./scripts/backup.sh` (one RocksDB checkpoint per store plus the config, keeps 7 days; stops the service for the copy unless `BACKUP_MODE=online` is combined with `NEO_ADMIN_PORT` and `NEO_ADMIN_TOKEN`)
+- **Backup**: `./scripts/backup.sh` (one consistent MDBX snapshot per store plus the config, keeps 7 days; stops the service for the copy unless `BACKUP_MODE=online` is combined with `NEO_ADMIN_PORT` and `NEO_ADMIN_TOKEN`)
 - **Restore**: stop the service, `sudo -u neo <repo>/scripts/restore-backup.sh /opt/neo-node/backups/<backup>/data`, start the service
 - **Update**: Test in staging, stop node, replace binary, restart
 - **Migration from C#**: `./scripts/migration/migrate_from_csharp.sh`
@@ -55,8 +55,8 @@ cargo build --profile production --features "full" --package neo-node --target x
 **Minimum**: 4 CPU cores, 16GB RAM, 500GB SSD
 **Recommended**: 16+ CPU cores, 64GB RAM, 2TB NVMe SSD, 1Gbps network
 
-## Known Issues
-⚠️ **Windows Build**: RocksDB compilation fails with MinGW. Use MSVC toolchain or build on Linux.
+## Toolchain Note
+Use the MSVC C/C++ toolchain on Windows or GCC/Clang on Linux (`rust-toolchain.toml` pins Rust `1.100.0`).
 
 ## Support
 - Repository: https://github.com/r3e-network/neo-rs

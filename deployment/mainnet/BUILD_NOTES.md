@@ -2,7 +2,7 @@
 
 ## Build options
 
-The binary is a single stripped executable (about 27 MB) with RocksDB linked
+The binary is a single stripped executable with `libmdbx` (`MDBX + StaticFiles`) linked
 statically; the host only needs the compression and TLS shared libraries at
 run time. Use the pinned toolchain: `rust-toolchain.toml` selects 1.100.0.
 
@@ -25,7 +25,7 @@ docker rm neo-temp
 
 ```bash
 # Ubuntu/Debian
-sudo apt-get install -y build-essential clang cmake libsnappy-dev liblz4-dev libzstd-dev libssl-dev
+sudo apt-get install -y build-essential clang cmake liblz4-dev libzstd-dev libssl-dev
 cargo build --profile production --features full --package neo-node
 
 # Binary location
@@ -43,8 +43,7 @@ cargo build --profile production --features full --package neo-node
 .\target\production\neo-node.exe
 ```
 
-MinGW is not supported by `librocksdb-sys` (`env_win.cc` fails on Windows SDK
-types). A Windows-built binary is fine for development; run mainnet on Linux.
+A Windows MSVC-built binary is supported for development and local nodes; Linux is recommended for production MainNet validators.
 
 ## Package
 
@@ -63,7 +62,7 @@ from the package, so keep that layout.
 ```bash
 ./target/production/neo-node --version
 file ./target/production/neo-node          # "stripped"
-ldd ./target/production/neo-node           # no librocksdb: it is linked statically
+ldd ./target/production/neo-node           # libmdbx is linked statically
 ./target/production/neo-node --config deployment/mainnet/config/mainnet-production.toml --check-config
 ```
 

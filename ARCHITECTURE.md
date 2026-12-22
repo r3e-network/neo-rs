@@ -1,18 +1,10 @@
 # Neo-rs Architecture
 
-> **Version**: 0.17.0  
-> **Last Updated**: 2026-09-05  
-> **Target Compatibility**: Neo N3 v3.11.2 (NeoVM v3.11.3)
+> **Version**: 1.0.0  
+> **Last Updated**: 2026-12-22  
+> **Target Compatibility**: Neo N3 v3.11.3 (NeoVM v3.11.3)
 
-This document describes the architecture of the neo-rs project, a professional Rust implementation of the Neo N3 blockchain node. Crate composition below reflects the actual workspace members in the root `Cargo.toml`.
-
-📖 **For comprehensive architecture documentation, see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** which includes:
-- Detailed system overview with architecture diagrams
-- Complete core component documentation (VM, Storage, P2P, Consensus)
-- Data flow diagrams (Transaction lifecycle, Block processing, State management)
-- Module structure and dependency graphs
-- Security architecture (Cryptography, Verification pipelines)
-- Native contract reference and glossary
+This document describes the architecture of the `neo-rs` project, an AI-driven Rust implementation of the Neo N3 blockchain full node. Crate composition below reflects the 19 workspace members in the root `Cargo.toml`.
 
 ## Table of Contents
 

@@ -1,8 +1,7 @@
 # Neo-RS Mainnet Deployment Package
-**Version**: 0.17.0  
+**Version**: 1.0.0  
 **Profile**: Production  
-**Target**: Mainnet  
-**Generated**: 2025-01-01
+**Target**: Mainnet
 
 ## Package Contents
 
@@ -16,8 +15,8 @@
   cargo build --profile production --features "full" --package neo-node
   ```
 - **Features Enabled**:
-  - `full` → includes: `rocksdb`, `upnp`, `monitoring`, `oracle`, `neofs-grpc`, `parallel`
-  - RocksDB storage backend
+  - `full` → includes: `mdbx`, `upnp`, `monitoring`, `oracle`, `neofs-grpc`, `parallel`
+  - MDBX + StaticFiles storage backend
   - UPnP port forwarding
   - Prometheus metrics
   - System monitoring (sysinfo)
@@ -43,9 +42,6 @@ incremental = false      # Clean builds only
 - ✅ Panic abort mode (no unwinding overhead)
 - ✅ Full LTO enabled
 - ✅ Single codegen unit (maximum optimization)
-- ⚠️ **Build Issue**: RocksDB compilation fails on Windows with MinGW toolchain
-  - Error: `FILE_ID_INFO` undefined (Windows SDK headers)
-  - **Workaround**: Build on Linux or use MSVC toolchain on Windows
 
 ### 2. Configuration Files
 **Location**: `config/`
@@ -55,7 +51,7 @@ incremental = false      # Clean builds only
 - **P2P Port**: 10333
 - **RPC Port**: 10332 (localhost only by default)
 - **Data Directory**: `./data/mainnet`
-- **Storage Backend**: RocksDB
+- **Storage Backend**: MDBX + StaticFiles (`backend = "mdbx"`)
 - **Max Connections**: 100 peers
 - **Seed Nodes**: seed1-5.neo.org:10333
 
@@ -151,9 +147,9 @@ max_files = 10
 - Monitors resource usage
 
 #### Backup Script: `backup.sh`
-- Backs up the stores as one RocksDB checkpoint each (`BACKUP_MODE=offline` stops the service for the copy, `online` goes through the admin console)
+- Backs up the stores as one consistent MDBX snapshot each (`BACKUP_MODE=offline` stops the service for the copy, `online` goes through the admin console)
 - Backs up configuration
-- Verifies the backup layout (`BACKUP_MANIFEST`, one `CURRENT` per store copy)
+- Verifies the backup layout (`BACKUP_MANIFEST` + per-store checksums)
 - Rotation policy (keep last 7 days)
 - Restore with the service stopped: `scripts/restore-backup.sh <backup>/data`
 
@@ -180,15 +176,10 @@ max_files = 10
 #### From C# Neo Node
 - **Script**: `migrate_from_csharp.sh`
 - **Process**:
-  1. Stop C# node gracefully
-  2. Export blockchain data
-  3. Import into neo-rs RocksDB format
-  4. Validate block heights match
-  5. Start neo-rs node
-
-#### Database Upgrade
-- **Script**: `upgrade_db.sh`
-- Handles RocksDB schema migrations between versions
+  1. Migrate network/RPC settings from C# configuration
+  2. Bootstrap fresh MDBX storage via `--fast-sync`, `--import-ncsp`, or `--import-acc`
+  3. Validate block height and StateRoot integrity
+  4. Start `neo-rs` node
 
 ### 7. System Requirements
 
@@ -207,10 +198,10 @@ max_files = 10
 #### Software Requirements
 - **OS**: Linux (Ubuntu 22.04+, Debian 12+) or Windows Server 2022+
 - **Rust**: 1.100.0, pinned by `rust-toolchain.toml` (for building from source)
-- **C++ Compiler**: 
+- **C/C++ Compiler**:
   - Linux: GCC 11+ or Clang 15+
-  - Windows: MSVC 2022+ (MinGW has RocksDB issues)
-- **System Libraries**: build: OpenSSL 3.0 headers, clang, cmake. RocksDB is compiled from source and linked statically. Runtime: `libssl3`, `libsnappy1v5`, `liblz4-1`, `libzstd1`, `zlib1g`, `libbz2-1.0`
+  - Windows: MSVC 2022+
+- **System Libraries**: build: OpenSSL 3.0 headers, clang, cmake (`libmdbx` and `blst` are linked statically). Runtime: `libssl3`, `liblz4-1`, `libzstd1`, `zlib1g`
 
 ### 8. Build Instructions
 
@@ -359,10 +350,8 @@ Use `deployment/mainnet/Dockerfile` (multi-stage: `rust:1.100.0-bookworm` builde
 
 ### 12. Known Issues and Limitations
 
-#### Build Issues
-- ⚠️ **RocksDB Windows Build**: Fails with MinGW toolchain
-  - **Solution**: Use MSVC toolchain or build on Linux
-  - **Status**: Known issue in rocksdb-rs crate
+#### Toolchain Notes
+- Use the pinned Rust `1.100.0` toolchain with MSVC on Windows or GCC/Clang on Linux.
   
 #### Runtime Considerations
 - **Initial Sync**: 2-3 days from genesis, or use snapshot

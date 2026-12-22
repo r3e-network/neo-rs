@@ -428,7 +428,6 @@ Check:
 
 ## Further Reading
 
-- [Architecture Comparison](./ARCHITECTURE_COMPARISON.md)
 - [Deployment Guide](./DEPLOYMENT.md)
 - [Operations Guide](./OPERATIONS.md)
-- [Neo Node Core Architecture](./ARCHITECTURE.md)
+- [Neo Node Core Architecture](../ARCHITECTURE.md)

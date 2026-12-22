@@ -1,11 +1,9 @@
 # Build parallelism is left at Cargo's default (all cores). On memory-constrained
 # machines set CARGO_BUILD_JOBS instead of capping it here; see docs/TOOLCHAIN.md.
 
-# librocksdb-sys' Windows port uses FILE_ID_INFO / FileIdInfo, which MinGW
-# headers only expose when _WIN32_WINNT targets Windows 8+. Without this the
-# production `rocksdb` feature fails to compile on Windows GNU toolchains.
-# The macro is ignored by non-Windows compilers; an explicit user CFLAGS /
-# CXXFLAGS still wins because force is false.
+# Target Windows 10+ APIs (`_WIN32_WINNT = 0x0A00`) when compiling C dependencies
+# (such as `mdbx-sys` and `blst`) on Windows toolchains. The macro is ignored by
+# non-Windows compilers; an explicit user CFLAGS / CXXFLAGS still wins (`force = false`).
 [env]
 CFLAGS = { value = "-D_WIN32_WINNT=0x0A00", force = false }
 CXXFLAGS = { value = "-D_WIN32_WINNT=0x0A00", force = false }

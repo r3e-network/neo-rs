@@ -2,7 +2,7 @@
 
 ## Supported Versions
 
-The latest `master` branch and the most recent tagged release are eligible for security fixes. Older releases may receive fixes on a best-effort basis.
+The latest `main` branch and the most recent tagged release are eligible for security fixes. Older releases may receive fixes on a best-effort basis.
 
 ## Reporting a Vulnerability
 

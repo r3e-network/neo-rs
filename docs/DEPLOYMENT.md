@@ -56,9 +56,8 @@ sudo apt-get install -y \
     curl
 ```
 
-RocksDB is compiled from source and linked statically; `librocksdb-dev` is not
-needed. The runtime needs `libssl3`, `libsnappy1v5`, `liblz4-1`, `libzstd1`,
-`zlib1g` and `libbz2-1.0`.
+`libmdbx` is compiled from C source via `mdbx-sys` and linked statically into
+`neo-node`; no external RocksDB or database shared library is required at runtime.
 
 **CentOS/RHEL:**
 ```bash
@@ -74,7 +73,7 @@ sudo yum install -y \
     curl
 ```
 
-No RocksDB package is required: it is built and linked statically.
+No external database package is required: `libmdbx` is compiled and linked statically.
 
 #### Rust Toolchain
 
@@ -263,7 +262,7 @@ network_magic = 0x334F454E  # MainNet: 0x334F454E, TestNet: 0x3554334E
 
 # Storage backend
 [storage]
-backend = "rocksdb"         # Options: rocksdb, memory
+backend = "mdbx"            # Options: mdbx, memory
 data_dir = "./data/mainnet"
 read_only = false
 
@@ -336,7 +335,7 @@ All configuration options can be overridden via environment variables:
 | `NEO_CONFIG` | Path to TOML config file | `/etc/neo/config.toml` |
 | `NEO_NETWORK` | Network selection | `mainnet`, `testnet` |
 | `NEO_STORAGE` | Data directory path | `/var/neo/data` |
-| `NEO_BACKEND` | Storage backend | `rocksdb`, `memory` |
+| `NEO_BACKEND` | Storage backend | `mdbx`, `memory` |
 | `NEO_PLUGINS_DIR` | Plugin configuration directory | `/var/neo/Plugins` |
 | `NEO_NETWORK_MAGIC` | Override network magic | `860833102` |
 | `NEO_LISTEN_PORT` | P2P listen port | `10333` |
@@ -470,7 +469,7 @@ docker compose down
 NEO_NETWORK=testnet
 
 # Storage backend
-NEO_BACKEND=rocksdb
+NEO_BACKEND=mdbx
 
 # Plugin directory
 NEO_PLUGINS_DIR=/data/Plugins
@@ -535,7 +534,7 @@ volumes:
 | `NEO_NETWORK` | `testnet` | Network selection |
 | `NEO_CONFIG` | - | Custom config path |
 | `NEO_STORAGE` | `/data/{network}` | Data directory |
-| `NEO_BACKEND` | `rocksdb` | Storage backend |
+| `NEO_BACKEND` | `mdbx` | Storage backend |
 | `NEO_PLUGINS_DIR` | `/data/Plugins` | Plugin directory |
 | `NEO_RPC_PORT` | auto | RPC port override |
 | `NEO_LISTEN_PORT` | - | P2P port override |
@@ -809,13 +808,13 @@ For nodes participating in dBFT consensus:
 | TestNet | ~30 GB | ~1 GB/month |
 
 Storage breakdown:
-- RocksDB data: ~90% of storage
+- MDBX hot state + StaticFiles cold blocks/headers: ~90% of storage
 - Logs: ~5-10% (with rotation)
 - State caches: ~5%
 
-**Important:** RocksDB requires fast, durable storage. Avoid:
-- Network-attached storage (NAS) for primary data
-- HDDs (insufficient IOPS)
+**Important:** MDBX memory-mapped I/O requires fast, local durable storage. Avoid:
+- Network-attached storage (NAS/NFS/SMB — incompatible with MDBX `mmap` locking)
+- HDDs (insufficient random IOPS)
 - tmpfs/ephemeral disks
 
 ---
@@ -826,7 +825,7 @@ Storage breakdown:
 
 #### Standard Upgrade
 
-1. **Prepare backup** (a RocksDB checkpoint of every store; the target
+1. **Prepare backup** (a consistent MDBX + StaticFiles snapshot of every store; the target
    directory must not exist yet):
 ```bash
 # Stop the node
@@ -872,11 +871,10 @@ For breaking changes (check CHANGELOG.md):
 
 ### Backup/Restore
 
-A backup is a directory with one RocksDB checkpoint per open store and a
-`BACKUP_MANIFEST` naming the stores and the block range. RocksDB writes each
-copy itself, so every store is one point in time. Do not `tar` or copy the data
-directory of a running node: the copy races compaction and WAL rotation and
-can yield a store that fails to open or lacks its newest blocks.
+A backup is a directory with one consistent MDBX + StaticFiles snapshot per open store and a
+`BACKUP_MANIFEST` naming the stores and the block range. Do not `tar` or copy the data
+directory of a running node directly: raw filesystem copies race active MDBX write transactions
+and static-file appends.
 
 #### Automated Backup
 
@@ -1055,7 +1053,7 @@ grep -A5 '\[rpc\]' /opt/neo/config.toml
 | `make compose-up` | Start docker-compose stack |
 | `make compose-down` | Stop docker-compose stack |
 | `make preflight` | Run config checks |
-| `make backup-rocksdb` | Consistent backup of a running node (RocksDB checkpoint via the admin console) |
+| `make backup-rocksdb` | Consistent backup of a running node (MDBX snapshot via the admin console; target name retained for compatibility) |
 | `make db-backup` | Consistent backup with the node stopped (`neo-node --backup-dir`) |
 | `make db-restore` | Put a backup back in place |
 | `make ci` | Run full CI checks |

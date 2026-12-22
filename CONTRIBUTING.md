@@ -199,14 +199,14 @@ docker compose config
 
 ### 6. Protocol Compliance (if applicable)
 
-If your changes affect protocol behavior, run compatibility checks:
+If your changes affect protocol behavior, run differential parity and vector checks against Neo N3 v3.11.3:
 
 ```bash
-# Validate against C# v3.10.1 reference
-bash scripts/validate-v3101-consistency.sh --network all
+# Run NeoVM vector regression corpus
+cargo test -p neo-vm --test vm_vector_regression
 
-# Run protocol vectors
-cargo test --workspace --test protocol_vectors
+# Run block/native execution parity tests
+cargo test -p neo-execution
 ```
 
 ## Code Standards
@@ -286,12 +286,12 @@ script). Run the lanes your change touches before you push.
    - Located in `tests/` directory
    - Test public API behavior
 
-3. **Protocol Tests**: Ensure C# compatibility
-   - Located in `tests/protocol_vectors/`
-   - Validate serialization, gas costs, execution results
+3. **Protocol Tests**: Ensure C# v3.11.3 compatibility
+   - Located in `neo-vm/tests/`, `neo-execution/`, and `vectors/`
+   - Validate serialization, gas costs, and execution results
 
-4. **Compatibility Tests**: Started by hand (`workflow_dispatch` of `.github/workflows/compatibility-v3101.yml`)
-   - Compare behavior against live C# nodes
+4. **Differential Parity Oracle**: Located in `tools/parity-oracle`
+   - Exercises 24,409+ opcodes, syscalls, and native contract cases against C# v3.11.3 and NeoGo v0.124.0
 
 ### Writing Tests
 
@@ -498,15 +498,16 @@ Follow the process in [SECURITY.md](SECURITY.md):
 
 - [Architecture Guide](ARCHITECTURE.md) - System architecture and design
 - [Style Guide](docs/STYLE.md) - Code organization and conventions
-- [RPC Usage](docs/RPC_USAGE.md) - JSON-RPC API documentation
+- [RPC Hardening](docs/RPC_HARDENING.md) - JSON-RPC security and reverse-proxy configuration
 - [Deployment Guide](docs/DEPLOYMENT.md) - Production deployment
 - [Operations Guide](docs/OPERATIONS.md) - Maintenance and operations
+- [Three-Way Parity Audit](docs/THREE_WAY_PARITY_AUDIT.md) - C# v3.11.3 and NeoGo v0.124.0 parity reference
 
 ### Scripts
 
 Helpful scripts in `scripts/`:
 
-- `validate-v3101-consistency.sh` - Protocol compatibility validation
+- `verify-protocol-consistency.py` - State-root and RPC differential validation
 - `security-check.sh` - Security auditing
 - `backup-rocksdb.sh` - Consistent online storage backup of a running node (MDBX snapshot via the admin console; filename retained for compatibility)
 - `restore-backup.sh` - Put a storage backup back in place
@@ -519,21 +520,19 @@ Located in `.github/workflows/`. Every job is failed when it runs past fifteen m
 so a push or a pull request runs the quick gate only; the slower lanes are run with
 `scripts/verify-local` before pushing.
 
-- `ci.yml` - Format, clippy, tests, stable-toolchain check, dependency policy, protocol goldens and surface parity on every push. By hand (`workflow_dispatch`): the libFuzzer smoke
-- `formal-verification.yml` - Coq and TLC, on changes under `formal/`
-- `backup-drill.yml` - Storage checkpoint tests and an end-to-end backup / restore drill, on changes to the backup code
+- `ci.yml` - Format, clippy, tests, full-feature lane, stable-toolchain check, dependency policy, protocol goldens and surface parity on every push. By hand (`workflow_dispatch`): the libFuzzer smoke
+- `formal-verification.yml` - Coq, TLC, and Stateright dBFT model checks, on changes under `formal/` or `neo-consensus/`
+- `backup-drill.yml` - Storage snapshot tests and an end-to-end backup / restore drill, on changes to the backup code
 - `benchmark-regression.yml` - The benchmark gate, by hand
-- `coq-evidence.yml` - Coq evidence reports, by hand
-- `compatibility-v3101.yml` - Protocol compliance checks, by hand
 - `mainnet-validation.yml` - State-root differential against C# on a self-hosted runner, by hand
 - `release.yml` - The `v*` tag build that publishes the image
 
 ### Key Concepts
 
 - **Neo N3**: Neo blockchain version 3
-- **C# Parity**: Byte-for-byte compatibility with official C# implementation
-- **Protocol Version**: Currently targeting C# Neo v3.11.2 with NeoVM v3.11.3. The port map from the v3.10.2 baseline is `docs/V3_11_2_ALIGNMENT.md`; the v3.10.2 multisig public-key check is in `docs/protocol/NEO_3.10.2.md`.
-- **Native Contracts**: Built-in smart contracts (GasToken, NeoToken, etc.)
+- **C# Parity**: Byte-for-byte compatibility with official C# v3.11.3 implementation
+- **Protocol Version**: Targeting C# Neo v3.11.3 with NeoVM v3.11.3 (`HfAspidochelone` through `HfJackalope`); see `docs/THREE_WAY_PARITY_AUDIT.md`.
+- **Native Contracts**: Built-in smart contracts (GasToken, NeoToken, ContractManagement, PolicyContract, etc.)
 - **dBFT**: Delegated Byzantine Fault Tolerance consensus
 
 ## Release Notes

@@ -43,9 +43,9 @@ cargo run -p neo-validator --release -- --config .\neo-validator.toml
 
 ## Verified interoperability
 
-The strict pipeline has been exercised against official **neo-cli v3.10.2** and **neo-go v0.123.0** binaries on a temporary single-validator private network, not only against mock RPC servers. The validator replayed from genesis, followed newly produced blocks, passed the live proxy authorization/allowlist/lag/recovery checks, and reopened both gateways after a same-database restart. The reproducible local harness and JSON evidence are under `.t30-live/`; its tokens and wallet password are test-only and must not be reused.
+The strict pipeline has been exercised against official **neo-cli** and **neo-go** binaries on a single-validator private network, not only against mock RPC servers. The validator replayed from genesis, followed newly produced blocks, passed the live proxy authorization/allowlist/lag/recovery checks, and reopened both gateways after a same-database restart.
 
-The live run also exposed and led to fixes for two consensus/storage boundary issues: LedgerContract bookkeeping is excluded from the MPT contract-storage root (matching both upstream implementations), and RocksDB latest-state read-cache entries are invalidated only after successful atomic commits so a concurrent read cannot preserve a stale block pointer. These fixes have dedicated regression tests in addition to the live evidence.
+The live run also verified two consensus/storage boundary invariants: LedgerContract bookkeeping is excluded from the MPT contract-storage root (matching both upstream implementations), and storage read-cache entries are invalidated only after successful atomic commits so a concurrent read cannot preserve a stale block pointer. These invariants are covered by dedicated regression tests.
 
 Generate SHA-256 token digests without putting plaintext tokens in TOML:
 

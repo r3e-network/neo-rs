@@ -107,9 +107,7 @@ Key options:
 Environment variables:
 - Most options can also be set via env vars (`NEO_CONFIG`, `NEO_STORAGE`, `NEO_RPC_PORT`, `NEO_LOG_LEVEL`, etc.).
 - Run `neo-node --help` to see the exact env var attached to each flag.
-- During `--import-acc`, `neo-node` auto-selects `NEO_ROCKSDB_BATCH_PROFILE=high_throughput` unless you set `NEO_ROCKSDB_BATCH_PROFILE` explicitly.
-- `--import-acc` and `--fast-sync` also default the RocksDB memtable to `write_buffer_size = 16` (MiB) unless `[storage] write_buffer_size` is set.
-- `--fast-sync` (or `[fast_sync] enabled = true`) additionally defaults `NEO_IMPORT_EMPTY_BATCH_SIZE=512`; see [fast-sync.md](fast-sync.md).
+- `--fast-sync` (or `[fast_sync] enabled = true`) defaults `NEO_IMPORT_EMPTY_BATCH_SIZE=512` and verifies detached `ML-DSA-65` `.ncsp.sig` signatures when bootstrapping `.ncsp` packages; see [fast-sync.md](fast-sync.md).
 
 ## Interacting with a running node
 

@@ -200,8 +200,8 @@ fn chain_vectors_replay_clean_and_match_census() {
     );
     assert_eq!(harness, 0, "chain-vectors must have zero harness errors");
     // Pinned Rust-side baseline. 561 HALT / 147 FAULT reproduces EXACTLY the
-    // census recorded when this corpus was differential-verified against C#
-    // (see overview.md): the 147 FAULTs are real witness scripts whose SYSCALL
+    // census recorded when this corpus was differential-verified against C#:
+    // the 147 FAULTs are real witness scripts whose SYSCALL
     // stops identically on a bare engine. Drift => re-verify against C# first.
     assert_eq!(results.len(), 708, "chain-vectors corpus size drifted");
     assert_eq!(halt, 561, "chain-vectors HALT census drifted");
