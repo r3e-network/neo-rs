@@ -9,11 +9,11 @@ mdbx = ["neo-storage/mdbx"]
 
 [dependencies]
 criterion = { workspace = true, features = ["html_reports"] }
-neo-execution = { workspace = true }
+neo-execution = { workspace = true, features = ["ledger"] }
 neo-p2p = { workspace = true }
-neo-cryptography = { workspace = true }
-neo-mpt = { workspace = true }
-neo-primitives = { workspace = true }
+neo-cryptography = { workspace = true, features = ["bls", "parallel", "extra-curves", "extra-hashes"] }
+neo-mpt = { workspace = true, features = ["parallel"] }
+neo-primitives = { workspace = true, features = ["std"] }
 neo-protocol = { workspace = true }
 neo-storage = { workspace = true }
 neo-consensus = { workspace = true }

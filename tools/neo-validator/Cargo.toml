@@ -27,9 +27,9 @@ gateway = [
 ]
 
 [dependencies]
-neo-cryptography = { workspace = true }
-neo-execution = { workspace = true }
-neo-primitives = { workspace = true }
+neo-cryptography = { workspace = true, features = ["bls", "parallel", "extra-curves", "extra-hashes"] }
+neo-execution = { workspace = true, features = ["ledger"] }
+neo-primitives = { workspace = true, features = ["std"] }
 neo-protocol = { workspace = true }
 neo-storage = { workspace = true }
 neo-system = { workspace = true, features = ["state-verifier"] }

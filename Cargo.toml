@@ -180,15 +180,15 @@ unused_dependencies = "allow"
 [workspace.dependencies]
 # === Internal crates ===
 # Foundation layer
-neo-primitives = { path = "neo-primitives", version = "1.0.0" }
-neo-cryptography = { path = "neo-cryptography", version = "1.0.0" }
-neo-mpt = { path = "neo-mpt", version = "1.0.0" }
+neo-primitives = { path = "neo-primitives", version = "1.0.0", default-features = false }
+neo-cryptography = { path = "neo-cryptography", version = "1.0.0", default-features = false }
+neo-mpt = { path = "neo-mpt", version = "1.0.0", default-features = false }
 neo-storage = { path = "neo-storage", version = "1.0.0" }
 
 # Core layer
 neo-vm = { path = "neo-vm", version = "1.0.0" }
 neo-protocol = { path = "neo-protocol", version = "1.0.0" }
-neo-execution = { path = "neo-execution", version = "1.0.0" }
+neo-execution = { path = "neo-execution", version = "1.0.0", default-features = false }
 
 # Application layer crates (task 89).
 neo-p2p = { path = "neo-p2p", version = "1.0.0" }
@@ -201,7 +201,7 @@ neo-consensus = { path = "neo-consensus", version = "1.0.0" }
 neo-light-client = { path = "neo-light-client", version = "1.0.0" }
 neo-rpc-server = { path = "neo-rpc-server", version = "1.0.0" }
 neo-probe = { path = "neo-probe", version = "1.0.0" }
-neo-validator = { path = "tools/neo-validator", version = "1.0.0" }
+neo-validator = { path = "tools/neo-validator", version = "1.0.0", default-features = false }
 
 # Application layer
 # neo-cli removed: functionality merged into neo-node

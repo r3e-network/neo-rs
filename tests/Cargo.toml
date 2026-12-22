@@ -11,15 +11,15 @@ description = "Integration tests for neo-rs workspace layer boundaries and end-t
 
 [dependencies]
 # Layer 0 - Foundation
-neo-primitives = { workspace = true }
+neo-primitives = { workspace = true, features = ["std"] }
 neo-storage = { workspace = true }
 
 # Layer 1 - Crypto
-neo-cryptography = { workspace = true }
+neo-cryptography = { workspace = true, features = ["bls", "parallel", "extra-curves", "extra-hashes"] }
 
 # Layer 2 - Protocol
 neo-protocol = { workspace = true }
-neo-execution = { workspace = true }
+neo-execution = { workspace = true, features = ["ledger"] }
 
 # Layer 4 - Services
 neo-rpc-server = { workspace = true }

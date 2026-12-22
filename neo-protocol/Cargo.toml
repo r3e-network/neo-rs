@@ -15,7 +15,7 @@ description = "Neo protocol settings, hardfork activation, and signing data"
 
 [dependencies]
 neo-cryptography = { workspace = true, default-features = false }
-neo-primitives = { workspace = true, features = ["random"] }
+neo-primitives = { workspace = true, features = ["std", "random"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 num-bigint = { workspace = true }

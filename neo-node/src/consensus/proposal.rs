@@ -83,14 +83,11 @@ impl MempoolCandidateSource {
             );
         }
 
-        #[cfg(any(feature = "ai-diagnostics", feature = "tee"))]
-        {
-            pool.lock()
-                .local_proposal_transactions(limit, ConsensusActor::current_time_ms())
-        }
-        #[cfg(not(any(feature = "ai-diagnostics", feature = "tee")))]
-        {
-            pool.lock().get_sorted_verified_transactions(limit)
+        let mut pool_guard = pool.lock();
+        if pool_guard.is_automatic_quarantine_enabled() {
+            pool_guard.local_proposal_transactions(limit, ConsensusActor::current_time_ms())
+        } else {
+            pool_guard.get_sorted_verified_transactions(limit)
         }
     }
 

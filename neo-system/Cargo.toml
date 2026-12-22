@@ -29,15 +29,15 @@ full = ["state-verifier", "upnp", "exex-wasm", "quarantine", "mdbx"]
 
 [dependencies]
 # Internal crates (registered in workspace.dependencies)
-neo-primitives = { workspace = true, features = ["time", "random"] }
+neo-primitives = { workspace = true, features = ["std", "time", "random"] }
 neo-p2p = { workspace = true }
 neo-vm = { workspace = true }
 neo-storage = { workspace = true, features = ["static-file"] }
-neo-cryptography = { workspace = true }
-neo-mpt = { workspace = true }
+neo-cryptography = { workspace = true, features = ["bls", "parallel", "extra-curves", "extra-hashes"] }
+neo-mpt = { workspace = true, features = ["parallel"] }
 neo-wallets = { workspace = true }
 neo-keystore = { workspace = true }
-neo-execution = { workspace = true }
+neo-execution = { workspace = true, features = ["ledger"] }
 neo-protocol = { workspace = true }
 
 # Third-party

@@ -15,14 +15,14 @@ description = "RPC server, RPC client, application logs, and token tracker for N
 
 [dependencies]
 # Internal crates
-neo-primitives = { workspace = true, features = ["time", "random"] }
-neo-cryptography = { workspace = true }
-neo-mpt = { workspace = true }
+neo-primitives = { workspace = true, features = ["std", "time", "random"] }
+neo-cryptography = { workspace = true, features = ["bls", "parallel", "extra-curves", "extra-hashes"] }
+neo-mpt = { workspace = true, features = ["parallel"] }
 # `application_logs` and `tokens_tracker` bind directly to these leaf crates
 # (task 134, D3=a; task 140).
 neo-storage = { workspace = true }
 neo-protocol = { workspace = true }
-neo-execution = { workspace = true }
+neo-execution = { workspace = true, features = ["ledger"] }
 # Task 153: `NeoSystem` is consumed through the `neo_system::*` facade, which
 # re-exports the canonical `neo_core::neo_system` surface (same types), so the
 # RPC server/session code no longer needs to name neo-core for it.

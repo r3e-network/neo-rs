@@ -19,12 +19,12 @@ default = []
 neofs-grpc = ["neo-neofs/neofs-grpc", "dep:tonic", "dep:prost"]
 
 [dependencies]
-neo-primitives = { workspace = true, features = ["time", "random"] }
-neo-cryptography = { workspace = true }
+neo-primitives = { workspace = true, features = ["std", "time", "random"] }
+neo-cryptography = { workspace = true, features = ["bls", "parallel", "extra-curves", "extra-hashes"] }
 neo-protocol = { workspace = true }
 neo-vm = { workspace = true }
 neo-storage = { workspace = true }
-neo-execution = { workspace = true }
+neo-execution = { workspace = true, features = ["ledger"] }
 neo-p2p = { workspace = true }
 neo-wallets = { workspace = true }
 neo-keystore = { workspace = true }

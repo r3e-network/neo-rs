@@ -613,6 +613,28 @@ impl ConsensusActor {
                     }
                 }
             }
+            if !reveal_txs.is_empty() {
+                // Once Primary has signed PrepareRequest, transaction order is locked:
+                // publish the revealed transactions into the standard verified pool so
+                // normal non-TEE validators can also satisfy late GetData(Transaction)
+                // requests over the standard Neo N3 P2P protocol.
+                let store_cache = self.system.store_cache();
+                let snapshot = store_cache.data_cache();
+                let settings = self.system.settings();
+                let pool = self.system.mempool();
+                let mut pool_guard = pool.lock();
+                for tx in &reveal_txs {
+                    let res = pool_guard.try_add_preverified(tx.clone(), snapshot, settings);
+                    if res != neo_execution::ledger::VerifyResult::Succeed {
+                        warn!(
+                            target: "neo::consensus",
+                            tx_hash = %tx.hash(),
+                            result = ?res,
+                            "revealed privacy transaction was not inserted into standard pool"
+                        );
+                    }
+                }
+            }
             for tx in reveal_txs {
                 if let Err(err) = self
                     .system

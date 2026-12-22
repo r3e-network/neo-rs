@@ -20,9 +20,9 @@ ledger = ["dep:base64", "dep:lru", "dep:rayon", "dep:tokio"]
 
 [dependencies]
 # Internal crates
-neo-cryptography = { workspace = true }
-neo-mpt = { workspace = true }
-neo-primitives = { workspace = true, features = ["time"] }
+neo-cryptography = { workspace = true, features = ["bls", "parallel", "extra-curves", "extra-hashes"] }
+neo-mpt = { workspace = true, features = ["parallel"] }
+neo-primitives = { workspace = true, features = ["std", "time"] }
 neo-protocol = { workspace = true }
 neo-storage = { workspace = true }
 neo-vm = { workspace = true }

@@ -62,13 +62,13 @@ enterprise = ["mdbx", "admin", "tee", "hsm", "tss", "signclient-grpc"]
 [dependencies]
 neo-consensus = { workspace = true }
 # Task 177: bind directly to neo-smart-contract instead of neo-core::smart_contract re-exports.
-neo-execution = { workspace = true }
-neo-cryptography = { workspace = true }
-neo-mpt = { workspace = true }
+neo-execution = { workspace = true, features = ["ledger"] }
+neo-cryptography = { workspace = true, features = ["bls", "parallel", "extra-curves", "extra-hashes"] }
+neo-mpt = { workspace = true, features = ["parallel"] }
 neo-vm = { workspace = true }
 # Task 156: bind directly to the canonical foundation crates instead of the
 # neo-core compatibility re-exports (pure `pub use` paths only).
-neo-primitives = { workspace = true, features = ["zstd", "time", "random"] }
+neo-primitives = { workspace = true, features = ["std", "zstd", "time", "random"] }
 neo-protocol = { workspace = true }
 neo-storage = { workspace = true }
 neo-rpc-server = { workspace = true }

@@ -15,7 +15,7 @@ description = "Cryptographic utilities for Neo blockchain (hashing, ECC, signatu
 
 [dependencies]
 # Internal crates
-neo-primitives = { workspace = true }
+neo-primitives = { workspace = true, features = ["std"] }
 
 # Hashing
 sha2 = { workspace = true }

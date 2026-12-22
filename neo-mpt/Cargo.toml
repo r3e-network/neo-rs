@@ -19,7 +19,7 @@ parallel = ["dep:rayon"]
 
 [dependencies]
 # Internal crates
-neo-primitives = { workspace = true }
+neo-primitives = { workspace = true, features = ["std"] }
 neo-cryptography = { workspace = true, default-features = false }
 
 # Collections and caching

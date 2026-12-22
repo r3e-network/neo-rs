@@ -67,7 +67,7 @@ tss = ["dep:dkls23-secp256r1", "dep:p256", "remote"]
 windows-tpm = ["dep:windows-sys", "dep:p256"]
 
 [dependencies]
-neo-primitives = { workspace = true, features = ["time", "random"] }
+neo-primitives = { workspace = true, features = ["std", "time", "random"] }
 neo-protocol = { workspace = true }
 neo-cryptography = { workspace = true, default-features = false }
 neo-wallets = { workspace = true }

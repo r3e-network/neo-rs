@@ -23,7 +23,7 @@ bip39-all-languages = ["bip39/all-languages"]
 sqlite = ["dep:rusqlite", "dep:cbc"]
 
 [dependencies]
-neo-primitives = { workspace = true, features = ["time", "random"] }
+neo-primitives = { workspace = true, features = ["std", "time", "random"] }
 neo-protocol = { workspace = true }
 neo-cryptography = { workspace = true, default-features = false }
 

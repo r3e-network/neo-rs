@@ -301,6 +301,20 @@ impl MemoryPool {
         0
     }
 
+    /// Returns `true` only when runtime quarantine filtering is actually active.
+    #[cfg(feature = "quarantine")]
+    #[must_use]
+    pub const fn is_automatic_quarantine_enabled(&self) -> bool {
+        self.quarantine_config.automatic_enabled
+    }
+
+    /// Returns `true` only when runtime quarantine filtering is actually active.
+    #[cfg(not(feature = "quarantine"))]
+    #[must_use]
+    pub const fn is_automatic_quarantine_enabled(&self) -> bool {
+        false
+    }
+
     /// Updates the local adaptive unconfirmed fee-floor multiplier, clamped strictly to `10_000..=50_000`.
     pub fn set_ai_fee_floor_bps(&mut self, bps: u32) -> u32 {
         let clamped = bps.clamp(10_000, 50_000);

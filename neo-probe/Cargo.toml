@@ -18,12 +18,12 @@ name = "neo-probe"
 path = "src/bin/neo_probe.rs"
 
 [dependencies]
-neo-primitives = { workspace = true, features = ["time", "random"] }
-neo-cryptography = { workspace = true }
+neo-primitives = { workspace = true, features = ["std", "time", "random"] }
+neo-cryptography = { workspace = true, features = ["bls", "parallel", "extra-curves", "extra-hashes"] }
 neo-protocol = { workspace = true }
 neo-storage = { workspace = true }
 neo-vm = { workspace = true }
-neo-execution = { workspace = true }
+neo-execution = { workspace = true, features = ["ledger"] }
 
 anyhow = { workspace = true }
 async-trait = { workspace = true }
