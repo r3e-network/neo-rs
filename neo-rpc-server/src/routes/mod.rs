@@ -182,11 +182,6 @@ pub(crate) fn build_rpc_routes(
                     {
                         return rejected;
                     }
-                    if let Some(rejected) =
-                        check_discovery_auth_and_rate_limit(&req, auth.as_ref(), limiter.as_deref())
-                    {
-                        return rejected;
-                    }
                     let poisoned = server
                         .upgrade()
                         .is_some_and(|s| s.read().system().is_persistence_poisoned());
@@ -215,11 +210,6 @@ pub(crate) fn build_rpc_routes(
                 let auth = Arc::clone(&readyz_auth);
                 let limiter = readyz_limiter.clone();
                 async move {
-                    if let Some(rejected) =
-                        check_discovery_auth_and_rate_limit(&req, auth.as_ref(), limiter.as_deref())
-                    {
-                        return rejected;
-                    }
                     if let Some(rejected) =
                         check_discovery_auth_and_rate_limit(&req, auth.as_ref(), limiter.as_deref())
                     {

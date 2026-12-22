@@ -701,3 +701,61 @@ async fn discovery_routes_enforce_basic_auth_and_rate_limit() {
     let (status2, _, _) = send_test_request(&router, second).await;
     assert_eq!(status2, StatusCode::TOO_MANY_REQUESTS);
 }
+
+#[tokio::test]
+async fn health_probes_charge_single_rate_limit_token_and_require_auth() {
+    let settings = RpcServerConfig {
+        rpc_user: "alice".to_string(),
+        rpc_pass: "secret".to_string(),
+        max_requests_per_second: 1,
+        rate_limit_burst: 1,
+        ..RpcServerConfig::default()
+    };
+    let auth = Arc::new(BasicAuth::from_settings(&settings));
+    let limiter = build_rate_limiter(&settings);
+    let rpc = Arc::new(RwLock::new(RpcServer::new(test_system(), settings.clone())));
+    let routes = build_rpc_routes(
+        Arc::downgrade(&rpc),
+        Arc::new(HashSet::new()),
+        auth,
+        settings,
+        limiter,
+    );
+    let auth_header = format!(
+        "Basic {}",
+        neo_cryptography::Base64::encode(b"alice:secret")
+    );
+    let peer: SocketAddr = "127.0.0.1:41236".parse().expect("addr");
+
+    for path in ["/livez", "/readyz"] {
+        let unauth = axum::http::Request::builder()
+            .method("GET")
+            .uri(path)
+            .body(axum::body::Body::empty())
+            .expect("req");
+        let (status, _, _) = send_test_request(&routes, unauth).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{path} must require auth");
+    }
+
+    // With burst=1, the first authenticated /livez call must succeed (not 429),
+    // and the immediately following /readyz call must hit the shared limit.
+    let mut first = axum::http::Request::builder()
+        .method("GET")
+        .uri("/livez")
+        .header(AUTHORIZATION, auth_header.as_str())
+        .body(axum::body::Body::empty())
+        .expect("req");
+    first.extensions_mut().insert(peer);
+    let (status1, _, _) = send_test_request(&routes, first).await;
+    assert_eq!(status1, StatusCode::OK);
+
+    let mut second = axum::http::Request::builder()
+        .method("GET")
+        .uri("/readyz")
+        .header(AUTHORIZATION, auth_header.as_str())
+        .body(axum::body::Body::empty())
+        .expect("req");
+    second.extensions_mut().insert(peer);
+    let (status2, _, _) = send_test_request(&routes, second).await;
+    assert_eq!(status2, StatusCode::TOO_MANY_REQUESTS);
+}
