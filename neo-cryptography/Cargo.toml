@@ -36,6 +36,10 @@ curve25519-dalek = { workspace = true, optional = true }
 ed25519-dalek = { workspace = true, optional = true }
 rand = { workspace = true, optional = true }
 
+# Post-quantum cryptography (NIST FIPS 203 / FIPS 204, pure Rust, no_std + alloc)
+ml-kem = { workspace = true, optional = true }
+ml-dsa = { workspace = true, optional = true }
+
 # Encoding
 hex = { workspace = true }
 bs58 = { workspace = true }
@@ -91,6 +95,7 @@ bls = ["dep:blst"]
 parallel = ["dep:rayon"]
 extra-curves = ["dep:k256", "dep:ed25519-dalek", "dep:curve25519-dalek", "dep:rand"]
 extra-hashes = ["dep:blake2b_simd", "dep:sha3", "dep:murmur3", "dep:bitvec"]
+pqc = ["dep:ml-kem", "dep:ml-dsa"]
 
 [lints]
 workspace = true

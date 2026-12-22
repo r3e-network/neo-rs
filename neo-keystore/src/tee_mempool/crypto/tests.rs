@@ -217,36 +217,36 @@ fn committee_kem_rejects_mismatched_tx_hash_and_epoch() {
 }
 
 #[test]
-fn ecdh_p256_public_key_only_encryption_and_tamper_rejection() {
-    let receiver = EciesKeyPair::generate(9);
-    let pk = receiver.public_key();
-    let kem = KeyEncapsulation::EcdhP256(receiver.clone());
+fn ml_kem_768_public_key_only_encryption_and_tamper_rejection() {
+    let receiver = MlKem768KemKey::generate(9).expect("keygen");
+    let pk = *receiver.public_key();
+    assert_eq!(pk.len(), 1184);
+    let kem = KeyEncapsulation::MlKem768(receiver.clone());
     assert_eq!(kem.public_key_bytes().as_deref(), Some(pk.as_slice()));
     assert!(committee_kem(9).public_key_bytes().is_none());
 
     let tx_hash = [0x42u8; 32];
-    let payload = b"mixed-network-private-tx".to_vec();
-    let sealed = ContentCipher::seal_for_ecdh_public_key(9, &pk, &payload, &tx_hash).unwrap();
+    let payload = b"post-quantum-mixed-network-private-tx".to_vec();
+    let sealed = ContentCipher::seal_for_ml_kem_768_public_key(9, &pk, &payload, &tx_hash).unwrap();
     let wire = sealed.encode().unwrap();
     let decoded = MempoolCiphertext::decode(&wire).unwrap();
-    assert_eq!(decoded.mode, MODE_ECDH_P256);
+    assert_eq!(decoded.mode, MODE_ML_KEM_768);
 
     let opened = ContentCipher::open(&decoded, &tx_hash, &kem).unwrap();
     assert_eq!(opened.as_slice(), payload.as_slice());
 
-    // Wrong recipient key, wrong tx_hash, wrong epoch, and tampered ephemeral key must fail closed.
-    let other = KeyEncapsulation::EcdhP256(EciesKeyPair::generate(9));
+    // Wrong recipient key, wrong tx_hash, wrong epoch, and tampered ML-KEM ciphertext must fail closed.
+    let other = KeyEncapsulation::MlKem768(MlKem768KemKey::generate(9).unwrap());
     assert!(ContentCipher::open(&decoded, &tx_hash, &other).is_err());
     assert!(ContentCipher::open(&decoded, &[0x99u8; 32], &kem).is_err());
     let wrong_epoch =
-        KeyEncapsulation::EcdhP256(EciesKeyPair::from_secret(10, [0x07u8; 32]).unwrap());
+        KeyEncapsulation::MlKem768(MlKem768KemKey::from_seed(10, [0x07u8; 64]).unwrap());
     assert!(ContentCipher::open(&decoded, &tx_hash, &wrong_epoch).is_err());
 
-    let mut tampered_eph = decoded;
-    tampered_eph.encapsulated_key[1] ^= 0x01;
-    assert!(ContentCipher::open(&tampered_eph, &tx_hash, &kem).is_err());
+    let mut tampered_kem = decoded;
+    tampered_kem.encapsulated_key[1] ^= 0x01;
+    assert!(ContentCipher::open(&tampered_kem, &tx_hash, &kem).is_err());
 
-    // Debug impl must never leak the scalar secret.
-    assert!(!format!("{receiver:?}").contains("0x"));
+    // Debug impl must never leak the private seed.
     assert!(format!("{receiver:?}").contains("[REDACTED]"));
 }

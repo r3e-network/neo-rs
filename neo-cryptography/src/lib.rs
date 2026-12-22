@@ -59,6 +59,9 @@ pub mod merkle_tree;
 #[cfg(feature = "extra-hashes")]
 pub mod murmur;
 pub mod named_curve_hash;
+/// Post-quantum cryptography (NIST FIPS 203 ML-KEM-768 and FIPS 204 ML-DSA-65).
+#[cfg(feature = "pqc")]
+pub mod pqc;
 /// Signature and key helpers used by Neo cryptographic APIs.
 pub mod signature;
 

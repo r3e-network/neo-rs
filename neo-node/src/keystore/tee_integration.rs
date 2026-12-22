@@ -117,7 +117,7 @@ impl neo_rpc_server::EncryptedTransactionSubmitter for PrivacySubmitter {
         let kem_mode = match self.kem.mode_byte() {
             neo_keystore::tee_mempool::MODE_COMMITTEE_KEY => "committee_key",
             neo_keystore::tee_mempool::MODE_TEE_SEALED_KEY => "tee_sealed_key",
-            neo_keystore::tee_mempool::MODE_ECDH_P256 => "ecdh_p256",
+            neo_keystore::tee_mempool::MODE_ML_KEM_768 => "ml_kem_768",
             _ => "unknown",
         };
         let mut info = serde_json::json!({
