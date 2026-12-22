@@ -252,6 +252,24 @@ impl NcspManifest {
                 "NCSP manifest invalid range: start_height {start_height} > tip_height {tip_height}"
             );
         }
+        let mut prev_anchor_height: Option<u32> = None;
+        for anchor in &epoch_roots {
+            if anchor.height < start_height || anchor.height > tip_height {
+                bail!(
+                    "NCSP manifest epoch anchor height {} out of range {start_height}..={tip_height}",
+                    anchor.height
+                );
+            }
+            if let Some(prev) = prev_anchor_height
+                && anchor.height <= prev
+            {
+                bail!(
+                    "NCSP manifest epoch_roots must be strictly ascending (got {} after {prev})",
+                    anchor.height
+                );
+            }
+            prev_anchor_height = Some(anchor.height);
+        }
         if traceable_window_start < start_height.max(1)
             || traceable_window_start > tip_height.saturating_add(1)
         {

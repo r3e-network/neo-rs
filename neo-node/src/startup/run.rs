@@ -272,9 +272,16 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
             .is_some_and(|p| crate::sync::ncsp::is_ncsp_file(p).unwrap_or(false));
     let mut state_service_settings =
         build_state_service_settings(&node_config, storage_path.as_deref(), &protocol_settings)?;
-    // Ensure default normal nodes (without `[plugins.state_service]`) can still
-    // verify EpochRootAnchors when running `--import-ncsp` or `--fast-sync`.
-    if state_service_settings.is_none() && (importing_ncsp || fast_sync_requested) {
+    // Preserve the operator's explicit StateService config so auto-enabling a
+    // temporary verifier for `.ncsp` import never advertises StateService RPCs
+    // on a default normal node.
+    let configured_state_service_settings = state_service_settings.clone();
+    let fast_sync_targets_ncsp = fast_sync_requested
+        && cli
+            .fast_sync_url
+            .as_deref()
+            .is_some_and(|u| u.to_ascii_lowercase().ends_with(".ncsp"));
+    if state_service_settings.is_none() && (importing_ncsp || fast_sync_targets_ncsp) {
         let default_mpt_path = storage_path
             .as_deref()
             .map_or_else(
@@ -710,7 +717,7 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
         system: &system,
         oracle_service: &oracle_service,
         state_service_auto_verify,
-        state_service_settings: &state_service_settings,
+        state_service_settings: &configured_state_service_settings,
         dbft_settings: &dbft_settings,
         #[cfg(feature = "tee")]
         tee_runtime: tee_runtime.as_ref(),

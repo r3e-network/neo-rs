@@ -317,12 +317,12 @@ fn preverify_ancient_tx_blocks(records: &[AncientRecord]) -> Result<Vec<Option<U
 /// Verifies and imports an `NCSP v1` compact verifiable sync package into `system`.
 pub(crate) fn import_ncsp_file(system: &Arc<NeoSystem>, path: &Path) -> Result<ImportNcspSummary> {
     let started = Instant::now();
-    let mut external_trust_verified = false;
+    let mut pqc_sig_verified = false;
     if let Some(pinned_pk) = super::pqc_sig::pinned_pubkey_from_env()? {
         let mut sig_path = path.as_os_str().to_os_string();
         sig_path.push(".sig");
         super::pqc_sig::verify_ncsp_file_pqc_signature(path, Path::new(&sig_path), &pinned_pk)?;
-        external_trust_verified = true;
+        pqc_sig_verified = true;
         info!(
             target: "neo::ncsp",
             path = %path.display(),
@@ -342,15 +342,15 @@ pub(crate) fn import_ncsp_file(system: &Arc<NeoSystem>, path: &Path) -> Result<I
                 .map(|v| v as &dyn super::zk_verifier::NcspZkProofVerifier),
             &super::zk_verifier::PINNED_SP1_VKEY_HASH,
         )?;
-        // Bind `header.pre_state_root` to a trusted local/witnessed starting root
-        // so a partial-range ZK proof cannot waive authentication of Section 2.
-        let pre_root_trusted = if manifest.start_height == 0 {
-            let local_genesis_root = read_state_root_record(&system.store_cache(), 0)
+        // Bind `header.pre_state_root` to the exact trusted local starting root.
+        // Note: `zkvm/neo-zk-guest` proves MPT state transitions only (not Neo N3
+        // block consensus witnesses), so it does NOT waive committee StateRoot
+        // multi-sig or `ML-DSA-65` package signature requirements below.
+        let expected_pre_root = if manifest.start_height == 0 {
+            read_state_root_record(&system.store_cache(), 0)
                 .ok()
                 .flatten()
-                .map(|r| r.root_hash);
-            local_genesis_root == Some(header.pre_state_root)
-                || header.pre_state_root == UInt256::zero()
+                .map(|r| r.root_hash)
         } else {
             read_state_root_record(
                 &system.store_cache(),
@@ -358,22 +358,21 @@ pub(crate) fn import_ncsp_file(system: &Arc<NeoSystem>, path: &Path) -> Result<I
             )
             .ok()
             .flatten()
-            .is_some_and(|r| r.root_hash == header.pre_state_root)
+            .map(|r| r.root_hash)
         };
-        if !pre_root_trusted {
+        if expected_pre_root != Some(header.pre_state_root) {
             bail!(
-                "NCSP ZK journal pre_state_root {} does not match trusted starting StateRoot for start_height {}",
+                "NCSP ZK journal pre_state_root {} does not match local trusted starting StateRoot ({expected_pre_root:?}) for start_height {}",
                 header.pre_state_root,
                 manifest.start_height
             );
         }
-        external_trust_verified = true;
         info!(
             target: "neo::ncsp",
             journal_version = header.version,
             pre_state_root = %header.pre_state_root,
             post_state_root = %header.post_state_root,
-            "NCSP SP1 ZK proof verified (pre_state_root & post_state_root bound)"
+            "NCSP auxiliary SP1 MPT proof verified (pre_state_root & post_state_root bound)"
         );
     }
 
@@ -400,6 +399,11 @@ pub(crate) fn import_ncsp_file(system: &Arc<NeoSystem>, path: &Path) -> Result<I
     }
     // Section 2 ancient folding omits per-block hash links across empty spans, so
     // StateRoot anchors are mandatory to prevent history tampering.
+    let min_required_anchor = if has_ancient_folding {
+        manifest.traceable_window_start.saturating_sub(1)
+    } else {
+        manifest.start_height
+    };
     if has_ancient_folding {
         let Some(handlers) = system.state_commit_handlers() else {
             bail!(
@@ -411,7 +415,6 @@ pub(crate) fn import_ncsp_file(system: &Arc<NeoSystem>, path: &Path) -> Result<I
                 "cannot import NCSP package with ancient empty-block folding: StateRoot calculation is disabled"
             );
         }
-        let min_required_anchor = manifest.traceable_window_start.saturating_sub(1);
         let max_anchor_height = manifest.epoch_roots.iter().map(|a| a.height).max();
         if max_anchor_height.is_none_or(|h| h < min_required_anchor) {
             bail!(
@@ -419,15 +422,15 @@ pub(crate) fn import_ncsp_file(system: &Arc<NeoSystem>, path: &Path) -> Result<I
             );
         }
         // Reject self-asserted witness-less anchors in production unless backed
-        // by an external trust anchor (committee witness on boundary anchor,
-        // pinned ML-DSA-65 package signature, or verified SP1 ZK proof).
+        // by an external trust anchor (committee witness on boundary anchor, or
+        // pinned ML-DSA-65 package signature).
         let has_witnessed_boundary_anchor = manifest
             .epoch_roots
             .iter()
             .any(|a| a.height >= min_required_anchor && a.witness.is_some());
-        if !cfg!(test) && !external_trust_verified && !has_witnessed_boundary_anchor {
+        if !cfg!(test) && !pqc_sig_verified && !has_witnessed_boundary_anchor {
             bail!(
-                "cannot import NCSP package with ancient empty-block folding: boundary EpochRootAnchor at >= {min_required_anchor} has no committee StateRoot witness, and no ML-DSA-65 package signature (NEO_NCSP_ML_DSA_PUBKEY) or SP1 ZK proof was verified"
+                "cannot import NCSP package with ancient empty-block folding: boundary EpochRootAnchor at >= {min_required_anchor} has no committee StateRoot witness, and no ML-DSA-65 package signature (NEO_NCSP_ML_DSA_PUBKEY) was verified"
             );
         }
     }
@@ -469,7 +472,9 @@ pub(crate) fn import_ncsp_file(system: &Arc<NeoSystem>, path: &Path) -> Result<I
         .map(|a| (a.height, a))
         .collect();
 
-    let allow_unsigned_anchor = cfg!(test) || external_trust_verified;
+    let allow_unsigned_anchor = cfg!(test) || pqc_sig_verified;
+    let mut verified_anchor_heights: BTreeSet<u32> = BTreeSet::new();
+    let mut verified_witnessed_boundary_anchor = false;
     let prev_fast_sync = system.context().is_fast_sync_mode();
     system.context().enable_fast_sync_mode();
     let prev_skip_journal = system.state_commit_handlers().inspect(|h| {
@@ -521,7 +526,9 @@ pub(crate) fn import_ncsp_file(system: &Arc<NeoSystem>, path: &Path) -> Result<I
                                  pending_txs: &mut usize,
                                  pending_headers: &mut usize,
                                  summary: &mut ImportNcspSummary,
-                                 next_log_h: &mut u32|
+                                 next_log_h: &mut u32,
+                                 verified_heights: &mut BTreeSet<u32>,
+                                 verified_witnessed: &mut bool|
          -> Result<()> {
             pending.push(NcspBatchItem::EmptySpan {
                 start_height: start_idx,
@@ -539,7 +546,11 @@ pub(crate) fn import_ncsp_file(system: &Arc<NeoSystem>, path: &Path) -> Result<I
                 if let Some(anchor) = epoch_map.get(&span_end)
                     && verify_epoch_anchor(system, anchor, allow_unsigned_anchor)?
                 {
-                    summary.epoch_roots_verified += 1;
+                    verified_heights.insert(anchor.height);
+                    if anchor.height >= min_required_anchor && anchor.witness.is_some() {
+                        *verified_witnessed = true;
+                    }
+                    summary.epoch_roots_verified = verified_heights.len() as u64;
                 }
             }
             if span_end >= *next_log_h {
@@ -592,7 +603,14 @@ pub(crate) fn import_ncsp_file(system: &Arc<NeoSystem>, path: &Path) -> Result<I
                                 if let Some(anchor) = epoch_map.get(&0)
                                     && verify_epoch_anchor(system, anchor, allow_unsigned_anchor)?
                                 {
-                                    summary.epoch_roots_verified += 1;
+                                    verified_anchor_heights.insert(anchor.height);
+                                    if anchor.height >= min_required_anchor
+                                        && anchor.witness.is_some()
+                                    {
+                                        verified_witnessed_boundary_anchor = true;
+                                    }
+                                    summary.epoch_roots_verified =
+                                        verified_anchor_heights.len() as u64;
                                 }
                             }
                             AncientRecord::EmptySpan {
@@ -641,6 +659,8 @@ pub(crate) fn import_ncsp_file(system: &Arc<NeoSystem>, path: &Path) -> Result<I
                                     &mut pending_headers,
                                     &mut summary,
                                     &mut next_log_height,
+                                    &mut verified_anchor_heights,
+                                    &mut verified_witnessed_boundary_anchor,
                                 )?;
                                 expected_height = start_index
                                     .checked_add(count)
@@ -667,6 +687,8 @@ pub(crate) fn import_ncsp_file(system: &Arc<NeoSystem>, path: &Path) -> Result<I
                                         &mut pending_headers,
                                         &mut summary,
                                         &mut next_log_height,
+                                        &mut verified_anchor_heights,
+                                        &mut verified_witnessed_boundary_anchor,
                                     )?;
                                 } else if let Some(expected_prev) = prev_known_hash
                                     && unsigned_header.previous_hash != expected_prev
@@ -727,7 +749,14 @@ pub(crate) fn import_ncsp_file(system: &Arc<NeoSystem>, path: &Path) -> Result<I
                                             allow_unsigned_anchor,
                                         )?
                                     {
-                                        summary.epoch_roots_verified += 1;
+                                        verified_anchor_heights.insert(anchor.height);
+                                        if anchor.height >= min_required_anchor
+                                            && anchor.witness.is_some()
+                                        {
+                                            verified_witnessed_boundary_anchor = true;
+                                        }
+                                        summary.epoch_roots_verified =
+                                            verified_anchor_heights.len() as u64;
                                     }
                                 }
                             }
@@ -751,6 +780,8 @@ pub(crate) fn import_ncsp_file(system: &Arc<NeoSystem>, path: &Path) -> Result<I
                                 &mut pending_headers,
                                 &mut summary,
                                 &mut next_log_height,
+                                &mut verified_anchor_heights,
+                                &mut verified_witnessed_boundary_anchor,
                             )?;
                         }
                         flush_mixed_batch(
@@ -1011,7 +1042,14 @@ pub(crate) fn import_ncsp_file(system: &Arc<NeoSystem>, path: &Path) -> Result<I
                                 if let Some(anchor) = epoch_map.get(&run_end_h)
                                     && verify_epoch_anchor(system, anchor, allow_unsigned_anchor)?
                                 {
-                                    summary.epoch_roots_verified += 1;
+                                    verified_anchor_heights.insert(anchor.height);
+                                    if anchor.height >= min_required_anchor
+                                        && anchor.witness.is_some()
+                                    {
+                                        verified_witnessed_boundary_anchor = true;
+                                    }
+                                    summary.epoch_roots_verified =
+                                        verified_anchor_heights.len() as u64;
                                 }
                             }
                         } else {
@@ -1056,7 +1094,14 @@ pub(crate) fn import_ncsp_file(system: &Arc<NeoSystem>, path: &Path) -> Result<I
                                 if let Some(anchor) = epoch_map.get(&h0)
                                     && verify_epoch_anchor(system, anchor, allow_unsigned_anchor)?
                                 {
-                                    summary.epoch_roots_verified += 1;
+                                    verified_anchor_heights.insert(anchor.height);
+                                    if anchor.height >= min_required_anchor
+                                        && anchor.witness.is_some()
+                                    {
+                                        verified_witnessed_boundary_anchor = true;
+                                    }
+                                    summary.epoch_roots_verified =
+                                        verified_anchor_heights.len() as u64;
                                 }
                             }
                         }
@@ -1104,6 +1149,8 @@ pub(crate) fn import_ncsp_file(system: &Arc<NeoSystem>, path: &Path) -> Result<I
                 &mut pending_headers,
                 &mut summary,
                 &mut next_log_height,
+                &mut verified_anchor_heights,
+                &mut verified_witnessed_boundary_anchor,
             )?;
         }
         flush_mixed_batch(
@@ -1140,11 +1187,37 @@ pub(crate) fn import_ncsp_file(system: &Arc<NeoSystem>, path: &Path) -> Result<I
         if let Some(anchor) = epoch_map.get(&manifest.tip_height)
             && verify_epoch_anchor(system, anchor, allow_unsigned_anchor)?
         {
-            summary.epoch_roots_verified += 1;
+            verified_anchor_heights.insert(anchor.height);
+            if anchor.height >= min_required_anchor && anchor.witness.is_some() {
+                verified_witnessed_boundary_anchor = true;
+            }
+            summary.epoch_roots_verified = verified_anchor_heights.len() as u64;
+        }
+        if verified_anchor_heights.len() != epoch_map.len() {
+            let unverified: Vec<u32> = epoch_map
+                .keys()
+                .copied()
+                .filter(|h| !verified_anchor_heights.contains(h))
+                .take(8)
+                .collect();
+            bail!(
+                "NCSP manifest declared {} epoch_roots, but only {} were hit and verified in stream (first unverified heights: {unverified:?})",
+                epoch_map.len(),
+                verified_anchor_heights.len()
+            );
         }
         if has_ancient_folding && summary.epoch_roots_verified == 0 {
             bail!(
                 "NCSP package with ancient empty-block folding completed without verifying any StateRoot anchor"
+            );
+        }
+        if !cfg!(test)
+            && has_ancient_folding
+            && !pqc_sig_verified
+            && !verified_witnessed_boundary_anchor
+        {
+            bail!(
+                "NCSP package with ancient empty-block folding completed without verifying a committee-witnessed boundary StateRoot anchor (>= {min_required_anchor}) or an ML-DSA-65 package signature"
             );
         }
 

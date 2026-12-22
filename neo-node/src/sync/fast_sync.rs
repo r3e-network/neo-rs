@@ -410,8 +410,30 @@ pub(crate) async fn run_ngd_fast_sync(
         "fast sync: streaming package directly into accelerated importer"
     );
     if crate::sync::ncsp::is_ncsp_file(&package_path)? {
+        let mut sig_path = package_path.as_os_str().to_os_string();
+        sig_path.push(".sig");
+        let sig_path = PathBuf::from(sig_path);
+        if crate::sync::ncsp::pqc_sig::pinned_pubkey_from_env()?.is_some() {
+            let sig_url = format!("{download_url}.sig");
+            let client = reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(30))
+                .timeout(CATALOG_TIMEOUT)
+                .build()?;
+            let sig_resp = client.get(&sig_url).send().await?.error_for_status()?;
+            let sig_bytes = read_bounded_bytes(
+                sig_resp,
+                crate::sync::ncsp::pqc_sig::NCSP_SIG_ENVELOPE_LEN,
+                "fast sync NCSP package ML-DSA-65 signature",
+            )
+            .await?;
+            fs::write(&sig_path, &sig_bytes)
+                .with_context(|| format!("write NCSP package signature {}", sig_path.display()))?;
+        }
         let summary = crate::sync::ncsp::import_ncsp_file(system, &package_path)
             .context("fast sync: failed to verify and import the NCSP v1 package")?;
+        if !settings.keep_package {
+            let _ = fs::remove_file(&sig_path);
+        }
         info!(
             target: "neo::fast_sync",
             final_height = summary.final_height,
@@ -444,6 +466,9 @@ pub(crate) async fn run_ngd_fast_sync(
     if !settings.keep_package {
         let _ = fs::remove_file(&package_path);
         let _ = fs::remove_file(verified_marker_path(&package_path));
+        let mut sig_path = package_path.as_os_str().to_os_string();
+        sig_path.push(".sig");
+        let _ = fs::remove_file(PathBuf::from(sig_path));
         info!(
             target: "neo::fast_sync",
             "fast sync: removed package archive (set [fast_sync] keep_package = true or --fast-sync-keep-package to keep it)"
