@@ -29,9 +29,12 @@ mod threshold;
 #[cfg(test)]
 pub use batcher::{ContractBatchScheduler, ExecBatch, SchedulingMetrics};
 pub use crypto::{
-    CIPHERTEXT_VERSION, MODE_COMMITTEE_KEY, MODE_TEE_SEALED_KEY, TEE_SEALED_EPOCH_ID,
+    CIPHERTEXT_VERSION, MODE_COMMITTEE_KEY, MODE_ECDH_P256, MODE_TEE_SEALED_KEY,
+    TEE_SEALED_EPOCH_ID,
 };
-pub use crypto::{CommitteeEpochKey, ContentCipher, KeyEncapsulation, MempoolCiphertext};
+pub use crypto::{
+    CommitteeEpochKey, ContentCipher, EciesKeyPair, KeyEncapsulation, MempoolCiphertext,
+};
 pub use fair_ordering::FairOrderingPolicy;
 #[cfg(test)]
 pub use pool::ContentState;

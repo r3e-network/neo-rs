@@ -249,7 +249,7 @@ clap = { version = "=4.5.53", features = ["derive", "env", "unicode"] }
 ed25519-dalek = "3"
 curve25519-dalek = { version = "5.1", default-features = false, features = ["precomputed-tables", "zeroize"] }
 k256 = { version = "0.14", features = ["ecdsa", "sha256"] }
-p256 = { version = "0.14", features = ["ecdsa", "sha256"] }
+p256 = { version = "0.14", features = ["ecdsa", "ecdh", "sha256"] }
 # secp256r1 signature verification backend (already linked through rustls)
 ring = "0.17"
 

@@ -61,9 +61,17 @@ impl neo_rpc_server::EncryptedTransactionSubmitter for PrivacySubmitter {
     }
 
     fn attestation_report(&self) -> Result<Vec<u8>, String> {
+        let user_data = if let Some(pk) = self.kem.public_key_bytes() {
+            let mut data = Vec::with_capacity(27 + pk.len());
+            data.extend_from_slice(b"neo-node-privacy-submission");
+            data.extend_from_slice(&pk);
+            neo_cryptography::Crypto::sha256(&data).to_vec()
+        } else {
+            b"neo-node-privacy-submission".to_vec()
+        };
         let report = self
             .attestation
-            .generate_report(b"neo-node-privacy-submission")
+            .generate_report(&user_data)
             .map_err(|err| err.to_string())?;
         Ok(report.to_bytes())
     }
@@ -109,16 +117,27 @@ impl neo_rpc_server::EncryptedTransactionSubmitter for PrivacySubmitter {
         let kem_mode = match self.kem.mode_byte() {
             neo_keystore::tee_mempool::MODE_COMMITTEE_KEY => "committee_key",
             neo_keystore::tee_mempool::MODE_TEE_SEALED_KEY => "tee_sealed_key",
+            neo_keystore::tee_mempool::MODE_ECDH_P256 => "ecdh_p256",
             _ => "unknown",
         };
-        Ok(serde_json::json!({
+        let mut info = serde_json::json!({
             "enabled": true,
             "kemmode": kem_mode,
             "epochid": self.kem.epoch_id(),
             "hardwareattested": self.runtime.hardware_attested(),
             "poolsize": self.runtime.mempool.len(),
             "attestationreport": neo_cryptography::Base64::encode(report),
-        }))
+        });
+        // Expose encryption public key ONLY for asymmetric KEM modes (never symmetric secrets).
+        if let Some(pk) = self.kem.public_key_bytes()
+            && let Some(obj) = info.as_object_mut()
+        {
+            obj.insert(
+                "publickey".to_string(),
+                serde_json::Value::String(neo_cryptography::Hex::encode(pk)),
+            );
+        }
+        Ok(info)
     }
 }
 
