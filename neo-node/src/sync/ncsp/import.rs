@@ -308,6 +308,16 @@ fn preverify_ancient_tx_blocks(records: &[AncientRecord]) -> Result<Vec<Option<U
 /// Verifies and imports an `NCSP v1` compact verifiable sync package into `system`.
 pub(crate) fn import_ncsp_file(system: &Arc<NeoSystem>, path: &Path) -> Result<ImportNcspSummary> {
     let started = Instant::now();
+    if let Some(pinned_pk) = super::pqc_sig::pinned_pubkey_from_env()? {
+        let mut sig_path = path.as_os_str().to_os_string();
+        sig_path.push(".sig");
+        super::pqc_sig::verify_ncsp_file_pqc_signature(path, Path::new(&sig_path), &pinned_pk)?;
+        info!(
+            target: "neo::ncsp",
+            path = %path.display(),
+            "NCSP ML-DSA-65 detached package signature verified"
+        );
+    }
     let file = File::open(path).with_context(|| format!("open NCSP file {}", path.display()))?;
     let mut reader = BufReader::with_capacity(8 * 1024 * 1024, file);
     let (_file_hdr, manifest) = read_manifest(&mut reader)?;

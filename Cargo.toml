@@ -320,8 +320,8 @@ if-addrs = "0.10"
 # TLS termination (neo-rpc-server, neo-signer-server). The `ring` provider is
 # selected explicitly: the default provider needs a C toolchain to build, and
 # reqwest and tonic already bring in the same provider.
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "logging"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging"] }
 # NeoFS gRPC transport, shared verbatim by neo-fs and neo-oracle.
 tonic = { version = "0.13", features = ["transport", "tls-ring", "tls-webpki-roots"] }
 prost = "0.13"

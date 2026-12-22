@@ -386,6 +386,7 @@ pub use hosts::{
     ProbeHost, ResourceHealthHost, RpcShieldHost, RuntimeConfig, RuntimeHost,
 };
 pub use status::{AiAgentStatusSnapshot, DiagnoseNowReport, EvidenceQueueStats};
+pub(crate) use worker::SharedModelProvider;
 pub use worker::{
     NodeModelProvider, RuntimeInner, WorkerEvent, WorkerInput, WorkerState, build_model_provider,
 };

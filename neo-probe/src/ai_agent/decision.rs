@@ -674,6 +674,28 @@ impl AiAgentRuntime {
                     &thresholds,
                     &self.inner.policy_tuner.lock(),
                 ) else {
+                    if let Some(provider) = self.inner.model_provider.clone() {
+                        let shared = crate::ai_agent::runtime::SharedModelProvider(provider);
+                        match self.propose_with_model(&shared, anomaly).await {
+                            Ok(receipt) => {
+                                if let Some(lease) = receipt.lease {
+                                    self.inner.outcome_verifier.lock().track(
+                                        anomaly.kind,
+                                        lease.action,
+                                        lease.target.clone(),
+                                        snapshot.clone(),
+                                        now,
+                                        crate::ai_agent::DEFAULT_VERIFICATION_DELAY_MS,
+                                    );
+                                    granted_leases.push(lease);
+                                }
+                            }
+                            Err(rej) => {
+                                rejections
+                                    .push(format!("model_proposal:{}: {}", rej.code, rej.reason));
+                            }
+                        }
+                    }
                     continue;
                 };
                 let request = OperationalActionRequest {

@@ -57,6 +57,8 @@ pub struct RuntimeInner {
     /// provider. Purely informational for operator status reporting; the
     /// provider itself stays on the scheduled worker path.
     pub model_provider_configured: bool,
+    /// Configured built-in model provider handle for OODA fallback proposals.
+    pub(crate) model_provider: Option<Arc<NodeModelProvider>>,
     /// Latest five-plane autonomous perception snapshot.
     pub latest_perception: Mutex<Option<crate::ai_agent::NodePerceptionSnapshot>>,
     /// Reversible TTL-bounded defense lease manager.
@@ -126,7 +128,7 @@ impl ModelProvider for NodeModelProvider {
 }
 
 #[derive(Clone)]
-pub(super) struct SharedModelProvider(pub(super) Arc<NodeModelProvider>);
+pub(crate) struct SharedModelProvider(pub(crate) Arc<NodeModelProvider>);
 
 #[async_trait]
 impl ModelProvider for SharedModelProvider {
@@ -269,11 +271,13 @@ impl AiAgentRuntime {
         } else {
             crate::ai_agent::HermesSkillDistiller::in_memory()
         };
+        let model_provider_configured = config.enabled && section.model_provider.is_some();
         let runtime = Self {
             inner: Arc::new(RuntimeInner {
                 sampling_interval_ms: AtomicU64::new(section.sampling_interval_ms),
                 base_sampling_interval_ms: section.sampling_interval_ms,
-                model_provider_configured: config.enabled && section.model_provider.is_some(),
+                model_provider_configured,
+                model_provider: model_provider_configured.then(|| Arc::clone(&model_provider)),
                 latest_perception: Mutex::new(None),
                 defense_leases: Mutex::new(crate::ai_agent::DefenseLeaseManager::default()),
                 adaptive_thresholds: Mutex::new(crate::ai_agent::AdaptiveThresholds::default()),
