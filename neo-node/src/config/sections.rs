@@ -87,7 +87,7 @@ impl Default for PrivacySection {
     fn default() -> Self {
         Self {
             enabled: false,
-            encryption_mode: "tee_sealed_key".to_string(),
+            encryption_mode: "ml_kem_768".to_string(),
             committee_epoch_key_hex: None,
             committee_epoch_id: None,
         }

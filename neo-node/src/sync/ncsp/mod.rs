@@ -14,7 +14,7 @@
 mod export;
 mod format;
 mod import;
-mod pqc_sig;
+pub(crate) mod pqc_sig;
 mod zk_verifier;
 
 #[cfg(test)]

@@ -308,10 +308,12 @@ fn preverify_ancient_tx_blocks(records: &[AncientRecord]) -> Result<Vec<Option<U
 /// Verifies and imports an `NCSP v1` compact verifiable sync package into `system`.
 pub(crate) fn import_ncsp_file(system: &Arc<NeoSystem>, path: &Path) -> Result<ImportNcspSummary> {
     let started = Instant::now();
+    let mut external_trust_verified = false;
     if let Some(pinned_pk) = super::pqc_sig::pinned_pubkey_from_env()? {
         let mut sig_path = path.as_os_str().to_os_string();
         sig_path.push(".sig");
         super::pqc_sig::verify_ncsp_file_pqc_signature(path, Path::new(&sig_path), &pinned_pk)?;
+        external_trust_verified = true;
         info!(
             target: "neo::ncsp",
             path = %path.display(),
@@ -331,6 +333,7 @@ pub(crate) fn import_ncsp_file(system: &Arc<NeoSystem>, path: &Path) -> Result<I
                 .map(|v| v as &dyn super::zk_verifier::NcspZkProofVerifier),
             &super::zk_verifier::PINNED_SP1_VKEY_HASH,
         )?;
+        external_trust_verified = true;
         info!(
             target: "neo::ncsp",
             journal_version = header.version,
@@ -378,6 +381,18 @@ pub(crate) fn import_ncsp_file(system: &Arc<NeoSystem>, path: &Path) -> Result<I
         if max_anchor_height.is_none_or(|h| h < min_required_anchor) {
             bail!(
                 "cannot import NCSP package with ancient empty-block folding: manifest.epoch_roots ({max_anchor_height:?}) must cover at least height {min_required_anchor}"
+            );
+        }
+        // Reject self-asserted witness-less anchors in production unless backed
+        // by an external trust anchor (committee witness on boundary anchor,
+        // pinned ML-DSA-65 package signature, or verified SP1 ZK proof).
+        let has_witnessed_boundary_anchor = manifest
+            .epoch_roots
+            .iter()
+            .any(|a| a.height >= min_required_anchor && a.witness.is_some());
+        if !cfg!(test) && !external_trust_verified && !has_witnessed_boundary_anchor {
+            bail!(
+                "cannot import NCSP package with ancient empty-block folding: boundary EpochRootAnchor at >= {min_required_anchor} has no committee StateRoot witness, and no ML-DSA-65 package signature (NEO_NCSP_ML_DSA_PUBKEY) or SP1 ZK proof was verified"
             );
         }
     }

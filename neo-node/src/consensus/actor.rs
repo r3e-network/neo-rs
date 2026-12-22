@@ -635,6 +635,14 @@ impl ConsensusActor {
                     }
                 }
             }
+            #[cfg(feature = "tee")]
+            if let Some(runtime) = crate::keystore::tee_integration::active_runtime()
+                && runtime.privacy_enabled()
+            {
+                for tx in &reveal_txs {
+                    let _ = runtime.mempool.remove_transaction(&tx.hash().to_array());
+                }
+            }
             for tx in reveal_txs {
                 if let Err(err) = self
                     .system

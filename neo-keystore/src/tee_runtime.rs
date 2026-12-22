@@ -11,7 +11,8 @@ use crate::tee::{
     wallet::TeeWalletProvider,
 };
 use crate::tee_mempool::{
-    CommitteeEpochKey, FairOrderingPolicy, KeyEncapsulation, TeeMempool, TeeMempoolConfig,
+    CommitteeEpochKey, FairOrderingPolicy, KeyEncapsulation, MlKem768KemKey, TeeMempool,
+    TeeMempoolConfig,
 };
 use neo_cryptography::Hex;
 use parking_lot::RwLock;
@@ -104,6 +105,11 @@ pub enum PrivacyEncryption {
     },
     /// Enclave sealing key encapsulates payload keys (rollback-floor guarded).
     TeeSealedKey,
+    /// Post-quantum `ML-KEM-768` (NIST FIPS 203) public-key encapsulation.
+    MlKem768 {
+        /// Key epoch identifier.
+        epoch_id: u64,
+    },
 }
 
 /// C-7: hand-written `Debug` that never prints the committee epoch secret.
@@ -118,6 +124,10 @@ impl std::fmt::Debug for PrivacyEncryption {
                 .field("secret", &"[REDACTED]")
                 .finish(),
             Self::TeeSealedKey => f.write_str("TeeSealedKey"),
+            Self::MlKem768 { epoch_id } => f
+                .debug_struct("MlKem768")
+                .field("epoch_id", epoch_id)
+                .finish(),
         }
     }
 }
@@ -207,9 +217,12 @@ impl PrivacyEncryption {
                 })
             }
             "tee_sealed_key" => Ok(Self::TeeSealedKey),
+            "ml_kem_768" => Ok(Self::MlKem768 {
+                epoch_id: committee_epoch_id.unwrap_or(1),
+            }),
             other => Err(format!(
                 "privacy: unknown encryption_mode \"{other}\" \
-                 (expected \"committee_key\" or \"tee_sealed_key\")"
+                 (expected \"ml_kem_768\", \"committee_key\", or \"tee_sealed_key\")"
             )),
         }
     }
@@ -425,14 +438,18 @@ impl TeeRuntime {
         };
         // Client-facing intake KEM shared with the TEE mempool so submitted
         // encrypted envelopes and deferred `resolve_pending` use the same key.
-        let intake_kem = privacy.map(|mode| match mode {
-            PrivacyEncryption::CommitteeKey { epoch_id, secret } => Arc::new(
+        let intake_kem = match privacy {
+            Some(PrivacyEncryption::CommitteeKey { epoch_id, secret }) => Some(Arc::new(
                 KeyEncapsulation::CommitteeKey(CommitteeEpochKey::from_secret(*epoch_id, **secret)),
-            ),
-            PrivacyEncryption::TeeSealedKey => {
-                Arc::new(KeyEncapsulation::TeeSealed(enclave.clone()))
+            )),
+            Some(PrivacyEncryption::TeeSealedKey) => {
+                Some(Arc::new(KeyEncapsulation::TeeSealed(enclave.clone())))
             }
-        });
+            Some(PrivacyEncryption::MlKem768 { epoch_id }) => Some(Arc::new(
+                KeyEncapsulation::MlKem768(MlKem768KemKey::generate(*epoch_id)?),
+            )),
+            None => None,
+        };
         let mempool = match &intake_kem {
             Some(kem) => TeeMempool::with_kem(enclave.clone(), mempool_config, Arc::clone(kem))?,
             None => TeeMempool::new(enclave.clone(), mempool_config)?,

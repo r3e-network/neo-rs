@@ -22,7 +22,6 @@ pub(crate) const NCSP_SIG_ENVELOPE_LEN: usize =
 /// Domain-separation prefix for `.ncsp` package file signatures.
 const FILE_DOMAIN: &[u8] = b"neo-ncsp-v1-sha256:";
 /// Domain-separation prefix for fast-sync catalog JSON signatures.
-#[cfg(test)]
 const CATALOG_DOMAIN: &[u8] = b"neo-ncsp-catalog-v1-sha256:";
 
 /// Environment variable pinning an operator-trusted `ML-DSA-65` public key
@@ -145,7 +144,6 @@ pub(crate) fn verify_ncsp_file_pqc_signature(
 }
 
 /// Verifies an `ML-DSA-65` detached signature over a fast-sync catalog JSON payload.
-#[cfg(test)]
 pub(crate) fn verify_ncsp_catalog_pqc_signature(
     catalog_bytes: &[u8],
     raw_sig_envelope: &[u8],

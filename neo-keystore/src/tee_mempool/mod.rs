@@ -23,7 +23,6 @@ mod batcher;
 mod crypto;
 mod fair_ordering;
 mod pool;
-mod threshold;
 
 #[cfg(test)]
 pub use batcher::{ContractBatchScheduler, ExecBatch, SchedulingMetrics};
@@ -40,4 +39,3 @@ pub use pool::ContentState;
 pub use pool::{
     ContentEncryptionConfig, EncryptionMode, ResolveSummary, TeeMempool, TeeMempoolConfig,
 };
-pub use threshold::EpochKeyShare;

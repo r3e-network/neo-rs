@@ -196,6 +196,10 @@ fn privacy_encryption_resolve_validates_fail_closed() {
 
     let err = PrivacyEncryption::resolve("bogus", Some(&k32), Some(5), false).unwrap_err();
     assert!(err.contains("unknown encryption_mode"), "unexpected: {err}");
+    match PrivacyEncryption::resolve("ml_kem_768", None, Some(12), false).unwrap() {
+        PrivacyEncryption::MlKem768 { epoch_id } => assert_eq!(epoch_id, 12),
+        other => panic!("expected MlKem768, got {other:?}"),
+    }
 }
 
 #[test]

@@ -69,6 +69,26 @@ jobs:
       env:
         CARGO_BUILD_WARNINGS: deny
       run: cargo clippy --workspace --all-targets --profile test --keep-going
+  lint-full-features:
+    name: Lint (neo-node full features)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+    - uses: actions/checkout@v4
+    - name: Cache APT packages
+      uses: awalsh128/cache-apt-pkgs-action@latest
+      with:
+        packages: build-essential clang cmake libbz2-dev libclang-dev liblz4-dev
+          libsnappy-dev libssl-dev libzstd-dev pkg-config zlib1g-dev
+        version: 1.0
+    - uses: dtolnay/rust-toolchain@master
+      with:
+        toolchain: "1.100.0"
+        components: clippy
+    - name: Cache cargo registry & git
+      uses: Swatinem/rust-cache@v2
+      with:
+        shared-key: ci-lint-full
     - name: Clippy (neo-node full features)
       env:
         CARGO_BUILD_WARNINGS: deny
@@ -117,10 +137,30 @@ jobs:
       run: cargo test --workspace --no-run
     - name: Run tests
       run: cargo nextest run --workspace --no-fail-fast
-    - name: Run tests (neo-node full features)
-      run: cargo test -p neo-node --features full,ai-first,tee,enterprise --lib --bins
     - name: Run doctests
       run: cargo test --workspace --doc
+  test-full-features:
+    name: Test (neo-node full features)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+    - uses: actions/checkout@v4
+    - name: Cache APT packages
+      uses: awalsh128/cache-apt-pkgs-action@latest
+      with:
+        packages: build-essential clang cmake libbz2-dev libclang-dev liblz4-dev
+          libsnappy-dev libssl-dev libzstd-dev pkg-config zlib1g-dev
+        version: 1.0
+    - uses: dtolnay/rust-toolchain@master
+      with:
+        toolchain: "1.100.0"
+    - name: Cache cargo registry & git
+      uses: Swatinem/rust-cache@v2
+      with:
+        shared-key: ci-test-full
+        cache-on-failure: true
+    - name: Run tests (neo-node full features)
+      run: cargo test -p neo-node --features full,ai-first,tee,enterprise --lib --bins
   stable-forward:
     name: Forward compatibility (latest stable)
     runs-on: ubuntu-latest

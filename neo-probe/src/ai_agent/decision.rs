@@ -669,33 +669,53 @@ impl AiAgentRuntime {
         if self.inner.config.enabled && !self.inner.config.policy.kill_switch {
             let protected = self.inner.host.network_defense.protected_peers();
             for anomaly in &anomalies {
-                let Some((action, target, fee_bps)) = select_action_for_anomaly(
+                let selected = select_action_for_anomaly(
                     anomaly,
                     &thresholds,
                     &self.inner.policy_tuner.lock(),
-                ) else {
-                    if let Some(provider) = self.inner.model_provider.clone() {
-                        let shared = crate::ai_agent::runtime::SharedModelProvider(provider);
-                        match self.propose_with_model(&shared, anomaly).await {
-                            Ok(receipt) => {
-                                if let Some(lease) = receipt.lease {
-                                    self.inner.outcome_verifier.lock().track(
-                                        anomaly.kind,
-                                        lease.action,
-                                        lease.target.clone(),
-                                        snapshot.clone(),
-                                        now,
-                                        crate::ai_agent::DEFAULT_VERIFICATION_DELAY_MS,
-                                    );
-                                    granted_leases.push(lease);
-                                }
+                );
+                // Consult the built-in model when no deterministic rule matches,
+                // OR when prior static attempts escalated or suffered negative reward / rollbacks.
+                let prefer_model = if let Some((act, _, _)) = selected {
+                    let escalated = self
+                        .inner
+                        .outcome_verifier
+                        .lock()
+                        .escalation_step(anomaly.kind)
+                        >= 1;
+                    let degraded = self
+                        .inner
+                        .policy_tuner
+                        .lock()
+                        .arm_stats(anomaly.kind, act)
+                        .is_some_and(|s| s.ewma_reward_bps < 0 || s.auto_rollbacks > 0);
+                    escalated || degraded
+                } else {
+                    true
+                };
+                if prefer_model && let Some(provider) = self.inner.model_provider.clone() {
+                    let shared = crate::ai_agent::runtime::SharedModelProvider(provider);
+                    match self.propose_with_model(&shared, anomaly).await {
+                        Ok(receipt) => {
+                            if let Some(lease) = receipt.lease {
+                                self.inner.outcome_verifier.lock().track(
+                                    anomaly.kind,
+                                    lease.action,
+                                    lease.target.clone(),
+                                    snapshot.clone(),
+                                    now,
+                                    crate::ai_agent::DEFAULT_VERIFICATION_DELAY_MS,
+                                );
+                                granted_leases.push(lease);
                             }
-                            Err(rej) => {
-                                rejections
-                                    .push(format!("model_proposal:{}: {}", rej.code, rej.reason));
-                            }
+                            continue;
+                        }
+                        Err(rej) => {
+                            rejections.push(format!("model_proposal:{}: {}", rej.code, rej.reason));
                         }
                     }
+                }
+                let Some((action, target, fee_bps)) = selected else {
                     continue;
                 };
                 let request = OperationalActionRequest {

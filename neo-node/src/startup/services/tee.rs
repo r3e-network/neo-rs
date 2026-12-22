@@ -247,6 +247,15 @@ fn install_tee_mempool_bridge(
             handler(pool, tx);
         }
 
+        // In privacy mode, `TeeMempool` exclusively holds sealed ciphertexts
+        // admitted via `sendrawtransactionencrypted`. Do not re-encrypt
+        // already-public P2P plaintext transactions with ML-KEM-768 (avoids
+        // per-tx KEM CPU amplification and reveal bounce-back loops);
+        // `tee_ordered_candidates` merges both pools at proposal time.
+        if runtime_for_added.privacy_enabled() {
+            return;
+        }
+
         let mut tx_hash = [0u8; 32];
         tx_hash.copy_from_slice(tx.hash().as_bytes().as_ref());
 

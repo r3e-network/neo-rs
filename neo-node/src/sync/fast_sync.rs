@@ -498,6 +498,19 @@ async fn fetch_catalog(source_url: &str) -> Result<NgdCatalog> {
         }
         bytes.extend_from_slice(&chunk);
     }
+    if let Some(pinned_pk) = crate::sync::ncsp::pqc_sig::pinned_pubkey_from_env()? {
+        let sig_url = format!("{source_url}.sig");
+        let sig_resp = client.get(&sig_url).send().await?.error_for_status()?;
+        let sig_bytes = sig_resp.bytes().await?;
+        crate::sync::ncsp::pqc_sig::verify_ncsp_catalog_pqc_signature(
+            &bytes, &sig_bytes, &pinned_pk,
+        )?;
+        info!(
+            target: "neo::fast_sync",
+            catalog = %source_url,
+            "fast sync catalog ML-DSA-65 signature verified"
+        );
+    }
     let catalog: NgdCatalog = serde_json::from_slice(&bytes)?;
     Ok(catalog)
 }
