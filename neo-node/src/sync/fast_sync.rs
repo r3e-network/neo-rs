@@ -331,6 +331,7 @@ pub(crate) async fn run_ngd_fast_sync(
     settings: &FastSyncSection,
     network: u32,
     storage_path: Option<&str>,
+    temp_state_verifier: bool,
 ) -> Result<()> {
     let target = resolve_download_target(settings)?;
     let opts = DownloadOptions::from_connections(settings.connections);
@@ -445,6 +446,12 @@ pub(crate) async fn run_ngd_fast_sync(
             "fast sync: NCSP v1 import complete"
         );
     } else {
+        if temp_state_verifier && let Some(handlers) = system.state_commit_handlers() {
+            // Downloaded package is a legacy `.acc` archive, not `.ncsp`: silence
+            // the temporary StateService verifier so `.acc` import pays zero MPT cost.
+            handlers.set_state_root_enabled(false);
+            let _ = handlers.shutdown_async_pipeline(Duration::from_secs(30));
+        }
         let summary = crate::sync::import_acc::import_acc_file_with_default_empty_batch(
             system,
             &package_path,

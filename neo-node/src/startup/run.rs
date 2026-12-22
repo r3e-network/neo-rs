@@ -276,12 +276,20 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
     // temporary verifier for `.ncsp` import never advertises StateService RPCs
     // on a default normal node.
     let configured_state_service_settings = state_service_settings.clone();
-    let fast_sync_targets_ncsp = fast_sync_requested
-        && cli
-            .fast_sync_url
-            .as_deref()
-            .is_some_and(|u| u.to_ascii_lowercase().ends_with(".ncsp"));
-    if state_service_settings.is_none() && (importing_ncsp || fast_sync_targets_ncsp) {
+    let effective_fast_sync_url = cli
+        .fast_sync_url
+        .as_deref()
+        .or(node_config.fast_sync.url.as_deref())
+        .filter(|u| !u.trim().is_empty())
+        .unwrap_or(node_config.fast_sync.source_url.as_str());
+    let fast_sync_targets_ncsp = fast_sync_requested && {
+        let lower = effective_fast_sync_url.to_ascii_lowercase();
+        let path_part = lower.split(['?', '#']).next().unwrap_or(&lower);
+        path_part.ends_with(".ncsp") || path_part.ends_with(".json")
+    };
+    let state_verifier_is_temporary =
+        state_service_settings.is_none() && (importing_ncsp || fast_sync_targets_ncsp);
+    if state_verifier_is_temporary {
         let default_mpt_path = storage_path
             .as_deref()
             .map_or_else(
@@ -334,6 +342,7 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
     )?;
 
     if !importing_ncsp
+        && !state_verifier_is_temporary
         && let Some(handlers) = system.state_commit_handlers()
         && !handlers.is_full_state()
         && let Some(storage_dir) = storage_path.as_deref()
@@ -587,8 +596,43 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
         storage_path.as_deref(),
         fast_sync_requested,
         neofs_sync_requested,
+        state_verifier_is_temporary,
     )
     .await?;
+
+    if state_verifier_is_temporary && let Some(handlers) = system.state_commit_handlers() {
+        // Silence the temporary bootstrap MPT verifier before joining P2P so a
+        // default normal node stops computing StateRoots once sync finishes.
+        handlers.set_state_root_enabled(false);
+        if let Err(err) = handlers.shutdown_async_pipeline(std::time::Duration::from_secs(30)) {
+            warn!(
+                target: "neo::ncsp",
+                error = %err,
+                "failed to shut down temporary NCSP async StateRoot pipeline"
+            );
+        }
+        info!(
+            target: "neo::ncsp",
+            "temporary bootstrap StateService verifier disabled after sync"
+        );
+    }
+
+    if state_verifier_is_temporary && let Some(handlers) = system.state_commit_handlers() {
+        // Silence the temporary bootstrap MPT verifier before joining P2P so a
+        // default normal node stops computing StateRoots once sync finishes.
+        handlers.set_state_root_enabled(false);
+        if let Err(err) = handlers.shutdown_async_pipeline(std::time::Duration::from_secs(30)) {
+            warn!(
+                target: "neo::ncsp",
+                error = %err,
+                "failed to shut down temporary NCSP async StateRoot pipeline"
+            );
+        }
+        info!(
+            target: "neo::ncsp",
+            "temporary bootstrap StateService verifier disabled after sync"
+        );
+    }
 
     if cli.import_only && (fast_sync_requested || neofs_sync_requested) {
         info!(
@@ -605,7 +649,8 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
     let oracle_service = maybe_enable_oracle_service(&node_config, &protocol_settings, &system)
         .context("failed to initialise OracleService")?;
 
-    if let Some(path) = storage_path.as_deref()
+    if node_config.rpc.enable_deferred_relay.unwrap_or(false)
+        && let Some(path) = storage_path.as_deref()
         && !backend_name
             .as_deref()
             .is_some_and(|b| b.eq_ignore_ascii_case("memory"))
@@ -676,6 +721,7 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
         system.clone(),
         protocol_settings.network,
         rpc_plugin_config_json.as_ref(),
+        configured_state_service_settings.is_some(),
     )
     .await
     .context("failed to start RPC server")?;
@@ -1823,6 +1869,7 @@ async fn run_pre_p2p_bootstrap_syncs(
     storage_path: Option<&str>,
     fast_sync_requested: bool,
     neofs_sync_requested: bool,
+    temp_state_verifier: bool,
 ) -> Result<()> {
     if fast_sync_requested {
         crate::sync::fast_sync::run_ngd_fast_sync(
@@ -1830,6 +1877,7 @@ async fn run_pre_p2p_bootstrap_syncs(
             &node_config.fast_sync,
             network,
             storage_path,
+            temp_state_verifier,
         )
         .await
         .context("NGD data-package fast sync failed")?;

@@ -70,12 +70,30 @@ pub(crate) fn apply_mempool_policy(node_config: &NodeConfig, system: &Arc<NeoSys
     );
 }
 
+fn register_node_rpc_handlers(
+    server: &mut RpcServer,
+    handlers: Vec<neo_rpc_server::RpcHandler>,
+    enable_experimental: bool,
+) {
+    if enable_experimental {
+        server.register_handlers(handlers);
+    } else {
+        server.register_handlers(
+            handlers
+                .into_iter()
+                .filter(|h| !h.descriptor().name.starts_with("experimental_"))
+                .collect(),
+        );
+    }
+}
+
 pub(crate) async fn start_rpc_server_if_enabled(
     background_tasks: &crate::startup::tasks::BackgroundTasks,
     node_config: &NodeConfig,
     system: Arc<NeoSystem>,
     network: u32,
     rpc_config_json: Option<&Value>,
+    expose_state_service_rpc: bool,
 ) -> Result<Option<Arc<ParkingRwLock<RpcServer>>>> {
     if !node_config.rpc.enabled {
         return Ok(None);
@@ -102,13 +120,15 @@ pub(crate) async fn start_rpc_server_if_enabled(
     let oracle_service = system
         .get_service::<OracleService>()
         .map_err(|e| anyhow::anyhow!(e.to_string()))?;
-    let has_state_service = system.state_store().ok().flatten().is_some();
+    let has_state_service =
+        expose_state_service_rpc && system.state_store().ok().flatten().is_some();
     let has_deferred_relay = system
         .get_service::<crate::deferred_relay::DeferredRelayService>()
         .ok()
         .flatten()
         .is_some();
 
+    let enable_experimental = settings.enable_experimental_methods;
     let event_system = Arc::clone(&system);
     let mut server = RpcServer::new(system, settings);
     webhook::start_ws_and_webhooks_if_enabled(
@@ -117,19 +137,51 @@ pub(crate) async fn start_rpc_server_if_enabled(
         &mut server,
         network,
     )?;
-    server.register_handlers(RpcServerNode::register_handlers());
-    server.register_handlers(RpcServerBlockchain::register_handlers());
-    server.register_handlers(RpcServerUtilities::register_handlers());
-    server.register_handlers(RpcServerSmartContract::register_handlers());
-    server.register_handlers(RpcServerWallet::register_handlers());
+    register_node_rpc_handlers(
+        &mut server,
+        RpcServerNode::register_handlers(),
+        enable_experimental,
+    );
+    register_node_rpc_handlers(
+        &mut server,
+        RpcServerBlockchain::register_handlers(),
+        enable_experimental,
+    );
+    register_node_rpc_handlers(
+        &mut server,
+        RpcServerUtilities::register_handlers(),
+        enable_experimental,
+    );
+    register_node_rpc_handlers(
+        &mut server,
+        RpcServerSmartContract::register_handlers(),
+        enable_experimental,
+    );
+    register_node_rpc_handlers(
+        &mut server,
+        RpcServerWallet::register_handlers(),
+        enable_experimental,
+    );
     if has_application_logs {
-        server.register_handlers(RpcServerApplicationLogs::register_handlers());
+        register_node_rpc_handlers(
+            &mut server,
+            RpcServerApplicationLogs::register_handlers(),
+            enable_experimental,
+        );
     }
     if has_state_service {
-        server.register_handlers(RpcServerState::register_handlers());
+        register_node_rpc_handlers(
+            &mut server,
+            RpcServerState::register_handlers(),
+            enable_experimental,
+        );
     }
     if has_tokens_tracker {
-        server.register_handlers(neo_rpc_server::RpcServerTokensTracker::register_handlers());
+        register_node_rpc_handlers(
+            &mut server,
+            neo_rpc_server::RpcServerTokensTracker::register_handlers(),
+            enable_experimental,
+        );
     }
     if let Some(oracle) = oracle_service {
         struct NodeOracleSubmitter(Arc<OracleService>);

@@ -50,7 +50,7 @@ impl StateServiceCommitHandlers {
                 store_cache: store_cache.clone(),
             }),
             store_cache,
-            state_root_enabled,
+            state_root_enabled: Arc::new(AtomicBool::new(state_root_enabled)),
             full_state,
             trie_state: Arc::new(Mutex::new(TrieCommitState {
                 node_cache,
@@ -90,7 +90,7 @@ impl StateServiceCommitHandlers {
     #[inline]
     #[must_use]
     pub fn can_defer_mpt_for_catchup(&self) -> bool {
-        self.state_root_enabled
+        self.is_state_root_enabled()
             && !self.full_state
             && !self.has_async_pipeline.load(Ordering::Acquire)
             && !self.has_flat_history.load(Ordering::Acquire)
@@ -219,7 +219,7 @@ impl StateServiceCommitHandlers {
         state_store: Option<&Arc<dyn crate::state_service::StateStoreService>>,
         tip_height: u32,
     ) -> Result<Option<StateRoot>, StateServiceError> {
-        if !self.state_root_enabled || self.full_state {
+        if !self.is_state_root_enabled() || self.full_state {
             return Ok(None);
         }
         let (rebuilt_root, stats) = crate::state_service::snap_sync::rebuild_mpt_from_plain_state(
@@ -290,7 +290,7 @@ impl StateServiceCommitHandlers {
         state_store: Option<Arc<dyn crate::state_service::services::StateStoreService>>,
         mut config: crate::state_service::async_pipeline::AsyncStateRootConfig,
     ) -> Result<(), StateServiceError> {
-        if !self.state_root_enabled {
+        if !self.is_state_root_enabled() {
             return Err(StateServiceError::new(
                 "cannot enable async MPT pipeline when state root tracking is disabled",
             ));
@@ -375,6 +375,28 @@ impl StateServiceCommitHandlers {
         Ok(())
     }
 
+    /// Gracefully drains and stops the Stage-B async MPT worker pipeline if
+    /// one is running.
+    pub fn shutdown_async_pipeline(
+        &self,
+        timeout: std::time::Duration,
+    ) -> Result<(), StateServiceError> {
+        let pipeline = {
+            let mut guard = self.async_pipeline.lock();
+            self.has_async_pipeline.store(false, Ordering::Release);
+            guard.take()
+        };
+        if let Some(pipeline) = pipeline {
+            match Arc::try_unwrap(pipeline) {
+                Ok(p) => p.shutdown(timeout)?,
+                Err(p) => {
+                    p.flush(timeout)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Stages a pre-extracted folded-span changeset directly for the Stage-B async
     /// MPT worker without re-scanning the cumulative snapshot or capturing undo deltas.
     pub(crate) fn stage_folded_span_changes(
@@ -390,7 +412,7 @@ impl StateServiceCommitHandlers {
                 "invalid folded span {start_height}..={end_height}"
             )));
         }
-        if !self.state_root_enabled || !self.has_async_pipeline.load(Ordering::Acquire) {
+        if !self.is_state_root_enabled() || !self.has_async_pipeline.load(Ordering::Acquire) {
             return Ok(());
         }
         if changes.len() > 1 {
@@ -432,7 +454,7 @@ impl StateServiceCommitHandlers {
                 "invalid folded span {start_height}..={end_height}"
             )));
         }
-        if !self.state_root_enabled {
+        if !self.is_state_root_enabled() {
             return Ok(None);
         }
         let mut changes =
@@ -872,7 +894,7 @@ impl StateServiceCommitHandlers {
         validated_horizon: Option<Option<u32>>,
         validated_store: Option<&dyn crate::state_service::StateStoreService>,
     ) -> Result<Option<(u32, UInt256)>, StateServiceError> {
-        if !self.state_root_enabled {
+        if !self.is_state_root_enabled() {
             return Ok(None);
         }
         debug!(

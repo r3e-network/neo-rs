@@ -219,6 +219,14 @@ pub struct RpcServerConfig {
         alias = "UnhandledExceptionPolicy"
     )]
     pub exception_policy: UnhandledExceptionPolicy,
+    /// Opt-in flag enabling non-standard `experimental_*` RPC methods.
+    /// Defaults to `false` so standard builds match C# Neo N3's RPC surface.
+    #[serde(default, alias = "EnableExperimentalMethods")]
+    pub enable_experimental_methods: bool,
+    /// Opt-in flag mounting the `POST /mcp` HTTP route when built with `--features mcp`.
+    /// Defaults to `false` so standard nodes expose no agent endpoint.
+    #[serde(default, alias = "EnableMcp")]
+    pub enable_mcp: bool,
 }
 
 impl std::fmt::Debug for RpcServerConfig {
@@ -559,6 +567,8 @@ impl Default for RpcServerConfig {
             max_sessions_per_client: Self::default_max_sessions_per_client(),
             session_max_lifetime_time: Self::default_session_max_lifetime_seconds(),
             exception_policy: Self::default_exception_policy(),
+            enable_experimental_methods: false,
+            enable_mcp: false,
         }
     }
 }

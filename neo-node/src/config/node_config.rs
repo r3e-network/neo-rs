@@ -645,6 +645,12 @@ impl NodeConfig {
                 json!(self.rpc.disabled_methods.clone()),
             );
         }
+        if let Some(enabled) = self.rpc.enable_experimental_methods {
+            server.insert("enable_experimental_methods".into(), json!(enabled));
+        }
+        if let Some(enabled) = self.rpc.enable_mcp {
+            server.insert("enable_mcp".into(), json!(enabled));
+        }
         Value::Object(server)
     }
 }

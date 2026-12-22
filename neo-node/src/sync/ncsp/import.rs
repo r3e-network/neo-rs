@@ -346,20 +346,24 @@ pub(crate) fn import_ncsp_file(system: &Arc<NeoSystem>, path: &Path) -> Result<I
         // Note: `zkvm/neo-zk-guest` proves MPT state transitions only (not Neo N3
         // block consensus witnesses), so it does NOT waive committee StateRoot
         // multi-sig or `ML-DSA-65` package signature requirements below.
-        let expected_pre_root = if manifest.start_height == 0 {
-            read_state_root_record(&system.store_cache(), 0)
-                .ok()
-                .flatten()
-                .map(|r| r.root_hash)
+        let target_pre_height = if manifest.start_height == 0 {
+            0
         } else {
-            read_state_root_record(
-                &system.store_cache(),
-                manifest.start_height.saturating_sub(1),
-            )
+            manifest.start_height.saturating_sub(1)
+        };
+        if let Some(handlers) = system.state_commit_handlers()
+            && handlers.is_async_pipeline_enabled()
+        {
+            handlers
+                .wait_until_height(target_pre_height, STATE_ROOT_WAIT_TIMEOUT)
+                .map_err(|e| {
+                    anyhow::anyhow!("wait for starting state root at {target_pre_height}: {e}")
+                })?;
+        }
+        let expected_pre_root = read_state_root_record(&system.store_cache(), target_pre_height)
             .ok()
             .flatten()
-            .map(|r| r.root_hash)
-        };
+            .map(|r| r.root_hash);
         if expected_pre_root != Some(header.pre_state_root) {
             bail!(
                 "NCSP ZK journal pre_state_root {} does not match local trusted starting StateRoot ({expected_pre_root:?}) for start_height {}",

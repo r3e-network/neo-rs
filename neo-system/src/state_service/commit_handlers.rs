@@ -370,8 +370,9 @@ type PendingUndoBlock = (u32, UInt256, UInt256, Vec<(Vec<u8>, Option<Vec<u8>>)>)
 pub struct StateServiceCommitHandlers {
     /// Store cache for state root persistence
     store_cache: Arc<StoreCache>,
-    /// Whether state root tracking is enabled
-    state_root_enabled: bool,
+    /// Whether state root tracking is enabled (shared across clones so
+    /// temporary bootstrap verifiers can be silenced after sync finishes).
+    state_root_enabled: Arc<AtomicBool>,
     /// `true`: archive hash-addressed MPT (`0xf0`); `false`: pruned path-addressed MPT (`0xf1`).
     full_state: bool,
     /// Pending and committed MPT root metadata & structural-sharing baselines.
@@ -437,7 +438,10 @@ pub struct StateServiceCommitHandlers {
 impl std::fmt::Debug for StateServiceCommitHandlers {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("StateServiceCommitHandlers")
-            .field("state_root_enabled", &self.state_root_enabled)
+            .field(
+                "state_root_enabled",
+                &self.state_root_enabled.load(Ordering::Relaxed),
+            )
             .field("full_state", &self.full_state)
             .field(
                 "catchup_defer_mpt",

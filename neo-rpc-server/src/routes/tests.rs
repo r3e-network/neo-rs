@@ -310,6 +310,7 @@ async fn mcp_route_enforces_shared_rate_limiter() {
         "1.0.0",
         1024 * 1024,
         limiter,
+        true,
     );
     let body = br#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#;
     let peer: SocketAddr = "127.0.0.1:41234".parse().expect("addr");
@@ -365,6 +366,7 @@ async fn mcp_route_enforces_disabled_methods_and_batch_budget_halts_excess() {
             "1.0.0",
             1024 * 1024,
             None,
+            true,
         );
         let body = br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"neo_get_contract_manifest","arguments":{"contract":"0xef4073a0f2b305a38ec4050e4d3d28bc40ea63f5"}}}"#;
         let req = axum::http::Request::builder()
@@ -577,4 +579,27 @@ async fn inline_safe_read_rpcs_rest_v1_and_blocking_getpeers_work_in_tokio_runti
         parsed["result"]["connected"].is_array(),
         "getpeers -> {parsed}"
     );
+}
+
+#[cfg(feature = "mcp")]
+#[tokio::test]
+async fn mcp_route_is_not_mounted_when_enable_mcp_is_false() {
+    let router = build_discovery_and_mcp_routes(
+        Weak::new(),
+        Arc::new(HashSet::new()),
+        Arc::new(None),
+        "1.0.0",
+        1024 * 1024,
+        None,
+        false,
+    );
+    let body = br#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#;
+    let req = axum::http::Request::builder()
+        .method("POST")
+        .uri("/mcp")
+        .header(CONTENT_LENGTH, body.len().to_string())
+        .body(axum::body::Body::from(body.to_vec()))
+        .expect("req");
+    let (status, _, _) = send_test_request(&router, req).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 }

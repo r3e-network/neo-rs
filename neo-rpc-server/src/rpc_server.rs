@@ -519,6 +519,7 @@ impl RpcServer {
             env!("CARGO_PKG_VERSION"),
             self.settings.max_request_body_size as u64,
             rate_limiter,
+            self.settings.enable_mcp,
         );
         let base_routes = rpc_routes.merge(discovery_and_mcp);
 

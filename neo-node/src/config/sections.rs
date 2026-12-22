@@ -353,6 +353,15 @@ pub(crate) struct RpcSection {
     pub trusted_authorities: Vec<String>,
     #[serde(alias = "DisabledMethods")]
     pub disabled_methods: Vec<String>,
+    /// Explicitly opt in to non-standard `experimental_*` RPC methods (off by default).
+    #[serde(alias = "EnableExperimentalMethods")]
+    pub enable_experimental_methods: Option<bool>,
+    /// Explicitly opt in to the `POST /mcp` HTTP route when built with `mcp` (off by default).
+    #[serde(alias = "EnableMcp")]
+    pub enable_mcp: Option<bool>,
+    /// Explicitly opt in to `DeferredRelayService` and `*deferredtransaction*` RPCs (off by default).
+    #[serde(alias = "EnableDeferredRelay")]
+    pub enable_deferred_relay: Option<bool>,
 }
 
 impl fmt::Debug for RpcSection {

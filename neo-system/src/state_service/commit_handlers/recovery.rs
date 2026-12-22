@@ -247,7 +247,7 @@ impl StateServiceCommitHandlers {
     /// # Reference
     /// C# Neo StateService: rollback clears pending state changes
     pub fn rollback(&self) -> Result<(), StateServiceError> {
-        if !self.state_root_enabled {
+        if !self.is_state_root_enabled() {
             return Ok(());
         }
 

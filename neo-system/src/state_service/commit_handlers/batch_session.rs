@@ -135,8 +135,15 @@ impl StateServiceCommitHandlers {
     /// Returns whether state-root calculation is enabled on this handler.
     #[inline]
     #[must_use]
-    pub const fn is_state_root_enabled(&self) -> bool {
-        self.state_root_enabled
+    pub fn is_state_root_enabled(&self) -> bool {
+        self.state_root_enabled.load(Ordering::Acquire)
+    }
+
+    /// Enables or disables online state-root calculation across all clones of
+    /// this handler (used to silence temporary `.ncsp` bootstrap verifiers
+    /// once pre-P2P sync completes).
+    pub fn set_state_root_enabled(&self, enabled: bool) {
+        self.state_root_enabled.store(enabled, Ordering::Release);
     }
 
     /// Returns whether a direct validated-root event sink is attached.
@@ -159,7 +166,7 @@ impl StateServiceCommitHandlers {
     where
         'h: 's,
     {
-        if !self.state_root_enabled
+        if !self.is_state_root_enabled()
             || self.is_catchup_mpt_deferred()
             || (!self.full_state && self.catchup_deferred_dirty.load(Ordering::Acquire))
             || self.has_async_pipeline.load(Ordering::Acquire)

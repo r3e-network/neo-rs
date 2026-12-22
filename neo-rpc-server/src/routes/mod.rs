@@ -397,6 +397,7 @@ pub(crate) fn build_discovery_and_mcp_routes(
     node_version: &'static str,
     max_body_bytes: u64,
     rate_limiter: Option<Arc<GovernorRateLimiter>>,
+    enable_mcp: bool,
 ) -> Router {
     let router = Router::new()
         .route(
@@ -459,6 +460,9 @@ pub(crate) fn build_discovery_and_mcp_routes(
 
     #[cfg(feature = "mcp")]
     {
+        if !enable_mcp {
+            return router;
+        }
         struct LiveMcpReader {
             block_count: u32,
             node_version: &'static str,

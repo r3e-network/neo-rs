@@ -135,3 +135,74 @@ fn explicit_rpc_config_missing_network_fails_closed() {
         .expect_err("explicit rpc config without matching network must fail closed");
     assert!(err.to_string().contains("999999"));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn register_node_rpc_handlers_hides_experimental_methods_by_default() {
+    let default_system =
+        NeoSystem::new(ProtocolSettings::default(), None, None).expect("neo system");
+    let mut default_server = RpcServer::new(
+        Arc::clone(&default_system),
+        neo_rpc_server::RpcServerConfig::default(),
+    );
+    register_node_rpc_handlers(
+        &mut default_server,
+        RpcServerSmartContract::register_handlers(),
+        false,
+    );
+    register_node_rpc_handlers(
+        &mut default_server,
+        RpcServerWallet::register_handlers(),
+        false,
+    );
+    assert!(default_server.is_method_registered("invokefunction"));
+    assert!(default_server.is_method_registered("calculatenetworkfee"));
+    for experimental in [
+        "experimental_debugtracescript",
+        "experimental_agentsimulatetransaction",
+        "experimental_agentpolicyregister",
+        "experimental_agentpolicyrevoke",
+        "experimental_agentpolicyevaluate",
+        "experimental_agentpolicyaudit",
+    ] {
+        assert!(
+            !default_server.is_method_registered(experimental),
+            "default node must not expose {experimental}"
+        );
+    }
+
+    let opt_in_system =
+        NeoSystem::new(ProtocolSettings::default(), None, None).expect("neo system");
+    let mut opt_in_server = RpcServer::new(
+        Arc::clone(&opt_in_system),
+        neo_rpc_server::RpcServerConfig::default(),
+    );
+    register_node_rpc_handlers(
+        &mut opt_in_server,
+        RpcServerSmartContract::register_handlers(),
+        true,
+    );
+    assert!(opt_in_server.is_method_registered("experimental_debugtracescript"));
+
+    default_system.shutdown().await.expect("shutdown");
+    opt_in_system.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn temporary_state_root_handler_disable_propagates_to_clones() {
+    let system = NeoSystem::new(ProtocolSettings::default(), None, None).expect("neo system");
+    let handlers = neo_system::state_service::StateServiceCommitHandlers::new_with_full_state(
+        Arc::new(system.store_cache()),
+        true,
+        false,
+    )
+    .expect("state commit handlers");
+    let clone = handlers.clone();
+    assert!(handlers.is_state_root_enabled());
+    assert!(clone.is_state_root_enabled());
+
+    handlers.set_state_root_enabled(false);
+    assert!(!handlers.is_state_root_enabled());
+    assert!(!clone.is_state_root_enabled());
+
+    system.shutdown().await.expect("shutdown");
+}

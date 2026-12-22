@@ -7,7 +7,7 @@ impl StateServiceCommitHandlers {
     /// State root computation should run during fast sync to maintain
     /// state root history for verification.
     pub fn run_during_fast_sync(&self) -> bool {
-        self.state_root_enabled
+        self.is_state_root_enabled()
     }
 
     /// State root computation consumes only snapshot trie updates, not
@@ -31,7 +31,7 @@ impl StateServiceCommitHandlers {
         snapshot: &PersistenceDataCache,
         _application_executed_list: &[neo_execution::ledger::ApplicationExecuted],
     ) {
-        if !self.state_root_enabled {
+        if !self.is_state_root_enabled() {
             return;
         }
 
@@ -115,7 +115,7 @@ impl StateServiceCommitHandlers {
         snapshot: &PersistenceDataCache,
         _application_executed_list: &[neo_execution::ledger::ApplicationExecuted],
     ) -> Result<(), StateServiceError> {
-        if !self.state_root_enabled {
+        if !self.is_state_root_enabled() {
             return Ok(());
         }
         let height = block.index();
@@ -205,7 +205,7 @@ impl StateServiceCommitHandlers {
         context: Option<&dyn StateCommitContext>,
         block: &neo_protocol::payloads::Block,
     ) {
-        if !self.state_root_enabled {
+        if !self.is_state_root_enabled() {
             return;
         }
 
