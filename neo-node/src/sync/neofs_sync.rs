@@ -258,8 +258,15 @@ fn index_objects(
 /// `readBlock`: the object body is the raw serialized block).
 fn decode_block_object(object: &NeoFsObject) -> Result<Block> {
     let mut reader = MemoryReader::new(&object.payload);
-    <Block as Serializable>::deserialize(&mut reader)
-        .context("neofs sync: object payload is not a serialized block")
+    let block = <Block as Serializable>::deserialize(&mut reader)
+        .context("neofs sync: object payload is not a serialized block")?;
+    if reader.position() != object.payload.len() {
+        bail!(
+            "neofs sync: block object carries {} trailing bytes",
+            object.payload.len() - reader.position()
+        );
+    }
+    Ok(block)
 }
 
 /// Verifies one fetched block against the chain frontier and persists it

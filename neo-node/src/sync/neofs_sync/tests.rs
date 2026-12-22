@@ -303,3 +303,28 @@ fn decode_and_validate_manifest_object_checks_root_anchor() {
     assert_eq!(parsed.root_index, 9);
     assert!(super::decode_and_validate_manifest_object(&obj, 860_833_102, 10, root).is_err());
 }
+
+#[test]
+fn decode_block_object_rejects_trailing_bytes() {
+    let block = neo_protocol::payloads::Block::default();
+    let mut writer = BinaryWriter::new();
+    block.serialize(&mut writer).expect("serialize test block");
+    let mut payload = writer.into_bytes();
+    let valid_obj = NeoFsObject {
+        object_id: None,
+        signature: None,
+        header: None,
+        payload: payload.clone(),
+    };
+    assert!(super::decode_block_object(&valid_obj).is_ok());
+
+    payload.push(0x00);
+    let trailing_obj = NeoFsObject {
+        object_id: None,
+        signature: None,
+        header: None,
+        payload,
+    };
+    let err = super::decode_block_object(&trailing_obj).expect_err("trailing bytes must fail");
+    assert!(err.to_string().contains("trailing bytes"), "err: {err}");
+}

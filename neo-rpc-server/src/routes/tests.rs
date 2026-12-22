@@ -630,3 +630,74 @@ async fn mcp_route_is_not_mounted_when_enable_mcp_is_false() {
     assert!(!openapi_text.contains("experimental_"));
     assert!(!openapi_text.contains("deferredtransaction"));
 }
+
+#[tokio::test]
+async fn discovery_routes_enforce_basic_auth_and_rate_limit() {
+    let settings = RpcServerConfig {
+        rpc_user: "alice".to_string(),
+        rpc_pass: "secret".to_string(),
+        max_requests_per_second: 1,
+        rate_limit_burst: 1,
+        ..RpcServerConfig::default()
+    };
+    let auth = Arc::new(BasicAuth::from_settings(&settings));
+    let limiter = build_rate_limiter(&settings);
+    let router = build_discovery_and_mcp_routes(
+        Weak::new(),
+        Arc::new(HashSet::new()),
+        auth,
+        "1.0.0",
+        1024 * 1024,
+        limiter,
+        crate::openapi::DiscoveryCapabilities {
+            mcp: true,
+            ..Default::default()
+        },
+    );
+    let peer: SocketAddr = "127.0.0.1:41235".parse().expect("addr");
+    let auth_header = format!(
+        "Basic {}",
+        neo_cryptography::Base64::encode(b"alice:secret")
+    );
+
+    // Unauthenticated requests must be rejected on /openapi.json (and /llms.txt when mcp is compiled).
+    let unauth = axum::http::Request::builder()
+        .method("GET")
+        .uri("/openapi.json")
+        .body(axum::body::Body::empty())
+        .expect("req");
+    let (status, _, _) = send_test_request(&router, unauth).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    #[cfg(feature = "mcp")]
+    {
+        let unauth_llms = axum::http::Request::builder()
+            .method("GET")
+            .uri("/llms.txt")
+            .body(axum::body::Body::empty())
+            .expect("req");
+        let (status, _, _) = send_test_request(&router, unauth_llms).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    // First authenticated request succeeds; second from same IP hits rate limit.
+    let mut first = axum::http::Request::builder()
+        .method("GET")
+        .uri("/openapi.json")
+        .header(AUTHORIZATION, auth_header.as_str())
+        .body(axum::body::Body::empty())
+        .expect("req");
+    first.extensions_mut().insert(peer);
+    let (status1, _, _) = send_test_request(&router, first).await;
+    assert_eq!(status1, StatusCode::OK);
+
+    let mut second = axum::http::Request::builder()
+        .method("GET")
+        .uri("/openapi.json")
+        .header(AUTHORIZATION, auth_header.as_str())
+        .body(axum::body::Body::empty())
+        .expect("req");
+    second.extensions_mut().insert(peer);
+    let (status2, _, _) = send_test_request(&router, second).await;
+    assert_eq!(status2, StatusCode::TOO_MANY_REQUESTS);
+}

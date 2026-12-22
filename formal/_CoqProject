@@ -1,5 +1,4 @@
 # Verified subset on Coq 8.18.0 (Ubuntu 24.04).
-# Uncompiled/assumption-bearing drafts live in coqlib_drafts/.
 -Q coqlib CoqLib
 coqlib/example_proof.v
 coqlib/gas_price_refinement.v

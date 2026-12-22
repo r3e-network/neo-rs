@@ -389,6 +389,42 @@ fn attach_rest_v1_routes(router: Router, filters: RpcFilters) -> Router {
         )
 }
 
+fn check_discovery_auth_and_rate_limit(
+    req: &Request,
+    auth: &Option<BasicAuth>,
+    rate_limiter: Option<&GovernorRateLimiter>,
+) -> Option<HttpResponse> {
+    if let Some(credentials) = auth.as_ref() {
+        let authorization = req
+            .headers()
+            .get(AUTHORIZATION)
+            .and_then(|v| v.to_str().ok());
+        if !cors::verify_basic_auth(authorization, credentials) {
+            let mut response = HttpResponse::new(Vec::new().into());
+            *response.status_mut() = StatusCode::UNAUTHORIZED;
+            response.headers_mut().insert(
+                WWW_AUTHENTICATE,
+                HeaderValue::from_static("Basic realm=\"neo-rpc\""),
+            );
+            return Some(response);
+        }
+    }
+    let remote = req.extensions().get::<SocketAddr>().copied();
+    if let (Some(limiter), Some(addr)) = (rate_limiter, remote)
+        && limiter.check(addr.ip()).is_blocked()
+    {
+        let body = serde_json::to_vec(&error_response(None, RpcError::too_many_requests()))
+            .unwrap_or_else(|_| b"{}".to_vec());
+        let mut response = HttpResponse::new(body.into());
+        *response.status_mut() = StatusCode::TOO_MANY_REQUESTS;
+        response
+            .headers_mut()
+            .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        return Some(response);
+    }
+    None
+}
+
 #[cfg_attr(not(feature = "mcp"), allow(unused_variables))]
 pub(crate) fn build_discovery_and_mcp_routes(
     handle: Weak<RwLock<RpcServer>>,
@@ -403,11 +439,20 @@ pub(crate) fn build_discovery_and_mcp_routes(
         serde_json::to_vec(&crate::openapi::openapi_spec_for(node_version, caps))
             .unwrap_or_else(|_| b"{}".to_vec()),
     );
+    let openapi_auth = Arc::clone(&auth);
+    let openapi_limiter = rate_limiter.clone();
     let mut router = Router::new().route(
         "/openapi.json",
-        routing::get(move || {
+        routing::get(move |req: Request| {
             let body = openapi_body.clone();
+            let auth = Arc::clone(&openapi_auth);
+            let limiter = openapi_limiter.clone();
             async move {
+                if let Some(rejected) =
+                    check_discovery_auth_and_rate_limit(&req, auth.as_ref(), limiter.as_deref())
+                {
+                    return rejected;
+                }
                 let mut resp = HttpResponse::new(axum::body::Body::from(body));
                 resp.headers_mut()
                     .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
@@ -436,11 +481,20 @@ pub(crate) fn build_discovery_and_mcp_routes(
         }
         let llms_body =
             bytes::Bytes::from(crate::openapi::llms_txt_for(node_version, caps).into_bytes());
+        let llms_auth = Arc::clone(&auth);
+        let llms_limiter = rate_limiter.clone();
         router = router.route(
             "/llms.txt",
-            routing::get(move || {
+            routing::get(move |req: Request| {
                 let body = llms_body.clone();
+                let auth = Arc::clone(&llms_auth);
+                let limiter = llms_limiter.clone();
                 async move {
+                    if let Some(rejected) =
+                        check_discovery_auth_and_rate_limit(&req, auth.as_ref(), limiter.as_deref())
+                    {
+                        return rejected;
+                    }
                     let mut resp = HttpResponse::new(axum::body::Body::from(body));
                     resp.headers_mut().insert(
                         CONTENT_TYPE,
@@ -608,41 +662,17 @@ pub(crate) fn build_discovery_and_mcp_routes(
                 let rate_limiter = rate_limiter.clone();
                 async move {
                     let remote = req.extensions().get::<SocketAddr>().copied();
-                    let authorization = req
-                        .headers()
-                        .get(AUTHORIZATION)
-                        .and_then(|v| v.to_str().ok())
-                        .map(str::to_owned);
                     let agent_capability = req
                         .headers()
                         .get(crate::mcp::MCP_CAPABILITY_HEADER)
                         .and_then(|v| v.to_str().ok())
                         .map(str::to_owned);
-                    if let Some(credentials) = auth.as_ref()
-                        && !cors::verify_basic_auth(authorization.as_deref(), credentials)
-                    {
-                        let mut response = HttpResponse::new(Vec::new().into());
-                        *response.status_mut() = StatusCode::UNAUTHORIZED;
-                        response.headers_mut().insert(
-                            WWW_AUTHENTICATE,
-                            HeaderValue::from_static("Basic realm=\"neo-rpc\""),
-                        );
-                        return response;
-                    }
-                    if let (Some(limiter), Some(addr)) = (rate_limiter.as_ref(), remote)
-                        && limiter.check(addr.ip()).is_blocked()
-                    {
-                        let body = serde_json::to_vec(&error_response(
-                            None,
-                            RpcError::too_many_requests(),
-                        ))
-                        .unwrap_or_else(|_| b"{}".to_vec());
-                        let mut response = HttpResponse::new(body.into());
-                        *response.status_mut() = StatusCode::TOO_MANY_REQUESTS;
-                        response
-                            .headers_mut()
-                            .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-                        return response;
+                    if let Some(rejected) = check_discovery_auth_and_rate_limit(
+                        &req,
+                        auth.as_ref(),
+                        rate_limiter.as_deref(),
+                    ) {
+                        return rejected;
                     }
                     if req.headers().contains_key(TRANSFER_ENCODING) {
                         return StatusCode::LENGTH_REQUIRED.into_response();
