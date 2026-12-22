@@ -31,6 +31,16 @@ impl NeoMessageCodec {
         src: &mut BytesMut,
         effective_max: usize,
     ) -> P2PResult<Option<Bytes>> {
+        self.decode_with_max_payload_and_handshake(src, effective_max, true)
+    }
+
+    /// Decodes a single frame enforcing `effective_max` and handshake-aware per-command wire bounds.
+    pub fn decode_with_max_payload_and_handshake(
+        &mut self,
+        src: &mut BytesMut,
+        effective_max: usize,
+        handshake_complete: bool,
+    ) -> P2PResult<Option<Bytes>> {
         if src.len() < FRAME_HEADER_LEN + 1 {
             return Ok(None);
         }
@@ -40,7 +50,8 @@ impl NeoMessageCodec {
             return Ok(None);
         };
 
-        let command_limit = command_wire_max_payload(src[1], src[0], effective_max);
+        let command_limit =
+            command_wire_max_payload(src[1], src[0], effective_max, handshake_complete);
         if payload_length > command_limit as u64 {
             return Err(P2PError::invalid_message(format!(
                 "Payload length {payload_length} exceeds maximum {command_limit}"
@@ -122,13 +133,18 @@ pub(crate) fn command_max_uncompressed_payload_size(
     command_payload_budget(command, handshake_complete, PAYLOAD_MAX_SIZE)
 }
 
-fn command_wire_max_payload(command_byte: u8, flags_byte: u8, default_max: usize) -> usize {
+fn command_wire_max_payload(
+    command_byte: u8,
+    flags_byte: u8,
+    default_max: usize,
+    handshake_complete: bool,
+) -> usize {
     let Ok(command) = MessageCommand::from_byte(command_byte) else {
         // Reject unknown command bytes immediately instead of buffering up to 32 MiB.
         return 0;
     };
     let compressed = MessageFlags::from_byte(flags_byte).is_compressed();
-    let uncompressed_cap = command_payload_budget(command, true, default_max);
+    let uncompressed_cap = command_payload_budget(command, handshake_complete, default_max);
     if command == MessageCommand::Transaction && compressed {
         uncompressed_cap + (uncompressed_cap / 255) + 64
     } else {

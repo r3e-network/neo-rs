@@ -3,7 +3,7 @@
 //! Replaces the retired `neo-json` crate's duplicate `JToken`/`JObject`/`JArray`
 //! DOM tree while preserving exact Neo N3 protocol invariants:
 //! - comment stripping (`//` and `/* */`),
-//! - explicit nesting-depth gate (`0` means C# default `64`, capped at `512`),
+//! - explicit nesting-depth gate (`0` means C# default `64`, capped at `128`),
 //! - duplicate object key rejection (preserving insertion order via `serde_json`'s
 //!   `preserve_order` feature),
 //! - bounded input bytes, string lengths, container widths, and total node count,
@@ -109,7 +109,7 @@ pub fn parse_strict_bytes_default(bytes: &[u8], max_nest: usize) -> Result<Value
 }
 
 /// Parses a JSON byte slice into a [`serde_json::Value`] enforcing comment
-/// stripping, nesting depth (`0` -> `64`, capped at `512`), duplicate-key
+/// stripping, nesting depth (`0` -> `64`, capped at `128`), duplicate-key
 /// rejection, and [`ParseLimits`].
 pub fn parse_strict_bytes(
     bytes: &[u8],
@@ -125,11 +125,9 @@ pub fn parse_strict_bytes(
     }
 
     let clean_bytes = strip_json_comments(bytes)?;
-    const MAX_SAFE_JSON_NEST: usize = 512;
+    const MAX_SAFE_JSON_NEST: usize = 128;
     let effective_depth = if max_nest == 0 { 64 } else { max_nest }.min(MAX_SAFE_JSON_NEST);
     let mut deserializer = serde_json::Deserializer::from_slice(&clean_bytes);
-    // Disable serde_json's hardcoded 128-level limit so `effective_depth` is the sole gate.
-    deserializer.disable_recursion_limit();
     let seed = ValueSeed {
         remaining_depth: effective_depth,
         limits,

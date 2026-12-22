@@ -74,6 +74,10 @@ struct Args {
     /// Optional expected verifying key hash (`bytes32` hex) enforced during `--verify-proof`.
     #[arg(long)]
     expected_vkey: Option<String>,
+
+    /// Optional path to expected raw public journal bytes asserted against `proof.public_values`.
+    #[arg(long)]
+    expected_journal: Option<PathBuf>,
 }
 
 fn collect_bodies(node: &MptNode, out: &mut Vec<Vec<u8>>) {
@@ -233,6 +237,19 @@ fn main() {
             .verify(&proof, pk.verifying_key(), None)
             .expect("proof verification failed");
         let verify_ms = t_verify.elapsed().as_millis();
+        if let Some(exp_journal_path) = &args.expected_journal {
+            let expected_journal =
+                std::fs::read(exp_journal_path).expect("read --expected-journal file");
+            if proof.public_values.as_slice() != expected_journal.as_slice() {
+                eprintln!(
+                    "public journal mismatch: proof contains {} bytes, expected {} bytes from {}",
+                    proof.public_values.as_slice().len(),
+                    expected_journal.len(),
+                    exp_journal_path.display()
+                );
+                std::process::exit(4);
+            }
+        }
         let journal =
             AnyZkPublicJournal::decode(proof.public_values.as_slice()).expect("decode journal");
         print_journal_fields(

@@ -212,13 +212,20 @@ impl ExternalSp1HostVerifier {
         (!val.is_empty()).then(|| Self::new(PathBuf::from(val)))
     }
 
-    fn verify_file(&self, proof_path: &Path, expected_vkey: &[u8; 32]) -> Result<()> {
+    fn verify_file(
+        &self,
+        proof_path: &Path,
+        journal_path: &Path,
+        expected_vkey: &[u8; 32],
+    ) -> Result<()> {
         let vkey_hex = format!("0x{}", Hex::encode(expected_vkey));
         let output = Command::new(&self.host_bin)
             .arg("--verify-proof")
             .arg(proof_path)
             .arg("--expected-vkey")
             .arg(&vkey_hex)
+            .arg("--expected-journal")
+            .arg(journal_path)
             .output()
             .with_context(|| {
                 format!(
@@ -243,24 +250,28 @@ impl NcspZkProofVerifier for ExternalSp1HostVerifier {
         &self,
         _proof_system: ZkProofSystem,
         vkey_hash: &[u8; 32],
-        _journal: &[u8],
+        journal: &[u8],
         proof: &[u8],
     ) -> Result<()> {
-        struct TempProofGuard(PathBuf);
-        impl Drop for TempProofGuard {
+        struct TempFileGuard(PathBuf);
+        impl Drop for TempFileGuard {
             fn drop(&mut self) {
                 let _ = std::fs::remove_file(&self.0);
             }
         }
         let nonce = neo_primitives::random::random_array::<8>();
-        let path = std::env::temp_dir().join(format!(
-            "neo-sp1-verify-{}-{}.bin",
+        let stem = format!(
+            "neo-sp1-verify-{}-{}",
             std::process::id(),
             Hex::encode(nonce)
-        ));
-        let _guard = TempProofGuard(path.clone());
-        std::fs::write(&path, proof).context("write temp SP1 proof bytes")?;
-        self.verify_file(&path, vkey_hash)
+        );
+        let proof_path = std::env::temp_dir().join(format!("{stem}.proof.bin"));
+        let journal_path = std::env::temp_dir().join(format!("{stem}.journal.bin"));
+        let _proof_guard = TempFileGuard(proof_path.clone());
+        let _journal_guard = TempFileGuard(journal_path.clone());
+        std::fs::write(&proof_path, proof).context("write temp SP1 proof bytes")?;
+        std::fs::write(&journal_path, journal).context("write temp SP1 journal bytes")?;
+        self.verify_file(&proof_path, &journal_path, vkey_hash)
     }
 }
 
@@ -293,14 +304,26 @@ pub(crate) fn verify_ncsp_zk_proof(
         );
     }
     let header = decode_nzkj_journal(&envelope.journal)?;
-    if let Some(last_anchor) = manifest.epoch_roots.iter().max_by_key(|a| a.height)
-        && header.post_state_root != last_anchor.root_hash
-    {
+    let Some(last_anchor) = manifest.epoch_roots.iter().max_by_key(|a| a.height) else {
+        bail!(
+            "NCSP package sets FLAG_HAS_ZK_PROOF, but manifest.epoch_roots is empty; cannot bind proof journal"
+        );
+    };
+    if header.post_state_root != last_anchor.root_hash {
         bail!(
             "NCSP ZK journal post_state_root {} disagrees with manifest anchor {} at height {}",
             header.post_state_root,
             last_anchor.root_hash,
             last_anchor.height
+        );
+    }
+    if last_anchor.height == manifest.tip_height
+        && header.last_block_hash != manifest.tip_header.hash()
+    {
+        bail!(
+            "NCSP ZK journal last_block_hash {} disagrees with manifest tip_header hash {}",
+            header.last_block_hash,
+            manifest.tip_header.hash()
         );
     }
     verifier.verify(
@@ -396,11 +419,13 @@ mod tests {
     fn verify_ncsp_zk_proof_enforces_verifier_vkey_and_anchor_binding() {
         let post = [0x55u8; 32];
         let post_hash = UInt256::from_bytes(&post).unwrap();
-        let manifest = test_manifest(post_hash);
+        let mut manifest = test_manifest(post_hash);
+        let tip_hash = manifest.tip_header.hash();
+        let raw_journal = make_nzkj_v2([0x11u8; 32], post, tip_hash.to_array());
         let env = NcspZkProofEnvelope {
             proof_system: ZkProofSystem::Sp1Plonk,
             vkey_hash: PINNED_SP1_VKEY_HASH,
-            journal: make_nzkj_v2([0x11u8; 32], post, [0x22u8; 32]),
+            journal: raw_journal.clone(),
             proof: vec![1, 2, 3, 4],
         };
         let wire = env.encode().unwrap();
@@ -416,6 +441,22 @@ mod tests {
         assert!(verify_ncsp_zk_proof(&manifest, &wire, Some(&stub), &[0xFFu8; 32]).is_err());
         assert!(!stub.called.load(Ordering::SeqCst));
 
+        // Empty epoch_roots fails closed before invoking backend verifier.
+        let empty_roots_manifest = NcspManifest {
+            epoch_roots: Vec::new(),
+            ..manifest.clone()
+        };
+        assert!(
+            verify_ncsp_zk_proof(
+                &empty_roots_manifest,
+                &wire,
+                Some(&stub),
+                &PINNED_SP1_VKEY_HASH
+            )
+            .is_err()
+        );
+        assert!(!stub.called.load(Ordering::SeqCst));
+
         // Mismatched manifest anchor root fails closed.
         let bad_manifest = test_manifest(UInt256::from_bytes(&[0x77u8; 32]).unwrap());
         assert!(
@@ -423,12 +464,30 @@ mod tests {
         );
         assert!(!stub.called.load(Ordering::SeqCst));
 
+        // Mismatched last_block_hash at tip_height fails closed.
+        let wrong_block_env = NcspZkProofEnvelope {
+            journal: make_nzkj_v2([0x11u8; 32], post, [0x22u8; 32]),
+            ..env.clone()
+        };
+        assert!(
+            verify_ncsp_zk_proof(
+                &manifest,
+                &wrong_block_env.encode().unwrap(),
+                Some(&stub),
+                &PINNED_SP1_VKEY_HASH
+            )
+            .is_err()
+        );
+        assert!(!stub.called.load(Ordering::SeqCst));
+
         // Valid envelope + accepting verifier succeeds.
+        manifest.epoch_roots[0].root_hash = post_hash;
         let hdr =
             verify_ncsp_zk_proof(&manifest, &wire, Some(&stub), &PINNED_SP1_VKEY_HASH).expect("ok");
         assert!(stub.called.load(Ordering::SeqCst));
         assert_eq!(hdr.version, 2);
         assert_eq!(hdr.post_state_root, post_hash);
+        assert_eq!(hdr.last_block_hash, tip_hash);
 
         // Rejecting verifier fails closed.
         let rejector = StubVerifier {

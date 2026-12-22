@@ -223,7 +223,7 @@ futures = "0.3"
 
 # Serialization
 serde = { version = "1.0", features = ["derive"] }
-serde_json = { version = "1.0.157", features = ["preserve_order", "float_roundtrip", "unbounded_depth"] }
+serde_json = { version = "1.0.157", features = ["preserve_order", "float_roundtrip"] }
 toml = "0.8"
 # Comment-preserving profile edits (admin console + node wallet/signer actions).
 toml_edit = "0.22"

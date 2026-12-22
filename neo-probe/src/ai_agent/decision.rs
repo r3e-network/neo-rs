@@ -589,18 +589,72 @@ impl AiAgentRuntime {
                 && !self.inner.config.policy.observe_only
                 && self.inner.config.policy.allow_self_healing_sre
             {
-                let _ = execute_defense_action(
+                let (lease_ttl_ms, fee_bps) = {
+                    let t = self.inner.adaptive_thresholds.lock();
+                    (t.default_lease_ttl_ms, t.mempool_defense_fee_bps)
+                };
+                let protected = self.inner.host.network_defense.protected_peers();
+                let summary = "autonomous escalation after unresolved outcome verification";
+                if crate::ai_agent::defense::inverse_action(escalated_action).is_some() {
+                    if let Ok(lease) = self.inner.defense_leases.lock().try_grant(
+                        escalated_action,
+                        outcome.target.clone(),
+                        DecisionOrigin::DeterministicDetector,
+                        outcome.anomaly,
+                        Vec::new(),
+                        lease_ttl_ms,
+                        now,
+                        snapshot.sli,
+                        snapshot.p2p.connected_peers,
+                        &protected,
+                    ) {
+                        if execute_defense_action(
+                            self,
+                            escalated_action,
+                            outcome.target.as_deref(),
+                            lease_ttl_ms,
+                            fee_bps,
+                            None,
+                            summary,
+                        )
+                        .is_err()
+                        {
+                            let _ = self
+                                .inner
+                                .defense_leases
+                                .lock()
+                                .abort_grant(&lease.lease_id);
+                        } else {
+                            self.inner.outcome_verifier.lock().track(
+                                outcome.anomaly,
+                                escalated_action,
+                                outcome.target.clone(),
+                                snapshot.clone(),
+                                now,
+                                crate::ai_agent::DEFAULT_VERIFICATION_DELAY_MS,
+                            );
+                        }
+                    }
+                } else if execute_defense_action(
                     self,
                     escalated_action,
                     outcome.target.as_deref(),
-                    self.inner.adaptive_thresholds.lock().default_lease_ttl_ms,
-                    self.inner
-                        .adaptive_thresholds
-                        .lock()
-                        .mempool_defense_fee_bps,
+                    lease_ttl_ms,
+                    fee_bps,
                     None,
-                    "autonomous escalation after unresolved outcome verification",
-                );
+                    summary,
+                )
+                .is_ok()
+                {
+                    self.inner.outcome_verifier.lock().track(
+                        outcome.anomaly,
+                        escalated_action,
+                        outcome.target.clone(),
+                        snapshot.clone(),
+                        now,
+                        crate::ai_agent::DEFAULT_VERIFICATION_DELAY_MS,
+                    );
+                }
             }
         }
 

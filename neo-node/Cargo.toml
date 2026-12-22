@@ -89,9 +89,6 @@ neo-wallets = { workspace = true }
 neo-keystore = { workspace = true, features = ["remote"] }
 neo-probe = { workspace = true, optional = true }
 
-# TEMPORARILY DISABLED: neo-plugins being refactored
-# neo-plugins = { path = "../neo-plugins" }
-
 # Oracle dependencies
 percent-encoding = { workspace = true }
 
@@ -117,9 +114,7 @@ toml_edit = { workspace = true }
 prometheus = { workspace = true }
 parking_lot = { workspace = true }
 
-# Storage migration.
 # Storage backends are reached exclusively through `neo-storage/mdbx` (`MDBX + StaticFiles`).
-# bolt = "0.5"  # Optional: for neo-go BoltDB support
 
 # Async runtime
 tokio = { workspace = true, features = ["process", "signal"] }

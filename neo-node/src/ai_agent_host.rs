@@ -329,30 +329,63 @@ impl ResourceHealthHost for SystemAiAgentHost {
     }
 }
 
-static HAS_UNPERSISTED_COMMIT: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-static CONSENSUS_RECOVERY_NOTIFY: OnceLock<Arc<tokio::sync::Notify>> = OnceLock::new();
-
-pub(crate) fn set_unpersisted_commit(pending: bool) {
-    HAS_UNPERSISTED_COMMIT.store(pending, std::sync::atomic::Ordering::Release);
+pub(crate) struct ConsensusRecoveryBridge {
+    has_unpersisted_commit: std::sync::atomic::AtomicBool,
+    notify: Arc<tokio::sync::Notify>,
 }
 
-pub(crate) fn consensus_recovery_notify() -> Arc<tokio::sync::Notify> {
-    Arc::clone(CONSENSUS_RECOVERY_NOTIFY.get_or_init(|| Arc::new(tokio::sync::Notify::new())))
+impl ConsensusRecoveryBridge {
+    fn new() -> Self {
+        Self {
+            has_unpersisted_commit: std::sync::atomic::AtomicBool::new(false),
+            notify: Arc::new(tokio::sync::Notify::new()),
+        }
+    }
+}
+
+type ConsensusRecoveryEntry = (std::sync::Weak<NeoSystem>, Arc<ConsensusRecoveryBridge>);
+
+fn consensus_recovery_registry() -> &'static parking_lot::Mutex<Vec<ConsensusRecoveryEntry>> {
+    static REGISTRY: OnceLock<parking_lot::Mutex<Vec<ConsensusRecoveryEntry>>> = OnceLock::new();
+    REGISTRY.get_or_init(|| parking_lot::Mutex::new(Vec::new()))
+}
+
+pub(crate) fn consensus_recovery_bridge(system: &Arc<NeoSystem>) -> Arc<ConsensusRecoveryBridge> {
+    let mut reg = consensus_recovery_registry().lock();
+    reg.retain(|(weak, _)| weak.strong_count() > 0);
+    if let Some((_, existing)) = reg
+        .iter()
+        .find(|(weak, _)| weak.as_ptr() == Arc::as_ptr(system))
+    {
+        return Arc::clone(existing);
+    }
+    let bridge = Arc::new(ConsensusRecoveryBridge::new());
+    reg.push((Arc::downgrade(system), Arc::clone(&bridge)));
+    bridge
+}
+
+pub(crate) fn set_unpersisted_commit(system: &Arc<NeoSystem>, pending: bool) {
+    consensus_recovery_bridge(system)
+        .has_unpersisted_commit
+        .store(pending, std::sync::atomic::Ordering::Release);
+}
+
+pub(crate) fn consensus_recovery_notify(system: &Arc<NeoSystem>) -> Arc<tokio::sync::Notify> {
+    Arc::clone(&consensus_recovery_bridge(system).notify)
 }
 
 impl ConsensusHost for SystemAiAgentHost {
     fn has_unpersisted_commit(&self) -> bool {
-        HAS_UNPERSISTED_COMMIT.load(std::sync::atomic::Ordering::Acquire)
+        consensus_recovery_bridge(&self.system)
+            .has_unpersisted_commit
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     fn recover_consensus(&self) -> Result<(), String> {
         // Trigger both sync/peer recovery and live ConsensusActor wake-up.
         let _ = self.system.task_manager_handle().recover_stalled_sync();
         let _ = self.system.local_node_handle().rebootstrap_seeds();
-        if let Some(notify) = CONSENSUS_RECOVERY_NOTIFY.get() {
-            notify.notify_one();
-        }
+        consensus_recovery_bridge(&self.system).notify.notify_one();
         Ok(())
     }
 }

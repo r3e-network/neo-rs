@@ -74,6 +74,14 @@ impl neo_rpc_server::EncryptedTransactionSubmitter for PrivacySubmitter {
         ciphertext: &neo_rpc_server::MempoolCiphertext,
     ) -> Result<(), String> {
         let tx = self.open_encrypted(tx_hash, ciphertext)?;
+        if tx.signers().is_empty() || tx.witnesses().len() != tx.signers().len() {
+            return Err(
+                "transaction signers and witnesses must be non-empty and equal length".to_string(),
+            );
+        }
+        if tx.network_fee() < 0 || tx.system_fee() < 0 {
+            return Err("transaction fees must be non-negative".to_string());
+        }
         let mut sender = [0u8; 20];
         if let Some(script_hash) = tx.sender() {
             sender.copy_from_slice(script_hash.as_bytes().as_ref());

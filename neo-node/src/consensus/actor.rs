@@ -109,8 +109,6 @@ impl ConsensusActor {
         self.pending_block = None;
         self.missing_transactions = None;
         self.proposal_rejected = false;
-        #[cfg(feature = "ai-diagnostics")]
-        crate::ai_agent_host::set_unpersisted_commit(false);
     }
 
     pub(super) fn sync_view_from_service(&mut self) {
@@ -428,7 +426,7 @@ impl ConsensusActor {
         let prev_timestamp = block.header.timestamp();
         self.candidate_template = None;
         #[cfg(feature = "ai-diagnostics")]
-        crate::ai_agent_host::set_unpersisted_commit(false);
+        crate::ai_agent_host::set_unpersisted_commit(&self.system, false);
         self.start_round(next_index, hash, prev_timestamp);
     }
 
@@ -506,7 +504,7 @@ impl ConsensusActor {
                     return;
                 }
                 #[cfg(feature = "ai-diagnostics")]
-                crate::ai_agent_host::set_unpersisted_commit(true);
+                crate::ai_agent_host::set_unpersisted_commit(&self.system, true);
                 self.pending_block = Some(block_data);
                 self.try_finalize_pending_block(Self::current_time_ms());
             }
@@ -584,7 +582,7 @@ impl ConsensusActor {
 
         #[cfg(feature = "ai-diagnostics")]
         if payload.message_type == ConsensusMessageType::Commit {
-            crate::ai_agent_host::set_unpersisted_commit(true);
+            crate::ai_agent_host::set_unpersisted_commit(&self.system, true);
         }
 
         if payload.message_type == neo_consensus::ConsensusMessageType::PrepareRequest
@@ -595,12 +593,43 @@ impl ConsensusActor {
                 payload.validator_index,
             )
             && !req.transaction_hashes.is_empty()
-            && let Err(err) = self.system.local_node_handle().broadcast_inv(
-                neo_p2p::p2p::payloads::InventoryType::Transaction,
-                req.transaction_hashes,
-            )
         {
-            warn!(target: "neo", %err, "failed to broadcast PrepareRequest Inv(TX)");
+            // Transactions proposed from the isolated TEE privacy mempool are absent
+            // from the public MemoryPool / RelayCache. Push their revealed bodies
+            // directly when broadcasting PrepareRequest so backups do not deadlock
+            // waiting on GetData(Transaction) and ChangeView(TxNotFound).
+            let mut public_hashes = Vec::with_capacity(req.transaction_hashes.len());
+            let mut reveal_txs = Vec::new();
+            {
+                let pool = self.system.mempool();
+                let pool_guard = pool.lock();
+                for hash in req.transaction_hashes {
+                    if pool_guard.contains_key(&hash) {
+                        public_hashes.push(hash);
+                    } else if let Some(tx) = self.proposal_transactions.get(&hash) {
+                        reveal_txs.push(tx.clone());
+                    } else {
+                        public_hashes.push(hash);
+                    }
+                }
+            }
+            for tx in reveal_txs {
+                if let Err(err) = self
+                    .system
+                    .local_node_handle()
+                    .send_directly(RelayInventory::Transaction(tx), None)
+                {
+                    warn!(target: "neo", %err, "failed to push revealed privacy transaction for PrepareRequest");
+                }
+            }
+            if !public_hashes.is_empty()
+                && let Err(err) = self.system.local_node_handle().broadcast_inv(
+                    neo_p2p::p2p::payloads::InventoryType::Transaction,
+                    public_hashes,
+                )
+            {
+                warn!(target: "neo", %err, "failed to broadcast PrepareRequest Inv(TX)");
+            }
         }
     }
 }
@@ -611,7 +640,7 @@ impl ConsensusActor {
         let mut persist_rx = self.system.event_bus().subscribe_persist_completed();
         let mut relay_rx = self.system.event_bus().subscribe_relay_outcome();
         #[cfg(feature = "ai-diagnostics")]
-        let recovery_notify = crate::ai_agent_host::consensus_recovery_notify();
+        let recovery_notify = crate::ai_agent_host::consensus_recovery_notify(&self.system);
         let mut timer = tokio::time::interval_at(
             tokio::time::Instant::now() + Duration::from_secs(1),
             Duration::from_secs(1),

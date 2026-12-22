@@ -284,10 +284,11 @@ impl FrameReader {
         let mut frame_started_at = (!self.buffer.is_empty()).then(std::time::Instant::now);
 
         loop {
-            if let Some(frame) = self
-                .codec
-                .decode_with_max_payload(&mut self.buffer, max_payload)?
-            {
+            if let Some(frame) = self.codec.decode_with_max_payload_and_handshake(
+                &mut self.buffer,
+                max_payload,
+                handshake_complete,
+            )? {
                 self.shrink_if_oversized();
                 return Ok(frame);
             }
@@ -339,10 +340,11 @@ impl FrameReader {
         handshake_complete: bool,
     ) -> NetworkResult<FrameReadStep> {
         let max_payload = self.effective_max_payload(handshake_complete);
-        if let Some(frame) = self
-            .codec
-            .decode_with_max_payload(&mut self.buffer, max_payload)?
-        {
+        if let Some(frame) = self.codec.decode_with_max_payload_and_handshake(
+            &mut self.buffer,
+            max_payload,
+            handshake_complete,
+        )? {
             self.shrink_if_oversized();
             return Ok(FrameReadStep::Frame(frame));
         }

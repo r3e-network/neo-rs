@@ -69,6 +69,10 @@ jobs:
       env:
         CARGO_BUILD_WARNINGS: deny
       run: cargo clippy --workspace --all-targets --profile test --keep-going
+    - name: Clippy (neo-node full features)
+      env:
+        CARGO_BUILD_WARNINGS: deny
+      run: cargo clippy -p neo-node --all-targets --features full,ai-first,tee,enterprise --profile test
   test:
     name: Test
     runs-on: ubuntu-latest
@@ -113,6 +117,8 @@ jobs:
       run: cargo test --workspace --no-run
     - name: Run tests
       run: cargo nextest run --workspace --no-fail-fast
+    - name: Run tests (neo-node full features)
+      run: cargo test -p neo-node --features full,ai-first,tee,enterprise --lib --bins
     - name: Run doctests
       run: cargo test --workspace --doc
   stable-forward:

@@ -350,3 +350,19 @@ fn rejects_oversized_transaction_before_buffering_payload() {
     let result = codec.decode(&mut input);
     assert!(matches!(result, Err(P2PError::InvalidMessage { .. })));
 }
+
+#[test]
+fn enforces_pre_handshake_command_budget_before_buffering_payload() {
+    use super::super::MessageCommand;
+
+    let mut codec = NeoMessageCodec::default();
+    let mut raw = vec![0x00, MessageCommand::Block.to_byte()];
+    neo_primitives::codec::var_int::write_var_int(16 * 1024 + 1, &mut raw);
+    let mut pre_hs = BytesMut::from(raw.as_slice());
+    let err = codec.decode_with_max_payload_and_handshake(&mut pre_hs, 1024 * 1024, false);
+    assert!(matches!(err, Err(P2PError::InvalidMessage { .. })));
+
+    let mut post_hs = BytesMut::from(raw.as_slice());
+    let ok = codec.decode_with_max_payload_and_handshake(&mut post_hs, 1024 * 1024, true);
+    assert!(matches!(ok, Ok(None)));
+}

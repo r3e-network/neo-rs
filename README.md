@@ -211,7 +211,7 @@ curl -s http://localhost:10332 -H 'Content-Type: application/json' \
 
 ### Running a Light Client in the Browser
 
-The full node does not build for WebAssembly (RocksDB, sockets and threads do not
+The full node does not build for WebAssembly (MDBX, sockets and threads do not
 exist in a browser tab). What runs in a tab is a light client that verifies block
 headers and proves balances against the RPC peer, without downloading the chain:
 

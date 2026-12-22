@@ -196,6 +196,10 @@ impl ProposalCandidateSource for MempoolCandidateSource {
         let firewall = self.system.tx_firewall();
         let now_unix_ms = ConsensusActor::current_time_ms();
 
+        let ledger = LedgerContract::new();
+        let max_traceable_blocks = self.system.max_traceable_blocks();
+        let mut verification_context = TransactionVerificationContext::new();
+        let mut accepted_conflicts: HashSet<UInt256> = HashSet::new();
         let total = transactions.len();
         for (idx, tx) in transactions.into_iter().enumerate() {
             let now = std::time::Instant::now();
@@ -203,42 +207,107 @@ impl ProposalCandidateSource for MempoolCandidateSource {
                 dropped_slow += total - idx;
                 break;
             }
+            let tx_hash = tx.hash();
             if firewall
                 .check_transaction(tx.as_ref(), now_unix_ms)
                 .is_some()
             {
-                evicted_entries.push((tx.hash(), neo_system::mempool::script_sha256(tx.script())));
+                evicted_entries.push((tx_hash, neo_system::mempool::script_sha256(tx.script())));
                 dropped_slow += 1;
                 continue;
             }
-            let has_non_standard_witness =
-                tx.signers().iter().zip(tx.witnesses().iter()).any(|(s, w)| {
-                    matches!(
-                        neo_execution::ledger::validation::classify_standard_witness(&s.account, w),
-                        Ok(neo_execution::ledger::validation::StandardWitnessVerification::NonStandard)
-                            | Err(_)
-                    )
-                });
-            if has_non_standard_witness {
-                let tx_deadline =
-                    deadline.min(now + neo_execution::ledger::DEFAULT_MEMPOOL_WITNESS_TIMEOUT);
-                let res = neo_execution::ledger::verify_transaction_state_dependent_preverified_refs_with_deadline(
+
+            let in_public_pool_verified = self
+                .system
+                .mempool()
+                .lock()
+                .try_get_with_verified(&tx_hash)
+                .is_some_and(|(_, verified)| verified);
+
+            // Reject already-persisted, ledger-conflicting, or intra-proposal
+            // conflicting transactions before proposing them (essential for
+            // sealed TEE privacy candidates that bypassed public mempool admission).
+            let already_on_chain = ledger
+                .contains_transaction(snapshot, &tx_hash)
+                .unwrap_or(false);
+            let conflicts_with_ledger = ledger
+                .contains_conflict_hash(
+                    snapshot,
+                    &tx_hash,
+                    &signer_accounts(tx.as_ref()),
+                    max_traceable_blocks,
+                )
+                .unwrap_or(false);
+            let conflicts_with_accepted = accepted_conflicts.contains(&tx_hash)
+                || tx
+                    .attributes()
+                    .iter()
+                    .filter_map(|attr| match attr {
+                        neo_protocol::payloads::transaction_attribute::TransactionAttribute::Conflicts(c) => Some(c.hash),
+                        _ => None,
+                    })
+                    .any(|h| accepted_conflicts.contains(&h));
+            if already_on_chain || conflicts_with_ledger || conflicts_with_accepted {
+                if in_public_pool_verified {
+                    evicted_entries
+                        .push((tx_hash, neo_system::mempool::script_sha256(tx.script())));
+                }
+                dropped_slow += 1;
+                continue;
+            }
+
+            if !in_public_pool_verified {
+                // Full deterministic validation (including standard ECDSA witness
+                // verification, ValidUntilBlock, fees, and sender balance via
+                // `verification_context`) for candidates not pre-verified by the
+                // public mempool (e.g. sealed TEE privacy transactions).
+                let res = verify_transaction(
                     tx.as_ref(),
                     settings,
                     snapshot,
-                    None,
+                    Some(&verification_context),
                     &[],
-                    Some(tx_deadline),
                 );
                 if res != VerifyResult::Succeed {
-                    evicted_entries
-                        .push((tx.hash(), neo_system::mempool::script_sha256(tx.script())));
                     dropped_slow += 1;
                     continue;
                 }
+            } else {
+                if !verification_context.check_transaction(tx.as_ref(), &[], snapshot) {
+                    dropped_slow += 1;
+                    continue;
+                }
+                let has_non_standard_witness =
+                    tx.signers().iter().zip(tx.witnesses().iter()).any(|(s, w)| {
+                        matches!(
+                            neo_execution::ledger::validation::classify_standard_witness(&s.account, w),
+                            Ok(neo_execution::ledger::validation::StandardWitnessVerification::NonStandard)
+                                | Err(_)
+                        )
+                    });
+                if has_non_standard_witness {
+                    let tx_deadline =
+                        deadline.min(now + neo_execution::ledger::DEFAULT_MEMPOOL_WITNESS_TIMEOUT);
+                    let res = neo_execution::ledger::verify_transaction_state_dependent_preverified_refs_with_deadline(
+                        tx.as_ref(),
+                        settings,
+                        snapshot,
+                        None,
+                        &[],
+                        Some(tx_deadline),
+                    );
+                    if res != VerifyResult::Succeed {
+                        evicted_entries
+                            .push((tx_hash, neo_system::mempool::script_sha256(tx.script())));
+                        dropped_slow += 1;
+                        continue;
+                    }
+                }
             }
-            hashes.push(tx.hash());
-            kept.push((tx.hash(), tx));
+            extend_conflict_hashes(tx.as_ref(), &mut accepted_conflicts);
+            verification_context.add_transaction(tx.as_ref());
+            hashes.push(tx_hash);
+            kept.push((tx_hash, tx));
         }
 
         if !evicted_entries.is_empty() {

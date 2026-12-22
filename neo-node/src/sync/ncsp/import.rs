@@ -350,6 +350,27 @@ pub(crate) fn import_ncsp_file(system: &Arc<NeoSystem>, path: &Path) -> Result<I
             "cannot import NCSP package with ancient empty-block folding while ApplicationLogs or TokensTracker receipt subscribers are enabled"
         );
     }
+    // Section 2 ancient folding omits per-block hash links across empty spans, so
+    // StateRoot anchors are mandatory to prevent history tampering.
+    if has_ancient_folding {
+        let Some(handlers) = system.state_commit_handlers() else {
+            bail!(
+                "cannot import NCSP package with ancient empty-block folding: StateService must be enabled to verify StateRoot anchors"
+            );
+        };
+        if !handlers.is_state_root_enabled() {
+            bail!(
+                "cannot import NCSP package with ancient empty-block folding: StateRoot calculation is disabled"
+            );
+        }
+        let min_required_anchor = manifest.traceable_window_start.saturating_sub(1);
+        let max_anchor_height = manifest.epoch_roots.iter().map(|a| a.height).max();
+        if max_anchor_height.is_none_or(|h| h < min_required_anchor) {
+            bail!(
+                "cannot import NCSP package with ancient empty-block folding: manifest.epoch_roots ({max_anchor_height:?}) must cover at least height {min_required_anchor}"
+            );
+        }
+    }
 
     let local_tip_height = system.current_block_index();
     let ledger = LedgerContract::new();
@@ -1051,8 +1072,15 @@ pub(crate) fn import_ncsp_file(system: &Arc<NeoSystem>, path: &Path) -> Result<I
                 .wait_until_height(manifest.tip_height, STATE_ROOT_WAIT_TIMEOUT)
                 .map_err(|e| anyhow::anyhow!("wait Stage-B MPT tip: {e}"))?;
         }
-        if let Some(anchor) = epoch_map.get(&manifest.tip_height) {
-            let _ = verify_epoch_anchor(system, anchor)?;
+        if let Some(anchor) = epoch_map.get(&manifest.tip_height)
+            && verify_epoch_anchor(system, anchor)?
+        {
+            summary.epoch_roots_verified += 1;
+        }
+        if has_ancient_folding && summary.epoch_roots_verified == 0 {
+            bail!(
+                "NCSP package with ancient empty-block folding completed without verifying any StateRoot anchor"
+            );
         }
 
         match system.store().try_flush_durable() {
