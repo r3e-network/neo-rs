@@ -311,6 +311,11 @@ impl MlKem768KemKey {
         self.keypair.public_key()
     }
 
+    /// The 64-byte private seed for sealing inside the enclave across restarts.
+    pub fn seed(&self) -> zeroize::Zeroizing<[u8; neo_cryptography::pqc::ML_KEM_768_SEED_LEN]> {
+        self.keypair.seed()
+    }
+
     /// Encapsulate a data key to a recipient's 1,184-byte `ML-KEM-768` public key.
     pub fn encapsulate_to_public_key(
         epoch_id: u64,

@@ -169,6 +169,57 @@ impl TeeRuntimeEnv {
     }
 }
 
+const ML_KEM_768_SEAL_CONTEXT: &str = "ml-kem-768-intake-seed";
+const ML_KEM_768_SEED_FILE: &str = "ml_kem_768_seed.sealed";
+
+/// Loads a hardware-sealed `ML-KEM-768` intake keypair for `epoch_id` from
+/// `data_path`, or generates, seals, and atomically persists a new one when
+/// absent or when `epoch_id` rotates.
+fn load_or_create_sealed_ml_kem_768(
+    enclave: &Arc<TeeEnclave>,
+    data_path: &Path,
+    epoch_id: u64,
+) -> Result<MlKem768KemKey, crate::tee::TeeError> {
+    let seed_path = data_path.join(ML_KEM_768_SEED_FILE);
+    let expected_aad = epoch_id.to_le_bytes();
+    if seed_path.exists() {
+        let raw = std::fs::read(&seed_path)?;
+        let sealed = crate::tee::enclave::SealedData::from_bytes(&raw)?;
+        if sealed.aad == expected_aad {
+            let unsealed = enclave.unseal_with_rollback_floor(
+                &sealed,
+                ML_KEM_768_SEAL_CONTEXT,
+                &expected_aad,
+                "ML-KEM-768 intake seed",
+                "",
+                "load",
+            )?;
+            let seed: [u8; neo_cryptography::pqc::ML_KEM_768_SEED_LEN] =
+                unsealed.as_slice().try_into().map_err(|_| {
+                    crate::tee::TeeError::UnsealingFailed(
+                        "sealed ML-KEM-768 seed has unexpected length".to_string(),
+                    )
+                })?;
+            return MlKem768KemKey::from_seed(epoch_id, seed);
+        }
+        info!(
+            target: "neo::tee",
+            epoch_id,
+            "ML-KEM-768 epoch rotated; generating and sealing a new keypair"
+        );
+    }
+
+    let key = MlKem768KemKey::generate(epoch_id)?;
+    let seed = key.seed();
+    let sealed =
+        enclave.seal_with_rollback_floor(&*seed, &expected_aad, ML_KEM_768_SEAL_CONTEXT)?;
+    let bytes = sealed.to_bytes()?;
+    let tmp_path = data_path.join(format!("{ML_KEM_768_SEED_FILE}.tmp"));
+    std::fs::write(&tmp_path, &bytes)?;
+    std::fs::rename(&tmp_path, &seed_path)?;
+    Ok(key)
+}
+
 impl PrivacyEncryption {
     /// Resolves `[privacy]` config values into an encryption mode.
     ///
@@ -445,9 +496,10 @@ impl TeeRuntime {
             Some(PrivacyEncryption::TeeSealedKey) => {
                 Some(Arc::new(KeyEncapsulation::TeeSealed(enclave.clone())))
             }
-            Some(PrivacyEncryption::MlKem768 { epoch_id }) => Some(Arc::new(
-                KeyEncapsulation::MlKem768(MlKem768KemKey::generate(*epoch_id)?),
-            )),
+            Some(PrivacyEncryption::MlKem768 { epoch_id }) => {
+                let key = load_or_create_sealed_ml_kem_768(&enclave, &data_path, *epoch_id)?;
+                Some(Arc::new(KeyEncapsulation::MlKem768(key)))
+            }
             None => None,
         };
         let mempool = match &intake_kem {

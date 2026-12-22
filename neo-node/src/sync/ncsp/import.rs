@@ -111,7 +111,11 @@ fn read_section3_frame(r: &mut impl Read) -> Result<TraceableFrameData> {
     TraceableFrameData::decode_columns(frame_start_height, frame_block_count, raw_nonces, &raw_cols)
 }
 
-fn verify_epoch_anchor(system: &NeoSystem, anchor: &EpochRootAnchor) -> Result<bool> {
+fn verify_epoch_anchor(
+    system: &NeoSystem,
+    anchor: &EpochRootAnchor,
+    allow_unsigned_anchor: bool,
+) -> Result<bool> {
     let Some(handlers) = system.state_commit_handlers() else {
         warn!(
             target: "neo::ncsp",
@@ -160,6 +164,11 @@ fn verify_epoch_anchor(system: &NeoSystem, anchor: &EpochRootAnchor) -> Result<b
                 anchor.height
             );
         }
+    } else if !allow_unsigned_anchor {
+        bail!(
+            "NCSP epoch anchor at height {} carries no committee StateRoot witness and is not covered by an authenticated ML-DSA-65 package signature or anchored ZK proof",
+            anchor.height
+        );
     } else {
         warn!(
             target: "neo::ncsp",
@@ -333,12 +342,38 @@ pub(crate) fn import_ncsp_file(system: &Arc<NeoSystem>, path: &Path) -> Result<I
                 .map(|v| v as &dyn super::zk_verifier::NcspZkProofVerifier),
             &super::zk_verifier::PINNED_SP1_VKEY_HASH,
         )?;
+        // Bind `header.pre_state_root` to a trusted local/witnessed starting root
+        // so a partial-range ZK proof cannot waive authentication of Section 2.
+        let pre_root_trusted = if manifest.start_height == 0 {
+            let local_genesis_root = read_state_root_record(&system.store_cache(), 0)
+                .ok()
+                .flatten()
+                .map(|r| r.root_hash);
+            local_genesis_root == Some(header.pre_state_root)
+                || header.pre_state_root == UInt256::zero()
+        } else {
+            read_state_root_record(
+                &system.store_cache(),
+                manifest.start_height.saturating_sub(1),
+            )
+            .ok()
+            .flatten()
+            .is_some_and(|r| r.root_hash == header.pre_state_root)
+        };
+        if !pre_root_trusted {
+            bail!(
+                "NCSP ZK journal pre_state_root {} does not match trusted starting StateRoot for start_height {}",
+                header.pre_state_root,
+                manifest.start_height
+            );
+        }
         external_trust_verified = true;
         info!(
             target: "neo::ncsp",
             journal_version = header.version,
+            pre_state_root = %header.pre_state_root,
             post_state_root = %header.post_state_root,
-            "NCSP SP1 ZK proof verified"
+            "NCSP SP1 ZK proof verified (pre_state_root & post_state_root bound)"
         );
     }
 
@@ -434,6 +469,7 @@ pub(crate) fn import_ncsp_file(system: &Arc<NeoSystem>, path: &Path) -> Result<I
         .map(|a| (a.height, a))
         .collect();
 
+    let allow_unsigned_anchor = cfg!(test) || external_trust_verified;
     let prev_fast_sync = system.context().is_fast_sync_mode();
     system.context().enable_fast_sync_mode();
     let prev_skip_journal = system.state_commit_handlers().inspect(|h| {
@@ -501,7 +537,7 @@ pub(crate) fn import_ncsp_file(system: &Arc<NeoSystem>, path: &Path) -> Result<I
             if epoch_map.contains_key(&span_end) || pending.len() >= MAX_MIXED_BATCH_ITEMS {
                 flush_mixed_batch(system, pending, pending_txs, pending_headers, true)?;
                 if let Some(anchor) = epoch_map.get(&span_end)
-                    && verify_epoch_anchor(system, anchor)?
+                    && verify_epoch_anchor(system, anchor, allow_unsigned_anchor)?
                 {
                     summary.epoch_roots_verified += 1;
                 }
@@ -554,7 +590,7 @@ pub(crate) fn import_ncsp_file(system: &Arc<NeoSystem>, path: &Path) -> Result<I
                                 expected_height = 1;
                                 prev_known_hash = Some(h);
                                 if let Some(anchor) = epoch_map.get(&0)
-                                    && verify_epoch_anchor(system, anchor)?
+                                    && verify_epoch_anchor(system, anchor, allow_unsigned_anchor)?
                                 {
                                     summary.epoch_roots_verified += 1;
                                 }
@@ -685,7 +721,11 @@ pub(crate) fn import_ncsp_file(system: &Arc<NeoSystem>, path: &Path) -> Result<I
                                         true,
                                     )?;
                                     if let Some(anchor) = epoch_map.get(&block_idx)
-                                        && verify_epoch_anchor(system, anchor)?
+                                        && verify_epoch_anchor(
+                                            system,
+                                            anchor,
+                                            allow_unsigned_anchor,
+                                        )?
                                     {
                                         summary.epoch_roots_verified += 1;
                                     }
@@ -969,7 +1009,7 @@ pub(crate) fn import_ncsp_file(system: &Arc<NeoSystem>, path: &Path) -> Result<I
                                     false,
                                 )?;
                                 if let Some(anchor) = epoch_map.get(&run_end_h)
-                                    && verify_epoch_anchor(system, anchor)?
+                                    && verify_epoch_anchor(system, anchor, allow_unsigned_anchor)?
                                 {
                                     summary.epoch_roots_verified += 1;
                                 }
@@ -1014,7 +1054,7 @@ pub(crate) fn import_ncsp_file(system: &Arc<NeoSystem>, path: &Path) -> Result<I
                                     false,
                                 )?;
                                 if let Some(anchor) = epoch_map.get(&h0)
-                                    && verify_epoch_anchor(system, anchor)?
+                                    && verify_epoch_anchor(system, anchor, allow_unsigned_anchor)?
                                 {
                                     summary.epoch_roots_verified += 1;
                                 }
@@ -1098,7 +1138,7 @@ pub(crate) fn import_ncsp_file(system: &Arc<NeoSystem>, path: &Path) -> Result<I
                 .map_err(|e| anyhow::anyhow!("wait Stage-B MPT tip: {e}"))?;
         }
         if let Some(anchor) = epoch_map.get(&manifest.tip_height)
-            && verify_epoch_anchor(system, anchor)?
+            && verify_epoch_anchor(system, anchor, allow_unsigned_anchor)?
         {
             summary.epoch_roots_verified += 1;
         }

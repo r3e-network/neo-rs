@@ -265,8 +265,37 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
             || cli.import_ncsp.is_some(),
     )?;
 
-    let state_service_settings =
+    let importing_ncsp = cli.import_ncsp.is_some()
+        || cli
+            .import_acc
+            .as_deref()
+            .is_some_and(|p| crate::sync::ncsp::is_ncsp_file(p).unwrap_or(false));
+    let mut state_service_settings =
         build_state_service_settings(&node_config, storage_path.as_deref(), &protocol_settings)?;
+    // Ensure default normal nodes (without `[plugins.state_service]`) can still
+    // verify EpochRootAnchors when running `--import-ncsp` or `--fast-sync`.
+    if state_service_settings.is_none() && (importing_ncsp || fast_sync_requested) {
+        let default_mpt_path = storage_path
+            .as_deref()
+            .map_or_else(
+                || std::path::PathBuf::from("state_root_verify"),
+                |p| std::path::Path::new(p).join("state_root_verify"),
+            )
+            .to_string_lossy()
+            .into_owned();
+        state_service_settings = Some(neo_system::state_service::StateServiceSettings {
+            full_state: false,
+            path: default_mpt_path,
+            network: protocol_settings.network,
+            auto_verify: false,
+            max_find_result_items: 100,
+            exception_policy: neo_primitives::UnhandledExceptionPolicy::StopPlugin,
+        });
+        info!(
+            target: "neo::ncsp",
+            "auto-enabled pruned StateService for sync StateRoot anchor verification"
+        );
+    }
     // Save auto_verify flag before moving state_service_settings
     let state_service_auto_verify = state_service_settings
         .as_ref()
@@ -297,11 +326,6 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
         state_service_settings.clone(),
     )?;
 
-    let importing_ncsp = cli.import_ncsp.is_some()
-        || cli
-            .import_acc
-            .as_deref()
-            .is_some_and(|p| crate::sync::ncsp::is_ncsp_file(p).unwrap_or(false));
     if !importing_ncsp
         && let Some(handlers) = system.state_commit_handlers()
         && !handlers.is_full_state()

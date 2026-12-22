@@ -203,6 +203,58 @@ fn privacy_encryption_resolve_validates_fail_closed() {
 }
 
 #[test]
+fn ml_kem_768_intake_key_persists_across_tee_runtime_restart() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let env = TeeRuntimeEnv {
+        backend: Some("software".to_string()),
+        allow_simulation: true,
+        ..TeeRuntimeEnv::default()
+    };
+    let privacy = PrivacyEncryption::MlKem768 { epoch_id: 7 };
+    let rt1 = TeeRuntime::with_privacy_and_env(
+        dir.path().to_path_buf(),
+        "fifo",
+        64,
+        privacy.clone(),
+        &env,
+    )
+    .expect("rt1");
+    let pk1 = rt1
+        .intake_kem()
+        .expect("intake kem")
+        .public_key_bytes()
+        .expect("ml-kem pk");
+    assert_eq!(pk1.len(), 1184);
+    drop(rt1);
+
+    let rt2 =
+        TeeRuntime::with_privacy_and_env(dir.path().to_path_buf(), "fifo", 64, privacy, &env)
+            .expect("rt2");
+    let pk2 = rt2
+        .intake_kem()
+        .expect("intake kem")
+        .public_key_bytes()
+        .expect("ml-kem pk");
+    assert_eq!(pk1, pk2, "ML-KEM-768 public key must survive restart");
+
+    // Rotating epoch_id generates a fresh distinct keypair.
+    let rt3 = TeeRuntime::with_privacy_and_env(
+        dir.path().to_path_buf(),
+        "fifo",
+        64,
+        PrivacyEncryption::MlKem768 { epoch_id: 8 },
+        &env,
+    )
+    .expect("rt3");
+    let pk3 = rt3
+        .intake_kem()
+        .expect("intake kem")
+        .public_key_bytes()
+        .expect("ml-kem pk");
+    assert_ne!(pk1, pk3, "epoch rotation must generate a fresh keypair");
+}
+
+#[test]
 fn privacy_encryption_debug_redacts_secret() {
     let secret = [0x5Au8; 32];
     let mode = PrivacyEncryption::CommitteeKey {

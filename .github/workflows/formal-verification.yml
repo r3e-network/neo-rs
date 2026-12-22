@@ -135,7 +135,7 @@ jobs:
   #   - neo-mpt:        NodeType/reference codec & PathTrie key injectivity
   #   - neo-execution:  femtoGAS -> datoshi ceil arithmetic & bounds
   #   - neo-probe:      AiConstitution clamping & protected-IP bounds
-  #   - neo-keystore:   GF(256) identities & double-sign watermark floor
+  #   - neo-keystore:   double-sign watermark floor proofs
   # ------------------------------------------------------------------
   kani-production:
     runs-on: ubuntu-24.04
@@ -158,6 +158,9 @@ jobs:
           cargo kani -p neo-execution --lib --no-default-features
           cargo kani -p neo-probe --lib
           cargo kani -p neo-keystore --lib --features tee
+
+      - name: Verify real ConsensusService Stateright model check
+        run: cargo test -p neo-consensus --test stateright_real_service
 
   # ------------------------------------------------------------------
   # Final required gate: all verification jobs must have succeeded.

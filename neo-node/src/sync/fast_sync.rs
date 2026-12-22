@@ -480,28 +480,42 @@ fn verified_marker_path(dest: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
+async fn read_bounded_bytes(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+    label: &str,
+) -> Result<Vec<u8>> {
+    if let Some(len) = response.content_length()
+        && len > max_bytes as u64
+    {
+        bail!("{label} content-length {len} exceeds {max_bytes} bytes");
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if bytes.len().saturating_add(chunk.len()) > max_bytes {
+            bail!("{label} exceeds {max_bytes} byte limit");
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
 async fn fetch_catalog(source_url: &str) -> Result<NgdCatalog> {
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(30))
         .timeout(CATALOG_TIMEOUT)
         .build()?;
-    let mut response = client.get(source_url).send().await?.error_for_status()?;
-    if let Some(len) = response.content_length()
-        && len > MAX_CATALOG_BYTES as u64
-    {
-        bail!("fast sync catalog content-length {len} exceeds {MAX_CATALOG_BYTES} bytes");
-    }
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await? {
-        if bytes.len().saturating_add(chunk.len()) > MAX_CATALOG_BYTES {
-            bail!("fast sync catalog exceeds {MAX_CATALOG_BYTES} byte limit");
-        }
-        bytes.extend_from_slice(&chunk);
-    }
+    let response = client.get(source_url).send().await?.error_for_status()?;
+    let bytes = read_bounded_bytes(response, MAX_CATALOG_BYTES, "fast sync catalog").await?;
     if let Some(pinned_pk) = crate::sync::ncsp::pqc_sig::pinned_pubkey_from_env()? {
         let sig_url = format!("{source_url}.sig");
         let sig_resp = client.get(&sig_url).send().await?.error_for_status()?;
-        let sig_bytes = sig_resp.bytes().await?;
+        let sig_bytes = read_bounded_bytes(
+            sig_resp,
+            crate::sync::ncsp::pqc_sig::NCSP_SIG_ENVELOPE_LEN,
+            "fast sync catalog ML-DSA-65 signature",
+        )
+        .await?;
         crate::sync::ncsp::pqc_sig::verify_ncsp_catalog_pqc_signature(
             &bytes, &sig_bytes, &pinned_pk,
         )?;
