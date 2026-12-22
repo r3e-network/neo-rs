@@ -479,7 +479,7 @@ Keep protocol crates lightweight and feature-gate heavy dependencies.
 default = []
 runtime = ["tokio", "async-trait"]  // Async runtime
 monitoring = ["prometheus"]          // Metrics
-storage = ["rocksdb"]                // Storage backends
+storage = ["mdbx"]                   // Storage backends
 
 // In lib.rs
 #[cfg(feature = "runtime")]
@@ -504,7 +504,7 @@ pub trait LedgerService: Send + Sync {
 }
 
 // Implementation can be swapped for testing
-pub struct RocksDbLedger { ... }
+pub struct MdbxLedger { ... }
 pub struct InMemoryLedger { ... }
 ```
 

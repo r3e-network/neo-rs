@@ -45,9 +45,11 @@ neo-node --migrate-from /path/to/neo-cli --storage ./my-neo-storage
 
 ### neo-cli Migration
 
-neo-cli uses RocksDB (or LevelDB in older versions) with the same key encoding as neo-rs.
+> **Note:** `neo-rs` now uses **MDBX + StaticFiles** as its sole persistent storage backend (RocksDB has been retired). Do **not** copy `neo-cli`'s `Storage/RocksDBStore/` directory directly; instead bootstrap chain state via `--fast-sync`, `--import-ncsp`, or `--import-acc`.
 
-**Directory structure detected:**
+neo-cli uses RocksDB (or LevelDB in older versions).
+
+**Directory structure detected (for config migration):**
 ```
 neo-cli/
 ├── config.json
@@ -56,14 +58,10 @@ neo-cli/
     └── RocksDBStore/        # or LevelDBStore/
 ```
 
-**Migration process:**
+**Recommended migration process:**
 1. Parse `protocol.*.json` to extract network magic and settings
-2. Locate `Storage/RocksDBStore/` directory
-3. Copy RocksDB data to neo-rs storage location
-4. Read current block height from storage
-5. Verify migration integrity
-
-**Result:** neo-rs can directly read the RocksDB data since the key encoding is compatible.
+2. Run `neo-node --network mainnet --fast-sync` (or `--import-ncsp` / `--import-acc`) into a fresh MDBX storage directory
+3. Verify chain height and StateRoot integrity via RPC / `--check-config`
 
 ### neo-go Migration
 

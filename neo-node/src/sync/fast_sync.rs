@@ -414,7 +414,15 @@ pub(crate) async fn run_ngd_fast_sync(
         let mut sig_path = package_path.as_os_str().to_os_string();
         sig_path.push(".sig");
         let sig_path = PathBuf::from(sig_path);
-        if crate::sync::ncsp::pqc_sig::pinned_pubkey_from_env()?.is_some() {
+        let has_pqc_pin = crate::sync::ncsp::pqc_sig::pinned_pubkey_from_env()?.is_some();
+        if !has_pqc_pin && expected_md5.is_some() {
+            warn!(
+                target: "neo::fast_sync",
+                package = %package_path.display(),
+                "NCSP v1 package is checked only with legacy 32-hex MD5; set NEO_NCSP_ML_DSA_PUBKEY to require detached ML-DSA-65 signature verification"
+            );
+        }
+        if has_pqc_pin {
             let sig_url = format!("{download_url}.sig");
             let client = reqwest::Client::builder()
                 .connect_timeout(Duration::from_secs(30))

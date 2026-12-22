@@ -9,7 +9,7 @@
 # override via: neo-node init --role <full|rpc|validator|archive|dev>
 
 [storage]
-# Recommended engine: "mdbx" (MDBX + StaticFiles). Fallback kill-switch: "rocksdb" or --backend rocksdb.
+# Storage engine: "mdbx" (MDBX + StaticFiles) or "memory" for ephemeral testing.
 backend = "mdbx"
 path = "./data/mainnet"
 read_only = false

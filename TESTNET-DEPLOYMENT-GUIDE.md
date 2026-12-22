@@ -6,9 +6,9 @@ about sync speed or resource use that the node has not reported itself.
 
 ## 1. Prerequisites
 
-- Rust 1.100.0 (pinned by `rust-toolchain.toml`) and a C++ toolchain. RocksDB
-  is compiled from source and linked statically; no system RocksDB is needed.
-  See [CONTRIBUTING.md](CONTRIBUTING.md#development-setup).
+- Rust 1.100.0 (pinned by `rust-toolchain.toml`) and a C toolchain (for
+  compiling `libmdbx` via `neo-storage`). See
+  [CONTRIBUTING.md](CONTRIBUTING.md#development-setup).
 - An SSD with room for the chain (plan for several hundred GB of free space).
 - Inbound TCP 20333 reachable from the Internet, so other nodes can connect.
 - `curl` for the verification commands.
@@ -31,7 +31,7 @@ rejects unknown keys, so the file only contains settings it reads.
 | Section | Values | Notes |
 |---------|--------|-------|
 | `[network]` | `network_type = "testnet"`, `network_magic = 0x3554334E` | Selects the TestNet genesis block |
-| `[storage]` | RocksDB, `./data/testnet`, `cache_size = 2048`, `write_buffer_size = 256` | Sizes are MiB |
+| `[storage]` | MDBX + StaticFiles (`backend = "mdbx"`), `./data/testnet` | See `config/config.example.toml` |
 | `[p2p]` | `listen_port = 20333`, `max_connections = 100`, five `seed*t5.neo.org` seeds | |
 | `[rpc]` | `127.0.0.1:20332`, `cors_enabled = true`, `auth_enabled = false`, `max_requests_per_second = 100`, `rate_limit_burst = 200` | Loopback only; raise `max_gas_invoke` for heavy contract calls |
 | `[telemetry.metrics]` | `enabled = true`, `127.0.0.1:9090` | Serves `/metrics`, `/live` and `/healthz` |
@@ -159,7 +159,7 @@ catching up.
 | `connection refused` on 9090 | `[telemetry.metrics]` is disabled, or the node was started with a different profile. |
 | `Address already in use` at start | Another node or service holds the P2P, RPC or metrics port. Stop it or change the port in the profile. |
 | `neo_connections` stays at 0 | Outbound TCP 20333 is blocked, or inbound 20333 is not forwarded. Check the firewall and the seed list. |
-| RocksDB lock error at start | A second node is using the same storage path. Stop it before starting another. |
+| MDBX lock error at start | A second node is using the same storage path. Stop it before starting another. |
 
 ## 10. Production checklist
 

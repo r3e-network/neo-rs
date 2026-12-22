@@ -279,6 +279,73 @@ fn apply_refuses_the_masked_placeholder_for_extended_secret_names() {
 }
 
 #[test]
+fn apply_refuses_deleting_secrets_and_editing_host_boundaries() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = write_profile(
+        dir.path(),
+        concat!(
+            "[rpc]\n",
+            "rpc_user = \"alice\"\n",
+            "rpc_pass = \"secret\"\n",
+            "bind_address = \"127.0.0.1\"\n",
+            "ssl_cert = \"/etc/neo/cert.pem\"\n",
+            "[storage]\n",
+            "path = \"./data\"\n",
+        ),
+    );
+
+    let view = load_config_view(&path).expect("view");
+    assert_eq!(view.tree["rpc"]["bind_address"]["editable"], false);
+    assert_eq!(view.tree["rpc"]["ssl_cert"]["editable"], false);
+    assert_eq!(view.tree["storage"]["path"]["editable"], false);
+
+    for (table, key) in [
+        ("rpc", "rpc_user"),
+        ("rpc", "rpc_pass"),
+        ("rpc", "ssl_cert"),
+        ("storage", "path"),
+    ] {
+        let err = apply_config_changes(
+            &path,
+            &[ConfigChange {
+                table: table.into(),
+                key: key.into(),
+                value: serde_json::Value::Null,
+            }],
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            err.error_message().contains("cannot be removed"),
+            "{table}.{key}: {}",
+            err.error_message()
+        );
+    }
+
+    for (table, key, value) in [
+        ("rpc", "bind_address", serde_json::json!("0.0.0.0")),
+        ("rpc", "ssl_cert", serde_json::json!("/tmp/evil.pem")),
+        ("storage", "path", serde_json::json!("/tmp/evil")),
+    ] {
+        let err = apply_config_changes(
+            &path,
+            &[ConfigChange {
+                table: table.into(),
+                key: key.into(),
+                value,
+            }],
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            err.error_message().contains("host security boundary"),
+            "{table}.{key}: {}",
+            err.error_message()
+        );
+    }
+}
+
+#[test]
 fn apply_leaves_no_temp_file_behind() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = write_profile(dir.path(), "[rpc]\nport = 10332\n");

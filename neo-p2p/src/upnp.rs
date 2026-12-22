@@ -138,9 +138,13 @@ impl UPnP {
                 break;
             }
 
-            match socket.recv(&mut buffer) {
-                Ok(length) => {
+            match socket.recv_from(&mut buffer) {
+                Ok((length, src_addr)) => {
                     recv_errors = 0;
+                    let src_ip = src_addr.ip();
+                    if !Self::is_safe_lan_ip(src_ip) {
+                        continue;
+                    }
                     if let Ok(resp) = std::str::from_utf8(&buffer[..length]) {
                         let resp_lower = resp.to_lowercase();
                         if resp_lower.contains("upnp:rootdevice")
@@ -151,6 +155,12 @@ impl UPnP {
                                 && let Some(cr_pos) = resp_after_location.find('\r')
                             {
                                 let location_url = resp_after_location[..cr_pos].trim();
+                                if !Self::is_safe_upnp_location_for_sender(
+                                    location_url,
+                                    Some(src_ip),
+                                ) {
+                                    continue;
+                                }
                                 if let Some(service_url) = Self::get_service_url(location_url)
                                     && !service_url.is_empty()
                                 {
@@ -441,7 +451,24 @@ impl UPnP {
         }
     }
 
-    fn is_safe_upnp_location(location_url: &str) -> bool {
+    fn is_safe_lan_ip(ip: IpAddr) -> bool {
+        match ip {
+            // RFC1918 only in production (loopback allowed solely in unit tests).
+            // IPv4 link-local (169.254.0.0/16) includes cloud IMDS and is excluded.
+            IpAddr::V4(v4) => v4.is_private() || (cfg!(test) && v4.is_loopback()),
+            IpAddr::V6(v6) => {
+                // Reject AWS IPv6 IMDS (`fd00:ec2::254`) even though it sits in fc00::/7.
+                if v6 == std::net::Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x254) {
+                    return false;
+                }
+                (cfg!(test) && v6.is_loopback())
+                    || v6.is_unique_local()
+                    || v6.is_unicast_link_local()
+            }
+        }
+    }
+
+    fn is_safe_upnp_location_for_sender(location_url: &str, sender: Option<IpAddr>) -> bool {
         let Ok(url) = url::Url::parse(location_url) else {
             return false;
         };
@@ -449,20 +476,23 @@ impl UPnP {
             return false;
         }
         // Prefer Url's typed host: host_str() for IPv6 is not always IpAddr-parseable.
-        match url.host() {
-            // RFC1918 / loopback only. IPv4 link-local (169.254.0.0/16) includes
-            // cloud IMDS (169.254.169.254) and must never be treated as LAN-safe.
-            Some(url::Host::Ipv4(v4)) => v4.is_private() || v4.is_loopback(),
-            Some(url::Host::Ipv6(v6)) => {
-                // Reject AWS IPv6 IMDS (`fd00:ec2::254`) even though it sits in fc00::/7.
-                if v6 == std::net::Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x254) {
-                    return false;
-                }
-                v6.is_loopback() || v6.is_unique_local() || v6.is_unicast_link_local()
-            }
+        let host_ip = match url.host() {
+            Some(url::Host::Ipv4(v4)) => IpAddr::V4(v4),
+            Some(url::Host::Ipv6(v6)) => IpAddr::V6(v6),
             // Hostnames are rejected: SSDP LOCATION must be an IP on the LAN.
-            Some(url::Host::Domain(_)) | None => false,
+            Some(url::Host::Domain(_)) | None => return false,
+        };
+        if !Self::is_safe_lan_ip(host_ip) {
+            return false;
         }
+        match sender {
+            Some(src_ip) => Self::is_safe_lan_ip(src_ip) && host_ip == src_ip,
+            None => true,
+        }
+    }
+
+    fn is_safe_upnp_location(location_url: &str) -> bool {
+        Self::is_safe_upnp_location_for_sender(location_url, None)
     }
 
     fn get_local_ip() -> Option<String> {
@@ -615,6 +645,19 @@ mod tests {
         ));
         assert!(!UPnP::is_safe_upnp_location(
             "http://[fd00:ec2::254]/latest/meta-data/"
+        ));
+        // SSDP response sender IP must match the LOCATION host IP.
+        assert!(UPnP::is_safe_upnp_location_for_sender(
+            "http://192.168.1.1:1900/rootDesc.xml",
+            Some(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))),
+        ));
+        assert!(!UPnP::is_safe_upnp_location_for_sender(
+            "http://192.168.1.1:1900/rootDesc.xml",
+            Some(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 2))),
+        ));
+        assert!(!UPnP::is_safe_upnp_location_for_sender(
+            "http://192.168.1.1:1900/rootDesc.xml",
+            Some(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))),
         ));
     }
 

@@ -38,8 +38,8 @@ Thanks for helping improve the Neo Rust node implementation. This guide will hel
   it selects the pinned toolchain automatically inside the repository. See
   [docs/TOOLCHAIN.md](docs/TOOLCHAIN.md) for the toolchain and lint policy.
 
-- **C++ toolchain**: the `rocksdb` crate compiles RocksDB from source and links
-  it statically; no system RocksDB is needed.
+- **C toolchain**: used to compile `libmdbx` (via `neo-storage`) and `blst`
+  from source; no system database package is needed.
   ```bash
   # Debian/Ubuntu
   sudo apt-get install build-essential clang cmake
@@ -47,8 +47,7 @@ Thanks for helping improve the Neo Rust node implementation. This guide will hel
   # macOS
   xcode-select --install
 
-  # Windows: Visual Studio Build Tools with the C++ workload (MSVC).
-  # MinGW is not supported by librocksdb-sys.
+  # Windows: Visual Studio Build Tools with the C/C++ workload (MSVC).
   ```
 
 - **Git**: For version control
@@ -66,7 +65,7 @@ git remote add upstream https://github.com/r3e-network/neo-rs.git
 # Build with default features (faster for development)
 cargo build
 
-# Build with full features (includes RocksDB backend)
+# Build with full features (includes MDBX backend)
 cargo build --features full
 
 # Build release version
@@ -77,7 +76,7 @@ cargo build --release --features full
 
 The project uses Cargo features to enable optional functionality:
 
-- `full`: Enables RocksDB storage backend (required for production configs)
+- `full`: Enables MDBX storage backend and full node feature set (recommended for production configs)
 - `tee`: Trusted Execution Environment support
 - `hsm`: Hardware Security Module support
 - `runtime`: VM runtime features (used in neo-core tests)
@@ -509,7 +508,7 @@ Helpful scripts in `scripts/`:
 
 - `validate-v3101-consistency.sh` - Protocol compatibility validation
 - `security-check.sh` - Security auditing
-- `backup-rocksdb.sh` - Consistent storage backup of a running node (RocksDB checkpoint via the admin console)
+- `backup-rocksdb.sh` - Consistent online storage backup of a running node (MDBX snapshot via the admin console; filename retained for compatibility)
 - `restore-backup.sh` - Put a storage backup back in place
 - `mainnet-full-validation.sh` - Full MainNet validation
 - `verify-local.ps1`, `verify-local.sh` - The checks that CI does not run: feature matrix, feature-gated tests, Miri, coverage, benchmarks, fuzzing

@@ -40,6 +40,9 @@ const SECRET_WORDS: &[&str] = &["key", "wif", "pin"];
 /// Returns `true` when a key name denotes a secret that must be masked.
 fn is_secret_key(key: &str) -> bool {
     let lowered = key.to_lowercase();
+    if matches!(lowered.as_str(), "seed_list" | "seeds") {
+        return false;
+    }
     if SECRET_FRAGMENTS
         .iter()
         .any(|fragment| lowered.contains(fragment))
@@ -52,6 +55,46 @@ fn is_secret_key(key: &str) -> bool {
         && lowered
             .split(|c: char| !c.is_ascii_alphanumeric())
             .any(|word| SECRET_WORDS.contains(&word))
+}
+
+/// Returns `true` when a key denotes a host-level security boundary (paths,
+/// TLS files, listen bind address, storage backend, or downgrade toggles) that
+/// must be modified on disk by the host operator rather than via the web console.
+fn is_readonly_host_boundary_key(key: &str) -> bool {
+    let lowered = key.to_lowercase();
+    matches!(
+        lowered.as_str(),
+        "path"
+            | "bind_address"
+            | "read_only"
+            | "backend"
+            | "allow_simulation"
+            | "allow_ephemeral_cvm_key"
+            | "allow_plaintext_epoch_key"
+            | "auth_enabled"
+    ) || lowered.ends_with("_path")
+        || lowered.ends_with("_dir")
+        || lowered.starts_with("ssl_")
+        || lowered.starts_with("tls_")
+}
+
+/// Returns `true` when a key must never be deleted via `value: null` through
+/// the web console (secrets, auth/TLS controls, TEE measurement pins, or
+/// disabled-method guardrails).
+fn is_protected_from_delete(key: &str) -> bool {
+    let lowered = key.to_lowercase();
+    is_secret_key(key)
+        || is_readonly_host_boundary_key(key)
+        || matches!(
+            lowered.as_str(),
+            "rpc_user"
+                | "rpc_pass"
+                | "trusted_authorities"
+                | "disabled_methods"
+                | "min_isv_svn"
+                | "ignore_recovery_logs"
+        )
+        || lowered.starts_with("expected_")
 }
 
 /// One requested edit: `table.key` set to a JSON scalar (or array of
@@ -114,7 +157,8 @@ pub fn load_config_view(path: &Path) -> Result<ConfigView, crate::rpc_error::Rpc
         for (key, value) in table.iter_mut() {
             if let Some(value) = value.as_value_mut() {
                 let masked = is_secret_key(key.get());
-                section.insert(key.to_string(), describe_value(value, masked));
+                let readonly = is_readonly_host_boundary_key(key.get());
+                section.insert(key.to_string(), describe_value(value, masked, readonly));
             }
         }
         tree.insert(name.to_string(), serde_json::Value::Object(section));
@@ -170,7 +214,7 @@ fn mask_nested_value(value: &mut toml_edit::Value) {
 }
 
 /// Builds the per-key descriptor consumed by the UI.
-fn describe_value(value: &toml_edit::Value, masked: bool) -> serde_json::Value {
+fn describe_value(value: &toml_edit::Value, masked: bool, readonly: bool) -> serde_json::Value {
     use toml_edit::Value as TomlValue;
     let kind = toml_kind(value);
     let rendered = match value {
@@ -199,8 +243,8 @@ fn describe_value(value: &toml_edit::Value, masked: bool) -> serde_json::Value {
         "type": kind,
         "value": rendered,
         "masked": masked,
-        // Arrays of scalars stay editable; inline tables and datetimes are not.
-        "editable": matches!(
+        // Arrays of scalars stay editable unless the key is a host security boundary.
+        "editable": !readonly && matches!(
             value,
             TomlValue::String(_) | TomlValue::Integer(_) | TomlValue::Float(_) | TomlValue::Boolean(_) | TomlValue::Array(_)
         ),
@@ -250,6 +294,14 @@ pub fn apply_config_changes(
         }
 
         if change.value.is_null() {
+            if is_protected_from_delete(&change.key) {
+                return Err(
+                    crate::rpc_error::RpcError::invalid_params().with_data(format!(
+                        "'{}.{}' is security-protected and cannot be removed via the web console",
+                        change.table, change.key
+                    )),
+                );
+            }
             table.remove(&change.key).ok_or_else(|| {
                 crate::rpc_error::RpcError::internal_server_error().with_data(format!(
                     "failed to remove '{}.{}'",
@@ -258,6 +310,13 @@ pub fn apply_config_changes(
             })?;
             applied.push(format!("{}.{}", change.table, change.key));
             continue;
+        }
+
+        if is_readonly_host_boundary_key(&change.key) {
+            return Err(crate::rpc_error::RpcError::invalid_params().with_data(format!(
+                "'{}.{}' is a host security boundary and cannot be modified via the web console",
+                change.table, change.key
+            )));
         }
 
         let existing = table

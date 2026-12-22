@@ -164,13 +164,29 @@ pub(crate) fn build_rpc_routes(
     );
 
     let livez_server = rest_filters.server.clone();
+    let livez_auth = Arc::clone(&rest_filters.auth);
+    let livez_limiter = rest_filters.rate_limiter.clone();
     let readyz_server = rest_filters.server.clone();
+    let readyz_auth = Arc::clone(&rest_filters.auth);
+    let readyz_limiter = rest_filters.rate_limiter.clone();
     attach_rest_v1_routes(router, rest_filters)
         .route(
             "/livez",
-            routing::get(move || {
+            routing::get(move |req: Request| {
                 let server = livez_server.clone();
+                let auth = Arc::clone(&livez_auth);
+                let limiter = livez_limiter.clone();
                 async move {
+                    if let Some(rejected) =
+                        check_discovery_auth_and_rate_limit(&req, auth.as_ref(), limiter.as_deref())
+                    {
+                        return rejected;
+                    }
+                    if let Some(rejected) =
+                        check_discovery_auth_and_rate_limit(&req, auth.as_ref(), limiter.as_deref())
+                    {
+                        return rejected;
+                    }
                     let poisoned = server
                         .upgrade()
                         .is_some_and(|s| s.read().system().is_persistence_poisoned());
@@ -194,9 +210,21 @@ pub(crate) fn build_rpc_routes(
         )
         .route(
             "/readyz",
-            routing::get(move || {
+            routing::get(move |req: Request| {
                 let server = readyz_server.clone();
+                let auth = Arc::clone(&readyz_auth);
+                let limiter = readyz_limiter.clone();
                 async move {
+                    if let Some(rejected) =
+                        check_discovery_auth_and_rate_limit(&req, auth.as_ref(), limiter.as_deref())
+                    {
+                        return rejected;
+                    }
+                    if let Some(rejected) =
+                        check_discovery_auth_and_rate_limit(&req, auth.as_ref(), limiter.as_deref())
+                    {
+                        return rejected;
+                    }
                     let poisoned = server
                         .upgrade()
                         .is_some_and(|s| s.read().system().is_persistence_poisoned());
