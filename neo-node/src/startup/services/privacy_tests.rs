@@ -4,9 +4,8 @@ use crate::keystore::tee_integration::{PrivacyEncryption, TeeRuntime};
 use clap::Parser;
 use neo_protocol::ProtocolSettings;
 
-fn privacy_config(mode: &str, key_hex: Option<&str>) -> NodeConfig {
-    let extra = key_hex.map_or_default(|key| format!("committee_epoch_key_hex = \"{key}\"\n"));
-    let source = format!("[privacy]\nenabled = true\nencryption_mode = \"{mode}\"\n{extra}");
+fn privacy_config(mode: &str) -> NodeConfig {
+    let source = format!("[privacy]\nenabled = true\nencryption_mode = \"{mode}\"\n");
     toml::from_str(&source).expect("parse privacy config")
 }
 
@@ -110,7 +109,7 @@ async fn privacy_rpc_endpoint_registered_when_privacy_enabled() {
 #[tokio::test(flavor = "multi_thread")]
 async fn privacy_enabled_without_tee_flags_fails_closed() {
     let cli = NodeCli::parse_from(["neo-node"]);
-    let node_config = privacy_config("tee_sealed_key", None);
+    let node_config = privacy_config("tee_sealed_key");
     let protocol_settings = node_config.protocol_settings();
     let system = NeoSystem::new(protocol_settings.clone(), None, None).expect("neo system");
 
@@ -136,7 +135,7 @@ async fn privacy_with_tee_flag_initializes_encrypted_runtime() {
     let temp = tempfile::tempdir().expect("temp dir");
     let tee_path = temp.path().to_string_lossy().to_string();
     let cli = NodeCli::parse_from(["neo-node", "--tee", "--tee-data-path", tee_path.as_str()]);
-    let node_config = privacy_config("tee_sealed_key", None);
+    let node_config = privacy_config("tee_sealed_key");
     let protocol_settings = node_config.protocol_settings();
     let system = NeoSystem::new(protocol_settings.clone(), None, None).expect("neo system");
 
@@ -153,25 +152,25 @@ async fn privacy_with_tee_flag_initializes_encrypted_runtime() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn privacy_committee_key_missing_epoch_key_fails_startup() {
+async fn privacy_legacy_committee_key_mode_fails_closed() {
     let temp = tempfile::tempdir().expect("temp dir");
     let tee_path = temp.path().to_string_lossy().to_string();
     let cli = NodeCli::parse_from(["neo-node", "--tee", "--tee-data-path", tee_path.as_str()]);
-    let node_config = privacy_config("committee_key", None);
+    let node_config = privacy_config("committee_key");
     let protocol_settings = node_config.protocol_settings();
     let system = NeoSystem::new(protocol_settings.clone(), None, None).expect("neo system");
 
     let err = expect_startup_err(
         maybe_enable_tee_runtime(&cli, &node_config, &protocol_settings, &system),
-        "committee_key without an epoch key must fail closed",
+        "legacy committee_key mode must fail closed",
     );
     assert!(
         err.to_string().contains("invalid [privacy] configuration"),
         "unexpected error: {err}"
     );
     assert!(
-        format!("{err:#}").contains("committee_epoch_key_hex"),
-        "the error chain must name the missing parameter: {err:#}"
+        format!("{err:#}").contains("unknown encryption_mode"),
+        "the error chain must reject legacy committee_key mode: {err:#}"
     );
 
     system.shutdown().await.expect("shutdown");
@@ -190,7 +189,7 @@ async fn privacy_tee_auto_never_silently_falls_back() {
         "--tee-data-path",
         tee_path.as_str(),
     ]);
-    let node_config = privacy_config("tee_sealed_key", None);
+    let node_config = privacy_config("tee_sealed_key");
     let protocol_settings = node_config.protocol_settings();
     let system = NeoSystem::new(protocol_settings.clone(), None, None).expect("neo system");
 

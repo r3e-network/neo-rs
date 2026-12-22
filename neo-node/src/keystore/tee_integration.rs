@@ -115,7 +115,6 @@ impl neo_rpc_server::EncryptedTransactionSubmitter for PrivacySubmitter {
     fn privacy_info(&self) -> Result<serde_json::Value, String> {
         let report = self.attestation_report()?;
         let kem_mode = match self.kem.mode_byte() {
-            neo_keystore::tee_mempool::MODE_COMMITTEE_KEY => "committee_key",
             neo_keystore::tee_mempool::MODE_TEE_SEALED_KEY => "tee_sealed_key",
             neo_keystore::tee_mempool::MODE_ML_KEM_768 => "ml_kem_768",
             _ => "unknown",
@@ -212,19 +211,16 @@ mod tests {
 
     #[cfg(not(feature = "tee-sgx"))]
     #[test]
-    fn privacy_mode_committee_intake_kem_uses_configured_secret() {
+    fn privacy_mode_ml_kem_768_intake_kem_round_trips_and_exposes_pubkey() {
         let temp = tempdir().unwrap();
         let runtime = Arc::new(
             TeeRuntime::with_privacy(
                 temp.path().to_path_buf(),
                 "batched",
                 1000,
-                PrivacyEncryption::CommitteeKey {
-                    epoch_id: 9,
-                    secret: [0x21u8; 32].into(),
-                },
+                PrivacyEncryption::MlKem768 { epoch_id: 9 },
             )
-            .expect("TEE runtime with committee privacy"),
+            .expect("TEE runtime with ML-KEM-768 privacy"),
         );
 
         assert!(runtime.privacy_enabled());
@@ -241,7 +237,6 @@ mod tests {
             ciphertext.encode().expect("encode envelope"),
         );
 
-        // Roundtrip: the configured committee secret decrypts the envelope.
         let opened = submitter
             .open_encrypted(&tx.hash(), &wire_ciphertext)
             .expect("open encrypted");
@@ -261,8 +256,6 @@ mod tests {
         assert_ne!(parsed.mrenclave, [0u8; 32]);
         assert_ne!(parsed.mrsigner, [0u8; 32]);
 
-        // Sealed intake admits ciphertext directly into TeeMempool with shared
-        // committee KEM so resolve_pending decrypts it for proposal extraction.
         submitter
             .submit_ciphertext(&tx.hash(), &wire_ciphertext)
             .expect("submit ciphertext");
@@ -277,7 +270,11 @@ mod tests {
 
         let info = submitter.privacy_info().expect("privacy info");
         assert_eq!(info["enabled"], serde_json::json!(true));
-        assert_eq!(info["kemmode"], serde_json::json!("committee_key"));
+        assert_eq!(info["kemmode"], serde_json::json!("ml_kem_768"));
         assert_eq!(info["epochid"], serde_json::json!(9));
+        assert_eq!(
+            info["publickey"].as_str().map(str::len),
+            Some(neo_cryptography::pqc::ML_KEM_768_PUBLIC_KEY_LEN * 2)
+        );
     }
 }

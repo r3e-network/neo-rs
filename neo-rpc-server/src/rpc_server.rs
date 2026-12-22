@@ -208,6 +208,8 @@ pub struct RpcServer {
     heavy_rpc_limiter: Arc<HeavyCallLimiter>,
     /// Emergency SRE flag shedding expensive state-scan RPCs during overload crises.
     emergency_shed_expensive: Arc<std::sync::atomic::AtomicBool>,
+    /// Whether `DeferredRelayService` is active (reflected in `/openapi.json` & `/llms.txt`).
+    deferred_relay_enabled: bool,
     /// Optional AI-first autonomous ops bridge exposed via MCP 2.0.
     #[cfg(feature = "mcp")]
     mcp_ai_bridge: Arc<RwLock<Option<Arc<dyn crate::mcp::McpAiOpsBridge>>>>,
@@ -256,6 +258,7 @@ impl RpcServer {
             rate_limiter,
             heavy_rpc_limiter: Arc::new(HeavyCallLimiter::new(DEFAULT_MAX_CONCURRENT_HEAVY_RPCS)),
             emergency_shed_expensive: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            deferred_relay_enabled: false,
             #[cfg(feature = "mcp")]
             mcp_ai_bridge: Arc::new(RwLock::new(None)),
             #[cfg(feature = "mcp")]
@@ -519,7 +522,11 @@ impl RpcServer {
             env!("CARGO_PKG_VERSION"),
             self.settings.max_request_body_size as u64,
             rate_limiter,
-            self.settings.enable_mcp,
+            crate::openapi::DiscoveryCapabilities {
+                mcp: self.settings.enable_mcp,
+                experimental: self.settings.enable_experimental_methods,
+                deferred_relay: self.deferred_relay_enabled,
+            },
         );
         let base_routes = rpc_routes.merge(discovery_and_mcp);
 
@@ -797,6 +804,11 @@ impl RpcServer {
     /// Registers a callback invoked whenever [`Self::set_wallet`] updates the wallet.
     pub fn set_wallet_change_callback(&mut self, callback: Option<WalletChangeCallback>) {
         self.wallet_change_callback = callback;
+    }
+
+    /// Records whether `DeferredRelayService` is active for discovery metadata.
+    pub fn set_deferred_relay_enabled(&mut self, enabled: bool) {
+        self.deferred_relay_enabled = enabled;
     }
 
     /// Installs trusted signer configuration for protected wallet RPC methods.

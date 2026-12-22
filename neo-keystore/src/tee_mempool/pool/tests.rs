@@ -235,9 +235,9 @@ fn test_default_mode_stores_plaintext_bytes_identically() {
 }
 
 #[test]
-fn test_committee_mode_host_sees_only_ciphertext_then_orders_after_decrypt() {
+fn test_ml_kem_mode_host_sees_only_ciphertext_then_orders_after_decrypt() {
     let (_temp, mempool) = setup_mempool_with(
-        EncryptionMode::CommitteeKey { epoch_id: 7 },
+        EncryptionMode::MlKem768 { epoch_id: 7 },
         FairOrderingPolicy::ThresholdEncryption,
     );
     let sender = [0xABu8; 20];
@@ -266,7 +266,7 @@ fn test_committee_mode_host_sees_only_ciphertext_then_orders_after_decrypt() {
         );
 
         let decoded = MempoolCiphertext::decode(&stored).unwrap();
-        assert_eq!(decoded.mode, crate::tee_mempool::crypto::MODE_COMMITTEE_KEY);
+        assert_eq!(decoded.mode, crate::tee_mempool::crypto::MODE_ML_KEM_768);
         assert_eq!(decoded.epoch_id, 7);
 
         assert_eq!(mempool.content_state(hash), Some(ContentState::Encrypted));
@@ -426,7 +426,7 @@ fn test_tampered_ciphertext_rejected_fail_closed() {
 #[test]
 fn test_tampered_kem_material_rejected() {
     let (_temp, mempool) = setup_mempool_with(
-        EncryptionMode::CommitteeKey { epoch_id: 5 },
+        EncryptionMode::MlKem768 { epoch_id: 5 },
         FairOrderingPolicy::FirstComeFirstServed,
     );
     let sender = [0xABu8; 20];
@@ -451,20 +451,17 @@ fn test_tampered_kem_material_rejected() {
 }
 
 #[test]
-fn test_wrong_committee_key_rejected() {
-    // Two pools for the same epoch but with independently generated
-    // committee keys: a ciphertext from pool A must not decrypt in pool B.
+fn test_wrong_ml_kem_key_rejected() {
     let (_temp_a, pool_a) = setup_mempool_with(
-        EncryptionMode::CommitteeKey { epoch_id: 7 },
+        EncryptionMode::MlKem768 { epoch_id: 7 },
         FairOrderingPolicy::ThresholdEncryption,
     );
     let (_temp_b, pool_b) = setup_mempool_with(
-        EncryptionMode::CommitteeKey { epoch_id: 7 },
+        EncryptionMode::MlKem768 { epoch_id: 7 },
         FairOrderingPolicy::ThresholdEncryption,
     );
-    // A third pool on a different epoch must reject it as well.
     let (_temp_c, pool_c) = setup_mempool_with(
-        EncryptionMode::CommitteeKey { epoch_id: 8 },
+        EncryptionMode::MlKem768 { epoch_id: 8 },
         FairOrderingPolicy::ThresholdEncryption,
     );
 

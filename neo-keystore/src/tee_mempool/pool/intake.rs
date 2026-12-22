@@ -50,8 +50,8 @@ impl TeeMempool {
         encryption: ContentEncryptionConfig,
     ) -> TeeResult<Self> {
         let kem = match encryption.mode {
-            EncryptionMode::CommitteeKey { epoch_id } => Arc::new(KeyEncapsulation::CommitteeKey(
-                CommitteeEpochKey::generate(epoch_id),
+            EncryptionMode::MlKem768 { epoch_id } => Arc::new(KeyEncapsulation::MlKem768(
+                crate::tee_mempool::crypto::MlKem768KemKey::generate(epoch_id)?,
             )),
             EncryptionMode::TeeSealedKey => Arc::new(KeyEncapsulation::TeeSealed(enclave.clone())),
         };

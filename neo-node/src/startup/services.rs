@@ -131,6 +131,7 @@ pub(crate) async fn start_rpc_server_if_enabled(
     let enable_experimental = settings.enable_experimental_methods;
     let event_system = Arc::clone(&system);
     let mut server = RpcServer::new(system, settings);
+    server.set_deferred_relay_enabled(has_deferred_relay);
     webhook::start_ws_and_webhooks_if_enabled(
         background_tasks,
         &event_system,

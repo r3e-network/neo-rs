@@ -310,7 +310,10 @@ async fn mcp_route_enforces_shared_rate_limiter() {
         "1.0.0",
         1024 * 1024,
         limiter,
-        true,
+        crate::openapi::DiscoveryCapabilities {
+            mcp: true,
+            ..Default::default()
+        },
     );
     let body = br#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#;
     let peer: SocketAddr = "127.0.0.1:41234".parse().expect("addr");
@@ -366,7 +369,10 @@ async fn mcp_route_enforces_disabled_methods_and_batch_budget_halts_excess() {
             "1.0.0",
             1024 * 1024,
             None,
-            true,
+            crate::openapi::DiscoveryCapabilities {
+                mcp: true,
+                ..Default::default()
+            },
         );
         let body = br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"neo_get_contract_manifest","arguments":{"contract":"0xef4073a0f2b305a38ec4050e4d3d28bc40ea63f5"}}}"#;
         let req = axum::http::Request::builder()
@@ -591,7 +597,7 @@ async fn mcp_route_is_not_mounted_when_enable_mcp_is_false() {
         "1.0.0",
         1024 * 1024,
         None,
-        false,
+        crate::openapi::DiscoveryCapabilities::default(),
     );
     let body = br#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#;
     let req = axum::http::Request::builder()
@@ -602,4 +608,25 @@ async fn mcp_route_is_not_mounted_when_enable_mcp_is_false() {
         .expect("req");
     let (status, _, _) = send_test_request(&router, req).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let llms_req = axum::http::Request::builder()
+        .method("GET")
+        .uri("/llms.txt")
+        .body(axum::body::Body::empty())
+        .expect("req");
+    let (llms_status, _, _) = send_test_request(&router, llms_req).await;
+    assert_eq!(llms_status, StatusCode::NOT_FOUND);
+
+    let openapi_req = axum::http::Request::builder()
+        .method("GET")
+        .uri("/openapi.json")
+        .body(axum::body::Body::empty())
+        .expect("req");
+    let (openapi_status, _, openapi_body) = send_test_request(&router, openapi_req).await;
+    assert_eq!(openapi_status, StatusCode::OK);
+    let openapi_text = String::from_utf8_lossy(&openapi_body);
+    assert!(!openapi_text.contains("\"/mcp\""));
+    assert!(!openapi_text.contains("\"/llms.txt\""));
+    assert!(!openapi_text.contains("experimental_"));
+    assert!(!openapi_text.contains("deferredtransaction"));
 }

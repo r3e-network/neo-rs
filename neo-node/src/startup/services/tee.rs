@@ -40,9 +40,7 @@ pub(crate) fn maybe_enable_tee_runtime(
         Some(section) => Some(
             crate::keystore::tee_integration::PrivacyEncryption::resolve(
                 &section.encryption_mode,
-                section.committee_epoch_key_hex.as_deref(),
                 section.committee_epoch_id,
-                crate::env::flag("NEO_TEE_ALLOW_PLAINTEXT_EPOCH_KEY", false),
             )
             .map_err(|err| anyhow::anyhow!(err))
             .context("invalid [privacy] configuration")?,

@@ -1,5 +1,4 @@
 use super::*;
-use neo_cryptography::Hex;
 use tempfile::tempdir;
 
 #[test]
@@ -170,33 +169,16 @@ use crate::tee_mempool::{ContentState, MODE_TEE_SEALED_KEY, MempoolCiphertext};
 #[test]
 fn privacy_encryption_resolve_validates_fail_closed() {
     assert!(matches!(
-        PrivacyEncryption::resolve("tee_sealed_key", None, None, false).unwrap(),
+        PrivacyEncryption::resolve("tee_sealed_key", None).unwrap(),
         PrivacyEncryption::TeeSealedKey
     ));
 
-    let err = PrivacyEncryption::resolve("committee_key", None, None, false).unwrap_err();
-    assert!(err.contains("committee_epoch_key_hex"), "unexpected: {err}");
-
-    let err = PrivacyEncryption::resolve("committee_key", Some("zz"), None, false).unwrap_err();
-    assert!(err.contains("hex"), "unexpected: {err}");
-
-    let k31 = "ab".repeat(31);
-    let err = PrivacyEncryption::resolve("committee_key", Some(&k31), None, false).unwrap_err();
-    assert!(err.contains("32 bytes"), "unexpected: {err}");
-
-    let k33 = "ab".repeat(33);
-    let err = PrivacyEncryption::resolve("committee_key", Some(&k33), None, false).unwrap_err();
-    assert!(err.contains("32 bytes"), "unexpected: {err}");
-
-    let k32 = "ab".repeat(32);
-    match PrivacyEncryption::resolve("committee_key", Some(&k32), Some(5), false).unwrap() {
-        PrivacyEncryption::CommitteeKey { epoch_id, .. } => assert_eq!(epoch_id, 5),
-        other => panic!("unexpected mode: {other:?}"),
-    }
-
-    let err = PrivacyEncryption::resolve("bogus", Some(&k32), Some(5), false).unwrap_err();
+    let err = PrivacyEncryption::resolve("committee_key", None).unwrap_err();
     assert!(err.contains("unknown encryption_mode"), "unexpected: {err}");
-    match PrivacyEncryption::resolve("ml_kem_768", None, Some(12), false).unwrap() {
+
+    let err = PrivacyEncryption::resolve("bogus", Some(5)).unwrap_err();
+    assert!(err.contains("unknown encryption_mode"), "unexpected: {err}");
+    match PrivacyEncryption::resolve("ml_kem_768", Some(12)).unwrap() {
         PrivacyEncryption::MlKem768 { epoch_id } => assert_eq!(epoch_id, 12),
         other => panic!("expected MlKem768, got {other:?}"),
     }
@@ -227,9 +209,8 @@ fn ml_kem_768_intake_key_persists_across_tee_runtime_restart() {
     assert_eq!(pk1.len(), 1184);
     drop(rt1);
 
-    let rt2 =
-        TeeRuntime::with_privacy_and_env(dir.path().to_path_buf(), "fifo", 64, privacy, &env)
-            .expect("rt2");
+    let rt2 = TeeRuntime::with_privacy_and_env(dir.path().to_path_buf(), "fifo", 64, privacy, &env)
+        .expect("rt2");
     let pk2 = rt2
         .intake_kem()
         .expect("intake kem")
@@ -255,25 +236,14 @@ fn ml_kem_768_intake_key_persists_across_tee_runtime_restart() {
 }
 
 #[test]
-fn privacy_encryption_debug_redacts_secret() {
-    let secret = [0x5Au8; 32];
-    let mode = PrivacyEncryption::CommitteeKey {
-        epoch_id: 42,
-        secret: zeroize::Zeroizing::new(secret),
-    };
-
-    let rendered = format!("{mode:?}");
-    assert!(rendered.contains("[REDACTED]"), "unexpected: {rendered}");
-    assert!(rendered.contains("42"), "unexpected: {rendered}");
-    assert!(!rendered.contains("90, 90"), "secret leaked: {rendered}");
-    assert!(
-        !rendered.contains(&Hex::encode(secret)),
-        "secret leaked: {rendered}"
-    );
-
+fn privacy_encryption_debug_formats_modes() {
     assert_eq!(
         format!("{:?}", PrivacyEncryption::TeeSealedKey),
         "TeeSealedKey"
+    );
+    assert_eq!(
+        format!("{:?}", PrivacyEncryption::MlKem768 { epoch_id: 42 }),
+        "MlKem768 { epoch_id: 42 }"
     );
 }
 
@@ -392,10 +362,7 @@ fn privacy_mode_rejected_entry_fails_closed_out_of_candidates() {
 fn privacy_startup_self_checks_pass_when_enabled() {
     for privacy in [
         PrivacyEncryption::TeeSealedKey,
-        PrivacyEncryption::CommitteeKey {
-            epoch_id: 1,
-            secret: zeroize::Zeroizing::new([0x33u8; 32]),
-        },
+        PrivacyEncryption::MlKem768 { epoch_id: 1 },
     ] {
         let temp = tempdir().unwrap();
         let runtime = TeeRuntime::with_privacy(temp.path().to_path_buf(), "batched", 1000, privacy)

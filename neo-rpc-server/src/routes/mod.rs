@@ -397,22 +397,17 @@ pub(crate) fn build_discovery_and_mcp_routes(
     node_version: &'static str,
     max_body_bytes: u64,
     rate_limiter: Option<Arc<GovernorRateLimiter>>,
-    enable_mcp: bool,
+    caps: crate::openapi::DiscoveryCapabilities,
 ) -> Router {
-    let router = Router::new()
-        .route(
-            "/openapi.json",
-            routing::get(move || async move {
-                static OPENAPI_CACHE: std::sync::OnceLock<bytes::Bytes> =
-                    std::sync::OnceLock::new();
-                let body = OPENAPI_CACHE
-                    .get_or_init(|| {
-                        bytes::Bytes::from(
-                            serde_json::to_vec(&crate::openapi::openapi_spec(node_version))
-                                .unwrap_or_else(|_| b"{}".to_vec()),
-                        )
-                    })
-                    .clone();
+    let openapi_body = bytes::Bytes::from(
+        serde_json::to_vec(&crate::openapi::openapi_spec_for(node_version, caps))
+            .unwrap_or_else(|_| b"{}".to_vec()),
+    );
+    let mut router = Router::new().route(
+        "/openapi.json",
+        routing::get(move || {
+            let body = openapi_body.clone();
+            async move {
                 let mut resp = HttpResponse::new(axum::body::Body::from(body));
                 resp.headers_mut()
                     .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
@@ -425,33 +420,9 @@ pub(crate) fn build_discovery_and_mcp_routes(
                     HeaderValue::from_static("no-store"),
                 );
                 resp
-            }),
-        )
-        .route(
-            "/llms.txt",
-            routing::get(move || async move {
-                static LLMS_CACHE: std::sync::OnceLock<bytes::Bytes> = std::sync::OnceLock::new();
-                let body = LLMS_CACHE
-                    .get_or_init(|| {
-                        bytes::Bytes::from(crate::openapi::llms_txt(node_version).into_bytes())
-                    })
-                    .clone();
-                let mut resp = HttpResponse::new(axum::body::Body::from(body));
-                resp.headers_mut().insert(
-                    CONTENT_TYPE,
-                    HeaderValue::from_static("text/plain; charset=utf-8"),
-                );
-                resp.headers_mut().insert(
-                    axum::http::header::X_CONTENT_TYPE_OPTIONS,
-                    HeaderValue::from_static("nosniff"),
-                );
-                resp.headers_mut().insert(
-                    axum::http::header::CACHE_CONTROL,
-                    HeaderValue::from_static("no-store"),
-                );
-                resp
-            }),
-        );
+            }
+        }),
+    );
 
     #[cfg(not(feature = "mcp"))]
     {
@@ -460,9 +431,33 @@ pub(crate) fn build_discovery_and_mcp_routes(
 
     #[cfg(feature = "mcp")]
     {
-        if !enable_mcp {
+        if !caps.mcp {
             return router;
         }
+        let llms_body =
+            bytes::Bytes::from(crate::openapi::llms_txt_for(node_version, caps).into_bytes());
+        router = router.route(
+            "/llms.txt",
+            routing::get(move || {
+                let body = llms_body.clone();
+                async move {
+                    let mut resp = HttpResponse::new(axum::body::Body::from(body));
+                    resp.headers_mut().insert(
+                        CONTENT_TYPE,
+                        HeaderValue::from_static("text/plain; charset=utf-8"),
+                    );
+                    resp.headers_mut().insert(
+                        axum::http::header::X_CONTENT_TYPE_OPTIONS,
+                        HeaderValue::from_static("nosniff"),
+                    );
+                    resp.headers_mut().insert(
+                        axum::http::header::CACHE_CONTROL,
+                        HeaderValue::from_static("no-store"),
+                    );
+                    resp
+                }
+            }),
+        );
         struct LiveMcpReader {
             block_count: u32,
             node_version: &'static str,

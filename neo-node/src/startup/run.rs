@@ -285,7 +285,10 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
     let fast_sync_targets_ncsp = fast_sync_requested && {
         let lower = effective_fast_sync_url.to_ascii_lowercase();
         let path_part = lower.split(['?', '#']).next().unwrap_or(&lower);
-        path_part.ends_with(".ncsp") || path_part.ends_with(".json")
+        // Enable the temporary verifier for `.ncsp` URLs and any catalog URL
+        // (including extensionless REST routes); `fast_sync` immediately
+        // disables it with zero MPT overhead if the downloaded file is `.acc`.
+        !path_part.ends_with(".acc") && !path_part.ends_with(".zip")
     };
     let state_verifier_is_temporary =
         state_service_settings.is_none() && (importing_ncsp || fast_sync_targets_ncsp);
@@ -316,6 +319,27 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
         .as_ref()
         .is_some_and(|s| s.auto_verify);
     let dbft_settings = node_config.dbft_settings(&protocol_settings)?;
+
+    #[cfg(feature = "ai-diagnostics")]
+    let mut diagnostics_config = node_config.diagnostics.clone().unwrap_or_default();
+    #[cfg(feature = "ai-diagnostics")]
+    if cli.autopilot {
+        diagnostics_config.enabled = true;
+        diagnostics_config.observe_only = false;
+        diagnostics_config.allow_self_healing_sre = true;
+        diagnostics_config.allow_peer_quarantine = true;
+        diagnostics_config.allow_rpc_shield = true;
+        diagnostics_config.allow_mempool_fee_tuning = true;
+        diagnostics_config.allow_tx_blacklist = true;
+        diagnostics_config.allow_autonomous_tuning = true;
+        if node_config.rpc.enable_mcp.is_none() {
+            node_config.rpc.enable_mcp = Some(true);
+        }
+        info!(
+            target: "neo::ai_agent",
+            "autopilot enabled: constitutionally clamped autonomous SRE & DoS defense active (consensus_restart remains opt-in)"
+        );
+    }
 
     let rpc_plugin_config_json =
         node_config.build_rpc_server_plugin_config_value(&protocol_settings)?;
@@ -439,23 +463,6 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
         crash_fatal_flag,
     );
 
-    #[cfg(feature = "ai-diagnostics")]
-    let mut diagnostics_config = node_config.diagnostics.clone().unwrap_or_default();
-    #[cfg(feature = "ai-diagnostics")]
-    if cli.autopilot {
-        diagnostics_config.enabled = true;
-        diagnostics_config.observe_only = false;
-        diagnostics_config.allow_self_healing_sre = true;
-        diagnostics_config.allow_peer_quarantine = true;
-        diagnostics_config.allow_rpc_shield = true;
-        diagnostics_config.allow_mempool_fee_tuning = true;
-        diagnostics_config.allow_tx_blacklist = true;
-        diagnostics_config.allow_autonomous_tuning = true;
-        info!(
-            target: "neo::ai_agent",
-            "autopilot enabled: constitutionally clamped autonomous SRE & DoS defense active (consensus_restart remains opt-in)"
-        );
-    }
     #[cfg(feature = "ai-diagnostics")]
     let protected_peer_ips: Vec<std::net::IpAddr> = protocol_settings
         .seed_list
@@ -599,23 +606,6 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
         state_verifier_is_temporary,
     )
     .await?;
-
-    if state_verifier_is_temporary && let Some(handlers) = system.state_commit_handlers() {
-        // Silence the temporary bootstrap MPT verifier before joining P2P so a
-        // default normal node stops computing StateRoots once sync finishes.
-        handlers.set_state_root_enabled(false);
-        if let Err(err) = handlers.shutdown_async_pipeline(std::time::Duration::from_secs(30)) {
-            warn!(
-                target: "neo::ncsp",
-                error = %err,
-                "failed to shut down temporary NCSP async StateRoot pipeline"
-            );
-        }
-        info!(
-            target: "neo::ncsp",
-            "temporary bootstrap StateService verifier disabled after sync"
-        );
-    }
 
     if state_verifier_is_temporary && let Some(handlers) = system.state_commit_handlers() {
         // Silence the temporary bootstrap MPT verifier before joining P2P so a

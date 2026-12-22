@@ -7,13 +7,9 @@
 //!    AES-256-GCM *data key* ([`ContentCipher::seal`]).
 //! 2. The data key itself is wrapped (KEM-style) by a [`KeyEncapsulation`]
 //!    provider, in one of two opt-in modes:
-//!    * [`KeyEncapsulation::CommitteeKey`] — a simulated Keypers committee
-//!      epoch key encapsulates the data key. Phase A implements *single
-//!      epoch key encapsulation*; splitting the epoch secret into `t`-of-`n`
-//!      threshold shares (Shamir secret sharing or a threshold-encryption
-//!      scheme such as Shoup-style threshold BLS) is deliberately left as a
-//!      future extension — the [`KeyEncapsulation`] and [`MempoolCiphertext`]
-//!      interfaces are the seams where share splitting plugs in.
+//!    * [`KeyEncapsulation::MlKem768`] — post-quantum NIST FIPS 203 public-key
+//!      encapsulation (only the 1,184-byte encapsulation key is exposed to
+//!      external clients).
 //!    * [`KeyEncapsulation::TeeSealed`] — the enclave sealing key (via
 //!      [`crate::tee::enclave::seal_data`]) encapsulates the data key, with the
 //!      same external rollback-floor witness checks as
@@ -32,7 +28,7 @@
 //! ```text
 //! offset  field
 //! 0       version (u8)                = CIPHERTEXT_VERSION
-//! 1       KEM mode (u8)               = MODE_COMMITTEE_KEY | MODE_TEE_SEALED_KEY
+//! 1       KEM mode (u8)               = MODE_TEE_SEALED_KEY | MODE_ML_KEM_768
 //! 2..10   epoch id (u64, little-endian)
 //! 10..12  encapsulated key material length (u16, little-endian)
 //! 12..    encapsulated key material (KEM-specific)
@@ -59,7 +55,7 @@
 
 #[cfg(test)]
 use crate::tee::enclave::rollback_floor;
-use crate::tee::enclave::{KeyDerivationParams, SealedData, TeeEnclave, derive_key_hkdf};
+use crate::tee::enclave::{SealedData, TeeEnclave};
 use crate::tee::error::{TeeError, TeeResult};
 use aes_gcm::{
     Aes256Gcm, Nonce,
@@ -72,9 +68,6 @@ use zeroize::Zeroizing;
 
 /// Version byte of the [`MempoolCiphertext`] envelope format.
 pub const CIPHERTEXT_VERSION: u8 = 1;
-
-/// KEM mode byte: simulated committee epoch-key encapsulation.
-pub const MODE_COMMITTEE_KEY: u8 = 0;
 
 /// KEM mode byte: enclave-sealed key encapsulation (rollback-floor protected).
 pub const MODE_TEE_SEALED_KEY: u8 = 1;
@@ -97,166 +90,8 @@ const NONCE_LEN: usize = 12;
 /// Fixed envelope header length: version(1) + mode(1) + epoch id(8) + kem len(2).
 const ENVELOPE_HEADER_LEN: usize = 12;
 
-/// HKDF context used to derive the committee epoch wrapping key.
-const COMMITTEE_KEM_CONTEXT: &str = "neo-tee-mempool-committee-epoch-v1";
 /// Domain-separated enclave sealing context for mempool KEM blobs.
 const SEALED_KEM_CONTEXT: &str = "mempool-kem";
-
-/// A simulated Keypers committee epoch key.
-///
-/// Phase A implements *single epoch key* encapsulation: the epoch "public
-/// key" is the symmetric epoch key itself, because in simulation there is no
-/// committee to distribute shares to. The decapsulation holder must possess
-/// the epoch secret.
-///
-/// # Future work: t-of-n threshold shares
-///
-/// The production Keypers-style design splits the epoch secret into `n`
-/// shares (Shamir secret sharing, or a native threshold-encryption scheme
-/// such as threshold BLS/Shoup) so that any `t` committee members can combine
-/// their decapsulation shares to recover the data key while no fewer than
-/// `t` can. The intended interface is:
-///
-/// ```text
-/// CommitteeEpochKey::generate(epoch_id)
-///     .split_into_shares(t, n) -> (epoch_public_key, Vec<Share>)
-/// CommitteeShares::combine(shares) -> DecapsulationKey
-/// ```
-///
-/// Only the `generate`/encapsulate/decapsulate single-key surface is
-/// implemented here; share splitting is deliberately deferred.
-pub struct CommitteeEpochKey {
-    epoch_id: u64,
-    secret: Zeroizing<[u8; 32]>,
-}
-
-impl fmt::Debug for CommitteeEpochKey {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // Never print the secret, even in trace logs.
-        f.debug_struct("CommitteeEpochKey")
-            .field("epoch_id", &self.epoch_id)
-            .field("secret", &"<redacted>")
-            .finish()
-    }
-}
-
-impl CommitteeEpochKey {
-    /// Generate a fresh random epoch key for the given epoch.
-    pub fn generate(epoch_id: u64) -> Self {
-        let secret = random::random_array::<DATA_KEY_LEN>();
-        Self {
-            epoch_id,
-            secret: Zeroizing::new(secret),
-        }
-    }
-
-    /// Build an epoch key from explicit secret material (provisioning/tests).
-    pub fn from_secret(epoch_id: u64, secret: [u8; 32]) -> Self {
-        Self {
-            epoch_id,
-            secret: Zeroizing::new(secret),
-        }
-    }
-
-    /// The epoch this key is valid for.
-    pub fn epoch_id(&self) -> u64 {
-        self.epoch_id
-    }
-
-    /// The epoch public key material.
-    ///
-    /// Simulation caveat: Phase A uses a symmetric epoch key, so the "public
-    /// key" IS the secret. A production KEM replaces this with an asymmetric
-    /// (or threshold) public key that can encapsulate without being able to
-    /// decapsulate; the caller-visible shape stays identical.
-    pub fn public_key(&self) -> [u8; 32] {
-        *self.secret
-    }
-
-    /// Derive the AES-256 wrapping key for this epoch via HKDF-SHA256.
-    fn wrapping_key(&self) -> TeeResult<Zeroizing<[u8; 32]>> {
-        let params = KeyDerivationParams {
-            base_key: &self.secret,
-            context: COMMITTEE_KEM_CONTEXT,
-            salt: Some(b"neo-tee-mempool-kem"),
-        };
-        derive_key_hkdf(params).map(Zeroizing::new)
-    }
-
-    /// Wrap (encapsulate) a data key under the epoch key.
-    fn encapsulate(&self, data_key: &[u8; DATA_KEY_LEN], tx_hash: &[u8; 32]) -> TeeResult<Vec<u8>> {
-        let wrapping_key = self.wrapping_key()?;
-        let nonce_bytes = random::random_array::<NONCE_LEN>();
-
-        let cipher = aead_cipher(wrapping_key.as_slice(), "committee KEM cipher")?;
-        let aad = committee_kem_aad(self.epoch_id, tx_hash);
-        let wrapped = cipher
-            .encrypt(
-                Nonce::from_slice(&nonce_bytes),
-                Payload {
-                    msg: data_key,
-                    aad: &aad,
-                },
-            )
-            .map_err(|e| {
-                TeeError::SealingFailed(format!("committee KEM encapsulation failed: {e}"))
-            })?;
-
-        let mut material = Vec::with_capacity(NONCE_LEN + wrapped.len());
-        material.extend_from_slice(&nonce_bytes);
-        material.extend_from_slice(&wrapped);
-        Ok(material)
-    }
-
-    /// Unwrap (decapsulate) a data key previously encapsulated for this epoch.
-    fn decapsulate(
-        &self,
-        epoch_id: u64,
-        material: &[u8],
-        tx_hash: &[u8; 32],
-    ) -> TeeResult<Zeroizing<[u8; DATA_KEY_LEN]>> {
-        if epoch_id != self.epoch_id {
-            return Err(TeeError::CryptoError(format!(
-                "ciphertext epoch {epoch_id} does not match committee epoch {}",
-                self.epoch_id
-            )));
-        }
-        if material.len() < NONCE_LEN + DATA_KEY_LEN {
-            return Err(TeeError::CryptoError(
-                "committee KEM material is too short".to_string(),
-            ));
-        }
-
-        let wrapping_key = self.wrapping_key()?;
-        let cipher = aead_cipher(wrapping_key.as_slice(), "committee KEM cipher")?;
-        let aad = committee_kem_aad(self.epoch_id, tx_hash);
-        let data_key = Zeroizing::new(
-            cipher
-                .decrypt(
-                    Nonce::from_slice(&material[..NONCE_LEN]),
-                    Payload {
-                        msg: &material[NONCE_LEN..],
-                        aad: &aad,
-                    },
-                )
-                .map_err(|e| {
-                    TeeError::UnsealingFailed(format!(
-                        "committee KEM decapsulation failed (wrong epoch key or tampered material): {e}"
-                    ))
-                })?,
-        );
-
-        if data_key.len() != DATA_KEY_LEN {
-            return Err(TeeError::UnsealingFailed(
-                "committee KEM unwrapped a data key of unexpected length".to_string(),
-            ));
-        }
-
-        let mut key = [0u8; DATA_KEY_LEN];
-        key.copy_from_slice(&data_key);
-        Ok(Zeroizing::new(key))
-    }
-}
 
 /// Post-quantum `ML-KEM-768` (NIST FIPS 203) epoch keypair for public-key-only
 /// encrypted mempool intake.
@@ -412,12 +247,10 @@ impl MlKem768KemKey {
 /// KEM-style key encapsulation provider for mempool content encryption.
 ///
 /// Wraps a per-payload random AES-256 data key so that only the configured
-/// decapsulation authority (the simulated committee epoch, the enclave
-/// sealing key, or a post-quantum `ML-KEM-768` keypair) can recover it.
+/// decapsulation authority (the enclave sealing key or a post-quantum
+/// `ML-KEM-768` keypair) can recover it.
 #[derive(Debug)]
 pub enum KeyEncapsulation {
-    /// Simulated Keypers committee: a single epoch key encapsulates data keys.
-    CommitteeKey(CommitteeEpochKey),
     /// Enclave sealing key encapsulates data keys, guarded by the external
     /// rollback floor witness (same acceptance rule as `SealedKey::unseal`).
     TeeSealed(Arc<TeeEnclave>),
@@ -430,7 +263,6 @@ impl KeyEncapsulation {
     /// Envelope mode byte for this KEM mode.
     pub fn mode_byte(&self) -> u8 {
         match self {
-            Self::CommitteeKey(_) => MODE_COMMITTEE_KEY,
             Self::TeeSealed(_) => MODE_TEE_SEALED_KEY,
             Self::MlKem768(_) => MODE_ML_KEM_768,
         }
@@ -439,7 +271,6 @@ impl KeyEncapsulation {
     /// Envelope epoch id for this KEM mode.
     pub fn epoch_id(&self) -> u64 {
         match self {
-            Self::CommitteeKey(key) => key.epoch_id(),
             Self::TeeSealed(_) => TEE_SEALED_EPOCH_ID,
             Self::MlKem768(key) => key.epoch_id(),
         }
@@ -450,14 +281,13 @@ impl KeyEncapsulation {
     pub fn public_key_bytes(&self) -> Option<Vec<u8>> {
         match self {
             Self::MlKem768(key) => Some(key.public_key().to_vec()),
-            Self::CommitteeKey(_) | Self::TeeSealed(_) => None,
+            Self::TeeSealed(_) => None,
         }
     }
 
     /// Encapsulate a data key, returning mode-specific KEM material.
     fn encapsulate(&self, data_key: &[u8; DATA_KEY_LEN], tx_hash: &[u8; 32]) -> TeeResult<Vec<u8>> {
         match self {
-            Self::CommitteeKey(key) => key.encapsulate(data_key, tx_hash),
             Self::TeeSealed(enclave) => {
                 // Each encapsulation burns one monotonic counter tick and the
                 // rollback floor is raised to cover it (mirrors
@@ -487,14 +317,6 @@ impl KeyEncapsulation {
         tx_hash: &[u8; 32],
     ) -> TeeResult<Zeroizing<[u8; DATA_KEY_LEN]>> {
         match self {
-            Self::CommitteeKey(key) => {
-                if mode != MODE_COMMITTEE_KEY {
-                    return Err(TeeError::CryptoError(format!(
-                        "KEM mode mismatch: committee provider cannot decapsulate mode {mode}"
-                    )));
-                }
-                key.decapsulate(epoch_id, material, tx_hash)
-            }
             Self::TeeSealed(enclave) => {
                 if mode != MODE_TEE_SEALED_KEY {
                     return Err(TeeError::CryptoError(format!(
@@ -550,7 +372,7 @@ impl KeyEncapsulation {
 pub struct MempoolCiphertext {
     /// Envelope format version (`CIPHERTEXT_VERSION`).
     pub version: u8,
-    /// KEM mode byte (`MODE_COMMITTEE_KEY` or `MODE_TEE_SEALED_KEY`).
+    /// KEM mode byte (`MODE_TEE_SEALED_KEY` or `MODE_ML_KEM_768`).
     pub mode: u8,
     /// Epoch id the data key was encapsulated for.
     pub epoch_id: u64,
@@ -611,7 +433,7 @@ impl MempoolCiphertext {
         }
 
         let mode = bytes[1];
-        if mode != MODE_COMMITTEE_KEY && mode != MODE_TEE_SEALED_KEY && mode != MODE_ML_KEM_768 {
+        if mode != MODE_TEE_SEALED_KEY && mode != MODE_ML_KEM_768 {
             return Err(TeeError::SerializationError(format!(
                 "unknown mempool ciphertext KEM mode {mode}"
             )));
@@ -840,15 +662,6 @@ fn aead_cipher(key: &[u8], what: &str) -> TeeResult<Aes256Gcm> {
 fn content_aad(header: &[u8; 10], tx_hash: &[u8; 32]) -> Vec<u8> {
     let mut aad = Vec::with_capacity(10 + 32);
     aad.extend_from_slice(header);
-    aad.extend_from_slice(tx_hash);
-    aad
-}
-
-/// AAD for the committee KEM layer.
-fn committee_kem_aad(epoch_id: u64, tx_hash: &[u8; 32]) -> Vec<u8> {
-    let mut aad = Vec::with_capacity(31 + 8 + 32);
-    aad.extend_from_slice(b"neo-tee-mempool-kem-committee");
-    aad.extend_from_slice(&epoch_id.to_le_bytes());
     aad.extend_from_slice(tx_hash);
     aad
 }

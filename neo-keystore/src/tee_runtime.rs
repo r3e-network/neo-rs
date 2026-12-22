@@ -11,8 +11,7 @@ use crate::tee::{
     wallet::TeeWalletProvider,
 };
 use crate::tee_mempool::{
-    CommitteeEpochKey, FairOrderingPolicy, KeyEncapsulation, MlKem768KemKey, TeeMempool,
-    TeeMempoolConfig,
+    FairOrderingPolicy, KeyEncapsulation, MlKem768KemKey, TeeMempool, TeeMempoolConfig,
 };
 use neo_cryptography::Hex;
 use parking_lot::RwLock;
@@ -94,15 +93,8 @@ fn pinned_sgx_identity(
 ///
 /// Produced from the `[privacy]` config section; `None` everywhere else means
 /// privacy mode is off and the pre-privacy behavior is kept byte-for-byte.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub enum PrivacyEncryption {
-    /// Committee epoch key material explicitly provisioned via config.
-    CommitteeKey {
-        /// Keyper committee epoch identifier.
-        epoch_id: u64,
-        /// 32-byte committee epoch encryption secret.
-        secret: zeroize::Zeroizing<[u8; 32]>,
-    },
     /// Enclave sealing key encapsulates payload keys (rollback-floor guarded).
     TeeSealedKey,
     /// Post-quantum `ML-KEM-768` (NIST FIPS 203) public-key encapsulation.
@@ -110,26 +102,6 @@ pub enum PrivacyEncryption {
         /// Key epoch identifier.
         epoch_id: u64,
     },
-}
-
-/// C-7: hand-written `Debug` that never prints the committee epoch secret.
-/// This enum is logged (e.g. `mode = ?mode`) and may end up in diagnostics,
-/// so deriving `Debug` would leak the content-encryption key.
-impl std::fmt::Debug for PrivacyEncryption {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::CommitteeKey { epoch_id, .. } => f
-                .debug_struct("CommitteeKey")
-                .field("epoch_id", epoch_id)
-                .field("secret", &"[REDACTED]")
-                .finish(),
-            Self::TeeSealedKey => f.write_str("TeeSealedKey"),
-            Self::MlKem768 { epoch_id } => f
-                .debug_struct("MlKem768")
-                .field("epoch_id", epoch_id)
-                .finish(),
-        }
-    }
 }
 
 /// Operator environment overrides supplied by the host binary (`neo-node`).
@@ -225,55 +197,15 @@ impl PrivacyEncryption {
     ///
     /// Fails closed on unknown modes or missing/invalid key material so that
     /// startup names exactly what is missing.
-    pub fn resolve(
-        encryption_mode: &str,
-        committee_epoch_key_hex: Option<&str>,
-        committee_epoch_id: Option<u64>,
-        allow_plaintext: bool,
-    ) -> Result<Self, String> {
+    pub fn resolve(encryption_mode: &str, epoch_id: Option<u64>) -> Result<Self, String> {
         match encryption_mode {
-            "committee_key" => {
-                if !cfg!(debug_assertions) && !allow_plaintext {
-                    return Err(
-                        "privacy: plaintext committee_epoch_key_hex in TOML is refused in release \
-                         builds; deliver epoch keys in RAM via tee::epoch_grant::EpochKeyGrant \
-                         (or set NEO_TEE_ALLOW_PLAINTEXT_EPOCH_KEY=1 explicitly for lab testing)"
-                            .to_string(),
-                    );
-                }
-                if committee_epoch_key_hex.is_some() {
-                    warn!(
-                        target: "neo::tee",
-                        "using plaintext committee_epoch_key_hex from config (prefer EpochKeyGrant for production TEEs)"
-                    );
-                }
-                let hex_text = committee_epoch_key_hex.map(str::trim).ok_or_else(|| {
-                    "privacy: encryption_mode = \"committee_key\" requires \
-                         committee_epoch_key_hex (64 hex chars)"
-                        .to_string()
-                })?;
-                let bytes = Hex::try_decode(hex_text).map_err(|err| {
-                    format!("privacy: committee_epoch_key_hex is not valid hex: {err}")
-                })?;
-                let secret: [u8; 32] = bytes.try_into().map_err(|bytes: Vec<u8>| {
-                    format!(
-                        "privacy: committee_epoch_key_hex must be exactly 32 bytes \
-                         (64 hex chars), got {} bytes",
-                        bytes.len()
-                    )
-                })?;
-                Ok(Self::CommitteeKey {
-                    epoch_id: committee_epoch_id.unwrap_or(1),
-                    secret: zeroize::Zeroizing::new(secret),
-                })
-            }
             "tee_sealed_key" => Ok(Self::TeeSealedKey),
             "ml_kem_768" => Ok(Self::MlKem768 {
-                epoch_id: committee_epoch_id.unwrap_or(1),
+                epoch_id: epoch_id.unwrap_or(1),
             }),
             other => Err(format!(
                 "privacy: unknown encryption_mode \"{other}\" \
-                 (expected \"ml_kem_768\", \"committee_key\", or \"tee_sealed_key\")"
+                 (expected \"ml_kem_768\" or \"tee_sealed_key\")"
             )),
         }
     }
@@ -477,22 +409,13 @@ impl TeeRuntime {
         // (`encrypt_contents: false`, `TeeMempool::new`). Privacy-on paths
         // enable content encryption:
         // - `tee_sealed_key`: the enclave sealing key encapsulates payload keys.
-        // - `committee_key`: neo-tee provisions a fresh random epoch key per
-        //   start (restart = new epoch) for the mempool-internal mirror; the
-        //   client-facing intake KEM below uses the explicitly configured
-        //   `committee_epoch_key_hex` secret.
         let mempool_config = TeeMempoolConfig {
             capacity: mempool_capacity,
             ordering_policy: policy,
             batch_interval: Duration::from_millis(100),
             encrypt_contents: privacy.is_some(),
         };
-        // Client-facing intake KEM shared with the TEE mempool so submitted
-        // encrypted envelopes and deferred `resolve_pending` use the same key.
         let intake_kem = match privacy {
-            Some(PrivacyEncryption::CommitteeKey { epoch_id, secret }) => Some(Arc::new(
-                KeyEncapsulation::CommitteeKey(CommitteeEpochKey::from_secret(*epoch_id, **secret)),
-            )),
             Some(PrivacyEncryption::TeeSealedKey) => {
                 Some(Arc::new(KeyEncapsulation::TeeSealed(enclave.clone())))
             }

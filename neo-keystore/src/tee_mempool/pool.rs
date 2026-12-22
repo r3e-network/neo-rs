@@ -7,9 +7,7 @@
 
 use crate::tee::enclave::TeeEnclave;
 use crate::tee::error::{TeeError, TeeResult};
-use crate::tee_mempool::crypto::{
-    CommitteeEpochKey, ContentCipher, KeyEncapsulation, MempoolCiphertext,
-};
+use crate::tee_mempool::crypto::{ContentCipher, KeyEncapsulation, MempoolCiphertext};
 use crate::tee_mempool::fair_ordering::{
     FairOrderingPolicy, OrderingKey, TransactionTiming, compute_ordering_key,
     compute_threshold_decrypted_ordering_key,
@@ -81,14 +79,12 @@ pub enum ContentState {
     },
 }
 
-/// KEM mode selection for mempool content encryption (Phase A).
+/// KEM mode selection for mempool content encryption.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EncryptionMode {
-    /// Simulated Keypers committee: a single epoch key encapsulates the
-    /// per-payload data keys (threshold share splitting is future work,
-    /// see `crate::tee_mempool::crypto::CommitteeEpochKey`).
-    CommitteeKey {
-        /// The committee epoch the pool seals contents for.
+    /// Post-quantum `ML-KEM-768` (FIPS 203) public-key encapsulation.
+    MlKem768 {
+        /// The epoch identifier bound to the keypair.
         epoch_id: u64,
     },
     /// The enclave sealing key encapsulates data keys, protected by the

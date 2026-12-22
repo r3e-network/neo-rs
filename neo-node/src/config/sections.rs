@@ -59,13 +59,10 @@ pub(crate) struct TeeSection {
 pub(crate) struct PrivacySection {
     /// Master switch for privacy mode. Strictly opt-in; default off.
     pub enabled: bool,
-    /// Content-encryption key encapsulation mode: `"committee_key"` or
-    /// `"tee_sealed_key"`.
+    /// Content-encryption key encapsulation mode: `"ml_kem_768"` (default,
+    /// NIST FIPS 203 post-quantum) or `"tee_sealed_key"`.
     pub encryption_mode: String,
-    /// Committee epoch key, hex-encoded (exactly 32 bytes / 64 hex chars).
-    /// Required when `encryption_mode = "committee_key"` and `enabled = true`.
-    pub committee_epoch_key_hex: Option<String>,
-    /// Committee epoch id bound to the configured epoch key. Defaults to 1.
+    /// Epoch id bound to the configured keypair. Defaults to 1.
     pub committee_epoch_id: Option<u64>,
 }
 
@@ -74,10 +71,6 @@ impl fmt::Debug for PrivacySection {
         f.debug_struct("PrivacySection")
             .field("enabled", &self.enabled)
             .field("encryption_mode", &self.encryption_mode)
-            .field(
-                "committee_epoch_key_hex",
-                &self.committee_epoch_key_hex.as_ref().map(|_| "[REDACTED]"),
-            )
             .field("committee_epoch_id", &self.committee_epoch_id)
             .finish()
     }
@@ -88,7 +81,6 @@ impl Default for PrivacySection {
         Self {
             enabled: false,
             encryption_mode: "ml_kem_768".to_string(),
-            committee_epoch_key_hex: None,
             committee_epoch_id: None,
         }
     }
@@ -777,22 +769,12 @@ mod privacy_section_tests {
     use super::*;
 
     #[test]
-    fn privacy_section_debug_redacts_epoch_key() {
-        let secret_hex = "deadbeefcafebabe".repeat(4); // 64 hex chars
-        let section = PrivacySection {
-            enabled: true,
-            encryption_mode: "committee_key".to_string(),
-            committee_epoch_key_hex: Some(secret_hex.clone()),
-            committee_epoch_id: Some(7),
-        };
-
+    fn privacy_section_defaults_to_ml_kem_768() {
+        let section = PrivacySection::default();
+        assert!(!section.enabled);
+        assert_eq!(section.encryption_mode, "ml_kem_768");
+        assert!(section.committee_epoch_id.is_none());
         let rendered = format!("{section:?}");
-        assert!(rendered.contains("[REDACTED]"), "unexpected: {rendered}");
-        assert!(!rendered.contains(&secret_hex), "secret leaked: {rendered}");
-        assert!(rendered.contains("committee_key"), "unexpected: {rendered}");
-        assert!(rendered.contains('7'), "unexpected: {rendered}");
-
-        let unset = format!("{:?}", PrivacySection::default());
-        assert!(!unset.contains("[REDACTED]"), "unexpected: {unset}");
+        assert!(rendered.contains("ml_kem_768"), "unexpected: {rendered}");
     }
 }

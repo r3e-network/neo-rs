@@ -26,13 +26,8 @@ mod pool;
 
 #[cfg(test)]
 pub use batcher::{ContractBatchScheduler, ExecBatch, SchedulingMetrics};
-pub use crypto::{
-    CIPHERTEXT_VERSION, MODE_COMMITTEE_KEY, MODE_ML_KEM_768, MODE_TEE_SEALED_KEY,
-    TEE_SEALED_EPOCH_ID,
-};
-pub use crypto::{
-    CommitteeEpochKey, ContentCipher, KeyEncapsulation, MempoolCiphertext, MlKem768KemKey,
-};
+pub use crypto::{CIPHERTEXT_VERSION, MODE_ML_KEM_768, MODE_TEE_SEALED_KEY, TEE_SEALED_EPOCH_ID};
+pub use crypto::{ContentCipher, KeyEncapsulation, MempoolCiphertext, MlKem768KemKey};
 pub use fair_ordering::FairOrderingPolicy;
 #[cfg(test)]
 pub use pool::ContentState;

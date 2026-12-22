@@ -24,8 +24,7 @@ impl TeeMempool {
     }
 
     /// Resolve every `Encrypted` entry using an explicit [`KeyEncapsulation`]
-    /// (e.g., a post-quantum [`crate::tee_mempool::MlKem768KemKey`] or a
-    /// [`CommitteeEpochKey`] reconstructed from threshold shares).
+    /// (e.g., a post-quantum [`crate::tee_mempool::MlKem768KemKey`]).
     ///
     /// In plaintext mode this is a no-op returning an empty summary.
     pub fn resolve_pending_with_kem(&self, kem: &KeyEncapsulation) -> ResolveSummary {
