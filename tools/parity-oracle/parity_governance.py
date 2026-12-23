@@ -198,21 +198,22 @@ def suite_governance(
     u_man1 = json.dumps({"name": "UpdProbe", "groups": [], "features": {}, "supportedstandards": [], "abi": u_abi, "permissions": [{"contract": "*", "methods": "*"}], "trusts": [], "extra": None}, separators=(",", ":"))
     u_man_renamed = json.dumps({"name": "UpdProbeRenamed", "groups": [], "features": {}, "supportedstandards": [], "abi": u_abi, "permissions": [{"contract": "*", "methods": "*"}], "trusts": [], "extra": None}, separators=(",", ":"))
 
-    # Block 1: deploy UpdProbe, committee sets whitelist fee on UpdProbe.ping
+    # Block 1: deploy UpdProbe (Neo v3.11.6 #4928 removed fee whitelist; verified separately below)
     sb_u1 = (
         sb_cls()
         .call_contract(gas_le, "transfer", call_all, [lambda s: s.push_bytes(bft_acct), lambda s: s.push_bytes(comm_acct), lambda s: s.push_int(100_000_000_000), lambda s: s.op("PUSHNULL")]).op("ASSERT")
         .call_contract(cm_le, "deploy", call_all, [lambda s: s.push_bytes(u_nef1), lambda s: s.push_str(u_man1)]).op("DROP")
-        .call_contract(policy_le, "setWhitelistFeeContract", call_all, [lambda s: s.push_bytes(u_hash), lambda s: s.push_str("ping"), lambda s: s.push_int(0), lambda s: s.push_int(777)]).op("DROP")
         .op("RET")
     )
     tx_u1 = build_custom_tx(api, [(bft_acct, 0x80), (comm_acct, 0x80)], sb_u1.to_bytes(), sys_fee=5_000_000_000, nonce=3200)
-    # Block 2: NEF-only update (manifest = NULL -> triggers CleanWhitelist on UpdProbe!), manifest-only update, invalid both-null (FAULT), rename (FAULT)
+    # Block 2: NEF-only update, manifest-only update, invalid both-null (FAULT), rename (FAULT), plus removed whitelist FAULTs
     tx_u2_nef_only = build_custom_tx(api, [(bft_acct, 0x01)], sb_cls().call_contract(u_hash, "doUpdate", call_all, [lambda s: s.push_bytes(u_nef2), lambda s: s.op("PUSHNULL"), lambda s: s.op("PUSHNULL")]).op("DROP").op("RET").to_bytes(), sys_fee=1_000_000_000, nonce=3201)
     tx_u2_man_only = build_custom_tx(api, [(bft_acct, 0x01)], sb_cls().call_contract(u_hash, "doUpdate", call_all, [lambda s: s.op("PUSHNULL"), lambda s: s.push_str(u_man1), lambda s: s.op("PUSHNULL")]).op("DROP").op("RET").to_bytes(), sys_fee=1_000_000_000, nonce=3202)
     tx_u2_both_null = build_custom_tx(api, [(bft_acct, 0x01)], sb_cls().call_contract(u_hash, "doUpdate", call_all, [lambda s: s.op("PUSHNULL"), lambda s: s.op("PUSHNULL"), lambda s: s.op("PUSHNULL")]).op("DROP").op("RET").to_bytes(), sys_fee=200_000_000, nonce=3203)
     tx_u2_rename = build_custom_tx(api, [(bft_acct, 0x01)], sb_cls().call_contract(u_hash, "doUpdate", call_all, [lambda s: s.op("PUSHNULL"), lambda s: s.push_str(u_man_renamed), lambda s: s.op("PUSHNULL")]).op("DROP").op("RET").to_bytes(), sys_fee=200_000_000, nonce=3204)
     tx_u2_non_contract = build_custom_tx(api, [(bft_acct, 0x01)], sb_cls().call_contract(cm_le, "update", call_all, [lambda s: s.push_bytes(u_nef2), lambda s: s.op("PUSHNULL")]).op("DROP").op("RET").to_bytes(), sys_fee=200_000_000, nonce=3205)
+    tx_u2_set_wl_removed = build_custom_tx(api, [(bft_acct, 0x80), (comm_acct, 0x80)], sb_cls().call_contract(policy_le, "setWhitelistFeeContract", call_all, [lambda s: s.push_bytes(u_hash), lambda s: s.push_str("ping"), lambda s: s.push_int(0), lambda s: s.push_int(777)]).op("DROP").op("RET").to_bytes(), sys_fee=200_000_000, nonce=3206)
+    tx_u2_rem_wl_removed = build_custom_tx(api, [(bft_acct, 0x80), (comm_acct, 0x80)], sb_cls().call_contract(policy_le, "removeWhitelistFeeContract", call_all, [lambda s: s.push_bytes(u_hash), lambda s: s.push_str("ping"), lambda s: s.push_int(0)]).op("DROP").op("RET").to_bytes(), sys_fee=200_000_000, nonce=3207)
     check(
         "gov_update_clean_whitelist_and_partial_update_edges",
         {
@@ -221,10 +222,10 @@ def suite_governance(
             "mode": "single",
             "blocks": [
                 {"txs": [tx_u1.hex()]},
-                {"txs": [tx_u2_nef_only.hex(), tx_u2_man_only.hex(), tx_u2_both_null.hex(), tx_u2_rename.hex(), tx_u2_non_contract.hex()]},
+                {"txs": [tx_u2_nef_only.hex(), tx_u2_man_only.hex(), tx_u2_both_null.hex(), tx_u2_rename.hex(), tx_u2_non_contract.hex(), tx_u2_set_wl_removed.hex(), tx_u2_rem_wl_removed.hex()]},
             ],
         },
-        [["HALT"], ["HALT", "HALT", "FAULT", "FAULT", "FAULT"]],
+        [["HALT"], ["HALT", "HALT", "FAULT", "FAULT", "FAULT", "FAULT", "FAULT"]],
     )
 
     # ------------------------------------------------------------------

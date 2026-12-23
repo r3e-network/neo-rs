@@ -35,9 +35,16 @@ internal static class StateOps
         {
             const byte prefix = 8;
             var skey = new KeyBuilder(NativeContract.ContractManagement.Id, prefix).Add(scriptHash);
-            return trie.TryGetValue(skey.ToArray(), out var value)
-                ? value.AsSerializable<Neo.SmartContract.StorageItem>().GetInteroperable<ContractState>()
-                : null;
+            byte[]? value;
+            try
+            {
+                if (!trie.TryGetValue(skey.ToArray(), out value)) return null;
+            }
+            catch (InvalidOperationException ex)
+            {
+                throw new RpcException(RpcError.UnknownContract.WithData(ex.Message));
+            }
+            return value.AsSerializable<Neo.SmartContract.StorageItem>().GetInteroperable<ContractState>();
         }
 
         private static StorageKey ParseStorageKey(byte[] data)
@@ -93,7 +100,7 @@ internal static class StateOps
             var contract = GetHistoricalContractState(trie, scriptHash).NotNull_Or(RpcError.UnknownContract);
             var skey = new StorageKey() { Id = contract.Id, Key = key };
             if (!trie.TryGetValue(skey.ToArray(), out var value))
-                throw new RpcException(RpcError.UnknownStorageItem);
+                throw new RpcException(RpcError.InvalidParams.WithData("Unknown storage key"));
             return Convert.ToBase64String(value);
         }
 
@@ -127,9 +134,9 @@ internal static class StateOps
                 for (ulong i = 0; i < count; i++)
                     proofs.Add(reader.ReadVarBytes());
             }
-            catch
+            catch (Exception ex) when (ex is EndOfStreamException or FormatException)
             {
-                throw new RpcException(RpcError.InvalidProof);
+                throw new RpcException(RpcError.InvalidParams.WithData(ex.Message));
             }
 
             try
@@ -141,9 +148,9 @@ internal static class StateOps
             {
                 throw;
             }
-            catch
+            catch (Exception ex) when (ex is EndOfStreamException or FormatException)
             {
-                throw new RpcException(RpcError.InvalidProof);
+                throw new RpcException(RpcError.InvalidParams.WithData(ex.Message));
             }
         }
 
@@ -152,6 +159,8 @@ internal static class StateOps
         {
             CheckRootHash(rootHash);
             key ??= [];
+            if (key.Length > 0 && !key.AsSpan().StartsWith(prefix))
+                throw new RpcException(RpcError.InvalidParams.WithData("Invalid start key"));
             count = count <= 0 ? MaxFindResultItems : count;
             count = Math.Min(count, MaxFindResultItems);
 

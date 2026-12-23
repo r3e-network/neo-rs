@@ -209,6 +209,51 @@ fn upstream_receipt_disagreement_and_missing_logs_are_rejected() {
     assert!(compare_evidence(primary, secondary).is_err());
 }
 
+#[test]
+fn offline_reference_gate_fails_closed_on_mismatch_missing_and_gaps() {
+    use super::offline_run::ReferenceGate;
+    let dir = tempfile::tempdir().unwrap();
+    let roots = [
+        neo_primitives::UInt256::from([1_u8; 32]),
+        neo_primitives::UInt256::from([2_u8; 32]),
+        neo_primitives::UInt256::from([3_u8; 32]),
+    ];
+    let path = dir.path().join("reference.jsonl");
+    let text = format!(
+        "{{\"height\":2,\"roothash\":\"{}\"}}\n{{\"height\":0,\"roothash\":\"{}\"}}\n{{\"height\":1,\"roothash\":\"{}\"}}\n",
+        roots[2], roots[0], roots[1]
+    );
+    std::fs::write(&path, text).unwrap();
+    let mut gate = ReferenceGate::build(&path, 0, 2, dir.path()).unwrap();
+    assert!(gate.verify(0, roots[0]).is_ok());
+    assert!(gate.verify(2, roots[2]).is_err());
+
+    let mut gate = ReferenceGate::build(&path, 0, 2, dir.path()).unwrap();
+    assert!(gate.verify(0, roots[1]).is_err());
+
+    let gap_path = dir.path().join("gap.jsonl");
+    std::fs::write(
+        &gap_path,
+        format!(
+            "{{\"height\":0,\"roothash\":\"{}\"}}\n{{\"height\":2,\"roothash\":\"{}\"}}\n",
+            roots[0], roots[2]
+        ),
+    )
+    .unwrap();
+    assert!(ReferenceGate::build(&gap_path, 0, 2, dir.path()).is_err());
+
+    let conflict_path = dir.path().join("conflict.jsonl");
+    std::fs::write(
+        &conflict_path,
+        format!(
+            "{{\"height\":0,\"roothash\":\"{}\"}}\n{{\"height\":0,\"roothash\":\"{}\"}}\n{{\"height\":1,\"roothash\":\"{}\"}}\n",
+            roots[0], roots[1], roots[1]
+        ),
+    )
+    .unwrap();
+    assert!(ReferenceGate::build(&conflict_path, 0, 1, dir.path()).is_err());
+}
+
 fn write_test_package(bytes: &[u8]) -> tempfile::NamedTempFile {
     let mut file = tempfile::NamedTempFile::new().expect("offline package");
     file.as_file_mut().write_all(bytes).expect("write package");

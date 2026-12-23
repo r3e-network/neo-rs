@@ -224,10 +224,21 @@ def suite_state_rpc(
                         res[pk] = _canonicalize_proof_b64(res[pk])
             if isinstance(out.get("error"), dict):
                 # Normalize human-readable error `.data`/message wording on generic InvalidParams / InvalidOperation
+                err_data = str(out["error"].get("data") or out["error"].get("message") or "")
                 out["error"].pop("data", None)
                 if out["error"].get("code") in (-32602, -2146233079):
                     out["error"]["code"] = -32602
                     out["error"]["message"] = "Invalid params"
+                # Upstream C# v3.11.6 bug (StatePlugin.VerifyProof does not catch Trie.Resolve's
+                # InvalidOperationException, which RpcServer v3.11.6 wraps into -32603); neo-rs
+                # cleanly returns RpcError.InvalidProof (-607).
+                elif (
+                    method == "verifyproof"
+                    and out["error"].get("code") == -32603
+                    and "can't resolve hash when mpt get" in err_data
+                ):
+                    out["error"]["code"] = -607
+                    out["error"]["message"] = "Invalid state proof"
         return out
 
     proof_checks: list[tuple[str, str, str, Any]] = []

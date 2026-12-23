@@ -27,9 +27,11 @@ internal static class RpcOps
         var (perBlockJson, _) = Program.PersistChainIntoStore(store, settings, req, includeMpt: false, includeTxResults: false);
 
         using var system = new NeoSystem(settings, new SingleMemoryStoreProvider(store));
+        bool allowDiagnostic = req.TryGetProperty("allow_diagnostic", out var adEl) && adEl.GetBoolean();
         var rpcSettings = RpcServersSettings.Default with
         {
             SessionEnabled = true,
+            AllowDiagnostic = allowDiagnostic,
             MaxGasInvoke = 20_000_000_000L,
         };
         using var rpc = new RpcServer(system, rpcSettings);

@@ -20,9 +20,13 @@ impl From<ExecutionModeArg> for ExecutionMode {
 #[command(about = "Verify every MainNet block against two independent RPC upstreams")]
 pub(super) struct Args {
     /// Read an uncompressed official chain.N.acc file and replay it without RPC upstreams.
-    /// Offline mode proves local execution only; it does not claim cross-implementation parity.
+    /// Without --reference-roots, offline mode proves local execution only.
     #[arg(long)]
     pub(super) offline_package: Option<PathBuf>,
+    /// Compare every freshly executed offline block's state root against a C# reference JSONL.
+    /// Requires a fresh empty --data-path so the full verified prefix is proven in one run.
+    #[arg(long, requires = "offline_package")]
+    pub(super) reference_roots: Option<PathBuf>,
     /// Explicitly reconstruct a short missing audit tail from the package and persisted roots.
     #[arg(long)]
     pub(super) repair_offline_audit: bool,

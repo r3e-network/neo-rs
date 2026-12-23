@@ -28,6 +28,7 @@ sysinfo.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+neo-rpc-server.workspace = true
 
 [[bin]]
 name = "rust-state-processor"

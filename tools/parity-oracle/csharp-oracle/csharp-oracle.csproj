@@ -9,15 +9,15 @@
     <RootNamespace>CSharpParityOracle</RootNamespace>
     <InvariantGlobalization>true</InvariantGlobalization>
     <NoWarn>$(NoWarn);CS1591</NoWarn>
-    <NeoCoreSrc Condition="'$(NeoCoreSrc)' == ''">d:\Git\neo-core-v3.11.3</NeoCoreSrc>
-    <NeoNodeSrc Condition="'$(NeoNodeSrc)' == ''">d:\Git\neo-node-v3.11.3</NeoNodeSrc>
+    <NeoCoreSrc Condition="'$(NeoCoreSrc)' == ''">d:\Git\neo-core-v3.11.6</NeoCoreSrc>
+    <NeoNodeSrc Condition="'$(NeoNodeSrc)' == ''">d:\Git\neo-node-v3.11.6</NeoNodeSrc>
   </PropertyGroup>
 
   <ItemGroup>
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
     <ProjectReference Include="$(NeoCoreSrc)\src\Neo\Neo.csproj" />
     <ProjectReference Include="$(NeoNodeSrc)\src\Neo.ConsoleService\Neo.ConsoleService.csproj" />
-    <PackageReference Include="Neo.VM" Version="3.11.3" />
+    <PackageReference Include="Neo.VM" Version="3.11.5" />
   </ItemGroup>
 
   <ItemGroup>

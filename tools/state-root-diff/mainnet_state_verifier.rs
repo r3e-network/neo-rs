@@ -509,6 +509,11 @@ mod offline;
 mod offline_run;
 #[path = "mainnet_state_verifier/profile.rs"]
 mod profile;
+#[path = "sweep/reference.rs"]
+mod reference;
+#[allow(dead_code)]
+#[path = "sweep/reference_index.rs"]
+mod reference_index;
 #[path = "mainnet_state_verifier/verify.rs"]
 mod verify;
 

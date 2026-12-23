@@ -124,9 +124,14 @@ pub(crate) fn handle_rpc_batch(req: &Value, rt: &Runtime) -> Value {
         per_block_meta.push((h, b_hash));
     }
 
+    let allow_diagnostic = req
+        .get("allow_diagnostic")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let mut rpc_config = RpcServerConfig {
         network: settings.network,
         session_enabled: true,
+        allow_diagnostic,
         max_gas_invoke: 20_000_000_000,
         ..RpcServerConfig::default()
     };

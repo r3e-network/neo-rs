@@ -382,7 +382,7 @@ def suite_rpc(
             "exact",
         ),
         (
-            "invokescript_diagnostics",
+            "invokescript_diagnostics_denied_default",
             "invokescript",
             [base64.b64encode(diag_write_script).decode("ascii"), [], True],
             "exact",
@@ -486,4 +486,53 @@ def suite_rpc(
                 "rust": raw_r,
             })
 
-    return len(rpc_cases)
+    diag_cases = [
+        (
+            "invokescript_diagnostics_allowed",
+            "invokescript",
+            [base64.b64encode(diag_write_script).decode("ascii"), [], True],
+            "exact",
+        ),
+        (
+            "invokefunction_diagnostics_allowed",
+            "invokefunction",
+            [gas_hash, "symbol", [], [], True],
+            "exact",
+        ),
+    ]
+    diag_req = {
+        "op": "rpc_batch",
+        "hardfork": "huyao",
+        "allow_diagnostic": True,
+        "blocks": blocks_spec,
+        "calls": [{"method": m, "params": p} for _, m, p, _ in diag_cases],
+    }
+    diag_cs = cs.call(diag_req)
+    diag_rs = rs.call(diag_req)
+    if "harness_error" in diag_cs or "harness_error" in diag_rs:
+        failures.append({
+            "suite": "rpc",
+            "name": "rpc_batch_diag_setup",
+            "diff": f"harness error: cs={diag_cs.get('harness_error')} rs={diag_rs.get('harness_error')}",
+        })
+        return len(rpc_cases) + 1
+    d_cs_resps = diag_cs.get("responses", [])
+    d_rs_resps = diag_rs.get("responses", [])
+    for idx, (cname, method, params, mode) in enumerate(diag_cases):
+        raw_c = d_cs_resps[idx] if idx < len(d_cs_resps) else None
+        raw_r = d_rs_resps[idx] if idx < len(d_rs_resps) else None
+        c_val = _normalize_rpc_response(raw_c, normalize_error_text=(mode == "err_norm"))
+        r_val = _normalize_rpc_response(raw_r, normalize_error_text=(mode == "err_norm"))
+        diff = api["first_diff"](c_val, r_val)
+        if diff is not None:
+            failures.append({
+                "suite": "rpc",
+                "name": cname,
+                "diff": diff,
+                "method": method,
+                "params": params,
+                "csharp": raw_c,
+                "rust": raw_r,
+            })
+
+    return len(rpc_cases) + len(diag_cases)

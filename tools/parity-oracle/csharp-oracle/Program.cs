@@ -115,7 +115,7 @@ internal static class Program
     private static JsonObject HandleCapabilities() => new()
     {
         ["client"] = "csharp-neo",
-        ["version"] = "3.11.3",
+        ["version"] = "3.11.6",
         ["hardfork_schedule"] = true,
         ["hardforks"] = new JsonArray(
             "pre_aspidochelone", "aspidochelone", "basilisk", "cockatrice",
@@ -213,15 +213,15 @@ internal static class Program
         var store = new MemoryStore();
         var genesis = NeoSystem.CreateGenesisBlock(settings);
         var snapshot = new StoreCache(store.GetSnapshot());
-        RunSystemHook(TriggerType.OnPersist, snapshot, genesis, settings);
-        RunSystemHook(TriggerType.PostPersist, snapshot, genesis, settings);
         if (activateIara)
         {
             var hfKey = Encoding.ASCII.GetBytes("Iara");
             snapshot.Add(
                 StorageKey.Create(NativeContract.Policy.Id, 25, hfKey),
-                new StorageItem { Value = BitConverter.GetBytes(1u) });
+                new StorageItem { Value = BitConverter.GetBytes(0u) });
         }
+        RunSystemHook(TriggerType.OnPersist, snapshot, genesis, settings);
+        RunSystemHook(TriggerType.PostPersist, snapshot, genesis, settings);
         snapshot.Commit();
         return (store, genesis);
     }
@@ -1169,6 +1169,11 @@ internal static class Program
             };
             cache.Add(hashKey, new StorageItem(prevHeader.Hash.ToArray()));
             cache.Add(blockKey, new StorageItem(trimmed.ToArray()));
+            if (prevHeader.Version == 1 && !prevHeader.Witness.VerificationScript.IsEmpty)
+            {
+                var lastScriptKey = StorageKey.Create(NativeContract.Ledger.Id, (byte)13);
+                cache.GetAndChange(lastScriptKey, () => new StorageItem())!.Value = prevHeader.Hash.ToArray();
+            }
             cache.GetAndChange(curKey)!.Value = BinarySerializer.Serialize(
                 hashIndexStruct,
                 ExecutionEngineLimits.Default);

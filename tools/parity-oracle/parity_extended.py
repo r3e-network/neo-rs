@@ -140,6 +140,7 @@ ALL_NATIVE_METHODS_V3113: dict[str, list[str]] = {
         "bls12381Add", "bls12381Deserialize", "bls12381Equal", "bls12381Mul",
         "bls12381Pairing", "bls12381Serialize", "keccak256", "murmur32",
         "recoverSecp256K1", "ripemd160", "sha256", "verifyWithECDsa", "verifyWithEd25519",
+        "verifyWithFalconPadded1024", "verifyWithSQIsignI", "verifyWithUovIsPkc",
     ],
     "GasToken": ["balanceOf", "decimals", "symbol", "totalSupply", "transfer"],
     "LedgerContract": [
@@ -316,6 +317,24 @@ def build_full_opcode_cases(api: dict[str, Any]) -> list[tuple[str, str, Any]]:
         .push_int(7).op("PACK").op("RET")
     )
     cases.append(("opcodes_stack_and_cmp", "huyao", sb_stk))
+
+    # 3b. Deterministic bitwise, sign, logical NOT, and MIN/MAX opcodes (196/196 HALT gate)
+    sb_math = (
+        sb_cls()
+        .push_int(0b1100).push_int(0b1010).op("AND")
+        .push_int(0b1100).push_int(0b1010).op("OR")
+        .push_int(0b1100).push_int(0b1010).op("XOR")
+        .push_int(5).op("INVERT")
+        .push_int(-7).op("SIGN")
+        .push_int(-7).op("ABS")
+        .push_int(7).op("NEGATE")
+        .op("PUSHF").op("NOT")
+        .push_int(3).op("NZ")
+        .push_int(3).push_int(9).op("MIN")
+        .push_int(3).push_int(9).op("MAX")
+        .push_int(11).op("PACK").op("RET")
+    )
+    cases.append(("opcodes_bitwise_and_math", "huyao", sb_math))
 
     # 4. All static/local/arg slot opcodes (0..6 & indexed)
     asm_slots = AsmBuilder(op_map, sb_cls)
@@ -1554,11 +1573,25 @@ def verify_dynamic_coverage(cov: dict[str, Any]) -> list[str]:
         errors.append(f"Syscalls never executed in a HALTed engine ({len(missing_sys)}/43): {', '.join(missing_sys)}")
 
     halt_nat = set(cov.get("halt_natives", []))
+    any_nat = set(cov.get("any_natives", []))
+    # Neo v3.11.6 (#4928): contract fee whitelist mutations unconditionally fault.
+    always_fault_natives = {
+        "PolicyContract.setWhitelistFeeContract",
+        "PolicyContract.removeWhitelistFeeContract",
+    }
+    total_nat = sum(len(ms) for ms in ALL_NATIVE_METHODS_V3113.values())
     missing_nat = [
-        f"{c}.{m}" for c, ms in ALL_NATIVE_METHODS_V3113.items() for m in ms if f"{c}.{m}" not in halt_nat
+        f"{c}.{m}"
+        for c, ms in ALL_NATIVE_METHODS_V3113.items()
+        for m in ms
+        if (
+            (f"{c}.{m}" not in any_nat)
+            if f"{c}.{m}" in always_fault_natives
+            else (f"{c}.{m}" not in halt_nat)
+        )
     ]
     if missing_nat:
-        errors.append(f"Native methods never executed in a HALTed engine ({len(missing_nat)}/127): {', '.join(missing_nat)}")
+        errors.append(f"Native methods never executed in expected engine state ({len(missing_nat)}/{total_nat}): {', '.join(missing_nat)}")
     return errors
 
 

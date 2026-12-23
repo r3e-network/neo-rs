@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
-Systematic C# Neo v3.11.3 vs neo-rs differential parity suite & seeded fuzzer.
+Systematic C# Neo v3.11.6 vs neo-rs differential parity suite & seeded fuzzer.
 
-Spawns persistent NDJSON workers for both C# (Neo 3.11.3 / Neo.VM 3.11.3) and
+Spawns persistent NDJSON workers for both C# (Neo 3.11.6 / Neo.VM 3.11.5) and
 neo-rs (neo-parity-oracle), runs systematic consensus/state/codec/execution
 suites, writes full failure details to tools/parity-oracle/last_report.json,
 and exits non-zero if any divergence is observed.
@@ -36,6 +36,7 @@ import parity_oracle_filter
 import parity_plugins_rpc
 import parity_reentrancy
 import parity_stm
+import parity_v3116
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
@@ -1843,24 +1844,6 @@ def suite_block_persist(
         .call_contract(policy_le, "unblockAccount", CALL_ALL, [lambda s: s.push_bytes(acct2)]).op("ASSERT")
         .call_contract(policy_le, "blockAccount", CALL_ALL, [lambda s: s.push_bytes(acct2)]).op("ASSERT")
         .call_contract(
-            policy_le,
-            "setWhitelistFeeContract",
-            CALL_ALL,
-            [lambda s: s.push_bytes(gas_le), lambda s: s.push_str("transfer"), lambda s: s.push_int(4), lambda s: s.push_int(12345)],
-        ).op("DROP")
-        .call_contract(
-            policy_le,
-            "removeWhitelistFeeContract",
-            CALL_ALL,
-            [lambda s: s.push_bytes(gas_le), lambda s: s.push_str("transfer"), lambda s: s.push_int(4)],
-        ).op("DROP")
-        .call_contract(
-            policy_le,
-            "setWhitelistFeeContract",
-            CALL_ALL,
-            [lambda s: s.push_bytes(gas_le), lambda s: s.push_str("transfer"), lambda s: s.push_int(4), lambda s: s.push_int(54321)],
-        ).op("DROP")
-        .call_contract(
             role_le,
             "designateAsRole",
             CALL_ALL,
@@ -2127,6 +2110,7 @@ def main() -> int:
             "deep-reentrancy-iterators",
             "deep-reentrancy-iterators-mdbx",
             "stm-conflict-fuzz",
+            "v3116",
             "fuzz",
         ],
     )
@@ -2338,6 +2322,12 @@ def main() -> int:
             failed = len(failures) - before
             summary["stm-conflict-fuzz"] = (total - failed, failed)
 
+        if args.suite in ("all", "v3116"):
+            before = len(failures)
+            total = parity_v3116.suite_v3116(_extended_api(), cs, rs, hashes, failures)
+            failed = len(failures) - before
+            summary["v3116"] = (total - failed, failed)
+
         if args.suite in ("all", "fuzz"):
             before = len(failures)
             total = suite_fuzz(cs, rs, hashes, args.fuzz_count, args.seed, failures)
@@ -2369,7 +2359,7 @@ def main() -> int:
     }
     REPORT_PATH.write_text(json.dumps(report, indent=2), encoding="utf-8")
 
-    print("\n=== Neo C# v3.11.3 vs neo-rs Parity Summary ===")
+    print("\n=== Neo C# v3.11.6 vs neo-rs Parity Summary ===")
     tot_p = 0
     tot_f = 0
     for suite_name, (p, f) in summary.items():
@@ -2382,7 +2372,7 @@ def main() -> int:
         for err in coverage_errors:
             print(f"  - {err}", file=sys.stderr)
     elif args.suite == "all":
-        print("  COVERAGE GATE    (C# dynamic, HALTed engines) opcodes=196/196  syscalls=43/43  natives=127/127")
+        print("  COVERAGE GATE    (C# dynamic, HALT/expected engines) opcodes=196/196  syscalls=43/43  natives=130/130")
     if fault_cov:
         print(f"  FAULT COVERAGE   (C# dynamic, FAULTed engines) opcodes={fault_cov['opcodes']}  syscalls={fault_cov['syscalls']}  natives={fault_cov['natives']}")
         if fault_cov["missing_fault_syscalls"]:

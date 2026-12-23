@@ -250,6 +250,15 @@ fn create_genesis_cache(
 ) -> Result<(Arc<PersistenceDataCache>, Block), String> {
     let cache = Arc::new(PersistenceDataCache::new(false));
     let genesis = create_genesis_block(settings);
+    if activate_iara {
+        let mut hf_key = Vec::with_capacity(1 + "Iara".len());
+        hf_key.push(25);
+        hf_key.extend_from_slice(b"Iara");
+        cache.add(
+            StorageKey::new(PolicyContract::new().id(), hf_key),
+            StorageItem::from_bytes(0u32.to_le_bytes().to_vec()),
+        );
+    }
     run_system_hook(
         TriggerType::OnPersist,
         Arc::clone(&cache),
@@ -262,15 +271,6 @@ fn create_genesis_cache(
         &genesis,
         settings,
     )?;
-    if activate_iara {
-        let mut hf_key = Vec::with_capacity(1 + "Iara".len());
-        hf_key.push(25);
-        hf_key.extend_from_slice(b"Iara");
-        cache.add(
-            StorageKey::new(PolicyContract::new().id(), hf_key),
-            StorageItem::from_bytes(1u32.to_le_bytes().to_vec()),
-        );
-    }
     Ok((cache, genesis))
 }
 
@@ -1450,6 +1450,15 @@ fn handle_verify_header(req: &Value) -> Value {
     {
         let mut gen_store = StoreCache::new_from_store(Arc::clone(&store), false);
         let gen_cache = gen_store.data_cache_arc();
+        if activate_iara {
+            let mut hf_key = Vec::with_capacity(1 + 4);
+            hf_key.push(25);
+            hf_key.extend_from_slice(b"Iara");
+            gen_cache.add(
+                StorageKey::new(PolicyContract::new().id(), hf_key),
+                StorageItem::from_bytes(0u32.to_le_bytes().to_vec()),
+            );
+        }
         if let Err(e) = run_system_hook(
             TriggerType::OnPersist,
             Arc::clone(&gen_cache),
@@ -1465,15 +1474,6 @@ fn handle_verify_header(req: &Value) -> Value {
             )
         }) {
             return json!({ "harness_error": e });
-        }
-        if activate_iara {
-            let mut hf_key = Vec::with_capacity(1 + 4);
-            hf_key.push(25);
-            hf_key.extend_from_slice(b"Iara");
-            gen_cache.add(
-                StorageKey::new(PolicyContract::new().id(), hf_key),
-                StorageItem::from_bytes(1u32.to_le_bytes().to_vec()),
-            );
         }
         gen_store.commit();
     }

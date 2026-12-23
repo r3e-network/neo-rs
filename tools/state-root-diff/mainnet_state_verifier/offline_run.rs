@@ -2,6 +2,7 @@ use super::config::ExecutionModeArg;
 use super::offline::{OfflineBlock, OfflineBlockSource, read_last_audit_record};
 use super::profile::{ExecutionStageProfile, MptNodeCacheProfile, ReplayProfile};
 use super::*;
+use crate::{reference, reference_index::HeightHashIndex};
 #[derive(Debug, Serialize)]
 struct OfflineRunSummary {
     network: String,
@@ -10,6 +11,8 @@ struct OfflineRunSummary {
     package_end: u32,
     execution_mode: String,
     local_replay_only: bool,
+    reference_roots: Option<String>,
+    reference_roots_compared: u64,
     receipts_verified: bool,
     batch_durable: bool,
     empty_block_write_back: bool,
@@ -68,6 +71,23 @@ pub(super) async fn run_offline(args: Args, package: &Path) -> Result<()> {
         source.resume(checkpoint, &record)?;
     }
     let mut audit = BufWriter::new(audit);
+    let output_dir = args.audit_path.parent().unwrap_or_else(|| Path::new("."));
+    let mut reference_gate = match args.reference_roots.as_deref() {
+        Some(path) => {
+            if initial_height.is_some() {
+                bail!(
+                    "--reference-roots requires a fresh empty store so every compared height is executed in one run"
+                );
+            }
+            Some(ReferenceGate::build(
+                path,
+                source.start,
+                target,
+                output_dir,
+            )?)
+        }
+        None => None,
+    };
     let started = Instant::now();
     let mut executed = 0_u64;
     let mut replay_profile = ReplayProfile::default();
@@ -75,7 +95,6 @@ pub(super) async fn run_offline(args: Args, package: &Path) -> Result<()> {
         Some(height) => height.checked_add(1).context("initial height overflow")?,
         None => source.start,
     };
-    let output_dir = args.audit_path.parent().unwrap_or_else(|| Path::new("."));
     let result = replay_offline_range(
         &executor,
         &mut source,
@@ -89,6 +108,7 @@ pub(super) async fn run_offline(args: Args, package: &Path) -> Result<()> {
         &mut executed,
         &mut replay_profile,
         &mut process_memory,
+        &mut reference_gate,
     );
     audit.flush()?;
     if let Err(error) = result {
@@ -108,7 +128,12 @@ pub(super) async fn run_offline(args: Args, package: &Path) -> Result<()> {
         package_start: source.start,
         package_end: source.end,
         execution_mode: "canonical".to_owned(),
-        local_replay_only: true,
+        local_replay_only: reference_gate.is_none(),
+        reference_roots: args
+            .reference_roots
+            .as_ref()
+            .map(|path| path.display().to_string()),
+        reference_roots_compared: reference_gate.as_ref().map_or(0, |gate| gate.compared),
         receipts_verified: false,
         batch_durable: args.batch_durable,
         empty_block_write_back: !args.disable_empty_block_batch,
@@ -135,6 +160,67 @@ pub(super) async fn run_offline(args: Args, package: &Path) -> Result<()> {
     Ok(())
 }
 
+pub(super) struct ReferenceGate {
+    index: HeightHashIndex,
+    expected_next: u32,
+    compared: u64,
+}
+
+impl ReferenceGate {
+    pub(super) fn build(path: &Path, start: u32, target: u32, scratch_dir: &Path) -> Result<Self> {
+        if start > target {
+            bail!("reference gate range {start}..={target} is empty");
+        }
+        let mut index = HeightHashIndex::create(scratch_dir, false)?;
+        reference::build(path, start, Some(target), &mut index, |_| {})?;
+        if index.stats().duplicate_conflicting > 0 {
+            bail!(
+                "reference roots contain conflicting duplicate heights (first at {:?})",
+                index.stats().first_conflict_height
+            );
+        }
+        let expected_heights = u64::from(target) - u64::from(start) + 1;
+        if index.stats().heights != expected_heights {
+            bail!(
+                "reference roots do not densely cover {start}..={target}: indexed={}, expected={expected_heights}",
+                index.stats().heights
+            );
+        }
+        index.seal()?;
+        Ok(Self {
+            index,
+            expected_next: start,
+            compared: 0,
+        })
+    }
+
+    pub(super) fn verify(
+        &mut self,
+        height: u32,
+        local_root: neo_primitives::UInt256,
+    ) -> Result<()> {
+        if height != self.expected_next {
+            bail!(
+                "reference gate height order broken: got {height}, expected {}",
+                self.expected_next
+            );
+        }
+        let expected = self
+            .index
+            .get(height)?
+            .with_context(|| format!("reference state root missing at height {height}"))?;
+        if local_root.to_array() != expected {
+            bail!(
+                "offline state root mismatch at height {height}: local={local_root} reference={}",
+                neo_primitives::UInt256::from(expected)
+            );
+        }
+        self.expected_next = height.checked_add(1).context("height overflow")?;
+        self.compared += 1;
+        Ok(())
+    }
+}
+
 fn replay_offline_range(
     executor: &NeoExecutor,
     source: &mut OfflineBlockSource,
@@ -148,6 +234,7 @@ fn replay_offline_range(
     executed: &mut u64,
     profile: &mut ReplayProfile,
     process_memory: &mut Option<ProcessMemoryMonitor>,
+    reference_gate: &mut Option<ReferenceGate>,
 ) -> Result<()> {
     if start > target {
         return Ok(());
@@ -167,6 +254,7 @@ fn replay_offline_range(
             audit,
             executed,
             profile,
+            reference_gate,
         )
         .and_then(|()| flush_durable_and_audit(executor, batch_durable, audit, profile));
         result?;
@@ -198,6 +286,7 @@ fn process_offline_batch(
     audit: &mut impl Write,
     executed: &mut u64,
     profile: &mut ReplayProfile,
+    reference_gate: &mut Option<ReferenceGate>,
 ) -> Result<()> {
     let decode_started = Instant::now();
     let mut prepared = Vec::with_capacity(batch.len());
@@ -250,6 +339,9 @@ fn process_offline_batch(
                     "local block hash changed during execution at {}",
                     item.height
                 );
+            }
+            if let Some(gate) = reference_gate.as_mut() {
+                gate.verify(item.height, outcome.state_root)?;
             }
             serde_json::to_writer(
                 &mut *audit,

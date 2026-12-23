@@ -308,6 +308,8 @@ def suite_plugins_rpc(
     calls: list[tuple[str, str, list[Any]]] = [
         ("applog_block1_all", "getapplicationlog", [b1_hash]),
         ("applog_block1_onpersist", "getapplicationlog", [b1_hash, "OnPersist"]),
+        ("applog_block1_system", "getapplicationlog", [b1_hash, "System"]),
+        ("applog_block1_all_trigger", "getapplicationlog", [b1_hash, "All"]),
         ("applog_block2_postpersist", "getapplicationlog", [b2_hash, "PostPersist"]),
         ("applog_tx1", "getapplicationlog", [tx1_h]),
         ("applog_tx2", "getapplicationlog", [tx2_h]),
@@ -315,10 +317,11 @@ def suite_plugins_rpc(
         ("applog_tx_cyclic_notify", "getapplicationlog", [tx_cyc_h]),
         ("applog_tx1_bad_trigger", "getapplicationlog", [tx1_h, "NoSuchTrigger"]),
         ("applog_unknown_hash", "getapplicationlog", ["0x" + ("dd" * 32)]),
-        # NEP-17
+        # NEP-17 (including bft_addr OnPersist/PostPersist system transfer txhash = block.hash in v3.11.6)
         ("nep17_bal_bft", "getnep17balances", [bft_addr]),
         ("nep17_bal_a1", "getnep17balances", [a1_addr]),
         ("nep17_bal_a2", "getnep17balances", [a2_addr]),
+        ("nep17_xfer_bft_window", "getnep17transfers", [bft_addr, 1_700_000_000_000, 1_700_000_050_000]),
         ("nep17_xfer_a1_window", "getnep17transfers", [a1_addr, 1_700_000_000_000, 1_700_000_050_000]),
         ("nep17_xfer_a1_only_b2", "getnep17transfers", [a1_addr, 1_700_000_020_000, 1_700_000_050_000]),
         ("nep17_xfer_a2_window", "getnep17transfers", [a2_addr, 1_700_000_000_000, 1_700_000_050_000]),

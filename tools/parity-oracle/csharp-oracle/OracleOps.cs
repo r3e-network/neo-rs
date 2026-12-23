@@ -24,7 +24,9 @@ namespace Neo.Plugins.OracleService
             if (string.IsNullOrEmpty(filterArgs))
                 return input.ToStrictUtf8Bytes();
 
-            JToken beforeObject = JToken.Parse(input);
+            JToken? beforeObject = JToken.Parse(input);
+            if (beforeObject is null)
+                throw new FormatException("Cannot apply JSONPath filter to null JSON root.");
             JArray afterObjects = beforeObject.JsonPath(filterArgs);
             return afterObjects.ToByteArray(false);
         }
