@@ -387,6 +387,7 @@ impl ConsensusService {
         );
 
         Ok(BlockData {
+            version: self.context.version,
             block_index: self.context.block_index,
             timestamp: self.context.proposed_timestamp,
             nonce: self.context.nonce,

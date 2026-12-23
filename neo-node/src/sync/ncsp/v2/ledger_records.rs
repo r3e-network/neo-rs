@@ -51,7 +51,7 @@ pub(super) fn collect_compact_ledger(
             }
         }
     }
-    historical.sort_by(|a, b| a.hash.cmp(&b.hash));
+    historical.sort_by_key(|a| a.hash);
     Ok((historical, stubs))
 }
 

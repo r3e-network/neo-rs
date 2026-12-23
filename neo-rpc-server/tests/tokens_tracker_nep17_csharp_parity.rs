@@ -129,19 +129,28 @@ async fn nep17_tracker_matches_csharp_history_indexing() {
         find_prefix::<Nep17TransferKey, TokenTransfer>(tracker_store.as_ref(), &received_key, 100)
             .expect("received transfers");
 
-    assert_eq!(sent.len(), 1);
+    assert_eq!(sent.len(), 2);
     assert_eq!(received.len(), 1);
 
-    let (sent_key, sent_value) = &sent[0];
+    // Neo v3.11.6 (`Nep17Tracker.cs:57`): system OnPersist/PostPersist transfers
+    // without a transaction container are recorded using `block.hash()`.
+    let (on_persist_key, on_persist_value) = &sent[0];
+    assert_eq!(on_persist_key.timestamp_ms(), block.header.timestamp());
+    assert_eq!(on_persist_key.block_xfer_notification_index(), 0);
+    assert_eq!(on_persist_value.tx_hash, block.hash());
+    assert_eq!(on_persist_value.amount, BigInt::from(6_229_065i64));
+    assert_eq!(on_persist_value.user_script_hash, UInt160::zero());
+
+    let (sent_key, sent_value) = &sent[1];
     assert_eq!(sent_key.timestamp_ms(), block.header.timestamp());
-    assert_eq!(sent_key.block_xfer_notification_index(), 0);
+    assert_eq!(sent_key.block_xfer_notification_index(), 1);
     assert_eq!(sent_value.tx_hash, tx_hash);
     assert_eq!(sent_value.amount, BigInt::from(33i64));
     assert_eq!(sent_value.user_script_hash, recipient);
 
     let (recv_key, recv_value) = &received[0];
     assert_eq!(recv_key.timestamp_ms(), block.header.timestamp());
-    assert_eq!(recv_key.block_xfer_notification_index(), 1);
+    assert_eq!(recv_key.block_xfer_notification_index(), 2);
     assert_eq!(recv_value.tx_hash, tx_hash);
     assert_eq!(recv_value.amount, BigInt::from(660i64));
     assert_eq!(recv_value.user_script_hash, UInt160::zero());

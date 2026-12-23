@@ -412,6 +412,26 @@ async fn invokescript_transfer_returns_false() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn invokescript_with_diagnostics_denied_by_default() {
+    let server = make_server(RpcServerConfig::default());
+    let handlers = RpcServerSmartContract::register_handlers();
+    let invokescript = find_handler(&handlers, "invokescript");
+
+    let script = "wh8MC3RvdGFsU3VwcGx5DBT1Y+pAvCg9TQ4FxI6jBbPyoHNA70FifVtS";
+    let params = [
+        Value::String(script.to_string()),
+        Value::Array(Vec::new()),
+        Value::Bool(true),
+    ];
+    let err = (invokescript.callback())(&server, &params)
+        .expect_err("diagnostics must be denied when AllowDiagnostic is false");
+    assert_eq!(
+        err.code(),
+        crate::rpc_error::RpcError::access_denied().code()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn diagnostic_endpoints_fail_closed_when_allow_diagnostic_is_disabled() {
     let server = make_server(RpcServerConfig::default());
     assert!(!server.settings().allow_diagnostic);
@@ -465,11 +485,10 @@ async fn diagnostic_endpoints_fail_closed_when_allow_diagnostic_is_disabled() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn invokescript_with_diagnostics_includes_invoked_contract() {
-    let config = RpcServerConfig {
+    let server = make_server(RpcServerConfig {
         allow_diagnostic: true,
         ..Default::default()
-    };
-    let server = make_server(config);
+    });
     let handlers = RpcServerSmartContract::register_handlers();
     let invokescript = find_handler(&handlers, "invokescript");
 
@@ -522,11 +541,10 @@ async fn invokescript_with_diagnostics_includes_invoked_contract() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn invokescript_with_diagnostics_caps_call_loop_without_overflow() {
-    let config = RpcServerConfig {
+    let server = make_server(RpcServerConfig {
         allow_diagnostic: true,
         ..Default::default()
-    };
-    let server = make_server(config);
+    });
     let handlers = RpcServerSmartContract::register_handlers();
     let invokescript = find_handler(&handlers, "invokescript");
 

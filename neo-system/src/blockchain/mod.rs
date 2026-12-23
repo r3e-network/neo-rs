@@ -346,6 +346,16 @@ impl BlockAdmissionPort for NeoSystemContext {
     fn verify_against_store(&self, block: &PayloadBlock) -> bool {
         neo_execution::ledger::verify_block(block, self.settings().as_ref(), &self.store_cache())
     }
+
+    fn verify_header_witness(&self, block: &PayloadBlock) -> bool {
+        neo_execution::ledger::verify_header_witness_v1(
+            &block.header,
+            self.settings().as_ref(),
+            self.store_cache().data_cache(),
+            Some(&self.header_cache()),
+            neo_execution::ledger::HEADER_VERIFY_GAS,
+        )
+    }
 }
 
 mod actor;

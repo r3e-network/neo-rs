@@ -1,5 +1,7 @@
 //! Shared NeoVM exception handling frame metadata.
 
+use crate::stack_item::StackItem;
+
 /// Indicates the state of a NeoVM exception handling context.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExceptionHandlingState {
@@ -18,6 +20,11 @@ pub struct ExceptionHandlingContext {
     finally_pointer: i32,
     end_pointer: i32,
     state: ExceptionHandlingState,
+    /// Pending exception held while this handler executes its `finally` block
+    /// (`neo-vm` v3.11.5 PR #607). The handler owns the item's stack reference
+    /// until it is handed off via [`Self::take_exception`] or released via
+    /// [`Self::discard_exception`].
+    pending_exception: Option<StackItem>,
 }
 
 impl ExceptionHandlingContext {
@@ -29,7 +36,30 @@ impl ExceptionHandlingContext {
             finally_pointer,
             end_pointer: -1,
             state: ExceptionHandlingState::Try,
+            pending_exception: None,
         }
+    }
+
+    /// Stores the exception this handler is pending on (takes over the stack reference).
+    pub(crate) fn hold_exception(&mut self, exception: StackItem) {
+        self.pending_exception = Some(exception);
+    }
+
+    /// Hands the pending exception over to the caller, transferring its stack reference.
+    pub(crate) fn take_exception(&mut self) -> Option<StackItem> {
+        self.pending_exception.take()
+    }
+
+    /// Drops the pending exception and releases the stack reference this handler held.
+    pub(crate) fn discard_exception(
+        &mut self,
+        counter: &crate::reference_counter::ReferenceCounter,
+    ) -> Option<StackItem> {
+        let pending = self.pending_exception.take();
+        if let Some(ref item) = pending {
+            counter.remove_stack_reference(item);
+        }
+        pending
     }
 
     /// Returns the position of the catch block. `-1` means no catch block.

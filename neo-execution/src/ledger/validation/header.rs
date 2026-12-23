@@ -1,11 +1,15 @@
 use super::header_cache::{HeaderCache, HeaderCacheTip};
 use super::resolver::LedgerWitnessHashResolver;
-use super::rules::{BlockValidationError, validate_primary_index, validate_timestamp_progression};
+use super::rules::{
+    BlockValidationError, validate_block_version, validate_primary_index,
+    validate_timestamp_progression,
+};
 use super::transaction_witness::StandardWitnessVerification;
 use super::witness::load_contract_verification;
 use crate::application_engine::ApplicationEngine;
-use crate::helper::{Helper, MultiSigContractParameters};
+use crate::helper::Helper;
 use crate::{LedgerContract, PolicyContract, composition::standard_native_services};
+use neo_cryptography::Crypto;
 use neo_primitives::codec::IoResult;
 use neo_primitives::{CallFlags, TriggerType, UInt160, UInt256, Verifiable};
 use neo_protocol::payloads::Header;
@@ -13,36 +17,55 @@ use neo_protocol::protocol_settings::ProtocolSettings;
 use neo_protocol::signing_data;
 use neo_protocol::witness::Witness;
 use neo_storage::persistence::{PersistenceDataCache, StoreCache};
+use parking_lot::Mutex;
 use std::sync::Arc;
 use tracing::debug;
 
 /// Default GAS limit allocated to block header witness verification.
 pub const HEADER_VERIFY_GAS: i64 = 300_000_000;
 
+/// Process-wide single-entry cache for the verification script of the latest
+/// version-1 header committee (matches C# `Header.s_script` / `s_scriptLock`).
+static LAST_V1_SCRIPT_CACHE: Mutex<Option<(UInt160, Vec<u8>)>> = Mutex::new(None);
+
 #[derive(Debug)]
 enum HeaderSelfValidationFailure {
+    Version(BlockValidationError),
     PrimaryIndex(BlockValidationError),
 }
 
 impl HeaderSelfValidationFailure {
     fn name(&self) -> &'static str {
         match self {
+            Self::Version(_) => "version",
             Self::PrimaryIndex(_) => "primary_index",
         }
     }
 
     fn error(&self) -> &BlockValidationError {
         match self {
-            Self::PrimaryIndex(error) => error,
+            Self::Version(error) | Self::PrimaryIndex(error) => error,
         }
     }
 }
 
-#[inline]
-fn header_multisig_uses_high_pushint8(parameters: &MultiSigContractParameters) -> bool {
-    let pushint8 = neo_vm::OpCode::PUSHINT8.byte();
-    (parameters.m >= 128 && parameters.m_opcode == pushint8)
-        || (parameters.n >= 128 && parameters.n_opcode == pushint8)
+/// Validates `header` version progression, primary index, height, previous hash, and timestamp progression.
+pub fn validate_header_against_previous_versioned(
+    header: &Header,
+    settings: &ProtocolSettings,
+    prev_version: u32,
+    prev_index: u32,
+    prev_hash: &UInt256,
+    prev_timestamp: u64,
+) -> Result<(), &'static str> {
+    if header.version() > 1 {
+        return Err("unsupported header version");
+    }
+    // Neo v3.11.6 (`Header.VerifyUnsigned`, PR #4874): version transition 0 -> 1 is one-way.
+    if header.version() < prev_version {
+        return Err("header version decreased");
+    }
+    validate_header_against_previous(header, settings, prev_index, prev_hash, prev_timestamp)
 }
 
 /// Validates `header` primary index, height, previous hash, and timestamp progression against its predecessor.
@@ -83,6 +106,7 @@ fn validate_self(
     header: &Header,
     settings: &ProtocolSettings,
 ) -> Result<(), HeaderSelfValidationFailure> {
+    validate_block_version(header.version()).map_err(HeaderSelfValidationFailure::Version)?;
     // Header.Verify applies no wall-clock or structural witness-script checks.
     validate_primary_index(header.primary_index(), settings.validators_count)
         .map_err(HeaderSelfValidationFailure::PrimaryIndex)?;
@@ -195,9 +219,7 @@ fn verify_header_witness_against_hash_with_fee(
                     Helper::signature_contract_cost(settings, verify_height, exec_fee_factor);
                 return cost <= verification_gas;
             }
-            Ok(StandardWitnessVerification::MultiSignature(parameters))
-                if !header_multisig_uses_high_pushint8(&parameters) =>
-            {
+            Ok(StandardWitnessVerification::MultiSignature(parameters)) => {
                 let (height, exec_fee_factor) =
                     fee_params.unwrap_or_else(|| header_witness_fee_params(snapshot, settings));
                 let verify_height = height.saturating_add(1);
@@ -209,10 +231,7 @@ fn verify_header_witness_against_hash_with_fee(
                 );
                 return cost <= verification_gas;
             }
-            Ok(
-                StandardWitnessVerification::MultiSignature(_)
-                | StandardWitnessVerification::NonStandard,
-            ) => {}
+            Ok(StandardWitnessVerification::NonStandard) => {}
             Err(_) => return false,
         }
     }
@@ -309,6 +328,203 @@ fn verify_header_witness_against_hash_with_fee(
     }
 }
 
+/// Resolves the verification script carried by `header` when its hash matches `script_hash`
+/// and remembers it for subsequent scriptless version-1 headers (`Header.ScriptFor`).
+fn script_for_v1_header(header: &Header, script_hash: &UInt160) -> Option<Vec<u8>> {
+    let script = header.witness.verification_script();
+    let hash = UInt160::from_bytes(&Crypto::hash160(script)).ok()?;
+    if hash != *script_hash {
+        return None;
+    }
+    let owned = script.to_vec();
+    *LAST_V1_SCRIPT_CACHE.lock() = Some((*script_hash, owned.clone()));
+    Some(owned)
+}
+
+/// Walks persisted headers backward from `start_hash` to find the verification script
+/// matching `script_hash` (`Header.FindPersistedVerificationScript`).
+fn find_persisted_v1_verification_script(
+    snapshot: &PersistenceDataCache,
+    start_hash: &UInt256,
+    script_hash: &UInt160,
+) -> Option<Vec<u8>> {
+    let ledger = LedgerContract::new();
+    let mut next_hash = *start_hash;
+    while let Some(trimmed) = ledger
+        .get_trimmed_block(snapshot, &next_hash)
+        .ok()
+        .flatten()
+    {
+        let current = trimmed.header;
+        if !current.witness.verification_script().is_empty() {
+            return script_for_v1_header(&current, script_hash);
+        }
+        if current.prev_hash().is_zero() {
+            return None;
+        }
+        next_hash = *current.prev_hash();
+    }
+    None
+}
+
+/// Resolves the verification script for a scriptless version-1 header following `prev`
+/// (`Header.FindVerificationScript`, Neo `v3.11.6` PR #4874).
+fn find_v1_verification_script(
+    snapshot: &PersistenceDataCache,
+    header_cache: Option<&HeaderCache>,
+    prev: &Header,
+) -> Option<Vec<u8>> {
+    let target_hash = *prev.next_consensus();
+    if let Some((cached_hash, cached_script)) = LAST_V1_SCRIPT_CACHE.lock().as_ref()
+        && *cached_hash == target_hash
+    {
+        return Some(cached_script.clone());
+    }
+    let ledger = LedgerContract::new();
+    let mut current = prev.clone();
+    loop {
+        if !current.witness.verification_script().is_empty() {
+            return script_for_v1_header(&current, &target_hash);
+        }
+        if current.prev_hash().is_zero() {
+            return None;
+        }
+        if current.index() >= 1
+            && let Some(parent) = header_cache.and_then(|c| c.get(current.index() - 1))
+            && parent.try_hash().ok().as_ref() == Some(current.prev_hash())
+        {
+            current = parent;
+            continue;
+        }
+        let recorded = ledger.get_last_header_with_script(snapshot).ok().flatten();
+        if let Some(rec) = recorded
+            && rec.index() < current.index()
+        {
+            return script_for_v1_header(&rec, &target_hash);
+        }
+        return find_persisted_v1_verification_script(snapshot, current.prev_hash(), &target_hash);
+    }
+}
+
+/// Verifies the witness of a `header` against `prev`, applying version-1 script omission
+/// rules (`Neo v3.11.6`, `Header.VerifyWitness`, PR #4874).
+fn verify_header_witness_for_prev(
+    header: &Header,
+    settings: &ProtocolSettings,
+    snapshot: &PersistenceDataCache,
+    prev: &Header,
+    header_cache: Option<&HeaderCache>,
+    gas_limit: i64,
+    fee_params: Option<(u32, i64)>,
+) -> bool {
+    let script_hash = prev.next_consensus();
+    if header.version() == 0 {
+        return verify_header_witness_against_hash_with_fee(
+            header,
+            settings,
+            snapshot,
+            script_hash,
+            &header.witness,
+            gas_limit,
+            fee_params,
+        );
+    }
+
+    // Version 1 header witness script omission rules.
+    let prev_prev = if header.index() >= 2 {
+        header_cache
+            .and_then(|c| c.get(header.index() - 2))
+            .filter(|h| h.try_hash().ok().as_ref() == Some(prev.prev_hash()))
+            .or_else(|| {
+                LedgerContract::new()
+                    .get_trimmed_block(snapshot, prev.prev_hash())
+                    .ok()
+                    .flatten()
+                    .map(|tb| tb.header)
+            })
+    } else {
+        LedgerContract::new()
+            .get_trimmed_block(snapshot, prev.prev_hash())
+            .ok()
+            .flatten()
+            .map(|tb| tb.header)
+    };
+
+    let carries_the_script = prev.version() == 0
+        || prev_prev
+            .as_ref()
+            .is_some_and(|pp| pp.next_consensus() != prev.next_consensus());
+    if carries_the_script {
+        if header.witness.verification_script().is_empty() {
+            return false;
+        }
+        return verify_header_witness_against_hash_with_fee(
+            header,
+            settings,
+            snapshot,
+            script_hash,
+            &header.witness,
+            gas_limit,
+            fee_params,
+        );
+    }
+
+    if !header.witness.verification_script().is_empty() {
+        return false;
+    }
+    let Some(script) = find_v1_verification_script(snapshot, header_cache, prev) else {
+        return false;
+    };
+    let synthetic = Witness::new_with_scripts(header.witness.invocation_script().to_vec(), script);
+    verify_header_witness_against_hash_with_fee(
+        header,
+        settings,
+        snapshot,
+        script_hash,
+        &synthetic,
+        gas_limit,
+        fee_params,
+    )
+}
+
+/// Verifies a version-1 header's witness by resolving its predecessor from `header_cache` or `snapshot`
+/// (`Header.VerifyWitness(settings, snapshot, headerCache, datoshi)`).
+pub fn verify_header_witness_v1(
+    header: &Header,
+    settings: &ProtocolSettings,
+    snapshot: &PersistenceDataCache,
+    header_cache: Option<&HeaderCache>,
+    gas_limit: i64,
+) -> bool {
+    if header.index() == 0 {
+        return false;
+    }
+    let prev = header_cache
+        .and_then(|c| c.get(header.index() - 1))
+        .or_else(|| {
+            LedgerContract::new()
+                .get_trimmed_block(snapshot, header.prev_hash())
+                .ok()
+                .flatten()
+                .map(|tb| tb.header)
+        });
+    let Some(prev) = prev else {
+        return false;
+    };
+    if prev.try_hash().ok().as_ref() != Some(header.prev_hash()) {
+        return false;
+    }
+    verify_header_witness_for_prev(
+        header,
+        settings,
+        snapshot,
+        &prev,
+        header_cache,
+        gas_limit,
+        None,
+    )
+}
+
 /// Validates `header` and verifies its witness against the previous trimmed block in `store_cache`.
 pub fn verify_header(
     header: &Header,
@@ -343,19 +559,25 @@ pub fn verify_header(
     let prev_header = &prev_trimmed.header;
     let prev_timestamp = prev_header.timestamp();
     let script_hash = *prev_header.next_consensus();
-    if let Err(reason) =
-        validate_header_against_previous(header, settings, prev_index, &prev_hash, prev_timestamp)
-    {
+    if let Err(reason) = validate_header_against_previous_versioned(
+        header,
+        settings,
+        prev_header.version(),
+        prev_index,
+        &prev_hash,
+        prev_timestamp,
+    ) {
         debug!(target: "neo", index = header.index(), %prev_hash, prev_index, %reason, "header failed validation against previous block");
         return false;
     }
-    let verified = verify_header_witness_against_hash(
+    let verified = verify_header_witness_for_prev(
         header,
         settings,
         store_cache.data_cache(),
-        &script_hash,
-        &header.witness,
+        prev_header,
+        None,
         HEADER_VERIFY_GAS,
+        None,
     );
     if !verified {
         debug!(target: "neo", index = header.index(), %script_hash, prev_index, %prev_hash, "header witness verification failed against previous block");
@@ -390,6 +612,39 @@ pub fn verify_header_with_cache(
                     .as_ref()
                     .is_ok_and(|prev_hash| prev_hash == header.prev_hash());
             if extends_tip {
+                if header.version() == 1 {
+                    let Some(prev_header) = header_cache.last() else {
+                        return verify_header(header, settings, store_cache);
+                    };
+                    if let Err(error) = validate_self(header, settings) {
+                        log_self_validation_failure(header, settings, &error, true);
+                        return false;
+                    }
+                    let Ok(prev_hash) = tip.hash else {
+                        return false;
+                    };
+                    if validate_header_against_previous_versioned(
+                        header,
+                        settings,
+                        prev_header.version(),
+                        prev_header.index(),
+                        &prev_hash,
+                        prev_header.timestamp(),
+                    )
+                    .is_err()
+                    {
+                        return false;
+                    }
+                    return verify_header_witness_for_prev(
+                        header,
+                        settings,
+                        store_cache.data_cache(),
+                        &prev_header,
+                        Some(header_cache),
+                        HEADER_VERIFY_GAS,
+                        None,
+                    );
+                }
                 verify_header_after_tip(tip, header, settings, store_cache)
             } else {
                 debug!(
@@ -422,7 +677,28 @@ pub fn verify_header_after(
     settings: &ProtocolSettings,
     store_cache: &StoreCache,
 ) -> bool {
-    verify_header_after_inner(prev_header, header, settings, store_cache, None)
+    verify_header_after_inner(prev_header, header, settings, store_cache, None, None)
+}
+
+/// Verifies `header` as the successor of `prev_header`, optionally consulting
+/// `header_cache` to resolve version-1 ancestor headers (`prev_prev` for
+/// `NextConsensus` transitions and earlier script-carrying headers) that are
+/// not yet persisted in `store_cache`.
+pub fn verify_header_after_with_cache(
+    prev_header: &Header,
+    header: &Header,
+    settings: &ProtocolSettings,
+    store_cache: &StoreCache,
+    header_cache: Option<&HeaderCache>,
+) -> bool {
+    verify_header_after_inner(
+        prev_header,
+        header,
+        settings,
+        store_cache,
+        header_cache,
+        None,
+    )
 }
 
 /// Stateless fast-path check for verifying `header` against `prev_header` on
@@ -441,15 +717,19 @@ pub fn verify_header_after_stateless(
     settings: &ProtocolSettings,
     exec_fee_factor: i64,
 ) -> bool {
+    if header.version() != 0 {
+        return false;
+    }
     if validate_self(header, settings).is_err() {
         return false;
     }
     let Ok(prev_hash) = prev_header.try_hash() else {
         return false;
     };
-    if validate_header_against_previous(
+    if validate_header_against_previous_versioned(
         header,
         settings,
+        prev_header.version(),
         prev_header.index(),
         &prev_hash,
         prev_header.timestamp(),
@@ -472,9 +752,7 @@ pub fn verify_header_after_stateless(
             Helper::signature_contract_cost(settings, verify_height, exec_fee_factor)
                 <= HEADER_VERIFY_GAS
         }
-        Ok(StandardWitnessVerification::MultiSignature(parameters))
-            if !header_multisig_uses_high_pushint8(&parameters) =>
-        {
+        Ok(StandardWitnessVerification::MultiSignature(parameters)) => {
             Helper::multi_signature_contract_cost(
                 settings,
                 verify_height,
@@ -500,6 +778,29 @@ pub fn verify_header_after_with_fee(
         header,
         settings,
         store_cache,
+        None,
+        Some((current_height, exec_fee_factor)),
+    )
+}
+
+/// Verifies `header` as the successor of `prev_header` using pre-fetched
+/// `(current_height, exec_fee_factor)` and an optional `header_cache` for
+/// version-1 ancestor and script resolution during headers-first sync.
+pub fn verify_header_after_with_fee_and_cache(
+    prev_header: &Header,
+    header: &Header,
+    settings: &ProtocolSettings,
+    store_cache: &StoreCache,
+    header_cache: Option<&HeaderCache>,
+    current_height: u32,
+    exec_fee_factor: i64,
+) -> bool {
+    verify_header_after_inner(
+        prev_header,
+        header,
+        settings,
+        store_cache,
+        header_cache,
         Some((current_height, exec_fee_factor)),
     )
 }
@@ -509,13 +810,45 @@ fn verify_header_after_inner(
     header: &Header,
     settings: &ProtocolSettings,
     store_cache: &StoreCache,
+    header_cache: Option<&HeaderCache>,
     fee_params: Option<(u32, i64)>,
 ) -> bool {
+    if header.version() == 1 {
+        if let Err(error) = validate_self(header, settings) {
+            log_self_validation_failure(header, settings, &error, true);
+            return false;
+        }
+        let Ok(prev_hash) = prev_header.try_hash() else {
+            return false;
+        };
+        if validate_header_against_previous_versioned(
+            header,
+            settings,
+            prev_header.version(),
+            prev_header.index(),
+            &prev_hash,
+            prev_header.timestamp(),
+        )
+        .is_err()
+        {
+            return false;
+        }
+        return verify_header_witness_for_prev(
+            header,
+            settings,
+            store_cache.data_cache(),
+            prev_header,
+            header_cache,
+            HEADER_VERIFY_GAS,
+            fee_params,
+        );
+    }
     verify_header_after_fields(
         header,
         settings,
         store_cache,
         fee_params,
+        prev_header.version(),
         prev_header.try_hash(),
         prev_header.index(),
         prev_header.timestamp(),
@@ -534,6 +867,7 @@ fn verify_header_after_tip(
         settings,
         store_cache,
         None,
+        tip.version,
         tip.hash,
         tip.index,
         tip.timestamp,
@@ -541,11 +875,13 @@ fn verify_header_after_tip(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn verify_header_after_fields(
     header: &Header,
     settings: &ProtocolSettings,
     store_cache: &StoreCache,
     fee_params: Option<(u32, i64)>,
+    prev_version: u32,
     prev_hash: IoResult<UInt256>,
     prev_index: u32,
     prev_timestamp: u64,
@@ -564,9 +900,14 @@ fn verify_header_after_fields(
     };
     debug!(target: "neo", index = header.index(), prev_index, %prev_hash, "verifying header index {} against previous index {prev_index}", header.index());
     debug!(target: "neo", index = header.index(), prev_index, %prev_hash, "attempting validate_against_previous");
-    if let Err(reason) =
-        validate_header_against_previous(header, settings, prev_index, &prev_hash, prev_timestamp)
-    {
+    if let Err(reason) = validate_header_against_previous_versioned(
+        header,
+        settings,
+        prev_version,
+        prev_index,
+        &prev_hash,
+        prev_timestamp,
+    ) {
         tracing::warn!(target: "neo", index = header.index(), %prev_hash, prev_index, %reason, "header failed validation against cached previous");
         return false;
     }

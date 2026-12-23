@@ -266,9 +266,9 @@ pub fn validate_witness_scripts(header: &Header) -> Result<(), BlockValidationEr
     Ok(())
 }
 
-/// Validates that the block `version` is supported (must be `0`).
+/// Validates that the block `version` is supported (`0` or `1`, Neo `v3.11.6` PR #4874).
 pub fn validate_block_version(version: u32) -> Result<(), BlockValidationError> {
-    if version != 0 {
+    if version > 1 {
         return Err(BlockValidationError::UnsupportedVersion { version });
     }
     Ok(())
@@ -388,15 +388,16 @@ mod tests {
     }
 
     #[test]
-    fn validate_block_version_accepts_version_0() {
+    fn validate_block_version_accepts_version_0_and_1() {
         assert!(validate_block_version(0).is_ok());
+        assert!(validate_block_version(1).is_ok());
     }
 
     #[test]
     fn validate_block_version_rejects_unsupported_versions() {
         assert_eq!(
-            validate_block_version(1),
-            Err(BlockValidationError::UnsupportedVersion { version: 1 })
+            validate_block_version(2),
+            Err(BlockValidationError::UnsupportedVersion { version: 2 })
         );
         assert_eq!(
             validate_block_version(99),

@@ -86,6 +86,8 @@ impl ConsensusActor {
             current_view: 0,
             current_prev_hash: None,
             prev_timestamp: None,
+            iara_enabled: false,
+            carries_verification_script: true,
             last_persist_instant: None,
             validators: Vec::new(),
             validator_infos: Vec::new(),
@@ -275,6 +277,18 @@ impl ConsensusActor {
         let expected_block_time = self.system.time_per_block().as_millis() as u64;
         let max_transactions_per_block = self.system.settings().max_transactions_per_block as usize;
         let now = Self::current_time_ms();
+        if !self.iara_enabled {
+            let store_cache = self.system.store_cache();
+            self.iara_enabled = neo_execution::native::PolicyContract::is_hardfork_enabled(
+                self.system.settings(),
+                store_cache.data_cache(),
+                neo_protocol::Hardfork::HfIara,
+                block_index,
+            );
+        }
+        let block_version = u32::from(self.iara_enabled);
+        self.carries_verification_script =
+            read_carries_verification_script(&self.system, block_version, &prev_hash);
 
         let mut use_recovery = None;
         if !self.settings.ignore_recovery_logs {
@@ -316,7 +330,7 @@ impl ConsensusActor {
             service.set_max_transactions_per_block(max_transactions_per_block);
             service.set_prev_timestamp(prev_timestamp);
             service.set_next_consensus(next_consensus);
-            if let Err(err) = service.resume(now, prev_hash, 0) {
+            if let Err(err) = service.resume(now, prev_hash, block_version) {
                 warn!(target: "neo", %err, "failed to resume consensus from recovery log");
             }
             self.install_service(service, event_rx);
@@ -338,7 +352,7 @@ impl ConsensusActor {
             service.set_signer(Some(signer.clone()));
             service.set_expected_block_time(expected_block_time);
             service.set_max_transactions_per_block(max_transactions_per_block);
-            if let Err(err) = service.start(block_index, now, prev_hash, 0) {
+            if let Err(err) = service.start(block_index, now, prev_hash, block_version) {
                 warn!(target: "neo", %err, "failed to start consensus round");
             }
             service.set_prev_timestamp(prev_timestamp);
@@ -357,7 +371,7 @@ impl ConsensusActor {
         service.set_signer(Some(signer));
         service.set_expected_block_time(expected_block_time);
         service.set_max_transactions_per_block(max_transactions_per_block);
-        if let Err(err) = service.start(block_index, now, prev_hash, 0) {
+        if let Err(err) = service.start(block_index, now, prev_hash, block_version) {
             warn!(target: "neo", %err, "failed to start consensus round");
         }
         service.set_prev_timestamp(prev_timestamp);

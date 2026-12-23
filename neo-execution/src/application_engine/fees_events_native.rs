@@ -421,65 +421,12 @@ impl ApplicationEngine {
 
     pub(super) fn whitelisted_native_fee(
         &mut self,
-        contract_hash: UInt160,
-        method: &str,
-        argument_count: usize,
+        _contract_hash: UInt160,
+        _method: &str,
+        _argument_count: usize,
     ) -> Result<Option<i64>> {
-        let parameter_count = argument_count as u32;
-        if !native_fee_cache_enabled() {
-            return self.native_state_reader.whitelisted_fee(
-                self.snapshot_cache.as_ref(),
-                &contract_hash,
-                method,
-                parameter_count,
-            );
-        }
-        let can_use_shared = !self.native_fee_cache_dirty
-            && self.snapshot_cache.has_backing_store()
-            && !self
-                .snapshot_cache
-                .has_pending_contract_writes(self.policy_contract_id)
-            && !self
-                .snapshot_cache
-                .has_pending_contract_writes(Self::CONTRACT_MANAGEMENT_ID);
-        if !can_use_shared {
-            if let Some(cached) = self
-                .native_fee_whitelist
-                .get(&(contract_hash, parameter_count))
-                .and_then(|methods| methods.get(method))
-                .copied()
-            {
-                self.record_rw_whitelist_read(&contract_hash);
-                return Ok(cached);
-            }
-        } else if let Some(cached) = self.native_contract_cache.lock().whitelisted_fee(
-            contract_hash,
-            method,
-            parameter_count,
-        ) {
-            self.record_rw_whitelist_read(&contract_hash);
-            return Ok(cached);
-        }
-        let fee = self.native_state_reader.whitelisted_fee(
-            self.snapshot_cache.as_ref(),
-            &contract_hash,
-            method,
-            parameter_count,
-        )?;
-        if !can_use_shared {
-            self.native_fee_whitelist
-                .entry((contract_hash, parameter_count))
-                .or_default()
-                .insert(method.to_owned(), fee);
-        } else {
-            self.native_contract_cache.lock().cache_whitelisted_fee(
-                contract_hash,
-                method,
-                parameter_count,
-                fee,
-            );
-        }
-        Ok(fee)
+        // Neo v3.11.6 (PR #4928): contract fee whitelist has been removed.
+        Ok(None)
     }
 
     /// Returns whether the named native method declares a nullable result.
@@ -622,15 +569,9 @@ impl ApplicationEngine {
                 self.call_flags
             )));
         }
-        let is_whitelisted = if !faun_enabled {
-            false
-        } else if let Some(fee) = cached_whitelist {
-            self.record_rw_whitelist_read(&contract_hash);
-            fee.is_some()
-        } else {
-            self.whitelisted_native_fee(contract_hash, method_ref, arg_count)?
-                .is_some()
-        };
+        // Neo v3.11.6 (PR #4928): contract fee whitelist has been removed.
+        let is_whitelisted = false;
+        let _ = (faun_enabled, cached_whitelist);
         if Self::should_trace_block(block_height)
             && self.fee_amount.saturating_sub(self.fee_consumed)
                 < 1_000_000 * i128::from(FEE_FACTOR) * i128::from(OPCODE_PRICE_MULTIPLIER)
@@ -648,9 +589,6 @@ impl ApplicationEngine {
             // Charge native contract fees upfront as ONE AddFee, exactly like C#
             // `NativeContract.Invoke`:
             //   AddFee(CpuFee * ExecFeePicoFactor + StorageFee * StoragePrice * FeeFactor, false)
-            // Charging CPU and storage separately is equivalent on success but not
-            // on out-of-gas: C# records both parts in `FeeConsumed` before faulting,
-            // so a split charge under-reports `gasconsumed` for faulted executions.
             if method_meta.cpu_fee != 0 || method_meta.storage_fee != 0 {
                 if method_meta.cpu_fee < 0 || method_meta.storage_fee < 0 {
                     return Err(Error::invalid_operation(
@@ -667,6 +605,13 @@ impl ApplicationEngine {
                     .ok_or_else(|| Error::invalid_operation("Native fee overflow"))?;
                 self.add_fee_pico_i128(total_pico)?;
             }
+        }
+        // Neo v3.11.6 (`NativeContract.Invoke`, PR #4868): check CommitteeOnly AFTER upfront
+        // fee deduction and BEFORE marshaling/converting any method arguments.
+        if method_meta.committee_only && !self.check_committee_witness()? {
+            return Err(Error::invalid_operation(
+                "Invalid committee signature. It should be a multisig(len(committee) - (len(committee) - 1) / 2)).".to_string(),
+            ));
         }
         let changes_policy_fees = contract_hash == self.policy_hash
             && matches!(method_ref, "setExecFeeFactor" | "setStoragePrice");

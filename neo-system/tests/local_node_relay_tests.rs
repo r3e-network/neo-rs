@@ -128,9 +128,11 @@ async fn send_directly_pushes_full_inventory_to_remote_nodes() {
 
     assert!(matches!(
         command,
-        RemoteNodeCommand::SendInventory {
-            inventory: RelayInventory::Extensible(_)
-        }
+        RemoteNodeCommand::SendFullNode(ref msg)
+            if matches!(
+                msg.payload,
+                neo_p2p::p2p::ProtocolMessage::Extensible(_)
+            )
     ));
 
     shutdown.cancel();

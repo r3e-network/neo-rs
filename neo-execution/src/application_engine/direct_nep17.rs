@@ -675,13 +675,30 @@ impl ApplicationEngine {
     ///
     /// This method never retries on the canonical engine. Once direct dispatch
     /// starts, errors become canonical VM faults and the ledger applies its
-    /// normal transaction-overlay rollback rules.
+    /// normal transaction-overlay rollback rules. A `HALT` commits any native
+    /// snapshot overlay left by the loaded entry script before returning.
     pub fn execute_direct_nep17_transfer(&mut self, params: &TransferParams) -> VMState {
         let result = self.execute_direct_nep17_transfer_inner(params);
         if let Err(error) = result {
             self.vm_engine.engine_mut().fault(error);
         }
-        let state = self.state();
+        let mut state = self.state();
+        // The loaded-script path opens a native overlay and finishes with a
+        // hostless RET, so a successful transfer can leave writes on that
+        // overlay. Commit them into the engine snapshot before returning HALT.
+        if !Arc::ptr_eq(&self.snapshot_cache, &self.original_snapshot_cache) {
+            if state == VMState::HALT
+                && let Err(error) = self.snapshot_cache.commit_and_drain()
+            {
+                self.vm_engine
+                    .engine_mut()
+                    .fault(VmError::invalid_operation_msg(format!(
+                        "direct transfer snapshot commit failed: {error}"
+                    )));
+                state = self.state();
+            }
+            self.snapshot_cache = Arc::clone(&self.original_snapshot_cache);
+        }
         if state == VMState::FAULT {
             self.capture_fault_exception_from_vm();
         }

@@ -298,9 +298,9 @@ impl RpcServerApplicationLogs {
             None | Some(Value::Null) => None,
             Some(Value::String(v)) if v.is_empty() => None,
             Some(Value::String(v)) => {
-                TriggerType::from_str(v)
+                let parsed = TriggerType::from_str(v)
                     .map_err(|_| invalid_params(format!("Invalid trigger type: {v}")))?;
-                Some(v.clone())
+                Some(parsed)
             }
             _ => {
                 return Err(invalid_params(
@@ -320,7 +320,7 @@ impl RpcServerApplicationLogs {
         let mut raw = service
             .get_block_log(&hash)
             .or_else(|| service.get_transaction_log(&hash))
-            .ok_or_else(|| invalid_params("Unknown transaction/blockhash"))?;
+            .ok_or_else(RpcError::unknown_script_container)?;
 
         if let Some(filter) = trigger_filter
             && let Value::Object(obj) = &mut raw
@@ -329,7 +329,8 @@ impl RpcServerApplicationLogs {
             executions.retain(|e| {
                 e.get("trigger")
                     .and_then(Value::as_str)
-                    .is_some_and(|v| v.eq_ignore_ascii_case(&filter))
+                    .and_then(|v| TriggerType::from_str(v).ok())
+                    .is_some_and(|exec_trigger| filter.contains(exec_trigger))
             });
         }
         Ok(raw)
@@ -463,8 +464,10 @@ mod tests {
             RpcError::access_denied().code()
         );
 
-        let mut cfg = crate::RpcServerConfig::default();
-        cfg.allow_diagnostic = true;
+        let cfg = crate::RpcServerConfig {
+            allow_diagnostic: true,
+            ..Default::default()
+        };
         let server = RpcServer::new(test_system(), cfg);
 
         // strictHistorical must fail closed honestly when pre-block snapshots are absent.

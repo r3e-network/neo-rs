@@ -42,8 +42,11 @@ impl Serializable for Header {
     }
     fn deserialize(reader: &mut MemoryReader) -> IoResult<Self> {
         let fields = UnsignedHeader::read(reader)?;
-        if fields.version > 0 {
-            return Err(IoError::invalid_data("unsupported header version"));
+        if fields.version > 1 {
+            return Err(IoError::invalid_data(format!(
+                "`version`({}) in Header must be 0 or 1",
+                fields.version
+            )));
         }
         let witness_count = reader.read_var_uint()?;
         if witness_count != 1 {

@@ -139,7 +139,7 @@ impl Inventory for Block {
 }
 impl neo_primitives::Verifiable for Block {
     fn verify(&self) -> bool {
-        if self.header.version() > 0 {
+        if self.header.version() > 1 {
             return false;
         }
         if !self.verify_merkle_root() {

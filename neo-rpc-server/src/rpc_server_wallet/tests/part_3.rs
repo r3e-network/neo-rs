@@ -179,7 +179,7 @@ async fn send_to_address_reports_invalid_operation_on_insufficient_funds() {
         Value::String("100000000000000000".to_string()),
     ];
     let err = (handler.callback())(&server, &params).expect_err("insufficient funds");
-    assert_eq!(err.code(), INVALID_OPERATION_HRESULT);
+    assert_eq!(err.code(), RpcError::internal_server_error().code());
 
     let result = (close_handler.callback())(&server, &[]).expect("close wallet");
     assert_eq!(result.as_bool(), Some(true));
@@ -453,7 +453,7 @@ async fn send_many_reports_invalid_operation_on_insufficient_funds() {
     }]);
     let params = [Value::String(address), outputs];
     let err = (handler.callback())(&server, &params).expect_err("insufficient funds");
-    assert_eq!(err.code(), INVALID_OPERATION_HRESULT);
+    assert_eq!(err.code(), RpcError::internal_server_error().code());
 
     let result = (close_handler.callback())(&server, &[]).expect("close wallet");
     assert_eq!(result.as_bool(), Some(true));

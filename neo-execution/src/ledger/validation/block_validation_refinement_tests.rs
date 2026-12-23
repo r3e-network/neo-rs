@@ -212,9 +212,11 @@ fn test_valid_block_satisfies_constraints() {
 #[test]
 fn test_invalid_block_version_rejection() {
     // Test: Non-zero versions are rejected
-    // Matches lemma: valid_version_is_zero
+    // Neo v3.11.6 (#4874): versions 0 and 1 are supported; version 2+ is rejected.
+    assert!(validate_block_version(1).is_ok());
+
     let invalid_header = Header::from_parts(
-        1, // INVALID VERSION
+        2, // INVALID VERSION
         UInt256::zero(),
         UInt256::zero(),
         1_468_595_301_000,
@@ -229,9 +231,9 @@ fn test_invalid_block_version_rejection() {
     // the validation module would catch this
     match validate_block_version(invalid_header.version()) {
         Err(BlockValidationError::UnsupportedVersion { version }) => {
-            assert_eq!(version, 1);
+            assert_eq!(version, 2);
         }
-        Ok(()) => panic!("Should reject version 1"),
+        Ok(()) => panic!("Should reject version 2"),
         Err(other) => panic!("Unexpected error: {other:?}"),
     }
 }

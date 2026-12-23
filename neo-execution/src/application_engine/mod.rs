@@ -183,6 +183,9 @@ pub trait ApplicationEngineProfiler: Send + Sync {
 
 /// Maximum GAS (in datoshi) available to an engine created for testing/invoke (C# `TestModeGas`).
 pub const TEST_MODE_GAS: i64 = 20_000_000_000;
+/// Largest datoshi budget whose femtoGAS value fits in a `u64`:
+/// `1,844,674,407,370` datoshi (`18,446.74407370 GAS`, C# `ApplicationEngine.MaxGas`, PR #4915).
+pub const MAX_GAS: i64 = (u64::MAX / (10_000u64 * 1_000u64)) as i64;
 /// Maximum length (in bytes) of an event name.
 pub const MAX_EVENT_NAME: usize = 32;
 /// Maximum serialized size (in bytes) of a single notification.
@@ -702,9 +705,9 @@ pub struct ApplicationEngine {
     /// Bitmask of active hardforks for `persisting_index()` when `persisting_block`
     /// is fixed, reducing `is_hardfork_enabled` to a single bit test.
     cached_hardfork_mask: OnceLock<u32>,
-    /// Active `(HfFaun, HfHuyao, cfg_HfHuyao)` triple matching the installed VM jump
-    /// table and default interop registry, used to validate safe cross-block pooling.
-    configured_hardfork_surface: (bool, bool, bool),
+    /// Active `(HfFaun, HfHuyao, cfg_HfHuyao, HfIara)` tuple matching the installed VM jump
+    /// table, limits, and default interop registry, used to validate safe cross-block pooling.
+    configured_hardfork_surface: (bool, bool, bool, bool),
     native_contract_cache: Arc<Mutex<NativeContractsCache>>,
     /// Copy-on-write contract states sharing the immutable seeded native map via
     /// `Arc<FxHashMap>`. Mutations allocate only in the per-engine overlay.

@@ -137,11 +137,13 @@ fn remove_whitelist_fee_contract_invalidates_cached_whitelist_fee() {
     )
     .expect("engine");
 
+    // Neo v3.11.6 (PR #4928): runtime contract fee whitelist bypass has been removed,
+    // so `whitelisted_native_fee` always returns `None` even if a mock reader advertises a fee.
     assert_eq!(
         engine
             .whitelisted_native_fee(target_hash, "transfer", 4)
-            .expect("cached whitelist"),
-        Some(10)
+            .expect("removed whitelist returns None"),
+        None
     );
     engine
         .call_native_contract_inner(policy_hash, "removeWhitelistFeeContract", &[])
@@ -155,7 +157,7 @@ fn remove_whitelist_fee_contract_invalidates_cached_whitelist_fee() {
 }
 
 #[test]
-fn whitelist_fee_uses_persisting_index_not_current_block_index() {
+fn whitelist_fee_is_disabled_even_when_persisting_index_activates_faun() {
     let policy_hash = UInt160::from_bytes(&[0x77; 20]).unwrap();
     let target_hash = UInt160::from_bytes(&[0x88; 20]).unwrap();
     let whitelisted = Arc::new(AtomicBool::new(true));
@@ -199,8 +201,8 @@ fn whitelist_fee_uses_persisting_index_not_current_block_index() {
     assert_eq!(
         engine
             .whitelisted_native_fee(target_hash, "transfer", 4)
-            .expect("whitelist uses persisting_index"),
-        Some(10)
+            .expect("whitelist removed in v3.11.6"),
+        None
     );
 }
 

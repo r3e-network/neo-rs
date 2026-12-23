@@ -38,7 +38,7 @@ use neo_storage::StorageKey;
 use neo_storage::persistence::read_only_store::ReadOnlyStoreGeneric;
 use neo_vm::BinarySerializer;
 use neo_vm::StackItem;
-use neo_vm::{ExecutionEngineLimits, StackValue};
+use neo_vm::StackValue;
 use num_bigint::{BigInt, Sign};
 use num_traits::{ToPrimitive, Zero};
 
@@ -117,14 +117,6 @@ impl WhitelistedContract {
 }
 
 impl PolicyContract {
-    fn serialize_whitelisted_contract(whitelisted: &WhitelistedContract) -> Result<Vec<u8>> {
-        BinarySerializer::serialize_stack_value(
-            &whitelisted.to_stack_value(),
-            &ExecutionEngineLimits::default(),
-        )
-        .map_err(|e| Error::native_contract(format!("Failed to serialize whitelist info: {e}")))
-    }
-
     fn deserialize_whitelisted_contract(bytes: &[u8]) -> Result<WhitelistedContract> {
         let stack_value = BinarySerializer::deserialize_stack_value(bytes).map_err(|e| {
             Error::native_contract(format!("Failed to deserialize whitelist info: {e}"))

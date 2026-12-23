@@ -210,6 +210,7 @@ pub(super) async fn create_wallet_file(password: &str) -> (String, KeyPair, Stri
     let nep2 = keypair
         .to_nep2(password, settings.address_version)
         .expect("nep2");
+    wallet.unlock(password).expect("unlock wallet");
     wallet.import_nep2(&nep2, password).expect("import nep2");
     wallet.save().expect("persist wallet");
     let address = WalletHelper::to_address(&keypair.get_script_hash(), settings.address_version);

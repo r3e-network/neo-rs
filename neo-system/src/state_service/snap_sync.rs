@@ -1419,19 +1419,20 @@ mod tests {
 
     #[test]
     fn snap_sync_handles_inclusive_origin_empty_tails_stale_cleanup_dos_and_max_key_cursor() {
-        // 1) next_storage_key boundary semantics at 68 bytes and all-0xff.
+        // 1) next_storage_key boundary semantics at MAX_PROOF_KEY_BYTES (81 bytes in v3.11.6) and all-0xff.
         assert_eq!(next_storage_key(&[0x01]), Some(vec![0x01, 0x00]));
+        let last = MAX_PROOF_KEY_BYTES - 1;
         let mut max_minus_one = vec![0xFFu8; MAX_PROOF_KEY_BYTES];
-        max_minus_one[67] = 0xFE;
+        max_minus_one[last] = 0xFE;
         assert_eq!(
             next_storage_key(&max_minus_one),
             Some(vec![0xFFu8; MAX_PROOF_KEY_BYTES])
         );
         let mut mid_carry = vec![0x10u8; MAX_PROOF_KEY_BYTES];
-        mid_carry[67] = 0xFF;
+        mid_carry[last] = 0xFF;
         let mut expected_carry = vec![0x10u8; MAX_PROOF_KEY_BYTES];
-        expected_carry[66] = 0x11;
-        expected_carry.truncate(67);
+        expected_carry[last - 1] = 0x11;
+        expected_carry.truncate(last);
         assert_eq!(next_storage_key(&mid_carry), Some(expected_carry));
         assert_eq!(next_storage_key(&[0xFFu8; MAX_PROOF_KEY_BYTES]), None);
         assert_eq!(next_storage_key(&[0x01u8; MAX_PROOF_KEY_BYTES + 1]), None);

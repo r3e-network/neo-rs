@@ -161,6 +161,20 @@ pub fn create_response_tx(
     tx.set_network_fee(tx.network_fee().saturating_add(multi_sig_cost));
 
     let size_inv = 66 * m;
+    // Neo v3.11.6 (`OracleService.CreateResponseTx`, PR #1201): enforce witness script bounds.
+    if size_inv > neo_protocol::witness::MAX_INVOCATION_SCRIPT {
+        return Err(OracleServiceError::BuildFailed(format!(
+            "oracle invocation script size {size_inv} exceeds maximum {}",
+            neo_protocol::witness::MAX_INVOCATION_SCRIPT
+        )));
+    }
+    if oracle_sign_contract.script.len() > neo_protocol::witness::MAX_VERIFICATION_SCRIPT {
+        return Err(OracleServiceError::BuildFailed(format!(
+            "oracle verification script size {} exceeds maximum {}",
+            oracle_sign_contract.script.len(),
+            neo_protocol::witness::MAX_VERIFICATION_SCRIPT
+        )));
+    }
     let oracle_witness_size = Witness::empty().size();
     let mut size = HEADER_SIZE
         + get_var_size_serializable_slice(tx.signers())
@@ -178,9 +192,10 @@ pub fn create_response_tx(
         response.code = OracleResponseCode::ResponseTooLarge;
         response.result = Vec::new();
         tx.set_attributes(vec![TransactionAttribute::OracleResponse(response.clone())]);
-    } else if tx.network_fee()
-        + ((size + get_var_size_serializable_slice(tx.attributes())) as i64 * fee_per_byte)
-        > request.gas_for_response
+    } else if tx.network_fee().saturating_add(
+        ((size + get_var_size_serializable_slice(tx.attributes())) as i64)
+            .saturating_mul(fee_per_byte),
+    ) > request.gas_for_response
     {
         response.code = OracleResponseCode::InsufficientFunds;
         response.result = Vec::new();
@@ -188,7 +203,7 @@ pub fn create_response_tx(
     }
 
     size += get_var_size_serializable_slice(tx.attributes());
-    let comp3 = size as i64 * fee_per_byte;
+    let comp3 = (size as i64).saturating_mul(fee_per_byte);
     let final_network_fee = tx.network_fee().saturating_add(comp3);
     if final_network_fee > request.gas_for_response {
         return Err(OracleServiceError::BuildFailed(format!(

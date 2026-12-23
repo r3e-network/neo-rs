@@ -19,7 +19,7 @@ macro_rules! oracle_method_table {
             {
                 unsafe "request", fee = 0, flags = [STATES, ALLOW_NOTIFY], params = [String, String, String, Any, Integer], returns = Void, names = ["url", "filter", "callback", "userData", "gasForResponse"] => engine request;
                 safe "getPrice", fee = 1 << 15, flags = [READ_STATES], params = [], returns = Integer => engine invoke_get_price;
-                unsafe "setPrice", fee = 1 << 15, flags = [STATES], params = [Integer], returns = Void, names = ["price"] => engine set_price;
+                unsafe "setPrice", fee = 1 << 15, flags = [STATES], params = [Integer], returns = Void, committee_only = true, names = ["price"] => engine set_price;
                 unsafe "finish", fee = 0, flags = [STATES, ALLOW_CALL, ALLOW_NOTIFY], params = [], returns = Void => engine invoke_finish;
                 safe "verify", fee = 1 << 15, flags = [], params = [], returns = Boolean => engine invoke_verify;
             }

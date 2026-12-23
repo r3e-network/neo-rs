@@ -335,8 +335,10 @@ mod tests {
     #[tokio::test]
     async fn simulate_ticket_flows_through_policy_vault_rpc_with_passkey_and_audit_chain() {
         let system = test_system();
-        let mut config = crate::RpcServerConfig::default();
-        config.allow_diagnostic = true;
+        let config = crate::RpcServerConfig {
+            allow_diagnostic: true,
+            ..Default::default()
+        };
         let mut server = RpcServer::new(system, config);
         server.register_handlers(RpcServerSmartContract::register_handlers());
         server.register_handlers(RpcServerWallet::register_handlers());

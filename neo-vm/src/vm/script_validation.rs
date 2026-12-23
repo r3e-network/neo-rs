@@ -68,7 +68,7 @@ pub(crate) fn decode_raw_instruction(
         }
         OpCode::PUSHDATA2 => {
             let prefix = position + 1;
-            if prefix + 1 >= script.len() {
+            if script.len().saturating_sub(prefix) < 2 {
                 return Err("PUSHDATA2 missing length bytes".to_string());
             }
             let len = u16::from_le_bytes([script[prefix], script[prefix + 1]]) as usize;
@@ -78,7 +78,7 @@ pub(crate) fn decode_raw_instruction(
         }
         OpCode::PUSHDATA4 => {
             let prefix = position + 1;
-            if prefix + 3 >= script.len() {
+            if script.len().saturating_sub(prefix) < 4 {
                 return Err("PUSHDATA4 missing length bytes".to_string());
             }
             let len = u32::from_le_bytes([

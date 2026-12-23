@@ -34,6 +34,22 @@ pub fn verify_witnesses<V: VerifiableExt>(
     } else {
         max_gas
     };
+    // Neo v3.11.6 (`Helper.VerifyWitnesses`, PR #4874): a version-1 header can
+    // omit its verification script and inherit it from an earlier block.
+    let v1_header = verifiable
+        .as_any()
+        .downcast_ref::<neo_protocol::payloads::Block>()
+        .map(|b| &b.header)
+        .or_else(|| {
+            verifiable
+                .as_any()
+                .downcast_ref::<neo_protocol::payloads::Header>()
+        });
+    if let Some(header) = v1_header
+        && header.version() == 1
+    {
+        return super::header::verify_header_witness_v1(header, settings, snapshot, None, max_gas);
+    }
     let hashes = verifiable.script_hashes_for_verifying(snapshot);
     let witnesses = WitnessData::witnesses(verifiable);
     if hashes.len() != witnesses.len() {

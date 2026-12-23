@@ -25,43 +25,43 @@ async fn read_one_framed_frame(chunks: &[&[u8]]) -> Result<Bytes, P2PError> {
 #[test]
 fn decodes_complete_frame() {
     let mut codec = NeoMessageCodec::default();
-    let mut input = BytesMut::from(&[0x00, 0x01, 0x03, 0xAA, 0xBB, 0xCC][..]);
+    let mut input = BytesMut::from(&[0x00, 0x18, 0x03, 0xAA, 0xBB, 0xCC][..]);
 
     let frame = codec
         .decode(&mut input)
         .expect("decode succeeds")
         .expect("frame is complete");
 
-    assert_eq!(frame, vec![0x00, 0x01, 0x03, 0xAA, 0xBB, 0xCC]);
+    assert_eq!(frame, vec![0x00, 0x18, 0x03, 0xAA, 0xBB, 0xCC]);
     assert!(input.is_empty());
 }
 
 #[test]
 fn waits_for_partial_frame() {
     let mut codec = NeoMessageCodec::default();
-    let mut input = BytesMut::from(&[0x00, 0x01, 0xFD, 0x03][..]);
+    let mut input = BytesMut::from(&[0x00, 0x18, 0xFD, 0x03][..]);
 
     let frame = codec.decode(&mut input).expect("partial decode succeeds");
 
     assert!(frame.is_none());
-    assert_eq!(&input[..], &[0x00, 0x01, 0xFD, 0x03]);
+    assert_eq!(&input[..], &[0x00, 0x18, 0xFD, 0x03]);
 }
 
 #[test]
 fn waits_for_partial_payload_after_var_int() {
     let mut codec = NeoMessageCodec::default();
-    let mut input = BytesMut::from(&[0x00, 0x01, 0x03, 0xAA][..]);
+    let mut input = BytesMut::from(&[0x00, 0x18, 0x03, 0xAA][..]);
 
     let frame = codec.decode(&mut input).expect("partial decode succeeds");
 
     assert!(frame.is_none());
-    assert_eq!(&input[..], &[0x00, 0x01, 0x03, 0xAA]);
+    assert_eq!(&input[..], &[0x00, 0x18, 0x03, 0xAA]);
 }
 
 #[test]
 fn rejects_oversized_payload() {
     let mut codec = NeoMessageCodec::new(1);
-    let mut input = BytesMut::from(&[0x00, 0x01, 0x02][..]);
+    let mut input = BytesMut::from(&[0x00, 0x18, 0x02][..]);
 
     let result = codec.decode(&mut input);
 
@@ -71,43 +71,43 @@ fn rejects_oversized_payload() {
 #[test]
 fn canonicalizes_var_int_prefix() {
     let mut codec = NeoMessageCodec::default();
-    let mut input = BytesMut::from(&[0x00, 0x01, 0xFD, 0x01, 0x00, 0xAA][..]);
+    let mut input = BytesMut::from(&[0x00, 0x18, 0xFD, 0x01, 0x00, 0xAA][..]);
 
     let frame = codec
         .decode(&mut input)
         .expect("decode succeeds")
         .expect("frame is complete");
 
-    assert_eq!(frame, vec![0x00, 0x01, 0x01, 0xAA]);
+    assert_eq!(frame, vec![0x00, 0x18, 0x01, 0xAA]);
 }
 
 #[test]
 fn canonicalizes_large_non_canonical_var_int_prefix() {
     let mut codec = NeoMessageCodec::default();
-    let mut input = BytesMut::from(&[0x00, 0x01, 0xFE, 0x01, 0x00, 0x00, 0x00, 0xAA][..]);
+    let mut input = BytesMut::from(&[0x00, 0x18, 0xFE, 0x01, 0x00, 0x00, 0x00, 0xAA][..]);
 
     let frame = codec
         .decode(&mut input)
         .expect("decode succeeds")
         .expect("frame is complete");
 
-    assert_eq!(frame, vec![0x00, 0x01, 0x01, 0xAA]);
+    assert_eq!(frame, vec![0x00, 0x18, 0x01, 0xAA]);
 }
 
 #[tokio::test]
 async fn framed_read_decodes_complete_frame() {
-    let frame = read_one_framed_frame(&[&[0x00, 0x01, 0x03, 0xAA, 0xBB, 0xCC]])
+    let frame = read_one_framed_frame(&[&[0x00, 0x18, 0x03, 0xAA, 0xBB, 0xCC]])
         .await
         .expect("complete frame decodes");
 
-    assert_eq!(frame, vec![0x00, 0x01, 0x03, 0xAA, 0xBB, 0xCC]);
+    assert_eq!(frame, vec![0x00, 0x18, 0x03, 0xAA, 0xBB, 0xCC]);
 }
 
 #[tokio::test]
 async fn framed_read_decodes_split_header_var_int_and_payload() {
     let frame = read_one_framed_frame(&[
         &[0x00],
-        &[0x01, 0xFD],
+        &[0x18, 0xFD],
         &[0x03],
         &[0x00, 0xAA],
         &[0xBB, 0xCC],
@@ -115,14 +115,14 @@ async fn framed_read_decodes_split_header_var_int_and_payload() {
     .await
     .expect("split frame decodes");
 
-    assert_eq!(frame, vec![0x00, 0x01, 0x03, 0xAA, 0xBB, 0xCC]);
+    assert_eq!(frame, vec![0x00, 0x18, 0x03, 0xAA, 0xBB, 0xCC]);
 }
 
 #[tokio::test]
 async fn framed_read_preserves_two_frames_from_one_read() {
     let (reader, mut writer) = tokio::io::duplex(64);
     writer
-        .write_all(&[0x00, 0x01, 0x01, 0xAA, 0x00, 0x02, 0x01, 0xBB])
+        .write_all(&[0x00, 0x18, 0x01, 0xAA, 0x00, 0x19, 0x01, 0xBB])
         .await
         .expect("write two frames");
     drop(writer);
@@ -139,8 +139,8 @@ async fn framed_read_preserves_two_frames_from_one_read() {
         .expect("second frame")
         .expect("second frame decodes");
 
-    assert_eq!(first, vec![0x00, 0x01, 0x01, 0xAA]);
-    assert_eq!(second, vec![0x00, 0x02, 0x01, 0xBB]);
+    assert_eq!(first, vec![0x00, 0x18, 0x01, 0xAA]);
+    assert_eq!(second, vec![0x00, 0x19, 0x01, 0xBB]);
 }
 
 #[tokio::test]
@@ -170,11 +170,11 @@ async fn framed_read_decodes_empty_payload_commands() {
 
 #[tokio::test]
 async fn framed_read_canonicalizes_non_canonical_var_int_prefix() {
-    let frame = read_one_framed_frame(&[&[0x00, 0x01, 0xFD, 0x01, 0x00, 0xAA]])
+    let frame = read_one_framed_frame(&[&[0x00, 0x18, 0xFD, 0x01, 0x00, 0xAA]])
         .await
         .expect("non-canonical frame decodes");
 
-    assert_eq!(frame, vec![0x00, 0x01, 0x01, 0xAA]);
+    assert_eq!(frame, vec![0x00, 0x18, 0x01, 0xAA]);
 }
 
 #[tokio::test]
@@ -306,10 +306,10 @@ fn rejects_frame_length_overflow_with_custom_limit() {
 async fn framed_read_rejects_truncated_header_var_int_and_payload_at_eof() {
     for partial in [
         &[0x00][..],
-        &[0x00, 0x01, 0xFD, 0x03][..],
-        &[0x00, 0x01, 0xFE, 0x03, 0x00, 0x00][..],
-        &[0x00, 0x01, 0xFF, 0x03, 0x00, 0x00, 0x00][..],
-        &[0x00, 0x01, 0x03, 0xAA][..],
+        &[0x00, 0x18, 0xFD, 0x03][..],
+        &[0x00, 0x18, 0xFE, 0x03, 0x00, 0x00][..],
+        &[0x00, 0x18, 0xFF, 0x03, 0x00, 0x00, 0x00][..],
+        &[0x00, 0x18, 0x03, 0xAA][..],
     ] {
         let (reader, mut writer) = tokio::io::duplex(64);
         writer

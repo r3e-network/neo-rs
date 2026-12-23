@@ -290,10 +290,16 @@ impl NativeContract for RoleManagement {
                     StackItem::Struct(s) => s.items(),
                     _ => return None,
                 };
-                if items.len() > 512
-                    || !items
-                        .iter()
-                        .all(|elem| matches!(elem, StackItem::ByteString(b) if b.len() <= 65))
+                if items.len() > Self::MAX_NODES {
+                    return Some(Err(Error::native_contract(format!(
+                        "Array length {} exceeds maximum allowed length of {}.",
+                        items.len(),
+                        Self::MAX_NODES
+                    ))));
+                }
+                if !items
+                    .iter()
+                    .all(|elem| matches!(elem, StackItem::ByteString(b) if b.len() <= 65))
                 {
                     return None;
                 }

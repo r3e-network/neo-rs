@@ -635,7 +635,7 @@ mod execution_engine_tests {
 
     #[test]
     fn pickitem_missing_key_formats_bytestring_and_boolean_like_csharp() {
-        let run_pick = |push_key: &[u8]| -> Vec<u8> {
+        let run_pick = |push_key: &[u8], format: crate::ExceptionMessageFormat| -> Vec<u8> {
             let mut bytes = vec![OpCode::TRY.byte(), 0, 0];
             let try_pos = 0usize;
             let body_start = bytes.len();
@@ -653,7 +653,10 @@ mod execution_engine_tests {
             bytes[endtry_pos + 1] = (ret_pos - endtry_pos) as u8;
             let _ = body_start;
 
-            let mut engine = ExecutionEngine::new(None);
+            let mut limits = crate::ExecutionEngineLimits::DEFAULT;
+            limits.exception_message_format = format;
+            let mut engine =
+                ExecutionEngine::new_with_limits(None, crate::ReferenceCounter::new(), limits);
             engine
                 .load_script(Script::new_relaxed(bytes), -1, 0)
                 .unwrap();
@@ -661,20 +664,35 @@ mod execution_engine_tests {
             engine.result_stack().peek(0).unwrap().as_bytes().unwrap()
         };
 
-        // PUSHDATA1 3 "foo"
+        // Pre-Iara (Debug) includes the formatted key value.
         assert_eq!(
-            run_pick(&[OpCode::PUSHDATA1.byte(), 3, b'f', b'o', b'o']),
+            run_pick(
+                &[OpCode::PUSHDATA1.byte(), 3, b'f', b'o', b'o'],
+                crate::ExceptionMessageFormat::Debug
+            ),
             br#"Key "foo" not found in Map."#
         );
-        // PUSHDATA1 2 [0xff, 0xfe] -> invalid UTF-8 uses Base64
         assert_eq!(
-            run_pick(&[OpCode::PUSHDATA1.byte(), 2, 0xff, 0xfe]),
+            run_pick(
+                &[OpCode::PUSHDATA1.byte(), 2, 0xff, 0xfe],
+                crate::ExceptionMessageFormat::Debug
+            ),
             br#"Key "Base64: //4=" not found in Map."#
         );
-        // PUSHT (Boolean true) -> True
         assert_eq!(
-            run_pick(&[OpCode::PUSHT.byte()]),
+            run_pick(
+                &[OpCode::PUSHT.byte()],
+                crate::ExceptionMessageFormat::Debug
+            ),
             b"Key True not found in Map."
+        );
+        // HF_Iara+ (Release, default) emits fixed message without stack item values.
+        assert_eq!(
+            run_pick(
+                &[OpCode::PUSHDATA1.byte(), 3, b'f', b'o', b'o'],
+                crate::ExceptionMessageFormat::Release
+            ),
+            b"Key not found in map."
         );
     }
 
@@ -702,7 +720,7 @@ mod execution_engine_tests {
         ]);
         engine.load_script(script, -1, 0).expect("load script");
 
-        // Step to THROW (ip 8): enters inner finally (no push, same frame unload = 0).
+        // Step to THROW (ip 8): enters inner finally, holding the array's 4 stack refs.
         while engine
             .current_context()
             .and_then(|ctx| ctx.current_instruction().ok().map(|i| i.opcode()))
@@ -711,27 +729,25 @@ mod execution_engine_tests {
             assert_ne!(engine.step_next(), VMState::FAULT);
         }
         let r1 = engine.reference_count();
+        assert_eq!(
+            r1, 4,
+            "3-element array should hold 4 stack refs before THROW"
+        );
         assert_ne!(engine.step_next(), VMState::FAULT); // execute THROW
         assert_eq!(
-            engine.run_stats().refs_delta() as i64,
-            r1 - engine.reference_count()
-        );
-
-        // Next instruction is ENDFINALLY -> enters outer catch and pushes the 3-element array
-        // (1 array + 3 Null children = 4 stack references added to reference counter).
-        let before = engine.reference_count();
-        assert_ne!(engine.step_next(), VMState::FAULT); // execute ENDFINALLY
-        assert_eq!(
-            engine.run_stats().refs_delta() as i64,
-            engine.reference_count() - before
-        );
-        assert_eq!(
-            engine.run_stats().refs_delta(),
+            engine.reference_count(),
             4,
-            "ENDFINALLY catching exception in same frame must report positive +4 push delta"
+            "v3.11.5 #607: finally handler keeps pending exception's 4 stack refs"
         );
+        assert_eq!(engine.run_stats().refs_delta(), 0);
 
-        // Direct THROW into CATCH in a fresh engine must also include positive push delta.
+        // Next instruction is ENDFINALLY -> transfers pending exception's refs into outer catch
+        // without removing/re-adding (refs_delta == 0 in neo-vm v3.11.5 PR #607).
+        assert_ne!(engine.step_next(), VMState::FAULT); // execute ENDFINALLY
+        assert_eq!(engine.reference_count(), 4);
+        assert_eq!(engine.run_stats().refs_delta(), 0);
+
+        // Direct THROW into CATCH in a fresh engine also transfers refs cleanly (refs_delta == 0).
         let mut direct = ExecutionEngine::new(None);
         let direct_script = Script::new_relaxed(vec![
             OpCode::TRY.byte(),
@@ -755,9 +771,8 @@ mod execution_engine_tests {
             assert_ne!(direct.step_next(), VMState::FAULT);
         }
         assert_ne!(direct.step_next(), VMState::FAULT); // execute THROW
-        // Popping the 3-element array removes 4 refs (r1 - r2 = 4) and re-pushing it
-        // onto the catch stack adds 4 refs (push_delta = 4), matching C# (r1 - r2) + push_delta = 8.
-        assert_eq!(direct.run_stats().refs_delta(), 8);
+        assert_eq!(direct.reference_count(), 4);
+        assert_eq!(direct.run_stats().refs_delta(), 0);
     }
 
     #[test]

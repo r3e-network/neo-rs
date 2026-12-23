@@ -96,14 +96,16 @@ fn command_payload_budget(
         MessageCommand::Transaction => MAX_TRANSACTION_SIZE,
         MessageCommand::Version => 8 * 1024,
         MessageCommand::Verack
-        | MessageCommand::Ping
+        | MessageCommand::GetAddr
+        | MessageCommand::Mempool
+        | MessageCommand::FilterClear
+        | MessageCommand::Reject
+        | MessageCommand::Alert => 0,
+        MessageCommand::Ping
         | MessageCommand::Pong
         | MessageCommand::GetHeaders
         | MessageCommand::GetBlockByIndex
-        | MessageCommand::GetBlocks
-        | MessageCommand::GetAddr
-        | MessageCommand::Mempool
-        | MessageCommand::FilterClear => 64,
+        | MessageCommand::GetBlocks => 64,
         MessageCommand::FilterAdd => 1024,
         MessageCommand::FilterLoad | MessageCommand::Addr => 64 * 1024,
         MessageCommand::Inv | MessageCommand::GetData | MessageCommand::NotFound => 32 * 1024,
@@ -117,7 +119,7 @@ fn command_payload_budget(
                 16 * 1024
             }
         }
-        MessageCommand::Reject | MessageCommand::Alert | MessageCommand::Unknown(_) => 4 * 1024,
+        MessageCommand::Unknown(_) => 4 * 1024,
     };
     if !handshake_complete {
         cap.min(16 * 1024).min(default_max)

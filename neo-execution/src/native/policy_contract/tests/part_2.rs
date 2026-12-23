@@ -248,21 +248,14 @@ fn white_list_fee() {
     );
     assert!(engine.notifications().is_empty());
 
-    // Whitelist.
+    // Neo v3.11.6 (PR #4928): contract fee whitelist has been removed.
     let mut engine = make_engine(
         Arc::clone(&snapshot),
         settings.clone(),
         vec![Signer::new(committee, WitnessScope::GLOBAL)],
         None,
     );
-    let snapshot_before_uncommitted_change = Arc::new(snapshot.fork_isolated());
-    let shared_fee_cache = engine.native_contract_cache_handle();
-    // Populate a negative fee-cache entry before changing the whitelist in the
-    // same transaction. The setter must invalidate it before the next call.
-    engine
-        .call_native_contract(neo.hash(), "balanceOf", &[committee.to_bytes()])
-        .expect("balanceOf before whitelist");
-    engine
+    let err = engine
         .call_native_contract(
             policy.hash(),
             "setWhitelistFeeContract",
@@ -273,69 +266,25 @@ fn white_list_fee() {
                 int_arg_i64(0),
             ],
         )
-        .expect("setWhitelistFeeContract");
-
-    assert_eq!(engine.notifications().len(), 1);
-    let fee_before_whitelisted_call = engine.fee_consumed();
-    engine
-        .call_native_contract(neo.hash(), "balanceOf", &[committee.to_bytes()])
-        .expect("whitelisted balanceOf after cached miss");
-    assert_eq!(engine.fee_consumed(), fee_before_whitelisted_call);
-
-    // A different engine over the pre-transaction snapshot must not observe the
-    // speculative whitelist decision, even though it shares the block cache.
-    let mut next_engine = make_engine(
-        snapshot_before_uncommitted_change,
-        settings.clone(),
-        vec![Signer::new(committee, WitnessScope::GLOBAL)],
-        None,
-    )
-    .with_native_contract_cache_handle(shared_fee_cache);
-    let fee_before_uncommitted_call = next_engine.fee_consumed();
-    next_engine
-        .call_native_contract(neo.hash(), "balanceOf", &[committee.to_bytes()])
-        .expect("balanceOf on isolated pre-transaction state");
-    assert!(next_engine.fee_consumed() > fee_before_uncommitted_call);
-
-    // Whitelisted.
-    let mut engine = make_engine_with_script(
-        Arc::clone(&snapshot),
-        settings.clone(),
-        vec![Signer::new(committee, WitnessScope::GLOBAL)],
-        None,
-        script.clone(),
+        .expect_err("setWhitelistFeeContract must fail in v3.11.6");
+    assert!(
+        err.to_string()
+            .contains("Contract fee whitelist has been removed."),
+        "unexpected error: {err}"
     );
-    engine.execute().expect("execute");
-    assert_eq!(engine.state(), VMState::HALT);
-    let result = engine
-        .result_stack()
-        .peek(0)
-        .expect("result")
-        .as_int()
-        .expect("int");
-    assert!(result.is_zero());
-    // Whitelisted: the callee context skips the stub opcodes, CallNative price
-    // and CpuFee (fixed fee is 0), so only the entry opcodes and the
-    // System.Contract.Call price are charged — ceil(665500800000 / 1e7).
-    assert_eq!(engine.fee_consumed(), 66_551);
-
-    // Clean whitelist.
-    let mut engine = make_engine(
-        Arc::clone(&snapshot),
-        settings.clone(),
-        vec![Signer::new(committee, WitnessScope::GLOBAL)],
-        None,
-    );
-    let count = policy
-        .clean_whitelist(
-            &mut engine,
-            &ContractManagement::get_contract_from_snapshot(snapshot.as_ref(), &neo.hash())
-                .expect("contract")
-                .expect("state"),
+    let err = engine
+        .call_native_contract(
+            policy.hash(),
+            "removeWhitelistFeeContract",
+            &[neo.hash().to_bytes(), b"balanceOf".to_vec(), int_arg_u32(1)],
         )
-        .expect("clean whitelist");
-    assert_eq!(count, 1);
-    assert_eq!(engine.notifications().len(), 1);
+        .expect_err("removeWhitelistFeeContract must fail in v3.11.6");
+    assert!(
+        err.to_string()
+            .contains("Contract fee whitelist has been removed."),
+        "unexpected error: {err}"
+    );
+    assert!(engine.notifications().is_empty());
 }
 
 #[test]
@@ -425,11 +374,11 @@ fn set_whitelist_fee_contract_when_not_committee() {
 }
 
 #[test]
-fn set_whitelist_fee_contract_set_contract() {
+fn set_whitelist_fee_contract_is_removed_in_v3_11_6() {
     let harness = PolicyTestHarness::new();
     let mut engine = harness.committee_engine_without_block();
 
-    harness
+    let err = harness
         .call_policy(
             &mut engine,
             "setWhitelistFeeContract",
@@ -440,18 +389,11 @@ fn set_whitelist_fee_contract_set_contract() {
                 int_arg_i64(123_456),
             ],
         )
-        .expect("setWhitelistFeeContract");
-
-    let fixed_fee = harness
-        .policy
-        .get_whitelisted_fee(
-            harness.snapshot.as_ref(),
-            &NeoToken::new().hash(),
-            "balanceOf",
-            1,
-        )
-        .expect("get whitelisted fee");
-    assert_eq!(fixed_fee, Some(123_456));
+        .expect_err("setWhitelistFeeContract must fail in v3.11.6");
+    assert!(
+        err.to_string()
+            .contains("Contract fee whitelist has been removed.")
+    );
 }
 
 #[test]
@@ -497,32 +439,18 @@ fn activate_hardfork_unknown_name_requires_committee_first() {
 }
 
 #[test]
-fn get_whitelist_fee_contracts_returns_iterable_entries() {
+fn get_whitelist_fee_contracts_returns_empty_iterator_in_v3_11_6() {
     let harness = PolicyTestHarness::new();
     let mut engine = harness.committee_engine();
-    let target_hash = ContractManagement::new().hash();
-    harness
-        .call_policy(
-            &mut engine,
-            "setWhitelistFeeContract",
-            &[
-                target_hash.to_bytes(),
-                b"getContract".to_vec(),
-                int_arg_u32(1),
-                int_arg_u32(42),
-            ],
-        )
-        .expect("set whitelist");
-
     let iter_bytes = harness
         .call_policy(&mut engine, "getWhitelistFeeContracts", &[])
-        .expect("getWhitelistFeeContracts must not reject FindOptions combination");
+        .expect("getWhitelistFeeContracts must return empty iterator");
     let iterator_id = u32::from_le_bytes(iter_bytes.as_slice().try_into().expect("iterator id"));
     assert!(
-        engine
+        !engine
             .iterator_next_internal(iterator_id)
             .expect("iterator next"),
-        "expected whitelisted entry from iterator"
+        "v3.11.6 getWhitelistFeeContracts must return an empty iterator"
     );
 }
 
@@ -613,8 +541,9 @@ fn hf_iara_on_chain_activation_preserves_v3_11_3_manifest_and_unblock_flags() {
             .any(|n| n.event_name == "HardforkActivationScheduled")
     );
 
-    // Block 3 (at Iara activation height): v3.11.3 PolicyContract does not expose
-    // AccountBlocked/AccountUnblocked events, and unblockAccount keeps CallFlags::STATES.
+    // Block 3 (at Iara activation height): v3.11.6 PolicyContract exposes
+    // AccountBlocked/AccountUnblocked events, deprecates whitelist methods, and
+    // upgrades unblockAccount to require CallFlags::STATES | CallFlags::ALLOW_NOTIFY.
     let block3 = make_block(3, 4_000);
     let mut on_persist_3 = ApplicationEngine::new(
         TriggerType::OnPersist,
@@ -642,8 +571,18 @@ fn hf_iara_on_chain_activation_preserves_v3_11_3_manifest_and_unblock_flags() {
         .iter()
         .map(|e| e.name.as_str())
         .collect();
-    assert!(!event_names.contains(&"AccountBlocked"));
-    assert!(!event_names.contains(&"AccountUnblocked"));
+    assert!(event_names.contains(&"AccountBlocked"));
+    assert!(event_names.contains(&"AccountUnblocked"));
+    assert!(
+        !post_state
+            .manifest
+            .abi
+            .methods
+            .iter()
+            .any(|m| m.name == "setWhitelistFeeContract"
+                || m.name == "removeWhitelistFeeContract"
+                || m.name == "getWhitelistFeeContracts")
+    );
 
     let mut post_engine = make_engine(
         Arc::clone(&snapshot),
@@ -655,21 +594,46 @@ fn hf_iara_on_chain_activation_preserves_v3_11_3_manifest_and_unblock_flags() {
     assert_eq!(
         policy
             .block_account(&mut post_engine, &[target_account.to_bytes()])
-            .expect("blockAccount under v3.11.3"),
+            .expect("blockAccount under v3.11.6"),
         vec![1]
     );
     assert!(
-        !post_engine
+        post_engine
             .notifications()
             .iter()
             .any(|n| n.event_name == "AccountBlocked")
     );
 
+    // Without ALLOW_NOTIFY, unblockAccount faults under HF_Iara.
+    let mut unblock_no_notify_sb = ScriptBuilder::new();
+    unblock_no_notify_sb.emit_push(&target_account.to_bytes());
+    unblock_no_notify_sb.emit_push_int(1);
+    unblock_no_notify_sb.emit_pack();
+    unblock_no_notify_sb.emit_push_int(i64::from(CallFlags::STATES.bits()));
+    unblock_no_notify_sb.emit_push_string("unblockAccount");
+    unblock_no_notify_sb.emit_push(&policy.hash().to_bytes());
+    unblock_no_notify_sb
+        .emit_syscall("System.Contract.Call")
+        .unwrap();
+    unblock_no_notify_sb.emit_opcode(OpCode::RET);
+
+    let mut unblock_denied = make_engine_with_script(
+        Arc::clone(&snapshot),
+        settings.clone(),
+        vec![Signer::new(committee, WitnessScope::GLOBAL)],
+        Some(block3.clone()),
+        unblock_no_notify_sb.to_array(),
+    );
+    assert_eq!(unblock_denied.execute_allow_fault(), neo_vm::VmState::FAULT);
+
+    // With STATES | ALLOW_NOTIFY, unblockAccount succeeds and emits AccountUnblocked.
     let mut unblock_sb = ScriptBuilder::new();
     unblock_sb.emit_push(&target_account.to_bytes());
     unblock_sb.emit_push_int(1);
     unblock_sb.emit_pack();
-    unblock_sb.emit_push_int(i64::from(CallFlags::STATES.bits()));
+    unblock_sb.emit_push_int(i64::from(
+        (CallFlags::STATES | CallFlags::ALLOW_NOTIFY).bits(),
+    ));
     unblock_sb.emit_push_string("unblockAccount");
     unblock_sb.emit_push(&policy.hash().to_bytes());
     unblock_sb.emit_syscall("System.Contract.Call").unwrap();
@@ -688,7 +652,7 @@ fn hf_iara_on_chain_activation_preserves_v3_11_3_manifest_and_unblock_flags() {
         &StackItem::from_bool(true)
     );
     assert!(
-        !unblock_vm
+        unblock_vm
             .notifications()
             .iter()
             .any(|n| n.event_name == "AccountUnblocked")
@@ -696,92 +660,37 @@ fn hf_iara_on_chain_activation_preserves_v3_11_3_manifest_and_unblock_flags() {
 }
 
 #[test]
-fn set_whitelist_fee_contract_preserves_existing_method_and_arg_count_on_same_offset() {
-    use crate::ContractState;
-    use crate::contract_state::NefFile;
-    use crate::manifest::ContractManifest;
-
+fn whitelist_methods_are_deprecated_at_hf_iara() {
     let harness = PolicyTestHarness::new();
-    let contract_hash = UInt160::from_bytes(&[0x77; 20]).unwrap();
-    let manifest_json = serde_json::json!({
-        "name": "SharedOffsetContract",
-        "groups": [],
-        "features": {},
-        "supportedstandards": [],
-        "abi": {
-            "methods": [
-                {
-                    "name": "methodA",
-                    "parameters": [],
-                    "returntype": "Void",
-                    "offset": 0,
-                    "safe": false
-                },
-                {
-                    "name": "methodB",
-                    "parameters": [{"name": "x", "type": "Integer"}],
-                    "returntype": "Void",
-                    "offset": 0,
-                    "safe": false
-                }
-            ],
-            "events": []
-        },
-        "permissions": [],
-        "trusts": [],
-        "extra": null
-    });
-    let manifest = ContractManifest::from_json(&manifest_json.to_string()).expect("manifest");
-    let contract = ContractState::new(
-        99,
-        contract_hash,
-        NefFile::new("test".to_string(), vec![OpCode::RET.byte()]),
-        manifest,
-    );
-    let cm = ContractManagement::new();
-    harness.snapshot.add(
-        StorageKey::new(cm.id(), [vec![8u8], contract_hash.to_bytes()].concat()),
-        neo_storage::StorageItem::from_bytes(
-            neo_primitives::codec::SerializableExtensions::to_array(&contract)
-                .expect("serialize contract"),
-        ),
-    );
+    let policy = PolicyContract::new();
+    for name in [
+        "setWhitelistFeeContract",
+        "removeWhitelistFeeContract",
+        "getWhitelistFeeContracts",
+    ] {
+        let method = policy
+            .methods()
+            .iter()
+            .find(|m| m.name == name)
+            .expect("whitelist method metadata");
+        assert_eq!(method.active_in, Some(Hardfork::HfFaun));
+        assert_eq!(method.deprecated_in, Some(Hardfork::HfIara));
+    }
 
     let mut engine = harness.committee_engine_without_block();
-    harness
+    let err = harness
         .call_policy(
             &mut engine,
-            "setWhitelistFeeContract",
+            "removeWhitelistFeeContract",
             &[
-                contract_hash.to_bytes(),
-                b"methodA".to_vec(),
-                int_arg_u32(0),
-                int_arg_i64(100),
-            ],
-        )
-        .expect("whitelist methodA");
-
-    harness
-        .call_policy(
-            &mut engine,
-            "setWhitelistFeeContract",
-            &[
-                contract_hash.to_bytes(),
-                b"methodB".to_vec(),
+                NeoToken::new().hash().to_bytes(),
+                b"balanceOf".to_vec(),
                 int_arg_u32(1),
-                int_arg_i64(250),
             ],
         )
-        .expect("update same offset via methodB");
-
-    let key = PolicyContract::whitelist_fee_contract_key(&contract_hash, 0);
-    let stored = harness
-        .snapshot
-        .try_get(&key)
-        .expect("stored whitelist entry");
-    let decoded =
-        PolicyContract::deserialize_whitelisted_contract(&stored.value_bytes()).expect("decode");
-    assert_eq!(decoded.method, "methodA");
-    assert_eq!(decoded.arg_count, 0);
-    assert_eq!(decoded.fixed_fee, 250);
+        .expect_err("removeWhitelistFeeContract must fail in v3.11.6");
+    assert!(
+        err.to_string()
+            .contains("Contract fee whitelist has been removed.")
+    );
 }

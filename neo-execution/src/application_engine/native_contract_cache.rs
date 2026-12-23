@@ -232,22 +232,6 @@ impl NativeContractsCache {
             .copied()
     }
 
-    pub(super) fn cache_whitelisted_fee(
-        &mut self,
-        hash: UInt160,
-        method: &str,
-        parameter_count: u32,
-        fee: Option<i64>,
-    ) {
-        let map = Arc::make_mut(&mut self.fee_whitelist);
-        if map.len() >= MAX_FEE_WHITELIST_GROUPS && !map.contains_key(&(hash, parameter_count)) {
-            map.clear();
-        }
-        map.entry((hash, parameter_count))
-            .or_default()
-            .insert(method.to_owned(), fee);
-    }
-
     pub(super) fn blocked_account(&self, account: &UInt160) -> Option<bool> {
         self.blocked_accounts.get(account).copied()
     }

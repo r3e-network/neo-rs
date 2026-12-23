@@ -55,6 +55,7 @@ pub struct SnapshotValidationCache {
     exec_fee_factor: i64,
     signature_contract_cost: i64,
     echidna_enabled: bool,
+    iara_enabled: bool,
     blocked_accounts: HashMap<UInt160, bool>,
     payer_balances: HashMap<(UInt160, Option<UInt160>), BigInt>,
 }
@@ -106,6 +107,12 @@ impl SnapshotValidationCache {
         let signature_contract_cost =
             Helper::signature_contract_cost(settings, height.saturating_add(1), exec_fee_factor);
         let echidna_enabled = settings.is_hardfork_enabled(Hardfork::HfEchidna, height);
+        let iara_enabled = PolicyContract::is_hardfork_enabled(
+            settings,
+            snapshot,
+            Hardfork::HfIara,
+            height.saturating_add(1),
+        );
 
         Self {
             height,
@@ -116,6 +123,7 @@ impl SnapshotValidationCache {
             exec_fee_factor,
             signature_contract_cost,
             echidna_enabled,
+            iara_enabled,
             blocked_accounts: HashMap::new(),
             payer_balances: HashMap::new(),
         }
@@ -448,6 +456,21 @@ where
     I: IntoIterator<Item = &'a Transaction>,
 {
     let policy = PolicyContract::new();
+    // Neo v3.11.6 (`Transaction.VerifyStateDependent`, PR #4915): cap SystemFee at MaxGas from HF_Iara.
+    if transaction.system_fee() > crate::application_engine::MAX_GAS {
+        let iara_enabled = match batch_cache.as_ref() {
+            Some(cache) => cache.iara_enabled,
+            None => PolicyContract::is_hardfork_enabled(
+                settings,
+                snapshot,
+                Hardfork::HfIara,
+                height.saturating_add(1),
+            ),
+        };
+        if iara_enabled {
+            return VerifyResult::Invalid;
+        }
+    }
     let max_increment = match batch_cache.as_ref() {
         Some(cache) => cache.max_valid_until_block_increment,
         None => policy

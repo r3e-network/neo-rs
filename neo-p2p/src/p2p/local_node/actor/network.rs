@@ -113,6 +113,7 @@ impl LocalNodeActor {
             warn!(target: "neo", "no seeds available to satisfy peer request");
             return Ok(());
         }
+        self.peer.set_seed_endpoints(seeds.iter().copied());
 
         let mut rng = thread_rng();
         let selection: Vec<_> = seeds

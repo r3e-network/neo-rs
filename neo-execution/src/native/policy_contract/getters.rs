@@ -121,14 +121,9 @@ impl PolicyContract {
         &self,
         engine: &mut ApplicationEngine,
     ) -> Result<Vec<u8>> {
-        let context = engine.get_native_storage_context(&self.hash)?;
-
-        let options = FindOptions::ValuesOnly | FindOptions::DeserializeValues;
-
-        let iterator = engine
-            .find_storage_entries(&context, &[Self::PREFIX_WHITELISTED_FEE_CONTRACTS], options)
-            .native_err()?;
-
+        // Neo v3.11.6 (PR #4928): preserve the historical ABI entry and return
+        // an empty StorageIterator now that contract fee whitelist is removed.
+        let iterator = crate::iterators::StorageIterator::new(Vec::new(), 0, FindOptions::None);
         let iterator_id = engine.store_storage_iterator(iterator).native_err()?;
         Ok(iterator_id.to_le_bytes().to_vec())
     }

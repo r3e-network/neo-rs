@@ -189,7 +189,7 @@ async fn read_frame_times_out_when_partial_frame_stalls() {
     let cfg = test_frame_config(Duration::from_millis(10), Duration::from_millis(10));
 
     server_stream
-        .write_all(&[0x00, 0x01, 0x03, 0xAA])
+        .write_all(&[0x00, 0x18, 0x03, 0xAA])
         .await
         .expect("server writes partial frame");
 
@@ -208,7 +208,7 @@ async fn read_frame_rejects_partial_frame_eof() {
     let cfg = test_frame_config(Duration::from_secs(1), Duration::from_secs(1));
 
     server_stream
-        .write_all(&[0x00, 0x01, 0x03, 0xAA])
+        .write_all(&[0x00, 0x18, 0x03, 0xAA])
         .await
         .expect("server writes partial frame");
     drop(server_stream);
@@ -265,7 +265,7 @@ async fn read_frame_decodes_message_from_stream() {
     let cfg = test_frame_config(Duration::from_secs(1), Duration::from_secs(1));
 
     server_stream
-        .write_all(&[0x00, 0x01, 0x03, 0xAA, 0xBB, 0xCC])
+        .write_all(&[0x00, 0x18, 0x03, 0xAA, 0xBB, 0xCC])
         .await
         .expect("server writes frame");
 
@@ -273,7 +273,7 @@ async fn read_frame_decodes_message_from_stream() {
         .await
         .expect("frame reads");
 
-    assert_eq!(frame, vec![0x00, 0x01, 0x03, 0xAA, 0xBB, 0xCC]);
+    assert_eq!(frame, vec![0x00, 0x18, 0x03, 0xAA, 0xBB, 0xCC]);
 }
 
 #[tokio::test]
@@ -285,7 +285,7 @@ async fn read_frame_preserves_buffered_next_frame() {
     let cfg = test_frame_config(Duration::from_secs(1), Duration::from_secs(1));
 
     server_stream
-        .write_all(&[0x00, 0x01, 0x01, 0xAA, 0x00, 0x02, 0x01, 0xBB])
+        .write_all(&[0x00, 0x18, 0x01, 0xAA, 0x00, 0x19, 0x01, 0xBB])
         .await
         .expect("server writes frames");
 
@@ -298,8 +298,8 @@ async fn read_frame_preserves_buffered_next_frame() {
         .await
         .expect("second frame");
 
-    assert_eq!(first, vec![0x00, 0x01, 0x01, 0xAA]);
-    assert_eq!(second, vec![0x00, 0x02, 0x01, 0xBB]);
+    assert_eq!(first, vec![0x00, 0x18, 0x01, 0xAA]);
+    assert_eq!(second, vec![0x00, 0x19, 0x01, 0xBB]);
 }
 
 #[tokio::test]
@@ -311,7 +311,7 @@ async fn read_frame_allows_progressing_frame_across_total_timeout_budget() {
 
     let writer = tokio::spawn(async move {
         for chunk in [
-            &[0x00, 0x01, 0x04, 0xAA][..],
+            &[0x00, 0x18, 0x04, 0xAA][..],
             &[0xBB][..],
             &[0xCC][..],
             &[0xDD][..],
@@ -326,7 +326,7 @@ async fn read_frame_allows_progressing_frame_across_total_timeout_budget() {
         .expect("progressing frame reads");
     writer.await.expect("writer task completes");
 
-    assert_eq!(frame, vec![0x00, 0x01, 0x04, 0xAA, 0xBB, 0xCC, 0xDD]);
+    assert_eq!(frame, vec![0x00, 0x18, 0x04, 0xAA, 0xBB, 0xCC, 0xDD]);
 }
 
 #[test]
@@ -416,7 +416,7 @@ async fn read_frame_preserves_partial_buffer_after_timeout_and_resumes() {
         .expect("loopback permission is required for migration parity");
     let cfg = test_frame_config(Duration::from_millis(20), Duration::from_secs(1));
     let mut reader = FrameReader::default();
-    let partial = [0x00, 0x01, 0xFD, 0x03];
+    let partial = [0x00, 0x18, 0xFD, 0x03];
     server_stream
         .write_all(&partial)
         .await
@@ -438,7 +438,7 @@ async fn read_frame_preserves_partial_buffer_after_timeout_and_resumes() {
         .read_from_stream(&mut client_stream, &cfg, true)
         .await
         .expect("resume the same persistent reader");
-    assert_eq!(frame, vec![0x00, 0x01, 0x03, 0xAA, 0xBB, 0xCC]);
+    assert_eq!(frame, vec![0x00, 0x18, 0x03, 0xAA, 0xBB, 0xCC]);
     assert!(reader.buffer.is_empty());
 }
 
@@ -450,7 +450,7 @@ async fn read_step_preserves_partial_buffer_across_idle_and_pending() {
     let mut cfg = test_frame_config(Duration::from_secs(1), Duration::from_secs(1));
     cfg.read_step_timeout = Duration::from_millis(10);
     let mut reader = FrameReader::new();
-    let partial = [0x00, 0x01, 0xFD, 0x03];
+    let partial = [0x00, 0x18, 0xFD, 0x03];
     reader.buffer.extend_from_slice(&partial);
 
     assert!(matches!(
@@ -479,7 +479,7 @@ async fn read_step_preserves_partial_buffer_across_idle_and_pending() {
     })
     .await
     .expect("fragmented frame completes within test deadline");
-    assert_eq!(frame, vec![0x00, 0x01, 0x03, 0xAA, 0xBB, 0xCC]);
+    assert_eq!(frame, vec![0x00, 0x18, 0x03, 0xAA, 0xBB, 0xCC]);
     assert!(reader.buffer.is_empty());
 }
 
@@ -519,7 +519,7 @@ async fn read_step_reports_partial_eof_without_discarding_bytes() {
     drop(server_stream);
     let cfg = FrameConfig::default();
     let mut reader = FrameReader::new();
-    let partial = [0x00, 0x01, 0x03, 0xAA];
+    let partial = [0x00, 0x18, 0x03, 0xAA];
     reader.buffer.extend_from_slice(&partial);
 
     assert!(matches!(

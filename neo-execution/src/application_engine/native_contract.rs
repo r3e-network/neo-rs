@@ -379,6 +379,11 @@ pub struct NativeMethod {
     #[serde(default)]
     pub nullable: bool,
 
+    /// Whether the method requires committee witness verification before argument
+    /// conversion (`Neo v3.11.6`, PR #4868 `ContractMethodAttribute.CommitteeOnly`).
+    #[serde(default)]
+    pub committee_only: bool,
+
     /// Return type for the method (used for native manifest ABI).
     pub return_type: ContractParameterType,
 }
@@ -404,6 +409,7 @@ impl NativeMethod {
             active_in: None,
             deprecated_in: None,
             nullable: false,
+            committee_only: false,
             return_type,
         }
     }
@@ -411,6 +417,12 @@ impl NativeMethod {
     /// Marks the method as returning a nullable value (e.g. C# `BigInteger?`).
     pub fn with_nullable(mut self, nullable: bool) -> Self {
         self.nullable = nullable;
+        self
+    }
+
+    /// Marks the method as requiring committee authorization before argument conversion.
+    pub fn with_committee_only(mut self, committee_only: bool) -> Self {
+        self.committee_only = committee_only;
         self
     }
 

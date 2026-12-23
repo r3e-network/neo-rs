@@ -46,7 +46,8 @@ where
 }
 
 /// Parses the `name` and `parameters` fields shared by the event and method
-/// descriptor JSON layouts.
+/// descriptor JSON layouts (`v3.11.6`: `parameters` is required and invalid
+/// elements fail parsing instead of being silently dropped).
 pub(super) fn parse_name_and_parameters(
     obj: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<(String, Vec<ContractParameterDefinition>), String> {
@@ -55,14 +56,14 @@ pub(super) fn parse_name_and_parameters(
         .and_then(|v| v.as_str())
         .ok_or("Missing name")?
         .to_string();
-    let parameters = obj
+    let arr = obj
         .get("parameters")
         .and_then(|v| v.as_array())
-        .map_or_default(|arr| {
-            arr.iter()
-                .filter_map(|p| ContractParameterDefinition::from_json(p).ok())
-                .collect()
-        });
+        .ok_or("Missing parameters")?;
+    let mut parameters = Vec::with_capacity(arr.len());
+    for p in arr {
+        parameters.push(ContractParameterDefinition::from_json(p)?);
+    }
     Ok((name, parameters))
 }
 

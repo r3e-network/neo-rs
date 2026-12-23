@@ -12,6 +12,7 @@ use neo_execution::native::contract_management::ContractManagement;
 use neo_primitives::CallFlags;
 use neo_primitives::TriggerType;
 use neo_primitives::UInt160;
+use neo_primitives::UInt256;
 use neo_primitives::Verifiable;
 use neo_primitives::codec::{Serializable, SerializableExtensions as SerializableExt};
 use neo_protocol::ProtocolSettings;
@@ -144,6 +145,8 @@ pub struct TrackerBase {
     pub neo_system: Arc<NeoSystem>,
     /// Index of the block being indexed by the current batch.
     current_height: u32,
+    /// Hash of the block being indexed by the current batch.
+    current_block_hash: UInt256,
     /// Timestamp (ms) of the block being indexed by the current batch.
     current_timestamp_ms: u64,
     /// Whether `begin_block` has been called at least once.
@@ -176,6 +179,7 @@ impl TrackerBase {
             snapshot: None,
             neo_system,
             current_height: 0,
+            current_block_hash: UInt256::zero(),
             current_timestamp_ms: 0,
             has_current_block: false,
         }
@@ -184,6 +188,7 @@ impl TrackerBase {
     /// Starts indexing `block` without cloning the block payload.
     pub fn begin_block(&mut self, block: &Block) {
         self.current_height = block.index();
+        self.current_block_hash = block.hash();
         self.current_timestamp_ms = block.header.timestamp();
         self.has_current_block = true;
     }
@@ -535,20 +540,59 @@ impl TrackerBase {
         transfer_index: &mut u32,
         build_key: impl Fn(UInt160, u64, u32) -> K,
     ) {
-        if !self.should_track_history {
+        self.record_transfer_inner(
+            container,
+            false,
+            sent_prefix,
+            received_prefix,
+            record,
+            transfer_index,
+            build_key,
+        );
+    }
+
+    /// Records both sides of `record`, falling back to the current block hash
+    /// for system executions without a transaction (`Nep17Tracker.OnPersist`, Neo v3.11.6).
+    pub fn record_block_or_transaction_transfer<K: Serializable>(
+        &mut self,
+        container: Option<&Arc<dyn Verifiable>>,
+        sent_prefix: u8,
+        received_prefix: u8,
+        record: &TransferRecord,
+        transfer_index: &mut u32,
+        build_key: impl Fn(UInt160, u64, u32) -> K,
+    ) {
+        self.record_transfer_inner(
+            container,
+            true,
+            sent_prefix,
+            received_prefix,
+            record,
+            transfer_index,
+            build_key,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_transfer_inner<K: Serializable>(
+        &mut self,
+        container: Option<&Arc<dyn Verifiable>>,
+        fallback_to_block_hash: bool,
+        sent_prefix: u8,
+        received_prefix: u8,
+        record: &TransferRecord,
+        transfer_index: &mut u32,
+        build_key: impl Fn(UInt160, u64, u32) -> K,
+    ) {
+        if !self.should_track_history || !self.has_current_block {
             return;
         }
-        let (timestamp_ms, block_index, tx_hash) = {
-            if !self.has_current_block {
-                return;
-            }
-            let Some(tx) =
-                container.and_then(|container| container.as_any().downcast_ref::<Transaction>())
-            else {
-                return;
-            };
-            (self.current_timestamp_ms, self.current_height, tx.hash())
+        let tx_hash = match container.and_then(|c| c.as_any().downcast_ref::<Transaction>()) {
+            Some(tx) => tx.hash(),
+            None if fallback_to_block_hash => self.current_block_hash,
+            None => return,
         };
+        let (timestamp_ms, block_index) = (self.current_timestamp_ms, self.current_height);
 
         let index = *transfer_index;
         if record.from != UInt160::zero() {

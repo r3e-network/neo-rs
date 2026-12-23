@@ -67,17 +67,65 @@ impl ApplicationEngine {
             self.add_cpu_fee(CHECK_SIG_PRICE.saturating_mul(n as i64))
                 .map_err(|e| e.to_string())?;
         }
+        // Neo v3.11.6 (`ApplicationEngine.Crypto.cs:82-93`, PR #4824): from `HF_Iara`,
+        // decode and validate ALL public keys before signature matching can exit early.
+        let decoded_pubkeys: Option<Vec<[u8; 65]>> = if self.is_hardfork_enabled(Hardfork::HfIara) {
+            let mut decoded = Vec::with_capacity(n);
+            for pk_item in &public_keys {
+                let uncompressed = match pk_item {
+                    StackItem::ByteString(pk) => Self::decode_secp256r1_uncompressed(pk)?,
+                    other => {
+                        let pk = other.as_bytes().map_err(|e| e.to_string())?;
+                        Self::decode_secp256r1_uncompressed(&pk)?
+                    }
+                };
+                decoded.push(uncompressed);
+            }
+            Some(decoded)
+        } else {
+            None
+        };
         let mut i = 0;
         let mut j = 0;
         while i < m && j < n {
-            let verified = match (&public_keys[j], &signatures[i]) {
-                (StackItem::ByteString(pk), StackItem::ByteString(sig)) => {
-                    self.verify_signature(&message_bytes, pk, sig)?
+            let verified = if let Some(ref decoded) = decoded_pubkeys {
+                match &signatures[i] {
+                    StackItem::ByteString(sig) => Self::verify_signature_strict_uncompressed(
+                        &message_bytes,
+                        &decoded[j],
+                        sig,
+                    )?,
+                    sig_item => {
+                        let sig = sig_item.as_bytes().map_err(|e| e.to_string())?;
+                        Self::verify_signature_strict_uncompressed(
+                            &message_bytes,
+                            &decoded[j],
+                            &sig,
+                        )?
+                    }
                 }
-                (pk_item, sig_item) => {
-                    let pk = pk_item.as_bytes().map_err(|e| e.to_string())?;
-                    let sig = sig_item.as_bytes().map_err(|e| e.to_string())?;
-                    self.verify_signature(&message_bytes, &pk, &sig)?
+            } else {
+                // Neo v3.11.6 (PR #4897): CheckMultisig always uses strict VerifySignature
+                // (pre-Gorgon VerifySignatureV0 is kept only on CheckSig).
+                match (&public_keys[j], &signatures[i]) {
+                    (StackItem::ByteString(pk), StackItem::ByteString(sig)) => {
+                        let uncompressed = Self::decode_secp256r1_uncompressed(pk)?;
+                        Self::verify_signature_strict_uncompressed(
+                            &message_bytes,
+                            &uncompressed,
+                            sig,
+                        )?
+                    }
+                    (pk_item, sig_item) => {
+                        let pk = pk_item.as_bytes().map_err(|e| e.to_string())?;
+                        let sig = sig_item.as_bytes().map_err(|e| e.to_string())?;
+                        let uncompressed = Self::decode_secp256r1_uncompressed(&pk)?;
+                        Self::verify_signature_strict_uncompressed(
+                            &message_bytes,
+                            &uncompressed,
+                            &sig,
+                        )?
+                    }
                 }
             };
             if verified {
@@ -176,10 +224,25 @@ impl ApplicationEngine {
         let data = self.pop_bytes()?;
         self.push_bytes(Crypto::ripemd160(&data).to_vec())
     }
-    /// Verifies a signature using secp256r1.
-    ///
-    /// Returns an error when the public key is not a valid SEC1 encoding, matching
-    /// the C# `CheckSig` semantics (invalid public key formats fault the syscall).
+    fn verify_signature_strict_uncompressed(
+        message: &[u8],
+        uncompressed: &[u8; 65],
+        signature: &[u8],
+    ) -> Result<bool, String> {
+        let signature: &[u8; 64] = signature
+            .try_into()
+            .map_err(|_| "Signature size should be 64 bytes.".to_string())?;
+        match Secp256r1Crypto::verify_uncompressed(message, signature, uncompressed) {
+            Ok(verified) => Ok(verified),
+            Err(CryptoError::InvalidSignature { .. }) => Ok(false),
+            Err(CryptoError::InvalidKey { .. } | CryptoError::InvalidPoint { .. }) => {
+                Err("Invalid public key".to_string())
+            }
+            Err(err) => Err(err.to_string()),
+        }
+    }
+
+    /// Verifies a signature using secp256r1 (`CheckSig` with pre-Gorgon V0 gate).
     fn verify_signature(
         &self,
         message: &[u8],
@@ -193,17 +256,7 @@ impl ApplicationEngine {
             }
             return Ok(false);
         }
-        let signature: &[u8; 64] = signature
-            .try_into()
-            .expect("signature length checked before conversion");
-        match Secp256r1Crypto::verify_uncompressed(message, signature, &uncompressed) {
-            Ok(verified) => Ok(verified),
-            Err(CryptoError::InvalidSignature { .. }) => Ok(false),
-            Err(CryptoError::InvalidKey { .. } | CryptoError::InvalidPoint { .. }) => {
-                Err("Invalid public key".to_string())
-            }
-            Err(err) => Err(err.to_string()),
-        }
+        Self::verify_signature_strict_uncompressed(message, &uncompressed, signature)
     }
 }
 // Handler functions for syscall registration

@@ -5,7 +5,7 @@ use crate::tokens_tracker::trackers::tracker_base::TrackerBase;
 use crate::tokens_tracker::{
     Nep11BalanceKey, Nep11Tracker, Nep11TransferKey, Nep17BalanceKey, Nep17Tracker,
     Nep17TransferKey, TokenBalance, TokenTransfer, TokenTransferKey, TokensTrackerService,
-    TokensTrackerSettings, find_prefix, find_range,
+    TokensTrackerSettings, find_prefix,
 };
 use neo_cryptography::Hex;
 use neo_execution::application_engine::TEST_MODE_GAS;
@@ -86,6 +86,12 @@ pub(super) fn parse_token_id_param(
 /// Newest-first transfers of one user recorded under `prefix`, at most
 /// `max_results` of them, as RPC objects; `token_id` supplies the NEP-11
 /// `tokenid` field of a key.
+///
+/// Mirrors C# v3.11.6 `TrackerBase.QueryTransfersDescending`: backward-seeks
+/// timestamps in descending order, restoring ascending raw key order within
+/// each complete timestamp, and when a boundary timestamp exceeds the
+/// remaining `max_results`, retains the entries with the highest
+/// `block_xfer_notification_index` (tie-broken by original seek order).
 fn transfer_list<K>(
     store: &dyn neo_storage::persistence::Store,
     prefix: u8,
@@ -99,6 +105,10 @@ fn transfer_list<K>(
 where
     K: Serializable + AsRef<TokenTransferKey>,
 {
+    if start > end || max_results == 0 {
+        return Ok(Value::Array(Vec::new()));
+    }
+
     let mut prefix_bytes = Vec::with_capacity(1 + UInt160::LENGTH);
     prefix_bytes.push(prefix);
     prefix_bytes.extend_from_slice(script_hash.as_byte_slice());
@@ -106,27 +116,136 @@ where
     let start_key = [prefix_bytes.as_slice(), &start.to_be_bytes()].concat();
     let end_key = [prefix_bytes.as_slice(), &end.to_be_bytes()].concat();
 
-    // R-6: the bound is pushed into the scan so the tracker never loads more
-    // than a page worth of transfers into memory.
-    let pairs = find_range::<K, TokenTransfer>(store, &start_key, &end_key, max_results)?;
+    let common_len = start_key
+        .iter()
+        .zip(end_key.iter())
+        .take_while(|(left, right)| left == right)
+        .count();
+    let scan_prefix = start_key[..common_len].to_vec();
+    let max_scan = crate::tokens_tracker::extensions::scan_limit(max_results);
 
-    let mut newest_first = pairs.into_iter().enumerate().collect::<Vec<_>>();
-    newest_first.sort_by(|(left_index, left), (right_index, right)| {
-        right
-            .0
-            .timestamp_ms()
-            .cmp(&left.0.timestamp_ms())
-            // `find_range` scans backward (descending raw key order), while C#
-            // scans forward and applies a stable `OrderByDescending(TimestampMS)`.
-            // Reversing the scan index tie-break restores exact ascending key order
-            // for transfers sharing a block timestamp.
-            .then_with(|| right_index.cmp(left_index))
-    });
+    struct HeapItem<K> {
+        notif_idx: u32,
+        order: i64,
+        key: K,
+        value_bytes: Vec<u8>,
+    }
+    impl<K> PartialEq for HeapItem<K> {
+        fn eq(&self, other: &Self) -> bool {
+            (self.notif_idx, self.order) == (other.notif_idx, other.order)
+        }
+    }
+    impl<K> Eq for HeapItem<K> {}
+    impl<K> PartialOrd for HeapItem<K> {
+        fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+    impl<K> Ord for HeapItem<K> {
+        fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+            // Min-heap via Reverse-style ordering: smallest (notif_idx, order) pops first.
+            (other.notif_idx, other.order).cmp(&(self.notif_idx, self.order))
+        }
+    }
+
+    let snapshot = store.snapshot();
+    let mut remaining = max_results;
+    let mut output: Vec<(K, TokenTransfer)> = Vec::with_capacity(max_results.min(64));
+    let mut same_timestamp: Vec<(K, Vec<u8>)> = Vec::new();
+    let mut latest: Option<std::collections::BinaryHeap<HeapItem<K>>> = None;
+    let mut current_ts: Option<u64> = None;
+    let mut order: i64 = 0;
+
+    for (scanned, (key_bytes, value_bytes)) in snapshot
+        .find_backward_from(Some(&scan_prefix), &end_key)
+        .enumerate()
+    {
+        if scanned >= max_scan || key_bytes.as_slice() < start_key.as_slice() {
+            break;
+        }
+        if !key_bytes.starts_with(&end_key) && key_bytes.as_slice() > end_key.as_slice() {
+            continue;
+        }
+        if key_bytes.len() <= 1 {
+            continue;
+        }
+        let mut key_reader = neo_primitives::codec::MemoryReader::new(&key_bytes[1..]);
+        let key = K::deserialize(&mut key_reader)
+            .map_err(|e| RpcError::internal_server_error().with_data(e.to_string()))?;
+        let ts = key.timestamp_ms();
+
+        if current_ts != Some(ts) {
+            if latest.is_some() || same_timestamp.len() == remaining {
+                break;
+            }
+            for (k, v_bytes) in same_timestamp.drain(..).rev() {
+                let mut val_reader = neo_primitives::codec::MemoryReader::new(&v_bytes);
+                let val = TokenTransfer::deserialize(&mut val_reader)
+                    .map_err(|e| RpcError::internal_server_error().with_data(e.to_string()))?;
+                output.push((k, val));
+            }
+            remaining = max_results.saturating_sub(output.len());
+            if remaining == 0 {
+                break;
+            }
+            current_ts = Some(ts);
+        }
+
+        if latest.is_none() {
+            if same_timestamp.len() < remaining {
+                same_timestamp.push((key, value_bytes));
+                continue;
+            }
+            let mut heap = std::collections::BinaryHeap::with_capacity(remaining + 1);
+            for (i, (k, v_bytes)) in same_timestamp.drain(..).enumerate() {
+                let notif_idx = k.block_xfer_notification_index();
+                heap.push(HeapItem {
+                    notif_idx,
+                    order: -(i as i64),
+                    key: k,
+                    value_bytes: v_bytes,
+                });
+            }
+            order = -(remaining as i64);
+            latest = Some(heap);
+        }
+
+        if let Some(heap) = latest.as_mut() {
+            let notif_idx = key.block_xfer_notification_index();
+            let item_order = order;
+            order -= 1;
+            heap.push(HeapItem {
+                notif_idx,
+                order: item_order,
+                key,
+                value_bytes,
+            });
+            let _ = heap.pop();
+        }
+    }
+
+    if let Some(heap) = latest {
+        let mut items: Vec<HeapItem<K>> = heap.into_vec();
+        items.sort_by_key(|item| item.order);
+        for item in items {
+            let mut val_reader = neo_primitives::codec::MemoryReader::new(&item.value_bytes);
+            let val = TokenTransfer::deserialize(&mut val_reader)
+                .map_err(|e| RpcError::internal_server_error().with_data(e.to_string()))?;
+            output.push((item.key, val));
+        }
+    } else {
+        for (k, v_bytes) in same_timestamp.into_iter().rev() {
+            let mut val_reader = neo_primitives::codec::MemoryReader::new(&v_bytes);
+            let val = TokenTransfer::deserialize(&mut val_reader)
+                .map_err(|e| RpcError::internal_server_error().with_data(e.to_string()))?;
+            output.push((k, val));
+        }
+    }
 
     Ok(Value::Array(
-        newest_first
+        output
             .into_iter()
-            .map(|(_, (key, value))| {
+            .map(|(key, value)| {
                 let mut entry = transfer_entry(&key, &value, address_version);
                 if let Some(token_id) = token_id(&key) {
                     entry.insert("tokenid".to_string(), Value::String(token_id));

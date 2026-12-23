@@ -134,7 +134,7 @@ async fn trusted_import_rejects_duplicate_transactions() {
 async fn trusted_import_rejects_unsupported_block_version() {
     let system = new_system();
     let mut block = body_consistent_block(1, Vec::new());
-    block.header.set_version(1);
+    block.header.set_version(2);
 
     let result = import(&system, vec![block], false).await;
     assert_rejected_before_execution(&system, &result, 1);

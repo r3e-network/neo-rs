@@ -14,7 +14,7 @@
 
 use libfuzzer_sys::fuzz_target;
 use neo_primitives::codec::{MemoryReader, Serializable};
-use neo_system::network::p2p::message::Message;
+use neo_p2p::Message;
 
 fuzz_target!(|data: &[u8]| {
     // Fuzz P2P message deserialization

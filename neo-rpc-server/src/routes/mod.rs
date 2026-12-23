@@ -459,6 +459,7 @@ pub(crate) fn build_discovery_and_mcp_routes(
     );
     let openapi_auth = Arc::clone(&auth);
     let openapi_limiter = rate_limiter.clone();
+    #[cfg_attr(not(feature = "mcp"), allow(unused_mut))]
     let mut router = Router::new().route(
         "/openapi.json",
         routing::get(move |req: Request| {

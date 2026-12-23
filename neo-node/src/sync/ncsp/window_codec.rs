@@ -142,7 +142,7 @@ pub(crate) fn decode_header_columns(
     for _ in 0..version_runs {
         let run = r.read_var_uint()? as usize;
         let version = r.read_u32()?;
-        versions.extend(std::iter::repeat(version).take(run));
+        versions.extend(std::iter::repeat_n(version, run));
     }
     if versions.len() != count {
         bail!("NCSP v2 version column length mismatch");
@@ -171,7 +171,7 @@ pub(crate) fn decode_header_columns(
         let bytes = r.read_bytes(20)?;
         let next =
             UInt160::from_bytes(&bytes).map_err(|e| anyhow::anyhow!("next consensus: {e}"))?;
-        consensus.extend(std::iter::repeat(next).take(run));
+        consensus.extend(std::iter::repeat_n(next, run));
     }
     if consensus.len() != count {
         bail!("NCSP v2 next-consensus column length mismatch");
@@ -265,10 +265,10 @@ pub(crate) fn decode_historical_hashes(raw: &[u8]) -> Result<Vec<HistoricalHash>
     let mut prev: Option<UInt256> = None;
     for _ in 0..count {
         let hash = read_hash(&mut r)?;
-        if let Some(prev_val) = prev {
-            if hash <= prev_val {
-                bail!("NCSP v2 historical hashes are not strictly ascending");
-            }
+        if let Some(prev_val) = prev
+            && hash <= prev_val
+        {
+            bail!("NCSP v2 historical hashes are not strictly ascending");
         }
         prev = Some(hash);
         out.push(HistoricalHash {

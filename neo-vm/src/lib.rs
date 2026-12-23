@@ -203,10 +203,10 @@ pub use rw_set_tracker::{
 };
 pub use vm::{
     DEFAULT_MAX_INVOCATION_DEPTH, DEFAULT_MAX_STACK_DEPTH, ExceptionHandlingContext,
-    ExceptionHandlingState, ExecutionEngineLimits, FromOperand, Instruction, InstructionError,
-    InstructionErrorKind, InstructionResult, MAX_COMPOUND_NESTING_DEPTH, MAX_ITEM_SIZE,
-    MAX_SCRIPT_SIZE, OpCode, ScriptInstruction, ValidatedScript, ValidationResult,
-    VmOrderedDictionary,
+    ExceptionHandlingState, ExceptionMessageFormat, ExecutionEngineLimits, FromOperand,
+    Instruction, InstructionError, InstructionErrorKind, InstructionResult,
+    MAX_COMPOUND_NESTING_DEPTH, MAX_INVOCATION_DEPTH_BEFORE_IARA, MAX_ITEM_SIZE, MAX_SCRIPT_SIZE,
+    OpCode, ScriptInstruction, ValidatedScript, ValidationResult, VmOrderedDictionary,
 };
 pub use vm::{
     instruction_jump_target, instruction_try_targets, next_stack_item_id,

@@ -122,7 +122,7 @@ impl RpcServerTokensTracker {
         )?;
 
         if engine.state() != VMState::HALT {
-            return Ok(Value::Object(Map::new()));
+            return Err(RpcError::execution_failed());
         }
 
         let map_item = engine

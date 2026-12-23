@@ -6,7 +6,10 @@
 //! - `crate::smart_contract::StorageKey` → `neo_storage::StorageKey`
 //! - `crate::{UInt160, UInt256}` → `neo_primitives::{UInt160, UInt256}`
 
-use super::{PREFIX_BLOCK, PREFIX_BLOCK_HASH, PREFIX_CURRENT_BLOCK, PREFIX_TRANSACTION};
+use super::{
+    PREFIX_BLOCK, PREFIX_BLOCK_HASH, PREFIX_CURRENT_BLOCK, PREFIX_LAST_HEADER_WITH_SCRIPT,
+    PREFIX_TRANSACTION,
+};
 use neo_primitives::{UINT160_SIZE, UINT256_SIZE, UInt160, UInt256};
 use neo_storage::StorageKey;
 
@@ -48,6 +51,11 @@ pub(crate) fn raw_current_block_key(contract_id: i32) -> Vec<u8> {
     raw.extend_from_slice(&contract_id.to_le_bytes());
     raw.push(PREFIX_CURRENT_BLOCK);
     raw
+}
+
+#[inline]
+pub(crate) fn last_header_with_script_storage_key(contract_id: i32) -> StorageKey {
+    StorageKey::from_slice(contract_id, &[PREFIX_LAST_HEADER_WITH_SCRIPT])
 }
 
 pub(crate) fn transaction_storage_key(contract_id: i32, hash: &UInt256) -> StorageKey {

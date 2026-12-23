@@ -10,6 +10,7 @@ pub const MAX_HEADERS: usize = 50_000;
 /// Lightweight snapshot of the cached chain tip used to verify its successor
 /// without cloning the full cached [`Header`].
 pub(crate) struct HeaderCacheTip {
+    pub(crate) version: u32,
     pub(crate) index: u32,
     pub(crate) timestamp: u64,
     pub(crate) next_consensus: UInt160,
@@ -54,6 +55,7 @@ impl HeaderCache {
         let headers = self.read();
         let last = headers.back()?;
         Some(HeaderCacheTip {
+            version: last.version(),
             index: last.index(),
             timestamp: last.timestamp(),
             next_consensus: *last.next_consensus(),

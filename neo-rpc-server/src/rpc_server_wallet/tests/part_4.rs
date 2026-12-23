@@ -312,6 +312,7 @@ async fn sign_rpc_completes_single_and_multisig_context_for_relay() {
             Some(path1.to_str().unwrap().to_string()),
             settings.clone(),
         );
+        w1.unlock(password).expect("unlock w1");
         w1.import_nep2(
             &kp1.to_nep2(password, settings.address_version)
                 .expect("nep2"),
@@ -329,6 +330,7 @@ async fn sign_rpc_completes_single_and_multisig_context_for_relay() {
             Some(path2.to_str().unwrap().to_string()),
             settings.clone(),
         );
+        w2.unlock(password).expect("unlock w2");
         w2.import_nep2(
             &kp2.to_nep2(password, settings.address_version)
                 .expect("nep2"),

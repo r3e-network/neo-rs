@@ -102,7 +102,9 @@ pub struct Instruction {
 
 impl Instruction {
     fn compute_size(opcode: OpCode, operand_len: usize) -> usize {
-        1 + opcode.operand_prefix() + operand_len
+        1usize
+            .saturating_add(opcode.operand_prefix())
+            .saturating_add(operand_len)
     }
 
     /// Parses an instruction from a byte array.
@@ -129,7 +131,7 @@ impl Instruction {
                     read_pushdata_operand(script, length_prefix_start + 1, length, opcode)?
                 }
                 OpCode::PUSHDATA2 => {
-                    if length_prefix_start + 1 >= script.len() {
+                    if script.len().saturating_sub(length_prefix_start) < 2 {
                         return Err(InstructionError::parse("PUSHDATA2 missing length bytes"));
                     }
                     let length = u16::from_le_bytes([
@@ -139,7 +141,7 @@ impl Instruction {
                     read_pushdata_operand(script, length_prefix_start + 2, length, opcode)?
                 }
                 OpCode::PUSHDATA4 => {
-                    if length_prefix_start + 3 >= script.len() {
+                    if script.len().saturating_sub(length_prefix_start) < 4 {
                         return Err(InstructionError::parse("PUSHDATA4 missing length bytes"));
                     }
                     let length = u32::from_le_bytes([

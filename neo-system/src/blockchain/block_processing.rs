@@ -167,6 +167,27 @@ impl Blockchain {
                     );
                     return VerifyResult::Invalid;
                 }
+
+                // Neo v3.11.6 (`Blockchain.OnNewBlock`, PR #4874): header hash does not
+                // cover the witness; if the copy's witness differs from the cached header,
+                // verify this copy's witness before accepting.
+                if header.witness != block.header.witness
+                    && !neo_execution::ledger::verify_header_witness_v1(
+                        &block.header,
+                        settings.as_ref(),
+                        store_cache.data_cache(),
+                        Some(&header_cache),
+                        neo_execution::ledger::HEADER_VERIFY_GAS,
+                    )
+                {
+                    tracing::warn!(
+                        target: "neo",
+                        index = block_index,
+                        %hash,
+                        "block witness differs from cached header and failed verification"
+                    );
+                    return VerifyResult::Invalid;
+                }
             }
         }
 
@@ -438,6 +459,11 @@ impl Blockchain {
                     index = next_block.index(),
                     "dropping unverified block that failed pre-persist verification"
                 );
+                if !self.cache.contains_unverified_height(next_block.index()) {
+                    let _ = context
+                        .task_manager
+                        .release_block_heights(vec![next_block.index()]);
+                }
                 continue;
             }
 
@@ -531,6 +557,9 @@ impl Blockchain {
                     index = next_index,
                     "drain_unverified: block failed pre-persist verification"
                 );
+                if !self.cache.contains_unverified_height(next_index) {
+                    let _ = context.task_manager.release_block_heights(vec![next_index]);
+                }
                 continue;
             }
 

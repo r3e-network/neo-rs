@@ -22,8 +22,10 @@ pub trait WitnessData: neo_primitives::Verifiable {
 }
 
 // MultiSig 21/11 committee scripts fit within these existing wire limits.
-const MAX_INVOCATION_SCRIPT: usize = 1024;
-const MAX_VERIFICATION_SCRIPT: usize = 1024;
+/// Maximum allowed length of a witness invocation script in bytes (`Witness.MaxInvocationScript`).
+pub const MAX_INVOCATION_SCRIPT: usize = 1024;
+/// Maximum allowed length of a witness verification script in bytes (`Witness.MaxVerificationScript`).
+pub const MAX_VERIFICATION_SCRIPT: usize = 1024;
 
 /// Represents a witness of a verifiable object.
 ///

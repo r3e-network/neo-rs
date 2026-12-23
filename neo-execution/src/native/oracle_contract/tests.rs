@@ -566,22 +566,32 @@ fn finish_matches_v3_11_3_without_original_tx_or_blocked_signer_check() {
         engine
     };
 
-    // v3.11.3: even at/after HfIara height 2, finish skips any original-tx lookup and
-    // proceeds directly to callback contract lookup.
+    // Pre-HfIara (height 1): finish skips the original-tx lookup and proceeds
+    // directly to callback contract lookup.
+    let mut pre_iara_engine = make_finish_engine(1);
+    assert_eq!(pre_iara_engine.execute_allow_fault(), VMState::FAULT);
+    let pre_iara_fault = pre_iara_engine.fault_exception().unwrap_or_default();
+    assert!(
+        !pre_iara_fault.contains("Original Oracle request transaction not found"),
+        "pre-HfIara finish must not enforce original-tx check: {pre_iara_fault}"
+    );
+    assert!(
+        pre_iara_fault
+            .contains("Contract not found: UInt160(0x0000000000000000000000000000000000000000)"),
+        "expected pre-HfIara finish to reach callback lookup, got: {pre_iara_fault}"
+    );
+
+    // Neo v3.11.6 (`OracleContract.Finish`, PR #4863): at/after HfIara (height 2),
+    // missing original request transaction faults before invoking callback.
     let mut missing_orig_engine = make_finish_engine(2);
     assert_eq!(missing_orig_engine.execute_allow_fault(), VMState::FAULT);
     let missing_fault = missing_orig_engine.fault_exception().unwrap_or_default();
     assert!(
-        !missing_fault.contains("Original Oracle request transaction not found"),
-        "v3.11.3 finish must not enforce post-v3.11.3 original-tx check: {missing_fault}"
-    );
-    assert!(
-        missing_fault
-            .contains("Contract not found: UInt160(0x0000000000000000000000000000000000000000)"),
-        "expected v3.11.3 finish to reach callback lookup, got: {missing_fault}"
+        missing_fault.contains("Original Oracle request transaction not found"),
+        "expected HfIara finish to fault when original tx is missing, got: {missing_fault}"
     );
 
-    // Seed original tx with blocked signer -> still reaches callback lookup under v3.11.3.
+    // Seed original tx with blocked signer -> faults at HfIara (height 2) before callback.
     let persisted_tx = PersistedTransactionState::new(&orig_tx, 1);
     let mut orig_block = make_block(1);
     orig_block.transactions.push(orig_tx);
@@ -599,13 +609,8 @@ fn finish_matches_v3_11_3_without_original_tx_or_blocked_signer_check() {
     assert_eq!(blocked_engine.execute_allow_fault(), VMState::FAULT);
     let blocked_fault = blocked_engine.fault_exception().unwrap_or_default();
     assert!(
-        !blocked_fault.contains("An original Oracle request signer is blocked"),
-        "v3.11.3 finish must not enforce post-v3.11.3 blocked-signer check: {blocked_fault}"
-    );
-    assert!(
-        blocked_fault
-            .contains("Contract not found: UInt160(0x0000000000000000000000000000000000000000)"),
-        "expected v3.11.3 finish to ignore blocked original signer, got: {blocked_fault}"
+        blocked_fault.contains("An original Oracle request signer is blocked"),
+        "expected HfIara finish to fault when original signer is blocked, got: {blocked_fault}"
     );
 }
 

@@ -75,14 +75,12 @@ pub const MAX_UNVERIFIED_CACHE_SIZE: usize = 20_000;
 pub const MAX_UNVERIFIED_CANDIDATES_PER_HEIGHT: usize = 3;
 
 /// Hard cap on the approximate serialized size retained by the unverified
-/// block cache. The entry/candidate limits above are not sufficient on their
-/// own: a P2P payload may be up to 32 MiB, so 20k cached blocks could pin
-/// hundreds of gigabytes of RAM. 256 MiB covers the fast-sync window while
-/// bounding worst-case memory under byzantine peers.
+/// block cache. Neo v3.11.6 (PR #4952) bounds unverified block retention to 64 MiB
+/// to protect against memory exhaustion from unsolicited future blocks.
 ///
 /// This is a share of the block cache budget, not an addition to it: blocks
 /// in the unverified cache are charged to the budget as well.
-pub const MAX_UNVERIFIED_CACHE_BYTES: usize = 256 * 1024 * 1024;
+pub const MAX_UNVERIFIED_CACHE_BYTES: usize = 64 * 1024 * 1024;
 
 /// The persisted block bodies a cache policy may reclaim, as it needs them.
 ///

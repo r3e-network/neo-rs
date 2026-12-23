@@ -22,7 +22,7 @@ macro_rules! role_management_method_table {
             ;
             {
                 safe "getDesignatedByRole", fee = Self::CPU_FEE, flags = [READ_STATES], params = [Integer, Integer], returns = Array, names = ["role", "index"] => engine get_designated_by_role;
-                unsafe "designateAsRole", fee = Self::CPU_FEE, flags = [STATES, ALLOW_NOTIFY], params = [Integer, Array], returns = Void, names = ["role", "nodes"] => engine designate_as_role;
+                unsafe "designateAsRole", fee = Self::CPU_FEE, flags = [STATES, ALLOW_NOTIFY], params = [Integer, Array], returns = Void, committee_only = true, names = ["role", "nodes"] => engine designate_as_role;
             }
         }
     };

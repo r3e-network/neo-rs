@@ -230,12 +230,6 @@ pub(crate) fn import_ncsp_v2(system: &Arc<NeoSystem>, path: &Path) -> Result<Imp
             bail!("NCSP v2 package ended before the state section");
         }
         if tag[0] == TAG_SECTION5_ANCHOR_FRAME {
-            // Put the tag byte back by reading the rest of this frame through a prefix.
-            // The frame reader expects the tag, so reconstruct via a small chain.
-            let mut rest = Vec::new();
-            rest.push(tag[0]);
-            // Fall through by reading the remainder with a cursor is awkward.
-            // Re-read using a one-byte prefix reader.
             let (kind, raw) = read_frame_after_tag(&mut reader, tag[0])?;
             if !matches!(
                 kind,
@@ -511,12 +505,12 @@ pub(super) fn apply_import(
         external_anchors,
     )?;
 
-    if let Some(handlers) = system.state_commit_handlers() {
-        if handlers.is_async_pipeline_enabled() {
-            handlers
-                .shutdown_async_pipeline(PIPELINE_SHUTDOWN)
-                .map_err(|e| anyhow::anyhow!("stop async state-root pipeline: {e}"))?;
-        }
+    if let Some(handlers) = system.state_commit_handlers()
+        && handlers.is_async_pipeline_enabled()
+    {
+        handlers
+            .shutdown_async_pipeline(PIPELINE_SHUTDOWN)
+            .map_err(|e| anyhow::anyhow!("stop async state-root pipeline: {e}"))?;
     }
 
     let store = system.store();
@@ -525,8 +519,7 @@ pub(super) fn apply_import(
 
     let full_state = system
         .state_commit_handlers()
-        .map(|handlers| handlers.is_full_state())
-        .unwrap_or(false);
+        .is_some_and(|handlers| handlers.is_full_state());
     let (rebuilt, _) = neo_system::state_service::snap_sync::rebuild_mpt_from_plain_state(
         &store,
         manifest.tip_height,

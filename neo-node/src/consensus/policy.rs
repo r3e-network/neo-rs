@@ -35,6 +35,7 @@ pub(super) fn build_proposal_policy(
     system: &neo_system::NeoSystem,
     settings: &DbftSettings,
     validators: &[neo_cryptography::ECPoint],
+    carries_verification_script: bool,
 ) -> ProposalPolicy {
     let protocol = system.settings();
     let limits = ProposalLimits::new(
@@ -45,11 +46,15 @@ pub(super) fn build_proposal_policy(
     let required_signatures = neo_consensus::required_signatures(validators.len());
     ProposalPolicy::new(
         limits,
-        estimate_header_size(validators, required_signatures),
+        estimate_header_size(validators, required_signatures, carries_verification_script),
     )
 }
 
-fn estimate_header_size(validators: &[neo_cryptography::ECPoint], m: usize) -> usize {
+fn estimate_header_size(
+    validators: &[neo_cryptography::ECPoint],
+    m: usize,
+    carries_verification_script: bool,
+) -> usize {
     if validators.is_empty() || m == 0 {
         return 0;
     }
@@ -60,7 +65,11 @@ fn estimate_header_size(validators: &[neo_cryptography::ECPoint], m: usize) -> u
         builder.emit_push(&dummy_sig);
     }
     let invocation = builder.to_array();
-    let verification = Contract::create_multi_sig_redeem_script(m, validators);
+    let verification = if carries_verification_script {
+        Contract::create_multi_sig_redeem_script(m, validators)
+    } else {
+        Vec::new()
+    };
     let witness = Witness::new_with_scripts(invocation, verification);
     let mut header = Header::new();
     header.witness = witness;

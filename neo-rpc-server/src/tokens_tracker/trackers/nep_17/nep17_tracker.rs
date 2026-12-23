@@ -64,7 +64,7 @@ impl Nep17Tracker {
             }
         }
 
-        self.base.record_transaction_transfer(
+        self.base.record_block_or_transaction_transfer(
             container,
             NEP17_TRANSFER_SENT_PREFIX,
             NEP17_TRANSFER_RECEIVED_PREFIX,

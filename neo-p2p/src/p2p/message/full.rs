@@ -385,7 +385,29 @@ impl Message {
         command: MessageCommand,
         wire_payload: &[u8],
     ) -> Result<Vec<u8>> {
+        // Neo v3.11.6 (`Message.TryDeserialize`, PR #4947): payload-less commands must not
+        // carry a payload or set the Compressed flag, and compressed payloads cannot be empty.
+        let is_payloadless = matches!(
+            command,
+            MessageCommand::Verack
+                | MessageCommand::GetAddr
+                | MessageCommand::Mempool
+                | MessageCommand::FilterClear
+                | MessageCommand::Reject
+                | MessageCommand::Alert
+        );
+        if is_payloadless && (!wire_payload.is_empty() || flags.is_compressed()) {
+            return Err(P2PError::invalid_message(format!(
+                "Command {command:?} must not carry a payload or Compressed flag"
+            )));
+        }
+
         if wire_payload.is_empty() {
+            if flags.is_compressed() {
+                return Err(P2PError::invalid_message(
+                    "Compressed P2P payload cannot be empty",
+                ));
+            }
             return Ok(Vec::new());
         }
 
@@ -396,9 +418,16 @@ impl Message {
             super::super::framed_codec::command_max_uncompressed_payload_size(command, true);
 
         if flags.is_compressed() {
-            neo_primitives::codec::decompress_lz4(wire_payload, max_length).map_err(|err| {
-                P2PError::invalid_message(format!("Failed to decompress payload: {err}"))
-            })
+            let decompressed = neo_primitives::codec::decompress_lz4(wire_payload, max_length)
+                .map_err(|err| {
+                    P2PError::invalid_message(format!("Failed to decompress payload: {err}"))
+                })?;
+            if decompressed.is_empty() {
+                return Err(P2PError::invalid_message(
+                    "Decompressed P2P payload cannot be empty",
+                ));
+            }
+            Ok(decompressed)
         } else {
             if wire_payload.len() > max_length {
                 return Err(P2PError::invalid_message(format!(

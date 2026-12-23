@@ -315,19 +315,22 @@ pub fn parse_single_signature_invocation(invocation: &[u8]) -> Option<&[u8]> {
 }
 
 /// Reads the `m`/`n` push value of a multi-sig script at `offset`.
+///
+/// Matches Neo `v3.11.6` (`Helper.IsMultiSigContract`, PR #4867): `PUSHINT8`
+/// and `PUSHINT16` operands are decoded as signed little-endian integers, so
+/// non-positive (`<= 0`) values are rejected.
 #[must_use]
 pub fn read_multisig_push(script: &[u8], offset: usize) -> Option<(usize, usize)> {
     match script.get(offset).copied()? {
         OP_PUSHINT8 => {
-            let value = *script.get(offset + 1)?;
-            (value != 0).then_some((usize::from(value), offset + 2))
+            let value = *script.get(offset + 1)? as i8;
+            (value > 0).then_some((value as usize, offset + 2))
         }
         OP_PUSHINT16 => {
-            if script.len() < offset + 3 {
-                return None;
-            }
-            let value = u16::from_le_bytes([script[offset + 1], script[offset + 2]]);
-            (value != 0).then_some((usize::from(value), offset + 3))
+            let lo = *script.get(offset + 1)?;
+            let hi = *script.get(offset + 2)?;
+            let value = i16::from_le_bytes([lo, hi]);
+            (value > 0).then_some((value as usize, offset + 3))
         }
         b if (OP_PUSH1..=OP_PUSH16).contains(&b) => Some(((b - OP_PUSH0) as usize, offset + 1)),
         _ => None,
@@ -380,7 +383,7 @@ pub fn parse_multi_sig_contract_full(
         return None;
     }
 
-    let n_opcode = script[offset];
+    let n_opcode = *script.get(offset)?;
     let (pushed_n, offset_after_n) = read_multisig_push(script, offset)?;
     if pushed_n != n {
         return None;
@@ -522,7 +525,7 @@ pub fn parse_multi_sig_contract_uncompressed(
         return None;
     }
 
-    let n_opcode = script[offset];
+    let n_opcode = *script.get(offset)?;
     let (pushed_n, offset_after_n) = read_multisig_push(script, offset)?;
     if pushed_n != n {
         return None;

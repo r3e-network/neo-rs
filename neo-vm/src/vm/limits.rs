@@ -11,8 +11,22 @@ pub const DEFAULT_MAX_STACK_DEPTH: usize = 2048;
 /// Maximum compound nesting depth enforced by `StackValue` conversion helpers.
 pub const MAX_COMPOUND_NESTING_DEPTH: usize = DEFAULT_MAX_STACK_DEPTH;
 
-/// Default maximum invocation depth.
-pub const DEFAULT_MAX_INVOCATION_DEPTH: usize = 1024;
+/// Default maximum invocation depth since `HF_Iara` (`neo-vm` v3.11.5 PR #627).
+pub const DEFAULT_MAX_INVOCATION_DEPTH: usize = 128;
+
+/// Historical maximum invocation depth before `HF_Iara`.
+pub const MAX_INVOCATION_DEPTH_BEFORE_IARA: usize = 1024;
+
+/// Selects the detail included in VM-generated catchable exception messages
+/// (`neo-vm` v3.11.5 `ExceptionMessageFormat`, PR #631).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ExceptionMessageFormat {
+    /// Uses fixed messages without values from stack items (default since `HF_Iara`).
+    Release = 0,
+    /// Includes values from stack items for debugging (historical pre-`HF_Iara` behavior).
+    Debug = 1,
+}
 
 /// Maximum size for buffers and compound values used by bounded execution.
 ///
@@ -38,6 +52,8 @@ pub struct ExecutionEngineLimits {
     pub max_try_nesting_depth: u32,
     /// Whether engine-generated exceptions can be caught by smart contracts.
     pub catch_engine_exceptions: bool,
+    /// The detail included in VM-generated catchable exception messages.
+    pub exception_message_format: ExceptionMessageFormat,
     /// Whether a zero-bit SHL/SHR converts the operand to `Integer` before
     /// pushing it (Gorgon hardfork semantics). When `false`, a zero shift
     /// preserves the operand's original stack item type (pre-Gorgon).
@@ -67,6 +83,7 @@ impl ExecutionEngineLimits {
         max_invocation_stack_size: DEFAULT_MAX_INVOCATION_DEPTH as u32,
         max_try_nesting_depth: 16,
         catch_engine_exceptions: true,
+        exception_message_format: ExceptionMessageFormat::Release,
         // C# ExecutionEngineLimits has no instruction-count cap; gas is the
         // protocol resource bound. A local 1,000,000 cap here turned a
         // service-level budget into a consensus validity rule (FAULT) that the

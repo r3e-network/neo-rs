@@ -29,6 +29,9 @@ pub struct CryptoLib {
 
 impl CryptoLib {
     const ID: i32 = -3;
+    /// Consensus maximum message size in bytes for `HF_Iara` post-quantum verifiers
+    /// (`CryptoLib.MaxPostQuantumMessageBytes = 4096`).
+    pub const MAX_POST_QUANTUM_MESSAGE_BYTES: usize = 4096;
 
     /// Creates a new CryptoLib instance with its native method table.
     ///
@@ -80,6 +83,41 @@ impl CryptoLib {
             .ok_or_else(|| Error::native_contract("keccak256 requires data argument"))?;
 
         Ok(Crypto::keccak256(data).to_vec())
+    }
+
+    fn verify_with_falcon_padded_1024(&self, args: &[Vec<u8>]) -> Result<Vec<u8>> {
+        if args.len() != 3 {
+            return Err(Error::native_contract(
+                "verifyWithFalconPadded1024 requires message, pubkey, and signature arguments",
+            ));
+        }
+        let valid = args[0].len() <= Self::MAX_POST_QUANTUM_MESSAGE_BYTES
+            && neo_cryptography::post_quantum::verify_falcon_padded_1024(
+                &args[0], &args[1], &args[2],
+            );
+        Ok(vec![u8::from(valid)])
+    }
+
+    fn verify_with_sqisign_i(&self, args: &[Vec<u8>]) -> Result<Vec<u8>> {
+        if args.len() != 3 {
+            return Err(Error::native_contract(
+                "verifyWithSQIsignI requires message, pubkey, and signature arguments",
+            ));
+        }
+        let valid = args[0].len() <= Self::MAX_POST_QUANTUM_MESSAGE_BYTES
+            && neo_cryptography::post_quantum::verify_sqisign_i(&args[0], &args[1], &args[2]);
+        Ok(vec![u8::from(valid)])
+    }
+
+    fn verify_with_uov_is_pkc(&self, args: &[Vec<u8>]) -> Result<Vec<u8>> {
+        if args.len() != 3 {
+            return Err(Error::native_contract(
+                "verifyWithUovIsPkc requires message, pubkey, and signature arguments",
+            ));
+        }
+        let valid = args[0].len() <= Self::MAX_POST_QUANTUM_MESSAGE_BYTES
+            && neo_cryptography::post_quantum::verify_uov_is_pkc(&args[0], &args[1], &args[2]);
+        Ok(vec![u8::from(valid)])
     }
 
     /// Verify ECDSA signature with named curve/hash pair.
@@ -439,6 +477,49 @@ impl NativeContract for CryptoLib {
                     Ok(public_key) => StackItem::from_byte_string(public_key),
                     Err(_) => StackItem::Null,
                 }))
+            }
+            "verifyWithFalconPadded1024" if args.len() == 3 => {
+                let (
+                    StackItem::ByteString(message),
+                    StackItem::ByteString(pubkey),
+                    StackItem::ByteString(signature),
+                ) = (&args[0], &args[1], &args[2])
+                else {
+                    return None;
+                };
+                let valid = message.len() <= Self::MAX_POST_QUANTUM_MESSAGE_BYTES
+                    && neo_cryptography::post_quantum::verify_falcon_padded_1024(
+                        message, pubkey, signature,
+                    );
+                Some(Ok(StackItem::Boolean(valid)))
+            }
+            "verifyWithSQIsignI" if args.len() == 3 => {
+                let (
+                    StackItem::ByteString(message),
+                    StackItem::ByteString(pubkey),
+                    StackItem::ByteString(signature),
+                ) = (&args[0], &args[1], &args[2])
+                else {
+                    return None;
+                };
+                let valid = message.len() <= Self::MAX_POST_QUANTUM_MESSAGE_BYTES
+                    && neo_cryptography::post_quantum::verify_sqisign_i(message, pubkey, signature);
+                Some(Ok(StackItem::Boolean(valid)))
+            }
+            "verifyWithUovIsPkc" if args.len() == 3 => {
+                let (
+                    StackItem::ByteString(message),
+                    StackItem::ByteString(pubkey),
+                    StackItem::ByteString(signature),
+                ) = (&args[0], &args[1], &args[2])
+                else {
+                    return None;
+                };
+                let valid = message.len() <= Self::MAX_POST_QUANTUM_MESSAGE_BYTES
+                    && neo_cryptography::post_quantum::verify_uov_is_pkc(
+                        message, pubkey, signature,
+                    );
+                Some(Ok(StackItem::Boolean(valid)))
             }
             "bls12381Add"
             | "bls12381Equal"

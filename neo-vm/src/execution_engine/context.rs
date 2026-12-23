@@ -69,6 +69,27 @@ impl ExecutionEngine {
             arguments.clear_references();
         }
 
+        // neo-vm v3.11.5 (PR #607): drain pending exceptions from unloaded try blocks.
+        while let Some(mut try_context) = context.pop_try_context() {
+            if let Some(pending) = try_context.take_exception() {
+                // A nested catch clears the field while an enclosing handler still owns its
+                // exception. Keep it visible so the host rolls the frame back on return.
+                if self.uncaught_exception.is_none() {
+                    self.uncaught_exception = Some(pending.clone());
+                }
+                // Keep the exception counted while caller frames continue executing;
+                // otherwise release the handler's reference.
+                if !self.invocation_stack.is_empty() && self.retained_exception.is_none() {
+                    self.retained_exception = Some(pending);
+                } else {
+                    self.reference_counter.remove_stack_reference(&pending);
+                }
+            }
+        }
+        if self.invocation_stack.is_empty() {
+            self.release_uncaught_exception();
+        }
+
         if let Some(h) = host {
             h.on_context_unloaded(self, context)?;
         }

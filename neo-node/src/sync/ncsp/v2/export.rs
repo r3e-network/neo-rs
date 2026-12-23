@@ -29,12 +29,10 @@ pub(super) fn anchor_window_start(
     requested: Option<u32>,
 ) -> Result<u32> {
     let required = max_traceable.max(1);
-    if let Some(window) = requested {
-        if window < required {
-            bail!(
-                "NCSP v2 traceable window {window} is smaller than MaxTraceableBlocks {required}"
-            );
-        }
+    if let Some(window) = requested
+        && window < required
+    {
+        bail!("NCSP v2 traceable window {window} is smaller than MaxTraceableBlocks {required}");
     }
     let window = requested.unwrap_or(required).max(required);
     Ok(tip.saturating_add(1).saturating_sub(window).max(1))
@@ -84,13 +82,13 @@ pub(crate) fn export_ncsp_v2(
     let state_entries = collect_state_entries(&cache);
     let computed_root = compute_state_root(&state_entries, tip)?;
     let stored = read_state_root_record(&cache, tip).ok().flatten();
-    if let Some(record) = &stored {
-        if record.root_hash != computed_root {
-            bail!(
-                "stored state root {} at height {tip} does not match root {computed_root} rebuilt from plain state",
-                record.root_hash
-            );
-        }
+    if let Some(record) = &stored
+        && record.root_hash != computed_root
+    {
+        bail!(
+            "stored state root {} at height {tip} does not match root {computed_root} rebuilt from plain state",
+            record.root_hash
+        );
     }
     let state_root = EpochRootAnchor {
         height: tip,

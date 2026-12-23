@@ -113,11 +113,11 @@ impl Interoperable for NotifyEventArgs {
     }
 
     fn to_stack_item(&self) -> Result<StackItem, crate::VmError> {
-        // Matches C# `NotifyEventArgs.ToStackItem()`: returns `[ScriptHash, EventName, State]`.
+        // Matches C# v3.11.6 `NotifyEventArgs.ToStackItem()`: returns `[ScriptHash, EventName, State.DeepCopy()]`.
         Ok(StackItem::from_array(vec![
             StackItem::from_byte_string(self.script_hash.as_byte_slice().as_slice()),
             StackItem::from_byte_string(self.event_name.as_bytes()),
-            self.shared_state_array(),
+            self.shared_state_array().deep_clone_with_read_only(true),
         ]))
     }
 

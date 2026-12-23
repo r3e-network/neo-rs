@@ -41,9 +41,7 @@ pub struct Nep6AccountFile {
     /// Whether the wallet opens with this account selected.
     #[serde(rename = "isDefault")]
     pub is_default: bool,
-    /// Whether the account must stay locked; NEP-6 defines the default as
-    /// `false`. The wallet's unlock leaves the key of such an account locked.
-    #[serde(default)]
+    /// Whether the account must stay locked (`v3.11.6`: required field in NEP-6 JSON).
     pub lock: bool,
     /// NEP-2 encrypted private key; absent for watch-only accounts.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -73,8 +71,7 @@ pub struct Nep6ContractFile {
     pub script: String,
     /// Parameters the contract accepts.
     pub parameters: Vec<Nep6ContractParameterFile>,
-    /// Whether the contract is deployed as a chain contract.
-    #[serde(default)]
+    /// Whether the contract is deployed as a chain contract (`v3.11.6`: required field in NEP-6 JSON).
     pub deployed: bool,
 }
 

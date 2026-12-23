@@ -521,8 +521,8 @@ async fn get_nep11_properties_returns_empty_object_on_contract_fault() {
 
     let address = WalletHelper::to_address(&hash, server.system().settings().address_version);
     let params = [Value::String(address), Value::String("0102".to_string())];
-    let result = (handler.callback())(&server, &params).expect("fault returns empty object");
-    assert_eq!(result, json!({}));
+    let err = (handler.callback())(&server, &params).expect_err("fault returns execution failed");
+    assert_eq!(err.code(), RpcError::execution_failed().code());
 }
 
 #[tokio::test(flavor = "multi_thread")]

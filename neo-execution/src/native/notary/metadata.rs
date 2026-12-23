@@ -20,7 +20,7 @@ impl Notary {
             unsafe "onNEP17Payment", fee = 1 << 15, flags = [STATES], params = [Hash160, Integer, Any], returns = Void, names = ["from", "amount", "data"];
             unsafe "lockDepositUntil", fee = 1 << 15, flags = [STATES], params = [Hash160, Integer], returns = Boolean, names = ["account", "till"];
             unsafe "withdraw", fee = 1 << 15, flags = [ALL], params = [Hash160, Hash160], returns = Boolean, names = ["from", "to"];
-            unsafe "setMaxNotValidBeforeDelta", fee = 1 << 15, flags = [STATES], params = [Integer], returns = Void, names = ["value"];
+            unsafe "setMaxNotValidBeforeDelta", fee = 1 << 15, flags = [STATES], params = [Integer], returns = Void, committee_only = true, names = ["value"];
         ]
     }
 }

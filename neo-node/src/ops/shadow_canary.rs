@@ -106,6 +106,14 @@ impl ShadowCanaryGuard {
         if !status.is_success() {
             anyhow::bail!("shadow canary {method} returned HTTP {status}");
         }
+        if resp
+            .content_length()
+            .is_some_and(|len| len > MAX_CANARY_RESPONSE_BYTES as u64)
+        {
+            anyhow::bail!(
+                "shadow canary {method} response exceeds {MAX_CANARY_RESPONSE_BYTES} bytes"
+            );
+        }
         let mut bytes = Vec::new();
         while let Some(chunk) = resp
             .chunk()
@@ -297,6 +305,7 @@ mod tests {
             );
             sock.write_all(hdr.as_bytes()).await.expect("write hdr");
             let _ = sock.write_all(body.as_bytes()).await;
+            let _ = sock.shutdown().await;
         });
 
         let guard = ShadowCanaryGuard::new(format!("http://{addr}/")).expect("guard");

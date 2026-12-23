@@ -218,23 +218,10 @@ impl StackItem {
         }
     }
 
-    /// Creates a deep copy respecting execution limits (mirrors C# behaviour).
-    pub fn deep_copy(&self, limits: &ExecutionEngineLimits) -> VmResult<Self> {
-        match self {
-            Self::Struct(structure) => {
-                let cloned = structure.clone_with_limits(limits)?;
-                Ok(Self::Struct(cloned))
-            }
-            Self::Array(array) => {
-                let copy = array.deep_copy()?;
-                Ok(Self::Array(copy))
-            }
-            Self::Map(map) => {
-                let copy = map.deep_copy()?;
-                Ok(Self::Map(copy))
-            }
-            _ => Ok(self.deep_clone()),
-        }
+    /// Creates an immutable deep copy (`neo-vm` v3.11.5 PR #628: `Array`/`Struct`/`Map`
+    /// become read-only and `Buffer` becomes `ByteString`).
+    pub fn deep_copy(&self, _limits: &ExecutionEngineLimits) -> VmResult<Self> {
+        Ok(self.deep_clone_with_read_only(true))
     }
 
     /// Clears all references to other stack items.

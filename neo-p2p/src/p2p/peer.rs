@@ -53,6 +53,22 @@ pub struct ConnectedPeer {
 /// Maximum number of unconnected peers kept from any single `/16` (IPv4) or `/48` (IPv6) subnet.
 const MAX_UNCONNECTED_PER_SUBNET: usize = 16;
 
+/// Neo v3.11.6 (`Peer.cs`, PR #4954): bounded per-endpoint retry & cooldown parameters.
+pub(crate) const MAX_CONNECTION_RETRIES: u32 = 3;
+pub(crate) const MAX_BACKOFF_ENTRIES: usize = 1_000;
+pub(crate) const MAX_OVERFLOW_BACKOFF_ENTRIES: usize = 1_000;
+pub(crate) const RETRY_BASE_DELAY: Duration = Duration::from_secs(15);
+pub(crate) const RETRY_ENTRY_RETENTION: Duration = Duration::from_secs(5 * 60);
+pub(crate) const DEFAULT_COOLDOWN_DURATION: Duration = Duration::from_secs(10 * 60);
+pub(crate) const SEED_COOLDOWN_DURATION: Duration = Duration::from_secs(2 * 60);
+
+#[derive(Debug, Clone, Copy)]
+struct PeerRetryEntry {
+    failures: u32,
+    next_retry_at: Option<Instant>,
+    expires_at: Instant,
+}
+
 /// Internal state mirroring the C# `Peer` fields.
 pub struct PeerState {
     config: ChannelsConfig,
@@ -64,6 +80,9 @@ pub struct PeerState {
     unconnected_peers: IndexSet<SocketAddr>,
     unconnected_subnet_counts: HashMap<IpAddr, usize>,
     connecting_peers: HashSet<SocketAddr>,
+    peer_backoff: HashMap<SocketAddr, PeerRetryEntry>,
+    overflow_backoff: HashMap<SocketAddr, Instant>,
+    seed_endpoints: HashSet<SocketAddr>,
     trusted_ip_addresses: HashSet<IpAddr>,
     local_addresses: HashSet<IpAddr>,
     timer_active: bool,
@@ -100,6 +119,9 @@ impl PeerState {
             unconnected_peers: IndexSet::new(),
             unconnected_subnet_counts: HashMap::new(),
             connecting_peers: HashSet::new(),
+            peer_backoff: HashMap::new(),
+            overflow_backoff: HashMap::new(),
+            seed_endpoints: HashSet::new(),
             trusted_ip_addresses: HashSet::new(),
             local_addresses: HashSet::new(),
             timer_active: false,
@@ -144,6 +166,7 @@ impl PeerState {
             return;
         }
         self.ensure_local_addresses();
+        self.prune_expired_backoff(Instant::now());
         let mut rng = thread_rng();
 
         for endpoint in endpoints {
@@ -162,6 +185,9 @@ impl PeerState {
             if (endpoint.port() == self.listener_tcp_port
                 && self.local_addresses.contains(&endpoint.ip()))
                 || self.connected_endpoint_index.contains_key(&endpoint)
+                || self.connecting_peers.contains(&endpoint)
+                || self.peer_backoff.contains_key(&endpoint)
+                || self.overflow_backoff.contains_key(&endpoint)
                 || self.unconnected_peers.contains(&endpoint)
             {
                 continue;
@@ -297,10 +323,165 @@ impl PeerState {
         true
     }
 
-    /// Clears the connecting flag when an outbound attempt fails.
+    /// Clears the connecting flag when an outbound attempt fails and records the
+    /// endpoint in the bounded retry/cooldown table (`Peer.OnTcpCommandFailed`, PR #4954).
     pub fn connection_failed(&mut self, endpoint: SocketAddr) {
+        self.record_connection_failure_at(endpoint, Instant::now());
+    }
+
+    /// Registers known seed endpoints so they receive the shorter 2-minute cooldown.
+    pub fn set_seed_endpoints<I>(&mut self, endpoints: I)
+    where
+        I: IntoIterator<Item = SocketAddr>,
+    {
+        self.seed_endpoints.clear();
+        for endpoint in endpoints {
+            self.seed_endpoints.insert(normalize_endpoint(endpoint));
+        }
+    }
+
+    fn cooldown_duration(&self, endpoint: &SocketAddr) -> Duration {
+        if self.seed_endpoints.contains(endpoint) {
+            SEED_COOLDOWN_DURATION
+        } else {
+            DEFAULT_COOLDOWN_DURATION
+        }
+    }
+
+    /// Records a connection failure for `endpoint` at `now`, scheduling exponential
+    /// backoff retries (`15s`, `30s`, `60s`) followed by cooldown suppression.
+    pub(crate) fn record_connection_failure_at(&mut self, endpoint: SocketAddr, now: Instant) {
         let endpoint = normalize_endpoint(endpoint);
         self.connecting_peers.remove(&endpoint);
+        self.remove_unconnected_entry(&endpoint);
+        self.prune_expired_backoff(now);
+
+        let failures = self
+            .peer_backoff
+            .get(&endpoint)
+            .map_or(1, |e| (e.failures + 1).min(MAX_CONNECTION_RETRIES + 1));
+
+        let entry = if failures <= MAX_CONNECTION_RETRIES {
+            let shift = failures - 1;
+            let delay =
+                Duration::from_secs(RETRY_BASE_DELAY.as_secs().saturating_mul(1u64 << shift));
+            let next_retry_at = now + delay;
+            PeerRetryEntry {
+                failures,
+                next_retry_at: Some(next_retry_at),
+                expires_at: next_retry_at + RETRY_ENTRY_RETENTION,
+            }
+        } else {
+            PeerRetryEntry {
+                failures,
+                next_retry_at: None,
+                expires_at: now + self.cooldown_duration(&endpoint),
+            }
+        };
+
+        if !self.peer_backoff.contains_key(&endpoint)
+            && self.peer_backoff.len() >= MAX_BACKOFF_ENTRIES
+            && !self.evict_earlier_expiring_backoff(entry.expires_at, now)
+        {
+            self.record_overflow_backoff(endpoint, now + RETRY_BASE_DELAY);
+            return;
+        }
+
+        self.overflow_backoff.remove(&endpoint);
+        self.peer_backoff.insert(endpoint, entry);
+    }
+
+    fn record_overflow_backoff(&mut self, endpoint: SocketAddr, expires_at: Instant) {
+        if !self.overflow_backoff.contains_key(&endpoint)
+            && self.overflow_backoff.len() >= MAX_OVERFLOW_BACKOFF_ENTRIES
+            && let Some(victim) = self
+                .overflow_backoff
+                .iter()
+                .min_by_key(|(_, exp)| *exp)
+                .map(|(addr, _)| *addr)
+        {
+            self.overflow_backoff.remove(&victim);
+        }
+        self.overflow_backoff.insert(endpoint, expires_at);
+    }
+
+    fn prune_expired_backoff(&mut self, now: Instant) {
+        self.peer_backoff.retain(|_, entry| now < entry.expires_at);
+        self.overflow_backoff
+            .retain(|_, expires_at| now < *expires_at);
+    }
+
+    fn evict_earlier_expiring_backoff(&mut self, candidate_expiry: Instant, now: Instant) -> bool {
+        let Some((victim, victim_entry)) = self
+            .peer_backoff
+            .iter()
+            .min_by_key(|(_, entry)| entry.expires_at)
+            .map(|(addr, entry)| (*addr, *entry))
+        else {
+            return false;
+        };
+        if candidate_expiry <= victim_entry.expires_at {
+            return false;
+        }
+        self.peer_backoff.remove(&victim);
+        let suppress_until = victim_entry
+            .next_retry_at
+            .unwrap_or(victim_entry.expires_at);
+        if suppress_until > now {
+            self.record_overflow_backoff(victim, suppress_until);
+        }
+        true
+    }
+
+    /// Collects up to `limit` backed-off endpoints whose retry deadline has elapsed,
+    /// ordered oldest-due first (`Peer.CollectDueRetryPeers`, PR #4954).
+    pub fn collect_due_retry_peers(&mut self, limit: usize) -> Vec<SocketAddr> {
+        self.collect_due_retry_peers_at(limit, Instant::now())
+    }
+
+    pub(crate) fn collect_due_retry_peers_at(
+        &mut self,
+        limit: usize,
+        now: Instant,
+    ) -> Vec<SocketAddr> {
+        self.prune_expired_backoff(now);
+        if limit == 0 || self.peer_backoff.is_empty() {
+            return Vec::new();
+        }
+
+        let mut due: Vec<(SocketAddr, Instant)> = Vec::new();
+        let mut already_connected: Vec<SocketAddr> = Vec::new();
+
+        for (&endpoint, entry) in &self.peer_backoff {
+            if self.connected_endpoint_index.contains_key(&endpoint) {
+                already_connected.push(endpoint);
+                continue;
+            }
+            let Some(retry_at) = entry.next_retry_at else {
+                continue;
+            };
+            if retry_at > now || self.connecting_peers.contains(&endpoint) {
+                continue;
+            }
+            if self.config.max_connections_per_address > 0
+                && self
+                    .connected_addresses
+                    .get(&endpoint.ip())
+                    .copied()
+                    .unwrap_or_default()
+                    >= self.config.max_connections_per_address
+            {
+                continue;
+            }
+            due.push((endpoint, retry_at));
+        }
+
+        for endpoint in already_connected {
+            self.peer_backoff.remove(&endpoint);
+        }
+
+        due.sort_by_key(|(_, retry_at)| *retry_at);
+        due.into_iter().take(limit).map(|(ep, _)| ep).collect()
     }
 
     /// Registers a successful connection and updates per-address counters.  The
@@ -326,6 +507,8 @@ impl PeerState {
         }
 
         self.connecting_peers.remove(&remote_endpoint);
+        self.peer_backoff.remove(&remote_endpoint);
+        self.overflow_backoff.remove(&remote_endpoint);
 
         if !is_trusted && self.config.max_connections > 0 {
             if self.connected_peers.len() >= self.config.max_connections {

@@ -19,6 +19,8 @@ pub const PREFIX_BLOCK: u8 = 5;
 pub const PREFIX_TRANSACTION: u8 = 11;
 /// Prefix for current block pointer storage
 pub const PREFIX_CURRENT_BLOCK: u8 = 12;
+/// Prefix for last version-1 header carrying a verification script (`Neo v3.11.6`, PR #4874).
+pub const PREFIX_LAST_HEADER_WITH_SCRIPT: u8 = 13;
 
 pub(crate) mod keys;
 mod metadata;

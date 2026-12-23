@@ -1,5 +1,6 @@
 use super::header::{
     HEADER_VERIFY_GAS, validate_header_against_previous, verify_header, verify_header_after,
+    verify_header_after_with_cache, verify_header_after_with_fee_and_cache,
     verify_header_with_cache, verify_header_witness_against_hash,
 };
 use super::header_cache::HeaderCache;
@@ -545,4 +546,132 @@ fn header_witness_fee_params_uses_verify_height_at_faun_boundary() {
     let (height, exec_fee_factor) = header_witness_fee_params(store_cache.data_cache(), &settings);
     assert_eq!(height, 9);
     assert_eq!(exec_fee_factor, 30);
+}
+
+#[test]
+fn verify_header_after_with_cache_validates_v1_headers_after_next_consensus_change() {
+    use crate::ledger::header_witness_fee_params;
+
+    // Distinct valid strict verification scripts so `LAST_V1_SCRIPT_CACHE` cannot
+    // mask missing `HeaderCache` resolution from other tests in this process.
+    let committee1_script = vec![
+        OpCode::PUSH2.byte(),
+        OpCode::DROP.byte(),
+        OpCode::PUSHT.byte(),
+        OpCode::RET.byte(),
+    ];
+    let committee2_script = vec![
+        OpCode::PUSH3.byte(),
+        OpCode::DROP.byte(),
+        OpCode::PUSHT.byte(),
+        OpCode::RET.byte(),
+    ];
+    let committee1_witness = Witness::new_with_scripts(Vec::new(), committee1_script);
+    let committee2_witness = Witness::new_with_scripts(Vec::new(), committee2_script);
+    let committee1_hash = committee1_witness.script_hash();
+    let committee2_hash = committee2_witness.script_hash();
+    assert_ne!(committee1_hash, committee2_hash);
+
+    let settings = sample_settings();
+    // Empty store: none of the headers are persisted yet (headers-first sync).
+    let store_cache = empty_store_cache();
+    let (fee_height, exec_fee_factor) =
+        header_witness_fee_params(store_cache.data_cache(), &settings);
+
+    // h40 (v0) announces committee1.
+    let mut h40 = Header::new();
+    h40.set_version(0);
+    h40.set_index(40);
+    h40.set_timestamp(MIN_TIMESTAMP_MS + 40_000);
+    h40.set_primary_index(0);
+    h40.set_next_consensus(committee1_hash);
+    h40.witness = committee1_witness.clone();
+
+    // h41 (v1, first v1 header after v0) carries committee1 script and switches NextConsensus to committee2.
+    let mut h41 = Header::new();
+    h41.set_version(1);
+    h41.set_prev_hash(h40.hash());
+    h41.set_index(41);
+    h41.set_timestamp(MIN_TIMESTAMP_MS + 41_000);
+    h41.set_primary_index(0);
+    h41.set_next_consensus(committee2_hash);
+    h41.witness = committee1_witness;
+
+    // h42 (v1) follows the NextConsensus change (h40 != h41), so it MUST carry committee2's script.
+    let mut h42 = Header::new();
+    h42.set_version(1);
+    h42.set_prev_hash(h41.hash());
+    h42.set_index(42);
+    h42.set_timestamp(MIN_TIMESTAMP_MS + 42_000);
+    h42.set_primary_index(0);
+    h42.set_next_consensus(committee2_hash);
+    h42.witness = committee2_witness;
+
+    // h43 (v1) omits its verification script; its immediate predecessor h42 carries committee2's script.
+    let mut h43 = Header::new();
+    h43.set_version(1);
+    h43.set_prev_hash(h42.hash());
+    h43.set_index(43);
+    h43.set_timestamp(MIN_TIMESTAMP_MS + 43_000);
+    h43.set_primary_index(0);
+    h43.set_next_consensus(committee2_hash);
+    h43.witness = Witness::new_with_scripts(Vec::new(), Vec::new());
+
+    // h44 (v1) also omits its verification script; resolving committee2's script requires walking
+    // backward through `HeaderCache` from h43 -> h42 because nothing is persisted in `store_cache`.
+    let mut h44 = Header::new();
+    h44.set_version(1);
+    h44.set_prev_hash(h43.hash());
+    h44.set_index(44);
+    h44.set_timestamp(MIN_TIMESTAMP_MS + 44_000);
+    h44.set_primary_index(0);
+    h44.set_next_consensus(committee2_hash);
+    h44.witness = Witness::new_with_scripts(Vec::new(), Vec::new());
+
+    let cache = HeaderCache::new();
+    assert!(cache.add(h40));
+    assert!(cache.add(h41.clone()));
+
+    // Without HeaderCache, verifying h42 cannot see h40 (prev_prev) to detect the NextConsensus
+    // change and mistakenly rejects the required verification script.
+    assert!(!verify_header_after(&h41, &h42, &settings, &store_cache));
+    assert!(verify_header_after_with_cache(
+        &h41,
+        &h42,
+        &settings,
+        &store_cache,
+        Some(&cache),
+    ));
+    assert!(verify_header_after_with_fee_and_cache(
+        &h41,
+        &h42,
+        &settings,
+        &store_cache,
+        Some(&cache),
+        fee_height,
+        exec_fee_factor,
+    ));
+
+    // Add h42 (script-carrying) and h43 (scriptless) to HeaderCache only (still unpersisted).
+    assert!(cache.add(h42));
+    assert!(cache.add(h43.clone()));
+
+    // Without HeaderCache, verifying h44 cannot walk back from scriptless h43 to h42.
+    assert!(!verify_header_after(&h43, &h44, &settings, &store_cache));
+    assert!(verify_header_after_with_cache(
+        &h43,
+        &h44,
+        &settings,
+        &store_cache,
+        Some(&cache),
+    ));
+    assert!(verify_header_after_with_fee_and_cache(
+        &h43,
+        &h44,
+        &settings,
+        &store_cache,
+        Some(&cache),
+        fee_height,
+        exec_fee_factor,
+    ));
 }

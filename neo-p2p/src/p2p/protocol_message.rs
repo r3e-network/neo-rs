@@ -270,8 +270,14 @@ impl ProtocolMessage {
                 ensure_empty(command, data)?;
                 Self::FilterClear
             }
-            MessageCommand::Alert => Self::Alert(data.to_vec()),
-            MessageCommand::Reject => Self::Reject(data.to_vec()),
+            MessageCommand::Alert => {
+                ensure_empty(command, data)?;
+                Self::Alert(Vec::new())
+            }
+            MessageCommand::Reject => {
+                ensure_empty(command, data)?;
+                Self::Reject(Vec::new())
+            }
             MessageCommand::Unknown(value) => Self::Unknown {
                 command: MessageCommand::Unknown(value),
                 bytes: data.to_vec(),
@@ -529,13 +535,30 @@ impl NetworkMessage {
         }
         let wire_slice = &bytes[payload_start..payload_end];
 
+        // Neo v3.11.6 (`Message.TryDeserialize`, PR #4947): payload-less commands must not
+        // carry a payload or set the Compressed flag, and compressed payloads cannot be empty.
+        let is_payloadless = matches!(
+            command,
+            MessageCommand::Verack
+                | MessageCommand::GetAddr
+                | MessageCommand::Mempool
+                | MessageCommand::FilterClear
+                | MessageCommand::Reject
+                | MessageCommand::Alert
+        );
+        if is_payloadless && (!wire_slice.is_empty() || flags.is_compressed()) {
+            return Err(P2PMessageError::InvalidMessage(format!(
+                "Command {command:?} must not carry a payload or Compressed flag"
+            )));
+        }
+
         let decompressed_owned;
-        let payload_raw: &[u8] = if wire_slice.is_empty() {
-            &[]
-        } else if flags.is_compressed() {
-            // Match C# v3.11.3 (`Message.DecompressPayload`) and NeoGo (`Message.Decode`):
-            // outbound compression respects `allows_compression()`, while inbound
-            // decompresses any command strictly bounded by `command_max_uncompressed_payload_size`.
+        let payload_raw: &[u8] = if flags.is_compressed() {
+            if wire_slice.is_empty() {
+                return Err(P2PMessageError::InvalidMessage(
+                    "Compressed P2P payload cannot be empty".into(),
+                ));
+            }
             let max_uncompressed = super::framed_codec::command_max_uncompressed_payload_size(
                 command,
                 handshake_complete,
@@ -547,6 +570,11 @@ impl NetworkMessage {
             .map_err(|e| {
                 P2PMessageError::InvalidMessage(format!("Failed to decompress payload: {e}"))
             })?;
+            if decompressed_owned.is_empty() {
+                return Err(P2PMessageError::InvalidMessage(
+                    "Decompressed P2P payload cannot be empty".into(),
+                ));
+            }
             &decompressed_owned
         } else {
             wire_slice
@@ -664,16 +692,13 @@ mod tests {
     }
 
     #[test]
-    fn raw_payload_roundtrips() {
+    fn payloadless_alert_and_reject_forbid_non_empty_bytes() {
         let alert_bytes = vec![0xA1, 0xA2, 0xA3];
-        let msg = ProtocolMessage::Alert(alert_bytes.clone());
-        assert_eq!(msg.to_bytes().unwrap(), alert_bytes);
-
-        let decoded = ProtocolMessage::from_bytes(MessageCommand::Alert, &alert_bytes).unwrap();
-        match decoded {
-            ProtocolMessage::Alert(bytes) => assert_eq!(bytes, alert_bytes),
-            other => panic!("expected Alert, got {other:?}"),
-        }
+        assert!(ProtocolMessage::from_bytes(MessageCommand::Alert, &alert_bytes).is_err());
+        assert!(ProtocolMessage::from_bytes(MessageCommand::Reject, &alert_bytes).is_err());
+        assert!(ProtocolMessage::from_bytes(MessageCommand::Verack, &alert_bytes).is_err());
+        assert!(ProtocolMessage::from_bytes(MessageCommand::Alert, &[]).is_ok());
+        assert!(ProtocolMessage::from_bytes(MessageCommand::Reject, &[]).is_ok());
     }
 
     #[test]
@@ -828,13 +853,21 @@ mod tests {
         raw_alert.push(MessageFlags::NONE.to_byte());
         raw_alert.push(MessageCommand::Alert.to_byte());
         neo_primitives::codec::var_int::write_var_bytes(&over_4k, &mut raw_alert);
-        // `framed_codec::command_payload_budget` returns 4096 even post-handshake.
+        // Neo v3.11.6 (PR #4947): Alert / Reject are strictly payload-less (0 bytes),
+        // while Unknown post-handshake remains capped at 4 KiB.
         assert_eq!(
             crate::p2p::framed_codec::command_max_uncompressed_payload_size(
                 MessageCommand::Alert,
                 true
             ),
-            4 * 1024
+            0
+        );
+        assert_eq!(
+            crate::p2p::framed_codec::command_max_uncompressed_payload_size(
+                MessageCommand::Reject,
+                true
+            ),
+            0
         );
         assert_eq!(
             crate::p2p::framed_codec::command_max_uncompressed_payload_size(

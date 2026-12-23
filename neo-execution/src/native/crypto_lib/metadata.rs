@@ -24,6 +24,9 @@ macro_rules! crypto_method_table {
                 safe "bls12381Pairing", fee = 1 << 23, flags = [], params = [InteropInterface, InteropInterface], returns = InteropInterface, names = ["g1", "g2"] => args bls12381_pairing;
                 safe "bls12381Serialize", fee = 1 << 19, flags = [], params = [InteropInterface], returns = ByteArray, names = ["g"] => args bls12381_serialize;
                 safe "bls12381Deserialize", fee = 1 << 19, flags = [], params = [ByteArray], returns = InteropInterface, names = ["data"] => engine bls12381_deserialize;
+                safe "verifyWithFalconPadded1024", fee = 1 << 15, flags = [], params = [ByteArray, ByteArray, ByteArray], returns = Boolean, active = HfIara, names = ["message", "pubkey", "signature"] => args verify_with_falcon_padded_1024;
+                safe "verifyWithSQIsignI", fee = 1 << 21, flags = [], params = [ByteArray, ByteArray, ByteArray], returns = Boolean, active = HfIara, names = ["message", "pubkey", "signature"] => args verify_with_sqisign_i;
+                safe "verifyWithUovIsPkc", fee = 1 << 15, flags = [], params = [ByteArray, ByteArray, ByteArray], returns = Boolean, active = HfIara, names = ["message", "pubkey", "signature"] => args verify_with_uov_is_pkc;
             }
         }
     };

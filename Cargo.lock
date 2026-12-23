@@ -2402,6 +2402,7 @@ dependencies = [
 name = "neo-cryptography"
 version = "1.0.0"
 dependencies = [
+ "aes",
  "base64 0.22.1",
  "bitvec",
  "blake2b_simd",
@@ -3032,6 +3033,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "unicode-normalization",
  "zeroize",
 ]
 
@@ -4549,6 +4551,7 @@ dependencies = [
  "neo-p2p",
  "neo-primitives",
  "neo-protocol",
+ "neo-rpc-server",
  "neo-storage",
  "neo-system",
  "neo-validator",

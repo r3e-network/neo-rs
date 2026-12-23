@@ -17,7 +17,8 @@ description = "Cryptographic utilities for Neo blockchain (hashing, ECC, signatu
 # Internal crates
 neo-primitives = { workspace = true, features = ["std"] }
 
-# Hashing
+# Hashing & symmetric primitives
+aes = { workspace = true, optional = true }
 sha2 = { workspace = true }
 sha3 = { workspace = true, optional = true }
 ripemd = { workspace = true }
@@ -90,11 +91,12 @@ name = "murmur_tests"
 required-features = ["extra-hashes"]
 
 [features]
-default = ["bls", "parallel", "extra-curves", "extra-hashes"]
+default = ["bls", "parallel", "extra-curves", "extra-hashes", "post-quantum"]
 bls = ["dep:blst"]
 parallel = ["dep:rayon"]
 extra-curves = ["dep:k256", "dep:ed25519-dalek", "dep:curve25519-dalek", "dep:rand"]
 extra-hashes = ["dep:blake2b_simd", "dep:sha3", "dep:murmur3", "dep:bitvec"]
+post-quantum = ["dep:sha3", "dep:aes"]
 pqc = ["dep:ml-kem", "dep:ml-dsa"]
 
 [lints]

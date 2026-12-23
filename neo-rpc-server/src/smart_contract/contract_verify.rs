@@ -128,10 +128,7 @@ pub(super) fn invoke_contract_verify(
         ) {
             Ok(value) => stack_items.push(value),
             Err(err) => {
-                stack_items.push(Value::String(format!("error: {err}")));
-                if response_budget == 0 {
-                    break;
-                }
+                stack_items.push(Value::String(format!("error: {}", err.error_message())));
             }
         }
     }

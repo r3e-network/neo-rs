@@ -125,27 +125,22 @@ impl ExecutionEngine {
         &mut self,
         host: Option<&mut (dyn crate::interop_service::InteropHost + 'h)>,
     ) -> VmResult<()> {
-        let end_pointer = {
+        let (end_pointer, pending) = {
             let context = self
                 .current_context_mut()
                 .ok_or_else(|| VmError::invalid_operation_msg("No current context"))?;
 
-            if !context.has_try_context() {
-                return Err(VmError::invalid_operation_msg("No try stack"));
-            }
+            let mut popped = context
+                .pop_try_context()
+                .ok_or_else(|| VmError::invalid_operation_msg("No try stack"))?;
 
-            let current_try_snapshot = context
-                .try_stack_last()
-                .expect("try stack should not be empty");
-
-            let end_pointer = current_try_snapshot.end_pointer();
-            context.pop_try_context();
-            end_pointer
+            (popped.end_pointer(), popped.take_exception())
         };
 
-        if self.uncaught_exception.is_some() {
-            let exception = self.uncaught_exception.take();
-            let refs_delta = self.execute_throw_counted_with_host(exception, host)?;
+        if let Some(exception) = pending {
+            // neo-vm v3.11.5 (PR #607): the handler's pending exception moves to the
+            // next handler together with its stack reference.
+            let refs_delta = self.execute_throw_transferred_with_host(Some(exception), host)?;
             self.collect_ref_delta(refs_delta);
         } else {
             let end_position =
@@ -163,23 +158,62 @@ impl ExecutionEngine {
         Ok(())
     }
 
-    /// Executes a throw operation
+    /// Releases any exception reference retained on `uncaught_exception` after an
+    /// inner frame exited a pending `finally` block via `RET` (`neo-vm` v3.11.5 PR #607).
+    pub(crate) fn release_uncaught_exception(&mut self) {
+        if let Some(retained) = self.retained_exception.take() {
+            self.reference_counter.remove_stack_reference(&retained);
+        }
+    }
+
+    /// Executes a throw operation for a newly constructed (uncounted) exception item.
     pub fn execute_throw(&mut self, ex: Option<StackItem>) -> VmResult<()> {
-        self.execute_throw_counted(ex).map(|_| ())
+        match ex {
+            Some(item) => self
+                .execute_throw_new_item_counted_with_host(item, None)
+                .map(|_| ()),
+            None => self.execute_throw_inner(None, None).map(|_| ()),
+        }
     }
 
-    /// Executes a throw operation, reporting the reference-count delta it applied.
+    /// Executes a throw operation for a VM-created item (such as an out-of-range
+    /// message) that was not popped from the evaluation stack (`ExecuteThrowNewItem`).
     ///
-    /// neo-vm v3.11.2 `JumpTable.ExecuteThrow(engine, ex, out int refsDelta)`
-    /// reports `before - after` over the contexts the unwind unloads plus the
-    /// exception it pushes into a catch block; the delta feeds
-    /// `RunStats.CollectRefDelta` for dynamic pricing.
-    pub fn execute_throw_counted(&mut self, ex: Option<StackItem>) -> VmResult<i64> {
-        self.execute_throw_inner(ex, None)
+    /// Adds a stack reference before delegating to `execute_throw_inner`, and
+    /// increments the returned reference delta by `1` to account for that reference.
+    pub fn execute_throw_new_item_counted_with_host<'h>(
+        &mut self,
+        ex: StackItem,
+        host: Option<&mut (dyn crate::interop_service::InteropHost + 'h)>,
+    ) -> VmResult<i64> {
+        self.reference_counter.add_stack_reference(&ex, 1);
+        let refs_delta = self.execute_throw_inner(Some(ex), host)?;
+        Ok(refs_delta + 1)
     }
 
-    /// Executes a throw operation with an explicit scoped interop host.
+    /// Executes a throw operation for a newly constructed (uncounted) exception item,
+    /// reporting the reference-count delta it applied.
+    pub fn execute_throw_counted(&mut self, ex: Option<StackItem>) -> VmResult<i64> {
+        self.execute_throw_counted_with_host(ex, None)
+    }
+
+    /// Executes a throw operation for a newly constructed (uncounted) exception item
+    /// with an explicit scoped interop host.
     pub fn execute_throw_counted_with_host<'h>(
+        &mut self,
+        ex: Option<StackItem>,
+        host: Option<&mut (dyn crate::interop_service::InteropHost + 'h)>,
+    ) -> VmResult<i64> {
+        match ex {
+            Some(item) => self.execute_throw_new_item_counted_with_host(item, host),
+            None => self.execute_throw_inner(None, host),
+        }
+    }
+
+    /// Executes a throw operation where the caller transfers ownership of `ex`'s
+    /// existing stack reference (`THROW` via `pop_no_ref`, `ENDFINALLY` via
+    /// `take_exception`).
+    pub(crate) fn execute_throw_transferred_with_host<'h>(
         &mut self,
         ex: Option<StackItem>,
         host: Option<&mut (dyn crate::interop_service::InteropHost + 'h)>,
@@ -194,9 +228,10 @@ impl ExecutionEngine {
     ) -> VmResult<i64> {
         use crate::ExceptionHandlingState;
 
+        let refs_before = self.reference_count();
+        self.release_uncaught_exception();
         self.uncaught_exception = ex;
 
-        let refs_before = self.reference_count();
         let stack_len = self.invocation_stack.len();
         let mut pop = 0usize;
         let mut found_handler: Option<(bool, i32, usize)> = None;
@@ -224,7 +259,10 @@ impl ExecutionEngine {
                 if state == ExceptionHandlingState::Finally
                     || (state == ExceptionHandlingState::Catch && !has_finally)
                 {
-                    self.invocation_stack[frame_idx].pop_try_context();
+                    // This handler cannot take the exception, so drop the one it was pending on.
+                    if let Some(mut popped) = self.invocation_stack[frame_idx].pop_try_context() {
+                        popped.discard_exception(&self.reference_counter);
+                    }
                     continue;
                 }
 
@@ -248,6 +286,8 @@ impl ExecutionEngine {
 
         let Some((is_catch, target_pointer, target_position)) = found_handler else {
             if let Some(exception) = self.uncaught_exception.clone() {
+                // No handler takes the exception, so the caller-transferred reference is dropped.
+                self.reference_counter.remove_stack_reference(&exception);
                 self.set_state(VMState::FAULT);
                 return Err(VmError::UnhandledException(exception));
             }
@@ -262,27 +302,24 @@ impl ExecutionEngine {
             }
         }
 
-        let mut refs_delta = refs_before - self.reference_count();
+        let refs_delta = refs_before - self.reference_count();
         if is_catch {
-            let refs_before_push = self.reference_count();
-            {
-                let context = self
-                    .invocation_stack
-                    .last_mut()
-                    .expect("context should exist");
-                if target_position > context.script().len() {
-                    return Err(VmError::InvalidJump(target_pointer));
-                }
-                let try_context = context
-                    .try_stack_last_mut()
-                    .expect("try context should exist");
-                try_context.set_state(ExceptionHandlingState::Catch);
-                if let Some(exception) = self.uncaught_exception.take() {
-                    context.push(exception)?;
-                }
-                context.set_instruction_pointer(target_position);
+            let context = self
+                .invocation_stack
+                .last_mut()
+                .expect("context should exist");
+            if target_position > context.script().len() {
+                return Err(VmError::InvalidJump(target_pointer));
             }
-            refs_delta += self.reference_count() - refs_before_push;
+            let try_context = context
+                .try_stack_last_mut()
+                .expect("try context should exist");
+            try_context.set_state(ExceptionHandlingState::Catch);
+            // The exception moves to the catch block together with its existing stack reference.
+            if let Some(exception) = self.uncaught_exception.take() {
+                context.push_item_counted(exception, 0);
+            }
+            context.set_instruction_pointer(target_position);
         } else {
             let context = self
                 .invocation_stack
@@ -295,6 +332,10 @@ impl ExecutionEngine {
                 .try_stack_last_mut()
                 .expect("try context should exist");
             try_context.set_state(ExceptionHandlingState::Finally);
+            // Hold the pending exception like a slot value so its reference stays counted.
+            if let Some(exception) = self.uncaught_exception.clone() {
+                try_context.hold_exception(exception);
+            }
             context.set_instruction_pointer(target_position);
         }
 

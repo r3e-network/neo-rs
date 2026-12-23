@@ -555,18 +555,9 @@ impl ApplicationEngine {
     /// Creates the script hash of a single-key (signature) account, charging the
     /// CheckSig fee (`System.Contract.CreateStandardAccount`).
     pub fn create_standard_account(&mut self, public_key: &[u8]) -> Result<UInt160> {
-        // C# takes an `ECPoint` parameter, which the interop layer decodes from
-        // either compressed (33B) or uncompressed (65B) secp256r1 encoding.
-        let point =
-            ECPoint::from_bytes_with_curve(neo_cryptography::ECCurve::Secp256r1, public_key)
-                .map_err(|error| {
-                    Error::invalid_operation(format!("Invalid public key: {error}"))
-                })?;
-        let compressed = point
-            .encode_point(true)
-            .map_err(|error| Error::invalid_operation(format!("Invalid public key: {error}")))?;
-        // C# v3.11.2: the legacy CheckSig fee is only charged before HF_Huyao,
-        // which prices the call through its `[InteropPrice]` base instead.
+        // Neo v3.11.6 (`ApplicationEngine.Contract.cs:158-168`): `CreateStandardAccount`
+        // takes `ReadOnlyMemory<byte>` and charges the pre-HF_Huyao CheckSig fee
+        // BEFORE decoding the public key.
         if !self.is_hardfork_enabled(Hardfork::HfHuyao) {
             let fee = if self.is_hardfork_enabled(Hardfork::HfAspidochelone) {
                 CHECK_SIG_PRICE
@@ -575,6 +566,15 @@ impl ApplicationEngine {
             };
             self.add_cpu_fee(fee)?;
         }
+        // C# decodes either compressed (33B) or uncompressed (65B) secp256r1 encoding.
+        let point =
+            ECPoint::from_bytes_with_curve(neo_cryptography::ECCurve::Secp256r1, public_key)
+                .map_err(|error| {
+                    Error::invalid_operation(format!("Invalid public key: {error}"))
+                })?;
+        let compressed = point
+            .encode_point(true)
+            .map_err(|error| Error::invalid_operation(format!("Invalid public key: {error}")))?;
         let script = Helper::signature_redeem_script(&compressed);
         let hash = UInt160::from_bytes(&Crypto::hash160(&script))
             .map_err(|e| Error::invalid_operation(format!("Invalid script hash: {e}")))?;
@@ -587,6 +587,14 @@ impl ApplicationEngine {
         required_signatures: i32,
         public_keys_items: Vec<StackItem>,
     ) -> Result<UInt160> {
+        // Neo v3.11.6 (`[MaxArrayLength(1024)]`, PR #4909): validate public key array length
+        // before element conversion.
+        if public_keys_items.len() > 1024 {
+            return Err(Error::invalid_operation(format!(
+                "Array length {} exceeds maximum allowed length of 1024.",
+                public_keys_items.len()
+            )));
+        }
         // C# `CreateMultisigAccount(int m, byte[][] pubKeys)`: parameter conversion
         // (`item.GetSpan()` -> `byte[]`) runs in `OnSysCall` BEFORE bounds validation
         // and fee charging; validate convertibility without copying large buffers up front.
@@ -856,9 +864,20 @@ impl ApplicationEngine {
 
     pub(super) fn refresh_policy_settings_at(&mut self, block_height: u32, faun_enabled: bool) {
         if let Some(policy) = self.policy_contract() {
-            let on_persist_transition = self.trigger == TriggerType::OnPersist
-                && block_height > 0
-                && !self.is_hardfork_enabled_at(Hardfork::HfFaun, block_height - 1);
+            // Neo v3.11.6 (`ApplicationEngine.cs:269-270`): OnPersist reads the Policy value
+            // stored by the previous block, so Faun scaling uses `block_height - 1`.
+            let fee_factor_index = if self.trigger == TriggerType::OnPersist && block_height > 0 {
+                block_height - 1
+            } else {
+                block_height
+            };
+            let fee_faun_enabled = if fee_factor_index == block_height {
+                faun_enabled
+            } else {
+                self.is_hardfork_enabled_at(Hardfork::HfFaun, fee_factor_index)
+            };
+            let on_persist_transition =
+                self.trigger == TriggerType::OnPersist && block_height > 0 && !fee_faun_enabled;
             let policy_id = policy.id();
             let store_generation = self.snapshot_cache.store_generation();
             let can_cache = store_generation > 0
@@ -870,7 +889,7 @@ impl ApplicationEngine {
                 && let Some((exec_fee_factor, storage_price)) = self
                     .native_contract_cache
                     .lock()
-                    .policy_fees(store_generation, faun_enabled, on_persist_transition)
+                    .policy_fees(store_generation, fee_faun_enabled, on_persist_transition)
             {
                 self.exec_fee_factor = exec_fee_factor;
                 self.storage_price = storage_price;
@@ -878,7 +897,7 @@ impl ApplicationEngine {
             }
 
             if let Some((exec_fee_factor, storage_price)) =
-                policy.direct_policy_fee_settings(self, faun_enabled, on_persist_transition)
+                policy.direct_policy_fee_settings(self, fee_faun_enabled, false)
             {
                 if let Some(value) = exec_fee_factor {
                     self.exec_fee_factor = value;
@@ -888,9 +907,7 @@ impl ApplicationEngine {
                 }
             } else {
                 let mut got_pico = false;
-                // Native contract method getExecPicoFeeFactor exists since activeIn Hardfork::HfFaun
-                // But we should check if hardfork is enabled to call it safely/logically.
-                if faun_enabled
+                if fee_faun_enabled
                     && let Ok(raw) = policy.invoke(self, "getExecPicoFeeFactor", &[])
                     && !raw.is_empty()
                 {
@@ -900,18 +917,15 @@ impl ApplicationEngine {
                     self.exec_fee_factor = u32::from_le_bytes(buffer);
                     got_pico = true;
                 }
-                if !got_pico {
-                    if let Ok(raw) = policy.invoke(self, "getExecFeeFactor", &[])
-                        && !raw.is_empty()
-                    {
-                        let mut buffer = [0u8; 4];
-                        let len = raw.len().min(4);
-                        buffer[..len].copy_from_slice(&raw[..len]);
-                        let val = u32::from_le_bytes(buffer);
-                        self.exec_fee_factor = val * (FEE_FACTOR as u32);
-                    }
-                } else if on_persist_transition {
-                    self.exec_fee_factor = self.exec_fee_factor.saturating_mul(FEE_FACTOR as u32);
+                if !got_pico
+                    && let Ok(raw) = policy.invoke(self, "getExecFeeFactor", &[])
+                    && !raw.is_empty()
+                {
+                    let mut buffer = [0u8; 4];
+                    let len = raw.len().min(4);
+                    buffer[..len].copy_from_slice(&raw[..len]);
+                    let val = u32::from_le_bytes(buffer);
+                    self.exec_fee_factor = val * (FEE_FACTOR as u32);
                 }
                 if let Ok(raw) = policy.invoke(self, "getStoragePrice", &[])
                     && !raw.is_empty()
@@ -926,7 +940,7 @@ impl ApplicationEngine {
                 self.native_contract_cache.lock().cache_policy_fees(
                     super::native_contract_cache::CachedPolicyFees {
                         store_generation,
-                        faun_enabled,
+                        faun_enabled: fee_faun_enabled,
                         on_persist_transition,
                         exec_fee_factor: self.exec_fee_factor,
                         storage_price: self.storage_price,

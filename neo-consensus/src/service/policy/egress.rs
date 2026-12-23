@@ -204,6 +204,7 @@ mod tests {
             recovery.serialize(),
         );
         let block_data = BlockData {
+            version: 0,
             block_index: 42,
             timestamp: 0,
             nonce: 0,

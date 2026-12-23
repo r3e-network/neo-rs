@@ -59,10 +59,10 @@ impl CompactPayload {
             }
             ANCHOR_KIND_HISTORY => {
                 let decoded = crate::sync::ncsp::window_codec::decode_historical_hashes(raw)?;
-                if let (Some(prev), Some(next)) = (self.historical.last(), decoded.first()) {
-                    if next.hash <= prev.hash {
-                        bail!("NCSP v2 historical hashes are not strictly ascending");
-                    }
+                if let (Some(prev), Some(next)) = (self.historical.last(), decoded.first())
+                    && next.hash <= prev.hash
+                {
+                    bail!("NCSP v2 historical hashes are not strictly ascending");
                 }
                 self.historical.extend(decoded);
             }

@@ -494,6 +494,7 @@ impl LocalNodeActor {
         }
 
         let targets = self.peer.take_connect_targets(deficit);
+        let mut initiated = 0usize;
         for endpoint in targets {
             if self.state.is_ip_banned(&endpoint.ip()) {
                 debug!(
@@ -504,7 +505,19 @@ impl LocalNodeActor {
                 continue;
             }
             // Rejected connect attempts are dropped, not requeued.
-            self.begin_tracked_connect(self_handle, endpoint, false);
+            if self.begin_tracked_connect(self_handle, endpoint, false) {
+                initiated += 1;
+            }
+        }
+
+        let remaining = deficit.saturating_sub(initiated);
+        if remaining > 0 {
+            for endpoint in self.peer.collect_due_retry_peers(remaining) {
+                if self.state.is_ip_banned(&endpoint.ip()) {
+                    continue;
+                }
+                self.begin_tracked_connect(self_handle, endpoint, false);
+            }
         }
 
         Ok(())
@@ -544,12 +557,13 @@ impl LocalNodeActor {
         self_handle: &LocalNodeHandle,
         endpoint: SocketAddr,
         is_trusted: bool,
-    ) {
+    ) -> bool {
         if !self.peer.begin_connect(endpoint, is_trusted) || self.state.is_pending(&endpoint) {
-            return;
+            return false;
         }
         self.state.track_pending(endpoint);
         self.queue_outbound_connect(self_handle, endpoint, is_trusted);
+        true
     }
 
     /// Releases pending bookkeeping for `endpoint`, optionally requeueing it

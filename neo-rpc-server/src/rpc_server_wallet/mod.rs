@@ -59,7 +59,6 @@ mod transfer;
 #[derive(Debug)]
 pub struct RpcServerWallet;
 
-const INVALID_OPERATION_HRESULT: i32 = -2146233079;
 const SIGNATURE_INVOCATION_SCRIPT_LENGTH: usize = 66;
 
 impl RpcServerWallet {

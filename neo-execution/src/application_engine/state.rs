@@ -176,7 +176,7 @@ impl ApplicationEngine {
         if !self.can_reuse_for_next_block() {
             return false;
         }
-        let (prev_faun, prev_huyao, prev_cfg_huyao) = self.configured_hardfork_surface;
+        let (prev_faun, prev_huyao, prev_cfg_huyao, prev_iara) = self.configured_hardfork_surface;
 
         self.snapshot_cache = Arc::clone(&snapshot_cache);
         self.original_snapshot_cache = snapshot_cache;
@@ -189,10 +189,15 @@ impl ApplicationEngine {
         let new_cfg_huyao = self
             .protocol_settings
             .is_hardfork_enabled(Hardfork::HfHuyao, self.persisting_index());
-        if new_faun != prev_faun || new_huyao != prev_huyao || new_cfg_huyao != prev_cfg_huyao {
+        let new_iara = self.is_hardfork_enabled(Hardfork::HfIara);
+        if new_faun != prev_faun
+            || new_huyao != prev_huyao
+            || new_cfg_huyao != prev_cfg_huyao
+            || new_iara != prev_iara
+        {
             return false;
         }
-        self.configured_hardfork_surface = (new_faun, new_huyao, new_cfg_huyao);
+        self.configured_hardfork_surface = (new_faun, new_huyao, new_cfg_huyao, new_iara);
 
         self.trigger = TriggerType::OnPersist;
         self.script_container = None;
@@ -392,9 +397,20 @@ impl ApplicationEngine {
 
     pub(super) fn select_hardfork_vm_semantics_with(&mut self, persisting_idx: u32, hf_mask: u32) {
         let mut limits = neo_vm::ExecutionEngineLimits::DEFAULT;
-        let gorgon_enabled = (hf_mask & (1u32 << Hardfork::HfGorgon.index())) != 0;
-        limits.zero_shift_converts_to_integer = gorgon_enabled;
-        limits.pre_gorgon_collection_semantics = !gorgon_enabled;
+        let iara_enabled = (hf_mask & (1u32 << Hardfork::HfIara.index())) != 0;
+        // Neo v3.11.6 (`ApplicationEngine.cs`) removed `NotEchidnaJumpTable` and
+        // `NotGorgonJumpTable`: only `DefaultJumpTable` (HF_Huyao+) and
+        // `NotHuyaoJumpTable` remain, so zero-shift integer conversion and
+        // post-543 collection semantics apply across all hardforks.
+        limits.zero_shift_converts_to_integer = true;
+        limits.pre_gorgon_collection_semantics = false;
+        if iara_enabled {
+            limits.max_invocation_stack_size = neo_vm::DEFAULT_MAX_INVOCATION_DEPTH as u32;
+            limits.exception_message_format = neo_vm::ExceptionMessageFormat::Release;
+        } else {
+            limits.max_invocation_stack_size = neo_vm::MAX_INVOCATION_DEPTH_BEFORE_IARA as u32;
+            limits.exception_message_format = neo_vm::ExceptionMessageFormat::Debug;
+        }
         self.vm_engine.engine_mut().set_limits(limits);
         self.cached_limits = limits;
         // JumpTable is already selected in ApplicationEngine::with_state.

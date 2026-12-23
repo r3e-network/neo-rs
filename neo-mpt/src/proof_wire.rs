@@ -391,10 +391,10 @@ mod tests {
         let mut branch_reader = MemoryReader::new(&branch_bytes);
         assert!(<Node as Serializable>::deserialize(&mut branch_reader).is_ok());
 
-        // 3. A deeply nested inline ExtensionNode wire payload (151 nested extensions)
+        // 3. A deeply nested inline ExtensionNode wire payload (exceeding MAX_NODE_DESERIALIZE_DEPTH)
         // must be rejected on deserialization without blowing the stack or creating deep Drop trees.
         let mut deep_inline = vec![0x04]; // Empty child
-        for _ in 0..151 {
+        for _ in 0..=(crate::node::MAX_NODE_DESERIALIZE_DEPTH + 2) {
             let mut wrapped = vec![0x01, 0x01, 0x00]; // ExtensionNode, key len=1, key=[0x00]
             wrapped.extend_from_slice(&deep_inline);
             wrapped.push(0x01); // reference
@@ -405,7 +405,7 @@ mod tests {
         let deep_root = UInt256::from_bytes(&Crypto::hash256(&deep_inline)).unwrap();
         let mut proof_nodes = std::collections::HashSet::new();
         proof_nodes.insert(deep_inline);
-        assert!(crate::verify_proof(deep_root, &[0x00; 80], &proof_nodes).is_err());
+        assert!(crate::verify_proof(deep_root, &[0x00; 82], &proof_nodes).is_err());
 
         // 4. Chain of 300 BranchNodes linked in store exceeding traversal budget must return Err cleanly.
         let store = Arc::new(MemStore::default());

@@ -192,6 +192,16 @@ fn apply_empty_span_to_snapshot(
         ));
     }
 
+    if let Some(hdrs) = traceable_headers
+        && hdrs
+            .iter()
+            .any(|(h, _)| h.version() == 1 && !h.witness.verification_script().is_empty())
+    {
+        return Err(format!(
+            "empty span {start_height}..={end_height} contains v1 header with verification script"
+        ));
+    }
+
     let gas_per_block =
         neo.get_gas_per_block_snapshot(target_snapshot, start_height.saturating_add(1));
     let committee_reward = NeoToken::committee_reward_i128(&gas_per_block)

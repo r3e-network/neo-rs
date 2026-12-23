@@ -167,8 +167,11 @@ fn throw_counted(
     message: String,
     host: Option<&mut dyn crate::interop_service::InteropHost>,
 ) -> VmResult<()> {
+    // neo-vm v3.11.5 ExecuteThrowNewItem: add 1 stack reference to the newly
+    // created exception, transfer it into ExecuteThrow, and account for +1 in
+    // refsDelta.
     let exception = StackItem::from_byte_string(message.into_bytes());
-    match engine.execute_throw_counted_with_host(Some(exception), host) {
+    match engine.execute_throw_new_item_counted_with_host(exception, host) {
         Ok(refs_delta) => {
             engine.collect_ref_delta(refs_before_throw + refs_delta);
             Ok(())
@@ -284,15 +287,17 @@ pub(crate) fn set_item_with_host(
                 _ => {
                     engine.reference_counter().remove_stack_reference(&item);
                     let r4 = engine.reference_count();
-                    throw_counted(
-                        engine,
-                        (r1 - r2) + (r3 - r2) + (r3 - r4),
+                    let message = if engine.limits().exception_message_format
+                        == crate::ExceptionMessageFormat::Debug
+                    {
                         format!(
                             "The index of VMArray is out of range, {index}/[0, {count}).",
                             count = array.len()
-                        ),
-                        host,
-                    )?;
+                        )
+                    } else {
+                        "The index of array is out of range.".to_string()
+                    };
+                    throw_counted(engine, (r1 - r2) + (r3 - r2) + (r3 - r4), message, host)?;
                     engine.collect_cloned_items(cloned_items);
                     return Ok(());
                 }
@@ -313,15 +318,17 @@ pub(crate) fn set_item_with_host(
                 _ => {
                     engine.reference_counter().remove_stack_reference(&item);
                     let r4 = engine.reference_count();
-                    throw_counted(
-                        engine,
-                        (r1 - r2) + (r3 - r2) + (r3 - r4),
+                    let message = if engine.limits().exception_message_format
+                        == crate::ExceptionMessageFormat::Debug
+                    {
                         format!(
                             "The index of VMArray is out of range, {index}/[0, {count}).",
                             count = structure.len()
-                        ),
-                        host,
-                    )?;
+                        )
+                    } else {
+                        "The index of array is out of range.".to_string()
+                    };
+                    throw_counted(engine, (r1 - r2) + (r3 - r2) + (r3 - r4), message, host)?;
                     engine.collect_cloned_items(cloned_items);
                     return Ok(());
                 }
@@ -352,15 +359,17 @@ pub(crate) fn set_item_with_host(
                 }
                 _ => {
                     let r4 = engine.reference_count();
-                    throw_counted(
-                        engine,
-                        (r1 - r2) + (r3 - r2) + (r3 - r4),
+                    let message = if engine.limits().exception_message_format
+                        == crate::ExceptionMessageFormat::Debug
+                    {
                         format!(
                             "The index of Buffer is out of range, {index}/[0, {count}).",
                             count = buffer.len()
-                        ),
-                        host,
-                    )?;
+                        )
+                    } else {
+                        "The index of buffer is out of range.".to_string()
+                    };
+                    throw_counted(engine, (r1 - r2) + (r3 - r2) + (r3 - r4), message, host)?;
                     engine.collect_cloned_items(cloned_items);
                     return Ok(());
                 }
@@ -444,7 +453,7 @@ pub(crate) fn set_item_before_606_with_host(
                     );
                     // C# discards the unwind's reference delta (`out int _`).
                     return engine
-                        .execute_throw_counted_with_host(Some(exception), host)
+                        .execute_throw_new_item_counted_with_host(exception, host)
                         .map(|_| ());
                 }
             }
@@ -473,7 +482,7 @@ pub(crate) fn set_item_before_606_with_host(
                         .into_bytes(),
                     );
                     return engine
-                        .execute_throw_counted_with_host(Some(exception), host)
+                        .execute_throw_new_item_counted_with_host(exception, host)
                         .map(|_| ());
                 }
             }
@@ -509,7 +518,7 @@ pub(crate) fn set_item_before_606_with_host(
                         .into_bytes(),
                     );
                     return engine
-                        .execute_throw_counted_with_host(Some(exception), host)
+                        .execute_throw_new_item_counted_with_host(exception, host)
                         .map(|_| ());
                 }
             }

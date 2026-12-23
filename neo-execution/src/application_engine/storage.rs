@@ -97,6 +97,27 @@ impl ApplicationEngine {
             .map_err(|err| err.to_string())?;
         Ok(())
     }
+    /// Validates `Find` / `FindWithStart` prefix and start key length caps (`HF_Iara`, PR #4919).
+    fn validate_find_key_length(&self, prefix: &[u8], start: Option<&[u8]>) -> Result<(), String> {
+        if prefix.len() > MAX_STORAGE_KEY_SIZE && self.is_hardfork_enabled(Hardfork::HfIara) {
+            return Err(format!(
+                "Prefix length {} exceeds maximum allowed size of {MAX_STORAGE_KEY_SIZE} bytes.",
+                prefix.len()
+            ));
+        }
+        if let Some(start) = start
+            && prefix.len() <= MAX_STORAGE_KEY_SIZE
+            && start.len() > MAX_STORAGE_KEY_SIZE - prefix.len()
+            && self.is_hardfork_enabled(Hardfork::HfIara)
+        {
+            return Err(format!(
+                "Combined prefix and start length {} exceeds maximum allowed size of {MAX_STORAGE_KEY_SIZE} bytes.",
+                prefix.len() + start.len()
+            ));
+        }
+        Ok(())
+    }
+
     /// Finds storage values
     pub fn storage_find(
         &mut self,
@@ -107,6 +128,7 @@ impl ApplicationEngine {
         if !self.has_call_flags(CallFlags::READ_STATES) {
             return Err("Read states not allowed".to_string());
         }
+        self.validate_find_key_length(&prefix, None)?;
         self.find_storage_entries(&context, &prefix, options)
     }
     /// Gets a value from the current contract's storage context.
@@ -145,6 +167,7 @@ impl ApplicationEngine {
         if !self.has_call_flags(CallFlags::READ_STATES) {
             return Err("Read states not allowed".to_string());
         }
+        self.validate_find_key_length(&prefix, Some(&start))?;
         self.find_storage_entries_with_start(&context, &prefix, &start, options)
     }
     /// Finds entries with the given prefix in the current contract's storage

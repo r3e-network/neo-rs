@@ -315,7 +315,7 @@ async fn proof_methods_report_the_canonical_errors() {
                 json!(absent_key),
             ],
         ),
-        RpcError::unknown_storage_item(),
+        RpcError::invalid_params(),
     );
     expect_code(
         RpcServerState::get_proof(&server, &[json!(unknown_contract), json!(key_text)]),
@@ -332,8 +332,21 @@ async fn proof_methods_report_the_canonical_errors() {
     expect_code(
         RpcServerState::verify_proof(
             &server,
-            &[json!(UInt256::zero().to_string()), json!("AAAA")],
+            &[json!(UInt256::zero().to_string()), json!("////")],
         ),
+        RpcError::invalid_params(),
+    );
+    let real_proof = RpcServerState::get_proof(
+        &server,
+        &[
+            json!(root.to_string()),
+            json!(token_hash().to_string()),
+            json!(key_text),
+        ],
+    )
+    .expect("valid proof");
+    expect_code(
+        RpcServerState::verify_proof(&server, &[json!(UInt256::zero().to_string()), real_proof]),
         RpcError::invalid_proof(),
     );
     expect_code(

@@ -129,7 +129,10 @@ impl RpcServerState {
         }
         let root_hash = Self::parse_root_hash(params, 0)?;
         let proof = Self::parse_base64(params, 1, "Invalid proof")?;
-        let value = check_state_proof(root_hash, &proof).map_err(Self::proof_error)?;
+        let value = check_state_proof(root_hash, &proof).map_err(|err| match err {
+            StateProofError::MalformedProof => invalid_params("Invalid proof"),
+            other => Self::proof_error(other),
+        })?;
         Ok(Value::String(Base64::encode(value)))
     }
 
@@ -161,7 +164,10 @@ impl RpcServerState {
             undo_ring,
             fallback,
         )
-        .map_err(Self::proof_error)?;
+        .map_err(|err| match err {
+            StateProofError::UnknownStorageItem => invalid_params("Unknown storage key"),
+            other => Self::proof_error(other),
+        })?;
         Ok(Value::String(Base64::encode(value)))
     }
 
@@ -185,6 +191,9 @@ impl RpcServerState {
             None | Some(Value::Null) => Vec::new(),
             Some(_) => Self::parse_base64(params, 3, "Invalid from key")?,
         };
+        if !from.is_empty() && !from.starts_with(&prefix) {
+            return Err(invalid_params("Invalid start key"));
+        }
         let count = match params.get(4) {
             None | Some(Value::Null) => MAX_FIND_STATES_RESULTS,
             Some(value) => {

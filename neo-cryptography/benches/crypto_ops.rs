@@ -190,22 +190,6 @@ fn bench_secp256r1_verify(c: &mut Criterion) {
                 });
             },
         );
-        let digest = Crypto::sha256(&message);
-        group.bench_with_input(
-            BenchmarkId::new("p256_verify_prehash", size),
-            size,
-            |b, _| {
-                b.iter(|| {
-                    let result = Secp256r1Crypto::verify_prehash(
-                        black_box(&digest),
-                        black_box(&signature),
-                        black_box(&public_key),
-                    )
-                    .unwrap();
-                    black_box(result)
-                });
-            },
-        );
     }
 
     group.finish();

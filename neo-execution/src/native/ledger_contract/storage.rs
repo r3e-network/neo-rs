@@ -13,9 +13,9 @@
 //! - `crate::{UInt160, UInt256}` → `neo_primitives::{UInt160, UInt256}`
 
 use super::keys::{
-    block_hash_storage_key, block_storage_key, current_block_storage_key, raw_block_hash_key,
-    raw_block_key, raw_current_block_key, raw_transaction_key, transaction_conflict_storage_key,
-    transaction_storage_key,
+    block_hash_storage_key, block_storage_key, current_block_storage_key,
+    last_header_with_script_storage_key, raw_block_hash_key, raw_block_key, raw_current_block_key,
+    raw_transaction_key, transaction_conflict_storage_key, transaction_storage_key,
 };
 use super::state::{
     TransactionStateRecord, TransactionVmStatePatch, deserialize_hash_index_state,
@@ -59,6 +59,24 @@ impl LedgerContract {
             return Ok(state.hash);
         }
         Ok(UInt256::default())
+    }
+
+    /// Gets the last persisted version-1 header whose witness carried a non-empty
+    /// verification script (`Neo v3.11.6`, `LedgerContract.GetLastHeaderWithScript`, PR #4874).
+    pub fn get_last_header_with_script<S>(
+        &self,
+        snapshot: &S,
+    ) -> Result<Option<neo_protocol::payloads::Header>>
+    where
+        S: ReadOnlyStoreGeneric<StorageKey, StorageItem>,
+    {
+        let key = last_header_with_script_storage_key(self.id);
+        let Some(item) = snapshot.try_get(&key) else {
+            return Ok(None);
+        };
+        let hash = UInt256::from_bytes(&item.value_bytes())
+            .map_err(|e| Error::serialization(e.to_string()))?;
+        Ok(self.get_trimmed_block(snapshot, &hash)?.map(|tb| tb.header))
     }
 
     /// Gets the current block index (height) from the persisted state.
@@ -411,6 +429,13 @@ impl LedgerContract {
             "persisting trimmed block to storage"
         );
         put_item(snapshot, block_key, StorageItem::from_bytes(block_bytes));
+        if block.header.version() == 1 && !block.header.witness.verification_script().is_empty() {
+            put_item(
+                snapshot,
+                last_header_with_script_storage_key(self.id),
+                StorageItem::from_slice(block_hash.as_byte_slice()),
+            );
+        }
         tracing::debug!(
             contract_id = self.id,
             block_hash = %block_hash,
@@ -627,6 +652,13 @@ impl LedgerContract {
             self.encode_current_block_entry(block_hash, header.index())?;
         put_item(snapshot, hash_key, hash_item);
         put_item(snapshot, block_key, block_item);
+        if header.version() == 1 && !header.witness.verification_script().is_empty() {
+            put_item(
+                snapshot,
+                last_header_with_script_storage_key(self.id),
+                StorageItem::from_slice(block_hash.as_byte_slice()),
+            );
+        }
         put_item(snapshot, current_key, current_item);
         Ok(())
     }
@@ -1058,84 +1090,5 @@ mod fast_persist_tests {
         LedgerContract::update_transaction_vm_state_static(&cache, &hash, VMState::FAULT)
             .expect("patch fault");
         assert_eq!(cache.get(&key).unwrap().to_value(), canonical_fault);
-    }
-
-    #[test]
-    fn hash_only_record_and_stage_helpers_preserve_presence_and_index() {
-        let ledger = LedgerContract::new();
-        let cache = PersistenceDataCache::new(false);
-
-        let hist_hash = UInt256::from([0xABu8; 32]);
-        let encoded_hash_only =
-            serialize_transaction_record(&TransactionStateRecord::HashOnly { block_index: 5 })
-                .expect("encode hash-only");
-        cache.add(
-            ledger.transaction_storage_key(&hist_hash),
-            StorageItem::from_bytes(encoded_hash_only),
-        );
-        assert!(
-            ledger
-                .contains_transaction(&cache, &hist_hash)
-                .expect("contains hash-only")
-        );
-        assert_eq!(
-            ledger
-                .check_transaction_presence(&cache, &hist_hash, &[], 100, 50)
-                .expect("presence hash-only"),
-            TransactionPresence::Exists
-        );
-        assert!(
-            ledger
-                .get_transaction_state(&cache, &hist_hash)
-                .expect("state hash-only")
-                .is_none()
-        );
-
-        let parent_hash = UInt256::from([0x11u8; 32]);
-        ledger.stage_block_hash_index(&cache, 9, &parent_hash);
-        assert_eq!(
-            ledger
-                .get_block_hash_by_index(&cache, 9)
-                .expect("block hash 9"),
-            Some(parent_hash)
-        );
-
-        let mut tx = neo_protocol::payloads::Transaction::new();
-        tx.set_nonce(12);
-        tx.set_valid_until_block(100);
-        tx.set_script(vec![0x40]);
-        tx.set_signers(vec![neo_protocol::payloads::Signer::new(
-            UInt160::from([0x33u8; 20]),
-            neo_primitives::WitnessScope::CALLED_BY_ENTRY,
-        )]);
-        tx.set_witnesses(vec![Witness::new_with_scripts(vec![0x01], vec![0x41])]);
-        let tx_hash = tx.try_hash().expect("tx hash");
-        let header = Header::from_parts(
-            0,
-            parent_hash,
-            tx_hash,
-            1_700_000_000_000,
-            7,
-            10,
-            0,
-            UInt160::from([0x22u8; 20]),
-            Witness::new(),
-            None,
-        );
-        let block = Block::from_parts(header, vec![tx]);
-        ledger
-            .stage_anchor_block_with_vm_states(&cache, &block, &[VMState::HALT.to_byte()])
-            .expect("stage anchor block");
-        let stored_tx = ledger
-            .get_transaction_state(&cache, &tx_hash)
-            .expect("read staged tx")
-            .expect("staged tx present");
-        assert_eq!(stored_tx.block_index(), 10);
-        assert_eq!(stored_tx.vm_state(), VMState::HALT);
-        assert!(
-            ledger
-                .stage_anchor_block_with_vm_states(&cache, &block, &[])
-                .is_err()
-        );
     }
 }

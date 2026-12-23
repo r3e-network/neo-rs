@@ -62,6 +62,21 @@ where
         backup_tx: Option<Transaction>,
         backup_sign: Option<Vec<u8>>,
     ) -> Result<(), OracleServiceError> {
+        // Neo v3.11.6 (`OracleService.AddResponseTxSign`, PR #1173): enforce exact 64-byte signature length.
+        if sign.len() != 64 {
+            return Err(OracleServiceError::InvalidSignature(format!(
+                "Invalid oracle response transaction signature length ({} bytes, expected 64) from '{oracle_pub}'.",
+                sign.len()
+            )));
+        }
+        if let Some(ref bsign) = backup_sign
+            && bsign.len() != 64
+        {
+            return Err(OracleServiceError::InvalidSignature(format!(
+                "Invalid oracle backup transaction signature length ({} bytes, expected 64) from '{oracle_pub}'.",
+                bsign.len()
+            )));
+        }
         let now = SystemTime::now();
         let needs_lookup = {
             let mut queue = self.pending_queue.lock();
@@ -385,6 +400,15 @@ where
             .map_err(|err| OracleServiceError::Processing(err.to_string()))?;
         if request.is_none() {
             return Err(OracleServiceError::RequestNotFound);
+        }
+
+        // Neo v3.11.6 (`OracleService.SubmitOracleResponse`, PR #1173): enforce exact 64-byte signatures.
+        if tx_sign.len() != 64 || msg_sign.len() != 64 {
+            return Err(OracleServiceError::InvalidSignature(format!(
+                "Invalid oracle signature length (tx_sign={}, msg_sign={}, expected 64) from '{oracle_pub}'.",
+                tx_sign.len(),
+                msg_sign.len()
+            )));
         }
 
         let message = submission_message(&oracle_pub, request_id, &tx_sign);

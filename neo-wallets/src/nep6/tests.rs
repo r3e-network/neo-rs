@@ -49,6 +49,7 @@ fn save_and_open_round_trip() {
     let path_str = path.to_string_lossy().to_string();
 
     let wallet = Nep6Wallet::create(Some("rt".into()), Some(path_str.clone()), settings());
+    assert!(wallet.unlock("pw").unwrap());
     let key = KeyPair::generate().unwrap();
     let nep2 = key.to_nep2("pw", settings().address_version).unwrap();
     let imported = wallet.import_nep2(&nep2, "pw").unwrap();
@@ -240,6 +241,7 @@ fn change_password_reencrypts_and_keeps_wallet_openable() {
     let path_str = path.to_string_lossy().to_string();
 
     let wallet = Nep6Wallet::create(Some("cp".into()), Some(path_str.clone()), settings());
+    assert!(wallet.unlock("old").unwrap());
     let key = KeyPair::generate().unwrap();
     let nep2 = key.to_nep2("old", settings().address_version).unwrap();
     let handle = wallet.import_nep2(&nep2, "old").unwrap();
@@ -274,7 +276,7 @@ fn json_round_trip_stays_locked_until_unlocked() {
     let version = settings().address_version;
     let key = KeyPair::generate().unwrap();
     let nep2 = key.to_nep2("pw", version).unwrap();
-    // Written by another client: no `lock` field, no wallet name.
+    // Written by another client: no wallet name, explicit `lock: false` per NEP-6 v3.11.6 (#4878).
     let json = serde_json::json!({
         "name": null,
         "version": "1.0",
@@ -282,6 +284,7 @@ fn json_round_trip_stays_locked_until_unlocked() {
         "accounts": [{
             "address": Helper::to_address(&key.get_script_hash(), version),
             "isDefault": true,
+            "lock": false,
             "key": nep2,
         }],
         "extra": { "source": "test" }
@@ -318,19 +321,22 @@ fn json_round_trip_stays_locked_until_unlocked() {
     assert!(reopened.verify_password("pw").unwrap());
 }
 
-/// NEP-6 defines `lock` as defaulting to `false`; files that predate the
-/// field must load.
+/// Neo v3.11.6 (`NEP6Account.FromJson`, PR #4878): `lock` is a required boolean field.
 #[test]
-fn a_document_without_lock_loads_and_writes_lock_false() {
+fn a_document_without_lock_is_rejected() {
     let key = KeyPair::generate().unwrap();
-    let account: Nep6AccountFile = serde_json::from_value(serde_json::json!({
+    let result: Result<Nep6AccountFile, _> = serde_json::from_value(serde_json::json!({
         "address": Helper::to_address(&key.get_script_hash(), settings().address_version),
         "isDefault": false
-    }))
-    .unwrap();
-    assert!(!account.lock);
-    let written = serde_json::to_value(&account).unwrap();
-    assert_eq!(written["lock"], false);
+    }));
+    assert!(result.is_err(), "missing `lock` field must be rejected");
+
+    let unlocked = Nep6Wallet::create(None, None, settings());
+    let nep2 = key.to_nep2("pw", settings().address_version).unwrap();
+    assert!(matches!(
+        unlocked.import_nep2(&nep2, "pw"),
+        Err(WalletError::WalletLocked)
+    ));
 }
 
 /// An account with `lock: true` keeps its key locked when the wallet is
@@ -474,6 +480,7 @@ fn nep6_contract_uses_base64_and_version_1_0() {
         "accounts": [{
             "address": address,
             "isDefault": true,
+            "lock": false,
             "key": nep2,
             "contract": {
                 "script": Base64::encode(&contract.script),

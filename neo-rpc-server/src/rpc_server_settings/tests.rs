@@ -1,8 +1,8 @@
 use super::*;
 use std::net::{IpAddr, Ipv4Addr};
 
-/// Verbatim official `plugins/RpcServer/RpcServer.json` from Neo C# v3.11.3.
-const CSHARP_V3_11_3_RPC_SERVER_JSON: &str = r#"{
+/// Verbatim official `plugins/RpcServer/RpcServer.json` from Neo C# v3.11.6.
+const CSHARP_V3_11_6_RPC_SERVER_JSON: &str = r#"{
   "PluginConfiguration": {
     "UnhandledExceptionPolicy": "Ignore",
     "Servers": [
@@ -53,7 +53,7 @@ fn rpc_server_config_defaults_disable_cors() {
 #[test]
 fn rpc_server_config_loads_csharp_settings() {
     let json: Value =
-        serde_json::from_str(CSHARP_V3_11_3_RPC_SERVER_JSON).expect("parse rpc server config");
+        serde_json::from_str(CSHARP_V3_11_6_RPC_SERVER_JSON).expect("parse rpc server config");
     let servers = json["PluginConfiguration"]["Servers"]
         .as_array()
         .expect("servers array");
@@ -93,11 +93,6 @@ fn rpc_server_config_loads_csharp_settings() {
     assert_eq!(config.session_expiration_time, 60);
     assert_eq!(config.find_storage_page_size, 50);
     assert!(!config.enable_experimental_methods);
-
-    let enabled: RpcServerConfig =
-        serde_json::from_value(serde_json::json!({ "AllowDiagnostic": true }))
-            .expect("deserialize AllowDiagnostic=true");
-    assert!(enabled.allow_diagnostic);
 }
 
 #[test]

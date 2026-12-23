@@ -219,7 +219,7 @@ pub struct RpcServerConfig {
         alias = "UnhandledExceptionPolicy"
     )]
     pub exception_policy: UnhandledExceptionPolicy,
-    /// Whether read-only invocations and debug trace endpoints may enable VM diagnostics.
+    /// Whether read-only invocations may enable VM diagnostics (`useDiagnostic = true`).
     /// Defaults to `false` (`RpcServersSettings.AllowDiagnostic`, Neo v3.11.6).
     #[serde(default, alias = "AllowDiagnostic")]
     pub allow_diagnostic: bool,

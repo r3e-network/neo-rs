@@ -23,7 +23,7 @@ impl ContractManagement {
             unsafe "destroy", fee = 1 << 15, flags = [STATES, ALLOW_NOTIFY], params = [], returns = Void, deprecated = HfGorgon;
             unsafe "destroy", fee = 1 << 15, flags = [STATES, ALLOW_NOTIFY], params = [], returns = Void, active = HfGorgon;
             safe "getMinimumDeploymentFee", fee = 1 << 15, flags = [READ_STATES], params = [], returns = Integer;
-            unsafe "setMinimumDeploymentFee", fee = 1 << 15, flags = [STATES], params = [Integer], returns = Void, names = ["value"];
+            unsafe "setMinimumDeploymentFee", fee = 1 << 15, flags = [STATES], params = [Integer], returns = Void, committee_only = true, names = ["value"];
             safe "hasMethod", fee = 1 << 15, flags = [READ_STATES], params = [Hash160, String, Integer], returns = Boolean, names = ["hash", "method", "pcount"];
             safe "getContractById", fee = 1 << 15, flags = [READ_STATES], params = [Integer], returns = Array, names = ["id"];
             safe "isContract", fee = 1 << 14, flags = [READ_STATES], params = [Hash160], returns = Boolean, active = HfEchidna, names = ["hash"];

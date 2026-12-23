@@ -380,8 +380,16 @@ mod tests {
 
     #[test]
     fn verify_block_integrity_rejects_unsupported_version() {
+        let (_, mut header_v1) = header_with_cached_parent(UInt256::default());
+        header_v1.set_version(1);
+        let block_v1 = Block {
+            header: header_v1,
+            transactions: Vec::new(),
+        };
+        assert_eq!(verify_block_integrity(&block_v1), Ok(()));
+
         let (_, mut header) = header_with_cached_parent(UInt256::default());
-        header.set_version(1);
+        header.set_version(2);
         let block = Block {
             header,
             transactions: Vec::new(),
@@ -389,7 +397,7 @@ mod tests {
 
         assert_eq!(
             verify_block_integrity(&block),
-            Err(BlockValidationError::UnsupportedVersion { version: 1 })
+            Err(BlockValidationError::UnsupportedVersion { version: 2 })
         );
     }
 

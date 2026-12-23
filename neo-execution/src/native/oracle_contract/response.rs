@@ -85,6 +85,23 @@ impl OracleContract {
         let request = self
             .read_request(snapshot, id)?
             .ok_or_else(|| Error::invalid_operation("Request not found"))?;
+        // Neo v3.11.6 (`OracleContract.Finish`, PR #4863): from `HF_Iara`, fault if the
+        // original request transaction is missing or any of its signers is blocked in Policy.
+        if engine.is_hardfork_enabled(neo_protocol::Hardfork::HfIara) {
+            let original = crate::native::LedgerContract::new()
+                .get_transaction_state(snapshot, &request.original_tx_id)?
+                .ok_or_else(|| {
+                    Error::invalid_operation("Original Oracle request transaction not found")
+                })?;
+            let policy = crate::native::PolicyContract::new();
+            for signer in original.transaction().signers() {
+                if policy.is_blocked_snapshot(snapshot, &signer.account)? {
+                    return Err(Error::invalid_operation(
+                        "An original Oracle request signer is blocked",
+                    ));
+                }
+            }
+        }
         self.emit_oracle_response(engine, id, &request)?;
 
         let reference_counter = Some(engine.reference_counter_handle());

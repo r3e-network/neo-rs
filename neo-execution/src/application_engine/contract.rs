@@ -175,6 +175,12 @@ fn contract_create_multisig_account_handler(
         let public_keys_items = match item {
             StackItem::Array(arr) => {
                 let items = arr.items();
+                if items.len() > 1024 {
+                    return Err(format!(
+                        "Array length {} exceeds maximum allowed length of 1024.",
+                        items.len()
+                    ));
+                }
                 if items.iter().any(StackItem::is_null) {
                     return Err("The element of `publicKeys` can't be null.".to_string());
                 }
@@ -182,6 +188,12 @@ fn contract_create_multisig_account_handler(
             }
             StackItem::Struct(s) => {
                 let items = s.items();
+                if items.len() > 1024 {
+                    return Err(format!(
+                        "Array length {} exceeds maximum allowed length of 1024.",
+                        items.len()
+                    ));
+                }
                 if items.iter().any(StackItem::is_null) {
                     return Err("The element of `publicKeys` can't be null.".to_string());
                 }
@@ -193,9 +205,10 @@ fn contract_create_multisig_account_handler(
                     .map_err(|e| e.to_string())?
                     .to_i64()
                     .ok_or_else(|| "Multisig public key count out of range".to_string())?;
-                let max_stack_size = i64::from(engine.limits().max_stack_size);
-                if count < 0 || count > max_stack_size {
-                    return Err("Invalid multisig public key count".to_string());
+                if !(0..=1024).contains(&count) {
+                    return Err(format!(
+                        "Array length {count} exceeds maximum allowed length of 1024."
+                    ));
                 }
                 let mut items = Vec::with_capacity(count as usize);
                 for _ in 0..count {
@@ -401,10 +414,16 @@ fn contract_call_native_handler(
                                 index,
                                 huyao_enabled,
                             );
+                            let max_array_len = native_param_max_array_length(
+                                prepared.native.name(),
+                                &prepared.method.name,
+                                index,
+                            );
                             marshal_native_argument(
                                 item,
                                 param_type,
                                 is_nullable,
+                                max_array_len,
                                 &limits,
                                 engine,
                                 arg_count,
@@ -517,10 +536,18 @@ fn is_native_param_nullable(
         && index == 0)
 }
 
+fn native_param_max_array_length(contract_name: &str, method: &str, index: usize) -> Option<usize> {
+    match (contract_name, method, index) {
+        ("RoleManagement", "designateAsRole", 1) => Some(32),
+        _ => None,
+    }
+}
+
 fn marshal_native_argument(
     item: StackItem,
     param_type: ContractParameterType,
     is_nullable: bool,
+    max_array_len: Option<usize>,
     limits: &ExecutionEngineLimits,
     engine: &ExecutionEngine,
     arg_count: usize,
@@ -587,13 +614,31 @@ fn marshal_native_argument(
                 }
             }
             StackItem::Array(arr) => {
-                if arr.items().iter().any(StackItem::is_null) {
+                let items = arr.items();
+                if let Some(max_len) = max_array_len
+                    && items.len() > max_len
+                {
+                    return Err(format!(
+                        "Array length {} exceeds maximum allowed length of {max_len}.",
+                        items.len()
+                    ));
+                }
+                if items.iter().any(StackItem::is_null) {
                     return Err("The element can't be null.".to_string());
                 }
                 BinarySerializer::serialize(&item, limits).map_err(|e| e.clone())
             }
             StackItem::Struct(s) => {
-                if s.items().iter().any(StackItem::is_null) {
+                let items = s.items();
+                if let Some(max_len) = max_array_len
+                    && items.len() > max_len
+                {
+                    return Err(format!(
+                        "Array length {} exceeds maximum allowed length of {max_len}.",
+                        items.len()
+                    ));
+                }
+                if items.iter().any(StackItem::is_null) {
                     return Err("The element can't be null.".to_string());
                 }
                 BinarySerializer::serialize(&item, limits).map_err(|e| e.clone())
@@ -604,7 +649,11 @@ fn marshal_native_argument(
                     .map_err(|e| e.to_string())?
                     .to_i64()
                     .ok_or_else(|| "Array count out of range".to_string())?;
-                if count < 0 || count > i64::from(limits.max_stack_size) {
+                let max_allowed = max_array_len.map_or_else(
+                    || i64::from(limits.max_stack_size),
+                    |m| (m as i64).min(i64::from(limits.max_stack_size)),
+                );
+                if count < 0 || count > max_allowed {
                     return Err("Invalid array element count".to_string());
                 }
                 let mut elements = Vec::with_capacity(count as usize);

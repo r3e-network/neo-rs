@@ -121,8 +121,8 @@ impl ContractManagement {
         // until `HF_Huyao`, so the duplicate rule below is height dependent.
         Self::validate_manifest(&manifest, !engine.is_hardfork_enabled(Hardfork::HfHuyao))?;
 
-        let strict = engine.is_hardfork_enabled(Hardfork::HfBasilisk);
-        let script = validate_script(&nef.script, strict)
+        // Neo v3.11.6 (PR #4815): `ContractManagement.Deploy` always validates scripts strictly.
+        let script = validate_script(&nef.script, true)
             .map_err(|e| Error::invalid_data(format!("Invalid contract script: {e}")))?;
         Self::validate_script_and_abi(&script, &manifest.abi)?;
 

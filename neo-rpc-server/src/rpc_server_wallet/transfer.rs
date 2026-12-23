@@ -236,7 +236,7 @@ impl RpcServerWallet {
 
     fn invalid_operation_transfer_error(err: RpcError) -> RpcError {
         Self::map_insufficient_funds(err, |rpc_error| {
-            RpcError::with_code(INVALID_OPERATION_HRESULT, rpc_error.error_message())
+            RpcError::internal_server_error().with_data(rpc_error.error_message())
         })
     }
 

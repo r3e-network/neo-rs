@@ -36,11 +36,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[tokio::test(flavor = "multi_thread")]
 async fn diagnostic_traces_capture_native_invocation_and_syscalls() {
-    let config = RpcServerConfig {
+    let server = make_server(RpcServerConfig {
         allow_diagnostic: true,
         ..Default::default()
-    };
-    let server = make_server(config);
+    });
     let handlers = RpcServerSmartContract::register_handlers();
     let invokefunction = find_handler(&handlers, "invokefunction");
     let invokescript = find_handler(&handlers, "invokescript");

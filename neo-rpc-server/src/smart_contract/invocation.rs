@@ -210,7 +210,13 @@ pub(super) fn agent_simulate_transaction(
     let (signers, witnesses) = parse_signers_and_witnesses(server, params.get(1))?;
     let max_fee_datoshi = parse_max_fee_datoshi(params.get(2))?;
     let traced = {
-        let invoked = execute_script(server, script.clone(), signers, witnesses, true)?;
+        let invoked = execute_script_with_diagnostic(
+            server,
+            script.clone(),
+            signers,
+            witnesses,
+            Some(Diagnostic::new()),
+        )?;
         let notifications = invoked
             .get("notifications")
             .and_then(Value::as_array)
@@ -375,9 +381,12 @@ fn render_session_result(server: &RpcServer, mut session: Session) -> Result<Val
     result.insert("gasconsumed".to_string(), Value::String(gas_consumed));
     result.insert("exception".to_string(), exception_value);
 
-    // R-4: notifications and the result stack share one response budget so a
-    // single invoke cannot materialise an unbounded JSON tree.
-    let mut budget = DEFAULT_RESPONSE_BUDGET_BYTES;
+    // C# `InvokeResultJsonSerializer`: independent bounded budgets for notifications
+    // and the result stack; items past the budget emit `"error: Max size reached."`
+    // in place without truncating the array or leaking internal error codes.
+    let mut notifications_budget = DEFAULT_RESPONSE_BUDGET_BYTES;
+    let mut stack_budget = DEFAULT_RESPONSE_BUDGET_BYTES;
+    let mut diag_response_budget = DEFAULT_RESPONSE_BUDGET_BYTES;
 
     let max_iterator_items = server.settings().max_iterator_result_items;
     let session_enabled = server.session_enabled();
@@ -391,16 +400,16 @@ fn render_session_result(server: &RpcServer, mut session: Session) -> Result<Val
     });
 
     let notifications = {
-        let mut entries = Vec::new();
+        let mut entries = Vec::with_capacity(notifications_snapshot.len());
         for notification in &notifications_snapshot {
-            match notification_to_json_with_mode(notification, &mut iterator_mode, &mut budget) {
+            match notification_to_json_with_mode(
+                notification,
+                &mut iterator_mode,
+                &mut notifications_budget,
+            ) {
                 Ok(value) => entries.push(value),
                 Err(err) => {
-                    let budget_exhausted = budget == 0;
-                    entries.push(Value::String(format!("error: {err}")));
-                    if budget_exhausted {
-                        break;
-                    }
+                    entries.push(Value::String(format!("error: {}", err.error_message())));
                 }
             }
         }
@@ -409,24 +418,18 @@ fn render_session_result(server: &RpcServer, mut session: Session) -> Result<Val
     result.insert("notifications".to_string(), Value::Array(notifications));
 
     let stack_items = {
-        let mut entries = Vec::new();
+        let mut entries = Vec::with_capacity(stack_snapshot.len());
         for item in &stack_snapshot {
             match stack_item_to_json_with_mode(
                 item,
                 &mut iterator_mode,
                 max_stack_size,
-                &mut budget,
+                &mut stack_budget,
                 0,
             ) {
                 Ok(value) => entries.push(value),
                 Err(err) => {
-                    let budget_exhausted = budget == 0;
-                    entries.push(Value::String(format!("error: {err}")));
-                    if budget_exhausted {
-                        // The budget covers the whole response: stop instead of
-                        // attempting conversions that can only fail.
-                        break;
-                    }
+                    entries.push(Value::String(format!("error: {}", err.error_message())));
                 }
             }
         }
@@ -440,7 +443,7 @@ fn render_session_result(server: &RpcServer, mut session: Session) -> Result<Val
             "traces": traces_json,
             "storagechanges": diagnostic_storage_changes_to_json(storage_entries),
         });
-        charge_response_budget(&diag_json, &mut budget)?;
+        charge_response_budget(&diag_json, &mut diag_response_budget)?;
         result.insert("diagnostics".to_string(), diag_json);
     }
 

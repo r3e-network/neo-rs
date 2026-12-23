@@ -585,6 +585,8 @@ impl SimpleTxFastState {
             && self.activation_heights.binary_search(&block_index).is_ok();
         if block_index == 0
             || block.transactions.is_empty()
+            || (block.header.version() == 1
+                && !block.header.witness.verification_script().is_empty())
             || usize::from(block.header.primary_index()) >= self.validators_script_hashes.len()
             || has_activation
             || is_hardfork_enabled_precomputed(
@@ -675,6 +677,9 @@ impl SimpleTxFastState {
                 return Ok(false);
             };
             if tx.system_fee() < 0 || tx.network_fee() < 0 {
+                return Ok(false);
+            }
+            if tx.system_fee() > neo_execution::application_engine::MAX_GAS {
                 return Ok(false);
             }
             let Some(fee_amount) = i128::from(tx.system_fee()).checked_mul(scale) else {

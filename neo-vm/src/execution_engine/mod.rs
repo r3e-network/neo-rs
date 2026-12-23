@@ -134,6 +134,10 @@ pub struct ExecutionEngine {
     /// The VM object representing the uncaught exception
     pub(crate) uncaught_exception: Option<StackItem>,
 
+    /// Exception reference retained on `uncaught_exception` after an inner frame
+    /// exited a pending `finally` block via `RET` (`neo-vm` v3.11.5 PR #607).
+    pub(crate) retained_exception: Option<StackItem>,
+
     /// Whether the terminal fault was a VMUnhandledException rather than a host fault.
     pub(crate) unhandled_vm_exception: bool,
 

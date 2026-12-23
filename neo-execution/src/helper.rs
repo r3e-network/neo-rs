@@ -504,23 +504,25 @@ mod tests {
     }
 
     #[test]
-    fn read_multisig_push_decodes_unsigned_int8_and_int16_like_csharp() {
+    fn read_multisig_push_decodes_signed_int8_and_int16_like_csharp() {
         use neo_protocol::contract_scripts::{check_multisig_hash, read_multisig_push};
 
-        // C# Helper.IsMultiSigContract reads PUSHINT8/PUSHINT16 operands unsigned.
-        let int8_128 = [OpCode::PUSHINT8.byte(), 0x80];
-        assert_eq!(read_multisig_push(&int8_128, 0), Some((128, 2)));
+        // Neo v3.11.6 (`Helper.IsMultiSigContract`, PR #4867): PUSHINT8 and PUSHINT16
+        // operands are decoded as signed `i8` / `i16`, so high-bit negative values are rejected.
+        let int8_neg128 = [OpCode::PUSHINT8.byte(), 0x80];
+        assert_eq!(read_multisig_push(&int8_neg128, 0), None);
         let zero_int8 = [OpCode::PUSHINT8.byte(), 0x00];
         assert_eq!(read_multisig_push(&zero_int8, 0), None);
         let pos_int8 = [OpCode::PUSHINT8.byte(), 0x7F];
         assert_eq!(read_multisig_push(&pos_int8, 0), Some((127, 2)));
 
-        let int16_32768 = [OpCode::PUSHINT16.byte(), 0x00, 0x80];
-        assert_eq!(read_multisig_push(&int16_32768, 0), Some((32768, 3)));
+        let int16_neg32768 = [OpCode::PUSHINT16.byte(), 0x00, 0x80];
+        assert_eq!(read_multisig_push(&int16_neg32768, 0), None);
         let pos_int16 = [OpCode::PUSHINT16.byte(), 0x00, 0x04];
         assert_eq!(read_multisig_push(&pos_int16, 0), Some((1024, 3)));
 
-        // Verify a full 128-key multisig verification script using PUSHINT8(0x80) parses cleanly.
+        // A 128-key multisig verification script using PUSHINT16(128) parses cleanly,
+        // whereas PUSHINT8(0x80) (signed -128) is rejected.
         let pubkey = test_pubkey();
         let mut script = vec![OpCode::PUSH1.byte()];
         for _ in 0..128 {
@@ -528,12 +530,19 @@ mod tests {
             script.push(33);
             script.extend_from_slice(&pubkey);
         }
-        script.push(OpCode::PUSHINT8.byte());
-        script.push(0x80);
+        let mut invalid_script = script.clone();
+        invalid_script.push(OpCode::PUSHINT8.byte());
+        invalid_script.push(0x80);
+        invalid_script.push(OpCode::SYSCALL.byte());
+        invalid_script.extend_from_slice(&check_multisig_hash());
+        assert!(Helper::parse_multi_sig_contract_full(&invalid_script).is_none());
+
+        script.push(OpCode::PUSHINT16.byte());
+        script.extend_from_slice(&128i16.to_le_bytes());
         script.push(OpCode::SYSCALL.byte());
         script.extend_from_slice(&check_multisig_hash());
         let (params, keys) =
-            Helper::parse_multi_sig_contract_full(&script).expect("128-key PUSHINT8 multisig");
+            Helper::parse_multi_sig_contract_full(&script).expect("128-key PUSHINT16 multisig");
         assert_eq!((params.m, params.n), (1, 128));
         assert_eq!(keys.len(), 128);
     }

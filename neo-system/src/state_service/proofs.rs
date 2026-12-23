@@ -523,7 +523,7 @@ fn resolve_storage_key_in_trie(
         .map_err(StateProofError::storage)?
         .ok_or(StateProofError::UnknownContract)?;
     let contract = ContractManagement::deserialize_contract_state(&contract_state)
-        .map_err(StateProofError::storage)?;
+        .map_err(|_| StateProofError::UnknownContract)?;
     Ok(StorageKey::new(contract.id, key.to_vec()))
 }
 

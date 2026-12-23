@@ -98,6 +98,15 @@ impl PolicyContract {
 
         engine.delete_storage_item(&context, &key)?;
         engine.invalidate_blocked_account_cache();
+        if engine.is_hardfork_enabled(Hardfork::HfIara) {
+            engine
+                .send_notification(
+                    self.hash,
+                    "AccountUnblocked".to_string(),
+                    vec![StackItem::from_byte_string(account.as_bytes().to_vec())],
+                )
+                .map_err(Error::invalid_operation)?;
+        }
         Ok(vec![1])
     }
 
@@ -205,6 +214,15 @@ impl PolicyContract {
 
         engine.put_storage_item(&context, &key, &value)?;
         engine.invalidate_blocked_account_cache();
+        if engine.is_hardfork_enabled(Hardfork::HfIara) {
+            engine
+                .send_notification(
+                    self.hash,
+                    "AccountBlocked".to_string(),
+                    vec![StackItem::from_byte_string(account.as_bytes().to_vec())],
+                )
+                .map_err(Error::invalid_operation)?;
+        }
         Ok(true)
     }
 

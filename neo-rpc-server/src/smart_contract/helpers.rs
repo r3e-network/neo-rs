@@ -20,8 +20,6 @@ pub(super) use crate::rpc_helpers::{
 use crate::rpc_server::RpcServer;
 use crate::session::Session;
 
-const INVALID_OPERATION_CODE: i32 = -2146233079;
-
 pub(super) fn parse_contract_parameters(
     arg: Option<&Value>,
 ) -> Result<Vec<ContractParameter>, RpcError> {
@@ -186,9 +184,7 @@ pub(super) fn stack_item_to_json_with_mode(
     inline_depth: usize,
 ) -> Result<Value, RpcError> {
     if *remaining_budget == 0 {
-        return Err(stack_item_error(
-            "response size budget exhausted while materialising invoke result",
-        ));
+        return Err(stack_item_error("Max size reached."));
     }
     let effective_limit = Some(max_size.map_or(*remaining_budget, |m| m.min(*remaining_budget)));
     let mut value = match stack_item_rpc_json_deferred_size_check(item, effective_limit) {
@@ -360,9 +356,7 @@ pub(super) fn json_value_size(value: &Value) -> usize {
 fn charge_budget_bytes(size: usize, remaining_budget: &mut usize) -> Result<(), RpcError> {
     if size > *remaining_budget {
         *remaining_budget = 0;
-        return Err(stack_item_error(
-            "response size budget exhausted while materialising invoke result",
-        ));
+        return Err(stack_item_error("Max size reached."));
     }
     *remaining_budget -= size;
     Ok(())
@@ -376,7 +370,7 @@ pub(super) fn charge_response_budget(
 }
 
 fn stack_item_error(message: impl Into<String>) -> RpcError {
-    RpcError::with_code(INVALID_OPERATION_CODE, message.into())
+    RpcError::with_code(-32603, message.into())
 }
 
 /// Serializes a notification the way every node does: `state` is the JSON of

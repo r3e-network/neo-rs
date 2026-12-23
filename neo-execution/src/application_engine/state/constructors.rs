@@ -172,7 +172,7 @@ impl ApplicationEngine {
             configured_hardfork_heights,
             policy_hardfork_heights: OnceLock::new(),
             cached_hardfork_mask: OnceLock::new(),
-            configured_hardfork_surface: (false, false, false),
+            configured_hardfork_surface: (false, false, false, false),
             native_contract_cache,
             contracts: ContractCache::from_shared_base(contracts),
             contracts_dirty: false,
@@ -214,8 +214,19 @@ impl ApplicationEngine {
         }
         let faun_enabled = (persisting_hf_mask & (1u32 << Hardfork::HfFaun.index())) != 0;
         let huyao_enabled = (persisting_hf_mask & (1u32 << Hardfork::HfHuyao.index())) != 0;
+        let iara_enabled = (persisting_hf_mask & (1u32 << Hardfork::HfIara.index())) != 0;
+        if iara_enabled && app.gas_limit > MAX_GAS {
+            app.gas_limit = MAX_GAS;
+            app.fee_amount =
+                i128::from(MAX_GAS) * i128::from(FEE_FACTOR) * i128::from(OPCODE_PRICE_MULTIPLIER);
+        }
         app.select_hardfork_vm_semantics_with(persisting_idx, persisting_hf_mask);
-        app.configured_hardfork_surface = (faun_enabled, huyao_enabled, app.use_dynamic_pricing);
+        app.configured_hardfork_surface = (
+            faun_enabled,
+            huyao_enabled,
+            app.use_dynamic_pricing,
+            iara_enabled,
+        );
 
         // No host pointer is stored inside `ExecutionEngine`: execution passes
         // `&mut self` directly into `execute_with_host` (zero self-references).
@@ -336,9 +347,15 @@ impl ApplicationEngine {
             self.persisting_block.as_deref(),
         );
         self.script_container = script_container;
-        self.gas_limit = gas_limit;
-        self.fee_amount =
-            i128::from(gas_limit) * i128::from(FEE_FACTOR) * i128::from(OPCODE_PRICE_MULTIPLIER);
+        let effective_gas_limit = if self.configured_hardfork_surface.3 && gas_limit > MAX_GAS {
+            MAX_GAS
+        } else {
+            gas_limit
+        };
+        self.gas_limit = effective_gas_limit;
+        self.fee_amount = i128::from(effective_gas_limit)
+            * i128::from(FEE_FACTOR)
+            * i128::from(OPCODE_PRICE_MULTIPLIER);
         self.gas_consumed = 0;
         self.fee_consumed = 0;
         self.fast_gas_cache = None;
@@ -427,7 +444,7 @@ impl ApplicationEngine {
         if !self.can_reuse_for_next_block() {
             return false;
         }
-        let (prev_faun, prev_huyao, prev_cfg_huyao) = self.configured_hardfork_surface;
+        let (prev_faun, prev_huyao, prev_cfg_huyao, prev_iara) = self.configured_hardfork_surface;
 
         self.snapshot_cache = Arc::clone(&snapshot_cache);
         self.original_snapshot_cache = snapshot_cache;
@@ -441,10 +458,15 @@ impl ApplicationEngine {
         let new_cfg_huyao = self
             .protocol_settings
             .is_hardfork_enabled(Hardfork::HfHuyao, self.persisting_index());
-        if new_faun != prev_faun || new_huyao != prev_huyao || new_cfg_huyao != prev_cfg_huyao {
+        let new_iara = self.is_hardfork_enabled(Hardfork::HfIara);
+        if new_faun != prev_faun
+            || new_huyao != prev_huyao
+            || new_cfg_huyao != prev_cfg_huyao
+            || new_iara != prev_iara
+        {
             return false;
         }
-        self.configured_hardfork_surface = (new_faun, new_huyao, new_cfg_huyao);
+        self.configured_hardfork_surface = (new_faun, new_huyao, new_cfg_huyao, new_iara);
 
         self.suppress_unobserved_notifications = false;
         self.reset_reusable_execution_fields(
@@ -480,7 +502,8 @@ impl ApplicationEngine {
                 .policy_contract()
                 .is_none_or(|p| self.snapshot_cache.has_pending_contract_writes(p.id()));
         if policy_dirty {
-            let (prev_faun, prev_huyao, prev_cfg_huyao) = self.configured_hardfork_surface;
+            let (prev_faun, prev_huyao, prev_cfg_huyao, prev_iara) =
+                self.configured_hardfork_surface;
             self.policy_hardfork_heights = OnceLock::new();
             self.cached_hardfork_mask = OnceLock::new();
 
@@ -489,10 +512,15 @@ impl ApplicationEngine {
             let new_cfg_huyao = self
                 .protocol_settings
                 .is_hardfork_enabled(Hardfork::HfHuyao, self.persisting_index());
-            if new_faun != prev_faun || new_huyao != prev_huyao || new_cfg_huyao != prev_cfg_huyao {
+            let new_iara = self.is_hardfork_enabled(Hardfork::HfIara);
+            if new_faun != prev_faun
+                || new_huyao != prev_huyao
+                || new_cfg_huyao != prev_cfg_huyao
+                || new_iara != prev_iara
+            {
                 return false;
             }
-            self.configured_hardfork_surface = (new_faun, new_huyao, new_cfg_huyao);
+            self.configured_hardfork_surface = (new_faun, new_huyao, new_cfg_huyao, new_iara);
         }
 
         self.reset_reusable_execution_fields(

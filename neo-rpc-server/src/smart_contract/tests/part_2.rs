@@ -388,7 +388,7 @@ fn stack_item_conversion_charges_and_enforces_response_budget() {
     let mut exhausted = 0usize;
     let err = helpers::stack_item_to_json(&item, None, &mut exhausted).expect_err("exhausted");
     assert!(
-        err.message().contains("budget"),
+        err.message().contains("Max size reached"),
         "unexpected message: {}",
         err.message()
     );

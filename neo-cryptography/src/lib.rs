@@ -59,6 +59,10 @@ pub mod merkle_tree;
 #[cfg(feature = "extra-hashes")]
 pub mod murmur;
 pub mod named_curve_hash;
+/// Neo N3 HF_Iara on-chain post-quantum signature verifiers
+/// (Falcon-padded-1024, SQIsign-I p324_3, UOV-Is-pkc).
+#[cfg(feature = "post-quantum")]
+pub mod post_quantum;
 /// Post-quantum cryptography (NIST FIPS 203 ML-KEM-768 and FIPS 204 ML-DSA-65).
 #[cfg(feature = "pqc")]
 pub mod pqc;

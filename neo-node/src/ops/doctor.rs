@@ -882,6 +882,8 @@ Max open files            1024                 1048576              files
     #[test]
     fn doctor_normalizes_windows_verbatim_paths_for_disk_matching() {
         let normalized = normalize_disk_match_path(Path::new(r"\\?\D:\tmp\mainnet-full-sync\data"));
+        assert!(normalized.to_string_lossy().starts_with(r"D:\"));
+        #[cfg(windows)]
         assert!(normalized.starts_with(Path::new(r"D:\")));
         assert_eq!(normalized, Path::new(r"D:\tmp\mainnet-full-sync\data"));
         let unc = normalize_disk_match_path(Path::new(r"\\?\UNC\server\share\neo"));

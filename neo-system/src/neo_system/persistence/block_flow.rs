@@ -218,12 +218,14 @@ impl NeoSystem {
         })?;
         let store_cache = self.store_cache();
         let settings = self.settings();
+        let header_cache = self.context().header_cache();
         let verified = match parent {
-            Some(parent) => neo_execution::ledger::verify_header_after(
+            Some(parent) => neo_execution::ledger::verify_header_after_with_cache(
                 parent,
                 &block.header,
                 settings,
                 &store_cache,
+                Some(header_cache.as_ref()),
             ),
             None => neo_execution::ledger::verify_header(&block.header, settings, &store_cache),
         };

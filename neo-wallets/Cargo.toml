@@ -33,6 +33,7 @@ thiserror = { workspace = true }
 async-trait = { workspace = true }
 num-bigint = { workspace = true }
 bip39 = { workspace = true }
+unicode-normalization = { workspace = true }
 zeroize = { workspace = true }
 parking_lot = { workspace = true }
 tracing = { workspace = true }

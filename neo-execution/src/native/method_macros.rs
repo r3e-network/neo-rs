@@ -39,6 +39,7 @@ macro_rules! neo_native_methods {
             $(, deprecated = $deprecated:ident)?
             $(, storage_fee = $storage_fee:expr_2021)?
             $(, nullable = $nullable_value:tt)?
+            $(, committee_only = $committee_only:tt)?
             $(, names = [$($param_name:literal),* $(,)?])?
         );+ $(;)?
     ) => {
@@ -56,6 +57,7 @@ macro_rules! neo_native_methods {
                 $(.with_deprecated_in(neo_protocol::Hardfork::$deprecated))?
                 $(.with_storage_fee($storage_fee))?
                 $(.with_nullable($nullable_value))?
+                $(.with_committee_only($committee_only))?
                 $(.with_parameter_names(vec![$(::std::string::String::from($param_name)),*]))?
             ),+
         ]
@@ -88,6 +90,7 @@ macro_rules! neo_native_method_metadata {
                 $(, deprecated = $deprecated:ident)?
                 $(, storage_fee = $storage_fee:expr_2021)?
                 $(, nullable = $nullable_value:tt)?
+                $(, committee_only = $committee_only:tt)?
                 $(, names = [$($param_name:literal),* $(,)?])?
                 => $handler_kind:ident $handler:ident
             );+ $(;)?
@@ -104,6 +107,7 @@ macro_rules! neo_native_method_metadata {
                 $(, deprecated = $deprecated)?
                 $(, storage_fee = $storage_fee)?
                 $(, nullable = $nullable_value)?
+                $(, committee_only = $committee_only)?
                 $(, names = [$($param_name),*])?
             );+
         ]
@@ -142,6 +146,7 @@ macro_rules! neo_native_method_dispatch {
                 $(, deprecated = $deprecated:ident)?
                 $(, storage_fee = $storage_fee:expr_2021)?
                 $(, nullable = $nullable_value:tt)?
+                $(, committee_only = $committee_only:tt)?
                 $(, names = [$($param_name:literal),* $(,)?])?
                 => $handler_kind:ident $handler:ident
             );+ $(;)?

@@ -481,13 +481,11 @@ pub(crate) fn throw_with_host(
     engine: &mut ExecutionEngine,
     host: Option<&mut dyn crate::interop_service::InteropHost>,
 ) -> VmResult<()> {
-    // v3.11.2 Throw: r1 = Count; item = Pop(); r2 = Count;
-    // ExecuteThrow(engine, item, out refsDelta); CollectRefDelta(r1 - r2 + refsDelta)
-    let r1 = engine.reference_count();
-    let ex = engine.pop()?;
-    let r2 = engine.reference_count();
-    let refs_delta = engine.execute_throw_counted_with_host(Some(ex), host)?;
-    engine.collect_ref_delta(r1 - r2 + refs_delta);
+    // neo-vm v3.11.5 (PR #607): the exception moves to the receiving handler
+    // together with its stack reference, so pop without releasing the ref.
+    let ex = engine.pop_no_ref()?;
+    let refs_delta = engine.execute_throw_transferred_with_host(Some(ex), host)?;
+    engine.collect_ref_delta(refs_delta);
     Ok(())
 }
 

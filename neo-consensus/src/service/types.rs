@@ -5,6 +5,8 @@ use neo_primitives::UInt256;
 /// Block data for assembly by upper layers
 #[derive(Debug, Clone)]
 pub struct BlockData {
+    /// Block header version (`0` pre-`HF_Iara`, `1` from `HF_Iara` onward).
+    pub version: u32,
     /// Block index
     pub block_index: u32,
     /// Block timestamp

@@ -56,6 +56,32 @@ fn compute_next_consensus(
     NativeHelpers::get_bft_address(current_validators)
 }
 
+/// Neo v3.11.6 (`ConsensusContext.ReadCarriesVerificationScript`, PR #4874 / neo-node#1171):
+/// determines whether a version-1 block being produced must carry its verification script.
+fn read_carries_verification_script(
+    system: &neo_system::NeoSystem,
+    version: u32,
+    prev_hash: &UInt256,
+) -> bool {
+    if version == 0 {
+        return true;
+    }
+    let store_cache = system.store_cache();
+    let snapshot = store_cache.data_cache();
+    let ledger = neo_execution::native::LedgerContract::new();
+    let Ok(Some(prev)) = ledger.get_trimmed_block(snapshot, prev_hash) else {
+        return true;
+    };
+    if prev.header.version() == 0 {
+        return true;
+    }
+    let Ok(Some(last_with_script)) = ledger.get_last_header_with_script(snapshot) else {
+        return true;
+    };
+    neo_primitives::UInt160::from_script(last_with_script.witness.verification_script())
+        != *prev.header.next_consensus()
+}
+
 fn find_signing_key(
     wallet: &Arc<dyn Wallet>,
     validators: &[neo_cryptography::ECPoint],
@@ -197,6 +223,10 @@ struct ConsensusActor {
     current_view: u8,
     current_prev_hash: Option<UInt256>,
     prev_timestamp: Option<u64>,
+    /// Monotonically latched once `HF_Iara` activates (`ConsensusContext._iaraEnabled`).
+    iara_enabled: bool,
+    /// Whether the block currently being produced must carry its verification script.
+    carries_verification_script: bool,
     last_persist_instant: Option<std::time::Instant>,
     validators: Vec<neo_cryptography::ECPoint>,
     validator_infos: Vec<ValidatorInfo>,

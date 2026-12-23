@@ -34,8 +34,8 @@ impl NeoToken {
             unsafe "unregisterCandidate", fee = 1 << 16, flags = [STATES, ALLOW_NOTIFY], params = [PublicKey], returns = Boolean, active = HfEchidna, names = ["pubkey"];
             unsafe "vote", fee = 1 << 16, flags = [STATES], params = [Hash160, PublicKey], returns = Boolean, deprecated = HfEchidna, names = ["account", "voteTo"];
             unsafe "vote", fee = 1 << 16, flags = [STATES, ALLOW_NOTIFY], params = [Hash160, PublicKey], returns = Boolean, active = HfEchidna, names = ["account", "voteTo"];
-            unsafe "setGasPerBlock", fee = 1 << 15, flags = [STATES], params = [Integer], returns = Void, names = ["gasPerBlock"];
-            unsafe "setRegisterPrice", fee = 1 << 15, flags = [STATES], params = [Integer], returns = Void, names = ["registerPrice"];
+            unsafe "setGasPerBlock", fee = 1 << 15, flags = [STATES], params = [Integer], returns = Void, committee_only = true, names = ["gasPerBlock"];
+            unsafe "setRegisterPrice", fee = 1 << 15, flags = [STATES], params = [Integer], returns = Void, committee_only = true, names = ["registerPrice"];
         ]);
         methods
     }

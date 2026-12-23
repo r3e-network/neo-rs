@@ -71,6 +71,12 @@ pub trait BlockAdmissionPort {
 
     /// Verifies `block`'s header against the persisted store.
     fn verify_against_store(&self, block: &PayloadBlock) -> bool;
+
+    /// Verifies `block`'s header witness when its hash matches a cached header
+    /// whose witness bytes differ (`Blockchain.OnNewBlock`, Neo v3.11.6 PR #4874).
+    fn verify_header_witness(&self, block: &PayloadBlock) -> bool {
+        self.verify_against_cached_headers(block)
+    }
 }
 
 /// Decides whether `block` may be persisted, reading the chain state it needs
@@ -102,7 +108,7 @@ pub fn admit_block_for_persistence(
     if let Some(header) = port.header_at(block.index())
         && header.index() == block.index()
     {
-        return verify_cached_header_hash(&header, &block_hash);
+        return verify_cached_header_match(&header, block, &block_hash, port);
     }
 
     let header_height = port.last_header_height().unwrap_or(current_height);
@@ -147,15 +153,23 @@ pub fn admit_contiguous_cached_block(
     if header.index() != expected_height {
         return PersistenceAdmission::VerificationFailed;
     }
-    verify_cached_header_hash(&header, &block_hash)
+    verify_cached_header_match(&header, block, &block_hash, port)
 }
 
-fn verify_cached_header_hash(
+fn verify_cached_header_match(
     header: &Header,
+    block: &Block,
     block_hash: &neo_primitives::UInt256,
+    port: &dyn BlockAdmissionPort,
 ) -> PersistenceAdmission {
     match header.try_hash() {
-        Ok(header_hash) if header_hash == *block_hash => PersistenceAdmission::Accept,
+        Ok(header_hash) if header_hash == *block_hash => {
+            if header.witness != block.header.witness && !port.verify_header_witness(block) {
+                PersistenceAdmission::VerificationFailed
+            } else {
+                PersistenceAdmission::Accept
+            }
+        }
         Ok(_) => PersistenceAdmission::HeaderHashMismatch,
         Err(_) => PersistenceAdmission::CachedHeaderHashFailed,
     }

@@ -240,8 +240,6 @@ impl StateRoot {
         if witness.verification_script() == expected_script.as_slice()
             && let Some((parameters, _)) =
                 Helper::parse_multi_sig_contract_full(witness.verification_script())
-            && !((parameters.m >= 128 && parameters.m_opcode == neo_vm::OpCode::PUSHINT8.byte())
-                || (parameters.n >= 128 && parameters.n_opcode == neo_vm::OpCode::PUSHINT8.byte()))
             && let Some(signatures) =
                 Helper::parse_multi_sig_invocation(witness.invocation_script(), threshold)
         {

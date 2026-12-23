@@ -10,6 +10,7 @@ impl Drop for ExecutionEngine {
         self.invocation_stack.clear();
         self.result_stack.clear();
         self.uncaught_exception = None;
+        self.retained_exception = None;
         self.reference_counter.break_unreachable_cycles();
     }
 }

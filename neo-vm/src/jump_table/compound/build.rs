@@ -122,14 +122,12 @@ fn pop_count(engine: &mut ExecutionEngine, kind: &str) -> VmResult<i64> {
 fn pop_pack_count(engine: &mut ExecutionEngine, kind: &str, per_item: usize) -> VmResult<usize> {
     let invalid = || VmError::invalid_operation_msg(format!("Invalid {kind} size"));
     let count = pop_count(engine, kind)?;
-    if count < 0 {
-        return Err(invalid());
-    }
-    let count = count as usize;
-    let required = count.checked_mul(per_item).ok_or_else(invalid)?;
+    let count = usize::try_from(count).map_err(|_| invalid())?;
     let stack_len = require_context(engine)?.evaluation_stack().len();
-    if required > stack_len {
-        return Err(VmError::stack_underflow_msg(required, stack_len));
+    if count > stack_len / per_item {
+        return Err(VmError::invalid_operation_msg(format!(
+            "The {kind} size is out of valid range, {per_item}*{count}/[0, {stack_len}]."
+        )));
     }
     Ok(count)
 }

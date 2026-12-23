@@ -145,20 +145,41 @@ impl Wallet for Nep6Wallet {
     }
 
     fn import_nep2(&self, nep2_key: &str, password: &str) -> WalletResult<Arc<dyn WalletAccount>> {
+        // Neo v3.11.6 (`NEP6Wallet.Import`, PR #4872): wallet must have an active password;
+        // always re-encrypt imported keys under the wallet's own password and scrypt params.
+        let wallet_password = self.stored_password().ok_or(WalletError::WalletLocked)?;
         let version = self.protocol_settings.address_version;
-        let key_pair =
-            KeyPair::from_nep2_string_with_params(nep2_key, password, version, &self.scrypt)?;
-        let stored_nep2 = match self.stored_password() {
-            Some(wallet_password) if wallet_password.as_str() != password => key_pair
-                .to_nep2_with_params(&wallet_password, version, &self.scrypt)
-                .map_err(|e| WalletError::SigningFailed(e.to_string()))?,
-            Some(_) => nep2_key.to_string(),
-            None => {
-                if !self.verify_password(password)? {
-                    return Err(WalletError::InvalidPassword);
-                }
-                nep2_key.to_string()
+        let default_scrypt = crate::ScryptParameters::default();
+        let (key_pair, decrypted_with_wallet_scrypt) = if self.scrypt == default_scrypt {
+            (
+                KeyPair::from_nep2_string_with_params(nep2_key, password, version, &self.scrypt)?,
+                true,
+            )
+        } else {
+            match KeyPair::from_nep2_string_with_params(
+                nep2_key,
+                password,
+                version,
+                &default_scrypt,
+            ) {
+                Ok(kp) => (kp, false),
+                Err(_) => (
+                    KeyPair::from_nep2_string_with_params(
+                        nep2_key,
+                        password,
+                        version,
+                        &self.scrypt,
+                    )?,
+                    true,
+                ),
             }
+        };
+        let stored_nep2 = if decrypted_with_wallet_scrypt && wallet_password.as_str() == password {
+            nep2_key.to_string()
+        } else {
+            key_pair
+                .to_nep2_with_params(&wallet_password, version, &self.scrypt)
+                .map_err(|e| WalletError::SigningFailed(e.to_string()))?
         };
         let account = self.account_from_key(key_pair, Some(stored_nep2))?;
         self.insert_account(account)

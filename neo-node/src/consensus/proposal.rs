@@ -447,7 +447,12 @@ impl ConsensusActor {
             }
         }
 
-        let policy = build_proposal_policy(&self.system, &self.settings, &self.validators);
+        let policy = build_proposal_policy(
+            &self.system,
+            &self.settings,
+            &self.validators,
+            self.carries_verification_script,
+        );
         let mut source = MempoolCandidateSource::new(self.system.clone());
         // Skip transactions already rejected by >F validators; re-proposing
         // them only burns views (C# InvalidTransactions).
@@ -569,7 +574,12 @@ impl ConsensusActor {
         }
 
         let settings = self.system.settings();
-        let policy = build_proposal_policy(&self.system, &self.settings, &self.validators);
+        let policy = build_proposal_policy(
+            &self.system,
+            &self.settings,
+            &self.validators,
+            self.carries_verification_script,
+        );
         let store_cache = self.system.store_cache();
         let snapshot = store_cache.data_cache();
         let pool = self.system.mempool();
@@ -788,7 +798,7 @@ impl ConsensusActor {
         let next_consensus = block_data.next_consensus;
 
         let mut header = Header::new();
-        header.set_version(0);
+        header.set_version(block_data.version);
         header.set_prev_hash(prev_hash);
         header.set_merkle_root(merkle_root);
         header.set_timestamp(block_data.timestamp);
@@ -835,7 +845,12 @@ impl ConsensusActor {
         }
 
         header.witness = match witness_builder.build_witness() {
-            Ok(witness) => witness,
+            Ok(mut witness) => {
+                if block_data.version == 1 && !self.carries_verification_script {
+                    witness.set_verification_script(Vec::new());
+                }
+                witness
+            }
             Err(err) => {
                 warn!(target: "neo", %err, "failed to build block witness from commits");
                 return;

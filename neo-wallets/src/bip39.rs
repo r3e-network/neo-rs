@@ -57,22 +57,41 @@ pub fn get_mnemonic_code_with_language(
     Ok(mnemonic.words().map(str::to_string).collect())
 }
 
+/// Parses a raw BIP-39 mnemonic phrase string into entropy (`Neo v3.11.6`, PR #4871).
+///
+/// Applies Unicode NFKD normalization before splitting on whitespace so composed
+/// accented characters and ideographic spaces (e.g. Japanese U+3000) normalize
+/// identically to official C# `Mnemonic.Parse`.
+pub fn parse_mnemonic(phrase: &str) -> Result<Zeroizing<Vec<u8>>, String> {
+    use unicode_normalization::UnicodeNormalization;
+
+    let normalized: String = phrase.nfkd().collect();
+    let words: Vec<&str> = normalized.split_whitespace().collect();
+    mnemonic_to_entropy(&words)
+}
+
 /// Converts a BIP-39 mnemonic back to entropy (any supported language).
 ///
+/// Each word is Unicode NFKD-normalized before validation (`Neo v3.11.6`, PR #4871).
 /// The returned entropy is wrapped in [`Zeroizing`] so the seed material
 /// is automatically zeroed when dropped.
 pub fn mnemonic_to_entropy(mnemonic: &[&str]) -> Result<Zeroizing<Vec<u8>>, String> {
+    use unicode_normalization::UnicodeNormalization;
+
     let word_count = mnemonic.len();
     if !(12..=24).contains(&word_count) || !word_count.is_multiple_of(3) {
         return Err("The number of words should be 12, 15, 18, 21 or 24.".to_string());
     }
+    let mut normalized_words = Vec::with_capacity(word_count);
     for word in mnemonic {
-        if word.trim() != *word || word.split_whitespace().count() != 1 {
+        let norm: String = word.nfkd().collect();
+        if norm.trim() != norm || norm.split_whitespace().count() != 1 {
             return Err(unknown_word_error(word));
         }
+        normalized_words.push(norm);
     }
 
-    let phrase = mnemonic.join(" ");
+    let phrase = normalized_words.join(" ");
     let parsed = parse_mnemonic_phrase(&phrase)?;
 
     Ok(Zeroizing::new(parsed.to_entropy()))

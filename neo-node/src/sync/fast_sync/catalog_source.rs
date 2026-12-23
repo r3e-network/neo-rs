@@ -43,7 +43,7 @@ pub(crate) fn url_is_published_ncsp_catalog(url: &str) -> bool {
     if trimmed.eq_ignore_ascii_case(NCSP_MAINNET_CATALOG_URL) {
         return true;
     }
-    reqwest::Url::parse(trimmed).ok().is_some_and(|parsed| {
+    reqwest::Url::parse(trimmed).is_ok_and(|parsed| {
         parsed
             .host_str()
             .is_some_and(|host| host.eq_ignore_ascii_case(NCSP_CATALOG_HOST))

@@ -334,6 +334,16 @@ impl NativeContract for LedgerContract {
                 }
             }
         }
+        // Neo v3.11.6 (`LedgerContract.OnPersistAsync`, PR #4874):
+        // Keep the last v1 header with a non-empty verification script for subsequent
+        // scriptless v1 headers.
+        if block.header.version() == 1 && !block.header.witness.verification_script().is_empty() {
+            let block_hash = block
+                .try_hash()
+                .map_err(|e| Error::serialization(e.to_string()))?;
+            let key = super::keys::last_header_with_script_storage_key(self.id);
+            snapshot.update(key, StorageItem::from_bytes(block_hash.as_bytes().to_vec()));
+        }
         engine.set_state(LedgerTransactionStates::from_hashes(tx_hashes));
 
         Ok(())

@@ -458,15 +458,17 @@ pub(crate) fn pick_item_with_host(
                         // C# v3.11.2 throws through `ExecuteThrow` so the unwind's
                         // reference delta is part of this opcode's price.
                         let r3 = engine.reference_count();
-                        throw_counted(
-                            engine,
-                            r1 - r3,
+                        let message = if engine.limits().exception_message_format
+                            == crate::ExceptionMessageFormat::Debug
+                        {
                             format!(
                                 "The index of VMArray is out of range, {index}/[0, {count}).",
                                 count = array.len()
-                            ),
-                            host,
-                        )?;
+                            )
+                        } else {
+                            "The index of array is out of range.".to_string()
+                        };
+                        throw_counted(engine, r1 - r3, message, host)?;
                         return Ok(());
                     }
                 }
@@ -486,15 +488,17 @@ pub(crate) fn pick_item_with_host(
                     _ => {
                         super::ensure_pre_gorgon_int32_index(engine, &index)?;
                         let r3 = engine.reference_count();
-                        throw_counted(
-                            engine,
-                            r1 - r3,
+                        let message = if engine.limits().exception_message_format
+                            == crate::ExceptionMessageFormat::Debug
+                        {
                             format!(
                                 "The index of VMArray is out of range, {index}/[0, {count}).",
                                 count = structure.len()
-                            ),
-                            host,
-                        )?;
+                            )
+                        } else {
+                            "The index of array is out of range.".to_string()
+                        };
+                        throw_counted(engine, r1 - r3, message, host)?;
                         return Ok(());
                     }
                 }
@@ -504,12 +508,14 @@ pub(crate) fn pick_item_with_host(
             Some(value) => value,
             None => {
                 let r3 = engine.reference_count();
-                throw_counted(
-                    engine,
-                    r1 - r3,
-                    format!("Key {} not found in Map.", key_text(&key)),
-                    host,
-                )?;
+                let message = if engine.limits().exception_message_format
+                    == crate::ExceptionMessageFormat::Debug
+                {
+                    format!("Key {} not found in Map.", key_text(&key))
+                } else {
+                    "Key not found in map.".to_string()
+                };
+                throw_counted(engine, r1 - r3, message, host)?;
                 return Ok(());
             }
         },
@@ -529,15 +535,17 @@ pub(crate) fn pick_item_with_host(
                     _ => {
                         super::ensure_pre_gorgon_int32_index(engine, &index)?;
                         let r3 = engine.reference_count();
-                        throw_counted(
-                            engine,
-                            r1 - r3,
+                        let message = if engine.limits().exception_message_format
+                            == crate::ExceptionMessageFormat::Debug
+                        {
                             format!(
                                 "The index of PrimitiveType is out of range, {index}/[0, {count}).",
                                 count = bytes.len()
-                            ),
-                            host,
-                        )?;
+                            )
+                        } else {
+                            "The index of primitive type is out of range.".to_string()
+                        };
+                        throw_counted(engine, r1 - r3, message, host)?;
                         return Ok(());
                     }
                 }
@@ -556,14 +564,16 @@ pub(crate) fn pick_item_with_host(
                 _ => {
                     super::ensure_pre_gorgon_int32_index(engine, &index)?;
                     let r3 = engine.reference_count();
-                    throw_counted(
-                        engine,
-                        r1 - r3,
+                    let message = if engine.limits().exception_message_format
+                        == crate::ExceptionMessageFormat::Debug
+                    {
                         format!(
                             "The index of PrimitiveType is out of range, {index}/[0, {length})."
-                        ),
-                        host,
-                    )?;
+                        )
+                    } else {
+                        "The index of primitive type is out of range.".to_string()
+                    };
+                    throw_counted(engine, r1 - r3, message, host)?;
                     return Ok(());
                 }
             }
@@ -584,15 +594,17 @@ pub(crate) fn pick_item_with_host(
                     _ => {
                         super::ensure_pre_gorgon_int32_index(engine, &index)?;
                         let r3 = engine.reference_count();
-                        throw_counted(
-                            engine,
-                            r1 - r3,
+                        let message = if engine.limits().exception_message_format
+                            == crate::ExceptionMessageFormat::Debug
+                        {
                             format!(
                                 "The index of Buffer is out of range, {index}/[0, {count}).",
                                 count = buffer.len()
-                            ),
-                            host,
-                        )?;
+                            )
+                        } else {
+                            "The index of buffer is out of range.".to_string()
+                        };
+                        throw_counted(engine, r1 - r3, message, host)?;
                         return Ok(());
                     }
                 }

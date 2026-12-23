@@ -58,11 +58,7 @@ impl PolicyContract {
             "value",
         )?;
 
-        let max_value = if engine.is_hardfork_enabled(Hardfork::HfFaun) {
-            Self::MAX_EXEC_FEE_FACTOR * crate::application_engine::FEE_FACTOR as u32
-        } else {
-            Self::MAX_EXEC_FEE_FACTOR
-        };
+        let max_value = Self::MAX_EXEC_FEE_FACTOR * crate::application_engine::FEE_FACTOR as u32;
 
         Self::ensure_setting_in_range("ExecFeeFactor", value, max_value)?;
 
@@ -240,64 +236,6 @@ impl PolicyContract {
         engine.put_storage_item(&context, key_suffix, value)
     }
 
-    /// Storage key of a deployed method, resolved for whitelist fee entries.
-    fn whitelist_entry_key(
-        &self,
-        engine: &ApplicationEngine,
-        contract_hash: &UInt160,
-        method: &str,
-        arg_count: u32,
-    ) -> Result<StorageKey> {
-        let contract =
-            crate::native::contract_management::ContractManagement::get_contract_from_snapshot(
-                engine.snapshot_cache().as_ref(),
-                contract_hash,
-            )?
-            .ok_or_else(|| Error::invalid_operation("Is not a valid contract"))?;
-        let method_descriptor = contract
-            .manifest
-            .abi
-            .methods
-            .iter()
-            .find(|m| m.name == method && m.parameters.len() == arg_count as usize)
-            .ok_or_else(|| {
-                Error::invalid_operation(format!(
-                    "Method {method} with {arg_count} args was not found in {contract_hash}"
-                ))
-            })?;
-        Ok(Self::whitelist_fee_contract_key(
-            contract_hash,
-            method_descriptor.offset,
-        ))
-    }
-
-    /// Emits `WhitelistFeeChanged`; `fixed_fee` is `None` for removals.
-    fn notify_whitelist_fee_changed(
-        &self,
-        engine: &mut ApplicationEngine,
-        contract_hash: &UInt160,
-        method: &str,
-        arg_count: u32,
-        fixed_fee: Option<i64>,
-    ) -> Result<()> {
-        let fixed_fee = match fixed_fee {
-            Some(fee) => StackItem::from_int(fee),
-            None => StackItem::Null,
-        };
-        engine
-            .send_notification(
-                self.hash,
-                "WhitelistFeeChanged",
-                vec![
-                    StackItem::from_byte_string(contract_hash.as_byte_slice().as_slice()),
-                    StackItem::from_byte_string(method.as_bytes()),
-                    StackItem::from_int(arg_count),
-                    fixed_fee,
-                ],
-            )
-            .native_err()
-    }
-
     pub(super) fn set_attribute_fee(
         &self,
         engine: &mut ApplicationEngine,
@@ -333,143 +271,32 @@ impl PolicyContract {
 
     pub(super) fn set_whitelist_fee_contract(
         &self,
-        engine: &mut ApplicationEngine,
-        args: &[Vec<u8>],
+        _engine: &mut ApplicationEngine,
+        _args: &[Vec<u8>],
     ) -> Result<Vec<u8>> {
-        if args.len() != 4 {
-            return Err(Error::native_contract(
-                "setWhitelistFeeContract requires 4 arguments".to_string(),
-            ));
-        }
-
-        let contract_hash = UInt160::from_bytes(&args[0])
-            .map_err(|e| Error::invalid_argument(format!("Invalid contract hash: {e}")))?;
-        let method = std::str::from_utf8(&args[1])
-            .map_err(|_| Error::native_contract("Invalid method name string"))?;
-
-        let arg_count = Self::parse_u32_argument(&args[2], "argCount")?;
-        let fixed_fee = Self::parse_i64_argument(&args[3], "fixedFee")?;
-
-        if fixed_fee < 0 {
-            return Err(Error::native_contract(format!(
-                "FixedFee must be non-negative, got {fixed_fee}"
-            )));
-        }
-
-        Self::assert_committee(engine)?;
-
-        let key = self.whitelist_entry_key(engine, &contract_hash, method, arg_count)?;
-
-        // Match C# PolicyContract.SetWhitelistFeeContract: if an entry already
-        // exists for `(contract_hash, method.offset)`, update only `fixed_fee`
-        // and retain its existing `method` and `arg_count` in storage.
-        let mut whitelisted = {
-            let snapshot = engine.snapshot_cache();
-            snapshot
-                .try_get(&key)
-                .and_then(|item| Self::deserialize_whitelisted_contract(&item.value_bytes()).ok())
-        }
-        .unwrap_or_else(|| WhitelistedContract {
-            contract_hash,
-            method: method.to_string(),
-            arg_count,
-            fixed_fee,
-        });
-        whitelisted.fixed_fee = fixed_fee;
-
-        let bytes = Self::serialize_whitelisted_contract(&whitelisted)?;
-
-        self.put_setting(engine, key.suffix(), &bytes)?;
-        engine.invalidate_fee_whitelist_cache();
-
-        self.notify_whitelist_fee_changed(
-            engine,
-            &contract_hash,
-            method,
-            arg_count,
-            Some(fixed_fee),
-        )?;
-
-        Ok(Vec::new())
+        // Neo v3.11.6 (PR #4928): contract fee whitelist has been removed.
+        Err(Error::invalid_operation(
+            "Contract fee whitelist has been removed.",
+        ))
     }
 
     pub(super) fn remove_whitelist_fee_contract(
         &self,
-        engine: &mut ApplicationEngine,
-        args: &[Vec<u8>],
+        _engine: &mut ApplicationEngine,
+        _args: &[Vec<u8>],
     ) -> Result<Vec<u8>> {
-        if args.len() != 3 {
-            return Err(Error::native_contract(
-                "removeWhitelistFeeContract requires 3 arguments".to_string(),
-            ));
-        }
-
-        let contract_hash = UInt160::from_bytes(&args[0])
-            .map_err(|e| Error::invalid_argument(format!("Invalid contract hash: {e}")))?;
-        let method = std::str::from_utf8(&args[1])
-            .map_err(|_| Error::native_contract("Invalid method name string"))?;
-        let arg_count = Self::parse_u32_argument(&args[2], "argCount")?;
-
-        Self::assert_committee(engine)?;
-
-        let key = self.whitelist_entry_key(engine, &contract_hash, method, arg_count)?;
-
-        let context = engine.get_native_storage_context(&self.hash)?;
-
-        // Check existence?
-        if engine.get_storage_item(&context, key.suffix()).is_none() {
-            return Err(Error::invalid_operation("Whitelist not found"));
-        }
-
-        engine.delete_storage_item(&context, key.suffix())?;
-        engine.invalidate_fee_whitelist_cache();
-
-        self.notify_whitelist_fee_changed(engine, &contract_hash, method, arg_count, None)?;
-
-        Ok(Vec::new())
+        // Neo v3.11.6 (PR #4928): contract fee whitelist has been removed.
+        Err(Error::invalid_operation(
+            "Contract fee whitelist has been removed.",
+        ))
     }
 
     pub(crate) fn clean_whitelist(
         &self,
-        engine: &mut ApplicationEngine,
-        contract: &crate::contract_state::ContractState,
+        _engine: &mut ApplicationEngine,
+        _contract: &crate::contract_state::ContractState,
     ) -> Result<usize> {
-        let prefix = Self::whitelist_fee_contract_prefix_key(&contract.hash);
-        let entries: Vec<(StorageKey, Vec<u8>)> = {
-            let snapshot = engine.snapshot_cache();
-            snapshot
-                .find(Some(&prefix), neo_storage::types::SeekDirection::Forward)
-                .map(|(key, item)| (key, item.value_bytes().to_vec()))
-                .collect()
-        };
-        if entries.is_empty() {
-            return Ok(0);
-        }
-
-        let context = engine.get_native_storage_context(&self.hash)?;
-        let mut count = 0usize;
-        for (key, bytes) in entries {
-            engine.delete_storage_item(&context, key.suffix())?;
-            count += 1;
-
-            if bytes.is_empty() {
-                continue;
-            }
-
-            let whitelist = Self::deserialize_whitelisted_contract(&bytes)?;
-
-            self.notify_whitelist_fee_changed(
-                engine,
-                &contract.hash,
-                &whitelist.method,
-                whitelist.arg_count,
-                None,
-            )?;
-        }
-        if count > 0 {
-            engine.invalidate_fee_whitelist_cache();
-        }
-
-        Ok(count)
+        // Neo v3.11.6 (PR #4928): contract fee whitelist has been removed.
+        Ok(0)
     }
 }

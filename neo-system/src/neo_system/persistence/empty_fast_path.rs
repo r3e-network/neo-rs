@@ -441,7 +441,10 @@ impl EmptyBatchFastState {
 
     #[inline]
     pub(super) fn can_handle_block(&self, block: &Block) -> bool {
-        block.transactions.is_empty() && self.can_handle_height(block.index())
+        block.transactions.is_empty()
+            && !(block.header.version() == 1
+                && !block.header.witness.verification_script().is_empty())
+            && self.can_handle_height(block.index())
     }
 
     fn prepare_block_state_updates(
