@@ -83,10 +83,18 @@ impl MempoolCandidateSource {
             );
         }
 
-        let mut pool_guard = pool.lock();
-        if pool_guard.is_automatic_quarantine_enabled() {
-            pool_guard.local_proposal_transactions(limit, ConsensusActor::current_time_ms())
-        } else {
+        #[cfg(any(feature = "ai-diagnostics", feature = "tee"))]
+        {
+            let mut pool_guard = pool.lock();
+            if pool_guard.is_automatic_quarantine_enabled() {
+                return pool_guard
+                    .local_proposal_transactions(limit, ConsensusActor::current_time_ms());
+            }
+            pool_guard.get_sorted_verified_transactions(limit)
+        }
+        #[cfg(not(any(feature = "ai-diagnostics", feature = "tee")))]
+        {
+            let pool_guard = pool.lock();
             pool_guard.get_sorted_verified_transactions(limit)
         }
     }

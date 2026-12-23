@@ -369,7 +369,7 @@ impl NativeContract for NeoToken {
                     committee_epoch,
                 )?
             else {
-                return Ok(());
+                return Err(CoreError::native_contract("Committee cache is missing"));
             };
             (Some(committee), account)
         } else {
@@ -380,18 +380,24 @@ impl NativeContract for NeoToken {
                 committee_epoch,
             )?
             else {
-                return Ok(());
+                return Err(CoreError::native_contract("Committee cache is missing"));
             };
             (None, account)
         };
         let committee_ns = elapsed_ns(committee_started);
 
         let gas_started = profiling.then(std::time::Instant::now);
-        // C# NeoToken.PostPersist uses PersistingBlock.Index. Ledger.currentIndex()
-        // is the parent during PostPersist, and a missing current-block pointer
-        // reads as 0, which would select the genesis 5 GAS record.
-        let gas_per_block =
-            self.get_gas_per_block_for_block(snapshot.as_ref(), &block, block.index());
+        // In C# `NativeContract.Contracts`, `Ledger.PostPersist` runs before
+        // `NeoToken.PostPersist` and writes `PersistingBlock.Index` to
+        // `CurrentIndex`, so `NeoToken.GetGasPerBlock` reads
+        // `Ledger.CurrentIndex + 1 == block.index() + 1` (picking up same-block
+        // `SetGasPerBlock` records stored at `index + 1` without falling back
+        // to the genesis 5 GAS record when `PREFIX_CURRENT_BLOCK` is absent).
+        let gas_per_block = self.get_gas_per_block_for_block(
+            snapshot.as_ref(),
+            &block,
+            block.index().saturating_add(1),
+        );
         let gas_ns = elapsed_ns(gas_started);
 
         // Use fast checked i128 path when `gas_per_block` fits (all practical blocks).

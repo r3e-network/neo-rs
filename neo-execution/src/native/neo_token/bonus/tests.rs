@@ -890,6 +890,88 @@ fn post_persist_uses_persisting_block_index_when_current_block_pointer_is_missin
 }
 
 #[test]
+fn post_persist_applies_same_block_set_gas_per_block() {
+    let _guard = super::super::governance::GAS_PER_BLOCK_MEMO_TEST_LOCK.lock();
+    NeoToken::clear_gas_per_block_memo();
+
+    let snapshot = Arc::new(PersistenceDataCache::new(false));
+    let settings = ProtocolSettings::testnet();
+    let committee_addr = crate::native::helpers::NativeHelpers::committee_address(
+        &settings,
+        Some(snapshot.as_ref()),
+    );
+    seed_gas_per_block(snapshot.as_ref(), 0, five_gas());
+    seed_gas_per_block(
+        snapshot.as_ref(),
+        100,
+        BigInt::from(NeoToken::DATOSHI_FACTOR),
+    );
+    // Simulate parent ledger index 100 while executing block 101.
+    seed_ledger_current_index(snapshot.as_ref(), 100);
+
+    let block = chain_block(101, UInt256::from([10u8; 32]));
+    let mut tx = neo_protocol::payloads::Transaction::new();
+    tx.set_signers(vec![neo_protocol::payloads::Signer::new(
+        committee_addr,
+        neo_primitives::WitnessScope::GLOBAL,
+    )]);
+
+    let new_rate = BigInt::from(2i64 * NeoToken::DATOSHI_FACTOR);
+    let mut app_engine = ApplicationEngine::new(
+        TriggerType::Application,
+        Some(Arc::new(tx) as Arc<dyn neo_primitives::Verifiable>),
+        Arc::clone(&snapshot),
+        Some(block.clone()),
+        settings.clone(),
+        i64::MAX,
+        None,
+        crate::native::composition::default_native_services(),
+    )
+    .expect("app engine");
+
+    let neo = NeoToken::new();
+    neo.set_gas_per_block(&mut app_engine, &[encode_bigint(&new_rate)])
+        .expect("setGasPerBlock");
+
+    // Verify setGasPerBlock stored the new rate at `block.index() + 1` (102).
+    let expected_key = StorageKey::create_with_bytes(
+        NeoToken::ID,
+        NeoToken::PREFIX_GAS_PER_BLOCK,
+        &102u32.to_be_bytes(),
+    );
+    let stored = snapshot
+        .try_get(&expected_key)
+        .expect("setGasPerBlock record stored at index + 1");
+    assert_eq!(stored.to_bigint(), new_rate);
+
+    // Run PostPersist for that same block 101 (matching C# where Ledger.PostPersist
+    // sets CurrentIndex = 101 before NeoToken.PostPersist queries CurrentIndex + 1 = 102).
+    let mut post_engine = ApplicationEngine::new(
+        TriggerType::PostPersist,
+        None,
+        Arc::clone(&snapshot),
+        Some(block),
+        settings.clone(),
+        i64::MAX,
+        None,
+        crate::native::composition::default_native_services(),
+    )
+    .expect("post-persist engine");
+    neo.post_persist(&mut post_engine).expect("post persist");
+
+    let reward_index = (101 % settings.committee_members_count() as u32) as usize;
+    let reward_account =
+        Contract::create_signature_contract(settings.standby_committee[reward_index].clone())
+            .script_hash();
+    let minted = GasToken::new().balance_of_snapshot(snapshot.as_ref(), &reward_account);
+    assert_eq!(
+        minted,
+        BigInt::from(2i64 * NeoToken::DATOSHI_FACTOR / 10),
+        "same-block setGasPerBlock stored at index + 1 must take effect in NeoToken::post_persist"
+    );
+}
+
+#[test]
 fn no_gas_records_returns_zero_reward() {
     let snapshot = PersistenceDataCache::new(false);
     let neo = NeoToken::new();

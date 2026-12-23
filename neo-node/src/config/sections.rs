@@ -345,6 +345,9 @@ pub(crate) struct RpcSection {
     pub trusted_authorities: Vec<String>,
     #[serde(alias = "DisabledMethods")]
     pub disabled_methods: Vec<String>,
+    /// Whether `invokefunction`/`invokescript` (`useDiagnostic = true`) and diagnostic trace RPCs are allowed (off by default).
+    #[serde(alias = "AllowDiagnostic")]
+    pub allow_diagnostic: Option<bool>,
     /// Explicitly opt in to non-standard `experimental_*` RPC methods (off by default).
     #[serde(alias = "EnableExperimentalMethods")]
     pub enable_experimental_methods: Option<bool>,
@@ -709,7 +712,7 @@ pub(crate) struct FastSyncSection {
     /// Keep the package archive after a successful import instead of
     /// deleting it. The full mainnet package is several GiB.
     pub keep_package: bool,
-    /// Pinned `NCSP v2` state root (`ROOT` or `HEIGHT:ROOT`).
+    /// Pinned `NCSP v2` state root (`HEIGHT:ROOT`).
     pub trusted_state_root: Option<String>,
 }
 

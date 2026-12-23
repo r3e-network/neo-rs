@@ -64,6 +64,10 @@ fn wallet_handler_registration_preserves_protected_metadata() {
             "canceltransaction",
             "sign",
             "signmsg",
+            "experimental_agentpolicyregister",
+            "experimental_agentpolicyrevoke",
+            "experimental_agentpolicyevaluate",
+            "experimental_agentpolicyaudit",
             "verifymsg",
         ]
     );

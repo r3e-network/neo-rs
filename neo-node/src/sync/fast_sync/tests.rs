@@ -640,3 +640,87 @@ fn fresh_storage_is_missing_or_empty_directory() {
     std::fs::write(empty.join("network.meta"), b"mainnet").expect("marker");
     assert!(!storage_dir_is_fresh(empty.to_str().unwrap()));
 }
+
+#[test]
+fn fast_sync_requires_pqc_sig_for_production_mainnet_v1_and_v2() {
+    assert!(super::fast_sync_requires_ncsp_pqc_sig(
+        1,
+        MAINNET_MAGIC,
+        false,
+        false
+    ));
+    assert!(super::fast_sync_requires_ncsp_pqc_sig(
+        2,
+        MAINNET_MAGIC,
+        false,
+        false
+    ));
+    assert!(super::fast_sync_requires_ncsp_pqc_sig(
+        2,
+        TESTNET_MAGIC,
+        false,
+        false
+    ));
+    assert!(!super::fast_sync_requires_ncsp_pqc_sig(
+        1,
+        TESTNET_MAGIC,
+        false,
+        false
+    ));
+    assert!(super::fast_sync_requires_ncsp_pqc_sig(
+        1,
+        TESTNET_MAGIC,
+        true,
+        false
+    ));
+    assert!(!super::fast_sync_requires_ncsp_pqc_sig(
+        1,
+        MAINNET_MAGIC,
+        false,
+        true
+    ));
+    assert!(super::fast_sync_requires_ncsp_pqc_sig(
+        1,
+        MAINNET_MAGIC,
+        true,
+        true
+    ));
+}
+
+#[test]
+fn ncsp_full_bootstrap_is_blocked_when_local_chain_is_non_empty() {
+    assert!(
+        super::ensure_ncsp_bootstrap_allowed_for_height(
+            "https://mirror.example.com/mainnet.ncsp",
+            0,
+            0
+        )
+        .is_ok()
+    );
+    assert!(
+        super::ensure_ncsp_bootstrap_allowed_for_height(
+            "https://mirror.example.com/mainnet.ncsp",
+            0,
+            500
+        )
+        .is_err()
+    );
+    // NGD `.acc` archives resume incrementally and remain allowed on a lagging chain.
+    assert!(
+        super::ensure_ncsp_bootstrap_allowed_for_height(
+            "https://sync.ngd.network/mainnet/full.zip",
+            0,
+            500
+        )
+        .is_ok()
+    );
+    // Incremental `.ncsp` packages starting above genesis remain allowed.
+    assert!(
+        super::ensure_ncsp_bootstrap_allowed_for_height(
+            "https://mirror.example.com/inc.ncsp",
+            501,
+            500
+        )
+        .is_ok()
+    );
+}

@@ -2,6 +2,7 @@
 
 use super::super::*;
 use super::*;
+use crate::rpc_error::RpcError;
 use crate::rpc_server_settings::RpcServerConfig;
 use crate::session::Session;
 use crate::test_support::{find_handler, test_system};
@@ -411,8 +412,64 @@ async fn invokescript_transfer_returns_false() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn invokescript_with_diagnostics_includes_invoked_contract() {
+async fn diagnostic_endpoints_fail_closed_when_allow_diagnostic_is_disabled() {
     let server = make_server(RpcServerConfig::default());
+    assert!(!server.settings().allow_diagnostic);
+    let handlers = RpcServerSmartContract::register_handlers();
+    let invokefunction = find_handler(&handlers, "invokefunction");
+    let invokescript = find_handler(&handlers, "invokescript");
+    let debug_trace_script = find_handler(&handlers, "experimental_debugtracescript");
+    let agent_sim = find_handler(&handlers, "experimental_agentsimulatetransaction");
+
+    let script = "wh8MC3RvdGFsU3VwcGx5DBT1Y+pAvCg9TQ4FxI6jBbPyoHNA70FifVtS";
+    let neo_hash = NeoToken::new().hash().to_string();
+
+    let err = (invokescript.callback())(
+        &server,
+        &[
+            Value::String(script.to_string()),
+            Value::Array(Vec::new()),
+            Value::Bool(true),
+        ],
+    )
+    .expect_err("invokescript with useDiagnostic=true must be denied by default");
+    assert_eq!(err.code(), RpcError::access_denied().code());
+
+    let err = (invokefunction.callback())(
+        &server,
+        &[
+            Value::String(neo_hash),
+            Value::String("totalSupply".to_string()),
+            Value::Array(Vec::new()),
+            Value::Array(Vec::new()),
+            Value::Bool(true),
+        ],
+    )
+    .expect_err("invokefunction with useDiagnostic=true must be denied by default");
+    assert_eq!(err.code(), RpcError::access_denied().code());
+
+    let err = (debug_trace_script.callback())(&server, &[Value::String(script.to_string())])
+        .expect_err("experimental_debugtracescript must be denied by default");
+    assert_eq!(err.code(), RpcError::access_denied().code());
+
+    let err = (agent_sim.callback())(&server, &[Value::String(script.to_string())])
+        .expect_err("experimental_agentsimulatetransaction must be denied by default");
+    assert_eq!(err.code(), RpcError::access_denied().code());
+
+    // Normal invokescript without diagnostics still succeeds when allow_diagnostic is false.
+    let ok = (invokescript.callback())(&server, &[Value::String(script.to_string())])
+        .expect("invokescript without diagnostics succeeds");
+    assert_eq!(ok.get("state").and_then(Value::as_str), Some("HALT"));
+    assert!(ok.get("diagnostics").is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn invokescript_with_diagnostics_includes_invoked_contract() {
+    let config = RpcServerConfig {
+        allow_diagnostic: true,
+        ..Default::default()
+    };
+    let server = make_server(config);
     let handlers = RpcServerSmartContract::register_handlers();
     let invokescript = find_handler(&handlers, "invokescript");
 
@@ -465,7 +522,11 @@ async fn invokescript_with_diagnostics_includes_invoked_contract() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn invokescript_with_diagnostics_caps_call_loop_without_overflow() {
-    let server = make_server(RpcServerConfig::default());
+    let config = RpcServerConfig {
+        allow_diagnostic: true,
+        ..Default::default()
+    };
+    let server = make_server(config);
     let handlers = RpcServerSmartContract::register_handlers();
     let invokescript = find_handler(&handlers, "invokescript");
 

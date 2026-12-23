@@ -219,6 +219,10 @@ pub struct RpcServerConfig {
         alias = "UnhandledExceptionPolicy"
     )]
     pub exception_policy: UnhandledExceptionPolicy,
+    /// Whether read-only invocations and debug trace endpoints may enable VM diagnostics.
+    /// Defaults to `false` (`RpcServersSettings.AllowDiagnostic`, Neo v3.11.6).
+    #[serde(default, alias = "AllowDiagnostic")]
+    pub allow_diagnostic: bool,
     /// Opt-in flag enabling non-standard `experimental_*` RPC methods.
     /// Defaults to `false` so standard builds match C# Neo N3's RPC surface.
     #[serde(default, alias = "EnableExperimentalMethods")]
@@ -567,6 +571,7 @@ impl Default for RpcServerConfig {
             max_sessions_per_client: Self::default_max_sessions_per_client(),
             session_max_lifetime_time: Self::default_session_max_lifetime_seconds(),
             exception_policy: Self::default_exception_policy(),
+            allow_diagnostic: false,
             enable_experimental_methods: false,
             enable_mcp: false,
         }

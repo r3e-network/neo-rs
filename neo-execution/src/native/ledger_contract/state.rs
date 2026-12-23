@@ -22,6 +22,8 @@ use neo_vm::VmState as VMState;
 
 const RECORD_KIND_TRANSACTION: u8 = 0x01;
 const RECORD_KIND_CONFLICT_STUB: u8 = 0x02;
+/// Hash-only presence record used by compact v2 import for transactions below the traceable window.
+pub(crate) const RECORD_KIND_HASH_ONLY: u8 = 0x03;
 const STACK_ITEM_INTEGER: u8 = 0x21;
 const STACK_ITEM_BYTE_STRING: u8 = 0x28;
 const STACK_ITEM_STRUCT: u8 = 0x41;
@@ -169,6 +171,7 @@ fn encode_u8_bigint_stack(value: u8, buf: &mut [u8; 3]) -> usize {
 pub(super) enum TransactionStateRecord {
     Full(PersistedTransactionState),
     ConflictStub { block_index: u32 },
+    HashOnly { block_index: u32 },
 }
 
 pub(super) fn serialize_trimmed_block(trimmed: &TrimmedBlock) -> Result<Vec<u8>> {
@@ -283,6 +286,12 @@ pub(super) fn serialize_transaction_record(record: &TransactionStateRecord) -> R
             out.push(STACK_ITEM_STRUCT);
             out.push(0x01);
             write_serialized_u32_bigint(&mut out, *block_index);
+            Ok(out)
+        }
+        TransactionStateRecord::HashOnly { block_index } => {
+            let mut out = Vec::with_capacity(5);
+            out.push(RECORD_KIND_HASH_ONLY);
+            out.extend_from_slice(&block_index.to_le_bytes());
             Ok(out)
         }
     }
@@ -468,6 +477,12 @@ pub(super) fn deserialize_transaction_record(bytes: &[u8]) -> Result<Transaction
                 .read_u32()
                 .map_err(|e| Error::invalid_data(format!("invalid conflict block index: {e}")))?;
             Ok(TransactionStateRecord::ConflictStub { block_index })
+        }
+        RECORD_KIND_HASH_ONLY => {
+            let block_index = reader
+                .read_u32()
+                .map_err(|e| Error::invalid_data(format!("invalid hash-only block index: {e}")))?;
+            Ok(TransactionStateRecord::HashOnly { block_index })
         }
         _ => Err(Error::invalid_data("unknown transaction state record kind")),
     }
@@ -668,6 +683,16 @@ mod tests {
             };
             assert_eq!(block_index, index);
         }
+
+        let hash_only =
+            serialize_transaction_record(&TransactionStateRecord::HashOnly { block_index: 42 })
+                .expect("hash-only");
+        let TransactionStateRecord::HashOnly { block_index } =
+            deserialize_transaction_record(&hash_only).expect("decode hash-only")
+        else {
+            panic!("expected hash-only record");
+        };
+        assert_eq!(block_index, 42);
 
         // Verify in-place VM-state patch handles 2-byte `NONE` -> 3-byte `HALT`/`FAULT`
         // growth without falling back to a full copy.

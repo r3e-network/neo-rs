@@ -23,6 +23,7 @@ const CSHARP_V3_11_3_RPC_SERVER_JSON: &str = r#"{
         "MaxRequestBodySize": 1048576,
         "MaxBatchSize": 10,
         "MaxItemResponseSize": 102400,
+        "AllowDiagnostic": false,
         "MaxResultStackSize": 2147483647,
         "MaxNotificationsSize": 2147483647,
         "MaxConcurrentConnections": 40,
@@ -61,7 +62,8 @@ fn rpc_server_config_loads_csharp_settings() {
     let config: RpcServerConfig =
         serde_json::from_value(server.clone()).expect("deserialize config");
 
-    assert_eq!(config.network, 860_833_102);
+    assert_eq!(config.network, RpcServerConfig::default().network);
+    assert!(!config.allow_diagnostic);
     assert_eq!(config.port, 10332);
     assert_eq!(config.bind_address, IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)));
     assert_eq!(config.ssl_cert, "");
@@ -91,6 +93,11 @@ fn rpc_server_config_loads_csharp_settings() {
     assert_eq!(config.session_expiration_time, 60);
     assert_eq!(config.find_storage_page_size, 50);
     assert!(!config.enable_experimental_methods);
+
+    let enabled: RpcServerConfig =
+        serde_json::from_value(serde_json::json!({ "AllowDiagnostic": true }))
+            .expect("deserialize AllowDiagnostic=true");
+    assert!(enabled.allow_diagnostic);
 }
 
 #[test]

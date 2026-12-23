@@ -23,20 +23,18 @@ pub(crate) fn url_selects_ngd_package(url: &str) -> bool {
     if trimmed.is_empty() {
         return false;
     }
-    let lower = trimmed.to_ascii_lowercase();
-    let path = lower.split(['?', '#']).next().unwrap_or(&lower);
-    if path.ends_with(".acc") || path.ends_with(".acc.zip") {
+    let Ok(parsed) = reqwest::Url::parse(trimmed) else {
+        return false;
+    };
+    let lower_path = parsed.path().to_ascii_lowercase();
+    if lower_path.ends_with(".acc") || lower_path.ends_with(".acc.zip") {
         return true;
     }
-    if let Ok(parsed) = reqwest::Url::parse(trimmed) {
-        if parsed
-            .host_str()
-            .is_some_and(|host| host.eq_ignore_ascii_case(NGD_HOST))
-        {
-            return true;
-        }
-    }
-    lower.contains(NGD_HOST)
+    parsed.host_str().is_some_and(|host| {
+        let host = host.trim_end_matches('.');
+        host.eq_ignore_ascii_case(NGD_HOST)
+            || host.to_ascii_lowercase().ends_with(&format!(".{NGD_HOST}"))
+    })
 }
 
 /// Returns true when `url` is the published MainNet `NCSP v2` catalog.
@@ -104,14 +102,33 @@ mod tests {
     fn url_selects_ngd_package_for_acc_and_ngd_hosts() {
         assert!(url_selects_ngd_package(NGD_CATALOG_URL));
         assert!(url_selects_ngd_package(
+            "https://cdn.sync.ngd.network/config.json"
+        ));
+        assert!(url_selects_ngd_package(
             "https://sync.ngd.network/mainnet/chain.0.acc.zip"
         ));
         assert!(url_selects_ngd_package(
             "https://mirror.example.com/chain.0.acc"
         ));
+        assert!(url_selects_ngd_package(
+            "https://mirror.example.com/chain.0.acc?token=1"
+        ));
         assert!(!url_selects_ngd_package(NCSP_MAINNET_CATALOG_URL));
         assert!(!url_selects_ngd_package(
             "https://pub-7f54f8494e324512bd06c0d9fa3d86b8.r2.dev/mainnet/mainnet-15929943.ncsp"
+        ));
+        // Host/query/path spoofing must never match the NGD host allowlist.
+        assert!(!url_selects_ngd_package(
+            "https://evil.example/config.json?ref=sync.ngd.network"
+        ));
+        assert!(!url_selects_ngd_package(
+            "https://evilsync.ngd.network/config.json"
+        ));
+        assert!(!url_selects_ngd_package(
+            "https://evil.example/sync.ngd.network/config.json"
+        ));
+        assert!(!url_selects_ngd_package(
+            "https://evil.example/config.json?file=chain.0.acc"
         ));
     }
 

@@ -11,6 +11,13 @@ use std::mem;
 use std::sync::{Arc, OnceLock};
 
 const MAX_STORAGE_KEY_SIZE: usize = 64;
+/// Maximum raw key byte length in the MPT (`4 B TemporaryStorage id + 1 B prefix + 8 B validTill + 4 B contract id + 64 B key = 81 B`,
+/// matching Neo `v3.11.6` `MPTTrie.Node.MaxKeyLength`).
+const MAX_RAW_KEY_BYTES: usize = mem::size_of::<i32>()
+    + 1
+    + mem::size_of::<u64>()
+    + mem::size_of::<i32>()
+    + MAX_STORAGE_KEY_SIZE;
 /// Maximum MPT leaf value byte length matching C# `Neo.Cryptography.MPTTrie.Node.MaxValueLength`
 /// (`byte.MaxValue * 514 + 5`, i.e. `131_070 + 5` bytes).
 const MAX_STORAGE_VALUE_SIZE: usize = u8::MAX as usize * 514 + 5;
@@ -19,8 +26,9 @@ const MAX_STORAGE_VALUE_SIZE: usize = u8::MAX as usize * 514 + 5;
 pub const BRANCH_CHILD_COUNT: usize = 17;
 /// Index used by branch nodes to store their value.
 pub const BRANCH_VALUE_INDEX: usize = BRANCH_CHILD_COUNT - 1;
-/// Maximum key length when expressed as nibbles (matches C# `ApplicationEngine` constraints).
-pub const MAX_KEY_LENGTH: usize = (MAX_STORAGE_KEY_SIZE + mem::size_of::<i32>()) * 2;
+/// Maximum key length when expressed as nibbles (`162` nibbles = `81` raw bytes,
+/// matching Neo `v3.11.6` `MPTTrie.Node.MaxKeyLength`).
+pub const MAX_KEY_LENGTH: usize = MAX_RAW_KEY_BYTES * 2;
 /// Maximum value length supported by the trie (`MaxStorageValueSize + sizeof(bool)` = `131_076`,
 /// matching C# `Trie.MaxValueLength`).
 pub const MAX_VALUE_LENGTH: usize = MAX_STORAGE_VALUE_SIZE + mem::size_of::<bool>();

@@ -619,6 +619,9 @@ impl NodeConfig {
         if let Some(page_size) = self.rpc.find_storage_page_size {
             server.insert("find_storage_page_size".into(), json!(page_size));
         }
+        if let Some(allow_diagnostic) = self.rpc.allow_diagnostic {
+            server.insert("allow_diagnostic".into(), json!(allow_diagnostic));
+        }
         if self.rpc.auth_enabled {
             if let Some(user) = &self.rpc.rpc_user {
                 server.insert("rpc_user".into(), json!(user));

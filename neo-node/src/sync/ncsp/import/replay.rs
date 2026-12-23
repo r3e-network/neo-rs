@@ -42,7 +42,9 @@ pub(crate) fn import_ncsp_file(system: &Arc<NeoSystem>, path: &Path) -> Result<I
     }
     let started = Instant::now();
     let mut pqc_sig_verified = false;
-    if let Some(pinned_pk) = super::super::detached_signature::pinned_pubkey_from_env()? {
+    if let Some(pinned_pk) =
+        super::super::published_trust::v1_verifying_pubkey(system.settings().network)?
+    {
         let mut sig_path = path.as_os_str().to_os_string();
         sig_path.push(".sig");
         super::super::detached_signature::verify_ncsp_file_pqc_signature(

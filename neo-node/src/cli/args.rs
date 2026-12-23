@@ -459,7 +459,7 @@ pub(crate) struct NodeCli {
     #[arg(long, requires = "export_ncsp", help_heading = "Sync & Maintenance")]
     pub export_ncsp_state: bool,
 
-    /// Pinned state root accepted by `NCSP v2` import (`ROOT` or `HEIGHT:ROOT`).
+    /// Pinned state root accepted by `NCSP v2` import (`HEIGHT:ROOT`).
     #[arg(
         long,
         value_name = "HEIGHT:ROOT",

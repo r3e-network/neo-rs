@@ -91,6 +91,9 @@ impl RpcServerApplicationLogs {
         let hash = expect_hex_hash_param(params, 0, "experimental_debugtracetransaction")?;
         let opts = Self::parse_trace_options(params)?;
         if opts.replay {
+            if !server.settings().allow_diagnostic {
+                return Err(RpcError::access_denied());
+            }
             if opts.strict_historical {
                 return Err(invalid_params(
                     "Exact historical pre-block state is unavailable for replay",
@@ -167,6 +170,9 @@ impl RpcServerApplicationLogs {
         let hash = expect_hex_hash_param(params, 0, "experimental_debugtraceblock")?;
         let opts = Self::parse_trace_options(params)?;
         if opts.replay {
+            if !server.settings().allow_diagnostic {
+                return Err(RpcError::access_denied());
+            }
             if opts.strict_historical {
                 return Err(invalid_params(
                     "Exact historical pre-block state is unavailable for replay",
@@ -433,9 +439,33 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn debug_trace_replay_options_flamegraph_and_strict_historical_guard() {
-        let server = RpcServer::new(test_system(), Default::default());
+        let disabled_server = RpcServer::new(test_system(), Default::default());
         let handlers = RpcServerApplicationLogs::register_handlers();
         let tx_handler = find_handler(&handlers, "experimental_debugtracetransaction");
+        let block_handler = find_handler(&handlers, "experimental_debugtraceblock");
+
+        // Diagnostic replay must fail closed with AccessDenied when allow_diagnostic is false.
+        let replay_params = [
+            Value::String(UInt256::zero().to_string()),
+            Value::String("neodbg".into()),
+            json!({ "replay": true }),
+        ];
+        assert_eq!(
+            (tx_handler.callback())(&disabled_server, &replay_params)
+                .expect_err("replay without allow_diagnostic must fail")
+                .code(),
+            RpcError::access_denied().code()
+        );
+        assert_eq!(
+            (block_handler.callback())(&disabled_server, &replay_params)
+                .expect_err("block replay without allow_diagnostic must fail")
+                .code(),
+            RpcError::access_denied().code()
+        );
+
+        let mut cfg = crate::RpcServerConfig::default();
+        cfg.allow_diagnostic = true;
+        let server = RpcServer::new(test_system(), cfg);
 
         // strictHistorical must fail closed honestly when pre-block snapshots are absent.
         let strict_params = [

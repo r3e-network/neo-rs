@@ -101,13 +101,14 @@ pub(super) fn verify_epoch_anchor(
     Ok(true)
 }
 
-/// Verifies the tip state-root committee witness already carried in the package.
+/// Verifies the tip state-root committee witness already carried in the package
+/// against the supplied snapshot.
 ///
 /// When a witness is present, production and test imports run `StateRoot.Verify`
-/// against designated state validators in the imported snapshot. A missing
-/// witness returns `Ok(false)` so the caller can accept an external signed root.
-pub(crate) fn verify_tip_state_root_witness(
-    system: &NeoSystem,
+/// against designated state validators in the snapshot. A missing witness returns
+/// `Ok(false)` so the caller can accept an external signed root.
+pub(crate) fn verify_tip_state_root_witness_with_snapshot(
+    snapshot: &neo_storage::persistence::PersistenceDataCache,
     anchor: &EpochRootAnchor,
     settings: &ProtocolSettings,
 ) -> Result<bool> {
@@ -119,8 +120,6 @@ pub(crate) fn verify_tip_state_root_witness(
     };
     let mut state_root = StateRoot::new_current(anchor.height, anchor.root_hash);
     state_root.witness = Some(witness.clone());
-    let cache = system.store_cache();
-    let snapshot = cache.data_cache();
     if !state_root.verify(settings, snapshot) {
         bail!(
             "NCSP v2 StateRoot witness verification failed at height {}",
@@ -130,8 +129,18 @@ pub(crate) fn verify_tip_state_root_witness(
     Ok(true)
 }
 
-pub(crate) fn verify_tip_header_witness(
+/// Verifies the tip state-root committee witness already carried in the package.
+pub(crate) fn verify_tip_state_root_witness(
     system: &NeoSystem,
+    anchor: &EpochRootAnchor,
+    settings: &ProtocolSettings,
+) -> Result<bool> {
+    let cache = system.store_cache();
+    verify_tip_state_root_witness_with_snapshot(cache.data_cache(), anchor, settings)
+}
+
+pub(crate) fn verify_tip_header_witness_with_snapshot(
+    snapshot: &neo_storage::persistence::PersistenceDataCache,
     tip_header: &Header,
     settings: &ProtocolSettings,
 ) -> Result<()> {
@@ -139,8 +148,6 @@ pub(crate) fn verify_tip_header_witness(
         return Ok(());
     }
     let validators_count = usize::try_from(settings.validators_count.max(1)).unwrap_or(7);
-    let cache = system.store_cache();
-    let snapshot = cache.data_cache();
     let validators = NeoToken::new()
         .get_next_block_validators_snapshot(snapshot, validators_count, settings)
         .map_err(|e| anyhow::anyhow!("compute validators for tip witness verification: {e}"))?;
@@ -159,6 +166,15 @@ pub(crate) fn verify_tip_header_witness(
         );
     }
     Ok(())
+}
+
+pub(crate) fn verify_tip_header_witness(
+    system: &NeoSystem,
+    tip_header: &Header,
+    settings: &ProtocolSettings,
+) -> Result<()> {
+    let cache = system.store_cache();
+    verify_tip_header_witness_with_snapshot(cache.data_cache(), tip_header, settings)
 }
 
 pub(super) fn collect_config_and_policy_activations(system: &NeoSystem) -> BTreeSet<u32> {

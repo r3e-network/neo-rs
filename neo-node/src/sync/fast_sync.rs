@@ -331,6 +331,37 @@ pub(crate) fn storage_dir_is_fresh(path: &str) -> bool {
     }
 }
 
+/// Determines whether fast sync must fetch and verify a detached `.sig`
+/// `ML-DSA-65` envelope for a downloaded `.ncsp` package.
+fn fast_sync_requires_ncsp_pqc_sig(
+    version: u8,
+    network: u32,
+    env_pqc_pin: bool,
+    is_test: bool,
+) -> bool {
+    env_pqc_pin || (!is_test && (version == 2 || (version == 1 && network == MAINNET_MAGIC)))
+}
+
+/// Rejects fast-sync bootstrap of a full-chain `.ncsp` package (`start == 0`)
+/// when the local store already has blocks above genesis, preventing accidental
+/// store wipes of a lagging chain.
+fn ensure_ncsp_bootstrap_allowed_for_height(
+    package_path: &str,
+    package_start: u32,
+    local_height: u32,
+) -> Result<()> {
+    if local_height > 0
+        && package_start == 0
+        && package_path.to_ascii_lowercase().ends_with(".ncsp")
+    {
+        bail!(
+            "fast sync: refusing to overwrite existing chain at height {local_height} with full NCSP snapshot '{package_path}'; \
+             use a fresh --storage directory or remove existing chain data first"
+        );
+    }
+    Ok(())
+}
+
 /// Runs the automatic NGD or custom-URL package bootstrap on the live system.
 ///
 /// In catalog mode (default), this is a no-op when the local chain already
@@ -379,6 +410,7 @@ pub(crate) async fn run_ngd_fast_sync(
                 );
             };
             validate_http_url(&package.path, "fast sync catalog package")?;
+            ensure_ncsp_bootstrap_allowed_for_height(&package.path, package.start, local_height)?;
             info!(
                 target: "neo::fast_sync",
                 catalog = %catalog_url,
@@ -431,7 +463,15 @@ pub(crate) async fn run_ngd_fast_sync(
             .ok()
             .flatten()
             .unwrap_or(0);
-        let require_pqc_sig = env_pqc_pin || (version == 2 && !cfg!(test));
+        if version == 2 && system.current_block_index() > 0 {
+            bail!(
+                "fast sync: refusing to wipe existing chain at height {} for NCSP v2 import; \
+                 use a fresh --storage directory or remove existing chain data first",
+                system.current_block_index()
+            );
+        }
+        let require_pqc_sig =
+            fast_sync_requires_ncsp_pqc_sig(version, network, env_pqc_pin, cfg!(test));
         if !require_pqc_sig && expected_md5.is_some() {
             warn!(
                 target: "neo::fast_sync",

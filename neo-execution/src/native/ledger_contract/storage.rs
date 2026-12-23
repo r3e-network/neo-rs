@@ -105,7 +105,11 @@ impl LedgerContract {
     where
         S: ReadOnlyStoreGeneric<StorageKey, StorageItem>,
     {
-        Ok(self.try_read_transaction_state(snapshot, hash)?.is_some())
+        let key = transaction_storage_key(self.id, hash);
+        Ok(matches!(
+            self.read_transaction_record(snapshot, &key)?,
+            Some(TransactionStateRecord::Full(_) | TransactionStateRecord::HashOnly { .. })
+        ))
     }
 
     /// Checks whether a conflict stub for `hash` is stored for one of `signers` and
@@ -175,7 +179,9 @@ impl LedgerContract {
         let key = transaction_storage_key(self.id, hash);
         match self.read_transaction_record(snapshot, &key)? {
             None => Ok(TransactionPresence::Absent),
-            Some(TransactionStateRecord::Full(_)) => Ok(TransactionPresence::Exists),
+            Some(TransactionStateRecord::Full(_) | TransactionStateRecord::HashOnly { .. }) => {
+                Ok(TransactionPresence::Exists)
+            }
             Some(TransactionStateRecord::ConflictStub {
                 block_index: stub_index,
             }) => {
@@ -799,6 +805,93 @@ impl LedgerContract {
         Ok(())
     }
 
+    /// Writes one already-executed block and its transaction records without
+    /// running the VM.
+    ///
+    /// Storage order matches C# `LedgerContract.OnPersist`: the height index and
+    /// trimmed block are written first, then each transaction's full state
+    /// (including the supplied VM state), then that transaction's `Conflicts`
+    /// stubs. A later transaction in the same block therefore replaces an
+    /// earlier conflict stub that named it.
+    pub fn stage_anchor_block_with_vm_states(
+        &self,
+        snapshot: &PersistenceDataCache,
+        block: &Block,
+        vm_states: &[u8],
+    ) -> Result<()> {
+        if vm_states.len() != block.transactions.len() {
+            return Err(Error::native_contract(format!(
+                "anchor block {} has {} transactions but {} VM states",
+                block.index(),
+                block.transactions.len(),
+                vm_states.len()
+            )));
+        }
+        let block_index = block.index();
+        let mut tx_hashes = Vec::with_capacity(block.transactions.len());
+        for tx in &block.transactions {
+            tx_hashes.push(
+                tx.try_hash()
+                    .map_err(|e| Error::serialization(e.to_string()))?,
+            );
+        }
+        self.store_payload_block_headers_and_trimmed(snapshot, &block.header, &tx_hashes)?;
+        for ((tx, tx_hash), vm_state) in block
+            .transactions
+            .iter()
+            .zip(tx_hashes.iter())
+            .zip(vm_states.iter())
+        {
+            let tx_bytes = serialize_transaction_state_direct(tx, block_index, *vm_state)?;
+            put_item(
+                snapshot,
+                self.transaction_storage_key(tx_hash),
+                StorageItem::from_bytes(tx_bytes),
+            );
+            let conflicts: Vec<UInt256> = tx
+                .attributes()
+                .iter()
+                .filter_map(|attr| match attr {
+                    neo_protocol::payloads::TransactionAttribute::Conflicts(conflict) => {
+                        Some(conflict.hash)
+                    }
+                    _ => None,
+                })
+                .collect();
+            if conflicts.is_empty() {
+                continue;
+            }
+            let signer_accounts: Vec<UInt160> =
+                tx.signers().iter().map(|signer| signer.account).collect();
+            for conflict_hash in conflicts {
+                self.persist_conflict_stub(
+                    snapshot,
+                    &conflict_hash,
+                    block_index,
+                    &signer_accounts,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Stores only the height-to-hash index entry for `index`.
+    ///
+    /// Used by compact imports that keep the parent hash of the traceable
+    /// window without retaining that parent block body.
+    pub fn stage_block_hash_index(
+        &self,
+        snapshot: &PersistenceDataCache,
+        index: u32,
+        hash: &UInt256,
+    ) {
+        put_item(
+            snapshot,
+            block_hash_storage_key(self.id, index),
+            StorageItem::from_bytes(hash.as_ref().to_vec()),
+        );
+    }
+
     /// Applies a batch of transaction VM state updates in order.
     pub fn update_transaction_vm_states(
         &self,
@@ -965,5 +1058,84 @@ mod fast_persist_tests {
         LedgerContract::update_transaction_vm_state_static(&cache, &hash, VMState::FAULT)
             .expect("patch fault");
         assert_eq!(cache.get(&key).unwrap().to_value(), canonical_fault);
+    }
+
+    #[test]
+    fn hash_only_record_and_stage_helpers_preserve_presence_and_index() {
+        let ledger = LedgerContract::new();
+        let cache = PersistenceDataCache::new(false);
+
+        let hist_hash = UInt256::from([0xABu8; 32]);
+        let encoded_hash_only =
+            serialize_transaction_record(&TransactionStateRecord::HashOnly { block_index: 5 })
+                .expect("encode hash-only");
+        cache.add(
+            ledger.transaction_storage_key(&hist_hash),
+            StorageItem::from_bytes(encoded_hash_only),
+        );
+        assert!(
+            ledger
+                .contains_transaction(&cache, &hist_hash)
+                .expect("contains hash-only")
+        );
+        assert_eq!(
+            ledger
+                .check_transaction_presence(&cache, &hist_hash, &[], 100, 50)
+                .expect("presence hash-only"),
+            TransactionPresence::Exists
+        );
+        assert!(
+            ledger
+                .get_transaction_state(&cache, &hist_hash)
+                .expect("state hash-only")
+                .is_none()
+        );
+
+        let parent_hash = UInt256::from([0x11u8; 32]);
+        ledger.stage_block_hash_index(&cache, 9, &parent_hash);
+        assert_eq!(
+            ledger
+                .get_block_hash_by_index(&cache, 9)
+                .expect("block hash 9"),
+            Some(parent_hash)
+        );
+
+        let mut tx = neo_protocol::payloads::Transaction::new();
+        tx.set_nonce(12);
+        tx.set_valid_until_block(100);
+        tx.set_script(vec![0x40]);
+        tx.set_signers(vec![neo_protocol::payloads::Signer::new(
+            UInt160::from([0x33u8; 20]),
+            neo_primitives::WitnessScope::CALLED_BY_ENTRY,
+        )]);
+        tx.set_witnesses(vec![Witness::new_with_scripts(vec![0x01], vec![0x41])]);
+        let tx_hash = tx.try_hash().expect("tx hash");
+        let header = Header::from_parts(
+            0,
+            parent_hash,
+            tx_hash,
+            1_700_000_000_000,
+            7,
+            10,
+            0,
+            UInt160::from([0x22u8; 20]),
+            Witness::new(),
+            None,
+        );
+        let block = Block::from_parts(header, vec![tx]);
+        ledger
+            .stage_anchor_block_with_vm_states(&cache, &block, &[VMState::HALT.to_byte()])
+            .expect("stage anchor block");
+        let stored_tx = ledger
+            .get_transaction_state(&cache, &tx_hash)
+            .expect("read staged tx")
+            .expect("staged tx present");
+        assert_eq!(stored_tx.block_index(), 10);
+        assert_eq!(stored_tx.vm_state(), VMState::HALT);
+        assert!(
+            ledger
+                .stage_anchor_block_with_vm_states(&cache, &block, &[])
+                .is_err()
+        );
     }
 }

@@ -11,6 +11,7 @@ use neo_protocol::payloads::signer::Signer;
 use neo_protocol::payloads::{Block, Header, Transaction};
 use neo_protocol::signing_data::get_sign_data_vec;
 use neo_protocol::witness::Witness;
+use neo_storage::persistence::ReadOnlyStoreGeneric;
 use neo_storage::persistence::StoreProvider;
 use neo_storage::persistence::providers::MemoryStoreProvider;
 use neo_system::NeoSystem;
@@ -662,6 +663,115 @@ async fn ncsp_v2_state_matches_source_and_mutated_packages_fail_closed() {
     );
     println!(
         "ncsp v2 mutation corpus: rejected={rejected} accepted_equivalent={accepted_equivalent}"
+    );
+
+    src.shutdown().await.expect("shutdown src");
+    dst.shutdown().await.expect("shutdown dst");
+}
+
+#[tokio::test]
+async fn ncsp_v2_refuses_to_wipe_non_empty_lagging_chain() {
+    isolate_ncsp_trust_env();
+    let (mut settings, signing_key, bft_addr) = make_single_validator_settings();
+    settings.max_traceable_blocks = 16;
+    let (src, blocks) = build_hybrid_chain(&settings, &signing_key, bft_addr);
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let pkg = tmp.path().join("valid.ncsp");
+    export_ncsp_v2(
+        src.store().as_ref(),
+        &settings,
+        ExportNcspV2Options {
+            tip: 60,
+            traceable_window: None,
+            zstd_level: 3,
+        },
+        &pkg,
+    )
+    .expect("export v2");
+
+    // Advance destination chain to height 3 so it represents a lagging non-empty store.
+    let dst = make_test_system(settings.clone());
+    for block in blocks.iter().take(3) {
+        dst.persist_block(block.clone()).expect("persist block");
+    }
+    assert_eq!(dst.current_block_index(), 3);
+    let height_3_hash = blocks[2].hash();
+
+    let err = import_ncsp_file(&dst, &pkg)
+        .expect_err("NCSP v2 import must refuse to wipe a non-empty lagging chain");
+    assert!(
+        err.to_string().contains("non-empty chain"),
+        "unexpected error: {err}"
+    );
+    // Existing store data must remain completely intact.
+    assert_eq!(dst.current_block_index(), 3);
+    let ledger = LedgerContract::new();
+    assert_eq!(
+        ledger.current_hash(&dst.store_cache()).expect("hash"),
+        height_3_hash
+    );
+
+    src.shutdown().await.expect("shutdown src");
+    dst.shutdown().await.expect("shutdown dst");
+}
+
+#[tokio::test]
+async fn ncsp_v2_rejects_bad_tip_witness_without_wiping_store() {
+    isolate_ncsp_trust_env();
+    let (mut settings, signing_key, bft_addr) = make_single_validator_settings();
+    settings.max_traceable_blocks = 16;
+    let (src, _blocks) = build_hybrid_chain(&settings, &signing_key, bft_addr);
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let pkg = tmp.path().join("valid.ncsp");
+    export_ncsp_v2(
+        src.store().as_ref(),
+        &settings,
+        ExportNcspV2Options {
+            tip: 60,
+            traceable_window: None,
+            zstd_level: 3,
+        },
+        &pkg,
+    )
+    .expect("export v2");
+
+    // Rewrite manifest with a corrupted tip_header BFT witness.
+    let bad_witness_pkg = tmp.path().join("bad_tip_witness.ncsp");
+    let mut f = std::fs::File::open(&pkg).expect("open valid");
+    let (_hdr, mut manifest) = format::read_v2_manifest(&mut f).expect("read v2 manifest");
+    let mut inv = manifest.tip_header.witness.invocation_script().to_vec();
+    let ver = manifest.tip_header.witness.verification_script().to_vec();
+    *inv.last_mut().expect("non-empty tip witness") ^= 0xFF;
+    manifest.tip_header.witness = Witness::new_with_scripts(inv, ver);
+    let mut rest = Vec::new();
+    std::io::Read::read_to_end(&mut f, &mut rest).expect("read frames");
+    let mut out = std::fs::File::create(&bad_witness_pkg).expect("create bad pkg");
+    format::write_v2_manifest(&mut out, &manifest, 3).expect("write v2 manifest");
+    std::io::Write::write_all(&mut out, &rest).expect("write frames");
+    drop(out);
+
+    let dst = make_test_system(settings.clone());
+    // Plant a sentinel key in the fresh store; if preflight rejects before wipe_store,
+    // the sentinel and genesis state remain untouched.
+    let sentinel_key = neo_storage::StorageKey::from_slice(999, b"pre-wipe-sentinel");
+    {
+        let mut cache = neo_storage::persistence::StoreCache::new_from_store(dst.store(), false);
+        cache.update(
+            sentinel_key.clone(),
+            neo_storage::StorageItem::from_bytes(b"intact".to_vec()),
+        );
+        cache.try_commit().expect("commit sentinel");
+    }
+
+    let err = import_ncsp_file(&dst, &bad_witness_pkg)
+        .expect_err("corrupted tip witness must fail closed");
+    assert!(
+        err.to_string().contains("witness"),
+        "unexpected error: {err}"
+    );
+    assert!(
+        dst.store_cache().try_get(&sentinel_key).is_some(),
+        "invalid NCSP v2 package must fail before wiping the store"
     );
 
     src.shutdown().await.expect("shutdown src");

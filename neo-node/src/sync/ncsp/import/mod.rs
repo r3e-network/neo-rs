@@ -5,7 +5,10 @@ mod replay;
 mod verify;
 
 pub(crate) use replay::import_ncsp_file;
-pub(crate) use verify::{verify_tip_header_witness, verify_tip_state_root_witness};
+pub(crate) use verify::{
+    verify_tip_header_witness, verify_tip_header_witness_with_snapshot,
+    verify_tip_state_root_witness, verify_tip_state_root_witness_with_snapshot,
+};
 
 /// Summary metrics returned by [`import_ncsp_file`].
 #[derive(Debug, Clone, PartialEq)]

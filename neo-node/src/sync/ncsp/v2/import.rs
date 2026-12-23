@@ -2,7 +2,7 @@
 
 use super::constants::*;
 use super::ledger_records::conflict_stub_bytes;
-use super::live_state::{compute_state_root, write_state_entries};
+use super::live_state::write_state_entries;
 use super::record_codec::decode_kv_records;
 use super::trusted_root::trusted_state_root_from_env;
 use super::window_payload::CompactPayload;
@@ -11,15 +11,16 @@ use crate::sync::ncsp::format::{
     TAG_SECTION5_ANCHOR_FRAME, decompress_payload, read_v2_manifest, sha256_prefix4,
 };
 use crate::sync::ncsp::import::{
-    ImportNcspSummary, verify_tip_header_witness, verify_tip_state_root_witness,
+    ImportNcspSummary, verify_tip_header_witness_with_snapshot,
+    verify_tip_state_root_witness_with_snapshot,
 };
 use anyhow::{Context, Result, bail};
 use neo_cryptography::MerkleTree;
 use neo_execution::LedgerContract;
 use neo_primitives::UInt256;
 use neo_protocol::ProtocolSettings;
-use neo_protocol::payloads::{Block, Header};
-use neo_storage::persistence::{SeekDirection, StoreCache, store::Store};
+use neo_protocol::payloads::Block;
+use neo_storage::persistence::{PersistenceDataCache, SeekDirection, StoreCache, store::Store};
 use neo_storage::{StorageItem, StorageKey};
 use neo_system::NeoSystem;
 use std::fs::File;
@@ -27,7 +28,6 @@ use std::io::{BufReader, Read};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
-use tracing::info;
 
 pub(super) fn verify_window(manifest: &NcspV2Manifest, blocks: &[(Block, Vec<u8>)]) -> Result<()> {
     let Some((genesis, _)) = blocks.first() else {
@@ -157,6 +157,13 @@ pub(super) fn wipe_store(store: &Arc<dyn Store>) -> Result<()> {
 /// Imports an `NCSP v2` package into `system`.
 pub(crate) fn import_ncsp_v2(system: &Arc<NeoSystem>, path: &Path) -> Result<ImportNcspSummary> {
     let started = Instant::now();
+    let local_height = system.current_block_index();
+    if local_height > 0 {
+        bail!(
+            "NCSP v2 import refuses to wipe a non-empty chain at height {local_height}; \
+             use a fresh --storage directory or remove existing chain data first"
+        );
+    }
     let mut pqc_sig_verified = false;
     let pinned_pk = if cfg!(test) {
         crate::sync::ncsp::detached_signature::pinned_pubkey_from_env()?
@@ -363,6 +370,128 @@ pub(super) fn finish_import_after_first_anchor(
     )
 }
 
+/// Validates every manifest, record, `MaxTraceableBlocks`, `StateRoot` witness,
+/// and `tip_header` BFT witness invariant in memory before touching the live store.
+fn preflight_validate_before_wipe(
+    system: &Arc<NeoSystem>,
+    settings: &ProtocolSettings,
+    manifest: &NcspV2Manifest,
+    state_entries: &[(Vec<u8>, Vec<u8>)],
+    anchor_blocks: &[(Block, Vec<u8>)],
+    payload: &CompactPayload,
+    external_anchors: &[crate::sync::ncsp::external_roots::ExternalTipAnchor],
+) -> Result<()> {
+    let local_height = system.current_block_index();
+    if local_height > 0 {
+        bail!(
+            "NCSP v2 import refuses to wipe a non-empty chain at height {local_height}; \
+             use a fresh --storage directory or remove existing chain data first"
+        );
+    }
+
+    let preflight_snapshot = PersistenceDataCache::new(false);
+    for (key, value) in state_entries {
+        if key.len() < 4 {
+            bail!(
+                "NCSP v2 state entry key is shorter than 4 bytes ({} bytes)",
+                key.len()
+            );
+        }
+        let storage_key = StorageKey::from_bytes(key);
+        if storage_key.id == LEDGER_ID || storage_key.id == STATE_SERVICE_ID {
+            bail!(
+                "NCSP v2 state entry uses excluded contract id {}",
+                storage_key.id
+            );
+        }
+        if storage_key.id < 0 {
+            preflight_snapshot.update(storage_key, StorageItem::from_bytes(value.clone()));
+        }
+    }
+
+    for record in &payload.historical {
+        if record.height == 0 || record.height >= manifest.anchor_window_start {
+            bail!(
+                "NCSP v2 historical hash {} is inside the retained window",
+                record.hash
+            );
+        }
+    }
+
+    for (block, vm_states) in anchor_blocks {
+        if vm_states.len() != block.transactions.len() {
+            bail!(
+                "NCSP v2 anchor block {} has {} transactions but {} VM states",
+                block.index(),
+                block.transactions.len(),
+                vm_states.len()
+            );
+        }
+    }
+
+    let ledger = LedgerContract::new();
+    ledger
+        .set_current_block_state(
+            &preflight_snapshot,
+            &manifest.tip_header.hash(),
+            manifest.tip_height,
+        )
+        .map_err(|e| anyhow::anyhow!("seed preflight current block pointer: {e}"))?;
+
+    let max_traceable = ledger
+        .max_traceable_blocks_snapshot(&preflight_snapshot, settings)
+        .map_err(|e| anyhow::anyhow!("read imported MaxTraceableBlocks: {e}"))?;
+    let required_start = manifest
+        .tip_height
+        .saturating_add(1)
+        .saturating_sub(max_traceable.max(1))
+        .max(1);
+    if manifest.anchor_window_start > required_start {
+        bail!(
+            "NCSP v2 anchor window start {} is shorter than MaxTraceableBlocks {max_traceable} at height {}",
+            manifest.anchor_window_start,
+            manifest.tip_height
+        );
+    }
+
+    let package_witness_verified = verify_tip_state_root_witness_with_snapshot(
+        &preflight_snapshot,
+        &manifest.state_root,
+        settings,
+    )?;
+    let mut external_witness_verified = false;
+    for anchor in external_anchors {
+        if let Some(witness) = &anchor.witness {
+            verify_tip_state_root_witness_with_snapshot(
+                &preflight_snapshot,
+                &crate::sync::ncsp::format::EpochRootAnchor {
+                    height: manifest.tip_height,
+                    root_hash: anchor.root_hash,
+                    witness: Some(witness.clone()),
+                },
+                settings,
+            )?;
+            external_witness_verified = true;
+        }
+    }
+    if !cfg!(test) && !package_witness_verified && !external_witness_verified {
+        bail!(
+            "NCSP v2 import requires a verified committee StateRoot witness at height {}",
+            manifest.tip_height
+        );
+    }
+
+    if manifest.tip_height > 0 {
+        verify_tip_header_witness_with_snapshot(
+            &preflight_snapshot,
+            &manifest.tip_header,
+            settings,
+        )?;
+    }
+
+    Ok(())
+}
+
 pub(super) fn apply_import(
     system: &Arc<NeoSystem>,
     settings: &ProtocolSettings,
@@ -372,6 +501,16 @@ pub(super) fn apply_import(
     payload: &CompactPayload,
     external_anchors: &[crate::sync::ncsp::external_roots::ExternalTipAnchor],
 ) -> Result<()> {
+    preflight_validate_before_wipe(
+        system,
+        settings,
+        manifest,
+        state_entries,
+        anchor_blocks,
+        payload,
+        external_anchors,
+    )?;
+
     if let Some(handlers) = system.state_commit_handlers() {
         if handlers.is_async_pipeline_enabled() {
             handlers
@@ -402,69 +541,8 @@ pub(super) fn apply_import(
         );
     }
 
-    {
-        let mut cache = StoreCache::new_from_store(Arc::clone(&store), false);
-        let ledger = LedgerContract::new();
-        let snapshot = cache.data_cache_arc();
-        ledger
-            .set_current_block_state(
-                snapshot.as_ref(),
-                &manifest.tip_header.hash(),
-                manifest.tip_height,
-            )
-            .map_err(|e| anyhow::anyhow!("write current block pointer before window check: {e}"))?;
-        cache
-            .try_commit()
-            .map_err(|e| anyhow::anyhow!("commit current block pointer: {e}"))?;
-        let max_traceable = ledger
-            .max_traceable_blocks_snapshot(&system.store_cache(), settings)
-            .map_err(|e| anyhow::anyhow!("read imported MaxTraceableBlocks: {e}"))?;
-        let required_start = manifest
-            .tip_height
-            .saturating_add(1)
-            .saturating_sub(max_traceable.max(1))
-            .max(1);
-        if manifest.anchor_window_start > required_start {
-            bail!(
-                "NCSP v2 anchor window start {} is shorter than MaxTraceableBlocks {max_traceable} at height {}",
-                manifest.anchor_window_start,
-                manifest.tip_height
-            );
-        }
-    }
-
-    let package_witness_verified =
-        verify_tip_state_root_witness(system, &manifest.state_root, settings)?;
-    let mut external_witness_verified = false;
-    for anchor in external_anchors {
-        if let Some(witness) = &anchor.witness {
-            verify_tip_state_root_witness(
-                system,
-                &crate::sync::ncsp::format::EpochRootAnchor {
-                    height: manifest.tip_height,
-                    root_hash: anchor.root_hash,
-                    witness: Some(witness.clone()),
-                },
-                settings,
-            )?;
-            external_witness_verified = true;
-        }
-    }
-    if !cfg!(test) && !package_witness_verified && !external_witness_verified {
-        bail!(
-            "NCSP v2 import requires a verified committee StateRoot witness at height {}",
-            manifest.tip_height
-        );
-    }
-
     let mut cache = StoreCache::new_from_store(Arc::clone(&store), false);
     for record in &payload.historical {
-        if record.height == 0 || record.height >= manifest.anchor_window_start {
-            bail!(
-                "NCSP v2 historical hash {} is inside the retained window",
-                record.hash
-            );
-        }
         let mut suffix = Vec::with_capacity(HASH_KEY_SUFFIX);
         suffix.push(PREFIX_TRANSACTION);
         suffix.extend_from_slice(record.hash.as_ref());
@@ -519,10 +597,6 @@ pub(super) fn apply_import(
     cache
         .try_commit()
         .map_err(|e| anyhow::anyhow!("commit anchor ledger: {e}"))?;
-
-    if manifest.tip_height > 0 {
-        verify_tip_header_witness(system, &manifest.tip_header, settings)?;
-    }
 
     if let Some(handlers) = system.state_commit_handlers() {
         handlers

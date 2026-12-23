@@ -110,6 +110,9 @@ pub(crate) fn trace_script_with_diagnostic(
     signers: Option<Vec<Signer>>,
     witnesses: Option<Vec<Witness>>,
 ) -> Result<Value, RpcError> {
+    if !server.settings().allow_diagnostic {
+        return Err(RpcError::access_denied());
+    }
     let diagnostic = Diagnostic::new();
     let invoked = execute_script_with_diagnostic(
         server,
@@ -128,6 +131,9 @@ pub(crate) fn trace_transaction_replay_with_diagnostic(
     tx: neo_protocol::payloads::transaction::Transaction,
     persisting_block: Option<neo_protocol::payloads::block::Block>,
 ) -> Result<Value, RpcError> {
+    if !server.settings().allow_diagnostic {
+        return Err(RpcError::access_denied());
+    }
     let diagnostic = Diagnostic::new();
     let session = Session::new_for_transaction_replay(
         server.system(),
@@ -171,6 +177,9 @@ fn build_trace_envelope(invoked: Value, diagnostic: &Diagnostic) -> Value {
 
 pub(super) fn debug_trace_script(server: &RpcServer, params: &[Value]) -> Result<Value, RpcError> {
     let _span = tracing::info_span!("rpc_debug_trace_script").entered();
+    if !server.settings().allow_diagnostic {
+        return Err(RpcError::access_denied());
+    }
 
     let script = expect_base64_param_with_decode_message(
         params,
@@ -189,6 +198,9 @@ pub(super) fn agent_simulate_transaction(
     params: &[Value],
 ) -> Result<Value, RpcError> {
     let _span = tracing::info_span!("rpc_agent_simulate_transaction").entered();
+    if !server.settings().allow_diagnostic {
+        return Err(RpcError::access_denied());
+    }
     let script = expect_base64_param_with_decode_message(
         params,
         0,
@@ -276,6 +288,9 @@ fn execute_script(
     witnesses: Option<Vec<Witness>>,
     use_diagnostic: bool,
 ) -> Result<Value, RpcError> {
+    if use_diagnostic && !server.settings().allow_diagnostic {
+        return Err(RpcError::access_denied());
+    }
     let diagnostic = use_diagnostic.then(Diagnostic::new);
     execute_script_with_diagnostic(server, script, signers, witnesses, diagnostic)
 }
@@ -287,6 +302,9 @@ fn execute_script_with_diagnostic(
     witnesses: Option<Vec<Witness>>,
     diagnostic: Option<Diagnostic>,
 ) -> Result<Value, RpcError> {
+    if diagnostic.is_some() && !server.settings().allow_diagnostic {
+        return Err(RpcError::access_denied());
+    }
     if let Some(matched) = server
         .system()
         .tx_firewall()
