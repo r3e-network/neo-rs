@@ -1,0 +1,271 @@
+//! External tip anchors fetched from state-validator or seed RPC endpoints.
+//!
+//! Production `NCSP v2` import compares the package tip against independently
+//! served `getstateroot` and `getblockhash` results. Signed roots are verified
+//! later against the imported state-validator set.
+
+use anyhow::{Context, Result, bail};
+use neo_cryptography::Base64;
+use neo_primitives::UInt256;
+use neo_protocol::witness::Witness;
+use serde_json::{Value, json};
+use std::thread;
+use std::time::Duration;
+
+/// Environment variable listing comma-separated RPC URLs used as external tip anchors.
+pub(crate) const STATE_ROOT_RPC_ENV: &str = "NEO_NCSP_STATE_ROOT_RPC";
+/// Fallback endpoint list already used by live state-root reference checks.
+pub(crate) const REFERENCE_ROOTS_RPC_ENV: &str = "NEO_REFERENCE_ROOTS_RPC";
+
+const MAX_RPC_RESPONSE_BYTES: usize = 1024 * 1024;
+
+/// One independently fetched tip state root.
+#[derive(Debug, Clone)]
+pub(crate) struct ExternalTipAnchor {
+    pub(crate) endpoint: String,
+    pub(crate) root_hash: UInt256,
+    pub(crate) block_hash: UInt256,
+    pub(crate) witness: Option<Witness>,
+}
+
+/// Reads configured RPC endpoints. Empty means no external fetch.
+pub(crate) fn configured_rpc_endpoints() -> Result<Vec<String>> {
+    let raw = std::env::var(STATE_ROOT_RPC_ENV)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| {
+            std::env::var(REFERENCE_ROOTS_RPC_ENV)
+                .ok()
+                .filter(|value| !value.trim().is_empty())
+        });
+    let Some(raw) = raw else {
+        if cfg!(test) {
+            return Ok(Vec::new());
+        }
+        return Ok(crate::sync::ncsp::published_trust::default_state_root_rpc_endpoints());
+    };
+    let endpoints: Vec<String> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|endpoint| !endpoint.is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
+    if endpoints.is_empty() {
+        bail!("{STATE_ROOT_RPC_ENV} must contain at least one RPC endpoint");
+    }
+    Ok(endpoints)
+}
+
+/// Fetches tip state roots and block hashes from every configured endpoint.
+pub(crate) fn fetch_external_tip_anchors(height: u32) -> Result<Vec<ExternalTipAnchor>> {
+    let endpoints = configured_rpc_endpoints()?;
+    if endpoints.is_empty() {
+        if cfg!(test) {
+            return Ok(Vec::new());
+        }
+        bail!(
+            "NCSP v2 import requires {STATE_ROOT_RPC_ENV} or {REFERENCE_ROOTS_RPC_ENV} so the tip state root can be checked against an independent RPC"
+        );
+    }
+    thread::Builder::new()
+        .name("ncsp-external-roots".into())
+        .spawn(move || fetch_external_tip_anchors_blocking(&endpoints, height))
+        .context("spawn external state-root fetch")?
+        .join()
+        .map_err(|_| anyhow::anyhow!("external state-root fetch thread panicked"))?
+}
+
+fn fetch_external_tip_anchors_blocking(
+    endpoints: &[String],
+    height: u32,
+) -> Result<Vec<ExternalTipAnchor>> {
+    let client = reqwest::blocking::Client::builder()
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .context("build external state-root RPC client")?;
+    let mut anchors = Vec::with_capacity(endpoints.len());
+    for endpoint in endpoints {
+        anchors.push(fetch_one_tip_anchor(&client, endpoint, height)?);
+    }
+    Ok(anchors)
+}
+
+fn fetch_one_tip_anchor(
+    client: &reqwest::blocking::Client,
+    endpoint: &str,
+    height: u32,
+) -> Result<ExternalTipAnchor> {
+    let root_payload = post_rpc(
+        client,
+        endpoint,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "getstateroot",
+            "params": [height],
+        }),
+    )?;
+    let (root_hash, witness) = parse_state_root_result(&root_payload, height)
+        .with_context(|| format!("parse getstateroot({height}) from {endpoint}"))?;
+    let hash_payload = post_rpc(
+        client,
+        endpoint,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "getblockhash",
+            "params": [height],
+        }),
+    )?;
+    let block_hash = parse_block_hash_result(&hash_payload)
+        .with_context(|| format!("parse getblockhash({height}) from {endpoint}"))?;
+    Ok(ExternalTipAnchor {
+        endpoint: endpoint.to_string(),
+        root_hash,
+        block_hash,
+        witness,
+    })
+}
+
+fn post_rpc(client: &reqwest::blocking::Client, endpoint: &str, body: Value) -> Result<Value> {
+    let response = client
+        .post(endpoint)
+        .json(&body)
+        .send()
+        .with_context(|| format!("query {endpoint}"))?
+        .error_for_status()
+        .with_context(|| format!("RPC HTTP error from {endpoint}"))?;
+    if let Some(len) = response.content_length()
+        && len > MAX_RPC_RESPONSE_BYTES as u64
+    {
+        bail!("RPC response from {endpoint} exceeds {MAX_RPC_RESPONSE_BYTES} bytes");
+    }
+    let bytes = response
+        .bytes()
+        .with_context(|| format!("read RPC response from {endpoint}"))?;
+    if bytes.len() > MAX_RPC_RESPONSE_BYTES {
+        bail!("RPC response from {endpoint} exceeds {MAX_RPC_RESPONSE_BYTES} bytes");
+    }
+    serde_json::from_slice(&bytes).with_context(|| format!("decode JSON from {endpoint}"))
+}
+
+pub(crate) fn parse_state_root_result(
+    payload: &Value,
+    height: u32,
+) -> Result<(UInt256, Option<Witness>)> {
+    if let Some(error) = payload.get("error") {
+        bail!("getstateroot RPC error: {error}");
+    }
+    let result = payload
+        .get("result")
+        .filter(|result| !result.is_null())
+        .context("getstateroot result is missing")?;
+    let index = result
+        .get("index")
+        .and_then(Value::as_u64)
+        .context("getstateroot result has no index")?;
+    if index != u64::from(height) {
+        bail!("getstateroot index {index} does not match requested height {height}");
+    }
+    let root = result
+        .get("roothash")
+        .and_then(Value::as_str)
+        .context("getstateroot result has no roothash")?;
+    let root_hash = UInt256::parse(root).map_err(|e| anyhow::anyhow!("invalid roothash: {e}"))?;
+    let witness = match result.get("witnesses").and_then(Value::as_array) {
+        Some(items) if !items.is_empty() => Some(parse_witness(&items[0])?),
+        _ => None,
+    };
+    Ok((root_hash, witness))
+}
+
+fn parse_block_hash_result(payload: &Value) -> Result<UInt256> {
+    if let Some(error) = payload.get("error") {
+        bail!("getblockhash RPC error: {error}");
+    }
+    let hash = payload
+        .get("result")
+        .and_then(Value::as_str)
+        .context("getblockhash result is missing")?;
+    UInt256::parse(hash).map_err(|e| anyhow::anyhow!("invalid block hash: {e}"))
+}
+
+fn parse_witness(value: &Value) -> Result<Witness> {
+    let invocation = value
+        .get("invocation")
+        .and_then(Value::as_str)
+        .context("state-root witness has no invocation script")?;
+    let verification = value
+        .get("verification")
+        .and_then(Value::as_str)
+        .context("state-root witness has no verification script")?;
+    let invocation = Base64::decode(invocation)
+        .map_err(|e| anyhow::anyhow!("decode state-root invocation script: {e}"))?;
+    let verification = Base64::decode(verification)
+        .map_err(|e| anyhow::anyhow!("decode state-root verification script: {e}"))?;
+    Ok(Witness::new_with_scripts(invocation, verification))
+}
+
+/// Requires every fetched anchor to match the package tip root and hash.
+pub(crate) fn require_matching_external_tip(
+    anchors: &[ExternalTipAnchor],
+    height: u32,
+    root_hash: UInt256,
+    block_hash: UInt256,
+) -> Result<()> {
+    if anchors.is_empty() {
+        if cfg!(test) {
+            return Ok(());
+        }
+        bail!("NCSP v2 import fetched no external tip anchors");
+    }
+    let mut signed = 0usize;
+    for anchor in anchors {
+        if anchor.root_hash != root_hash {
+            bail!(
+                "external state root from {} at height {height} is {}, package root is {root_hash}",
+                anchor.endpoint,
+                anchor.root_hash
+            );
+        }
+        if anchor.block_hash != block_hash {
+            bail!(
+                "external block hash from {} at height {height} is {}, package tip hash is {block_hash}",
+                anchor.endpoint,
+                anchor.block_hash
+            );
+        }
+        if anchor.witness.is_some() {
+            signed += 1;
+        }
+    }
+    if signed == 0 && !cfg!(test) {
+        bail!("no configured RPC returned a state-validator witness for getstateroot({height})");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn external_state_root_parser_requires_matching_height_and_optional_witness() {
+        let root = UInt256::parse(&format!("0x{}", "11".repeat(32))).unwrap();
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "index": 42,
+                "roothash": root.to_string(),
+                "witnesses": []
+            }
+        });
+        let (parsed, witness) = parse_state_root_result(&payload, 42).expect("parse");
+        assert_eq!(parsed, root);
+        assert!(witness.is_none());
+        assert!(parse_state_root_result(&payload, 41).is_err());
+    }
+}

@@ -1,8 +1,9 @@
 //! NGD data-package and custom-URL fast sync.
 //!
 //! One-shot chain bootstrap driven either by a user-specified package/catalog
-//! URL (`--fast-sync-url` / `[fast_sync] url`) or, by default, the official
-//! NGD sync catalog (<https://sync.ngd.network/config.json>). When enabled
+//! URL (`--fast-sync-url` / `[fast_sync] url`) or, by default, the signed
+//! MainNet `NCSP v2` catalog. An explicit NGD catalog or `.acc` URL keeps the
+//! NGD package path. When enabled
 //! (via `[fast_sync]` in the profile, `--fast-sync`, or `--fast-sync-url`),
 //! before joining the P2P network the node:
 //!
@@ -10,8 +11,9 @@
 //!    - if `url` points directly to a package archive (path does not end in
 //!      `.json`), downloads that package directly (optional `md5` verification
 //!      or archive-header sanity check when `md5` is omitted);
-//!    - otherwise fetches the catalog JSON (`url` if `.json`, else `source_url`
-//!      defaulting to NGD), maps the network magic to `n3mainnet` / `n3testnet`,
+//!    - otherwise fetches the catalog JSON (`url` if `.json`, else `source_url`,
+//!      else the MainNet `NCSP v2` catalog or the TestNet NGD catalog), maps
+//!      the network magic to `n3mainnet` / `n3testnet`,
 //!      and picks the smallest package the local chain can resume from;
 //! 2. downloads the package with multi-connection HTTP `Range` segments (8 MiB
 //!    chunks, crash-resumable `.part` + `.part.meta` bitmap, automatic fallback
@@ -45,6 +47,9 @@ use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use tracing::{info, warn};
 
 use crate::config::FastSyncSection;
+
+mod catalog_source;
+pub(crate) use catalog_source::{effective_fast_sync_url, url_selects_ngd_package};
 
 /// Download attempts for outer single-stream fallback (each attempt resumes where possible).
 const DOWNLOAD_ATTEMPTS: u32 = 10;
@@ -239,14 +244,8 @@ fn direct_package_file_name(
     format!("{stem}.{ext}")
 }
 
-fn resolve_download_target(settings: &FastSyncSection) -> Result<DownloadTarget> {
-    let explicit_url = settings
-        .url
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-
-    let raw_url = explicit_url.unwrap_or_else(|| settings.source_url.trim());
+fn resolve_download_target(settings: &FastSyncSection, network: u32) -> Result<DownloadTarget> {
+    let raw_url = catalog_source::effective_fast_sync_url(settings, network);
     let parsed = validate_http_url(raw_url, "fast sync")?;
 
     if url_is_json_catalog(&parsed) {
@@ -320,6 +319,18 @@ fn ngd_network_key(network: u32) -> Result<&'static str> {
     }
 }
 
+/// Returns true when `path` is absent or is an empty directory.
+pub(crate) fn storage_dir_is_fresh(path: &str) -> bool {
+    let path = Path::new(path);
+    if !path.exists() {
+        return true;
+    }
+    match fs::read_dir(path) {
+        Ok(mut entries) => entries.next().is_none(),
+        Err(_) => false,
+    }
+}
+
 /// Runs the automatic NGD or custom-URL package bootstrap on the live system.
 ///
 /// In catalog mode (default), this is a no-op when the local chain already
@@ -333,7 +344,7 @@ pub(crate) async fn run_ngd_fast_sync(
     storage_path: Option<&str>,
     temp_state_verifier: bool,
 ) -> Result<()> {
-    let target = resolve_download_target(settings)?;
+    let target = resolve_download_target(settings, network)?;
     let opts = DownloadOptions::from_connections(settings.connections);
     let cache_dir = PathBuf::from(&settings.cache_dir);
     fs::create_dir_all(&cache_dir)
@@ -414,15 +425,22 @@ pub(crate) async fn run_ngd_fast_sync(
         let mut sig_path = package_path.as_os_str().to_os_string();
         sig_path.push(".sig");
         let sig_path = PathBuf::from(sig_path);
-        let has_pqc_pin = crate::sync::ncsp::pqc_sig::pinned_pubkey_from_env()?.is_some();
-        if !has_pqc_pin && expected_md5.is_some() {
+        let env_pqc_pin =
+            crate::sync::ncsp::detached_signature::pinned_pubkey_from_env()?.is_some();
+        let version = crate::sync::ncsp::peek_ncsp_version(&package_path)
+            .ok()
+            .flatten()
+            .unwrap_or(0);
+        let require_pqc_sig = env_pqc_pin || (version == 2 && !cfg!(test));
+        if !require_pqc_sig && expected_md5.is_some() {
             warn!(
                 target: "neo::fast_sync",
                 package = %package_path.display(),
-                "NCSP v1 package is checked only with legacy 32-hex MD5; set NEO_NCSP_ML_DSA_PUBKEY to require detached ML-DSA-65 signature verification"
+                version,
+                "NCSP package checksum verified; set NEO_NCSP_ML_DSA_PUBKEY to require detached ML-DSA-65 signature verification"
             );
         }
-        if has_pqc_pin {
+        if require_pqc_sig {
             let sig_url = format!("{download_url}.sig");
             let client = reqwest::Client::builder()
                 .connect_timeout(Duration::from_secs(30))
@@ -431,7 +449,7 @@ pub(crate) async fn run_ngd_fast_sync(
             let sig_resp = client.get(&sig_url).send().await?.error_for_status()?;
             let sig_bytes = read_bounded_bytes(
                 sig_resp,
-                crate::sync::ncsp::pqc_sig::NCSP_SIG_ENVELOPE_LEN,
+                crate::sync::ncsp::detached_signature::NCSP_SIG_ENVELOPE_LEN,
                 "fast sync NCSP package ML-DSA-65 signature",
             )
             .await?;
@@ -439,7 +457,7 @@ pub(crate) async fn run_ngd_fast_sync(
                 .with_context(|| format!("write NCSP package signature {}", sig_path.display()))?;
         }
         let summary = crate::sync::ncsp::import_ncsp_file(system, &package_path)
-            .context("fast sync: failed to verify and import the NCSP v1 package")?;
+            .context("fast sync: failed to verify and import the NCSP package")?;
         if !settings.keep_package {
             let _ = fs::remove_file(&sig_path);
         }
@@ -451,7 +469,7 @@ pub(crate) async fn run_ngd_fast_sync(
             epoch_roots_verified = summary.epoch_roots_verified,
             tip_witness_verified = summary.tip_witness_verified,
             elapsed_secs = summary.elapsed_secs,
-            "fast sync: NCSP v1 import complete"
+            "fast sync: NCSP import complete"
         );
     } else {
         if temp_state_verifier && let Some(handlers) = system.state_commit_handlers() {
@@ -547,16 +565,24 @@ async fn fetch_catalog(source_url: &str) -> Result<NgdCatalog> {
         .build()?;
     let response = client.get(source_url).send().await?.error_for_status()?;
     let bytes = read_bounded_bytes(response, MAX_CATALOG_BYTES, "fast sync catalog").await?;
-    if let Some(pinned_pk) = crate::sync::ncsp::pqc_sig::pinned_pubkey_from_env()? {
+    let env_pk = crate::sync::ncsp::detached_signature::pinned_pubkey_from_env()?;
+    let verify_pk = match catalog_source::catalog_signature_policy(source_url) {
+        catalog_source::CatalogSignaturePolicy::None => None,
+        catalog_source::CatalogSignaturePolicy::Required => {
+            Some(crate::sync::ncsp::published_trust::import_verifying_pubkey()?)
+        }
+        catalog_source::CatalogSignaturePolicy::IfPubkeyPresent => env_pk,
+    };
+    if let Some(pinned_pk) = verify_pk {
         let sig_url = format!("{source_url}.sig");
         let sig_resp = client.get(&sig_url).send().await?.error_for_status()?;
         let sig_bytes = read_bounded_bytes(
             sig_resp,
-            crate::sync::ncsp::pqc_sig::NCSP_SIG_ENVELOPE_LEN,
+            crate::sync::ncsp::detached_signature::NCSP_SIG_ENVELOPE_LEN,
             "fast sync catalog ML-DSA-65 signature",
         )
         .await?;
-        crate::sync::ncsp::pqc_sig::verify_ncsp_catalog_pqc_signature(
+        crate::sync::ncsp::detached_signature::verify_ncsp_catalog_pqc_signature(
             &bytes, &sig_bytes, &pinned_pk,
         )?;
         info!(

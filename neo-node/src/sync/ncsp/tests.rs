@@ -20,6 +20,17 @@ use neo_vm::{OpCode, ScriptBuilder};
 use neo_wallets::KeyPair;
 use std::sync::Arc;
 
+fn isolate_ncsp_trust_env() {
+    // Operator pins from a live CDN import must not leak into mock-height tests.
+    // SAFETY: these variables are process-local to the test binary.
+    unsafe {
+        std::env::remove_var("NEO_TRUSTED_STATE_ROOT");
+        std::env::remove_var("NEO_NCSP_ML_DSA_PUBKEY");
+        std::env::remove_var("NEO_NCSP_STATE_ROOT_RPC");
+        std::env::remove_var("NEO_REFERENCE_ROOTS_RPC");
+    }
+}
+
 fn make_single_validator_settings() -> (ProtocolSettings, KeyPair, UInt160) {
     let mut secret_bytes = [0u8; 32];
     secret_bytes[31] = 7;
@@ -328,4 +339,331 @@ async fn ncsp_rejects_tampered_nonce_and_tampered_state_root_and_bad_witness() {
     dst4.shutdown().await.expect("shutdown dst4");
 
     src.shutdown().await.expect("shutdown src");
+}
+
+#[tokio::test]
+async fn ncsp_v2_roundtrip_keeps_traceable_ledger_and_rejects_tampering() {
+    isolate_ncsp_trust_env();
+    let (mut settings, signing_key, bft_addr) = make_single_validator_settings();
+    settings.max_traceable_blocks = 16;
+    let (src, blocks) = build_hybrid_chain(&settings, &signing_key, bft_addr);
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let pkg = tmp.path().join("chain.v2.ncsp");
+
+    let short = export_ncsp_v2(
+        src.store().as_ref(),
+        &settings,
+        ExportNcspV2Options {
+            tip: 60,
+            traceable_window: Some(1),
+            zstd_level: 3,
+        },
+        &pkg,
+    );
+    assert!(
+        short.is_err(),
+        "window below MaxTraceableBlocks must be rejected"
+    );
+
+    let report = export_ncsp_v2(
+        src.store().as_ref(),
+        &settings,
+        ExportNcspV2Options {
+            tip: 60,
+            traceable_window: None,
+            zstd_level: 3,
+        },
+        &pkg,
+    )
+    .expect("export v2");
+    assert_eq!(report.tip_height, 60);
+    assert_eq!(report.anchor_window_start, 45);
+    assert!(report.ledger_records >= 2);
+
+    let expected_root_record = read_state_root_record(&src.store_cache(), 60)
+        .expect("read src root")
+        .expect("root 60");
+    let expected_root = expected_root_record.root_hash;
+    let tx10 = blocks[9].transactions[0].hash();
+
+    let dst = make_test_system(settings.clone());
+    let summary = import_ncsp_file(&dst, &pkg).expect("import v2");
+    assert_eq!(summary.final_height, 60);
+    assert_eq!(summary.traceable_window_start, 45);
+    let actual_root = read_state_root_record(&dst.store_cache(), 60)
+        .expect("read dst root")
+        .expect("root 60")
+        .root_hash;
+    assert_eq!(actual_root, expected_root);
+    if expected_root_record.witness.is_some() {
+        super::import::verify_tip_state_root_witness(
+            &dst,
+            &super::format::EpochRootAnchor {
+                height: 60,
+                root_hash: expected_root,
+                witness: expected_root_record.witness.clone(),
+            },
+            &settings,
+        )
+        .expect("imported committee state-root witness");
+        let mut bad = expected_root_record.witness.clone().expect("witness");
+        let mut inv = bad.invocation_script().to_vec();
+        if let Some(byte) = inv.first_mut() {
+            *byte ^= 0x01;
+        }
+        bad = Witness::new_with_scripts(inv, bad.verification_script().to_vec());
+        assert!(
+            super::import::verify_tip_state_root_witness(
+                &dst,
+                &super::format::EpochRootAnchor {
+                    height: 60,
+                    root_hash: expected_root,
+                    witness: Some(bad),
+                },
+                &settings,
+            )
+            .is_err(),
+            "mutated state-root witness must fail"
+        );
+    }
+
+    let ledger = LedgerContract::new();
+    let dcache = dst.store_cache();
+    assert!(
+        ledger
+            .contains_transaction(&dcache, &tx10)
+            .expect("tx 10 contains"),
+        "historical transaction hashes must survive v2 import"
+    );
+    assert!(
+        ledger
+            .get_transaction_state(&dcache, &tx10)
+            .expect("tx 10")
+            .is_none(),
+        "transactions below the traceable window are stored as hashes"
+    );
+    assert!(
+        ledger
+            .get_block(&dcache, HashOrIndex::Index(20))
+            .expect("block 20")
+            .is_none(),
+        "block bodies below the traceable window are omitted"
+    );
+    assert!(
+        ledger
+            .get_block(&dcache, HashOrIndex::Index(45))
+            .expect("block 45")
+            .is_some()
+    );
+
+    let ledger_ctx = Arc::new(neo_execution::ledger::LedgerContext::new());
+    let header_cache = Arc::new(neo_execution::ledger::HeaderCache::new());
+    neo_execution::ledger::hydrate_ledger_trailing_window(&dcache, &ledger_ctx, &header_cache)
+        .expect("trailing hydration");
+    let ledger_ctx2 = Arc::new(neo_execution::ledger::LedgerContext::new());
+    let header_cache2 = Arc::new(neo_execution::ledger::HeaderCache::new());
+    neo_execution::ledger::hydrate_ledger(&dcache, &ledger_ctx2, &header_cache2)
+        .expect("full hydration with floor");
+
+    let mut prev = blocks.last().unwrap().hash();
+    let mut ts = blocks.last().unwrap().header.timestamp();
+    for h in 61..=65u32 {
+        ts += 15_000;
+        let block = make_empty_block(prev, h, ts, bft_addr);
+        prev = block.hash();
+        src.persist_block(block.clone()).expect("src continue");
+        dst.persist_block(block).expect("dst continue");
+        let src_root = read_state_root_record(&src.store_cache(), h)
+            .expect("src root")
+            .expect("src root present")
+            .root_hash;
+        let dst_root = read_state_root_record(&dst.store_cache(), h)
+            .expect("dst root")
+            .expect("dst root present")
+            .root_hash;
+        assert_eq!(src_root, dst_root, "state root diverged at height {h}");
+    }
+
+    let mut bytes = std::fs::read(&pkg).expect("read pkg");
+    let flip_at = bytes.len() / 2;
+    bytes[flip_at] ^= 0x5a;
+    let bad = tmp.path().join("tampered.ncsp");
+    std::fs::write(&bad, bytes).expect("write tampered");
+    let dst_bad = make_test_system(settings.clone());
+    assert!(import_ncsp_file(&dst_bad, &bad).is_err());
+
+    src.shutdown().await.expect("shutdown src");
+    dst.shutdown().await.expect("shutdown dst");
+    dst_bad.shutdown().await.expect("shutdown dst bad");
+}
+
+fn plain_state(system: &NeoSystem) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let cache = system.store_cache();
+    let mut entries = Vec::new();
+    for (key, item) in cache.find(None, neo_storage::persistence::SeekDirection::Forward) {
+        if key.id == -4 || key.id == i32::MIN {
+            continue;
+        }
+        entries.push((key.to_array(), item.value_bytes().into_owned()));
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    entries
+}
+
+fn assert_imported_matches_source(src: &NeoSystem, dst: &NeoSystem, blocks: &[Block], tip: u32) {
+    assert_eq!(
+        plain_state(src),
+        plain_state(dst),
+        "plain contract state diverged"
+    );
+    let src_root = read_state_root_record(&src.store_cache(), tip)
+        .expect("src root")
+        .expect("src root present")
+        .root_hash;
+    let dst_root = read_state_root_record(&dst.store_cache(), tip)
+        .expect("dst root")
+        .expect("dst root present")
+        .root_hash;
+    assert_eq!(src_root, dst_root, "state root diverged");
+
+    let ledger = LedgerContract::new();
+    let src_cache = src.store_cache();
+    let dst_cache = dst.store_cache();
+    assert_eq!(
+        ledger.current_index(&dst_cache).expect("dst tip"),
+        tip,
+        "imported tip height"
+    );
+    for block in blocks {
+        for tx in &block.transactions {
+            let hash = tx.hash();
+            let src_has = ledger
+                .contains_transaction(&src_cache, &hash)
+                .expect("src contains");
+            let dst_has = ledger
+                .contains_transaction(&dst_cache, &hash)
+                .expect("dst contains");
+            assert_eq!(src_has, dst_has, "ContainsTransaction diverged for {hash}");
+            assert!(
+                dst_has,
+                "historical transaction {hash} missing after import"
+            );
+        }
+    }
+    let window_start = tip.saturating_add(1).saturating_sub(16).max(1);
+    for height in window_start..=tip {
+        let src_block = ledger
+            .get_block(&src_cache, HashOrIndex::Index(height))
+            .expect("src block")
+            .expect("src block present");
+        let dst_block = ledger
+            .get_block(&dst_cache, HashOrIndex::Index(height))
+            .expect("dst block")
+            .expect("dst block present");
+        assert_eq!(src_block.hash(), dst_block.hash(), "block {height} hash");
+        assert_eq!(
+            src_block.transactions.len(),
+            dst_block.transactions.len(),
+            "block {height} tx count"
+        );
+    }
+}
+
+async fn import_without_panic(
+    settings: &ProtocolSettings,
+    path: &std::path::Path,
+) -> Result<Arc<NeoSystem>, String> {
+    let system = make_test_system(settings.clone());
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        import_ncsp_file(&system, path)
+    }));
+    match outcome {
+        Ok(Ok(_)) => Ok(system),
+        Ok(Err(err)) => {
+            system.shutdown().await.expect("shutdown rejected import");
+            Err(err.to_string())
+        }
+        Err(_) => panic!("NCSP v2 import panicked on {}", path.display()),
+    }
+}
+
+#[tokio::test]
+async fn ncsp_v2_state_matches_source_and_mutated_packages_fail_closed() {
+    isolate_ncsp_trust_env();
+    let (mut settings, signing_key, bft_addr) = make_single_validator_settings();
+    settings.max_traceable_blocks = 16;
+    let (src, blocks) = build_hybrid_chain(&settings, &signing_key, bft_addr);
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let pkg = tmp.path().join("valid.ncsp");
+    export_ncsp_v2(
+        src.store().as_ref(),
+        &settings,
+        ExportNcspV2Options {
+            tip: 60,
+            traceable_window: None,
+            zstd_level: 3,
+        },
+        &pkg,
+    )
+    .expect("export v2");
+
+    let dst = make_test_system(settings.clone());
+    import_ncsp_file(&dst, &pkg).expect("import valid v2");
+    assert_imported_matches_source(&src, &dst, &blocks, 60);
+
+    let original = std::fs::read(&pkg).expect("read package");
+    let mut cases: Vec<(String, Vec<u8>)> = vec![
+        ("empty".into(), Vec::new()),
+        ("magic-only".into(), b"NCSP".to_vec()),
+        (
+            "truncated-header".into(),
+            original[..12.min(original.len())].to_vec(),
+        ),
+        (
+            "truncated-half".into(),
+            original[..original.len() / 2].to_vec(),
+        ),
+        (
+            "random".into(),
+            (0..512).map(|i| (i * 37 + 11) as u8).collect(),
+        ),
+    ];
+    let mut seed = 0xC0FFEE_u64;
+    for i in 0..96 {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let mut mutated = original.clone();
+        let idx = (seed as usize) % mutated.len();
+        mutated[idx] ^= ((seed >> 17) as u8) | 1;
+        if i % 7 == 0 && mutated.len() > 32 {
+            let cut = 24 + ((seed >> 8) as usize % (mutated.len() - 24));
+            mutated.truncate(cut);
+        }
+        cases.push((format!("mutate-{i}"), mutated));
+    }
+
+    let mut rejected = 0usize;
+    let mut accepted_equivalent = 0usize;
+    for (name, bytes) in cases {
+        let path = tmp.path().join(format!("{name}.ncsp"));
+        std::fs::write(&path, &bytes).expect("write case");
+        match import_without_panic(&settings, &path).await {
+            Err(_) => rejected += 1,
+            Ok(imported) => {
+                assert_imported_matches_source(&src, &imported, &blocks, 60);
+                accepted_equivalent += 1;
+                imported.shutdown().await.expect("shutdown imported");
+            }
+        }
+    }
+    assert_eq!(rejected + accepted_equivalent, 101);
+    assert!(
+        rejected >= 90,
+        "mutation corpus was too weak: rejected={rejected} accepted_equivalent={accepted_equivalent}"
+    );
+    println!(
+        "ncsp v2 mutation corpus: rejected={rejected} accepted_equivalent={accepted_equivalent}"
+    );
+
+    src.shutdown().await.expect("shutdown src");
+    dst.shutdown().await.expect("shutdown dst");
 }

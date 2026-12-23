@@ -40,6 +40,9 @@ static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 fn main() -> Result<()> {
     let mut cli = NodeCli::parse();
     cli.normalize_subcommand();
+    if let Some(command) = cli.ncsp_command.as_ref() {
+        return sync::ncsp::signing_command::run_ncsp_signing_command(command);
+    }
     if ops::supervisor::should_run_supervisor(cli.supervise) {
         let code = ops::supervisor::run_process_supervisor(cli.max_crash_restarts)?;
         if code != 0 {

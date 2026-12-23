@@ -74,17 +74,20 @@ disabled_methods = ["openwallet", "closewallet", "sendfrom", "sendtoaddress", "s
 enabled = false
 auto_start = false
 
-# Optional pre-P2P fast sync bootstrap (downloads NGD `chain.0.acc.zip` by
-# default using multi-connection HTTP Range segments, or a custom URL).
+# Optional pre-P2P fast sync bootstrap. A fresh MainNet node downloads the
+# signed NCSP v2 catalog. A fresh TestNet node downloads the NGD catalog.
+# Set source_url or url to the NGD catalog to keep using NGD packages.
 [fast_sync]
 enabled = false
+# A missing or empty storage directory starts fast sync automatically.
+# Set auto = false or pass --no-fast-sync to keep a fresh node on P2P sync.
+auto = true
 # Optional custom `.acc.zip`/`.acc` download URL (or `.json` catalog URL).
-# Leave unset to download automatically from NGD (`source_url`).
-# url = "https://example.com/chain.0.acc.zip"
+# url = "https://sync.ngd.network/config.json"
 # Optional expected 32-char hex MD5 checksum for direct custom `url`:
 # md5 = "..."
 connections = 16
-source_url = "https://sync.ngd.network/config.json"
+# source_url = "https://sync.ngd.network/config.json"
 cache_dir = "./data/bootstrap"
 keep_package = false
 

@@ -1,6 +1,6 @@
-//! Zero-trust verifying streaming `NCSP v1` importer with coalesced mixed-batch commits.
+//! Streaming `NCSP v1` replay importer.
 
-use super::format::{
+use super::super::format::{
     AncientRecord, EpochRootAnchor, MAX_FRAME_UNCOMPRESSED_BYTES, TAG_EOF, TAG_SECTION2_FRAME,
     TAG_SECTION3_FRAME, TRACEABLE_FRAME_BLOCKS, TraceableFrameData, decode_ancient_records,
     decompress_payload, read_manifest, sha256_prefix4,
@@ -33,295 +33,23 @@ const MAX_MIXED_BATCH_TXS: usize = 4_096;
 const MAX_TRACEABLE_EMPTY_CHUNK: u32 = 4_096;
 const STATE_ROOT_WAIT_TIMEOUT: Duration = Duration::from_secs(300);
 
-/// Summary metrics returned by [`import_ncsp_file`].
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct ImportNcspSummary {
-    pub(crate) start_height: u32,
-    pub(crate) final_height: u32,
-    pub(crate) traceable_window_start: u32,
-    pub(crate) ancient_empty_spans: u64,
-    pub(crate) ancient_empty_blocks_folded: u64,
-    pub(crate) ancient_tx_blocks: u64,
-    pub(crate) traceable_empty_blocks_folded: u64,
-    pub(crate) traceable_tx_blocks: u64,
-    pub(crate) epoch_roots_verified: u64,
-    pub(crate) tip_witness_verified: bool,
-    pub(crate) elapsed_secs: f64,
-}
+use super::ImportNcspSummary;
 
-fn read_u32_le(r: &mut impl Read) -> Result<u32> {
-    let mut b = [0u8; 4];
-    r.read_exact(&mut b)?;
-    Ok(u32::from_le_bytes(b))
-}
-
-fn read_section2_frame(r: &mut impl Read) -> Result<Vec<AncientRecord>> {
-    let _first = read_u32_le(r)?;
-    let _last = read_u32_le(r)?;
-    let uncomp_len = read_u32_le(r)? as usize;
-    let comp_len = read_u32_le(r)? as usize;
-    if uncomp_len > MAX_FRAME_UNCOMPRESSED_BYTES || comp_len > MAX_FRAME_UNCOMPRESSED_BYTES {
-        bail!("Section 2 frame exceeds {MAX_FRAME_UNCOMPRESSED_BYTES} byte limit");
-    }
-    let mut tag = [0u8; 4];
-    r.read_exact(&mut tag)?;
-    let mut compressed = vec![0u8; comp_len];
-    r.read_exact(&mut compressed)?;
-    if sha256_prefix4(&compressed) != tag {
-        bail!("Section 2 frame SHA-256 tag mismatch");
-    }
-    let raw = decompress_payload(&compressed, uncomp_len)?;
-    decode_ancient_records(&raw)
-}
-
-fn read_section3_frame(r: &mut impl Read) -> Result<TraceableFrameData> {
-    let frame_start_height = read_u32_le(r)?;
-    let frame_block_count = read_u32_le(r)?;
-    if frame_block_count == 0 || frame_block_count > TRACEABLE_FRAME_BLOCKS * 2 {
-        bail!("Section 3 frame block count {frame_block_count} out of bounds");
-    }
-    let mut expected_digest = [0u8; 32];
-    r.read_exact(&mut expected_digest)?;
-    let nonce_bytes_len = (frame_block_count as usize) * 8;
-    let mut raw_nonces_bytes = vec![0u8; nonce_bytes_len];
-    r.read_exact(&mut raw_nonces_bytes)?;
-    let cols_uncomp_len = read_u32_le(r)? as usize;
-    let cols_comp_len = read_u32_le(r)? as usize;
-    if cols_uncomp_len > MAX_FRAME_UNCOMPRESSED_BYTES
-        || cols_comp_len > MAX_FRAME_UNCOMPRESSED_BYTES
-    {
-        bail!("Section 3 columns exceed {MAX_FRAME_UNCOMPRESSED_BYTES} byte limit");
-    }
-    let mut compressed_cols = vec![0u8; cols_comp_len];
-    r.read_exact(&mut compressed_cols)?;
-
-    let mut hash_input = Vec::with_capacity(raw_nonces_bytes.len() + compressed_cols.len());
-    hash_input.extend_from_slice(&raw_nonces_bytes);
-    hash_input.extend_from_slice(&compressed_cols);
-    let actual_digest = Crypto::sha256(&hash_input);
-    if actual_digest != expected_digest {
-        bail!("Section 3 frame SHA-256 digest mismatch at height {frame_start_height}");
-    }
-
-    let mut raw_nonces = Vec::with_capacity(frame_block_count as usize);
-    for &chunk in raw_nonces_bytes.as_chunks::<8>().0 {
-        raw_nonces.push(u64::from_le_bytes(chunk));
-    }
-    let raw_cols = decompress_payload(&compressed_cols, cols_uncomp_len)?;
-    TraceableFrameData::decode_columns(frame_start_height, frame_block_count, raw_nonces, &raw_cols)
-}
-
-fn verify_epoch_anchor(
-    system: &NeoSystem,
-    anchor: &EpochRootAnchor,
-    allow_unsigned_anchor: bool,
-) -> Result<bool> {
-    let Some(handlers) = system.state_commit_handlers() else {
-        warn!(
-            target: "neo::ncsp",
-            height = anchor.height,
-            "skipping NCSP epoch StateRoot verification: StateService is not initialized"
-        );
-        return Ok(false);
-    };
-    if !handlers.is_state_root_enabled() {
-        warn!(
-            target: "neo::ncsp",
-            height = anchor.height,
-            "skipping NCSP epoch StateRoot verification: StateRoot calculation is disabled"
-        );
-        return Ok(false);
-    }
-    if handlers.is_async_pipeline_enabled() {
-        handlers
-            .wait_until_height(anchor.height, STATE_ROOT_WAIT_TIMEOUT)
-            .map_err(|e| anyhow::anyhow!("wait for state root at {}: {e}", anchor.height))?;
-    }
-    let cache = system.store_cache();
-    let local = read_state_root_record(&cache, anchor.height)
-        .map_err(anyhow::Error::msg)?
-        .with_context(|| {
-            format!(
-                "missing local StateRoot record at anchor height {}",
-                anchor.height
-            )
-        })?;
-    if local.root_hash != anchor.root_hash {
-        bail!(
-            "NCSP StateRoot mismatch at epoch anchor height {}: expected {}, locally computed {}",
-            anchor.height,
-            anchor.root_hash,
-            local.root_hash
-        );
-    }
-    if let Some(ref witness) = anchor.witness {
-        let mut sr = StateRoot::new_current(anchor.height, anchor.root_hash);
-        sr.witness = Some(witness.clone());
-        let snapshot = cache.data_cache();
-        if !sr.verify(system.settings(), snapshot) {
-            bail!(
-                "NCSP epoch anchor StateRoot witness verification failed at height {}",
-                anchor.height
-            );
-        }
-    } else if !allow_unsigned_anchor {
-        bail!(
-            "NCSP epoch anchor at height {} carries no committee StateRoot witness and is not covered by an authenticated ML-DSA-65 package signature or anchored ZK proof",
-            anchor.height
-        );
-    } else {
-        warn!(
-            target: "neo::ncsp",
-            height = anchor.height,
-            "NCSP epoch anchor carries no committee StateRoot witness; verified against local MPT recomputation only"
-        );
-    }
-    Ok(true)
-}
-
-fn verify_tip_header_witness(
-    system: &NeoSystem,
-    tip_header: &Header,
-    settings: &ProtocolSettings,
-) -> Result<()> {
-    if tip_header.index() == 0 {
-        return Ok(());
-    }
-    let validators_count = usize::try_from(settings.validators_count.max(1)).unwrap_or(7);
-    let cache = system.store_cache();
-    let snapshot = cache.data_cache();
-    let validators = NeoToken::new()
-        .get_next_block_validators_snapshot(snapshot, validators_count, settings)
-        .map_err(|e| anyhow::anyhow!("compute validators for tip witness verification: {e}"))?;
-    let expected_signer = NativeHelpers::get_bft_address(&validators);
-    if !verify_header_witness_against_hash(
-        tip_header,
-        settings,
-        snapshot,
-        &expected_signer,
-        &tip_header.witness,
-        HEADER_VERIFY_GAS,
-    ) {
-        bail!(
-            "NCSP tip_header (height {}) BFT consensus witness failed verification against locally replayed validators ({expected_signer})",
-            tip_header.index()
-        );
-    }
-    Ok(())
-}
-
-fn collect_config_and_policy_activations(system: &NeoSystem) -> BTreeSet<u32> {
-    let settings = system.settings();
-    let mut set = BTreeSet::new();
-    for hf in Hardfork::ALL {
-        if let Some(&h) = settings.hardforks.get(&hf)
-            && h > 0
-        {
-            set.insert(h);
-        }
-    }
-    let cache = system.store_cache();
-    let policy_prefix = StorageKey::create(PolicyContract::ID, PolicyContract::PREFIX_HARDFORK);
-    for (k, _) in cache
-        .data_cache()
-        .find(Some(&policy_prefix), SeekDirection::Forward)
-    {
-        if k.id != PolicyContract::ID {
-            break;
-        }
-        let suffix = k.suffix();
-        if suffix.first().copied() != Some(PolicyContract::PREFIX_HARDFORK) {
-            break;
-        }
-        if let Some(item) = cache.data_cache().try_get(&k)
-            && let Some(h) = decode_signed_le_u32(item.value_bytes().as_ref())
-            && h > 0
-        {
-            set.insert(h);
-        }
-    }
-    set
-}
-
-fn decode_signed_le_u32(bytes: &[u8]) -> Option<u32> {
-    if bytes.is_empty() {
-        return Some(0);
-    }
-    if bytes.last().is_some_and(|b| b & 0x80 != 0) {
-        return None;
-    }
-    let mut end = bytes.len();
-    while end > 0 && bytes[end - 1] == 0 {
-        end -= 1;
-    }
-    if end > 4 {
-        return None;
-    }
-    let mut buf = [0u8; 4];
-    buf[..end].copy_from_slice(&bytes[..end]);
-    Some(u32::from_le_bytes(buf))
-}
-
-fn flush_mixed_batch(
-    system: &Arc<NeoSystem>,
-    pending: &mut Vec<NcspBatchItem>,
-    pending_txs: &mut usize,
-    pending_headers: &mut usize,
-    fold_batch_mpt: bool,
-) -> Result<()> {
-    if pending.is_empty() {
-        return Ok(());
-    }
-    let batch = std::mem::take(pending);
-    *pending_txs = 0;
-    *pending_headers = 0;
-    system
-        .persist_ncsp_mixed_batch(batch, fold_batch_mpt)
-        .map_err(|e| anyhow::anyhow!("persist NCSP mixed batch failed: {e}"))?;
-    Ok(())
-}
-
-/// Pre-verifies Merkle roots and computes block hashes for all `UnsignedTxBlock`
-/// entries inside one decoded Section 2 frame in parallel on Rayon.
-fn preverify_ancient_tx_blocks(records: &[AncientRecord]) -> Result<Vec<Option<UInt256>>> {
-    records
-        .par_iter()
-        .map(|rec| match rec {
-            AncientRecord::UnsignedTxBlock {
-                unsigned_header,
-                transactions,
-            } => {
-                let expected_merkle = if transactions.is_empty() {
-                    UInt256::zero()
-                } else {
-                    let tx_hashes: Vec<UInt256> = transactions
-                        .iter()
-                        .map(|tx| tx.try_hash().map_err(|e| anyhow::anyhow!("hash ancient tx: {e}")))
-                        .collect::<Result<Vec<_>>>()?;
-                    MerkleTree::compute_root(&tx_hashes).unwrap_or_else(UInt256::zero)
-                };
-                if unsigned_header.merkle_root != expected_merkle {
-                    bail!(
-                        "Section 2 merkle_root mismatch at height {}: header {}, computed {expected_merkle}",
-                        unsigned_header.index,
-                        unsigned_header.merkle_root
-                    );
-                }
-                Ok(Some(unsigned_header.hash()))
-            }
-            _ => Ok(None),
-        })
-        .collect()
-}
-
-/// Verifies and imports an `NCSP v1` compact verifiable sync package into `system`.
 pub(crate) fn import_ncsp_file(system: &Arc<NeoSystem>, path: &Path) -> Result<ImportNcspSummary> {
+    if super::super::format::peek_ncsp_version(path)? == Some(super::super::format::NCSP_VERSION_V2)
+    {
+        return super::super::v2::import_ncsp_v2(system, path);
+    }
     let started = Instant::now();
     let mut pqc_sig_verified = false;
-    if let Some(pinned_pk) = super::pqc_sig::pinned_pubkey_from_env()? {
+    if let Some(pinned_pk) = super::super::detached_signature::pinned_pubkey_from_env()? {
         let mut sig_path = path.as_os_str().to_os_string();
         sig_path.push(".sig");
-        super::pqc_sig::verify_ncsp_file_pqc_signature(path, Path::new(&sig_path), &pinned_pk)?;
+        super::super::detached_signature::verify_ncsp_file_pqc_signature(
+            path,
+            Path::new(&sig_path),
+            &pinned_pk,
+        )?;
         pqc_sig_verified = true;
         info!(
             target: "neo::ncsp",
@@ -333,14 +61,14 @@ pub(crate) fn import_ncsp_file(system: &Arc<NeoSystem>, path: &Path) -> Result<I
     let mut reader = BufReader::with_capacity(8 * 1024 * 1024, file);
     let (_file_hdr, manifest) = read_manifest(&mut reader)?;
     if let Some(ref raw_proof) = manifest.zk_empty_chain_proof {
-        let env_verifier = super::zk_verifier::ExternalSp1HostVerifier::from_env();
-        let header = super::zk_verifier::verify_ncsp_zk_proof(
+        let env_verifier = super::super::zk_verifier::ExternalSp1HostVerifier::from_env();
+        let header = super::super::zk_verifier::verify_ncsp_zk_proof(
             &manifest,
             raw_proof,
             env_verifier
                 .as_ref()
-                .map(|v| v as &dyn super::zk_verifier::NcspZkProofVerifier),
-            &super::zk_verifier::PINNED_SP1_VKEY_HASH,
+                .map(|v| v as &dyn super::super::zk_verifier::NcspZkProofVerifier),
+            &super::super::zk_verifier::PINNED_SP1_VKEY_HASH,
         )?;
         // Bind `header.pre_state_root` to the exact trusted local starting root.
         // Note: `zkvm/neo-zk-guest` proves MPT state transitions only (not Neo N3
@@ -546,9 +274,15 @@ pub(crate) fn import_ncsp_file(system: &Arc<NeoSystem>, path: &Path) -> Result<I
             let span_end = start_idx + count - 1;
 
             if epoch_map.contains_key(&span_end) || pending.len() >= MAX_MIXED_BATCH_ITEMS {
-                flush_mixed_batch(system, pending, pending_txs, pending_headers, true)?;
+                super::verify::flush_mixed_batch(
+                    system,
+                    pending,
+                    pending_txs,
+                    pending_headers,
+                    true,
+                )?;
                 if let Some(anchor) = epoch_map.get(&span_end)
-                    && verify_epoch_anchor(system, anchor, allow_unsigned_anchor)?
+                    && super::verify::verify_epoch_anchor(system, anchor, allow_unsigned_anchor)?
                 {
                     verified_heights.insert(anchor.height);
                     if anchor.height >= min_required_anchor && anchor.witness.is_some() {
@@ -589,8 +323,8 @@ pub(crate) fn import_ncsp_file(system: &Arc<NeoSystem>, path: &Path) -> Result<I
                     if section2_done {
                         bail!("unexpected Section 2 frame after Section 2 ended");
                     }
-                    let records = read_section2_frame(&mut reader)?;
-                    let preverified_hashes = preverify_ancient_tx_blocks(&records)?;
+                    let records = super::frames::read_section2_frame(&mut reader)?;
+                    let preverified_hashes = super::verify::preverify_ancient_tx_blocks(&records)?;
 
                     for (rec, pre_hash) in records.into_iter().zip(preverified_hashes) {
                         match rec {
@@ -605,7 +339,11 @@ pub(crate) fn import_ncsp_file(system: &Arc<NeoSystem>, path: &Path) -> Result<I
                                 expected_height = 1;
                                 prev_known_hash = Some(h);
                                 if let Some(anchor) = epoch_map.get(&0)
-                                    && verify_epoch_anchor(system, anchor, allow_unsigned_anchor)?
+                                    && super::verify::verify_epoch_anchor(
+                                        system,
+                                        anchor,
+                                        allow_unsigned_anchor,
+                                    )?
                                 {
                                     verified_anchor_heights.insert(anchor.height);
                                     if anchor.height >= min_required_anchor
@@ -721,7 +459,7 @@ pub(crate) fn import_ncsp_file(system: &Arc<NeoSystem>, path: &Path) -> Result<I
                                         || pending_txs.saturating_add(tx_count)
                                             > MAX_MIXED_BATCH_TXS)
                                 {
-                                    flush_mixed_batch(
+                                    super::verify::flush_mixed_batch(
                                         system,
                                         &mut pending_mixed,
                                         &mut pending_txs,
@@ -739,7 +477,7 @@ pub(crate) fn import_ncsp_file(system: &Arc<NeoSystem>, path: &Path) -> Result<I
                                 prev_known_hash = Some(block_hash);
 
                                 if epoch_map.contains_key(&block_idx) {
-                                    flush_mixed_batch(
+                                    super::verify::flush_mixed_batch(
                                         system,
                                         &mut pending_mixed,
                                         &mut pending_txs,
@@ -747,7 +485,7 @@ pub(crate) fn import_ncsp_file(system: &Arc<NeoSystem>, path: &Path) -> Result<I
                                         true,
                                     )?;
                                     if let Some(anchor) = epoch_map.get(&block_idx)
-                                        && verify_epoch_anchor(
+                                        && super::verify::verify_epoch_anchor(
                                             system,
                                             anchor,
                                             allow_unsigned_anchor,
@@ -788,7 +526,7 @@ pub(crate) fn import_ncsp_file(system: &Arc<NeoSystem>, path: &Path) -> Result<I
                                 &mut verified_witnessed_boundary_anchor,
                             )?;
                         }
-                        flush_mixed_batch(
+                        super::verify::flush_mixed_batch(
                             system,
                             &mut pending_mixed,
                             &mut pending_txs,
@@ -813,7 +551,7 @@ pub(crate) fn import_ncsp_file(system: &Arc<NeoSystem>, path: &Path) -> Result<I
                         traceable_floor_set = true;
                     }
 
-                    let frame = read_section3_frame(&mut reader)?;
+                    let frame = super::frames::read_section3_frame(&mut reader)?;
                     if frame.frame_start_height != expected_height {
                         bail!(
                             "Section 3 frame start mismatch: got {}, expected {expected_height}",
@@ -943,7 +681,7 @@ pub(crate) fn import_ncsp_file(system: &Arc<NeoSystem>, path: &Path) -> Result<I
                     }
 
                     // 3) Coalesce traceable empty spans + tx/boundary blocks into large mixed MDBX batches.
-                    let activations = collect_config_and_policy_activations(system);
+                    let activations = super::verify::collect_config_and_policy_activations(system);
                     let has_temp =
                         TemporaryStorage::has_any_valid_till_entries(&system.store_cache());
                     let huyao_height = settings.hardforks.get(&Hardfork::HfHuyao).copied();
@@ -964,14 +702,18 @@ pub(crate) fn import_ncsp_file(system: &Arc<NeoSystem>, path: &Path) -> Result<I
                         if is_tip {
                             // Commit all predecessors so `verify_tip_header_witness` verifies
                             // against the live `tip_height - 1` locally replayed validators.
-                            flush_mixed_batch(
+                            super::verify::flush_mixed_batch(
                                 system,
                                 &mut pending_mixed,
                                 &mut pending_txs,
                                 &mut pending_headers,
                                 false,
                             )?;
-                            verify_tip_header_witness(system, &manifest.tip_header, &settings)?;
+                            super::verify::verify_tip_header_witness(
+                                system,
+                                &manifest.tip_header,
+                                &settings,
+                            )?;
                             summary.tip_witness_verified = true;
                         }
 
@@ -1036,7 +778,7 @@ pub(crate) fn import_ncsp_file(system: &Arc<NeoSystem>, path: &Path) -> Result<I
                                 || pending_mixed.len() >= MAX_MIXED_BATCH_ITEMS
                                 || pending_headers >= MAX_MIXED_BATCH_ITEMS
                             {
-                                flush_mixed_batch(
+                                super::verify::flush_mixed_batch(
                                     system,
                                     &mut pending_mixed,
                                     &mut pending_txs,
@@ -1044,7 +786,11 @@ pub(crate) fn import_ncsp_file(system: &Arc<NeoSystem>, path: &Path) -> Result<I
                                     false,
                                 )?;
                                 if let Some(anchor) = epoch_map.get(&run_end_h)
-                                    && verify_epoch_anchor(system, anchor, allow_unsigned_anchor)?
+                                    && super::verify::verify_epoch_anchor(
+                                        system,
+                                        anchor,
+                                        allow_unsigned_anchor,
+                                    )?
                                 {
                                     verified_anchor_heights.insert(anchor.height);
                                     if anchor.height >= min_required_anchor
@@ -1068,7 +814,7 @@ pub(crate) fn import_ncsp_file(system: &Arc<NeoSystem>, path: &Path) -> Result<I
                                     || pending_headers >= MAX_MIXED_BATCH_ITEMS
                                     || pending_txs.saturating_add(tx_count) > MAX_MIXED_BATCH_TXS)
                             {
-                                flush_mixed_batch(
+                                super::verify::flush_mixed_batch(
                                     system,
                                     &mut pending_mixed,
                                     &mut pending_txs,
@@ -1088,7 +834,7 @@ pub(crate) fn import_ncsp_file(system: &Arc<NeoSystem>, path: &Path) -> Result<I
                             idx += 1;
 
                             if epoch_map.contains_key(&h0) {
-                                flush_mixed_batch(
+                                super::verify::flush_mixed_batch(
                                     system,
                                     &mut pending_mixed,
                                     &mut pending_txs,
@@ -1096,7 +842,11 @@ pub(crate) fn import_ncsp_file(system: &Arc<NeoSystem>, path: &Path) -> Result<I
                                     false,
                                 )?;
                                 if let Some(anchor) = epoch_map.get(&h0)
-                                    && verify_epoch_anchor(system, anchor, allow_unsigned_anchor)?
+                                    && super::verify::verify_epoch_anchor(
+                                        system,
+                                        anchor,
+                                        allow_unsigned_anchor,
+                                    )?
                                 {
                                     verified_anchor_heights.insert(anchor.height);
                                     if anchor.height >= min_required_anchor
@@ -1111,7 +861,7 @@ pub(crate) fn import_ncsp_file(system: &Arc<NeoSystem>, path: &Path) -> Result<I
                         }
                     }
 
-                    flush_mixed_batch(
+                    super::verify::flush_mixed_batch(
                         system,
                         &mut pending_mixed,
                         &mut pending_txs,
@@ -1157,7 +907,7 @@ pub(crate) fn import_ncsp_file(system: &Arc<NeoSystem>, path: &Path) -> Result<I
                 &mut verified_witnessed_boundary_anchor,
             )?;
         }
-        flush_mixed_batch(
+        super::verify::flush_mixed_batch(
             system,
             &mut pending_mixed,
             &mut pending_txs,
@@ -1189,7 +939,7 @@ pub(crate) fn import_ncsp_file(system: &Arc<NeoSystem>, path: &Path) -> Result<I
                 .map_err(|e| anyhow::anyhow!("wait Stage-B MPT tip: {e}"))?;
         }
         if let Some(anchor) = epoch_map.get(&manifest.tip_height)
-            && verify_epoch_anchor(system, anchor, allow_unsigned_anchor)?
+            && super::verify::verify_epoch_anchor(system, anchor, allow_unsigned_anchor)?
         {
             verified_anchor_heights.insert(anchor.height);
             if anchor.height >= min_required_anchor && anchor.witness.is_some() {

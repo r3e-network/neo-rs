@@ -165,6 +165,12 @@ impl NeoToken {
         record_gas.unwrap_or_else(|| BigInt::from(5_00000000i64))
     }
 
+    /// Drops the process-wide GAS-per-block memo after an offline state import
+    /// replaces the persisted `PREFIX_GAS_PER_BLOCK` records.
+    pub fn clear_gas_per_block_memo() {
+        *GAS_PER_BLOCK_MEMO.write() = None;
+    }
+
     /// Advances the process-wide `GAS_PER_BLOCK_MEMO` forward across contiguous
     /// fast-path blocks that already verified no `setGasPerBlock` activation
     /// occurred in the interval, so the next canonical `NeoToken::post_persist`

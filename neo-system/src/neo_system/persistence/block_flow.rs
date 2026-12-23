@@ -116,6 +116,19 @@ impl NeoSystem {
         self.persist_block_arc(Arc::new(block))
     }
 
+    /// Drops process-local execution caches after an offline state import
+    /// replaces the persisted contract state.
+    pub fn clear_execution_caches_after_state_import(&self) {
+        *self.empty_fast_cache.lock() = None;
+        *self.simple_tx_fast_cache.lock() = None;
+        *self.native_method_cache.lock() = Default::default();
+        if let Some(cache) = self.context().shared_hot_key_cache.as_ref() {
+            cache.clear();
+        }
+        neo_execution::application_engine::invalidate_global_contract_metadata_cache();
+        neo_execution::NeoToken::clear_gas_per_block_memo();
+    }
+
     /// Re-anchors in-memory [`LedgerContext`] and [`HeaderCache`] windows to the
     /// current persisted `LedgerContract` tip after an offline archive import.
     pub fn reanchor_runtime_caches_to_store_tip(&self) -> Result<(), String> {

@@ -11,10 +11,16 @@
 //!   authenticated end-to-end by a continuous single-`SHA256` recurrence terminating at the
 //!   consensus-signed `tip_header`.
 
+pub(crate) mod detached_signature;
 mod export;
+pub(crate) mod external_roots;
 mod format;
 mod import;
-pub(crate) mod pqc_sig;
+pub(crate) mod published_trust;
+pub(crate) mod signing_command;
+pub(crate) mod signing_key;
+mod v2;
+mod window_codec;
 mod zk_verifier;
 
 #[cfg(test)]
@@ -24,8 +30,10 @@ mod tests;
 pub(crate) use export::ExportNcspReport;
 pub(crate) use export::{ExportNcspOptions, export_ncsp_range};
 pub(crate) use format::{
-    DEFAULT_EPOCH_INTERVAL, DEFAULT_ZSTD_LEVEL, is_ncsp_file, verify_ncsp_file_header,
+    DEFAULT_EPOCH_INTERVAL, DEFAULT_ZSTD_LEVEL, is_ncsp_file, peek_ncsp_version,
+    verify_ncsp_file_header,
 };
 #[cfg(test)]
 pub(crate) use import::ImportNcspSummary;
 pub(crate) use import::import_ncsp_file;
+pub(crate) use v2::{ExportNcspV2Options, export_ncsp_v2, set_trusted_state_root};

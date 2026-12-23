@@ -1,6 +1,6 @@
 # neo-node Usage
 
-Current command-line reference for the `neo-node` daemon and its JSON-RPC API in `neo-rs` (Neo N3 v3.11.2, NeoVM v3.11.3).
+Current command-line reference for the `neo-node` daemon and its JSON-RPC API in `neo-rs` (Neo N3 v3.11.3, NeoVM v3.11.3).
 
 > The former `neo-cli` client was merged into `neo-node`; use the node's JSON-RPC endpoint or an external RPC client.
 
@@ -19,16 +19,17 @@ cargo build --release -p neo-node --features tee-sgx
 ### Start a node
 
 ```bash
-# MainNet (default config path is neo_mainnet_node.toml)
-./target/release/neo-node --config neo_mainnet_node.toml
+# MainNet. `--config` is optional: with no file, `--network` selects the
+# built-in profile (default `mainnet`).
+./target/release/neo-node --network mainnet
 
 # TestNet
-./target/release/neo-node --config neo_testnet_node.toml
+./target/release/neo-node --network testnet
 
 # Custom storage path + hardened RPC settings
 NEO_RPC_USER=neo NEO_RPC_PASS='change-this' \
 ./target/release/neo-node \
-  --config neo_mainnet_node.toml \
+  --network mainnet \
   --storage /var/lib/neo/mainnet \
   --rpc-hardened
 ```
@@ -41,13 +42,13 @@ Storage override note:
 
 ```bash
 # Config schema/validation checks
-./target/release/neo-node --config neo_mainnet_node.toml --check-config
+./target/release/neo-node --network mainnet --check-config
 
 # Storage backend access check
-./target/release/neo-node --config neo_mainnet_node.toml --check-storage
+./target/release/neo-node --network mainnet --check-storage
 
 # Both checks
-./target/release/neo-node --config neo_mainnet_node.toml --check-all
+./target/release/neo-node --network mainnet --check-all
 ```
 
 ## TEE Modes
@@ -57,18 +58,18 @@ Storage override note:
 ```bash
 # Strict TEE mode (fail-closed)
 ./target/release/neo-node \
-  --config neo_mainnet_node.toml \
+  --network mainnet \
   --tee \
   --tee-data-path ./tee_data
 
 # Opportunistic TEE mode (fallback to ordinary mode)
 ./target/release/neo-node \
-  --config neo_mainnet_node.toml \
+  --network mainnet \
   --tee-auto \
   --tee-data-path ./tee_data
 
 # Ordinary mode (no TEE)
-./target/release/neo-node --config neo_mainnet_node.toml
+./target/release/neo-node --network mainnet
 ```
 
 Notes:
@@ -93,12 +94,13 @@ Key options:
 
 | Category | Options |
 |----------|---------|
-| Config & storage | `--config`, `--storage`, `--backend`, `--storage-read-only` |
+| Config & storage | `--config`, `--network`, `--storage`, `--backend`, `--storage-read-only` |
 | Network | `--network-magic`, `--listen-port`, `--seed`, `--max-connections`, `--min-connections`, `--max-connections-per-address`, `--broadcast-history-limit`, `--disable-compression`, `--block-time` |
 | RPC | `--rpc-bind`, `--rpc-port`, `--rpc-disable-cors`, `--rpc-user`, `--rpc-pass`, `--rpc-tls-cert`, `--rpc-tls-cert-password`, `--rpc-allow-origins`, `--rpc-disabled-methods`, `--rpc-hardened` |
 | Logging | `--logging-path`, `--logging-level`, `--logging-format`, `--daemon` |
 | Health & sync | `--health-port`, `--health-bind` (default `127.0.0.1`; the routes are unauthenticated), `--health-max-header-lag` |
-| Import | `--import-acc`, `--import-only`, `--fast-sync` |
+| Import | `--import-acc`, `--import-ncsp`, `--import-only`, `--fast-sync`, `--no-fast-sync`, `--export-ncsp`, `--export-ncsp-state`, `--trusted-state-root` |
+| NCSP signing | `neo-node ncsp keygen`, `pubkey`, `sign`, `verify`, `sign-catalog`, `verify-catalog`; see [ncsp-signing.md](ncsp-signing.md) |
 | Validation checks | `--check-config`, `--check-storage`, `--check-all` |
 | State root | `--state-root`, `--state-root-path`, `--state-root-full-state` |
 | Wallet | `--wallet`, `--wallet-password` |
@@ -107,7 +109,7 @@ Key options:
 Environment variables:
 - Most options can also be set via env vars (`NEO_CONFIG`, `NEO_STORAGE`, `NEO_RPC_PORT`, `NEO_LOG_LEVEL`, etc.).
 - Run `neo-node --help` to see the exact env var attached to each flag.
-- `--fast-sync` (or `[fast_sync] enabled = true`) defaults `NEO_IMPORT_EMPTY_BATCH_SIZE=512` and verifies detached `ML-DSA-65` `.ncsp.sig` signatures when bootstrapping `.ncsp` packages; see [fast-sync.md](fast-sync.md).
+- `--fast-sync` (or `[fast_sync] enabled = true`) defaults `NEO_IMPORT_EMPTY_BATCH_SIZE=512`. A fresh MainNet node downloads the signed `NCSP v2` catalog unless `--fast-sync-url` or `[fast_sync] source_url` names the NGD catalog or an `.acc` package. See [fast-sync.md](fast-sync.md).
 
 ## Interacting with a running node
 
@@ -120,9 +122,9 @@ node's JSON-RPC endpoint or an external RPC client.
 
 ```bash
 # Config/storage checks without starting networking
-neo-node --config neo_mainnet_node.toml --check-config
-neo-node --config neo_mainnet_node.toml --check-storage
-neo-node --config neo_mainnet_node.toml --check-all
+neo-node --network mainnet --check-config
+neo-node --network mainnet --check-storage
+neo-node --network mainnet --check-all
 ```
 
 ### JSON-RPC queries

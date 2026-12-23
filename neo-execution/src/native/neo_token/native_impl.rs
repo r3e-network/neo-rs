@@ -387,15 +387,11 @@ impl NativeContract for NeoToken {
         let committee_ns = elapsed_ns(committee_started);
 
         let gas_started = profiling.then(std::time::Instant::now);
-        let ledger = LedgerContract::new();
-        let current_index = ledger
-            .current_index(snapshot.as_ref())
-            .unwrap_or(block.index());
-        let gas_per_block = self.get_gas_per_block_for_block(
-            snapshot.as_ref(),
-            &block,
-            current_index.saturating_add(1),
-        );
+        // C# NeoToken.PostPersist uses PersistingBlock.Index. Ledger.currentIndex()
+        // is the parent during PostPersist, and a missing current-block pointer
+        // reads as 0, which would select the genesis 5 GAS record.
+        let gas_per_block =
+            self.get_gas_per_block_for_block(snapshot.as_ref(), &block, block.index());
         let gas_ns = elapsed_ns(gas_started);
 
         // Use fast checked i128 path when `gas_per_block` fits (all practical blocks).

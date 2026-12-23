@@ -37,7 +37,6 @@ pub(crate) struct NcspPqcSignature {
 }
 
 impl NcspPqcSignature {
-    #[cfg(test)]
     pub(crate) fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(NCSP_SIG_ENVELOPE_LEN);
         out.extend_from_slice(&NCSP_SIG_MAGIC);
@@ -141,6 +140,61 @@ pub(crate) fn verify_ncsp_file_pqc_signature(
         .with_context(|| format!("read NCSP ML-DSA-65 signature {}", sig_path.display()))?;
     let digest = sha256_file(ncsp_path)?;
     verify_domain_digest(FILE_DOMAIN, &digest, &raw_sig, pinned_pubkey)
+}
+
+/// Signs `ncsp_path` and writes the detached `NMS1` envelope to `sig_path`.
+pub(crate) fn sign_ncsp_file(
+    ncsp_path: &Path,
+    sig_path: &Path,
+    keypair: &neo_cryptography::pqc::MlDsa65KeyPair,
+) -> Result<()> {
+    let digest = sha256_file(ncsp_path)?;
+    let envelope = sign_domain_digest(keypair, FILE_DOMAIN, &digest)?;
+    write_atomic(sig_path, &envelope)
+}
+
+/// Signs catalog JSON bytes and writes the detached `NMS1` envelope to `sig_path`.
+pub(crate) fn sign_ncsp_catalog(
+    catalog_bytes: &[u8],
+    sig_path: &Path,
+    keypair: &neo_cryptography::pqc::MlDsa65KeyPair,
+) -> Result<()> {
+    let digest = neo_cryptography::Crypto::sha256(catalog_bytes);
+    let envelope = sign_domain_digest(keypair, CATALOG_DOMAIN, &digest)?;
+    write_atomic(sig_path, &envelope)
+}
+
+fn sign_domain_digest(
+    keypair: &neo_cryptography::pqc::MlDsa65KeyPair,
+    domain: &[u8],
+    digest: &[u8; 32],
+) -> Result<Vec<u8>> {
+    let mut msg = Vec::with_capacity(domain.len() + 32);
+    msg.extend_from_slice(domain);
+    msg.extend_from_slice(digest);
+    let signature = keypair
+        .sign(&msg)
+        .map_err(|e| anyhow::anyhow!("NCSP ML-DSA-65 signing failed: {e}"))?;
+    Ok(NcspPqcSignature {
+        public_key: Box::new(*keypair.public_key()),
+        signature,
+    }
+    .encode())
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    let tmp = path.with_extension(format!(
+        "{}.tmp",
+        path.extension()
+            .and_then(|ext| ext.to_str())
+            .unwrap_or("sig")
+    ));
+    std::fs::write(&tmp, bytes).with_context(|| format!("write {}", tmp.display()))?;
+    if path.exists() {
+        std::fs::remove_file(path).with_context(|| format!("replace {}", path.display()))?;
+    }
+    std::fs::rename(&tmp, path).with_context(|| format!("replace {}", path.display()))?;
+    Ok(())
 }
 
 /// Verifies an `ML-DSA-65` detached signature over a fast-sync catalog JSON payload.

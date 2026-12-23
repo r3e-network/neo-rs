@@ -847,6 +847,49 @@ fn holder_reward_division_order_invariant() {
 /// there are no gas records, and that calculate_neo_holder_reward
 /// handles this correctly by returning zero.
 #[test]
+fn post_persist_uses_persisting_block_index_when_current_block_pointer_is_missing() {
+    let _guard = super::super::governance::GAS_PER_BLOCK_MEMO_TEST_LOCK.lock();
+    NeoToken::clear_gas_per_block_memo();
+
+    let snapshot = Arc::new(PersistenceDataCache::new(false));
+    seed_gas_per_block(snapshot.as_ref(), 0, five_gas());
+    seed_gas_per_block(
+        snapshot.as_ref(),
+        100,
+        BigInt::from(NeoToken::DATOSHI_FACTOR),
+    );
+
+    let settings = ProtocolSettings::testnet();
+    let block = chain_block(101, UInt256::from([9u8; 32]));
+    let mut engine = ApplicationEngine::new(
+        TriggerType::PostPersist,
+        None,
+        Arc::clone(&snapshot),
+        Some(block),
+        settings.clone(),
+        i64::MAX,
+        None,
+        crate::native::composition::default_native_services(),
+    )
+    .expect("post-persist engine");
+
+    NeoToken::new()
+        .post_persist(&mut engine)
+        .expect("post persist");
+
+    let reward_index = (101 % settings.committee_members_count() as u32) as usize;
+    let reward_account =
+        Contract::create_signature_contract(settings.standby_committee[reward_index].clone())
+            .script_hash();
+    let minted = GasToken::new().balance_of_snapshot(snapshot.as_ref(), &reward_account);
+    assert_eq!(
+        minted,
+        BigInt::from(NeoToken::DATOSHI_FACTOR / 10),
+        "a missing current-block pointer must not fall back to the genesis 5 GAS record"
+    );
+}
+
+#[test]
 fn no_gas_records_returns_zero_reward() {
     let snapshot = PersistenceDataCache::new(false);
     let neo = NeoToken::new();

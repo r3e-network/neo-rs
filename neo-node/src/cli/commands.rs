@@ -1,0 +1,543 @@
+//! Subcommand enums for `neo-node`.
+
+use clap::Subcommand;
+use std::path::PathBuf;
+
+/// Optional modern subcommand interface (all legacy top-level flags remain supported).
+#[derive(Subcommand, Debug, Clone)]
+pub(crate) enum NodeCommand {
+    /// Run the Neo N3 node daemon (default when no subcommand is given).
+    Run {
+        /// Optional built-in profile (`mainnet` or `testnet`) for zero-config startup.
+        #[arg(long, value_name = "NETWORK")]
+        network: Option<String>,
+    },
+    /// Generate a minimal role-tailored TOML config override.
+    Init {
+        /// Node profile role (`full`, `rpc`, `validator`, `archive`, or `dev`).
+        #[arg(long, default_value = "full", value_name = "ROLE")]
+        role: String,
+        /// Optional destination path (prints to stdout when omitted).
+        #[arg(long, value_name = "PATH")]
+        output: Option<PathBuf>,
+    },
+    /// Run read-only local health diagnostics (clock, storage layout, mmap limits).
+    Doctor {
+        /// Automatically repair recoverable torn JSONL tails (never touches consensus watermarks).
+        #[arg(long, default_value_t = false)]
+        repair: bool,
+    },
+    /// Decode a Neo N3 identifier (`N...`, `0x` hex, or LE Base64).
+    DecodeId {
+        /// Identifier value to decode.
+        id: String,
+    },
+    /// Export blocks in inclusive height range `START..=END` to a `.acc` file.
+    ExportAcc {
+        /// Output `.acc` file path.
+        #[arg(long, value_name = "PATH")]
+        output: PathBuf,
+        /// Inclusive height range `START..=END` (e.g. `0..=1000`).
+        #[arg(long, value_name = "START..=END")]
+        range: String,
+    },
+    /// Export an `NCSP v1` compact verifiable sync package (`.ncsp`).
+    ExportNcsp {
+        /// Output `.ncsp` file path.
+        #[arg(long, value_name = "PATH")]
+        output: PathBuf,
+        /// Optional inclusive height range `START..=END` (defaults to `0..=tip`).
+        #[arg(long, value_name = "START..=END")]
+        range: Option<String>,
+        /// Trailing blocks retained as residual traceable headers (defaults to `max_traceable_blocks`).
+        #[arg(long, value_name = "BLOCKS")]
+        traceable_window: Option<u32>,
+        /// Interval between embedded `StateRoot` epoch anchors (`0` = tip only).
+        #[arg(long, default_value_t = crate::sync::ncsp::DEFAULT_EPOCH_INTERVAL, value_name = "BLOCKS")]
+        epoch_interval: u32,
+        /// Zstd compression level (`1..=22`).
+        #[arg(long, default_value_t = crate::sync::ncsp::DEFAULT_ZSTD_LEVEL, value_name = "LEVEL")]
+        zstd_level: i32,
+    },
+    /// Verify and import an `NCSP v1` compact verifiable sync package (`.ncsp`).
+    ImportNcsp {
+        /// Input `.ncsp` file path.
+        #[arg(long, value_name = "PATH")]
+        input: PathBuf,
+    },
+    /// Stream live contract storage entries to JSONL or CSV.
+    DumpStorage {
+        /// Output file path.
+        #[arg(long, value_name = "PATH")]
+        output: PathBuf,
+        /// Output format (`jsonl` or `csv`).
+        #[arg(long, default_value = "jsonl", value_name = "FORMAT")]
+        format: String,
+        /// Optional contract ID filter (e.g. `-6` for GasToken).
+        #[arg(long, allow_hyphen_values = true, value_name = "ID")]
+        contract: Option<i32>,
+    },
+    /// Retired legacy migration flag (always fails closed; MDBX + StaticFiles is the sole backend).
+    MigrateEngine {
+        /// Retired source directory argument.
+        #[arg(long, value_name = "SRC_DIR")]
+        from: PathBuf,
+        /// Destination MDBX directory.
+        #[arg(long, value_name = "DST_DIR")]
+        to: PathBuf,
+    },
+    /// Attach a lightweight terminal status dashboard to a running node's JSON-RPC endpoint.
+    Tui {
+        /// Node JSON-RPC URL.
+        #[arg(long, default_value = "http://127.0.0.1:10332", value_name = "URL")]
+        rpc: String,
+        /// Refresh interval in milliseconds (minimum 200ms).
+        #[arg(long, default_value_t = 1000, value_name = "MS")]
+        interval_ms: u64,
+        /// Print a single frame and exit cleanly (useful for scripts/SSH checks).
+        #[arg(long)]
+        once: bool,
+    },
+    /// Attach the terminal dashboard to a running node's JSON-RPC endpoint (alias for `tui`).
+    Attach {
+        /// Node JSON-RPC URL.
+        #[arg(long, default_value = "http://127.0.0.1:10332", value_name = "URL")]
+        rpc: String,
+        /// Refresh interval in milliseconds (minimum 200ms).
+        #[arg(long, default_value_t = 1000, value_name = "MS")]
+        interval_ms: u64,
+        /// Print a single frame and exit cleanly (useful for scripts/SSH checks).
+        #[arg(long)]
+        once: bool,
+    },
+    /// Run a read-only Model Context Protocol (MCP) JSON-RPC 2.0 server over `stdio`.
+    Mcp {
+        /// Node JSON-RPC URL backing live read-only status queries.
+        #[arg(long, default_value = "http://127.0.0.1:10332", value_name = "URL")]
+        rpc: String,
+    },
+    /// Database maintenance and offline inspection commands.
+    Db {
+        #[command(subcommand)]
+        action: DbCommand,
+    },
+    /// State snapshot export, import, and zero-trust sync commands.
+    Snapshot {
+        #[command(subcommand)]
+        action: SnapshotCommand,
+    },
+    /// Offline wallet inspection commands (NEP-6 `.json` and SQLite `.db3`).
+    Wallet {
+        #[command(subcommand)]
+        action: WalletCommand,
+    },
+    /// Create, sign, and verify NCSP `ML-DSA-65` keys and detached signatures.
+    Ncsp {
+        #[command(subcommand)]
+        action: NcspCommand,
+    },
+    /// Verify the SHA-256 hash chain integrity of a JSONL AI/admin audit log.
+    VerifyAudit {
+        /// Path to the JSONL audit log file.
+        path: PathBuf,
+    },
+    /// Rebuild the MPT state trie from live plain contract storage (Staged Sync Stage 5).
+    RebuildMpt {
+        /// Persistent storage directory containing contract plain state.
+        #[arg(long, value_name = "DIR")]
+        storage: PathBuf,
+        /// Storage backend (`mdbx` or `memory`).
+        #[arg(long, default_value = "mdbx", value_name = "BACKEND")]
+        backend: String,
+        /// Explicit target block height (defaults to persisted `LedgerContract` current index).
+        #[arg(long, value_name = "HEIGHT")]
+        height: Option<u32>,
+        /// Build a full historical hash-addressed trie (`0xf0`) instead of pruned path trie (`0xf1`).
+        #[arg(long)]
+        full_state: bool,
+    },
+    /// Stream and verify contract state from a neo-rs `Extension0` state-sync sidecar peer.
+    SnapSync {
+        /// Remote sidecar TCP address (`HOST:PORT`).
+        #[arg(long, value_name = "ADDR")]
+        peer: String,
+        /// Trusted committee-signed StateRoot hash (`0x...` hex).
+        #[arg(long, value_name = "ROOT_HASH")]
+        root: String,
+        /// Destination persistent storage directory.
+        #[arg(long, value_name = "DIR")]
+        storage: PathBuf,
+        /// Storage backend (`mdbx` or `memory`).
+        #[arg(long, default_value = "mdbx", value_name = "BACKEND")]
+        backend: String,
+        /// Entries requested per authenticated range-proof chunk.
+        #[arg(long, default_value_t = 4096, value_name = "COUNT")]
+        chunk_size: u32,
+    },
+    /// Safely prune sealed ColdLedgerOnly static history segments strictly below `keep_from_height`.
+    PruneHistory {
+        /// Persistent MDBX storage directory initialized with `NEO_MDBX_TIERING=cold_ledger_only`.
+        #[arg(long, value_name = "DIR")]
+        storage: PathBuf,
+        /// Retain all historical segments whose indexed max block height is >= this value.
+        #[arg(long, value_name = "HEIGHT")]
+        keep_from_height: u32,
+    },
+    /// Export an archive MPT snapshot bundle (`manifest.json` + checksummed range chunks).
+    SnapshotExport {
+        /// Source archive persistent storage directory (opened read-only).
+        #[arg(long, value_name = "DIR")]
+        storage: PathBuf,
+        /// Output directory receiving `manifest.json` and `chunk_NNNNNN.bin`.
+        #[arg(long, value_name = "DIR")]
+        out: PathBuf,
+        /// Neo N3 network magic number recorded in the manifest (default: MainNet `860833102`).
+        #[arg(long, default_value_t = 860_833_102, value_name = "MAGIC")]
+        network_magic: u32,
+        /// Block height of the archive `StateRoot` to export.
+        #[arg(long, value_name = "HEIGHT")]
+        root_index: u32,
+        /// Archive `StateRoot` hash (`0x...` hex).
+        #[arg(long, value_name = "ROOT_HASH")]
+        root: String,
+        /// Entries packed into each chunk frame.
+        #[arg(long, default_value_t = 4096, value_name = "COUNT")]
+        chunk_size: u32,
+    },
+    /// Verify and import an offline/NeoFS snapshot bundle against a trusted `(root_index, root)`.
+    SnapshotImport {
+        /// Directory containing `manifest.json` and `chunk_NNNNNN.bin`.
+        #[arg(long, value_name = "DIR")]
+        input: PathBuf,
+        /// Destination persistent storage directory.
+        #[arg(long, value_name = "DIR")]
+        storage: PathBuf,
+        /// Storage backend (`mdbx` or `memory`).
+        #[arg(long, default_value = "mdbx", value_name = "BACKEND")]
+        backend: String,
+        /// Expected Neo N3 network magic number (default: MainNet `860833102`).
+        #[arg(long, default_value_t = 860_833_102, value_name = "MAGIC")]
+        network_magic: u32,
+        /// Trusted committee-signed `StateRoot` block height.
+        #[arg(long, value_name = "HEIGHT")]
+        root_index: u32,
+        /// Trusted committee-signed `StateRoot` hash (`0x...` hex).
+        #[arg(long, value_name = "ROOT_HASH")]
+        root: String,
+    },
+    /// Download and verify a zero-trust state snapshot bundle directly from a NeoFS container.
+    NeofsSnapSync {
+        /// NeoFS container ID (Base58) holding `manifest.json` and `SnapshotChunk` objects.
+        #[arg(long, value_name = "CONTAINER_ID")]
+        container: String,
+        /// One or more NeoFS storage node gRPC endpoints (`grpc://HOST:PORT`).
+        #[arg(long, required = true, value_name = "ENDPOINT")]
+        address: Vec<String>,
+        /// Destination persistent storage directory.
+        #[arg(long, value_name = "DIR")]
+        storage: PathBuf,
+        /// Storage backend (`mdbx` or `memory`).
+        #[arg(long, default_value = "mdbx", value_name = "BACKEND")]
+        backend: String,
+        /// Expected Neo N3 network magic number (default: MainNet `860833102`).
+        #[arg(long, default_value_t = 860_833_102, value_name = "MAGIC")]
+        network_magic: u32,
+        /// Trusted committee-signed `StateRoot` block height.
+        #[arg(long, value_name = "HEIGHT")]
+        root_index: u32,
+        /// Trusted committee-signed `StateRoot` hash (`0x...` hex).
+        #[arg(long, value_name = "ROOT_HASH")]
+        root: String,
+        /// Concurrent NeoFS chunk download workers.
+        #[arg(long, default_value_t = 8, value_name = "COUNT")]
+        workers: usize,
+    },
+}
+
+/// Grouped database maintenance subcommands (`neo-node db <ACTION>`).
+#[derive(Subcommand, Debug, Clone)]
+pub(crate) enum DbCommand {
+    /// Export blocks in inclusive height range `START..=END` to a `.acc` file.
+    ExportAcc {
+        /// Output `.acc` file path.
+        #[arg(long, value_name = "PATH")]
+        output: PathBuf,
+        /// Inclusive height range `START..=END` (e.g. `0..=1000`).
+        #[arg(long, value_name = "START..=END")]
+        range: String,
+    },
+    /// Export an `NCSP v1` compact verifiable sync package (`.ncsp`).
+    ExportNcsp {
+        /// Output `.ncsp` file path.
+        #[arg(long, value_name = "PATH")]
+        output: PathBuf,
+        /// Optional inclusive height range `START..=END` (defaults to `0..=tip`).
+        #[arg(long, value_name = "START..=END")]
+        range: Option<String>,
+        /// Trailing blocks retained as residual traceable headers (defaults to `max_traceable_blocks`).
+        #[arg(long, value_name = "BLOCKS")]
+        traceable_window: Option<u32>,
+        /// Interval between embedded `StateRoot` epoch anchors (`0` = tip only).
+        #[arg(long, default_value_t = crate::sync::ncsp::DEFAULT_EPOCH_INTERVAL, value_name = "BLOCKS")]
+        epoch_interval: u32,
+        /// Zstd compression level (`1..=22`).
+        #[arg(long, default_value_t = crate::sync::ncsp::DEFAULT_ZSTD_LEVEL, value_name = "LEVEL")]
+        zstd_level: i32,
+    },
+    /// Stream live contract storage entries to JSONL or CSV.
+    DumpStorage {
+        /// Output file path.
+        #[arg(long, value_name = "PATH")]
+        output: PathBuf,
+        /// Output format (`jsonl` or `csv`).
+        #[arg(long, default_value = "jsonl", value_name = "FORMAT")]
+        format: String,
+        /// Optional contract ID filter (e.g. `-6` for GasToken).
+        #[arg(long, allow_hyphen_values = true, value_name = "ID")]
+        contract: Option<i32>,
+    },
+    /// Retired legacy migration flag (always fails closed; MDBX + StaticFiles is the sole backend).
+    MigrateEngine {
+        /// Retired source directory argument.
+        #[arg(long, value_name = "SRC_DIR")]
+        from: PathBuf,
+        /// Destination MDBX directory.
+        #[arg(long, value_name = "DST_DIR")]
+        to: PathBuf,
+    },
+    /// Rebuild the MPT state trie from live plain contract storage (Staged Sync Stage 5).
+    RebuildMpt {
+        /// Persistent storage directory containing contract plain state.
+        #[arg(long, value_name = "DIR")]
+        storage: PathBuf,
+        /// Storage backend (`mdbx` or `memory`).
+        #[arg(long, default_value = "mdbx", value_name = "BACKEND")]
+        backend: String,
+        /// Explicit target block height (defaults to persisted `LedgerContract` current index).
+        #[arg(long, value_name = "HEIGHT")]
+        height: Option<u32>,
+        /// Build a full historical hash-addressed trie (`0xf0`) instead of pruned path trie (`0xf1`).
+        #[arg(long)]
+        full_state: bool,
+    },
+    /// Safely prune sealed ColdLedgerOnly static history segments strictly below `keep_from_height`.
+    PruneHistory {
+        /// Persistent MDBX storage directory initialized with `NEO_MDBX_TIERING=cold_ledger_only`.
+        #[arg(long, value_name = "DIR")]
+        storage: PathBuf,
+        /// Retain all historical segments whose indexed max block height is >= this value.
+        #[arg(long, value_name = "HEIGHT")]
+        keep_from_height: u32,
+    },
+    /// Create a consistent online MDBX backup with SHA-256 manifest checksums.
+    Backup {
+        /// New destination backup directory (must not exist).
+        #[arg(long, value_name = "DIR")]
+        target: PathBuf,
+    },
+    /// Verify a backup directory's manifest, `mdbx.dat`, and SHA-256 file checksums.
+    VerifyBackup {
+        /// Backup directory containing `BACKUP_MANIFEST`.
+        #[arg(value_name = "DIR")]
+        backup_dir: PathBuf,
+    },
+    /// Verify and restore a backup directory without regressing double-sign watermarks.
+    Restore {
+        /// Backup directory containing `BACKUP_MANIFEST`.
+        #[arg(value_name = "DIR")]
+        backup_dir: PathBuf,
+        /// Optional root directory to restore every store under (`<ROOT>/<store>`).
+        #[arg(long, value_name = "ROOT")]
+        to: Option<PathBuf>,
+        /// Validate and print the restore plan without modifying disk.
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
+/// Grouped state snapshot subcommands (`neo-node snapshot <ACTION>`).
+#[derive(Subcommand, Debug, Clone)]
+pub(crate) enum SnapshotCommand {
+    /// Export an archive MPT snapshot bundle (`manifest.json` + checksummed range chunks).
+    Export {
+        /// Source archive persistent storage directory (opened read-only).
+        #[arg(long, value_name = "DIR")]
+        storage: PathBuf,
+        /// Output directory receiving `manifest.json` and `chunk_NNNNNN.bin`.
+        #[arg(long, value_name = "DIR")]
+        out: PathBuf,
+        /// Neo N3 network magic number recorded in the manifest (default: MainNet `860833102`).
+        #[arg(long, default_value_t = 860_833_102, value_name = "MAGIC")]
+        network_magic: u32,
+        /// Block height of the archive `StateRoot` to export.
+        #[arg(long, value_name = "HEIGHT")]
+        root_index: u32,
+        /// Archive `StateRoot` hash (`0x...` hex).
+        #[arg(long, value_name = "ROOT_HASH")]
+        root: String,
+        /// Entries packed into each chunk frame.
+        #[arg(long, default_value_t = 4096, value_name = "COUNT")]
+        chunk_size: u32,
+    },
+    /// Verify and import an offline/NeoFS snapshot bundle against a trusted `(root_index, root)`.
+    Import {
+        /// Directory containing `manifest.json` and `chunk_NNNNNN.bin`.
+        #[arg(long, value_name = "DIR")]
+        input: PathBuf,
+        /// Destination persistent storage directory.
+        #[arg(long, value_name = "DIR")]
+        storage: PathBuf,
+        /// Storage backend (`mdbx` or `memory`).
+        #[arg(long, default_value = "mdbx", value_name = "BACKEND")]
+        backend: String,
+        /// Expected Neo N3 network magic number (default: MainNet `860833102`).
+        #[arg(long, default_value_t = 860_833_102, value_name = "MAGIC")]
+        network_magic: u32,
+        /// Trusted committee-signed `StateRoot` block height.
+        #[arg(long, value_name = "HEIGHT")]
+        root_index: u32,
+        /// Trusted committee-signed `StateRoot` hash (`0x...` hex).
+        #[arg(long, value_name = "ROOT_HASH")]
+        root: String,
+    },
+    /// Stream and verify contract state from a neo-rs `Extension0` state-sync sidecar peer.
+    SnapSync {
+        /// Remote sidecar TCP address (`HOST:PORT`).
+        #[arg(long, value_name = "ADDR")]
+        peer: String,
+        /// Trusted committee-signed StateRoot hash (`0x...` hex).
+        #[arg(long, value_name = "ROOT_HASH")]
+        root: String,
+        /// Destination persistent storage directory.
+        #[arg(long, value_name = "DIR")]
+        storage: PathBuf,
+        /// Storage backend (`mdbx` or `memory`).
+        #[arg(long, default_value = "mdbx", value_name = "BACKEND")]
+        backend: String,
+        /// Entries requested per authenticated range-proof chunk.
+        #[arg(long, default_value_t = 4096, value_name = "COUNT")]
+        chunk_size: u32,
+    },
+    /// Download and verify a zero-trust state snapshot bundle directly from a NeoFS container.
+    NeofsSync {
+        /// NeoFS container ID (Base58) holding `manifest.json` and `SnapshotChunk` objects.
+        #[arg(long, value_name = "CONTAINER_ID")]
+        container: String,
+        /// One or more NeoFS storage node gRPC endpoints (`grpc://HOST:PORT`).
+        #[arg(long, required = true, value_name = "ENDPOINT")]
+        address: Vec<String>,
+        /// Destination persistent storage directory.
+        #[arg(long, value_name = "DIR")]
+        storage: PathBuf,
+        /// Storage backend (`mdbx` or `memory`).
+        #[arg(long, default_value = "mdbx", value_name = "BACKEND")]
+        backend: String,
+        /// Expected Neo N3 network magic number (default: MainNet `860833102`).
+        #[arg(long, default_value_t = 860_833_102, value_name = "MAGIC")]
+        network_magic: u32,
+        /// Trusted committee-signed `StateRoot` block height.
+        #[arg(long, value_name = "HEIGHT")]
+        root_index: u32,
+        /// Trusted committee-signed `StateRoot` hash (`0x...` hex).
+        #[arg(long, value_name = "ROOT_HASH")]
+        root: String,
+        /// Concurrent NeoFS chunk download workers.
+        #[arg(long, default_value_t = 8, value_name = "COUNT")]
+        workers: usize,
+    },
+}
+
+/// NCSP signing commands (`neo-node ncsp <ACTION>`).
+#[derive(Subcommand, Debug, Clone)]
+pub(crate) enum NcspCommand {
+    /// Generate an `ML-DSA-65` signing key file.
+    Keygen {
+        /// Destination key file.
+        #[arg(long, value_name = "PATH")]
+        out: PathBuf,
+        /// Optional password file used to encrypt the signing seed.
+        #[arg(long, value_name = "PATH")]
+        password_file: Option<PathBuf>,
+        /// Overwrite an existing key file.
+        #[arg(long, default_value_t = false)]
+        force: bool,
+    },
+    /// Print the public key stored in a signing key file.
+    Pubkey {
+        /// Signing key file.
+        #[arg(long, value_name = "PATH")]
+        key: PathBuf,
+        /// Optional password file for an encrypted signing key.
+        #[arg(long, value_name = "PATH")]
+        password_file: Option<PathBuf>,
+    },
+    /// Sign an `.ncsp` package and write `<package>.sig`.
+    Sign {
+        /// Signing key file.
+        #[arg(long, value_name = "PATH")]
+        key: PathBuf,
+        /// Package to sign.
+        #[arg(long, value_name = "PATH")]
+        package: PathBuf,
+        /// Optional password file for an encrypted signing key.
+        #[arg(long, value_name = "PATH")]
+        password_file: Option<PathBuf>,
+        /// Signature output path. Defaults to `<package>.sig`.
+        #[arg(long, value_name = "PATH")]
+        output: Option<PathBuf>,
+    },
+    /// Verify a detached package signature against a pinned public key.
+    Verify {
+        /// Package to verify.
+        #[arg(long, value_name = "PATH")]
+        package: PathBuf,
+        /// Optional signature path. Defaults to `<package>.sig`.
+        #[arg(long, value_name = "PATH")]
+        sig: Option<PathBuf>,
+        /// Optional 3,904-character public key hex. Defaults to `NEO_NCSP_ML_DSA_PUBKEY`.
+        #[arg(long, value_name = "HEX")]
+        pubkey: Option<String>,
+    },
+    /// Sign a fast-sync catalog JSON file and write `<catalog>.sig`.
+    SignCatalog {
+        /// Signing key file.
+        #[arg(long, value_name = "PATH")]
+        key: PathBuf,
+        /// Catalog JSON file.
+        #[arg(long, value_name = "PATH")]
+        catalog: PathBuf,
+        /// Optional password file for an encrypted signing key.
+        #[arg(long, value_name = "PATH")]
+        password_file: Option<PathBuf>,
+        /// Signature output path. Defaults to `<catalog>.sig`.
+        #[arg(long, value_name = "PATH")]
+        output: Option<PathBuf>,
+    },
+    /// Verify a detached catalog signature against a pinned public key.
+    VerifyCatalog {
+        /// Catalog JSON file.
+        #[arg(long, value_name = "PATH")]
+        catalog: PathBuf,
+        /// Optional signature path. Defaults to `<catalog>.sig`.
+        #[arg(long, value_name = "PATH")]
+        sig: Option<PathBuf>,
+        /// Optional 3,904-character public key hex. Defaults to `NEO_NCSP_ML_DSA_PUBKEY`.
+        #[arg(long, value_name = "HEX")]
+        pubkey: Option<String>,
+    },
+}
+
+/// Grouped wallet inspection subcommands (`neo-node wallet <ACTION>`).
+#[derive(Subcommand, Debug, Clone)]
+pub(crate) enum WalletCommand {
+    /// Inspect wallet metadata and account list offline (never prints private keys or secrets).
+    Info {
+        /// Path to the wallet file (`.json` NEP-6 or `.db3` SQLiteWallet).
+        #[arg(long, value_name = "PATH")]
+        path: PathBuf,
+        /// Optional path to a file containing the wallet password. When omitted, checks
+        /// `$CREDENTIALS_DIRECTORY/neo_wallet_password` and then `NEO_WALLET_PASSWORD`.
+        #[arg(long, value_name = "PATH")]
+        password_file: Option<PathBuf>,
+    },
+}

@@ -143,6 +143,10 @@ pub(crate) fn apply_cli_overrides(cli: &NodeCli, node_config: &mut NodeConfig) {
     if cli.fast_sync {
         node_config.fast_sync.enabled = true;
     }
+    if cli.no_fast_sync {
+        node_config.fast_sync.auto = false;
+        node_config.fast_sync.enabled = false;
+    }
     if let Some(url) = cli.fast_sync_url.as_deref() {
         let trimmed = url.trim();
         if !trimmed.is_empty() {
@@ -161,6 +165,12 @@ pub(crate) fn apply_cli_overrides(cli: &NodeCli, node_config: &mut NodeConfig) {
     }
     if cli.fast_sync_keep_package {
         node_config.fast_sync.keep_package = true;
+    }
+    if let Some(root) = cli.trusted_state_root.as_deref() {
+        let trimmed = root.trim();
+        if !trimmed.is_empty() {
+            node_config.fast_sync.trusted_state_root = Some(trimmed.to_string());
+        }
     }
 }
 

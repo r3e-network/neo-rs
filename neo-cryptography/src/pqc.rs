@@ -175,6 +175,11 @@ impl MlDsa65KeyPair {
         &self.public_key
     }
 
+    /// Returns the 32-byte signing seed. Callers must treat the seed as secret.
+    pub fn seed(&self) -> Zeroizing<[u8; ML_DSA_65_SEED_LEN]> {
+        self.seed.clone()
+    }
+
     /// Signs `message` with `ML-DSA-65`, producing a 3,309-byte signature.
     pub fn sign(&self, message: &[u8]) -> CryptoResult<Box<[u8; ML_DSA_65_SIGNATURE_LEN]>> {
         let sk = MlDsaSk::<MlDsa65>::from_seed(&(*self.seed).into());

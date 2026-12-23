@@ -12,7 +12,7 @@ use std::{
 use super::{
     DownloadOptions, DownloadTarget, NgdCatalog, NgdNetworkPackages, download_attempt,
     download_package, download_package_with_options, extract_acc, file_md5_hex, ngd_network_key,
-    parse_content_range_total, remove_package_files, resolve_download_target,
+    parse_content_range_total, remove_package_files, resolve_download_target, storage_dir_is_fresh,
 };
 use crate::config::FastSyncSection;
 use md5::{Digest, Md5};
@@ -455,10 +455,28 @@ fn parse_content_range_total_parses_valid_and_rejects_unknown() {
 }
 
 #[test]
-fn resolve_download_target_defaults_to_ngd_catalog_and_supports_custom_urls() {
+fn resolve_download_target_defaults_to_ncsp_on_mainnet_and_honors_explicit_ngd() {
     let default_cfg = FastSyncSection::default();
     assert_eq!(
-        resolve_download_target(&default_cfg).expect("default target"),
+        resolve_download_target(&default_cfg, MAINNET_MAGIC).expect("default target"),
+        DownloadTarget::Catalog {
+            catalog_url: "https://pub-7f54f8494e324512bd06c0d9fa3d86b8.r2.dev/config.json"
+                .to_string()
+        }
+    );
+    assert_eq!(
+        resolve_download_target(&default_cfg, TESTNET_MAGIC).expect("testnet default"),
+        DownloadTarget::Catalog {
+            catalog_url: "https://sync.ngd.network/config.json".to_string()
+        }
+    );
+
+    let explicit_ngd = FastSyncSection {
+        source_url: Some("https://sync.ngd.network/config.json".to_string()),
+        ..FastSyncSection::default()
+    };
+    assert_eq!(
+        resolve_download_target(&explicit_ngd, MAINNET_MAGIC).expect("explicit ngd"),
         DownloadTarget::Catalog {
             catalog_url: "https://sync.ngd.network/config.json".to_string()
         }
@@ -469,7 +487,7 @@ fn resolve_download_target_defaults_to_ngd_catalog_and_supports_custom_urls() {
         ..FastSyncSection::default()
     };
     assert_eq!(
-        resolve_download_target(&custom_catalog).expect("custom catalog"),
+        resolve_download_target(&custom_catalog, MAINNET_MAGIC).expect("custom catalog"),
         DownloadTarget::Catalog {
             catalog_url: "https://mirror.example.com/custom-config.json".to_string()
         }
@@ -479,7 +497,7 @@ fn resolve_download_target_defaults_to_ngd_catalog_and_supports_custom_urls() {
         url: Some("https://mirror.example.com/chain.0.acc.zip".to_string()),
         ..FastSyncSection::default()
     };
-    match resolve_download_target(&custom_direct_no_md5).expect("custom zip") {
+    match resolve_download_target(&custom_direct_no_md5, MAINNET_MAGIC).expect("custom zip") {
         DownloadTarget::DirectPackage {
             url,
             expected_md5,
@@ -499,7 +517,8 @@ fn resolve_download_target_defaults_to_ngd_catalog_and_supports_custom_urls() {
         ..FastSyncSection::default()
     };
     assert_eq!(
-        resolve_download_target(&custom_direct_with_md5).expect("custom acc with md5"),
+        resolve_download_target(&custom_direct_with_md5, MAINNET_MAGIC)
+            .expect("custom acc with md5"),
         DownloadTarget::DirectPackage {
             url: "https://mirror.example.com/chain.0.acc".to_string(),
             expected_md5: Some("c3739a405016741bfbb0f042554027a3".to_string()),
@@ -511,14 +530,14 @@ fn resolve_download_target_defaults_to_ngd_catalog_and_supports_custom_urls() {
         url: Some("file:///etc/passwd".to_string()),
         ..FastSyncSection::default()
     };
-    assert!(resolve_download_target(&bad_scheme).is_err());
+    assert!(resolve_download_target(&bad_scheme, MAINNET_MAGIC).is_err());
 
     let bad_md5 = FastSyncSection {
         url: Some("https://mirror.example.com/chain.0.acc.zip".to_string()),
         md5: Some("not-an-md5".to_string()),
         ..FastSyncSection::default()
     };
-    assert!(resolve_download_target(&bad_md5).is_err());
+    assert!(resolve_download_target(&bad_md5, MAINNET_MAGIC).is_err());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -606,4 +625,18 @@ async fn download_custom_url_without_md5_validates_zip_and_caches_marker() {
         .await
         .expect("cached custom zip reused");
     assert_eq!(server.request_count.load(Ordering::Relaxed), before);
+}
+
+#[test]
+fn fresh_storage_is_missing_or_empty_directory() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let missing = tmp.path().join("missing-chain");
+    assert!(storage_dir_is_fresh(missing.to_str().unwrap()));
+
+    let empty = tmp.path().join("empty-chain");
+    std::fs::create_dir(&empty).expect("empty dir");
+    assert!(storage_dir_is_fresh(empty.to_str().unwrap()));
+
+    std::fs::write(empty.join("network.meta"), b"mainnet").expect("marker");
+    assert!(!storage_dir_is_fresh(empty.to_str().unwrap()));
 }

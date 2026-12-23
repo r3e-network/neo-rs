@@ -2574,6 +2574,7 @@ dependencies = [
 name = "neo-node"
 version = "1.0.0"
 dependencies = [
+ "aes-gcm",
  "anyhow",
  "async-trait",
  "axum",
@@ -2609,8 +2610,10 @@ dependencies = [
  "parking_lot",
  "percent-encoding",
  "prometheus",
+ "rand 0.8.8",
  "rayon",
  "reqwest",
+ "scrypt",
  "serde",
  "serde_json",
  "sha2 0.10.9",

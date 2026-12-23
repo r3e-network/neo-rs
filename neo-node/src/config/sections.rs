@@ -675,8 +675,8 @@ pub(crate) struct MempoolSection {
 /// When enabled, the node downloads either:
 /// - a user-specified direct package URL (`.acc.zip` / `.acc`) via `url`,
 /// - a custom NGD-compatible catalog JSON when `url` ends with `.json`, or
-/// - by default (when `url` is unset), the official NGD sync catalog at
-///   `source_url` (`https://sync.ngd.network/config.json`).
+/// - by default (when `url` and `source_url` are unset), the signed MainNet
+///   `NCSP v2` catalog, or the NGD catalog on TestNet.
 ///
 /// Downloads use concurrent HTTP `Range` segments with crash-safe resumption
 /// and MD5 verification (or archive-header validation for custom URLs without
@@ -685,10 +685,14 @@ pub(crate) struct MempoolSection {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct FastSyncSection {
-    /// Enables the automatic package bootstrap. Off by default.
+    /// Enables the package bootstrap even when the storage directory already
+    /// contains a chain. Off by default.
     pub enabled: bool,
-    /// Optional user-specified package URL (`.acc.zip` / `.acc`) or custom
-    /// NGD-compatible catalog URL (`.json`). Defaults to `source_url` (NGD).
+    /// When true (the default), a missing or empty storage directory starts
+    /// fast sync on MainNet and TestNet without `--fast-sync`.
+    pub auto: bool,
+    /// Optional user-specified package URL (`.acc.zip` / `.acc` / `.ncsp`) or
+    /// catalog URL (`.json`). An NGD URL selects the NGD package path.
     #[serde(alias = "package_url")]
     pub url: Option<String>,
     /// Optional expected 32-character hex MD5 digest when `url` points directly
@@ -696,13 +700,17 @@ pub(crate) struct FastSyncSection {
     pub md5: Option<String>,
     /// Concurrent HTTP `Range` connections for fast download (clamped to `1..=64`).
     pub connections: usize,
-    /// NGD sync catalog URL. Used when `url` is unset.
-    pub source_url: String,
+    /// Catalog URL used when `url` is unset. Leave unset to select the signed
+    /// MainNet `NCSP v2` catalog or the TestNet NGD catalog. Set this to
+    /// `https://sync.ngd.network/config.json` to use NGD packages on MainNet.
+    pub source_url: Option<String>,
     /// Directory the package archive lands in.
     pub cache_dir: String,
     /// Keep the package archive after a successful import instead of
     /// deleting it. The full mainnet package is several GiB.
     pub keep_package: bool,
+    /// Pinned `NCSP v2` state root (`ROOT` or `HEIGHT:ROOT`).
+    pub trusted_state_root: Option<String>,
 }
 
 pub(crate) const DEFAULT_FAST_SYNC_CONNECTIONS: usize = 16;
@@ -711,12 +719,14 @@ impl Default for FastSyncSection {
     fn default() -> Self {
         Self {
             enabled: false,
+            auto: true,
             url: None,
             md5: None,
             connections: DEFAULT_FAST_SYNC_CONNECTIONS,
-            source_url: "https://sync.ngd.network/config.json".to_string(),
+            source_url: None,
             cache_dir: "./data/bootstrap".to_string(),
             keep_package: false,
+            trusted_state_root: None,
         }
     }
 }
