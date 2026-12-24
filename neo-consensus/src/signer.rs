@@ -39,6 +39,9 @@ use crate::{ConsensusMessageType, ConsensusResult};
 use neo_primitives::{UInt160, UInt256};
 
 /// Trusted protocol metadata bound to one consensus signing operation.
+///
+/// Contains only Neo protocol facts; individual signer backends decide
+/// internally how (or whether) to use the optional preimage material.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConsensusSignContext {
     /// Block height of the active round.
@@ -51,6 +54,12 @@ pub struct ConsensusSignContext {
     pub proposal_digest: Option<UInt256>,
     /// True when signing the verified proposal block hash for a Commit.
     pub commit_block_hash: bool,
+    /// Serialized consensus message bytes for envelope signing, if available.
+    pub message_bytes: Option<Vec<u8>>,
+    /// Canonical unsigned block header when signing a verified proposal block hash.
+    pub unsigned_header: Option<neo_protocol::header_wire::UnsignedHeader>,
+    /// Transaction hashes committed by `unsigned_header`.
+    pub tx_hashes: Vec<UInt256>,
 }
 
 /// Signing interface for consensus messages.

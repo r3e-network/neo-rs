@@ -1213,6 +1213,8 @@ mod tests {
                 index: 99,
                 primary_index: 1,
                 next_consensus: vec![0x33; 20],
+                prev_state_root: Vec::new(),
+                state_root_enabled: false,
             }),
             tx_hashes: vec![vec![0x44; 32]],
         };
@@ -1440,6 +1442,8 @@ mod tests {
                 index: 101,
                 primary_index: 0,
                 next_consensus: vec![0x33; 20],
+                prev_state_root: Vec::new(),
+                state_root_enabled: false,
             }),
             tx_hashes: Vec::new(),
         };

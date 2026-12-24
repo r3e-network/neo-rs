@@ -87,6 +87,22 @@ impl ConsensusService {
     /// Signs a block hash
     pub(in crate::service) fn sign_block_hash(&self, hash: &UInt256) -> ConsensusResult<Vec<u8>> {
         let sign_data = self.block_sign_data(hash);
+        let (unsigned_header, tx_hashes) = if self.context.proposed_block_hash == Some(*hash) {
+            let merkle_root = super::block::compute_merkle_root(&self.context.proposed_tx_hashes);
+            let header = neo_protocol::header_wire::UnsignedHeader {
+                version: self.context.version,
+                previous_hash: self.context.prev_hash,
+                merkle_root,
+                timestamp: self.context.proposed_timestamp,
+                nonce: self.context.nonce,
+                index: self.context.block_index,
+                primary_index: self.context.primary_index(),
+                next_consensus: self.context.next_consensus_address(),
+            };
+            (Some(header), self.context.proposed_tx_hashes.clone())
+        } else {
+            (None, Vec::new())
+        };
         self.sign(
             &sign_data,
             &ConsensusSignContext {
@@ -95,6 +111,9 @@ impl ConsensusService {
                 message_type: ConsensusMessageType::Commit,
                 proposal_digest: Some(*hash),
                 commit_block_hash: true,
+                message_bytes: None,
+                unsigned_header,
+                tx_hashes,
             },
         )
     }

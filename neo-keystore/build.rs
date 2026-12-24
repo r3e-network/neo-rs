@@ -5,7 +5,9 @@ use std::env;
 use std::path::PathBuf;
 
 fn main() {
-    if env::var("CARGO_FEATURE_SIGNCLIENT_GRPC").is_err() {
+    if env::var("CARGO_FEATURE_SIGNCLIENT_GRPC").is_err()
+        && env::var("CARGO_FEATURE_SECURESIGN_GRPC").is_err()
+    {
         return;
     }
 

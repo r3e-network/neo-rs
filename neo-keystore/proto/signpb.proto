@@ -22,6 +22,8 @@ message BlockHeader {
     uint32 index       = 6;
     uint32 primary_index  = 7;
     bytes  next_consensus = 8; // H160
+    bytes  prev_state_root = 9;
+    bool   state_root_enabled = 10;
 }
 
 message TrimmedBlock {

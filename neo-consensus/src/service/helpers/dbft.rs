@@ -12,14 +12,24 @@ impl ConsensusService {
             .ok_or(ConsensusError::InvalidValidatorIndex(validator_index))
     }
 
+    pub(in crate::service) fn dbft_extensible_sign_fields(
+        &self,
+        payload: &ConsensusPayload,
+    ) -> ConsensusResult<([u8; 20], Vec<u8>)> {
+        let sender = self.dbft_sender(payload.validator_index)?;
+        let mut sender_bytes = [0u8; 20];
+        sender_bytes.copy_from_slice(sender.as_byte_slice());
+        Ok((sender_bytes, payload.to_message_bytes()))
+    }
+
     pub(in crate::service) fn dbft_unsigned_extensible_bytes(
         &self,
         payload: &ConsensusPayload,
     ) -> ConsensusResult<Vec<u8>> {
         use neo_primitives::codec::BinaryWriter;
 
-        let sender = self.dbft_sender(payload.validator_index)?;
-        let message_bytes = payload.to_message_bytes();
+        let (sender_bytes, message_bytes) = self.dbft_extensible_sign_fields(payload)?;
+        let sender = UInt160::from(sender_bytes);
 
         let mut writer = BinaryWriter::new();
         writer

@@ -41,6 +41,9 @@ impl ConsensusService {
             message_type: msg_type,
             proposal_digest: self.context.proposed_block_hash,
             commit_block_hash: false,
+            message_bytes: Some(payload.to_message_bytes()),
+            unsigned_header: None,
+            tx_hashes: Vec::new(),
         };
         let signature = self.sign(&sign_data, &sign_context).map_err(|err| {
             warn!(error = %err, "Consensus payload signing failed");

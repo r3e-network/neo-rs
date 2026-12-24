@@ -26,6 +26,9 @@ pub mod hsm;
 pub mod signer_server;
 /// Unified external signer client, policy, double-sign watermark, and routing services.
 pub mod signing;
+/// Outbound SecureSign workload-HMAC gRPC client (feature `securesign-grpc`).
+#[cfg(feature = "securesign-grpc")]
+pub mod securesign;
 /// TEE sealing, attestation, wallet and fair-ordering support (feature `tee`).
 #[cfg(feature = "tee")]
 pub mod tee;

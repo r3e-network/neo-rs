@@ -55,6 +55,8 @@ signer-server = [
 ]
 # Official Neo C# v3.11.3 SignClient gRPC compatibility (servicepb/signpb).
 signclient-grpc = ["signer-server", "dep:tonic", "dep:prost"]
+# Outbound SecureSign gRPC client with workload HMAC identity (no signer-server/TEE).
+securesign-grpc = ["dep:tonic", "dep:prost", "dep:ring"]
 # Outbound HTTPS client for remote MPC-TSS coordination.
 remote = ["dep:reqwest"]
 # Distributed ECDSA P-256 (secp256r1) threshold signing via pure-Rust DKLs23.
