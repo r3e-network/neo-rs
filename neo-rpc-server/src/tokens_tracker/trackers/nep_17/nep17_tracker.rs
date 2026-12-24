@@ -43,8 +43,20 @@ impl Nep17Tracker {
         should_track_history: bool,
         neo_system: Arc<NeoSystem>,
     ) -> Self {
+        Self::with_retention(db, max_results, should_track_history, None, neo_system)
+    }
+
+    /// Creates a new NEP-17 tracker with an optional sliding-window transfer history limit.
+    pub fn with_retention(
+        db: Arc<dyn neo_storage::persistence::Store>,
+        max_results: u32,
+        should_track_history: bool,
+        retention_blocks: Option<u32>,
+        neo_system: Arc<NeoSystem>,
+    ) -> Self {
         Self {
-            base: TrackerBase::new(db, max_results, should_track_history, neo_system),
+            base: TrackerBase::new(db, max_results, should_track_history, neo_system)
+                .with_retention_blocks(retention_blocks, NEP17_TRANSFER_SENT_PREFIX),
         }
     }
 

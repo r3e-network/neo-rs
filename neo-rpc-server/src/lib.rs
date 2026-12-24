@@ -36,6 +36,7 @@ mod rpc_server_oracle;
 mod rpc_server_privacy;
 mod rpc_server_settings;
 mod rpc_server_state;
+mod rpc_server_state_reads;
 mod rpc_server_tokens_tracker;
 mod rpc_server_utilities;
 mod rpc_server_wallet;
@@ -66,6 +67,7 @@ pub use rpc_server_oracle::{OracleResponseSubmitter, OracleSubmissionError, RpcS
 pub use rpc_server_privacy::{EncryptedTransactionSubmitter, MempoolCiphertext, RpcServerPrivacy};
 pub use rpc_server_settings::{RpcServerConfig, RpcServerSettings};
 pub use rpc_server_state::RpcServerState;
+pub use rpc_server_state_reads::RpcServerStateReads;
 pub use rpc_server_tokens_tracker::RpcServerTokensTracker;
 pub use rpc_server_utilities::{RpcServerUtilities, configure_list_plugins};
 pub use rpc_server_wallet::{RpcServerWallet, tx_builder};

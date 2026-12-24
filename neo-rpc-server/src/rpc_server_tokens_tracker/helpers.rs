@@ -76,11 +76,44 @@ pub(super) fn parse_token_id_param(
     index: usize,
     method: &str,
 ) -> Result<Vec<u8>, RpcError> {
-    let text = params
+    let value = params
         .get(index)
-        .and_then(|value| value.as_str())
         .ok_or_else(|| invalid_params(format!("{method} requires tokenId parameter")))?;
-    Hex::try_decode(text).map_err(|_| invalid_params("Invalid tokenId"))
+    match value {
+        Value::String(text) => decode_token_id(text),
+        Value::Number(num) => decode_token_id(&num.to_string()),
+        _ => Err(invalid_params(format!(
+            "{method} requires tokenId parameter"
+        ))),
+    }
+}
+
+fn decode_token_id(text: &str) -> Result<Vec<u8>, RpcError> {
+    use base64::Engine as _;
+
+    if let Some(hex_part) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+        return Hex::try_decode(hex_part).map_err(|_| invalid_params("Invalid tokenId"));
+    }
+    // Bare even-length hex first so NeoGo `GetBytesHex` hex strings (e.g. "0102",
+    // "42") keep decoding identically instead of being consumed as base64.
+    if text.is_empty()
+        || (text.len() % 2 == 0 && text.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        if let Ok(bytes) = Hex::try_decode(text) {
+            return Ok(bytes);
+        }
+    }
+    for engine in [
+        &base64::engine::general_purpose::STANDARD,
+        &base64::engine::general_purpose::STANDARD_NO_PAD,
+    ] {
+        if let Ok(bytes) = engine.decode(text) {
+            if !bytes.is_empty() {
+                return Ok(bytes);
+            }
+        }
+    }
+    Ok(text.as_bytes().to_vec())
 }
 
 /// Newest-first transfers of one user recorded under `prefix`, at most
@@ -581,4 +614,46 @@ pub(super) fn emit_contract_call_with_arg(
     builder.emit_push_int(1);
     builder.emit_opcode(OpCode::PACK);
     crate::rpc_helpers::emit_contract_invocation(builder, contract, method, call_flags)
+}
+
+#[cfg(test)]
+mod token_id_tests {
+    use super::parse_token_id_param;
+    use serde_json::json;
+
+    #[test]
+    fn parses_hex_base64_utf8_and_numbers() {
+        assert_eq!(
+            parse_token_id_param(&[json!("0x0102")], 0, "m").unwrap(),
+            vec![1, 2]
+        );
+        assert_eq!(
+            parse_token_id_param(&[json!("0102")], 0, "m").unwrap(),
+            vec![1, 2]
+        );
+        // "42" is bare hex (NeoGo GetBytesHex compatibility), not decimal 42.
+        assert_eq!(
+            parse_token_id_param(&[json!("42")], 0, "m").unwrap(),
+            vec![0x42]
+        );
+        assert_eq!(
+            parse_token_id_param(&[json!("AQI=")], 0, "m").unwrap(),
+            vec![1, 2]
+        );
+        assert_eq!(
+            parse_token_id_param(&[json!("AQI")], 0, "m").unwrap(),
+            vec![1, 2]
+        );
+        assert_eq!(
+            parse_token_id_param(&[json!("#token-1")], 0, "m").unwrap(),
+            b"#token-1".to_vec()
+        );
+        assert_eq!(
+            parse_token_id_param(&[json!(42)], 0, "m").unwrap(),
+            vec![0x42]
+        );
+        assert_eq!(parse_token_id_param(&[json!("")], 0, "m").unwrap(), Vec::<u8>::new());
+        assert!(parse_token_id_param(&[json!("0xZZ")], 0, "m").is_err());
+        assert!(parse_token_id_param(&[], 0, "m").is_err());
+    }
 }

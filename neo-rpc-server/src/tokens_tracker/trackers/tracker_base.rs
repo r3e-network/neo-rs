@@ -19,8 +19,14 @@ use neo_protocol::ProtocolSettings;
 use neo_protocol::payloads::Block;
 use neo_protocol::payloads::Transaction;
 use neo_storage::persistence::{
-    PersistenceDataCache, Store, StoreSnapshot, commit_snapshot, with_exclusive_snapshot,
+    PersistenceDataCache, ReadOnlyStoreGeneric, SeekDirection, Store, StoreSnapshot,
+    commit_snapshot, with_exclusive_snapshot,
 };
+
+/// Internal height-index prefix (`[0xfb, height_be(4), tracker_tag(1)]`) written
+/// only when `retention_blocks` is enabled so aged transfer history entries can
+/// be pruned in O(expired) time without touching live account balances.
+const TRANSFER_HISTORY_HEIGHT_INDEX_PREFIX: u8 = 0xfb;
 use neo_system::NeoSystem;
 use neo_vm::OpCode;
 use neo_vm::ScriptBuilder;
@@ -118,6 +124,7 @@ pub trait Tracker: Send + Sync {
     ) {
         self.base_mut().begin_block(block);
         self.index_block(Some(block), snapshot, executed_list);
+        self.base_mut().finalize_block_retention();
     }
 
     /// Resets the current batch (starts a new snapshot).
@@ -151,6 +158,14 @@ pub struct TrackerBase {
     current_timestamp_ms: u64,
     /// Whether `begin_block` has been called at least once.
     has_current_block: bool,
+    /// Optional sliding window of recent blocks to retain transfer history.
+    pub retention_blocks: Option<u32>,
+    /// Per-tracker tag (`0xe9` for NEP-17, `0xf9` for NEP-11) partitioning
+    /// height-index keys when multiple trackers share a store.
+    tracker_tag: u8,
+    /// Transfer keys written during the current block (populated only when
+    /// `retention_blocks.is_some()`).
+    recorded_history_keys: Vec<Vec<u8>>,
 }
 
 impl std::fmt::Debug for TrackerBase {
@@ -182,7 +197,22 @@ impl TrackerBase {
             current_block_hash: UInt256::zero(),
             current_timestamp_ms: 0,
             has_current_block: false,
+            retention_blocks: None,
+            tracker_tag: 0,
+            recorded_history_keys: Vec::new(),
         }
+    }
+
+    /// Enables sliding-window transfer history retention for this tracker.
+    #[must_use]
+    pub fn with_retention_blocks(
+        mut self,
+        retention_blocks: Option<u32>,
+        tracker_tag: u8,
+    ) -> Self {
+        self.retention_blocks = retention_blocks.filter(|&w| w > 0);
+        self.tracker_tag = tracker_tag;
+        self
     }
 
     /// Starts indexing `block` without cloning the block payload.
@@ -191,6 +221,111 @@ impl TrackerBase {
         self.current_block_hash = block.hash();
         self.current_timestamp_ms = block.header.timestamp();
         self.has_current_block = true;
+        self.recorded_history_keys.clear();
+    }
+
+    fn history_index_key(height: u32, tag: u8) -> Vec<u8> {
+        let mut key = Vec::with_capacity(6);
+        key.push(TRANSFER_HISTORY_HEIGHT_INDEX_PREFIX);
+        key.extend_from_slice(&height.to_be_bytes());
+        key.push(tag);
+        key
+    }
+
+    fn encode_key_list(keys: &[Vec<u8>]) -> Vec<u8> {
+        let total: usize = keys.iter().map(|k| 4 + k.len()).sum();
+        let mut out = Vec::with_capacity(total);
+        for key in keys {
+            out.extend_from_slice(&(key.len() as u32).to_le_bytes());
+            out.extend_from_slice(key);
+        }
+        out
+    }
+
+    fn decode_key_list(bytes: &[u8]) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        let mut pos = 0usize;
+        while pos + 4 <= bytes.len() {
+            let len = u32::from_le_bytes([
+                bytes[pos],
+                bytes[pos + 1],
+                bytes[pos + 2],
+                bytes[pos + 3],
+            ]) as usize;
+            pos += 4;
+            if pos + len > bytes.len() {
+                break;
+            }
+            out.push(bytes[pos..pos + len].to_vec());
+            pos += len;
+        }
+        out
+    }
+
+    /// Persists the current block's transfer-history height index (if any) and
+    /// prunes expired transfer history entries older than `current_height - retention_blocks`.
+    /// Account balance records are never touched.
+    pub fn finalize_block_retention(&mut self) {
+        let Some(window) = self.retention_blocks else {
+            return;
+        };
+        if !self.should_track_history || !self.has_current_block {
+            self.recorded_history_keys.clear();
+            return;
+        }
+        let Some(snapshot_arc) = self.snapshot.as_mut() else {
+            self.recorded_history_keys.clear();
+            return;
+        };
+
+        let tag = self.tracker_tag;
+        let current_height = self.current_height;
+        let recorded = std::mem::take(&mut self.recorded_history_keys);
+
+        let mut to_delete: Vec<Vec<u8>> = Vec::new();
+        if current_height >= window {
+            let cutoff = current_height - window;
+            let read_snap = self.db.snapshot();
+            let prefix = vec![TRANSFER_HISTORY_HEIGHT_INDEX_PREFIX];
+            for (idx_key, idx_val) in ReadOnlyStoreGeneric::<Vec<u8>, Vec<u8>>::find(
+                read_snap.as_ref(),
+                Some(&prefix),
+                SeekDirection::Forward,
+            ) {
+                if idx_key.len() != 6 || idx_key[0] != TRANSFER_HISTORY_HEIGHT_INDEX_PREFIX {
+                    break;
+                }
+                let height = u32::from_be_bytes([idx_key[1], idx_key[2], idx_key[3], idx_key[4]]);
+                if height > cutoff {
+                    break;
+                }
+                if idx_key[5] != tag {
+                    continue;
+                }
+                to_delete.extend(Self::decode_key_list(&idx_val));
+                to_delete.push(idx_key);
+            }
+        }
+
+        if recorded.is_empty() && to_delete.is_empty() {
+            return;
+        }
+
+        let _ = with_exclusive_snapshot(snapshot_arc, "tokens tracker retention", |snapshot| {
+            if !recorded.is_empty() {
+                let idx_key = Self::history_index_key(current_height, tag);
+                let idx_val = Self::encode_key_list(&recorded);
+                snapshot
+                    .put(idx_key, idx_val)
+                    .map_err(|e| format!("history index put failed: {e}"))?;
+            }
+            for key in to_delete {
+                snapshot
+                    .delete(key)
+                    .map_err(|e| format!("history prune delete failed: {e}"))?;
+            }
+            Ok(())
+        });
     }
 
     /// Index of the block being indexed, or `0` before the first one.
@@ -595,6 +730,7 @@ impl TrackerBase {
         let (timestamp_ms, block_index) = (self.current_timestamp_ms, self.current_height);
 
         let index = *transfer_index;
+        let track_retention = self.retention_blocks.is_some();
         if record.from != UInt160::zero() {
             let key = build_key(record.from, timestamp_ms, index);
             let value = TokenTransfer {
@@ -603,7 +739,12 @@ impl TrackerBase {
                 block_index,
                 tx_hash,
             };
-            let _ = self.put(sent_prefix, &key, &value);
+            if self.put(sent_prefix, &key, &value).is_ok()
+                && track_retention
+                && let Ok(raw_key) = Self::key(sent_prefix, &key)
+            {
+                self.recorded_history_keys.push(raw_key);
+            }
         }
 
         if record.to != UInt160::zero() {
@@ -614,7 +755,12 @@ impl TrackerBase {
                 block_index,
                 tx_hash,
             };
-            let _ = self.put(received_prefix, &key, &value);
+            if self.put(received_prefix, &key, &value).is_ok()
+                && track_retention
+                && let Ok(raw_key) = Self::key(received_prefix, &key)
+            {
+                self.recorded_history_keys.push(raw_key);
+            }
         }
         *transfer_index += 1;
     }

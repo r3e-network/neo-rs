@@ -96,6 +96,7 @@ impl RateLimitTier {
             | "getnep17balances"
             | "getnep11balances"
             | "getnep11properties"
+            | "getnep11propertiesbycontracthashtokenid"
             | "getapplicationlog" => Self::Expensive,
 
             // Write operations

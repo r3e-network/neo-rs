@@ -35,6 +35,7 @@ impl RpcServerTokensTracker {
             "getnep11balances" => Self::get_nep11_balances,
             "getnep11transfers" => Self::get_nep11_transfers,
             "getnep11properties" => Self::get_nep11_properties,
+            "getnep11propertiesbycontracthashtokenid" => Self::get_nep11_properties,
             "getnep17balances" => Self::get_nep17_balances,
             "getnep17transfers" => Self::get_nep17_transfers,
         ]

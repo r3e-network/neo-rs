@@ -56,19 +56,21 @@ impl TokensTracker {
         let mut trackers: Vec<Box<dyn Tracker>> = Vec::new();
 
         if settings.enabled_nep17() {
-            trackers.push(Box::new(Nep17Tracker::new(
+            trackers.push(Box::new(Nep17Tracker::with_retention(
                 Arc::clone(&db),
                 settings.max_results,
                 settings.track_history,
+                settings.retention_blocks,
                 Arc::clone(&neo_system),
             )));
         }
 
         if settings.enabled_nep11() {
-            trackers.push(Box::new(Nep11Tracker::new(
+            trackers.push(Box::new(Nep11Tracker::with_retention(
                 Arc::clone(&db),
                 settings.max_results,
                 settings.track_history,
+                settings.retention_blocks,
                 Arc::clone(&neo_system),
             )));
         }
@@ -108,6 +110,32 @@ impl TokensTracker {
         let result = self.flush_batch_session();
         self.batch_session_active.store(false, Ordering::Release);
         result
+    }
+
+    /// Indexes one executed block directly against all configured trackers
+    /// (used by isolated offline parallel replay workers over a
+    /// [`neo_storage::persistence::DeltaRecordingStore`]).
+    pub fn index_block_direct(
+        &self,
+        block: &Block,
+        snapshot: &PersistenceDataCache,
+        application_executed_list: &[ApplicationExecuted],
+    ) -> Result<(), String> {
+        if self.disabled.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let batch_active = self.batch_session_active.load(Ordering::Acquire);
+        let mut trackers = self.trackers.write();
+        for tracker in trackers.iter_mut() {
+            if !batch_active || !tracker.base_mut().has_open_snapshot() {
+                tracker.reset_batch();
+            }
+            tracker.on_persist(block, snapshot, application_executed_list);
+            if !batch_active {
+                tracker.commit()?;
+            }
+        }
+        Ok(())
     }
 
     /// Returns a reference to the settings.
@@ -195,6 +223,12 @@ impl TokensTracker {
 impl CommittingHandler for TokensTracker {
     fn run_during_fast_sync(&self) -> bool {
         true
+    }
+
+    fn requires_ledger_writes_visible_in_snapshot(&self) -> bool {
+        // Trackers read only `ContractManagement` / `GasToken` / `NeoToken`
+        // state from the committing snapshot, never `LedgerContract` keys.
+        false
     }
 
     fn blockchain_committing_handler(

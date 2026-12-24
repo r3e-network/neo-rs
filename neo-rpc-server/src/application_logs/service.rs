@@ -43,7 +43,9 @@ use types::{AcceptedLogs, OpenUnit, StagedLog};
 pub struct ApplicationLogsService {
     settings: ApplicationLogsSettings,
     store: Arc<dyn Store>,
-    snapshot: Mutex<Option<Arc<dyn StoreSnapshot>>>,
+    /// Active online-mode write snapshot together with the block height being
+    /// committed (used for sliding-window pruning when `retention_blocks` is set).
+    snapshot: Mutex<Option<(Arc<dyn StoreSnapshot>, Option<u32>)>>,
     disabled: AtomicBool,
     /// Records promoted by finished units plus the import session state.
     accepted: Mutex<AcceptedLogs>,
@@ -63,6 +65,15 @@ impl std::fmt::Debug for ApplicationLogsService {
 impl ApplicationLogsService {
     const PREFIX_BLOCK: u8 = 0x40;
     const PREFIX_TX: u8 = 0x41;
+    /// Height-to-hashes index (`0x42 || height_be -> [block_hash(32) || tx_count_le(4) || tx_hash(32)*]`),
+    /// written only when `retention_blocks` is enabled so sliding-window pruning
+    /// deletes expired block & transaction logs in O(expired blocks).
+    const PREFIX_HEIGHT_INDEX: u8 = 0x42;
+    /// Standard Zstd frame magic; unambiguous against UTF-8 JSON objects (`{`).
+    const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
+    const ZSTD_MIN_BYTES: usize = 128;
+    const ZSTD_LEVEL: i32 = 3;
+    const MAX_APPLICATION_LOG_DECOMPRESSED_BYTES: usize = 16 * 1024 * 1024;
 
     /// Creates a new ApplicationLogs service.
     pub fn new(settings: ApplicationLogsSettings, store: Arc<dyn Store>) -> Self {
@@ -79,6 +90,140 @@ impl ApplicationLogsService {
     /// Returns the settings in use.
     pub fn settings(&self) -> &ApplicationLogsSettings {
         &self.settings
+    }
+
+    /// Returns the active sliding-window retention in blocks (`None` if disabled or 0).
+    pub fn retention_blocks(&self) -> Option<u32> {
+        self.settings.retention_blocks.filter(|&w| w > 0)
+    }
+
+    fn encode_log_payload(json_bytes: Vec<u8>) -> Vec<u8> {
+        if json_bytes.len() >= Self::ZSTD_MIN_BYTES
+            && let Ok(compressed) = neo_primitives::codec::compression::compress_zstd_level(
+                &json_bytes,
+                Self::ZSTD_LEVEL,
+            )
+            && compressed.len() < json_bytes.len()
+        {
+            return compressed;
+        }
+        json_bytes
+    }
+
+    pub(super) fn decode_log_payload(raw: &[u8]) -> Option<Value> {
+        if raw.starts_with(&Self::ZSTD_MAGIC) {
+            let decoded = neo_primitives::codec::compression::decompress(
+                raw,
+                neo_primitives::codec::compression::CompressionAlgorithm::Zstd,
+                Self::MAX_APPLICATION_LOG_DECOMPRESSED_BYTES,
+            )
+            .ok()?;
+            serde_json::from_slice(&decoded).ok()
+        } else {
+            serde_json::from_slice(raw).ok()
+        }
+    }
+
+    fn height_index_key(height: u32) -> Vec<u8> {
+        let mut key = Vec::with_capacity(5);
+        key.push(Self::PREFIX_HEIGHT_INDEX);
+        key.extend_from_slice(&height.to_be_bytes());
+        key
+    }
+
+    fn encode_height_index(block_hash: &UInt256, tx_hashes: &[UInt256]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(36 + tx_hashes.len() * 32);
+        out.extend_from_slice(block_hash.as_byte_slice());
+        out.extend_from_slice(&(tx_hashes.len() as u32).to_le_bytes());
+        for tx_hash in tx_hashes {
+            out.extend_from_slice(tx_hash.as_byte_slice());
+        }
+        out
+    }
+
+    fn decode_height_index(raw: &[u8]) -> Option<(UInt256, Vec<UInt256>)> {
+        if raw.len() < 36 {
+            return None;
+        }
+        let block_hash = UInt256::from_bytes(&raw[..32]).ok()?;
+        let tx_count = u32::from_le_bytes([raw[32], raw[33], raw[34], raw[35]]) as usize;
+        let expected = 36usize.checked_add(tx_count.checked_mul(32)?)?;
+        if raw.len() != expected {
+            return None;
+        }
+        let mut tx_hashes = Vec::with_capacity(tx_count);
+        let mut offset = 36usize;
+        for _ in 0..tx_count {
+            tx_hashes.push(UInt256::from_bytes(&raw[offset..offset + 32]).ok()?);
+            offset += 32;
+        }
+        Some((block_hash, tx_hashes))
+    }
+
+    fn prune_entries_through_in_snapshot(
+        snapshot: &mut dyn StoreSnapshot,
+        cutoff: u32,
+    ) -> Result<u64, String> {
+        use neo_storage::types::SeekDirection;
+
+        let prefix = vec![Self::PREFIX_HEIGHT_INDEX];
+        let mut expired: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        for (key, value) in snapshot.find(Some(&prefix), SeekDirection::Forward) {
+            if key.len() != 5 || key[0] != Self::PREFIX_HEIGHT_INDEX {
+                break;
+            }
+            let height = u32::from_be_bytes([key[1], key[2], key[3], key[4]]);
+            if height > cutoff {
+                break;
+            }
+            expired.push((key, value));
+        }
+
+        let mut pruned_blocks = 0u64;
+        for (idx_key, raw) in expired {
+            if let Some((block_hash, tx_hashes)) = Self::decode_height_index(&raw) {
+                let mut bk = Vec::with_capacity(33);
+                bk.push(Self::PREFIX_BLOCK);
+                bk.extend_from_slice(block_hash.as_byte_slice());
+                snapshot
+                    .delete(bk)
+                    .map_err(|err| format!("failed to prune block application log: {err}"))?;
+                for tx_hash in tx_hashes {
+                    let mut tk = Vec::with_capacity(33);
+                    tk.push(Self::PREFIX_TX);
+                    tk.extend_from_slice(tx_hash.as_byte_slice());
+                    snapshot
+                        .delete(tk)
+                        .map_err(|err| format!("failed to prune tx application log: {err}"))?;
+                }
+            }
+            snapshot
+                .delete(idx_key)
+                .map_err(|err| format!("failed to prune application log height index: {err}"))?;
+            pruned_blocks = pruned_blocks.saturating_add(1);
+        }
+        Ok(pruned_blocks)
+    }
+
+    /// Prunes all height-indexed block and transaction logs strictly below `min_kept_height`.
+    pub fn prune_below_height(
+        &self,
+        min_kept_height: u32,
+    ) -> Result<u64, crate::rpc_error::RpcError> {
+        let Some(cutoff) = min_kept_height.checked_sub(1) else {
+            return Ok(0);
+        };
+        let mut write = self.store.snapshot();
+        with_exclusive_snapshot(&mut write, "application logs prune", |snapshot| {
+            let pruned = Self::prune_entries_through_in_snapshot(snapshot, cutoff)?;
+            if pruned > 0 {
+                snapshot
+                    .try_commit()
+                    .map_err(|err| format!("application logs prune commit failed: {err}"))?;
+            }
+            Ok(pruned)
+        })
+        .map_err(|err| crate::rpc_error::RpcError::internal_server_error().with_data(err))
     }
 
     /// Returns a handle to the backing store.
@@ -103,7 +248,7 @@ impl ApplicationLogsService {
             return;
         }
         let mut guard = self.snapshot.lock();
-        *guard = Some(self.store.snapshot());
+        *guard = Some((self.store.snapshot(), None));
     }
 
     /// Opens an import-scoped persistence unit.
@@ -217,7 +362,7 @@ impl ApplicationLogsService {
         };
         let count = u64::try_from(records.len()).unwrap_or(u64::MAX);
 
-        if let Err(err) = self.write_accepted(&records) {
+        if let Err(err) = self.write_accepted(&records, watermark) {
             self.restore_accepted(records, bytes, watermark);
             return Err(crate::rpc_error::RpcError::internal_server_error().with_data(err));
         }
@@ -237,8 +382,112 @@ impl ApplicationLogsService {
         })
     }
 
+    /// Serializes the block and transaction application logs for `block` into
+    /// raw `(key, value)` store entries without mutating service state or the
+    /// backing store.
+    ///
+    /// Uses the exact same JSON serialization and key layout as the live
+    /// `CommittingHandler`, allowing parallel offline replay workers to encode
+    /// logs lock-free and hand them to an ordered committer.
+    pub fn encode_block_logs(
+        &self,
+        block: &ExecutionBlock,
+        application_executed_list: &[ApplicationExecuted],
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, String> {
+        let track_height_index = self.retention_blocks().is_some();
+        let mut records =
+            Vec::with_capacity(1 + application_executed_list.len() + usize::from(track_height_index));
+        let block_hash = block.hash();
+        let block_log = self.block_log_json(&block_hash, application_executed_list);
+        let mut block_key = Vec::with_capacity(1 + 32);
+        block_key.push(Self::PREFIX_BLOCK);
+        block_key.extend_from_slice(block_hash.as_byte_slice());
+        let block_bytes = Self::encode_log_payload(
+            serde_json::to_vec(&block_log)
+                .map_err(|err| format!("failed to serialize application block log: {err}"))?,
+        );
+        records.push((block_key, block_bytes));
+
+        let mut tx_hashes = Vec::new();
+        for exec in application_executed_list {
+            let Some(tx) = exec.transaction.as_ref() else {
+                continue;
+            };
+            let tx_hash = tx.hash();
+            let tx_log = self.transaction_log_json(&tx_hash, exec);
+            let mut tx_key = Vec::with_capacity(1 + 32);
+            tx_key.push(Self::PREFIX_TX);
+            tx_key.extend_from_slice(tx_hash.as_byte_slice());
+            let tx_bytes = Self::encode_log_payload(
+                serde_json::to_vec(&tx_log)
+                    .map_err(|err| format!("failed to serialize application tx log: {err}"))?,
+            );
+            records.push((tx_key, tx_bytes));
+            if track_height_index {
+                tx_hashes.push(tx_hash);
+            }
+        }
+        if track_height_index {
+            records.push((
+                Self::height_index_key(block.index()),
+                Self::encode_height_index(&block_hash, &tx_hashes),
+            ));
+        }
+        Ok(records)
+    }
+
+    /// Commits a pre-serialized batch of `(key, value)` log records in one
+    /// store transaction and advances the committed watermark to `watermark`.
+    pub fn commit_external_batch(
+        &self,
+        records: Vec<(Vec<u8>, Vec<u8>)>,
+        watermark: (u32, UInt256),
+    ) -> Result<u64, crate::rpc_error::RpcError> {
+        if records.is_empty() {
+            return Ok(0);
+        }
+        let count = u64::try_from(records.len()).unwrap_or(u64::MAX);
+        let bytes: u64 = records
+            .iter()
+            .map(|(k, v)| u64::try_from(k.len().saturating_add(v.len())).unwrap_or(u64::MAX))
+            .sum();
+        let prune_cutoff = self
+            .retention_blocks()
+            .and_then(|window| watermark.0.checked_sub(window));
+
+        let mut write = self.store.snapshot();
+        with_exclusive_snapshot(&mut write, "application logs external batch", |snapshot| {
+            for (key, value) in records {
+                snapshot
+                    .put(key, value)
+                    .map_err(|err| format!("failed to write external application log: {err}"))?;
+            }
+            if let Some(cutoff) = prune_cutoff {
+                Self::prune_entries_through_in_snapshot(snapshot, cutoff)?;
+            }
+            snapshot
+                .try_commit()
+                .map_err(|err| format!("application logs external batch commit failed: {err}"))
+        })
+        .map_err(|err| crate::rpc_error::RpcError::internal_server_error().with_data(err))?;
+
+        let mut accepted = self.accepted.lock();
+        accepted.flushes = accepted.flushes.saturating_add(1);
+        accepted.flushed_records = accepted.flushed_records.saturating_add(count);
+        accepted.flushed_bytes = accepted.flushed_bytes.saturating_add(bytes);
+        accepted.committed_watermark = Some(watermark);
+        Ok(count)
+    }
+
     /// Writes one batch of accepted records through a single store commit.
-    fn write_accepted(&self, records: &[StagedLog]) -> Result<(), String> {
+    fn write_accepted(
+        &self,
+        records: &[StagedLog],
+        watermark: Option<(u32, UInt256)>,
+    ) -> Result<(), String> {
+        let prune_cutoff = self
+            .retention_blocks()
+            .and_then(|window| watermark.and_then(|(h, _)| h.checked_sub(window)));
         let mut write = self.store.snapshot();
         // The records stay owned by the pending set until the commit succeeds, so
         // the bytes are copied into the snapshot instead of being moved.
@@ -247,6 +496,9 @@ impl ApplicationLogsService {
                 snapshot
                     .put(record.key.clone(), record.value.clone())
                     .map_err(|err| format!("failed to write staged application log: {err}"))?;
+            }
+            if let Some(cutoff) = prune_cutoff {
+                Self::prune_entries_through_in_snapshot(snapshot, cutoff)?;
             }
             snapshot
                 .try_commit()
@@ -428,15 +680,15 @@ impl ApplicationLogsService {
         with_exclusive_snapshot(&mut write, "application logs rewrite", |snapshot| {
             let mut changed = 0u64;
             for (key, raw) in matched {
-                let Ok(mut value) = serde_json::from_slice::<Value>(&raw) else {
+                let Some(mut value) = Self::decode_log_payload(&raw) else {
                     continue;
                 };
                 if !rewrite(&mut value) {
                     continue;
                 }
-                let bytes = serde_json::to_vec(&value).map_err(|err| {
+                let bytes = Self::encode_log_payload(serde_json::to_vec(&value).map_err(|err| {
                     format!("failed to serialize rewritten application log: {err}")
-                })?;
+                })?);
                 snapshot
                     .put(key, bytes)
                     .map_err(|err| format!("failed to rewrite application log: {err}"))?;
@@ -463,7 +715,20 @@ impl ApplicationLogsService {
         }
         let mut guard = self.snapshot.lock();
         match guard.as_mut() {
-            Some(snapshot) => commit_snapshot(snapshot, "application logs commit"),
+            Some((snapshot, online_height)) => {
+                let prune_cutoff = self
+                    .retention_blocks()
+                    .and_then(|window| online_height.take().and_then(|h| h.checked_sub(window)));
+                if let Some(cutoff) = prune_cutoff {
+                    with_exclusive_snapshot(snapshot, "application logs commit", |snap| {
+                        Self::prune_entries_through_in_snapshot(snap, cutoff)?;
+                        snap.try_commit()
+                            .map_err(|err| format!("application logs commit failed: {err}"))
+                    })
+                } else {
+                    commit_snapshot(snapshot, "application logs commit")
+                }
+            }
             None => Ok(()),
         }
     }
@@ -501,16 +766,15 @@ impl ApplicationLogsService {
         let mut unit = self.unit.lock();
         if let Some(open) = unit.as_mut() {
             open.watermark = Some((height, hash));
+            return;
+        }
+        drop(unit);
+        if let Some((_, online_height)) = self.snapshot.lock().as_mut() {
+            *online_height = Some(height);
         }
     }
 
-    fn write_log(&self, prefix: u8, hash: &UInt256, value: Value) -> Result<(), String> {
-        let mut key = Vec::with_capacity(1 + 32);
-        key.push(prefix);
-        key.extend_from_slice(hash.as_byte_slice());
-        let bytes = serde_json::to_vec(&value)
-            .map_err(|err| format!("failed to serialize application log: {err}"))?;
-
+    fn write_raw_record(&self, key: Vec<u8>, bytes: Vec<u8>) -> Result<(), String> {
         {
             let mut unit = self.unit.lock();
             if let Some(open) = unit.as_mut() {
@@ -520,7 +784,7 @@ impl ApplicationLogsService {
         }
 
         let mut guard = self.snapshot.lock();
-        let Some(snapshot_arc) = guard.as_mut() else {
+        let Some((snapshot_arc, _)) = guard.as_mut() else {
             return Ok(());
         };
         with_exclusive_snapshot(snapshot_arc, "application logs write", |snapshot| {
@@ -530,13 +794,36 @@ impl ApplicationLogsService {
         })
     }
 
+    fn write_log(&self, prefix: u8, hash: &UInt256, value: Value) -> Result<(), String> {
+        let mut key = Vec::with_capacity(1 + 32);
+        key.push(prefix);
+        key.extend_from_slice(hash.as_byte_slice());
+        let bytes = Self::encode_log_payload(
+            serde_json::to_vec(&value)
+                .map_err(|err| format!("failed to serialize application log: {err}"))?,
+        );
+        self.write_raw_record(key, bytes)
+    }
+
+    fn write_height_index(
+        &self,
+        height: u32,
+        block_hash: &UInt256,
+        tx_hashes: &[UInt256],
+    ) -> Result<(), String> {
+        self.write_raw_record(
+            Self::height_index_key(height),
+            Self::encode_height_index(block_hash, tx_hashes),
+        )
+    }
+
     fn read_log(&self, prefix: u8, hash: &UInt256) -> Option<Value> {
         let mut key = Vec::with_capacity(1 + 32);
         key.push(prefix);
         key.extend_from_slice(hash.as_byte_slice());
         let snapshot = self.store.snapshot();
         let raw = snapshot.try_get(&key)?;
-        serde_json::from_slice(&raw).ok()
+        Self::decode_log_payload(&raw)
     }
 
     fn block_log_json(&self, block_hash: &UInt256, executions: &[ApplicationExecuted]) -> Value {

@@ -247,7 +247,7 @@ fn stored_block_log(
     let mut key = vec![ApplicationLogsService::PREFIX_BLOCK];
     key.extend_from_slice(&hash.to_bytes());
     let raw = store.try_get(&key)?;
-    serde_json::from_slice(&raw).ok()
+    ApplicationLogsService::decode_log_payload(&raw)
 }
 
 /// Writes one block's records the way the committing callback does,
@@ -961,4 +961,149 @@ fn csharp_fault_exception_message_matches_addfee_text() {
         Some("Insufficient GAS.")
     );
     assert!(!normalize_stored_fault_exceptions(&mut value));
+}
+
+#[test]
+fn zstd_compression_roundtrip_and_legacy_raw_json_backward_compat() {
+    let (service, store) = memory_service();
+    let compressed_hash = block_log_hash(0xA1);
+    let legacy_hash = block_log_hash(0xA2);
+
+    // Large repetitive JSON payload (>= 128 B) must be stored as a Zstd frame.
+    let large_log = serde_json::json!({
+        "blockhash": compressed_hash.to_string(),
+        "executions": [{
+            "trigger": "OnPersist",
+            "vmstate": "HALT",
+            "gasconsumed": "0",
+            "stack": [],
+            "notifications": vec![serde_json::json!({
+                "contract": "0xd2a4cff31913016155e38e474a2c06d08be276cf",
+                "eventname": "Transfer",
+                "state": {"type": "Array", "value": []}
+            }); 8]
+        }]
+    });
+    let raw_json_len = serde_json::to_vec(&large_log).expect("json").len();
+
+    service.start_batch();
+    service
+        .write_log(
+            ApplicationLogsService::PREFIX_BLOCK,
+            &compressed_hash,
+            large_log.clone(),
+        )
+        .expect("write zstd log");
+    service.commit_batch().expect("commit zstd log");
+
+    let mut key = vec![ApplicationLogsService::PREFIX_BLOCK];
+    key.extend_from_slice(&compressed_hash.to_bytes());
+    let raw_on_disk = store.try_get(&key).expect("stored bytes");
+    assert!(
+        raw_on_disk.starts_with(&ApplicationLogsService::ZSTD_MAGIC),
+        "large application log should be Zstd-compressed on disk"
+    );
+    assert!(
+        raw_on_disk.len() < raw_json_len,
+        "compressed payload ({}) should be smaller than raw JSON ({raw_json_len})",
+        raw_on_disk.len()
+    );
+    assert_eq!(service.get_block_log(&compressed_hash), Some(large_log));
+
+    // Legacy raw uncompressed JSON written before Zstd support must remain readable.
+    let legacy_log = serde_json::json!({
+        "blockhash": legacy_hash.to_string(),
+        "executions": [{
+            "trigger": "OnPersist",
+            "vmstate": "BREAK",
+            "gasconsumed": "0",
+            "stack": [],
+            "notifications": []
+        }]
+    });
+    let mut legacy_key = vec![ApplicationLogsService::PREFIX_BLOCK];
+    legacy_key.extend_from_slice(&legacy_hash.to_bytes());
+    {
+        let mut snap = store.snapshot();
+        with_exclusive_snapshot(&mut snap, "seed legacy raw json", |s| {
+            s.put(legacy_key, serde_json::to_vec(&legacy_log).expect("json"))
+                .map_err(|e| e.to_string())?;
+            s.try_commit().map_err(|e| e.to_string())
+        })
+        .expect("commit legacy");
+    }
+    assert_eq!(service.get_block_log(&legacy_hash), Some(legacy_log));
+
+    // Offline rewrite helper must transparently handle both raw and Zstd logs.
+    let rewritten = service
+        .rewrite_native_persist_break_to_halt()
+        .expect("rewrite");
+    assert_eq!(rewritten, 1);
+    let updated = service.get_block_log(&legacy_hash).expect("updated legacy");
+    assert_eq!(updated["executions"][0]["vmstate"].as_str(), Some("HALT"));
+}
+
+#[test]
+fn retention_blocks_prunes_expired_block_and_tx_logs_online() {
+    let store = Arc::new(neo_storage::persistence::providers::MemoryStore::new());
+    let service = ApplicationLogsService::new(
+        settings(UnhandledExceptionPolicy::Ignore).with_retention_blocks(Some(3)),
+        Arc::clone(&store) as Arc<dyn Store>,
+    );
+
+    let mut block_hashes = Vec::new();
+    let mut tx_hashes = Vec::new();
+    for height in 1..=6u32 {
+        let bh = block_log_hash(height as u8);
+        let th = block_log_hash(0x80 + height as u8);
+        block_hashes.push((height, bh));
+        tx_hashes.push((height, th));
+
+        service.start_batch();
+        service.note_block_boundary(height, bh);
+        service
+            .write_log(
+                ApplicationLogsService::PREFIX_BLOCK,
+                &bh,
+                serde_json::json!({ "blockhash": bh.to_string(), "height": height }),
+            )
+            .expect("write block log");
+        service
+            .write_log(
+                ApplicationLogsService::PREFIX_TX,
+                &th,
+                serde_json::json!({ "txid": th.to_string(), "height": height }),
+            )
+            .expect("write tx log");
+        service
+            .write_height_index(height, &bh, &[th])
+            .expect("write height index");
+        service.commit_batch().expect("commit block");
+    }
+
+    // Window = 3 at tip 6 => heights 1, 2, 3 pruned; heights 4, 5, 6 retained.
+    for (height, bh) in &block_hashes {
+        let present = service.get_block_log(bh).is_some();
+        assert_eq!(
+            present,
+            *height >= 4,
+            "unexpected block log presence at height {height}"
+        );
+    }
+    for (height, th) in &tx_hashes {
+        let present = service.get_transaction_log(th).is_some();
+        assert_eq!(
+            present,
+            *height >= 4,
+            "unexpected tx log presence at height {height}"
+        );
+    }
+
+    // Manual prune_below_height(6) removes heights 4 and 5, leaving only height 6.
+    let pruned = service.prune_below_height(6).expect("manual prune");
+    assert_eq!(pruned, 2);
+    assert!(service.get_block_log(&block_hashes[4].1).is_none());
+    assert!(service.get_transaction_log(&tx_hashes[4].1).is_none());
+    assert!(service.get_block_log(&block_hashes[5].1).is_some());
+    assert!(service.get_transaction_log(&tx_hashes[5].1).is_some());
 }

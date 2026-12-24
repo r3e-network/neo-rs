@@ -17,6 +17,10 @@ pub struct ApplicationLogsSettings {
     pub debug: bool,
     /// Policy for handling unhandled exceptions.
     pub exception_policy: UnhandledExceptionPolicy,
+    /// Optional sliding window of recent blocks retained on disk (`None` retains
+    /// all history). When set, logs older than `tip - retention_blocks` are
+    /// automatically pruned to keep MDBX storage bounded.
+    pub retention_blocks: Option<u32>,
 }
 
 impl ApplicationLogsSettings {
@@ -36,7 +40,15 @@ impl ApplicationLogsSettings {
             max_stack_size,
             debug,
             exception_policy,
+            retention_blocks: None,
         }
+    }
+
+    /// Configures an optional sliding-window retention limit in blocks.
+    #[must_use]
+    pub fn with_retention_blocks(mut self, retention_blocks: Option<u32>) -> Self {
+        self.retention_blocks = retention_blocks.filter(|&w| w > 0);
+        self
     }
 }
 
@@ -49,6 +61,7 @@ impl Default for ApplicationLogsSettings {
             max_stack_size: u16::MAX as usize,
             debug: false,
             exception_policy: UnhandledExceptionPolicy::Ignore,
+            retention_blocks: None,
         }
     }
 }

@@ -23,6 +23,9 @@ pub struct TokensTrackerSettings {
     pub enabled_trackers: Vec<String>,
     /// Policy for handling unhandled exceptions.
     pub exception_policy: UnhandledExceptionPolicy,
+    /// Optional sliding window of recent blocks for transfer history (`None`
+    /// retains all transfer history). Account balances are always kept.
+    pub retention_blocks: Option<u32>,
 }
 
 impl Default for TokensTrackerSettings {
@@ -34,11 +37,19 @@ impl Default for TokensTrackerSettings {
             network: 860_833_102,
             enabled_trackers: Vec::new(),
             exception_policy: UnhandledExceptionPolicy::StopNode,
+            retention_blocks: None,
         }
     }
 }
 
 impl TokensTrackerSettings {
+    /// Configures an optional sliding-window retention limit in blocks for transfer history.
+    #[must_use]
+    pub fn with_retention_blocks(mut self, retention_blocks: Option<u32>) -> Self {
+        self.retention_blocks = retention_blocks.filter(|&w| w > 0);
+        self
+    }
+
     /// Creates settings from a JSON configuration value.
     pub fn from_config(value: &Value) -> Self {
         let section = value.get("PluginConfiguration").unwrap_or(value);
@@ -89,6 +100,14 @@ impl TokensTrackerSettings {
                 "terminate" => UnhandledExceptionPolicy::Terminate,
                 _ => UnhandledExceptionPolicy::StopNode,
             };
+        }
+
+        if let Some(retention) = section
+            .get("RetentionBlocks")
+            .or_else(|| section.get("retention_blocks"))
+            .and_then(serde_json::Value::as_u64)
+        {
+            settings.retention_blocks = u32::try_from(retention).ok().filter(|&w| w > 0);
         }
 
         settings
