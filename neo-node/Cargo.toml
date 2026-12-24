@@ -41,7 +41,7 @@ neofs-sync = ["dep:neo-neofs", "neo-neofs/neofs-grpc", "neo-oracle/neofs-grpc"]
 # Profiling support: metrics are always available; `profiling-full` adds the
 # tracing layers below.
 profiling = []
-profiling-full = ["profiling", "tracing-timing", "tracing-flame"]
+profiling-full = ["profiling", "tracing-flame"]
 # Enable TEE (Trusted Execution Environment) support
 tee = ["neo-keystore/tee", "neo-system/quarantine"]
 # Enable TEE with SGX hardware
@@ -149,7 +149,6 @@ mimalloc = { version = "0.1", default-features = false }
 dashmap = { workspace = true }
 
 # Tracing layers of `profiling-full`
-tracing-timing = { workspace = true, optional = true }
 tracing-flame = { workspace = true, optional = true }
 
 [target.'cfg(windows)'.dependencies]

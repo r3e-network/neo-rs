@@ -11,6 +11,21 @@ pub(crate) enum NodeCommand {
         /// Optional built-in profile (`mainnet` or `testnet`) for zero-config startup.
         #[arg(long, value_name = "NETWORK")]
         network: Option<String>,
+        /// Optional path to a TOML configuration override file.
+        #[arg(long, short = 'c', value_name = "PATH")]
+        config: Option<PathBuf>,
+        /// Overrides the configured storage path.
+        #[arg(long, value_name = "PATH")]
+        storage: Option<PathBuf>,
+        /// Overrides the storage backend (`memory`, `mdbx`, `hybrid`).
+        #[arg(long, value_name = "BACKEND")]
+        backend: Option<String>,
+        /// Overrides the health/metrics HTTP port.
+        #[arg(long, value_name = "PORT")]
+        health_port: Option<u16>,
+        /// Validate configuration and exit without starting the node.
+        #[arg(long, default_value_t = false)]
+        check_config: bool,
     },
     /// Generate a minimal role-tailored TOML config override.
     Init {

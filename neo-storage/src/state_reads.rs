@@ -32,10 +32,8 @@ pub fn composite_storage_key(key: &StorageKey) -> Vec<u8> {
 fn shard_index(key: &StorageKey, shards: usize) -> usize {
     // Cheap deterministic spread over contract id + first suffix byte without hashing full key.
     let b0 = key.suffix().first().copied().unwrap_or(0) as u32;
-    let mixed = (key.id() as u32)
-        .wrapping_mul(0x9E37_79B1)
-        .rotate_left(7)
-        ^ b0.wrapping_mul(0x85EB_CA6B);
+    let mixed =
+        (key.id() as u32).wrapping_mul(0x9E37_79B1).rotate_left(7) ^ b0.wrapping_mul(0x85EB_CA6B);
     (mixed as usize) & (shards - 1)
 }
 

@@ -10,9 +10,7 @@ mod package_io;
 mod traceable_frame;
 
 pub(crate) use ancient_records::{decode_ancient_records, encode_ancient_records};
-pub(crate) use codec::{
-    compress_payload, decompress_payload, sha256_prefix4,
-};
+pub(crate) use codec::{compress_payload, decompress_payload, sha256_prefix4};
 pub(crate) use constants::*;
 pub(crate) use header::EpochRootAnchor;
 pub(crate) use manifest_v1::{AncientRecord, NcspManifest};

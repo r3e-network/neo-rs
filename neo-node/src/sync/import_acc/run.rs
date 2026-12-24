@@ -204,15 +204,10 @@ impl<'a> ImportRun<'a> {
                 .into_iter()
                 .next()
                 .expect("a run of one block holds one block");
-            persist_single_block(
-                self.system,
-                self.chain_parent,
-                decoded,
-                retain_for_replay,
-            )
-            .with_context(|| {
-                format!("failed to persist the decoded block ({})", trigger.as_str())
-            })?
+            persist_single_block(self.system, self.chain_parent, decoded, retain_for_replay)
+                .with_context(|| {
+                    format!("failed to persist the decoded block ({})", trigger.as_str())
+                })?
         } else {
             persist_empty_run(
                 self.system,
@@ -253,12 +248,8 @@ impl<'a> ImportRun<'a> {
         if let Some(replay) = self.parallel_replay.as_mut() {
             replay.ensure_range_started(self.system, first_height)?;
         }
-        let mut outcome = persist_single_block(
-            self.system,
-            self.chain_parent,
-            decoded,
-            retain_for_replay,
-        )?;
+        let mut outcome =
+            persist_single_block(self.system, self.chain_parent, decoded, retain_for_replay)?;
         let committed_blocks = std::mem::take(&mut outcome.committed_blocks);
         if let Some(replay) = self.parallel_replay.as_mut() {
             replay.push_committed_blocks(committed_blocks)?;

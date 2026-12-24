@@ -1124,9 +1124,8 @@ impl SimpleTxFastState {
             // Policy, ContractManagement contract-state, and NeoToken cache keys
             // are excluded by `BlockStateReadsCollector::should_record`.
             let any_fee_burn = self.scratch_actions.iter().any(|(_, _, fee, _)| *fee > 0);
-            let read_total_supply = any_fee_burn
-                || net_fee_recipient.is_some()
-                || committee_reward_account.is_some();
+            let read_total_supply =
+                any_fee_burn || net_fee_recipient.is_some() || committee_reward_account.is_some();
             if read_total_supply && self.total_supply > 0 {
                 let (buf, len) = GasToken::encode_i128_signed_le(self.total_supply);
                 let total_supply_key = StorageKey::from_bytes(&GasToken::raw_total_supply_key());

@@ -16,7 +16,7 @@
 //! ## Example
 //!
 //! ```rust
-//! use crate::error::CoreError;
+//! use neo_execution::CoreError;
 //!
 //! // Create an error
 //! let err = CoreError::invalid_format("invalid address");

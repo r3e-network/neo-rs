@@ -124,7 +124,10 @@ fn collect_overlay_entries(
             }
         }
         None => match direction {
-            SeekDirection::Forward => overlay.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+            SeekDirection::Forward => overlay
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
             SeekDirection::Backward => overlay
                 .iter()
                 .rev()
@@ -311,7 +314,9 @@ impl ReadOnlyStoreGeneric<StorageKey, StorageItem> for RangeOverlayStore {
             let guard = self.overlay.read();
             collect_overlay_entries_backward_from(&guard, prefix_bytes.as_deref(), &upper_bytes)
         };
-        let base_iter = self.base.find_backward_from(prefix_bytes.as_ref(), &upper_bytes);
+        let base_iter = self
+            .base
+            .find_backward_from(prefix_bytes.as_ref(), &upper_bytes);
         let merged: Box<dyn Iterator<Item = (Vec<u8>, Vec<u8>)> + '_> =
             if overlay_entries.is_empty() {
                 base_iter
@@ -471,9 +476,7 @@ impl StoreSnapshot for RangeOverlaySnapshot {
         if !staged.is_empty() {
             let mut overlay = self.store.overlay.write();
             overlay.extend(staged);
-            self.store
-                .generation
-                .fetch_add(1, AtomicOrdering::AcqRel);
+            self.store.generation.fetch_add(1, AtomicOrdering::AcqRel);
         }
         Ok(())
     }

@@ -366,7 +366,7 @@ pub(crate) fn run_local_diagnostics(
             severity: CheckSeverity::Warn,
             detail: "not configured (optional for non-validator nodes)".to_string(),
             hint: Some(
-                "for consensus validators, set NEO_SHADOW_CANARY_RPC to an independent C# v3.11.3 shadow node"
+                "for consensus validators, set NEO_SHADOW_CANARY_RPC to an independent C# v3.11.6 shadow node"
                     .to_string(),
             ),
         }),

@@ -205,11 +205,7 @@ impl TrackerBase {
 
     /// Enables sliding-window transfer history retention for this tracker.
     #[must_use]
-    pub fn with_retention_blocks(
-        mut self,
-        retention_blocks: Option<u32>,
-        tracker_tag: u8,
-    ) -> Self {
+    pub fn with_retention_blocks(mut self, retention_blocks: Option<u32>, tracker_tag: u8) -> Self {
         self.retention_blocks = retention_blocks.filter(|&w| w > 0);
         self.tracker_tag = tracker_tag;
         self
@@ -246,12 +242,9 @@ impl TrackerBase {
         let mut out = Vec::new();
         let mut pos = 0usize;
         while pos + 4 <= bytes.len() {
-            let len = u32::from_le_bytes([
-                bytes[pos],
-                bytes[pos + 1],
-                bytes[pos + 2],
-                bytes[pos + 3],
-            ]) as usize;
+            let len =
+                u32::from_le_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
+                    as usize;
             pos += 4;
             if pos + len > bytes.len() {
                 break;

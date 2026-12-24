@@ -488,16 +488,18 @@ async fn mdbx_single_and_batch_mpt_state_roots_survive_reopen() {
 #[test]
 fn dbft_auto_start_accepts_remote_signer_without_unlock_wallet() {
     let settings = ProtocolSettings::mainnet();
-    let mut cfg = crate::config::NodeConfig::default();
-    cfg.dbft = Some(crate::config::DbftSection {
-        enabled: true,
-        auto_start: Some(true),
-        remote_signer: Some(crate::config::DbftRemoteSignerSection {
+    let mut cfg = crate::config::NodeConfig {
+        dbft: Some(crate::config::DbftSection {
             enabled: true,
-            ..crate::config::DbftRemoteSignerSection::default()
+            auto_start: Some(true),
+            remote_signer: Some(crate::config::DbftRemoteSignerSection {
+                enabled: true,
+                ..crate::config::DbftRemoteSignerSection::default()
+            }),
+            ..crate::config::DbftSection::default()
         }),
-        ..crate::config::DbftSection::default()
-    });
+        ..crate::config::NodeConfig::default()
+    };
     assert!(
         validate_node_config(&cfg, None, None, &settings, false).is_ok(),
         "[dbft.remote_signer] enabled must satisfy [dbft] auto_start = true without UnlockWallet"

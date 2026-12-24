@@ -275,12 +275,15 @@ async fn retention_blocks_prunes_aged_transfer_history_while_preserving_balances
     for height in 1..=5u32 {
         let mut block = Block::new();
         block.header.set_index(height);
-        block.header.set_timestamp(1_700_000_000_000 + u64::from(height) * 15_000);
+        block
+            .header
+            .set_timestamp(1_700_000_000_000 + u64::from(height) * 15_000);
         base.reset_batch();
         base.begin_block(&block);
         let bal_key = Nep17BalanceKey::new(bob, asset);
         let bal_val = base.token_balance(BigInt::from(height * 10));
-        base.put(BAL_PREFIX, &bal_key, &bal_val).expect("put balance");
+        base.put(BAL_PREFIX, &bal_key, &bal_val)
+            .expect("put balance");
 
         let record = TransferRecord {
             asset,
@@ -318,9 +321,18 @@ async fn retention_blocks_prunes_aged_transfer_history_while_preserving_balances
     let idx_count = count_prefix(&db, TRANSFER_HISTORY_HEIGHT_INDEX_PREFIX);
     let bal_count = count_prefix(&db, BAL_PREFIX);
 
-    assert_eq!(sent_count, 2, "only heights 4 and 5 sent history should remain");
-    assert_eq!(recv_count, 2, "only heights 4 and 5 received history should remain");
-    assert_eq!(idx_count, 2, "only heights 4 and 5 height-index entries should remain");
+    assert_eq!(
+        sent_count, 2,
+        "only heights 4 and 5 sent history should remain"
+    );
+    assert_eq!(
+        recv_count, 2,
+        "only heights 4 and 5 received history should remain"
+    );
+    assert_eq!(
+        idx_count, 2,
+        "only heights 4 and 5 height-index entries should remain"
+    );
     assert_eq!(bal_count, 1, "account balance record must never be pruned");
 
     // Without retention_blocks, no height-index keys are written.

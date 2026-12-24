@@ -2008,7 +2008,7 @@ async fn offline_import_past_window_reanchors_for_online_p2p_handoff() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn state_root_session_zero_block_handoff_under_event_bus_does_not_poison_on_block_zero_failure()
-{
+ {
     let settings = ProtocolSettings::testnet();
     let state_settings = crate::state_service::StateServiceSettings {
         full_state: true,
@@ -2018,13 +2018,9 @@ async fn state_root_session_zero_block_handoff_under_event_bus_does_not_poison_o
         max_find_result_items: 100,
         exception_policy: neo_primitives::UnhandledExceptionPolicy::StopPlugin,
     };
-    let system = NeoSystem::new_with_state_service(
-        settings.clone(),
-        None,
-        None,
-        Some(state_settings),
-    )
-    .expect("state-service system");
+    let system =
+        NeoSystem::new_with_state_service(settings.clone(), None, None, Some(state_settings))
+            .expect("state-service system");
     system.set_execution_mode(ExecutionMode::Auto);
 
     // Subscribing forces `needs_executed == true` while StateService remains
@@ -2228,10 +2224,7 @@ async fn simple_tx_fast_path_state_reads_match_canonical_single_and_batch() {
                 .direct_attempts;
             let reads: Vec<(u32, Option<Vec<(Vec<u8>, Vec<u8>)>>)> = (1..=4u32)
                 .map(|h| {
-                    let entry = system
-                        .state_reads()
-                        .get_block(h)
-                        .map(|e| e.reads.clone());
+                    let entry = system.state_reads().get_block(h).map(|e| e.reads.clone());
                     (h, entry)
                 })
                 .collect();

@@ -351,7 +351,9 @@ impl ParallelReplayCoordinator {
     pub(super) fn flush_and_wait_until(&mut self, target_height: u32) -> Result<()> {
         self.dispatch_pending()?;
         let mut st = self.shared.state.lock();
-        while !st.aborted && (st.in_flight > 0 || st.committed_height.is_none_or(|h| h < target_height)) {
+        while !st.aborted
+            && (st.in_flight > 0 || st.committed_height.is_none_or(|h| h < target_height))
+        {
             if st.in_flight == 0 && st.committed_height.is_none() {
                 // No blocks were ever dispatched (e.g. 0 imported blocks).
                 break;

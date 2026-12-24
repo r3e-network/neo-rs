@@ -76,11 +76,11 @@ pub mod servicepb {
     tonic::include_proto!("servicepb");
 }
 
-use signpb::{AccountStatus, BlockHeader, ExtensiblePayload, TrimmedBlock};
 use servicepb::{
     GetAccountStatusRequest, SignBlockRequest, SignExtensiblePayloadRequest,
     secure_sign_client::SecureSignClient,
 };
+use signpb::{AccountStatus, BlockHeader, ExtensiblePayload, TrimmedBlock};
 
 /// Errors produced by the SecureSign workload client.
 #[derive(Debug, thiserror::Error)]
@@ -375,9 +375,12 @@ impl WorkloadIdentity {
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty());
 
-        let resolved_file = token_file
-            .map(Path::to_path_buf)
-            .or_else(|| env::var(ENV_WORKLOAD_TOKEN_FILE).ok().filter(|s| !s.is_empty()).map(PathBuf::from));
+        let resolved_file = token_file.map(Path::to_path_buf).or_else(|| {
+            env::var(ENV_WORKLOAD_TOKEN_FILE)
+                .ok()
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+        });
 
         let file_token = match resolved_file.as_deref() {
             Some(path) => {
@@ -406,9 +409,10 @@ impl WorkloadIdentity {
             (None, None) => return Err(SecureSignError::MissingIdentity),
         };
 
-        let decoded = Zeroizing::new(Hex::try_decode(chosen).map_err(|_| {
-            SecureSignError::InvalidIdentity("token is not valid hex".to_string())
-        })?);
+        let decoded =
+            Zeroizing::new(Hex::try_decode(chosen).map_err(|_| {
+                SecureSignError::InvalidIdentity("token is not valid hex".to_string())
+            })?);
         if decoded.len() < MIN_TOKEN_BYTES {
             return Err(SecureSignError::InvalidIdentity(format!(
                 "decoded token must be at least {MIN_TOKEN_BYTES} bytes"
@@ -495,7 +499,10 @@ impl WorkloadIdentity {
         let mac_hex = workload_hmac_hex(&self.token_bytes, &transcript);
 
         let meta = request.metadata_mut();
-        meta.insert("x-sign-contract-version", MetadataValue::from_static(CONTRACT_VERSION));
+        meta.insert(
+            "x-sign-contract-version",
+            MetadataValue::from_static(CONTRACT_VERSION),
+        );
         meta.insert(
             "x-workload-id",
             MetadataValue::try_from(self.workload_id.as_str())
@@ -503,8 +510,9 @@ impl WorkloadIdentity {
         );
         meta.insert(
             "x-workload-role",
-            MetadataValue::try_from(self.workload_role.as_str())
-                .map_err(|_| SecureSignError::InvalidIdentity("invalid workload_role".to_string()))?,
+            MetadataValue::try_from(self.workload_role.as_str()).map_err(|_| {
+                SecureSignError::InvalidIdentity("invalid workload_role".to_string())
+            })?,
         );
         meta.insert("x-workload-token", self.token_header.clone());
         meta.insert(
@@ -514,9 +522,8 @@ impl WorkloadIdentity {
         );
         meta.insert(
             "x-request-not-after",
-            MetadataValue::try_from(not_after.to_string()).map_err(|_| {
-                SecureSignError::InvalidIdentity("invalid not_after".to_string())
-            })?,
+            MetadataValue::try_from(not_after.to_string())
+                .map_err(|_| SecureSignError::InvalidIdentity("invalid not_after".to_string()))?,
         );
         meta.insert(
             "x-request-mac",
@@ -598,12 +605,12 @@ impl SecureSignWorkloadClient {
                 "timeout must be positive".to_string(),
             ));
         }
-        let url = if config.endpoint.starts_with("http://") || config.endpoint.starts_with("https://")
-        {
-            config.endpoint.clone()
-        } else {
-            format!("http://{}", config.endpoint)
-        };
+        let url =
+            if config.endpoint.starts_with("http://") || config.endpoint.starts_with("https://") {
+                config.endpoint.clone()
+            } else {
+                format!("http://{}", config.endpoint)
+            };
         let connect_timeout = config
             .timeout
             .min(Duration::from_secs(3))
@@ -684,9 +691,7 @@ impl SecureSignWorkloadClient {
                 METHOD_GET_ACCOUNT_STATUS,
                 &mac_digest,
                 None,
-                |mut client, request| async move {
-                    client.get_account_status(request).await
-                },
+                |mut client, request| async move { client.get_account_status(request).await },
             )
             .await?;
         Ok(resp.status)
@@ -701,7 +706,8 @@ impl SecureSignWorkloadClient {
         sender: [u8; 20],
         data: Vec<u8>,
     ) -> Result<[u8; 64], SecureSignError> {
-        let unsigned = extensible_unsigned(category, valid_block_start, valid_block_end, &sender, &data);
+        let unsigned =
+            extensible_unsigned(category, valid_block_start, valid_block_end, &sender, &data);
         let sign_data = extensible_sign_data(self.network, &unsigned);
         let digest = extensible_digest(&sign_data);
 
@@ -723,9 +729,7 @@ impl SecureSignWorkloadClient {
                 METHOD_SIGN_EXTENSIBLE,
                 &digest,
                 Some(&digest),
-                |mut client, request| async move {
-                    client.sign_extensible_payload(request).await
-                },
+                |mut client, request| async move { client.sign_extensible_payload(request).await },
             )
             .await?;
 
@@ -751,8 +755,7 @@ impl SecureSignWorkloadClient {
         let sign = &account_signs.signs[0];
         if sign.public_key != self.public_key
             && Secp256r1Crypto::decompress_uncompressed(&sign.public_key)
-                .map(|pk| pk != self.uncompressed_public_key)
-                .unwrap_or(true)
+                != Ok(self.uncompressed_public_key)
         {
             return Err(SecureSignError::InvalidResponse(
                 "remote signer returned an unexpected public key".to_string(),
@@ -779,7 +782,7 @@ impl SecureSignWorkloadClient {
         let recovery_digest = sha256(&sign_data);
 
         let prev_state_root = if fields.state_root_enabled {
-            fields.prev_state_root.map(|r| r.to_vec()).unwrap_or_default()
+            fields.prev_state_root.map_or_default(|r| r.to_vec())
         } else {
             Vec::new()
         };
@@ -816,19 +819,22 @@ impl SecureSignWorkloadClient {
         self.verify_raw_signature(&sign_data, &resp.signature)
     }
 
-    fn verify_raw_signature(&self, sign_data: &[u8; 36], signature: &[u8]) -> Result<[u8; 64], SecureSignError> {
+    fn verify_raw_signature(
+        &self,
+        sign_data: &[u8; 36],
+        signature: &[u8],
+    ) -> Result<[u8; 64], SecureSignError> {
         let sig: [u8; 64] = signature.try_into().map_err(|_| {
             SecureSignError::InvalidResponse(format!(
                 "expected 64-byte signature, got {} bytes",
                 signature.len()
             ))
         })?;
-        let valid = Secp256r1Crypto::verify_uncompressed(
-            sign_data,
-            &sig,
-            &self.uncompressed_public_key,
-        )
-        .map_err(|e| SecureSignError::InvalidResponse(format!("signature check error: {e}")))?;
+        let valid =
+            Secp256r1Crypto::verify_uncompressed(sign_data, &sig, &self.uncompressed_public_key)
+                .map_err(|e| {
+                    SecureSignError::InvalidResponse(format!("signature check error: {e}"))
+                })?;
         if !valid {
             return Err(SecureSignError::InvalidResponse(
                 "remote signer signature failed local verification".to_string(),
@@ -950,10 +956,9 @@ mod tests {
 
     #[test]
     fn golden_workload_request_auth_v1_vector() {
-        let token = Hex::try_decode(
-            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        )
-        .unwrap();
+        let token =
+            Hex::try_decode("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+                .unwrap();
         let identity = WorkloadIdentity::new("dBFT-node", "consensus", token).unwrap();
         let sender: [u8; 20] = [0x11; 20];
         let data = Hex::try_decode("00090000000102").unwrap();
@@ -1004,7 +1009,14 @@ mod tests {
         let mut req = Request::new(());
         let digest = [0x11u8; 32];
         identity
-            .bind_metadata_at(&mut req, METHOD_SIGN_BLOCK, 860_833_102, &digest, None, None)
+            .bind_metadata_at(
+                &mut req,
+                METHOD_SIGN_BLOCK,
+                860_833_102,
+                &digest,
+                None,
+                None,
+            )
             .unwrap();
         let meta = req.metadata();
         assert_eq!(meta.get("x-sign-contract-version").unwrap(), "1");
@@ -1032,7 +1044,10 @@ mod tests {
             "dBFT-node",
             "consensus",
         );
-        assert_eq!(mac, workload_hmac_hex(identity.token_bytes(), &expected_transcript));
+        assert_eq!(
+            mac,
+            workload_hmac_hex(identity.token_bytes(), &expected_transcript)
+        );
     }
 
     #[test]
@@ -1045,9 +1060,18 @@ mod tests {
 
         let mut status = Status::unavailable("temp");
         let md = status.metadata_mut();
-        md.insert("x-signing-protocol", MetadataValue::from_static(PROTOCOL_RECOVERY));
-        md.insert("x-signing-outcome", MetadataValue::from_static("signing-outcome-unknown"));
-        md.insert("x-signing-digest", MetadataValue::try_from(expected_hex.clone()).unwrap());
+        md.insert(
+            "x-signing-protocol",
+            MetadataValue::from_static(PROTOCOL_RECOVERY),
+        );
+        md.insert(
+            "x-signing-outcome",
+            MetadataValue::from_static("signing-outcome-unknown"),
+        );
+        md.insert(
+            "x-signing-digest",
+            MetadataValue::try_from(expected_hex.clone()).unwrap(),
+        );
         assert!(is_identical_digest_retryable(&status, &expected));
 
         status.metadata_mut().insert(

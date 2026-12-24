@@ -1234,7 +1234,10 @@ impl NeoSystem {
 
         let context = self.context();
         let collect_state_reads = self.state_reads.is_enabled();
-        let batch_heights: Vec<u32> = blocks.iter().map(|b| b.index()).collect();
+        let batch_heights: Vec<u32> = blocks
+            .iter()
+            .map(neo_execution::ledger::Block::index)
+            .collect();
         let mut batch_empty_heights = Vec::new();
         let mut batch_read_heights = Vec::new();
         for block in &blocks {
@@ -1296,7 +1299,8 @@ impl NeoSystem {
         })();
         if result.is_err() {
             if collect_state_reads {
-                self.state_reads.abort_range(batch_min_height, batch_max_height);
+                self.state_reads
+                    .abort_range(batch_min_height, batch_max_height);
             }
             self.poison_persistence();
         }
@@ -1396,9 +1400,11 @@ impl NeoSystem {
         if collect_state_reads {
             if result.is_ok() {
                 if block_tracks_reads {
-                    self.state_reads.commit_blocks(std::iter::once(block_height));
+                    self.state_reads
+                        .commit_blocks(std::iter::once(block_height));
                 } else {
-                    self.state_reads.commit_empty_blocks(std::iter::once(block_height));
+                    self.state_reads
+                        .commit_empty_blocks(std::iter::once(block_height));
                 }
             } else {
                 self.state_reads.abort_block(block_height);

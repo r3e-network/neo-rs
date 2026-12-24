@@ -96,21 +96,20 @@ fn decode_token_id(text: &str) -> Result<Vec<u8>, RpcError> {
     }
     // Bare even-length hex first so NeoGo `GetBytesHex` hex strings (e.g. "0102",
     // "42") keep decoding identically instead of being consumed as base64.
-    if text.is_empty()
-        || (text.len() % 2 == 0 && text.bytes().all(|b| b.is_ascii_hexdigit()))
+    if (text.is_empty()
+        || (text.len().is_multiple_of(2) && text.bytes().all(|b| b.is_ascii_hexdigit())))
+        && let Ok(bytes) = Hex::try_decode(text)
     {
-        if let Ok(bytes) = Hex::try_decode(text) {
-            return Ok(bytes);
-        }
+        return Ok(bytes);
     }
     for engine in [
         &base64::engine::general_purpose::STANDARD,
         &base64::engine::general_purpose::STANDARD_NO_PAD,
     ] {
-        if let Ok(bytes) = engine.decode(text) {
-            if !bytes.is_empty() {
-                return Ok(bytes);
-            }
+        if let Ok(bytes) = engine.decode(text)
+            && !bytes.is_empty()
+        {
+            return Ok(bytes);
         }
     }
     Ok(text.as_bytes().to_vec())
@@ -652,7 +651,10 @@ mod token_id_tests {
             parse_token_id_param(&[json!(42)], 0, "m").unwrap(),
             vec![0x42]
         );
-        assert_eq!(parse_token_id_param(&[json!("")], 0, "m").unwrap(), Vec::<u8>::new());
+        assert_eq!(
+            parse_token_id_param(&[json!("")], 0, "m").unwrap(),
+            Vec::<u8>::new()
+        );
         assert!(parse_token_id_param(&[json!("0xZZ")], 0, "m").is_err());
         assert!(parse_token_id_param(&[], 0, "m").is_err());
     }

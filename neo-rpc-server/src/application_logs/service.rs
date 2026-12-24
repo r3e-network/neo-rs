@@ -395,8 +395,9 @@ impl ApplicationLogsService {
         application_executed_list: &[ApplicationExecuted],
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, String> {
         let track_height_index = self.retention_blocks().is_some();
-        let mut records =
-            Vec::with_capacity(1 + application_executed_list.len() + usize::from(track_height_index));
+        let mut records = Vec::with_capacity(
+            1 + application_executed_list.len() + usize::from(track_height_index),
+        );
         let block_hash = block.hash();
         let block_log = self.block_log_json(&block_hash, application_executed_list);
         let mut block_key = Vec::with_capacity(1 + 32);
@@ -686,9 +687,10 @@ impl ApplicationLogsService {
                 if !rewrite(&mut value) {
                     continue;
                 }
-                let bytes = Self::encode_log_payload(serde_json::to_vec(&value).map_err(|err| {
-                    format!("failed to serialize rewritten application log: {err}")
-                })?);
+                let bytes =
+                    Self::encode_log_payload(serde_json::to_vec(&value).map_err(|err| {
+                        format!("failed to serialize rewritten application log: {err}")
+                    })?);
                 snapshot
                     .put(key, bytes)
                     .map_err(|err| format!("failed to rewrite application log: {err}"))?;

@@ -210,7 +210,7 @@ fn drain_events(rx: &mut broadcast::Receiver<ApplicationExecuted>) -> Vec<Applic
     loop {
         match rx.try_recv() {
             Ok(event) => out.push(event),
-            Err(TryRecvError::Empty) | Err(TryRecvError::Closed) => break,
+            Err(TryRecvError::Empty | TryRecvError::Closed) => break,
             Err(TryRecvError::Lagged(missed)) => {
                 panic!("event-bus subscriber lagged and missed {missed} executions")
             }
@@ -246,7 +246,10 @@ fn assert_execution_equal(
         fast.gas_consumed, canonical.gas_consumed,
         "{label}[{index}] gas_consumed mismatch"
     );
-    assert_eq!(fast.stack, canonical.stack, "{label}[{index}] stack mismatch");
+    assert_eq!(
+        fast.stack, canonical.stack,
+        "{label}[{index}] stack mismatch"
+    );
     assert_eq!(
         fast.notifications.len(),
         canonical.notifications.len(),
@@ -291,7 +294,10 @@ fn assert_execution_equal(
             fl.script_hash, cl.script_hash,
             "{label}[{index}] log {n} script_hash mismatch"
         );
-        assert_eq!(fl.message, cl.message, "{label}[{index}] log {n} message mismatch");
+        assert_eq!(
+            fl.message, cl.message,
+            "{label}[{index}] log {n} message mismatch"
+        );
     }
 }
 
@@ -383,11 +389,7 @@ async fn event_bus_subscriber_sees_identical_exactly_once_executions_on_fast_and
         canonical_events.len(),
         "event-bus subscriber must see the same number of executions on both paths"
     );
-    for (index, (f, c)) in fast_events
-        .iter()
-        .zip(canonical_events.iter())
-        .enumerate()
-    {
+    for (index, (f, c)) in fast_events.iter().zip(canonical_events.iter()).enumerate() {
         assert_execution_equal("event", index, f, c);
     }
 

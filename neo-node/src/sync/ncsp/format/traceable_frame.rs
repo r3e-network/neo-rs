@@ -2,8 +2,8 @@
 
 use super::constants::*;
 use anyhow::{Result, bail};
-use neo_primitives::codec::{BinaryWriter, MemoryReader, Serializable};
 use neo_primitives::UInt160;
+use neo_primitives::codec::{BinaryWriter, MemoryReader, Serializable};
 use neo_protocol::payloads::Transaction;
 
 use super::codec::{read_uint160, zigzag_decode, zigzag_encode};

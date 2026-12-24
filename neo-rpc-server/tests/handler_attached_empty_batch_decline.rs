@@ -209,7 +209,10 @@ fn assert_receipts_equal(
     for (f, c) in fast.iter().zip(canonical.iter()) {
         assert_eq!(f.transaction.is_some(), c.transaction.is_some(), "{height}");
         assert_eq!(f.trigger, c.trigger, "trigger mismatch at height {height}");
-        assert_eq!(f.vm_state, c.vm_state, "vm_state mismatch at height {height}");
+        assert_eq!(
+            f.vm_state, c.vm_state,
+            "vm_state mismatch at height {height}"
+        );
         assert_eq!(
             f.exception, c.exception,
             "exception mismatch at height {height}"
@@ -280,8 +283,12 @@ async fn handler_attached_all_empty_batch_declines_safely_instead_of_hard_error(
         "need at least 4 committee members so heights 2 and 3 reward different members"
     );
     let victim = poison_committee_gas_balance(&fast.system, &settings, 2, i128::MAX - 1);
-    let canonical_victim = poison_committee_gas_balance(&canonical.system, &settings, 2, i128::MAX - 1);
-    assert_eq!(victim, canonical_victim, "both systems must share the victim");
+    let canonical_victim =
+        poison_committee_gas_balance(&canonical.system, &settings, 2, i128::MAX - 1);
+    assert_eq!(
+        victim, canonical_victim,
+        "both systems must share the victim"
+    );
 
     let blocks = build_empty_chain(fast.system.genesis_block().hash(), 3);
 

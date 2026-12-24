@@ -3,8 +3,8 @@
 use super::codec::read_uint256;
 use super::constants::*;
 use anyhow::{Context, Result, bail};
-use neo_primitives::codec::{BinaryWriter, MemoryReader, Serializable};
 use neo_primitives::UInt256;
+use neo_primitives::codec::{BinaryWriter, MemoryReader, Serializable};
 use neo_protocol::UnsignedHeader;
 use neo_protocol::payloads::{Block, Header, Transaction};
 use neo_protocol::witness::Witness;

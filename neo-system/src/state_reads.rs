@@ -278,7 +278,8 @@ impl StateReadsService {
                         Arc::new(BlockStateReadsEntry::from_pairs(pairs))
                     };
                     if let Some(old) = inner.committed.insert(height, Arc::clone(&entry)) {
-                        inner.committed_bytes = inner.committed_bytes.saturating_sub(old.size_bytes);
+                        inner.committed_bytes =
+                            inner.committed_bytes.saturating_sub(old.size_bytes);
                     }
                     inner.committed_bytes = inner.committed_bytes.saturating_add(entry.size_bytes);
                     if !entry.reads.is_empty() {
@@ -630,7 +631,10 @@ fn evict_memory_through(inner: &mut StateReadsInner, cutoff: u32) {
     }
 }
 
-fn delete_disk_entries_through(snapshot: &mut dyn StoreSnapshot, cutoff: u32) -> Result<(), String> {
+fn delete_disk_entries_through(
+    snapshot: &mut dyn StoreSnapshot,
+    cutoff: u32,
+) -> Result<(), String> {
     let prefix = vec![b'S'];
     let mut to_delete: Vec<Vec<u8>> = Vec::new();
     for (key, _) in snapshot.find(Some(&prefix), neo_storage::SeekDirection::Forward) {
@@ -665,7 +669,12 @@ fn encode_entry_bytes(reads: &[(Vec<u8>, Vec<u8>)]) -> Vec<u8> {
 }
 
 fn encode_entry_bytes_v1(reads: &[(Vec<u8>, Vec<u8>)]) -> Vec<u8> {
-    let total: usize = 1 + 4 + reads.iter().map(|(k, v)| 8 + k.len() + v.len()).sum::<usize>();
+    let total: usize = 1
+        + 4
+        + reads
+            .iter()
+            .map(|(k, v)| 8 + k.len() + v.len())
+            .sum::<usize>();
     let mut out = Vec::with_capacity(total);
     out.push(DISK_VALUE_VERSION);
     out.extend_from_slice(&(reads.len() as u32).to_le_bytes());
@@ -788,7 +797,10 @@ mod tests {
             "uncommitted collector must not be visible"
         );
         service.commit_blocks([1]);
-        assert_eq!(service.get_block(1).expect("committed block").reads.len(), 1);
+        assert_eq!(
+            service.get_block(1).expect("committed block").reads.len(),
+            1
+        );
 
         for height in [2u32, 3] {
             service.begin_block(height);
@@ -826,7 +838,10 @@ mod tests {
     #[test]
     fn binary_roundtrip_preserves_empty_and_nonempty_entries() {
         let empty = encode_entry_bytes(&[]);
-        assert_eq!(decode_entry_bytes(&empty).expect("decode empty"), Vec::new());
+        assert_eq!(
+            decode_entry_bytes(&empty).expect("decode empty"),
+            Vec::new()
+        );
 
         let pairs = vec![(vec![0x70, 1], vec![0xAA, 0xBB]), (vec![0x70, 2], vec![])];
         let bytes = encode_entry_bytes(&pairs);
@@ -901,7 +916,10 @@ mod tests {
         let large_val = vec![0xAB; 1024];
         let encoded = encode_entry_bytes(&[(vec![0x70, 1, 0, 0, 0, 0x01], large_val.clone())]);
         assert_eq!(encoded[0], DISK_VALUE_VERSION_ZSTD);
-        assert!(encoded.len() < 128, "repetitive payload must compress strongly");
+        assert!(
+            encoded.len() < 128,
+            "repetitive payload must compress strongly"
+        );
         assert_eq!(
             decode_entry_bytes(&encoded).expect("decode zstd"),
             vec![(vec![0x70, 1, 0, 0, 0, 0x01], large_val.clone())]
@@ -919,14 +937,35 @@ mod tests {
             .expect("commit range");
 
         // Tip is 25, window is 10 -> cutoff is 15 (keeps 16..=25, prunes 0..=15).
-        assert!(service.get_block(0).is_none(), "pruned empty height must fail closed");
-        assert!(service.get_block(5).is_none(), "pruned tx height must fail closed");
-        assert!(service.get_block(15).is_none(), "cutoff height must fail closed");
-        assert!(service.get_block(16).expect("retained empty").reads.is_empty());
+        assert!(
+            service.get_block(0).is_none(),
+            "pruned empty height must fail closed"
+        );
+        assert!(
+            service.get_block(5).is_none(),
+            "pruned tx height must fail closed"
+        );
+        assert!(
+            service.get_block(15).is_none(),
+            "cutoff height must fail closed"
+        );
+        assert!(
+            service
+                .get_block(16)
+                .expect("retained empty")
+                .reads
+                .is_empty()
+        );
         assert_eq!(
             service.get_block(20).expect("retained tx").reads,
             vec![(vec![0x70, 1, 0, 0, 0, 0x02], large_val)]
         );
-        assert!(service.get_block(25).expect("retained tip").reads.is_empty());
+        assert!(
+            service
+                .get_block(25)
+                .expect("retained tip")
+                .reads
+                .is_empty()
+        );
     }
 }

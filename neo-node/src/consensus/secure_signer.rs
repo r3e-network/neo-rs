@@ -266,7 +266,11 @@ impl ConsensusSigner for SecureSignGrpcConsensusSigner {
                 next_consensus: header.next_consensus.to_array(),
                 prev_state_root: None,
                 state_root_enabled: false,
-                tx_hashes: context.tx_hashes.iter().map(|h| h.to_array()).collect(),
+                tx_hashes: context
+                    .tx_hashes
+                    .iter()
+                    .map(neo_primitives::UInt256::to_array)
+                    .collect(),
             };
             fields.validate_merkle_root().map_err(|e| {
                 ConsensusError::state_error(format!("SecureSign merkle root mismatch: {e}"))

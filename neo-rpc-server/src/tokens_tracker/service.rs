@@ -121,7 +121,9 @@ impl TokensTrackerService {
     ) -> Result<usize, String> {
         use super::trackers::nep_17::nep17_balance_key::Nep17BalanceKey;
         use super::trackers::token_balance::TokenBalance;
-        use neo_execution::native::{GasToken, NativeContract, NeoToken, fungible_token::PREFIX_ACCOUNT};
+        use neo_execution::native::{
+            GasToken, NativeContract, NeoToken, fungible_token::PREFIX_ACCOUNT,
+        };
         use neo_primitives::UInt160;
         use neo_primitives::codec::SerializableExtensions as _;
         use neo_storage::StorageKey;

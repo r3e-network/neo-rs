@@ -280,7 +280,8 @@ impl PersistenceDataCache {
     pub fn set_state_reads_collector(&self, collector: Option<Arc<BlockStateReadsCollector>>) {
         let active = collector.is_some();
         *self.state_reads_collector.write() = collector;
-        self.has_state_reads_collector.store(active, Ordering::Release);
+        self.has_state_reads_collector
+            .store(active, Ordering::Release);
     }
 
     /// Temporarily detaches the active state-reads collector for the lifetime of
@@ -297,7 +298,8 @@ impl PersistenceDataCache {
         }
         let mut guard = self.state_reads_collector.write();
         let saved = guard.take();
-        self.has_state_reads_collector.store(false, Ordering::Release);
+        self.has_state_reads_collector
+            .store(false, Ordering::Release);
         StateReadsSuspendGuard { cache: self, saved }
     }
 

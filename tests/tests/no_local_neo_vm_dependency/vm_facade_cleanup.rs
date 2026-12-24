@@ -465,7 +465,7 @@ fn fuzz_manifest_and_source_use_direct_vm_authority() {
         .join("\n");
     assert!(
         probe_code.contains("neo-vm = { workspace = true }")
-            && probe_code.contains("neo-execution = { workspace = true }")
+            && probe_code.contains("neo-execution = { workspace = true")
             && !probe_code.contains("neo-core")
     );
 }

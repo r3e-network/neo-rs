@@ -112,7 +112,7 @@ fn test_optional_transports_and_extensions_are_feature_gated() {
     );
     assert_eq!(
         manifest_assignment("neo-keystore/Cargo.toml", "[features]", "tee"),
-        "[\"dep:base64\", \"dep:sha2\", \"dep:hkdf\", \"dep:aes-gcm\", \"dep:ring\"]"
+        "[\"dep:base64\", \"dep:sha2\", \"dep:hkdf\", \"dep:aes-gcm\", \"dep:ring\", \"neo-cryptography/pqc\"]"
     );
     for dependency in [
         "rpassword",

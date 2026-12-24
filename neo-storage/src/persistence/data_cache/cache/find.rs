@@ -638,9 +638,7 @@ impl PersistenceDataCache {
 
         let mut base: Vec<(Vec<u8>, Vec<u8>)> = match &self.backing {
             Some(super::StoreBacking::Snapshot(snapshot)) => snapshot.scan_plain_contract_state(),
-            Some(super::StoreBacking::Store(store)) => {
-                store.snapshot().scan_plain_contract_state()
-            }
+            Some(super::StoreBacking::Store(store)) => store.snapshot().scan_plain_contract_state(),
             Some(super::StoreBacking::Callbacks(_)) => self
                 .backing_find(None, SeekDirection::Forward)
                 .unwrap_or_default()

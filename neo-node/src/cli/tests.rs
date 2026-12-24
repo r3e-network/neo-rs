@@ -318,6 +318,29 @@ fn grouped_attach_db_and_snapshot_subcommands_normalize() {
     ]);
     attach.normalize_subcommand();
     assert_eq!(attach.tui_rpc.as_deref(), Some("http://127.0.0.1:20332"));
+
+    let mut run_cmd = NodeCli::parse_from([
+        "neo-node",
+        "run",
+        "--config",
+        "/etc/neo/config.toml",
+        "--storage",
+        "/var/lib/neo",
+        "--health-port",
+        "9090",
+        "--check-config",
+    ]);
+    run_cmd.normalize_subcommand();
+    assert_eq!(
+        run_cmd.config.as_deref(),
+        Some(std::path::Path::new("/etc/neo/config.toml"))
+    );
+    assert_eq!(
+        run_cmd.storage.as_deref(),
+        Some(std::path::Path::new("/var/lib/neo"))
+    );
+    assert_eq!(run_cmd.health_port, Some(9090));
+    assert!(run_cmd.check_config);
     assert_eq!(attach.tui_interval_ms, 500);
     assert!(attach.tui_once);
 

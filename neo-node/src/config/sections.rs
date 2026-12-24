@@ -265,7 +265,7 @@ pub(crate) struct ExecutionSection {
     /// isolated overlays and then commits them in block order, re-executing any
     /// transaction whose read set a predecessor invalidated. Results, receipts,
     /// notifications and faults are identical to the serial loop by
-    /// construction; only the wall-clock work moves. Disabled by default.
+    /// construction; only the wall-clock work moves. Enabled by default.
     #[serde(alias = "ParallelEnabled")]
     pub parallel_enabled: bool,
 }
@@ -575,7 +575,7 @@ pub(crate) struct DbftSection {
 /// Plaintext tokens are intentionally not accepted here (`deny_unknown_fields`);
 /// provide the hex-encoded token via `workload_token_file` or
 /// `SECURE_SIGN_WORKLOAD_TOKEN` environment variable.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct DbftRemoteSignerSection {
     #[serde(alias = "Enabled")]
@@ -586,7 +586,7 @@ pub(crate) struct DbftRemoteSignerSection {
     /// Validator SEC1 public key hex (33-byte compressed recommended, optional `0x` prefix).
     #[serde(alias = "PublicKey")]
     pub public_key: String,
-    /// Per-RPC timeout in milliseconds (default 1000 ms).
+    /// Per-RPC timeout in milliseconds (default 1500 ms).
     #[serde(alias = "TimeoutMs")]
     pub timeout_ms: Option<u64>,
     #[serde(alias = "WorkloadId")]
@@ -595,20 +595,6 @@ pub(crate) struct DbftRemoteSignerSection {
     pub workload_role: Option<String>,
     #[serde(alias = "WorkloadTokenFile")]
     pub workload_token_file: Option<String>,
-}
-
-impl Default for DbftRemoteSignerSection {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            endpoint: String::new(),
-            public_key: String::new(),
-            timeout_ms: None,
-            workload_id: None,
-            workload_role: None,
-            workload_token_file: None,
-        }
-    }
 }
 
 #[derive(Debug, Clone)]

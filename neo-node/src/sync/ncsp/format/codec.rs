@@ -3,8 +3,8 @@
 use super::constants::*;
 use anyhow::{Result, bail};
 use neo_cryptography::Crypto;
-use neo_primitives::codec::compression::{CompressionAlgorithm, compress_zstd_level, decompress};
 use neo_primitives::codec::MemoryReader;
+use neo_primitives::codec::compression::{CompressionAlgorithm, compress_zstd_level, decompress};
 use neo_primitives::{UInt160, UInt256};
 
 pub(crate) fn zigzag_encode(val: i64) -> u64 {

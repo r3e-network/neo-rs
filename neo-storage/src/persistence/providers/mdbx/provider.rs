@@ -93,27 +93,26 @@ impl MdbxStoreProvider {
         }
 
         let is_auxiliary_store = !path.is_empty() && resolved != self.config.storage.path;
-        let (max_map_size, growth_step) = if is_auxiliary_store
-            && self.config.storage.mdbx_max_map_size_bytes.is_none()
-        {
-            let lower = resolved.to_string_lossy().to_ascii_lowercase();
-            let aux_cap = if lower.contains("consensus") {
-                1024 * 1024 * 1024 // 1 GiB ceiling for consensus recovery log
+        let (max_map_size, growth_step) =
+            if is_auxiliary_store && self.config.storage.mdbx_max_map_size_bytes.is_none() {
+                let lower = resolved.to_string_lossy().to_ascii_lowercase();
+                let aux_cap = if lower.contains("consensus") {
+                    1024 * 1024 * 1024 // 1 GiB ceiling for consensus recovery log
+                } else {
+                    64 * 1024 * 1024 * 1024 // 64 GiB ceiling for plugin stores
+                };
+                let aux_step = if lower.contains("consensus") {
+                    4 * 1024 * 1024 // 4 MiB growth step
+                } else {
+                    64 * 1024 * 1024 // 64 MiB growth step
+                };
+                (
+                    self.config.max_map_size.min(aux_cap),
+                    self.config.growth_step.min(aux_step),
+                )
             } else {
-                64 * 1024 * 1024 * 1024 // 64 GiB ceiling for plugin stores
+                (self.config.max_map_size, self.config.growth_step)
             };
-            let aux_step = if lower.contains("consensus") {
-                4 * 1024 * 1024 // 4 MiB growth step
-            } else {
-                64 * 1024 * 1024 // 64 MiB growth step
-            };
-            (
-                self.config.max_map_size.min(aux_cap),
-                self.config.growth_step.min(aux_step),
-            )
-        } else {
-            (self.config.max_map_size, self.config.growth_step)
-        };
         let store_config = MdbxConfig {
             storage: StorageConfig {
                 path: resolved,

@@ -705,7 +705,8 @@ impl PersistenceDataCache {
         *self.access_observer.get_mut() = None;
         self.has_access_observer.store(false, Ordering::Release);
         *self.state_reads_collector.get_mut() = None;
-        self.has_state_reads_collector.store(false, Ordering::Release);
+        self.has_state_reads_collector
+            .store(false, Ordering::Release);
         true
     }
 

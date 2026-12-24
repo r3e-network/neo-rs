@@ -1,8 +1,7 @@
 //! Streaming `NCSP v1` replay importer.
 
 use super::super::format::{
-    AncientRecord, EpochRootAnchor, TAG_EOF, TAG_SECTION2_FRAME,
-    TAG_SECTION3_FRAME, read_manifest,
+    AncientRecord, EpochRootAnchor, TAG_EOF, TAG_SECTION2_FRAME, TAG_SECTION3_FRAME, read_manifest,
 };
 use anyhow::{Context, Result, bail};
 use neo_cryptography::MerkleTree;

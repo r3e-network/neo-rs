@@ -1,4 +1,4 @@
- //! Point 2 — state-root session + `needs_executed` combination.
+//! Point 2 — state-root session + `needs_executed` combination.
 //!
 //! `sole_state_service_handlers` only returns `Some` when
 //! `StateServiceCommitHandlers` is the **sole** active committing handler, so
@@ -268,7 +268,7 @@ fn drain_events(rx: &mut broadcast::Receiver<ApplicationExecuted>) -> Vec<Applic
     loop {
         match rx.try_recv() {
             Ok(event) => out.push(event),
-            Err(TryRecvError::Empty) | Err(TryRecvError::Closed) => break,
+            Err(TryRecvError::Empty | TryRecvError::Closed) => break,
             Err(TryRecvError::Lagged(missed)) => {
                 panic!("event-bus subscriber lagged and missed {missed} executions")
             }
@@ -390,16 +390,14 @@ async fn state_service_with_rpc_handlers_fast_path_matches_canonical_roots_proof
         "ApplicationLogs persisted records must match the canonical pipeline"
     );
     assert_eq!(
-        dump(fast
-            .tracker_store
-            .as_ref()
-            .expect("tracker store")
-            .as_ref()),
-        dump(canonical
-            .tracker_store
-            .as_ref()
-            .expect("tracker store")
-            .as_ref()),
+        dump(fast.tracker_store.as_ref().expect("tracker store").as_ref()),
+        dump(
+            canonical
+                .tracker_store
+                .as_ref()
+                .expect("tracker store")
+                .as_ref()
+        ),
         "TokensTracker records must match the canonical pipeline"
     );
 
@@ -497,16 +495,9 @@ async fn state_root_session_handoff_under_receipt_consumer_matches_canonical_roo
         canonical_events.len(),
         "handoff must not drop or duplicate executions"
     );
-    for (index, (f, c)) in fast_events
-        .iter()
-        .zip(canonical_events.iter())
-        .enumerate()
-    {
+    for (index, (f, c)) in fast_events.iter().zip(canonical_events.iter()).enumerate() {
         assert_eq!(f.trigger, c.trigger, "trigger mismatch at index {index}");
-        assert_eq!(
-            f.vm_state, c.vm_state,
-            "vm_state mismatch at index {index}"
-        );
+        assert_eq!(f.vm_state, c.vm_state, "vm_state mismatch at index {index}");
         assert_eq!(
             f.notifications.len(),
             c.notifications.len(),

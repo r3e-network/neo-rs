@@ -741,9 +741,7 @@ fn import_acc_stream_inner(
     if let Ok(Some(tracker)) =
         system.get_service::<neo_rpc_server::tokens_tracker::TokensTrackerService>()
     {
-        if !parallel_replay_active
-            && let Err(err) = tracker.end_batch_session()
-        {
+        if !parallel_replay_active && let Err(err) = tracker.end_batch_session() {
             warn!(
                 target: "neo",
                 error = %err,
@@ -993,9 +991,7 @@ fn import_acc_stream_inner(
         if let Ok(Some(tracker)) =
             system.get_service::<neo_rpc_server::tokens_tracker::TokensTrackerService>()
         {
-            if !parallel_replay_active
-                && let Err(err) = tracker.end_batch_session()
-            {
+            if !parallel_replay_active && let Err(err) = tracker.end_batch_session() {
                 warn!(
                     target: "neo",
                     error = %err,

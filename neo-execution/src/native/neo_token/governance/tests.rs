@@ -442,7 +442,9 @@ fn gorgon_committee_refresh_records_candidate_state_reads_on_neo_account_mutatio
         let store_map = Arc::clone(&seeded);
         let block_cache = Arc::new(PersistenceDataCache::new_with_store(
             false,
-            Some(Arc::new(move |key: &StorageKey| store_map.get(key).cloned())),
+            Some(Arc::new(move |key: &StorageKey| {
+                store_map.get(key).cloned()
+            })),
             None,
         ));
         let collector = Arc::new(BlockStateReadsCollector::new());

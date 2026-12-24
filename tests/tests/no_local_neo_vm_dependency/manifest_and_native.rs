@@ -521,28 +521,23 @@ fn policy_whitelist_storage_uses_neo_vm_rs_stack_value() {
         .expect("policy whitelist snapshot reader section");
 
     assert!(
-        policy_contract.contains("fn serialize_whitelisted_contract")
-            && policy_contract.contains("BinarySerializer::serialize_stack_value")
-            && policy_contract.contains("whitelisted.to_stack_value()"),
-        "Policy whitelist storage writes should serialize direct StackValue projections"
-    );
-    assert!(
         policy_contract.contains("fn deserialize_whitelisted_contract")
             && policy_contract.contains("BinarySerializer::deserialize_stack_value(bytes)")
             && policy_contract.contains("whitelist.from_stack_value(stack_value)"),
         "Policy whitelist storage reads should deserialize direct StackValue projections"
     );
     assert!(
-        set_section.contains("Self::serialize_whitelisted_contract(&whitelisted)")
+        set_section.contains("Contract fee whitelist has been removed.")
             && !set_section.contains("whitelisted.to_stack_item()")
             && !set_section.contains("BinarySerializer::serialize("),
-        "Policy setWhitelistFeeContract should not persist through local StackItem"
+        "Policy setWhitelistFeeContract should reject writes under Neo v3.11.6 and not use local StackItem"
     );
     assert!(
-        clean_section.contains("Self::deserialize_whitelisted_contract(&bytes)")
+        clean_section.contains("contract fee whitelist has been removed.")
+            && clean_section.contains("Ok(0)")
             && !clean_section.contains("BinarySerializer::deserialize(")
             && !clean_section.contains("from_stack_item(stack_item)"),
-        "Policy clean_whitelist should not read persisted whitelist entries through local StackItem"
+        "Policy clean_whitelist should be a no-op under Neo v3.11.6 and not use local StackItem"
     );
     assert!(
         snapshot_section.contains("Self::deserialize_whitelisted_contract(&bytes)")

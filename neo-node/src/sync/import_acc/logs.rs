@@ -189,8 +189,9 @@ pub(super) fn persist_single_block(
         let unit = LogsUnit::begin(system)?;
         match system.persist_block_without_runtime_cache_discarding_receipts(decoded.block) {
             Ok(()) => {
-                unit.finish()
-                    .with_context(|| format!("failed to record the logs of block {}", meta.index))?;
+                unit.finish().with_context(|| {
+                    format!("failed to record the logs of block {}", meta.index)
+                })?;
                 Ok(UnitOutcome {
                     accepted: 1,
                     height: meta.index,

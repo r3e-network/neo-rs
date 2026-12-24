@@ -32,7 +32,6 @@ pub use data_cache::{
     LiveStorageItem, PersistenceDataCache, StateReadsSuspendGuard, StorageAccessObserver,
     Trackable, live_storage_item,
 };
-pub use providers::{DeltaRecordingStore, RangeOverlayStore};
 pub use detached_snapshot::{
     DetachedSnapshot, DetachedSnapshotEntry, DetachedSnapshotError, DetachedSnapshotLimits,
     DisposableOverlay,
@@ -41,6 +40,7 @@ pub use hot_key_cache::{
     DEFAULT_HOT_KEY_CACHE_CAPACITY, HOT_KEY_CACHE_SHARDS, HotKeyCache, HotKeyCacheStats,
     HotKeyCacheStatsSnapshot,
 };
+pub use providers::{DeltaRecordingStore, RangeOverlayStore};
 pub use read_only_store::{ReadOnlyStore, ReadOnlyStoreGeneric};
 pub use store::{
     CacheUsageStats, MdbxEnvStats, Store, StoreAccelerationStats, StoreCacheStats, StoreKeySpace,

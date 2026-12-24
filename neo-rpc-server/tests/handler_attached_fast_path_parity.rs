@@ -17,9 +17,7 @@ use neo_protocol::witness::Witness;
 use neo_rpc_server::application_logs::{ApplicationLogsService, ApplicationLogsSettings};
 use neo_rpc_server::tokens_tracker::{TokensTracker, TokensTrackerSettings};
 use neo_storage::persistence::providers::MemoryStoreProvider;
-use neo_storage::persistence::{
-    PersistenceDataCache, SeekDirection, Store, StoreProvider,
-};
+use neo_storage::persistence::{PersistenceDataCache, SeekDirection, Store, StoreProvider};
 use neo_system::events::handlers::{CommittedHandler, CommittingHandler};
 use neo_system::{ExecutionMode, NeoSystem};
 use neo_vm::{OpCode, ScriptBuilder};
@@ -131,7 +129,12 @@ fn build_harness(settings: &ProtocolSettings, mode: ExecutionMode) -> Harness {
     }
 }
 
-fn make_block(index: u32, prev_hash: UInt256, timestamp: u64, transactions: Vec<Transaction>) -> Block {
+fn make_block(
+    index: u32,
+    prev_hash: UInt256,
+    timestamp: u64,
+    transactions: Vec<Transaction>,
+) -> Block {
     let mut header = Header::new();
     header.set_index(index);
     header.set_prev_hash(prev_hash);
@@ -231,7 +234,10 @@ fn assert_receipts_equal(
     for (f, c) in fast.iter().zip(canonical.iter()) {
         assert_eq!(f.transaction.is_some(), c.transaction.is_some(), "{height}");
         assert_eq!(f.trigger, c.trigger, "trigger mismatch at height {height}");
-        assert_eq!(f.vm_state, c.vm_state, "vm_state mismatch at height {height}");
+        assert_eq!(
+            f.vm_state, c.vm_state,
+            "vm_state mismatch at height {height}"
+        );
         assert_eq!(
             f.exception, c.exception,
             "exception mismatch at height {height}"

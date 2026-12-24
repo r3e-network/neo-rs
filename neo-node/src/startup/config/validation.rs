@@ -165,10 +165,7 @@ pub(crate) fn validate_node_config_with_wallet(
             .path
             .as_ref()
             .is_some_and(|path| !path.is_empty());
-    let has_signer_service = config
-        .signer_service
-        .as_ref()
-        .is_some_and(|s| s.enabled);
+    let has_signer_service = config.signer_service.as_ref().is_some_and(|s| s.enabled);
     if let Some(ref dbft) = config.dbft {
         if dbft.enabled && dbft.auto_start.unwrap_or(false) {
             let has_remote_signer = dbft.remote_signer.as_ref().is_some_and(|r| r.enabled);

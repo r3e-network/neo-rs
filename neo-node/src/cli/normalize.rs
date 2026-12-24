@@ -11,9 +11,31 @@ impl NodeCli {
             return;
         };
         match command {
-            NodeCommand::Run { network } => {
+            NodeCommand::Run {
+                network,
+                config,
+                storage,
+                backend,
+                health_port,
+                check_config,
+            } => {
                 if network.is_some() {
                     self.network = network;
+                }
+                if config.is_some() {
+                    self.config = config;
+                }
+                if storage.is_some() {
+                    self.storage = storage;
+                }
+                if backend.is_some() {
+                    self.backend = backend;
+                }
+                if health_port.is_some() {
+                    self.health_port = health_port;
+                }
+                if check_config {
+                    self.check_config = true;
                 }
             }
             NodeCommand::Init { role, output } => {

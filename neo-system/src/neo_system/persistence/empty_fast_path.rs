@@ -556,8 +556,12 @@ impl EmptyBatchFastState {
                 return false;
             }
             for (idx, account) in self.committee_script_hashes.iter().enumerate() {
-                let rewards =
-                    count_heights_with_remainder(start_height, end_height, committee_count, idx as u32);
+                let rewards = count_heights_with_remainder(
+                    start_height,
+                    end_height,
+                    committee_count,
+                    idx as u32,
+                );
                 if rewards == 0 {
                     continue;
                 }

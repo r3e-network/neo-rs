@@ -55,8 +55,7 @@ impl NonStateHandlersSuspendGuard {
         self.restored = true;
         *self.context.committing_handlers.write() = std::mem::take(&mut self.saved_committing);
         *self.context.committed_handlers.write() = std::mem::take(&mut self.saved_committed);
-        self.state_reads
-            .set_enabled(self.saved_state_reads_enabled);
+        self.state_reads.set_enabled(self.saved_state_reads_enabled);
     }
 }
 
@@ -245,8 +244,8 @@ impl NeoSystem {
 
             let block_tracks_reads =
                 collect_state_reads && block.index() > 0 && !block.transactions.is_empty();
-            let collector = block_tracks_reads
-                .then(|| Arc::new(neo_storage::BlockStateReadsCollector::new()));
+            let collector =
+                block_tracks_reads.then(|| Arc::new(neo_storage::BlockStateReadsCollector::new()));
 
             recorder.reset_for_next_block();
             recorder.set_materialize_executed(capture_receipts);
@@ -254,7 +253,8 @@ impl NeoSystem {
                 recorder.reserve_executions(block.transactions.len().saturating_add(2));
             }
 
-            let store = SystemSnapshotStore::new(Arc::clone(&overlay_store) as Arc<dyn Store>, None);
+            let store =
+                SystemSnapshotStore::new(Arc::clone(&overlay_store) as Arc<dyn Store>, None);
             let engines = SystemEngineFactory {
                 settings: context.settings(),
                 native_services: self.native_services.clone(),
@@ -300,7 +300,12 @@ impl NeoSystem {
                     ..Default::default()
                 },
             );
-            on_block(block.as_ref(), post_tx.cache().data_cache(), &executed, reads)?;
+            on_block(
+                block.as_ref(),
+                post_tx.cache().data_cache(),
+                &executed,
+                reads,
+            )?;
         }
 
         // Explicitly drop `overlay_store` before returning so the pinned

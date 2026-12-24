@@ -75,8 +75,10 @@ fn deliver_static_payload<R>(
     if !is_zstd {
         return Ok(f(stored));
     }
-    let decoded = decompress(stored, CompressionAlgorithm::Zstd, MAX_STATIC_RECORD_BYTES)
-        .map_err(|err| StorageError::serialization(format!("static record zstd decode failed: {err}")))?;
+    let decoded =
+        decompress(stored, CompressionAlgorithm::Zstd, MAX_STATIC_RECORD_BYTES).map_err(|err| {
+            StorageError::serialization(format!("static record zstd decode failed: {err}"))
+        })?;
     Ok(f(&decoded))
 }
 

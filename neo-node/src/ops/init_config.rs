@@ -95,7 +95,6 @@ pub(crate) fn render_role_config(role: InitRole) -> String {
              \n\
              [p2p]\n\
              listen_port = 10333\n\
-             enable_upnp = false\n\
              \n\
              [rpc]\n\
              enabled = false\n\
@@ -185,6 +184,8 @@ mod tests {
             let rendered = render_role_config(role);
             let parsed: toml::Value = toml::from_str(&rendered).expect("valid toml");
             assert!(parsed.is_table());
+            let _node_cfg: crate::config::NodeConfig = toml::from_str(&rendered)
+                .unwrap_or_else(|e| panic!("role '{role_name}' rendered invalid NodeConfig: {e}"));
         }
         assert!(InitRole::parse("unknown").is_err());
 

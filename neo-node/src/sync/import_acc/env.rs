@@ -187,9 +187,7 @@ pub(super) fn import_replay_workers_from_env() -> usize {
     {
         return v;
     }
-    let cpus = std::thread::available_parallelism()
-        .map(std::num::NonZeroUsize::get)
-        .unwrap_or(4);
+    let cpus = std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get);
     cpus.saturating_sub(4).clamp(2, 10)
 }
 

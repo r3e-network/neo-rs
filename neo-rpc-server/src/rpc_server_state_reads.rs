@@ -69,7 +69,10 @@ mod tests {
 
     #[test]
     fn parse_height_rejects_bad_inputs() {
-        assert_eq!(RpcServerStateReads::parse_height(&[json!(123)]).unwrap(), 123);
+        assert_eq!(
+            RpcServerStateReads::parse_height(&[json!(123)]).unwrap(),
+            123
+        );
         assert_eq!(
             RpcServerStateReads::parse_height(&[json!("456")]).unwrap(),
             456

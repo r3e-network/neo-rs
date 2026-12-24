@@ -2,8 +2,8 @@
 
 use super::codec::read_uint256;
 use anyhow::{Result, bail};
-use neo_primitives::codec::{BinaryWriter, MemoryReader, Serializable};
 use neo_primitives::UInt256;
+use neo_primitives::codec::{BinaryWriter, MemoryReader, Serializable};
 use neo_protocol::payloads::Header;
 use neo_protocol::witness::Witness;
 

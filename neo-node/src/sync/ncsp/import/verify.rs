@@ -1,8 +1,6 @@
 //! Epoch and tip witness verification for `NCSP v1` import.
 
-use super::super::format::{
-    AncientRecord, EpochRootAnchor,
-};
+use super::super::format::{AncientRecord, EpochRootAnchor};
 use anyhow::{Context, Result, bail};
 use neo_cryptography::MerkleTree;
 use neo_execution::ledger::{HEADER_VERIFY_GAS, verify_header_witness_against_hash};

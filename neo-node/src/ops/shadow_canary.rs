@@ -1,7 +1,7 @@
 //! Heterogeneous C#/Rust Shadow Canary circuit-breaker for consensus validators.
 //!
 //! When configured via `NEO_SHADOW_CANARY_RPC`, cross-checks a local candidate
-//! `StateRoot(index)` against an independent official Neo C# `v3.11.3` shadow
+//! `StateRoot(index)` against an independent official Neo C# `v3.11.6` shadow
 //! node's `getstateroot` RPC before signing. A single differing bit permanently
 //! latches the breaker Fail-Closed until explicit operator intervention.
 

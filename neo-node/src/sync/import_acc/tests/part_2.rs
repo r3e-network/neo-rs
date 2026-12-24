@@ -748,60 +748,63 @@ async fn dual_lane_parallel_replay_matches_canonical_across_all_five_fura_stores
         }
     };
 
-    let attach_fura_features = |node: &TestNode, dir: &std::path::Path| -> (Arc<dyn Store>, Arc<dyn Store>) {
-        let tracker_path = dir.join("tokens-tracker");
-        let tracker_store = node
-            .system
-            .store_provider()
-            .get_store(tracker_path.to_str().unwrap())
-            .expect("open tracker store");
-        let mut tracker_settings = TokensTrackerSettings::default();
-        tracker_settings.network = node.network;
-        tracker_settings.track_history = true;
-        tracker_settings.enabled_trackers = vec!["NEP-17".to_string(), "NEP-11".to_string()];
-        let tracker = Arc::new(TokensTracker::new(
-            tracker_settings.clone(),
-            Arc::clone(&tracker_store),
-            Arc::clone(&node.system),
-        ));
-        node.system
-            .register_committing_handler(
-                Arc::clone(&tracker) as Arc<dyn CommittingHandler + Send + Sync>,
-            )
-            .expect("register tracker committing");
-        node.system
-            .register_committed_handler(
-                Arc::clone(&tracker) as Arc<dyn CommittedHandler + Send + Sync>,
-            )
-            .expect("register tracker committed");
-        let tracker_service = Arc::new(TokensTrackerService::with_runtime(
-            tracker_settings,
-            Arc::clone(&tracker_store),
-            tracker,
-        ));
-        node.system
-            .add_service::<TokensTrackerService, _>(tracker_service)
-            .expect("register tracker service");
+    let attach_fura_features =
+        |node: &TestNode, dir: &std::path::Path| -> (Arc<dyn Store>, Arc<dyn Store>) {
+            let tracker_path = dir.join("tokens-tracker");
+            let tracker_store = node
+                .system
+                .store_provider()
+                .get_store(tracker_path.to_str().unwrap())
+                .expect("open tracker store");
+            let tracker_settings = TokensTrackerSettings {
+                network: node.network,
+                track_history: true,
+                enabled_trackers: vec!["NEP-17".to_string(), "NEP-11".to_string()],
+                ..TokensTrackerSettings::default()
+            };
+            let tracker = Arc::new(TokensTracker::new(
+                tracker_settings.clone(),
+                Arc::clone(&tracker_store),
+                Arc::clone(&node.system),
+            ));
+            node.system
+                .register_committing_handler(
+                    Arc::clone(&tracker) as Arc<dyn CommittingHandler + Send + Sync>
+                )
+                .expect("register tracker committing");
+            node.system
+                .register_committed_handler(
+                    Arc::clone(&tracker) as Arc<dyn CommittedHandler + Send + Sync>
+                )
+                .expect("register tracker committed");
+            let tracker_service = Arc::new(TokensTrackerService::with_runtime(
+                tracker_settings,
+                Arc::clone(&tracker_store),
+                tracker,
+            ));
+            node.system
+                .add_service::<TokensTrackerService, _>(tracker_service)
+                .expect("register tracker service");
 
-        let reads_path = dir.join("state-reads");
-        let reads_store = node
-            .system
-            .store_provider()
-            .get_store(reads_path.to_str().unwrap())
-            .expect("open state-reads store");
-        let state_reads = node.system.state_reads();
-        state_reads.set_config(StateReadsConfig {
-            max_cached_blocks: 4,
-            max_cached_bytes: usize::MAX,
-            retention_blocks: None,
-        });
-        state_reads.set_persistent_store(Arc::clone(&reads_store));
-        state_reads.set_enabled(true);
-        // Record genesis height 0 explicitly because TestNode::open already persisted genesis.
-        state_reads.commit_empty_blocks(std::iter::once(0));
+            let reads_path = dir.join("state-reads");
+            let reads_store = node
+                .system
+                .store_provider()
+                .get_store(reads_path.to_str().unwrap())
+                .expect("open state-reads store");
+            let state_reads = node.system.state_reads();
+            state_reads.set_config(StateReadsConfig {
+                max_cached_blocks: 4,
+                max_cached_bytes: usize::MAX,
+                retention_blocks: None,
+            });
+            state_reads.set_persistent_store(Arc::clone(&reads_store));
+            state_reads.set_enabled(true);
+            // Record genesis height 0 explicitly because TestNode::open already persisted genesis.
+            state_reads.commit_empty_blocks(std::iter::once(0));
 
-        (tracker_store, reads_store)
-    };
+            (tracker_store, reads_store)
+        };
 
     let dump_store = |store: &Arc<dyn Store>| -> BTreeMap<Vec<u8>, Vec<u8>> {
         store
@@ -957,7 +960,8 @@ async fn dual_lane_parallel_replay_matches_canonical_across_all_five_fura_stores
             .get_block(h)
             .unwrap_or_else(|| panic!("parallel state_reads missing height {h}"));
         assert_eq!(
-            a.reads, b.reads,
+            a.reads,
+            b.reads,
             "state_reads mismatch at height {h}: serial={} keys, parallel={} keys",
             a.reads.len(),
             b.reads.len()
@@ -1087,64 +1091,64 @@ async fn dual_lane_parallel_replay_sliding_window_retention_skips_ancient_logs_a
         }
     };
 
-    let attach_features = |node: &TestNode,
-                           dir: &std::path::Path,
-                           sr_retention: Option<u32>|
-     -> Arc<dyn Store> {
-        let tracker_path = dir.join("tokens-tracker");
-        let tracker_store = node
-            .system
-            .store_provider()
-            .get_store(tracker_path.to_str().unwrap())
-            .expect("open tracker store");
-        let mut tracker_settings = TokensTrackerSettings::default();
-        tracker_settings.network = node.network;
-        tracker_settings.track_history = true;
-        tracker_settings.enabled_trackers = vec!["NEP-17".to_string(), "NEP-11".to_string()];
-        let tracker = Arc::new(TokensTracker::new(
-            tracker_settings.clone(),
-            Arc::clone(&tracker_store),
-            Arc::clone(&node.system),
-        ));
-        node.system
-            .register_committing_handler(
-                Arc::clone(&tracker) as Arc<dyn CommittingHandler + Send + Sync>,
-            )
-            .expect("register tracker committing");
-        node.system
-            .register_committed_handler(
-                Arc::clone(&tracker) as Arc<dyn CommittedHandler + Send + Sync>,
-            )
-            .expect("register tracker committed");
-        let tracker_service = Arc::new(TokensTrackerService::with_runtime(
-            tracker_settings,
-            Arc::clone(&tracker_store),
-            tracker,
-        ));
-        node.system
-            .add_service::<TokensTrackerService, _>(tracker_service)
-            .expect("register tracker service");
+    let attach_features =
+        |node: &TestNode, dir: &std::path::Path, sr_retention: Option<u32>| -> Arc<dyn Store> {
+            let tracker_path = dir.join("tokens-tracker");
+            let tracker_store = node
+                .system
+                .store_provider()
+                .get_store(tracker_path.to_str().unwrap())
+                .expect("open tracker store");
+            let tracker_settings = TokensTrackerSettings {
+                network: node.network,
+                track_history: true,
+                enabled_trackers: vec!["NEP-17".to_string(), "NEP-11".to_string()],
+                ..TokensTrackerSettings::default()
+            };
+            let tracker = Arc::new(TokensTracker::new(
+                tracker_settings.clone(),
+                Arc::clone(&tracker_store),
+                Arc::clone(&node.system),
+            ));
+            node.system
+                .register_committing_handler(
+                    Arc::clone(&tracker) as Arc<dyn CommittingHandler + Send + Sync>
+                )
+                .expect("register tracker committing");
+            node.system
+                .register_committed_handler(
+                    Arc::clone(&tracker) as Arc<dyn CommittedHandler + Send + Sync>
+                )
+                .expect("register tracker committed");
+            let tracker_service = Arc::new(TokensTrackerService::with_runtime(
+                tracker_settings,
+                Arc::clone(&tracker_store),
+                tracker,
+            ));
+            node.system
+                .add_service::<TokensTrackerService, _>(tracker_service)
+                .expect("register tracker service");
 
-        let reads_path = dir.join("state-reads");
-        let reads_store = node
-            .system
-            .store_provider()
-            .get_store(reads_path.to_str().unwrap())
-            .expect("open state-reads store");
-        let state_reads = node.system.state_reads();
-        state_reads.set_config(StateReadsConfig {
-            max_cached_blocks: 4,
-            max_cached_bytes: usize::MAX,
-            retention_blocks: sr_retention,
-        });
-        state_reads.set_persistent_store(reads_store);
-        state_reads.set_enabled(true);
-        if sr_retention.is_none() {
-            state_reads.commit_empty_blocks(std::iter::once(0));
-        }
+            let reads_path = dir.join("state-reads");
+            let reads_store = node
+                .system
+                .store_provider()
+                .get_store(reads_path.to_str().unwrap())
+                .expect("open state-reads store");
+            let state_reads = node.system.state_reads();
+            state_reads.set_config(StateReadsConfig {
+                max_cached_blocks: 4,
+                max_cached_bytes: usize::MAX,
+                retention_blocks: sr_retention,
+            });
+            state_reads.set_persistent_store(reads_store);
+            state_reads.set_enabled(true);
+            if sr_retention.is_none() {
+                state_reads.commit_empty_blocks(std::iter::once(0));
+            }
 
-        tracker_store
-    };
+            tracker_store
+        };
 
     let dump_store = |store: &Arc<dyn Store>| -> BTreeMap<Vec<u8>, Vec<u8>> {
         store

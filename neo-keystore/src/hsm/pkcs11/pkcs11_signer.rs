@@ -13,7 +13,7 @@ use std::sync::Arc;
 use zeroize::Zeroizing;
 
 use cryptoki::{
-    context::{CInitializeArgs, Pkcs11},
+    context::{CInitializeArgs, CInitializeFlags, Pkcs11},
     mechanism::Mechanism,
     object::{Attribute, AttributeType, ObjectClass, ObjectHandle},
     session::{Session, UserType},
@@ -95,7 +95,7 @@ impl Pkcs11Signer {
         let ctx = Pkcs11::new(library_path)
             .map_err(|e| HsmError::Pkcs11Error(format!("Failed to load library: {e}")))?;
 
-        ctx.initialize(CInitializeArgs::OsThreads)
+        ctx.initialize(CInitializeArgs::new(CInitializeFlags::OS_LOCKING_OK))
             .map_err(|e| HsmError::Pkcs11Error(format!("Failed to initialize: {e}")))?;
 
         let slots = ctx
@@ -350,7 +350,7 @@ impl Pkcs11Inner {
             .open_rw_session(slot)
             .map_err(|e| HsmError::Pkcs11Error(format!("Failed to open session: {e}")))?;
 
-        let auth_pin = AuthPin::new(pin.to_string());
+        let auth_pin = AuthPin::new(pin.to_string().into_boxed_str());
         session
             .login(UserType::User, Some(&auth_pin))
             .map_err(|e| {
