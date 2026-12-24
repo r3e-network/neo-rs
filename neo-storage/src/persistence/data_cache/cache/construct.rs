@@ -50,6 +50,8 @@ impl PersistenceDataCache {
             store_token: 0,
             access_observer: RwLock::new(None),
             has_access_observer: AtomicBool::new(false),
+            state_reads_collector: RwLock::new(None),
+            has_state_reads_collector: AtomicBool::new(false),
             benefits_from_prewarm: false,
         }
     }
@@ -111,6 +113,8 @@ impl PersistenceDataCache {
             store_token,
             access_observer: RwLock::new(None),
             has_access_observer: AtomicBool::new(false),
+            state_reads_collector: RwLock::new(None),
+            has_state_reads_collector: AtomicBool::new(false),
             benefits_from_prewarm,
         }
     }
@@ -642,6 +646,7 @@ impl PersistenceDataCache {
             enable_hot_key_cache: false,
             ..parent.config
         };
+        let collector = parent.current_state_reads_collector();
         self.commit_parent = Some(parent);
         self.isolated_fork = false;
         self.store_token = self.commit_parent.as_ref().map_or(0, |p| p.store_token);
@@ -652,6 +657,10 @@ impl PersistenceDataCache {
         *self.access_observer.get_mut() = observer;
         self.has_access_observer
             .store(has_observer, Ordering::Release);
+        let has_collector = collector.is_some();
+        *self.state_reads_collector.get_mut() = collector;
+        self.has_state_reads_collector
+            .store(has_collector, Ordering::Release);
         true
     }
 
@@ -695,6 +704,8 @@ impl PersistenceDataCache {
         self.commit_parent = None;
         *self.access_observer.get_mut() = None;
         self.has_access_observer.store(false, Ordering::Release);
+        *self.state_reads_collector.get_mut() = None;
+        self.has_state_reads_collector.store(false, Ordering::Release);
         true
     }
 
@@ -707,6 +718,12 @@ impl PersistenceDataCache {
         // allocating closure wrappers or inactive hook/metrics structures.
         let observer = self.current_access_observer();
         let has_observer = observer.is_some();
+        let collector = if self.isolated_fork {
+            None
+        } else {
+            self.current_state_reads_collector()
+        };
+        let has_collector = collector.is_some();
         Self {
             shared: Arc::new(SharedCacheState::new()),
             read_only: false,
@@ -729,6 +746,8 @@ impl PersistenceDataCache {
             store_token: self.store_token,
             access_observer: RwLock::new(observer),
             has_access_observer: AtomicBool::new(has_observer),
+            state_reads_collector: RwLock::new(collector),
+            has_state_reads_collector: AtomicBool::new(has_collector),
             benefits_from_prewarm: self.benefits_from_prewarm,
         }
     }
@@ -1147,6 +1166,8 @@ impl PersistenceDataCache {
             store_token: self.store_token,
             access_observer: RwLock::new(observer),
             has_access_observer: AtomicBool::new(has_observer),
+            state_reads_collector: RwLock::new(None),
+            has_state_reads_collector: AtomicBool::new(false),
             benefits_from_prewarm: self.benefits_from_prewarm,
         }
     }

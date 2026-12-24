@@ -103,6 +103,21 @@ pub trait StoreSnapshot:
         entries
     }
 
+    /// Scans all plain contract storage entries in ascending serialized key order,
+    /// excluding `LedgerContract` (`-4`) and `StateService` (`i32::MIN`).
+    ///
+    /// Multi-table backends (e.g. `MDBX` v2) override this to scan only the hot
+    /// `state` table without reading or decompressing cold ledger/MPT tables.
+    fn scan_plain_contract_state(&self) -> Vec<(Vec<u8>, Vec<u8>)> {
+        const LEDGER_ID_LE: [u8; 4] = (-4i32).to_le_bytes();
+        const STATE_SERVICE_ID_LE: [u8; 4] = i32::MIN.to_le_bytes();
+        self.find(None, SeekDirection::Forward)
+            .filter(|(k, _)| {
+                k.len() >= 4 && k[..4] != LEDGER_ID_LE && k[..4] != STATE_SERVICE_ID_LE
+            })
+            .collect()
+    }
+
     /// Releases any MVCC read-view pin held solely by this snapshot once the
     /// owning write transaction is ready to commit and no further reads will
     /// observe this snapshot. Backends without MVCC undo-log pinning keep this

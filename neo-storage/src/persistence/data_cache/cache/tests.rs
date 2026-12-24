@@ -1148,3 +1148,85 @@ fn delete_unchecked_deletes_backing_entry_without_prior_read() {
     assert_eq!(reads.load(Ordering::Relaxed), 0);
     assert_eq!(state_of(&cache, &key), Some(TrackState::Deleted));
 }
+
+#[test]
+fn overlay_read_precedence_matches_commit_order_across_all_arenas() {
+    use crate::persistence::providers::MemoryStore;
+    use crate::persistence::{Store, StoreCache};
+
+    let store = Arc::new(MemoryStore::new());
+    let mut cache = StoreCache::new_from_snapshot(store.snapshot());
+    let dc = cache.data_cache();
+    assert!(dc.can_stage_bulk_raw_writes());
+
+    // StateRoot key (`i32::MIN`, prefix `0x05`) participates in all four arenas:
+    // `dictionary` < `bulk_raw_writes` < `owned_raw_writes` < `singleton_raw_writes`.
+    let key = StorageKey::new(i32::MIN, vec![0x05, 0x00, 0x00, 0x00, 0x2a]);
+    let raw_key = key.to_array();
+    let prefix = StorageKey::new(i32::MIN, vec![0x05]);
+
+    dc.add(key.clone(), StorageItem::from_bytes(b"dict-v1".to_vec()));
+    assert_eq!(
+        dc.try_get(&key).map(|i| i.to_value()),
+        Some(b"dict-v1".to_vec())
+    );
+
+    dc.stage_bulk_raw_slice(&raw_key, b"bulk-v2")
+        .expect("stage bulk");
+    assert_eq!(
+        dc.try_get(&key).map(|i| i.to_value()),
+        Some(b"bulk-v2".to_vec())
+    );
+    assert_eq!(
+        dc.try_multi_get(std::slice::from_ref(&key))[0]
+            .as_ref()
+            .map(|i| i.to_value()),
+        Some(b"bulk-v2".to_vec())
+    );
+    let snap_bulk = dc.capture_live_overlay_snapshot(Some(&prefix), None, SeekDirection::Forward);
+    assert_eq!(
+        snap_bulk
+            .iter()
+            .find(|(k, _)| k == &key)
+            .and_then(|(_, v)| v.as_ref())
+            .map(|cell| cell.read().to_value()),
+        Some(b"bulk-v2".to_vec())
+    );
+
+    dc.stage_bulk_raw_write(raw_key.clone(), b"owned-v3".to_vec())
+        .expect("stage owned");
+    assert_eq!(
+        dc.try_get(&key).map(|i| i.to_value()),
+        Some(b"owned-v3".to_vec())
+    );
+
+    dc.stage_bulk_raw_singleton_write(raw_key.clone(), b"singleton-v4".to_vec())
+        .expect("stage singleton");
+    assert_eq!(
+        dc.try_get(&key).map(|i| i.to_value()),
+        Some(b"singleton-v4".to_vec())
+    );
+    assert_eq!(
+        dc.try_multi_get(std::slice::from_ref(&key))[0]
+            .as_ref()
+            .map(|i| i.to_value()),
+        Some(b"singleton-v4".to_vec())
+    );
+    assert!(dc.contains_state_root_key_cached(0x05, &raw_key));
+    let snap_singleton =
+        dc.capture_live_overlay_snapshot(Some(&prefix), None, SeekDirection::Forward);
+    assert_eq!(
+        snap_singleton
+            .iter()
+            .find(|(k, _)| k == &key)
+            .and_then(|(_, v)| v.as_ref())
+            .map(|cell| cell.read().to_value()),
+        Some(b"singleton-v4".to_vec())
+    );
+
+    cache.commit();
+    assert_eq!(
+        store.try_get(&key).map(|i| i.to_value()),
+        Some(b"singleton-v4".to_vec())
+    );
+}

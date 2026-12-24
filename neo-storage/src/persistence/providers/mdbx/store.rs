@@ -1042,7 +1042,7 @@ impl Store for MdbxStore {
             let cursor = ReadCursor::open(txn.txn().0, self.tables.dbi(table));
             let mut item = cursor.first();
             while let Some((phys_key, tagged)) = item {
-                let val_len = logical_value_len(tagged)?;
+                let val_len = logical_value_len(tagged, &self.static_files)?;
                 with_logical_key(table, phys_key, |key| {
                     let entry_bytes = (key.len() as u64).saturating_add(val_len);
                     report.entries = report.entries.saturating_add(1);

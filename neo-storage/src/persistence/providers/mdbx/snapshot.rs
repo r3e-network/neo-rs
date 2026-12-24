@@ -2,10 +2,13 @@
 
 #![allow(unsafe_code)]
 
-use super::codec::{MdbxTables, bounded_reverse_interval, prefix_successor};
+use super::codec::{
+    DataTable, MdbxTables, bounded_reverse_interval, classify_data_key, decode_tagged_value,
+    prefix_successor,
+};
 use super::store::MdbxMapMode;
 use super::store::{
-    MdbxStore, fetch_range_chunk, get_logical_with_tables, seek_limited_from_ro_txn,
+    MdbxStore, ReadCursor, fetch_range_chunk, get_logical_with_tables, seek_limited_from_ro_txn,
     with_logical_with_tables,
 };
 use crate::error::StorageResult;
@@ -561,6 +564,50 @@ impl WriteStore<Vec<u8>, Vec<u8>> for MdbxSnapshot {
 impl StoreSnapshot for MdbxSnapshot {
     fn benefits_from_prewarm(&self) -> bool {
         true
+    }
+
+    fn scan_plain_contract_state(&self) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let mut entries = self.with_ro_txn(|txn| {
+            let mut out = Vec::new();
+            let cursor = ReadCursor::open(txn.txn().0, self.tables.state);
+            let mut item = cursor.first();
+            while let Some((phys_key, tagged)) = item {
+                match decode_tagged_value(tagged, &self.static_files) {
+                    Ok(value) => out.push((phys_key.to_vec(), value)),
+                    Err(crate::error::StorageError::KeyNotFound { .. }) => {}
+                    Err(err) => {
+                        tracing::error!(
+                            target: "neo::storage::mdbx",
+                            error = %err,
+                            "corrupt value while scanning plain contract state"
+                        );
+                    }
+                }
+                item = cursor.next();
+            }
+            out
+        });
+        if self.has_pending_changes.load(Ordering::Acquire) {
+            let pending = self.pending_changes.lock();
+            if !pending.is_empty() {
+                let mut map: BTreeMap<Vec<u8>, Vec<u8>> = entries.into_iter().collect();
+                for (key, value) in pending.iter() {
+                    if classify_data_key(key) != DataTable::State {
+                        continue;
+                    }
+                    match value {
+                        Some(v) => {
+                            map.insert(key.clone(), v.clone());
+                        }
+                        None => {
+                            map.remove(key);
+                        }
+                    }
+                }
+                entries = map.into_iter().collect();
+            }
+        }
+        entries
     }
 
     fn mvcc_epoch(&self) -> Option<u64> {

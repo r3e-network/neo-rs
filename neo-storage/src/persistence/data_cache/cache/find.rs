@@ -378,7 +378,8 @@ impl PersistenceDataCache {
     /// - `Deleted` inserts a `None` tombstone masking ancestor layers and backing store.
     /// - `NotFound` never masks ancestor layers or backing store.
     /// - Unflushed `bulk_raw_writes`, `owned_raw_writes`, and `singleton_raw_writes` are
-    ///   merged in commit-precedence order (`bulk` < `owned` < `singleton` < `dictionary`).
+    ///   merged in exact write-side commit-precedence order
+    ///   (`dictionary` < `bulk` < `owned` < `singleton`).
     pub fn capture_live_overlay_snapshot(
         &self,
         key_prefix: Option<&StorageKey>,
@@ -434,6 +435,26 @@ impl PersistenceDataCache {
                     singleton_raw_writes,
                     ..
                 } = &mut *state;
+                // Match commit-side precedence (`commit.rs` / `construct.rs`):
+                // `dictionary` < `bulk_raw_writes` < `owned_raw_writes` < `singleton_raw_writes`.
+                for (key, trackable) in dictionary.iter() {
+                    if !matches_filters(key) {
+                        continue;
+                    }
+                    match trackable.state {
+                        TrackState::Added | TrackState::Changed | TrackState::None => {
+                            let cell = live_cells
+                                .entry(key.clone())
+                                .or_insert_with(|| live_storage_item(trackable.item.clone()))
+                                .clone();
+                            merged.insert(key.clone(), Some(cell));
+                        }
+                        TrackState::Deleted => {
+                            merged.insert(key.clone(), None);
+                        }
+                        TrackState::NotFound => {}
+                    }
+                }
                 if raw_arenas_may_match {
                     for (raw_k, raw_v) in bulk_raw_writes.iter() {
                         let sk = StorageKey::from_bytes(raw_k);
@@ -463,17 +484,18 @@ impl PersistenceDataCache {
                         }
                     }
                 }
-                for (key, trackable) in dictionary.iter() {
+            } else {
+                let state = layer.shared.inner.read();
+                for (key, trackable) in &state.dictionary {
                     if !matches_filters(key) {
                         continue;
                     }
                     match trackable.state {
                         TrackState::Added | TrackState::Changed | TrackState::None => {
-                            let cell = live_cells
-                                .entry(key.clone())
-                                .or_insert_with(|| live_storage_item(trackable.item.clone()))
-                                .clone();
-                            merged.insert(key.clone(), Some(cell));
+                            merged.insert(
+                                key.clone(),
+                                Some(live_storage_item(trackable.item.clone())),
+                            );
                         }
                         TrackState::Deleted => {
                             merged.insert(key.clone(), None);
@@ -481,8 +503,6 @@ impl PersistenceDataCache {
                         TrackState::NotFound => {}
                     }
                 }
-            } else {
-                let state = layer.shared.inner.read();
                 if raw_arenas_may_match {
                     for (raw_k, raw_v) in state.bulk_raw_writes.iter() {
                         let sk = StorageKey::from_bytes(raw_k);
@@ -510,23 +530,6 @@ impl PersistenceDataCache {
                                 Some(live_storage_item(StorageItem::from_slice(raw_v))),
                             );
                         }
-                    }
-                }
-                for (key, trackable) in &state.dictionary {
-                    if !matches_filters(key) {
-                        continue;
-                    }
-                    match trackable.state {
-                        TrackState::Added | TrackState::Changed | TrackState::None => {
-                            merged.insert(
-                                key.clone(),
-                                Some(live_storage_item(trackable.item.clone())),
-                            );
-                        }
-                        TrackState::Deleted => {
-                            merged.insert(key.clone(), None);
-                        }
-                        TrackState::NotFound => {}
                     }
                 }
             }
@@ -621,5 +624,96 @@ impl PersistenceDataCache {
         skip: usize,
     ) -> Box<dyn Iterator<Item = (StorageKey, StorageItem)> + '_> {
         Box::new(self.find(key_prefix, direction).skip(skip))
+    }
+
+    /// Scans all live plain contract storage entries in ascending serialized key
+    /// order, excluding `LedgerContract` (`-4`) and `StateService` (`i32::MIN`).
+    ///
+    /// Routes directly to [`StoreSnapshot::scan_plain_contract_state`] so
+    /// multi-table `MDBX` stores scan only the hot `state` table without reading
+    /// or decompressing tens of millions of cold ledger blocks/transactions.
+    pub fn scan_plain_contract_state(&self) -> Vec<(Vec<u8>, Vec<u8>)> {
+        const LEDGER_ID: i32 = -4;
+        const STATE_SERVICE_ID: i32 = i32::MIN;
+
+        let mut base: Vec<(Vec<u8>, Vec<u8>)> = match &self.backing {
+            Some(super::StoreBacking::Snapshot(snapshot)) => snapshot.scan_plain_contract_state(),
+            Some(super::StoreBacking::Store(store)) => {
+                store.snapshot().scan_plain_contract_state()
+            }
+            Some(super::StoreBacking::Callbacks(_)) => self
+                .backing_find(None, SeekDirection::Forward)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|(k, _)| k.id != LEDGER_ID && k.id != STATE_SERVICE_ID)
+                .map(|(k, v)| (k.to_array(), v.into_bytes()))
+                .collect(),
+            None => match &self.commit_parent {
+                Some(parent) => parent.scan_plain_contract_state(),
+                None => Vec::new(),
+            },
+        };
+
+        let mut overlays: Vec<(Vec<u8>, Option<Vec<u8>>)> = {
+            let state = self.shared.inner.read();
+            state
+                .dictionary
+                .iter()
+                .filter(|(k, _)| k.id != LEDGER_ID && k.id != STATE_SERVICE_ID)
+                .map(|(k, trackable)| {
+                    let val = match trackable.state {
+                        TrackState::Added | TrackState::Changed | TrackState::None => {
+                            Some(trackable.item.value_bytes().into_owned())
+                        }
+                        TrackState::Deleted | TrackState::NotFound => None,
+                    };
+                    (k.to_array(), val)
+                })
+                .collect()
+        };
+
+        if overlays.is_empty() {
+            base.sort_by(|a, b| a.0.cmp(&b.0));
+            return base;
+        }
+
+        base.sort_by(|a, b| a.0.cmp(&b.0));
+        overlays.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+
+        let mut merged = Vec::with_capacity(base.len() + overlays.len());
+        let mut bi = base.into_iter().peekable();
+        let mut oi = overlays.into_iter().peekable();
+        loop {
+            match (bi.peek(), oi.peek()) {
+                (Some((bk, _)), Some((ok, _))) => match bk.cmp(ok) {
+                    std::cmp::Ordering::Less => merged.push(bi.next().unwrap()),
+                    std::cmp::Ordering::Greater => {
+                        if let (k, Some(v)) = oi.next().unwrap() {
+                            merged.push((k, v));
+                        }
+                    }
+                    std::cmp::Ordering::Equal => {
+                        let _ = bi.next();
+                        if let (k, Some(v)) = oi.next().unwrap() {
+                            merged.push((k, v));
+                        }
+                    }
+                },
+                (Some(_), None) => {
+                    merged.extend(bi);
+                    break;
+                }
+                (None, Some(_)) => {
+                    for (k, v) in oi {
+                        if let Some(v) = v {
+                            merged.push((k, v));
+                        }
+                    }
+                    break;
+                }
+                (None, None) => break,
+            }
+        }
+        merged
     }
 }

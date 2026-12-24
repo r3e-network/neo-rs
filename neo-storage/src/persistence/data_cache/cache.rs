@@ -9,6 +9,7 @@ use crate::persistence::hot_key_cache::{
 use crate::persistence::read_only_store::{ReadOnlyStore, ReadOnlyStoreGeneric};
 use crate::persistence::store::Store;
 use crate::persistence::store_snapshot::StoreSnapshot;
+use crate::state_reads::BlockStateReadsCollector;
 use crate::types::SeekDirection;
 use crate::types::{StorageItem, StorageKey, TrackState};
 use parking_lot::RwLock;
@@ -53,6 +54,22 @@ pub(crate) type CommitApplyFn = dyn Fn(&[(StorageKey, Trackable)]) + Send + Sync
 /// Monotonic version probe of a mutable backing store. Values must change on
 /// every commit that can alter previously read entries.
 pub(crate) type GenerationSource = dyn Fn() -> u64 + Send + Sync;
+
+/// RAII guard that suspends state-reads collection on a [`PersistenceDataCache`]
+/// until dropped, restoring the prior collector even on unwind.
+#[derive(Debug)]
+pub struct StateReadsSuspendGuard<'a> {
+    cache: &'a PersistenceDataCache,
+    saved: Option<Arc<BlockStateReadsCollector>>,
+}
+
+impl Drop for StateReadsSuspendGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(collector) = self.saved.take() {
+            self.cache.set_state_reads_collector(Some(collector));
+        }
+    }
+}
 
 /// Observer notified of reads, range scans, and writes against a [`PersistenceDataCache`].
 pub trait StorageAccessObserver: Send + Sync {
@@ -122,6 +139,10 @@ pub struct PersistenceDataCache {
     access_observer: RwLock<Option<Arc<dyn StorageAccessObserver>>>,
     /// Lock-free gate checked before acquiring `access_observer`.
     has_access_observer: AtomicBool,
+    /// Optional per-block state-reads collector shared by canonical overlays.
+    state_reads_collector: RwLock<Option<Arc<BlockStateReadsCollector>>>,
+    /// Lock-free gate checked before acquiring `state_reads_collector`.
+    has_state_reads_collector: AtomicBool,
     /// Whether the underlying store benefits from batched pre-execution `multi_get` warming.
     benefits_from_prewarm: bool,
 }
@@ -193,6 +214,12 @@ impl Clone for PersistenceDataCache {
         }
         let observer = self.current_access_observer();
         let has_observer = observer.is_some();
+        let collector = if self.isolated_fork {
+            None
+        } else {
+            self.current_state_reads_collector()
+        };
+        let has_collector = collector.is_some();
         Self {
             shared: Arc::clone(&self.shared),
             read_only: self.read_only,
@@ -211,6 +238,8 @@ impl Clone for PersistenceDataCache {
             store_token: self.store_token,
             access_observer: RwLock::new(observer),
             has_access_observer: AtomicBool::new(has_observer),
+            state_reads_collector: RwLock::new(collector),
+            has_state_reads_collector: AtomicBool::new(has_collector),
             benefits_from_prewarm: self.benefits_from_prewarm,
         }
     }
@@ -247,6 +276,74 @@ impl PersistenceDataCache {
         self.access_observer.read().as_ref().map(Arc::clone)
     }
 
+    /// Attaches or detaches the block state-reads collector for canonical reads.
+    pub fn set_state_reads_collector(&self, collector: Option<Arc<BlockStateReadsCollector>>) {
+        let active = collector.is_some();
+        *self.state_reads_collector.write() = collector;
+        self.has_state_reads_collector.store(active, Ordering::Release);
+    }
+
+    /// Temporarily detaches the active state-reads collector for the lifetime of
+    /// the returned guard, restoring it automatically on drop (including unwinds).
+    ///
+    /// Fast path is lock-free when no collector is attached.
+    #[inline]
+    pub fn suspend_state_reads_collector(&self) -> StateReadsSuspendGuard<'_> {
+        if !self.has_state_reads_collector.load(Ordering::Relaxed) {
+            return StateReadsSuspendGuard {
+                cache: self,
+                saved: None,
+            };
+        }
+        let mut guard = self.state_reads_collector.write();
+        let saved = guard.take();
+        self.has_state_reads_collector.store(false, Ordering::Release);
+        StateReadsSuspendGuard { cache: self, saved }
+    }
+
+    /// Returns whether this cache or any ancestor overlay has a staged write
+    /// (`Added`, `Changed`, or `Deleted`) for `(contract_id, prefix)`.
+    #[must_use]
+    pub fn has_pending_write_with_prefix(&self, contract_id: i32, prefix: u8) -> bool {
+        if self.shared.dictionary_non_empty.load(Ordering::Acquire) {
+            let state = self.shared.inner.read();
+            if state.dictionary.iter().any(|(key, entry)| {
+                key.id() == contract_id
+                    && key.suffix().first().copied() == Some(prefix)
+                    && matches!(
+                        entry.state,
+                        TrackState::Added | TrackState::Changed | TrackState::Deleted
+                    )
+            }) {
+                return true;
+            }
+        }
+        if let Some(ref parent) = self.commit_parent {
+            return parent.has_pending_write_with_prefix(contract_id, prefix);
+        }
+        false
+    }
+
+    /// Returns the attached state-reads collector, if any. Speculative isolated
+    /// forks never report a collector.
+    #[inline]
+    pub fn current_state_reads_collector(&self) -> Option<Arc<BlockStateReadsCollector>> {
+        if self.isolated_fork || !self.has_state_reads_collector.load(Ordering::Relaxed) {
+            return None;
+        }
+        self.state_reads_collector.read().as_ref().map(Arc::clone)
+    }
+
+    #[inline]
+    fn record_state_read_item(&self, key: &StorageKey, item: Option<&StorageItem>) {
+        if !self.has_state_reads_collector.load(Ordering::Relaxed) || self.isolated_fork {
+            return;
+        }
+        if let (Some(item), Some(collector)) = (item, self.current_state_reads_collector()) {
+            collector.record_item(key, item);
+        }
+    }
+
     #[inline]
     pub(super) fn notify_observed_find<V>(
         &self,
@@ -281,6 +378,25 @@ impl PersistenceDataCache {
     /// held across the callback.
     #[inline]
     pub fn with_value_bytes<R>(&self, key: &StorageKey, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
+        if self.has_state_reads_collector.load(Ordering::Relaxed)
+            && !self.isolated_fork
+            && BlockStateReadsCollector::should_record(key)
+        {
+            let mut read_bytes: Option<Vec<u8>> = None;
+            let result = self.with_value_bytes_unobserved(key, |bytes| {
+                read_bytes = Some(bytes.to_vec());
+                f(bytes)
+            });
+            if let Some(bytes) = read_bytes.as_deref()
+                && let Some(collector) = self.current_state_reads_collector()
+            {
+                collector.record_bytes(key, bytes);
+            }
+            if let Some(observer) = self.current_access_observer() {
+                observer.on_read(key, result.is_some());
+            }
+            return result;
+        }
         let result = self.with_value_bytes_unobserved(key, f);
         if let Some(observer) = self.current_access_observer() {
             observer.on_read(key, result.is_some());
@@ -298,6 +414,15 @@ impl PersistenceDataCache {
         f: impl FnOnce(&[u8]) -> R,
     ) -> Option<R> {
         self.refresh_if_store_changed();
+        let mut f = Some(f);
+        if key.id == i32::MIN
+            && let Some(out) = self.try_with_bulk_raw_state_root_entry(key, |bytes| {
+                f.take().expect("visitor invoked once")(bytes)
+            })
+        {
+            return Some(out);
+        }
+        let f = f.expect("visitor unused");
         if self.shared.dictionary_non_empty.load(Ordering::Acquire) {
             let state = self.shared.inner.read();
             if let Some(trackable) = state.dictionary.get(key) {
@@ -307,15 +432,6 @@ impl PersistenceDataCache {
                     Some(f(trackable.item.value_bytes().as_ref()))
                 };
             }
-        }
-        if key.id == i32::MIN {
-            let mut f = Some(f);
-            if let Some(out) = self.try_with_bulk_raw_state_root_entry(key, |bytes| {
-                f.take().expect("visitor invoked once")(bytes)
-            }) {
-                return Some(out);
-            }
-            return self.with_value_bytes_from_backing(key, f.expect("visitor unused"));
         }
         self.with_value_bytes_from_backing(key, f)
     }
@@ -382,6 +498,11 @@ impl PersistenceDataCache {
 
     pub(super) fn try_get_unobserved(&self, key: &StorageKey) -> Option<StorageItem> {
         self.refresh_if_store_changed();
+        // Match commit-side precedence: staged raw writes (`singleton` > `owned` > `bulk`)
+        // supersede `dictionary` entries for Ledger/StateRoot keys.
+        if let Some(item) = self.try_get_bulk_raw_state_root_entry(key) {
+            return Some(item);
+        }
         if self.shared.dictionary_non_empty.load(Ordering::Acquire) {
             let state = self.shared.inner.read();
             if let Some(trackable) = state.dictionary.get(key) {
@@ -391,9 +512,6 @@ impl PersistenceDataCache {
                     Some(trackable.item.clone())
                 };
             }
-        }
-        if let Some(item) = self.try_get_bulk_raw_state_root_entry(key) {
-            return Some(item);
         }
         if let Some(item) = self.backing_get(key) {
             return Some(item);
@@ -447,9 +565,31 @@ impl PersistenceDataCache {
         let mut miss_indices = Vec::new();
         let mut miss_keys = Vec::new();
 
+        // Match commit-side precedence: staged raw arenas (`singleton` > `owned` > `bulk`)
+        // take priority over `dictionary` entries before falling back to backing store.
+        let mut dict_check_indices = Vec::new();
+        let has_raw = self.shared.bulk_raw_prefix_mask.load(Ordering::Acquire) != 0
+            || self
+                .shared
+                .singleton_raw_prefix_mask
+                .load(Ordering::Acquire)
+                != 0;
+        if has_raw {
+            for (idx, key) in keys.iter().enumerate() {
+                if let Some(item) = self.try_get_bulk_raw_state_root_entry(key) {
+                    results[idx] = Some(item);
+                } else {
+                    dict_check_indices.push(idx);
+                }
+            }
+        } else {
+            dict_check_indices.extend(0..keys.len());
+        }
+
         if self.shared.dictionary_non_empty.load(Ordering::Acquire) {
             let state = self.shared.inner.read();
-            for (idx, key) in keys.iter().enumerate() {
+            for idx in dict_check_indices {
+                let key = &keys[idx];
                 if let Some(trackable) = state.dictionary.get(key) {
                     if !matches!(trackable.state, TrackState::Deleted | TrackState::NotFound) {
                         results[idx] = Some(trackable.item.clone());
@@ -460,33 +600,9 @@ impl PersistenceDataCache {
                 }
             }
         } else {
-            miss_indices.extend(0..keys.len());
-            miss_keys.extend(keys.iter().cloned());
-        }
-
-        if self.shared.bulk_raw_prefix_mask.load(Ordering::Acquire) != 0
-            || self
-                .shared
-                .singleton_raw_prefix_mask
-                .load(Ordering::Acquire)
-                != 0
-        {
-            for (idx, key) in miss_indices.iter().copied().zip(miss_keys.iter()) {
-                if let Some(item) = self.try_get_bulk_raw_state_root_entry(key) {
-                    results[idx] = Some(item);
-                }
-            }
-            if results.iter().any(Option::is_some) {
-                let mut remaining_indices = Vec::with_capacity(miss_indices.len());
-                let mut remaining_keys = Vec::with_capacity(miss_keys.len());
-                for (idx, key) in miss_indices.into_iter().zip(miss_keys) {
-                    if results[idx].is_none() {
-                        remaining_indices.push(idx);
-                        remaining_keys.push(key);
-                    }
-                }
-                miss_indices = remaining_indices;
-                miss_keys = remaining_keys;
+            for idx in dict_check_indices {
+                miss_indices.push(idx);
+                miss_keys.push(keys[idx].clone());
             }
         }
         if !miss_keys.is_empty() {
@@ -520,6 +636,7 @@ impl PersistenceDataCache {
         if let Some(observer) = self.current_access_observer() {
             observer.on_read(key, result.is_some());
         }
+        self.record_state_read_item(key, result.as_ref());
         result
     }
 
@@ -534,6 +651,7 @@ impl PersistenceDataCache {
         if let Some(observer) = self.current_access_observer() {
             observer.on_read(key, result.is_some());
         }
+        self.record_state_read_item(key, result.as_ref());
         result
     }
 
@@ -561,7 +679,13 @@ impl PersistenceDataCache {
     fn get_inner_status(&self, key: &StorageKey) -> (Option<StorageItem>, bool) {
         self.refresh_if_store_changed();
 
-        // First check write cache
+        // Match commit-side precedence: staged raw writes (`singleton` > `owned` > `bulk`)
+        // supersede `dictionary` entries for Ledger/StateRoot keys.
+        if let Some(item) = self.try_get_bulk_raw_state_root_entry(key) {
+            return (Some(item), false);
+        }
+
+        // Next check write cache
         if self.shared.dictionary_non_empty.load(Ordering::Acquire) {
             let state = self.shared.inner.read();
             if let Some(trackable) = state.dictionary.get(key) {
@@ -587,10 +711,6 @@ impl PersistenceDataCache {
                 );
                 return (None, true);
             }
-        }
-
-        if let Some(item) = self.try_get_bulk_raw_state_root_entry(key) {
-            return (Some(item), false);
         }
 
         // Check the sharded hot-key cache. It only ever retains values read
@@ -879,16 +999,6 @@ impl PersistenceDataCache {
             return false;
         }
         let state = self.shared.inner.read();
-        if dict_non_empty
-            && (state.state_root_dict_prefix_mask & prefix_bit) != 0
-            && raw_key.len() > 4
-            && let Some(trackable) = state
-                .dictionary
-                .get(&StorageKey::from_slice(i32::MIN, &raw_key[4..]))
-        {
-            return trackable.state != TrackState::Deleted
-                && trackable.state != TrackState::NotFound;
-        }
         if singleton_maybe
             && state
                 .singleton_raw_writes
@@ -900,6 +1010,16 @@ impl PersistenceDataCache {
         }
         if bulk_maybe && state.lookup_bulk_or_owned_raw(raw_key).is_some() {
             return true;
+        }
+        if dict_non_empty
+            && (state.state_root_dict_prefix_mask & prefix_bit) != 0
+            && raw_key.len() > 4
+            && let Some(trackable) = state
+                .dictionary
+                .get(&StorageKey::from_slice(i32::MIN, &raw_key[4..]))
+        {
+            return trackable.state != TrackState::Deleted
+                && trackable.state != TrackState::NotFound;
         }
         false
     }

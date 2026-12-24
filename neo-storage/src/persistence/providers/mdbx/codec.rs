@@ -319,9 +319,15 @@ pub(crate) fn decode_tagged_value(
     with_decoded_tagged_value(tagged, static_files, <[u8]>::to_vec)
 }
 
-/// Returns the logical uncompressed byte length of a tagged value without reading
-/// any cold segment file.
-pub(crate) fn logical_value_len(tagged: &[u8]) -> StorageResult<u64> {
+/// Returns the logical uncompressed byte length of a tagged value.
+///
+/// Uncompressed static records resolve in O(1) without reading the segment file;
+/// Zstd-compressed static records resolve their decompressed length (falling back
+/// to the stored length if the cold segment has been pruned).
+pub(crate) fn logical_value_len(
+    tagged: &[u8],
+    static_files: &StaticFileStore,
+) -> StorageResult<u64> {
     let Some((&tag, payload)) = tagged.split_first() else {
         return Err(StorageError::serialization(
             "corrupt empty tagged value in MDBX data table",
@@ -336,7 +342,15 @@ pub(crate) fn logical_value_len(tagged: &[u8]) -> StorageResult<u64> {
                     payload.len()
                 ))
             })?;
-            Ok(u64::from(ptr.len))
+            if ptr.is_zstd() {
+                match static_files.with_payload(ptr, |decoded| decoded.len() as u64) {
+                    Ok(len) => Ok(len),
+                    Err(StorageError::KeyNotFound { .. }) => Ok(u64::from(ptr.stored_byte_len())),
+                    Err(err) => Err(err),
+                }
+            } else {
+                Ok(u64::from(ptr.stored_byte_len()))
+            }
         }
         other => Err(StorageError::serialization(format!(
             "unknown MDBX value tag byte {other:#04x}"

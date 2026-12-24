@@ -29,8 +29,10 @@ pub use crate::types::SeekDirection;
 pub use crate::types::TrackState;
 pub use commit_profile::{StoreCommitProfiler, StoreCommitStage};
 pub use data_cache::{
-    LiveStorageItem, PersistenceDataCache, StorageAccessObserver, Trackable, live_storage_item,
+    LiveStorageItem, PersistenceDataCache, StateReadsSuspendGuard, StorageAccessObserver,
+    Trackable, live_storage_item,
 };
+pub use providers::{DeltaRecordingStore, RangeOverlayStore};
 pub use detached_snapshot::{
     DetachedSnapshot, DetachedSnapshotEntry, DetachedSnapshotError, DetachedSnapshotLimits,
     DisposableOverlay,

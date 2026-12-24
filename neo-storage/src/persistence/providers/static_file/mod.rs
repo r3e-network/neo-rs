@@ -17,7 +17,9 @@
 
 use crate::error::{StorageError, StorageResult};
 use memmap2::{Mmap, MmapOptions};
+use neo_primitives::codec::compression::{CompressionAlgorithm, compress_zstd_level, decompress};
 use parking_lot::{Mutex, RwLock};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
@@ -45,6 +47,39 @@ const RECORD_HEADER_SIZE: usize = 12;
 /// Maximum permitted byte length of a single static record payload (64 MiB).
 const MAX_STATIC_RECORD_BYTES: usize = 64 * 1024 * 1024;
 
+/// Bit 31 of [`StaticFileRef::len`] / on-disk frame header length marks a
+/// Zstd-compressed payload. Uncompressed legacy frames keep bit 31 clear
+/// (since `MAX_STATIC_RECORD_BYTES` is 64 MiB, well below `2^31`).
+const STATIC_LEN_ZSTD_FLAG: u32 = 1 << 31;
+const STATIC_LEN_MASK: u32 = !STATIC_LEN_ZSTD_FLAG;
+const STATIC_ZSTD_MIN_BYTES: usize = 256;
+const STATIC_ZSTD_MIN_SAVINGS: usize = 16;
+
+fn prepare_static_payload<'a>(raw: &'a [u8]) -> (Cow<'a, [u8]>, u32) {
+    if raw.len() >= STATIC_ZSTD_MIN_BYTES
+        && let Ok(compressed) = compress_zstd_level(raw, 1)
+        && compressed.len().saturating_add(STATIC_ZSTD_MIN_SAVINGS) <= raw.len()
+        && compressed.len() <= MAX_STATIC_RECORD_BYTES
+    {
+        let tagged_len = (compressed.len() as u32) | STATIC_LEN_ZSTD_FLAG;
+        return (Cow::Owned(compressed), tagged_len);
+    }
+    (Cow::Borrowed(raw), raw.len() as u32)
+}
+
+fn deliver_static_payload<R>(
+    stored: &[u8],
+    is_zstd: bool,
+    f: impl FnOnce(&[u8]) -> R,
+) -> StorageResult<R> {
+    if !is_zstd {
+        return Ok(f(stored));
+    }
+    let decoded = decompress(stored, CompressionAlgorithm::Zstd, MAX_STATIC_RECORD_BYTES)
+        .map_err(|err| StorageError::serialization(format!("static record zstd decode failed: {err}")))?;
+    Ok(f(&decoded))
+}
+
 /// Default maximum size of a single cold segment file before rollover (32 MiB).
 pub const DEFAULT_SEGMENT_MAX_BYTES: u64 = 32 * 1024 * 1024;
 
@@ -62,6 +97,18 @@ pub struct StaticFileRef {
 impl StaticFileRef {
     /// Serialized byte length of a [`StaticFileRef`].
     pub const ENCODED_SIZE: usize = 16;
+
+    /// On-disk payload byte length (masking out compression flag bits).
+    #[must_use]
+    pub const fn stored_byte_len(self) -> u32 {
+        self.len & STATIC_LEN_MASK
+    }
+
+    /// Returns `true` when this static record payload is Zstd-compressed.
+    #[must_use]
+    pub const fn is_zstd(self) -> bool {
+        (self.len & STATIC_LEN_ZSTD_FLAG) != 0
+    }
 
     /// Encodes the pointer into a 16-byte little-endian array.
     #[must_use]
@@ -407,29 +454,31 @@ impl StaticFileStore {
             return Ok((Vec::new(), self.current_head()));
         }
 
+        // Validate sizes and compress eligible payloads before acquiring the
+        // writer lock so Zstd work never blocks concurrent readers or rollovers.
+        let mut prepared: Vec<(Cow<'_, [u8]>, u32)> = Vec::with_capacity(payloads.len());
+        for &payload in payloads {
+            if payload.len() > MAX_STATIC_RECORD_BYTES {
+                return Err(StorageError::invalid_operation(format!(
+                    "static payload length {} exceeds maximum {MAX_STATIC_RECORD_BYTES}",
+                    payload.len()
+                )));
+            }
+            prepared.push(prepare_static_payload(payload));
+        }
+
         let mut writer = self.writer.lock();
         let initial_head = StaticFileHead {
             segment_id: writer.segment_id,
             offset: writer.offset,
         };
-        let mut refs = Vec::with_capacity(payloads.len());
+        let mut refs = Vec::with_capacity(prepared.len());
         let write_result: StorageResult<()> = (|| {
             let mut idx = 0;
 
-            while idx < payloads.len() {
-                let payload = payloads[idx];
-                if payload.len() > MAX_STATIC_RECORD_BYTES {
-                    return Err(StorageError::invalid_operation(format!(
-                        "static payload length {} exceeds maximum {MAX_STATIC_RECORD_BYTES}",
-                        payload.len()
-                    )));
-                }
-                let payload_len = u32::try_from(payload.len()).map_err(|_| {
-                    StorageError::invalid_operation(format!(
-                        "static payload length {} exceeds u32::MAX",
-                        payload.len()
-                    ))
-                })?;
+            while idx < prepared.len() {
+                let (_, tagged_len) = &prepared[idx];
+                let payload_len = *tagged_len & STATIC_LEN_MASK;
                 let record_len = RECORD_HEADER_SIZE as u64 + u64::from(payload_len);
 
                 if writer.offset > 0
@@ -446,21 +495,10 @@ impl StaticFileStore {
                 let start_offset = writer.offset;
                 let current_segment = writer.segment_id;
 
-                while idx < payloads.len() {
-                    let item = payloads[idx];
-                    if item.len() > MAX_STATIC_RECORD_BYTES {
-                        return Err(StorageError::invalid_operation(format!(
-                            "static payload length {} exceeds maximum {MAX_STATIC_RECORD_BYTES}",
-                            item.len()
-                        )));
-                    }
-                    let item_len = u32::try_from(item.len()).map_err(|_| {
-                        StorageError::invalid_operation(format!(
-                            "static payload length {} exceeds u32::MAX",
-                            item.len()
-                        ))
-                    })?;
-                    let item_record_len = RECORD_HEADER_SIZE as u64 + u64::from(item_len);
+                while idx < prepared.len() {
+                    let (ref item, tagged_len) = prepared[idx];
+                    let on_disk_len = tagged_len & STATIC_LEN_MASK;
+                    let item_record_len = RECORD_HEADER_SIZE as u64 + u64::from(on_disk_len);
 
                     if !writer.scratch.is_empty()
                         && writer.offset.saturating_add(item_record_len)
@@ -471,14 +509,14 @@ impl StaticFileStore {
 
                     let record_offset = writer.offset;
                     let checksum = xxh3_64(item);
-                    writer.scratch.extend_from_slice(&item_len.to_le_bytes());
+                    writer.scratch.extend_from_slice(&tagged_len.to_le_bytes());
                     writer.scratch.extend_from_slice(&checksum.to_le_bytes());
                     writer.scratch.extend_from_slice(item);
 
                     refs.push(StaticFileRef {
                         segment_id: current_segment,
                         offset: record_offset,
-                        len: item_len,
+                        len: tagged_len,
                     });
 
                     writer.offset = writer.offset.saturating_add(item_record_len);
@@ -721,7 +759,8 @@ impl StaticFileStore {
         f: impl FnOnce(&[u8]) -> R,
     ) -> StorageResult<R> {
         let seg_idx = ptr.segment_id as usize;
-        let payload_len = ptr.len as usize;
+        let is_zstd = (ptr.len & STATIC_LEN_ZSTD_FLAG) != 0;
+        let payload_len = ptr.stored_byte_len() as usize;
         if payload_len > MAX_STATIC_RECORD_BYTES {
             return Err(StorageError::backend(format!(
                 "static file record payload length {payload_len} exceeds limit"
@@ -748,7 +787,7 @@ impl StaticFileStore {
                 )));
             }
             let payload = self.validate_frame_payload(ptr, &mmap[start..end])?;
-            return Ok(f(payload));
+            return deliver_static_payload(payload, is_zstd, f);
         }
 
         // Fast zero-syscall, zero-copy path #2: active segment RAM mirror.
@@ -760,7 +799,7 @@ impl StaticFileStore {
                 && end <= cache.1.len()
             {
                 let payload = self.validate_frame_payload(ptr, &cache.1[start..end])?;
-                return Ok(f(payload));
+                return deliver_static_payload(payload, is_zstd, f);
             }
         }
 
@@ -801,7 +840,7 @@ impl StaticFileStore {
         })?;
 
         let payload = self.validate_frame_payload(ptr, &buf)?;
-        Ok(f(payload))
+        deliver_static_payload(payload, is_zstd, f)
     }
 
     fn validate_frame_payload<'a>(
@@ -1730,5 +1769,49 @@ mod tests {
             2
         );
         assert_eq!(reopened.pruned_floor(), 3);
+    }
+
+    #[test]
+    fn zstd_compression_roundtrip_reopen_and_uncompressed_backward_compat() {
+        let dir = tempfile::tempdir().expect("dir");
+        let config = StaticFileConfig {
+            segment_max_bytes: 16 * 1024,
+            verify_checksums_on_read: true,
+        };
+        let store = StaticFileStore::open(dir.path(), StaticFileHead::default(), config, false)
+            .expect("open");
+
+        let compressible = vec![0x5Au8; 4096];
+        let tiny_raw = b"small-payload-below-threshold".to_vec();
+        let (refs, head) = store
+            .append_batch(&[compressible.as_slice(), tiny_raw.as_slice()], true)
+            .expect("append");
+
+        assert_ne!(
+            refs[0].len & STATIC_LEN_ZSTD_FLAG,
+            0,
+            "large compressible payload should set Zstd flag"
+        );
+        assert!(
+            (refs[0].stored_byte_len() as usize) < compressible.len(),
+            "compressed stored len ({}) should be smaller than raw ({})",
+            refs[0].stored_byte_len(),
+            compressible.len()
+        );
+        assert_eq!(
+            refs[1].len & STATIC_LEN_ZSTD_FLAG,
+            0,
+            "small payload below threshold should stay raw"
+        );
+        assert_eq!(refs[1].stored_byte_len() as usize, tiny_raw.len());
+
+        assert_eq!(store.read(refs[0]).expect("read zstd"), compressible);
+        assert_eq!(store.read(refs[1]).expect("read raw"), tiny_raw);
+
+        // Reopen in read-only mode (mmap + active) and verify both records round-trip cleanly.
+        drop(store);
+        let reopened = StaticFileStore::open(dir.path(), head, config, true).expect("reopen");
+        assert_eq!(reopened.read(refs[0]).expect("reopen zstd"), compressible);
+        assert_eq!(reopened.read(refs[1]).expect("reopen raw"), tiny_raw);
     }
 }
