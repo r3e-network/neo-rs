@@ -4,7 +4,7 @@ set -euo pipefail
 # neo-rs one-line installer
 # Usage:
 #   curl -fsSL https://github.com/r3e-network/neo-rs/releases/latest/download/install.sh | bash
-#   curl -fsSL https://github.com/r3e-network/neo-rs/releases/latest/download/install.sh | bash -s -- --version v1.0.0
+#   curl -fsSL https://github.com/r3e-network/neo-rs/releases/latest/download/install.sh | bash -s -- --version v1.1.0
 #
 # Environment variables:
 #   NEO_RS_VERSION         Release tag to install (default: latest)
@@ -41,7 +41,7 @@ USAGE:
   install.sh [OPTIONS]
 
 OPTIONS:
-  --version <tag>       Release version/tag to install (default: latest, e.g. v1.0.0)
+  --version <tag>       Release version/tag to install (default: latest, e.g. v1.1.0)
   --install-dir <path>  Directory to install binaries into
   --no-modify-path      Do not append install directory to shell profile PATH
   --from-source         Force building from source using cargo
@@ -242,10 +242,14 @@ EOF
   download_file "$src_url" "$src_tar"
   tar -xzf "$src_tar" -C "$src_dir" --strip-components=1
 
-  say "building neo-node (full,ai-first), neo-anvil, and neo-validator from source..."
+  say "building neo-node (full,ai-first,tee), neo-anvil, and neo-validator from source..."
   (
     cd "$src_dir"
-    cargo build --release --locked -p neo-node --features full,ai-first
+    local node_features="full,ai-first,tee"
+    if [ "${TARGET}" = "x86_64-pc-windows-msvc" ]; then
+      node_features="full,ai-first,tee,windows-tpm"
+    fi
+    cargo build --release --locked -p neo-node --features "${node_features}"
     cargo build --release --locked -p neo-anvil -p neo-validator
   )
 

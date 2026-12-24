@@ -183,11 +183,11 @@ cargo clippy --workspace --all-targets -- -D warnings
 # Run tests
 cargo test --workspace
 
-# Run tests with runtime features (for neo-core)
-cargo test -p neo-core --features runtime
+# Run full-feature neo-node tests
+cargo test -p neo-node --features full,ai-first,tee,enterprise --bins
 
-# Run tests with server features (for neo-rpc)
-cargo test -p neo-rpc --features server
+# Run workspace doctests
+cargo test --workspace --doc
 
 # Check documentation builds
 cargo doc --workspace --no-deps
@@ -199,7 +199,7 @@ docker compose config
 
 ### 6. Protocol Compliance (if applicable)
 
-If your changes affect protocol behavior, run differential parity and vector checks against Neo N3 v3.11.3:
+If your changes affect protocol behavior, run differential parity and vector checks against Neo N3 v3.11.6:
 
 ```bash
 # Run NeoVM vector regression corpus
@@ -207,6 +207,9 @@ cargo test -p neo-vm --test vm_vector_regression
 
 # Run block/native execution parity tests
 cargo test -p neo-execution
+
+# Run C# v3.11.6 differential parity suite
+python tools/parity-oracle/run_parity_suite.py --suite all --release
 ```
 
 ## Code Standards
@@ -228,10 +231,12 @@ cargo test -p neo-execution
 
 ### Architecture Guidelines
 
-- **Layered Architecture**: Respect dependency boundaries (see [ARCHITECTURE.md](ARCHITECTURE.md))
-- **Foundation Layer** (neo-primitives, neo-crypto, neo-storage, neo-io, neo-json, neo-config): No cross-module dependencies
-- **Core Layer** (neo-vm, neo-core, neo-p2p, neo-consensus): Can depend on foundation layer
-- **Application Layer** (neo-node, neo-rpc): Can depend on all lower layers
+- **Layered Architecture**: Respect dependency boundaries enforced by `tests/tests/layer_boundary_tests` (see [ARCHITECTURE.md](ARCHITECTURE.md)):
+  - **L0 Foundation**: `neo-primitives`, `neo-cryptography`
+  - **L1 Protocol**: `neo-protocol`
+  - **L2 Core Kernel**: `neo-mpt`, `neo-storage`, `neo-vm`, `neo-execution`
+  - **L3 Services**: `neo-p2p`, `neo-neofs`, `neo-oracle`, `neo-light-client`, `neo-web`, `neo-rpc-server`, `neo-system`, `neo-wallets`, `neo-keystore`, `neo-consensus`
+  - **L4 Daemon & Tools**: `neo-probe`, `neo-node`, `tools/*`
 
 **Never introduce circular dependencies between crates.**
 

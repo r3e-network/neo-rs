@@ -68,7 +68,7 @@ curl -s http://127.0.0.1:9090/metrics | head
 
 ## Metric families
 
-Most metric families are written directly (`neo-node/src/metrics/prometheus.rs`
+Most metric families are written directly (`neo-node/src/ops/metrics/prometheus.rs`
 and `telemetry.rs`), while the JSON-RPC counters are gathered from the shared
 Prometheus registry (`neo-rpc-server`). Every label set is bounded by
 construction, so the exposition cannot grow with chain activity.
@@ -192,7 +192,7 @@ rate(neo_mpt_stage_seconds_total[5m])
 
 ## Guards
 
-`neo-node/src/metrics/tests.rs` keeps the documentation honest: every metric
+`neo-node/src/ops/metrics/tests/` keeps the documentation honest: every metric
 name above is compared with the exported exposition, and every PromQL
 expression in `monitoring/` (dashboards and alert rules) must reference a
 family the node exports.

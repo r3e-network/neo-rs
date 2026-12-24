@@ -116,40 +116,17 @@ Practical checks and routines for running the `neo-node` daemon in production.
   - `neo_block_height` and `neo_header_height` (their difference is the sync lag)
   - `neo_connections` and `neo_timeouts_total` for peer churn
   - `neo_mempool_verified` / `neo_mempool_unverified`
-  - `neo_storage_free_bytes` / `neo_storage_total_bytes` for the RocksDB volume
+  - `neo_storage_free_bytes` / `neo_storage_total_bytes` for the MDBX storage volume
+  - `neo_consensus_*` and `neo_securesign_*` for dBFT consensus and SecureSign gRPC latency/keepalive (see `docs/METRICS.md`)
   - Process memory and FD count (`nofile` should allow >= 65535)
 - `make compose-monitor` (or `GRAFANA_ADMIN_PASSWORD=... docker compose -f monitoring/docker-compose.yml up -d`) starts the ready-made Prometheus/Alertmanager/Grafana stack in `monitoring/`; it scrapes `host.docker.internal:9090` and provisions five dashboards and the alert rules.
 - See `docs/MONITORING.md` for ports, the alert list and troubleshooting.
 
-## Better Stack log forwarding
+## Storage retention and state-reads indexing
 
-Opt-in log shipping to [Better Stack](https://betterstack.com) via `[telemetry.betterstack]`:
-
-```toml
-[telemetry.betterstack]
-enabled = true
-# source_token_env = "NEO_BETTERSTACK_TOKEN"        # default; names the env var
-# endpoint = "https://in.logbetterstack.com/"        # default
-# level = "info"                                     # minimum level forwarded
-# batch_size = 256                                   # lines per POST
-# flush_interval_ms = 2000                           # max latency per batch
-# max_queue = 10000                                  # bounded queue; oldest dropped
-# dashboard_url = "https://logs.betterstack.com/..." # console deep link
-```
-
-- **The source token never lives in the TOML.** Set the environment variable
-  named by `source_token_env` (default `NEO_BETTERSTACK_TOKEN`) in the
-  service unit / container; the node reads it once at startup.
-- **Fail-closed:** with `enabled = true` and the variable missing or blank,
-  the node refuses to boot rather than silently dropping logs. Leave
-  `enabled = false` (the default) on nodes that should not ship logs.
-- Lines are batched as NDJSON and POSTed with
-  `Authorization: Bearer <token>`; the queue is bounded (`max_queue`) and
-  overflow drops the oldest lines and counts them — a stalled sink never
-  blocks node threads.
-- Check live counters (sent/dropped lines, send errors, batches, last
-  success/error) on the admin console **Monitoring** tab or via
-  `GET /api/monitoring`.
+- `[application_logs] retention_blocks = <N>` and `[tokens_tracker] retention_blocks = <N>` enable sliding-window pruning of aged execution logs and transfer history while preserving current NEP-17/NEP-11 balances (default `0` = retain full history).
+- `[state_reads] enabled = true` records zstd-compressed per-block storage read sets served via `getblockstatereads` (set `retention_blocks > 0` for a bounded window).
+- `[dbft.remote_signer]` connects a validator to a SecureSign gRPC daemon over WireGuard using workload HMAC authentication (`workload_token_file` or `SECURE_SIGN_WORKLOAD_TOKEN`; plaintext tokens in TOML are rejected).
 
 ## AI agent (diagnostics) operations
 

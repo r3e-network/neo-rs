@@ -2,7 +2,7 @@
 name = "neo-rs-fuzz"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.100"
 authors = ["R3E Network <jimmy@r3e.network>"]
 license = "MIT"
 publish = false
@@ -12,12 +12,12 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-neo-primitives = { path = "../neo-primitives", version = "1.0.0" }
-neo-system = { path = "../neo-system", version = "1.0.0" }
-neo-neofs = { path = "../neo-neofs", version = "1.0.0" }
-neo-protocol = { path = "../neo-protocol", version = "1.0.0" }
+neo-primitives = { path = "../neo-primitives", version = "1.1.0" }
+neo-system = { path = "../neo-system", version = "1.1.0" }
+neo-neofs = { path = "../neo-neofs", version = "1.1.0" }
+neo-protocol = { path = "../neo-protocol", version = "1.1.0" }
 neo-p2p = { path = "../neo-p2p" }
-neo-vm = { path = "../neo-vm", version = "1.0.0" }
+neo-vm = { path = "../neo-vm", version = "1.1.0" }
 
 
 [[bin]]

@@ -33,9 +33,8 @@ stack has its own environment file:
 ```bash
 cd deployment/mainnet
 cp .env.example .env                           # then set GRAFANA_ADMIN_PASSWORD
-cp config/mainnet-docker.toml config/mainnet.local.toml
-$EDITOR config/mainnet.local.toml                # rpc.rpc_user / rpc.rpc_pass
-$EDITOR docker-compose.yml                       # point the bind mount at mainnet.local.toml
+cp ../../config/config.example.toml config/mainnet.local.toml
+$EDITOR config/mainnet.local.toml              # set rpc_user / rpc_pass or mount secret files
 docker compose up -d --build
 docker compose ps
 ```
@@ -50,16 +49,18 @@ docker compose ps
 
 ## Option 3: Native install under systemd
 
-Build a stripped binary and run the package's installer on a Linux host:
+Build a release binary and run the package's installer on a Linux host:
 
 ```bash
-cargo build --profile production --features full --package neo-node
+cargo build --release --locked --features full,ai-first,tee --package neo-node
 mkdir -p deployment/mainnet/bin
-cp target/production/neo-node deployment/mainnet/bin/
+cp target/release/neo-node deployment/mainnet/bin/
 
+# Generate a starter override config (or copy config/config.example.toml)
+./target/release/neo-node init --role full --output config/mainnet.toml
 # on the server, from deployment/mainnet/
 sudo ./scripts/install.sh                        # user, directories, hardened unit, firewall
-sudo nano /opt/neo-node/config/mainnet-production.toml   # rpc_user / rpc_pass
+sudo nano /opt/neo-node/config/config.toml       # rpc_user / rpc_pass
 sudo systemctl start neo-node
 ./scripts/healthcheck.sh
 ```
@@ -110,4 +111,4 @@ curl -s http://127.0.0.1:9090/metrics | grep -E '^neo_(block_height|header_heigh
 - [ ] Grafana password set; no `admin/admin`
 - [ ] Alertmanager webhooks point at a running receiver
 - [ ] `[execution] profiling = true` if you want the latency panels and rules
-- [ ] Backups scheduled (`deployment/mainnet/scripts/backup.sh`: one RocksDB checkpoint per store) and a restore rehearsed with `scripts/restore-backup.sh`
+- [ ] Backups scheduled (`neo-node db backup` / `deployment/mainnet/scripts/backup.sh`: consistent MDBX backup) and a restore rehearsed with `scripts/restore-backup.sh`

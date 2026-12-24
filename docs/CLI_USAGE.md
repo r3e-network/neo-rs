@@ -1,6 +1,6 @@
 # neo-node Usage
 
-Current command-line reference for the `neo-node` daemon and its JSON-RPC API in `neo-rs` (Neo N3 v3.11.6 / HF_Iara, NeoVM v3.11.3).
+Current command-line reference for the `neo-node` daemon and its JSON-RPC API in `neo-rs` (Neo N3 v3.11.6 / HF_Iara, NeoVM v3.11.5).
 
 > The former `neo-cli` client was merged into `neo-node`; use the node's JSON-RPC endpoint or an external RPC client.
 
@@ -87,24 +87,39 @@ Notes:
 Usage:
 
 ```bash
-neo-node [OPTIONS]
+neo-node [OPTIONS] [COMMAND]
 ```
+
+Subcommands:
+
+| Subcommand | Description |
+|------------|-------------|
+| `run` | Run the Neo N3 node daemon (`--network`, `--config`, `--storage`, `--backend`, `--health-port`, `--check-config`) |
+| `init` | Generate a minimal role-tailored TOML config override (`--role full\|rpc\|validator\|archive\|dev`, `--output`) |
+| `doctor` | Run local health diagnostics (clock, storage, mmap, `--repair` for torn JSONL tails) |
+| `db` | Database inspection, backup, pruning, and MPT rebuild (`stat`, `backup`, `prune-history`, `rebuild-mpt`) |
+| `snapshot` | Snapshot export/import and NeoFS snap-sync |
+| `ncsp` | Post-quantum `ML-DSA-65` NCSP signing (`keygen`, `pubkey`, `sign`, `verify`, `sign-catalog`, `verify-catalog`) |
+| `wallet` | Offline wallet creation/inspection utilities |
+| `tui` / `attach` | Live terminal dashboard attached to a running node's RPC |
+| `mcp` | Stdio MCP 2.0 bridge to a running node |
 
 Key options:
 
 | Category | Options |
 |----------|---------|
 | Config & storage | `--config`, `--network`, `--storage`, `--backend`, `--storage-read-only` |
+| Execution & sync | `--execution-mode`, `--execution-serial`, `--state-root-async`, `--state-root-sync`, `--fast-sync-url`, `--neofs-sync` |
 | Network | `--network-magic`, `--listen-port`, `--seed`, `--max-connections`, `--min-connections`, `--max-connections-per-address`, `--broadcast-history-limit`, `--disable-compression`, `--block-time` |
-| RPC | `--rpc-bind`, `--rpc-port`, `--rpc-disable-cors`, `--rpc-user`, `--rpc-pass`, `--rpc-tls-cert`, `--rpc-tls-cert-password`, `--rpc-allow-origins`, `--rpc-disabled-methods`, `--rpc-hardened` |
+| RPC | `--rpc-bind`, `--rpc-port`, `--rpc-disable-cors`, `--rpc-user`, `--rpc-pass`, `--rpc-pass-file`, `--rpc-tls-cert`, `--rpc-tls-cert-password`, `--rpc-allow-origins`, `--rpc-disabled-methods`, `--rpc-hardened` |
 | Logging | `--logging-path`, `--logging-level`, `--logging-format`, `--daemon` |
-| Health & sync | `--health-port`, `--health-bind` (default `127.0.0.1`; the routes are unauthenticated), `--health-max-header-lag` |
-| Import | `--import-acc`, `--import-ncsp`, `--import-only`, `--fast-sync`, `--no-fast-sync`, `--export-ncsp`, `--export-ncsp-state`, `--trusted-state-root` |
-| NCSP signing | `neo-node ncsp keygen`, `pubkey`, `sign`, `verify`, `sign-catalog`, `verify-catalog`; see [ncsp-signing.md](ncsp-signing.md) |
+| Health, admin & SRE | `--health-port`, `--health-bind` (default `127.0.0.1`), `--health-max-header-lag`, `--admin-port`, `--supervise`, `--autopilot` |
+| Import / Export | `--import-acc`, `--import-ncsp`, `--import-only`, `--fast-sync`, `--no-fast-sync`, `--export-ncsp`, `--export-ncsp-state`, `--trusted-state-root` |
 | Validation checks | `--check-config`, `--check-storage`, `--check-all` |
 | State root | `--state-root`, `--state-root-path`, `--state-root-full-state` |
-| Wallet | `--wallet`, `--wallet-password` |
+| Wallet & signing | `--wallet`, `--wallet-password`, `--wallet-password-file`, `--hsm*` |
 | TEE (feature-gated) | `--tee`, `--tee-auto`, `--tee-data-path`, `--tee-ordering-policy` |
+| Extensions | `--exex-wasm-plugin` |
 
 Environment variables:
 - Most options can also be set via env vars (`NEO_CONFIG`, `NEO_STORAGE`, `NEO_RPC_PORT`, `NEO_LOG_LEVEL`, etc.).

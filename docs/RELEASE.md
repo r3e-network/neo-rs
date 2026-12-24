@@ -3,26 +3,27 @@
 Steps to cut a production release for `neo-rs` (Rust Neo N3 node).
 
 ## Pre-flight
-- Bump versions in `Cargo.toml` (workspace/package) and update `CHANGELOG.md` with a dated entry.
-- Update compatibility statements in `README.md` and `CHANGELOG.md` for the target Neo N3 and NeoVM releases (v3.11.6 / HF_Iara with NeoVM v3.11.3 for the current tree). CI surface-parity jobs still default to the published v3.11.2/v3.11.3 tags; pin `NEO_CSHARP_REF` when those baselines move.
-- Run: `cargo fmt --all`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`.
-- Optionally build binaries locally: `cargo build --release --workspace`.
+- Bump versions in `Cargo.toml` (`[workspace.package]` and internal crate versions in `[workspace.dependencies]`), `neo-web/package.json`, `fuzz/Cargo.toml`, and update `CHANGELOG.md` with a dated entry.
+- Update compatibility statements in `README.md`, `ARCHITECTURE.md`, `docs/SECURITY.md`, `docs/DEPLOYMENT.md`, and `CHANGELOG.md` for the target Neo N3 and NeoVM releases (`v3.11.6` / `HF_Iara` with NeoVM `v3.11.5`).
+- Run full verification gates:
+  - `cargo fmt --all --check`
+  - `CARGO_BUILD_WARNINGS=deny cargo clippy --workspace --all-targets --profile test`
+  - `CARGO_BUILD_WARNINGS=deny cargo clippy -p neo-node --all-targets --features full,ai-first,tee,enterprise --profile test`
+  - `cargo test --workspace` and `cargo test --workspace --doc`
+  - `cargo test -p neo-node --features full,ai-first,tee,enterprise --bins`
+  - `cargo deny check licenses bans sources advisories`
+  - `python scripts/verify-native-parity.py`, `verify-syscall-parity.py`, `verify-opcode-parity.py`, `verify-p2p-parity.py`, `verify-protocol-presets.py`
+  - `python tools/parity-oracle/run_parity_suite.py --suite all --release`
 
 ## Tagging
 - Tag the commit: `git tag -a vX.Y.Z -m "neo-rs vX.Y.Z"` and push: `git push --follow-tags`.
-- The release workflow triggers on tags (`v*`); it builds and pushes a Docker image to GHCR if enabled.
-
-## Docker publish (GHCR example)
-- Ensure `REGISTRY` (default `ghcr.io`) and `IMAGE_NAME` (default `${{ github.repository_owner }}/neo-rs`) are correct in `.github/workflows/release.yml`.
-- The workflow logs in with `GITHUB_TOKEN` and publishes two tags on release tags:
-  - `ghcr.io/<owner>/neo-rs:latest`
-  - `ghcr.io/<owner>/neo-rs:<tag>` (e.g., `vX.Y.Z`)
-- For manual runs, use the workflow dispatch with custom `image_tag` if desired.
-
-## Artifacts (optional)
-- If you need tarballs/zip distributions, add an extra job to build and upload `neo-node` and sample configs from `dist/`.
+- `.github/workflows/release.yml` triggers on tags (`v*`) to publish:
+  - Multi-platform release archives (`x86_64/aarch64` Linux, `x86_64/aarch64` macOS, `x86_64` Windows) with `neo-node`, `neo-anvil`, `neo-validator`, and `config/config.example.toml`
+  - Browser WASM light-client bundle (`neo-rs-vX.Y.Z-wasm32-web-light-client.{tar.gz,zip}`)
+  - `install.sh`, `install.ps1`, per-archive `.sha256` files, and unified `SHA256SUMS.txt`
+  - Attested Docker image `ghcr.io/<owner>/neo-rs:vX.Y.Z` and `:latest` (with SLSA provenance & SBOM)
 
 ## Post-release
-- Announce release notes (summarize CHANGELOG).
-- Update deployment configs to pin the new image tag.
-- Monitor rollout (height parity, peers, RPC health) and be ready to roll back to the previous tag if needed.
+- Publish formatted release notes summarizing `CHANGELOG.md` and differential parity evidence.
+- Verify `install.sh` / `install.ps1` and checksums against the published release assets.
+- Monitor rollout (height parity, peers, RPC health, `/metrics`) and be ready to roll back to the previous tag if needed.

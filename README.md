@@ -7,7 +7,7 @@
 AI-driven Neo N3 blockchain full node and CLI tools, written in Rust.
 
 [![Build Status](https://github.com/r3e-network/neo-rs/workflows/CI/badge.svg)](https://github.com/r3e-network/neo-rs/actions)
-[![Release](https://img.shields.io/badge/release-v1.0.0-brightgreen.svg)](https://github.com/r3e-network/neo-rs/releases/tag/v1.0.0)
+[![Release](https://img.shields.io/badge/release-v1.1.0-brightgreen.svg)](https://github.com/r3e-network/neo-rs/releases/tag/v1.1.0)
 [![Neo N3 Parity](https://img.shields.io/badge/Neo%20N3-v3.11.6%20Iara-blue.svg)](https://github.com/neo-project/neo/releases/tag/v3.11.6)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Rust Version](https://img.shields.io/badge/rust-1.100+-blue.svg)](https://www.rust-lang.org)
@@ -26,7 +26,7 @@ curl -fsSL https://github.com/r3e-network/neo-rs/releases/latest/download/instal
 irm https://github.com/r3e-network/neo-rs/releases/latest/download/install.ps1 | iex
 ```
 
-Installs precompiled `neo-node` (`MDBX + StaticFiles`, `NCSP` fast sync, AI OODA defense), `neo-anvil` (local/fork sandbox), and `neo-validator` (online state-root safety gateway) with automatic SHA-256 verification. On platforms without a prebuilt archive (e.g. macOS prior to Darwin CI artifacts), `install.sh` automatically falls back to building from source when `cargo` is installed.
+Installs precompiled `neo-node` (`MDBX + StaticFiles`, `NCSP v2` fast sync, AI OODA defense, opt-in TEE), `neo-anvil` (local/fork sandbox), and `neo-validator` (online state-root safety gateway) with automatic SHA-256 verification. On platforms without a prebuilt archive, `install.sh` automatically falls back to building from source when `cargo` is installed.
 
 ## Cross-Client Performance Benchmark (`neo-rs` vs `neo-go` vs `neo-cli`)
 
@@ -57,6 +57,13 @@ Head-to-head warmed-up incremental slope (`ΔWork / ΔT`) benchmark on the same 
 - **Near-parity workloads**: On `BM-2` (`StdLib` binary serialize/deserialize), `neo-rs` is `5.94x` faster than `neo-cli` C# and virtually tied with `neo-go` (`0.97x`, `4.86 µs` vs `4.73 µs`). On cold cryptography and MPT proof RPC (`BM-3`, `BM-7a`, `BM-8`), `neo-rs` leads `neo-cli` by `3.19x–5.54x` and `neo-go` by `1.04x–1.27x`.
 - **Cold vs. warm mempool separation**: `BM-7a` feeds 5 disjoint batches of never-seen P-256 signatures (0 cache hits), isolating pure verification + sorting cost (`25,766 tx/s`). `BM-7b` reflects repeated verification (e.g., mempool-to-block replay), where `neo-rs`'s `SignatureCache` reaches `213,015 tx/s`; neither `neo-cli` nor `neo-go` maintains an equivalent verified-signature cache.
 - **\* `exec_blocks` IPC overhead disclosure**: Extra modes marked `*` in `BM-5`/`BM-6` (`Canonical*`, `Batch Fast*`, `Batch MDBX*`, `Batch+Block-STM*`) run through the `exec_blocks` oracle op, which serializes every `final_storage` KV entry as hex JSON at the end of the call (`~4–6 µs/tx` extra overhead compared to the same-harness `state_rpc_batch` path with `calls: []`). Even including that JSON dump and real disk persistence, `neo-rs` `Batch MDBX*` (`62,933 TPS`) still runs **`4.15x` faster** than in-memory `neo-cli` C# (`15,179 TPS`).
+
+## v1.1.0 Highlights — Neo N3 v3.11.6 / `HF_Iara` Parity & Production Operations
+
+- **Full Neo N3 `v3.11.6` / `HF_Iara` & `NeoVM v3.11.5` Alignment**: Complete protocol parity across on-chain post-quantum `CryptoLib` verifiers (`Falcon-padded-1024`, `SQIsign-I`, `UOV-Is-PKC`), `Header v1` scriptless witnesses + `LedgerContract` script tracking, `PolicyContract` contract-fee whitelist removal & `AccountBlocked`/`AccountUnblocked` events, `CommitteeOnly` upfront authz, `MaxGas` cap, `MaxInvocationStackSize = 128`, `ExceptionMessageFormat::Release`, pending `finally` exception ref-counting, `MPTTrie` 162-nibble keys, and `RpcServer` / `ApplicationLogs` / `TokensTracker` / `OracleService` v3.11.6 fixes.
+- **Zero-Divergence C# `v3.11.6` Verification**: **`10,147 / 10,147`** differential parity oracle cases passed (`0` failures; `196/196` opcodes, `43/43` syscalls, `130/130` dynamic natives), **`131/131`** native methods (`155/155` hardfork windows) & **`43/43`** syscalls semantic parity, **`14,810`** 3-way triangulation checks (`RS_OUTLIER = 0`, `0` 6-way proof issues), and contiguous MainNet state-root verification through height **`15,950,967`** (`0` mismatches).
+- **NIST Post-Quantum Cryptography & Security Hardening**: Pure-Rust zero-`unsafe` NIST FIPS 203 **`ML-KEM-768`** (default opt-in TEE encrypted mempool with Enclave-sealed restart persistence and standard-pool primary reveal) and NIST FIPS 204 **`ML-DSA-65`** (`NCSP v2` signed compact sync catalog & package verification), TLS 1.3-only control plane, bounded `serde_json` recursion, P2P pre-handshake 16 KiB frame cap, UPnP SSRF pinning, and `rusqlite 0.44` (`CVE-2026-119375` remediated).
+- **Production Validator & Indexer Engine**: Outbound **SecureSign** gRPC workload-HMAC consensus signer (`[dbft.remote_signer]`) with HTTP/2 keepalive and 12 dBFT/SecureSign Prometheus metrics, per-block **`StateReadsService` + `getblockstatereads` RPC**, handler-attached empty/simple-tx fast-path receipt & `state_reads` coexistence, dual-lane parallel `.acc` replay, sliding-window **`retention_blocks`** pruning for `ApplicationLogs` & `TokensTracker` (preserving balances), `NCSP v2` native balance bootstrap, and instant trailing-window crash recovery.
 
 ## v1.0.0 Production GA Highlights
 
@@ -133,7 +140,7 @@ Criterion release medians (`lto = "fat"`, `codegen-units = 1`) measured head-to-
 curl -fsSL https://github.com/r3e-network/neo-rs/releases/latest/download/install.sh | bash
 
 # Pin a specific version or custom directory
-curl -fsSL https://github.com/r3e-network/neo-rs/releases/latest/download/install.sh | bash -s -- --version v1.0.0 --install-dir /usr/local/bin
+curl -fsSL https://github.com/r3e-network/neo-rs/releases/latest/download/install.sh | bash -s -- --version v1.1.0 --install-dir /usr/local/bin
 ```
 
 ```powershell
@@ -144,7 +151,7 @@ irm https://github.com/r3e-network/neo-rs/releases/latest/download/install.ps1 |
 You can also inspect the installer directly at [`install.sh`](./install.sh) or [`install.ps1`](./install.ps1), or run the attested container image:
 
 ```bash
-docker pull ghcr.io/r3e-network/neo-rs:v1.0.0
+docker pull ghcr.io/r3e-network/neo-rs:v1.1.0
 ```
 
 #### Option 2: Build from Source
@@ -154,8 +161,8 @@ docker pull ghcr.io/r3e-network/neo-rs:v1.0.0
 git clone https://github.com/r3e-network/neo-rs.git
 cd neo-rs
 
-# Build the full-node daemon with MDBX + StaticFiles, NeoFS sync, SQLite wallet, and AI-first bundle.
-cargo build --release --locked -p neo-node --features full,ai-first
+# Build the full-node daemon with MDBX + StaticFiles, NeoFS sync, SQLite wallet, AI-first, and opt-in TEE support.
+cargo build --release --locked -p neo-node --features full,ai-first,tee
 ```
 
 ### Running a Node
@@ -176,18 +183,18 @@ neo-node --config config/config.example.toml --check-config
 ```bash
 # Custom storage path
 ./target/release/neo-node \
-  --config neo_mainnet_node.toml \
+  --network mainnet \
   --storage /opt/neo/data
 
 # Hardened RPC mode
 NEO_RPC_USER=neo NEO_RPC_PASS='change-this' \
 ./target/release/neo-node \
-  --config neo_mainnet_node.toml \
+  --network mainnet \
   --rpc-hardened
 
 # TEE strict mode (requires tee/tee-sgx build)
 ./target/release/neo-node \
-  --config neo_mainnet_node.toml \
+  --network mainnet \
   --tee \
   --tee-data-path /tmp/neo-tee
 ```
@@ -234,7 +241,7 @@ what is trusted and how to embed the module.
 | [Style Guide](./docs/STYLE.md) | Code organization, naming conventions, and standards |
 | [Toolchain Policy](./docs/TOOLCHAIN.md) | Pinned Rust version, MSRV, lint policy, compiler-level performance |
 | [Plugin System](./docs/PLUGIN_SYSTEM.md) | Plugin architecture and adding new services |
-| [CLI Architecture](./docs/CLI_ARCHITECTURE.md) | CLI design and wallet operation model |
+| [CLI Usage](./docs/CLI_USAGE.md) | `neo-node` subcommands, flags, TEE modes, and RPC queries |
 | [Deployment](./docs/DEPLOYMENT.md) | Production deployment guide |
 | [Operations](./docs/OPERATIONS.md) | Day-to-day operations and maintenance |
 | [Light Client](./docs/light-client.md) | Neo light client in the browser (`neo-light-client`, `neo-web`): what it verifies, the RPC peer, embedding |
@@ -266,7 +273,8 @@ what is trusted and how to embed the module.
 
 | neo-rs Version | Neo N3 Version | C# Reference                                                                                      |
 | -------------- | -------------- | ------------------------------------------------------------------------------------------------- |
-| **1.0.0**      | 3.11.3         | [v3.11.3](https://github.com/neo-project/neo/releases/tag/v3.11.3) with NeoVM [v3.11.3](https://github.com/neo-project/neo-vm/releases/tag/v3.11.3) (**Production GA**: 5-layer 18-crate architecture, `MDBX + StaticFiles` default, `NCSP v1/v2` compact fast sync, AI self-healing node, enterprise `neo-keystore`, 16-target 3-way parity) |
+| **1.1.0**      | **3.11.6**     | [v3.11.6](https://github.com/neo-project/neo/releases/tag/v3.11.6) with NeoVM [v3.11.5](https://github.com/neo-project/neo-vm/releases/tag/v3.11.5) (**Neo N3 v3.11.6 / HF_Iara parity**: on-chain PQ CryptoLib, Header v1, NIST `ML-KEM-768`/`ML-DSA-65`, SecureSign gRPC, `getblockstatereads`, fast-path receipts, dual-lane ACC replay, sliding-window retention) |
+| 1.0.0          | 3.11.3         | [v3.11.3](https://github.com/neo-project/neo/releases/tag/v3.11.3) with NeoVM [v3.11.3](https://github.com/neo-project/neo-vm/releases/tag/v3.11.3) (Production GA: 5-layer 18-crate architecture, `MDBX + StaticFiles` default, `NCSP v1/v2` compact fast sync, AI self-healing node, enterprise `neo-keystore`, 16-target 3-way parity) |
 | 0.26.0         | 3.11.3         | [v3.11.3](https://github.com/neo-project/neo/releases/tag/v3.11.3) with NeoVM [v3.11.3](https://github.com/neo-project/neo-vm/releases/tag/v3.11.3) (up to 359x persistence speedup, 129 security/DoS & parity fixes, 11,189-case differential oracle & 32,832-vector 3-way fuzzing) |
 | 0.25.0         | 3.11.3         | [v3.11.3](https://github.com/neo-project/neo/releases/tag/v3.11.3) with NeoVM [v3.11.3](https://github.com/neo-project/neo-vm/releases/tag/v3.11.3) (full 12-native-contract / 196-opcode / 43-syscall v3.11.3 alignment & modularization) |
 | 0.24.0         | 3.11.2         | [v3.11.2](https://github.com/neo-project/neo/releases/tag/v3.11.2) with NeoVM [v3.11.3](https://github.com/neo-project/neo-vm/releases/tag/v3.11.3) (security hardening, admin console, browser light client, Rust API guidelines) |
@@ -280,7 +288,7 @@ what is trusted and how to embed the module.
 | 0.17.0         | 3.10.1         | [`v3.10.1`](https://github.com/neo-project/neo/releases/tag/v3.10.1) (presets & serialization validated) |
 | 0.4.x          | 3.8.2          | [`ede620e`](https://github.com/neo-project/neo/commit/ede620e5722c48e199a0f3f2ab482ae090c1b878) |
 
-The current tree implements C# Neo [v3.11.6](https://github.com/neo-project/neo/releases/tag/v3.11.6) / HF_Iara rules with NeoVM [v3.11.3](https://github.com/neo-project/neo-vm/releases/tag/v3.11.3). CI surface-parity jobs still diff native methods, syscalls, P2P commands, and opcodes against the published v3.11.2/v3.11.3 tags unless `NEO_CSHARP_REF` is overridden. The live differential oracle and 3-way fuzz harness remain the recorded v3.11.3 evidence until a v3.11.6 replay is published. This implementation maintains byte-for-byte serialization compatibility with the official C# Neo implementation for blocks, transactions, and P2P messages.
+`neo-rs v1.1.0` implements C# Neo [v3.11.6](https://github.com/neo-project/neo/releases/tag/v3.11.6) / `HF_Iara` with NeoVM [v3.11.5](https://github.com/neo-project/neo-vm/releases/tag/v3.11.5). Both CI surface-parity jobs (`131/131` native methods across `155/155` hardfork windows, `43/43` syscalls, `196/196` opcodes, `23/23` P2P commands) and the differential parity oracle (`10,147/10,147` cases + `14,810` 3-way checks, `RS_OUTLIER = 0`) run directly against official C# `v3.11.6`. This implementation maintains byte-for-byte serialization and state-root compatibility with the official C# Neo implementation for blocks, transactions, and P2P messages.
 
 ### C# Feature Parity
 
@@ -322,17 +330,20 @@ All native contract hashes match the C# reference implementation:
 | OracleContract | -9 | `0xfe924b7cfe89ddd271abaf7210a80a7e11178758` |
 | Notary | -10 | `0xc1e14f19c3e60d0b9244d06dd7ba9b113135ec3b` |
 | Treasury | -11 | `0x156326f25b1b5d839a4d326aeaa75383c9563ac1` |
+| TemporaryStorage | -12 | `0x93463501fc72d6a55ba38ead9c8b1ae91b15c2bb` |
 
 ### Test Coverage
 
-Last verified 2026-12-21 on `v1.0.0` (`cargo clippy --workspace --all-targets --profile test` with `CARGO_BUILD_WARNINGS=deny`, `neo-node` / `neo-rpc-server` / `neo-consensus` / `neo-cryptography` / `neo-p2p` / `neo-tests` boundary gates, `tools/parity-oracle/run_parity_suite.py`, and `tools/parity-oracle/run_3way_check.py`):
+Last verified 2026-12-24 on `v1.1.0` (`cargo fmt --all --check`, `CARGO_BUILD_WARNINGS=deny cargo clippy --workspace --all-targets --profile test`, `cargo clippy -p neo-node --all-targets --features full,ai-first,tee,enterprise`, `cargo test --workspace`, `cargo test --workspace --doc`, `cargo deny check licenses bans sources advisories`, `scripts/verify-*-parity.py` & `verify-*-semantics.py`, `tools/parity-oracle/run_parity_suite.py`, and `tools/parity-oracle/run_3way_check.py`):
 
 ```
-✅ 5-layer acyclic workspace boundary gate: 37/37 passed
-✅ 0 Clippy warnings across entire workspace (--all-targets --profile test, CARGO_BUILD_WARNINGS=deny)
-✅ 24,409+ C# v3.11.3 differential parity oracle cases passed (0 failed; 196/196 opcodes, 43/43 syscalls, 127/127 natives)
-✅ 16-target 3-way continuous soak engine (neo-rs vs neo-csharp v3.11.3 vs neo-go v0.124.0): 266/266 Base64UrlDecode, 0 dbft_decode splits
-✅ NCSP v1/v2 MainNet fast sync: 0..=2,000,000 blocks in 363.52s (41/41 EpochRootAnchors bit-exact)
+✅ 5-layer acyclic workspace boundary gate: 37/37 passed · VM facade invariants: 92/92 passed
+✅ 0 Clippy warnings across entire workspace & full-feature neo-node (CARGO_BUILD_WARNINGS=deny)
+✅ 0 cargo-deny vulnerabilities, yanked crates, or license violations
+✅ C# v3.11.6 / NeoVM v3.11.5 surface & semantic parity: 131/131 natives (155/155 windows), 43/43 syscalls, 196/196 opcodes, 23/23 P2P commands
+✅ 10,147/10,147 C# v3.11.6 differential parity oracle cases passed (0 failed; 196/196 opcodes, 43/43 syscalls, 130/130 dynamic natives)
+✅ 14,810 3-way triangulation checks (neo-rs vs neo-csharp v3.11.6 vs neo-go v0.124.0): RS_OUTLIER = 0, 0 6-way proof issues
+✅ Contiguous MainNet persisted StateRoot sweep [0, 15,950,967]: 0 mismatches; live 230/230 C# goldens & MainNet/TestNet presets match
 ```
 
 Test counts drift as tests are added — treat the commands above, not these
@@ -354,12 +365,11 @@ cargo build
 Release build for production:
 
 ```bash
-# `full` enables the production MDBX + StaticFiles storage engine
-cargo build --release --features full
+# `full,ai-first,tee` matches the official release binaries (MDBX + StaticFiles, NeoFS, SQLite wallet, AI OODA, opt-in TEE)
+cargo build --release --locked -p neo-node --features full,ai-first,tee
 ```
 
-Development builds keep the default feature set (memory storage, faster
-compile): `cargo build`.
+Default builds (`cargo build`) already include the `mdbx` storage backend; use `--backend memory` for ephemeral local testing.
 
 Use `cargo build --workspace` when you explicitly need optional crates such as
 TEE/HSM integrations, telemetry, tests, and benchmarks.
@@ -369,13 +379,13 @@ TEE/HSM integrations, telemetry, tests, and benchmarks.
 `neo-node` is the daemon, providing P2P synchronization and the optional JSON-RPC server.
 
 ```bash
-cargo run -p neo-node --release --features full -- --config neo_mainnet_node.toml
+cargo run -p neo-node --release --features full -- --network mainnet
 ```
 
 Common overrides:
 
 - `--storage <path>`: custom MDBX + StaticFiles directory path
-- `--backend <memory|mdbx>`: storage backend
+- `--backend <memory|mdbx|hybrid>`: storage backend
 - `--network-magic <u32>` / `--listen-port <u16>`: network parameters
 
 Use `cargo run -p neo-node -- --help` for the full daemon flag list.
@@ -390,19 +400,19 @@ curl -s http://localhost:10332 -H 'Content-Type: application/json' \
 Validate a node config without starting the daemon:
 
 ```bash
-cargo run -p neo-node -- --config neo_mainnet_node.toml --check-config
+cargo run -p neo-node -- --network mainnet --check-config
 ```
 
 Validate storage accessibility without starting the daemon:
 
 ```bash
-cargo run -p neo-node -- --config neo_mainnet_node.toml --check-storage
+cargo run -p neo-node -- --network mainnet --check-storage
 ```
 
 Run both checks in one go:
 
 ```bash
-cargo run -p neo-node -- --config neo_mainnet_node.toml --check-all
+cargo run -p neo-node -- --network mainnet --check-all
 ```
 
 Preflight both bundled configs:
@@ -442,7 +452,7 @@ Example hardened run:
 ```bash
 NEO_RPC_USER=admin NEO_RPC_PASS="$(openssl rand -hex 16)" \
 NEO_RPC_BIND=127.0.0.1 NEO_RPC_PORT=10332 \
-cargo run -p neo-node -- --config neo_mainnet_node.toml --rpc-hardened --check-all
+cargo run -p neo-node -- --network mainnet --rpc-hardened --check-all
 ```
 
 ## Docker
@@ -520,18 +530,21 @@ For faster iterations you can target a specific crate or test:
 cargo test -p neo-vm
 ```
 
-## Neo N3 v3.11.3 Parity Validation
+## Neo N3 v3.11.6 Parity Validation
 
-Run protocol surface, opcode/syscall/native parity, and state-root checks locally:
+Run protocol surface, opcode/syscall/native parity, semantics, and state-root checks locally:
 
 ```bash
 python3 scripts/verify-opcode-parity.py
 python3 scripts/verify-syscall-parity.py
 python3 scripts/verify-native-parity.py
+python3 scripts/verify-p2p-parity.py
+python3 scripts/verify-native-semantics.py
+python3 scripts/verify-syscall-semantics.py
 python3 scripts/verify-protocol-consistency.py compare-goldens --local http://127.0.0.1:10332
 ```
 
-For full differential execution against official Neo C# `v3.11.3` and NeoGo `v0.124.0`, run `cargo run -p parity-oracle` (see [docs/THREE_WAY_PARITY_AUDIT.md](docs/THREE_WAY_PARITY_AUDIT.md)).
+For full differential execution against official Neo C# `v3.11.6` and NeoGo `v0.124.0`, run `python3 tools/parity-oracle/run_parity_suite.py --suite all --release` and `python3 tools/parity-oracle/run_3way_check.py --release` (see [docs/THREE_WAY_PARITY_AUDIT.md](docs/THREE_WAY_PARITY_AUDIT.md)).
 
 ## Linting & formatting
 
@@ -542,22 +555,20 @@ cargo clippy --workspace --all-targets -- -D warnings
 
 ## Configuration
 
-- `neo_mainnet_node.toml`: default mainnet settings.
-- `neo_production_node.toml`: production template you can adjust for your environment.
-- `NEO_PLUGINS_DIR`: set this env var to move plugin state/config (like `Plugins/RpcServer.json`) to a writable, persistent path.
-- Config files are strict: unknown keys/tables fail parsing. Supported sections are `[network]`, `[p2p]`, `[storage]`, `[blockchain]`, `[rpc]`, `[logging]`, `[unlock_wallet]`, `[contracts]`, `[plugins]`.
+- Built-in golden profiles: `--network mainnet` and `--network testnet` work with zero config files.
+- `config/config.example.toml`: canonical starter override template, or generate a role-tailored config with `neo-node init --role <full|rpc|validator|archive|dev> --output config.toml`.
+- `NEO_PLUGINS_DIR`: set this env var to move plugin state/config to a writable, persistent path.
+- Config files are strict (`deny_unknown_fields`): unknown keys/tables fail parsing. Supported sections include `[network]`, `[p2p]`, `[storage]`, `[execution]`, `[blockchain]`, `[mempool]`, `[rpc]`, `[state_service]`, `[application_logs]`, `[tokens_tracker]`, `[state_reads]`, `[dbft]` / `[dbft.remote_signer]`, `[privacy]`, `[fast_sync]`, `[neofs_sync]`, `[oracle]`, `[telemetry.metrics]`, `[diagnostics]`, `[logging]`, and `[unlock_wallet]`.
 - Validate configs without starting the node via `neo-node --check-config --config <path>`.
-- Logging defaults to `/data/Logs/neo-node.log` in Docker and can be moved via the config `logging.path`.
-- If you use the bundled production TOML outside Docker, create the configured log directory (or override `logging.path`).
-- See `docs/RPC_HARDENING.md` for a hardened `RpcServer.json` example and reverse-proxy guidance.
-- See `docs/MONITORING.md` for signal/alert suggestions.
-- Sample RPC plugin config: `config/Plugins/RpcServer/RpcServer.json.example` (copy to your `Plugins/RpcServer` directory and adjust network/credentials).
+- Logging defaults to `/data/Logs/neo-node.log` in Docker and can be moved via `[logging] path`.
+- See `docs/RPC_HARDENING.md` for reverse-proxy and RPC security guidance.
+- See `docs/MONITORING.md` and `docs/METRICS.md` for signal/alert suggestions.
 
 Logs and data directories default to `Logs/` and `data/` in the repository root; override via CLI flags or the TOML configuration.
 
 ## Production notes
 
-- Build with `--release` (or the `production` profile). `MDBX` (`libmdbx`) is compiled directly into the binary with zero external RocksDB runtime library dependency.
+- Build with `--release` (`lto = "fat"`, `codegen-units = 1`). `MDBX` (`libmdbx`) is compiled directly into the binary with zero external runtime library dependency.
 - Data directories carry `network.meta` and `version.meta` markers (written on first boot); the node refuses a directory that is marked for another network.
 - Read-only storage mode is available for offline checks (`NEO_STORAGE_READONLY=1` + `--check-storage/--check-all`); the node will refuse to start in read-only mode.
 - Point `--storage` and `--config` to durable volumes; back up storage data regularly.

@@ -146,12 +146,10 @@ Not recommended for full toolchain. Use WSL2 instead for best compatibility.
 
 ### For Proof Engineering Agents
 
-1. **Study the example proof**: `formal/coqlib/example_proof.v`
-2. **Read master plan**: [FORMAL-VERIFICATION-MASTER-PLAN.md](../../FORMAL-VERIFICATION-MASTER-PLAN.md)
-3. **Choose your first theorem** from Phase 2 task list
-4. **Write proof in corresponding `.v` file**
-5. **Compile with**: `make coq-force`
-6. **Document results** in daily progress report
+1. **Study the production Kani harnesses**: `neo-vm`, `neo-mpt`, `neo-keystore`, `neo-probe`, `neo-storage`
+2. **Run Stateright consensus model checking**: `cargo test -p neo-consensus --test stateright_real_service`
+3. **Choose your target invariant** and add a `#[cfg(kani)]` or Stateright harness directly inside the production crate
+4. **Verify with**: `cargo kani` / `cargo miri` (see `.github/workflows/formal-verification.yml`)
 
 ### For Research Agents
 

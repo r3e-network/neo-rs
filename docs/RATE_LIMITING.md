@@ -142,11 +142,11 @@ Rate limiting is one layer. Also configure:
 
 ```toml
 [rpc]
-max_batch_size = 1024           # Limit batch request size
-max_request_body_size = 5242880 # 5MB limit
-auth_enabled = true             # Basic authentication
+max_requests_per_second = 100     # Token bucket refill rate
+rate_limit_burst = 200            # Token bucket burst capacity
+auth_enabled = true               # Basic authentication (supply NEO_RPC_USER / NEO_RPC_PASS)
 disabled_methods = ["openwallet"] # Disable dangerous methods
-bind_address = "127.0.0.1"     # Bind to localhost unless necessary
+bind_address = "127.0.0.1"        # Bind to localhost unless behind a TLS reverse proxy
 ```
 
 ### Security Validation
@@ -161,8 +161,8 @@ On startup, the RPC server validates configuration:
 
 Rate limiting is integrated with Prometheus metrics:
 
-- `rpc_requests_total`: Total RPC requests (includes rate-limited)
-- `rpc_errors_total`: Total errors (includes rate limit rejections)
+- `neo_rpc_requests_total`: Total RPC requests (includes rate-limited)
+- `neo_rpc_errors_total`: Total errors (includes rate limit rejections)
 
 ### Logging
 

@@ -1,10 +1,15 @@
 # Neo-rs Security Documentation
 
-> **Version**: 1.0.0
-> **Last Updated**: 2026-12-23
-> **Target Compatibility**: Neo N3 v3.11.6 / HF_Iara (NeoVM v3.11.3)
+> **Version**: 1.1.0
+> **Last Updated**: 2026-12-24
+> **Target Compatibility**: Neo N3 v3.11.6 / HF_Iara (NeoVM v3.11.5)
 
 This document provides comprehensive security information for the neo-rs project, a professional Rust implementation of the Neo N3 blockchain node.
+
+> **v1.1.0 Cryptographic & Signing Enhancements**:
+> - **Post-Quantum Cryptography (`neo-cryptography::pqc` & `post_quantum`)**: NIST FIPS 203 `ML-KEM-768` + AES-256-GCM for opt-in TEE encrypted mempool (`[privacy]`, `getprivacyinfo`, `sendrawtransactionencrypted`), NIST FIPS 204 `ML-DSA-65` detached package/catalog signatures for `NCSP v2` fast sync, plus Neo `v3.11.6` / `HF_Iara` on-chain `CryptoLib` post-quantum verification (`Falcon-padded-1024`, `SQIsign-I`, `UOV-Is-PKC`).
+> - **SecureSign Remote Consensus Signer (`[dbft.remote_signer]`)**: Workload-HMAC authenticated gRPC signing with HTTP/2 keepalive; plaintext workload tokens in TOML are rejected fail-closed (`deny_unknown_fields`), requiring `workload_token_file` or `SECURE_SIGN_WORKLOAD_TOKEN`.
+> - **TLS 1.3-Only Control Plane & Supply-Chain Hygiene**: Legacy TLS 1.2 retired, `serde_json` recursion depth bounded, P2P pre-handshake 16 KiB frame cap enforced, UPnP loopback SSRF blocked, and `rusqlite` upgraded to `0.44` (`libsqlite3-sys 0.41`, remediating `CVE-2026-119375` / `RUSTSEC-2026-0459`).
 
 ## Table of Contents
 

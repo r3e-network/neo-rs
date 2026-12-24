@@ -15,7 +15,9 @@ WEB_WASM = target/$(WEB_TARGET)/release/neo_web.wasm
 WEB_OUT = target/web
 MAINNET_CONFIG ?=
 TESTNET_CONFIG ?=
-CONFIG ?= $(MAINNET_CONFIG)
+CONFIG ?= config/config.example.toml
+MAINNET_ARGS = $(if $(MAINNET_CONFIG),--config $(MAINNET_CONFIG),--network mainnet)
+TESTNET_ARGS = $(if $(TESTNET_CONFIG),--config $(TESTNET_CONFIG),--network testnet)
 BACKUP_DIR ?= backups
 ADMIN_URL ?= http://127.0.0.1:$(if $(NEO_ADMIN_PORT),$(NEO_ADMIN_PORT),8080)
 
@@ -127,27 +129,28 @@ clean:
 .PHONY: run
 run: build-release
 	@echo "$(GREEN)Starting Neo Node on MainNet...$(NC)"
-	./$(RELEASE_DIR)/$(CLI_BIN) --config $(MAINNET_CONFIG)
+	./$(RELEASE_DIR)/$(CLI_BIN) $(MAINNET_ARGS)
 
 .PHONY: run-release
 run-release: build-release
 	@echo "$(GREEN)Starting Neo Node (release)...$(NC)"
-	./$(RELEASE_DIR)/$(CLI_BIN) --config $(MAINNET_CONFIG)
+	./$(RELEASE_DIR)/$(CLI_BIN) $(MAINNET_ARGS)
 
 .PHONY: run-testnet
 run-testnet: build
 	@echo "$(GREEN)Starting Neo Node on TestNet...$(NC)"
-	./$(DEBUG_DIR)/$(CLI_BIN) --config $(TESTNET_CONFIG)
+	./$(DEBUG_DIR)/$(CLI_BIN) $(TESTNET_ARGS)
 
 .PHONY: run-mainnet
 run-mainnet: build-release
 	@echo "$(GREEN)Starting Neo Node on MainNet...$(NC)"
-	./$(RELEASE_DIR)/$(CLI_BIN) --config $(MAINNET_CONFIG)
+	./$(RELEASE_DIR)/$(CLI_BIN) $(MAINNET_ARGS)
 
 .PHONY: run-daemon
 run-daemon: build
 	@echo "$(GREEN)Starting Neo Node in daemon mode...$(NC)"
-	nohup ./$(DEBUG_DIR)/$(CLI_BIN) --config $(TESTNET_CONFIG) > Logs/neo-daemon.log 2>&1 &
+	mkdir -p Logs
+	nohup ./$(DEBUG_DIR)/$(CLI_BIN) $(TESTNET_ARGS) > Logs/neo-daemon.log 2>&1 &
 	@echo "$(GREEN)Daemon started; logs in Logs/neo-daemon.log$(NC)"
 
 # Docker targets

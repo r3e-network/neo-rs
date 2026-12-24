@@ -1,10 +1,16 @@
 # Neo-rs Architecture
 
-> **Version**: 1.0.0  
-> **Last Updated**: 2026-12-23  
-> **Target Compatibility**: Neo N3 v3.11.6 / HF_Iara (NeoVM v3.11.3). CI surface-parity jobs still pin the published v3.11.2/v3.11.3 tags unless `NEO_CSHARP_REF` is overridden.
+> **Version**: 1.1.0  
+> **Last Updated**: 2026-12-24  
+> **Target Compatibility**: Neo N3 v3.11.6 / HF_Iara (NeoVM v3.11.5). CI surface-parity jobs verify native methods (131/131), syscalls (43/43), P2P commands (23/23), and opcodes (196/196) against C# `v3.11.6` and NeoVM `v3.11.5`.
 
-This document describes the architecture of the `neo-rs` project, an AI-driven Rust implementation of the Neo N3 blockchain full node. Crate composition below reflects the 19 workspace members in the root `Cargo.toml`.
+This document describes the architecture of the `neo-rs` project, an AI-driven Rust implementation of the Neo N3 blockchain full node. The workspace follows an acyclic **5-layer architecture** across 19 production/runtime crates plus `tests`, `benches-package`, and 5 tooling crates (26 workspace members in root `Cargo.toml`, enforced by `tests/tests/layer_boundary_tests`):
+
+- **L0 Foundation (`#![no_std]` + `alloc`)**: `neo-primitives`, `neo-cryptography` (including NIST FIPS 203 `ML-KEM-768`, FIPS 204 `ML-DSA-65`, and Neo `v3.11.6` post-quantum signature verifiers)
+- **L1 Protocol**: `neo-protocol`
+- **L2 Deterministic Core Kernel**: `neo-mpt`, `neo-storage` (`MDBX + StaticFiles`), `neo-vm`, `neo-execution` (12 native contracts + ledger)
+- **L3 Services, Networking & Security**: `neo-p2p`, `neo-neofs`, `neo-oracle`, `neo-light-client`, `neo-web` (WASM), `neo-rpc-server`, `neo-system`, `neo-wallets`, `neo-keystore` (HSM/TEE/TPM/TSS/SecureSign), `neo-consensus`
+- **L4 Daemon, AI Runtime & Tooling**: `neo-probe`, `neo-node`, `tools/{neo-anvil, neo-validator, state-root-diff, parity-oracle, parity-fuzz}`
 
 ## Table of Contents
 

@@ -25,8 +25,11 @@ Windows: `target\release\neo-node.exe`. Docker: see
 
 ## 3. Configuration
 
-`config/testnet-production.toml` is the shipped TestNet profile. The node
-rejects unknown keys, so the file only contains settings it reads.
+`neo-node` ships a built-in golden `testnet` profile (`--network testnet`), so no
+TOML file is required for standard TestNet operation. To customize overrides, copy
+`config/config.example.toml` or generate one with `neo-node init --role full`. The
+node rejects unknown keys (`deny_unknown_fields`), so overrides only contain settings
+the node reads.
 
 | Section | Values | Notes |
 |---------|--------|-------|
@@ -43,7 +46,7 @@ Storage sizes are in MiB, as the node reads them.
 Validate a profile without starting the node:
 
 ```bash
-target/release/neo-node --check-config --config config/testnet-production.toml
+target/release/neo-node --network testnet --check-config
 ```
 
 ## 4. Run
@@ -51,14 +54,13 @@ target/release/neo-node --check-config --config config/testnet-production.toml
 Directly:
 
 ```bash
-target/release/neo-node --config config/testnet-production.toml
+target/release/neo-node --network testnet
 ```
 
-Or with the sync runner, which starts the node and prints the height it
-reports until the node stops (`tools/sync-launcher.cmd` on Windows):
+Or with a custom override config:
 
 ```bash
-tools/sync-launcher.sh --config config/testnet-production.toml --interval 5
+target/release/neo-node --network testnet --config config/config.example.toml
 ```
 
 Useful switches (see `neo-node --help` for all of them):
@@ -66,7 +68,7 @@ Useful switches (see `neo-node --help` for all of them):
 | Switch | Effect |
 |--------|--------|
 | `--health-port 8080` | Opens an additional health and metrics listener on loopback |
-| `--log-level debug` | Raises the log level |
+| `--logging-level debug` | Raises the log level |
 | `--fast-sync` | Bootstraps from an NGD data package instead of syncing from genesis |
 | `--import-acc <path>` | Imports a downloaded `.acc` package; see [docs/fast-sync.md](docs/fast-sync.md) |
 

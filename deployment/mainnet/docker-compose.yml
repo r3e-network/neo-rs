@@ -17,10 +17,9 @@ services:
     container_name: neo-mainnet-node
     restart: unless-stopped
 
-    # The image default runs mainnet-production.toml, whose RPC and metrics
-    # listeners stay on loopback. The container profile binds them on 0.0.0.0
-    # so the published ports and Prometheus can reach them.
-    command: ["--network", "mainnet", "--storage", "/opt/neo-node/data/mainnet", "--rpc-bind", "0.0.0.0", "--health-port", "8080"]
+    # Bind RPC on 0.0.0.0 inside the container (published on host loopback only)
+    # and serve health/metrics on port 9090 for Prometheus scraping.
+    command: ["--network", "mainnet", "--storage", "/opt/neo-node/data/mainnet", "--rpc-bind", "0.0.0.0", "--health-bind", "0.0.0.0", "--health-port", "9090"]
 
     ports:
       - "10333:10333"                # P2P
@@ -56,10 +55,10 @@ services:
     security_opt:
       - no-new-privileges:true
 
-    # Liveness of the private listener on 8080. /healthz on the same port is
-    # readiness and answers 503 while the node is still synchronising.
+    # Liveness of the health/metrics listener on 9090. /healthz on the same port
+    # is readiness and answers 503 while the node is still synchronising.
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/live"]
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9090/live"]
       interval: 30s
       timeout: 10s
       retries: 3

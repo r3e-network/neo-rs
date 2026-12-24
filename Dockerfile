@@ -132,7 +132,7 @@ CMD []
 LABEL org.opencontainers.image.title="Neo-Rust-Node"
 LABEL org.opencontainers.image.description="AI-driven Neo N3 blockchain full node"
 LABEL org.opencontainers.image.url="https://github.com/r3e-network/neo-rs"
-LABEL org.opencontainers.image.documentation="https://github.com/r3e-network/neo-rs/blob/master/README.md"
+LABEL org.opencontainers.image.documentation="https://github.com/r3e-network/neo-rs/blob/main/README.md"
 LABEL org.opencontainers.image.source="https://github.com/r3e-network/neo-rs"
 LABEL org.opencontainers.image.vendor="R3E Network"
 LABEL org.opencontainers.image.licenses="MIT"

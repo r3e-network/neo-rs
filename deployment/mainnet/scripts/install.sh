@@ -97,7 +97,7 @@ install_binary() {
 
     if [[ ! -f "./bin/$BINARY_NAME" ]]; then
         log_error "Binary not found: ./bin/$BINARY_NAME"
-        log_error "Please build the binary first with: cargo build --profile production --features full --package neo-node"
+        log_error "Please build the binary first with: cargo build --release --locked --features full,ai-first,tee --package neo-node"
         exit 1
     fi
 
@@ -111,11 +111,17 @@ install_binary() {
 install_config() {
     log_info "Installing configuration..."
 
-    cp ./config/mainnet-production.toml "$INSTALL_DIR/config/"
-    chmod 600 "$INSTALL_DIR/config/mainnet-production.toml"
-    chown "$SERVICE_USER:$SERVICE_GROUP" "$INSTALL_DIR/config/mainnet-production.toml"
+    if [[ -f "./config/config.toml" ]]; then
+        cp ./config/config.toml "$INSTALL_DIR/config/config.toml"
+    elif [[ -f "../../config/config.example.toml" ]]; then
+        cp ../../config/config.example.toml "$INSTALL_DIR/config/config.toml"
+    else
+        "$INSTALL_DIR/bin/$BINARY_NAME" init --role full --output "$INSTALL_DIR/config/config.toml"
+    fi
+    chmod 600 "$INSTALL_DIR/config/config.toml"
+    chown "$SERVICE_USER:$SERVICE_GROUP" "$INSTALL_DIR/config/config.toml"
 
-    log_warn "IMPORTANT: Edit $INSTALL_DIR/config/mainnet-production.toml and set secure RPC credentials"
+    log_warn "IMPORTANT: Edit $INSTALL_DIR/config/config.toml and set secure RPC credentials"
 
     log_info "Configuration installed ✓"
 }
@@ -135,7 +141,7 @@ Type=simple
 User=$SERVICE_USER
 Group=$SERVICE_GROUP
 WorkingDirectory=$INSTALL_DIR
-ExecStart=$INSTALL_DIR/bin/$BINARY_NAME --config $INSTALL_DIR/config/mainnet-production.toml --health-port 8080
+ExecStart=$INSTALL_DIR/bin/$BINARY_NAME --network mainnet --config $INSTALL_DIR/config/config.toml --storage $INSTALL_DIR/data/mainnet --health-port 8080
 Restart=always
 RestartSec=10
 StandardOutput=journal
@@ -197,11 +203,10 @@ print_next_steps() {
     echo "Next steps:"
     echo ""
     echo "1. Configure RPC credentials:"
-    echo "   sudo nano $INSTALL_DIR/config/mainnet-production.toml"
+    echo "   sudo nano $INSTALL_DIR/config/config.toml"
     echo ""
-    echo "2. (Optional) Download blockchain snapshot for faster sync:"
-    echo "   sudo -u $SERVICE_USER wget https://sync.ngd.network/mainnet-snapshot-latest.tar.gz"
-    echo "   sudo -u $SERVICE_USER tar -xzf mainnet-snapshot-latest.tar.gz -C $INSTALL_DIR/data/"
+    echo "2. Fast sync bootstrap:"
+    echo "   Empty MainNet storage directories automatically bootstrap via signed NCSP v2 (or pass --fast-sync)."
     echo ""
     echo "3. Start the node:"
     echo "   sudo systemctl start neo-node"

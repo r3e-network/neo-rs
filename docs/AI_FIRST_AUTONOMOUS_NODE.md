@@ -1,6 +1,6 @@
 # Neo-RS AI-First Autonomous Node Architecture
 
-Neo-RS ships a zero-trust, **AI-First** autonomous operations layer built for **Nous Research Hermes Agent** and MCP 2.0 integrations while strictly preserving **100% Neo N3 C# `v3.11.3` consensus parity**.
+Neo-RS ships a zero-trust, **AI-First** autonomous operations layer built for **Nous Research Hermes Agent** and MCP 2.0 integrations while strictly preserving **100% Neo N3 C# `v3.11.6` / `HF_Iara` consensus parity**.
 
 ## Core Design Principles
 
@@ -14,7 +14,7 @@ Neo-RS ships a zero-trust, **AI-First** autonomous operations layer built for **
 ## Autonomous OODA Loop & Self-Iteration
 
 - **Perception (`neo-probe::ai_agent::perception`)**: Samples 5 planes (`chain/consensus`, `p2p threat`, `rpc pressure`, `mempool/execution`, `resources`), computes a composite `NodeSliScore` (`0..=10_000` bps), and runs deterministic multi-vector DoS/SRE detectors (`RpcIpFloodDos`, `DistributedRpcDos`, `SenderAdmissionBurst`, `ToxicScriptBurst`, `MempoolFeeEscalationDos`, `SyncFrontierStall`, `MemoryPressureHigh`, `DiskSpaceLow`, `SubsystemDegraded`).
-- **Pre-Consensus Multi-Dimensional Firewall (`neo-system::mempool::tx_firewall`)**: Blocks abusive unconfirmed traffic across `tx:<u256>`, Notary-aware `sender:<u160>`, `script:<sha256>`, and static `contract:<u160>` dimensions with TTL leases (`5s..=15m`), lock-free empty fast path, active mempool eviction, P2P `Inv`/ingress scoring, RPC/proposal filtering, and post-commit `prune_committed_hashes` so canonical block replay always keeps 100% C# `v3.11.3` parity.
+- **Pre-Consensus Multi-Dimensional Firewall (`neo-system::mempool::tx_firewall`)**: Blocks abusive unconfirmed traffic across `tx:<u256>`, Notary-aware `sender:<u160>`, `script:<sha256>`, and static `contract:<u160>` dimensions with TTL leases (`5s..=15m`), lock-free empty fast path, active mempool eviction, P2P `Inv`/ingress scoring, RPC/proposal filtering, and post-commit `prune_committed_hashes` so canonical block replay always keeps 100% C# `v3.11.6` parity.
 - **Anti-Churn Mempool Defense (`neo-system::mempool::fee_escalation`)**: Combines algorithmic de-thrashing (`O(min(|V|, |U|) log N)` block-transition merge, zero-sort in-place `WitnessTicketCache` compaction, tail-churn `CandidateBlockTemplate` reuse) with a verified-only per-sender micro-fee-escalation & micro-RBF detector (uniform-fee batches exempted; invalid signatures cannot spoof senders). Under attack, OODA activates reversible `EnableMempoolAntiChurn` hysteresis (`+10%` replacement/eviction fee bump + per-sender cap), restoring exact C# `+1` datoshi baseline on rollback/expiry.
 - **Dynamic RPC Rate Limiting (`neo-rpc-server::middleware::rate_limiter`)**: Adds pre-body HTTP `429` per-IP throttling (`5s..=15m`), dynamic `cost_multiplier` (`1..=10`, `Cheap` tier exempt), and rolling 30s offender telemetry shared across `HttpGate`, JSON-RPC routes, and `/mcp`.
 - **Living Node Keep-Alive & Crash Recovery (`neo-node::startup::tasks`, `ops::{supervisor, crash_recovery, doctor}`)**: Zero-unsafe supervised background tasks with secret-scrubbed panic capture and bounded backoff, optional `--supervise` parent watchdog, `RUNNING.lock` sentinel + boot crash postmortem ingestion, poison-pill `mempool.snapshot.restoring` consume-on-load quarantine, `doctor --repair` torn-JSONL tail repair (strictly excluding `consensus-watermark-*.jsonl`), live `/livez`/`/readyz` persistence-poison checks, and closed-loop `OutcomeVerifier` escalation (`0 -> 1 -> 2`).
@@ -31,9 +31,12 @@ Build the complete AI-first autonomous node with:
 cargo build --release -p neo-node --features ai-first
 ```
 
-`ai-first` enables `mdbx`, `ai-diagnostics`, `mcp`, and `admin`. All active defense knobs default to safe `false`/`observe_only = true`:
+`ai-first` enables `mdbx`, `ai-diagnostics`, `mcp`, and `admin`. All active defense knobs default to safe `false`/`observe_only = true` (enable `[rpc] enable_mcp = true` or pass `--autopilot` to expose `POST /mcp` and `GET /llms.txt`):
 
 ```toml
+[rpc]
+enable_mcp = true
+
 [diagnostics]
 enabled = true
 observe_only = true

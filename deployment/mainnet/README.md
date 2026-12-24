@@ -3,18 +3,17 @@
 ## Build Command
 ```bash
 # Linux (recommended)
-cargo build --profile production --features "full" --package neo-node
+cargo build --release --locked --features full,ai-first,tee --package neo-node
 
 # Windows (use MSVC toolchain)
-rustup default stable-x86_64-pc-windows-msvc
-cargo build --profile production --features "full" --package neo-node --target x86_64-pc-windows-msvc
+cargo build --release --locked --features full,ai-first,tee,windows-tpm --package neo-node --target x86_64-pc-windows-msvc
 ```
 
 ## Deployment Steps
-1. Build binary with production profile
+1. Build release binary (`cargo build --release --locked --features full,ai-first,tee --package neo-node`)
 2. Run `./scripts/install.sh` (requires root)
-3. Configure credentials in `/opt/neo-node/config/mainnet-production.toml`
-4. Download snapshot (optional, recommended): `wget https://sync.ngd.network/mainnet-snapshot-latest.tar.gz`
+3. Configure credentials in `/opt/neo-node/config/config.toml`
+4. Fast-sync bootstrap happens automatically on an empty MainNet storage directory (signed NCSP v2), or pass `--fast-sync`
 5. Start service: `systemctl start neo-node`
 6. Verify: `./scripts/healthcheck.sh`
 

@@ -1,8 +1,8 @@
 # Neo-rs Deployment Guide
 
-> **Version**: 0.23.0
-> **Last Updated**: 2026-11-30
-> **Target Compatibility**: Neo N3 v3.11.2
+> **Version**: 1.1.0
+> **Last Updated**: 2026-12-24
+> **Target Compatibility**: Neo N3 v3.11.6 / HF_Iara (NeoVM v3.11.5)
 
 Comprehensive deployment documentation for the Neo N3 Rust node implementation.
 
@@ -123,23 +123,22 @@ cargo build --release
 Use `cargo build --release --workspace` for explicit full-workspace validation,
 including optional TEE/HSM, telemetry, integration test, and benchmark crates.
 
-### Production Profile
+### Release Profile
 
-For maximum performance, use the custom production profile:
+For maximum performance, build with the `--release` profile (which enables fat LTO and single codegen unit in `Cargo.toml`):
 
 ```bash
-# Build with production optimizations
-cargo build --profile production -p neo-node
+# Build with release optimizations
+cargo build --release --locked -p neo-node --features full,ai-first,tee
 
 # Binaries will be at:
-# - target/production/neo-node
+# - target/release/neo-node
 ```
 
-The production profile enables:
+The release profile enables:
 - LTO (Link Time Optimization) with `fat` mode
 - Single codegen unit for maximum optimization
-- Panic abort strategy
-- Binary stripping for smaller size
+- Full MDBX + StaticFiles, AI diagnostics, and opt-in TEE support
 
 ### Feature Flags
 
@@ -175,8 +174,8 @@ Generate evidence from this repo:
 
 Run node in strict SGX mode:
 ```bash
-target/debug/neo-node \
-  --config neo_mainnet_node.toml \
+target/release/neo-node \
+  --network mainnet \
   --tee \
   --tee-data-path /tmp/neo-tee-strict-test \
   --tee-ordering-policy batched
@@ -184,8 +183,8 @@ target/debug/neo-node \
 
 Run node in opportunistic mode (use TEE when available, otherwise continue as ordinary node):
 ```bash
-target/debug/neo-node \
-  --config neo_mainnet_node.toml \
+target/release/neo-node \
+  --network mainnet \
   --tee-auto \
   --tee-data-path /tmp/neo-tee-strict-test \
   --tee-ordering-policy batched
@@ -193,8 +192,8 @@ target/debug/neo-node \
 
 Run node in ordinary mode (no TEE):
 ```bash
-target/debug/neo-node \
-  --config neo_mainnet_node.toml
+target/release/neo-node \
+  --network mainnet
 ```
 
 Optional (not recommended for production):
@@ -290,12 +289,12 @@ cors_enabled = false
 # Basic auth needs rpc_user and rpc_pass (or NEO_RPC_USER / NEO_RPC_PASS);
 # the node refuses to start with auth on and no credential set.
 auth_enabled = false
-max_gas_invoke = 50000000
+max_gas_invoke = 50         # units: GAS (values <= 1000 are GAS; > 1000 are datoshi)
 max_iterator_results = 100
 disabled_methods = ["openwallet"]
 
 # Consensus (dBFT)
-[consensus]
+[dbft]
 enabled = false
 auto_start = false
 
@@ -347,7 +346,7 @@ All configuration options can be overridden via environment variables:
 | `NEO_RPC_TLS_PASS` | TLS certificate password | - |
 | `NEO_MAX_CONNECTIONS` | Maximum P2P connections | `100` |
 | `NEO_MIN_CONNECTIONS` | Minimum P2P connections | `10` |
-| `NEO_BLOCK_TIME` | Block time in milliseconds | `15000` |
+| `NEO_BLOCK_TIME` | Block time in seconds (multiplied by 1000 internally) | `15` |
 | `NEO_LOG_LEVEL` | Log level | `info` |
 | `NEO_LOG_PATH` | Log file path | `/var/log/neo/node.log` |
 | `NEO_HEALTH_PORT` | Health and metrics listener port (`--health-port`) | `8080` |
@@ -361,8 +360,9 @@ All configuration options can be overridden via environment variables:
 #### Using Configuration Files
 
 ```bash
-# MainNet node
-./target/release/neo-node --config neo_mainnet_node.toml
+# MainNet node (built-in golden profile or custom override config)
+./target/release/neo-node --network mainnet
+./target/release/neo-node --config config/config.example.toml
 
 # TestNet node
 ./target/release/neo-node --config neo_testnet_node.toml

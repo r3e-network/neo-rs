@@ -33,8 +33,7 @@ listen_address = "0.0.0.0"
 max_connections = 100
 min_desired_connections = 10
 enable_compression = true
-# Validators behind sentry nodes must keep UPnP disabled:
-# enable_upnp = false
+# Validators behind private sentry nodes should use an explicit seed_nodes list.
 
 [state_service]
 enabled = true
@@ -62,17 +61,49 @@ disabled_methods = ["openwallet", "closewallet", "sendfrom", "sendtoaddress", "s
 # Optional credentials via systemd LoadCredential or file paths (never CLI plaintext flags):
 #   --rpc-pass-file /run/credentials/neo-node.service/neo_rpc_pass
 
-# Built-in endpoints served on the RPC listener:
-#   POST /              Neo N3 JSON-RPC 2.0 (+ experimental_debugtrace*, experimental_agentsimulatetransaction)
+# Built-in endpoints served on the RPC listener (default standard Neo N3 surface):
+#   POST /              Neo N3 JSON-RPC 2.0
 #   GET  /api/v1/*      Read-only RESTful gateway (height, version, stateheight, mempool, peers, committee, validators, contracts/{hash}, blocks/{id}, transactions/{hash}, applicationlog/{hash})
-#   GET  /ws            WebSocket event stream (opt-in via NEO_WS_ENABLED=1)
-#   POST /mcp           Read-only MCP JSON-RPC 2.0 gateway (taint-isolated untrusted_onchain_data)
-#   GET  /openapi.json  OpenAPI v3.1 schema
-#   GET  /llms.txt      LLM/agent capability descriptor
+#   GET  /openapi.json  OpenAPI v3.1 schema (scoped to enabled capabilities)
+# Opt-in endpoints (disabled by default):
+#   experimental_*      Enable via [rpc] enable_experimental_methods = true
+#   GET  /ws            WebSocket event stream (enable via NEO_WS_ENABLED=1)
+#   POST /mcp, /llms.txt  MCP 2.0 gateway (requires --features mcp + [rpc] enable_mcp = true)
 
-[consensus]
+[dbft]
 enabled = false
 auto_start = false
+
+# Optional SecureSign gRPC remote consensus signer (workload HMAC over WireGuard;
+# supply the hex token via workload_token_file or SECURE_SIGN_WORKLOAD_TOKEN env var):
+# [dbft.remote_signer]
+# enabled = false
+# endpoint = "http://10.88.0.1:50051"
+# public_key = "03..."
+# timeout_ms = 1500
+# workload_id = "neo-validator-1"
+# workload_role = "consensus"
+# workload_token_file = "/run/credentials/neo-node.service/securesign_token"
+
+# Optional sliding-window plugin stores (disabled by default; set retention_blocks > 0
+# to prune aged history while preserving current balances/tip state):
+# [application_logs]
+# enabled = false
+# retention_blocks = 1000000
+#
+# [tokens_tracker]
+# enabled = false
+# retention_blocks = 1000000
+#
+# [state_reads]
+# enabled = false
+# retention_blocks = 0 # 0 = retain full history for getblockstatereads
+
+# Optional TEE encrypted mempool (requires --features tee + --tee/--tee-auto;
+# defaults to NIST FIPS 203 ML-KEM-768 + AES-256-GCM):
+# [privacy]
+# enabled = false
+# encryption_mode = "ml_kem_768"
 
 # Optional pre-P2P fast sync bootstrap. A fresh MainNet node downloads the
 # signed NCSP v2 catalog. A fresh TestNet node downloads the NGD catalog.

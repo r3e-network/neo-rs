@@ -79,7 +79,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "1.0.0"
+version = "1.1.0"
 edition = "2024"
 # MSRV equals the rust-toolchain.toml pin; see docs/TOOLCHAIN.md.
 rust-version = "1.100"
@@ -179,28 +179,28 @@ unused_dependencies = "allow"
 [workspace.dependencies]
 # === Internal crates ===
 # Foundation layer
-neo-primitives = { path = "neo-primitives", version = "1.0.0", default-features = false }
-neo-cryptography = { path = "neo-cryptography", version = "1.0.0", default-features = false }
-neo-mpt = { path = "neo-mpt", version = "1.0.0", default-features = false }
-neo-storage = { path = "neo-storage", version = "1.0.0" }
+neo-primitives = { path = "neo-primitives", version = "1.1.0", default-features = false }
+neo-cryptography = { path = "neo-cryptography", version = "1.1.0", default-features = false }
+neo-mpt = { path = "neo-mpt", version = "1.1.0", default-features = false }
+neo-storage = { path = "neo-storage", version = "1.1.0" }
 
 # Core layer
-neo-vm = { path = "neo-vm", version = "1.0.0" }
-neo-protocol = { path = "neo-protocol", version = "1.0.0" }
-neo-execution = { path = "neo-execution", version = "1.0.0", default-features = false }
+neo-vm = { path = "neo-vm", version = "1.1.0" }
+neo-protocol = { path = "neo-protocol", version = "1.1.0" }
+neo-execution = { path = "neo-execution", version = "1.1.0", default-features = false }
 
 # Application layer crates (task 89).
-neo-p2p = { path = "neo-p2p", version = "1.0.0" }
-neo-neofs = { path = "neo-neofs", version = "1.0.0" }
-neo-oracle = { path = "neo-oracle", version = "1.0.0" }
-neo-system = { path = "neo-system", version = "1.0.0" }
-neo-wallets = { path = "neo-wallets", version = "1.0.0", default-features = false }
-neo-keystore = { path = "neo-keystore", version = "1.0.0" }
-neo-consensus = { path = "neo-consensus", version = "1.0.0" }
-neo-light-client = { path = "neo-light-client", version = "1.0.0" }
-neo-rpc-server = { path = "neo-rpc-server", version = "1.0.0" }
-neo-probe = { path = "neo-probe", version = "1.0.0" }
-neo-validator = { path = "tools/neo-validator", version = "1.0.0", default-features = false }
+neo-p2p = { path = "neo-p2p", version = "1.1.0" }
+neo-neofs = { path = "neo-neofs", version = "1.1.0" }
+neo-oracle = { path = "neo-oracle", version = "1.1.0" }
+neo-system = { path = "neo-system", version = "1.1.0" }
+neo-wallets = { path = "neo-wallets", version = "1.1.0", default-features = false }
+neo-keystore = { path = "neo-keystore", version = "1.1.0" }
+neo-consensus = { path = "neo-consensus", version = "1.1.0" }
+neo-light-client = { path = "neo-light-client", version = "1.1.0" }
+neo-rpc-server = { path = "neo-rpc-server", version = "1.1.0" }
+neo-probe = { path = "neo-probe", version = "1.1.0" }
+neo-validator = { path = "tools/neo-validator", version = "1.1.0", default-features = false }
 
 # Application layer
 # neo-cli removed: functionality merged into neo-node
@@ -236,7 +236,6 @@ zeroize = { version = "1.8", features = ["derive", "serde"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3.19", features = ["env-filter", "json", "ansi"] }
 tracing-appender = "0.2"
-tracing-timing = "0.6"
 tracing-flame = "0.2"
 # CLI
 clap = { version = "=4.5.53", features = ["derive", "env", "unicode"] }
