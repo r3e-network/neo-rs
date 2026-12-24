@@ -1,17 +1,11 @@
 //! Shared NCSP compression, hashing, and integer helpers.
 
 use super::constants::*;
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use neo_cryptography::Crypto;
 use neo_primitives::codec::compression::{CompressionAlgorithm, compress_zstd_level, decompress};
-use neo_primitives::codec::{BinaryWriter, MemoryReader, Serializable};
+use neo_primitives::codec::MemoryReader;
 use neo_primitives::{UInt160, UInt256};
-use neo_protocol::UnsignedHeader;
-use neo_protocol::payloads::{Block, Header, Transaction};
-use neo_protocol::witness::Witness;
-use std::fs::File;
-use std::io::{Read, Write};
-use std::path::Path;
 
 pub(crate) fn zigzag_encode(val: i64) -> u64 {
     ((val << 1) ^ (val >> 63)) as u64

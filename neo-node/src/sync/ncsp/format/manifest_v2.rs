@@ -1,18 +1,11 @@
 //! `NCSP v2` section 1 manifest codec.
 
 use super::codec::read_uint256;
-use super::constants::*;
-use anyhow::{Context, Result, bail};
-use neo_cryptography::Crypto;
-use neo_primitives::codec::compression::{CompressionAlgorithm, compress_zstd_level, decompress};
+use anyhow::{Result, bail};
 use neo_primitives::codec::{BinaryWriter, MemoryReader, Serializable};
-use neo_primitives::{UInt160, UInt256};
-use neo_protocol::UnsignedHeader;
-use neo_protocol::payloads::{Block, Header, Transaction};
+use neo_primitives::UInt256;
+use neo_protocol::payloads::Header;
 use neo_protocol::witness::Witness;
-use std::fs::File;
-use std::io::{Read, Write};
-use std::path::Path;
 
 use super::header::EpochRootAnchor;
 

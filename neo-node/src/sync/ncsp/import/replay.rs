@@ -1,22 +1,16 @@
 //! Streaming `NCSP v1` replay importer.
 
 use super::super::format::{
-    AncientRecord, EpochRootAnchor, MAX_FRAME_UNCOMPRESSED_BYTES, TAG_EOF, TAG_SECTION2_FRAME,
-    TAG_SECTION3_FRAME, TRACEABLE_FRAME_BLOCKS, TraceableFrameData, decode_ancient_records,
-    decompress_payload, read_manifest, sha256_prefix4,
+    AncientRecord, EpochRootAnchor, TAG_EOF, TAG_SECTION2_FRAME,
+    TAG_SECTION3_FRAME, read_manifest,
 };
 use anyhow::{Context, Result, bail};
-use neo_cryptography::{Crypto, MerkleTree};
-use neo_execution::ledger::{HEADER_VERIFY_GAS, verify_header_witness_against_hash};
-use neo_execution::native::helpers::NativeHelpers;
-use neo_execution::{LedgerContract, NeoToken, PolicyContract, TemporaryStorage};
+use neo_cryptography::MerkleTree;
+use neo_execution::{LedgerContract, NeoToken, TemporaryStorage};
 use neo_primitives::{UInt160, UInt256};
 use neo_protocol::payloads::{Block, Header, Transaction};
 use neo_protocol::witness::Witness;
-use neo_protocol::{Hardfork, ProtocolSettings, UnsignedHeader};
-use neo_storage::StorageKey;
-use neo_storage::persistence::{ReadOnlyStoreGeneric, SeekDirection};
-use neo_system::state_service::StateRoot;
+use neo_protocol::{Hardfork, UnsignedHeader};
 use neo_system::state_service::commit_handlers::read_state_root_record;
 use neo_system::{NcspBatchItem, NeoSystem};
 use rayon::prelude::*;
@@ -26,7 +20,7 @@ use std::io::{BufReader, Read};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tracing::{info, warn};
+use tracing::info;
 
 const MAX_MIXED_BATCH_ITEMS: usize = 2_048;
 const MAX_MIXED_BATCH_TXS: usize = 4_096;

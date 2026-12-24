@@ -15,5 +15,5 @@ mod window_payload;
 
 pub(crate) use export::export_ncsp_v2;
 pub(crate) use import::import_ncsp_v2;
-pub(crate) use options::{ExportNcspV2Options, ExportNcspV2Report};
+pub(crate) use options::ExportNcspV2Options;
 pub(crate) use trusted_root::set_trusted_state_root;

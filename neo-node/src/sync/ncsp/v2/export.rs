@@ -12,9 +12,7 @@ use crate::sync::ncsp::format::{
 use anyhow::{Context, Result, bail};
 use neo_execution::LedgerContract;
 use neo_execution::native::ledger_contract::HashOrIndex;
-use neo_primitives::UInt256;
 use neo_protocol::ProtocolSettings;
-use neo_protocol::payloads::Header;
 use neo_storage::persistence::{StoreCache, store::Store};
 use neo_system::state_service::commit_handlers::read_state_root_record;
 use std::fs::File;

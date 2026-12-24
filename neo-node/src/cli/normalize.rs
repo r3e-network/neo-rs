@@ -1,8 +1,7 @@
 //! Maps optional subcommands onto the flat CLI fields.
 
 use super::args::NodeCli;
-use super::commands::{DbCommand, NcspCommand, NodeCommand, SnapshotCommand, WalletCommand};
-use std::path::PathBuf;
+use super::commands::{DbCommand, NodeCommand, SnapshotCommand, WalletCommand};
 
 impl NodeCli {
     /// Maps optional [`NodeCommand`] subcommands onto the flat CLI fields so

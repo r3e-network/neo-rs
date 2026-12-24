@@ -11,11 +11,10 @@ mod traceable_frame;
 
 pub(crate) use ancient_records::{decode_ancient_records, encode_ancient_records};
 pub(crate) use codec::{
-    compress_payload, decompress_payload, read_uint160, read_uint256, sha256_prefix4,
-    zigzag_decode, zigzag_encode,
+    compress_payload, decompress_payload, sha256_prefix4,
 };
 pub(crate) use constants::*;
-pub(crate) use header::{EpochRootAnchor, NcspFileHeader};
+pub(crate) use header::EpochRootAnchor;
 pub(crate) use manifest_v1::{AncientRecord, NcspManifest};
 pub(crate) use manifest_v2::NcspV2Manifest;
 pub(crate) use package_io::{
