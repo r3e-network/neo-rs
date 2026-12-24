@@ -94,6 +94,26 @@ Free share of that volume:
 neo_storage_free_bytes / neo_storage_total_bytes
 ```
 
+### dBFT consensus and SecureSign
+
+Counters and gauges tracking live validator dBFT participation and remote
+SecureSign enclave/gateway signing latency.
+
+| Metric | Type | Meaning |
+|--------|------|---------|
+| `neo_consensus_commits_total` | counter | Total dBFT `Commit` messages broadcast by this validator |
+| `neo_consensus_last_commit_timestamp_seconds` | gauge | Unix timestamp of the latest dBFT `Commit` broadcast |
+| `neo_consensus_primary_proposals_total` | counter | Total dBFT `PrepareRequest` proposals broadcast as primary |
+| `neo_consensus_view_changes_total` | counter | Total dBFT view changes observed by this validator |
+| `neo_consensus_height` | gauge | Current dBFT consensus round block height |
+| `neo_consensus_view` | gauge | Current dBFT consensus view number |
+| `neo_securesign_rpcs_total` | counter | Total SecureSign remote signing RPCs attempted |
+| `neo_securesign_errors_total` | counter | Total SecureSign remote signing RPC errors |
+| `neo_securesign_slow_rpcs_total` | counter | Total SecureSign signing RPCs exceeding the slow threshold |
+| `neo_securesign_rpc_duration_ms_sum` | counter | Cumulative SecureSign signing RPC latency in milliseconds |
+| `neo_securesign_last_rpc_duration_ms` | gauge | Latency of the most recent SecureSign signing RPC in milliseconds |
+| `neo_securesign_keepalive_up` | gauge | `1` when the latest SecureSign readiness/keepalive probe returned `Single` |
+
 ### JSON-RPC server
 
 | Metric | Type | Meaning |

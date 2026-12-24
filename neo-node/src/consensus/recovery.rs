@@ -4,7 +4,7 @@ use neo_consensus::{
     CommitPersistencePermit, CommitPersistencePort, ConsensusContext, ProposalTransactionVerdict,
     RecoveryLoadOutcome, RejectionCause, evaluate_recovery_context,
 };
-use tracing::{error, warn};
+use tracing::{debug, error, warn};
 
 impl ConsensusActor {
     pub(super) fn load_recovery_from_store(
@@ -84,12 +84,23 @@ pub(super) fn accept_recovery_context(
             recovered,
             expected,
         } => {
-            warn!(
-                target: "neo",
-                recovered,
-                expected,
-                "recovery log does not match current height; ignoring"
-            );
+            if recovered < expected {
+                // Normal on every height transition: the recovery store holds
+                // the previously finalized height until the next commit overwrites it.
+                debug!(
+                    target: "neo",
+                    recovered,
+                    expected,
+                    "ignoring stale recovery log from prior block height"
+                );
+            } else {
+                warn!(
+                    target: "neo",
+                    recovered,
+                    expected,
+                    "recovery log is ahead of current height; ignoring"
+                );
+            }
             None
         }
     }

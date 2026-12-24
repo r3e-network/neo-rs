@@ -9,7 +9,7 @@ use neo_rpc_server::tokens_tracker::TokensTrackerService;
 use neo_rpc_server::{
     OracleResponseSubmitter, OracleSubmissionError, RpcServer, RpcServerApplicationLogs,
     RpcServerBlockchain, RpcServerNode, RpcServerOracle, RpcServerSettings, RpcServerSmartContract,
-    RpcServerState, RpcServerUtilities, RpcServerWallet,
+    RpcServerState, RpcServerStateReads, RpcServerUtilities, RpcServerWallet,
 };
 use neo_system::NeoSystem;
 use parking_lot::RwLock as ParkingRwLock;
@@ -31,7 +31,7 @@ mod webhook;
 
 pub(crate) use features::{
     maybe_enable_application_logs, maybe_enable_cold_segment_height_tracker,
-    maybe_enable_dbft_consensus, maybe_enable_oracle_service,
+    maybe_enable_dbft_consensus, maybe_enable_oracle_service, maybe_enable_state_reads,
     maybe_enable_state_service_verification, maybe_enable_tokens_tracker,
     validate_contract_management_integrity,
 };
@@ -117,6 +117,7 @@ pub(crate) async fn start_rpc_server_if_enabled(
         .get_service::<TokensTrackerService>()
         .map_err(|e| anyhow::anyhow!(e.to_string()))?
         .is_some();
+    let has_state_reads = system.state_reads().is_enabled();
     let oracle_service = system
         .get_service::<OracleService>()
         .map_err(|e| anyhow::anyhow!(e.to_string()))?;
@@ -174,6 +175,13 @@ pub(crate) async fn start_rpc_server_if_enabled(
         register_node_rpc_handlers(
             &mut server,
             RpcServerState::register_handlers(),
+            enable_experimental,
+        );
+    }
+    if has_state_reads {
+        register_node_rpc_handlers(
+            &mut server,
+            RpcServerStateReads::register_handlers(),
             enable_experimental,
         );
     }

@@ -24,6 +24,18 @@ pub(crate) struct Telemetry {
     mdbx_num_readers: AtomicU64,
     deferred_relay_enabled: std::sync::atomic::AtomicBool,
     deferred_relay_pending: AtomicU64,
+    consensus_commits_total: AtomicU64,
+    consensus_last_commit_unix_secs: AtomicU64,
+    consensus_primary_proposals_total: AtomicU64,
+    consensus_view_changes_total: AtomicU64,
+    consensus_height: AtomicU32,
+    consensus_view: AtomicU32,
+    securesign_rpcs_total: AtomicU64,
+    securesign_errors_total: AtomicU64,
+    securesign_slow_rpcs_total: AtomicU64,
+    securesign_duration_ms_sum: AtomicU64,
+    securesign_last_duration_ms: AtomicU64,
+    securesign_keepalive_ok: std::sync::atomic::AtomicBool,
 }
 
 impl Telemetry {
@@ -51,7 +63,63 @@ impl Telemetry {
             mdbx_num_readers: AtomicU64::new(0),
             deferred_relay_enabled: std::sync::atomic::AtomicBool::new(false),
             deferred_relay_pending: AtomicU64::new(0),
+            consensus_commits_total: AtomicU64::new(0),
+            consensus_last_commit_unix_secs: AtomicU64::new(0),
+            consensus_primary_proposals_total: AtomicU64::new(0),
+            consensus_view_changes_total: AtomicU64::new(0),
+            consensus_height: AtomicU32::new(0),
+            consensus_view: AtomicU32::new(0),
+            securesign_rpcs_total: AtomicU64::new(0),
+            securesign_errors_total: AtomicU64::new(0),
+            securesign_slow_rpcs_total: AtomicU64::new(0),
+            securesign_duration_ms_sum: AtomicU64::new(0),
+            securesign_last_duration_ms: AtomicU64::new(0),
+            securesign_keepalive_ok: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    pub(crate) fn record_consensus_commit(&self, block_index: u32, view: u8, now_unix_secs: u64) {
+        self.consensus_commits_total.fetch_add(1, Ordering::Relaxed);
+        self.consensus_last_commit_unix_secs
+            .store(now_unix_secs, Ordering::Relaxed);
+        self.consensus_height.store(block_index, Ordering::Relaxed);
+        self.consensus_view
+            .store(u32::from(view), Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_consensus_primary_proposal(&self, block_index: u32, view: u8) {
+        self.consensus_primary_proposals_total
+            .fetch_add(1, Ordering::Relaxed);
+        self.consensus_height.store(block_index, Ordering::Relaxed);
+        self.consensus_view
+            .store(u32::from(view), Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_consensus_view_change(&self, block_index: u32, new_view: u8) {
+        self.consensus_view_changes_total
+            .fetch_add(1, Ordering::Relaxed);
+        self.consensus_height.store(block_index, Ordering::Relaxed);
+        self.consensus_view
+            .store(u32::from(new_view), Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_securesign_rpc(&self, duration_ms: u64, ok: bool, slow: bool) {
+        self.securesign_rpcs_total.fetch_add(1, Ordering::Relaxed);
+        if !ok {
+            self.securesign_errors_total.fetch_add(1, Ordering::Relaxed);
+        }
+        if slow {
+            self.securesign_slow_rpcs_total
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        self.securesign_duration_ms_sum
+            .fetch_add(duration_ms, Ordering::Relaxed);
+        self.securesign_last_duration_ms
+            .store(duration_ms, Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_securesign_keepalive(&self, ok: bool) {
+        self.securesign_keepalive_ok.store(ok, Ordering::Relaxed);
     }
 
     pub(crate) fn update_heights(&self, block: u32, header: u32, verified: u32) {
@@ -245,6 +313,58 @@ neo_mdbx_num_readers {num_r}\n"
 neo_deferred_relay_pending {pending}\n"
             ));
         }
+        let commits = self.consensus_commits_total.load(Ordering::Relaxed);
+        let last_commit = self.consensus_last_commit_unix_secs.load(Ordering::Relaxed);
+        let proposals = self
+            .consensus_primary_proposals_total
+            .load(Ordering::Relaxed);
+        let view_changes = self.consensus_view_changes_total.load(Ordering::Relaxed);
+        let height = self.consensus_height.load(Ordering::Relaxed);
+        let view = self.consensus_view.load(Ordering::Relaxed);
+        let rpcs = self.securesign_rpcs_total.load(Ordering::Relaxed);
+        let errs = self.securesign_errors_total.load(Ordering::Relaxed);
+        let slow = self.securesign_slow_rpcs_total.load(Ordering::Relaxed);
+        let dur_sum = self.securesign_duration_ms_sum.load(Ordering::Relaxed);
+        let last_dur = self.securesign_last_duration_ms.load(Ordering::Relaxed);
+        let keepalive = u8::from(self.securesign_keepalive_ok.load(Ordering::Relaxed));
+        text.push_str(&format!(
+            "\n# HELP neo_consensus_commits_total Total dBFT Commit messages broadcast by this validator\n\
+# TYPE neo_consensus_commits_total counter\n\
+neo_consensus_commits_total {commits}\n\
+\n# HELP neo_consensus_last_commit_timestamp_seconds Unix timestamp of the latest dBFT Commit broadcast\n\
+# TYPE neo_consensus_last_commit_timestamp_seconds gauge\n\
+neo_consensus_last_commit_timestamp_seconds {last_commit}\n\
+\n# HELP neo_consensus_primary_proposals_total Total dBFT PrepareRequest proposals broadcast as primary\n\
+# TYPE neo_consensus_primary_proposals_total counter\n\
+neo_consensus_primary_proposals_total {proposals}\n\
+\n# HELP neo_consensus_view_changes_total Total dBFT view changes observed by this validator\n\
+# TYPE neo_consensus_view_changes_total counter\n\
+neo_consensus_view_changes_total {view_changes}\n\
+\n# HELP neo_consensus_height Current dBFT consensus round block height\n\
+# TYPE neo_consensus_height gauge\n\
+neo_consensus_height {height}\n\
+\n# HELP neo_consensus_view Current dBFT consensus view number\n\
+# TYPE neo_consensus_view gauge\n\
+neo_consensus_view {view}\n\
+\n# HELP neo_securesign_rpcs_total Total SecureSign remote signing RPCs attempted\n\
+# TYPE neo_securesign_rpcs_total counter\n\
+neo_securesign_rpcs_total {rpcs}\n\
+\n# HELP neo_securesign_errors_total Total SecureSign remote signing RPC errors\n\
+# TYPE neo_securesign_errors_total counter\n\
+neo_securesign_errors_total {errs}\n\
+\n# HELP neo_securesign_slow_rpcs_total Total SecureSign RPCs exceeding slow threshold\n\
+# TYPE neo_securesign_slow_rpcs_total counter\n\
+neo_securesign_slow_rpcs_total {slow}\n\
+\n# HELP neo_securesign_rpc_duration_ms_sum Cumulative SecureSign signing RPC latency in milliseconds\n\
+# TYPE neo_securesign_rpc_duration_ms_sum counter\n\
+neo_securesign_rpc_duration_ms_sum {dur_sum}\n\
+\n# HELP neo_securesign_last_rpc_duration_ms Latency of the most recent SecureSign RPC in milliseconds\n\
+# TYPE neo_securesign_last_rpc_duration_ms gauge\n\
+neo_securesign_last_rpc_duration_ms {last_dur}\n\
+\n# HELP neo_securesign_keepalive_up 1 when the latest SecureSign readiness/keepalive probe returned Single\n\
+# TYPE neo_securesign_keepalive_up gauge\n\
+neo_securesign_keepalive_up {keepalive}\n"
+        ));
         text
     }
 }
@@ -279,5 +399,34 @@ mod tests {
         assert!(full.contains("neo_state_validated_root_index 115"));
         assert!(full.contains("neo_state_lag 5"));
         assert!(full.contains("neo_deferred_relay_pending 4"));
+    }
+
+    #[test]
+    fn exports_consensus_and_securesign_metrics() {
+        let tel = Telemetry::new("neo-node", "1.0.0");
+        let base = tel.export_prometheus();
+        assert!(base.contains("neo_consensus_commits_total 0"));
+        assert!(base.contains("neo_securesign_rpcs_total 0"));
+
+        tel.record_consensus_primary_proposal(15_970_000, 0);
+        tel.record_consensus_commit(15_970_000, 0, 1_798_000_000);
+        tel.record_consensus_view_change(15_970_001, 1);
+        tel.record_securesign_keepalive(true);
+        tel.record_securesign_rpc(42, true, false);
+        tel.record_securesign_rpc(310, false, true);
+
+        let full = tel.export_prometheus();
+        assert!(full.contains("neo_consensus_commits_total 1"));
+        assert!(full.contains("neo_consensus_last_commit_timestamp_seconds 1798000000"));
+        assert!(full.contains("neo_consensus_primary_proposals_total 1"));
+        assert!(full.contains("neo_consensus_view_changes_total 1"));
+        assert!(full.contains("neo_consensus_height 15970001"));
+        assert!(full.contains("neo_consensus_view 1"));
+        assert!(full.contains("neo_securesign_rpcs_total 2"));
+        assert!(full.contains("neo_securesign_errors_total 1"));
+        assert!(full.contains("neo_securesign_slow_rpcs_total 1"));
+        assert!(full.contains("neo_securesign_rpc_duration_ms_sum 352"));
+        assert!(full.contains("neo_securesign_last_rpc_duration_ms 310"));
+        assert!(full.contains("neo_securesign_keepalive_up 1"));
     }
 }

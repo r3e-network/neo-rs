@@ -20,28 +20,16 @@ struct RunningConsensus {
 pub(crate) struct DbftConsensusController {
     system: Arc<neo_system::NeoSystem>,
     settings: DbftSettings,
-    unified_signer: Option<Arc<UnifiedConsensusSigner>>,
+    signer: Arc<dyn ConsensusSigner>,
     running: Mutex<Option<RunningConsensus>>,
     _message_subscription: Option<MessageHandlerSubscription>,
 }
 
 impl DbftConsensusController {
-    pub(crate) fn new(system: Arc<neo_system::NeoSystem>, settings: DbftSettings) -> Self {
-        Self::build(system, settings, None)
-    }
-
-    pub(crate) fn new_with_unified_signer(
+    pub(crate) fn new_with_signer(
         system: Arc<neo_system::NeoSystem>,
         settings: DbftSettings,
-        signer: Arc<UnifiedConsensusSigner>,
-    ) -> Self {
-        Self::build(system, settings, Some(signer))
-    }
-
-    fn build(
-        system: Arc<neo_system::NeoSystem>,
-        settings: DbftSettings,
-        unified_signer: Option<Arc<UnifiedConsensusSigner>>,
+        signer: Arc<dyn ConsensusSigner>,
     ) -> Self {
         let filter = Arc::new(DbftMessageFilter::new(settings.max_block_system_fee));
         let subscription = system
@@ -57,41 +45,39 @@ impl DbftConsensusController {
         Self {
             system,
             settings,
-            unified_signer,
+            signer,
             running: Mutex::new(None),
             _message_subscription: subscription,
         }
     }
 
-    pub(crate) fn start_with_wallet(&self, wallet: Arc<dyn Wallet>) -> bool {
-        if let Some(signer) = &self.unified_signer {
-            return self.start_with_source(ConsensusSignerSource::Unified(Arc::clone(signer)));
-        }
-        self.start_with_source(ConsensusSignerSource::Wallet(wallet))
-    }
-
-    pub(crate) fn start_with_unified_signer(&self) -> bool {
-        let Some(signer) = &self.unified_signer else {
-            return false;
-        };
-        self.start_with_source(ConsensusSignerSource::Unified(Arc::clone(signer)))
-    }
-
-    fn start_with_source(&self, source: ConsensusSignerSource) -> bool {
+    pub(crate) fn start(&self) -> bool {
         let mut guard = self.running.lock();
         if guard.is_some() {
             return false;
         }
 
-        let actor =
-            ConsensusActor::new_with_source(self.system.clone(), self.settings.clone(), source);
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            warn!(
+                target: "neo",
+                "dBFT consensus start ignored outside an active Tokio runtime"
+            );
+            return false;
+        };
+
+        let actor = ConsensusActor::new_with_signer(
+            self.system.clone(),
+            self.settings.clone(),
+            Arc::clone(&self.signer),
+        );
         let cancel = CancellationToken::new();
         let manual_start = !self.settings.auto_start;
-        let task = tokio::spawn(actor.run(cancel.child_token(), manual_start));
+        let task = handle.spawn(actor.run(cancel.child_token(), manual_start));
         *guard = Some(RunningConsensus { cancel, task });
         true
     }
 
+    #[cfg(test)]
     pub(crate) fn stop(&self) -> bool {
         let mut guard = self.running.lock();
         if let Some(running) = guard.take() {
@@ -126,20 +112,10 @@ impl DbftConsensusController {
 
 impl neo_system::events::handlers::WalletChangedHandler for DbftConsensusController {
     fn wallet_provider_wallet_changed_handler(&self, wallet: Option<Arc<dyn Wallet>>) {
-        if !self.settings.auto_start {
+        if !self.settings.auto_start || wallet.is_none() {
             return;
         }
-        if self.unified_signer.is_some() {
-            // Unified signer validators (`tpm2_cng`, `remote`, `remote_tee`,
-            // `remote_tss`) are not tied to local wallet lifecycle events.
-            self.start_with_unified_signer();
-            return;
-        }
-
-        self.stop();
-        if let Some(wallet) = wallet {
-            self.start_with_wallet(wallet);
-        }
+        self.start();
     }
 }
 
@@ -195,7 +171,7 @@ fn install_mempool_filter(system: &Arc<neo_system::NeoSystem>, max_block_system_
 /// worker thread owning a `current_thread` Tokio runtime so synchronous
 /// [`ConsensusSigner::sign`] calls never panic or deadlock inside either
 /// `multi_thread` or `current_thread` caller runtimes.
-pub(crate) struct UnifiedConsensusSigner {
+pub(super) struct UnifiedConsensusSigner {
     network: u32,
     key_resolver: Arc<neo_keystore::signing::SigningKeyResolver>,
     policy_version: String,
@@ -209,7 +185,7 @@ struct UnifiedSignJob {
 }
 
 impl UnifiedConsensusSigner {
-    pub(crate) fn new(
+    pub(super) fn new(
         network: u32,
         runtime: &crate::keystore::signing_provider::NodeSignerRuntime,
     ) -> anyhow::Result<Self> {
@@ -253,7 +229,7 @@ impl UnifiedConsensusSigner {
         })
     }
 
-    pub(crate) fn phase_label(context: &neo_consensus::ConsensusSignContext) -> &'static str {
+    fn phase_label(context: &neo_consensus::ConsensusSignContext) -> &'static str {
         match context.message_type {
             ConsensusMessageType::PrepareRequest => "prepare_request",
             ConsensusMessageType::PrepareResponse => "prepare_response",

@@ -19,11 +19,14 @@ mod policy;
 mod proposal;
 mod recovery;
 pub(crate) mod rpc;
+mod secure_signer;
+mod signer_factory;
 
 #[cfg(test)]
 mod tests;
 
-pub(crate) use controller::{DbftConsensusController, UnifiedConsensusSigner};
+pub(crate) use controller::DbftConsensusController;
+pub(crate) use signer_factory::build_consensus_signer;
 
 const CONSENSUS_STATE_KEY: [u8; 1] = [0xf4];
 
@@ -82,6 +85,7 @@ fn read_carries_verification_script(
         != *prev.header.next_consensus()
 }
 
+#[cfg(test)]
 fn find_signing_key(
     wallet: &Arc<dyn Wallet>,
     validators: &[neo_cryptography::ECPoint],
@@ -97,11 +101,6 @@ fn find_signing_key(
         })
 }
 
-pub(crate) enum ConsensusSignerSource {
-    Wallet(Arc<dyn Wallet>),
-    Unified(Arc<UnifiedConsensusSigner>),
-}
-
 pub(crate) fn find_signing_key_for_signer(
     signer: &dyn neo_consensus::ConsensusSigner,
     validators: &[neo_cryptography::ECPoint],
@@ -115,9 +114,9 @@ pub(crate) fn find_signing_key_for_signer(
         })
 }
 
-pub(crate) fn ensure_unified_signer_can_validate(
+pub(super) fn ensure_signer_can_validate(
     system: &Arc<neo_system::NeoSystem>,
-    signer: &UnifiedConsensusSigner,
+    signer: &dyn neo_consensus::ConsensusSigner,
 ) -> Result<(), String> {
     let next_index = system.current_block_index().checked_add(1).ok_or_else(|| {
         "dBFT cannot start because the next block height overflows u32".to_string()
@@ -130,12 +129,13 @@ pub(crate) fn ensure_unified_signer_can_validate(
     }
     if find_signing_key_for_signer(signer, &validators).is_none() {
         return Err(format!(
-            "dBFT validator mode requires a consensus-authorized unified signer key matching a validator at next block height {next_index}"
+            "dBFT validator mode requires an unlocked validator key or consensus-authorized signer key matching a validator at next block height {next_index}"
         ));
     }
     Ok(())
 }
 
+#[cfg(test)]
 pub(crate) fn ensure_wallet_can_validate(
     system: &Arc<neo_system::NeoSystem>,
     wallet: &Arc<dyn Wallet>,
@@ -211,7 +211,7 @@ impl CandidateBlockTemplate {
 struct ConsensusActor {
     system: Arc<neo_system::NeoSystem>,
     settings: DbftSettings,
-    signer_source: ConsensusSignerSource,
+    signer: Arc<dyn neo_consensus::ConsensusSigner>,
     service: Option<ConsensusService>,
     event_rx: Option<tokio::sync::mpsc::Receiver<neo_consensus::ConsensusEvent>>,
     proposal_transactions: HashMap<UInt256, Transaction>,
@@ -234,7 +234,6 @@ struct ConsensusActor {
     recovery_path: PathBuf,
     recovery_store: Option<Arc<dyn Store>>,
     recovery_requested: bool,
-    watermark_guard: Result<Arc<neo_keystore::signing::DoubleSignGuard>, String>,
     shadow_canary: Result<Option<Arc<crate::ops::shadow_canary::ShadowCanaryGuard>>, String>,
     flight_recorder: crate::ops::flight_recorder::FlightRecorder,
 }

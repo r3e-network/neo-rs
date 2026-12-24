@@ -1,11 +1,8 @@
 use crate::config::{
-    DbftSettings, NodeConfig, resolve_application_logs_store_path,
+    DbftSettings, NodeConfig, resolve_application_logs_store_path, resolve_state_reads_store_path,
     resolve_tokens_tracker_store_path,
 };
-use crate::consensus::{
-    DbftConsensusController, UnifiedConsensusSigner, ensure_unified_signer_can_validate,
-    ensure_wallet_can_validate,
-};
+use crate::consensus::{DbftConsensusController, build_consensus_signer};
 use crate::keystore::wallet_provider::NodeWalletProvider;
 use anyhow::{Context, Result, bail};
 use neo_execution::native::ContractManagement;
@@ -17,8 +14,7 @@ use neo_rpc_server::tokens_tracker::{TokensTracker, TokensTrackerService};
 use neo_storage::persistence::Store;
 use neo_system::events::handlers::{CommittedHandler, CommittingHandler, WalletChangedHandler};
 use neo_system::state_service::StateServiceSettings;
-use neo_system::{NeoSystem, StateServiceVerification};
-use neo_wallets::WalletProvider;
+use neo_system::{NeoSystem, StateReadsConfig, StateServiceVerification};
 use std::{any::Any, fs, path::Path, sync::Arc};
 use tracing::{info, warn};
 
@@ -104,36 +100,15 @@ pub(crate) fn maybe_enable_dbft_consensus(
         );
     }
 
-    let consensus_runtime =
-        signer_runtime.filter(|rt| rt.has_purpose(&neo_keystore::signing::SignPurpose::Consensus));
-    let controller = if let Some(runtime) = consensus_runtime {
-        let unified = Arc::new(
-            UnifiedConsensusSigner::new(protocol_settings.network, runtime)
-                .context("failed to initialize unified consensus signer bridge")?,
-        );
-        ensure_unified_signer_can_validate(system, &unified).map_err(anyhow::Error::msg)?;
-        let ctrl = Arc::new(DbftConsensusController::new_with_unified_signer(
-            system.clone(),
-            settings.clone(),
-            unified,
-        ));
-        if settings.auto_start {
-            ctrl.start_with_unified_signer();
-        }
-        ctrl
-    } else {
-        let provider = wallet_provider.context(
-            "dBFT validator mode requires a wallet provider or consensus-authorized unified signer; refusing to start a node that cannot produce blocks",
-        )?;
-        let wallet = provider.get_wallet().context(
-            "dBFT validator mode requires a loaded wallet or consensus-authorized unified signer; refusing to start a node that cannot produce blocks",
-        )?;
-        ensure_wallet_can_validate(system, &wallet).map_err(anyhow::Error::msg)?;
-        Arc::new(DbftConsensusController::new(
-            system.clone(),
-            settings.clone(),
-        ))
-    };
+    let signer = build_consensus_signer(system, settings, signer_runtime, wallet_provider)?;
+    let controller = Arc::new(DbftConsensusController::new_with_signer(
+        system.clone(),
+        settings.clone(),
+        signer,
+    ));
+    if settings.auto_start {
+        controller.start();
+    }
     add_service::<DbftConsensusController, _>(
         system,
         Arc::clone(&controller),
@@ -311,6 +286,63 @@ pub(crate) fn maybe_enable_tokens_tracker(
     );
 
     Ok(Some(service))
+}
+
+pub(crate) fn maybe_enable_state_reads(
+    node_config: &NodeConfig,
+    protocol_settings: &ProtocolSettings,
+    system: &Arc<NeoSystem>,
+) -> Result<bool> {
+    let Some(section) = node_config
+        .state_reads
+        .as_ref()
+        .filter(|section| section.enabled)
+    else {
+        return Ok(false);
+    };
+
+    let network = section.network.unwrap_or(protocol_settings.network);
+    if !network_matches(network, protocol_settings, "StateReads") {
+        return Ok(false);
+    }
+
+    let defaults = StateReadsConfig::default();
+    let config = StateReadsConfig {
+        max_cached_blocks: section
+            .max_cached_blocks
+            .unwrap_or(defaults.max_cached_blocks),
+        max_cached_bytes: section
+            .max_cached_bytes
+            .unwrap_or(defaults.max_cached_bytes),
+        retention_blocks: section.retention_blocks.filter(|&w| w > 0),
+    };
+    let service = system.state_reads();
+    service.set_config(config);
+
+    let persist = section.persist.unwrap_or(true);
+    if persist {
+        let store_path =
+            resolve_state_reads_store_path(section.path.as_deref(), protocol_settings.network);
+        let store = open_feature_store(system, &store_path, "StateReads")?;
+        service.set_persistent_store(store);
+        info!(
+            target: "neo",
+            path = %store_path.display(),
+            max_cached_blocks = config.max_cached_blocks,
+            "StateReads enabled with durable feature store"
+        );
+    } else {
+        info!(
+            target: "neo",
+            max_cached_blocks = config.max_cached_blocks,
+            "StateReads enabled (memory cache only)"
+        );
+    }
+
+    // Enable only after config and persistent store are attached so persistence
+    // never starts collecting before retention limits are applied.
+    service.set_enabled(true);
+    Ok(true)
 }
 
 pub(crate) fn maybe_enable_oracle_service(

@@ -484,3 +484,31 @@ async fn mdbx_single_and_batch_mpt_state_roots_survive_reopen() {
     }
     reopened.shutdown().await.expect("reopened shutdown");
 }
+
+#[test]
+fn dbft_auto_start_accepts_remote_signer_without_unlock_wallet() {
+    let settings = ProtocolSettings::mainnet();
+    let mut cfg = crate::config::NodeConfig::default();
+    cfg.dbft = Some(crate::config::DbftSection {
+        enabled: true,
+        auto_start: Some(true),
+        remote_signer: Some(crate::config::DbftRemoteSignerSection {
+            enabled: true,
+            ..crate::config::DbftRemoteSignerSection::default()
+        }),
+        ..crate::config::DbftSection::default()
+    });
+    assert!(
+        validate_node_config(&cfg, None, None, &settings, false).is_ok(),
+        "[dbft.remote_signer] enabled must satisfy [dbft] auto_start = true without UnlockWallet"
+    );
+
+    // Without remote_signer, signer_service, or UnlockWallet, auto_start must still fail.
+    cfg.dbft.as_mut().unwrap().remote_signer = None;
+    let err = validate_node_config(&cfg, None, None, &settings, false)
+        .expect_err("auto_start without wallet or remote signer must fail");
+    assert!(
+        err.to_string().contains("remote signer"),
+        "unexpected error: {err}"
+    );
+}

@@ -32,15 +32,11 @@ impl RpcServerConsensus {
             .map_err(|error| ServerRpcError::internal_server_error().with_data(error.to_string()))?
             .ok_or_else(|| ServerRpcError::invalid_params().with_data("Consensus not enabled"))?;
 
-        let wallet = server
-            .wallet()
-            .ok_or_else(ServerRpcError::no_opened_wallet)?;
-
         if controller.is_running() {
             return Ok(Value::Bool(true));
         }
 
-        Ok(Value::Bool(controller.start_with_wallet(wallet)))
+        Ok(Value::Bool(controller.start()))
     }
 }
 

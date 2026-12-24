@@ -1,5 +1,6 @@
 use super::*;
 
+#[cfg(test)]
 use super::controller::WalletConsensusSigner;
 use super::policy::fetch_block_timestamp;
 use super::recovery::{accept_recovery_context, open_recovery_store, resolve_recovery_path};
@@ -22,13 +23,17 @@ impl ConsensusActor {
         settings: DbftSettings,
         wallet: Arc<dyn Wallet>,
     ) -> Self {
-        Self::new_with_source(system, settings, ConsensusSignerSource::Wallet(wallet))
+        Self::new_with_signer(
+            system,
+            settings,
+            Arc::new(WalletConsensusSigner::new(wallet)),
+        )
     }
 
-    pub(super) fn new_with_source(
+    pub(super) fn new_with_signer(
         system: Arc<neo_system::NeoSystem>,
         settings: DbftSettings,
-        signer_source: ConsensusSignerSource,
+        signer: Arc<dyn neo_consensus::ConsensusSigner>,
     ) -> Self {
         let recovery_path = resolve_recovery_path(&settings.recovery_logs);
         let recovery_store = open_recovery_store(&system, &settings);
@@ -37,24 +42,6 @@ impl ConsensusActor {
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| std::path::Path::new("."));
         let flight_dir = base_dir.join("flight-recorder");
-        let watermark_path = base_dir.join(format!(
-            "consensus-watermark-{:08x}.jsonl",
-            system.settings().network
-        ));
-        let watermark_guard = std::fs::create_dir_all(base_dir)
-            .map_err(|err| format!("create watermark dir '{}': {err}", base_dir.display()))
-            .and_then(|()| {
-                neo_keystore::signing::DoubleSignGuard::open(&watermark_path)
-                    .map(Arc::new)
-                    .map_err(|err| format!("open '{}': {err}", watermark_path.display()))
-            });
-        if let Err(ref err) = watermark_guard {
-            tracing::error!(
-                target: "neo::consensus",
-                error = %err,
-                "failed to open durable dBFT double-sign watermark ledger; consensus signing will fail closed"
-            );
-        }
         let shadow_canary = crate::ops::shadow_canary::ShadowCanaryGuard::from_env()
             .map(|opt| opt.map(Arc::new))
             .map_err(|err| err.to_string());
@@ -74,7 +61,7 @@ impl ConsensusActor {
         Self {
             system,
             settings,
-            signer_source,
+            signer,
             service: None,
             event_rx: None,
             proposal_transactions: HashMap::new(),
@@ -95,7 +82,6 @@ impl ConsensusActor {
             recovery_path,
             recovery_store,
             recovery_requested: false,
-            watermark_guard,
             shadow_canary,
             flight_recorder,
         }
@@ -209,12 +195,7 @@ impl ConsensusActor {
     }
 
     fn find_signing_key(&self, validators: &[neo_cryptography::ECPoint]) -> Option<u8> {
-        match &self.signer_source {
-            ConsensusSignerSource::Wallet(wallet) => find_signing_key(wallet, validators),
-            ConsensusSignerSource::Unified(signer) => {
-                find_signing_key_for_signer(signer.as_ref(), validators)
-            }
-        }
+        find_signing_key_for_signer(self.signer.as_ref(), validators)
     }
 
     fn install_service(
@@ -238,28 +219,7 @@ impl ConsensusActor {
         let validator_infos = Self::build_validator_infos(&validators);
         let my_index = self.find_signing_key(&validators);
         let network = self.system.settings().network;
-        let guard = match self.watermark_guard.as_ref() {
-            Ok(guard) => Arc::clone(guard),
-            Err(err) => {
-                tracing::error!(
-                    target: "neo::consensus",
-                    error = %err,
-                    block_index,
-                    "refusing to start dBFT round without a healthy double-sign watermark ledger"
-                );
-                self.service = None;
-                self.event_rx = None;
-                return;
-            }
-        };
-        let signer: Arc<dyn neo_consensus::ConsensusSigner> = match &self.signer_source {
-            ConsensusSignerSource::Wallet(wallet) => Arc::new(
-                WalletConsensusSigner::with_watermark(wallet.clone(), network, guard),
-            ),
-            ConsensusSignerSource::Unified(unified) => {
-                Arc::clone(unified) as Arc<dyn neo_consensus::ConsensusSigner>
-            }
-        };
+        let signer = Arc::clone(&self.signer);
 
         self.validators = validators;
         self.validator_infos.clone_from(&validator_infos);
@@ -536,6 +496,7 @@ impl ConsensusActor {
                 }
                 if new_view > self.current_view {
                     self.current_view = new_view;
+                    crate::ops::metrics::record_consensus_view_change(block_index, new_view);
                     self.reset_round_state();
                 }
                 self.export_consensus_snapshot("view_changed");
@@ -594,9 +555,22 @@ impl ConsensusActor {
             return;
         }
 
-        #[cfg(feature = "ai-diagnostics")]
-        if payload.message_type == ConsensusMessageType::Commit {
-            crate::ai_agent_host::set_unpersisted_commit(&self.system, true);
+        match payload.message_type {
+            ConsensusMessageType::Commit => {
+                crate::ops::metrics::record_consensus_commit(
+                    payload.block_index,
+                    payload.view_number,
+                );
+                #[cfg(feature = "ai-diagnostics")]
+                crate::ai_agent_host::set_unpersisted_commit(&self.system, true);
+            }
+            ConsensusMessageType::PrepareRequest => {
+                crate::ops::metrics::record_consensus_primary_proposal(
+                    payload.block_index,
+                    payload.view_number,
+                );
+            }
+            _ => {}
         }
 
         if payload.message_type == neo_consensus::ConsensusMessageType::PrepareRequest

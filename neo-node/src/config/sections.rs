@@ -98,6 +98,7 @@ pub(crate) struct NodeConfig {
     pub execution: ExecutionSection,
     pub rpc: RpcSection,
     pub application_logs: Option<ApplicationLogsSection>,
+    pub state_reads: Option<StateReadsSection>,
     pub state_service: Option<StateServiceSection>,
     pub tokens_tracker: Option<TokensTrackerSection>,
     pub oracle_service: Option<OracleServiceSection>,
@@ -396,6 +397,33 @@ pub(crate) struct ApplicationLogsSection {
     pub debug: Option<bool>,
     #[serde(alias = "UnhandledExceptionPolicy")]
     pub unhandled_exception_policy: Option<String>,
+    /// Optional sliding window of recent blocks to retain on disk (`None` keeps all history).
+    #[serde(alias = "RetentionBlocks")]
+    pub retention_blocks: Option<u32>,
+}
+
+/// Configuration for block state-reads capture (`getblockstatereads`).
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct StateReadsSection {
+    #[serde(alias = "Enabled")]
+    pub enabled: bool,
+    /// Feature-store path for durable read-sets across restarts.
+    /// Defaults to `StateReads_{0}` under the plugins data directory.
+    /// Set `persist = false` to run with the bounded in-memory cache only.
+    #[serde(alias = "Path")]
+    pub path: Option<String>,
+    #[serde(alias = "Persist")]
+    pub persist: Option<bool>,
+    #[serde(alias = "Network")]
+    pub network: Option<u32>,
+    #[serde(alias = "MaxCachedBlocks")]
+    pub max_cached_blocks: Option<usize>,
+    #[serde(alias = "MaxCachedBytes")]
+    pub max_cached_bytes: Option<usize>,
+    /// Optional sliding window of recent blocks to retain on disk (`None` keeps all history).
+    #[serde(alias = "RetentionBlocks")]
+    pub retention_blocks: Option<u32>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -434,6 +462,9 @@ pub(crate) struct TokensTrackerSection {
     pub enabled_trackers: Vec<String>,
     #[serde(alias = "UnhandledExceptionPolicy")]
     pub unhandled_exception_policy: Option<String>,
+    /// Optional sliding window of recent blocks for transfer history (`None` keeps all history).
+    #[serde(alias = "RetentionBlocks")]
+    pub retention_blocks: Option<u32>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -536,6 +567,48 @@ pub(crate) struct DbftSection {
     pub max_block_system_fee: Option<i64>,
     #[serde(alias = "UnhandledExceptionPolicy")]
     pub unhandled_exception_policy: Option<String>,
+    #[serde(alias = "RemoteSigner")]
+    pub remote_signer: Option<DbftRemoteSignerSection>,
+}
+
+/// `[dbft.remote_signer]` SecureSign workload-HMAC gRPC signer settings.
+/// Plaintext tokens are intentionally not accepted here (`deny_unknown_fields`);
+/// provide the hex-encoded token via `workload_token_file` or
+/// `SECURE_SIGN_WORKLOAD_TOKEN` environment variable.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct DbftRemoteSignerSection {
+    #[serde(alias = "Enabled")]
+    pub enabled: bool,
+    /// SecureSign endpoint (`host:port` or `http://host:port`), typically over WireGuard.
+    #[serde(alias = "Endpoint")]
+    pub endpoint: String,
+    /// Validator SEC1 public key hex (33-byte compressed recommended, optional `0x` prefix).
+    #[serde(alias = "PublicKey")]
+    pub public_key: String,
+    /// Per-RPC timeout in milliseconds (default 1000 ms).
+    #[serde(alias = "TimeoutMs")]
+    pub timeout_ms: Option<u64>,
+    #[serde(alias = "WorkloadId")]
+    pub workload_id: Option<String>,
+    #[serde(alias = "WorkloadRole")]
+    pub workload_role: Option<String>,
+    #[serde(alias = "WorkloadTokenFile")]
+    pub workload_token_file: Option<String>,
+}
+
+impl Default for DbftRemoteSignerSection {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            endpoint: String::new(),
+            public_key: String::new(),
+            timeout_ms: None,
+            workload_id: None,
+            workload_role: None,
+            workload_token_file: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -547,6 +620,7 @@ pub(crate) struct DbftSettings {
     pub max_block_size: u32,
     pub max_block_system_fee: i64,
     pub exception_policy: UnhandledExceptionPolicy,
+    pub remote_signer: Option<DbftRemoteSignerSection>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -789,5 +863,41 @@ mod privacy_section_tests {
         assert!(section.committee_epoch_id.is_none());
         let rendered = format!("{section:?}");
         assert!(rendered.contains("ml_kem_768"), "unexpected: {rendered}");
+    }
+}
+
+#[cfg(test)]
+mod remote_signer_section_tests {
+    use super::*;
+
+    #[test]
+    fn rejects_plaintext_workload_token_field() {
+        let toml_text = r#"
+endpoint = "127.0.0.1:51001"
+public_key = "02000000000000000000000000000000000000000000000000000000000000000001"
+workload_token = "deadbeef"
+"#;
+        assert!(toml::from_str::<DbftRemoteSignerSection>(toml_text).is_err());
+    }
+
+    #[test]
+    fn accepts_snake_and_pascal_case_fields() {
+        let section: DbftRemoteSignerSection = toml::from_str(
+            r#"
+Enabled = true
+Endpoint = "127.0.0.1:51001"
+PublicKey = "02aa"
+TimeoutMs = 800
+WorkloadTokenFile = "/run/secrets/securesign.token"
+"#,
+        )
+        .expect("valid RemoteSigner section");
+        assert!(section.enabled);
+        assert_eq!(section.endpoint, "127.0.0.1:51001");
+        assert_eq!(section.timeout_ms, Some(800));
+        assert_eq!(
+            section.workload_token_file.as_deref(),
+            Some("/run/secrets/securesign.token")
+        );
     }
 }

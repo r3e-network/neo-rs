@@ -165,16 +165,25 @@ pub(crate) fn validate_node_config_with_wallet(
             .path
             .as_ref()
             .is_some_and(|path| !path.is_empty());
+    let has_signer_service = config
+        .signer_service
+        .as_ref()
+        .is_some_and(|s| s.enabled);
     if let Some(ref dbft) = config.dbft {
         if dbft.enabled && dbft.auto_start.unwrap_or(false) {
-            if !has_config_wallet && !has_cli_wallet {
+            let has_remote_signer = dbft.remote_signer.as_ref().is_some_and(|r| r.enabled);
+            if !has_config_wallet && !has_cli_wallet && !has_remote_signer && !has_signer_service {
                 anyhow::bail!(
-                    "Consensus auto-start enabled but no wallet unlock configuration found. \
-                     Either configure 'UnlockWallet' section in config or disable 'AutoStart' in dBFT settings."
+                    "Consensus auto-start enabled but no wallet unlock or remote signer configuration found. \
+                     Either configure 'UnlockWallet' / '[dbft.remote_signer]' in config or disable 'AutoStart' in dBFT settings."
                 );
             }
 
-            info!("Consensus will start automatically with unlocked wallet");
+            if has_remote_signer {
+                info!("Consensus will start automatically with configured remote signer");
+            } else {
+                info!("Consensus will start automatically with unlocked wallet");
+            }
         }
 
         // Validate block size limits

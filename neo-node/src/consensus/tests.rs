@@ -25,6 +25,9 @@ async fn consensus_signs_with_the_exact_wallet_validator_key() {
         message_type: ConsensusMessageType::Commit,
         proposal_digest: Some(UInt256::from([0x42; 32])),
         commit_block_hash: true,
+        message_bytes: None,
+        unsigned_header: None,
+        tx_hashes: Vec::new(),
     };
     let data = [1, 2, 3, 4];
 
@@ -68,15 +71,18 @@ fn wallet_consensus_signer_watermark_blocks_equivocation_and_survives_restart() 
         message_type: ConsensusMessageType::Commit,
         proposal_digest: Some(UInt256::from([0xaa; 32])),
         commit_block_hash: true,
+        message_bytes: None,
+        unsigned_header: None,
+        tx_hashes: Vec::new(),
     };
     let commit_env_ctx = neo_consensus::ConsensusSignContext {
         commit_block_hash: false,
-        ..commit_block_ctx
+        ..commit_block_ctx.clone()
     };
     let recovery_ctx = neo_consensus::ConsensusSignContext {
         message_type: ConsensusMessageType::RecoveryMessage,
         commit_block_hash: false,
-        ..commit_block_ctx
+        ..commit_block_ctx.clone()
     };
 
     let sig1 = signer
@@ -129,6 +135,9 @@ fn consensus_rejects_an_account_missing_from_the_active_wallet() {
         message_type: ConsensusMessageType::Commit,
         proposal_digest: Some(UInt256::from([0x43; 32])),
         commit_block_hash: true,
+        message_bytes: None,
+        unsigned_header: None,
+        tx_hashes: Vec::new(),
     };
 
     assert!(!signer.can_sign(&missing));
@@ -287,6 +296,7 @@ async fn consensus_extensible_screen_and_prev_timestamp_ordering() {
             max_block_size: settings.max_transactions_per_block,
             max_block_system_fee: 900_000_000_000,
             exception_policy: UnhandledExceptionPolicy::Continue,
+            remote_signer: None,
         },
         wallet,
     );
@@ -532,6 +542,9 @@ fn hardware_wallet_account_without_exportable_keypair_can_sign_consensus() {
         message_type: ConsensusMessageType::PrepareRequest,
         proposal_digest: None,
         commit_block_hash: false,
+        message_bytes: None,
+        unsigned_header: None,
+        tx_hashes: Vec::new(),
     };
     let sig = signer
         .sign(b"consensus-payload", &script_hash, &ctx)
@@ -574,6 +587,7 @@ async fn rejected_proposal_fires_change_view_once_with_block_rejected_by_policy_
             max_block_size: settings.max_transactions_per_block,
             max_block_system_fee: 900_000_000_000,
             exception_policy: UnhandledExceptionPolicy::Continue,
+            remote_signer: None,
         },
         wallet,
     );
@@ -751,6 +765,7 @@ async fn primary_prepare_request_broadcasts_inv_for_proposed_transactions() {
             max_block_size: settings.max_transactions_per_block,
             max_block_system_fee: 2_000_000_000,
             exception_policy: UnhandledExceptionPolicy::Continue,
+            remote_signer: None,
         },
         wallet,
     );
@@ -827,6 +842,7 @@ async fn stale_view_changed_and_request_transactions_events_do_not_corrupt_activ
             max_block_size: settings.max_transactions_per_block,
             max_block_system_fee: 2_000_000_000,
             exception_policy: UnhandledExceptionPolicy::Continue,
+            remote_signer: None,
         },
         wallet,
     );
@@ -921,4 +937,72 @@ fn candidate_block_template_invalidates_on_height_revision_cap_and_rejected() {
     assert!(!tpl.matches(100, 7, 3, 3, 50, &rejected));
     assert!(!tpl.matches(100, 7, 3, 2, 51, &rejected));
     assert!(!tpl.matches(100, 7, 3, 2, 50, &HashSet::new()));
+}
+
+#[test]
+fn accept_recovery_context_filters_stale_and_future_heights() {
+    use super::recovery::accept_recovery_context;
+    use neo_consensus::ConsensusContext;
+
+    let settings = ProtocolSettings::testnet();
+    let make_ctx = |height: u32| {
+        let mut ctx = ConsensusContext::new(settings.network, Vec::new(), None, None);
+        ctx.block_index = height;
+        ctx
+    };
+
+    // Stale height from previously finalized block (normal on every new block).
+    assert!(accept_recovery_context(Some(make_ctx(100)), 101).is_none());
+    // Exact height matches and resumes.
+    let resumed = accept_recovery_context(Some(make_ctx(100)), 100);
+    assert_eq!(resumed.map(|c| c.block_index), Some(100));
+    // Future height is ignored.
+    assert!(accept_recovery_context(Some(make_ctx(100)), 99).is_none());
+    // None stays None.
+    assert!(accept_recovery_context(None, 100).is_none());
+}
+
+#[test]
+fn consensus_controller_start_and_empty_wallet_change_do_not_panic_without_tokio_runtime() {
+    use super::controller::DbftConsensusController;
+    use neo_system::events::handlers::WalletChangedHandler;
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    let system = rt.block_on(async {
+        neo_system::NeoSystem::new(ProtocolSettings::testnet(), None, None).expect("neo system")
+    });
+    let settings = DbftSettings {
+        recovery_logs: String::new(),
+        ignore_recovery_logs: true,
+        auto_start: true,
+        network: ProtocolSettings::testnet().network,
+        max_block_size: 262_144,
+        max_block_system_fee: 900_000_000_000,
+        exception_policy: neo_primitives::UnhandledExceptionPolicy::Ignore,
+        remote_signer: None,
+    };
+    let wallet = Arc::new(Nep6Wallet::create(
+        Some("shutdown-guard-test".to_string()),
+        None,
+        Arc::new(ProtocolSettings::testnet()),
+    ));
+    let signer: Arc<dyn ConsensusSigner> = Arc::new(WalletConsensusSigner::new(wallet));
+    let controller = DbftConsensusController::new_with_signer(system.clone(), settings, signer);
+
+    // Run on a bare OS thread with no active Tokio runtime (mimicking Drop / shutdown).
+    let handle = std::thread::spawn(move || {
+        controller.wallet_provider_wallet_changed_handler(None);
+        assert!(!controller.is_running());
+        assert!(!controller.start());
+        assert!(!controller.is_running());
+    });
+    handle
+        .join()
+        .expect("controller must not panic outside Tokio runtime");
+    rt.block_on(async {
+        system.shutdown().await.expect("system shutdown");
+    });
 }

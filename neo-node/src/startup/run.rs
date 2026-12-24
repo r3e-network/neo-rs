@@ -19,7 +19,7 @@ use super::services::maybe_enable_tee_runtime;
 use super::services::{
     apply_mempool_policy, build_channels_config, maybe_enable_application_logs,
     maybe_enable_cold_segment_height_tracker, maybe_enable_oracle_service,
-    maybe_enable_tokens_tracker, start_rpc_server_if_enabled,
+    maybe_enable_state_reads, maybe_enable_tokens_tracker, start_rpc_server_if_enabled,
     validate_contract_management_integrity,
 };
 use super::signal::parse_live_stop_height;
@@ -301,27 +301,48 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
         && let Some(storage_dir) = storage_path.as_deref()
     {
         let history_dir = std::path::Path::new(storage_dir).join("history");
-        match neo_system::state_service::FlatHistoryStore::open(
-            &history_dir,
-            neo_system::state_service::StaticFileConfig::default(),
-            read_only_storage,
-        ) {
-            Ok(history) => {
-                handlers.set_flat_history(Some(Arc::new(history)));
-                info!(
-                    target: "neo",
-                    path = %history_dir.display(),
-                    read_only = read_only_storage,
-                    "flat history reverse-changeset store attached for PathTrie proofs"
-                );
-            }
-            Err(err) => {
-                warn!(
-                    target: "neo",
-                    path = %history_dir.display(),
-                    error = %err,
-                    "failed to open flat history store; historical proofs limited to RAM undo ring"
-                );
+        let chain_tip = system.current_block_index();
+        if chain_tip > 0 && !history_dir.exists() {
+            info!(
+                target: "neo",
+                path = %history_dir.display(),
+                chain_tip,
+                "skipping flat history creation on bootstrapped chain; RAM undo ring remains active"
+            );
+        } else {
+            match neo_system::state_service::FlatHistoryStore::open(
+                &history_dir,
+                neo_system::state_service::StaticFileConfig::default(),
+                read_only_storage,
+            ) {
+                Ok(history) => {
+                    let history_next = history.next_height();
+                    if chain_tip == 0 || history_next == chain_tip.saturating_add(1) {
+                        handlers.set_flat_history(Some(Arc::new(history)));
+                        info!(
+                            target: "neo",
+                            path = %history_dir.display(),
+                            read_only = read_only_storage,
+                            "flat history reverse-changeset store attached for PathTrie proofs"
+                        );
+                    } else {
+                        info!(
+                            target: "neo",
+                            path = %history_dir.display(),
+                            chain_tip,
+                            history_next,
+                            "flat history cursor does not match chain tip; skipping disk attachment (RAM undo ring remains active)"
+                        );
+                    }
+                }
+                Err(err) => {
+                    warn!(
+                        target: "neo",
+                        path = %history_dir.display(),
+                        error = %err,
+                        "failed to open flat history store; historical proofs limited to RAM undo ring"
+                    );
+                }
             }
         }
     }
@@ -388,7 +409,7 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
     crate::ops::crash_recovery::install_crash_panic_hook(
         persistent_storage_dir.clone(),
         node_flight_recorder,
-        crash_height_atomic,
+        Arc::clone(&crash_height_atomic),
         crash_fatal_flag,
     );
 
@@ -453,6 +474,11 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
     let tokens_tracker_service =
         maybe_enable_tokens_tracker(&node_config, &protocol_settings, &system)
             .context("failed to initialise TokensTracker")?;
+
+    // Must be enabled before .acc import, block sync, and RPC startup so every
+    // canonical non-fast-sync block executed locally captures its state reads.
+    maybe_enable_state_reads(&node_config, &protocol_settings, &system)
+        .context("failed to initialise StateReads")?;
 
     maybe_enable_cold_segment_height_tracker(&system)
         .context("failed to initialise cold segment height tracker")?;
@@ -707,6 +733,7 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
         system.clone(),
         storage_path.clone(),
         health_state.clone(),
+        Some(Arc::clone(&crash_height_atomic)),
     );
 
     // Web admin console: opt-in via --admin-port / NEO_ADMIN_PORT. The facts
@@ -825,12 +852,11 @@ use early_checks::handle_early_cli_checks;
 use maintenance::{handle_post_genesis_maintenance, run_pre_p2p_bootstrap_syncs};
 #[cfg(feature = "ai-diagnostics")]
 use offline::verify_audit_log_file;
-use offline::{
-    check_onchain_hardfork_sentinel, decode_signed_le_u32, inspect_wallet_offline,
-    resolve_offline_wallet_password,
-};
 #[cfg(test)]
-use offline::{prune_storage_history_with_static_cfg, rebuild_mpt_for_store};
+use offline::{
+    decode_signed_le_u32, inspect_wallet_offline, prune_storage_history_with_static_cfg,
+    rebuild_mpt_for_store,
+};
 use offline_commands::handle_offline_cli_commands;
 use runtime_flags::configure_library_runtime_flags;
 

@@ -46,6 +46,7 @@ struct ApplicationLogsPluginSection {
     max_stack_size: Option<usize>,
     debug: Option<bool>,
     unhandled_exception_policy: Option<String>,
+    retention_blocks: Option<u32>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -76,6 +77,8 @@ struct TokensTrackerPluginSection {
     enabled_trackers: Vec<String>,
     #[serde(rename = "UnhandledExceptionPolicy")]
     unhandled_exception_policy: Option<String>,
+    #[serde(rename = "RetentionBlocks")]
+    retention_blocks: Option<u32>,
 }
 
 // `NeoFS` is not reachable through `rename_all = "PascalCase"`, so this
@@ -151,6 +154,7 @@ pub(super) fn application_logs_section_settings(
         section.max_stack_size,
         section.debug,
         section.unhandled_exception_policy.clone(),
+        section.retention_blocks,
     )
 }
 
@@ -181,6 +185,7 @@ pub(super) fn tokens_tracker_section_settings(
         section.network,
         section.enabled_trackers.clone(),
         section.unhandled_exception_policy.clone(),
+        section.retention_blocks,
     )
 }
 
@@ -213,6 +218,7 @@ pub(super) fn dbft_section_settings(section: &DbftSection, default_network: u32)
         section.max_block_size,
         section.max_block_system_fee,
         section.unhandled_exception_policy.clone(),
+        section.remote_signer.clone(),
     )
 }
 
@@ -234,6 +240,7 @@ pub(super) fn load_application_logs_plugin_settings(
         section.max_stack_size,
         section.debug,
         section.unhandled_exception_policy,
+        section.retention_blocks,
     )))
 }
 
@@ -278,6 +285,7 @@ pub(super) fn load_tokens_tracker_plugin_settings(
         section.network,
         section.enabled_trackers,
         section.unhandled_exception_policy,
+        section.retention_blocks,
     )))
 }
 
@@ -325,6 +333,7 @@ pub(super) fn load_dbft_plugin_settings(default_network: u32) -> Result<Option<D
         section.max_block_size,
         section.max_block_system_fee,
         section.unhandled_exception_policy,
+        None,
     )))
 }
 
@@ -346,6 +355,10 @@ pub(crate) fn resolve_tokens_tracker_store_path(settings: &TokensTrackerSettings
     resolve_plugin_store_path(&settings.db_path, settings.network, "TokensTracker")
 }
 
+pub(crate) fn resolve_state_reads_store_path(path: Option<&str>, network: u32) -> PathBuf {
+    resolve_plugin_store_path(path.unwrap_or("StateReads_{0}"), network, "StateReads")
+}
+
 fn format_network_path(template: &str, network: u32) -> String {
     template.replace("{0}", &format!("{network:08X}"))
 }
@@ -357,6 +370,7 @@ fn build_application_logs_settings(
     max_stack_size: Option<usize>,
     debug: Option<bool>,
     unhandled_exception_policy: Option<String>,
+    retention_blocks: Option<u32>,
 ) -> ApplicationLogsSettings {
     let path = path.unwrap_or_else(|| "ApplicationLogs_{0}".to_string());
     let network = network.unwrap_or(default_network);
@@ -367,6 +381,7 @@ fn build_application_logs_settings(
         neo_primitives::UnhandledExceptionPolicy::Ignore,
     );
     ApplicationLogsSettings::new(true, network, path, max_stack_size, debug, exception_policy)
+        .with_retention_blocks(retention_blocks.filter(|&v| v > 0))
 }
 
 fn build_state_service_settings(
@@ -405,12 +420,14 @@ fn build_tokens_tracker_settings(
     network: Option<u32>,
     enabled_trackers: Vec<String>,
     unhandled_exception_policy: Option<String>,
+    retention_blocks: Option<u32>,
 ) -> TokensTrackerSettings {
     let mut settings = TokensTrackerSettings::default();
     settings.db_path = db_path.unwrap_or_else(|| settings.db_path.clone());
     settings.track_history = track_history.unwrap_or(settings.track_history);
     settings.max_results = max_results.unwrap_or(settings.max_results);
     settings.network = network.unwrap_or(default_network);
+    settings.retention_blocks = retention_blocks.filter(|&w| w > 0);
     if !enabled_trackers.is_empty() {
         settings.enabled_trackers = enabled_trackers;
     }
@@ -430,6 +447,7 @@ fn build_dbft_settings(
     max_block_size: Option<u32>,
     max_block_system_fee: Option<i64>,
     unhandled_exception_policy: Option<String>,
+    remote_signer: Option<super::sections::DbftRemoteSignerSection>,
 ) -> DbftSettings {
     let mut settings = DbftSettings {
         recovery_logs: "ConsensusState".to_string(),
@@ -439,6 +457,7 @@ fn build_dbft_settings(
         max_block_size: MAX_BLOCK_SIZE as u32,
         max_block_system_fee: 2_000_000_000,
         exception_policy: neo_primitives::UnhandledExceptionPolicy::StopNode,
+        remote_signer,
     };
 
     if let Some(value) = recovery_logs {

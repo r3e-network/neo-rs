@@ -15,6 +15,7 @@ fn dbft_settings(network: u32) -> Option<DbftSettings> {
         max_block_size: 65_536,
         max_block_system_fee: 150_000_000_000,
         exception_policy: neo_primitives::UnhandledExceptionPolicy::StopNode,
+        remote_signer: None,
     })
 }
 

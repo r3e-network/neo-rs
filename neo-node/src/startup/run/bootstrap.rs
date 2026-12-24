@@ -178,20 +178,21 @@ pub(super) fn initialize_neo_system(
             || p.join(crate::ops::crash_recovery::CRASH_LATEST_FILE)
                 .exists()
     });
-    let hydration_mode = if !force_full_verify && !unclean_marker {
-        "trailing_window"
-    } else {
+    let use_full_chain = should_force_full_chain_hydration(force_full_verify, unclean_marker);
+    let hydration_mode = if use_full_chain {
         "full_chain"
+    } else {
+        "trailing_window"
     };
-    let system = if !force_full_verify && !unclean_marker {
-        NeoSystem::new_with_state_service_deferring_genesis_fast_hydration(
+    let system = if use_full_chain {
+        NeoSystem::new_with_state_service_deferring_genesis(
             protocol_settings.clone(),
             store_provider,
             storage_path,
             state_service_settings,
         )
     } else {
-        NeoSystem::new_with_state_service_deferring_genesis(
+        NeoSystem::new_with_state_service_deferring_genesis_fast_hydration(
             protocol_settings.clone(),
             store_provider,
             storage_path,
@@ -200,6 +201,14 @@ pub(super) fn initialize_neo_system(
     }
     .map_err(|e| anyhow::anyhow!(e.to_string()))
     .context("failed to initialise NeoSystem")?;
+    if unclean_marker && !use_full_chain {
+        warn!(
+            target: "neo",
+            hydration_mode,
+            "previous unclean exit marker detected; using trailing_window fast hydration \
+             (set NEO_VERIFY_FULL_CHAIN_ON_STARTUP=1 to force full-chain verification)"
+        );
+    }
     info!(
         target: "neo",
         hydration_mode,
@@ -235,4 +244,28 @@ pub(super) fn initialize_neo_system(
 
     apply_mempool_policy(node_config, &system);
     Ok(system)
+}
+
+fn should_force_full_chain_hydration(force_full_verify: bool, _unclean_marker: bool) -> bool {
+    // MDBX copy-on-write transactions and append-only StaticFiles preserve
+    // historical integrity across abrupt exits, and `TrailingWindow` still
+    // verifies genesis plus full hash linkage across the trailing window while
+    // `reconcile_previous_boot` handles poison-pill quarantine and JSONL tail
+    // repair. Scanning all 16M+ blocks on an unclean marker caused ~15-minute
+    // validator downtime and OOM loops under 16 GiB containers; operators can
+    // still request a full scan explicitly via `NEO_VERIFY_FULL_CHAIN_ON_STARTUP=1`.
+    force_full_verify
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_force_full_chain_hydration;
+
+    #[test]
+    fn unclean_marker_alone_keeps_trailing_window_fast_hydration() {
+        assert!(!should_force_full_chain_hydration(false, false));
+        assert!(!should_force_full_chain_hydration(false, true));
+        assert!(should_force_full_chain_hydration(true, false));
+        assert!(should_force_full_chain_hydration(true, true));
+    }
 }

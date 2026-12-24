@@ -87,3 +87,29 @@ pub(crate) fn update_mdbx_metrics(stats: &neo_storage::persistence::MdbxEnvStats
         u64::from(stats.readers_used),
     );
 }
+
+/// Records a broadcast dBFT `Commit` message in Prometheus telemetry.
+pub(crate) fn record_consensus_commit(block_index: u32, view: u8) {
+    let now_secs = neo_primitives::time_provider::unix_millis() / 1_000;
+    telemetry().record_consensus_commit(block_index, view, now_secs);
+}
+
+/// Records a broadcast dBFT `PrepareRequest` primary proposal in Prometheus telemetry.
+pub(crate) fn record_consensus_primary_proposal(block_index: u32, view: u8) {
+    telemetry().record_consensus_primary_proposal(block_index, view);
+}
+
+/// Records an observed dBFT view change in Prometheus telemetry.
+pub(crate) fn record_consensus_view_change(block_index: u32, new_view: u8) {
+    telemetry().record_consensus_view_change(block_index, new_view);
+}
+
+/// Records one SecureSign remote signing RPC attempt and its latency.
+pub(crate) fn record_securesign_rpc(duration_ms: u64, ok: bool, slow: bool) {
+    telemetry().record_securesign_rpc(duration_ms, ok, slow);
+}
+
+/// Records the outcome of a SecureSign readiness or HTTP/2 keepalive probe.
+pub(crate) fn record_securesign_keepalive(ok: bool) {
+    telemetry().record_securesign_keepalive(ok);
+}

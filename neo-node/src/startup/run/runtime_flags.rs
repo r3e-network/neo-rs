@@ -1,6 +1,5 @@
 //! One-shot library runtime flags applied at node startup.
 
-use super::*;
 
 /// Transfers explicit operator environment switches into library crates once at
 /// node startup so libraries stay free of hidden `std::env::var` reads.

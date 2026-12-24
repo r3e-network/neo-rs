@@ -143,7 +143,14 @@ pub(crate) fn spawn_metrics_pump(
     system: Arc<NeoSystem>,
     storage_path: Option<String>,
     health_state: Arc<RwLock<crate::ops::health::HealthState>>,
+    crash_height_atomic: Option<Arc<std::sync::atomic::AtomicU32>>,
 ) {
+    if let Some(ref crash_height) = crash_height_atomic {
+        crash_height.store(
+            system.current_block_index(),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
     let fatal_health_state = Arc::clone(&health_state);
     let fatal_handle = tokio::runtime::Handle::current();
     tasks
@@ -171,7 +178,14 @@ pub(crate) fn spawn_metrics_pump(
             let metrics_storage_path = storage_path.clone();
             let metrics_system = Arc::clone(&system);
             let pump_health_state = Arc::clone(&health_state);
+            let pump_crash_height = crash_height_atomic.clone();
             async move {
+                if let Some(ref crash_height) = pump_crash_height {
+                    crash_height.store(
+                        metrics_system.current_block_index(),
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
+                }
                 let tick = std::time::Duration::from_secs(1);
                 const FAST_SYNC_ENABLE_LAG: u32 = 5_000;
                 const FAST_SYNC_DISABLE_LAG: u32 = 500;
@@ -192,6 +206,9 @@ pub(crate) fn spawn_metrics_pump(
                     hb.beat();
 
                     let block_height = metrics_system.current_block_index();
+                    if let Some(ref crash_height) = pump_crash_height {
+                        crash_height.store(block_height, std::sync::atomic::Ordering::Relaxed);
+                    }
                     let header_height = metrics_system.ledger_context().highest_header_index();
                     let header_lag = header_height.saturating_sub(block_height);
                     let max_peer_height = metrics_system.max_peer_block_height().await.unwrap_or(0);
@@ -572,9 +589,20 @@ mod tests {
         let tasks = BackgroundTasks::new();
         let health_state = Arc::new(RwLock::new(crate::ops::health::HealthState::default()));
 
-        spawn_metrics_pump(&tasks, system.clone(), None, health_state);
+        let crash_height = Arc::new(std::sync::atomic::AtomicU32::new(u32::MAX));
+        spawn_metrics_pump(
+            &tasks,
+            system.clone(),
+            None,
+            health_state,
+            Some(Arc::clone(&crash_height)),
+        );
 
         assert!(tasks.shutdown(Duration::from_secs(1)).await);
+        assert_eq!(
+            crash_height.load(std::sync::atomic::Ordering::Relaxed),
+            system.current_block_index()
+        );
         system.shutdown().await.expect("system shutdown");
     }
 
