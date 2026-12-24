@@ -1,0 +1,15 @@
+{
+  "generated_at": "2026-12-23T06:59:03.689616+00:00",
+  "local": "http://127.0.0.1:20332",
+  "reference": "http://seed1.neo.org:10332",
+  "start": 15950698,
+  "end": 15950848,
+  "matched": 151,
+  "mismatches": [],
+  "missing_local": [],
+  "missing_reference": [],
+  "claimable_contiguous": {
+    "start": 15950698,
+    "end": 15950848
+  }
+}

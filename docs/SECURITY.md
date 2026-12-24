@@ -1,8 +1,8 @@
 # Neo-rs Security Documentation
 
-> **Version**: 0.15.0
-> **Last Updated**: 2026-08-29
-> **Target Compatibility**: Neo N3 v3.11.2 (NeoVM v3.11.3)
+> **Version**: 1.0.0
+> **Last Updated**: 2026-12-23
+> **Target Compatibility**: Neo N3 v3.11.6 / HF_Iara (NeoVM v3.11.3)
 
 This document provides comprehensive security information for the neo-rs project, a professional Rust implementation of the Neo N3 blockchain node.
 

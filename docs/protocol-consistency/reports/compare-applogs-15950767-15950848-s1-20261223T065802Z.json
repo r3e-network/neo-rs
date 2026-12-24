@@ -1,0 +1,15 @@
+{
+  "generated_at": "2026-12-23T06:58:02.766007+00:00",
+  "kind": "applicationlog",
+  "local": "http://127.0.0.1:20332",
+  "reference": "http://seed1.neo.org:10332",
+  "start": 15950767,
+  "end": 15950848,
+  "stride": 1,
+  "heights": 82,
+  "compared": 86,
+  "mismatches": [],
+  "missing": [],
+  "journal": "reports\\mainnet-diff-20261223\\compare-applogs-15950767-15950848.jsonl",
+  "pass": true
+}

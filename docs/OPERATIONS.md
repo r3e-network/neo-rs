@@ -41,7 +41,7 @@ Practical checks and routines for running the `neo-node` daemon in production.
 - To verify the MDBX backend is reachable/writable, run `neo-node --check-storage --config <path>`; it will open the configured backend and exit.
 - Shortcut: `neo-node --check-all --config <path>` runs both checks.
 - For bundled configs, `make preflight` runs `--check-all` against MainNet and TestNet samples.
-- `--fast-sync` (or `[fast_sync] enabled = true`) bootstraps from NCSP (`.ncsp` + `ML-DSA-65` `.ncsp.sig`) or NGD `.acc` data packages automatically — see [fast-sync.md](fast-sync.md).
+- A missing or empty MainNet/TestNet storage directory starts fast sync automatically. `--fast-sync` (or `[fast_sync] enabled = true`) requests the same bootstrap on a later start. `NCSP v2` import refuses to wipe a store that already has chain data. See [fast-sync.md](fast-sync.md).
 - Control import durability checkpoints with `NEO_IMPORT_FLUSH_INTERVAL` (default `10000` blocks). Lower values reduce recovery loss window after crashes at the cost of throughput.
 - With `--storage <path>`, each import checkpoint flush verifies persisted height/hash from on-disk storage; import aborts immediately on mismatch.
 - During import progress logs, `local_view_height` is the in-process view and can be ahead of on-disk state between flush checkpoints.

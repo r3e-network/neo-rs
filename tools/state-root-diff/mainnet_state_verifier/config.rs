@@ -123,20 +123,32 @@ impl RpcEndpoint {
         &self,
         calls: Vec<(String, &'static str, Value)>,
     ) -> Result<HashMap<String, Value>> {
-        let mut last_error = None;
-        for attempt in 0..4 {
-            match self.call_batch_once(&calls).await {
-                Ok(values) => return Ok(values),
-                Err(error) => {
-                    last_error = Some(error);
-                    if attempt < 3 {
-                        tokio::time::sleep(Duration::from_millis(250 * (attempt + 1))).await;
+        // Public C# seeds currently reject JSON-RPC batches larger than 10.
+        const MAX_RPC_BATCH: usize = 10;
+        let mut merged = HashMap::with_capacity(calls.len());
+        for chunk in calls.chunks(MAX_RPC_BATCH) {
+            let mut last_error = None;
+            let mut values = None;
+            for attempt in 0..4 {
+                match self.call_batch_once(chunk).await {
+                    Ok(chunk_values) => {
+                        values = Some(chunk_values);
+                        break;
+                    }
+                    Err(error) => {
+                        last_error = Some(error);
+                        if attempt < 3 {
+                            tokio::time::sleep(Duration::from_millis(250 * (attempt + 1))).await;
+                        }
                     }
                 }
             }
+            let chunk_values = values
+                .ok_or_else(|| last_error.expect("at least one RPC attempt was made"))
+                .with_context(|| format!("{} RPC batch failed after four attempts", self.name))?;
+            merged.extend(chunk_values);
         }
-        Err(last_error.expect("at least one RPC attempt was made"))
-            .with_context(|| format!("{} RPC batch failed after four attempts", self.name))
+        Ok(merged)
     }
 
     async fn call_batch_once(

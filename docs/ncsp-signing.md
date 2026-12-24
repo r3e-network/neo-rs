@@ -4,7 +4,7 @@ The NCSP signing system creates an `ML-DSA-65` operator key, signs `.ncsp` packa
 
 ## Overview
 
-Import of an `NCSP v2` package requires a pinned public key and a valid `<package>.ncsp.sig`. This tool is the operator path that produces those files.
+Import of an `NCSP v2` package requires a valid `<package>.ncsp.sig`. The verifying key is `NEO_NCSP_ML_DSA_PUBKEY` when that variable is set, otherwise the published MainNet key. This tool is the operator path that produces the key and signature files.
 
 The signed message is domain-separated:
 

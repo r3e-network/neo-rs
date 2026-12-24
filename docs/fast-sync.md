@@ -110,8 +110,10 @@ supplied a package, so no automatic selection runs.
    entry is ignored. The signed `NCSP v2` catalog also requires a matching
    `config.json.sig`.
 2. **Local height check** — if the local chain is already at or above the
-   catalog tip, the bootstrap is a no-op and the node starts normally. This
-   makes `[fast_sync] enabled = true` safe to leave on across restarts.
+   catalog tip, the bootstrap is a no-op and the node starts normally. An
+   `NCSP v2` package refuses to wipe a store whose height is already greater
+   than `0`. A lagging node must catch up over P2P, or the operator must
+   start from an empty `--storage` directory.
 3. **Package selection** — the smallest package the local chain can resume
    from: a tail increment whose `start <= local height < end` (largest `start`
    wins), or the full archive otherwise. The importer skips records at or

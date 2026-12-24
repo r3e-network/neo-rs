@@ -1,8 +1,48 @@
 # Protocol consistency status
 
-Updated: 2026-11-22
+Updated: 2026-12-23
 
-## Contiguous persisted-root sweep (2026-11-20) — authoritative range evidence
+## Contiguous persisted-root sweep (2026-12-23) — authoritative range evidence
+
+**Verdict: PASS.** The offline state-root sweep compared every persisted root in
+`data/mainnet-fullsync` against C# `getstateroot` values through the live tip
+available at stop time, with zero mismatches and exit code 0.
+
+| Item | Value |
+|------|-------|
+| Report | `reports/mainnet-full-height-20261223/summary.md` + `sweep-0-15950486.json` |
+| Tool | `state-root-sweep` (`tools/state-root-diff`), release build, Rust 1.100.0 |
+| Database | `data/mainnet-fullsync`, opened **read-only** (`mutation_options=none`) |
+| Reference | `data/reference_stateroots_to_tip.jsonl` (15,950,487 C# rows) |
+| Range | **[0, 15950486] inclusive** — 15,950,487 heights |
+| Result | 15,950,487 compared / 15,950,487 matched / **0 mismatches**; 0 missing local, 0 missing reference, 0 decode errors; first mismatch: none |
+| Exit | sweep 0; `sweep_complete=true` |
+
+The store was already synced through `15929943`. This run downloaded the missing
+C# roots, caught the node up over P2P with `--state-root`, then compared every
+height. **Tip-level state-root equality is proven for `[0, 15950486]`.** The live
+network continues past that height. This is still not a 100% protocol claim:
+the application-log lane remains open.
+
+## Differential catch-up (2026-12-23 afternoon)
+
+**Verdict: state roots PASS through `15950967`.** Follow-up sweeps, two-RPC
+compares, live application logs, tip StateService checks, and the isolated
+C# v3.11.6 parity suite found no divergence. Fresh receipt replay **PASS
+`[0, 44538]`**.
+
+| Lane | Range | Result |
+|------|-------|--------|
+| Persisted-root catch-up | `[15950487, 15950967]` | PASS, 481 / 481; combined claim `[0, 15950967]` |
+| Two-RPC `getstateroot` | `[15950487, 15950967]` | PASS |
+| Live `getapplicationlog` | `[15950656, 15950967]` | PASS |
+| Tip `findstates` / `getstate` / `verifyproof` | tip `15950842` | PASS; proof bytes differ, cross-verify succeeds |
+| `run_parity_suite.py --suite all --release` | isolated vectors | PASS, 10,147 / 0; coverage 196/196, 43/43, 130/130 |
+| Fresh receipt replay | `[0, 44538]` | PASS, 44,539 blocks / 1,589 txs / 90,667 receipts |
+
+Campaign record: `reports/mainnet-diff-20261223/summary.md`.
+
+## Contiguous persisted-root sweep (2026-11-20) — historical range evidence
 
 **Verdict: PASS.** The offline state-root sweep compared every persisted root in
 the completed MainNet replay DB against the C# reference file over the full ACC
@@ -59,9 +99,12 @@ the import aborts at the first mismatch or missing reference row.
 
 ## Behaviour lane (application logs) — OPEN
 
-**Status: not passed.** The last full compare stopped at height 44538 (see below);
-`docs/protocol-consistency/reports/` holds no completed applog journal. This lane
-(not state roots) is the main remaining gap to a behaviour-level equivalence claim.
+**Status: not passed for the full historical range.** Live logs match C# for
+`[15950656, 15950967]` after ApplicationLogs was enabled on the synced store.
+Fresh receipt replay **PASS `[0, 44538]`** (44,539 blocks, 1,589 transactions,
+90,667 receipts, 0 mismatches). Heights `[44539, 15950655]` still have no local
+ApplicationLogs and no receipt replay. The previous full compare stopped at
+height 44538 (see below).
 
 `compare-applogs` is in `scripts/verify-protocol-consistency.py`. The first import
 (blocks 0..=300,000) stored no logs: `.acc` import enables fast sync, and
@@ -107,8 +150,8 @@ What is true today:
 | L2 C# golden state-root checkpoints | Committed: `tests/fixtures/protocol_consistency/csharp_stateroot_goldens.jsonl` (230 heights) |
 | L2 online golden drift check | `python scripts/verify-protocol-consistency.py verify-goldens-online` |
 | L2 sparse local vs goldens while syncing | In progress — all goldens ≤ current tip matched |
-| L3 contiguous Rust↔C# `[0, H]` | **Persisted-root sweep PASS [0, 13,141,250]** (offline, read-only DB, 0 mismatches; `reports/mainnet-replay-root-sweep`). Fresh in-import / two-RPC provenance and tip catch-up still pending |
-| L4 continuous tip validation | Tooling exists; needs tip catch-up |
+| L3 contiguous Rust↔C# `[0, H]` | **Persisted-root sweep PASS [0, 15,950,967]** (offline, read-only DB, 0 mismatches). Two-RPC provenance for the tip gap `[15950487, 15950967]` also passed |
+| L4 continuous tip validation | Tooling exists; live tip continues past `15950967` |
 
 ## Retired divergences (matched in the 2026-11-20 sweep)
 
@@ -134,10 +177,11 @@ post-Huyao activation).
 The contiguous state-root range is verified; a policy-grade "100% to tip" claim
 (`docs/PROTOCOL_CONSISTENCY.md`) still requires closing these lanes:
 
-1. **Behaviour lane** — fail-closed `compare-applogs` over the full replayed range (last stopped at 44538); commit the journal under `docs/protocol-consistency/reports/`.
-2. **Fresh provenance + tip catch-up** — the sweep is offline persisted-root equality; re-run the in-import gate / two-RPC compare and extend `H` to the live tip (L4).
-3. **Post-Huyao activation** — the testnet preset carries `hf_huyao = 21,560,000` (the height every T5 seed reports on Neo 3.11.3; the fork activates on T5 a few thousand blocks after 21,512,871). The mainnet preset keeps `hf_huyao = None` until the MainNet seeds (3.10.2) publish a height. The replayed range is still pre-Huyao, so the dynamic-pricing path has yet to be replay-verified on-chain once T5 crosses the height.
-4. **Exact-vector CI gate** — `neo-vm/tests/vm_vector_regression.rs` provides an always-on Rust-side corpus gate in `ci.yml`; the authoritative C# per-vector differential lane runs via `tools/parity-oracle` and `scripts/vm-diff.py`.
+1. **Behaviour lane** — receipt replay **PASS `[0, 44538]`**. Live logs match for `[15950656, 15950967]`. Historical receipts / application logs for `[44539, 15950655]` are still open.
+2. **Tip catch-up** — persisted roots and two-RPC compares currently stop at `15950967`. The live network continues past that height.
+3. **Historical StateService proofs** — the live store is pruning mode, so `findstates` against old roots returns `Unknown state root`. Tip values match C#.
+4. **Post-Huyao activation** — MainNet `hf_huyao = 15,990,000`. The verified range is still pre-Huyao, so the on-chain dynamic-pricing path is not yet replay-verified.
+5. **Exact-vector CI gate** — `neo-vm/tests/vm_vector_regression.rs` provides an always-on Rust-side corpus gate in `ci.yml`; the 2026-12-23 `tools/parity-oracle` suite passed 10,147 / 10,147.
 
 ## How to raise the claimable `H`
 

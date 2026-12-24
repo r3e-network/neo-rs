@@ -195,6 +195,11 @@ Data_MPT_*/
 # Temporary replay data
 state-root-diff-memory/
 
+# Local tool caches and runtime leftovers that are not sources
+/.wrangler/
+/Microsoft/
+/neo-node/consensus-watermark-*.jsonl
+
 # Local agent workflows and parity oracle build outputs
 /.agents/
 /tools/parity-oracle/csharp-oracle/bin/

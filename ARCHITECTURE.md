@@ -1,8 +1,8 @@
 # Neo-rs Architecture
 
 > **Version**: 1.0.0  
-> **Last Updated**: 2026-12-22  
-> **Target Compatibility**: Neo N3 v3.11.3 (NeoVM v3.11.3)
+> **Last Updated**: 2026-12-23  
+> **Target Compatibility**: Neo N3 v3.11.6 / HF_Iara (NeoVM v3.11.3). CI surface-parity jobs still pin the published v3.11.2/v3.11.3 tags unless `NEO_CSHARP_REF` is overridden.
 
 This document describes the architecture of the `neo-rs` project, an AI-driven Rust implementation of the Neo N3 blockchain full node. Crate composition below reflects the 19 workspace members in the root `Cargo.toml`.
 

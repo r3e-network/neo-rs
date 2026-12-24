@@ -88,6 +88,8 @@ enum Mode {
         tip_lag: u32,
         #[arg(long, default_value = "target/state-verification/hf-receipt-tip/run")]
         out_dir: PathBuf,
+        #[arg(long, default_value = "canonical")]
+        execution_mode: String,
     },
     HistReceipts {
         #[arg(
@@ -107,6 +109,8 @@ enum Mode {
         stride: u32,
         #[arg(long, default_value = "target/state-verification/hf-receipt-hist/run")]
         out_dir: PathBuf,
+        #[arg(long, default_value = "canonical")]
+        execution_mode: String,
     },
 }
 
@@ -216,7 +220,7 @@ struct LocalRunner {
 }
 
 impl LocalRunner {
-    fn open(data_path: &Path, checkpoint_tip: bool) -> Result<Self> {
+    fn open(data_path: &Path, checkpoint_tip: bool, execution_mode: ExecutionMode) -> Result<Self> {
         fs::create_dir_all(data_path)?;
         let settings = ProtocolSettings::mainnet();
         let state_settings = StateServiceSettings {
@@ -252,7 +256,7 @@ impl LocalRunner {
             )
         }
         .map_err(|e| anyhow::anyhow!("failed to open NeoSystem at {}: {e}", data_path.display()))?;
-        system.set_execution_mode(ExecutionMode::Canonical);
+        system.set_execution_mode(execution_mode);
         let state_handlers = system
             .state_commit_handlers()
             .context("state commit handlers not registered")?;
@@ -951,13 +955,14 @@ async fn run_tip_receipts(
     end_arg: Option<u32>,
     tip_lag: u32,
     out_dir: PathBuf,
+    execution_mode: ExecutionMode,
 ) -> Result<()> {
     fs::create_dir_all(&out_dir)?;
     let summary = Arc::new(SummaryGuard::new(out_dir.join("summary.json")));
     let rpc = Arc::new(RpcClient::new()?);
     let runner = tokio::task::spawn_blocking({
         let store_path = store_path.clone();
-        move || LocalRunner::open(&store_path, true)
+        move || LocalRunner::open(&store_path, true, execution_mode)
     })
     .await??;
     let local_height = runner
@@ -1144,6 +1149,7 @@ async fn run_hist_receipts(
     window_radius: u32,
     stride: u32,
     out_dir: PathBuf,
+    execution_mode: ExecutionMode,
 ) -> Result<()> {
     fs::create_dir_all(&out_dir)?;
     let summary = Arc::new(SummaryGuard::new(out_dir.join("summary.json")));
@@ -1154,7 +1160,7 @@ async fn run_hist_receipts(
             // Ensure we start from a clean store.
             fs::remove_dir_all(&store_path)?;
         }
-        LocalRunner::open(&store_path, false)
+        LocalRunner::open(&store_path, false, execution_mode)
     })
     .await??;
 
@@ -1326,7 +1332,13 @@ async fn main() -> Result<()> {
             end,
             tip_lag,
             out_dir,
-        } => run_tip_receipts(store, start, end, tip_lag, out_dir).await,
+            execution_mode,
+        } => {
+            let parsed_mode: ExecutionMode = execution_mode
+                .parse()
+                .map_err(|e: String| anyhow::anyhow!(e))?;
+            run_tip_receipts(store, start, end, tip_lag, out_dir, parsed_mode).await
+        }
         Mode::HistReceipts {
             store,
             package,
@@ -1335,7 +1347,11 @@ async fn main() -> Result<()> {
             window_radius,
             stride,
             out_dir,
+            execution_mode,
         } => {
+            let parsed_mode: ExecutionMode = execution_mode
+                .parse()
+                .map_err(|e: String| anyhow::anyhow!(e))?;
             run_hist_receipts(
                 store,
                 package,
@@ -1344,6 +1360,7 @@ async fn main() -> Result<()> {
                 window_radius,
                 stride,
                 out_dir,
+                parsed_mode,
             )
             .await
         }

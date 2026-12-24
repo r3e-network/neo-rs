@@ -8,7 +8,7 @@ AI-driven Neo N3 blockchain full node and CLI tools, written in Rust.
 
 [![Build Status](https://github.com/r3e-network/neo-rs/workflows/CI/badge.svg)](https://github.com/r3e-network/neo-rs/actions)
 [![Release](https://img.shields.io/badge/release-v1.0.0-brightgreen.svg)](https://github.com/r3e-network/neo-rs/releases/tag/v1.0.0)
-[![Neo N3 Parity](https://img.shields.io/badge/Neo%20N3-v3.11.3%20parity-blue.svg)](https://github.com/neo-project/neo/releases/tag/v3.11.3)
+[![Neo N3 Parity](https://img.shields.io/badge/Neo%20N3-v3.11.6%20Iara-blue.svg)](https://github.com/neo-project/neo/releases/tag/v3.11.6)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Rust Version](https://img.shields.io/badge/rust-1.100+-blue.svg)](https://www.rust-lang.org)
 
@@ -280,7 +280,7 @@ what is trusted and how to embed the module.
 | 0.17.0         | 3.10.1         | [`v3.10.1`](https://github.com/neo-project/neo/releases/tag/v3.10.1) (presets & serialization validated) |
 | 0.4.x          | 3.8.2          | [`ede620e`](https://github.com/neo-project/neo/commit/ede620e5722c48e199a0f3f2ab482ae090c1b878) |
 
-The current tree targets C# Neo [v3.11.3](https://github.com/neo-project/neo/releases/tag/v3.11.3) with NeoVM [v3.11.3](https://github.com/neo-project/neo-vm/releases/tag/v3.11.3). CI diffs the native contract methods (`128/128`), syscalls (`43/43`), P2P commands (`23/23`) and opcodes (`196/196`) against those tags on every change (`scripts/verify-*-parity.py`), backed by an `11,189`-case live C# `v3.11.3` differential oracle (`tools/parity-oracle`) and `32,832` 3-way cross-client differential fuzz vectors (`neo-rs` vs `neo-csharp v3.11.3` vs `neo-go v0.124.0`). This implementation maintains byte-for-byte serialization compatibility with the official C# Neo implementation for blocks, transactions, and P2P messages.
+The current tree implements C# Neo [v3.11.6](https://github.com/neo-project/neo/releases/tag/v3.11.6) / HF_Iara rules with NeoVM [v3.11.3](https://github.com/neo-project/neo-vm/releases/tag/v3.11.3). CI surface-parity jobs still diff native methods, syscalls, P2P commands, and opcodes against the published v3.11.2/v3.11.3 tags unless `NEO_CSHARP_REF` is overridden. The live differential oracle and 3-way fuzz harness remain the recorded v3.11.3 evidence until a v3.11.6 replay is published. This implementation maintains byte-for-byte serialization compatibility with the official C# Neo implementation for blocks, transactions, and P2P messages.
 
 ### C# Feature Parity
 

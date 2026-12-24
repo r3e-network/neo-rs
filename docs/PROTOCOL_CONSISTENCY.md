@@ -104,6 +104,11 @@ State roots cover every storage write, but not execution output that never reach
 storage: notifications, result stacks, exception text. The behaviour lane compares
 `getapplicationlog` for the block (OnPersist/PostPersist) and every transaction.
 
+As of 2026-12-23, live ApplicationLogs on `data/mainnet-fullsync` match C# for
+`[15950656, 15950967]`. Fresh receipt replay matches C# for `[0, 44538]`.
+Heights `[44539, 15950655]` still need receipt coverage; see
+`reports/mainnet-diff-20261223/summary.md`.
+
 ```bash
 python scripts/verify-protocol-consistency.py compare-applogs \
   --local http://127.0.0.1:10332 --start 0 --end 200000 --stride 1
@@ -238,10 +243,8 @@ python scripts/continuous-stateroot-validation.py --once \
 ## Current status (authoritative)
 
 See `docs/protocol-consistency/STATUS.md`. The contiguous persisted-root sweep
-(2026-11-20) verified **[0, 13,141,250]** with zero mismatches (offline, read-only
-DB; `reports/mainnet-replay-root-sweep`), retiring the former single-height
-divergences whose `neo-core` reproducers were removed with that crate.
-**Tip-level / 100% equivalence is still not proven**: the behaviour lane
-(applog compare) stopped at 44538, the sweep is offline persisted-root equality
-rather than fresh two-RPC provenance, `H` is below the live tip, and post-Huyao
-semantics are not config-activated in the replay presets.
+(2026-12-23) verified **[0, 15,950,486]** with zero mismatches (offline, read-only
+DB; `reports/mainnet-full-height-20261223`). **State-root equality through that
+tip is proven.** **100% protocol equivalence is still not proven**: the behaviour
+lane (applog compare) remains open, and the sweep is offline persisted-root
+equality rather than a fresh genesis replay in the same session.
