@@ -2,6 +2,7 @@ use super::ImportSummary;
 use super::checkpoint::*;
 use super::env::*;
 use super::logs::*;
+use super::parallel_replay::ParallelReplayCoordinator;
 use super::run::*;
 use crate::sync::import_batching::{
     DrainTrigger, ImportDrainPolicy, MAX_EMPTY_BATCH_SIZE, clamp_empty_batch_size,
@@ -375,6 +376,51 @@ fn import_acc_stream_inner(
         system.context().enable_fast_sync_mode();
     }
 
+    let archive_last_height = declared_start
+        .saturating_add(declared_count)
+        .saturating_sub(1);
+    let target_tip_height =
+        stop_height.map_or(archive_last_height, |limit| limit.min(archive_last_height));
+    let min_log_height = system
+        .get_service::<ApplicationLogsService>()
+        .ok()
+        .flatten()
+        .and_then(|logs| logs.retention_blocks())
+        .and_then(|window| target_tip_height.checked_sub(window))
+        .map_or(0, |cutoff| cutoff.saturating_add(1));
+    let min_state_reads_height = system
+        .state_reads()
+        .retention_blocks()
+        .and_then(|window| target_tip_height.checked_sub(window))
+        .map_or(0, |cutoff| cutoff.saturating_add(1));
+
+    let initial_state_reads_enabled = system.state_reads().is_enabled();
+    if initial_state_reads_enabled {
+        system.state_reads().enable_fast_sync_mode();
+        if run.current_height == 0
+            && min_state_reads_height == 0
+            && system.state_reads().get_block(0).is_none()
+        {
+            system.state_reads().commit_empty_blocks(std::iter::once(0));
+        }
+    }
+
+    // Start dual-lane parallel feature replay when batching is enabled and at
+    // least one non-MPT feature (ApplicationLogs / TokensTracker / StateReads)
+    // is active. Lane 0 then advances chain + MPT at full fast-path speed while
+    // workers replay feature outputs off pinned MVCC snapshots in parallel.
+    run.parallel_replay = ParallelReplayCoordinator::try_start(
+        system,
+        policy.batching_enabled(),
+        min_log_height,
+        min_state_reads_height,
+    );
+    let parallel_replay_active = run.parallel_replay.is_some();
+    let parallel_logs_active = run
+        .parallel_replay
+        .as_ref()
+        .is_some_and(ParallelReplayCoordinator::logs_active);
+
     system.store().enable_fast_sync_mode();
     if let Some(handlers) = system.state_commit_handlers() {
         handlers.set_async_fast_sync_skip_journal(true);
@@ -386,7 +432,9 @@ fn import_acc_stream_inner(
         system.get_service::<neo_rpc_server::tokens_tracker::TokensTrackerService>()
     {
         tracker.store().enable_fast_sync_mode();
-        tracker.begin_batch_session();
+        if !parallel_replay_active {
+            tracker.begin_batch_session();
+        }
     }
 
     info!(
@@ -662,16 +710,40 @@ fn import_acc_stream_inner(
         Ok(())
     })();
 
+    // Finish or abort dual-lane parallel feature replay BEFORE restoring write
+    // modes and running the final checkpoint, so all workers release their MVCC
+    // snapshot pins and all handlers/state_reads flags are restored cleanly.
+    let loop_result = match loop_result {
+        Ok(()) => {
+            if let Some(replay) = run.parallel_replay.take() {
+                replay.finish(run.current_height)
+            } else {
+                Ok(())
+            }
+        }
+        Err(err) => {
+            if let Some(replay) = run.parallel_replay.take() {
+                replay.abort();
+            }
+            Err(err)
+        }
+    };
+
     // Restore write mode before the checkpoint work, so the completion path
     // never leaves the store configured for offline-only writes.
     system.store().disable_fast_sync_mode();
+    if initial_state_reads_enabled {
+        system.state_reads().disable_fast_sync_mode();
+    }
     if let Ok(Some(logs)) = system.get_service::<ApplicationLogsService>() {
         logs.store().disable_fast_sync_mode();
     }
     if let Ok(Some(tracker)) =
         system.get_service::<neo_rpc_server::tokens_tracker::TokensTrackerService>()
     {
-        if let Err(err) = tracker.end_batch_session() {
+        if !parallel_replay_active
+            && let Err(err) = tracker.end_batch_session()
+        {
             warn!(
                 target: "neo",
                 error = %err,
@@ -705,7 +777,7 @@ fn import_acc_stream_inner(
         let final_checkpoint = if run.last_verified_checkpoint == Some(expected_checkpoint) {
             expected_checkpoint
         } else {
-            flush_and_verify_checkpoint(
+            flush_and_verify_checkpoint_with_features(
                 system,
                 storage_path,
                 run.current_height,
@@ -713,6 +785,10 @@ fn import_acc_stream_inner(
                 run.imported,
                 run.skipped,
                 "final",
+                initial_state_reads_enabled,
+                parallel_logs_active,
+                min_log_height,
+                min_state_reads_height,
             )?
         };
 
@@ -917,7 +993,9 @@ fn import_acc_stream_inner(
         if let Ok(Some(tracker)) =
             system.get_service::<neo_rpc_server::tokens_tracker::TokensTrackerService>()
         {
-            if let Err(err) = tracker.end_batch_session() {
+            if !parallel_replay_active
+                && let Err(err) = tracker.end_batch_session()
+            {
                 warn!(
                     target: "neo",
                     error = %err,
@@ -925,6 +1003,9 @@ fn import_acc_stream_inner(
                 );
             }
             tracker.flush();
+        }
+        if initial_state_reads_enabled {
+            system.state_reads().flush();
         }
         info!(
             target: "neo",

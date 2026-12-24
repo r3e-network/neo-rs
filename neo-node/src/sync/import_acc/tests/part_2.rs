@@ -655,3 +655,633 @@ async fn streaming_acc_zip_mixed_tx_and_empty_batches_match_canonical_single_blo
     node_single.close().await;
     node_zip.close().await;
 }
+
+/// Full 5-store differential parity test comparing canonical single-block
+/// import against dual-lane parallel feature replay across Chain + MPT
+/// StateRoots + ApplicationLogs + TokensTracker (NEP-17/NEP-11 + history) +
+/// persistent StateReads.
+#[tokio::test(flavor = "multi_thread")]
+async fn dual_lane_parallel_replay_matches_canonical_across_all_five_fura_stores() {
+    use neo_cryptography::MerkleTree;
+    use neo_execution::{GasToken, NativeContract, NeoToken};
+    use neo_primitives::WitnessScope;
+    use neo_protocol::payloads::{Signer, Transaction};
+    use neo_rpc_server::tokens_tracker::{
+        TokensTracker, TokensTrackerService, TokensTrackerSettings,
+    };
+    use neo_system::StateReadsConfig;
+    use neo_vm::ScriptBuilder;
+    use std::collections::BTreeMap;
+
+    let build_transfer_tx = |signer: &KeyPair,
+                             consensus: UInt160,
+                             network: u32,
+                             nonce: u32,
+                             valid_until: u32,
+                             contract: UInt160,
+                             to: UInt160,
+                             amount: i64| {
+        let mut sb = ScriptBuilder::new();
+        sb.emit_opcode(OpCode::PUSHNULL);
+        sb.emit_push_int(amount);
+        sb.emit_push(to.as_byte_slice());
+        sb.emit_push(consensus.as_byte_slice());
+        sb.emit_push_int(4);
+        sb.emit_opcode(OpCode::PACK);
+        sb.emit_push_int(neo_primitives::CallFlags::ALL.bits() as i64);
+        sb.emit_push(b"transfer");
+        sb.emit_push(contract.as_byte_slice());
+        sb.emit_syscall("System.Contract.Call").expect("syscall");
+        sb.emit_opcode(OpCode::ASSERT);
+
+        let mut tx = Transaction::new();
+        tx.set_nonce(nonce);
+        tx.set_valid_until_block(valid_until);
+        tx.set_system_fee(10_000_000);
+        tx.set_network_fee(1_000_000);
+        tx.set_script(sb.to_array());
+        tx.set_signers(vec![Signer::new(consensus, WitnessScope::CALLED_BY_ENTRY)]);
+        let mut sign_data = Vec::with_capacity(36);
+        sign_data.extend_from_slice(&network.to_le_bytes());
+        sign_data.extend_from_slice(&tx.hash().to_bytes());
+        let sig = signer.sign(&sign_data).expect("sign tx");
+        let mut invocation = vec![OpCode::PUSHDATA1.byte(), sig.len() as u8];
+        invocation.extend_from_slice(&sig);
+        let pubkey = signer.get_public_key_point().expect("validator pubkey");
+        tx.set_witnesses(vec![Witness::new_with_scripts(
+            invocation,
+            Contract::create_multi_sig_redeem_script(1, std::slice::from_ref(&pubkey)),
+        )]);
+        tx
+    };
+
+    let sign_block = |signer: &KeyPair,
+                      network: u32,
+                      consensus: UInt160,
+                      index: u32,
+                      prev_hash: UInt256,
+                      txs: Vec<Transaction>| {
+        let mut header = Header::new();
+        header.set_index(index);
+        header.set_prev_hash(prev_hash);
+        header.set_next_consensus(consensus);
+        header.set_timestamp(GENESIS_TIMESTAMP_MS + u64::from(index) * 15_000);
+        if !txs.is_empty() {
+            let hashes: Vec<UInt256> = txs.iter().map(Transaction::hash).collect();
+            let root = MerkleTree::compute_root(&hashes).expect("merkle root");
+            header.set_merkle_root(root);
+        }
+        let mut sign_data = Vec::with_capacity(36);
+        sign_data.extend_from_slice(&network.to_le_bytes());
+        sign_data.extend_from_slice(&header.hash().to_bytes());
+        let sig = signer.sign(&sign_data).expect("sign header");
+        let mut invocation = vec![OpCode::PUSHDATA1.byte(), sig.len() as u8];
+        invocation.extend_from_slice(&sig);
+        let pubkey = signer.get_public_key_point().expect("validator pubkey");
+        header.witness = Witness::new_with_scripts(
+            invocation,
+            Contract::create_multi_sig_redeem_script(1, std::slice::from_ref(&pubkey)),
+        );
+        Block {
+            header,
+            transactions: txs,
+        }
+    };
+
+    let attach_fura_features = |node: &TestNode, dir: &std::path::Path| -> (Arc<dyn Store>, Arc<dyn Store>) {
+        let tracker_path = dir.join("tokens-tracker");
+        let tracker_store = node
+            .system
+            .store_provider()
+            .get_store(tracker_path.to_str().unwrap())
+            .expect("open tracker store");
+        let mut tracker_settings = TokensTrackerSettings::default();
+        tracker_settings.network = node.network;
+        tracker_settings.track_history = true;
+        tracker_settings.enabled_trackers = vec!["NEP-17".to_string(), "NEP-11".to_string()];
+        let tracker = Arc::new(TokensTracker::new(
+            tracker_settings.clone(),
+            Arc::clone(&tracker_store),
+            Arc::clone(&node.system),
+        ));
+        node.system
+            .register_committing_handler(
+                Arc::clone(&tracker) as Arc<dyn CommittingHandler + Send + Sync>,
+            )
+            .expect("register tracker committing");
+        node.system
+            .register_committed_handler(
+                Arc::clone(&tracker) as Arc<dyn CommittedHandler + Send + Sync>,
+            )
+            .expect("register tracker committed");
+        let tracker_service = Arc::new(TokensTrackerService::with_runtime(
+            tracker_settings,
+            Arc::clone(&tracker_store),
+            tracker,
+        ));
+        node.system
+            .add_service::<TokensTrackerService, _>(tracker_service)
+            .expect("register tracker service");
+
+        let reads_path = dir.join("state-reads");
+        let reads_store = node
+            .system
+            .store_provider()
+            .get_store(reads_path.to_str().unwrap())
+            .expect("open state-reads store");
+        let state_reads = node.system.state_reads();
+        state_reads.set_config(StateReadsConfig {
+            max_cached_blocks: 4,
+            max_cached_bytes: usize::MAX,
+            retention_blocks: None,
+        });
+        state_reads.set_persistent_store(Arc::clone(&reads_store));
+        state_reads.set_enabled(true);
+        // Record genesis height 0 explicitly because TestNode::open already persisted genesis.
+        state_reads.commit_empty_blocks(std::iter::once(0));
+
+        (tracker_store, reads_store)
+    };
+
+    let dump_store = |store: &Arc<dyn Store>| -> BTreeMap<Vec<u8>, Vec<u8>> {
+        store
+            .snapshot()
+            .find(None, SeekDirection::Forward)
+            .collect()
+    };
+
+    let validator = KeyPair::generate().expect("validator keypair");
+    let root_serial = tempfile::tempdir().expect("serial tempdir");
+    let root_parallel = tempfile::tempdir().expect("parallel tempdir");
+    let node_serial = TestNode::open_with_logs_store(root_serial.path(), validator.clone(), |s| s);
+    let node_parallel =
+        TestNode::open_with_logs_store(root_parallel.path(), validator.clone(), |s| s);
+
+    let (tracker_serial, reads_serial) = attach_fura_features(&node_serial, root_serial.path());
+    let (tracker_parallel, reads_parallel) =
+        attach_fura_features(&node_parallel, root_parallel.path());
+
+    node_serial
+        .system
+        .set_execution_mode(neo_system::ExecutionMode::Canonical);
+    node_parallel
+        .system
+        .set_execution_mode(neo_system::ExecutionMode::Auto);
+
+    let alice = UInt160::from_bytes(&[0x11; 20]).expect("alice");
+    let bob = UInt160::from_bytes(&[0x22; 20]).expect("bob");
+    let gas_hash = GasToken::new().hash();
+    let neo_hash = NeoToken::new().hash();
+
+    let mut prev_hash = node_serial.tip_hash();
+    let mut blocks = Vec::new();
+    let total_blocks = 24u32;
+    for height in 1..=total_blocks {
+        let txs = match height {
+            3 | 11 | 21 => vec![build_transfer_tx(
+                &validator,
+                node_serial.consensus,
+                node_serial.network,
+                height * 10,
+                height + 20,
+                gas_hash,
+                alice,
+                50_000_000,
+            )],
+            4 | 14 | 22 => vec![build_transfer_tx(
+                &validator,
+                node_serial.consensus,
+                node_serial.network,
+                height * 10,
+                height + 20,
+                neo_hash,
+                bob,
+                1_000,
+            )],
+            7 | 18 => vec![
+                build_transfer_tx(
+                    &validator,
+                    node_serial.consensus,
+                    node_serial.network,
+                    height * 10 + 1,
+                    height + 20,
+                    gas_hash,
+                    alice,
+                    25_000_000,
+                ),
+                build_transfer_tx(
+                    &validator,
+                    node_serial.consensus,
+                    node_serial.network,
+                    height * 10 + 2,
+                    height + 20,
+                    gas_hash,
+                    bob,
+                    15_000_000,
+                ),
+            ],
+            _ => Vec::new(),
+        };
+        let block = sign_block(
+            &validator,
+            node_serial.network,
+            node_serial.consensus,
+            height,
+            prev_hash,
+            txs,
+        );
+        prev_hash = block.hash();
+        blocks.push(block);
+    }
+
+    let acc_path = root_serial.path().join("fura_parity.0.acc");
+    write_archive(&acc_path, 1, &blocks);
+
+    // Serial canonical baseline (batching disabled -> single-block canonical).
+    let summary_serial = node_serial
+        .import(&acc_path, None, test_policy(0, 10))
+        .expect("serial canonical import");
+    // Dual-lane parallel replay (batching enabled + multiple periodic checkpoints).
+    let summary_parallel = node_parallel
+        .import(&acc_path, None, test_policy(4, 10))
+        .expect("dual-lane parallel replay import");
+
+    assert_eq!(summary_serial.imported, u64::from(total_blocks));
+    assert_eq!(summary_parallel.imported, u64::from(total_blocks));
+    assert_eq!(node_serial.tip_hash(), node_parallel.tip_hash());
+
+    // 1. Chain store + MPT StateRoots byte-for-byte identical.
+    assert_eq!(
+        node_serial.chain_dump(),
+        node_parallel.chain_dump(),
+        "chain store + MPT state roots must match byte-for-byte"
+    );
+
+    // 2. ApplicationLogs store byte-for-byte identical.
+    assert_eq!(
+        node_serial.logs_dump(),
+        node_parallel.logs_dump(),
+        "application logs must match byte-for-byte"
+    );
+
+    // 3. TokensTracker store (NEP-17/NEP-11 balances + history) byte-for-byte identical.
+    let serial_tracker_dump = dump_store(&tracker_serial);
+    let parallel_tracker_dump = dump_store(&tracker_parallel);
+    assert!(
+        !serial_tracker_dump.is_empty(),
+        "tokens tracker must have indexed transfers and balances"
+    );
+    assert_eq!(
+        serial_tracker_dump, parallel_tracker_dump,
+        "tokens tracker balances and history must match byte-for-byte"
+    );
+
+    // 4. StateReads exact equality at every height 0..=total_blocks + fail-closed beyond tip.
+    let sr_serial = node_serial.system.state_reads();
+    let sr_parallel = node_parallel.system.state_reads();
+    assert_eq!(
+        sr_serial.contiguous_completed_height(),
+        Some(total_blocks),
+        "serial state_reads must cover 0..={total_blocks}"
+    );
+    assert_eq!(
+        sr_parallel.contiguous_completed_height(),
+        Some(total_blocks),
+        "parallel state_reads must cover 0..={total_blocks}"
+    );
+    for h in 0..=total_blocks {
+        let a = sr_serial
+            .get_block(h)
+            .unwrap_or_else(|| panic!("serial state_reads missing height {h}"));
+        let b = sr_parallel
+            .get_block(h)
+            .unwrap_or_else(|| panic!("parallel state_reads missing height {h}"));
+        assert_eq!(
+            a.reads, b.reads,
+            "state_reads mismatch at height {h}: serial={} keys, parallel={} keys",
+            a.reads.len(),
+            b.reads.len()
+        );
+        let is_empty_block = h == 0 || blocks[(h - 1) as usize].transactions.is_empty();
+        if is_empty_block {
+            assert!(
+                b.reads.is_empty(),
+                "empty block {h} must have empty state_reads, got {}",
+                b.reads.len()
+            );
+        } else {
+            assert!(
+                !b.reads.is_empty(),
+                "tx block {h} must capture non-empty state_reads"
+            );
+        }
+    }
+    assert!(sr_parallel.get_block(total_blocks + 1).is_none());
+
+    // 5. Persistent state_reads DB stores ONLY non-empty blocks + compact `b"R"` range table.
+    let serial_reads_disk = dump_store(&reads_serial);
+    let parallel_reads_disk = dump_store(&reads_parallel);
+    assert_eq!(
+        serial_reads_disk, parallel_reads_disk,
+        "persisted state_reads MDBX stores must match byte-for-byte"
+    );
+    let expected_non_empty_blocks = blocks.iter().filter(|b| !b.transactions.is_empty()).count();
+    assert_eq!(
+        parallel_reads_disk.len(),
+        expected_non_empty_blocks + 1,
+        "state_reads store must only contain non-empty block entries plus 1 compact range key"
+    );
+
+    // 6. StateReadsService enabled state was properly restored after import.
+    assert!(node_parallel.system.state_reads().is_enabled());
+
+    node_serial.close().await;
+    node_parallel.close().await;
+}
+
+#[tokio::test]
+async fn dual_lane_parallel_replay_sliding_window_retention_skips_ancient_logs_and_reads() {
+    use neo_cryptography::MerkleTree;
+    use neo_execution::native::{GasToken, NativeContract, NeoToken};
+    use neo_primitives::WitnessScope;
+    use neo_protocol::payloads::{Signer, Transaction};
+    use neo_rpc_server::tokens_tracker::{
+        TokensTracker, TokensTrackerService, TokensTrackerSettings,
+    };
+    use neo_system::StateReadsConfig;
+    use neo_vm::ScriptBuilder;
+    use std::collections::BTreeMap;
+
+    let build_transfer_tx = |signer: &KeyPair,
+                             consensus: UInt160,
+                             network: u32,
+                             nonce: u32,
+                             valid_until: u32,
+                             contract: UInt160,
+                             to: UInt160,
+                             amount: i64| {
+        let mut sb = ScriptBuilder::new();
+        sb.emit_opcode(OpCode::PUSHNULL);
+        sb.emit_push_int(amount);
+        sb.emit_push(to.as_byte_slice());
+        sb.emit_push(consensus.as_byte_slice());
+        sb.emit_push_int(4);
+        sb.emit_opcode(OpCode::PACK);
+        sb.emit_push_int(neo_primitives::CallFlags::ALL.bits() as i64);
+        sb.emit_push(b"transfer");
+        sb.emit_push(contract.as_byte_slice());
+        sb.emit_syscall("System.Contract.Call").expect("syscall");
+        sb.emit_opcode(OpCode::ASSERT);
+
+        let mut tx = Transaction::new();
+        tx.set_nonce(nonce);
+        tx.set_valid_until_block(valid_until);
+        tx.set_system_fee(10_000_000);
+        tx.set_network_fee(1_000_000);
+        tx.set_script(sb.to_array());
+        tx.set_signers(vec![Signer::new(consensus, WitnessScope::CALLED_BY_ENTRY)]);
+        let mut sign_data = Vec::with_capacity(36);
+        sign_data.extend_from_slice(&network.to_le_bytes());
+        sign_data.extend_from_slice(&tx.hash().to_bytes());
+        let sig = signer.sign(&sign_data).expect("sign tx");
+        let mut invocation = vec![OpCode::PUSHDATA1.byte(), sig.len() as u8];
+        invocation.extend_from_slice(&sig);
+        let pubkey = signer.get_public_key_point().expect("validator pubkey");
+        tx.set_witnesses(vec![Witness::new_with_scripts(
+            invocation,
+            Contract::create_multi_sig_redeem_script(1, std::slice::from_ref(&pubkey)),
+        )]);
+        tx
+    };
+
+    let sign_block = |signer: &KeyPair,
+                      network: u32,
+                      consensus: UInt160,
+                      index: u32,
+                      prev_hash: UInt256,
+                      txs: Vec<Transaction>| {
+        let mut header = Header::new();
+        header.set_index(index);
+        header.set_prev_hash(prev_hash);
+        header.set_next_consensus(consensus);
+        header.set_timestamp(GENESIS_TIMESTAMP_MS + u64::from(index) * 15_000);
+        if !txs.is_empty() {
+            let hashes: Vec<UInt256> = txs.iter().map(Transaction::hash).collect();
+            let root = MerkleTree::compute_root(&hashes).expect("merkle root");
+            header.set_merkle_root(root);
+        }
+        let mut sign_data = Vec::with_capacity(36);
+        sign_data.extend_from_slice(&network.to_le_bytes());
+        sign_data.extend_from_slice(&header.hash().to_bytes());
+        let sig = signer.sign(&sign_data).expect("sign header");
+        let mut invocation = vec![OpCode::PUSHDATA1.byte(), sig.len() as u8];
+        invocation.extend_from_slice(&sig);
+        let pubkey = signer.get_public_key_point().expect("validator pubkey");
+        header.witness = Witness::new_with_scripts(
+            invocation,
+            Contract::create_multi_sig_redeem_script(1, std::slice::from_ref(&pubkey)),
+        );
+        Block {
+            header,
+            transactions: txs,
+        }
+    };
+
+    let attach_features = |node: &TestNode,
+                           dir: &std::path::Path,
+                           sr_retention: Option<u32>|
+     -> Arc<dyn Store> {
+        let tracker_path = dir.join("tokens-tracker");
+        let tracker_store = node
+            .system
+            .store_provider()
+            .get_store(tracker_path.to_str().unwrap())
+            .expect("open tracker store");
+        let mut tracker_settings = TokensTrackerSettings::default();
+        tracker_settings.network = node.network;
+        tracker_settings.track_history = true;
+        tracker_settings.enabled_trackers = vec!["NEP-17".to_string(), "NEP-11".to_string()];
+        let tracker = Arc::new(TokensTracker::new(
+            tracker_settings.clone(),
+            Arc::clone(&tracker_store),
+            Arc::clone(&node.system),
+        ));
+        node.system
+            .register_committing_handler(
+                Arc::clone(&tracker) as Arc<dyn CommittingHandler + Send + Sync>,
+            )
+            .expect("register tracker committing");
+        node.system
+            .register_committed_handler(
+                Arc::clone(&tracker) as Arc<dyn CommittedHandler + Send + Sync>,
+            )
+            .expect("register tracker committed");
+        let tracker_service = Arc::new(TokensTrackerService::with_runtime(
+            tracker_settings,
+            Arc::clone(&tracker_store),
+            tracker,
+        ));
+        node.system
+            .add_service::<TokensTrackerService, _>(tracker_service)
+            .expect("register tracker service");
+
+        let reads_path = dir.join("state-reads");
+        let reads_store = node
+            .system
+            .store_provider()
+            .get_store(reads_path.to_str().unwrap())
+            .expect("open state-reads store");
+        let state_reads = node.system.state_reads();
+        state_reads.set_config(StateReadsConfig {
+            max_cached_blocks: 4,
+            max_cached_bytes: usize::MAX,
+            retention_blocks: sr_retention,
+        });
+        state_reads.set_persistent_store(reads_store);
+        state_reads.set_enabled(true);
+        if sr_retention.is_none() {
+            state_reads.commit_empty_blocks(std::iter::once(0));
+        }
+
+        tracker_store
+    };
+
+    let dump_store = |store: &Arc<dyn Store>| -> BTreeMap<Vec<u8>, Vec<u8>> {
+        store
+            .snapshot()
+            .find(None, SeekDirection::Forward)
+            .collect()
+    };
+
+    let validator = KeyPair::generate().expect("validator keypair");
+    let root_full = tempfile::tempdir().expect("full tempdir");
+    let root_windowed = tempfile::tempdir().expect("windowed tempdir");
+    let node_full = TestNode::open_with_logs_store(root_full.path(), validator.clone(), |s| s);
+    let node_windowed = TestNode::open_with_logs_store_and_retention(
+        root_windowed.path(),
+        validator.clone(),
+        Some(8),
+        |s| s,
+    );
+
+    let tracker_full = attach_features(&node_full, root_full.path(), None);
+    let tracker_windowed = attach_features(&node_windowed, root_windowed.path(), Some(6));
+
+    let alice = UInt160::from_bytes(&[0x11; 20]).expect("alice");
+    let bob = UInt160::from_bytes(&[0x22; 20]).expect("bob");
+    let gas_hash = GasToken::new().hash();
+    let neo_hash = NeoToken::new().hash();
+
+    let genesis_hash = node_full.tip_hash();
+    let mut prev_hash = genesis_hash;
+    let mut blocks = Vec::new();
+    let total_blocks = 24u32;
+    for height in 1..=total_blocks {
+        let txs = match height {
+            3 | 11 | 18 | 21 => vec![build_transfer_tx(
+                &validator,
+                node_full.consensus,
+                node_full.network,
+                height * 10,
+                height + 20,
+                gas_hash,
+                alice,
+                50_000_000,
+            )],
+            4 | 14 | 22 => vec![build_transfer_tx(
+                &validator,
+                node_full.consensus,
+                node_full.network,
+                height * 10,
+                height + 20,
+                neo_hash,
+                bob,
+                1_000,
+            )],
+            _ => Vec::new(),
+        };
+        let block = sign_block(
+            &validator,
+            node_full.network,
+            node_full.consensus,
+            height,
+            prev_hash,
+            txs,
+        );
+        prev_hash = block.hash();
+        blocks.push(block);
+    }
+
+    let acc_path = root_full.path().join("windowed_parity.0.acc");
+    write_archive(&acc_path, 1, &blocks);
+
+    let summary_full = node_full
+        .import(&acc_path, None, test_policy(4, 10))
+        .expect("full import");
+    let summary_windowed = node_windowed
+        .import(&acc_path, None, test_policy(4, 10))
+        .expect("windowed import");
+
+    assert_eq!(summary_full.imported, u64::from(total_blocks));
+    assert_eq!(summary_windowed.imported, u64::from(total_blocks));
+
+    // Chain + MPT StateRoot + full-history TokensTracker must stay 100% byte-for-byte identical.
+    assert_eq!(node_full.chain_dump(), node_windowed.chain_dump());
+    assert_eq!(dump_store(&tracker_full), dump_store(&tracker_windowed));
+
+    // ApplicationLogs retention_blocks = 8 at tip 24 => retain 17..=24, skip/prune 0..=16.
+    assert!(
+        node_windowed.logs.get_block_log(&genesis_hash).is_none(),
+        "genesis log below sliding window must be pruned once tail commits"
+    );
+    for block in &blocks {
+        let h = block.index();
+        let bh = block.hash();
+        if h <= 16 {
+            assert!(
+                node_windowed.logs.get_block_log(&bh).is_none(),
+                "block log at height {h} below retention window must be absent"
+            );
+            for tx in &block.transactions {
+                assert!(
+                    node_windowed.logs.get_transaction_log(&tx.hash()).is_none(),
+                    "tx log at height {h} below retention window must be absent"
+                );
+            }
+        } else {
+            assert_eq!(
+                node_windowed.logs.get_block_log(&bh),
+                node_full.logs.get_block_log(&bh),
+                "retained block log at height {h} must match full canonical log"
+            );
+            for tx in &block.transactions {
+                assert_eq!(
+                    node_windowed.logs.get_transaction_log(&tx.hash()),
+                    node_full.logs.get_transaction_log(&tx.hash()),
+                    "retained tx log at height {h} must match full canonical log"
+                );
+            }
+        }
+    }
+
+    // StateReads retention_blocks = 6 at tip 24 => retain 19..=24, fail-closed None for 0..=18.
+    let sr_full = node_full.system.state_reads();
+    let sr_windowed = node_windowed.system.state_reads();
+    for h in 0..=total_blocks {
+        if h <= 18 {
+            assert!(
+                sr_windowed.get_block(h).is_none(),
+                "state_reads at height {h} below retention window must fail closed (None)"
+            );
+        } else {
+            let expected = sr_full.get_block(h).expect("full state_reads");
+            let actual = sr_windowed
+                .get_block(h)
+                .unwrap_or_else(|| panic!("retained state_reads missing at height {h}"));
+            assert_eq!(actual.reads, expected.reads, "state_reads mismatch at {h}");
+        }
+    }
+
+    node_full.close().await;
+    node_windowed.close().await;
+}

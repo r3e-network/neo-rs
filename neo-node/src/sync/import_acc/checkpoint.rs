@@ -72,6 +72,7 @@ pub(super) fn verify_persisted_checkpoint(
 /// `expected_height`, so the watermark must name exactly that block; a checkpoint
 /// that committed nothing (an already verified height) only requires that the
 /// logs do not claim a block the chain has not made durable.
+#[cfg(test)]
 pub(super) fn verify_logs_watermark(
     logs: &ApplicationLogsService,
     expected_height: u32,
@@ -79,11 +80,29 @@ pub(super) fn verify_logs_watermark(
     committed_records: u64,
     reason: &str,
 ) -> Result<()> {
+    verify_logs_watermark_with_mode(
+        logs,
+        expected_height,
+        expected_hash,
+        committed_records,
+        false,
+        reason,
+    )
+}
+
+pub(super) fn verify_logs_watermark_with_mode(
+    logs: &ApplicationLogsService,
+    expected_height: u32,
+    expected_hash: &UInt256,
+    committed_records: u64,
+    require_exact: bool,
+    reason: &str,
+) -> Result<()> {
     let Some((height, hash)) = logs.watermark() else {
         // Nothing committed means nothing to advance; this is also what a plugin
         // that stopped on its exception policy looks like, which must not fail
         // the import.
-        if committed_records == 0 {
+        if committed_records == 0 && !require_exact {
             return Ok(());
         }
         bail!(
@@ -95,7 +114,9 @@ pub(super) fn verify_logs_watermark(
             "flush verification failed ({reason}): application logs watermark height {height} is ahead of the checkpoint height {expected_height}"
         );
     }
-    if committed_records > 0 && (height != expected_height || hash != *expected_hash) {
+    if (committed_records > 0 || require_exact)
+        && (height != expected_height || hash != *expected_hash)
+    {
         bail!(
             "flush verification failed ({reason}): application logs watermark {height}/{hash} does not match the checkpoint {expected_height}/{expected_hash}"
         );
@@ -122,6 +143,7 @@ fn checkpoint_application_logs(
     logs: &ApplicationLogsService,
     expected_height: u32,
     expected_hash: &UInt256,
+    require_exact: bool,
     reason: &str,
 ) -> Result<(u64, u64)> {
     let flushed = logs
@@ -134,16 +156,18 @@ fn checkpoint_application_logs(
     logs.try_flush_durable()
         .map_err(|err| anyhow::anyhow!(err))
         .with_context(|| format!("durable application-logs flush failed ({reason})"))?;
-    verify_logs_watermark(
+    verify_logs_watermark_with_mode(
         logs,
         expected_height,
         expected_hash,
         flushed.records,
+        require_exact,
         reason,
     )?;
     Ok((flushed.records, flushed.bytes))
 }
 
+#[cfg(test)]
 pub(super) fn flush_and_verify_checkpoint(
     system: &Arc<NeoSystem>,
     storage_path: Option<&str>,
@@ -153,6 +177,35 @@ pub(super) fn flush_and_verify_checkpoint(
     skipped: u64,
     reason: &str,
 ) -> Result<PersistedCheckpoint> {
+    flush_and_verify_checkpoint_with_features(
+        system,
+        storage_path,
+        expected_height,
+        expected_hash,
+        imported,
+        skipped,
+        reason,
+        system.state_reads().is_enabled(),
+        false,
+        0,
+        0,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn flush_and_verify_checkpoint_with_features(
+    system: &Arc<NeoSystem>,
+    storage_path: Option<&str>,
+    expected_height: u32,
+    expected_hash: &UInt256,
+    imported: u64,
+    skipped: u64,
+    reason: &str,
+    state_reads_active: bool,
+    parallel_logs_active: bool,
+    min_log_height: u32,
+    min_state_reads_height: u32,
+) -> Result<PersistedCheckpoint> {
     let started_at = Instant::now();
 
     // When `--state-root-async` is active, wait for the Stage-B MPT worker to
@@ -160,7 +213,7 @@ pub(super) fn flush_and_verify_checkpoint(
     // `local_root_index()`. No-op in synchronous commit mode.
     if let Some(handlers) = system.state_commit_handlers() {
         handlers
-            .wait_until_height(expected_height, std::time::Duration::from_secs(120))
+            .wait_until_height(expected_height, std::time::Duration::from_secs(1800))
             .map_err(|err| anyhow::anyhow!(err.to_string()))
             .with_context(|| {
                 format!("async state-root barrier failed at height {expected_height} ({reason})")
@@ -203,8 +256,15 @@ pub(super) fn flush_and_verify_checkpoint(
     let mut application_log_records = 0u64;
     let mut application_log_bytes = 0u64;
     if let Ok(Some(logs)) = system.get_service::<ApplicationLogsService>() {
-        let (records, bytes) =
-            checkpoint_application_logs(logs.as_ref(), expected_height, expected_hash, reason)?;
+        let require_exact =
+            parallel_logs_active && imported > 0 && expected_height >= min_log_height;
+        let (records, bytes) = checkpoint_application_logs(
+            logs.as_ref(),
+            expected_height,
+            expected_hash,
+            require_exact,
+            reason,
+        )?;
         application_log_records = records;
         application_log_bytes = bytes;
     }
@@ -223,6 +283,24 @@ pub(super) fn flush_and_verify_checkpoint(
             .map_err(|err| anyhow::anyhow!(err.to_string()))
             .with_context(|| format!("durable token-tracker flush failed ({reason})"))?;
     }
+    let state_reads_contiguous = if state_reads_active {
+        let state_reads = system.state_reads();
+        state_reads
+            .try_flush_durable()
+            .map_err(anyhow::Error::msg)
+            .with_context(|| format!("durable state-reads flush failed ({reason})"))?;
+        if imported > 0
+            && expected_height >= min_state_reads_height
+            && state_reads.get_block(expected_height).is_none()
+        {
+            bail!(
+                "flush verification failed ({reason}): state-reads missing expected height {expected_height}"
+            );
+        }
+        state_reads.contiguous_completed_height()
+    } else {
+        None
+    };
     let state_root_index = state_store.as_ref().map(|store| store.local_root_index());
 
     let local_checkpoint = read_local_checkpoint(system);
@@ -262,6 +340,7 @@ pub(super) fn flush_and_verify_checkpoint(
         persisted_hash = %persisted.hash,
         local_view_height = local_checkpoint.height,
         state_root_index = ?state_root_index,
+        state_reads_contiguous = ?state_reads_contiguous,
         verification_source,
         application_log_records,
         application_log_bytes,

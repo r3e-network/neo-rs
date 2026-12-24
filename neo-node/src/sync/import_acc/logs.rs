@@ -154,6 +154,7 @@ pub(super) fn persist_single_block(
     system: &Arc<NeoSystem>,
     parent: Option<UInt256>,
     decoded: DecodedBlock,
+    retain_block_for_replay: bool,
 ) -> Result<UnitOutcome> {
     let meta = decoded.meta;
     preflight_link(parent, &meta)?;
@@ -164,43 +165,67 @@ pub(super) fn persist_single_block(
             .verify_imported_block(None, &decoded.block)
             .map_err(anyhow::Error::msg)?;
     }
-    let unit = LogsUnit::begin(system)?;
-    match system.persist_block_without_runtime_cache_discarding_receipts(decoded.block) {
-        Ok(()) => {
-            unit.finish()
-                .with_context(|| format!("failed to record the logs of block {}", meta.index))?;
-            Ok(UnitOutcome {
+    if retain_block_for_replay {
+        let block = Arc::new(decoded.block);
+        let retained = Arc::clone(&block);
+        match system.persist_block_batch_arcs_without_runtime_cache(vec![block]) {
+            Ok(_) => Ok(UnitOutcome {
                 accepted: 1,
                 height: meta.index,
                 hash: meta.hash,
-            })
+                committed_blocks: vec![retained],
+            }),
+            Err(err) => {
+                let poisoned = system.is_persistence_poisoned();
+                Err(anyhow::anyhow!(err)).with_context(|| {
+                    format!(
+                        "failed to persist imported block {} (persistence poisoned: {poisoned})",
+                        meta.index
+                    )
+                })
+            }
         }
-        Err(err) => {
-            // A failure after execution started poisons the system: it must not
-            // be retried, and no serial fallback may run. The unit is aborted so
-            // nothing is left claiming this block.
-            let poisoned = system.is_persistence_poisoned();
-            unit.abort();
-            Err(anyhow::anyhow!(err)).with_context(|| {
-                format!(
-                    "failed to persist imported block {} (persistence poisoned: {poisoned})",
-                    meta.index
-                )
-            })
+    } else {
+        let unit = LogsUnit::begin(system)?;
+        match system.persist_block_without_runtime_cache_discarding_receipts(decoded.block) {
+            Ok(()) => {
+                unit.finish()
+                    .with_context(|| format!("failed to record the logs of block {}", meta.index))?;
+                Ok(UnitOutcome {
+                    accepted: 1,
+                    height: meta.index,
+                    hash: meta.hash,
+                    committed_blocks: Vec::new(),
+                })
+            }
+            Err(err) => {
+                // A failure after execution started poisons the system: it must not
+                // be retried, and no serial fallback may run. The unit is aborted so
+                // nothing is left claiming this block.
+                let poisoned = system.is_persistence_poisoned();
+                unit.abort();
+                Err(anyhow::anyhow!(err)).with_context(|| {
+                    format!(
+                        "failed to persist imported block {} (persistence poisoned: {poisoned})",
+                        meta.index
+                    )
+                })
+            }
         }
     }
 }
 
-/// Persists a decoded run of transaction-free blocks as one write-back.
+/// Persists a decoded run of blocks as one write-back.
 ///
 /// The run is validated *before* the persistence layer starts speculative
 /// execution, so a run that is not a contiguous, predecessor-linked chain of
-/// transaction-free blocks is rejected without poisoning the system.
+/// blocks is rejected without poisoning the system.
 pub(super) fn persist_empty_run(
     system: &Arc<NeoSystem>,
     parent: Option<UInt256>,
     run: Vec<DecodedBlock>,
     trigger: DrainTrigger,
+    retain_blocks_for_replay: bool,
 ) -> Result<UnitOutcome> {
     let metas = run.iter().map(|decoded| decoded.meta).collect::<Vec<_>>();
     let last = *metas
@@ -234,31 +259,57 @@ pub(super) fn persist_empty_run(
         .into_iter()
         .map(|decoded| Arc::new(decoded.block))
         .collect();
+    let retained_blocks = if retain_blocks_for_replay {
+        blocks.clone()
+    } else {
+        Vec::new()
+    };
 
-    let unit = LogsUnit::begin(system)?;
-    match system.persist_block_batch_arcs_without_runtime_cache(blocks) {
-        Ok(_) => {
-            unit.finish().with_context(|| {
-                format!(
-                    "failed to record the logs of the {accepted} empty blocks ending at {}",
-                    last.index
-                )
-            })?;
-            Ok(UnitOutcome {
+    if retain_blocks_for_replay {
+        match system.persist_block_batch_arcs_without_runtime_cache(blocks) {
+            Ok(_) => Ok(UnitOutcome {
                 accepted,
                 height: last.index,
                 hash: last.hash,
-            })
+                committed_blocks: retained_blocks,
+            }),
+            Err(err) => {
+                let poisoned = system.is_persistence_poisoned();
+                Err(anyhow::anyhow!(err)).with_context(|| {
+                    format!(
+                        "failed to persist {accepted} blocks ending at {} (persistence poisoned: {poisoned})",
+                        last.index
+                    )
+                })
+            }
         }
-        Err(err) => {
-            let poisoned = system.is_persistence_poisoned();
-            unit.abort();
-            Err(anyhow::anyhow!(err)).with_context(|| {
-                format!(
-                    "failed to persist {accepted} empty blocks ending at {} (persistence poisoned: {poisoned})",
-                    last.index
-                )
-            })
+    } else {
+        let unit = LogsUnit::begin(system)?;
+        match system.persist_block_batch_arcs_without_runtime_cache(blocks) {
+            Ok(_) => {
+                unit.finish().with_context(|| {
+                    format!(
+                        "failed to record the logs of the {accepted} empty blocks ending at {}",
+                        last.index
+                    )
+                })?;
+                Ok(UnitOutcome {
+                    accepted,
+                    height: last.index,
+                    hash: last.hash,
+                    committed_blocks: Vec::new(),
+                })
+            }
+            Err(err) => {
+                let poisoned = system.is_persistence_poisoned();
+                unit.abort();
+                Err(anyhow::anyhow!(err)).with_context(|| {
+                    format!(
+                        "failed to persist {accepted} empty blocks ending at {} (persistence poisoned: {poisoned})",
+                        last.index
+                    )
+                })
+            }
         }
     }
 }

@@ -1,5 +1,6 @@
 use super::checkpoint::*;
 use super::logs::*;
+use super::parallel_replay::ParallelReplayCoordinator;
 use crate::sync::import_batching::{BlockMeta, DrainTrigger, ImportDrainPolicy};
 use crate::sync::import_telemetry::ImportCounters;
 use anyhow::{Context, Result, bail};
@@ -77,6 +78,7 @@ pub(super) struct UnitOutcome {
     pub(super) accepted: u64,
     pub(super) height: u32,
     pub(super) hash: UInt256,
+    pub(super) committed_blocks: Vec<Arc<Block>>,
 }
 /// Mutable state of one `.acc` replay.
 ///
@@ -112,6 +114,7 @@ pub(super) struct ImportRun<'a> {
     pub(super) progress_window_height: u32,
     pub(super) progress_window_counters: ImportCounters,
     pub(super) progress_emissions: u64,
+    pub(super) parallel_replay: Option<ParallelReplayCoordinator>,
 }
 
 impl<'a> ImportRun<'a> {
@@ -150,6 +153,7 @@ impl<'a> ImportRun<'a> {
             progress_window_height: current_height,
             progress_window_counters: ImportCounters::default(),
             progress_emissions: 0,
+            parallel_replay: None,
         }
     }
 
@@ -188,24 +192,46 @@ impl<'a> ImportRun<'a> {
         let run = std::mem::take(&mut self.pending);
         self.pending_txs = 0;
         let len = run.len();
+        let first_height = run[0].meta.index;
         let tx_counts: Vec<usize> = run.iter().map(|d| d.meta.transaction_count).collect();
         let all_empty = tx_counts.iter().all(|&c| c == 0);
-        let outcome = if len == 1 {
+        let retain_for_replay = self.parallel_replay.is_some();
+        if let Some(replay) = self.parallel_replay.as_mut() {
+            replay.ensure_range_started(self.system, first_height)?;
+        }
+        let mut outcome = if len == 1 {
             let decoded = run
                 .into_iter()
                 .next()
                 .expect("a run of one block holds one block");
-            persist_single_block(self.system, self.chain_parent, decoded).with_context(|| {
+            persist_single_block(
+                self.system,
+                self.chain_parent,
+                decoded,
+                retain_for_replay,
+            )
+            .with_context(|| {
                 format!("failed to persist the decoded block ({})", trigger.as_str())
             })?
         } else {
-            persist_empty_run(self.system, self.chain_parent, run, trigger).with_context(|| {
+            persist_empty_run(
+                self.system,
+                self.chain_parent,
+                run,
+                trigger,
+                retain_for_replay,
+            )
+            .with_context(|| {
                 format!(
                     "failed to persist a decoded batch of {len} blocks ({})",
                     trigger.as_str()
                 )
             })?
         };
+        let committed_blocks = std::mem::take(&mut outcome.committed_blocks);
+        if let Some(replay) = self.parallel_replay.as_mut() {
+            replay.push_committed_blocks(committed_blocks)?;
+        }
         self.accept(outcome);
         if len >= 2 && all_empty {
             self.counters.record_empty_batch(len);
@@ -222,7 +248,21 @@ impl<'a> ImportRun<'a> {
     /// Persists one transaction-bearing block. Returns whether the import must stop.
     pub(super) fn persist_one(&mut self, decoded: DecodedBlock) -> Result<bool> {
         let transaction_count = decoded.meta.transaction_count;
-        let outcome = persist_single_block(self.system, self.chain_parent, decoded)?;
+        let first_height = decoded.meta.index;
+        let retain_for_replay = self.parallel_replay.is_some();
+        if let Some(replay) = self.parallel_replay.as_mut() {
+            replay.ensure_range_started(self.system, first_height)?;
+        }
+        let mut outcome = persist_single_block(
+            self.system,
+            self.chain_parent,
+            decoded,
+            retain_for_replay,
+        )?;
+        let committed_blocks = std::mem::take(&mut outcome.committed_blocks);
+        if let Some(replay) = self.parallel_replay.as_mut() {
+            replay.push_committed_blocks(committed_blocks)?;
+        }
         self.accept(outcome);
         self.counters.record_block(transaction_count);
         self.last_drain = None;
@@ -268,7 +308,18 @@ impl<'a> ImportRun<'a> {
     }
 
     pub(super) fn checkpoint(&mut self, reason: &str) -> Result<()> {
-        self.last_verified_checkpoint = Some(flush_and_verify_checkpoint(
+        let mut state_reads_active = self.system.state_reads().is_enabled();
+        let mut parallel_logs_active = false;
+        let mut min_log_height = 0u32;
+        let mut min_state_reads_height = 0u32;
+        if let Some(replay) = self.parallel_replay.as_mut() {
+            replay.flush_and_wait_until(self.current_height)?;
+            state_reads_active = replay.state_reads_active();
+            parallel_logs_active = replay.logs_active();
+            min_log_height = replay.min_log_height();
+            min_state_reads_height = replay.min_state_reads_height();
+        }
+        self.last_verified_checkpoint = Some(flush_and_verify_checkpoint_with_features(
             self.system,
             self.storage_path,
             self.current_height,
@@ -276,6 +327,10 @@ impl<'a> ImportRun<'a> {
             self.imported,
             self.skipped,
             reason,
+            state_reads_active,
+            parallel_logs_active,
+            min_log_height,
+            min_state_reads_height,
         )?);
         Ok(())
     }

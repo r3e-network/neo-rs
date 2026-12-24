@@ -295,6 +295,15 @@ impl TestNode {
         validator: KeyPair,
         decorate: impl FnOnce(Arc<dyn Store>) -> Arc<dyn Store>,
     ) -> Self {
+        Self::open_with_logs_store_and_retention(root, validator, None, decorate)
+    }
+
+    fn open_with_logs_store_and_retention(
+        root: &Path,
+        validator: KeyPair,
+        logs_retention_blocks: Option<u32>,
+        decorate: impl FnOnce(Arc<dyn Store>) -> Arc<dyn Store>,
+    ) -> Self {
         let validator_key = validator
             .get_public_key_point()
             .expect("validator public key");
@@ -348,6 +357,7 @@ impl TestNode {
                 enabled: true,
                 network: settings.network,
                 path: logs_path,
+                retention_blocks: logs_retention_blocks,
                 ..Default::default()
             },
             Arc::clone(&logs_store),

@@ -777,3 +777,36 @@ async fn ncsp_v2_rejects_bad_tip_witness_without_wiping_store() {
     src.shutdown().await.expect("shutdown src");
     dst.shutdown().await.expect("shutdown dst");
 }
+
+#[tokio::test]
+async fn ncsp_v2_rejects_trailing_bytes_after_eof() {
+    isolate_ncsp_trust_env();
+    let (mut settings, signing_key, bft_addr) = make_single_validator_settings();
+    settings.max_traceable_blocks = 16;
+    let (src, _) = build_hybrid_chain(&settings, &signing_key, bft_addr);
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let pkg = tmp.path().join("valid.ncsp");
+    export_ncsp_v2(
+        src.store().as_ref(),
+        &settings,
+        ExportNcspV2Options {
+            tip: 60,
+            traceable_window: None,
+            zstd_level: 3,
+        },
+        &pkg,
+    )
+    .expect("export v2");
+
+    let mut bytes = std::fs::read(&pkg).expect("read package");
+    bytes.extend_from_slice(b"trail");
+    let trailed = tmp.path().join("trailed.ncsp");
+    std::fs::write(&trailed, bytes).expect("write trailed package");
+
+    let err = import_without_panic(&settings, &trailed)
+        .await
+        .expect_err("trailing bytes must fail closed");
+    assert!(err.contains("trailing bytes"), "unexpected error: {err}");
+
+    src.shutdown().await.expect("shutdown src");
+}

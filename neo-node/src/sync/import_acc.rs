@@ -17,6 +17,7 @@ use std::{path::Path, sync::Arc};
 mod checkpoint;
 mod env;
 mod logs;
+mod parallel_replay;
 mod run;
 mod session;
 

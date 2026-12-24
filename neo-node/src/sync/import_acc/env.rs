@@ -173,3 +173,36 @@ pub(super) fn import_persistence_profile_from_env() -> bool {
 pub(super) fn import_logs_byte_cap_from_env() -> u64 {
     crate::env::parse("NEO_IMPORT_LOGS_BYTE_CAP").unwrap_or(DEFAULT_ACCEPTED_BYTE_CAP)
 }
+
+/// Returns whether dual-lane parallel feature replay (`ApplicationLogs`,
+/// `TokensTracker`, `StateReads`) is enabled for batched `.acc` imports.
+pub(super) fn import_parallel_replay_from_env() -> bool {
+    crate::env::flag("NEO_IMPORT_PARALLEL_REPLAY", true)
+}
+
+/// Number of parallel replay worker threads for `.acc` feature indexing.
+pub(super) fn import_replay_workers_from_env() -> usize {
+    if let Some(v) = crate::env::parse::<usize>("NEO_IMPORT_REPLAY_WORKERS")
+        && v > 0
+    {
+        return v;
+    }
+    let cpus = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(4);
+    cpus.saturating_sub(4).clamp(2, 10)
+}
+
+/// Maximum number of blocks coalesced into one parallel replay range chunk.
+pub(super) fn import_replay_max_blocks_from_env() -> usize {
+    crate::env::parse::<usize>("NEO_IMPORT_REPLAY_MAX_BLOCKS")
+        .filter(|v| *v > 0)
+        .unwrap_or(16_384)
+}
+
+/// Maximum number of transactions coalesced into one parallel replay range chunk.
+pub(super) fn import_replay_max_txs_from_env() -> usize {
+    crate::env::parse::<usize>("NEO_IMPORT_REPLAY_MAX_TXS")
+        .filter(|v| *v > 0)
+        .unwrap_or(4_096)
+}

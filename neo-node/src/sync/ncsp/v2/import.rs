@@ -280,6 +280,7 @@ pub(crate) fn import_ncsp_v2(system: &Arc<NeoSystem>, path: &Path) -> Result<Imp
         let mut tag = [0u8; 1];
         reader.read_exact(&mut tag)?;
         if tag[0] == TAG_EOF {
+            reject_trailing_bytes(&mut reader)?;
             break;
         }
         if tag[0] != TAG_SECTION5_ANCHOR_FRAME {
@@ -321,6 +322,15 @@ pub(super) fn read_frame_after_tag(reader: &mut impl Read, tag: u8) -> Result<(u
     Ok((kind[0], raw))
 }
 
+fn reject_trailing_bytes(reader: &mut impl Read) -> Result<()> {
+    let mut extra = [0u8; 1];
+    match reader.read(&mut extra) {
+        Ok(0) => Ok(()),
+        Ok(_) => bail!("NCSP v2 package has trailing bytes after TAG_EOF"),
+        Err(error) => Err(error).context("read NCSP v2 trailing bytes"),
+    }
+}
+
 pub(super) fn finish_import_after_first_anchor(
     system: &Arc<NeoSystem>,
     settings: &ProtocolSettings,
@@ -345,6 +355,7 @@ pub(super) fn finish_import_after_first_anchor(
         let mut tag = [0u8; 1];
         reader.read_exact(&mut tag)?;
         if tag[0] == TAG_EOF {
+            reject_trailing_bytes(&mut reader)?;
             break;
         }
         if tag[0] != TAG_SECTION5_ANCHOR_FRAME {
@@ -601,6 +612,20 @@ pub(super) fn apply_import(
     system
         .reanchor_runtime_caches_to_store_tip()
         .map_err(|e| anyhow::anyhow!("reanchor runtime caches: {e}"))?;
+    if let Ok(Some(tracker)) =
+        system.get_service::<neo_rpc_server::tokens_tracker::TokensTrackerService>()
+    {
+        let store_cache = system.store_cache();
+        let bootstrapped = tracker
+            .bootstrap_native_balances_from_snapshot(store_cache.data_cache(), manifest.tip_height)
+            .map_err(|e| anyhow::anyhow!("bootstrap TokensTracker native balances: {e}"))?;
+        tracing::info!(
+            target: "neo",
+            tip_height = manifest.tip_height,
+            native_balances = bootstrapped,
+            "bootstrapped TokensTracker native NEO/GAS balances after NCSP v2 import"
+        );
+    }
     match store.try_flush_durable() {
         Ok(()) => {}
         Err(neo_storage::error::StorageError::InvalidOperation { .. }) => {}
