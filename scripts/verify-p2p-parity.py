@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify Rust P2P message-command parity against the C# v3.11.3 reference.
+"""Verify Rust P2P message-command parity against the C# v3.11.6 reference.
 
 Fourth of the surface-parity checks (see verify-native-parity.py,
 verify-syscall-parity.py, verify-opcode-parity.py). Covers the P2P wire protocol:
@@ -49,7 +49,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 CACHE_DIR = REPO_ROOT / ".cache" / "csharp-parity"
 
 CSHARP_BASE = "https://raw.githubusercontent.com/neo-project/neo"
-CSHARP_REF = os.environ.get("NEO_CSHARP_REF", "v3.11.3")
+CSHARP_REF = os.environ.get("NEO_CSHARP_REF", "v3.11.6")
 CSHARP_PATH = "src/Neo/Network/P2P/MessageCommand.cs"
 
 RUST_MACRO_FILE = REPO_ROOT / "neo-primitives" / "src" / "macros" / "p2p_command.rs"

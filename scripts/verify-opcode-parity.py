@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify Rust NeoVM opcode parity against the C# v3.11.3 reference.
+"""Verify Rust NeoVM opcode parity against the C# neo-vm v3.11.5 reference.
 
 Third of the surface-parity checks (see also verify-native-parity.py and
 verify-syscall-parity.py). Covers the instruction set: every opcode in the C#
@@ -48,7 +48,7 @@ CACHE_DIR = REPO_ROOT / ".cache" / "csharp-parity"
 
 # The VM lives in its own repo (see module docstring).
 CSHARP_BASE = "https://raw.githubusercontent.com/neo-project/neo-vm"
-CSHARP_REF = os.environ.get("NEO_CSHARP_VM_REF", "v3.11.3")
+CSHARP_REF = os.environ.get("NEO_CSHARP_VM_REF", "v3.11.5")
 CSHARP_PATH = "src/Neo.VM/OpCode.cs"
 
 RUST_OPCODE_FILE = REPO_ROOT / "neo-vm" / "src" / "vm" / "opcode.rs"

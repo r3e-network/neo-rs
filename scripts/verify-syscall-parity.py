@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify Rust interop-service (syscall) parity against the C# v3.11.3 reference.
+"""Verify Rust interop-service (syscall) parity against the C# v3.11.6 reference.
 
 Companion to `verify-native-parity.py`, which covers native contract methods. This
 script covers the other half of the execution surface: the `System.*` syscalls a
@@ -50,7 +50,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 CACHE_DIR = REPO_ROOT / ".cache" / "csharp-parity"
 
 CSHARP_BASE = "https://raw.githubusercontent.com/neo-project/neo"
-CSHARP_REF = os.environ.get("NEO_CSHARP_REF", "v3.11.3")
+CSHARP_REF = os.environ.get("NEO_CSHARP_REF", "v3.11.6")
 CSHARP_DIR = "src/Neo/SmartContract"
 
 # Register() is spread over the ApplicationEngine partial classes; Helper and the
@@ -70,7 +70,7 @@ CSHARP_FILES = [
 
 # Where Rust registers dispatchable syscalls, in nested modules (contract, crypto,
 # runtime, storage, state/registration, state/constructors).
-RUST_REGISTER_DIR = REPO_ROOT / "neo-smart-contract" / "src" / "application_engine"
+RUST_REGISTER_DIR = REPO_ROOT / "neo-execution" / "src" / "application_engine"
 # Name -> hash table used for arg counts (also carries the hashes we verify).
 RUST_HASH_TABLE = REPO_ROOT / "neo-vm" / "src" / "host" / "syscall.rs"
 

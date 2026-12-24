@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify syscall *semantics* (not just names) against the C# v3.10.2 reference.
+"""Verify syscall *semantics* (not just names) against the C# v3.11.6 reference.
 
 `verify-syscall-parity.py` proves the Rust node registers the same syscall *names*
 and derives the same *hashes* as C#. It does not prove the two implementations agree
@@ -65,7 +65,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 CACHE_DIR = REPO_ROOT / ".cache" / "csharp-parity"
 
 CSHARP_BASE = "https://raw.githubusercontent.com/neo-project/neo"
-CSHARP_REF = os.environ.get("NEO_CSHARP_REF", "v3.11.3")
+CSHARP_REF = os.environ.get("NEO_CSHARP_REF", "v3.11.6")
 CSHARP_DIR = "src/Neo/SmartContract"
 
 CSHARP_FILES = [
@@ -77,7 +77,7 @@ CSHARP_FILES = [
     "ApplicationEngine.Iterator.cs",
 ]
 
-RUST_REGISTER_DIR = REPO_ROOT / "neo-smart-contract" / "src" / "application_engine"
+RUST_REGISTER_DIR = REPO_ROOT / "neo-execution" / "src" / "application_engine"
 
 # ---------------------------------------------------------------------------
 # C# Hardfork enum -> canonical string. Order is the C# activation order.
@@ -91,6 +91,8 @@ CSHARP_HARDFORKS = [
     "HF_Faun",
     "HF_Gorgon",
     "HF_Huyao",
+    "HF_Iara",
+    "HF_Jackalope",
 ]
 
 # Rust enum variant -> canonical "HF_*" string (strip the `Hf` prefix, re-add `HF_`).

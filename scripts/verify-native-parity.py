@@ -61,12 +61,12 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 CACHE_DIR = REPO_ROOT / ".cache" / "csharp-parity"
 
 CSHARP_BASE = "https://raw.githubusercontent.com/neo-project/neo"
-# The node targets Neo N3 v3.11.3, so that tag is the baseline. Do NOT default to
+# The node targets Neo N3 v3.11.6, so that tag is the baseline. Do NOT default to
 # master-n3: it is a moving development branch and can expose methods the release
 # does not have, which would report false "missing in Rust" diffs.
-CSHARP_REF = os.environ.get("NEO_CSHARP_REF", "v3.11.3")
+CSHARP_REF = os.environ.get("NEO_CSHARP_REF", "v3.11.6")
 
-RUST_NATIVE_DIR = REPO_ROOT / "neo-native-contracts" / "src" / "native"
+RUST_NATIVE_DIR = REPO_ROOT / "neo-execution" / "src" / "native"
 
 # contract key -> (C# source files, Rust method-table sources)
 # Multiple C# files are needed where the class is `partial` (CryptoLib) or where the
@@ -77,7 +77,10 @@ RUST_NATIVE_DIR = REPO_ROOT / "neo-native-contracts" / "src" / "native"
 CONTRACTS: dict[str, tuple[list[str], list[str]]] = {
     "ContractManagement": (["ContractManagement.cs"], ["contract_management/metadata.rs"]),
     "StdLib": (["StdLib.cs"], ["std_lib/metadata.rs"]),
-    "CryptoLib": (["CryptoLib.cs", "CryptoLib.BLS12_381.cs"], ["crypto_lib/metadata.rs"]),
+    "CryptoLib": (
+        ["CryptoLib.cs", "CryptoLib.BLS12_381.cs", "CryptoLib.PostQuantum.cs"],
+        ["crypto_lib/metadata.rs"],
+    ),
     "LedgerContract": (["LedgerContract.cs"], ["ledger_contract/metadata.rs"]),
     "NeoToken": (["FungibleToken.cs", "NeoToken.cs"], ["neo_token/metadata.rs", "fungible_token.rs"]),
     "GasToken": (["FungibleToken.cs", "GasToken.cs"], ["gas_token/metadata.rs", "fungible_token.rs"]),

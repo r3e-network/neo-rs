@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify native-contract method *semantics* against the C# v3.10.2 reference.
+"""Verify native-contract method *semantics* against the C# v3.11.6 reference.
 
 `verify-native-parity.py` answers "does Rust expose the same method names as C#?".
 It deliberately does not look at anything else (its docstring says so). A method can
@@ -64,16 +64,19 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 CACHE_DIR = REPO_ROOT / ".cache" / "csharp-parity"
 
 CSHARP_BASE = "https://raw.githubusercontent.com/neo-project/neo"
-CSHARP_REF = os.environ.get("NEO_CSHARP_REF", "v3.11.3")
+CSHARP_REF = os.environ.get("NEO_CSHARP_REF", "v3.11.6")
 CSHARP_DIR = "src/Neo/SmartContract/Native"
 
-RUST_NATIVE_DIR = REPO_ROOT / "neo-native-contracts" / "src" / "native"
+RUST_NATIVE_DIR = REPO_ROOT / "neo-execution" / "src" / "native"
 
 # contract -> (C# files, Rust method-table files)
 CONTRACTS: dict[str, tuple[list[str], list[str]]] = {
     "ContractManagement": (["ContractManagement.cs"], ["contract_management/metadata.rs"]),
     "StdLib": (["StdLib.cs"], ["std_lib/metadata.rs"]),
-    "CryptoLib": (["CryptoLib.cs", "CryptoLib.BLS12_381.cs"], ["crypto_lib/metadata.rs"]),
+    "CryptoLib": (
+        ["CryptoLib.cs", "CryptoLib.BLS12_381.cs", "CryptoLib.PostQuantum.cs"],
+        ["crypto_lib/metadata.rs"],
+    ),
     "LedgerContract": (["LedgerContract.cs"], ["ledger_contract/metadata.rs"]),
     "NeoToken": (["FungibleToken.cs", "NeoToken.cs"], ["neo_token/metadata.rs", "fungible_token.rs"]),
     "GasToken": (["FungibleToken.cs", "GasToken.cs"], ["gas_token/metadata.rs", "fungible_token.rs"]),
@@ -102,6 +105,7 @@ CSHARP_TYPE_MAP: list[tuple[str, str]] = [
     ("ulong", "Integer"),
     ("BigInteger", "Integer"),
     ("byte[]", "ByteArray"),
+    ("ReadOnlyMemory<byte>", "ByteArray"),
     ("string", "String"),
     ("UInt160", "Hash160"),
     ("UInt256", "Hash256"),
