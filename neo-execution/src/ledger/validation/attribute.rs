@@ -14,7 +14,9 @@ pub fn verify_attribute(
     snapshot: &PersistenceDataCache,
     transaction: &Transaction,
 ) -> bool {
-    let current_height = LedgerContract::new().current_index(snapshot).unwrap_or(0);
+    let Ok(current_height) = LedgerContract::new().current_index(snapshot) else {
+        return false;
+    };
     verify_attribute_at_height(attribute, settings, snapshot, transaction, current_height)
 }
 

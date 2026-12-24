@@ -139,14 +139,7 @@ impl MptStoreSnapshot for SnapshotMptWriter<'_> {
 pub(crate) fn rebuild_pruned_path_trie_in_snapshot(
     snapshot: &PersistenceDataCache,
 ) -> Result<UInt256, StateServiceError> {
-    let mut entries: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
-    for (key, item) in snapshot.find(None, SeekDirection::Forward) {
-        if key.id == LEDGER_CONTRACT_ID || key.id == STATE_ROOT_STORAGE_ID {
-            continue;
-        }
-        entries.push((key.to_array(), item.value_bytes().into_owned()));
-    }
-    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let entries = snapshot.scan_plain_contract_state();
 
     let path_prefix = StorageKey::from_prefix_and_suffix(
         STATE_ROOT_STORAGE_ID,
@@ -201,15 +194,7 @@ pub fn rebuild_mpt_from_plain_state(
     }
 
     // Stream live contract storage excluding LedgerContract (-4) and StateService (i32::MIN).
-    let mut entries: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
-    for (key, item) in snapshot.find(None, SeekDirection::Forward) {
-        if key.id == LEDGER_CONTRACT_ID || key.id == STATE_ROOT_STORAGE_ID {
-            continue;
-        }
-        entries.push((key.to_array(), item.value_bytes().into_owned()));
-    }
-    // Defensive O(N) driftsort check so custom stores cannot violate strict ascending order.
-    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let entries = snapshot.scan_plain_contract_state();
 
     // In pruned path-based mode, remove any stale `0xf1` path-trie nodes first
     // so deleted keys (or an empty live state) never leave orphaned subtrees or

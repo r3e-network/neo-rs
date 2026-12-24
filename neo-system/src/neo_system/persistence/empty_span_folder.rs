@@ -780,6 +780,7 @@ impl NeoSystem {
                                             &block,
                                             &block_hash,
                                             self.execution_stats.as_ref(),
+                                            None,
                                         )? {
                                             batch.record_direct_committed_block();
                                             state_advanced = true;
@@ -794,6 +795,7 @@ impl NeoSystem {
                                             &block,
                                             &block_hash,
                                             self.execution_stats.as_ref(),
+                                            None,
                                         )? {
                                             batch.record_direct_committed_block();
                                             state_advanced = true;
@@ -809,6 +811,7 @@ impl NeoSystem {
                                             &block,
                                             &block_hash,
                                             self.execution_stats.as_ref(),
+                                            None,
                                         )? {
                                             batch.record_direct_committed_block();
                                             state_advanced = true;
@@ -936,6 +939,12 @@ impl NeoSystem {
             Ok(item_count)
         })();
 
+        // NCSP package import does not publish per-block read-sets; drop any
+        // collectors opened by `persist_block_with_store_and_resources_arc`.
+        if self.state_reads.is_enabled() {
+            self.state_reads
+                .abort_range(batch_first_height, batch_last_height);
+        }
         if result.is_err() {
             let _ = self.empty_fast_cache.lock().take();
             let _ = self.simple_tx_fast_cache.lock().take();

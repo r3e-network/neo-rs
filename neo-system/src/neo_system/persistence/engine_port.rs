@@ -15,6 +15,7 @@ pub(super) struct SystemEngineFactory {
     pub(super) execution_mode: ExecutionMode,
     pub(super) stats: Arc<ExecutionStats>,
     pub(super) hybrid_fast_ctx: std::sync::OnceLock<Option<hybrid_fast_op::HybridBlockFastContext>>,
+    pub(super) state_reads_collector: Option<Arc<neo_storage::BlockStateReadsCollector>>,
 }
 
 impl SystemEngineFactory {
@@ -105,6 +106,7 @@ impl EngineFactory for SystemEngineFactory {
         snapshot: Arc<PersistenceDataCache>,
         block: Arc<Block>,
     ) -> Result<Box<dyn NativeEnginePort>, LedgerError> {
+        snapshot.set_state_reads_collector(self.state_reads_collector.clone());
         let payload_block = self.payload_block(&block);
         let pooled = self
             .native_engine_pool
@@ -147,6 +149,7 @@ impl EngineFactory for SystemEngineFactory {
         seeded: &SeededNativeContracts,
         cache: &NativeCacheHandle,
     ) -> Result<Box<dyn ApplicationEnginePort>, LedgerError> {
+        snapshot.set_state_reads_collector(self.state_reads_collector.clone());
         let payload_block = self.payload_block(&block);
         // Only `verify` dual-executes, so only it pays for an isolated source.
         let verification =
@@ -187,6 +190,7 @@ impl EngineFactory for SystemEngineFactory {
         seeded: &SeededNativeContracts,
         cache: &NativeCacheHandle,
     ) -> Result<Box<dyn NativeEnginePort>, LedgerError> {
+        snapshot.set_state_reads_collector(self.state_reads_collector.clone());
         let payload_block = self.payload_block(&block);
         let engine = self.acquire_preloaded_engine(
             TriggerType::PostPersist,

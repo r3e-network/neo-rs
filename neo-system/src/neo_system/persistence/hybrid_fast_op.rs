@@ -205,6 +205,7 @@ pub(super) fn try_execute_direct_fast_op(
 ) -> Result<Option<DirectFastOpOutcome>, LedgerError> {
     if factory.execution_mode != ExecutionMode::Auto
         || factory.stats.profiling_enabled.load(Ordering::Relaxed)
+        || factory.state_reads_collector.is_some()
         || tx.system_fee() < 0
     {
         return Ok(None);

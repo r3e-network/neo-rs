@@ -249,6 +249,11 @@ impl NativeContract for ContractManagement {
         }
 
         let context = engine.get_native_storage_context(&self.hash)?;
+        // NeoGo's `Management::OnPersist` serves native contract metadata from
+        // `ManagementCache` and never probes `PREFIX_NEXT_AVAILABLE_ID` on
+        // post-genesis blocks; suspend state-reads capture during OnPersist
+        // maintenance so cold/restarted caches match NeoGo identically.
+        let _suspend_reads = snapshot.suspend_state_reads_collector();
         let mut _contract_count_changed = false;
 
         if has_hf_activation {

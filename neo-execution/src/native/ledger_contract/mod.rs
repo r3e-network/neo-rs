@@ -494,4 +494,28 @@ mod tests {
             neo_vm::StackValue::Null
         ));
     }
+
+    #[test]
+    fn current_index_is_zero_on_an_empty_store() {
+        let ledger = LedgerContract::new();
+        let snapshot = PersistenceDataCache::new(false);
+        assert_eq!(ledger.current_index(&snapshot).expect("empty store"), 0);
+    }
+
+    #[test]
+    fn current_index_fails_closed_when_genesis_exists_without_pointer() {
+        let ledger = LedgerContract::new();
+        let snapshot = PersistenceDataCache::new(false);
+        snapshot.add(
+            block_hash_storage_key(ledger.id, 0),
+            neo_storage::StorageItem::from_bytes(UInt256::zero().to_bytes()),
+        );
+        let err = ledger
+            .current_index(&snapshot)
+            .expect_err("missing pointer after genesis must fail closed");
+        assert!(
+            err.to_string().contains("current-block pointer"),
+            "unexpected error: {err}"
+        );
+    }
 }

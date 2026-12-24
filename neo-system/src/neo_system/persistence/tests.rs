@@ -1115,6 +1115,37 @@ async fn simple_tx_fast_path_receipts_omit_script_container_on_persist_hooks() {
     assert_eq!(fast_receipts.len(), canonical_receipts.len());
     for (fast_r, canon_r) in fast_receipts.iter().zip(canonical_receipts.iter()) {
         assert_eq!(fast_r.trigger, canon_r.trigger);
+        assert_eq!(
+            fast_r.gas_consumed, canon_r.gas_consumed,
+            "gas_consumed mismatch for trigger {:?}",
+            fast_r.trigger
+        );
+        assert_eq!(
+            fast_r.exception, canon_r.exception,
+            "exception mismatch for trigger {:?}",
+            fast_r.trigger
+        );
+        assert_eq!(
+            fast_r.stack, canon_r.stack,
+            "stack mismatch for trigger {:?}",
+            fast_r.trigger
+        );
+        assert_eq!(
+            fast_r.logs.len(),
+            canon_r.logs.len(),
+            "log count mismatch for trigger {:?}",
+            fast_r.trigger
+        );
+        for (fl, cl) in fast_r.logs.iter().zip(canon_r.logs.iter()) {
+            assert_eq!(
+                fl.script_container.is_some(),
+                cl.script_container.is_some(),
+                "log script_container presence mismatch for trigger {:?}",
+                fast_r.trigger
+            );
+            assert_eq!(fl.script_hash, cl.script_hash);
+            assert_eq!(fl.message, cl.message);
+        }
         assert_eq!(fast_r.notifications.len(), canon_r.notifications.len());
         for (fn_, cn_) in fast_r
             .notifications
@@ -1973,4 +2004,260 @@ async fn offline_import_past_window_reanchors_for_online_p2p_handoff() {
     );
 
     system.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn state_root_session_zero_block_handoff_under_event_bus_does_not_poison_on_block_zero_failure()
+{
+    let settings = ProtocolSettings::testnet();
+    let state_settings = crate::state_service::StateServiceSettings {
+        full_state: true,
+        path: String::new(),
+        network: settings.network,
+        auto_verify: false,
+        max_find_result_items: 100,
+        exception_policy: neo_primitives::UnhandledExceptionPolicy::StopPlugin,
+    };
+    let system = NeoSystem::new_with_state_service(
+        settings.clone(),
+        None,
+        None,
+        Some(state_settings),
+    )
+    .expect("state-service system");
+    system.set_execution_mode(ExecutionMode::Auto);
+
+    // Subscribing forces `needs_executed == true` while StateService remains
+    // the sole active committing handler (`sole_state_handlers.is_some()`).
+    let _rx = system.event_bus().subscribe_application_executed();
+
+    let unfunded = UInt160::from_bytes(&[0x77u8; 20]).expect("unfunded");
+    let recipient = UInt160::from_bytes(&[0x88u8; 20]).expect("recipient");
+    let failing_tx_block = transfer_block(&system, unfunded, recipient, 1_000_000, unfunded);
+    let mut header2 = Header::new();
+    header2.set_index(2);
+    header2.set_prev_hash(failing_tx_block.hash());
+    header2.set_next_consensus(UInt160::zero());
+    header2.set_timestamp(2);
+    header2.witness = Witness::new();
+    let mut block2 = neo_protocol::payloads::Block {
+        header: header2,
+        transactions: Vec::new(),
+    };
+    block2.rebuild_merkle_root();
+
+    let err = expect_err(system.persist_block_batch(vec![failing_tx_block, block2]));
+    assert!(
+        !err.is_empty(),
+        "unfunded transfer block must fail persistence"
+    );
+    assert!(
+        !system.is_persistence_poisoned(),
+        "0-block state-root session handoff followed by a clean block-0 failure must not poison persistence"
+    );
+
+    // Subsequent valid persistence must continue cleanly on the same instance.
+    let mut valid_header = Header::new();
+    valid_header.set_index(1);
+    valid_header.set_prev_hash(system.genesis_block().hash());
+    valid_header.set_next_consensus(UInt160::zero());
+    valid_header.set_timestamp(1);
+    valid_header.witness = Witness::new();
+    let mut valid_block = neo_protocol::payloads::Block {
+        header: valid_header,
+        transactions: Vec::new(),
+    };
+    valid_block.rebuild_merkle_root();
+    system
+        .persist_block(valid_block)
+        .expect("system must still persist valid blocks after clean block-0 failure");
+    assert_eq!(system.current_block_index(), 1);
+    system.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn single_block_fast_path_passes_empty_receipts_to_opt_out_handler() {
+    struct ReceiptLenProbe {
+        needs_receipts: bool,
+        observed: Mutex<Vec<(u32, usize)>>,
+    }
+
+    impl crate::events::handlers::CommittingHandler for ReceiptLenProbe {
+        fn run_during_fast_sync(&self) -> bool {
+            true
+        }
+
+        fn needs_execution_receipts(&self) -> bool {
+            self.needs_receipts
+        }
+
+        fn requires_ledger_writes_visible_in_snapshot(&self) -> bool {
+            false
+        }
+
+        fn blockchain_committing_handler(
+            &self,
+            _system: Option<&NeoSystem>,
+            block: &Block,
+            _snapshot: &PersistenceDataCache,
+            application_executed_list: &[ApplicationExecuted],
+        ) {
+            self.observed
+                .lock()
+                .push((block.index(), application_executed_list.len()));
+        }
+    }
+
+    let settings = ProtocolSettings::testnet();
+    let system = NeoSystem::new(settings.clone(), None, None).expect("system");
+    system.set_execution_mode(ExecutionMode::Auto);
+
+    let opt_out = Arc::new(ReceiptLenProbe {
+        needs_receipts: false,
+        observed: Mutex::new(Vec::new()),
+    });
+    let consumer = Arc::new(ReceiptLenProbe {
+        needs_receipts: true,
+        observed: Mutex::new(Vec::new()),
+    });
+    let opt_out_h: Arc<dyn crate::events::handlers::CommittingHandler + Send + Sync> =
+        opt_out.clone();
+    let consumer_h: Arc<dyn crate::events::handlers::CommittingHandler + Send + Sync> =
+        consumer.clone();
+    system
+        .register_committing_handler(opt_out_h)
+        .expect("register opt-out handler");
+    system
+        .register_committing_handler(consumer_h)
+        .expect("register consumer handler");
+
+    // Height 1: empty block via single-block empty fast path.
+    let mut header1 = Header::new();
+    header1.set_index(1);
+    header1.set_prev_hash(system.genesis_block().hash());
+    header1.set_next_consensus(UInt160::zero());
+    header1.set_timestamp(1);
+    header1.witness = Witness::new();
+    let mut empty_block = Block {
+        header: header1,
+        transactions: Vec::new(),
+    };
+    empty_block.rebuild_merkle_root();
+    let empty_hash = empty_block.hash();
+    let receipts1 = system
+        .persist_block_with_receipts(empty_block)
+        .expect("empty block fast path");
+    assert_eq!(receipts1.len(), 2);
+
+    // Height 2: simple GAS transfer block via single-block simple-tx fast path.
+    let sender = NativeHelpers::get_bft_address(&settings.standby_validators());
+    let recipient = UInt160::from_bytes(&[0x42u8; 20]).expect("recipient");
+    let mut tx_block = transfer_block(&system, sender, recipient, 1_000_000, sender);
+    tx_block.header.set_index(2);
+    tx_block.header.set_prev_hash(empty_hash);
+    tx_block.header.set_timestamp(2);
+    tx_block.rebuild_merkle_root();
+    let receipts2 = system
+        .persist_block_with_receipts(tx_block)
+        .expect("simple-tx fast path");
+    assert_eq!(receipts2.len(), 3);
+
+    assert_eq!(
+        *opt_out.observed.lock(),
+        vec![(1, 0), (2, 0)],
+        "opt-out handler must receive &[] on single-block fast paths, matching CommittingParticipant::precommit"
+    );
+    assert_eq!(
+        *consumer.observed.lock(),
+        vec![(1, 2), (2, 3)],
+        "receipt-consuming handler must receive synthesised receipts on single-block fast paths"
+    );
+
+    system.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn simple_tx_fast_path_state_reads_match_canonical_single_and_batch() {
+    let settings = ProtocolSettings::testnet();
+    let sender = NativeHelpers::get_bft_address(&settings.standby_validators());
+    let recipient = UInt160::from_bytes(&[0x55u8; 20]).expect("recipient");
+
+    // Helper to build a deterministic 4-block sequence:
+    // 1: empty, 2: GAS transfer to new recipient, 3: GAS transfer to existing recipient, 4: empty.
+    let build_blocks = |system: &NeoSystem| -> Vec<Block> {
+        let b1 = empty_block_at(1, system.genesis_block().hash());
+        let h1 = b1.hash();
+
+        let mut b2 = transfer_block(system, sender, recipient, 2_000_000, sender);
+        b2.header.set_index(2);
+        b2.header.set_prev_hash(h1);
+        b2.header.set_timestamp(2);
+        b2.rebuild_merkle_root();
+        let h2 = b2.hash();
+
+        let mut b3 = transfer_block(system, sender, recipient, 1_500_000, sender);
+        b3.header.set_index(3);
+        b3.header.set_prev_hash(h2);
+        b3.header.set_timestamp(3);
+        b3.rebuild_merkle_root();
+        let h3 = b3.hash();
+
+        let b4 = empty_block_at(4, h3);
+        vec![b1, b2, b3, b4]
+    };
+
+    let run_mode = |mode: ExecutionMode, batched: bool| {
+        let settings = settings.clone();
+        async move {
+            let system = NeoSystem::new(settings, None, None).expect("system");
+            system.set_execution_mode(mode);
+            system.state_reads().set_enabled(true);
+            let blocks = build_blocks(&system);
+            if batched {
+                system
+                    .persist_block_batch(blocks)
+                    .expect("persist_block_batch");
+            } else {
+                for block in blocks {
+                    system.persist_block(block).expect("persist_block");
+                }
+            }
+            let direct_attempts = system
+                .execution_stats()
+                .fast_path_snapshot()
+                .direct_attempts;
+            let reads: Vec<(u32, Option<Vec<(Vec<u8>, Vec<u8>)>>)> = (1..=4u32)
+                .map(|h| {
+                    let entry = system
+                        .state_reads()
+                        .get_block(h)
+                        .map(|e| e.reads.clone());
+                    (h, entry)
+                })
+                .collect();
+            system.shutdown().await.expect("shutdown");
+            (direct_attempts, reads)
+        }
+    };
+
+    let (_, canonical_single) = run_mode(ExecutionMode::Canonical, false).await;
+    let (auto_single_attempts, auto_single) = run_mode(ExecutionMode::Auto, false).await;
+    let (auto_batch_attempts, auto_batch) = run_mode(ExecutionMode::Auto, true).await;
+
+    assert!(
+        auto_single_attempts >= 2,
+        "Auto single-block path must execute SimpleTxFastState when state_reads is enabled (got {auto_single_attempts})"
+    );
+    assert!(
+        auto_batch_attempts >= 2,
+        "Auto batch path must execute SimpleTxFastState when state_reads is enabled (got {auto_batch_attempts})"
+    );
+    assert_eq!(
+        auto_single, canonical_single,
+        "Auto single-block state_reads must match Canonical bit-for-bit"
+    );
+    assert_eq!(
+        auto_batch, canonical_single,
+        "Auto batch state_reads must match Canonical bit-for-bit"
+    );
 }

@@ -272,6 +272,9 @@ impl NativeContract for NeoToken {
 
         let profiling = crate::env_flags::persist_profile_enabled();
         let snapshot = engine.snapshot_cache();
+        // NeoGo refreshes the committee in OnPersist from its RAM `newEpochCommittee`
+        // cache without issuing `STStorage` point reads (notably `PREFIX_VOTERS_COUNT`).
+        let _suspend_reads = snapshot.suspend_state_reads_collector();
         let old_committee_started = profiling.then(std::time::Instant::now);
         let old_committee =
             self.committee_from_cache_with_votes(snapshot.as_ref(), engine.protocol_settings())?;
@@ -447,7 +450,16 @@ impl NativeContract for NeoToken {
             // C# v3.10.1 (HF_Gorgon): use each committee member's *current*
             // registered vote count from candidate storage instead of the
             // (possibly stale) committee cache copy.
+            // NeoGo sets `cache.votesChanged = true` at the top of `ModifyAccountVotes`
+            // (before checking `acc.VoteTo != nil`), so any NEO transfer or candidate
+            // mutation in the block triggers `PREFIX_CANDIDATE` storage reads on
+            // `HF_Gorgon` committee-update heights (`h % 21 == 0`).
             let gorgon_enabled = engine.is_hardfork_enabled(Hardfork::HfGorgon);
+            let votes_mutated_in_block = gorgon_enabled
+                && (snapshot.has_pending_write_with_prefix(Self::ID, Self::PREFIX_CANDIDATE)
+                    || snapshot.has_pending_write_with_prefix(Self::ID, PREFIX_ACCOUNT));
+            let _suspend_gorgon_reads = (gorgon_enabled && !votes_mutated_in_block)
+                .then(|| snapshot.suspend_state_reads_collector());
 
             for (idx, (pubkey, cached_votes)) in committee.iter().enumerate() {
                 // Validate votes

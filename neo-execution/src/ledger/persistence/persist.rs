@@ -259,6 +259,11 @@ pub fn persist_block_with_loop_strategy_arc(
         }
     }
 
+    // Detach any block-scoped state-reads collector before Step 12 so commit
+    // participants (such as TokensTracker balanceOf/ContractManagement probes)
+    // never pollute the canonical block read-set.
+    base_snapshot.set_state_reads_collector(None);
+
     // Step 12 — commit participants stage/precommit in registration order.
     let stage = StageContext {
         block: &persisting_block,

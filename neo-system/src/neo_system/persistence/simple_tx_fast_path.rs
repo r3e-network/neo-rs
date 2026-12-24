@@ -144,6 +144,7 @@ impl SingleSimpleTxFastCache {
         capture_receipts: bool,
         raw_ledger: bool,
         execution_stats: &ExecutionStats,
+        state_reads: Option<&neo_storage::BlockStateReadsCollector>,
     ) -> Result<Option<Vec<ApplicationExecuted>>, String> {
         let receipts = self.state.apply_block_writes_with_receipts(
             snapshot,
@@ -153,6 +154,7 @@ impl SingleSimpleTxFastCache {
             capture_receipts,
             raw_ledger,
             execution_stats,
+            state_reads,
         )?;
         if receipts.is_some() {
             self.last_height = block.index();
@@ -579,6 +581,7 @@ impl SimpleTxFastState {
         capture_receipts: bool,
         check_seen_tx_hashes: bool,
         state_root_target: FastBlockStateRootTarget<'_, '_, '_>,
+        state_reads: Option<&neo_storage::BlockStateReadsCollector>,
     ) -> Result<bool, String> {
         let block_index = block.index();
         let has_activation = block_index <= self.max_activation_height
@@ -1115,6 +1118,30 @@ impl SimpleTxFastState {
             }
         }
 
+        if let Some(collector) = state_reads {
+            // Record the exact pre-block GasToken `STStorage` point reads that
+            // Canonical execution performs for this simple-tx block. All Ledger,
+            // Policy, ContractManagement contract-state, and NeoToken cache keys
+            // are excluded by `BlockStateReadsCollector::should_record`.
+            let any_fee_burn = self.scratch_actions.iter().any(|(_, _, fee, _)| *fee > 0);
+            let read_total_supply = any_fee_burn
+                || net_fee_recipient.is_some()
+                || committee_reward_account.is_some();
+            if read_total_supply && self.total_supply > 0 {
+                let (buf, len) = GasToken::encode_i128_signed_le(self.total_supply);
+                let total_supply_key = StorageKey::from_bytes(&GasToken::raw_total_supply_key());
+                collector.record_bytes(&total_supply_key, &buf[..len]);
+            }
+            for (addr, _) in &self.scratch_accounts {
+                if let Some(pre) = self.accounts.get(addr)
+                    && pre.balance > 0
+                {
+                    let (buf, len) = GasToken::encode_account_state_i128_fast(pre.balance);
+                    collector.record_bytes(&GasToken::account_key(addr), &buf[..len]);
+                }
+            }
+        }
+
         if let Some(write) = new_committee_write {
             self.dirty_committee_refresh = Some(write);
         }
@@ -1217,6 +1244,7 @@ impl SimpleTxFastState {
         block: &Block,
         block_hash: &UInt256,
         execution_stats: &ExecutionStats,
+        state_reads: Option<&neo_storage::BlockStateReadsCollector>,
     ) -> Result<bool, String> {
         if !self.prepare_and_simulate_block(
             snapshot,
@@ -1229,6 +1257,7 @@ impl SimpleTxFastState {
                 need_reverse,
                 block_hash: *block_hash,
             },
+            state_reads,
         )? {
             return Ok(false);
         }
@@ -1249,6 +1278,7 @@ impl SimpleTxFastState {
         block: &Block,
         block_hash: &UInt256,
         execution_stats: &ExecutionStats,
+        state_reads: Option<&neo_storage::BlockStateReadsCollector>,
     ) -> Result<bool, String> {
         if !self.prepare_and_simulate_block(
             snapshot,
@@ -1257,6 +1287,7 @@ impl SimpleTxFastState {
             false,
             true,
             FastBlockStateRootTarget::SyncSession(session),
+            state_reads,
         )? {
             return Ok(false);
         }
@@ -1276,6 +1307,7 @@ impl SimpleTxFastState {
         block: &Block,
         block_hash: &UInt256,
         execution_stats: &ExecutionStats,
+        state_reads: Option<&neo_storage::BlockStateReadsCollector>,
     ) -> Result<bool, String> {
         if !self.prepare_and_simulate_block(
             snapshot,
@@ -1284,6 +1316,7 @@ impl SimpleTxFastState {
             false,
             true,
             FastBlockStateRootTarget::None,
+            state_reads,
         )? {
             return Ok(false);
         }
@@ -1305,6 +1338,7 @@ impl SimpleTxFastState {
         capture_receipts: bool,
         raw_ledger: bool,
         execution_stats: &ExecutionStats,
+        state_reads: Option<&neo_storage::BlockStateReadsCollector>,
     ) -> Result<Option<Vec<ApplicationExecuted>>, String> {
         if !self.prepare_and_simulate_block(
             snapshot,
@@ -1313,6 +1347,7 @@ impl SimpleTxFastState {
             capture_receipts,
             false,
             FastBlockStateRootTarget::None,
+            state_reads,
         )? {
             return Ok(None);
         }

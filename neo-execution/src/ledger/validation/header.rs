@@ -154,7 +154,9 @@ pub fn header_witness_fee_params(
     snapshot: &PersistenceDataCache,
     settings: &ProtocolSettings,
 ) -> (u32, i64) {
-    let height = LedgerContract::new().current_index(snapshot).unwrap_or(0);
+    let height = LedgerContract::new()
+        .current_index(snapshot)
+        .unwrap_or(u32::MAX);
     let verify_height = height.saturating_add(1);
     let exec_fee_factor = PolicyContract::new()
         .get_exec_fee_factor_with_decimals_snapshot(snapshot, settings, verify_height)

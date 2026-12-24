@@ -369,3 +369,128 @@ fn get_all_candidates_iterator_reads_live_state_on_next() {
     assert_eq!(fields.items().len(), 2);
     assert_eq!(fields.items()[1].as_int().unwrap(), BigInt::from(777));
 }
+
+#[test]
+fn gorgon_committee_refresh_records_candidate_state_reads_on_neo_account_mutation() {
+    use neo_protocol::payloads::Block;
+    use neo_storage::state_reads::{BlockStateReadsCollector, composite_storage_key};
+    use std::collections::HashMap;
+
+    let mut settings = ProtocolSettings::mainnet();
+    settings
+        .hardforks
+        .insert(neo_protocol::Hardfork::HfGorgon, 0);
+    let committee_pk = settings.standby_committee[0].clone();
+    let neo = NeoToken::new();
+    let gas = GasToken::new();
+
+    // Seed base storage with genesis committee cache, candidate entry, and GAS total supply.
+    let seed_cache = Arc::new(PersistenceDataCache::new(false));
+    {
+        let genesis = Block::new();
+        let mut init_engine = ApplicationEngine::new(
+            TriggerType::OnPersist,
+            None,
+            Arc::clone(&seed_cache),
+            Some(genesis),
+            settings.clone(),
+            i64::MAX,
+            None,
+            crate::native::composition::default_native_services(),
+        )
+        .expect("init engine");
+        neo.initialize(&mut init_engine).expect("neo initialize");
+        gas.initialize(&mut init_engine).expect("gas initialize");
+        let cand_key = StorageKey::new(
+            neo.id(),
+            [
+                vec![NeoToken::PREFIX_CANDIDATE],
+                committee_pk.as_bytes().to_vec(),
+            ]
+            .concat(),
+        );
+        let cand_state = CandidateState {
+            registered: true,
+            votes: BigInt::from(100),
+        };
+        init_engine.snapshot_cache().add(
+            cand_key,
+            StorageItem::from_bytes(
+                crate::native::helpers::serialize_stack_value_native(&cand_state.to_stack_value())
+                    .expect("serialize candidate"),
+            ),
+        );
+    }
+    let seeded: Arc<HashMap<StorageKey, StorageItem>> = Arc::new(
+        seed_cache
+            .get_change_set()
+            .into_iter()
+            .filter_map(|k| seed_cache.try_get(&k).map(|item| (k, item)))
+            .collect(),
+    );
+
+    let expected_cand_composite = composite_storage_key(&StorageKey::new(
+        neo.id(),
+        [
+            vec![NeoToken::PREFIX_CANDIDATE],
+            committee_pk.as_bytes().to_vec(),
+        ]
+        .concat(),
+    ));
+
+    let run_post_persist = |mutate_neo_account: bool| -> Vec<(Vec<u8>, Vec<u8>)> {
+        let store_map = Arc::clone(&seeded);
+        let block_cache = Arc::new(PersistenceDataCache::new_with_store(
+            false,
+            Some(Arc::new(move |key: &StorageKey| store_map.get(key).cloned())),
+            None,
+        ));
+        let collector = Arc::new(BlockStateReadsCollector::new());
+        block_cache.set_state_reads_collector(Some(Arc::clone(&collector)));
+        if mutate_neo_account {
+            // Simulate a non-voter NEO transfer writing PREFIX_ACCOUNT in the same block.
+            let acct_key = StorageKey::new(
+                neo.id(),
+                [
+                    vec![crate::native::fungible_token::PREFIX_ACCOUNT],
+                    vec![0xAB; 20],
+                ]
+                .concat(),
+            );
+            block_cache.add(acct_key, StorageItem::from_bytes(vec![0x01]));
+        }
+        let mut block = Block::new();
+        block
+            .header
+            .set_index(settings.committee_members_count() as u32);
+        let mut engine = ApplicationEngine::new(
+            TriggerType::PostPersist,
+            None,
+            block_cache,
+            Some(block),
+            settings.clone(),
+            i64::MAX,
+            None,
+            crate::native::composition::default_native_services(),
+        )
+        .expect("post_persist engine");
+        neo.post_persist(&mut engine).expect("neo post_persist");
+        collector.drain_sorted()
+    };
+
+    let without_mutation = run_post_persist(false);
+    assert!(
+        !without_mutation
+            .iter()
+            .any(|(k, _)| k == &expected_cand_composite),
+        "empty/non-NEO block under HF_Gorgon must suspend PREFIX_CANDIDATE state reads"
+    );
+
+    let with_account_mutation = run_post_persist(true);
+    assert!(
+        with_account_mutation
+            .iter()
+            .any(|(k, _)| k == &expected_cand_composite),
+        "block with PREFIX_ACCOUNT write under HF_Gorgon must emit PREFIX_CANDIDATE state reads"
+    );
+}

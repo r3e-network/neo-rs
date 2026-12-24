@@ -140,6 +140,7 @@ pub struct NeoSystem {
     genesis_block: Arc<neo_protocol::payloads::Block>,
     pub(crate) native_services: neo_execution::application_engine::EngineNativeServices,
     state_commit_handlers: Option<Arc<crate::state_service::StateServiceCommitHandlers>>,
+    pub(crate) state_reads: Arc<crate::state_reads::StateReadsService>,
     context: Arc<NeoSystemContext>,
     execution_mode: AtomicU8,
     /// Authoritative switch enabling DAG-partitioned Block-STM (`MvMemory`)
@@ -729,6 +730,7 @@ impl NeoSystem {
             genesis_block: genesis_block.clone(),
             native_services,
             state_commit_handlers,
+            state_reads: Arc::new(crate::state_reads::StateReadsService::default()),
             context,
             execution_mode: AtomicU8::new(0),
             block_stm_execution: AtomicBool::new(false),

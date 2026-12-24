@@ -53,6 +53,7 @@ mod empty_span_folder;
 mod engine_port;
 mod fast_path_kernel;
 mod hybrid_fast_op;
+mod parallel_replay;
 mod profile;
 mod simple_tx_fast_path;
 mod snapshot_store;
@@ -65,6 +66,7 @@ mod write_back;
 pub(crate) use block_flow::install_state_root_profile_sink;
 pub(crate) use empty_fast_path::SingleEmptyFastCache;
 pub use empty_span_folder::NcspBatchItem;
+pub use parallel_replay::NonStateHandlersSuspendGuard;
 pub use profile::{
     EmptyBlockProfileSnapshot, ExecutionProfileSnapshot, ExecutionStats, FastPathStatsSnapshot,
     ParallelExecutionSnapshot,

@@ -634,9 +634,10 @@ impl Blockchain {
             return VerifyResult::Invalid;
         }
 
-        let current_height = neo_execution::LedgerContract::new()
-            .current_index(snapshot)
-            .unwrap_or(0);
+        let Ok(current_height) = neo_execution::LedgerContract::new().current_index(snapshot)
+        else {
+            return VerifyResult::Invalid;
+        };
         if current_height < payload.valid_block_start || current_height >= payload.valid_block_end {
             return VerifyResult::Invalid;
         }

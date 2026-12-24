@@ -29,7 +29,7 @@ full = ["state-verifier", "upnp", "exex-wasm", "quarantine", "mdbx"]
 
 [dependencies]
 # Internal crates (registered in workspace.dependencies)
-neo-primitives = { workspace = true, features = ["std", "time", "random"] }
+neo-primitives = { workspace = true, features = ["std", "time", "random", "zstd"] }
 neo-p2p = { workspace = true }
 neo-vm = { workspace = true }
 neo-storage = { workspace = true, features = ["static-file"] }

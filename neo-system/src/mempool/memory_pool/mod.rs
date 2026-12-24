@@ -81,7 +81,9 @@ fn resolve_time_per_block(
     snapshot: &PersistenceDataCache,
     settings: &ProtocolSettings,
 ) -> Duration {
-    let current_index = LedgerContract::new().current_index(snapshot).unwrap_or(0);
+    let current_index = LedgerContract::new()
+        .current_index(snapshot)
+        .unwrap_or(u32::MAX);
     if !settings.is_hardfork_enabled(Hardfork::HfEchidna, current_index) {
         return settings.time_per_block();
     }

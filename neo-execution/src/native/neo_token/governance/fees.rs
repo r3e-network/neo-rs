@@ -35,7 +35,7 @@ impl NeoToken {
     ) -> CoreResult<Vec<u8>> {
         let snapshot = engine.snapshot_cache();
         let ledger = LedgerContract::new();
-        let current_index = ledger.current_index(snapshot.as_ref()).unwrap_or(0);
+        let current_index = ledger.current_index(snapshot.as_ref())?;
         let gas_per_block =
             self.get_gas_per_block_internal(snapshot.as_ref(), current_index.saturating_add(1));
         Ok(encode_bigint(&gas_per_block))

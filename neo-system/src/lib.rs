@@ -24,6 +24,7 @@ pub mod mempool;
 /// Embeddable Node-as-a-Library SDK (`NeoNodeBuilder`).
 pub mod sdk;
 pub mod services;
+pub mod state_reads;
 pub mod state_service;
 
 pub mod neo_system;
@@ -32,6 +33,7 @@ pub mod neo_system;
 pub use state_service::state_verification;
 
 pub use services::SystemContext;
+pub use state_reads::{BlockStateReadsEntry, StateReadsConfig, StateReadsService};
 
 pub use neo_system::persistence::stateless;
 pub use neo_system::persistence::stateless::{
@@ -40,8 +42,8 @@ pub use neo_system::persistence::stateless::{
 pub use neo_system::{
     BlockStmTransactionLoop, DagPartition, EmptyBlockProfileSnapshot, ExecutionMode,
     ExecutionProfileSnapshot, ExecutionStats, FastPathStatsSnapshot, MvMemory, NcspBatchItem,
-    NeoSystem, NeoSystemBuilder, NeoSystemContext, PERSISTENCE_STAGE_NESTING,
-    ParallelExecutionSnapshot, ReadinessStatus, TRANSACTION_EXECUTION_OBSERVATION_RULE_VERSION,
+    NeoSystem, NeoSystemBuilder, NeoSystemContext, NonStateHandlersSuspendGuard,
+    PERSISTENCE_STAGE_NESTING, ParallelExecutionSnapshot, ReadinessStatus, TRANSACTION_EXECUTION_OBSERVATION_RULE_VERSION,
     TRANSACTION_EXECUTION_OBSERVATION_SCHEMA_VERSION, TransactionExecutionExceptionCategory,
     TransactionExecutionObservation, TransactionExecutionSink, TransactionExecutionStage,
     TransactionRouterHandle, TxFootprint, block_stm_execute_block,

@@ -63,7 +63,9 @@ pub struct SnapshotValidationCache {
 impl SnapshotValidationCache {
     /// Creates a validation cache bound to `snapshot` at the snapshot's current ledger index.
     pub fn new(snapshot: &PersistenceDataCache, settings: &ProtocolSettings) -> Self {
-        let current_index = LedgerContract::new().current_index(snapshot).unwrap_or(0);
+        let current_index = LedgerContract::new()
+            .current_index(snapshot)
+            .expect("ledger current-block pointer");
         Self::for_height_with_ledger_index(snapshot, settings, current_index, current_index)
     }
 
@@ -79,7 +81,9 @@ impl SnapshotValidationCache {
         settings: &ProtocolSettings,
         height: u32,
     ) -> Self {
-        let ledger_current_index = LedgerContract::new().current_index(snapshot).unwrap_or(0);
+        let ledger_current_index = LedgerContract::new()
+            .current_index(snapshot)
+            .expect("ledger current-block pointer");
         Self::for_height_with_ledger_index(snapshot, settings, height, ledger_current_index)
     }
 
@@ -225,7 +229,9 @@ pub fn verify_transaction(
         Ok(classified) => classified,
         Err(result) => return result,
     };
-    let height = LedgerContract::new().current_index(snapshot).unwrap_or(0);
+    let Ok(height) = LedgerContract::new().current_index(snapshot) else {
+        return VerifyResult::Invalid;
+    };
     verify_transaction_state_dependent_core(
         transaction,
         settings,
@@ -251,7 +257,9 @@ pub fn verify_transaction_state_dependent(
     context: Option<&TransactionVerificationContext>,
     conflicts_list: &[Transaction],
 ) -> VerifyResult {
-    let height = LedgerContract::new().current_index(snapshot).unwrap_or(0);
+    let Ok(height) = LedgerContract::new().current_index(snapshot) else {
+        return VerifyResult::Invalid;
+    };
     verify_transaction_state_dependent_at_height(
         transaction,
         settings,
@@ -272,7 +280,9 @@ pub fn verify_transaction_state_dependent_preverified(
     context: Option<&TransactionVerificationContext>,
     conflicts_list: &[Transaction],
 ) -> VerifyResult {
-    let height = LedgerContract::new().current_index(snapshot).unwrap_or(0);
+    let Ok(height) = LedgerContract::new().current_index(snapshot) else {
+        return VerifyResult::Invalid;
+    };
     verify_transaction_state_dependent_core(
         transaction,
         settings,
@@ -299,7 +309,9 @@ pub fn verify_transaction_state_dependent_refs(
     context: Option<&TransactionVerificationContext>,
     conflicts_list: &[&Transaction],
 ) -> VerifyResult {
-    let height = LedgerContract::new().current_index(snapshot).unwrap_or(0);
+    let Ok(height) = LedgerContract::new().current_index(snapshot) else {
+        return VerifyResult::Invalid;
+    };
     verify_transaction_state_dependent_inner(
         transaction,
         settings,
@@ -369,7 +381,9 @@ pub fn verify_transaction_state_dependent_preverified_refs_with_gate(
     witness_deadline: Option<std::time::Instant>,
     before_custom_witness: Option<&dyn Fn() -> Result<(), VerifyResult>>,
 ) -> VerifyResult {
-    let height = LedgerContract::new().current_index(snapshot).unwrap_or(0);
+    let Ok(height) = LedgerContract::new().current_index(snapshot) else {
+        return VerifyResult::Invalid;
+    };
     verify_transaction_state_dependent_core(
         transaction,
         settings,
@@ -492,7 +506,7 @@ where
         Some(cache) => (cache.ledger_current_index, cache.max_traceable_blocks),
         None => (
             known_ledger_current_index
-                .unwrap_or_else(|| ledger_contract.current_index(snapshot).unwrap_or(0)),
+                .unwrap_or_else(|| ledger_contract.current_index(snapshot).unwrap_or(u32::MAX)),
             PolicyContract::get_max_traceable_blocks_snapshot(snapshot)
                 .unwrap_or(settings.max_traceable_blocks),
         ),

@@ -330,6 +330,13 @@ impl NeoSystem {
         let cached_simple_tx = self.simple_tx_fast_cache.lock().take();
         let mut previous: Option<(u32, neo_primitives::UInt256)> = None;
         let mut all_empty_fast_candidate = true;
+        // `EmptyBatchFastState::can_handle_block` declines a version-1 header that
+        // carries a verification script (the canonical pipeline persists the
+        // `last_header_with_script` pointer for it), and `can_handle_height_range`
+        // does not cover that per-header rule. Scan the headers up front, while
+        // `blocks` is still a slice, so commit-only raw ledger staging is never
+        // armed for a batch that would fall back mid-run.
+        let mut all_empty_fast_headers_stagable = true;
         for block in &blocks {
             let hash = block.hash();
             if let Some((previous_index, previous_hash)) = previous
@@ -339,6 +346,8 @@ impl NeoSystem {
                 return Err("block write-back batch requires contiguous block hashes".to_string());
             }
             all_empty_fast_candidate &= block.transactions.is_empty() && block.index() > 0;
+            all_empty_fast_headers_stagable &= !(block.header.version() == 1
+                && !block.header.witness.verification_script().is_empty());
             previous = Some((block.index(), hash));
         }
 
@@ -362,14 +371,32 @@ impl NeoSystem {
         let initial_store_generation = self.store().state_generation();
         let execution_mode = self.execution_mode();
         let fast_sync = context.is_fast_sync_mode();
+        let collect_state_reads = self.state_reads.is_enabled();
+        let batch_heights: Vec<u32> = blocks.iter().map(|b| b.index()).collect();
+        let mut batch_empty_heights = Vec::new();
+        let mut batch_read_heights = Vec::new();
+        for block in &blocks {
+            if block.transactions.is_empty() || block.index() == 0 {
+                batch_empty_heights.push(block.index());
+            } else {
+                batch_read_heights.push(block.index());
+            }
+        }
+        let batch_min_height = batch_heights.first().copied().unwrap_or(0);
         let needs_executed = batch_recorder.has_event_subscribers()
             || batch_participants.iter().any(|participant| {
                 (!fast_sync || participant.run_during_fast_sync())
                     && participant.needs_execution_receipts()
             });
-        let allow_empty_fast_path = !profiling_enabled && !needs_executed;
-        let allow_simple_tx_fast_path =
-            !profiling_enabled && !needs_executed && execution_mode == ExecutionMode::Auto;
+        // Receipt consumers no longer decline the fast paths: the batch fast
+        // paths synthesise the canonical receipts and publish them to
+        // `batch_recorder` before the participants precommit. `needs_executed`
+        // now only selects the branch that actually runs the handlers.
+        // Empty blocks (`index > 0 && transactions.is_empty()`) always have an
+        // empty `state_reads` set (`reads: []`), so `EmptyBatchFastState` stays
+        // enabled even when `collect_state_reads` is active.
+        let allow_empty_fast_path = !profiling_enabled;
+        let allow_simple_tx_fast_path = !profiling_enabled && execution_mode == ExecutionMode::Auto;
         let participants_require_ledger = batch_participants.iter().any(|participant| {
             (!fast_sync || participant.run_during_fast_sync())
                 && participant.requires_ledger_writes_visible_in_snapshot()
@@ -509,17 +536,34 @@ impl NeoSystem {
                                     )
                                 });
                             if let Some(state) = fast_state.as_ref() {
+                                // Commit-only raw ledger staging is irreversible: once
+                                // the first block stages its ledger entries commit-only a
+                                // later decline can no longer fall back to the canonical
+                                // pipeline. When receipt consumers force the
+                                // `apply_block_writes_with_receipts` branch, prove up front
+                                // that no block in the range can decline; otherwise keep
+                                // the wrapped (readable) ledger writes so a decline still
+                                // falls back safely. `all_empty_fast_headers_stagable`
+                                // covers the per-header version-1/verification-script rule
+                                // that `can_handle_height_range` cannot see.
                                 raw_ledger_for_empty_batch = !participants_require_ledger
                                     && all_empty_fast_candidate
                                     && idx == 0
-                                    && state.can_handle_height_range(block.index(), max_height);
+                                    && state.can_handle_height_range(block.index(), max_height)
+                                    && (!needs_executed
+                                        || (all_empty_fast_headers_stagable
+                                            && state.can_prepare_range_without_decline(
+                                                &batch.cumulative_snapshot(),
+                                                block.index(),
+                                                max_height,
+                                            )));
                             }
                         }
                         if let Some(state) = fast_state.as_mut()
                             && state.can_handle_block(&block)
                         {
                             let block_hash = block.hash();
-                            if !has_active_committing {
+                            if !has_active_committing && !needs_executed {
                                 let cumulative = batch.cumulative_snapshot();
                                 if state.apply_block_deferred(
                                     &cumulative,
@@ -547,7 +591,22 @@ impl NeoSystem {
                             } else if let (Some(_), Some(cumulative)) =
                                 (sole_state_handlers.as_ref(), batch_cumulative.as_deref())
                             {
-                                if let Some(session) = state_root_session.as_mut() {
+                                if needs_executed {
+                                    // The session/async branches commit directly and never run
+                                    // the committing handlers, so hand the state-root session
+                                    // off and let the logical-snapshot branch below serve the
+                                    // receipt consumers. Any earlier fallback block that
+                                    // advanced the session already set `state_advanced`; an
+                                    // unused 0-block session restores in-memory scratch only
+                                    // and must not arm `poison_persistence` before block 0
+                                    // commits.
+                                    state.flush_deferred_writes(cumulative, false)?;
+                                    if let Some(session) = state_root_session.take() {
+                                        session
+                                            .finish_for_handoff()
+                                            .map_err(|error| error.to_string())?;
+                                    }
+                                } else if let Some(session) = state_root_session.as_mut() {
                                     if state.apply_block_for_state_root_session(
                                         cumulative,
                                         session,
@@ -611,17 +670,24 @@ impl NeoSystem {
                                     state.flush_deferred_writes(cumulative, false)?;
                                 }
                                 let block_snapshot = batch.open_logical_snapshot();
-                                if state
-                                    .apply_block_writes_with_receipts(
-                                        &block_snapshot,
-                                        &block,
-                                        &block_hash,
-                                        false,
-                                        raw_ledger_for_empty_batch,
-                                        raw_ledger_for_empty_batch,
-                                    )?
-                                    .is_some()
-                                {
+                                if let Some(receipts) = state.apply_block_writes_with_receipts(
+                                    &block_snapshot,
+                                    &block,
+                                    &block_hash,
+                                    needs_executed,
+                                    raw_ledger_for_empty_batch,
+                                    raw_ledger_for_empty_batch,
+                                )? {
+                                    let published = !receipts.is_empty();
+                                    if published {
+                                        // A canonical fallback block earlier in this batch may
+                                        // have left its executions behind; participants read the
+                                        // recorder at precommit.
+                                        batch_recorder.reset_for_next_block();
+                                        for executed in receipts {
+                                            batch_recorder.publish(executed);
+                                        }
+                                    }
                                     let block_idx = block.index();
                                     self.commit_fast_batch_logical_block(
                                         &context,
@@ -637,6 +703,9 @@ impl NeoSystem {
                                         parallel_enabled,
                                         &mut deferred_runtime_blocks,
                                     )?;
+                                    if published {
+                                        batch_recorder.reset_for_next_block();
+                                    }
                                     last_empty_fast_block = Some((block_idx, block_hash));
                                     last_simple_fast_block = None;
                                     empty_ran_since_simple = true;
@@ -650,17 +719,24 @@ impl NeoSystem {
                                 }
                             } else {
                                 let block_snapshot = batch.open_logical_snapshot();
-                                if state
-                                    .apply_block_writes_with_receipts(
-                                        &block_snapshot,
-                                        &block,
-                                        &block_hash,
-                                        false,
-                                        raw_ledger_for_empty_batch,
-                                        raw_ledger_for_empty_batch,
-                                    )?
-                                    .is_some()
-                                {
+                                if let Some(receipts) = state.apply_block_writes_with_receipts(
+                                    &block_snapshot,
+                                    &block,
+                                    &block_hash,
+                                    needs_executed,
+                                    raw_ledger_for_empty_batch,
+                                    raw_ledger_for_empty_batch,
+                                )? {
+                                    let published = !receipts.is_empty();
+                                    if published {
+                                        // A canonical fallback block earlier in this batch may
+                                        // have left its executions behind; participants read the
+                                        // recorder at precommit.
+                                        batch_recorder.reset_for_next_block();
+                                        for executed in receipts {
+                                            batch_recorder.publish(executed);
+                                        }
+                                    }
                                     let block_idx = block.index();
                                     self.commit_fast_batch_logical_block(
                                         &context,
@@ -676,6 +752,9 @@ impl NeoSystem {
                                         parallel_enabled,
                                         &mut deferred_runtime_blocks,
                                     )?;
+                                    if published {
+                                        batch_recorder.reset_for_next_block();
+                                    }
                                     last_empty_fast_block = Some((block_idx, block_hash));
                                     last_simple_fast_block = None;
                                     empty_ran_since_simple = true;
@@ -724,13 +803,16 @@ impl NeoSystem {
                             let block_idx = block.index();
                             let tx_count = block.transactions.len();
                             let parallel_started = parallel_enabled.then(std::time::Instant::now);
-                            if !has_active_committing {
+                            let sr_collector = collect_state_reads
+                                .then(|| self.state_reads.begin_block(block_idx));
+                            if !has_active_committing && !needs_executed {
                                 if state.apply_block_deferred(
                                     &cumulative,
                                     &self.native_services,
                                     &block,
                                     &block_hash,
                                     self.execution_stats.as_ref(),
+                                    sr_collector.as_deref(),
                                 )? {
                                     batch.record_direct_committed_block();
                                     if let Some(started) = parallel_started {
@@ -751,7 +833,9 @@ impl NeoSystem {
                                     simple_ran_since_empty = true;
                                     continue;
                                 }
-                            } else if let Some(session) = state_root_session.as_mut() {
+                            } else if !needs_executed
+                                && let Some(session) = state_root_session.as_mut()
+                            {
                                 if state.apply_block_for_state_root_session(
                                     &cumulative,
                                     &self.native_services,
@@ -759,6 +843,7 @@ impl NeoSystem {
                                     &block,
                                     &block_hash,
                                     self.execution_stats.as_ref(),
+                                    sr_collector.as_deref(),
                                 )? {
                                     batch.record_direct_committed_block();
                                     if let Some(started) = parallel_started {
@@ -782,7 +867,7 @@ impl NeoSystem {
                                 // Keep `state_root_session` open for the fallback contract block below
                                 // if this tx only declined SimpleTxFastState eligibility.
                                 state.flush_deferred_writes(&cumulative, false)?;
-                            } else if let Some(handlers) = sole_async_handlers {
+                            } else if !needs_executed && let Some(handlers) = sole_async_handlers {
                                 if state.apply_block_for_async_pipeline(
                                     &cumulative,
                                     &self.native_services,
@@ -791,6 +876,7 @@ impl NeoSystem {
                                     &block,
                                     &block_hash,
                                     self.execution_stats.as_ref(),
+                                    sr_collector.as_deref(),
                                 )? {
                                     batch.record_direct_committed_block();
                                     if let Some(started) = parallel_started {
@@ -814,19 +900,41 @@ impl NeoSystem {
                                 }
                                 state.flush_deferred_writes(&cumulative, false)?;
                             } else {
+                                // Receipt consumers force this branch: the deferred,
+                                // session and async branches commit directly without ever
+                                // running the committing handlers. Hand an open state-root
+                                // session off so the per-block participant precommit below
+                                // owns the roots from here on. Any earlier fallback block
+                                // that advanced the session already set `state_advanced`;
+                                // an unused 0-block session must not arm
+                                // `poison_persistence` before block 0 commits.
+                                if let Some(session) = state_root_session.take() {
+                                    state.flush_deferred_writes(&cumulative, false)?;
+                                    session
+                                        .finish_for_handoff()
+                                        .map_err(|error| error.to_string())?;
+                                }
                                 let block_snapshot = batch.open_logical_snapshot();
-                                if state
-                                    .apply_block_writes_with_receipts(
-                                        &block_snapshot,
-                                        &self.native_services,
-                                        &block,
-                                        &block_hash,
-                                        false,
-                                        false,
-                                        self.execution_stats.as_ref(),
-                                    )?
-                                    .is_some()
-                                {
+                                if let Some(receipts) = state.apply_block_writes_with_receipts(
+                                    &block_snapshot,
+                                    &self.native_services,
+                                    &block,
+                                    &block_hash,
+                                    needs_executed,
+                                    false,
+                                    self.execution_stats.as_ref(),
+                                    sr_collector.as_deref(),
+                                )? {
+                                    let published = !receipts.is_empty();
+                                    if published {
+                                        // A canonical fallback block earlier in this batch may
+                                        // have left its executions behind; participants read the
+                                        // recorder at precommit.
+                                        batch_recorder.reset_for_next_block();
+                                        for executed in receipts {
+                                            batch_recorder.publish(executed);
+                                        }
+                                    }
                                     let block_idx = block.index();
                                     let conflicts = state.last_block_parallel_conflicts();
                                     self.commit_fast_batch_logical_block(
@@ -843,6 +951,9 @@ impl NeoSystem {
                                         false,
                                         &mut deferred_runtime_blocks,
                                     )?;
+                                    if published {
+                                        batch_recorder.reset_for_next_block();
+                                    }
                                     if let Some(started) = parallel_started {
                                         self.record_fast_parallel_stats(
                                             tx_count,
@@ -855,6 +966,9 @@ impl NeoSystem {
                                     state_advanced = true;
                                     continue;
                                 }
+                            }
+                            if collect_state_reads {
+                                self.state_reads.abort_block(block_idx);
                             }
                         }
                     }
@@ -1037,6 +1151,12 @@ impl NeoSystem {
             } else if !deferred_runtime_blocks.is_empty() {
                 context.record_blocks_batch(deferred_runtime_blocks);
             }
+            if collect_state_reads {
+                self.state_reads.commit_batch_heights(
+                    batch_read_heights.iter().copied(),
+                    batch_empty_heights.iter().copied(),
+                );
+            }
             for block in &deferred_observer_blocks {
                 for observer in &post_commit_observers {
                     observer.blockchain_committed_handler(Some(self), block.as_ref());
@@ -1049,8 +1169,13 @@ impl NeoSystem {
             }
             Ok(count)
         })();
-        if result.is_err() && state_advanced {
-            self.poison_persistence();
+        if result.is_err() {
+            if collect_state_reads {
+                self.state_reads.abort_range(batch_min_height, max_height);
+            }
+            if state_advanced {
+                self.poison_persistence();
+            }
         }
         result
     }
@@ -1108,6 +1233,19 @@ impl NeoSystem {
         }
 
         let context = self.context();
+        let collect_state_reads = self.state_reads.is_enabled();
+        let batch_heights: Vec<u32> = blocks.iter().map(|b| b.index()).collect();
+        let mut batch_empty_heights = Vec::new();
+        let mut batch_read_heights = Vec::new();
+        for block in &blocks {
+            if block.transactions.is_empty() || block.index() == 0 {
+                batch_empty_heights.push(block.index());
+            } else {
+                batch_read_heights.push(block.index());
+            }
+        }
+        let batch_min_height = batch_heights.first().copied().unwrap_or(0);
+        let batch_max_height = batch_heights.last().copied().unwrap_or(0);
         let batch_recorder = Arc::new(ExecutionRecorder::with_event_bus(
             context.event_bus().clone(),
         ));
@@ -1148,9 +1286,18 @@ impl NeoSystem {
             physical_batch_guard.commit();
             flat_history_guard.commit();
             async_batch_guard.commit()?;
+            if collect_state_reads {
+                self.state_reads.commit_batch_heights(
+                    batch_read_heights.iter().copied(),
+                    batch_empty_heights.iter().copied(),
+                );
+            }
             Ok(executions)
         })();
         if result.is_err() {
+            if collect_state_reads {
+                self.state_reads.abort_range(batch_min_height, batch_max_height);
+            }
             self.poison_persistence();
         }
         result
@@ -1183,17 +1330,25 @@ impl NeoSystem {
             .execution_stats
             .profiling_enabled
             .load(Ordering::Relaxed);
+        let collect_state_reads = self.state_reads.is_enabled();
         if !profiling_enabled
             && execution_mode != ExecutionMode::Verify
             && block.transactions.is_empty()
             && block.index() > 0
         {
+            let block_height = block.index();
             match self.try_persist_single_empty_fast(
                 unwrap_or_clone_block(block),
                 update_runtime_cache,
                 capture_receipts,
             )? {
-                Ok(receipts) => return Ok(receipts),
+                Ok(receipts) => {
+                    if collect_state_reads {
+                        self.state_reads
+                            .commit_empty_blocks(std::iter::once(block_height));
+                    }
+                    return Ok(receipts);
+                }
                 Err(returned_block) => {
                     block = Arc::new(returned_block);
                 }
@@ -1203,12 +1358,20 @@ impl NeoSystem {
             && !block.transactions.is_empty()
             && block.index() > 0
         {
+            let block_height = block.index();
             match self.try_persist_single_simple_tx_fast(
                 unwrap_or_clone_block(block),
                 update_runtime_cache,
                 capture_receipts,
+                collect_state_reads,
             )? {
-                Ok(receipts) => return Ok(receipts),
+                Ok(receipts) => {
+                    if collect_state_reads {
+                        self.state_reads
+                            .commit_blocks(std::iter::once(block_height));
+                    }
+                    return Ok(receipts);
+                }
                 Err(returned_block) => {
                     block = Arc::new(returned_block);
                 }
@@ -1218,7 +1381,9 @@ impl NeoSystem {
         let commit_profiler = profiling_enabled
             .then(|| Arc::clone(&self.execution_stats) as Arc<dyn StoreCommitProfiler>);
         let store = SystemSnapshotStore::new(self.store(), commit_profiler);
-        self.persist_block_with_store_and_resources_arc(
+        let block_height = block.index();
+        let block_tracks_reads = block_height > 0 && !block.transactions.is_empty();
+        let result = self.persist_block_with_store_and_resources_arc(
             block,
             update_runtime_cache,
             execution_mode,
@@ -1227,7 +1392,19 @@ impl NeoSystem {
             None,
             None,
             Some(&self.native_engine_pool),
-        )
+        );
+        if collect_state_reads {
+            if result.is_ok() {
+                if block_tracks_reads {
+                    self.state_reads.commit_blocks(std::iter::once(block_height));
+                } else {
+                    self.state_reads.commit_empty_blocks(std::iter::once(block_height));
+                }
+            } else {
+                self.state_reads.abort_block(block_height);
+            }
+        }
+        result
     }
 
     #[inline]
@@ -1315,6 +1492,7 @@ impl NeoSystem {
         block: Block,
         committing: &[Arc<dyn crate::events::handlers::CommittingHandler + Send + Sync>],
         committed: &[Arc<dyn crate::events::handlers::CommittedHandler + Send + Sync>],
+        receipts: &[ApplicationExecuted],
         fast_sync: bool,
         update_runtime_cache: bool,
     ) -> Result<(), String> {
@@ -1344,9 +1522,17 @@ impl NeoSystem {
                 if fast_sync && !handler.run_during_fast_sync() {
                     continue;
                 }
-                if let Err(error) =
-                    handler.try_blockchain_committing_handler(Some(self), &block, snapshot, &[])
-                {
+                let handler_receipts = if handler.needs_execution_receipts() {
+                    receipts
+                } else {
+                    &[]
+                };
+                if let Err(error) = handler.try_blockchain_committing_handler(
+                    Some(self),
+                    &block,
+                    snapshot,
+                    handler_receipts,
+                ) {
                     for prior in committing[..=index].iter().rev() {
                         if fast_sync && !prior.run_during_fast_sync() {
                             continue;
@@ -1413,11 +1599,13 @@ impl NeoSystem {
             }
         };
         let fast_sync = context.is_fast_sync_mode();
-        if committing.iter().any(|handler| {
-            (!fast_sync || handler.run_during_fast_sync()) && handler.needs_execution_receipts()
-        }) {
-            return Ok(Err(block));
-        }
+        // Receipt-consuming handlers no longer decline the fast path: the
+        // synthesised receipts are handed to them in
+        // `commit_single_fast_store_transaction`.
+        let capture_receipts = capture_receipts
+            || committing.iter().any(|handler| {
+                (!fast_sync || handler.run_during_fast_sync()) && handler.needs_execution_receipts()
+            });
         let mut cached = self.empty_fast_cache.lock().take();
         if committing.is_empty()
             && committed.is_empty()
@@ -1498,6 +1686,7 @@ impl NeoSystem {
             block,
             &committing,
             &committed,
+            &receipts,
             fast_sync,
             update_runtime_cache,
         )?;
@@ -1537,6 +1726,7 @@ impl NeoSystem {
         block: Block,
         update_runtime_cache: bool,
         capture_receipts: bool,
+        collect_state_reads: bool,
     ) -> Result<Result<Vec<ApplicationExecuted>, Block>, String> {
         let parallel_enabled =
             self.is_parallel_execution_enabled() || self.is_block_stm_execution_enabled();
@@ -1557,11 +1747,13 @@ impl NeoSystem {
             }
         };
         let fast_sync = context.is_fast_sync_mode();
-        if committing.iter().any(|handler| {
-            (!fast_sync || handler.run_during_fast_sync()) && handler.needs_execution_receipts()
-        }) {
-            return Ok(Err(block));
-        }
+        // Receipt-consuming handlers no longer decline the fast path: the
+        // synthesised receipts are handed to them in
+        // `commit_single_fast_store_transaction`.
+        let capture_receipts = capture_receipts
+            || committing.iter().any(|handler| {
+                (!fast_sync || handler.run_during_fast_sync()) && handler.needs_execution_receipts()
+            });
         let cached = self.simple_tx_fast_cache.lock().take();
         let config = DataCacheConfig {
             track_reads_in_write_cache: !committing.is_empty() || !committed.is_empty(),
@@ -1593,6 +1785,8 @@ impl NeoSystem {
             };
 
             let block_hash = block.hash();
+            let sr_collector =
+                collect_state_reads.then(|| self.state_reads.begin_block(block.index()));
             let Some(receipts) = fast_cache.apply_block_writes_with_receipts(
                 snapshot,
                 &self.native_services,
@@ -1601,22 +1795,33 @@ impl NeoSystem {
                 capture_receipts,
                 raw_ledger_writes,
                 self.execution_stats.as_ref(),
+                sr_collector.as_deref(),
             )?
             else {
+                if collect_state_reads {
+                    self.state_reads.abort_block(block.index());
+                }
                 return Ok(Err(block));
             };
             (fast_cache, receipts)
         };
         let conflicts = fast_cache.last_block_parallel_conflicts();
-        self.commit_single_fast_store_transaction(
+        let block_height = block.index();
+        if let Err(err) = self.commit_single_fast_store_transaction(
             &context,
             transaction,
             block,
             &committing,
             &committed,
+            &receipts,
             fast_sync,
             update_runtime_cache,
-        )?;
+        ) {
+            if collect_state_reads {
+                self.state_reads.abort_block(block_height);
+            }
+            return Err(err);
+        }
         if let Some(started) = parallel_started {
             self.record_fast_parallel_stats(tx_count, conflicts, started.elapsed());
         }
@@ -1673,6 +1878,12 @@ impl NeoSystem {
         );
         let owned_pool = (native_engine_pool.is_none() && block.transactions.len() >= 2)
             .then(|| Arc::new(Mutex::new(Vec::with_capacity(4))));
+        let block_height = block.index();
+        let collect_state_reads = self.state_reads.is_enabled();
+        let track_block_reads =
+            collect_state_reads && block_height > 0 && !block.transactions.is_empty();
+        let state_reads_collector =
+            track_block_reads.then(|| self.state_reads.begin_block(block_height));
         let engines = SystemEngineFactory {
             settings: context.settings(),
             native_services: self.native_services.clone(),
@@ -1683,6 +1894,7 @@ impl NeoSystem {
             execution_mode,
             stats: Arc::clone(&self.execution_stats),
             hybrid_fast_ctx: std::sync::OnceLock::new(),
+            state_reads_collector,
         };
         let runtime_cache = SystemRuntimeCache {
             context: Arc::clone(&context),
@@ -1722,8 +1934,7 @@ impl NeoSystem {
             profiling_enabled.then(|| self.execution_stats.as_ref() as &dyn PersistenceProfiler);
         let _empty_block_profile =
             profiler.map(|_| EmptyBlockProfileGuard::new(block.transactions.is_empty()));
-        let block_stm_loop = self
-            .is_block_stm_execution_enabled()
+        let block_stm_loop = (self.is_block_stm_execution_enabled() && !collect_state_reads)
             .then(|| super::super::BlockStmTransactionLoop::new(Arc::clone(&self.execution_stats)));
         let loop_strategy: Option<&dyn TransactionLoopStrategy> = block_stm_loop
             .as_ref()
@@ -1747,6 +1958,9 @@ impl NeoSystem {
             if error.is_unknown_hardfork_fault() {
                 tracing::error!("unknown hardfork fault halts block persistence: {error}");
                 self.poison_persistence();
+            }
+            if collect_state_reads {
+                self.state_reads.abort_block(block_height);
             }
             error.to_string()
         })?;

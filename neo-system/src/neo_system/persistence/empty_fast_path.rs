@@ -214,6 +214,38 @@ struct PreparedBlockUpdates {
     next_supply: Option<i128>,
 }
 
+/// Number of multiples of `modulus` inside the inclusive range `[start, end]`.
+///
+/// Returns `0` for an empty range (`start > end`). `start == 0` counts height 0
+/// itself, which `NeoToken::should_refresh_committee_at(0, _)` also reports as a
+/// refresh height; every caller rejects `start == 0` before reaching here.
+fn count_multiples_in_range(modulus: u32, start: u32, end: u32) -> u64 {
+    if start > end {
+        return 0;
+    }
+    let up_to_end = u64::from(end / modulus);
+    if start == 0 {
+        return up_to_end + 1;
+    }
+    up_to_end - u64::from((start - 1) / modulus)
+}
+
+/// Number of heights inside the inclusive range `[start, end]` whose
+/// `height % modulus` equals `remainder`.
+///
+/// Returns `0` for an empty range (`start > end`).
+fn count_heights_with_remainder(start: u32, end: u32, modulus: u32, remainder: u32) -> u64 {
+    if start > end {
+        return 0;
+    }
+    let total = u64::from(end - start) + 1;
+    let base = total / u64::from(modulus);
+    let extra = total % u64::from(modulus);
+    let offset = (u64::from(remainder) + u64::from(modulus) - u64::from(start % modulus))
+        % u64::from(modulus);
+    base + u64::from(offset < extra)
+}
+
 impl EmptyBatchFastState {
     pub(super) fn try_init(
         snapshot: &PersistenceDataCache,
@@ -445,6 +477,106 @@ impl EmptyBatchFastState {
             && !(block.header.version() == 1
                 && !block.header.witness.verification_script().is_empty())
             && self.can_handle_height(block.index())
+    }
+
+    /// Conservative pre-flight proof that no block in `[start_height, end_height]`
+    /// can make [`Self::prepare_block_state_updates`] decline.
+    ///
+    /// The receipt-serving batch fast path uses this to decide commit-only raw
+    /// ledger staging **before** the first block stages anything: once a
+    /// commit-only raw ledger entry has been staged, a later decline can no
+    /// longer fall back to the canonical pipeline, so the decision has to be
+    /// taken up front.
+    ///
+    /// Every read uses the same cached-or-snapshot source as
+    /// `prepare_block_state_updates`, and every accumulation is bounded by the
+    /// worst case over the whole range. All increments are non-negative, so a
+    /// non-overflowing worst case implies every prefix sum is representable.
+    ///
+    /// The proof is self-contained: it also rejects a range that contains a
+    /// committee-refresh height while `can_fast_refresh_committee` is `false`,
+    /// which is the other way `prepare_block_state_updates` declines. Callers
+    /// therefore do not have to pre-filter with
+    /// [`Self::can_handle_height_range`].
+    pub(super) fn can_prepare_range_without_decline(
+        &self,
+        snapshot: &PersistenceDataCache,
+        start_height: u32,
+        end_height: u32,
+    ) -> bool {
+        if start_height == 0 || start_height > end_height {
+            return false;
+        }
+        let Ok(committee_count) = u32::try_from(self.committee_script_hashes.len()) else {
+            return false;
+        };
+        if committee_count == 0 {
+            return false;
+        }
+        let blocks = u64::from(end_height - start_height) + 1;
+
+        // `prepare_block_state_updates` returns `Ok(None)` at any committee-refresh
+        // height when `can_fast_refresh_committee` is `false`, so a refresh height
+        // inside the range must fail this proof on its own terms.
+        let refresh_blocks = count_multiples_in_range(committee_count, start_height, end_height);
+        if refresh_blocks > 0 {
+            if !self.can_fast_refresh_committee {
+                return false;
+            }
+            for (key, _, delta, cached) in &self.voter_rewards {
+                let Some(current) = (match *cached {
+                    Some(v) => Some(v),
+                    None => NeoToken::read_non_negative_i128(snapshot, key),
+                }) else {
+                    return false;
+                };
+                let Some(total) = delta.checked_mul(i128::from(refresh_blocks)) else {
+                    return false;
+                };
+                if current.checked_add(total).is_none() {
+                    return false;
+                }
+            }
+        }
+
+        if self.committee_reward > 0 {
+            if GasToken::has_watched_account() {
+                return false;
+            }
+            let Some(supply) = (match self.total_supply {
+                Some(v) => Some(v),
+                None => self.gas.total_supply_i128_snapshot(snapshot),
+            }) else {
+                return false;
+            };
+            let Some(total_minted) = self.committee_reward.checked_mul(i128::from(blocks)) else {
+                return false;
+            };
+            if supply.checked_add(total_minted).is_none() {
+                return false;
+            }
+            for (idx, account) in self.committee_script_hashes.iter().enumerate() {
+                let rewards =
+                    count_heights_with_remainder(start_height, end_height, committee_count, idx as u32);
+                if rewards == 0 {
+                    continue;
+                }
+                let Some(balance) = (match self.committee_balances[idx] {
+                    Some(v) => Some(v),
+                    None => self.gas.balance_of_i128_snapshot(snapshot, account),
+                }) else {
+                    return false;
+                };
+                let Some(total) = self.committee_reward.checked_mul(i128::from(rewards)) else {
+                    return false;
+                };
+                if balance.checked_add(total).is_none() {
+                    return false;
+                }
+            }
+        }
+
+        true
     }
 
     fn prepare_block_state_updates(
@@ -1336,5 +1468,214 @@ impl EmptyBatchFastState {
             );
         }
         res
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::NeoSystem;
+    use neo_storage::persistence::StoreCache;
+
+    /// Naive inclusive scan used as the oracle for both counting helpers.
+    fn naive_count(start: u32, end: u32, modulus: u32, remainder: Option<u32>) -> u64 {
+        if start > end {
+            return 0;
+        }
+        let matched = (start..=end)
+            .filter(|&height| match remainder {
+                Some(remainder) => height % modulus == remainder,
+                None => height % modulus == 0,
+            })
+            .count();
+        u64::try_from(matched).expect("scan count fits u64")
+    }
+
+    #[test]
+    fn count_multiples_in_range_covers_every_boundary() {
+        // Exact divisibility on both ends.
+        assert_eq!(count_multiples_in_range(3, 3, 9), 3, "3, 6, 9");
+        assert_eq!(count_multiples_in_range(3, 4, 8), 1, "6");
+        assert_eq!(count_multiples_in_range(3, 1, 2), 0);
+        // `start == 0` counts height 0 itself.
+        assert_eq!(count_multiples_in_range(3, 0, 10), 4, "0, 3, 6, 9");
+        assert_eq!(count_multiples_in_range(1, 0, 0), 1, "only height 0");
+        // `start > end` is an empty range.
+        assert_eq!(count_multiples_in_range(3, 10, 5), 0);
+        assert_eq!(count_multiples_in_range(3, 1, 0), 0);
+        // Modulus larger than the whole range.
+        assert_eq!(count_multiples_in_range(100, 5, 10), 0);
+        assert_eq!(count_multiples_in_range(100, 0, 10), 1, "only height 0");
+        // Single-height ranges.
+        assert_eq!(count_multiples_in_range(7, 7, 7), 1);
+        assert_eq!(count_multiples_in_range(7, 8, 8), 0);
+        // `u32::MAX` end with a large modulus stays representable.
+        assert_eq!(
+            count_multiples_in_range(1, 1, u32::MAX),
+            u64::from(u32::MAX)
+        );
+    }
+
+    #[test]
+    fn count_multiples_in_range_matches_naive_scan() {
+        for modulus in [1u32, 2, 3, 5, 7, 21] {
+            for start in 0..48u32 {
+                for end in 0..48u32 {
+                    assert_eq!(
+                        count_multiples_in_range(modulus, start, end),
+                        naive_count(start, end, modulus, None),
+                        "modulus={modulus} start={start} end={end}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn count_heights_with_remainder_covers_every_boundary() {
+        assert_eq!(count_heights_with_remainder(1, 9, 3, 0), 3, "3, 6, 9");
+        assert_eq!(count_heights_with_remainder(1, 9, 3, 1), 3, "1, 4, 7");
+        assert_eq!(count_heights_with_remainder(1, 9, 3, 2), 3, "2, 5, 8");
+        // `start == 0` includes height 0 for remainder 0.
+        assert_eq!(count_heights_with_remainder(0, 10, 3, 0), 4, "0, 3, 6, 9");
+        assert_eq!(count_heights_with_remainder(0, 10, 3, 1), 4, "1, 4, 7, 10");
+        // `start > end` is an empty range.
+        assert_eq!(count_heights_with_remainder(9, 5, 3, 0), 0);
+        // Modulus larger than the whole range.
+        assert_eq!(count_heights_with_remainder(5, 5, 100, 5), 1);
+        assert_eq!(count_heights_with_remainder(5, 10, 100, 50), 0);
+        assert_eq!(count_heights_with_remainder(1, 3, 21, 0), 0);
+        // Single-height ranges.
+        assert_eq!(count_heights_with_remainder(7, 7, 7, 0), 1);
+        assert_eq!(count_heights_with_remainder(7, 7, 7, 3), 0);
+    }
+
+    #[test]
+    fn count_heights_with_remainder_matches_naive_scan() {
+        for modulus in [1u32, 2, 3, 5, 7, 21] {
+            for start in 0..48u32 {
+                for end in 0..48u32 {
+                    for remainder in 0..modulus {
+                        assert_eq!(
+                            count_heights_with_remainder(start, end, modulus, remainder),
+                            naive_count(start, end, modulus, Some(remainder)),
+                            "modulus={modulus} start={start} end={end} remainder={remainder}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Writes `balance` into the GAS account row of `committee[index]` out of band.
+    fn poison_committee_gas_balance(system: &NeoSystem, settings: &ProtocolSettings, index: usize) {
+        let sc = StoreCache::new_from_snapshot(system.store().snapshot());
+        let committee = NeoToken::new()
+            .committee_script_hashes_snapshot(sc.data_cache(), settings)
+            .expect("committee script hashes");
+        let victim = committee[index];
+        let (buf, len) = GasToken::encode_account_state_i128_fast(i128::MAX - 1);
+        let mut sc = StoreCache::new_from_snapshot(system.store().snapshot());
+        sc.update(
+            StorageKey::from_bytes(&GasToken::raw_account_key(&victim)),
+            StorageItem::from_bytes(buf[..len].to_vec()),
+        );
+        sc.try_commit().expect("external store commit");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn can_prepare_range_without_decline_proves_pristine_range_and_rejects_bad_bounds() {
+        let settings = ProtocolSettings::testnet();
+        let system = NeoSystem::new(settings.clone(), None, None).expect("system");
+        let sc = StoreCache::new_from_snapshot(system.store().snapshot());
+        let state =
+            EmptyBatchFastState::try_init(sc.data_cache(), Arc::new(settings.clone()), 1, 3)
+                .expect("fast state");
+
+        assert!(
+            state.can_prepare_range_without_decline(sc.data_cache(), 1, 3),
+            "a pristine range with no possible decline must be provable"
+        );
+        assert!(
+            !state.can_prepare_range_without_decline(sc.data_cache(), 0, 3),
+            "height 0 is never provable"
+        );
+        assert!(
+            !state.can_prepare_range_without_decline(sc.data_cache(), 4, 3),
+            "an inverted range is never provable"
+        );
+
+        system.shutdown().await.expect("shutdown");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn can_prepare_range_without_decline_rejects_i128_balance_overflow() {
+        let settings = ProtocolSettings::testnet();
+        let committee = settings.committee_members_count();
+        assert!(
+            committee >= 4,
+            "need at least 4 committee members so height 2 rewards its own member"
+        );
+        let system = NeoSystem::new(settings.clone(), None, None).expect("system");
+
+        // `reward_index = height % committee_count`, so height 2 rewards `committee[2]`.
+        poison_committee_gas_balance(&system, &settings, 2);
+
+        let sc = StoreCache::new_from_snapshot(system.store().snapshot());
+        let state =
+            EmptyBatchFastState::try_init(sc.data_cache(), Arc::new(settings.clone()), 1, 3)
+                .expect("fast state after poison");
+        assert!(
+            !state.can_prepare_range_without_decline(sc.data_cache(), 1, 3),
+            "an i128 committee-balance overflow inside the range must fail the pre-flight"
+        );
+        assert!(
+            state.can_prepare_range_without_decline(sc.data_cache(), 3, 3),
+            "a range that skips the poisoned member must stay provable"
+        );
+
+        system.shutdown().await.expect("shutdown");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn can_prepare_range_without_decline_is_self_contained_for_committee_refresh() {
+        let settings = ProtocolSettings::testnet();
+        let committee =
+            u32::try_from(settings.committee_members_count()).expect("committee size fits u32");
+        assert!(
+            committee >= 4,
+            "need a committee size that keeps heights 1..=3 refresh-free"
+        );
+        let system = NeoSystem::new(settings.clone(), None, None).expect("system");
+        let sc = StoreCache::new_from_snapshot(system.store().snapshot());
+        let mut state = EmptyBatchFastState::try_init(
+            sc.data_cache(),
+            Arc::new(settings.clone()),
+            1,
+            committee,
+        )
+        .expect("fast state");
+
+        // Height `committee` is a committee-refresh height inside `[1, committee]`.
+        state.can_fast_refresh_committee = false;
+        assert!(
+            !state.can_prepare_range_without_decline(sc.data_cache(), 1, committee),
+            "a refresh height without `can_fast_refresh_committee` must fail the pre-flight on its own"
+        );
+
+        // Stopping one height earlier leaves no refresh height in the range.
+        assert!(
+            state.can_prepare_range_without_decline(sc.data_cache(), 1, committee - 1),
+            "a range without a committee-refresh height must stay provable"
+        );
+
+        // With `can_fast_refresh_committee` the same range is provable again.
+        state.can_fast_refresh_committee = true;
+        assert!(
+            state.can_prepare_range_without_decline(sc.data_cache(), 1, committee),
+            "a refresh height with `can_fast_refresh_committee` must not be rejected"
+        );
+
+        system.shutdown().await.expect("shutdown");
     }
 }

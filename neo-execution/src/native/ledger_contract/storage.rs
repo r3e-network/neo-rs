@@ -80,6 +80,11 @@ impl LedgerContract {
     }
 
     /// Gets the current block index (height) from the persisted state.
+    ///
+    /// An empty store has no pointer yet, so height `0` is the pre-genesis
+    /// value. A store that already holds genesis block `0` without
+    /// `PREFIX_CURRENT_BLOCK` is corrupt and fails closed, matching C#
+    /// `LedgerContract.CurrentIndex`, which throws when the pointer is absent.
     pub fn current_index<S>(&self, snapshot: &S) -> Result<u32>
     where
         S: ReadOnlyStoreGeneric<StorageKey, StorageItem>,
@@ -88,6 +93,11 @@ impl LedgerContract {
         if let Some(item) = snapshot.try_get(&key) {
             let state = deserialize_hash_index_state(&item.value_bytes())?;
             return Ok(state.index);
+        }
+        if self.get_block_hash_by_index(snapshot, 0)?.is_some() {
+            return Err(Error::invalid_data(
+                "Ledger current-block pointer is missing from a store that already contains genesis",
+            ));
         }
         Ok(0)
     }

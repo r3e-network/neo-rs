@@ -181,7 +181,9 @@ impl StateRoot {
         let Some(witness) = &self.witness else {
             return false;
         };
-        let current_index = LedgerContract::new().current_index(snapshot).unwrap_or(0);
+        let Ok(current_index) = LedgerContract::new().current_index(snapshot) else {
+            return false;
+        };
         if self.index > current_index.saturating_add(1) {
             debug!(
                 target: "neo",
