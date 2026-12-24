@@ -133,12 +133,12 @@ jobs:
             ext: ""
             node_features: full,ai-first,tee
           - target: aarch64-apple-darwin
-            os: macos-14
+            os: macos-15
             archive: tar.gz
             ext: ""
             node_features: full,ai-first,tee
           - target: x86_64-apple-darwin
-            os: macos-14
+            os: macos-15
             archive: tar.gz
             ext: ""
             node_features: full,ai-first,tee
