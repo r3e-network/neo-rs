@@ -8,7 +8,8 @@ use super::codec::{
 };
 use super::store::MdbxMapMode;
 use super::store::{
-    MdbxStore, ReadCursor, fetch_range_chunk, get_logical_with_tables, seek_limited_from_ro_txn,
+    MdbxStore, ReadCursor, ScanRange, contains_logical_with_tables, fetch_range_chunk,
+    fetch_range_chunk_inner, get_logical_with_tables, seek_limited_from_ro_txn,
     with_logical_with_tables,
 };
 use crate::error::StorageResult;
@@ -17,21 +18,28 @@ use crate::persistence::{
     providers::static_file::StaticFileStore,
     read_only_store::ReadOnlyStoreGeneric,
     store::Store,
-    store_snapshot::{SnapshotCommitResult, StoreSnapshot},
+    store_snapshot::{RawScanRows, SnapshotCommitResult, StoreSnapshot, finish_filtered_page},
     write_store::WriteStore,
 };
 use crate::types::SeekDirection;
 use libmdbx::{Database, RO, Transaction};
 use parking_lot::Mutex;
 use std::collections::BTreeMap;
-use std::hash::{Hash, Hasher};
 use std::ops::Bound;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 const SECONDARY_RO_SHARDS: usize = 16;
-type SecondaryRoShard = Mutex<Option<Transaction<'static, RO, MdbxMapMode>>>;
+
+#[repr(align(64))]
+struct SecondaryRoShard(Mutex<Option<Transaction<'static, RO, MdbxMapMode>>>);
+
+static NEXT_THREAD_SHARD: AtomicUsize = AtomicUsize::new(0);
+thread_local! {
+    static THREAD_SHARD_INDEX: usize =
+        NEXT_THREAD_SHARD.fetch_add(1, Ordering::Relaxed) & (SECONDARY_RO_SHARDS - 1);
+}
 
 /// Point-in-time writable MVCC snapshot over an [`MdbxStore`].
 pub struct MdbxSnapshot {
@@ -95,15 +103,13 @@ impl MdbxSnapshot {
 
     #[inline]
     fn current_thread_shard_index() -> usize {
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        std::thread::current().id().hash(&mut hasher);
-        (hasher.finish() as usize) & (SECONDARY_RO_SHARDS - 1)
+        THREAD_SHARD_INDEX.with(|&idx| idx)
     }
 
     fn release_secondary_txs(&self) {
         if let Some(shards) = self.secondary_txs.get() {
             for shard in shards.as_ref() {
-                let _ = shard.lock().take();
+                let _ = shard.0.lock().take();
             }
         }
     }
@@ -122,11 +128,11 @@ impl MdbxSnapshot {
 
         let pinned_id = self.mvcc_id.load(Ordering::Acquire);
         if pinned_id != 0 && !self.secondary_unavailable.load(Ordering::Relaxed) {
-            let shards = self
-                .secondary_txs
-                .get_or_init(|| Box::new(std::array::from_fn(|_| Mutex::new(None))));
+            let shards = self.secondary_txs.get_or_init(|| {
+                Box::new(std::array::from_fn(|_| SecondaryRoShard(Mutex::new(None))))
+            });
             let idx = Self::current_thread_shard_index();
-            let mut slot = shards[idx].lock();
+            let mut slot = shards[idx].0.lock();
             if let Some(ref sec_tx) = *slot {
                 return f(sec_tx);
             }
@@ -627,6 +633,15 @@ impl StoreSnapshot for MdbxSnapshot {
         })
     }
 
+    fn has_record_bytes(&self, key: &[u8]) -> bool {
+        if self.has_pending_changes.load(Ordering::Acquire)
+            && let Some(value) = self.pending_changes.lock().get(key)
+        {
+            return value.is_some();
+        }
+        self.with_ro_txn(|txn| contains_logical_with_tables(txn.txn().0, self.tables, key))
+    }
+
     fn with_raw_value_bytes(&self, key: &[u8], visitor: &mut dyn FnMut(&[u8])) -> bool {
         if self.has_pending_changes.load(Ordering::Acquire) {
             let pending = self.pending_changes.lock();
@@ -795,6 +810,29 @@ impl StoreSnapshot for MdbxSnapshot {
         }
     }
 
+    fn seek_filtered_backward_bytes(
+        &self,
+        prefix: &[u8],
+        before: &mut Vec<u8>,
+        limit: usize,
+        keep: &dyn Fn(&[u8]) -> bool,
+    ) -> (RawScanRows, bool) {
+        let rows = if self.mvcc_epoch().is_some() {
+            self.with_ro_txn(|tx| {
+                let range = ScanRange {
+                    prefix: Some(prefix),
+                    upper_exclusive: None,
+                    direction: SeekDirection::Backward,
+                    cursor: Some(before),
+                };
+                fetch_range_chunk_inner(tx, self.tables, &self.static_files, range, limit, keep).0
+            })
+        } else {
+            self.seek_limited_bytes(Some(prefix), Some(before), SeekDirection::Backward, limit)
+        };
+        finish_filtered_page(rows, before, limit, keep)
+    }
+
     fn try_commit(&mut self) -> SnapshotCommitResult {
         self.commit_internal(false)
     }
@@ -813,7 +851,7 @@ impl Drop for MdbxSnapshot {
         // Explicitly release all MVCC read transactions before dropping `self.db`.
         if let Some(shards) = self.secondary_txs.get_mut() {
             for shard in shards.as_mut() {
-                let _ = shard.get_mut().take();
+                let _ = shard.0.get_mut().take();
             }
         }
         let _ = self.tx.get_mut().take();

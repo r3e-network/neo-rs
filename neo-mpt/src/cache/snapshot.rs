@@ -127,6 +127,16 @@ impl MptEncodedPathNodes {
         }
     }
 
+    /// Creates an empty encoded path-node buffer pre-reserved for `node_cap` nodes.
+    #[inline]
+    #[must_use]
+    pub fn with_capacity(node_cap: usize) -> Self {
+        Self {
+            bytes: Vec::with_capacity(node_cap.saturating_mul(112)),
+            entries: Vec::with_capacity(node_cap),
+        }
+    }
+
     /// Number of encoded path nodes currently buffered.
     #[inline]
     #[must_use]
@@ -139,6 +149,42 @@ impl MptEncodedPathNodes {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+
+    /// Total byte length of all buffered keys and values combined.
+    #[inline]
+    #[must_use]
+    pub fn total_bytes(&self) -> usize {
+        self.bytes.len()
+    }
+
+    /// Reserves room for `additional_entries` nodes and `additional_bytes` arena bytes.
+    #[inline]
+    pub fn reserve(&mut self, additional_entries: usize, additional_bytes: usize) {
+        self.entries.reserve(additional_entries);
+        self.bytes.reserve(additional_bytes);
+    }
+
+    /// Appends every encoded path node from `other` with one contiguous byte copy.
+    pub fn append(&mut self, other: &Self) -> MptResult<()> {
+        if other.entries.is_empty() {
+            return Ok(());
+        }
+        let base_usize = self.bytes.len();
+        let total_usize = base_usize.checked_add(other.bytes.len()).ok_or_else(|| {
+            super::super::error::MptError::invalid("path node arena exceeds 4 GiB")
+        })?;
+        let base = u32::try_from(base_usize)
+            .map_err(|_| super::super::error::MptError::invalid("path node arena exceeds 4 GiB"))?;
+        let _ = u32::try_from(total_usize)
+            .map_err(|_| super::super::error::MptError::invalid("path node arena exceeds 4 GiB"))?;
+        self.bytes.extend_from_slice(&other.bytes);
+        self.entries.reserve(other.entries.len());
+        for &(k_start, k_len, v_start, v_end) in &other.entries {
+            self.entries
+                .push((base + k_start, k_len, base + v_start, base + v_end));
+        }
+        Ok(())
     }
 
     /// Clears buffered nodes while keeping backing allocations warm across commits.

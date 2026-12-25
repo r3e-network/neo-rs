@@ -1,7 +1,6 @@
 use super::MptCache;
 use super::cache::{
-    GlobalNodeCache, MemorySnapshot, MptEncodedNodes, MptScratch, MptStoreSnapshot,
-    NODE_KEY_PREFIX, node_key,
+    GlobalNodeCache, MptEncodedNodes, MptScratch, MptStoreSnapshot, NODE_KEY_PREFIX,
 };
 use super::error::{MptError, MptResult};
 use super::node::{BRANCH_CHILD_COUNT, BRANCH_VALUE_INDEX, MAX_KEY_LENGTH, MAX_VALUE_LENGTH, Node};
@@ -22,6 +21,7 @@ mod proof;
 mod update;
 
 pub use proof::verify_proof;
+pub(crate) use proof::verify_proof_slices;
 pub(crate) use update::BatchItem;
 
 /// Merkle Patricia Trie backed by an [`MptStoreSnapshot`].

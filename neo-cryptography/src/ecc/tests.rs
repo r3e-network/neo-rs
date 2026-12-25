@@ -390,10 +390,7 @@ fn test_generate_keypair_roundtrip() {
 
 #[test]
 fn ec_point_validates_serde_deserialize_and_infinity_is_non_empty() {
-    let empty = ECPoint {
-        curve: ECCurve::Secp256r1,
-        data: Vec::new(),
-    };
+    let empty = ECPoint::from_inline(ECCurve::Secp256r1, &[]);
     assert!(!empty.is_infinity());
 
     let off_curve_json = serde_json::json!({

@@ -1019,7 +1019,9 @@ where
                     write_var_int(value.len() as u64, buf);
                     buf.extend_from_slice(value);
                 }
-                let hash = {
+                let hash = if let Some(cached) = node.cached_hash.get().copied() {
+                    cached
+                } else {
                     let _h = MptProfileTimer::new(profile, MptProfileStage::Hash256);
                     UInt256::from(Crypto::hash256(&encoded_writes.bytes()[val_start..]))
                 };
@@ -1064,7 +1066,9 @@ where
                     buf.push(NodeType::HashNode.to_byte());
                     buf.extend_from_slice(child_hash.as_ref());
                 }
-                let hash = {
+                let hash = if let Some(cached) = node.cached_hash.get().copied() {
+                    cached
+                } else {
                     let _h = MptProfileTimer::new(profile, MptProfileStage::Hash256);
                     UInt256::from(Crypto::hash256(&encoded_writes.bytes()[val_start..]))
                 };
@@ -1124,7 +1128,9 @@ where
                         }
                     }
                 }
-                let hash = {
+                let hash = if let Some(cached) = node.cached_hash.get().copied() {
+                    cached
+                } else {
                     let _h = MptProfileTimer::new(profile, MptProfileStage::Hash256);
                     UInt256::from(Crypto::hash256(&encoded_writes.bytes()[val_start..]))
                 };

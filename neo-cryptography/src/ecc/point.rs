@@ -1,6 +1,5 @@
 use super::curve::ECCurve;
 use super::ordering::verify_signature;
-use crate::Hex;
 use crate::error::{CryptoError, CryptoResult};
 #[cfg(feature = "extra-curves")]
 use ed25519_dalek::VerifyingKey;
@@ -163,21 +162,64 @@ pub(super) fn validated_p256_points() -> &'static ValidatedP256Cache {
     VALIDATED_P256_POINTS.get_or_init(ValidatedP256Cache::new)
 }
 
+const EC_POINT_MAX_INLINE_LEN: usize = 33;
+
+const HEX_PAIRS_LOWER: [[u8; 2]; 256] = {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut table = [[0u8; 2]; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        table[i] = [DIGITS[i >> 4], DIGITS[i & 0x0f]];
+        i += 1;
+    }
+    table
+};
+
+#[inline]
+fn fmt_bytes_hex(bytes: &[u8], f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    let mut buf = [0u8; EC_POINT_MAX_INLINE_LEN * 2];
+    let len = bytes.len();
+    debug_assert!(len <= EC_POINT_MAX_INLINE_LEN);
+    for (i, &b) in bytes.iter().enumerate() {
+        let pair = HEX_PAIRS_LOWER[b as usize];
+        buf[i * 2] = pair[0];
+        buf[i * 2 + 1] = pair[1];
+    }
+    let s = core::str::from_utf8(&buf[..len * 2]).expect("ASCII hex buffer");
+    f.write_str(s)
+}
+
 /// Represents a point on an elliptic curve.
 ///
-/// This is the primary type for public keys in Neo.
+/// This is the primary type for public keys in Neo. Stored inline in a fixed
+/// 33-byte buffer (zero heap allocations on decode, clone, or infinity).
 ///
 /// # Security
 /// - Uses constant-time comparison to prevent timing side-channel attacks.
 /// - Key material is automatically zeroized when the point is dropped.
-#[derive(Clone, Serialize, Zeroize, ZeroizeOnDrop)]
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct ECPoint {
     /// The curve this point belongs to.
     #[zeroize(skip)]
     pub(super) curve: ECCurve,
-    /// Compressed representation of the point (33 bytes for secp256r1/k1, 32 for Ed25519).
-    /// This field is zeroized on drop to prevent memory disclosure.
-    pub(super) data: Vec<u8>,
+    /// Inline compressed representation (33 bytes for secp256r1/k1, 32 for Ed25519,
+    /// 1 byte `0x00` for short-Weierstrass infinity). Zeroized on drop.
+    bytes: [u8; EC_POINT_MAX_INLINE_LEN],
+    /// Active prefix length in `bytes` (`1`, `32`, or `33`).
+    len: u8,
+}
+
+impl Serialize for ECPoint {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut state = serializer.serialize_struct("ECPoint", 2)?;
+        state.serialize_field("curve", &self.curve)?;
+        state.serialize_field("data", self.as_bytes())?;
+        state.end()
+    }
 }
 
 impl<'de> Deserialize<'de> for ECPoint {
@@ -193,7 +235,7 @@ impl<'de> Deserialize<'de> for ECPoint {
 
         let raw = RawECPoint::deserialize(deserializer)?;
         let infinity = Self::infinity(raw.curve);
-        if raw.data == infinity.data
+        if raw.data.as_slice() == infinity.as_bytes()
             || (matches!(raw.curve, ECCurve::Secp256r1 | ECCurve::Secp256k1)
                 && raw.data.as_slice() == [0x00])
         {
@@ -213,7 +255,7 @@ impl ConstantTimeEq for ECPoint {
             return subtle::Choice::from(0);
         }
         // Constant-time comparison of the key data
-        self.data.ct_eq(&other.data)
+        self.as_bytes().ct_eq(other.as_bytes())
     }
 }
 
@@ -234,19 +276,37 @@ impl Hash for ECPoint {
     fn hash<H: Hasher>(&self, state: &mut H) {
         // Hash is not timing-sensitive, use normal operations
         self.curve.hash(state);
-        self.data.hash(state);
+        self.as_bytes().hash(state);
     }
 }
 
 impl fmt::Debug for ECPoint {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "ECPoint({:?}, {})", self.curve, Hex::encode(&self.data))
+        write!(f, "ECPoint({:?}, ", self.curve)?;
+        fmt_bytes_hex(self.as_bytes(), f)?;
+        f.write_str(")")
     }
 }
 
-neo_primitives::impl_display_hex!(ECPoint, data);
+impl fmt::Display for ECPoint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt_bytes_hex(self.as_bytes(), f)
+    }
+}
 
 impl ECPoint {
+    #[inline]
+    pub(super) fn from_inline(curve: ECCurve, slice: &[u8]) -> Self {
+        debug_assert!(slice.len() <= EC_POINT_MAX_INLINE_LEN);
+        let mut bytes = [0u8; EC_POINT_MAX_INLINE_LEN];
+        bytes[..slice.len()].copy_from_slice(slice);
+        Self {
+            curve,
+            bytes,
+            len: slice.len() as u8,
+        }
+    }
+
     /// Creates a new `ECPoint` from bytes with full on-curve validation.
     ///
     /// The input may be compressed (33 bytes for secp256r1/k1) or uncompressed (65 bytes).
@@ -264,13 +324,17 @@ impl ECPoint {
         match curve {
             ECCurve::Secp256r1 => {
                 let (compressed, _) = Self::parse_and_cache_p256_point(data)?;
-                Self::new_unchecked(curve, compressed.to_vec())
+                Ok(Self {
+                    curve,
+                    bytes: compressed,
+                    len: 33,
+                })
             }
             #[cfg(feature = "extra-curves")]
             ECCurve::Secp256k1 => {
                 let affine = Self::parse_k256_point(data)?;
                 let compressed = affine.to_sec1_point(true);
-                Self::new_unchecked(curve, compressed.as_bytes().to_vec())
+                Ok(Self::from_inline(curve, compressed.as_bytes()))
             }
             #[cfg(not(feature = "extra-curves"))]
             ECCurve::Secp256k1 => Err(CryptoError::invalid_point(
@@ -286,7 +350,7 @@ impl ECPoint {
                 VerifyingKey::from_bytes(&bytes).map_err(|e| {
                     CryptoError::invalid_point(format!("Invalid Ed25519 point: {e}"))
                 })?;
-                Self::new_unchecked(curve, bytes.to_vec())
+                Ok(Self::from_inline(curve, &bytes))
             }
             #[cfg(not(feature = "extra-curves"))]
             ECCurve::Ed25519 => Err(CryptoError::invalid_point(
@@ -356,7 +420,7 @@ impl ECPoint {
             ));
         }
 
-        Ok(Self { curve, data })
+        Ok(Self::from_inline(curve, &data))
     }
 
     /// Creates an `ECPoint` from bytes with explicit curve specification.
@@ -395,7 +459,7 @@ impl ECPoint {
 
     /// Returns the compressed representation of this point.
     pub fn encode_compressed(&self) -> CryptoResult<Vec<u8>> {
-        Ok(self.data.clone())
+        Ok(self.as_bytes().to_vec())
     }
 
     /// Returns the curve this point belongs to.
@@ -406,8 +470,9 @@ impl ECPoint {
 
     /// Returns the raw bytes of this point.
     #[must_use]
+    #[inline]
     pub fn as_bytes(&self) -> &[u8] {
-        &self.data
+        &self.bytes[..self.len as usize]
     }
 
     /// Backward-compatible alias returning the compressed bytes as an owned `Vec<u8>`.
@@ -432,11 +497,12 @@ impl ECPoint {
     /// keys for Ed25519.
     #[must_use]
     pub fn is_compressed(&self) -> bool {
+        let data = self.as_bytes();
         match self.curve {
             ECCurve::Secp256r1 | ECCurve::Secp256k1 => {
-                self.data.len() == 33 && matches!(self.data.first(), Some(0x02 | 0x03))
+                data.len() == 33 && matches!(data.first(), Some(0x02 | 0x03))
             }
-            ECCurve::Ed25519 => self.data.len() == 32,
+            ECCurve::Ed25519 => data.len() == 32,
         }
     }
 
@@ -457,7 +523,7 @@ impl ECPoint {
     /// - For Ed25519, returns the 32-byte public key regardless of `compressed`.
     pub fn encode_point(&self, compressed: bool) -> CryptoResult<Vec<u8>> {
         if self.is_infinity() {
-            return Ok(self.data.clone());
+            return Ok(self.as_bytes().to_vec());
         }
         if compressed {
             return self.encode_compressed();
@@ -465,19 +531,19 @@ impl ECPoint {
 
         match self.curve {
             ECCurve::Secp256r1 => {
-                let (_, cached) = Self::parse_and_cache_p256_point(&self.data)?;
+                let (_, cached) = Self::parse_and_cache_p256_point(self.as_bytes())?;
                 Ok(cached.uncompressed.to_vec())
             }
             #[cfg(feature = "extra-curves")]
             ECCurve::Secp256k1 => {
-                let affine = Self::parse_k256_point(&self.data)?;
+                let affine = Self::parse_k256_point(self.as_bytes())?;
                 Ok(affine.to_sec1_point(false).as_bytes().to_vec())
             }
             #[cfg(not(feature = "extra-curves"))]
             ECCurve::Secp256k1 => Err(CryptoError::invalid_point(
                 "secp256k1 support requires extra-curves feature",
             )),
-            ECCurve::Ed25519 => Ok(self.data.clone()),
+            ECCurve::Ed25519 => Ok(self.as_bytes().to_vec()),
         }
     }
 
@@ -491,14 +557,18 @@ impl ECPoint {
     /// This is a special internal representation and should not be serialized
     /// as a regular public key.
     #[must_use]
-    pub fn infinity(curve: ECCurve) -> Self {
-        let data = match curve {
+    pub const fn infinity(curve: ECCurve) -> Self {
+        let len = match curve {
             // SEC1 encoding for point at infinity is a single 0x00 byte
-            ECCurve::Secp256r1 | ECCurve::Secp256k1 => vec![0x00],
+            ECCurve::Secp256r1 | ECCurve::Secp256k1 => 1,
             // Ed25519 identity point (all zeros)
-            ECCurve::Ed25519 => vec![0u8; 32],
+            ECCurve::Ed25519 => 32,
         };
-        Self { curve, data }
+        Self {
+            curve,
+            bytes: [0u8; EC_POINT_MAX_INLINE_LEN],
+            len,
+        }
     }
 
     /// Checks if this point is the infinity point (identity element).
@@ -507,16 +577,16 @@ impl ECPoint {
     /// `true` if this is the point at infinity, `false` otherwise.
     #[must_use]
     pub fn is_infinity(&self) -> bool {
+        let data = self.as_bytes();
         match self.curve {
             ECCurve::Secp256r1 | ECCurve::Secp256k1 => {
                 // SEC1 infinity is single 0x00 byte, or all zeros (legacy check)
-                !self.data.is_empty()
-                    && ((self.data.len() == 1 && self.data[0] == 0x00)
-                        || self.data.iter().all(|&b| b == 0))
+                !data.is_empty()
+                    && ((data.len() == 1 && data[0] == 0x00) || data.iter().all(|&b| b == 0))
             }
             ECCurve::Ed25519 => {
                 // Ed25519 identity is all zeros
-                !self.data.is_empty() && self.data.iter().all(|&b| b == 0)
+                !data.is_empty() && data.iter().all(|&b| b == 0)
             }
         }
     }
@@ -524,7 +594,7 @@ impl ECPoint {
     /// Returns true if the point is on the declared curve.
     #[must_use]
     pub fn is_on_curve(&self) -> bool {
-        Self::validate_on_curve(self.curve, &self.data).is_ok()
+        Self::validate_on_curve(self.curve, self.as_bytes()).is_ok()
     }
 
     /// Verifies a signature using this public key.

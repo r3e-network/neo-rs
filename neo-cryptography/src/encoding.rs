@@ -4,6 +4,13 @@ use crate::error::{CryptoError, CryptoResult};
 use base64::{Engine as _, engine::general_purpose};
 use neo_primitives::base58_check::{self, Base58CheckDecodeError};
 use neo_primitives::hex::FromHexError;
+use std::borrow::Cow;
+
+/// Pre-built Base64 decoder matching C# `Convert.FromBase64String` trailing-bit semantics.
+const DOTNET_BASE64: general_purpose::GeneralPurpose = general_purpose::GeneralPurpose::new(
+    &base64::alphabet::STANDARD,
+    general_purpose::GeneralPurposeConfig::new().with_decode_allow_trailing_bits(true),
+);
 
 /// Base58 encoding/decoding utilities.
 #[derive(Debug, Clone, Copy)]
@@ -81,15 +88,8 @@ impl Base64 {
     /// bits are accepted. Other non-base64 characters or bad padding are rejected.
     pub fn decode_dotnet_semantics(s: &str) -> CryptoResult<Vec<u8>> {
         use crate::encoding_utils::map_base64_error;
-        let normalized: String = s
-            .chars()
-            .filter(|c| !matches!(c, ' ' | '\t' | '\r' | '\n'))
-            .collect();
-        let decoder = general_purpose::GeneralPurpose::new(
-            &base64::alphabet::STANDARD,
-            general_purpose::GeneralPurposeConfig::new().with_decode_allow_trailing_bits(true),
-        );
-        decoder
+        let normalized = strip_ascii_whitespace(s);
+        DOTNET_BASE64
             .decode(normalized.as_bytes())
             .map_err(map_base64_error)
     }
@@ -136,15 +136,36 @@ impl Base64 {
     }
 }
 
-fn strip_ascii_whitespace(input: &str) -> String {
-    input
-        .chars()
-        .filter(|c| !matches!(c, ' ' | '\t' | '\r' | '\n'))
-        .collect()
+#[inline]
+fn strip_ascii_whitespace(input: &str) -> Cow<'_, str> {
+    if !input
+        .as_bytes()
+        .iter()
+        .any(|&b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+    {
+        return Cow::Borrowed(input);
+    }
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        if !matches!(ch, ' ' | '\t' | '\r' | '\n') {
+            out.push(ch);
+        }
+    }
+    Cow::Owned(out)
 }
 
-fn strip_whitespace(input: &str) -> String {
-    input.chars().filter(|c| !c.is_whitespace()).collect()
+#[inline]
+fn strip_whitespace(input: &str) -> Cow<'_, str> {
+    if !input.chars().any(char::is_whitespace) {
+        return Cow::Borrowed(input);
+    }
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        if !ch.is_whitespace() {
+            out.push(ch);
+        }
+    }
+    Cow::Owned(out)
 }
 
 /// Hex encoding/decoding utilities.

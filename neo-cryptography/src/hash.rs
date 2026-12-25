@@ -101,19 +101,17 @@ impl Default for Sha256Hasher {
 }
 
 #[cfg(feature = "extra-hashes")]
-fn blake2b_with_salt(data: &[u8], salt: &[u8], output_size: usize) -> CryptoResult<Vec<u8>> {
-    if output_size == 0 || output_size > 64 {
-        return Err(CryptoError::invalid_argument(
-            "BLAKE2b output size must be between 1 and 64 bytes".to_string(),
-        ));
+#[inline]
+fn blake2b_into<const N: usize>(data: &[u8], salt: &[u8]) -> [u8; N] {
+    let mut params = blake2b_simd::Params::new();
+    params.hash_length(N);
+    if !salt.is_empty() {
+        params.salt(salt);
     }
-
-    Ok(blake2b_simd::Params::new()
-        .hash_length(output_size)
-        .salt(salt)
-        .hash(data)
-        .as_bytes()
-        .to_vec())
+    let hash = params.hash(data);
+    let mut out = [0u8; N];
+    out.copy_from_slice(hash.as_bytes());
+    out
 }
 
 impl Crypto {
@@ -248,10 +246,7 @@ impl Crypto {
             return Ok(*blake2b_simd::blake2b(data).as_array());
         }
 
-        let result = blake2b_with_salt(data, salt, 64)?;
-        let mut out = [0u8; 64];
-        out.copy_from_slice(&result);
-        Ok(out)
+        Ok(blake2b_into::<64>(data, salt))
     }
 
     /// Computes BLAKE2b-256 hash of the input data with an optional 16-byte salt.
@@ -264,17 +259,7 @@ impl Crypto {
             ));
         }
 
-        if salt.is_empty() {
-            let hash = blake2b_simd::Params::new().hash_length(32).hash(data);
-            let mut out = [0u8; 32];
-            out.copy_from_slice(hash.as_bytes());
-            return Ok(out);
-        }
-
-        let result = blake2b_with_salt(data, salt, 32)?;
-        let mut out = [0u8; 32];
-        out.copy_from_slice(&result);
-        Ok(out)
+        Ok(blake2b_into::<32>(data, salt))
     }
 
     /// Computes Hash160 (RIPEMD-160 of SHA-256).
@@ -321,6 +306,18 @@ impl Crypto {
     pub fn hash256(data: &[u8]) -> [u8; 32] {
         let first_hash = Self::sha256(data);
         Self::sha256(&first_hash)
+    }
+
+    /// Computes Hash256 (double SHA-256) across multiple slices without
+    /// concatenating them into an intermediate heap buffer.
+    #[must_use]
+    pub fn hash256_chunks(chunks: &[&[u8]]) -> [u8; 32] {
+        let mut hasher = Sha256Hasher::new();
+        for chunk in chunks {
+            hasher.update(chunk);
+        }
+        let first = hasher.finalize();
+        Self::sha256(&first)
     }
 
     /// Computes hash using the specified algorithm.

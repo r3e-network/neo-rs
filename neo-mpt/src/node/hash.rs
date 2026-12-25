@@ -267,6 +267,121 @@ impl Node {
         self.try_hash_profiled(None)
     }
 
+    /// Zero-allocation stack computation of a node's canonical Hash256.
+    fn compute_hash_no_alloc(&self, profile: Option<&MptProfile>) -> MptResult<UInt256> {
+        #[inline]
+        fn write_var_int_stack(value: u64, dst: &mut [u8]) -> usize {
+            if value < 0xFD {
+                dst[0] = value as u8;
+                1
+            } else if value <= 0xFFFF {
+                dst[0] = 0xFD;
+                dst[1..3].copy_from_slice(&(value as u16).to_le_bytes());
+                3
+            } else if value <= 0xFFFF_FFFF {
+                dst[0] = 0xFE;
+                dst[1..5].copy_from_slice(&(value as u32).to_le_bytes());
+                5
+            } else {
+                dst[0] = 0xFF;
+                dst[1..9].copy_from_slice(&value.to_le_bytes());
+                9
+            }
+        }
+
+        match &self.body {
+            NodeBody::Hash(hash) => Ok(*hash),
+            NodeBody::Empty => {
+                let _timer = MptProfileTimer::new(profile, MptProfileStage::Hash256);
+                Ok(UInt256::from(Crypto::hash256(&[NodeType::Empty.to_byte()])))
+            }
+            NodeBody::Leaf(value) => {
+                let mut hdr = [0u8; 10];
+                hdr[0] = NodeType::LeafNode.to_byte();
+                let hdr_len = 1 + write_var_int_stack(value.len() as u64, &mut hdr[1..]);
+                let _timer = MptProfileTimer::new(profile, MptProfileStage::Hash256);
+                Ok(UInt256::from(Crypto::hash256_chunks(&[
+                    &hdr[..hdr_len],
+                    value.as_slice(),
+                ])))
+            }
+            NodeBody::Extension { key, next } => {
+                if let Some(next) = next
+                    && key.len() <= super::MAX_KEY_LENGTH
+                {
+                    let mut buf = [0u8; 1 + 9 + super::MAX_KEY_LENGTH + 33];
+                    let mut pos = 0usize;
+                    buf[pos] = NodeType::ExtensionNode.to_byte();
+                    pos += 1;
+                    pos += write_var_int_stack(key.len() as u64, &mut buf[pos..]);
+                    buf[pos..pos + key.len()].copy_from_slice(key);
+                    pos += key.len();
+                    match next.node_type {
+                        NodeType::Empty => {
+                            buf[pos] = NodeType::Empty.to_byte();
+                            pos += 1;
+                        }
+                        NodeType::HashNode => {
+                            buf[pos] = NodeType::HashNode.to_byte();
+                            pos += 1;
+                            buf[pos..pos + 32].copy_from_slice(next.hash().as_ref());
+                            pos += 32;
+                        }
+                        _ => {
+                            let h = next.try_hash_profiled(profile)?;
+                            buf[pos] = NodeType::HashNode.to_byte();
+                            pos += 1;
+                            buf[pos..pos + 32].copy_from_slice(h.as_ref());
+                            pos += 32;
+                        }
+                    }
+                    let _timer = MptProfileTimer::new(profile, MptProfileStage::Hash256);
+                    return Ok(UInt256::from(Crypto::hash256(&buf[..pos])));
+                }
+                let data = {
+                    let _timer = MptProfileTimer::new(profile, MptProfileStage::Serialization);
+                    self.to_array_without_reference_profiled(profile)?
+                };
+                let _timer = MptProfileTimer::new(profile, MptProfileStage::Hash256);
+                Ok(UInt256::from(Crypto::hash256(&data)))
+            }
+            NodeBody::Branch(children) => {
+                let mut buf = [0u8; 1 + BRANCH_CHILD_COUNT * 33];
+                let mut pos = 0usize;
+                buf[pos] = NodeType::BranchNode.to_byte();
+                pos += 1;
+                for slot in children {
+                    if let Some(child) = slot.as_deref() {
+                        match child.node_type {
+                            NodeType::Empty => {
+                                buf[pos] = NodeType::Empty.to_byte();
+                                pos += 1;
+                            }
+                            NodeType::HashNode => {
+                                buf[pos] = NodeType::HashNode.to_byte();
+                                pos += 1;
+                                buf[pos..pos + 32].copy_from_slice(child.hash().as_ref());
+                                pos += 32;
+                            }
+                            _ => {
+                                let h = child.try_hash_profiled(profile)?;
+                                buf[pos] = NodeType::HashNode.to_byte();
+                                pos += 1;
+                                buf[pos..pos + 32].copy_from_slice(h.as_ref());
+                                pos += 32;
+                            }
+                        }
+                    } else {
+                        buf[pos] = NodeType::Empty.to_byte();
+                        pos += 1;
+                    }
+                }
+                let _timer = MptProfileTimer::new(profile, MptProfileStage::Hash256);
+                Ok(UInt256::from(Crypto::hash256(&buf[..pos])))
+            }
+        }
+    }
+
     /// Computes a node hash while optionally observing serialization and Hash256.
     pub(crate) fn try_hash_profiled(&self, profile: Option<&MptProfile>) -> MptResult<UInt256> {
         if let NodeBody::Hash(hash) = self.body {
@@ -276,15 +391,7 @@ impl Node {
             return Ok(hash);
         }
 
-        let data = {
-            let _timer = MptProfileTimer::new(profile, MptProfileStage::Serialization);
-            self.to_array_without_reference_profiled(profile)?
-        };
-        let hash_bytes = {
-            let _timer = MptProfileTimer::new(profile, MptProfileStage::Hash256);
-            Crypto::hash256(&data)
-        };
-        let hash = UInt256::from(hash_bytes);
+        let hash = self.compute_hash_no_alloc(profile)?;
         let _ = self.cached_hash.set(hash);
         Ok(hash)
     }
@@ -301,15 +408,7 @@ impl Node {
             return Ok(*hash);
         }
 
-        let data = {
-            let _timer = MptProfileTimer::new(profile, MptProfileStage::Serialization);
-            self.to_array_without_reference_profiled(profile)?
-        };
-        let hash_bytes = {
-            let _timer = MptProfileTimer::new(profile, MptProfileStage::Hash256);
-            Crypto::hash256(&data)
-        };
-        let hash = UInt256::from(hash_bytes);
+        let hash = self.compute_hash_no_alloc(profile)?;
         let _ = self.cached_hash.set(hash);
         Ok(hash)
     }

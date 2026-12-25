@@ -575,6 +575,19 @@ impl PersistenceDataCache {
         self.mvcc_epoch_for_contract(-1)
     }
 
+    /// Identifies a pinned memory view for the contract metadata cache only.
+    /// A child can inherit the view until it stages a ContractManagement write.
+    pub fn memory_contract_metadata_id(&self) -> Option<usize> {
+        if self.own_pending_native_writes_mask() & Self::native_contract_mask_bit(-1) != 0 {
+            return None;
+        }
+        match &self.backing {
+            Some(StoreBacking::Snapshot(snapshot)) => snapshot.memory_contract_metadata_id(),
+            None => self.commit_parent.as_ref()?.memory_contract_metadata_id(),
+            Some(StoreBacking::Store(_) | StoreBacking::Callbacks(_)) => None,
+        }
+    }
+
     /// Returns whether this cache has an authoritative persistent read view.
     ///
     /// A `None` result from [`Self::get`] is then a confirmed absence. Callers

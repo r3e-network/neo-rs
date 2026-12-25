@@ -16,9 +16,9 @@
 use neo_primitives::codec::{BinaryWriter, MemoryReader};
 use neo_primitives::{UINT256_SIZE, UInt256};
 
+use super::MptError;
 use super::error::MptResult;
 use super::node::{BRANCH_CHILD_COUNT, MAX_KEY_LENGTH, MAX_VALUE_LENGTH};
-use super::{MptError, verify_proof};
 
 /// Upper bound on the nodes of one proof: a path visits at most one node per
 /// key nibble plus the value child of the last branch.
@@ -135,8 +135,11 @@ impl StateProof {
     /// Returns an error when the nodes do not hash-link to `root`, a node is
     /// malformed, or the key is absent from the proven path.
     pub fn verify(&self, root: UInt256) -> MptResult<Vec<u8>> {
-        let proof: std::collections::HashSet<Vec<u8>> = self.nodes.iter().cloned().collect();
-        let value = verify_proof(root, &self.key, &proof)?;
+        let value = crate::trie::verify_proof_slices(
+            root,
+            &self.key,
+            self.nodes.iter().map(Vec::as_slice),
+        )?;
         if value.len() > MAX_VALUE_LENGTH {
             return Err(MptError::invalid(format!(
                 "value length {} exceeds maximum {}",

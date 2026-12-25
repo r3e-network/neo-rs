@@ -287,10 +287,12 @@ where
                     // Stop splitting once a branch fans out across >= 4 dirty nibbles so each
                     // worker streams its subtree into a single flat `MptEncodedNodes` buffer
                     // instead of repeatedly re-copying bytes up multiple parallel tree levels.
-                    let child_budget = if dirty_count >= 4 {
-                        0
-                    } else {
+                    let child_budget = if split_budget >= dirty_count.saturating_mul(2) {
+                        split_budget / dirty_count
+                    } else if dirty_count < 4 {
                         (split_budget / dirty_count).max(1)
+                    } else {
+                        0
                     };
                     #[cfg(feature = "parallel")]
                     let worker_results: Vec<

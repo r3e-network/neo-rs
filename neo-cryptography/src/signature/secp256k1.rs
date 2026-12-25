@@ -5,15 +5,14 @@ use k256::ecdsa::signature::hazmat::{PrehashSigner, PrehashVerifier};
 use k256::ecdsa::{
     Signature as K256Signature, SigningKey as K256SigningKey, VerifyingKey as K256VerifyingKey,
 };
-use k256::elliptic_curve::PrimeField as K256PrimeField;
+use k256::elliptic_curve::ops::{LinearCombination, Reduce};
 use k256::elliptic_curve::{
     CurveAffine, sec1::FromSec1Point as K256FromSec1Point, sec1::ToSec1Point as _,
 };
 use k256::{
     AffinePoint as K256AffinePoint, ProjectivePoint as K256ProjectivePoint, Scalar as K256Scalar,
+    U256 as K256U256,
 };
-use num_bigint::{BigInt, Sign};
-use num_traits::{One, Zero};
 use rand::{RngCore, rngs::OsRng};
 use zeroize::Zeroizing;
 
@@ -39,55 +38,38 @@ const SECP256K1_PRIME: [u8; 32] = [
     0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFC, 0x2F,
 ];
 
-/// `(a mod m)` with a non-negative result, like BouncyCastle `BigInteger.Mod`.
-fn mod_floor(value: &BigInt, modulus: &BigInt) -> BigInt {
-    let rem = value % modulus;
-    if rem.sign() == Sign::Minus {
-        rem + modulus
-    } else {
-        rem
-    }
-}
-
-/// Extended-Euclidean modular inverse; `None` when `value` and `modulus` are
-/// not coprime (mirrors BouncyCastle `BigInteger.ModInverse`, which throws).
-fn mod_inverse(value: &BigInt, modulus: &BigInt) -> Option<BigInt> {
-    let (mut t, mut new_t) = (BigInt::zero(), BigInt::one());
-    let (mut r, mut new_r) = (modulus.clone(), mod_floor(value, modulus));
-    while new_r.sign() != Sign::NoSign {
-        let quotient = &r / &new_r;
-        let next_t = &t - &quotient * &new_t;
-        t = std::mem::replace(&mut new_t, next_t);
-        let next_r = &r - &quotient * &new_r;
-        r = std::mem::replace(&mut new_r, next_r);
-    }
-    if r == BigInt::one() {
-        Some(mod_floor(&t, modulus))
-    } else {
-        None
-    }
-}
-
-/// Big-endian 32-byte encoding of a non-negative integer.
-fn to_32_bytes_be(value: &BigInt) -> [u8; 32] {
-    let bytes = value.to_bytes_be().1;
+/// Adds two 256-bit big-endian unsigned integers, returning `None` on overflow.
+#[inline]
+fn add_be256_checked(a: &[u8; 32], b: &[u8; 32]) -> Option<[u8; 32]> {
     let mut out = [0u8; 32];
-    out[32 - bytes.len()..].copy_from_slice(&bytes);
-    out
+    let mut carry = 0u16;
+    let mut i = 32;
+    while i > 0 {
+        i -= 1;
+        let sum = u16::from(a[i]) + u16::from(b[i]) + carry;
+        out[i] = sum as u8;
+        carry = sum >> 8;
+    }
+    if carry == 0 { Some(out) } else { None }
 }
 
 /// Parses the `(r, s, recId)` components exactly like the C# `Crypto
 /// ECRecoverInternal`: 65-byte `r[32] || s[32] || v[1]` (v normalized from the
 /// Ethereum 27..30 style) or 64-byte `r[32] || yParityAndS[32]` compact format
 /// with the parity fused into the top bit of s.
-fn parse_ec_recover_components(signature: &[u8]) -> CryptoResult<(BigInt, BigInt, u8)> {
+#[inline]
+fn parse_ec_recover_components(signature: &[u8]) -> CryptoResult<([u8; 32], [u8; 32], u8)> {
     if signature.len() != 65 && signature.len() != 64 {
         return Err(CryptoError::invalid_signature(
             "Signature must be 65 or 64 bytes",
         ));
     }
 
-    let r = BigInt::from_bytes_be(Sign::Plus, &signature[..32]);
+    let mut r = [0u8; 32];
+    r.copy_from_slice(&signature[..32]);
+    let mut s = [0u8; 32];
+    s.copy_from_slice(&signature[32..64]);
+
     if signature.len() == 65 {
         // v could be 0..3 or 27..30 (Ethereum style).
         let v = signature[64];
@@ -97,26 +79,97 @@ fn parse_ec_recover_components(signature: &[u8]) -> CryptoResult<(BigInt, BigInt
                 "Recovery value must be in range [0..3] after normalization",
             ));
         }
-        let s = BigInt::from_bytes_be(Sign::Plus, &signature[32..64]);
         Ok((r, s, rec_id))
     } else {
         // Mask out the top bit to get s; the bit itself is the yParity.
-        let y_parity_and_s = BigInt::from_bytes_be(Sign::Plus, &signature[32..]);
-        let mask = (BigInt::one() << 255u32) - 1u32;
-        let s = &y_parity_and_s & &mask;
-        let rec_id = u8::from(signature[32] & 0x80 != 0);
+        let rec_id = u8::from(s[0] & 0x80 != 0);
+        s[0] &= 0x7F;
         Ok((r, s, rec_id))
     }
 }
 
 /// Rejects zero and order-size R/S values (the C# `checkRS` gate of
 /// `Crypto.ECRecover`, active since Huyao).
-fn check_rs(r: &BigInt, s: &BigInt) -> CryptoResult<()> {
-    let order = BigInt::from_bytes_be(Sign::Plus, &SECP256K1_ORDER);
-    if r.sign() == Sign::NoSign || s.sign() == Sign::NoSign || *r >= order || *s >= order {
+#[inline]
+fn check_rs(r: &[u8; 32], s: &[u8; 32]) -> CryptoResult<()> {
+    const ZERO: [u8; 32] = [0u8; 32];
+    if *r == ZERO || *s == ZERO || *r >= SECP256K1_ORDER || *s >= SECP256K1_ORDER {
         return Err(CryptoError::invalid_signature("Invalid R or S value"));
     }
     Ok(())
+}
+
+fn recover_public_key_inner(
+    message_hash: &[u8],
+    r_bytes: [u8; 32],
+    s_bytes: [u8; 32],
+    rec_id: u8,
+) -> CryptoResult<Vec<u8>> {
+    let msg_hash: [u8; 32] = message_hash
+        .try_into()
+        .map_err(|_| CryptoError::invalid_argument("Message hash must be 32 bytes"))?;
+
+    // Decompose recId into i = recId >> 1 (0 or 1) and yBit = recId & 1.
+    let i_part = rec_id >> 1;
+    let y_bit = rec_id & 1 == 1;
+
+    // Reduce r, s, e modulo the prime group order N using fixed-size stack
+    // field arithmetic (identical to BouncyCastle's BigInteger modular ops,
+    // including pre-Huyao v0 wrapping for r/s >= N and s == 0).
+    let r_scalar = <K256Scalar as Reduce<K256U256>>::reduce(&K256U256::from_be_slice(&r_bytes));
+    let Some(r_inv) = Option::<K256Scalar>::from(r_scalar.invert()) else {
+        return Err(CryptoError::invalid_signature(
+            "R is not invertible modulo the group order",
+        ));
+    };
+    let s_scalar = <K256Scalar as Reduce<K256U256>>::reduce(&K256U256::from_be_slice(&s_bytes));
+    let e_scalar = <K256Scalar as Reduce<K256U256>>::reduce(&K256U256::from_be_slice(&msg_hash));
+    let e_inv = -e_scalar;
+    let sr_inv = r_inv * s_scalar;
+    let e_invr_inv = r_inv * e_inv;
+
+    // x = r + iPart * n, bounded by the field prime P like the C# check.
+    let x_bytes = if i_part == 0 {
+        r_bytes
+    } else {
+        add_be256_checked(&r_bytes, &SECP256K1_ORDER).ok_or_else(|| {
+            CryptoError::invalid_signature("X coordinate is out of range for secp256k1 curve")
+        })?
+    };
+    if x_bytes >= SECP256K1_PRIME {
+        return Err(CryptoError::invalid_signature(
+            "X coordinate is out of range for secp256k1 curve",
+        ));
+    }
+
+    // Decompress R through SEC1 compressed decoding — mirrors the C#
+    // `DecompressKey`/BouncyCastle `DecodePoint` call.
+    let mut compressed = [0u8; 33];
+    compressed[0] = if y_bit { 0x03 } else { 0x02 };
+    compressed[1..].copy_from_slice(&x_bytes);
+    let encoded = K256Sec1Point::from_bytes(compressed)
+        .map_err(|_| CryptoError::invalid_signature("Invalid R point encoding"))?;
+    let r_affine = K256AffinePoint::from_sec1_point(&encoded)
+        .into_option()
+        .ok_or_else(|| {
+            CryptoError::invalid_signature("R point is not valid on the secp256k1 curve")
+        })?;
+
+    // Q = eInvrInv * G + srInv * R using Shamir's simultaneous linear combination.
+    let q = K256ProjectivePoint::lincomb(&[
+        (K256ProjectivePoint::GENERATOR, e_invr_inv),
+        (K256ProjectivePoint::from(r_affine), sr_inv),
+    ]);
+    let q_affine = q.to_affine();
+    if bool::from(q_affine.is_identity()) {
+        // C# cannot encode the point at infinity and surfaces it as an
+        // ArgumentException (CryptoLib degrades that to null).
+        return Err(CryptoError::invalid_signature(
+            "Recovered point is the point at infinity",
+        ));
+    }
+
+    Ok(q_affine.to_sec1_point(true).as_bytes().to_vec())
 }
 
 pub(super) fn verify_secp256k1_digest(
@@ -209,9 +262,9 @@ impl Secp256k1Crypto {
             ));
         }
 
-        let (r, s, _rec_id) = parse_ec_recover_components(signature)?;
+        let (r, s, rec_id) = parse_ec_recover_components(signature)?;
         check_rs(&r, &s)?;
-        Self::recover_public_key_v0(message_hash, signature)
+        recover_public_key_inner(message_hash, r, s, rec_id)
     }
 
     /// Recovers a compressed secp256k1 public key with the pre-Huyao
@@ -231,73 +284,6 @@ impl Secp256k1Crypto {
         }
 
         let (r, s, rec_id) = parse_ec_recover_components(signature)?;
-
-        let order = BigInt::from_bytes_be(Sign::Plus, &SECP256K1_ORDER);
-        let prime = BigInt::from_bytes_be(Sign::Plus, &SECP256K1_PRIME);
-
-        // Decompose recId into i = recId >> 1 and yBit = recId & 1.
-        let i_part = u32::from(rec_id >> 1);
-        let y_bit = rec_id & 1 == 1;
-
-        let e = BigInt::from_bytes_be(Sign::Plus, message_hash);
-
-        // eInv = -e mod n, rInv = (r^-1) mod n, srInv = (s * r^-1) mod n and
-        // eInvrInv = (eInv * r^-1) mod n (C# ECRecoverInternal).
-        let e_inv = mod_floor(&(-e), &order);
-        let Some(r_inv) = mod_inverse(&r, &order) else {
-            return Err(CryptoError::invalid_signature(
-                "R is not invertible modulo the group order",
-            ));
-        };
-        let sr_inv = mod_floor(&(&r_inv * &s), &order);
-        let e_invr_inv = mod_floor(&(&r_inv * &e_inv), &order);
-
-        // x = r + iPart * n, bounded by the field prime like the C# check.
-        let x = &r + BigInt::from(i_part) * &order;
-        if x >= prime {
-            return Err(CryptoError::invalid_signature(
-                "X coordinate is out of range for secp256k1 curve",
-            ));
-        }
-
-        // Decompress R through SEC1 compressed decoding — mirrors the C#
-        // `DecompressKey`/BouncyCastle `DecodePoint` call, failing when the
-        // parity bit does not produce a curve point. The C# `R * n = infinity`
-        // re-check is implied by the on-curve construction here.
-        let mut compressed = [0u8; 33];
-        compressed[0] = if y_bit { 0x03 } else { 0x02 };
-        compressed[1..].copy_from_slice(&to_32_bytes_be(&x));
-        let encoded = K256Sec1Point::from_bytes(compressed)
-            .map_err(|_| CryptoError::invalid_signature("Invalid R point encoding"))?;
-        let r_affine = K256AffinePoint::from_sec1_point(&encoded)
-            .into_option()
-            .ok_or_else(|| {
-                CryptoError::invalid_signature("R point is not valid on the secp256k1 curve")
-            })?;
-
-        // Q = eInvrInv * G + srInv * R (C# SumOfTwoMultiplies).
-        let e_invr_inv_scalar = K256Scalar::from_repr(to_32_bytes_be(&e_invr_inv).into());
-        let sr_inv_scalar = K256Scalar::from_repr(to_32_bytes_be(&sr_inv).into());
-        let (Some(e_invr_inv_scalar), Some(sr_inv_scalar)) = (
-            Option::<K256Scalar>::from(e_invr_inv_scalar),
-            Option::<K256Scalar>::from(sr_inv_scalar),
-        ) else {
-            return Err(CryptoError::invalid_signature(
-                "Recovery scalars exceed the group order",
-            ));
-        };
-
-        let q = K256ProjectivePoint::mul_by_generator(&e_invr_inv_scalar)
-            + K256ProjectivePoint::from(r_affine) * sr_inv_scalar;
-        let q_affine = q.to_affine();
-        if bool::from(q_affine.is_identity()) {
-            // C# cannot encode the point at infinity and surfaces it as an
-            // ArgumentException (CryptoLib degrades that to null).
-            return Err(CryptoError::invalid_signature(
-                "Recovered point is the point at infinity",
-            ));
-        }
-
-        Ok(q_affine.to_sec1_point(true).as_bytes().to_vec())
+        recover_public_key_inner(message_hash, r, s, rec_id)
     }
 }

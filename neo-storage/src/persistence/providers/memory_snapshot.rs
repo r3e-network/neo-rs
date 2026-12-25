@@ -1,6 +1,8 @@
 use super::memory_store::{MemoryStore, MemoryStoreState, bounded_reverse_range, prefix_bounds};
 use crate::persistence::{
-    read_only_store::ReadOnlyStoreGeneric, store::Store, store_snapshot::StoreSnapshot,
+    read_only_store::ReadOnlyStoreGeneric,
+    store::Store,
+    store_snapshot::{RawScanRows, StoreSnapshot, finish_filtered_page},
     write_store::WriteStore,
 };
 use crate::types::SeekDirection;
@@ -233,6 +235,7 @@ fn collect_sorted_range(
 pub struct MemorySnapshot {
     store: Arc<dyn Store>,
     state: Arc<RwLock<MemoryStoreState>>,
+    metadata_id: usize,
     version: u64,
     pin_released: AtomicBool,
     write_batch: WriteBatch,
@@ -265,11 +268,13 @@ impl MemorySnapshot {
     pub(super) fn new(
         store: Arc<dyn Store>,
         state: Arc<RwLock<MemoryStoreState>>,
+        metadata_id: usize,
         version: u64,
     ) -> Self {
         Self {
             store,
             state,
+            metadata_id,
             version,
             pin_released: AtomicBool::new(false),
             write_batch: RwLock::new(BTreeMap::new()),
@@ -346,6 +351,23 @@ impl WriteStore<Vec<u8>, Vec<u8>> for MemorySnapshot {
 }
 
 impl StoreSnapshot for MemorySnapshot {
+    fn pinned_rpc_view(&self) -> Option<(usize, u64)> {
+        if self.metadata_id == 0
+            || matches!(self.version, 0 | u64::MAX)
+            || self.pin_released.load(AtomicOrdering::Acquire)
+            || !self.write_batch.read().is_empty()
+        {
+            return None;
+        }
+        // Both values were captured under the same lock as the read pin.
+        // The store identity changes on reset and the version on every write.
+        Some((self.metadata_id, self.version))
+    }
+
+    fn memory_contract_metadata_id(&self) -> Option<usize> {
+        self.pinned_rpc_view().map(|(id, _)| id)
+    }
+
     fn try_get_bytes(&self, key: &[u8]) -> Option<Vec<u8>> {
         if let Some(batch_value) = self.write_batch.read().get(key) {
             return batch_value.clone();
@@ -456,6 +478,49 @@ impl StoreSnapshot for MemorySnapshot {
         let state = self.state.read();
         let batch = self.write_batch.read();
         collect_sorted_range(&state, self.version, &batch, lower, upper, direction, limit)
+    }
+
+    fn seek_filtered_backward_bytes(
+        &self,
+        prefix: &[u8],
+        before: &mut Vec<u8>,
+        limit: usize,
+        keep: &dyn Fn(&[u8]) -> bool,
+    ) -> (RawScanRows, bool) {
+        // A cursor within the prefix gives a borrowed, exact BTreeMap range.
+        // Keep historical and dirty views on the regular overlay merge.
+        if before.starts_with(prefix) {
+            let state = self.state.read();
+            if self.version >= state.version && self.write_batch.read().is_empty() {
+                let bounds = (Bound::Included(prefix), Bound::Excluded(before.as_slice()));
+                let mut rows = Vec::new();
+                let mut last = None;
+                for (i, (k, v)) in state
+                    .data
+                    .range::<[u8], _>(bounds)
+                    .rev()
+                    .take(limit)
+                    .enumerate()
+                {
+                    if keep(k) {
+                        if rows.is_empty() {
+                            rows.reserve_exact(limit.min(64));
+                        }
+                        rows.push((k.clone(), v.clone()));
+                    }
+                    if i + 1 == limit {
+                        last = Some(k);
+                    }
+                }
+                if let Some(k) = last {
+                    before.clone_from(k);
+                }
+                return (rows, last.is_some());
+            }
+        }
+        let rows =
+            self.seek_limited_bytes(Some(prefix), Some(before), SeekDirection::Backward, limit);
+        finish_filtered_page(rows, before, limit, keep)
     }
 
     fn store(&self) -> Arc<dyn Store> {

@@ -93,25 +93,191 @@ where
 /// provided root hash and returns the proven value.
 ///
 /// The proof nodes are the only input: they are indexed by their content hash
-/// in a temporary store, so a node that is missing, altered or not linked to
-/// `root` fails with an error rather than resolving.
+/// and walked directly over raw node slices without building an intermediate
+/// `MemorySnapshot` or `Trie`.
 ///
 /// # Errors
 ///
 /// Returns an error when the nodes do not hash-link to `root`, a node is
 /// malformed, or `key` is absent from the proven path.
 pub fn verify_proof(root: UInt256, key: &[u8], proof: &HashSet<Vec<u8>>) -> MptResult<Vec<u8>> {
-    let store = Arc::new(MemorySnapshot::new());
-    for data in proof {
-        let hash_bytes = Crypto::hash256(data);
-        let hash = UInt256::from_bytes(&hash_bytes).map_err(MptError::from)?;
-        let mut stored = data.clone();
-        stored.push(1);
-        store.put(node_key(&hash), stored)?;
-    }
+    verify_proof_slices(root, key, proof.iter().map(Vec::as_slice))
+}
 
-    let mut trie = Trie::new(store, Some(root), false);
-    trie.get_required(key)
+/// Zero-copy slice-based MPT Merkle proof verifier shared by [`verify_proof`]
+/// and [`crate::StateProof::verify`].
+pub(crate) fn verify_proof_slices<'a>(
+    root: UInt256,
+    key: &[u8],
+    proof: impl IntoIterator<Item = &'a [u8]>,
+) -> MptResult<Vec<u8>> {
+    use neo_primitives::codec::MemoryReader;
+    use smallvec::SmallVec;
+
+    if key.is_empty() {
+        return Err(MptError::key(
+            "the key cannot be empty; at least one nibble is required",
+        ));
+    }
+    let nibble_len = key.len().saturating_mul(2);
+    if nibble_len > crate::node::MAX_KEY_LENGTH {
+        return Err(MptError::key(format!(
+            "key length {nibble_len} exceeds maximum {}",
+            crate::node::MAX_KEY_LENGTH
+        )));
+    }
+    let mut path_buf = [0u8; crate::node::MAX_KEY_LENGTH];
+    for (i, &byte) in key.iter().enumerate() {
+        path_buf[i * 2] = byte >> 4;
+        path_buf[i * 2 + 1] = byte & 0x0f;
+    }
+    let mut path: &[u8] = &path_buf[..nibble_len];
+
+    // Index raw proof node slices by their Hash256 without copying node bytes
+    // or allocating an Arc<MemorySnapshot> / Trie.
+    let mut indexed: SmallVec<[(UInt256, &'a [u8]); 24]> = SmallVec::new();
+    for raw in proof {
+        let hash = UInt256::from(Crypto::hash256(raw));
+        indexed.push((hash, raw));
+    }
+    let lookup_map: Option<std::collections::HashMap<UInt256, &'a [u8]>> = if indexed.len() > 24 {
+        Some(indexed.iter().copied().collect())
+    } else {
+        None
+    };
+
+    const MAX_TRAVERSAL_STEPS: usize = crate::node::MAX_KEY_LENGTH * 2 + 4;
+    let mut current_hash = root;
+    let mut steps = 0usize;
+
+    loop {
+        steps += 1;
+        if steps > MAX_TRAVERSAL_STEPS {
+            return Err(MptError::invalid("MPT proof traversal step limit exceeded"));
+        }
+
+        let raw = if let Some(ref map) = lookup_map {
+            map.get(&current_hash).copied()
+        } else {
+            indexed
+                .iter()
+                .find_map(|&(h, bytes)| (h == current_hash).then_some(bytes))
+        }
+        .ok_or_else(|| MptError::storage("unable to resolve hash during proof verification"))?;
+
+        let mut reader = MemoryReader::new(raw);
+        let node_type = NodeType::from_byte(reader.read_byte()?)
+            .map_err(|e| MptError::invalid(format!("invalid proof node type: {e}")))?;
+
+        #[inline]
+        fn take_slice<'b>(
+            buf: &'b [u8],
+            reader: &mut MemoryReader<'_>,
+            len: usize,
+        ) -> MptResult<&'b [u8]> {
+            let start = reader.position();
+            let end = start
+                .checked_add(len)
+                .filter(|&e| e <= buf.len())
+                .ok_or_else(|| MptError::invalid("truncated MPT proof node"))?;
+            reader.set_position(end)?;
+            Ok(&buf[start..end])
+        }
+
+        match node_type {
+            NodeType::LeafNode => {
+                let len = reader.read_var_int(crate::node::MAX_VALUE_LENGTH as u64)? as usize;
+                let value = take_slice(raw, &mut reader, len)?;
+                if reader.position() != raw.len() {
+                    return Err(MptError::invalid("proof leaf node carries trailing bytes"));
+                }
+                if path.is_empty() {
+                    return Ok(value.to_vec());
+                }
+                return Err(MptError::key("key not found in MPT proof"));
+            }
+            NodeType::Empty => {
+                if reader.position() != raw.len() {
+                    return Err(MptError::invalid("proof empty node carries trailing bytes"));
+                }
+                return Err(MptError::key("key not found in MPT proof"));
+            }
+            NodeType::HashNode => {
+                return Err(MptError::invalid(
+                    "hash node resolved to another hash node during proof",
+                ));
+            }
+            NodeType::ExtensionNode => {
+                let ext_len = reader.read_var_int(crate::node::MAX_KEY_LENGTH as u64)? as usize;
+                if ext_len == 0 {
+                    return Err(MptError::invalid("extension node key cannot be empty"));
+                }
+                let ext_key = take_slice(raw, &mut reader, ext_len)?;
+                let child_type = NodeType::from_byte(reader.read_byte()?)
+                    .map_err(|e| MptError::invalid(format!("invalid extension child type: {e}")))?;
+                let next_hash = match child_type {
+                    NodeType::Empty => None,
+                    NodeType::HashNode => Some(UInt256::from(reader.read_array::<32>()?)),
+                    _ => {
+                        return Err(MptError::invalid(
+                            "serialized MPT child must be Empty or HashNode",
+                        ));
+                    }
+                };
+                if reader.position() != raw.len() {
+                    return Err(MptError::invalid(
+                        "proof extension node carries trailing bytes",
+                    ));
+                }
+                if !path.starts_with(ext_key) {
+                    return Err(MptError::key("key not found in MPT proof"));
+                }
+                path = &path[ext_key.len()..];
+                let Some(next) = next_hash else {
+                    return Err(MptError::key("key not found in MPT proof"));
+                };
+                current_hash = next;
+            }
+            NodeType::BranchNode => {
+                let target_idx = if path.is_empty() {
+                    BRANCH_VALUE_INDEX
+                } else {
+                    let idx = path[0] as usize;
+                    path = &path[1..];
+                    idx
+                };
+                let mut target_hash = None;
+                for idx in 0..crate::node::BRANCH_CHILD_COUNT {
+                    let child_type = NodeType::from_byte(reader.read_byte()?).map_err(|e| {
+                        MptError::invalid(format!("invalid branch child type: {e}"))
+                    })?;
+                    match child_type {
+                        NodeType::Empty => {}
+                        NodeType::HashNode => {
+                            let h = UInt256::from(reader.read_array::<32>()?);
+                            if idx == target_idx {
+                                target_hash = Some(h);
+                            }
+                        }
+                        _ => {
+                            return Err(MptError::invalid(
+                                "serialized MPT child must be Empty or HashNode",
+                            ));
+                        }
+                    }
+                }
+                if reader.position() != raw.len() {
+                    return Err(MptError::invalid(
+                        "proof branch node carries trailing bytes",
+                    ));
+                }
+                let Some(next) = target_hash else {
+                    return Err(MptError::key("key not found in MPT proof"));
+                };
+                current_hash = next;
+            }
+        }
+    }
 }
 
 impl<S> Trie<S>

@@ -12,11 +12,10 @@
 use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Number, Value};
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::fmt;
 use std::io::Write;
 use std::string::FromUtf8Error;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use thiserror::Error;
 
 /// Largest safe integer in JSON (`2^53 - 1`).
@@ -128,10 +127,11 @@ pub fn parse_strict_bytes(
     const MAX_SAFE_JSON_NEST: usize = 128;
     let effective_depth = if max_nest == 0 { 64 } else { max_nest }.min(MAX_SAFE_JSON_NEST);
     let mut deserializer = serde_json::Deserializer::from_slice(&clean_bytes);
+    let nodes = Cell::new(0usize);
     let seed = ValueSeed {
         remaining_depth: effective_depth,
         limits,
-        nodes: Arc::new(AtomicUsize::new(0)),
+        nodes: &nodes,
     };
     let value = seed.deserialize(&mut deserializer)?;
     deserializer.end()?;
@@ -202,14 +202,14 @@ fn strip_json_comments(bytes: &[u8]) -> Result<Cow<'_, [u8]>, JsonError> {
     Ok(Cow::Owned(out))
 }
 
-#[derive(Clone)]
-struct ValueSeed {
+#[derive(Clone, Copy)]
+struct ValueSeed<'a> {
     remaining_depth: usize,
     limits: ParseLimits,
-    nodes: Arc<AtomicUsize>,
+    nodes: &'a Cell<usize>,
 }
 
-impl<'de> DeserializeSeed<'de> for ValueSeed {
+impl<'de, 'a> DeserializeSeed<'de> for ValueSeed<'a> {
     type Value = Value;
 
     fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
@@ -224,15 +224,17 @@ impl<'de> DeserializeSeed<'de> for ValueSeed {
     }
 }
 
-struct ValueVisitor {
+struct ValueVisitor<'a> {
     remaining_depth: usize,
     limits: ParseLimits,
-    nodes: Arc<AtomicUsize>,
+    nodes: &'a Cell<usize>,
 }
 
-impl ValueVisitor {
+impl<'a> ValueVisitor<'a> {
+    #[inline]
     fn charge_node<E: de::Error>(&self) -> Result<(), E> {
-        let total = self.nodes.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+        let total = self.nodes.get().saturating_add(1);
+        self.nodes.set(total);
         if total > self.limits.max_total_nodes {
             return Err(de::Error::custom(format!(
                 "Exceeded maximum node count ({})",
@@ -242,6 +244,7 @@ impl ValueVisitor {
         Ok(())
     }
 
+    #[inline]
     fn charge_string<E: de::Error>(&self, value: &str) -> Result<(), E> {
         if value.len() > self.limits.max_string_length {
             return Err(de::Error::custom(format!(
@@ -253,6 +256,7 @@ impl ValueVisitor {
         Ok(())
     }
 
+    #[inline]
     fn charge_member<E: de::Error>(&self, len: usize) -> Result<(), E> {
         if len > self.limits.max_members {
             return Err(de::Error::custom(format!(
@@ -263,16 +267,17 @@ impl ValueVisitor {
         Ok(())
     }
 
-    fn child_seed(&self) -> ValueSeed {
+    #[inline]
+    fn child_seed(&self) -> ValueSeed<'a> {
         ValueSeed {
             remaining_depth: self.remaining_depth.saturating_sub(1),
             limits: self.limits,
-            nodes: Arc::clone(&self.nodes),
+            nodes: self.nodes,
         }
     }
 }
 
-impl<'de> Visitor<'de> for ValueVisitor {
+impl<'de, 'a> Visitor<'de> for ValueVisitor<'a> {
     type Value = Value;
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -334,7 +339,7 @@ impl<'de> Visitor<'de> for ValueVisitor {
         self.charge_node()?;
         let seed = self.child_seed();
         let mut items = Vec::new();
-        while let Some(item) = seq.next_element_seed(seed.clone())? {
+        while let Some(item) = seq.next_element_seed(seed)? {
             self.charge_member(items.len().saturating_add(1))?;
             items.push(item);
         }
@@ -351,7 +356,7 @@ impl<'de> Visitor<'de> for ValueVisitor {
         while let Some(key) = map.next_key::<String>()? {
             self.charge_string(&key)?;
             self.charge_member(properties.len().saturating_add(1))?;
-            let value = map.next_value_seed(seed.clone())?;
+            let value = map.next_value_seed(seed)?;
             if properties.contains_key(&key) {
                 return Err(de::Error::custom(format!("Duplicate property name: {key}")));
             }
@@ -416,8 +421,8 @@ pub fn as_csharp_number(value: &Value) -> Option<f64> {
 
 /// Serializes `value` as JSON matching C# `System.Text.Json.Utf8JsonWriter`.
 pub fn to_csharp_json_string(value: &Value, indented: bool) -> Result<String, JsonError> {
-    let mut buf = Vec::new();
-    write_csharp_json_value(value, &mut buf, indented)?;
+    let mut buf = Vec::with_capacity(256);
+    write_csharp_json_value_impl(value, &mut buf, indented)?;
     String::from_utf8(buf).map_err(JsonError::from)
 }
 
@@ -425,6 +430,29 @@ pub fn to_csharp_json_string(value: &Value, indented: bool) -> Result<String, Js
 pub fn write_csharp_json_value(
     value: &Value,
     writer: &mut dyn Write,
+    indented: bool,
+) -> Result<(), JsonError> {
+    struct DynWriter<'a>(&'a mut dyn Write);
+    impl Write for DynWriter<'_> {
+        #[inline]
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.write(buf)
+        }
+        #[inline]
+        fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
+            self.0.write_all(buf)
+        }
+        #[inline]
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.0.flush()
+        }
+    }
+    write_csharp_json_value_impl(value, &mut DynWriter(writer), indented)
+}
+
+fn write_csharp_json_value_impl<W: Write>(
+    value: &Value,
+    writer: &mut W,
     indented: bool,
 ) -> Result<(), JsonError> {
     let io_err = |err: std::io::Error| JsonError::Format(err.to_string());
@@ -435,7 +463,8 @@ pub fn write_csharp_json_value(
         Key(&'a str),
     }
 
-    let mut stack = vec![Step::Val(value, 0)];
+    let mut stack = Vec::with_capacity(32);
+    stack.push(Step::Val(value, 0));
     while let Some(step) = stack.pop() {
         match step {
             Step::Raw(bytes) => writer.write_all(bytes).map_err(io_err)?,
@@ -493,8 +522,7 @@ pub fn write_csharp_json_value(
                         stack.push(Step::Indent(depth));
                         stack.push(Step::Raw(b"\n"));
                     }
-                    let entries: Vec<_> = map.iter().enumerate().collect();
-                    for (idx, (k, v)) in entries.into_iter().rev() {
+                    for (idx, (k, v)) in map.iter().enumerate().rev() {
                         stack.push(Step::Val(v, depth + 1));
                         stack.push(Step::Key(k.as_str()));
                         if indented {
@@ -557,7 +585,7 @@ pub fn write_csharp_json_slice_bounded(
                     .write_all(b",")
                     .map_err(|err| JsonError::Format(err.to_string()))?;
             }
-            write_csharp_json_value(value, &mut writer, false)?;
+            write_csharp_json_value_impl(value, &mut writer, false)?;
         }
         writer
             .write_all(b"]")
@@ -571,39 +599,129 @@ pub fn write_csharp_json_slice_bounded(
     Ok(writer.buf)
 }
 
-fn write_csharp_json_str(writer: &mut dyn Write, value: &str) -> std::io::Result<()> {
-    writer.write_all(b"\"")?;
-    for ch in value.chars() {
-        match ch {
-            '\u{08}' => writer.write_all(b"\\b")?,
-            '\t' => writer.write_all(b"\\t")?,
-            '\n' => writer.write_all(b"\\n")?,
-            '\u{0C}' => writer.write_all(b"\\f")?,
-            '\r' => writer.write_all(b"\\r")?,
-            '\\' => writer.write_all(b"\\\\")?,
-            '"' => writer.write_all(b"\\u0022")?,
-            '&' => writer.write_all(b"\\u0026")?,
-            '\'' => writer.write_all(b"\\u0027")?,
-            '+' => writer.write_all(b"\\u002B")?,
-            '<' => writer.write_all(b"\\u003C")?,
-            '>' => writer.write_all(b"\\u003E")?,
-            '`' => writer.write_all(b"\\u0060")?,
-            c if (c as u32) <= 0x1F || (c as u32) == 0x7F => {
-                write!(writer, "\\u{:04X}", c as u32)?;
-            }
-            c if c.is_ascii() => writer.write_all(&[c as u8])?,
-            c => {
-                let mut units = [0u16; 2];
-                for unit in c.encode_utf16(&mut units) {
-                    write!(writer, "\\u{unit:04X}")?;
-                }
-            }
+/// 256-byte lookup table flagging bytes that require escaping or UTF-8 decoding
+/// in C# `System.Text.Json.Utf8JsonWriter` default relaxed-HTML-safe encoder.
+const CSHARP_JSON_ESCAPE_LUT: [u8; 256] = {
+    let mut t = [0u8; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        if i <= 0x1F
+            || i == 0x7F
+            || i >= 0x80
+            || i == b'"' as usize
+            || i == b'\\' as usize
+            || i == b'&' as usize
+            || i == b'\'' as usize
+            || i == b'+' as usize
+            || i == b'<' as usize
+            || i == b'>' as usize
+            || i == b'`' as usize
+        {
+            t[i] = 1;
         }
+        i += 1;
+    }
+    t
+};
+
+const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
+
+#[inline]
+fn write_u16_escape<W: Write>(writer: &mut W, code: u16) -> std::io::Result<()> {
+    let esc = [
+        b'\\',
+        b'u',
+        HEX_UPPER[((code >> 12) & 0x0F) as usize],
+        HEX_UPPER[((code >> 8) & 0x0F) as usize],
+        HEX_UPPER[((code >> 4) & 0x0F) as usize],
+        HEX_UPPER[(code & 0x0F) as usize],
+    ];
+    writer.write_all(&esc)
+}
+
+fn write_csharp_json_str<W: Write>(writer: &mut W, value: &str) -> std::io::Result<()> {
+    writer.write_all(b"\"")?;
+    let bytes = value.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut run_start = 0usize;
+    while i < len {
+        let b = bytes[i];
+        if CSHARP_JSON_ESCAPE_LUT[b as usize] == 0 {
+            i += 1;
+            continue;
+        }
+        if run_start < i {
+            writer.write_all(&bytes[run_start..i])?;
+        }
+        if b < 0x80 {
+            match b {
+                0x08 => writer.write_all(b"\\b")?,
+                b'\t' => writer.write_all(b"\\t")?,
+                b'\n' => writer.write_all(b"\\n")?,
+                0x0C => writer.write_all(b"\\f")?,
+                b'\r' => writer.write_all(b"\\r")?,
+                b'\\' => writer.write_all(b"\\\\")?,
+                b'"' => writer.write_all(b"\\u0022")?,
+                b'&' => writer.write_all(b"\\u0026")?,
+                b'\'' => writer.write_all(b"\\u0027")?,
+                b'+' => writer.write_all(b"\\u002B")?,
+                b'<' => writer.write_all(b"\\u003C")?,
+                b'>' => writer.write_all(b"\\u003E")?,
+                b'`' => writer.write_all(b"\\u0060")?,
+                _ => write_u16_escape(writer, u16::from(b))?,
+            }
+            i += 1;
+        } else {
+            let ch = value[i..].chars().next().expect("valid UTF-8 boundary");
+            let mut units = [0u16; 2];
+            for unit in ch.encode_utf16(&mut units) {
+                write_u16_escape(writer, *unit)?;
+            }
+            i += ch.len_utf8();
+        }
+        run_start = i;
+    }
+    if run_start < len {
+        writer.write_all(&bytes[run_start..len])?;
     }
     writer.write_all(b"\"")
 }
 
-fn write_csharp_json_number(writer: &mut dyn Write, value: f64) -> Result<(), JsonError> {
+struct StackFmtBuf<const N: usize> {
+    buf: [u8; N],
+    len: usize,
+}
+
+impl<const N: usize> StackFmtBuf<N> {
+    #[inline]
+    const fn new() -> Self {
+        Self {
+            buf: [0u8; N],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.buf[..self.len]).expect("ASCII formatted number")
+    }
+}
+
+impl<const N: usize> fmt::Write for StackFmtBuf<N> {
+    #[inline]
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        let bytes = s.as_bytes();
+        if self.len + bytes.len() > N {
+            return Err(fmt::Error);
+        }
+        self.buf[self.len..self.len + bytes.len()].copy_from_slice(bytes);
+        self.len += bytes.len();
+        Ok(())
+    }
+}
+
+fn write_csharp_json_number<W: Write>(writer: &mut W, value: f64) -> Result<(), JsonError> {
     if !value.is_finite() {
         return Err(JsonError::Format(
             "Non-finite floating point number is not valid JSON".to_string(),
@@ -622,28 +740,48 @@ fn write_csharp_json_number(writer: &mut dyn Write, value: f64) -> Result<(), Js
     if value.is_sign_negative() {
         writer.write_all(b"-").map_err(io_err)?;
     }
-    let sci = format!("{:e}", value.abs());
-    let (mantissa, exp_str) = sci
+    let abs = value.abs();
+    // Fast path for exact non-negative integers within C# fixed-point range (< 1e17).
+    if abs.fract() == 0.0 && abs < 1e17 {
+        let mut num_buf = StackFmtBuf::<24>::new();
+        let _ = fmt::Write::write_fmt(&mut num_buf, format_args!("{}", abs as u64));
+        return writer
+            .write_all(&num_buf.buf[..num_buf.len])
+            .map_err(io_err);
+    }
+    let mut sci_buf = StackFmtBuf::<32>::new();
+    fmt::Write::write_fmt(&mut sci_buf, format_args!("{abs:e}"))
+        .map_err(|_| JsonError::Format("Failed to format JSON number".to_string()))?;
+    let (mantissa, exp_str) = sci_buf
+        .as_str()
         .split_once('e')
         .ok_or_else(|| JsonError::Format("Failed to format JSON number".to_string()))?;
     let exp10: i32 = exp_str
         .parse()
         .map_err(|_| JsonError::Format("Failed to parse JSON exponent".to_string()))?;
-    let digits: Vec<u8> = mantissa.bytes().filter(|&b| b != b'.').collect();
+    let mut digits = [0u8; 24];
+    let mut digits_len = 0usize;
+    for b in mantissa.bytes() {
+        if b != b'.' && digits_len < digits.len() {
+            digits[digits_len] = b;
+            digits_len += 1;
+        }
+    }
+    let digits = &digits[..digits_len];
     if (-4..=16).contains(&exp10) {
         if exp10 < 0 {
             writer.write_all(b"0.").map_err(io_err)?;
-            for _ in 0..((-exp10 - 1) as usize) {
-                writer.write_all(b"0").map_err(io_err)?;
-            }
-            writer.write_all(&digits).map_err(io_err)?;
+            const ZEROS: [u8; 4] = *b"0000";
+            let pad = (-exp10 - 1) as usize;
+            writer.write_all(&ZEROS[..pad]).map_err(io_err)?;
+            writer.write_all(digits).map_err(io_err)?;
         } else {
             let int_digits = (exp10 + 1) as usize;
             if digits.len() <= int_digits {
-                writer.write_all(&digits).map_err(io_err)?;
-                for _ in 0..(int_digits - digits.len()) {
-                    writer.write_all(b"0").map_err(io_err)?;
-                }
+                writer.write_all(digits).map_err(io_err)?;
+                const ZEROS: [u8; 17] = *b"00000000000000000";
+                let pad = int_digits - digits.len();
+                writer.write_all(&ZEROS[..pad]).map_err(io_err)?;
             } else {
                 writer.write_all(&digits[..int_digits]).map_err(io_err)?;
                 writer.write_all(b".").map_err(io_err)?;
@@ -657,7 +795,14 @@ fn write_csharp_json_number(writer: &mut dyn Write, value: f64) -> Result<(), Js
             writer.write_all(&digits[1..]).map_err(io_err)?;
         }
         let exp_sign = if exp10 >= 0 { '+' } else { '-' };
-        write!(writer, "E{exp_sign}{:02}", exp10.unsigned_abs()).map_err(io_err)?;
+        let mut exp_buf = StackFmtBuf::<8>::new();
+        let _ = fmt::Write::write_fmt(
+            &mut exp_buf,
+            format_args!("E{exp_sign}{:02}", exp10.unsigned_abs()),
+        );
+        writer
+            .write_all(&exp_buf.buf[..exp_buf.len])
+            .map_err(io_err)?;
     }
     Ok(())
 }

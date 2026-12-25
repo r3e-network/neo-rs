@@ -25,7 +25,7 @@ use crate::persistence::{
         MdbxEnvStats, OnNewSnapshotDelegate, SnapshotHandlers, Store, StoreKeySpace,
         StoreKeySpaceReport,
     },
-    store_snapshot::StoreSnapshot,
+    store_snapshot::{RawScanRows, StoreSnapshot},
     write_store::WriteStore,
 };
 use crate::types::{SeekDirection, StorageItem, StorageKey};
@@ -646,20 +646,11 @@ impl MdbxStore {
             }
         };
 
-        const LEDGER_ID_LE: [u8; 4] = (-4i32).to_le_bytes();
-        spans.sort_by(|lhs, rhs| {
-            let a = span_key(lhs);
-            let b = span_key(rhs);
-            let a_is_hash_idx = a.len() == 9 && a[..4] == LEDGER_ID_LE && a[4] == 0x09;
-            let b_is_hash_idx = b.len() == 9 && b[..4] == LEDGER_ID_LE && b[4] == 0x09;
-            if a_is_hash_idx && b_is_hash_idx {
-                let ha = u32::from_le_bytes([a[5], a[6], a[7], a[8]]);
-                let hb = u32::from_le_bytes([b[5], b[6], b[7], b[8]]);
-                ha.cmp(&hb)
-            } else {
-                a.cmp(b)
-            }
-        });
+        // Logical keys already sort in exact physical MDBX order within every table:
+        // `State`, `Ledger`, `Mpt`, and `Other` store logical bytes directly, and
+        // `LedgerHashIdx` encodes its 4-byte height big-endian at bytes `5..9`,
+        // so plain lexicographic order sorts `LedgerHashIdx` heights strictly ascending.
+        spans.sort_by(|lhs, rhs| span_key(lhs).cmp(span_key(rhs)));
 
         let mut mutations: Vec<(&[u8], Option<&[u8]>)> = Vec::with_capacity(spans.len());
         for span in spans.iter() {
@@ -1534,6 +1525,39 @@ impl WriteCursor {
     }
 
     #[inline]
+    fn last_key_bytes(&self) -> StorageResult<Option<Vec<u8>>> {
+        let mut key_val = mdbx_sys::MDBX_val {
+            iov_len: 0,
+            iov_base: std::ptr::null_mut(),
+        };
+        let mut data_val = mdbx_sys::MDBX_val {
+            iov_len: 0,
+            iov_base: std::ptr::null_mut(),
+        };
+        // SAFETY: `self.raw` is open on a live non-integerkey table for the active RW txn.
+        let rc = unsafe {
+            mdbx_sys::mdbx_cursor_get(self.raw, &mut key_val, &mut data_val, mdbx_sys::MDBX_LAST)
+        };
+        match rc {
+            mdbx_sys::MDBX_SUCCESS => {
+                let bytes = if key_val.iov_len == 0 {
+                    &[]
+                } else {
+                    // SAFETY: `iov_base` points to `iov_len` readable bytes for the active RW txn.
+                    unsafe {
+                        std::slice::from_raw_parts(key_val.iov_base as *const u8, key_val.iov_len)
+                    }
+                };
+                Ok(Some(bytes.to_vec()))
+            }
+            mdbx_sys::MDBX_NOTFOUND => Ok(None),
+            other => Err(StorageError::backend(format!(
+                "MDBX mdbx_cursor_get(MDBX_LAST) failed with rc={other}"
+            ))),
+        }
+    }
+
+    #[inline]
     fn put_with_flags(
         &self,
         key: &[u8],
@@ -1554,6 +1578,49 @@ impl WriteCursor {
             return Err(StorageError::backend(format!(
                 "MDBX mdbx_cursor_put failed with rc={rc}"
             )));
+        }
+        Ok(())
+    }
+
+    /// Reserves page space in-place via `MDBX_RESERVE` (optionally combined with
+    /// `MDBX_APPEND`) and writes `[tag, payload...]` directly into the dirty MDBX
+    /// page, avoiding an intermediate `val_buf` copy on larger inline values.
+    #[inline]
+    fn put_reserve_tagged(
+        &self,
+        key: &[u8],
+        tag: u8,
+        payload: &[u8],
+        append: bool,
+    ) -> StorageResult<()> {
+        let key_val = mdbx_sys::MDBX_val {
+            iov_len: key.len(),
+            iov_base: key.as_ptr() as *mut c_void,
+        };
+        let total_len = 1usize.saturating_add(payload.len());
+        let mut data_val = mdbx_sys::MDBX_val {
+            iov_len: total_len,
+            iov_base: std::ptr::null_mut(),
+        };
+        let mut flags = mdbx_sys::MDBX_RESERVE as mdbx_sys::MDBX_put_flags_t;
+        if append {
+            flags |= mdbx_sys::MDBX_APPEND as mdbx_sys::MDBX_put_flags_t;
+        }
+        // SAFETY: `self.raw` is open for the enclosing RW txn. With `MDBX_RESERVE`,
+        // libmdbx returns a writable page pointer of length `total_len` in `data_val.iov_base`.
+        let rc = unsafe { mdbx_sys::mdbx_cursor_put(self.raw, &key_val, &mut data_val, flags) };
+        if rc != mdbx_sys::MDBX_SUCCESS || data_val.iov_base.is_null() {
+            return Err(StorageError::backend(format!(
+                "MDBX mdbx_cursor_put(MDBX_RESERVE) failed with rc={rc}"
+            )));
+        }
+        // SAFETY: `data_val.iov_base` is valid for `total_len` writable bytes until the next write op.
+        unsafe {
+            let dst = data_val.iov_base as *mut u8;
+            *dst = tag;
+            if !payload.is_empty() {
+                std::ptr::copy_nonoverlapping(payload.as_ptr(), dst.add(1), payload.len());
+            }
         }
         Ok(())
     }
@@ -1642,8 +1709,20 @@ fn del_raw_with_dbi(
     Ok(())
 }
 
+/// Per-table rightmost-key latch enabling `MDBX_APPEND` on strictly ascending
+/// tail inserts across all 5 v2 tables without risking `MDBX_KEYEXIST`/`MDBX_EKEYMISMATCH`.
+enum TableAppendState {
+    Unknown,
+    Empty,
+    LastU32(u32),
+    LastBytes(Vec<u8>),
+}
+
+/// Minimum inline payload length at which `MDBX_RESERVE` avoids copying through `val_buf`.
+const MDBX_RESERVE_MIN_INLINE_BYTES: usize = 128;
+
 /// Writes a batch of sorted logical mutations across the 5 v2 data DBIs using
-/// lazily opened per-table RW cursors.
+/// lazily opened per-table RW cursors with generalized `MDBX_APPEND` and `MDBX_RESERVE`.
 fn write_mutations_to_tables(
     txn_raw: *mut mdbx_sys::MDBX_txn,
     tables: MdbxTables,
@@ -1653,11 +1732,15 @@ fn write_mutations_to_tables(
     val_buf: &mut Vec<u8>,
 ) -> StorageResult<()> {
     let mut cursors: [Option<WriteCursor>; 5] = [None, None, None, None, None];
+    let mut append_states: [TableAppendState; 5] = [
+        TableAppendState::Unknown,
+        TableAppendState::Unknown,
+        TableAppendState::Unknown,
+        TableAppendState::Unknown,
+        TableAppendState::Unknown,
+    ];
     let mut key_scratch = [0u8; 4];
     let mut next_cold_pos = 0usize;
-    // Cached maximum height currently in `ledger_hash_idx` so monotonic block
-    // appends bypass B+Tree descent via `MDBX_APPEND`.
-    let mut hash_idx_max: Option<Option<u32>> = None;
 
     for (idx, (key, value)) in mutations.iter().enumerate() {
         let table = classify_data_key(key);
@@ -1675,11 +1758,23 @@ fn write_mutations_to_tables(
                 put_table_entry(
                     txn_raw,
                     &mut cursors,
-                    &mut hash_idx_max,
+                    &mut append_states,
                     table,
                     dbi,
                     phys_key,
                     &buf,
+                )?;
+            }
+            Some(val) if val.len() >= MDBX_RESERVE_MIN_INLINE_BYTES => {
+                put_table_entry_reserve_tagged(
+                    txn_raw,
+                    &mut cursors,
+                    &mut append_states,
+                    table,
+                    dbi,
+                    phys_key,
+                    TAG_INLINE,
+                    val,
                 )?;
             }
             Some(val) => {
@@ -1690,7 +1785,7 @@ fn write_mutations_to_tables(
                 put_table_entry(
                     txn_raw,
                     &mut cursors,
-                    &mut hash_idx_max,
+                    &mut append_states,
                     table,
                     dbi,
                     phys_key,
@@ -1699,10 +1794,8 @@ fn write_mutations_to_tables(
             }
             None => {
                 del_raw_with_dbi(txn_raw, dbi, phys_key)?;
-                if table == DataTable::LedgerHashIdx {
-                    // Deleting may lower the table maximum; re-query before appending again.
-                    hash_idx_max = None;
-                }
+                // Deleting may lower the table maximum; re-query lazily before appending again.
+                append_states[table as usize] = TableAppendState::Unknown;
             }
         }
     }
@@ -1710,16 +1803,16 @@ fn write_mutations_to_tables(
 }
 
 #[inline]
-fn put_table_entry(
+fn resolve_cursor_and_append<'a>(
     txn_raw: *mut mdbx_sys::MDBX_txn,
-    cursors: &mut [Option<WriteCursor>; 5],
-    hash_idx_max: &mut Option<Option<u32>>,
+    cursors: &'a mut [Option<WriteCursor>; 5],
+    append_states: &mut [TableAppendState; 5],
     table: DataTable,
     dbi: mdbx_sys::MDBX_dbi,
     phys_key: &[u8],
-    encoded_val: &[u8],
-) -> StorageResult<()> {
-    let slot = &mut cursors[table as usize];
+) -> StorageResult<(&'a WriteCursor, bool)> {
+    let tidx = table as usize;
+    let slot = &mut cursors[tidx];
     if slot.is_none() {
         *slot = Some(WriteCursor::open(txn_raw, dbi)?);
     }
@@ -1728,23 +1821,81 @@ fn put_table_entry(
             "MDBX write cursor was not initialized",
         ));
     };
+
     if table == DataTable::LedgerHashIdx {
         let h = u32::from_ne_bytes([phys_key[0], phys_key[1], phys_key[2], phys_key[3]]);
-        let current_max = match *hash_idx_max {
-            Some(m) => m,
-            None => {
-                let m = cursor.last_u32_key()?;
-                *hash_idx_max = Some(m);
-                m
-            }
-        };
-        if current_max.is_none_or(|prev| h > prev) {
-            cursor.put_append(phys_key, encoded_val)?;
-            *hash_idx_max = Some(Some(h));
-            return Ok(());
+        if matches!(append_states[tidx], TableAppendState::Unknown) {
+            append_states[tidx] = match cursor.last_u32_key()? {
+                Some(prev) => TableAppendState::LastU32(prev),
+                None => TableAppendState::Empty,
+            };
         }
+        let can_append = match append_states[tidx] {
+            TableAppendState::Empty => true,
+            TableAppendState::LastU32(prev) => h > prev,
+            _ => false,
+        };
+        if can_append {
+            append_states[tidx] = TableAppendState::LastU32(h);
+        }
+        return Ok((cursor, can_append));
     }
-    cursor.put(phys_key, encoded_val)
+
+    if matches!(append_states[tidx], TableAppendState::Unknown) {
+        append_states[tidx] = match cursor.last_key_bytes()? {
+            Some(prev) => TableAppendState::LastBytes(prev),
+            None => TableAppendState::Empty,
+        };
+    }
+    let can_append = match &mut append_states[tidx] {
+        TableAppendState::Empty => {
+            append_states[tidx] = TableAppendState::LastBytes(phys_key.to_vec());
+            true
+        }
+        TableAppendState::LastBytes(prev) if phys_key > prev.as_slice() => {
+            prev.clear();
+            prev.extend_from_slice(phys_key);
+            true
+        }
+        _ => false,
+    };
+    Ok((cursor, can_append))
+}
+
+#[inline]
+fn put_table_entry(
+    txn_raw: *mut mdbx_sys::MDBX_txn,
+    cursors: &mut [Option<WriteCursor>; 5],
+    append_states: &mut [TableAppendState; 5],
+    table: DataTable,
+    dbi: mdbx_sys::MDBX_dbi,
+    phys_key: &[u8],
+    encoded_val: &[u8],
+) -> StorageResult<()> {
+    let (cursor, can_append) =
+        resolve_cursor_and_append(txn_raw, cursors, append_states, table, dbi, phys_key)?;
+    if can_append {
+        cursor.put_append(phys_key, encoded_val)
+    } else {
+        cursor.put(phys_key, encoded_val)
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn put_table_entry_reserve_tagged(
+    txn_raw: *mut mdbx_sys::MDBX_txn,
+    cursors: &mut [Option<WriteCursor>; 5],
+    append_states: &mut [TableAppendState; 5],
+    table: DataTable,
+    dbi: mdbx_sys::MDBX_dbi,
+    phys_key: &[u8],
+    tag: u8,
+    payload: &[u8],
+) -> StorageResult<()> {
+    let (cursor, can_append) =
+        resolve_cursor_and_append(txn_raw, cursors, append_states, table, dbi, phys_key)?;
+    cursor.put_reserve_tagged(phys_key, tag, payload, can_append)
 }
 
 /// Direct zero-copy point lookup routed to the owning v2 `MDBX_dbi`.
@@ -1774,7 +1925,7 @@ pub(crate) fn get_logical_with_tables(
 }
 
 #[inline]
-fn contains_logical_with_tables(
+pub(super) fn contains_logical_with_tables(
     txn: *mut mdbx_sys::MDBX_txn,
     tables: MdbxTables,
     logical_key: &[u8],
@@ -2016,17 +2167,29 @@ impl Drop for ReadCursor {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct ScanRange<'a> {
+    pub(super) prefix: Option<&'a [u8]>,
+    pub(super) upper_exclusive: Option<&'a [u8]>,
+    pub(super) direction: SeekDirection,
+    pub(super) cursor: Option<&'a [u8]>,
+}
+
 fn seek_table_chunk(
     txn: &Transaction<'_, RO, MdbxMapMode>,
     table: DataTable,
     dbi: mdbx_sys::MDBX_dbi,
     static_files: &StaticFileStore,
-    prefix: Option<&[u8]>,
-    upper_exclusive: Option<&[u8]>,
-    direction: SeekDirection,
-    excl_cursor_key: Option<&[u8]>,
+    range: ScanRange<'_>,
     limit: usize,
-) -> (Vec<(Vec<u8>, Vec<u8>)>, bool) {
+    keep: impl Fn(&[u8]) -> bool,
+) -> (RawScanRows, bool) {
+    let ScanRange {
+        prefix,
+        upper_exclusive,
+        direction,
+        cursor: excl_cursor_key,
+    } = range;
     if limit == 0 {
         return (Vec::new(), true);
     }
@@ -2207,7 +2370,12 @@ fn seek_table_chunk(
                     item = cursor.prev();
                     continue;
                 }
-                let v = match decode_tagged_value(tagged, static_files) {
+                let value = if match_vec.as_deref().is_some_and(&keep) {
+                    decode_tagged_value(tagged, static_files)
+                } else {
+                    Ok(Vec::new())
+                };
+                let v = match value {
                     Ok(v) => v,
                     Err(StorageError::KeyNotFound { .. }) => {
                         tracing::debug!(
@@ -2280,10 +2448,32 @@ pub(crate) fn fetch_range_chunk(
     direction: SeekDirection,
     last_yielded_key: Option<&[u8]>,
     chunk_limit: usize,
-) -> (Vec<(Vec<u8>, Vec<u8>)>, bool) {
+) -> (RawScanRows, bool) {
+    let range = ScanRange {
+        prefix,
+        upper_exclusive,
+        direction,
+        cursor: last_yielded_key,
+    };
+    fetch_range_chunk_inner(tx, tables, static_files, range, chunk_limit, |_| true)
+}
+
+// Keep rejected keys through the multi-table merge so they still count
+// toward the page limit. The filtered reader discards them before returning.
+pub(super) fn fetch_range_chunk_inner(
+    tx: &Transaction<'_, RO, MdbxMapMode>,
+    tables: MdbxTables,
+    static_files: &StaticFileStore,
+    range: ScanRange<'_>,
+    chunk_limit: usize,
+    keep: impl Fn(&[u8]) -> bool + Copy,
+) -> (RawScanRows, bool) {
     if chunk_limit == 0 {
         return (Vec::new(), true);
     }
+    let ScanRange {
+        prefix, direction, ..
+    } = range;
     let selected = tables_for_prefix(prefix);
     let slice = selected.as_slice();
     if slice.len() == 1 {
@@ -2293,11 +2483,9 @@ pub(crate) fn fetch_range_chunk(
             table,
             tables.dbi(table),
             static_files,
-            prefix,
-            upper_exclusive,
-            direction,
-            last_yielded_key,
+            range,
             chunk_limit,
+            keep,
         );
     }
 
@@ -2309,11 +2497,9 @@ pub(crate) fn fetch_range_chunk(
             table,
             tables.dbi(table),
             static_files,
-            prefix,
-            upper_exclusive,
-            direction,
-            last_yielded_key,
+            range,
             chunk_limit,
+            keep,
         );
         if !part_exhausted {
             all_exhausted = false;

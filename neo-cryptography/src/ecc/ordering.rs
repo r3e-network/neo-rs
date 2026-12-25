@@ -71,50 +71,42 @@ impl Ord for ECPoint {
             (false, false) => {}
         }
 
+        let lhs = self.as_bytes();
+        let rhs = other.as_bytes();
         match self.curve {
             ECCurve::Secp256r1 => {
-                if let Some(ordering) =
-                    compare_compressed_short_weierstrass(&self.data, &other.data)
-                {
+                if let Some(ordering) = compare_compressed_short_weierstrass(lhs, rhs) {
                     return ordering;
                 }
-                match (
-                    Self::parse_p256_point(&self.data),
-                    Self::parse_p256_point(&other.data),
-                ) {
+                match (Self::parse_p256_point(lhs), Self::parse_p256_point(rhs)) {
                     (Ok(left), Ok(right)) => left
                         .to_sec1_point(false)
                         .as_bytes()
                         .cmp(right.to_sec1_point(false).as_bytes()),
-                    _ => self.data.cmp(&other.data),
+                    _ => lhs.cmp(rhs),
                 }
             }
             ECCurve::Secp256k1 => {
-                if let Some(ordering) =
-                    compare_compressed_short_weierstrass(&self.data, &other.data)
-                {
+                if let Some(ordering) = compare_compressed_short_weierstrass(lhs, rhs) {
                     return ordering;
                 }
                 #[cfg(feature = "extra-curves")]
                 {
-                    match (
-                        Self::parse_k256_point(&self.data),
-                        Self::parse_k256_point(&other.data),
-                    ) {
+                    match (Self::parse_k256_point(lhs), Self::parse_k256_point(rhs)) {
                         (Ok(left), Ok(right)) => left
                             .to_sec1_point(false)
                             .as_bytes()
                             .cmp(right.to_sec1_point(false).as_bytes()),
-                        _ => self.data.cmp(&other.data),
+                        _ => lhs.cmp(rhs),
                     }
                 }
                 #[cfg(not(feature = "extra-curves"))]
                 {
-                    self.data.cmp(&other.data)
+                    lhs.cmp(rhs)
                 }
             }
             // Ed25519 isn't used by Neo N3 consensus/committee keys, but keep a deterministic order.
-            ECCurve::Ed25519 => self.data.cmp(&other.data),
+            ECCurve::Ed25519 => lhs.cmp(rhs),
         }
     }
 }

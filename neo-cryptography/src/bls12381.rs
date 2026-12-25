@@ -117,8 +117,11 @@ impl Bls12381Crypto {
             "Public key not in G2 subgroup",
         )?;
 
+        // Both `signature` and `public_key` were already subgroup-validated by
+        // `parse_signature` and `parse_public_key` above; avoid running both
+        // subgroup checks a second time inside `blst::Signature::verify`.
         Ok(
-            signature.verify(true, message, NEO_BLS_DST, &[], &public_key, true)
+            signature.verify(false, message, NEO_BLS_DST, &[], &public_key, false)
                 == BLST_ERROR::BLST_SUCCESS,
         )
     }

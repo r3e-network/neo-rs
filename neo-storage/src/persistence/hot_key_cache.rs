@@ -17,8 +17,9 @@
 use crate::persistence::data_cache::trackable::FastStorageHashBuilder;
 use crate::types::{StorageItem, StorageKey};
 use lru::LruCache;
-use neo_primitives::codec::caching::cache_stats::{CacheCounters, CacheCountersSnapshot};
-use parking_lot::Mutex;
+use neo_primitives::codec::caching::cache_stats::CacheCountersSnapshot;
+use parking_lot::RwLock;
+use std::hash::BuildHasher;
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
@@ -32,12 +33,10 @@ pub const HOT_KEY_CACHE_SHARD_CAPACITY: usize = 256;
 pub const DEFAULT_HOT_KEY_CACHE_CAPACITY: usize =
     HOT_KEY_CACHE_SHARDS * HOT_KEY_CACHE_SHARD_CAPACITY;
 
-/// Observation-only counters for the hot-key cache.
+/// Observation-only telemetry marker retained for public API compatibility
+/// (counters now live per cache-line-aligned shard to avoid cross-core bouncing).
 #[derive(Debug, Default)]
-pub struct HotKeyCacheStats {
-    counters: CacheCounters,
-    invalidations: AtomicU64,
-}
+pub struct HotKeyCacheStats;
 
 /// Point-in-time view of the hot-key cache.
 ///
@@ -67,12 +66,38 @@ impl HotKeyCacheStatsSnapshot {
     }
 }
 
-/// Bounded, sharded LRU of committed storage items.
+/// Cache-line-aligned shard preventing false sharing of lock words and counters
+/// across concurrent RPC / Block-STM reader threads.
+#[repr(align(64))]
+struct HotKeyShard {
+    lru: RwLock<LruCache<StorageKey, StorageItem, FastStorageHashBuilder>>,
+    len: AtomicUsize,
+    hits: AtomicU64,
+    misses: AtomicU64,
+    evictions: AtomicU64,
+    invalidations: AtomicU64,
+}
+
+impl HotKeyShard {
+    fn new(shard_capacity: usize) -> Self {
+        Self {
+            lru: RwLock::new(LruCache::with_hasher(
+                NonZeroUsize::new(shard_capacity).expect("shard capacity is at least one"),
+                FastStorageHashBuilder,
+            )),
+            len: AtomicUsize::new(0),
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+            evictions: AtomicU64::new(0),
+            invalidations: AtomicU64::new(0),
+        }
+    }
+}
+
+/// Bounded, sharded concurrent LRU of committed storage items.
 pub struct HotKeyCache {
-    shards: Box<[Mutex<LruCache<StorageKey, StorageItem, FastStorageHashBuilder>>]>,
-    stats: HotKeyCacheStats,
-    retained_entries: AtomicUsize,
-    generation: std::sync::atomic::AtomicU64,
+    shards: Box<[HotKeyShard]>,
+    generation: AtomicU64,
     capacity: usize,
     shard_capacity: usize,
 }
@@ -83,11 +108,8 @@ impl std::fmt::Debug for HotKeyCache {
             .field("shards", &self.shards.len())
             .field("capacity", &self.capacity)
             .field("shard_capacity", &self.shard_capacity)
-            .field(
-                "retained_entries",
-                &self.retained_entries.load(Ordering::Relaxed),
-            )
-            .field("stats", &self.stats)
+            .field("retained_entries", &self.len())
+            .field("stats", &self.stats_snapshot())
             .finish_non_exhaustive()
     }
 }
@@ -110,18 +132,11 @@ impl HotKeyCache {
         let shard_count = shard_count.clamp(1, capacity);
         let shard_capacity = (capacity / shard_count).max(1);
         let shards = (0..shard_count)
-            .map(|_| {
-                Mutex::new(LruCache::with_hasher(
-                    NonZeroUsize::new(shard_capacity).expect("shard capacity is at least one"),
-                    FastStorageHashBuilder,
-                ))
-            })
+            .map(|_| HotKeyShard::new(shard_capacity))
             .collect::<Vec<_>>();
         Self {
             shards: shards.into_boxed_slice(),
-            stats: HotKeyCacheStats::default(),
-            retained_entries: AtomicUsize::new(0),
-            generation: std::sync::atomic::AtomicU64::new(0),
+            generation: AtomicU64::new(0),
             capacity: shard_capacity * shard_count,
             shard_capacity,
         }
@@ -140,76 +155,87 @@ impl HotKeyCache {
             .is_ok()
         {
             for shard in &self.shards {
-                shard.lock().clear();
+                shard.lru.write().clear();
+                shard.len.store(0, Ordering::Release);
             }
-            self.retained_entries.store(0, Ordering::Release);
         }
     }
 
-    /// Looks a committed item up, promoting it inside its shard.
+    /// Looks a committed item up under a shared reader lock, opportunistically
+    /// promoting every 16th hit without blocking concurrent readers.
     pub fn get(&self, key: &StorageKey) -> Option<StorageItem> {
-        if self.retained_entries.load(Ordering::Acquire) == 0 {
-            self.stats.counters.record_miss();
+        let shard = &self.shards[self.shard_index(key)];
+        if shard.len.load(Ordering::Acquire) == 0 {
+            shard.misses.fetch_add(1, Ordering::Relaxed);
             return None;
         }
-        let mut shard = self.shards[self.shard_index(key)].lock();
-        match shard.get(key) {
-            Some(item) => {
-                let item = item.clone();
-                drop(shard);
-                self.stats.counters.record_hit();
-                Some(item)
-            }
-            None => {
-                drop(shard);
-                self.stats.counters.record_miss();
-                None
-            }
+        let hit = shard.lru.read().peek(key).cloned();
+        let Some(item) = hit else {
+            shard.misses.fetch_add(1, Ordering::Relaxed);
+            return None;
+        };
+        let prev_hits = shard.hits.fetch_add(1, Ordering::Relaxed);
+        if prev_hits.trailing_zeros() >= 4
+            && let Some(mut guard) = shard.lru.try_write()
+        {
+            let _ = guard.get(key);
         }
+        Some(item)
     }
 
     /// Retains a committed item read from backing storage.
     pub fn insert(&self, key: StorageKey, item: StorageItem) {
-        let mut shard = self.shards[self.shard_index(&key)].lock();
-        let displaced = shard.push(key, item);
-        drop(shard);
-        if displaced.is_some() {
-            self.stats.counters.record_eviction();
-        } else {
-            self.retained_entries.fetch_add(1, Ordering::Release);
+        let shard = &self.shards[self.shard_index(&key)];
+        let mut guard = shard.lru.write();
+        let prev_len = guard.len();
+        let displaced = guard.push(key, item);
+        let new_len = guard.len();
+        drop(guard);
+        if new_len != prev_len {
+            shard.len.store(new_len, Ordering::Release);
+        }
+        if displaced.is_some() && new_len == prev_len {
+            shard.evictions.fetch_add(1, Ordering::Relaxed);
         }
     }
 
     /// Drops a key because the current execution wrote it.
     pub fn invalidate(&self, key: &StorageKey) {
-        if self.retained_entries.load(Ordering::Acquire) == 0 {
+        let shard = &self.shards[self.shard_index(key)];
+        if shard.len.load(Ordering::Acquire) == 0 {
             return;
         }
-        let mut shard = self.shards[self.shard_index(key)].lock();
-        let removed = shard.pop(key);
-        drop(shard);
+        let mut guard = shard.lru.write();
+        let removed = guard.pop(key);
+        let new_len = guard.len();
+        drop(guard);
         if removed.is_some() {
-            self.decrement_retained();
-            self.stats.invalidations.fetch_add(1, Ordering::Relaxed);
+            shard.len.store(new_len, Ordering::Release);
+            shard.invalidations.fetch_add(1, Ordering::Relaxed);
         }
     }
 
     /// Drops every retained entry.
     pub fn clear(&self) {
         for shard in &self.shards {
-            shard.lock().clear();
+            shard.lru.write().clear();
+            shard.len.store(0, Ordering::Release);
         }
-        self.retained_entries.store(0, Ordering::Relaxed);
     }
 
     /// Number of retained entries.
     pub fn len(&self) -> usize {
-        self.retained_entries.load(Ordering::Relaxed)
+        self.shards
+            .iter()
+            .map(|s| s.len.load(Ordering::Acquire))
+            .sum()
     }
 
     /// Returns true when no entry is retained.
     pub fn is_empty(&self) -> bool {
-        self.len() == 0
+        self.shards
+            .iter()
+            .all(|s| s.len.load(Ordering::Acquire) == 0)
     }
 
     /// Effective total entry bound.
@@ -224,10 +250,27 @@ impl HotKeyCache {
 
     /// Returns a snapshot of the cache telemetry.
     pub fn stats_snapshot(&self) -> HotKeyCacheStatsSnapshot {
+        let mut hits = 0u64;
+        let mut misses = 0u64;
+        let mut evictions = 0u64;
+        let mut invalidations = 0u64;
+        let mut retained_entries = 0usize;
+        for shard in &self.shards {
+            hits = hits.saturating_add(shard.hits.load(Ordering::Relaxed));
+            misses = misses.saturating_add(shard.misses.load(Ordering::Relaxed));
+            evictions = evictions.saturating_add(shard.evictions.load(Ordering::Relaxed));
+            invalidations =
+                invalidations.saturating_add(shard.invalidations.load(Ordering::Relaxed));
+            retained_entries = retained_entries.saturating_add(shard.len.load(Ordering::Acquire));
+        }
         HotKeyCacheStatsSnapshot {
-            counters: self.stats.counters.snapshot(),
-            invalidations: self.stats.invalidations.load(Ordering::Relaxed),
-            retained_entries: self.len(),
+            counters: CacheCountersSnapshot {
+                hits,
+                misses,
+                evictions,
+            },
+            invalidations,
+            retained_entries,
             capacity: self.capacity,
             shard_capacity: self.shard_capacity,
             shards: self.shards.len(),
@@ -236,21 +279,14 @@ impl HotKeyCache {
 
     #[inline]
     fn shard_index(&self, key: &StorageKey) -> usize {
-        let h = key.with_serialized_bytes(xxhash_rust::xxh3::xxh3_64) as usize;
+        // Use upper mixed bits for shard selection so the lower bits used by
+        // hashbrown inside the shard remain independent.
+        let h = (FastStorageHashBuilder.hash_one(key) >> 32) as usize;
         if self.shards.len().is_power_of_two() {
             h & (self.shards.len() - 1)
         } else {
             h % self.shards.len()
         }
-    }
-
-    #[inline]
-    fn decrement_retained(&self) {
-        let _ = self
-            .retained_entries
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-                Some(current.saturating_sub(1))
-            });
     }
 }
 

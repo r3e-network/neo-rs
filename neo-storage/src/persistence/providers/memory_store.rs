@@ -12,11 +12,13 @@ use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, VecDeque};
 use std::ops::Bound;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 /// MVCC state for [`MemoryStore`]: head map plus a bounded undo log that retains
 /// pre-mutation values only while older [`MemorySnapshot`]s remain alive.
 pub(super) struct MemoryStoreState {
+    // Shared by all clones. An address could be reused after the store drops.
+    metadata_id: usize,
     pub(super) data: BTreeMap<Vec<u8>, Vec<u8>>,
     pub(super) version: u64,
     /// Sorted `(version, live snapshot count)` pairs; versions are registered in
@@ -26,8 +28,16 @@ pub(super) struct MemoryStoreState {
 }
 
 impl MemoryStoreState {
+    fn next_metadata_id() -> usize {
+        static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
+        NEXT_ID
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .unwrap_or(0)
+    }
+
     fn new() -> Self {
         Self {
+            metadata_id: Self::next_metadata_id(),
             data: BTreeMap::new(),
             version: 0,
             snapshot_counts: Vec::new(),
@@ -226,6 +236,9 @@ impl MemoryStore {
     pub fn reset(&self) {
         {
             let mut state = self.inner.write();
+            // A reset can reuse deployment IDs and counters. Pinned snapshots
+            // keep the old identity until they are released.
+            state.metadata_id = MemoryStoreState::next_metadata_id();
             if state.has_live_snapshots() {
                 let undo: Vec<_> = std::mem::take(&mut state.data)
                     .into_iter()
@@ -485,10 +498,14 @@ impl ReadOnlyStore for MemoryStore {
 
 impl Store for MemoryStore {
     fn snapshot(&self) -> Arc<dyn StoreSnapshot> {
-        let version = self.inner.write().register_snapshot();
+        let (metadata_id, version) = {
+            let mut state = self.inner.write();
+            (state.metadata_id, state.register_snapshot())
+        };
         let snapshot = Arc::new(MemorySnapshot::new(
             Arc::new(self.clone()),
             Arc::clone(&self.inner),
+            metadata_id,
             version,
         ));
 
@@ -867,6 +884,108 @@ impl MemoryStore {
 mod tests {
     use super::*;
     use crate::persistence::{ReadOnlyStoreGeneric, Store, StoreSnapshot};
+
+    #[test]
+    fn rpc_view_identifies_only_the_same_pinned_contents() {
+        let mut store = MemoryStore::new();
+        assert_eq!(store.snapshot().pinned_rpc_view(), None);
+        store.put(vec![1], vec![2]).unwrap();
+        let old = store.snapshot();
+        let view = old.pinned_rpc_view().unwrap();
+        assert_eq!(store.clone().snapshot().pinned_rpc_view(), Some(view));
+        assert_eq!(old.mvcc_epoch(), None);
+
+        store.put(vec![1], vec![3]).unwrap();
+        let changed = store.snapshot().pinned_rpc_view().unwrap();
+        assert_eq!(view.0, changed.0);
+        assert_ne!(view.1, changed.1);
+        store.reset();
+        store.put(vec![1], vec![2]).unwrap();
+        let mut fresh = store.snapshot();
+        assert_ne!(fresh.pinned_rpc_view().unwrap().0, view.0);
+        assert_eq!(old.pinned_rpc_view(), Some(view));
+        assert_eq!(old.try_get_bytes(&[1]), Some(vec![2]));
+        Arc::get_mut(&mut fresh).unwrap().delete(vec![1]).unwrap();
+        assert_eq!(fresh.pinned_rpc_view(), None);
+        old.release_read_pin();
+        assert_eq!(old.pinned_rpc_view(), None);
+
+        let exhausted = MemoryStore::new();
+        exhausted.inner.write().version = u64::MAX;
+        assert_eq!(exhausted.snapshot().pinned_rpc_view(), None);
+    }
+
+    #[test]
+    fn memory_contract_metadata_distinguishes_stores_resets_and_pins() {
+        let mut a = MemoryStore::new();
+        let mut b = MemoryStore::new();
+        assert!(a.snapshot().memory_contract_metadata_id().is_none());
+        a.put(vec![1], vec![2]).unwrap();
+        b.put(vec![1], vec![3]).unwrap();
+        let old = a.snapshot();
+        let scope = old.memory_contract_metadata_id().unwrap();
+        assert_eq!(old.store_token(), 0);
+        assert_eq!(old.mvcc_epoch(), None);
+        assert_eq!(
+            a.clone().snapshot().memory_contract_metadata_id(),
+            Some(scope)
+        );
+        let second = b.snapshot().memory_contract_metadata_id().unwrap();
+        assert_ne!(second, scope);
+        b.reset();
+        b.put(vec![1], vec![5]).unwrap();
+        assert_ne!(b.snapshot().memory_contract_metadata_id().unwrap(), second);
+        for i in 0..32 {
+            a.put(vec![0], vec![i]).unwrap();
+            assert_eq!(a.snapshot().memory_contract_metadata_id(), Some(scope));
+        }
+
+        a.reset();
+        a.put(vec![1], vec![4]).unwrap();
+        let mut batch = a.snapshot();
+        assert_ne!(batch.memory_contract_metadata_id().unwrap(), scope);
+        assert_eq!(old.memory_contract_metadata_id(), Some(scope));
+        assert_eq!(old.try_get_bytes(&[1]), Some(vec![2]));
+        Arc::get_mut(&mut batch).unwrap().delete(vec![1]).unwrap();
+        assert!(batch.memory_contract_metadata_id().is_none());
+        old.release_read_pin();
+        assert!(old.memory_contract_metadata_id().is_none());
+
+        let exhausted = MemoryStore::new();
+        exhausted.inner.write().version = u64::MAX;
+        assert!(exhausted.snapshot().memory_contract_metadata_id().is_none());
+    }
+
+    #[test]
+    fn contract_metadata_scope_excludes_direct_and_staged_views() {
+        use crate::persistence::StoreCache;
+        let mut store = MemoryStore::new();
+        store.put(vec![1], vec![2]).unwrap();
+        let direct = StoreCache::new(Arc::new(store.clone()));
+        assert!(direct.data_cache().memory_contract_metadata_id().is_none());
+        let cache = StoreCache::new_from_snapshot(store.snapshot());
+        let parent = cache.data_cache();
+        let scope = parent.memory_contract_metadata_id().unwrap();
+        let child = parent.clone_cache();
+        assert!(child.contract_metadata_epoch().is_none());
+        child.add(
+            StorageKey::new(-4, vec![1]),
+            StorageItem::from_bytes(vec![0]),
+        );
+        assert_eq!(child.memory_contract_metadata_id(), Some(scope));
+        let fork = child.fork_isolated();
+        fork.add(
+            StorageKey::new(-1, vec![2]),
+            StorageItem::from_bytes(vec![3]),
+        );
+        assert!(fork.memory_contract_metadata_id().is_none());
+        assert_eq!(parent.memory_contract_metadata_id(), Some(scope));
+        parent.add(
+            StorageKey::new(-1, vec![4]),
+            StorageItem::from_bytes(vec![5]),
+        );
+        assert!(child.memory_contract_metadata_id().is_none());
+    }
 
     #[test]
     fn prefix_find_uses_range_and_preserves_order() {

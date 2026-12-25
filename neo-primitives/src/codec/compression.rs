@@ -4,7 +4,13 @@ use crate::codec::IoError;
 use crate::codec::codec_error::{CodecError, CodecResult};
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "zstd")]
-use std::io::{Cursor, Read};
+use std::cell::RefCell;
+#[cfg(feature = "zstd")]
+use zstd::stream::raw::{
+    Decoder as RawZstdDecoder, Encoder as RawZstdEncoder, InBuffer, Operation, OutBuffer,
+};
+#[cfg(feature = "zstd")]
+use zstd::zstd_safe::{CParameter, DParameter};
 
 /// Compression algorithms (matches C# Neo compression support)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -94,8 +100,7 @@ pub fn compress(data: &[u8], algorithm: CompressionAlgorithm) -> CodecResult<Vec
             compress_lz4(data).map_err(|e| CodecError::compression(e.to_string()))
         }
         #[cfg(feature = "zstd")]
-        CompressionAlgorithm::Zstd => zstd::stream::encode_all(Cursor::new(data), 0)
-            .map_err(|e| CodecError::io(format!("ZSTD compression failed: {e}"))),
+        CompressionAlgorithm::Zstd => compress_zstd_level(data, 0),
         #[cfg(not(feature = "zstd"))]
         CompressionAlgorithm::Zstd => Err(CodecError::io(
             "ZSTD compression support is disabled in this build (enable feature 'zstd')",
@@ -103,11 +108,71 @@ pub fn compress(data: &[u8], algorithm: CompressionAlgorithm) -> CodecResult<Vec
     }
 }
 
+#[cfg(feature = "zstd")]
+thread_local! {
+    static TLS_ZSTD_ENCODER: RefCell<Option<(RawZstdEncoder<'static>, i32)>> = const { RefCell::new(None) };
+    static TLS_ZSTD_DECODER: RefCell<Option<(RawZstdDecoder<'static>, u32)>> = const { RefCell::new(None) };
+}
+
 /// Compresses data with Zstandard at an explicit compression level (`1..=22`, or `0` for default).
+///
+/// Reuses a thread-local `ZSTD_CCtx` via `reinit()` so callers avoid paying the
+/// ~1-4 MiB C context allocation/free penalty on every record while emitting
+/// byte-for-byte identical Zstd frames to `zstd::stream::encode_all`.
 #[cfg(feature = "zstd")]
 pub fn compress_zstd_level(data: &[u8], level: i32) -> CodecResult<Vec<u8>> {
-    zstd::stream::encode_all(Cursor::new(data), level)
-        .map_err(|e| CodecError::io(format!("ZSTD compression failed: {e}")))
+    TLS_ZSTD_ENCODER.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let encoder = match slot.as_mut() {
+            Some((enc, last_level)) => {
+                enc.reinit()
+                    .map_err(|e| CodecError::io(format!("ZSTD compression failed: {e}")))?;
+                if *last_level != level {
+                    enc.set_parameter(CParameter::CompressionLevel(level))
+                        .map_err(|e| CodecError::io(format!("ZSTD compression failed: {e}")))?;
+                    *last_level = level;
+                }
+                enc
+            }
+            None => {
+                let enc = RawZstdEncoder::new(level)
+                    .map_err(|e| CodecError::io(format!("ZSTD compression failed: {e}")))?;
+                let (enc_ref, _) = slot.insert((enc, level));
+                enc_ref
+            }
+        };
+
+        let initial_cap = data.len().saturating_add(64).clamp(128, 128 * 1024);
+        let mut output = Vec::with_capacity(initial_cap);
+        let mut in_buf = InBuffer::around(data);
+
+        while in_buf.pos < data.len() {
+            if output.len() == output.capacity() {
+                output.reserve(output.capacity().max(4096));
+            }
+            let pos = output.len();
+            let mut out_buf = OutBuffer::around_pos(&mut output, pos);
+            encoder
+                .run(&mut in_buf, &mut out_buf)
+                .map_err(|e| CodecError::io(format!("ZSTD compression failed: {e}")))?;
+        }
+
+        loop {
+            if output.len() == output.capacity() {
+                output.reserve(output.capacity().max(256));
+            }
+            let pos = output.len();
+            let mut out_buf = OutBuffer::around_pos(&mut output, pos);
+            let remaining = encoder
+                .finish(&mut out_buf, true)
+                .map_err(|e| CodecError::io(format!("ZSTD compression failed: {e}")))?;
+            if remaining == 0 {
+                break;
+            }
+        }
+
+        Ok(output)
+    })
 }
 
 /// Decompresses data using the specified algorithm, enforcing an output budget.
@@ -148,8 +213,6 @@ pub fn decompress(
 /// bytes are ever materialised and an over-budget frame becomes a plain error.
 #[cfg(feature = "zstd")]
 fn decompress_zstd(compressed_data: &[u8], max_output_bytes: usize) -> CodecResult<Vec<u8>> {
-    let mut decoder = zstd::stream::Decoder::new(Cursor::new(compressed_data))
-        .map_err(|e| CodecError::io(format!("ZSTD decompression failed: {e}")))?;
     // Bound Zstd's internal backreference window allocation to match `max_output_bytes`
     // while permitting standard streaming presets (`windowLog <= 23`, 8 MiB) and capping
     // high-window frames (`windowLog = 27`, 128 MiB) unless the caller's budget allows it.
@@ -158,22 +221,86 @@ fn decompress_zstd(compressed_data: &[u8], max_output_bytes: usize) -> CodecResu
         .next_power_of_two()
         .trailing_zeros()
         .clamp(23, 27);
-    decoder
-        .window_log_max(window_log)
-        .map_err(|e| CodecError::io(format!("ZSTD window configuration failed: {e}")))?;
-    let limit = u64::try_from(max_output_bytes).unwrap_or(u64::MAX);
-    let mut output = Vec::new();
-    decoder
-        .by_ref()
-        .take(limit.saturating_add(1))
-        .read_to_end(&mut output)
-        .map_err(|e| CodecError::io(format!("ZSTD decompression failed: {e}")))?;
-    if output.len() > max_output_bytes {
-        return Err(CodecError::io(format!(
-            "ZSTD decompressed payload exceeds maximum size ({max_output_bytes} bytes)"
-        )));
-    }
-    Ok(output)
+
+    TLS_ZSTD_DECODER.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let decoder = match slot.as_mut() {
+            Some((dec, last_wlog)) => {
+                dec.reinit()
+                    .map_err(|e| CodecError::io(format!("ZSTD decompression failed: {e}")))?;
+                if *last_wlog != window_log {
+                    dec.set_parameter(DParameter::WindowLogMax(window_log))
+                        .map_err(|e| {
+                            CodecError::io(format!("ZSTD window configuration failed: {e}"))
+                        })?;
+                    *last_wlog = window_log;
+                }
+                dec
+            }
+            None => {
+                let mut dec = RawZstdDecoder::new()
+                    .map_err(|e| CodecError::io(format!("ZSTD decompression failed: {e}")))?;
+                dec.set_parameter(DParameter::WindowLogMax(window_log))
+                    .map_err(|e| {
+                        CodecError::io(format!("ZSTD window configuration failed: {e}"))
+                    })?;
+                let (dec_ref, _) = slot.insert((dec, window_log));
+                dec_ref
+            }
+        };
+
+        let hard_cap = max_output_bytes.saturating_add(1);
+        let initial_cap = compressed_data
+            .len()
+            .saturating_mul(4)
+            .clamp(256, 65536)
+            .min(hard_cap);
+        let mut output = Vec::with_capacity(initial_cap);
+        let mut in_buf = InBuffer::around(compressed_data);
+        let mut remaining_in_frame = 0usize;
+
+        while in_buf.pos < compressed_data.len() || remaining_in_frame > 0 {
+            if output.len() == output.capacity() {
+                if output.len() >= hard_cap {
+                    return Err(CodecError::io(format!(
+                        "ZSTD decompressed payload exceeds maximum size ({max_output_bytes} bytes)"
+                    )));
+                }
+                let next_cap = output.capacity().saturating_mul(2).max(4096).min(hard_cap);
+                output.reserve_exact(next_cap - output.len());
+            }
+            let pos = output.len();
+            let before_in = in_buf.pos;
+            let remaining = {
+                let mut out_buf = OutBuffer::around_pos(&mut output, pos);
+                decoder
+                    .run(&mut in_buf, &mut out_buf)
+                    .map_err(|e| CodecError::io(format!("ZSTD decompression failed: {e}")))?
+            };
+            if output.len() > max_output_bytes {
+                return Err(CodecError::io(format!(
+                    "ZSTD decompressed payload exceeds maximum size ({max_output_bytes} bytes)"
+                )));
+            }
+            remaining_in_frame = remaining;
+            if in_buf.pos == before_in && output.len() == pos {
+                if remaining_in_frame > 0 {
+                    return Err(CodecError::io(
+                        "ZSTD decompression failed: truncated ZSTD frame",
+                    ));
+                }
+                break;
+            }
+        }
+
+        if remaining_in_frame > 0 {
+            return Err(CodecError::io(
+                "ZSTD decompression failed: truncated ZSTD frame",
+            ));
+        }
+
+        Ok(output)
+    })
 }
 
 #[cfg(not(feature = "zstd"))]
@@ -315,6 +442,25 @@ mod persistence_tests {
         assert_eq!(decompressed, data);
     }
 
+    #[cfg(feature = "zstd")]
+    #[test]
+    fn decompress_zstd_checks_the_combined_output_and_frame_boundaries() {
+        let zstd = CompressionAlgorithm::Zstd;
+        let mut frames = compress(b"first", zstd).unwrap();
+        let split = frames.len();
+        frames.extend(compress(b"second", zstd).unwrap());
+        let expected = b"firstsecond";
+
+        assert_eq!(decompress(&frames[..split], zstd, 5).unwrap(), b"first");
+        assert_eq!(decompress(&frames, zstd, expected.len()).unwrap(), expected);
+        let err = decompress(&frames, zstd, expected.len() - 1).unwrap_err();
+        assert!(err.to_string().contains("exceeds maximum size"));
+        for end in [split + 1, frames.len() - 1] {
+            let err = decompress(&frames[..end], zstd, expected.len()).unwrap_err();
+            assert!(err.to_string().starts_with("ZSTD decompression failed: "));
+        }
+    }
+
     // ============================================================================
     // Compression Ratio Tests
     // ============================================================================
@@ -413,6 +559,7 @@ mod persistence_tests {
     #[cfg(feature = "zstd")]
     #[test]
     fn persistence_zstd_preserves_stream_bytes_and_io_error() {
+        use std::io::Cursor;
         for data in [b"".as_slice(), b"literal".as_slice(), &[0; 512]] {
             let compressed = compress(data, CompressionAlgorithm::Zstd).unwrap();
             assert_eq!(

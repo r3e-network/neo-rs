@@ -21,11 +21,11 @@
 //! Output root hashes, serialized nodes, and Merkle proofs are byte-for-byte
 //! identical to incremental [`super::Trie`], [`super::PathTrie`], and Neo C# `MPTTrie`.
 
-use super::cache::{MptEncodedNodes, MptStoreSnapshot, NODE_KEY_PREFIX};
+use super::cache::{MptEncodedNodes, MptEncodedPathNodes, MptStoreSnapshot, NODE_KEY_PREFIX};
 use super::error::{MptError, MptResult};
 use super::node::{BRANCH_CHILD_COUNT, BRANCH_VALUE_INDEX, MAX_KEY_LENGTH, MAX_VALUE_LENGTH};
 use super::node_type::NodeType;
-use super::path_trie::{PATH_VALUE_SLOT_SENTINEL, path_node_key};
+use super::path_trie::{PATH_NODE_KEY_PREFIX, PATH_VALUE_SLOT_SENTINEL};
 use neo_cryptography::Crypto;
 use neo_primitives::UInt256;
 use neo_primitives::codec::serializable::helper::get_var_size_bytes;
@@ -237,16 +237,37 @@ where
     }
     let mut arena = Vec::new();
     let prepared = prepare_entries(entries, &mut arena)?;
-    let mut encoded = MptEncodedNodes::with_capacity(prepared.len().saturating_mul(2));
     #[cfg(feature = "parallel")]
     let budget = if prepared.len() >= PARALLEL_BOTTOM_UP_MIN_ITEMS {
-        rayon::current_num_threads().saturating_mul(4).max(8)
+        rayon::current_num_threads().saturating_mul(2).max(4)
     } else {
         0
     };
     #[cfg(not(feature = "parallel"))]
     let budget = 0;
-    let root_hash = build_hash_node(&arena, &prepared, 0, budget, &mut encoded)?;
+
+    let mut chunks: Vec<MptEncodedNodes> = Vec::new();
+    let mut root_chunk = if budget > 1 {
+        MptEncodedNodes::with_capacity(64)
+    } else {
+        MptEncodedNodes::with_capacity(prepared.len().saturating_mul(2))
+    };
+    let root_hash = build_hash_node(&arena, &prepared, 0, budget, &mut root_chunk, &mut chunks)?;
+    if !root_chunk.is_empty() {
+        chunks.push(root_chunk);
+    }
+    let mut encoded = if chunks.len() == 1 {
+        chunks.pop().unwrap()
+    } else {
+        let total_entries: usize = chunks.iter().map(MptEncodedNodes::len).sum();
+        let total_bytes: usize = chunks.iter().map(MptEncodedNodes::total_value_bytes).sum();
+        let mut merged = MptEncodedNodes::new();
+        merged.reserve(total_entries, total_bytes);
+        for chunk in &chunks {
+            merged.append(chunk);
+        }
+        merged
+    };
     dedup_encoded_nodes(&mut encoded);
     let nodes_written = encoded.len();
     store.put_full_state_nodes_encoded(NODE_KEY_PREFIX, &encoded)?;
@@ -264,6 +285,7 @@ fn build_hash_node(
     depth: usize,
     split_budget: usize,
     out: &mut MptEncodedNodes,
+    chunks: &mut Vec<MptEncodedNodes>,
 ) -> MptResult<UInt256> {
     if items.len() == 1 {
         let item = &items[0];
@@ -285,7 +307,7 @@ fn build_hash_node(
     let lcp = common_prefix_len(nibbles, &items[0], &items[items.len() - 1], depth);
     if lcp > 0 {
         let prefix = &nibbles[items[0].nibble_start + depth..items[0].nibble_start + depth + lcp];
-        let child_hash = build_hash_node(nibbles, items, depth + lcp, split_budget, out)?;
+        let child_hash = build_hash_node(nibbles, items, depth + lcp, split_budget, out, chunks)?;
         let ext_start = out.bytes.len();
         let ext_hash = encode_extension_body(prefix, child_hash, &mut out.bytes);
         out.bytes.push(1u8);
@@ -331,44 +353,58 @@ fn build_hash_node(
     if use_parallel_branch {
         #[cfg(feature = "parallel")]
         {
-            let child_budget = if branch_count >= 4 {
-                0
-            } else {
-                (split_budget / branch_count).max(1)
-            };
+            let total_items = items.len();
             let active = &ranges[..branch_count];
-            let results: Vec<MptResult<(usize, UInt256, MptEncodedNodes)>> = active
+            // Distribute split budget proportionally without intermediate arena copies:
+            // leaf workers stream into one `MptEncodedNodes` chunk each, and chunks
+            // bubble up via O(1) `Vec` moves to a single flat merge at the root.
+            let results: Vec<MptResult<(usize, UInt256, Vec<MptEncodedNodes>)>> = active
                 .par_iter()
                 .map(|&(slot, start, end)| {
-                    let mut local = MptEncodedNodes::with_capacity((end - start).saturating_mul(2));
+                    let child_len = end - start;
+                    let child_budget = if child_len >= PARALLEL_BOTTOM_UP_MIN_ITEMS * 4
+                        && child_len.saturating_mul(4) >= total_items
+                    {
+                        ((split_budget * child_len) / total_items).max(2)
+                    } else {
+                        0
+                    };
+                    let mut local = if child_budget > 1 {
+                        MptEncodedNodes::with_capacity(32)
+                    } else {
+                        MptEncodedNodes::with_capacity(child_len.saturating_mul(2))
+                    };
+                    let mut local_chunks = Vec::new();
                     let h = build_hash_node(
                         nibbles,
                         &items[start..end],
                         depth + 1,
                         child_budget,
                         &mut local,
+                        &mut local_chunks,
                     )?;
-                    Ok((slot, h, local))
+                    if !local.is_empty() {
+                        local_chunks.push(local);
+                    }
+                    Ok((slot, h, local_chunks))
                 })
                 .collect();
-            let mut total_bytes = 0usize;
-            let mut total_entries = 0usize;
-            for (_, _, local) in results.iter().flatten() {
-                total_bytes += local.total_value_bytes();
-                total_entries += local.len();
-            }
-            out.reserve(total_entries, total_bytes);
             for res in results {
-                let (slot, h, local) = res?;
+                let (slot, h, mut local_chunks) = res?;
                 child_hashes[slot] = Some(h);
-                if !local.is_empty() {
-                    out.append(&local);
-                }
+                chunks.append(&mut local_chunks);
             }
         }
     } else {
         for &(slot, start, end) in &ranges[..branch_count] {
-            let h = build_hash_node(nibbles, &items[start..end], depth + 1, split_budget, out)?;
+            let h = build_hash_node(
+                nibbles,
+                &items[start..end],
+                depth + 1,
+                split_budget,
+                out,
+                chunks,
+            )?;
             child_hashes[slot] = Some(h);
         }
     }
@@ -383,7 +419,8 @@ fn build_hash_node(
 
 /// Builds a canonical pruned path-addressed MPT (`0xf1 || edge_path`, no refcount
 /// tracking; encoded trailing ref byte `1` matching `PathTrie`) directly from
-/// strictly sorted `(key, value)` entries in a single O(N) pass.
+/// strictly sorted `(key, value)` entries in a single O(N) pass with Rayon
+/// subtree parallelism and zero-copy flat `MptEncodedPathNodes` chunk streaming.
 ///
 /// # Errors
 ///
@@ -407,12 +444,38 @@ where
     }
     let mut arena = Vec::new();
     let prepared = prepare_entries(entries, &mut arena)?;
-    let mut nodes: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(prepared.len().saturating_mul(2));
+    #[cfg(feature = "parallel")]
+    let split_budget = if prepared.len() >= PARALLEL_BOTTOM_UP_MIN_ITEMS {
+        rayon::current_num_threads().saturating_mul(2).max(4)
+    } else {
+        0
+    };
+    #[cfg(not(feature = "parallel"))]
+    let split_budget = 0usize;
+
+    let mut chunks: Vec<MptEncodedPathNodes> = Vec::new();
+    let mut root_chunk = if split_budget > 1 {
+        MptEncodedPathNodes::with_capacity(64)
+    } else {
+        MptEncodedPathNodes::with_capacity(prepared.len().saturating_mul(2))
+    };
     let mut cur_path: SmallVec<[u8; 64]> = SmallVec::new();
-    let root_hash = build_path_node(&arena, &prepared, 0, &mut cur_path, &mut nodes)?;
-    let nodes_written = nodes.len();
-    for (key, value) in nodes {
-        store.put(key, value)?;
+    let root_hash = build_path_node(
+        &arena,
+        &prepared,
+        0,
+        split_budget,
+        &mut cur_path,
+        &mut root_chunk,
+        &mut chunks,
+    )?;
+    if !root_chunk.is_empty() {
+        chunks.push(root_chunk);
+    }
+    let mut nodes_written = 0usize;
+    for chunk in &chunks {
+        nodes_written += chunk.len();
+        store.put_path_nodes_encoded(chunk)?;
     }
     Ok(BottomUpBuildStats {
         root_hash: Some(root_hash),
@@ -425,28 +488,30 @@ fn build_path_node(
     nibbles: &[u8],
     items: &[PreparedEntry<'_>],
     depth: usize,
+    split_budget: usize,
     cur_path: &mut SmallVec<[u8; 64]>,
-    out: &mut Vec<(Vec<u8>, Vec<u8>)>,
+    out: &mut MptEncodedPathNodes,
+    chunks: &mut Vec<MptEncodedPathNodes>,
 ) -> MptResult<UInt256> {
     if items.len() == 1 {
         let item = &items[0];
         let rem = &nibbles[item.nibble_start + depth..item.nibble_end];
-        let mut leaf_bytes = Vec::with_capacity(1 + get_var_size_bytes(item.value) + 1);
-        let leaf_hash = encode_leaf_body(item.value, &mut leaf_bytes);
-        leaf_bytes.push(1u8);
+        let leaf_start = out.begin_value(1 + get_var_size_bytes(item.value) + 1);
+        let leaf_hash = encode_leaf_body(item.value, out.buf_mut());
+        out.buf_mut().push(1u8);
         if rem.is_empty() {
-            out.push((path_node_key(cur_path), leaf_bytes));
+            out.finish_node(leaf_start, PATH_NODE_KEY_PREFIX, cur_path)?;
             return Ok(leaf_hash);
         }
         let prev_len = cur_path.len();
         cur_path.extend_from_slice(rem);
-        out.push((path_node_key(cur_path), leaf_bytes));
+        out.finish_node(leaf_start, PATH_NODE_KEY_PREFIX, cur_path)?;
         cur_path.truncate(prev_len);
 
-        let mut ext_bytes = Vec::with_capacity(1 + get_var_size_bytes(rem) + 33 + 1);
-        let ext_hash = encode_extension_body(rem, leaf_hash, &mut ext_bytes);
-        ext_bytes.push(1u8);
-        out.push((path_node_key(cur_path), ext_bytes));
+        let ext_start = out.begin_value(1 + get_var_size_bytes(rem) + 33 + 1);
+        let ext_hash = encode_extension_body(rem, leaf_hash, out.buf_mut());
+        out.buf_mut().push(1u8);
+        out.finish_node(ext_start, PATH_NODE_KEY_PREFIX, cur_path)?;
         return Ok(ext_hash);
     }
 
@@ -455,47 +520,131 @@ fn build_path_node(
         let prefix = &nibbles[items[0].nibble_start + depth..items[0].nibble_start + depth + lcp];
         let prev_len = cur_path.len();
         cur_path.extend_from_slice(prefix);
-        let child_hash = build_path_node(nibbles, items, depth + lcp, cur_path, out)?;
+        let child_hash = build_path_node(
+            nibbles,
+            items,
+            depth + lcp,
+            split_budget,
+            cur_path,
+            out,
+            chunks,
+        )?;
         cur_path.truncate(prev_len);
 
-        let mut ext_bytes = Vec::with_capacity(1 + get_var_size_bytes(prefix) + 33 + 1);
-        let ext_hash = encode_extension_body(prefix, child_hash, &mut ext_bytes);
-        ext_bytes.push(1u8);
-        out.push((path_node_key(cur_path), ext_bytes));
+        let ext_start = out.begin_value(1 + get_var_size_bytes(prefix) + 33 + 1);
+        let ext_hash = encode_extension_body(prefix, child_hash, out.buf_mut());
+        out.buf_mut().push(1u8);
+        out.finish_node(ext_start, PATH_NODE_KEY_PREFIX, cur_path)?;
         return Ok(ext_hash);
     }
 
     let mut child_hashes: [Option<UInt256>; BRANCH_CHILD_COUNT] = [None; BRANCH_CHILD_COUNT];
     let mut cursor = 0usize;
-    if items[0].nibble_len() == depth {
-        let leaf = &items[0];
+    let value_leaf = if items[0].nibble_len() == depth {
         cursor = 1;
-        cur_path.push(PATH_VALUE_SLOT_SENTINEL);
-        let mut leaf_bytes = Vec::with_capacity(1 + get_var_size_bytes(leaf.value) + 1);
-        let leaf_hash = encode_leaf_body(leaf.value, &mut leaf_bytes);
-        leaf_bytes.push(1u8);
-        out.push((path_node_key(cur_path), leaf_bytes));
-        cur_path.pop();
-        child_hashes[BRANCH_VALUE_INDEX] = Some(leaf_hash);
-    }
+        Some(&items[0])
+    } else {
+        None
+    };
 
+    let mut ranges: [(u8, usize, usize); 16] = [(0, 0, 0); 16];
+    let mut branch_count = 0usize;
     for nibble in 0u8..16 {
         let start = cursor;
         while cursor < items.len() && nibbles[items[cursor].nibble_start + depth] == nibble {
             cursor += 1;
         }
         if cursor > start {
+            ranges[branch_count] = (nibble, start, cursor);
+            branch_count += 1;
+        }
+    }
+
+    if let Some(leaf) = value_leaf {
+        cur_path.push(PATH_VALUE_SLOT_SENTINEL);
+        let leaf_start = out.begin_value(1 + get_var_size_bytes(leaf.value) + 1);
+        let leaf_hash = encode_leaf_body(leaf.value, out.buf_mut());
+        out.buf_mut().push(1u8);
+        out.finish_node(leaf_start, PATH_NODE_KEY_PREFIX, cur_path)?;
+        cur_path.pop();
+        child_hashes[BRANCH_VALUE_INDEX] = Some(leaf_hash);
+    }
+
+    #[cfg(feature = "parallel")]
+    let use_parallel_branch =
+        split_budget > 1 && items.len() >= PARALLEL_BOTTOM_UP_MIN_ITEMS && branch_count >= 2;
+    #[cfg(not(feature = "parallel"))]
+    let use_parallel_branch = false;
+
+    if use_parallel_branch {
+        #[cfg(feature = "parallel")]
+        {
+            let total_items = items.len();
+            let active = &ranges[..branch_count];
+            let base_path: &[u8] = cur_path.as_slice();
+            let results: Vec<MptResult<(usize, UInt256, Vec<MptEncodedPathNodes>)>> = active
+                .par_iter()
+                .map(|&(nibble, start, end)| {
+                    let child_len = end - start;
+                    let child_budget = if child_len >= PARALLEL_BOTTOM_UP_MIN_ITEMS * 4
+                        && child_len.saturating_mul(4) >= total_items
+                    {
+                        ((split_budget * child_len) / total_items).max(2)
+                    } else {
+                        0
+                    };
+                    let mut local_path: SmallVec<[u8; 64]> =
+                        SmallVec::with_capacity(base_path.len() + 16);
+                    local_path.extend_from_slice(base_path);
+                    local_path.push(nibble);
+                    let mut local = if child_budget > 1 {
+                        MptEncodedPathNodes::with_capacity(32)
+                    } else {
+                        MptEncodedPathNodes::with_capacity(child_len.saturating_mul(2))
+                    };
+                    let mut local_chunks = Vec::new();
+                    let h = build_path_node(
+                        nibbles,
+                        &items[start..end],
+                        depth + 1,
+                        child_budget,
+                        &mut local_path,
+                        &mut local,
+                        &mut local_chunks,
+                    )?;
+                    if !local.is_empty() {
+                        local_chunks.push(local);
+                    }
+                    Ok((nibble as usize, h, local_chunks))
+                })
+                .collect();
+            for res in results {
+                let (slot, h, mut local_chunks) = res?;
+                child_hashes[slot] = Some(h);
+                chunks.append(&mut local_chunks);
+            }
+        }
+    } else {
+        for &(nibble, start, end) in &ranges[..branch_count] {
             cur_path.push(nibble);
-            let h = build_path_node(nibbles, &items[start..cursor], depth + 1, cur_path, out)?;
+            let h = build_path_node(
+                nibbles,
+                &items[start..end],
+                depth + 1,
+                split_budget,
+                cur_path,
+                out,
+                chunks,
+            )?;
             cur_path.pop();
             child_hashes[nibble as usize] = Some(h);
         }
     }
 
-    let mut branch_bytes = Vec::with_capacity(1 + BRANCH_CHILD_COUNT * 33 + 1);
-    let branch_hash = encode_branch_body(&child_hashes, &mut branch_bytes);
-    branch_bytes.push(1u8);
-    out.push((path_node_key(cur_path), branch_bytes));
+    let branch_start = out.begin_value(1 + BRANCH_CHILD_COUNT * 33 + 1);
+    let branch_hash = encode_branch_body(&child_hashes, out.buf_mut());
+    out.buf_mut().push(1u8);
+    out.finish_node(branch_start, PATH_NODE_KEY_PREFIX, cur_path)?;
     Ok(branch_hash)
 }
 

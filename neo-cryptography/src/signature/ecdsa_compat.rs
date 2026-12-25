@@ -4,16 +4,13 @@ use super::ed25519::Ed25519Crypto;
 use super::secp256k1::{Secp256k1Crypto, verify_secp256k1_digest};
 use super::secp256r1::Secp256r1Crypto;
 #[cfg(feature = "extra-hashes")]
-use crate::ecc::is_supported_sec1_point;
+use crate::ecc::{cached_or_decompress_p256_verifying_key, is_supported_sec1_point};
 use crate::error::CryptoError;
 use crate::{Crypto, CryptoResult, ECCurve, ECPoint, HashAlgorithm};
 #[cfg(feature = "extra-hashes")]
 use core::convert::TryFrom;
 #[cfg(feature = "extra-hashes")]
-use p256::{
-    PublicKey as P256PublicKey,
-    ecdsa::{Signature, VerifyingKey, signature::hazmat::PrehashVerifier},
-};
+use p256::ecdsa::{Signature, signature::hazmat::PrehashVerifier};
 
 pub(super) fn verify_ecdsa_raw64_with_hash(
     data: &[u8],
@@ -35,9 +32,7 @@ pub(super) fn verify_ecdsa_raw64_with_hash(
                     "Invalid public key: unsupported secp256r1 SEC1 encoding",
                 ));
             }
-            let public_key = P256PublicKey::from_sec1_bytes(public_key)
-                .map_err(|e| CryptoError::invalid_key(format!("Invalid public key: {e}")))?;
-            let verifying_key = VerifyingKey::from(public_key);
+            let verifying_key = cached_or_decompress_p256_verifying_key(public_key)?;
             let signature = Signature::try_from(signature.as_slice())
                 .map_err(|e| CryptoError::invalid_signature(format!("Invalid signature: {e}")))?;
             let hash = Crypto::keccak256(data);

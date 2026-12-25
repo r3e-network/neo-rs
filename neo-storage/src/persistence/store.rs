@@ -123,9 +123,9 @@ pub struct MdbxEnvStats {
     pub map_used_bytes: u64,
     /// Configured maximum virtual map ceiling in bytes.
     pub map_max_bytes: u64,
-    /// Active concurrent MVCC read transaction slots currently in use.
+    /// Reader slot high-water mark reported by MDBX (`mi_numreaders`).
     pub readers_used: u32,
-    /// Maximum configured MVCC read transaction slots.
+    /// Effective environment limit (`mi_maxreaders`), which may exceed the requested value.
     pub readers_max: u32,
 }
 

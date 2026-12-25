@@ -9,6 +9,9 @@ use std::sync::Arc;
 /// Result type for snapshot commit operations.
 pub type SnapshotCommitResult = Result<(), StorageError>;
 
+/// Owned key/value rows returned by a raw store scan.
+pub type RawScanRows = Vec<(Vec<u8>, Vec<u8>)>;
+
 /// Default maximum age for a pinned backend read-only transaction (e.g., MDBX
 /// MVCC RO txn) backing an RPC snapshot before freelist-bloat protection
 /// recommends releasing its pin.
@@ -40,6 +43,12 @@ pub trait StoreSnapshot:
         }
     }
 
+    /// Fast RPC presence check in this view. An indexed value can still fail
+    /// to load or decode. Never use this as an integrity check.
+    fn has_record_bytes(&self, key: &[u8]) -> bool {
+        self.with_raw_value_bytes(key, &mut |_| {})
+    }
+
     /// Reads a batch of raw serialized keys in caller order, returning `None` for
     /// missing keys.
     fn try_multi_get_bytes(&self, keys: &[&[u8]]) -> Vec<Option<Vec<u8>>> {
@@ -60,6 +69,22 @@ pub trait StoreSnapshot:
     /// observe the exact same committed database state. Callers must treat
     /// `None` as unpinned / mutable and fall back to reading storage directly.
     fn mvcc_epoch(&self) -> Option<u64> {
+        None
+    }
+
+    /// Identifies the exact pinned read view for a node-local RPC result.
+    /// Compare only within the same store, before adding any cache overlay.
+    /// Unpinned snapshots and snapshots with pending writes cannot be reused.
+    fn pinned_rpc_view(&self) -> Option<(usize, u64)> {
+        let epoch = self.mvcc_epoch()?;
+        let token = self.store_token();
+        (token != 0).then_some((token, epoch))
+    }
+
+    /// Identity of a pinned in-memory store since its last reset for metadata
+    /// lookups that still read the deployment's update counter. Unlike
+    /// `mvcc_epoch`, this must never be used to skip a storage observation.
+    fn memory_contract_metadata_id(&self) -> Option<usize> {
         None
     }
 
@@ -101,6 +126,23 @@ pub trait StoreSnapshot:
             }
         }
         entries
+    }
+
+    /// Scan one bounded reverse page, strictly before `before`, returning only
+    /// matching rows. The limit counts scanned rows, including rejected keys.
+    /// On a full page the cursor advances to its last raw key. Continue even
+    /// when the selected rows are empty. The return value is (selected rows, full). `keep` must be pure, deterministic
+    /// and non-reentrant. Backends may evaluate it under a lock or repeatedly.
+    fn seek_filtered_backward_bytes(
+        &self,
+        prefix: &[u8],
+        before: &mut Vec<u8>,
+        limit: usize,
+        keep: &dyn Fn(&[u8]) -> bool,
+    ) -> (RawScanRows, bool) {
+        let rows =
+            self.seek_limited_bytes(Some(prefix), Some(before), SeekDirection::Backward, limit);
+        finish_filtered_page(rows, before, limit, keep)
     }
 
     /// Scans all plain contract storage entries in ascending serialized key order,
@@ -169,6 +211,20 @@ pub trait StoreSnapshot:
     }
 }
 
+pub(crate) fn finish_filtered_page(
+    mut rows: RawScanRows,
+    before: &mut Vec<u8>,
+    limit: usize,
+    keep: &dyn Fn(&[u8]) -> bool,
+) -> (RawScanRows, bool) {
+    let full = limit != 0 && rows.len() == limit;
+    if full {
+        before.clone_from(&rows[limit - 1].0);
+    }
+    rows.retain(|(key, _)| keep(key));
+    (rows, full)
+}
+
 impl dyn StoreSnapshot + '_ {
     /// Ergonomic zero-copy wrapper around [`StoreSnapshot::with_raw_value_bytes`].
     ///
@@ -207,4 +263,131 @@ pub fn commit_snapshot(snapshot: &mut Arc<dyn StoreSnapshot>, what: &str) -> Res
             .try_commit()
             .map_err(|err| format!("{what} failed: {err}"))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::persistence::providers::MemoryStore;
+
+    fn check_filtered_pages(store: &dyn Store) {
+        let mut write = store.try_snapshot().unwrap();
+        let writer = Arc::get_mut(&mut write).unwrap();
+        // Short and long keys can reside in different physical tables.
+        for i in 0..=12u8 {
+            writer.put(vec![7, i, 0, 1], vec![i; 1024]).unwrap();
+        }
+        writer.put(vec![7, 10], vec![]).unwrap();
+        writer.put(vec![8], vec![1]).unwrap();
+        writer.try_commit().unwrap();
+        drop(write);
+
+        let check = |snapshot: &dyn StoreSnapshot| {
+            for limit in [0, 1, 4, 7, 14, 15] {
+                for select in [0, 1, 2] {
+                    let keep = |key: &[u8]| match select {
+                        0 => false,
+                        1 => true,
+                        _ => key[1] <= 3 || key.len() == 2,
+                    };
+                    let mut before = vec![7, 255];
+                    loop {
+                        let mut expected = snapshot.seek_limited_bytes(
+                            Some(&[7]),
+                            Some(&before),
+                            SeekDirection::Backward,
+                            limit,
+                        );
+                        let full = limit != 0 && expected.len() == limit;
+                        let (rows, more) =
+                            snapshot.seek_filtered_backward_bytes(&[7], &mut before, limit, &keep);
+                        assert_eq!(more, full);
+                        if full {
+                            assert_eq!(before, expected.last().unwrap().0);
+                        }
+                        expected.retain(|(k, _)| keep(k));
+                        assert_eq!(rows, expected);
+                        if !more {
+                            break;
+                        }
+                    }
+                }
+            }
+        };
+        let mut view = store.try_snapshot().unwrap();
+        check(&*view);
+        let mut write = store.try_snapshot().unwrap();
+        let writer = Arc::get_mut(&mut write).unwrap();
+        writer.delete(vec![7, 10]).unwrap();
+        writer.put(vec![7, 2, 0, 1], vec![3]).unwrap();
+        writer.put(vec![7, 14], vec![4]).unwrap();
+        check(writer);
+        writer.try_commit().unwrap();
+        drop(write);
+        check(&*view);
+        Arc::get_mut(&mut view)
+            .unwrap()
+            .put(vec![7, 2, 0, 1], vec![9])
+            .unwrap();
+        check(&*view);
+        check(&*store.try_snapshot().unwrap());
+    }
+
+    #[test]
+    fn memory_filtered_pages_match_raw_cursors() {
+        check_filtered_pages(&MemoryStore::new());
+    }
+
+    #[cfg(feature = "mdbx")]
+    #[test]
+    fn mdbx_filtered_pages_match_raw_cursors() {
+        use crate::persistence::providers::{MdbxConfig, MdbxStoreProvider};
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = MdbxConfig::default().with_max_map_size(128 * 1024 * 1024);
+        config.storage.path = dir.path().to_path_buf();
+        let store = MdbxStoreProvider::new(config).open_mdbx_store("").unwrap();
+        check_filtered_pages(store.as_ref());
+    }
+
+    fn check_presence(store: &dyn Store) {
+        let key = [0x01; 33];
+        let absent = store.try_snapshot().unwrap();
+        assert!(!absent.has_record_bytes(&key));
+
+        let mut batch = store.try_snapshot().unwrap();
+        let writer = Arc::get_mut(&mut batch).unwrap();
+        writer.put(key.to_vec(), vec![0xab; 4096]).unwrap();
+        assert!(writer.has_record_bytes(&key));
+        writer.try_commit().unwrap();
+        drop(batch);
+        assert!(!absent.has_record_bytes(&key));
+
+        let present = store.try_snapshot().unwrap();
+        assert!(present.has_record_bytes(&key));
+        let mut batch = store.try_snapshot().unwrap();
+        let writer = Arc::get_mut(&mut batch).unwrap();
+        writer.delete(key.to_vec()).unwrap();
+        assert!(!writer.has_record_bytes(&key));
+        assert!(present.has_record_bytes(&key));
+        writer.try_commit().unwrap();
+        drop(batch);
+        assert!(present.has_record_bytes(&key));
+        assert!(!store.try_snapshot().unwrap().has_record_bytes(&key));
+    }
+
+    #[test]
+    fn memory_presence_tracks_pending_values_and_snapshot_isolation() {
+        check_presence(&MemoryStore::new());
+    }
+
+    #[cfg(feature = "mdbx")]
+    #[test]
+    fn mdbx_presence_tracks_pending_values_and_snapshot_isolation() {
+        use crate::persistence::providers::{MdbxConfig, MdbxStoreProvider};
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = MdbxConfig::default().with_max_map_size(128 * 1024 * 1024);
+        config.storage.path = dir.path().to_path_buf();
+        let store = MdbxStoreProvider::new(config).open_mdbx_store("").unwrap();
+        check_presence(store.as_ref());
+    }
 }

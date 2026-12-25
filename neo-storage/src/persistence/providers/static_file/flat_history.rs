@@ -16,8 +16,9 @@ use super::{StaticFileConfig, StaticFileHead, StaticFileRef, StaticFileStore};
 use crate::error::{StorageError, StorageResult};
 use parking_lot::Mutex;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use xxhash_rust::xxh3::xxh3_64;
 
 const RECORD_VERSION: u8 = 1;
@@ -254,6 +255,9 @@ pub struct FlatHistoryStore {
     read_only: bool,
     index_path: PathBuf,
     meta_path: PathBuf,
+    /// Lazily opened read-only handle to `height_index.dat` for lock-free
+    /// positional `read_exact_at` / `seek_read` lookups without per-call `open()`.
+    index_reader: OnceLock<File>,
     writer: Mutex<HistoryWriterState>,
 }
 
@@ -334,6 +338,7 @@ impl FlatHistoryStore {
             read_only,
             index_path,
             meta_path,
+            index_reader: OnceLock::new(),
             writer: Mutex::new(HistoryWriterState {
                 next_height: head_meta.next_height,
                 index_file,
@@ -468,24 +473,61 @@ impl FlatHistoryStore {
             .prune_sealed_segments_before_height(keep_from_height)
     }
 
+    fn read_index_slot_exact(file: &File, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileExt;
+            file.read_exact_at(buf, offset)
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::FileExt;
+            let mut filled = 0usize;
+            while filled < buf.len() {
+                let n = file.seek_read(&mut buf[filled..], offset + filled as u64)?;
+                if n == 0 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "unexpected EOF reading flat history index slot",
+                    ));
+                }
+                filled += n;
+            }
+            Ok(())
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let mut f = file.try_clone()?;
+            f.seek(SeekFrom::Start(offset))?;
+            f.read_exact(buf)
+        }
+    }
+
     /// Reads and strictly decodes the reverse changeset record at `height`.
     pub fn read_block(&self, height: u32) -> StorageResult<Option<FlatHistoryRecord>> {
         let next = self.writer.lock().next_height;
         if height >= next {
             return Ok(None);
         }
-        if !self.index_path.exists() {
-            return Ok(None);
-        }
-        let mut file = OpenOptions::new()
-            .read(true)
-            .open(&self.index_path)
-            .map_err(|e| StorageError::io(format!("open flat history index for read: {e}")))?;
+        let file = match self.index_reader.get() {
+            Some(file) => file,
+            None => {
+                if !self.index_path.exists() {
+                    return Ok(None);
+                }
+                let opened = OpenOptions::new()
+                    .read(true)
+                    .open(&self.index_path)
+                    .map_err(|e| {
+                        StorageError::io(format!("open flat history index for read: {e}"))
+                    })?;
+                let _ = self.index_reader.set(opened);
+                self.index_reader.get().expect("index_reader initialized")
+            }
+        };
         let slot_offset = u64::from(height).saturating_mul(INDEX_ENTRY_BYTES);
-        file.seek(SeekFrom::Start(slot_offset))
-            .map_err(|e| StorageError::io(format!("seek flat history index for read: {e}")))?;
         let mut raw_ptr = [0u8; StaticFileRef::ENCODED_SIZE];
-        file.read_exact(&mut raw_ptr)
+        Self::read_index_slot_exact(file, slot_offset, &mut raw_ptr)
             .map_err(|e| StorageError::io(format!("read flat history index slot {height}: {e}")))?;
         if raw_ptr == [0u8; StaticFileRef::ENCODED_SIZE] {
             return Ok(None);

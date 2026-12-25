@@ -5,6 +5,7 @@
 use crate::types::StorageKey;
 use neo_primitives::{UInt160, UInt256};
 use num_bigint::BigInt;
+use smallvec::{SmallVec, smallvec};
 
 /// Error type for `KeyBuilder` operations.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -29,9 +30,12 @@ pub enum KeyBuilderError {
 }
 
 /// Used to build storage keys for native contracts (matches C# `KeyBuilder`).
+///
+/// Inline-buffered up to `PREFIX_LENGTH + DEFAULT_MAX_LENGTH` (`69` bytes),
+/// eliminating heap allocations for all standard Neo N3 contract keys.
 #[derive(Debug)]
 pub struct KeyBuilder {
-    cache_data: Vec<u8>,
+    cache_data: SmallVec<[u8; Self::PREFIX_LENGTH + Self::DEFAULT_MAX_LENGTH]>,
     key_length: usize,
 }
 
@@ -51,7 +55,8 @@ impl KeyBuilder {
         let total = payload_capacity
             .checked_add(Self::PREFIX_LENGTH)
             .expect("key payload_capacity overflow");
-        let mut cache_data = vec![0u8; total];
+        let mut cache_data: SmallVec<[u8; Self::PREFIX_LENGTH + Self::DEFAULT_MAX_LENGTH]> =
+            smallvec![0u8; total];
         cache_data[..4].copy_from_slice(&id.to_le_bytes());
         cache_data[4] = prefix;
 

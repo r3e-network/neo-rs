@@ -153,14 +153,18 @@ macro_rules! uint_type {
         }
 
         impl core::fmt::Display for $name {
+            #[inline]
             fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-                write!(f, "{}", self.to_hex_string())
+                $crate::uint_hex::format_reversed_hex_to_fmt(self.0, f)
             }
         }
 
         impl core::fmt::Debug for $name {
+            #[inline]
             fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-                write!(f, "{}({})", stringify!($name), self.to_hex_string())
+                f.write_str(concat!(stringify!($name), "("))?;
+                $crate::uint_hex::format_reversed_hex_to_fmt(self.0, f)?;
+                f.write_str(")")
             }
         }
 
