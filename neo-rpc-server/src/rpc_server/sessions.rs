@@ -71,29 +71,39 @@ impl RpcServer {
         mut session: Session,
         client_key: Option<&str>,
     ) -> Result<Uuid, RpcError> {
-        self.purge_expired_sessions();
         let client_key = client_key.unwrap_or(client_identity::ANONYMOUS_CLIENT_KEY);
-        let max_sessions = self.settings.max_sessions.max(1);
+        let max_sessions = self.settings.max_sessions;
         let max_per_client = self
             .settings
             .max_sessions_per_client
             .max(1)
             .min(max_sessions);
         let _insert_guard = self.session_insert_lock.lock();
+        let count_for_client = || {
+            self.sessions
+                .iter()
+                .filter(|entry| entry.value().0 == client_key)
+                .count()
+        };
+        let mut purged = false;
         if self.sessions.len() >= max_sessions {
-            return Err(
-                RpcError::access_denied().with_data("State iterator session capacity reached.")
-            );
+            self.purge_expired_sessions();
+            purged = true;
+            if self.sessions.len() >= max_sessions {
+                return Err(
+                    RpcError::access_denied().with_data("State iterator session capacity reached.")
+                );
+            }
         }
-        let client_sessions = self
-            .sessions
-            .iter()
-            .filter(|entry| entry.value().0 == client_key)
-            .count();
-        if client_sessions >= max_per_client {
-            return Err(
-                RpcError::access_denied().with_data("State iterator session capacity reached.")
-            );
+        if count_for_client() >= max_per_client {
+            if !purged {
+                self.purge_expired_sessions();
+            }
+            if count_for_client() >= max_per_client {
+                return Err(
+                    RpcError::access_denied().with_data("State iterator session capacity reached.")
+                );
+            }
         }
         session.set_client_key(client_key);
         let id = Uuid::new_v4();

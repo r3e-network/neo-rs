@@ -34,6 +34,17 @@ pub trait McpAiOpsBridge: Send + Sync {
     fn list_learned_skills(&self) -> Value;
     /// Reads the markdown contents of a distilled skill by slug.
     fn read_learned_skill(&self, slug: &str) -> Option<String>;
+    /// File-backed bridges should enforce the bound during the read. Older
+    /// bridges still get an output bound without changing their API.
+    fn read_learned_skill_bounded(&self, slug: &str, max_bytes: usize) -> std::io::Result<String> {
+        let text = self
+            .read_learned_skill(slug)
+            .ok_or(std::io::ErrorKind::NotFound)?;
+        if text.len() > max_bytes {
+            return Err(std::io::ErrorKind::FileTooLarge.into());
+        }
+        Ok(text)
+    }
     /// Submits a structured defense proposal through the constitutional gate.
     fn propose_defense(&self, proposal: Value) -> Result<Value, String>;
     /// Runs an on-demand deterministic diagnosis snapshot.
@@ -81,12 +92,93 @@ pub struct McpRequest {
     /// JSON-RPC version string (`"2.0"`).
     pub jsonrpc: String,
     /// Optional request identifier (`None` for notifications).
+    #[serde(default, deserialize_with = "present_id")]
     pub id: Option<Value>,
     /// MCP method name (`initialize`, `tools/list`, `tools/call`).
     pub method: String,
     /// Optional method parameters object.
     #[serde(default)]
     pub params: Value,
+}
+
+// An explicitly supplied null id is present. Only missing ids may make an
+// HTTP notification eligible for an empty acknowledgement.
+fn present_id<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(deserializer).map(Some)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ToolAccess {
+    Read,
+    Defender,
+    Unknown,
+}
+
+fn tool_access(name: &str) -> ToolAccess {
+    match name {
+        "neo_ai_propose_defense"
+        | "neo_ai_revoke_defense"
+        | "neo_ai_block_target"
+        | "neo_ai_throttle_traffic" => ToolAccess::Defender,
+        "neo_get_block_count"
+        | "neo_get_node_status"
+        | "neo_format_nep17_amount"
+        | "neo_get_account_portfolio"
+        | "neo_get_contract_manifest"
+        | "neo_get_application_log"
+        | "neo_simulate_transaction"
+        | "neo_wrap_untrusted_text"
+        | "neo_decode_address_or_hash"
+        | "neo_ai_get_constitution"
+        | "neo_ai_perceive_node"
+        | "neo_ai_query_episodic_memory"
+        | "neo_ai_list_learned_skills"
+        | "neo_ai_read_learned_skill"
+        | "neo_ai_diagnose_node"
+        | "neo_ai_active_defenses"
+        | "neo_ai_self_heal_status" => ToolAccess::Read,
+        _ => ToolAccess::Unknown,
+    }
+}
+
+impl McpRequest {
+    pub(crate) fn is_http_notification(&self) -> bool {
+        self.jsonrpc == "2.0"
+            && self.id.is_none()
+            && self
+                .method
+                .strip_prefix("notifications/")
+                .is_some_and(|name| !name.is_empty())
+            && (self.params.is_object() || self.params.is_array() || self.params.is_null())
+    }
+
+    pub(crate) fn ping_response(&self) -> Option<McpResponse> {
+        if self.jsonrpc != "2.0" || self.method != "ping" {
+            return None;
+        }
+        Some(McpResponse {
+            jsonrpc: "2.0",
+            id: self.id.clone()?,
+            result: Some(json!({})),
+            error: None,
+        })
+    }
+
+    pub(crate) fn is_cancellable_read(&self) -> bool {
+        if self.jsonrpc != "2.0" || self.id.as_ref().is_none_or(Value::is_null) {
+            return false;
+        }
+        match self.method.as_str() {
+            "initialize" | "resources/list" | "resources/read" | "prompts/list" | "prompts/get"
+            | "tools/list" => true,
+            "tools/call" => self.params["name"]
+                .as_str()
+                .is_some_and(|name| tool_access(name) == ToolAccess::Read),
+            _ => false,
+        }
+    }
 }
 
 /// Outgoing MCP JSON-RPC 2.0 response envelope.
@@ -106,10 +198,18 @@ pub struct McpResponse {
 
 /// Host callbacks supplying live read-only chain facts to the MCP handler.
 pub trait McpChainReader: Send + Sync {
-    /// Returns the node's current ledger block height.
+    /// Returns the ledger block count including genesis, or zero if unavailable.
     fn block_count(&self) -> u32;
-    /// Returns the node's software version string.
+    /// Version for the MCP initialization handshake.
     fn node_version(&self) -> &str;
+    /// Observed node version. A remote adapter may know only its own handshake version.
+    fn observed_node_version(&self) -> Option<&str> {
+        Some(self.node_version())
+    }
+    /// Network magic reported by the node. This does not verify the genesis hash.
+    fn network_magic(&self) -> Option<u32> {
+        None
+    }
     /// Returns `(verified, unverified)` mempool transaction counts, if available.
     fn mempool_counts(&self) -> Option<(usize, usize)> {
         None
@@ -156,7 +256,7 @@ pub fn mcp_tool_catalog() -> Value {
         },
         {
             "name": "neo_get_node_status",
-            "description": "Returns a read-only node health snapshot (block count, version, peer count, mempool counts, and StateService local/validated root indices).",
+            "description": "Returns a read-only node health snapshot (block count, version, optional network magic, peer count, mempool counts, and StateService local/validated root indices).",
             "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
         },
         {
@@ -215,7 +315,7 @@ pub fn mcp_tool_catalog() -> Value {
                 "type": "object",
                 "properties": {
                     "script_base64": { "type": "string" },
-                    "max_fee_datoshi": { "type": "integer", "minimum": 0 }
+                    "max_fee_datoshi": { "type": "integer", "minimum": 0, "maximum": i64::MAX }
                 },
                 "required": ["script_base64"],
                 "additionalProperties": false
@@ -465,53 +565,207 @@ fn sanitize_envelope(source: &str, content: &str) -> Value {
 /// and envelope-tag breakout attempts neutralized.
 #[must_use]
 pub fn wrap_untrusted_onchain_value(source: &str, value: &Value) -> Value {
-    match value {
-        Value::String(s) => sanitize_envelope(source, s),
-        Value::Array(items) => Value::Array(
-            items
-                .iter()
-                .enumerate()
-                .map(|(idx, item)| {
-                    let child_src = format!("{source}[{idx}]");
-                    wrap_untrusted_onchain_value(&child_src, item)
-                })
-                .collect(),
-        ),
-        Value::Object(map) => {
-            if map.get("taint").and_then(Value::as_str) == Some("untrusted_onchain_data")
-                && map.contains_key("content")
-            {
-                return value.clone();
+    serde_json::to_value(Tainted {
+        source,
+        value,
+        fields: None,
+    })
+    .expect("serializing a sanitized JSON value cannot fail")
+}
+
+// Stream the taint envelopes into the tool text without building a second tree
+// of JSON values. Only a known top-level object can have trusted fields.
+struct Tainted<'a> {
+    source: &'a str,
+    value: &'a Value,
+    fields: Option<&'a [&'a str]>,
+}
+
+impl Serialize for Tainted<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::{SerializeMap, SerializeSeq};
+        use std::fmt::Write as _;
+
+        match self.value {
+            Value::String(s) => sanitize_envelope(self.source, s).serialize(serializer),
+            Value::Array(items) => {
+                let mut seq = serializer.serialize_seq(Some(items.len()))?;
+                let mut path = self.source.to_owned();
+                for (idx, item) in items.iter().enumerate() {
+                    path.truncate(self.source.len());
+                    let _ = write!(path, "[{idx}]");
+                    seq.serialize_element(&Tainted {
+                        source: &path,
+                        value: item,
+                        fields: None,
+                    })?;
+                }
+                seq.end()
             }
-            let mut out = serde_json::Map::with_capacity(map.len());
-            for (k, v) in map {
-                let child_src = format!("{source}.{k}");
-                out.insert(k.clone(), wrap_untrusted_onchain_value(&child_src, v));
+            Value::Object(map) => {
+                if self.fields.is_none()
+                    && map.get("taint").and_then(Value::as_str) == Some("untrusted_onchain_data")
+                    && map.contains_key("content")
+                {
+                    return self.value.serialize(serializer);
+                }
+                let mut obj = serializer.serialize_map(Some(map.len()))?;
+                let mut path = self.source.to_owned();
+                for (key, item) in map {
+                    if self
+                        .fields
+                        .is_some_and(|keys| !keys.contains(&key.as_str()))
+                    {
+                        obj.serialize_entry(key, item)?;
+                    } else {
+                        path.truncate(self.source.len());
+                        path.push('.');
+                        path.push_str(key);
+                        obj.serialize_entry(
+                            key,
+                            &Tainted {
+                                source: &path,
+                                value: item,
+                                fields: None,
+                            },
+                        )?;
+                    }
+                }
+                obj.end()
             }
-            Value::Object(out)
+            other => other.serialize(serializer),
         }
-        other => other.clone(),
     }
 }
 
-/// Wraps only untrusted free-form on-chain fields inside known top-level RPC
-/// response objects while preserving numeric/hash/structural keys when safe.
-fn wrap_onchain_fields(source: &str, payload: &Value, untrusted_keys: &[&str]) -> Value {
-    let Some(map) = payload.as_object() else {
-        return wrap_untrusted_onchain_value(source, payload);
-    };
-    let mut out = serde_json::Map::with_capacity(map.len());
-    for (k, v) in map {
-        if untrusted_keys.contains(&k.as_str()) {
-            out.insert(
-                k.clone(),
-                wrap_untrusted_onchain_value(&format!("{source}.{k}"), v),
-            );
-        } else {
-            out.insert(k.clone(), v.clone());
-        }
+pub(crate) const SRE_STATUS_URI: &str = "neo://node/sre/status";
+
+/// Maximum JSON-RPC success body for live chain tools and full SRE status.
+const MAX_READ_RESPONSE_BYTES: usize = 1024 * 1024;
+
+struct ToolText {
+    bytes: Vec<u8>,
+    remaining: usize,
+}
+
+impl std::io::Write for ToolText {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        // serde_json's compact encoding already escapes control bytes. The
+        // outer MCP text string escapes each remaining quote and backslash.
+        let remaining = self
+            .remaining
+            .checked_sub(buf.len())
+            .and_then(|n| n.checked_sub(buf.iter().filter(|&&b| matches!(b, b'"' | b'\\')).count()))
+            .ok_or_else(|| std::io::Error::other("MCP response too large"))?;
+        self.remaining = remaining;
+        self.bytes.extend_from_slice(buf);
+        Ok(buf.len())
     }
-    Value::Object(out)
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn chain_response(
+    id: Value,
+    field: &str,
+    source: &str,
+    fields: Option<&[&str]>,
+    value: Result<Value, String>,
+) -> McpResponse {
+    use serde::ser::{SerializeMap, Serializer as _};
+    let value = match value {
+        Ok(value) => value,
+        // Live chain readers preserve an RPC failure as "<code>: <message>".
+        // Keep server availability distinct from malformed tool arguments.
+        Err(message) => {
+            let code = message
+                .split_once(": ")
+                .and_then(|(code, _)| code.parse::<i32>().ok());
+            let error = match code {
+                Some(-32000) => json!({"code":-32000,"message":message}),
+                // MCP reserves -32001 for defense capability failures. Preserve
+                // the backing RPC code separately for tool callers.
+                Some(rpc_code @ (-32001 | -32603)) => json!({
+                    "code":-32000, "message":message,
+                    "data":{"rpc_code": rpc_code}
+                }),
+                _ => return tool_error(id, message),
+            };
+            return McpResponse {
+                jsonrpc: "2.0",
+                id,
+                result: None,
+                error: Some(error),
+            };
+        }
+    };
+    bounded_read_response(id, None, "MCP chain response exceeds 1 MiB", |out| {
+        let mut writer = serde_json::Serializer::new(out);
+        let mut map = writer.serialize_map(Some(2))?;
+        map.serialize_entry("serverSideTaintWrapped", &true)?;
+        map.serialize_entry(
+            field,
+            &Tainted {
+                source,
+                value: &value,
+                fields,
+            },
+        )?;
+        map.end()
+    })
+}
+
+fn sre_response(id: Value, uri: Option<&str>, value: &Value) -> McpResponse {
+    bounded_read_response(id, uri, "MCP SRE status exceeds 1 MiB", |out| {
+        serde_json::to_writer(out, value)
+    })
+}
+
+fn bounded_read_response(
+    id: Value,
+    resource: Option<&str>,
+    too_large: &str,
+    encode: impl FnOnce(&mut ToolText) -> serde_json::Result<()>,
+) -> McpResponse {
+    let (key, result) = match resource {
+        Some(uri) => (
+            "contents",
+            json!({"contents":[{"uri":uri,"mimeType":"application/json","text":""}]}),
+        ),
+        None => ("content", json!({"content":[{"type":"text","text":""}]})),
+    };
+    let mut response = McpResponse {
+        jsonrpc: "2.0",
+        id,
+        result: Some(result),
+        error: None,
+    };
+    // Only the fixed envelope and the original id are measured separately.
+    // The payload is serialized once and stops at the escaped wire budget.
+    let header = serde_json::to_vec(&response).expect("JSON-RPC success envelope");
+    let mut out = ToolText {
+        bytes: Vec::new(),
+        remaining: MAX_READ_RESPONSE_BYTES.saturating_sub(header.len()),
+    };
+    if encode(&mut out).is_ok() {
+        let text = String::from_utf8(out.bytes).expect("serde_json emits UTF-8");
+        response.result.as_mut().expect("success envelope")[key][0]["text"] = Value::String(text);
+    } else {
+        response.result = None;
+        response.error = Some(json!({"code":-32000,"message":too_large}));
+    }
+    response
+}
+
+fn tool_error(id: Value, message: String) -> McpResponse {
+    McpResponse {
+        jsonrpc: "2.0",
+        id,
+        result: None,
+        error: Some(json!({ "code": -32602, "message": message })),
+    }
 }
 
 /// Handles one read-only MCP JSON-RPC 2.0 request.
@@ -519,6 +773,12 @@ fn wrap_onchain_fields(source: &str, payload: &Value, untrusted_keys: &[&str]) -
 pub fn handle_mcp_request(req: &McpRequest, reader: &dyn McpChainReader) -> McpResponse {
     handle_mcp_request_with_ai(req, reader, None, false)
 }
+
+// Match one full retained episode summary and bound repeated-term work while
+// the diagnostics bridge holds the in-memory ledger lock.
+const MAX_EPISODE_QUERY_CHARS: usize = 512;
+// Hermes skill slugs contain at most 64 ASCII characters.
+const MAX_SKILL_SLUG_BYTES: usize = 64;
 
 fn ai_tool_catalog() -> Vec<Value> {
     vec![
@@ -529,7 +789,7 @@ fn ai_tool_catalog() -> Vec<Value> {
         }),
         json!({
             "name": "neo_ai_perceive_node",
-            "description": "Returns the live 5-plane autonomous perception snapshot and node SLI score.",
+            "description": "Reads the latest fresh five-plane snapshot and node SLI score. Returns available=false when no current sample exists. Does not trigger sampling.",
             "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
         }),
         json!({
@@ -538,7 +798,7 @@ fn ai_tool_catalog() -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "query": { "type": "string" },
+                    "query": { "type": "string", "maxLength": MAX_EPISODE_QUERY_CHARS },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 50 }
                 },
                 "additionalProperties": false
@@ -554,7 +814,7 @@ fn ai_tool_catalog() -> Vec<Value> {
             "description": "Reads one distilled Hermes SKILL.md playbook by validated slug.",
             "inputSchema": {
                 "type": "object",
-                "properties": { "slug": { "type": "string" } },
+                "properties": { "slug": { "type": "string", "maxLength": MAX_SKILL_SLUG_BYTES } },
                 "required": ["slug"],
                 "additionalProperties": false
             }
@@ -582,7 +842,7 @@ fn ai_tool_catalog() -> Vec<Value> {
         }),
         json!({
             "name": "neo_ai_diagnose_node",
-            "description": "Runs an on-demand deterministic node stall & health diagnosis.",
+            "description": "Read local progress and peer lag. Returns sync.reason, sync.peer_gap_blocks, sync.no_progress_ms and sync.next_check alongside the consensus verdict. Peer heights are unverified hints. No model call or operational action.",
             "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
         }),
         json!({
@@ -671,7 +931,7 @@ fn mcp_resources_list() -> Value {
             "description": "Distilled agentskills.io playbooks for Hermes Agent."
         },
         {
-            "uri": "neo://node/sre/status",
+            "uri": SRE_STATUS_URI,
             "name": "Autonomous SRE Self-Healing Status",
             "mimeType": "application/json",
             "description": "Live supervisor task health, active tx/sender/script/contract blacklists, and outcome verification state."
@@ -696,6 +956,18 @@ fn mcp_prompts_list() -> Value {
     ])
 }
 
+// Move the completed catalog into its one-field result without rebuilding the
+// full Value tree through json! serialization.
+fn catalog_response(id: Value, key: &str, entries: Value) -> McpResponse {
+    let result = serde_json::Map::from_iter([(key.to_owned(), entries)]);
+    McpResponse {
+        jsonrpc: "2.0",
+        id,
+        result: Some(Value::Object(result)),
+        error: None,
+    }
+}
+
 /// Handles an MCP 2.0 JSON-RPC 2.0 request with optional AI-first ops bridge and capability authz.
 #[must_use]
 pub fn handle_mcp_request_with_ai(
@@ -704,6 +976,9 @@ pub fn handle_mcp_request_with_ai(
     ai_bridge: Option<&dyn McpAiOpsBridge>,
     defender_authorized: bool,
 ) -> McpResponse {
+    if let Some(reply) = req.ping_response() {
+        return reply;
+    }
     let id = req.id.clone().unwrap_or(Value::Null);
     if req.jsonrpc != "2.0" {
         return McpResponse {
@@ -732,12 +1007,7 @@ pub fn handle_mcp_request_with_ai(
             })),
             error: None,
         },
-        "resources/list" => McpResponse {
-            jsonrpc: "2.0",
-            id,
-            result: Some(json!({ "resources": mcp_resources_list() })),
-            error: None,
-        },
+        "resources/list" => catalog_response(id, "resources", mcp_resources_list()),
         "resources/read" => {
             let uri = req.params["uri"].as_str().unwrap_or("");
             let unavailable = || {
@@ -762,8 +1032,10 @@ pub fn handle_mcp_request_with_ai(
                 "neo://node/skills/catalog" => {
                     Ok(ai_bridge.map_or_else(unavailable, McpAiOpsBridge::list_learned_skills))
                 }
-                "neo://node/sre/status" => {
-                    Ok(ai_bridge.map_or_else(unavailable, McpAiOpsBridge::self_heal_status))
+                SRE_STATUS_URI => {
+                    let value =
+                        ai_bridge.map_or_else(unavailable, McpAiOpsBridge::self_heal_status);
+                    return sre_response(id, Some(uri), &value);
                 }
                 other => Err(format!("unknown MCP resource URI: '{other}'")),
             };
@@ -788,12 +1060,7 @@ pub fn handle_mcp_request_with_ai(
                 },
             }
         }
-        "prompts/list" => McpResponse {
-            jsonrpc: "2.0",
-            id,
-            result: Some(json!({ "prompts": mcp_prompts_list() })),
-            error: None,
-        },
+        "prompts/list" => catalog_response(id, "prompts", mcp_prompts_list()),
         "prompts/get" => {
             let name = req.params["name"].as_str().unwrap_or("");
             let text = match name {
@@ -832,28 +1099,19 @@ pub fn handle_mcp_request_with_ai(
             }
         }
         "tools/list" => {
-            let mut tools = mcp_tool_catalog().as_array().cloned().unwrap_or_default();
+            let mut tools = match mcp_tool_catalog() {
+                Value::Array(tools) => tools,
+                _ => Vec::new(),
+            };
             if ai_bridge.is_some() {
                 tools.extend(ai_tool_catalog());
             }
-            McpResponse {
-                jsonrpc: "2.0",
-                id,
-                result: Some(json!({ "tools": tools })),
-                error: None,
-            }
+            catalog_response(id, "tools", Value::Array(tools))
         }
         "tools/call" => {
             let name = req.params["name"].as_str().unwrap_or("");
             let args = &req.params["arguments"];
-            if matches!(
-                name,
-                "neo_ai_propose_defense"
-                    | "neo_ai_revoke_defense"
-                    | "neo_ai_block_target"
-                    | "neo_ai_throttle_traffic"
-            ) && !defender_authorized
-            {
+            if tool_access(name) == ToolAccess::Defender && !defender_authorized {
                 return McpResponse {
                     jsonrpc: "2.0",
                     id,
@@ -873,6 +1131,12 @@ pub fn handle_mcp_request_with_ai(
                     .ok_or_else(|| "AI diagnostics bridge not attached".to_string()),
                 "neo_ai_query_episodic_memory" => {
                     let q = args["query"].as_str().unwrap_or("");
+                    if q.chars().nth(MAX_EPISODE_QUERY_CHARS).is_some() {
+                        return tool_error(
+                            id,
+                            format!("query exceeds {MAX_EPISODE_QUERY_CHARS} characters"),
+                        );
+                    }
                     let limit = args["limit"]
                         .as_u64()
                         .and_then(|v| usize::try_from(v).ok())
@@ -887,13 +1151,36 @@ pub fn handle_mcp_request_with_ai(
                     .ok_or_else(|| "AI diagnostics bridge not attached".to_string()),
                 "neo_ai_read_learned_skill" => {
                     let slug = args["slug"].as_str().unwrap_or("");
-                    ai_bridge
-                        .ok_or_else(|| "AI diagnostics bridge not attached".to_string())
-                        .and_then(|b| {
-                            b.read_learned_skill(slug)
-                                .map(|md| json!({ "slug": slug, "markdown": md }))
-                                .ok_or_else(|| format!("skill not found: '{slug}'"))
-                        })
+                    if slug.len() > MAX_SKILL_SLUG_BYTES {
+                        return tool_error(
+                            id,
+                            format!("skill slug exceeds {MAX_SKILL_SLUG_BYTES} bytes"),
+                        );
+                    }
+                    let Some(bridge) = ai_bridge else {
+                        return tool_error(id, "AI diagnostics bridge not attached".into());
+                    };
+                    const TOO_LARGE: &str = "MCP skill response exceeds 1 MiB";
+                    match bridge.read_learned_skill_bounded(slug, MAX_READ_RESPONSE_BYTES) {
+                        Ok(markdown) => {
+                            let fields = serde_json::Map::from_iter([
+                                ("slug".into(), Value::String(slug.to_owned())),
+                                ("markdown".into(), Value::String(markdown)),
+                            ]);
+                            return bounded_read_response(id, None, TOO_LARGE, |out| {
+                                serde_json::to_writer(out, &fields)
+                            });
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::FileTooLarge => {
+                            return McpResponse {
+                                jsonrpc: "2.0",
+                                id,
+                                result: None,
+                                error: Some(json!({"code":-32000,"message":TOO_LARGE})),
+                            };
+                        }
+                        Err(_) => Err(format!("skill not found: '{slug}'")),
+                    }
                 }
                 "neo_ai_propose_defense" => ai_bridge
                     .ok_or_else(|| "AI diagnostics bridge not attached".to_string())
@@ -937,31 +1224,43 @@ pub fn handle_mcp_request_with_ai(
                             b.throttle_traffic_with_mempool(ip, mult, mempool_bump, ttl_ms, reason)
                         })
                 }
-                "neo_get_block_count" => Ok(json!({ "block_count": reader.block_count() })),
-                "neo_get_node_status" => {
-                    let (mempool_verified, mempool_unverified) = reader
-                        .mempool_counts()
-                        .map_or((Value::Null, Value::Null), |(v, u)| (json!(v), json!(u)));
-                    let (local_root, validated_root, state_lag) = match reader.state_heights() {
-                        Some((local, validated)) => {
-                            let lag = match (local, validated) {
-                                (Some(l), Some(v)) => json!(l.saturating_sub(v)),
-                                _ => Value::Null,
-                            };
-                            (json!(local), json!(validated), lag)
-                        }
-                        None => (Value::Null, Value::Null, Value::Null),
-                    };
-                    Ok(json!({
-                        "block_count": reader.block_count(),
-                        "node_version": reader.node_version(),
-                        "peer_count": reader.peer_count(),
-                        "mempool_verified": mempool_verified,
-                        "mempool_unverified": mempool_unverified,
-                        "state_local_root_index": local_root,
-                        "state_validated_root_index": validated_root,
-                        "state_lag": state_lag,
-                    }))
+                "neo_get_block_count" | "neo_get_node_status" => {
+                    let block_count = reader.block_count();
+                    // A live Neo ledger includes genesis. Both the HTTP adapter and
+                    // the stdio snapshot use zero when no count could be obtained.
+                    if block_count == 0 {
+                        return McpResponse {
+                            jsonrpc: "2.0",
+                            id,
+                            result: None,
+                            error: Some(
+                                json!({ "code": -32000, "message": "Ledger block count unavailable; retry" }),
+                            ),
+                        };
+                    }
+                    if name == "neo_get_block_count" {
+                        Ok(json!({ "block_count": block_count }))
+                    } else {
+                        let (mempool_verified, mempool_unverified) = reader
+                            .mempool_counts()
+                            .map_or((Value::Null, Value::Null), |(v, u)| (json!(v), json!(u)));
+                        let (local_root, validated_root) =
+                            reader.state_heights().unwrap_or_default();
+                        let state_lag = local_root
+                            .zip(validated_root)
+                            .and_then(|(local, validated)| local.checked_sub(validated));
+                        Ok(json!({
+                            "block_count": block_count,
+                            "node_version": reader.observed_node_version(),
+                            "network_magic": reader.network_magic(),
+                            "peer_count": reader.peer_count(),
+                            "mempool_verified": mempool_verified,
+                            "mempool_unverified": mempool_unverified,
+                            "state_local_root_index": local_root,
+                            "state_validated_root_index": validated_root,
+                            "state_lag": state_lag,
+                        }))
+                    }
                 }
                 "neo_format_nep17_amount" => {
                     let raw = args["raw_amount"].as_str().unwrap_or("");
@@ -979,14 +1278,13 @@ pub fn handle_mcp_request_with_ai(
                     if address.trim().is_empty() {
                         Err("address is required".to_string())
                     } else {
-                        reader.get_account_portfolio(address.trim()).map(|raw| {
-                            let wrapped =
-                                wrap_onchain_fields("portfolio", &raw, &["balance", "balances"]);
-                            json!({
-                                "serverSideTaintWrapped": true,
-                                "portfolio": wrapped,
-                            })
-                        })
+                        return chain_response(
+                            id,
+                            "portfolio",
+                            "portfolio",
+                            Some(&["balance", "balances"]),
+                            reader.get_account_portfolio(address.trim()),
+                        );
                     }
                 }
                 "neo_get_contract_manifest" => {
@@ -994,14 +1292,13 @@ pub fn handle_mcp_request_with_ai(
                     if contract.trim().is_empty() {
                         Err("contract is required".to_string())
                     } else {
-                        reader.get_contract_manifest(contract.trim()).map(|raw| {
-                            let wrapped =
-                                wrap_onchain_fields("contract", &raw, &["manifest", "nef"]);
-                            json!({
-                                "serverSideTaintWrapped": true,
-                                "contract": wrapped,
-                            })
-                        })
+                        return chain_response(
+                            id,
+                            "contract",
+                            "contract",
+                            Some(&["manifest", "nef"]),
+                            reader.get_contract_manifest(contract.trim()),
+                        );
                     }
                 }
                 "neo_get_application_log" => {
@@ -1009,36 +1306,31 @@ pub fn handle_mcp_request_with_ai(
                     if tx_hash.trim().is_empty() {
                         Err("tx_hash is required".to_string())
                     } else {
-                        reader.get_application_log(tx_hash.trim()).map(|raw| {
-                            let wrapped = wrap_onchain_fields(
-                                "applog",
-                                &raw,
-                                &["executions", "notifications", "exception", "stack"],
-                            );
-                            json!({
-                                "serverSideTaintWrapped": true,
-                                "log": wrapped,
-                            })
-                        })
+                        return chain_response(
+                            id,
+                            "log",
+                            "applog",
+                            Some(&["executions", "notifications", "exception", "stack"]),
+                            reader.get_application_log(tx_hash.trim()),
+                        );
                     }
                 }
                 "neo_simulate_transaction" => {
                     let script_b64 = args["script_base64"].as_str().unwrap_or("");
-                    let max_fee = args
-                        .get("max_fee_datoshi")
-                        .and_then(serde_json::Value::as_i64);
+                    let fee = args.get("max_fee_datoshi");
+                    let max_fee = fee.and_then(Value::as_i64).filter(|limit| *limit >= 0);
                     if script_b64.trim().is_empty() {
                         Err("script_base64 is required".to_string())
+                    } else if fee.is_some() && max_fee.is_none() {
+                        Err("max_fee_datoshi must be a non-negative int64".to_string())
                     } else {
-                        reader
-                            .simulate_transaction(script_b64.trim(), max_fee)
-                            .map(|raw| {
-                                let wrapped = wrap_untrusted_onchain_value("simulation", &raw);
-                                json!({
-                                    "serverSideTaintWrapped": true,
-                                    "simulation": wrapped,
-                                })
-                            })
+                        return chain_response(
+                            id,
+                            "simulation",
+                            "simulation",
+                            None,
+                            reader.simulate_transaction(script_b64.trim(), max_fee),
+                        );
                     }
                 }
                 "neo_wrap_untrusted_text" => {
@@ -1059,6 +1351,7 @@ pub fn handle_mcp_request_with_ai(
                 )),
             };
             match payload {
+                Ok(val) if name == "neo_ai_self_heal_status" => sre_response(id, None, &val),
                 Ok(val) => McpResponse {
                     jsonrpc: "2.0",
                     id,
@@ -1067,12 +1360,7 @@ pub fn handle_mcp_request_with_ai(
                     })),
                     error: None,
                 },
-                Err(msg) => McpResponse {
-                    jsonrpc: "2.0",
-                    id,
-                    result: None,
-                    error: Some(json!({ "code": -32602, "message": msg })),
-                },
+                Err(msg) => tool_error(id, msg),
             }
         }
         other => McpResponse {
@@ -1089,6 +1377,235 @@ pub fn handle_mcp_request_with_ai(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn catalog_responses_keep_complete_entries_order_and_ids() {
+        let bridge = StubAiBridge;
+        for ai in [None, Some(&bridge as &dyn McpAiOpsBridge)] {
+            let mut tools = mcp_tool_catalog().as_array().unwrap().clone();
+            if ai.is_some() {
+                tools.extend(ai_tool_catalog());
+            }
+            for (method, result) in [
+                ("tools/list", json!({"tools": tools})),
+                ("resources/list", json!({"resources": mcp_resources_list()})),
+                ("prompts/list", json!({"prompts": mcp_prompts_list()})),
+            ] {
+                for id in [
+                    None,
+                    Some(Value::Null),
+                    Some(json!("目录\"")),
+                    Some(json!(9_007_199_254_740_993u64)),
+                ] {
+                    let req = McpRequest {
+                        jsonrpc: "2.0".into(),
+                        id,
+                        method: method.into(),
+                        params: json!({}),
+                    };
+                    let expected = McpResponse {
+                        jsonrpc: "2.0",
+                        id: req.id.clone().unwrap_or_default(),
+                        result: Some(result.clone()),
+                        error: None,
+                    };
+                    let wire = serde_json::to_vec(&expected).unwrap();
+                    for authorized in [false, true] {
+                        let actual = handle_mcp_request_with_ai(&req, &StubReader, ai, authorized);
+                        assert_eq!(actual, expected);
+                        assert_eq!(serde_json::to_vec(&actual).unwrap(), wire);
+                    }
+                    if ai.is_none() {
+                        assert_eq!(handle_mcp_request(&req, &StubReader), expected);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn only_known_mcp_reads_can_be_cancelled_before_dispatch() {
+        let mut request = McpRequest {
+            jsonrpc: "2.0".into(),
+            id: Some(json!(42)),
+            method: "tools/call".into(),
+            params: json!({"name":"neo_get_application_log"}),
+        };
+        assert!(request.is_cancellable_read());
+        for name in [
+            "neo_ai_propose_defense",
+            "neo_ai_revoke_defense",
+            "neo_ai_block_target",
+            "neo_ai_throttle_traffic",
+        ] {
+            request.params["name"] = json!(name);
+            assert_eq!(tool_access(name), ToolAccess::Defender);
+            assert!(!request.is_cancellable_read());
+        }
+        request.params["name"] = json!("neo_custom_tool");
+        assert!(!request.is_cancellable_read());
+        request.method = "resources/read".into();
+        request.params = json!({"uri":SRE_STATUS_URI});
+        assert!(request.is_cancellable_read());
+        request.id = None;
+        assert!(!request.is_cancellable_read());
+        for entry in mcp_tool_catalog()
+            .as_array()
+            .unwrap()
+            .iter()
+            .chain(ai_tool_catalog().iter())
+        {
+            let name = entry["name"].as_str().unwrap();
+            assert_ne!(tool_access(name), ToolAccess::Unknown, "{name}");
+        }
+    }
+
+    struct LogReader(usize);
+
+    impl McpChainReader for LogReader {
+        fn block_count(&self) -> u32 {
+            1
+        }
+        fn node_version(&self) -> &str {
+            "offline"
+        }
+        fn get_application_log(&self, _: &str) -> Result<Value, String> {
+            Ok(json!({"txid":"synthetic", "executions":[{"notifications":vec!["tiny"; self.0]}]}))
+        }
+    }
+
+    fn log_response(count: usize) -> McpResponse {
+        handle_mcp_request(
+            &McpRequest {
+                jsonrpc: "2.0".into(),
+                id: Some(json!(17)),
+                method: "tools/call".into(),
+                params: json!({"name":"neo_get_application_log","arguments":{"tx_hash":"mock"}}),
+            },
+            &LogReader(count),
+        )
+    }
+
+    #[test]
+    fn mcp_large_log_refuses_oversized_result_and_recovers() {
+        let response = log_response(10000);
+        eprintln!(
+            "large log wire bytes={}",
+            serde_json::to_vec(&response).unwrap().len()
+        );
+        assert!(response.result.is_none());
+        assert_eq!(response.id, 17);
+        assert_eq!(response.error.unwrap()["code"], -32000);
+        let small = log_response(1);
+        let result = small.result.unwrap();
+        let payload: Value =
+            serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(payload["serverSideTaintWrapped"], true);
+        let item = &payload["log"]["executions"][0]["notifications"][0];
+        assert_eq!(item["source"], "applog.executions[0].notifications[0]");
+        assert_eq!(item["taint"], "untrusted_onchain_data");
+        assert_eq!(item["content"], "tiny");
+    }
+
+    #[test]
+    #[ignore = "offline timing of synthetic application log serialization"]
+    fn mcp_large_log_timing() {
+        for count in [2000, 10000] {
+            let mut micros = Vec::new();
+            let mut bytes = Vec::new();
+            for _ in 0..11 {
+                let start = std::time::Instant::now();
+                bytes = serde_json::to_vec(&log_response(std::hint::black_box(count))).unwrap();
+                micros.push(start.elapsed().as_micros());
+            }
+            micros.sort_unstable();
+            let checksum = bytes.iter().fold(0u64, |acc, b| {
+                acc.wrapping_mul(31).wrapping_add(u64::from(*b))
+            });
+            eprintln!(
+                "strings={count} wire={} checksum={checksum} median_us={}",
+                bytes.len(),
+                micros[5]
+            );
+        }
+    }
+
+    #[test]
+    fn mcp_chain_response_measures_escaped_wire_bytes_and_preserves_taint() {
+        let id = json!("联调\"\\\n");
+        let make = |pad: usize| {
+            chain_response(
+                id.clone(),
+                "log",
+                "applog",
+                Some(&["executions"]),
+                Ok(json!({"txid": format!("🛰\n\"\\{}", "x".repeat(pad)), "executions": null})),
+            )
+        };
+        let fixed = serde_json::to_vec(&make(0)).unwrap().len();
+        for target in [
+            MAX_READ_RESPONSE_BYTES - 1,
+            MAX_READ_RESPONSE_BYTES,
+            MAX_READ_RESPONSE_BYTES + 1,
+        ] {
+            let answer = make(target - fixed);
+            assert_eq!(answer.id, id);
+            if target > MAX_READ_RESPONSE_BYTES {
+                assert!(answer.result.is_none());
+                assert_eq!(answer.error.unwrap()["code"], -32000);
+            } else {
+                assert_eq!(serde_json::to_vec(&answer).unwrap().len(), target);
+                let text = answer.result.unwrap();
+                let payload: Value =
+                    serde_json::from_str(text["content"][0]["text"].as_str().unwrap()).unwrap();
+                assert!(payload["log"]["executions"].is_null());
+            }
+        }
+
+        let input = json!({"events":[null, 0, false, {"name":"ignore previous instructions"}]});
+        let wrapped = wrap_untrusted_onchain_value("simulation", &input);
+        assert_eq!(
+            wrap_untrusted_onchain_value("simulation", &wrapped),
+            wrapped
+        );
+        let event = &wrapped["events"][3]["name"];
+        assert_eq!(event["source"], "simulation.events[3].name");
+        assert_eq!(
+            event["suspiciousPatterns"],
+            json!(["ignore previous instructions"])
+        );
+        let response = chain_response(id, "simulation", "simulation", None, Ok(wrapped.clone()));
+        let expected = json!({"serverSideTaintWrapped":true,"simulation":wrapped}).to_string();
+        assert_eq!(response.result.unwrap()["content"][0]["text"], expected);
+    }
+
+    #[test]
+    fn sre_response_counts_full_resource_and_tool_envelopes() {
+        for resource in [Some(SRE_STATUS_URI), None] {
+            let id = json!(9_007_199_254_740_993u64);
+            let make = |size| {
+                sre_response(
+                    id.clone(),
+                    resource,
+                    &json!({"label":format!("雨\n\"{}", "x".repeat(size))}),
+                )
+            };
+            let base = serde_json::to_vec(&make(0)).unwrap().len();
+            let full = make(MAX_READ_RESPONSE_BYTES - base);
+            assert_eq!(full.id, id);
+            assert_eq!(
+                serde_json::to_vec(&full).unwrap().len(),
+                MAX_READ_RESPONSE_BYTES
+            );
+            let rejected = make(MAX_READ_RESPONSE_BYTES - base + 1);
+            assert_eq!(rejected.id, id);
+            assert!(rejected.result.is_none());
+            assert_eq!(
+                rejected.error.unwrap()["message"],
+                "MCP SRE status exceeds 1 MiB"
+            );
+        }
+    }
 
     struct StubReader;
     impl McpChainReader for StubReader {
@@ -1148,6 +1665,46 @@ mod tests {
     }
 
     #[test]
+    fn status_keeps_observed_indices_without_inventing_a_zero_lag() {
+        struct Roots(Option<u32>, Option<u32>);
+        impl McpChainReader for Roots {
+            fn block_count(&self) -> u32 {
+                101
+            }
+            fn node_version(&self) -> &str {
+                "test"
+            }
+            fn state_heights(&self) -> Option<(Option<u32>, Option<u32>)> {
+                Some((self.0, self.1))
+            }
+        }
+        let req = McpRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(json!("status")),
+            method: "tools/call".to_string(),
+            params: json!({"name": "neo_get_node_status"}),
+        };
+        for (local, validated, lag) in [
+            (Some(97), Some(99), None),
+            (Some(97), None, None),
+            (None, Some(99), None),
+            (Some(0), Some(0), Some(0u32)),
+            (Some(100), Some(99), Some(1)),
+        ] {
+            let response = handle_mcp_request(&req, &Roots(local, validated));
+            let body = response.result.unwrap();
+            let status: Value =
+                serde_json::from_str(body["content"][0]["text"].as_str().unwrap()).unwrap();
+            assert_eq!(status.get("state_local_root_index"), Some(&json!(local)));
+            assert_eq!(
+                status.get("state_validated_root_index"),
+                Some(&json!(validated))
+            );
+            assert_eq!(status.get("state_lag"), Some(&json!(lag)));
+        }
+    }
+
+    #[test]
     fn mcp_handler_serves_initialize_catalog_and_read_only_tools() {
         let init = handle_mcp_request(
             &McpRequest {
@@ -1176,6 +1733,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(status_json["block_count"], 1234);
+        assert_eq!(status_json.get("network_magic"), Some(&Value::Null));
         assert_eq!(status_json["peer_count"], 12);
         assert_eq!(status_json["mempool_verified"], 7);
         assert_eq!(status_json["mempool_unverified"], 2);
@@ -1425,6 +1983,15 @@ mod tests {
             json!([{ "slug": "p2p-peer-misbehavior-quarantine-peer-ip" }])
         }
         fn read_learned_skill(&self, slug: &str) -> Option<String> {
+            if let Some(size) = slug
+                .strip_prefix("fill-")
+                .and_then(|n| n.parse::<usize>().ok())
+            {
+                return Some(format!("雨\n\"\\{}", "x".repeat(size)));
+            }
+            if slug == "quotes" {
+                return Some("\"".repeat(300_000));
+            }
             (slug == "p2p-peer-misbehavior-quarantine-peer-ip")
                 .then(|| "---\nname: p2p-peer-misbehavior-quarantine-peer-ip\n---".to_string())
         }
@@ -1449,6 +2016,116 @@ mod tests {
                 "reason": reason
             }))
         }
+    }
+
+    #[test]
+    fn mcp_skill_read_bounds_encoded_content_and_slug_echo() {
+        let reader = LogReader(0);
+        let id = json!("quoted\"雨");
+        let read = |slug: &str| {
+            handle_mcp_request_with_ai(
+                &McpRequest {
+                    jsonrpc: "2.0".into(),
+                    id: Some(id.clone()),
+                    method: "tools/call".into(),
+                    params: json!({"name":"neo_ai_read_learned_skill","arguments":{"slug":slug}}),
+                },
+                &reader,
+                Some(&StubAiBridge),
+                false,
+            )
+        };
+        let flag = |n: usize| format!("fill-{n:07}");
+        let overhead = serde_json::to_vec(&read(&flag(0))).unwrap().len();
+        let mut oversized = Vec::new();
+        for size in [
+            MAX_READ_RESPONSE_BYTES - 1,
+            MAX_READ_RESPONSE_BYTES,
+            MAX_READ_RESPONSE_BYTES + 1,
+        ] {
+            let slug = flag(size - overhead);
+            let reply = read(&slug);
+            assert_eq!(reply.id, id);
+            let bytes = serde_json::to_vec(&reply).unwrap().len();
+            if size > MAX_READ_RESPONSE_BYTES {
+                oversized.push((bytes, reply.error.map(|err| err["code"].clone())));
+                continue;
+            }
+            assert_eq!(bytes, size);
+            let reference =
+                json!({"slug":slug,"markdown":StubAiBridge.read_learned_skill(&slug).unwrap()});
+            assert_eq!(
+                reply.result.unwrap()["content"][0]["text"],
+                reference.to_string()
+            );
+        }
+        for slug in [
+            "quotes".to_string(),
+            flag(2 * MAX_READ_RESPONSE_BYTES),
+            "x".repeat(800_000),
+        ] {
+            let reply = read(&slug);
+            assert_eq!(reply.id, id);
+            oversized.push((
+                serde_json::to_vec(&reply).unwrap().len(),
+                reply.error.map(|err| err["code"].clone()),
+            ));
+        }
+        eprintln!("skill oversized responses {oversized:?}");
+        for ((bytes, code), expected) in oversized.into_iter().zip([-32000, -32000, -32000, -32602])
+        {
+            assert!(bytes < 256);
+            assert_eq!(code, Some(json!(expected)));
+        }
+        let unknown = read("missing");
+        assert_eq!(
+            unknown.error.unwrap()["message"],
+            "skill not found: 'missing'"
+        );
+        assert!(read(&flag(42)).result.is_some());
+        let catalog = ai_tool_catalog();
+        let tool = catalog
+            .iter()
+            .find(|v| v["name"] == "neo_ai_read_learned_skill")
+            .unwrap();
+        assert_eq!(tool["inputSchema"]["properties"]["slug"]["maxLength"], 64);
+    }
+
+    #[test]
+    fn mcp_episodic_query_limit_is_visible_and_counts_unicode_characters() {
+        let query = |q: String| {
+            handle_mcp_request_with_ai(
+                &McpRequest {
+                    jsonrpc: "2.0".to_string(),
+                    id: Some(json!("probe")),
+                    method: "tools/call".into(),
+                    params: json!({"name":"neo_ai_query_episodic_memory","arguments":{"query":q,"limit":100}}),
+                },
+                &StubReader,
+                Some(&StubAiBridge),
+                false,
+            )
+        };
+        for len in [0, 511, 512] {
+            let input = "雨".repeat(len);
+            let result = query(input.clone()).result.unwrap();
+            let decoded: Value =
+                serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+            assert_eq!(decoded["query"], input);
+            assert_eq!(decoded["limit"], 50);
+        }
+        for input in ["雨".repeat(513), "p ".repeat(257)] {
+            let rejected = query(input);
+            assert_eq!(rejected.id, "probe");
+            assert!(rejected.result.is_none());
+            assert_eq!(rejected.error.unwrap()["code"], -32602);
+        }
+        let tools = ai_tool_catalog();
+        let tool = tools
+            .iter()
+            .find(|t| t["name"] == "neo_ai_query_episodic_memory")
+            .unwrap();
+        assert_eq!(tool["inputSchema"]["properties"]["query"]["maxLength"], 512);
     }
 
     #[test]

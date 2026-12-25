@@ -41,8 +41,8 @@ use zeroize::Zeroizing;
 
 use crate::rpc_error::RpcError;
 use crate::rpc_helpers::{
-    block_on_rpc, expect_base64_param_with_decode_message, expect_string_param, internal_error,
-    invalid_params, parse_uint160, parse_uint256, redacted_internal,
+    block_on_rpc, expect_string_param, internal_error, invalid_params, parse_uint160,
+    parse_uint256, redacted_internal,
 };
 use crate::rpc_relay;
 use crate::rpc_server::{RpcHandler, RpcServer, RpcSignerRuntime};

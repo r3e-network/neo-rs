@@ -116,7 +116,7 @@ pub use runtime::{
     NoopConsensusHost, NoopNetworkDefenseHost, NoopResourceHealthHost, NoopRpcShieldHost,
     PeerObservation, ProbeCompletion, ProbeControl, ProbeHost, ProbeSession, ProbeSessionConfig,
     ProbeSubmissionError, QuarantineConfig, QuarantineExpiryReview, QuarantineMetadata,
-    ResourceHealthHost, RpcShieldHost, RuntimeHost, SenderQuarantine,
+    ResourceHealthHost, RpcShieldHost, RuntimeHost, SenderQuarantine, SyncAssessment,
     TRANSACTION_EXECUTION_OBSERVATION_RULE_VERSION,
     TRANSACTION_EXECUTION_OBSERVATION_SCHEMA_VERSION, UnsignedTransaction,
 };

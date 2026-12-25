@@ -1,29 +1,63 @@
 use crate::rpc_error::RpcError;
-use crate::rpc_helpers::{internal_error, invalid_params};
+use crate::rpc_helpers::{
+    address_hash, internal_error, invalid_params, invalid_read_text, invalid_read_value,
+    read_integer, required_read_address,
+};
+use crate::tokens_tracker::trackers::token_balance::MAX_AMOUNT_BYTES;
 use crate::tokens_tracker::trackers::tracker_base::TokenTransferKeyView;
-use crate::tokens_tracker::trackers::tracker_base::TrackerBase;
+use crate::tokens_tracker::trackers::tracker_base::{BalanceContext, TrackerBase};
 use crate::tokens_tracker::{
     Nep11BalanceKey, Nep11Tracker, Nep11TransferKey, Nep17BalanceKey, Nep17Tracker,
     Nep17TransferKey, TokenBalance, TokenTransfer, TokenTransferKey, TokensTrackerService,
-    TokensTrackerSettings, find_prefix,
+    TokensTrackerSettings,
 };
 use neo_cryptography::Hex;
 use neo_execution::application_engine::TEST_MODE_GAS;
-use neo_execution::native::contract_management::ContractManagement;
+use neo_execution::contract_state::ContractState;
+use neo_execution::native::contract_management::{ContractManagement, PREFIX_CONTRACT};
+use neo_execution::native::{GasToken, NeoToken};
 use neo_primitives::CallFlags;
 use neo_primitives::UInt160;
-use neo_primitives::codec::Serializable;
+use neo_primitives::codec::json::MAX_SAFE_INTEGER;
+use neo_primitives::codec::{MemoryReader, Serializable};
+use neo_primitives::constants::MAX_STORAGE_VALUE_SIZE;
+use neo_storage::StorageKey;
+use neo_storage::persistence::{PersistenceDataCache, SeekDirection, StoreSnapshot};
 use neo_vm::OpCode;
 use neo_vm::ScriptBuilder;
+use neo_vm::StackItem;
 use neo_vm::VmState as VMState;
 use neo_wallets::helper::Helper as WalletHelper;
+use num_bigint::BigInt;
 use num_traits::ToPrimitive;
+use parking_lot::RwLock;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 use std::sync::Arc;
 
 use super::RpcServer;
+
+/// Decoded native token deployment (`NEO` or `GAS`) verified against complete
+/// stored deployment bytes on every balance query.
+pub(crate) struct CachedNativeDeployment {
+    bytes: Box<[u8]>,
+    contract: Arc<ContractState>,
+}
+
+/// Per-server two-slot byte-verified deployment cache (`[NEO, GAS]`).
+pub(crate) type NativeTokenDeploymentCache = [RwLock<Option<Arc<CachedNativeDeployment>>>; 2];
+
+#[inline]
+fn native_deployment_slot(asset: &UInt160) -> Option<(usize, i32)> {
+    if *asset == NeoToken::contract_hash() {
+        Some((0, NeoToken::ID))
+    } else if *asset == GasToken::contract_hash() {
+        Some((1, GasToken::ID))
+    } else {
+        None
+    }
+}
 
 pub(super) fn tracker_service(server: &RpcServer) -> Result<Arc<TokensTrackerService>, RpcError> {
     server
@@ -33,44 +67,74 @@ pub(super) fn tracker_service(server: &RpcServer) -> Result<Arc<TokensTrackerSer
         .ok_or_else(RpcError::method_not_found)
 }
 
-pub(super) fn parse_address_param(
+pub(super) fn parse_address_param(params: &[Value], version: u8) -> Result<UInt160, RpcError> {
+    required_read_address(params, 0, "address", version)
+}
+
+/// Preserve the extension's original parameter errors for short inputs.
+pub(super) fn extended_property_address(
     params: &[Value],
-    index: usize,
-    method: &str,
-    address_version: u8,
+    version: u8,
 ) -> Result<UInt160, RpcError> {
     let text = params
-        .get(index)
-        .and_then(|value| value.as_str())
-        .ok_or_else(|| invalid_params(format!("{method} requires address parameter")))?;
-
-    if text.len() < 40 {
-        UInt160::from_address_with_version(text, address_version)
-            .map_err(|_| invalid_params(format!("Invalid address: {text}")))
-    } else {
-        UInt160::parse(text).map_err(|_| invalid_params(format!("Invalid script hash: {text}")))
-    }
+        .first()
+        .and_then(Value::as_str)
+        .ok_or_else(|| invalid_params("getnep11properties requires address parameter"))?;
+    address_hash(text, version).map_err(|label| invalid_read_text(label, text))
 }
 
-pub(super) fn parse_optional_u64_field(value: Option<&Value>) -> Result<Option<u64>, RpcError> {
-    let Some(value) = value else {
-        return Ok(None);
+/// ParameterConverter binds UInt64 via double, restricting integers to the
+/// safe range. A missing, null or zero timestamp selects the tracker default.
+pub(super) fn transfer_time(value: Option<&Value>) -> Result<u64, RpcError> {
+    let Some(value) = value.filter(|v| !v.is_null()) else {
+        return Ok(0);
     };
-    match value {
-        Value::Null => Ok(None),
-        Value::Number(num) => num
-            .as_u64()
-            .map(Some)
-            .ok_or_else(|| invalid_params("Expected unsigned integer")),
-        Value::String(text) => text
-            .trim()
-            .parse::<u64>()
-            .map(Some)
-            .map_err(|_| invalid_params("Expected unsigned integer")),
-        _ => Err(invalid_params("Expected unsigned integer")),
-    }
+    read_integer(value, 0.0..=MAX_SAFE_INTEGER as f64)
+        .map(|n| n as u64)
+        .ok_or_else(|| invalid_read_value("Invalid System.UInt64 value", value))
 }
 
+/// v3.11.6 ParameterConverter converts tokenId to text before HexToBytes.
+pub(super) fn parse_nep11_properties_params(
+    params: &[Value],
+    address_version: u8,
+) -> Result<(UInt160, Vec<u8>), RpcError> {
+    let address = parse_address_param(params, address_version)?;
+    let invalid = || invalid_params("Invalid token ID");
+    let decimal;
+    let text = match params.get(1) {
+        None | Some(Value::Null) => {
+            return Err(invalid_params("Required parameter 'tokenId' is missing"));
+        }
+        Some(Value::String(text)) => text,
+        Some(Value::Number(number)) => {
+            // Preserve exact JSON integers. Converting them through double would
+            // silently select a different token above 2^53. Float inputs at
+            // that boundary are already ambiguous in serde_json::Value.
+            let value = number
+                .as_u64()
+                .or_else(|| {
+                    let value = number.as_f64()?;
+                    if value.fract() != 0.0 || value >= 9_007_199_254_740_992.0 {
+                        return None;
+                    }
+                    value.to_u64()
+                })
+                .ok_or_else(invalid)?;
+            // A longer invariant double representation has 17 digits (odd)
+            // or a signed exponent, neither of which is a valid hex token.
+            if value >= 10_000_000_000_000_000 {
+                return Err(invalid());
+            }
+            decimal = value.to_string();
+            &decimal
+        }
+        _ => return Err(invalid()),
+    };
+    Ok((address, Hex::try_decode(text).map_err(|_| invalid())?))
+}
+
+/// Preserve non-hex token IDs only on the Rust-specific extended method.
 pub(super) fn parse_token_id_param(
     params: &[Value],
     index: usize,
@@ -115,6 +179,9 @@ fn decode_token_id(text: &str) -> Result<Vec<u8>, RpcError> {
     Ok(text.as_bytes().to_vec())
 }
 
+const TRANSFER_TIME_OFFSET: usize = 1 + UInt160::LENGTH;
+const TRANSFER_TIME_END: usize = TRANSFER_TIME_OFFSET + size_of::<u64>();
+
 /// Newest-first transfers of one user recorded under `prefix`, at most
 /// `max_results` of them, as RPC objects; `token_id` supplies the NEP-11
 /// `tokenid` field of a key.
@@ -125,7 +192,7 @@ fn decode_token_id(text: &str) -> Result<Vec<u8>, RpcError> {
 /// remaining `max_results`, retains the entries with the highest
 /// `block_xfer_notification_index` (tie-broken by original seek order).
 fn transfer_list<K>(
-    store: &dyn neo_storage::persistence::Store,
+    snapshot: &dyn StoreSnapshot,
     prefix: u8,
     script_hash: &UInt160,
     start: u64,
@@ -141,20 +208,24 @@ where
         return Ok(Value::Array(Vec::new()));
     }
 
-    let mut prefix_bytes = Vec::with_capacity(1 + UInt160::LENGTH);
-    prefix_bytes.push(prefix);
-    prefix_bytes.extend_from_slice(script_hash.as_byte_slice());
-
-    let start_key = [prefix_bytes.as_slice(), &start.to_be_bytes()].concat();
-    let end_key = [prefix_bytes.as_slice(), &end.to_be_bytes()].concat();
-
+    let mut start_key = [0u8; TRANSFER_TIME_END];
+    start_key[0] = prefix;
+    start_key[1..TRANSFER_TIME_OFFSET].copy_from_slice(script_hash.as_byte_slice());
+    start_key[TRANSFER_TIME_OFFSET..].copy_from_slice(&start.to_be_bytes());
+    let mut end_key = start_key;
+    end_key[TRANSFER_TIME_OFFSET..].copy_from_slice(&end.to_be_bytes());
     let common_len = start_key
         .iter()
         .zip(end_key.iter())
         .take_while(|(left, right)| left == right)
         .count();
-    let scan_prefix = start_key[..common_len].to_vec();
-    let max_scan = crate::tokens_tracker::extensions::scan_limit(max_results);
+    // The end timestamp is inclusive. Seek strictly below its prefix
+    // successor, carrying into the account prefix for u64::MAX.
+    let upper = end_key.iter().rposition(|&b| b != u8::MAX).map(|i| {
+        let mut next = end_key[..=i].to_vec();
+        next[i] += 1;
+        next
+    });
 
     struct HeapItem<K> {
         notif_idx: u32,
@@ -180,28 +251,35 @@ where
         }
     }
 
-    let snapshot = store.snapshot();
+    let mut rows = tracker_rows(
+        snapshot,
+        &start_key[..common_len],
+        SeekDirection::Backward,
+        upper,
+        max_results,
+    )
+    .peekable();
+    if rows
+        .peek()
+        .is_none_or(|(key, _)| key.as_slice() < start_key.as_slice())
+    {
+        return Ok(Value::Array(Vec::new()));
+    }
+
     let mut remaining = max_results;
-    let mut output: Vec<(K, TokenTransfer)> = Vec::with_capacity(max_results.min(64));
+    // Reserve only for rows already buffered in the first page.
+    let mut output: Vec<(K, TokenTransfer)> =
+        Vec::with_capacity(max_results.min(rows.size_hint().0));
     let mut same_timestamp: Vec<(K, Vec<u8>)> = Vec::new();
     let mut latest: Option<std::collections::BinaryHeap<HeapItem<K>>> = None;
     let mut current_ts: Option<u64> = None;
     let mut order: i64 = 0;
 
-    for (scanned, (key_bytes, value_bytes)) in snapshot
-        .find_backward_from(Some(&scan_prefix), &end_key)
-        .enumerate()
-    {
-        if scanned >= max_scan || key_bytes.as_slice() < start_key.as_slice() {
+    for (key_bytes, value_bytes) in rows {
+        if key_bytes.as_slice() < start_key.as_slice() {
             break;
         }
-        if !key_bytes.starts_with(&end_key) && key_bytes.as_slice() > end_key.as_slice() {
-            continue;
-        }
-        if key_bytes.len() <= 1 {
-            continue;
-        }
-        let mut key_reader = neo_primitives::codec::MemoryReader::new(&key_bytes[1..]);
+        let mut key_reader = MemoryReader::new(&key_bytes[1..]);
         let key = K::deserialize(&mut key_reader)
             .map_err(|e| RpcError::internal_server_error().with_data(e.to_string()))?;
         let ts = key.timestamp_ms();
@@ -228,31 +306,37 @@ where
                 same_timestamp.push((key, value_bytes));
                 continue;
             }
-            let mut heap = std::collections::BinaryHeap::with_capacity(remaining + 1);
-            for (i, (k, v_bytes)) in same_timestamp.drain(..).enumerate() {
-                let notif_idx = k.block_xfer_notification_index();
-                heap.push(HeapItem {
-                    notif_idx,
-                    order: -(i as i64),
-                    key: k,
-                    value_bytes: v_bytes,
-                });
-            }
+            let items = std::mem::take(&mut same_timestamp);
+            latest = Some(
+                items
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, (key, value_bytes))| HeapItem {
+                        notif_idx: key.block_xfer_notification_index(),
+                        order: -(i as i64),
+                        key,
+                        value_bytes,
+                    })
+                    .collect(),
+            );
             order = -(remaining as i64);
-            latest = Some(heap);
         }
 
         if let Some(heap) = latest.as_mut() {
             let notif_idx = key.block_xfer_notification_index();
-            let item_order = order;
+            // Equal indices favor the earlier seek result. Replace only the
+            // smallest entry when this row can actually displace it.
+            if let Some(mut smallest) = heap.peek_mut()
+                && notif_idx > smallest.notif_idx
+            {
+                *smallest = HeapItem {
+                    notif_idx,
+                    order,
+                    key,
+                    value_bytes,
+                };
+            }
             order -= 1;
-            heap.push(HeapItem {
-                notif_idx,
-                order: item_order,
-                key,
-                value_bytes,
-            });
-            let _ = heap.pop();
         }
     }
 
@@ -327,7 +411,7 @@ fn transfer_entry(
 
 /// Reads one direction (sent or received) of the NEP-11 transfer history.
 pub(super) fn collect_nep11_transfers(
-    store: &dyn neo_storage::persistence::Store,
+    snapshot: &dyn StoreSnapshot,
     prefix: u8,
     script_hash: &UInt160,
     start: u64,
@@ -336,7 +420,7 @@ pub(super) fn collect_nep11_transfers(
     max_results: usize,
 ) -> Result<Value, RpcError> {
     transfer_list::<Nep11TransferKey>(
-        store,
+        snapshot,
         prefix,
         script_hash,
         start,
@@ -349,7 +433,7 @@ pub(super) fn collect_nep11_transfers(
 
 /// Reads one direction (sent or received) of the NEP-17 transfer history.
 pub(super) fn collect_nep17_transfers(
-    store: &dyn neo_storage::persistence::Store,
+    snapshot: &dyn StoreSnapshot,
     prefix: u8,
     script_hash: &UInt160,
     start: u64,
@@ -358,7 +442,7 @@ pub(super) fn collect_nep17_transfers(
     max_results: usize,
 ) -> Result<Value, RpcError> {
     transfer_list::<Nep17TransferKey>(
-        store,
+        snapshot,
         prefix,
         script_hash,
         start,
@@ -379,15 +463,8 @@ pub(super) struct TokenStandard {
     /// Balance, sent and received database prefixes of the standard.
     pub prefixes: fn() -> (u8, u8, u8),
     /// Reads one direction (sent or received) of the transfer history.
-    pub transfers: fn(
-        &dyn neo_storage::persistence::Store,
-        u8,
-        &UInt160,
-        u64,
-        u64,
-        u8,
-        usize,
-    ) -> Result<Value, RpcError>,
+    pub transfers:
+        fn(&dyn StoreSnapshot, u8, &UInt160, u64, u64, u8, usize) -> Result<Value, RpcError>,
 }
 
 pub(super) const NEP_11: TokenStandard = TokenStandard {
@@ -406,6 +483,8 @@ pub(super) const NEP_17: TokenStandard = TokenStandard {
 
 /// Balance key of a token standard as read by the `getnep*balances` methods.
 pub(super) trait BalanceKey: Serializable {
+    /// NEP-11 applies the limit to tokens before collecting asset metadata.
+    const COUNT_TOKENS: bool;
     /// Asset the balance belongs to.
     fn asset(&self) -> UInt160;
     /// Token id of an NEP-11 balance.
@@ -413,6 +492,8 @@ pub(super) trait BalanceKey: Serializable {
 }
 
 impl BalanceKey for Nep11BalanceKey {
+    const COUNT_TOKENS: bool = true;
+
     fn asset(&self) -> UInt160 {
         self.asset_script_hash
     }
@@ -423,6 +504,8 @@ impl BalanceKey for Nep11BalanceKey {
 }
 
 impl BalanceKey for Nep17BalanceKey {
+    const COUNT_TOKENS: bool = false;
+
     fn asset(&self) -> UInt160 {
         self.asset_script_hash
     }
@@ -440,142 +523,737 @@ pub(super) struct AssetBalances {
     pub entries: Vec<Map<String, Value>>,
 }
 
-/// `assethash`, `name`, `symbol` and `decimals` of a tracked asset, or `None`
-/// when it is not a deployed contract or does not answer `symbol`/`decimals`.
-fn asset_head(
-    snapshot: &neo_storage::persistence::PersistenceDataCache,
-    settings: &neo_protocol::ProtocolSettings,
-    asset: &UInt160,
-    remaining_vm_gas: &mut i64,
-) -> Result<Option<Map<String, Value>>, RpcError> {
-    if *remaining_vm_gas <= 0 {
-        return Ok(None);
+/// Page within one account's snapshot. Only the balance caller can tell which
+/// rows count toward its limit. Transfers must finish their boundary timestamp.
+fn tracker_rows<'a>(
+    snapshot: &'a dyn StoreSnapshot,
+    prefix: &'a [u8],
+    direction: SeekDirection,
+    mut cursor: Option<Vec<u8>>,
+    max_results: usize,
+) -> impl Iterator<Item = (Vec<u8>, Vec<u8>)> + 'a {
+    const MAX_PAGE: usize = 64;
+    let initial_page = match direction {
+        SeekDirection::Forward => max_results,
+        SeekDirection::Backward => max_results.saturating_add(1),
     }
-    let Some(contract) = ContractManagement::get_contract_from_snapshot(snapshot, asset)
-        .map_err(|err| internal_error(err.to_string()))?
-    else {
-        return Ok(None);
-    };
-    let Some((symbol, decimals)) =
-        query_asset_metadata_budgeted(snapshot, settings, asset, remaining_vm_gas)
-    else {
-        return Ok(None);
-    };
-
-    Ok(Some(Map::from_iter([
-        ("assethash".to_string(), Value::String(asset.to_string())),
-        ("name".to_string(), json!(contract.manifest.name)),
-        ("symbol".to_string(), Value::String(symbol)),
-        ("decimals".to_string(), Value::String(decimals.to_string())),
-    ])))
+    .min(MAX_PAGE);
+    let mut remaining = max_results;
+    let mut page_size = initial_page;
+    std::iter::from_fn(move || {
+        if page_size == 0 {
+            return None;
+        }
+        // A full transfer result can only be displaced by another key from
+        // its boundary timestamp. The cursor remains strictly exclusive.
+        let scope = if direction == SeekDirection::Backward && remaining == 0 {
+            cursor.as_deref()?.get(..TRANSFER_TIME_END)?
+        } else {
+            prefix
+        };
+        let page =
+            snapshot.seek_limited_bytes(Some(scope), cursor.as_deref(), direction, page_size);
+        remaining = remaining.saturating_sub(page.len());
+        page_size = if page.len() < page_size {
+            0
+        } else if direction == SeekDirection::Backward && remaining > 0 {
+            remaining.saturating_add(1).min(MAX_PAGE)
+        } else {
+            // Grow past skipped balances or a transfer tie. A short transfer
+            // lookahead page should not reset the width of a large scan.
+            (page_size * 2).max(initial_page).min(MAX_PAGE)
+        };
+        if page_size != 0 {
+            cursor = page.last().map(|(key, _)| key.clone());
+        }
+        Some(page)
+    })
+    .flatten()
 }
 
-/// The balances stored for the requested account, grouped by asset. The scan is
-/// bounded by the configured `max_results`.
+enum BalanceDeployment {
+    Owned(ContractState),
+    Shared(Arc<ContractState>),
+}
+
+impl BalanceDeployment {
+    fn contract(&self) -> &ContractState {
+        match self {
+            Self::Owned(contract) => contract,
+            Self::Shared(contract) => contract,
+        }
+    }
+}
+
+#[cfg(test)]
+pub(super) fn asset_row(
+    context: &BalanceContext<'_>,
+    settings: &neo_protocol::ProtocolSettings,
+    asset: &UInt160,
+    contract: ContractState,
+    remaining_vm_gas: &mut i64,
+) -> Option<AssetBalances> {
+    asset_row_deployment(
+        context,
+        settings,
+        asset,
+        BalanceDeployment::Owned(contract),
+        remaining_vm_gas,
+    )
+}
+
+fn asset_row_deployment(
+    context: &BalanceContext<'_>,
+    settings: &neo_protocol::ProtocolSettings,
+    asset: &UInt160,
+    deployment: BalanceDeployment,
+    remaining_vm_gas: &mut i64,
+) -> Option<AssetBalances> {
+    let token_id = if *asset == GasToken::contract_hash() {
+        Some(GasToken::ID)
+    } else if *asset == NeoToken::contract_hash() {
+        Some(NeoToken::ID)
+    } else {
+        None
+    };
+    let contract = deployment.contract();
+    let abi = &contract.manifest.abi;
+    // The normal native ABI is ordered decimals before symbol. Resolve the
+    // actual syscall only for conflicting offsets or a non-native stored ID.
+    let by_offset = token_id.is_some()
+        && contract.hash == *asset
+        && (contract.id >= 0
+            || matches!(
+                (abi.get_method_ref("decimals", 0), abi.get_method_ref("symbol", 0)),
+                (Some(d), Some(s)) if d.offset >= s.offset
+            ));
+    let (name, (symbol, decimals)) = if by_offset {
+        let gas = (*remaining_vm_gas).clamp(0, TEST_MODE_GAS);
+        if gas == 0 {
+            return None;
+        }
+        let (fee, stack) =
+            neo_execution::application_engine::contract::run_rpc_native_token_metadata(
+                context.snapshot,
+                context.block(settings)?,
+                settings,
+                *asset,
+                gas,
+                crate::session::DEFAULT_RPC_VM_TIMEOUT,
+            )
+            .ok()?;
+        *remaining_vm_gas = remaining_vm_gas.saturating_sub(fee.max(0));
+        let stack = stack?;
+        let [.., decimals, symbol] = stack.as_slice() else {
+            return None;
+        };
+        let metadata = decode_asset_metadata(symbol, decimals)?;
+        let name = match deployment {
+            BalanceDeployment::Owned(c) => c.manifest.name,
+            BalanceDeployment::Shared(c) => c.manifest.name.clone(),
+        };
+        (name, metadata)
+    } else {
+        let is_canonical_native = token_id == Some(contract.id) && contract.hash == *asset;
+        if is_canonical_native {
+            context.block(settings)?;
+        }
+        let (name_src, native) = match deployment {
+            BalanceDeployment::Shared(shared) => {
+                let native = is_canonical_native.then(|| Arc::clone(&shared));
+                (BalanceDeployment::Shared(shared), native)
+            }
+            BalanceDeployment::Owned(owned) => {
+                if is_canonical_native {
+                    let shared = Arc::new(owned);
+                    (BalanceDeployment::Shared(Arc::clone(&shared)), Some(shared))
+                } else {
+                    (BalanceDeployment::Owned(owned), None)
+                }
+            }
+        };
+        let metadata =
+            query_asset_metadata_budgeted(context, settings, asset, remaining_vm_gas, native)?;
+        let name = match name_src {
+            BalanceDeployment::Owned(owned) => owned.manifest.name,
+            BalanceDeployment::Shared(shared) => shared.manifest.name.clone(),
+        };
+        (name, metadata)
+    };
+    Some(AssetBalances {
+        head: Map::from_iter([
+            ("assethash".to_string(), Value::String(asset.to_string())),
+            ("name".to_string(), Value::String(name)),
+            ("symbol".to_string(), Value::from(symbol)),
+            ("decimals".to_string(), Value::String(decimals)),
+        ]),
+        entries: Vec::new(),
+    })
+}
+
+// Recover the v3.11.6 MemoryReader diagnostic only on a failed row.
+// The shared codec still reports IoError::Format and never echoes stored bytes.
+#[cold]
+fn balance_decode_error(reader: &MemoryReader<'_>) -> RpcError {
+    use neo_primitives::codec::var_int::read_var_int_prefix;
+
+    let wanted = match read_var_int_prefix(reader.as_slice()) {
+        Some((len, _)) if len > MAX_AMOUNT_BYTES as u64 => {
+            return RpcError::internal_server_error().with_data(format!(
+                "VarInt value is greater than max: {len}/{MAX_AMOUNT_BYTES}"
+            ));
+        }
+        Some((len, width)) if len > (reader.len() - width) as u64 => len,
+        Some(_) => 4, // LastUpdatedBlock follows a complete amount.
+        None => match reader.as_slice().first() {
+            Some(0xfd) => 2,
+            Some(0xfe) => 4,
+            Some(0xff) => 8,
+            _ => 1,
+        },
+    };
+    record_boundary_error(reader.position(), wanted, reader.len())
+}
+
+fn record_boundary_error(position: usize, wanted: u64, length: usize) -> RpcError {
+    RpcError::internal_server_error().with_data(format!(
+        "Position {position} + Wanted {wanted} is exceeded boundary({length})"
+    ))
+}
+
+enum DeploymentRead {
+    Empty,
+    Hit(Arc<ContractState>),
+    Miss(Box<[u8]>),
+}
+
+// The tracker looks up each deployment before its per-asset metadata call.
+// An absent contract is skipped. A present but empty record is corrupt.
+// Canonical NEO and GAS deployments are reused across requests on the same
+// RpcServer only when the full stored deployment bytes match byte-for-byte.
+fn balance_deployment(
+    server: &RpcServer,
+    snapshot: &PersistenceDataCache,
+    asset: &UInt160,
+) -> Result<Option<BalanceDeployment>, RpcError> {
+    let key = StorageKey::create_with_uint160(ContractManagement::ID, PREFIX_CONTRACT, asset);
+    let Some((slot, expected_id)) = native_deployment_slot(asset) else {
+        let Some(item) = snapshot.get(&key) else {
+            return Ok(None);
+        };
+        let bytes = item.value_bytes();
+        if bytes.is_empty() {
+            return Err(record_boundary_error(0, 1, 0));
+        }
+        return ContractManagement::deserialize_contract_state(&bytes)
+            .map(|contract| Some(BalanceDeployment::Owned(contract)))
+            .map_err(internal_error);
+    };
+    let cached = server.native_token_deployments[slot]
+        .try_read()
+        .and_then(|guard| guard.clone());
+    let Some(read) = snapshot.with_value_bytes(&key, |bytes| {
+        if bytes.is_empty() {
+            DeploymentRead::Empty
+        } else if let Some(entry) = cached.as_ref()
+            && entry.bytes.as_ref() == bytes
+        {
+            DeploymentRead::Hit(Arc::clone(&entry.contract))
+        } else {
+            DeploymentRead::Miss(Box::<[u8]>::from(bytes))
+        }
+    }) else {
+        return Ok(None);
+    };
+    match read {
+        DeploymentRead::Empty => Err(record_boundary_error(0, 1, 0)),
+        DeploymentRead::Hit(contract) => Ok(Some(BalanceDeployment::Shared(contract))),
+        DeploymentRead::Miss(bytes) => {
+            let contract =
+                ContractManagement::deserialize_contract_state(&bytes).map_err(internal_error)?;
+            if bytes.len() <= MAX_STORAGE_VALUE_SIZE
+                && contract.id == expected_id
+                && contract.hash == *asset
+            {
+                let shared = Arc::new(contract);
+                let entry = Arc::new(CachedNativeDeployment {
+                    bytes,
+                    contract: Arc::clone(&shared),
+                });
+                let previous = server.native_token_deployments[slot]
+                    .try_write()
+                    .and_then(|mut guard| guard.replace(entry));
+                drop(previous);
+                return Ok(Some(BalanceDeployment::Shared(shared)));
+            }
+            Ok(Some(BalanceDeployment::Owned(contract)))
+        }
+    }
+}
+
+pub(crate) fn canonical_native_deployment(
+    server: &RpcServer,
+    snapshot: &PersistenceDataCache,
+    asset: &UInt160,
+) -> Option<Arc<ContractState>> {
+    let (_, expected_id) = native_deployment_slot(asset)?;
+    match balance_deployment(server, snapshot, asset).ok()?? {
+        BalanceDeployment::Shared(contract)
+            if contract.id == expected_id && contract.hash == *asset =>
+        {
+            Some(contract)
+        }
+        _ => None,
+    }
+}
+
+const MAX_VIEW_CACHED_ASSET_METADATA: usize = 512;
+
+#[derive(Clone)]
+pub(super) struct CachedAssetHead {
+    pub(super) asset: UInt160,
+    pub(super) name: String,
+    pub(super) symbol: Option<String>,
+    pub(super) decimals: String,
+    /// Pre-serialized `"{\"assethash\":...,\"name\":...,\"symbol\":...,\"decimals\":..."`
+    /// without the closing brace so raw NEP-17/NEP-11 responses append fields directly.
+    pub(super) json_head_prefix: Arc<[u8]>,
+}
+
+impl CachedAssetHead {
+    fn new(asset: UInt160, name: String, symbol: Option<String>, decimals: String) -> Arc<Self> {
+        let mut buf = Vec::with_capacity(128);
+        buf.extend_from_slice(b"{\"assethash\":\"");
+        let _ = std::io::Write::write_fmt(&mut buf, format_args!("{asset}"));
+        buf.extend_from_slice(b"\",\"name\":");
+        let _ = serde_json::to_writer(&mut buf, &name);
+        buf.extend_from_slice(b",\"symbol\":");
+        match &symbol {
+            Some(sym) => {
+                let _ = serde_json::to_writer(&mut buf, sym);
+            }
+            None => buf.extend_from_slice(b"null"),
+        }
+        buf.extend_from_slice(b",\"decimals\":");
+        let _ = serde_json::to_writer(&mut buf, &decimals);
+        Arc::new(Self {
+            asset,
+            name,
+            symbol,
+            decimals,
+            json_head_prefix: buf.into(),
+        })
+    }
+}
+
+pub(super) struct RawBalanceEntry {
+    pub(super) amount_le: Vec<u8>,
+    pub(super) last_updated_block: u32,
+    pub(super) token_id: Option<String>,
+}
+
+pub(super) struct RawAssetBalances {
+    pub(super) head: Arc<CachedAssetHead>,
+    pub(super) entries: Vec<RawBalanceEntry>,
+}
+
+#[derive(Clone)]
+enum CachedAssetMetadata {
+    Absent,
+    MetadataFailed {
+        fee_consumed: i64,
+    },
+    Present {
+        head: Arc<CachedAssetHead>,
+        fee_consumed: i64,
+    },
+}
+
+#[inline]
+pub(super) fn write_signed_le_decimal(bytes: &[u8], out: &mut Vec<u8>) {
+    if bytes.is_empty() {
+        out.push(b'0');
+        return;
+    }
+    if bytes.len() <= 16 {
+        let fill = if (bytes[bytes.len() - 1] & 0x80) != 0 {
+            0xFF
+        } else {
+            0x00
+        };
+        let mut buf = [fill; 16];
+        buf[..bytes.len()].copy_from_slice(bytes);
+        let value = i128::from_le_bytes(buf);
+        let mut dec = [0u8; 40];
+        let mut pos = dec.len();
+        let mut n = value.unsigned_abs();
+        if n == 0 {
+            out.push(b'0');
+            return;
+        }
+        while n > 0 {
+            pos -= 1;
+            dec[pos] = b'0' + (n % 10) as u8;
+            n /= 10;
+        }
+        if value < 0 {
+            pos -= 1;
+            dec[pos] = b'-';
+        }
+        out.extend_from_slice(&dec[pos..]);
+        return;
+    }
+    out.extend_from_slice(BigInt::from_signed_bytes_le(bytes).to_string().as_bytes());
+}
+
+#[derive(Default)]
+pub(crate) struct AssetMetadataCache {
+    inner: parking_lot::RwLock<
+        Option<(
+            (usize, u64),
+            std::collections::HashMap<UInt160, CachedAssetMetadata>,
+        )>,
+    >,
+}
+
+impl AssetMetadataCache {
+    fn get(&self, view: (usize, u64), asset: &UInt160) -> Option<CachedAssetMetadata> {
+        self.inner.try_read().and_then(|guard| {
+            guard
+                .as_ref()
+                .filter(|(cached_view, _)| *cached_view == view)
+                .and_then(|(_, entries)| entries.get(asset).cloned())
+        })
+    }
+
+    fn insert(&self, view: (usize, u64), asset: UInt160, entry: CachedAssetMetadata) {
+        if let Some(mut guard) = self.inner.try_write() {
+            let (_, entries) = if guard
+                .as_ref()
+                .is_some_and(|(cached_view, _)| *cached_view == view)
+            {
+                guard.as_mut().expect("verified Some")
+            } else {
+                guard.insert((view, std::collections::HashMap::new()))
+            };
+            if entries.len() < MAX_VIEW_CACHED_ASSET_METADATA || entries.contains_key(&asset) {
+                entries.insert(asset, entry);
+            }
+        }
+    }
+}
+
+fn asset_balances_from_parts(
+    asset: &UInt160,
+    name: String,
+    symbol: Option<String>,
+    decimals: String,
+) -> AssetBalances {
+    AssetBalances {
+        head: Map::from_iter([
+            ("assethash".to_string(), Value::String(asset.to_string())),
+            ("name".to_string(), Value::String(name)),
+            ("symbol".to_string(), Value::from(symbol)),
+            ("decimals".to_string(), Value::String(decimals)),
+        ]),
+        entries: Vec::new(),
+    }
+}
+
+/// The balances stored for the requested account, grouped by asset, in lightweight
+/// raw form so JSON-RPC raw callbacks avoid intermediate `serde_json::Map` trees.
+pub(super) fn asset_balances_raw<K: BalanceKey>(
+    server: &RpcServer,
+    params: &[Value],
+    standard: TokenStandard,
+) -> Result<(UInt160, Vec<RawAssetBalances>), RpcError> {
+    use neo_storage::persistence::StoreCache;
+    use neo_storage::persistence::data_cache::DataCacheConfig;
+
+    let service = tracker_service(server)?;
+    if !(standard.enabled)(service.settings()) {
+        return Err(RpcError::method_not_found().with_data(format!("{}balances", standard.family)));
+    }
+
+    let system = server.system();
+    let settings = system.settings();
+    let script_hash = parse_address_param(params, settings.address_version)?;
+    let max_results = service.settings().max_results as usize;
+    if max_results == 0 {
+        return Ok((script_hash, Vec::new()));
+    }
+
+    let mut prefix = [0u8; 1 + UInt160::LENGTH];
+    prefix[0] = (standard.prefixes)().0;
+    prefix[1..].copy_from_slice(script_hash.as_byte_slice());
+    // Collect bounded rows from the tracker store and drop its snapshot
+    // immediately so two MDBX read transactions are never held across VM calls.
+    let raw_balances: Vec<(Vec<u8>, Vec<u8>)> = {
+        let tracker = service.store().try_snapshot().map_err(internal_error)?;
+        tracker_rows(
+            tracker.as_ref(),
+            &prefix,
+            SeekDirection::Forward,
+            None,
+            max_results,
+        )
+        .collect()
+    };
+    if raw_balances.is_empty() {
+        return Ok((script_hash, Vec::new()));
+    }
+
+    let mut chain_snapshot = Some(system.store().try_snapshot().map_err(internal_error)?);
+    let view = chain_snapshot.as_ref().and_then(|s| s.pinned_rpc_view());
+    let mut chain_cache: Option<StoreCache> = None;
+    let mut assets: BTreeMap<[u8; UInt160::LENGTH], Option<RawAssetBalances>> = BTreeMap::new();
+    let mut last_missing = None;
+    let mut remaining = max_results;
+    let mut remaining_vm_gas: i64 = TEST_MODE_GAS.saturating_mul(10);
+    for (raw_key, raw_value) in raw_balances {
+        let key = K::deserialize(&mut MemoryReader::new(&raw_key[1..]))
+            .map_err(|e| RpcError::internal_server_error().with_data(e.to_string()))?;
+        let mut reader = MemoryReader::new(&raw_value);
+        let (amount, last_updated_block) =
+            TokenBalance::read_parts(&mut reader).map_err(|_| balance_decode_error(&reader))?;
+        let asset = key.asset();
+        if K::COUNT_TOKENS && last_missing == Some(asset) {
+            continue;
+        }
+        let row = match assets.entry(asset.as_bytes()) {
+            Entry::Occupied(row) => row.into_mut(),
+            Entry::Vacant(row) => {
+                if remaining_vm_gas <= 0 {
+                    break;
+                }
+                let can_use_view_cache = view.is_some() && remaining_vm_gas >= TEST_MODE_GAS;
+                let cached = if can_use_view_cache {
+                    server
+                        .asset_metadata_cache
+                        .get(view.expect("verified Some"), &asset)
+                } else {
+                    None
+                };
+                let metadata: Option<RawAssetBalances> = match cached {
+                    Some(CachedAssetMetadata::Absent) => {
+                        last_missing = Some(asset);
+                        continue;
+                    }
+                    Some(CachedAssetMetadata::MetadataFailed { fee_consumed }) => {
+                        remaining_vm_gas = remaining_vm_gas.saturating_sub(fee_consumed.max(0));
+                        None
+                    }
+                    Some(CachedAssetMetadata::Present { head, fee_consumed }) => {
+                        remaining_vm_gas = remaining_vm_gas.saturating_sub(fee_consumed.max(0));
+                        Some(RawAssetBalances {
+                            head,
+                            entries: Vec::new(),
+                        })
+                    }
+                    None => {
+                        let chain = chain_cache.get_or_insert_with(|| {
+                            StoreCache::new_from_snapshot_with_config(
+                                chain_snapshot
+                                    .take()
+                                    .expect("chain_snapshot moved once into StoreCache"),
+                                DataCacheConfig {
+                                    enable_hot_key_cache: false,
+                                    track_reads_in_write_cache: false,
+                                    ..DataCacheConfig::default()
+                                },
+                            )
+                        });
+                        let snapshot = chain.data_cache();
+                        let context = BalanceContext::new(snapshot);
+                        let gas_before = remaining_vm_gas;
+                        let Some(deployment) = balance_deployment(server, snapshot, &asset)? else {
+                            if can_use_view_cache {
+                                server.asset_metadata_cache.insert(
+                                    view.expect("verified Some"),
+                                    asset,
+                                    CachedAssetMetadata::Absent,
+                                );
+                            }
+                            last_missing = Some(asset);
+                            continue;
+                        };
+                        let row_opt = if deployment.contract().hash != asset
+                            && (asset == GasToken::contract_hash()
+                                || asset == NeoToken::contract_hash())
+                        {
+                            None
+                        } else {
+                            asset_row_deployment(
+                                &context,
+                                settings,
+                                &asset,
+                                deployment,
+                                &mut remaining_vm_gas,
+                            )
+                        };
+                        let head_opt = row_opt.map(|r| {
+                            let name = r
+                                .head
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_string();
+                            let symbol = r
+                                .head
+                                .get("symbol")
+                                .and_then(Value::as_str)
+                                .map(ToOwned::to_owned);
+                            let decimals = r
+                                .head
+                                .get("decimals")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_string();
+                            CachedAssetHead::new(asset, name, symbol, decimals)
+                        });
+                        if can_use_view_cache {
+                            let fee_consumed = gas_before.saturating_sub(remaining_vm_gas).max(0);
+                            let entry = match &head_opt {
+                                Some(head) => CachedAssetMetadata::Present {
+                                    head: Arc::clone(head),
+                                    fee_consumed,
+                                },
+                                None => CachedAssetMetadata::MetadataFailed { fee_consumed },
+                            };
+                            server.asset_metadata_cache.insert(
+                                view.expect("verified Some"),
+                                asset,
+                                entry,
+                            );
+                        }
+                        head_opt.map(|head| RawAssetBalances {
+                            head,
+                            entries: Vec::new(),
+                        })
+                    }
+                };
+                if metadata.is_none() && !K::COUNT_TOKENS {
+                    continue;
+                }
+                row.insert(metadata)
+            }
+        };
+        if let Some(row) = row {
+            row.entries.push(RawBalanceEntry {
+                amount_le: amount.to_vec(),
+                last_updated_block,
+                token_id: key.token_id(),
+            });
+        }
+        remaining -= 1;
+        if remaining == 0 {
+            break;
+        }
+    }
+    // Release the chain snapshot before the caller formats JSON.
+    drop(chain_cache);
+    drop(chain_snapshot);
+
+    Ok((script_hash, assets.into_values().flatten().collect()))
+}
+
+/// The balances stored for the requested account, grouped by asset.
 pub(super) fn asset_balances<K: BalanceKey>(
     server: &RpcServer,
     params: &[Value],
     standard: TokenStandard,
 ) -> Result<(UInt160, Vec<AssetBalances>), RpcError> {
-    let service = tracker_service(server)?;
-    if !(standard.enabled)(service.settings()) {
-        return Err(RpcError::method_not_found());
-    }
-
-    let address_version = server.system().settings().address_version;
-    let script_hash = parse_address_param(
-        params,
-        0,
-        &format!("{}balances", standard.family),
-        address_version,
-    )?;
-    let max_results = service.settings().max_results as usize;
-
-    // R-6: bound the scan itself - the contract/metadata lookups below drop
-    // rows, so the raw read must never be unbounded.
-    let (balance_prefix, _, _) = (standard.prefixes)();
-    let mut prefix = Vec::with_capacity(1 + UInt160::LENGTH);
-    prefix.push(balance_prefix);
-    prefix.extend_from_slice(script_hash.as_byte_slice());
-    let balances = find_prefix::<K, TokenBalance>(service.store().as_ref(), &prefix, max_results)?;
-
-    let store_cache = server.system().store_cache();
-    let snapshot = Arc::new(store_cache.data_cache().clone());
-    let system = server.system();
-    let settings = system.settings();
-    let mut assets: BTreeMap<Vec<u8>, AssetBalances> = BTreeMap::new();
-    // Cap aggregate VM GAS spent across distinct asset metadata invocations in one RPC call
-    // so spamming 1,000 malicious 50-GAS tokens cannot amplify into 50,000 GAS of execution.
-    let mut remaining_vm_gas: i64 = TEST_MODE_GAS.saturating_mul(10);
-    for (key, value) in balances {
-        let mut entry = Map::from_iter([
-            (
-                "amount".to_string(),
-                Value::String(value.balance.to_string()),
-            ),
-            (
-                "lastupdatedblock".to_string(),
-                json!(value.last_updated_block),
-            ),
-        ]);
-        if let Some(token_id) = key.token_id() {
-            entry.insert("tokenid".to_string(), Value::String(token_id));
-        }
-
-        match assets.entry(key.asset().to_bytes()) {
-            Entry::Occupied(row) => row.into_mut(),
-            Entry::Vacant(row) => {
-                let Some(head) =
-                    asset_head(&snapshot, settings, &key.asset(), &mut remaining_vm_gas)?
-                else {
-                    continue;
-                };
-                row.insert(AssetBalances {
-                    head,
-                    entries: Vec::new(),
-                })
+    let (script_hash, raw_assets) = asset_balances_raw::<K>(server, params, standard)?;
+    let converted = raw_assets
+        .into_iter()
+        .map(|raw| {
+            let mut row = asset_balances_from_parts(
+                &raw.head.asset,
+                raw.head.name.clone(),
+                raw.head.symbol.clone(),
+                raw.head.decimals.clone(),
+            );
+            row.entries.reserve(raw.entries.len());
+            for entry in raw.entries {
+                let mut amount_str = Vec::with_capacity(32);
+                write_signed_le_decimal(&entry.amount_le, &mut amount_str);
+                let mut map = Map::from_iter([
+                    (
+                        "amount".to_string(),
+                        Value::String(String::from_utf8(amount_str).expect("ASCII decimal")),
+                    ),
+                    (
+                        "lastupdatedblock".to_string(),
+                        json!(entry.last_updated_block),
+                    ),
+                ]);
+                if let Some(token_id) = entry.token_id {
+                    map.insert("tokenid".to_string(), Value::String(token_id));
+                }
+                row.entries.push(map);
             }
-        }
-        .entries
-        .push(entry);
-    }
-
-    Ok((script_hash, assets.into_values().collect()))
+            row
+        })
+        .collect();
+    Ok((script_hash, converted))
 }
 
 #[cfg(test)]
 pub(super) fn query_asset_metadata(
-    snapshot: &neo_storage::persistence::PersistenceDataCache,
+    snapshot: &PersistenceDataCache,
     settings: &neo_protocol::ProtocolSettings,
     asset: &UInt160,
-) -> Option<(String, u32)> {
+) -> Option<(Option<String>, String)> {
     let mut budget = TEST_MODE_GAS;
-    query_asset_metadata_budgeted(snapshot, settings, asset, &mut budget)
+    query_asset_metadata_budgeted(
+        &BalanceContext::new(snapshot),
+        settings,
+        asset,
+        &mut budget,
+        None,
+    )
 }
 
 pub(super) fn query_asset_metadata_budgeted(
-    snapshot: &neo_storage::persistence::PersistenceDataCache,
+    context: &BalanceContext<'_>,
     settings: &neo_protocol::ProtocolSettings,
     asset: &UInt160,
     remaining_vm_gas: &mut i64,
-) -> Option<(String, u32)> {
+    native: Option<Arc<ContractState>>,
+) -> Option<(Option<String>, String)> {
     let per_call_gas = (*remaining_vm_gas).clamp(0, TEST_MODE_GAS);
     if per_call_gas <= 0 {
         return None;
     }
+    let block = context.block(settings)?;
     let mut script = ScriptBuilder::new();
     emit_contract_call(&mut script, asset, "decimals").ok()?;
     emit_contract_call(&mut script, asset, "symbol").ok()?;
 
-    let engine = TrackerBase::run_script(
-        snapshot,
-        None,
-        settings,
-        per_call_gas,
-        &script.to_array(),
-        None,
-    )
-    .ok()?;
+    // A fault can consume GAS too. Retain the engine long enough to debit
+    // this request's budget, then discard every non-HALT result as before.
+    let script = script.into_array();
+    let engine = if let Some(native) = native {
+        TrackerBase::run_native_metadata(
+            context.snapshot,
+            block,
+            settings,
+            per_call_gas,
+            script,
+            native,
+        )
+        .ok()?
+    } else {
+        TrackerBase::run_script_allow_fault(
+            context.snapshot,
+            Some(block),
+            settings,
+            per_call_gas,
+            &script,
+            None,
+        )
+        .ok()?
+    };
     *remaining_vm_gas = remaining_vm_gas.saturating_sub(engine.fee_consumed().max(0));
     if engine.state() != VMState::HALT {
         return None;
@@ -584,10 +1262,25 @@ pub(super) fn query_asset_metadata_budgeted(
     let result_stack = engine.result_stack();
     let symbol_item = result_stack.peek(0).ok()?;
     let decimals_item = result_stack.peek(1).ok()?;
+    decode_asset_metadata(symbol_item, decimals_item)
+}
 
-    let symbol_bytes = symbol_item.as_bytes().ok()?;
-    let symbol = String::from_utf8(symbol_bytes).ok()?;
-    let decimals = decimals_item.as_integer().ok()?.to_u32()?;
+fn decode_asset_metadata(
+    symbol_item: &StackItem,
+    decimals_item: &StackItem,
+) -> Option<(Option<String>, String)> {
+    // v3.11.6 uses GetString() and GetInteger().ToString(). A null symbol
+    // is valid, and decimals preserve the full signed VM integer range.
+    let symbol = if matches!(symbol_item, StackItem::Null) {
+        None
+    } else {
+        let bytes = super::property_bytes(symbol_item).ok()?;
+        Some(String::from_utf8(bytes.into_owned()).ok()?)
+    };
+    let decimals = match decimals_item {
+        StackItem::Integer(value) => value.to_string(),
+        _ => decimals_item.as_integer().ok()?.to_string(),
+    };
 
     Some((symbol, decimals))
 }
@@ -597,8 +1290,8 @@ pub(super) fn emit_contract_call(
     contract: &UInt160,
     method: &str,
 ) -> Result<(), RpcError> {
-    builder.emit_opcode(OpCode::PUSH0);
-    builder.emit_opcode(OpCode::NEWARRAY);
+    // Match EmitDynamicCall's empty argument list and its exact VM fee.
+    builder.emit_opcode(OpCode::NEWARRAY0);
     crate::rpc_helpers::emit_contract_invocation(builder, contract, method, CallFlags::ALL)
 }
 

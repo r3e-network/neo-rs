@@ -1,7 +1,10 @@
-use crate::serialization::stack_item_json::stack_item_rpc_json_deferred_size_check;
+use crate::serialization::stack_item_json::{
+    render_invoke_stack_item, stack_item_rpc_json_deferred_size_check,
+};
 use neo_cryptography::Base64;
 use neo_execution::application_engine::ApplicationEngine;
 use neo_execution::contract_parameter::{ContractParameter, ContractParameterValue};
+use neo_execution::iterators::IteratorInterop;
 use neo_primitives::CallFlags;
 use neo_primitives::UInt160;
 use neo_protocol::payloads::Signer;
@@ -15,7 +18,7 @@ use crate::model::signers_and_witnesses::SignersAndWitnesses;
 use crate::parameter_converter::{ConversionContext, ParameterConverter};
 use crate::rpc_error::RpcError;
 pub(super) use crate::rpc_helpers::{
-    expect_string_param, expect_u32_param, internal_error, invalid_params,
+    expect_string_param, internal_error, invalid_params, invalid_read_value,
 };
 use crate::rpc_server::RpcServer;
 use crate::session::Session;
@@ -27,9 +30,17 @@ pub(super) fn parse_contract_parameters(
         None | Some(Value::Null) => Ok(Vec::new()),
         Some(Value::Array(values)) => values
             .iter()
-            .map(|value| ContractParameter::from_json(value).map_err(invalid_params))
+            .enumerate()
+            .map(|(index, value)| {
+                if !value.is_object() {
+                    return Err(invalid_params(format!(
+                        "Invalid ContractParameter at [{index}]"
+                    )));
+                }
+                ContractParameter::from_json(value).map_err(invalid_params)
+            })
             .collect(),
-        Some(_) => Err(invalid_params("args must be an array")),
+        Some(other) => Err(invalid_read_value("Invalid Addresses", other)),
     }
 }
 
@@ -51,6 +62,12 @@ pub(super) fn parse_signers_and_witnesses(
     };
     if token_value.is_null() {
         return Ok((None, None));
+    }
+    if !token_value.is_array() {
+        return Err(invalid_read_value(
+            "Invalid SignersAndWitnesses",
+            token_value,
+        ));
     }
     let ctx = ConversionContext::new(server.system().settings().address_version);
     let parsed = ParameterConverter::convert::<SignersAndWitnesses>(token_value, &ctx)?;
@@ -145,20 +162,8 @@ pub(crate) fn contract_parameter_to_stack_value(
     }
 }
 
-/// Default byte budget for one RPC response's materialised stack values.
-///
-/// Without a shared budget a single invoke can force the node to build an
-/// arbitrarily large JSON tree (result stack plus every notification state
-/// entry) regardless of the per-item `MaxStackSize` check.
+/// Local byte ceiling for each independently budgeted response section.
 pub(super) const DEFAULT_RESPONSE_BUDGET_BYTES: usize = 2 * 1024 * 1024;
-
-pub(super) enum IteratorRenderMode<'a> {
-    Session(&'a mut Session),
-    Inline {
-        session: &'a mut Session,
-        max_items: usize,
-    },
-}
 
 /// Converts a stack item to JSON, charging the conversion against the
 /// response-wide `remaining_budget`.
@@ -171,17 +176,103 @@ pub(super) fn stack_item_to_json(
     session: Option<&mut Session>,
     remaining_budget: &mut usize,
 ) -> Result<Value, RpcError> {
-    let mut mode = session.map(IteratorRenderMode::Session);
-    stack_item_to_json_with_mode(item, &mut mode, None, remaining_budget, 0)
+    stack_item_to_json_inner(item, session, None, remaining_budget)
 }
 
-/// Converts a stack item to JSON using an explicit iterator rendering mode.
-pub(super) fn stack_item_to_json_with_mode(
+pub(super) fn invoke_stack_to_json(
+    items: &[StackItem],
+    mut session: Option<&mut Session>,
+    max_item_size: usize,
+    remaining_budget: &mut usize,
+) -> Vec<Value> {
+    let mut entries: Vec<Value> = Vec::with_capacity(items.len());
+    let mut oversized: Option<(&StackItem, usize)> = None;
+    for item in items {
+        // This stack belongs to an idle, unpublished session. Pure scalars
+        // can only reduce the budget. Forget the failure before any other
+        // compound, mutable buffer or iterator can affect the result.
+        if let Some((previous, index)) = oversized
+            && !matches!(
+                item,
+                StackItem::Null
+                    | StackItem::Integer(_)
+                    | StackItem::Boolean(_)
+                    | StackItem::ByteString(_)
+                    | StackItem::Pointer(_)
+            )
+        {
+            let repeated = match (previous, item) {
+                (StackItem::Array(a), StackItem::Array(b)) => a.id() == b.id(),
+                (StackItem::Struct(a), StackItem::Struct(b)) => a.id() == b.id(),
+                (StackItem::Map(a), StackItem::Map(b)) => a.id() == b.id(),
+                _ => false,
+            };
+            if repeated {
+                entries.push(entries[index].clone());
+                continue;
+            }
+            oversized = None;
+        }
+        match invoke_stack_item_to_json(
+            item,
+            session.as_deref_mut(),
+            max_item_size,
+            remaining_budget,
+        ) {
+            Ok(value) => entries.push(value),
+            Err(error) => {
+                if *remaining_budget != 0
+                    && error.message() == "Max size reached."
+                    && matches!(
+                        item,
+                        StackItem::Array(_) | StackItem::Struct(_) | StackItem::Map(_)
+                    )
+                {
+                    oversized = Some((item, entries.len()));
+                }
+                entries.push(Value::String(format!("error: {}", error.error_message())));
+            }
+        }
+    }
+    entries
+}
+
+/// InvokeResultJsonSerializer charges the exact item size only on success.
+pub(super) fn invoke_stack_item_to_json(
     item: &StackItem,
-    mode: &mut Option<IteratorRenderMode<'_>>,
+    session: Option<&mut Session>,
+    max_item_size: usize,
+    remaining_budget: &mut usize,
+) -> Result<Value, RpcError> {
+    if *remaining_budget == 0 {
+        return Err(stack_item_error("Max size reached."));
+    }
+    let limit = max_item_size.min(*remaining_budget);
+    let mut rendered = render_invoke_stack_item(item, limit).map_err(stack_item_error)?;
+    *remaining_budget -= rendered.bytes;
+    // Neo v3.11.6 decorates only a successfully rendered top-level iterator.
+    // Its handle is outside the item budget, even when sessions are disabled.
+    if let StackItem::InteropInterface(iface) = item
+        && let Some(iterator) = iface.as_any().downcast_ref::<IteratorInterop>()
+        && let Value::Object(obj) = &mut rendered.value
+    {
+        let id = match session {
+            Some(session) => session.register_result_iterator(iterator.id()),
+            None => Some(Uuid::new_v4()),
+        };
+        if let Some(id) = id {
+            obj.insert("interface".into(), Value::String("IIterator".into()));
+            obj.insert("id".into(), Value::String(id.to_string()));
+        }
+    }
+    Ok(rendered.value)
+}
+
+fn stack_item_to_json_inner(
+    item: &StackItem,
+    session: Option<&mut Session>,
     max_size: Option<usize>,
     remaining_budget: &mut usize,
-    inline_depth: usize,
 ) -> Result<Value, RpcError> {
     if *remaining_budget == 0 {
         return Err(stack_item_error("Max size reached."));
@@ -200,93 +291,42 @@ pub(super) fn stack_item_to_json_with_mode(
         }
     };
     charge_response_budget(&value, remaining_budget)?;
-    if mode.is_some() {
-        enrich_interop_interfaces(
-            item,
-            &mut value,
-            mode,
-            max_size,
-            remaining_budget,
-            inline_depth,
-        )?;
+    if let Some(session) = session {
+        enrich_interop_interfaces(item, &mut value, session, remaining_budget)?;
     }
     Ok(value)
 }
 
-/// Converts a single stack item with both a per-item size ceiling and a
-/// shared response-wide `remaining_budget`.
-///
-/// Used by contract verification paths so repeated stack items cannot blow past
-/// `DEFAULT_RESPONSE_BUDGET_BYTES` in aggregate even when each individual item
-/// stays under `max_size`.
+#[cfg(test)]
 pub(super) fn stack_item_to_json_limited(
     item: &StackItem,
     session: Option<&mut Session>,
     max_size: usize,
     remaining_budget: &mut usize,
 ) -> Result<Value, RpcError> {
-    let mut mode = session.map(IteratorRenderMode::Session);
-    stack_item_to_json_with_mode(item, &mut mode, Some(max_size), remaining_budget, 0)
+    stack_item_to_json_inner(item, session, Some(max_size), remaining_budget)
 }
 
 fn enrich_interop_interfaces(
     root_item: &StackItem,
     root_value: &mut Value,
-    mode: &mut Option<IteratorRenderMode<'_>>,
-    max_size: Option<usize>,
+    session: &Session,
     remaining_budget: &mut usize,
-    inline_depth: usize,
 ) -> Result<(), RpcError> {
     let mut work: Vec<(StackItem, &mut Value)> = vec![(root_item.clone(), root_value)];
     while let Some((cur_item, cur_val)) = work.pop() {
         match (cur_item, cur_val) {
             (StackItem::InteropInterface(iface), Value::Object(obj)) => {
-                match mode.as_mut() {
-                    Some(IteratorRenderMode::Session(session)) => {
-                        if let Some(iterator_id) = session.register_iterator_interface(&iface) {
-                            let id_str = iterator_id.to_string();
-                            // Account for `"interface":"IIterator"` and `"id":"<uuid>"` JSON overhead.
-                            let overhead = 25usize.saturating_add(id_str.len());
-                            charge_budget_bytes(overhead, remaining_budget)?;
-                            obj.insert(
-                                "interface".to_string(),
-                                Value::String("IIterator".to_string()),
-                            );
-                            obj.insert("id".to_string(), Value::String(id_str));
-                        }
-                    }
-                    Some(IteratorRenderMode::Inline { session, max_items }) => {
-                        let max_items = *max_items;
-                        if let Some((items, truncated)) =
-                            session.drain_iterator_interface(&iface, max_items)
-                        {
-                            // Account for `"interface":"IIterator","iterator":[...],"truncated":bool`.
-                            let overhead = 55usize.saturating_add(items.len().saturating_mul(2));
-                            charge_budget_bytes(overhead, remaining_budget)?;
-                            let mut rendered = Vec::with_capacity(items.len());
-                            for entry in items {
-                                let mut nested_mode = if inline_depth < 4 {
-                                    Some(IteratorRenderMode::Inline { session, max_items })
-                                } else {
-                                    None
-                                };
-                                rendered.push(stack_item_to_json_with_mode(
-                                    &entry,
-                                    &mut nested_mode,
-                                    max_size,
-                                    remaining_budget,
-                                    inline_depth + 1,
-                                )?);
-                            }
-                            obj.insert(
-                                "interface".to_string(),
-                                Value::String("IIterator".to_string()),
-                            );
-                            obj.insert("iterator".to_string(), Value::Array(rendered));
-                            obj.insert("truncated".to_string(), Value::Bool(truncated));
-                        }
-                    }
-                    None => {}
+                if let Some(iterator_id) = session.register_iterator_interface(&iface) {
+                    let id_str = iterator_id.to_string();
+                    // Account for `"interface":"IIterator"` and `"id":"<uuid>"` JSON overhead.
+                    let overhead = 25usize.saturating_add(id_str.len());
+                    charge_budget_bytes(overhead, remaining_budget)?;
+                    obj.insert(
+                        "interface".to_string(),
+                        Value::String("IIterator".to_string()),
+                    );
+                    obj.insert("id".to_string(), Value::String(id_str));
                 }
             }
             (StackItem::Array(arr), Value::Object(obj)) => {
@@ -373,48 +413,33 @@ fn stack_item_error(message: impl Into<String>) -> RpcError {
     RpcError::with_code(-32603, message.into())
 }
 
-/// Serializes a notification the way every node does: `state` is the JSON of
-/// one `Array` stack item (`{"type":"Array","value":[...]}`), not a bare
-/// array, so the node's own client model and other nodes' clients read it.
-#[cfg(test)]
-pub(super) fn notification_to_json(
-    notification: &NotifyEventArgs,
-    session: Option<&mut Session>,
+/// Neo v3.11.6 charges only the complete state Array. A failed event leaves
+/// room for later notifications and never consumes the result stack budget.
+pub(super) fn invoke_notification_to_json(
+    notification: NotifyEventArgs,
+    max_item_size: usize,
     remaining_budget: &mut usize,
 ) -> Result<Value, RpcError> {
-    let mut mode = session.map(IteratorRenderMode::Session);
-    notification_to_json_with_mode(notification, &mut mode, remaining_budget)
-}
-
-pub(super) fn notification_to_json_with_mode(
-    notification: &NotifyEventArgs,
-    mode: &mut Option<IteratorRenderMode<'_>>,
-    remaining_budget: &mut usize,
-) -> Result<Value, RpcError> {
-    let mut state = Vec::new();
-    for entry in &notification.state {
-        state.push(stack_item_to_json_with_mode(
-            entry,
-            mode,
-            None,
-            remaining_budget,
-            0,
-        )?);
+    if *remaining_budget == 0 {
+        return Err(stack_item_error("Max size reached."));
     }
-    let contract = notification.script_hash.to_string();
-    let wrapper_overhead = json_value_size(&json!({
-        "eventname": notification.event_name,
-        "contract": contract,
-        "state": { "type": "Array", "value": Value::Array(Vec::new()) },
-    }))
-    .saturating_add(state.len().saturating_mul(2));
-    charge_budget_bytes(wrapper_overhead, remaining_budget)?;
-    let state = json!({ "type": "Array", "value": state });
-    Ok(json!({
-        "eventname": notification.event_name,
-        "contract": contract,
-        "state": state,
-    }))
+    let state = invoke_stack_item_to_json(
+        &StackItem::from_array(notification.state),
+        None,
+        max_item_size,
+        remaining_budget,
+    )?;
+    let mut event = Map::with_capacity(3);
+    event.insert(
+        "eventname".into(),
+        Value::String(notification.event_name.into_owned()),
+    );
+    event.insert(
+        "contract".into(),
+        Value::String(notification.script_hash.to_string()),
+    );
+    event.insert("state".into(), state);
+    Ok(Value::Object(event))
 }
 
 pub(super) struct DiagnosticStorageEntry {
@@ -519,45 +544,59 @@ pub(crate) fn diagnostic_invocation_opt_to_json(root: Option<DiagnosticInvocatio
     results.pop().unwrap_or(Value::Null)
 }
 
-pub(super) fn expect_uuid_param(
-    params: &[Value],
-    index: usize,
-    method: &str,
-) -> Result<Uuid, RpcError> {
-    let text = expect_string_param(params, index, method)?;
-    Uuid::parse_str(text.trim())
-        .map_err(|_| invalid_params(format!("{method} expects GUID parameter {}", index + 1)))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn notification_to_json_charges_state_once_plus_wrapper_overhead() {
-        let payload = vec![0x42u8; 64];
-        let notification = NotifyEventArgs::new_with_optional_container(
+    fn notification_charges_only_complete_state_and_recovers() {
+        let render = |state, item, budget: &mut usize| {
+            let event = NotifyEventArgs::new_with_optional_container(
+                None,
+                UInt160::zero(),
+                "LongEventName".to_string(),
+                state,
+            );
+            invoke_notification_to_json(event, item, budget)
+        };
+        let mut budget = 85;
+        for cap in [0, 57] {
+            assert!(render(vec![StackItem::from_int(42)], cap, &mut budget).is_err());
+            assert_eq!(budget, 85);
+        }
+        let number = render(vec![StackItem::from_int(42)], 58, &mut budget).unwrap();
+        assert_eq!(serde_json::to_vec(&number["state"]).unwrap().len(), 58);
+        assert_eq!(budget, 27);
+        assert!(render(vec![StackItem::from_int(42)], 59, &mut budget).is_err());
+        assert_eq!(budget, 27);
+        render(vec![], 27, &mut budget).unwrap();
+        assert_eq!(budget, 0);
+    }
+
+    #[test]
+    fn notifications_respect_local_aggregate_ceiling() {
+        let event = NotifyEventArgs::new_with_optional_container(
             None,
             UInt160::zero(),
-            "Transfer".to_string(),
-            vec![StackItem::from_byte_string(payload)],
+            "Limit".to_string(),
+            vec![StackItem::from_array(vec![StackItem::Boolean(false); 480])],
         );
-
-        let mut unlimited = usize::MAX;
-        let rendered =
-            notification_to_json(&notification, None, &mut unlimited).expect("render unlimited");
-        let charged = usize::MAX - unlimited;
-
-        let mut exact_budget = charged;
-        notification_to_json(&notification, None, &mut exact_budget)
-            .expect("exact single-pass notification budget must succeed");
-        assert_eq!(exact_budget, 0);
-
-        let total_size = json_value_size(&rendered);
-        assert!(
-            charged <= total_size + 8,
-            "notification budget {charged} must stay near single-pass size {total_size}"
-        );
+        let mut budget = DEFAULT_RESPONSE_BUDGET_BYTES;
+        let mut per_event = 0;
+        for i in 0..180 {
+            let result = invoke_notification_to_json(event.clone(), 102_400, &mut budget);
+            if i == 0 {
+                per_event = serde_json::to_vec(&result.as_ref().unwrap()["state"])
+                    .unwrap()
+                    .len();
+            }
+            assert_eq!(
+                result.is_ok(),
+                (i + 1) * per_event <= DEFAULT_RESPONSE_BUDGET_BYTES
+            );
+        }
+        assert!(180 * per_event > DEFAULT_RESPONSE_BUDGET_BYTES);
+        assert_eq!(budget, DEFAULT_RESPONSE_BUDGET_BYTES % per_event);
     }
 
     #[test]

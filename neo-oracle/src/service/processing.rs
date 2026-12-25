@@ -354,7 +354,8 @@ where
                 (|| {
                     let wallet = self.wallet.read().clone()?;
                     let snapshot = self.snapshots.snapshot();
-                    let oracles = snapshot.designated_oracles(snapshot.ledger_height()).ok()?;
+                    let height = snapshot.ledger_height().ok()?;
+                    let oracles = snapshot.designated_oracles(height).ok()?;
                     let (account, _) = wallet.oracle_accounts(&oracles).into_iter().next()?;
                     wallet.oracle_key(&account)
                 })()
@@ -460,7 +461,7 @@ where
             "processing oracle request"
         );
 
-        let height = snapshot.ledger_height();
+        let height = snapshot.ledger_height()?;
         let oracle_nodes = snapshot
             .designated_oracles(height)
             .map_err(|err| OracleServiceError::Processing(err.to_string()))?;

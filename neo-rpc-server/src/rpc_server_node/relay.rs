@@ -1,5 +1,5 @@
 use crate::rpc_error::RpcError;
-use crate::rpc_helpers::{internal_error, invalid_params};
+use crate::rpc_helpers::{internal_error, invalid_params, invalid_read_value, required_read_param};
 use crate::rpc_relay;
 use crate::rpc_server::RpcServer;
 use crate::smart_contract::helpers::contract_parameter_to_stack_value;
@@ -217,8 +217,9 @@ fn parse_context_object(
 }
 
 pub(super) fn relay(server: &RpcServer, params: &[Value]) -> Result<Value, RpcError> {
-    let Some(Value::Object(obj)) = params.first() else {
-        return Err(invalid_params("You must input JSON object to relay."));
+    let token = required_read_param(params, 0, "contextJson")?;
+    let Some(obj) = token.as_object() else {
+        return Err(invalid_read_value("Invalid JSON object", token));
     };
 
     let transaction = parse_context_object(obj, server.system().settings().network)?;

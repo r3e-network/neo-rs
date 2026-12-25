@@ -578,7 +578,9 @@ async fn notary_node_level_deposit_deduction_roundtrip() {
     // The fee is policy-configurable; with default policy it is 0, so assert
     // against the policy value instead of a hardcoded constant.
     let notary_account = Contract::create_signature_contract(notary_pubkey).script_hash();
-    let reward = gas.balance_of_snapshot(snapshot, &notary_account);
+    let reward = gas
+        .balance_of_snapshot(snapshot, &notary_account)
+        .expect("notary reward balance");
     let policy = PolicyContract::new();
     let fee_per_key = policy
         .get_attribute_fee_for_type(snapshot, TransactionAttributeType::NotaryAssisted as u8)
@@ -766,4 +768,50 @@ async fn submit_block_rejects_trailing_bytes_and_oversized_payload() {
     let size_err = (handler.callback())(&server, &[json!(Base64::encode(&oversized))])
         .expect_err("oversized block payload must be rejected");
     assert_eq!(size_err.code(), RpcError::invalid_size().code());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn node_submission_rpcs_match_csharp_v3116_parameter_binding() {
+    let server = RpcServer::new(test_system(), RpcServerConfig::default());
+    let handlers = RpcServerNode::register_handlers();
+    let send = find_handler(&handlers, "sendrawtransaction");
+    let submit = find_handler(&handlers, "submitblock");
+    let relay = find_handler(&handlers, "relay");
+
+    let err = (send.callback())(&server, &[]).unwrap_err();
+    assert_eq!(err.code(), -32602);
+    assert_eq!(err.data(), Some("Required parameter 'base64Tx' is missing"));
+
+    let err = (send.callback())(&server, &[json!("!!!")]).unwrap_err();
+    assert_eq!(err.code(), -32602);
+    assert_eq!(
+        err.data(),
+        Some("Invalid Transaction Format: Expected Base64-encoded string")
+    );
+
+    let err = (send.callback())(&server, &[json!(Base64::encode([0u8, 1, 2]))]).unwrap_err();
+    assert_eq!(err.code(), -32602);
+    assert_eq!(err.data(), Some("Invalid Transaction Format"));
+
+    let err = (submit.callback())(&server, &[]).unwrap_err();
+    assert_eq!(err.code(), -32602);
+    assert_eq!(
+        err.data(),
+        Some("Required parameter 'base64Block' is missing")
+    );
+
+    let err = (submit.callback())(&server, &[json!("!!!")]).unwrap_err();
+    assert_eq!(err.code(), -32602);
+    assert_eq!(err.data(), Some("Invalid Block Format: !!!"));
+
+    let err = (relay.callback())(&server, &[]).unwrap_err();
+    assert_eq!(err.code(), -32602);
+    assert_eq!(
+        err.data(),
+        Some("Required parameter 'contextJson' is missing")
+    );
+
+    let err = (relay.callback())(&server, &[json!(123)]).unwrap_err();
+    assert_eq!(err.code(), -32602);
+    assert_eq!(err.data(), Some("Invalid JSON object: 123"));
 }

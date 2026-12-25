@@ -78,7 +78,7 @@ async fn traverse_iterator_rejects_count_limit_exceeded() {
         Value::Number(serde_json::Number::from(2)),
     ];
     let err = (traverse.callback())(&server, &params).expect_err("count limit");
-    assert_eq!(err.code(), -32602);
+    assert_invalid_params_data(&err, "Invalid iterator items count count");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -94,13 +94,32 @@ async fn traverse_iterator_rejects_invalid_count_params_with_stable_messages() {
     let iterator_id = Value::String(uuid::Uuid::new_v4().to_string());
 
     for count in [
-        Value::String("1".to_string()),
-        Value::Number(serde_json::Number::from(-1)),
-        Value::Number(serde_json::Number::from(u64::from(u32::MAX) + 1)),
+        json!("1"),
+        json!(1.0),
+        json!(true),
+        json!(" 2e0"),
+        json!(-1),
+        json!(i32::MIN),
+        json!(f64::from_bits(1)),
+    ] {
+        let params = [session_id.clone(), iterator_id.clone(), count];
+        assert_eq!(
+            (traverse.callback())(&server, &params).unwrap_err().code(),
+            -107
+        );
+    }
+    for (count, detail) in [
+        (json!(1.5), "1.5"),
+        (json!(2147483648_u64), "2147483648"),
+        (json!(-2147483649_i64), "-2147483649"),
+        (json!(" "), "\" \""),
+        (json!("+Infinity"), "\"\\u002BInfinity\""),
+        (json!(f64::from_bits(2)), "1E-323"),
+        (json!({}), "{}"),
     ] {
         let params = [session_id.clone(), iterator_id.clone(), count];
         let err = (traverse.callback())(&server, &params).expect_err("invalid count");
-        assert_invalid_params_data(&err, "traverseiterator expects integer parameter 3");
+        assert_invalid_params_data(&err, &format!("Invalid System.Int32 value: {detail}"));
     }
 }
 
@@ -149,11 +168,18 @@ async fn traverse_iterator_returns_items_and_can_terminate_session() {
         .expect("iterator uuid");
 
     let session_id = server.store_session(session).expect("store session");
-    let params = [
-        Value::String(session_id.to_string()),
-        Value::String(iterator_uuid.to_string()),
-        Value::Number(serde_json::Number::from(10)),
-    ];
+    let sid = json!(format!("({session_id})"));
+    let iid = json!(iterator_uuid.simple().to_string());
+    let missing = [sid.clone(), json!(uuid::Uuid::nil().to_string()), json!(0)];
+    assert_eq!(
+        (traverse.callback())(&server, &missing).unwrap_err().code(),
+        -108
+    );
+    for count in [json!(0), json!(i32::MIN), json!(false), json!("")] {
+        let params = [sid.clone(), iid.clone(), count];
+        assert_eq!((traverse.callback())(&server, &params).unwrap(), json!([]));
+    }
+    let params = [sid, iid, json!("10"), Value::Null];
     let result = (traverse.callback())(&server, &params).expect("traverse result");
 
     let items = result.as_array().expect("array");
@@ -321,9 +347,85 @@ async fn get_unclaimed_gas_rejects_invalid_address() {
     let handlers = RpcServerSmartContract::register_handlers();
     let get_unclaimed_gas = find_handler(&handlers, "getunclaimedgas");
 
-    let params = [Value::String("not-an-address".to_string())];
-    let err = (get_unclaimed_gas.callback())(&server, &params).expect_err("invalid address");
-    assert_eq!(err.code(), -32602);
+    for (params, expected_data) in [
+        (vec![], "Required parameter 'address' is missing"),
+        (vec![Value::Null], "Required parameter 'address' is missing"),
+        (vec![json!(123)], "Invalid Address: 123"),
+        (vec![json!({})], "Invalid Address: {}"),
+        (vec![json!("")], "Invalid Address: "),
+        (
+            vec![json!("not-an-address")],
+            "Invalid Address: not-an-address",
+        ),
+        (
+            vec![json!(format!("N{}", "a".repeat(200)))],
+            "Invalid Address",
+        ),
+    ] {
+        let err = (get_unclaimed_gas.callback())(&server, &params).expect_err("invalid address");
+        assert_invalid_params_data(&err, expected_data);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn get_unclaimed_gas_wraps_umax_and_fails_on_missing_tip() {
+    use neo_execution::native::LedgerContract;
+    use neo_vm::StackValue;
+
+    let server = make_server(RpcServerConfig::default());
+    let handlers = RpcServerSmartContract::register_handlers();
+    let get_unclaimed_gas = find_handler(&handlers, "getunclaimedgas");
+    let holder = UInt160::from([0x42u8; 20]);
+
+    // Seed NEO balance and set tip = u32::MAX -> unchecked uint wrapping_add(1) == 0 -> unclaimed "0".
+    {
+        let mut store = server.system().context().store_snapshot_cache();
+        let neo_state = BinarySerializer::serialize_stack_value(
+            &StackValue::Struct(vec![
+                StackValue::BigInteger(BigInt::from(10_000i64).to_signed_bytes_le()),
+                StackValue::Integer(0),
+                StackValue::Null,
+                StackValue::BigInteger(Vec::new()),
+            ]),
+            &ExecutionEngineLimits::default(),
+        )
+        .unwrap();
+        store.update(
+            StorageKey::create_with_uint160(
+                NeoToken::ID,
+                neo_execution::native::PREFIX_ACCOUNT,
+                &holder,
+            ),
+            StorageItem::from_bytes(neo_state),
+        );
+        let gen_hash = LedgerContract::new().current_hash(&store).unwrap();
+        let val = BinarySerializer::serialize_stack_value(
+            &StackValue::Struct(vec![
+                StackValue::ByteString(gen_hash.to_bytes()),
+                StackValue::Integer(i64::from(u32::MAX)),
+            ]),
+            &ExecutionEngineLimits::default(),
+        )
+        .unwrap();
+        store.update(
+            StorageKey::create(LedgerContract::ID, 12),
+            StorageItem::from_bytes(val),
+        );
+        store.commit();
+    }
+    let res = (get_unclaimed_gas.callback())(&server, &[json!(holder.to_string())])
+        .expect("umax unclaimed");
+    assert_eq!(res["unclaimed"], "0");
+
+    // Missing PREFIX_CURRENT_BLOCK -> -32603.
+    {
+        let mut store = server.system().context().store_snapshot_cache();
+        store.delete(StorageKey::create(LedgerContract::ID, 12));
+        store.commit();
+    }
+    let err = (get_unclaimed_gas.callback())(&server, &[json!(holder.to_string())])
+        .expect_err("missing tip");
+    assert_eq!(err.code(), -32603);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -351,24 +453,125 @@ async fn get_unclaimed_gas_returns_address_string() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn traverse_iterator_rejects_zero_count() {
-    let config = RpcServerConfig {
-        session_enabled: true,
-        ..Default::default()
-    };
-    let server = make_server(config);
+async fn iterator_arguments_are_bound_before_checking_session_support() {
+    let server = make_server(RpcServerConfig::default());
     let handlers = RpcServerSmartContract::register_handlers();
     let traverse = find_handler(&handlers, "traverseiterator");
+    let terminate = find_handler(&handlers, "terminatesession");
+    let sid = json!("013579bd-2468-acde-0123-456789abcdef");
+    let iid = json!("{0x013579bd, 0x2468,0xacde,{0x1,0x000023,0x45,0x67,0x89,0xab,0xcd,0xef}}");
+    for (params, message) in [
+        (vec![], "Required parameter 'sessionId' is missing"),
+        (vec![json!(false)], "Invalid Guid: false"),
+        (
+            vec![sid.clone(), Value::Null],
+            "Required parameter 'iteratorId' is missing",
+        ),
+        (
+            vec![sid.clone(), iid.clone()],
+            "Required parameter 'count' is missing",
+        ),
+        (
+            vec![sid.clone(), iid.clone(), json!(1.5)],
+            "Invalid System.Int32 value: 1.5",
+        ),
+    ] {
+        assert_invalid_params_data(
+            &(traverse.callback())(&server, &params).unwrap_err(),
+            message,
+        );
+    }
+    let args = [sid, iid, json!(i32::MAX)];
+    assert_eq!(
+        (traverse.callback())(&server, &args).unwrap_err().code(),
+        -601
+    );
+    assert_eq!(
+        (terminate.callback())(&server, &args).unwrap_err().code(),
+        -601
+    );
+    let urn = json!("urn:uuid:013579bd-2468-acde-0123-456789abcdef");
+    let err = (terminate.callback())(&server, &[urn]).unwrap_err();
+    assert_invalid_params_data(
+        &err,
+        "Invalid Guid: \"urn:uuid:013579bd-2468-acde-0123-456789abcdef\"",
+    );
+}
 
-    // R-7(a): count=0 used to only refresh the session TTL and let a client
-    // hold the session forever without consuming any iterator item.
-    let params = [
-        Value::String(uuid::Uuid::new_v4().to_string()),
-        Value::String(uuid::Uuid::new_v4().to_string()),
-        Value::Number(serde_json::Number::from(0)),
+#[test]
+fn invoke_result_stack_charges_only_successful_items() {
+    use neo_vm::StackItem;
+    let mut budget = 59;
+    let stack = [
+        StackItem::Null,
+        StackItem::from_buffer(vec![0xff; 100]),
+        StackItem::from_int(42),
+        StackItem::Null,
+        StackItem::Null,
     ];
-    let err = (traverse.callback())(&server, &params).expect_err("zero count");
-    assert_invalid_params_data(&err, "Invalid iterator items count 0");
+    let result = helpers::invoke_stack_to_json(&stack, None, 65_535, &mut budget);
+    assert_eq!(budget, 0);
+    assert_eq!(
+        result,
+        vec![
+            json!({"type":"Any"}),
+            json!("error: Max size reached."),
+            json!({"type":"Integer","value":"42"}),
+            json!({"type":"Any"}),
+            json!("error: Max size reached."),
+        ]
+    );
+}
+
+#[test]
+fn invoke_result_stack_keeps_distinct_compounds_after_oversized_aliases() {
+    use neo_vm::StackItem;
+    let large = StackItem::from_array(vec![StackItem::Null; 8]);
+    let small = StackItem::from_array(vec![StackItem::Null]);
+    let mut budget = 82;
+    let stack = [large.clone(), large.clone(), small.clone(), large, small];
+    let result = helpers::invoke_stack_to_json(&stack, None, 64, &mut budget);
+    assert_eq!(result.len(), 5);
+    for i in [0, 1, 3] {
+        assert_eq!(result[i], "error: Max size reached.");
+    }
+    for i in [2, 4] {
+        assert_eq!(result[i], json!({"type":"Array","value":[{"type":"Any"}]}));
+    }
+    assert_eq!(budget, 0);
+}
+
+#[test]
+fn invoke_stack_rechecks_other_objects_and_keeps_scalar_charges() {
+    use neo_vm::StackItem;
+    let large = StackItem::from_struct(vec![StackItem::Null; 20]);
+    let stack = [
+        large.clone(),
+        StackItem::Null,
+        StackItem::from_int(42),
+        StackItem::Boolean(true),
+        StackItem::from_byte_string(vec![0xfe]),
+        large.clone(),
+        StackItem::from_struct(vec![]),
+        large.clone(),
+        StackItem::from_buffer(vec![1]),
+        large,
+    ];
+    for mut budget in [0, 14, 100, 256, 1024] {
+        let mut expected_remaining = budget;
+        let expected: Vec<_> = stack
+            .iter()
+            .map(|item| {
+                helpers::invoke_stack_item_to_json(item, None, 128, &mut expected_remaining)
+                    .unwrap_or_else(|e| Value::String(format!("error: {}", e.error_message())))
+            })
+            .collect();
+        assert_eq!(
+            helpers::invoke_stack_to_json(&stack, None, 128, &mut budget),
+            expected
+        );
+        assert_eq!(budget, expected_remaining);
+    }
 }
 
 #[test]
@@ -383,6 +586,13 @@ fn stack_item_conversion_charges_and_enforces_response_budget() {
         "every converted value must be charged against the budget"
     );
 
+    // Contract verification also applies a separate per-item limit.
+    let after_first = budget;
+    assert!(helpers::stack_item_to_json_limited(&item, None, 1, &mut budget).is_err());
+    assert_eq!(budget, after_first);
+    helpers::stack_item_to_json_limited(&item, None, 64, &mut budget).unwrap();
+    assert!(budget < after_first);
+
     // R-4: once the budget is exhausted the conversion fails instead of
     // materialising further (unbounded) JSON.
     let mut exhausted = 0usize;
@@ -393,6 +603,25 @@ fn stack_item_conversion_charges_and_enforces_response_budget() {
         err.message()
     );
     assert_eq!(exhausted, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn manual_zero_session_pool_cannot_store_a_session() {
+    let server = make_server(RpcServerConfig {
+        session_enabled: true,
+        max_sessions: 0,
+        ..Default::default()
+    });
+    let session = Session::new(
+        server.system(),
+        vec![OpCode::RET.byte()],
+        None,
+        None,
+        100_000_000,
+        None,
+    )
+    .unwrap();
+    assert_eq!(server.store_session(session).unwrap_err().code(), -600);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -442,7 +671,7 @@ fn notification_state_is_the_json_of_one_array_stack_item() {
     );
 
     let mut budget = super::super::helpers::DEFAULT_RESPONSE_BUDGET_BYTES;
-    let json = super::super::helpers::notification_to_json(&notification, None, &mut budget)
+    let json = helpers::invoke_notification_to_json(notification.clone(), 102_400, &mut budget)
         .expect("notification");
 
     // The canonical wire form every node emits and every client model reads.
@@ -453,7 +682,7 @@ fn notification_state_is_the_json_of_one_array_stack_item() {
 
     // The Array wrapper is part of the response and is charged like its items.
     let mut budget = 0;
-    assert!(super::super::helpers::notification_to_json(&notification, None, &mut budget).is_err());
+    assert!(helpers::invoke_notification_to_json(notification, 102_400, &mut budget).is_err());
 }
 
 #[test]
@@ -482,8 +711,6 @@ fn stack_item_to_json_rejects_dag_bomb_without_oom_and_sizes_iteratively() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn execute_script_serializes_nested_and_sessionless_iterators() {
-    use super::super::helpers::{IteratorRenderMode, stack_item_to_json_with_mode};
-
     let config_no_session = RpcServerConfig {
         session_enabled: false,
         max_iterator_result_items: 1,
@@ -491,8 +718,6 @@ async fn execute_script_serializes_nested_and_sessionless_iterators() {
     };
     let server_no_session = make_server(config_no_session);
 
-    // 1. Sessionless mode drains top-level & nested IIterator into inline "iterator" + "truncated"
-    // without emitting "id" or storing a session.
     let session = Session::new(
         server_no_session.system(),
         vec![OpCode::RET.byte()],
@@ -517,32 +742,33 @@ async fn execute_script_serializes_nested_and_sessionless_iterators() {
         .engine_mut()
         .store_storage_iterator(StorageIterator::new(entries.clone(), 0, FindOptions::None))
         .expect("store iterator");
-    let interop_item = neo_vm::StackItem::InteropInterface(
-        Arc::new(IteratorInterop::new(iter_id)) as Arc<dyn VmInteropInterface>
-    );
-    let nested = neo_vm::StackItem::from_array(vec![interop_item]);
+    let interop = Arc::new(IteratorInterop::new(iter_id)) as Arc<dyn VmInteropInterface>;
+    let nested =
+        neo_vm::StackItem::from_array(vec![neo_vm::StackItem::InteropInterface(interop.clone())]);
 
-    let mut session_no_sess = session;
-    let mut budget = super::super::helpers::DEFAULT_RESPONSE_BUDGET_BYTES;
-    let mut mode = Some(IteratorRenderMode::Inline {
-        session: &mut session_no_sess,
-        max_items: server_no_session.settings().max_iterator_result_items,
-    });
-    let rendered = stack_item_to_json_with_mode(&nested, &mut mode, None, &mut budget, 0)
-        .expect("render inline nested iterator");
-    assert_eq!(rendered["type"], "Array");
-    let inner = &rendered["value"][0];
-    assert_eq!(inner["type"], "InteropInterface");
-    assert_eq!(inner["interface"], "IIterator");
-    assert!(inner.get("id").is_none());
-    assert_eq!(inner["truncated"], Value::Bool(true));
+    // Ordinary invoke leaves a nested iterator untouched, including on failure.
+    let mut invoke_budget = 54;
+    assert!(helpers::invoke_stack_item_to_json(&nested, None, 53, &mut invoke_budget).is_err());
+    assert_eq!(invoke_budget, 54);
+    let plain = helpers::invoke_stack_item_to_json(&nested, None, 54, &mut invoke_budget).unwrap();
+    assert_eq!(plain["value"][0], json!({"type":"InteropInterface"}));
+    assert_eq!(invoke_budget, 0);
+    // The public drain operation can still consume the untouched cursor.
+    let (items, truncated) = session
+        .drain_iterator_interface(
+            &interop,
+            server_no_session.settings().max_iterator_result_items,
+        )
+        .unwrap();
+    assert_eq!(items.len(), 1);
+    assert!(truncated);
     assert_eq!(
-        inner["iterator"].as_array().expect("iterator array").len(),
-        1
+        session.drain_iterator_interface(&interop, 1),
+        Some((vec![], false))
     );
-    assert!(!session_no_sess.has_iterators());
+    assert!(!session.has_iterators());
 
-    // 2. Session-enabled mode registers nested IIterator (inside Array & Map) with UUID `"id"`.
+    // Traversing an existing session may register nested iterator handles.
     let config_session = RpcServerConfig {
         session_enabled: true,
         ..Default::default()
@@ -568,15 +794,9 @@ async fn execute_script_serializes_nested_and_sessionless_iterators() {
         ),
     )]);
     let mut budget2 = super::super::helpers::DEFAULT_RESPONSE_BUDGET_BYTES;
-    let mut mode2 = Some(IteratorRenderMode::Session(&mut sess));
-    let rendered2 = stack_item_to_json_with_mode(
-        &neo_vm::StackItem::Map(map),
-        &mut mode2,
-        None,
-        &mut budget2,
-        0,
-    )
-    .expect("render session nested iterator");
+    let rendered2 =
+        helpers::stack_item_to_json(&neo_vm::StackItem::Map(map), Some(&mut sess), &mut budget2)
+            .expect("render session nested iterator");
     let entry_val = &rendered2["value"][0]["value"];
     assert_eq!(entry_val["type"], "InteropInterface");
     assert_eq!(entry_val["interface"], "IIterator");
@@ -586,14 +806,13 @@ async fn execute_script_serializes_nested_and_sessionless_iterators() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn circular_stack_item_preserves_subsequent_items_and_dup_iterator_renders() {
-    use super::super::helpers::{IteratorRenderMode, stack_item_to_json_with_mode};
     use neo_execution::iterators::{IteratorInterop, StorageIterator};
     use neo_primitives::FindOptions;
     use neo_storage::{StorageItem, StorageKey};
     use neo_vm::{OpCode, StackItem, stack_item::InteropInterface as VmInteropInterface};
 
     let server = make_server(RpcServerConfig::default());
-    let mut sess = Session::new(
+    let sess = Session::new(
         server.system(),
         vec![OpCode::RET.byte()],
         None,
@@ -610,25 +829,8 @@ async fn circular_stack_item_preserves_subsequent_items_and_dup_iterator_renders
     }
     let items = [circ, StackItem::from_int(42)];
     let mut budget = super::super::helpers::DEFAULT_RESPONSE_BUDGET_BYTES;
-    let max_stack_size = Some(server.settings().max_stack_size);
-    let mut rendered = Vec::new();
-    {
-        let mut mode = Some(IteratorRenderMode::Inline {
-            session: &mut sess,
-            max_items: server.settings().max_iterator_result_items,
-        });
-        for item in &items {
-            match stack_item_to_json_with_mode(item, &mut mode, max_stack_size, &mut budget, 0) {
-                Ok(v) => rendered.push(v),
-                Err(err) => {
-                    rendered.push(Value::String(format!("error: {err}")));
-                    if budget == 0 {
-                        break;
-                    }
-                }
-            }
-        }
-    }
+    let max_item_size = server.settings().max_item_response_size;
+    let rendered = helpers::invoke_stack_to_json(&items, None, max_item_size, &mut budget);
     assert_eq!(rendered.len(), 2);
     assert!(
         rendered[0]
@@ -651,25 +853,24 @@ async fn circular_stack_item_preserves_subsequent_items_and_dup_iterator_renders
             FindOptions::None,
         ))
         .expect("store iterator");
-    let interop = StackItem::InteropInterface(
-        Arc::new(IteratorInterop::new(iter_id)) as Arc<dyn VmInteropInterface>
+    let interface = Arc::new(IteratorInterop::new(iter_id)) as Arc<dyn VmInteropInterface>;
+    let interop = StackItem::InteropInterface(interface.clone());
+    let pair = helpers::invoke_stack_to_json(
+        &[interop.clone(), interop],
+        None,
+        max_item_size,
+        &mut budget,
     );
-    let mut mode = Some(IteratorRenderMode::Inline {
-        session: &mut sess,
-        max_items: server.settings().max_iterator_result_items,
-    });
-    let first = stack_item_to_json_with_mode(&interop, &mut mode, max_stack_size, &mut budget, 0)
-        .expect("first iterator item");
-    let second = stack_item_to_json_with_mode(&interop, &mut mode, max_stack_size, &mut budget, 0)
-        .expect("duplicated iterator handle");
-    assert_eq!(first["interface"], "IIterator");
-    assert_eq!(first["iterator"].as_array().expect("first items").len(), 1);
-    assert_eq!(second["interface"], "IIterator");
-    assert_eq!(
-        second["iterator"].as_array().expect("second items").len(),
-        0
-    );
-    assert_eq!(second["truncated"], Value::Bool(false));
+    for item in &pair {
+        assert_eq!(item["interface"], "IIterator");
+        assert!(item["id"].is_string());
+        assert!(item.get("iterator").is_none());
+        assert!(item.get("truncated").is_none());
+    }
+    assert_ne!(pair[0]["id"], pair[1]["id"]);
+    let (items, truncated) = sess.drain_iterator_interface(&interface, 1).unwrap();
+    assert_eq!(items.len(), 1);
+    assert!(!truncated);
 }
 
 #[tokio::test(flavor = "multi_thread")]

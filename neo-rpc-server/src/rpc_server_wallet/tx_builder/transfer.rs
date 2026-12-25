@@ -253,7 +253,7 @@ fn positive_gas_balances(
     accounts
         .iter()
         .filter_map(|account| {
-            let balance = gas.balance_of_snapshot(snapshot, account);
+            let balance = gas.balance_of_snapshot(snapshot, account).ok()?;
             (balance.sign() == Sign::Plus).then_some((*account, balance))
         })
         .collect()

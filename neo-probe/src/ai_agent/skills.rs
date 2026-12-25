@@ -8,6 +8,7 @@ use crate::ai_agent::taint::redact_secrets_in_text;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::{self, ErrorKind, Read};
 use std::path::{Component, Path, PathBuf};
 
 /// Minimum number of successful trials before distilling a playbook into a Hermes skill.
@@ -43,6 +44,48 @@ struct DistilledSkill {
 pub struct HermesSkillDistiller {
     root_dir: Option<PathBuf>,
     skills: BTreeMap<String, DistilledSkill>,
+}
+
+/// An owned read lets the runtime release the distiller lock before disk I/O.
+pub(crate) enum SkillRead {
+    Cached(String),
+    File {
+        root: PathBuf,
+        path: PathBuf,
+        max_bytes: usize,
+    },
+}
+
+impl SkillRead {
+    pub(crate) fn read(self) -> io::Result<String> {
+        let (root, path, max_bytes) = match self {
+            Self::Cached(text) => return Ok(text),
+            Self::File {
+                root,
+                path,
+                max_bytes,
+            } => (root, path, max_bytes),
+        };
+        if !fs::symlink_metadata(&path)?.file_type().is_file() {
+            return Err(ErrorKind::NotFound.into());
+        }
+        let canonical = fs::canonicalize(&path)?;
+        if !canonical.starts_with(root) {
+            return Err(ErrorKind::NotFound.into());
+        }
+        let file = fs::File::open(canonical)?;
+        if file.metadata()?.len() > max_bytes as u64 {
+            return Err(ErrorKind::FileTooLarge.into());
+        }
+        // Recheck the bound while reading in case a writer grew the file.
+        let mut bytes = Vec::new();
+        file.take((max_bytes as u64).saturating_add(1))
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > max_bytes {
+            return Err(ErrorKind::FileTooLarge.into());
+        }
+        String::from_utf8(bytes).map_err(|_| ErrorKind::InvalidData.into())
+    }
 }
 
 impl HermesSkillDistiller {
@@ -154,22 +197,29 @@ impl HermesSkillDistiller {
     /// Reads the `SKILL.md` contents for `slug` after validating the slug.
     #[must_use]
     pub fn read_skill(&self, slug: &str) -> Option<String> {
-        if validate_slug(slug).is_err() {
-            return None;
-        }
+        self.read_skill_bounded(slug, usize::MAX).ok()
+    }
+
+    /// Reads a jailed skill or returns `FileTooLarge` without returning a prefix.
+    pub fn read_skill_bounded(&self, slug: &str, max_bytes: usize) -> io::Result<String> {
+        self.prepare_skill_read(slug, max_bytes)?.read()
+    }
+
+    pub(crate) fn prepare_skill_read(&self, slug: &str, max_bytes: usize) -> io::Result<SkillRead> {
+        validate_slug(slug).map_err(|_| ErrorKind::NotFound)?;
         if let Some(skill) = self.skills.get(slug) {
-            return Some(skill.markdown.clone());
+            if skill.markdown.len() > max_bytes {
+                return Err(ErrorKind::FileTooLarge.into());
+            }
+            return Ok(SkillRead::Cached(skill.markdown.clone()));
         }
-        let root = self.root_dir.as_ref()?;
+        let root = self.root_dir.as_ref().ok_or(ErrorKind::NotFound)?;
         let path = root.join(slug).join("SKILL.md");
-        if fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
-            return None;
-        }
-        let canonical = fs::canonicalize(&path).ok()?;
-        if !canonical.starts_with(root) {
-            return None;
-        }
-        fs::read_to_string(canonical).ok()
+        Ok(SkillRead::File {
+            root: root.clone(),
+            path,
+            max_bytes,
+        })
     }
 
     fn render_memory_index(&self) -> String {
@@ -288,6 +338,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn bounded_skill_reads_check_complete_utf8_and_recover_after_oversize() {
+        let root = tempfile::tempdir().unwrap();
+        let distiller = HermesSkillDistiller::with_directory(root.path()).unwrap();
+        let slug = "local-only";
+        let dir = root.path().join(slug);
+        fs::create_dir(&dir).unwrap();
+        let file = dir.join("SKILL.md");
+        let cap = 1024 * 1024;
+        for size in [cap - 1, cap, cap + 1, cap * 2, 64] {
+            let data = format!("雨{}", "a".repeat(size - 3));
+            fs::write(&file, &data).unwrap();
+            let got = distiller.read_skill_bounded(slug, cap);
+            if size > cap {
+                assert_eq!(got.unwrap_err().kind(), ErrorKind::FileTooLarge);
+            } else {
+                assert_eq!(got.unwrap(), data);
+            }
+        }
+        fs::write(&file, [0xff]).unwrap();
+        assert_eq!(
+            distiller.read_skill_bounded(slug, cap).unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
+        assert!(distiller.read_skill_bounded("../outside", cap).is_err());
+        assert!(distiller.read_skill_bounded("missing", cap).is_err());
+    }
+
+    #[test]
     fn distiller_writes_jailed_secret_free_skill_and_rejects_traversal() {
         assert!(validate_slug("../escape").is_err());
         assert!(validate_slug("a").is_err());
@@ -349,6 +427,19 @@ mod tests {
             .expect("skill emitted");
         assert_eq!(distiller.list_skills().len(), 1);
         let md = distiller.read_skill(&summary.slug).expect("read skill");
+        assert_eq!(
+            distiller
+                .read_skill_bounded(&summary.slug, md.len())
+                .unwrap(),
+            md
+        );
+        assert_eq!(
+            distiller
+                .read_skill_bounded(&summary.slug, md.len() - 1)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::FileTooLarge
+        );
         assert!(md.starts_with("---\nname: "));
         assert!(!md.contains("secret-token-never-write"));
         assert!(md.contains("[REDACTED]"));

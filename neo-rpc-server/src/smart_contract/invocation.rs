@@ -16,7 +16,9 @@
 
 use std::str::FromStr;
 
-use crate::rpc_helpers::expect_base64_param_with_decode_message;
+use crate::rpc_helpers::{
+    decode_read_bytes, expect_base64_param_with_decode_message, required_read_param,
+};
 use neo_cryptography::Base64;
 use neo_primitives::UInt160;
 use neo_protocol::payloads::Signer;
@@ -27,14 +29,13 @@ use crate::diagnostic::Diagnostic;
 use crate::rpc_error::RpcError;
 use crate::rpc_server::RpcServer;
 use crate::session::Session;
-use neo_vm::StackItem;
 
 use super::helpers::{
-    DEFAULT_RESPONSE_BUDGET_BYTES, IteratorRenderMode, build_dynamic_call_script,
-    charge_response_budget, diagnostic_invocation_opt_to_json, diagnostic_storage_changes_to_json,
-    expect_string_param, final_rpc_vm_state_string, invalid_params, notification_to_json_with_mode,
+    DEFAULT_RESPONSE_BUDGET_BYTES, build_dynamic_call_script, charge_response_budget,
+    diagnostic_invocation_opt_to_json, diagnostic_storage_changes_to_json, expect_string_param,
+    final_rpc_vm_state_string, invalid_params, invoke_notification_to_json, invoke_stack_to_json,
     parse_contract_parameters, parse_signers_and_witnesses,
-    snapshot_diagnostic_storage_changes_budgeted, stack_item_to_json_with_mode,
+    snapshot_diagnostic_storage_changes_budgeted,
 };
 
 fn parse_use_diagnostic(arg: Option<&Value>) -> Result<bool, RpcError> {
@@ -86,12 +87,7 @@ pub(super) fn invoke_function(server: &RpcServer, params: &[Value]) -> Result<Va
 pub(super) fn invoke_script(server: &RpcServer, params: &[Value]) -> Result<Value, RpcError> {
     let _span = tracing::info_span!("rpc_invoke_script").entered();
 
-    let script = expect_base64_param_with_decode_message(
-        params,
-        0,
-        "invokescript",
-        "invalid script payload",
-    )?;
+    let script = decode_read_bytes(required_read_param(params, 0, "script")?)?;
 
     tracing::debug!(script_length = script.len(), "Invoking script");
 
@@ -252,7 +248,10 @@ pub(super) fn agent_simulate_transaction(
             risks.push("dynamic_script_execution");
         }
         if !transfers.is_empty() {
-            let store_cache = server.system().store_cache();
+            let store_cache = server
+                .system()
+                .try_read_snapshot()
+                .map_err(super::helpers::internal_error)?;
             let snapshot = store_cache.data_cache();
             for flag in inspect_transfer_firewall_risks(snapshot, &transfers) {
                 if !risks.contains(&flag) {
@@ -333,7 +332,8 @@ fn execute_script_with_diagnostic(
 }
 
 fn render_session_result(server: &RpcServer, mut session: Session) -> Result<Value, RpcError> {
-    let max_stack_size = Some(server.settings().max_stack_size);
+    let settings = server.settings();
+    let session_enabled = server.session_enabled();
     let (
         engine_state,
         system_fee,
@@ -342,24 +342,37 @@ fn render_session_result(server: &RpcServer, mut session: Session) -> Result<Val
         stack_snapshot,
         diagnostics_snapshot,
     ) = {
-        let engine = session.engine();
+        let mut engine = session.engine_mut();
         let engine_state = final_rpc_vm_state_string(engine.state())?;
         let system_fee = engine.fee_consumed();
         let exception_value = engine.fault_exception().map_or(Value::Null, |msg| {
             Value::String(normalize_fault_message(msg))
         });
-        let notifications_snapshot = engine.notifications().to_vec();
-        let stack_snapshot: Vec<StackItem> = engine.result_stack().iter().cloned().collect();
         let diagnostics_snapshot = if let Some(diag) = session.diagnostic() {
             let invocation = diag.invocation_root();
             let mut diag_budget = DEFAULT_RESPONSE_BUDGET_BYTES;
             let traces = diag
-                .trace_root_json_budgeted(max_stack_size, &mut diag_budget)
+                .trace_root_json_budgeted(Some(settings.max_stack_size), &mut diag_budget)
                 .map_err(invalid_params)?;
             let storage = snapshot_diagnostic_storage_changes_budgeted(&engine, &mut diag_budget)?;
             Some((invocation, traces, storage))
         } else {
             None
+        };
+        // Only a retained session (one whose result stack yields an iterator
+        // InteropInterface) can expose the completed engine again.
+        let keep_session_outputs = session_enabled
+            && engine
+                .result_stack()
+                .iter()
+                .any(|item| stack_item_contains_interop(item, 0));
+        let (notifications_snapshot, stack_snapshot) = if keep_session_outputs {
+            (
+                engine.notifications().to_vec(),
+                engine.result_stack().to_vec(),
+            )
+        } else {
+            (engine.take_notifications(), engine.take_result_stack())
         };
         (
             engine_state,
@@ -384,27 +397,20 @@ fn render_session_result(server: &RpcServer, mut session: Session) -> Result<Val
     // C# `InvokeResultJsonSerializer`: independent bounded budgets for notifications
     // and the result stack; items past the budget emit `"error: Max size reached."`
     // in place without truncating the array or leaking internal error codes.
-    let mut notifications_budget = DEFAULT_RESPONSE_BUDGET_BYTES;
-    let mut stack_budget = DEFAULT_RESPONSE_BUDGET_BYTES;
+    let mut notifications_budget = settings
+        .max_notifications_size
+        .min(DEFAULT_RESPONSE_BUDGET_BYTES);
+    let mut stack_budget = settings
+        .max_result_stack_size
+        .min(DEFAULT_RESPONSE_BUDGET_BYTES);
     let mut diag_response_budget = DEFAULT_RESPONSE_BUDGET_BYTES;
-
-    let max_iterator_items = server.settings().max_iterator_result_items;
-    let session_enabled = server.session_enabled();
-    let mut iterator_mode = Some(if session_enabled {
-        IteratorRenderMode::Session(&mut session)
-    } else {
-        IteratorRenderMode::Inline {
-            session: &mut session,
-            max_items: max_iterator_items,
-        }
-    });
 
     let notifications = {
         let mut entries = Vec::with_capacity(notifications_snapshot.len());
-        for notification in &notifications_snapshot {
-            match notification_to_json_with_mode(
+        for notification in notifications_snapshot {
+            match invoke_notification_to_json(
                 notification,
-                &mut iterator_mode,
+                settings.max_item_response_size,
                 &mut notifications_budget,
             ) {
                 Ok(value) => entries.push(value),
@@ -417,24 +423,12 @@ fn render_session_result(server: &RpcServer, mut session: Session) -> Result<Val
     };
     result.insert("notifications".to_string(), Value::Array(notifications));
 
-    let stack_items = {
-        let mut entries = Vec::with_capacity(stack_snapshot.len());
-        for item in &stack_snapshot {
-            match stack_item_to_json_with_mode(
-                item,
-                &mut iterator_mode,
-                max_stack_size,
-                &mut stack_budget,
-                0,
-            ) {
-                Ok(value) => entries.push(value),
-                Err(err) => {
-                    entries.push(Value::String(format!("error: {}", err.error_message())));
-                }
-            }
-        }
-        entries
-    };
+    let stack_items = invoke_stack_to_json(
+        &stack_snapshot,
+        session_enabled.then_some(&mut session),
+        settings.max_item_response_size,
+        &mut stack_budget,
+    );
     result.insert("stack".to_string(), Value::Array(stack_items));
 
     if let Some((invocation_tree, traces_json, storage_entries)) = diagnostics_snapshot {
@@ -454,14 +448,45 @@ fn render_session_result(server: &RpcServer, mut session: Session) -> Result<Val
     // derived. Removing the signing path removes that bypass and its failure
     // mode together.
 
-    if server.session_enabled() && session.has_iterators() {
+    if session_enabled && session.has_iterators() {
         session.clear_diagnostic();
-        server.purge_expired_sessions();
+        // The synchronous simulation is complete. Do not hold an MDBX reader
+        // slot for an idle cursor. Replay sessions use a live cache with no pin.
+        if server.system().store().is_memory_mapped() {
+            session.release_stale_read_pin(std::time::Duration::ZERO);
+        }
         let session_id = server.store_session(session)?;
         result.insert("session".to_string(), Value::String(session_id.to_string()));
     }
 
     Ok(Value::Object(result))
+}
+
+fn stack_item_contains_interop(item: &neo_vm::StackItem, depth: usize) -> bool {
+    if depth >= 16 {
+        // Conservatively keep session outputs if nesting exceeds quick-scan depth.
+        return true;
+    }
+    match item {
+        neo_vm::StackItem::InteropInterface(_) => true,
+        neo_vm::StackItem::Array(arr) => arr.with_items(|items| {
+            items
+                .iter()
+                .any(|child| stack_item_contains_interop(child, depth + 1))
+        }),
+        neo_vm::StackItem::Struct(s) => s.with_items(|items| {
+            items
+                .iter()
+                .any(|child| stack_item_contains_interop(child, depth + 1))
+        }),
+        neo_vm::StackItem::Map(m) => m.with_items(|entries| {
+            entries.iter().any(|(k, v)| {
+                stack_item_contains_interop(k, depth + 1)
+                    || stack_item_contains_interop(v, depth + 1)
+            })
+        }),
+        _ => false,
+    }
 }
 
 fn parse_max_fee_datoshi(options: Option<&Value>) -> Result<Option<i64>, RpcError> {
@@ -565,6 +590,158 @@ fn trace_contains_dynamic_call(node: &Value) -> bool {
 pub(super) fn normalize_fault_message(message: &str) -> String {
     let normalized = crate::application_logs::csharp_fault_exception_message(message);
     crate::application_logs::unwrap_interop_service_error(&normalized).to_string()
+}
+
+#[cfg(test)]
+mod result_tests {
+    use super::*;
+    use crate::rpc_server_settings::RpcServerConfig;
+    use crate::test_support::test_system;
+    use neo_execution::native::ContractManagement;
+    use neo_vm::{NotifyEventArgs, OpCode, StackItem};
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rendering_preserves_iterator_session_outputs() {
+        let system = test_system();
+        for session_enabled in [false, true] {
+            let server = RpcServer::new(
+                system.clone(),
+                RpcServerConfig {
+                    session_enabled,
+                    max_stack_size: 0,
+                    ..Default::default()
+                },
+            );
+            let mut script = build_dynamic_call_script(
+                ContractManagement::contract_hash(),
+                "getContractHashes",
+                &[],
+            )
+            .unwrap();
+            script.push(OpCode::PUSH1.byte());
+            let session = Session::new(
+                server.system(),
+                script,
+                None,
+                None,
+                server.settings().max_gas_invoke,
+                None,
+            )
+            .unwrap();
+            session
+                .engine_mut()
+                .push_notification(NotifyEventArgs::new_with_optional_container(
+                    None,
+                    UInt160::zero(),
+                    "Probe".to_string(),
+                    vec![StackItem::from_int(42)],
+                ));
+            let result = render_session_result(&server, session).unwrap();
+            assert_eq!(
+                result["notifications"][0]["state"]["value"][0]["value"],
+                "42"
+            );
+            let iterator = &result["stack"][0];
+            assert_eq!(iterator["interface"], "IIterator");
+            assert!(uuid::Uuid::parse_str(iterator["id"].as_str().unwrap()).is_ok());
+            assert!(iterator.get("iterator").is_none());
+            assert!(iterator.get("truncated").is_none());
+            assert_eq!(result["stack"][1]["value"], "1");
+            assert_eq!(result.get("session").is_some(), session_enabled);
+            if session_enabled {
+                let id = result["session"].as_str().unwrap().parse().unwrap();
+                server
+                    .with_session_mut(&id, |stored| {
+                        let engine = stored.engine();
+                        assert_eq!(engine.notifications().len(), 1);
+                        assert_eq!(engine.result_stack().len(), 2);
+                    })
+                    .unwrap();
+                assert!(server.terminate_session(&id));
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn iterator_ids_follow_successful_top_level_items() {
+        let system = test_system();
+        let mut script = build_dynamic_call_script(
+            ContractManagement::contract_hash(),
+            "getContractHashes",
+            &[],
+        )
+        .unwrap();
+        script.push(OpCode::DUP.byte());
+        for (item, total, handles) in [
+            (26, 54, 0),
+            (27, 26, 0),
+            (27, 27, 1),
+            (27, 53, 1),
+            (27, 54, 2),
+        ] {
+            let server = RpcServer::new(
+                system.clone(),
+                RpcServerConfig {
+                    session_enabled: true,
+                    max_item_response_size: item,
+                    max_result_stack_size: total,
+                    ..Default::default()
+                },
+            );
+            let session = Session::new(
+                server.system(),
+                script.clone(),
+                None,
+                None,
+                server.settings().max_gas_invoke,
+                None,
+            )
+            .unwrap();
+            let result = render_session_result(&server, session).unwrap();
+            let stack = result["stack"].as_array().unwrap();
+            assert_eq!(stack.len(), 2);
+            for (i, value) in stack.iter().enumerate() {
+                if i < handles {
+                    assert_eq!(value["interface"], "IIterator");
+                    assert!(value["id"].is_string());
+                } else {
+                    assert_eq!(value, "error: Max size reached.");
+                }
+            }
+            if handles == 2 {
+                assert_ne!(stack[0]["id"], stack[1]["id"]);
+            }
+            assert_eq!(result.get("session").is_some(), handles > 0);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sessionless_render_keeps_items_after_a_cycle() {
+        let server = RpcServer::new(test_system(), RpcServerConfig::default());
+        let script = [
+            OpCode::NEWARRAY0,
+            OpCode::DUP,
+            OpCode::DUP,
+            OpCode::APPEND,
+            OpCode::PUSH1,
+            OpCode::RET,
+        ]
+        .map(OpCode::byte)
+        .to_vec();
+        let session = Session::new(
+            server.system(),
+            script,
+            None,
+            None,
+            server.settings().max_gas_invoke,
+            None,
+        )
+        .unwrap();
+        let result = render_session_result(&server, session).unwrap();
+        assert_eq!(result["stack"][0], "error: Circular reference.");
+        assert_eq!(result["stack"][1]["value"], "1");
+        assert!(result.get("session").is_none());
+    }
 }
 
 #[cfg(test)]

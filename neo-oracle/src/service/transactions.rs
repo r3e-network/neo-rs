@@ -239,7 +239,9 @@ where
         tx: &Transaction,
         signs: &BTreeMap<ECPoint, Vec<u8>>,
     ) -> bool {
-        let height = snapshot.ledger_height();
+        let Ok(height) = snapshot.ledger_height() else {
+            return false;
+        };
         if tx.valid_until_block() <= height {
             return false;
         }
@@ -384,7 +386,7 @@ where
         }
 
         let snapshot = self.snapshots.snapshot();
-        let height = snapshot.ledger_height();
+        let height = snapshot.ledger_height()?;
         let oracles = snapshot
             .designated_oracles(height)
             .map_err(|err| OracleServiceError::Processing(err.to_string()))?;

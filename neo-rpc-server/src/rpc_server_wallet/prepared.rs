@@ -152,7 +152,9 @@ impl TransactionChainQuery for LedgerChainQuery {
     }
 
     async fn gas_balance(&self, account: &UInt160) -> Result<BigInt, Self::Error> {
-        Ok(GasToken::new().balance_of_snapshot(&self.snapshot, account))
+        GasToken::new()
+            .balance_of_snapshot(&self.snapshot, account)
+            .map_err(|err| err.to_string())
     }
 
     async fn network_fee(&self, transaction: &Transaction) -> Result<i64, Self::Error> {

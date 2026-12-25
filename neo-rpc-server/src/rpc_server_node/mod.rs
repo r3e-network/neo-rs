@@ -2,7 +2,8 @@
 
 use crate::rpc_error::RpcError;
 use crate::rpc_helpers::{
-    block_on_rpc, expect_base64_param_with_decode_message, internal_error, invalid_params,
+    block_on_rpc, decode_read_base64, internal_error, invalid_params, invalid_read_text,
+    invalid_read_value, required_read_param,
 };
 use crate::rpc_relay;
 use crate::rpc_server::{RpcHandler, RpcServer};
@@ -14,7 +15,7 @@ use neo_protocol::payloads::{
     block::Block,
     transaction::{MAX_TRANSACTION_SIZE, Transaction},
 };
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use std::sync::Arc;
 
 mod relay;
@@ -24,6 +25,52 @@ mod tests;
 /// RPC handler provider for node peer, version, and transaction/block submission methods.
 #[derive(Debug)]
 pub struct RpcServerNode;
+
+// Only these derived lists are immutable over the life of a NeoSystem.
+// Keep them per server so custom networks with the same magic stay isolated.
+pub(crate) struct VersionLists {
+    hardforks: Vec<VersionFork>,
+    committee: Vec<String>,
+    capacity: usize,
+}
+
+#[derive(serde::Serialize)]
+struct VersionFork {
+    name: String,
+    blockheight: u32,
+}
+
+// Use the same field names and order for the Value and direct wire responses.
+#[derive(serde::Serialize)]
+struct Version<'a> {
+    tcpport: u16,
+    nonce: u32,
+    useragent: &'a str,
+    rpc: VersionRpc,
+    protocol: VersionProtocol<'a>,
+}
+
+#[derive(serde::Serialize)]
+struct VersionRpc {
+    maxiteratorresultitems: usize,
+    sessionenabled: bool,
+}
+
+#[derive(serde::Serialize)]
+struct VersionProtocol<'a> {
+    addressversion: u8,
+    network: u32,
+    validatorscount: i32,
+    msperblock: u64,
+    maxtraceableblocks: u32,
+    maxvaliduntilblockincrement: u32,
+    maxtransactionsperblock: u32,
+    memorypoolmaxtransactions: i32,
+    initialgasdistribution: u64,
+    hardforks: &'a [VersionFork],
+    standbycommittee: &'a [String],
+    seedlist: &'a [String],
+}
 
 impl RpcServerNode {
     /// Registers the node JSON-RPC handlers.
@@ -37,25 +84,15 @@ impl RpcServerNode {
             "submitblock" => Self::submit_block,
         ];
         for handler in &mut handlers {
-            match handler.descriptor().name.as_str() {
-                "getconnectioncount" => {
-                    let current = std::mem::replace(
-                        handler,
-                        RpcHandler::new(handler.descriptor().clone(), handler.callback()),
-                    );
-                    *handler = current
-                        .with_raw_callback(Arc::new(Self::get_connection_count_raw))
-                        .with_inline_safe();
-                }
-                "getversion" => {
-                    let current = std::mem::replace(
-                        handler,
-                        RpcHandler::new(handler.descriptor().clone(), handler.callback()),
-                    );
-                    *handler = current.with_inline_safe();
-                }
-                _ => {}
-            }
+            let direct = || RpcHandler::new(handler.descriptor().clone(), handler.callback());
+            *handler = match handler.descriptor().name.as_str() {
+                "getconnectioncount" => direct()
+                    .with_raw_callback(Arc::new(Self::get_connection_count_raw))
+                    .with_inline_safe(),
+                // May wait for a store snapshot even with a cached local node.
+                "getversion" => direct().with_raw_callback(Arc::new(Self::get_version_raw)),
+                _ => continue,
+            };
         }
         handlers
     }
@@ -123,94 +160,79 @@ impl RpcServerNode {
     }
 
     fn get_version(server: &RpcServer, _params: &[Value]) -> Result<Value, RpcError> {
-        Self::with_local_node(server, |node| {
-            let system = server.system();
-            let protocol = system.settings();
-            let rpc_settings = server.settings();
-            let time_per_block_ms = system.time_per_block().as_millis() as u64;
-            let max_traceable_blocks = system.max_traceable_blocks();
-            let max_valid_until_block_increment = system.max_valid_until_block_increment();
+        Self::with_version(server, |version, _| serde_json::to_value(version))
+    }
 
-            let mut rpc_info = Map::new();
-            rpc_info.insert(
-                "maxiteratorresultitems".to_string(),
-                json!(rpc_settings.max_iterator_result_items),
-            );
-            rpc_info.insert(
-                "sessionenabled".to_string(),
-                Value::Bool(rpc_settings.session_enabled),
-            );
+    fn get_version_raw(server: &RpcServer, _params: &[Value]) -> Result<Vec<u8>, RpcError> {
+        Self::with_version(server, |version, capacity| {
+            let mut bytes = Vec::with_capacity(capacity);
+            serde_json::to_writer(&mut bytes, version)?;
+            Ok(bytes)
+        })
+    }
 
-            let mut protocol_info = Map::new();
-            protocol_info.insert(
-                "addressversion".to_string(),
-                json!(protocol.address_version),
-            );
-            protocol_info.insert("network".to_string(), json!(protocol.network));
-            protocol_info.insert(
-                "validatorscount".to_string(),
-                json!(protocol.validators_count),
-            );
-            protocol_info.insert("msperblock".to_string(), json!(time_per_block_ms));
-            protocol_info.insert(
-                "maxtraceableblocks".to_string(),
-                json!(max_traceable_blocks),
-            );
-            protocol_info.insert(
-                "maxvaliduntilblockincrement".to_string(),
-                json!(max_valid_until_block_increment),
-            );
-            protocol_info.insert(
-                "maxtransactionsperblock".to_string(),
-                json!(protocol.max_transactions_per_block),
-            );
-            protocol_info.insert(
-                "memorypoolmaxtransactions".to_string(),
-                json!(protocol.memory_pool_max_transactions),
-            );
-            protocol_info.insert(
-                "initialgasdistribution".to_string(),
-                json!(protocol.initial_gas_distribution),
-            );
-
-            // Built from the runtime map. `hardfork_height` is an exhaustive match
-            // from neo-config::HardforkHeights onto Hardfork, so a new variant
-            // cannot be omitted here without a compile error. The config struct
-            // still needs the new field; the match is what forces it to be read.
+    fn with_version<T>(
+        server: &RpcServer,
+        encode: impl FnOnce(&Version<'_>, usize) -> serde_json::Result<T>,
+    ) -> Result<T, RpcError> {
+        let system = server.system();
+        let (interval, max_traceable_blocks, max_valid_until_block_increment) =
+            system.version_parameters().map_err(internal_error)?;
+        let node = Self::fetch_local_node(server)?;
+        let protocol = system.settings();
+        let settings = server.settings();
+        let lists = server.version_lists.get_or_init(|| {
             let hardforks = Hardfork::all()
                 .iter()
                 .filter_map(|fork| {
-                    protocol.hardforks.get(fork).map(|height| {
-                        json!({
-                            "name": Self::format_hardfork(*fork),
-                            "blockheight": height,
-                        })
+                    protocol.hardforks.get(fork).map(|height| VersionFork {
+                        name: Self::format_hardfork(*fork),
+                        blockheight: *height,
                     })
                 })
                 .collect();
-            protocol_info.insert("hardforks".to_string(), Value::Array(hardforks));
-            let standby_committee = protocol
+            let committee: Vec<_> = protocol
                 .standby_committee
                 .iter()
-                .map(|member| Value::String(member.to_string()))
+                .map(ToString::to_string)
                 .collect();
-            protocol_info.insert(
-                "standbycommittee".to_string(),
-                Value::Array(standby_committee),
-            );
-            protocol_info.insert("seedlist".to_string(), json!(protocol.seed_list));
-
-            let mut json = Map::new();
-            json.insert("tcpport".to_string(), json!(node.port()));
-            json.insert("nonce".to_string(), json!(node.nonce));
-            json.insert(
-                "useragent".to_string(),
-                Value::String(node.user_agent.clone()),
-            );
-            json.insert("rpc".to_string(), Value::Object(rpc_info));
-            json.insert("protocol".to_string(), Value::Object(protocol_info));
-            Value::Object(json)
-        })
+            // A size hint only. Custom forks and escaped strings may require more.
+            let capacity = 1024
+                + committee
+                    .iter()
+                    .chain(&protocol.seed_list)
+                    .map(String::len)
+                    .sum::<usize>();
+            VersionLists {
+                hardforks,
+                committee,
+                capacity,
+            }
+        });
+        let version = Version {
+            tcpport: node.port(),
+            nonce: node.nonce,
+            useragent: &node.user_agent,
+            rpc: VersionRpc {
+                maxiteratorresultitems: settings.max_iterator_result_items,
+                sessionenabled: settings.session_enabled,
+            },
+            protocol: VersionProtocol {
+                addressversion: protocol.address_version,
+                network: protocol.network,
+                validatorscount: protocol.validators_count,
+                msperblock: interval.as_millis() as u64,
+                maxtraceableblocks: max_traceable_blocks,
+                maxvaliduntilblockincrement: max_valid_until_block_increment,
+                maxtransactionsperblock: protocol.max_transactions_per_block,
+                memorypoolmaxtransactions: protocol.memory_pool_max_transactions,
+                initialgasdistribution: protocol.initial_gas_distribution,
+                hardforks: &lists.hardforks,
+                standbycommittee: &lists.committee,
+                seedlist: &protocol.seed_list,
+            },
+        };
+        encode(&version, lists.capacity).map_err(internal_error)
     }
 
     fn send_raw_transaction(server: &RpcServer, params: &[Value]) -> Result<Value, RpcError> {
@@ -224,12 +246,13 @@ impl RpcServerNode {
                  prefer sendrawtransactionencrypted"
             );
         }
-        let raw = expect_base64_param_with_decode_message(
-            params,
-            0,
-            "sendrawtransaction",
-            "Invalid transaction payload",
-        )?;
+        let token = required_read_param(params, 0, "base64Tx")?;
+        let text = token.as_str().ok_or_else(|| {
+            invalid_params("Invalid Transaction Format: Expected Base64-encoded string")
+        })?;
+        let raw = decode_read_base64(text).ok_or_else(|| {
+            invalid_params("Invalid Transaction Format: Expected Base64-encoded string")
+        })?;
         // C# RpcServer.Node.cs checks the raw payload length against
         // MaxTransactionSize *before* deserialization and rejects oversize
         // payloads with the -509 invalid-size error.
@@ -239,7 +262,7 @@ impl RpcServerNode {
             );
         }
         let transaction = Transaction::from_bytes(&raw)
-            .map_err(|err| invalid_params(format!("Invalid transaction: {err}")))?;
+            .map_err(|_| invalid_params("Invalid Transaction Format"))?;
         if let Some(matched) = server
             .system()
             .tx_firewall()
@@ -261,21 +284,21 @@ impl RpcServerNode {
     }
 
     fn submit_block(server: &RpcServer, params: &[Value]) -> Result<Value, RpcError> {
-        let raw = expect_base64_param_with_decode_message(
-            params,
-            0,
-            "submitblock",
-            "Invalid block payload",
-        )?;
+        let token = required_read_param(params, 0, "base64Block")?;
+        let text = token
+            .as_str()
+            .ok_or_else(|| invalid_read_value("Invalid Block Format", token))?;
+        let raw = decode_read_base64(text)
+            .ok_or_else(|| invalid_read_text("Invalid Block Format", text))?;
         if raw.len() > PAYLOAD_MAX_SIZE {
             return Err(RpcError::invalid_size()
                 .with_data("Block payload size exceeds the maximum allowed."));
         }
         let mut reader = MemoryReader::new(&raw);
         let block = <Block as Serializable>::deserialize(&mut reader)
-            .map_err(|err| invalid_params(format!("Invalid block: {err}")))?;
+            .map_err(|_| invalid_read_text("Invalid Block Format", text))?;
         if reader.remaining() != 0 {
-            return Err(invalid_params("Invalid block: trailing bytes"));
+            return Err(invalid_read_text("Invalid Block Format", text));
         }
         let relay_result = rpc_relay::with_relay_responder(server, |reply| {
             server

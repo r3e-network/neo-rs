@@ -1,41 +1,39 @@
-use std::str::FromStr;
 use std::sync::Arc;
 
 use neo_cryptography::Base64;
-use neo_execution::application_engine::ApplicationEngine;
+use neo_execution::application_engine::{ApplicationEngine, TEST_MODE_GAS};
 use neo_primitives::CallFlags;
 use neo_primitives::ContractParameterType;
 use neo_primitives::TriggerType;
-use neo_primitives::UInt160;
 use neo_protocol::payloads::Signer;
 use neo_protocol::payloads::transaction::Transaction;
 use neo_protocol::payloads::transaction_attribute::TransactionAttribute;
-use neo_protocol::witness::Witness;
 use serde_json::{Value, json};
 
 use crate::rpc_error::RpcError;
+use crate::rpc_helpers::required_read_uint160;
 use crate::rpc_server::RpcServer;
+use crate::serialization::stack_item_json::render_invoke_stack_item;
 use neo_vm::OpCode;
 
 use super::helpers::{
-    DEFAULT_RESPONSE_BUDGET_BYTES, final_rpc_vm_state_string, internal_error, invalid_params,
-    parse_contract_parameters, parse_signers_and_witnesses, stack_item_to_json_limited,
+    DEFAULT_RESPONSE_BUDGET_BYTES, final_rpc_vm_state_string, internal_error,
+    parse_contract_parameters, parse_signers_and_witnesses,
 };
 
 pub(super) fn invoke_contract_verify(
     server: &RpcServer,
     params: &[Value],
 ) -> Result<Value, RpcError> {
-    let script_hash = super::helpers::expect_string_param(params, 0, "invokecontractverify")?;
-    let script_hash = UInt160::from_str(&script_hash)
-        .map_err(|err| invalid_params(format!("invalid script hash: {err}")))?;
+    let script_hash = required_read_uint160(params, 0, "scriptHash")?;
 
     let parameters = parse_contract_parameters(params.get(1))?;
     let (signers, witnesses) = parse_signers_and_witnesses(server, params.get(2))?;
 
     let system = server.system();
-    let store_cache = system.store_cache();
-    let snapshot_cache = Arc::new(store_cache.data_cache().clone());
+    let store_cache = system.try_read_snapshot().map_err(internal_error)?;
+    let snapshot_cache = store_cache.data_cache_arc();
+    drop(store_cache);
 
     let contract =
         neo_execution::native::contract_management::ContractManagement::get_contract_from_snapshot(
@@ -52,8 +50,9 @@ pub(super) fn invoke_contract_verify(
         .cloned()
         .ok_or_else(|| {
             RpcError::invalid_contract_verification().with_data(format!(
-                "The smart contract {} haven't got verify method.",
-                contract.hash
+                "The smart contract {} haven't got verify method with {} input parameters.",
+                contract.hash,
+                parameters.len()
             ))
         })?;
 
@@ -64,22 +63,17 @@ pub(super) fn invoke_contract_verify(
 
     let signers = signers
         .unwrap_or_else(|| vec![Signer::new(script_hash, neo_primitives::WitnessScope::NONE)]);
-    let mut witnesses = witnesses.unwrap_or_default();
+    let witnesses = witnesses.unwrap_or_default();
 
-    let mut invocation_script = Vec::new();
-    if !parameters.is_empty() {
-        invocation_script = build_verification_invocation_script(&parameters)?;
-        if witnesses.is_empty() {
-            witnesses.push(Witness::new_with_scripts(
-                invocation_script.clone(),
-                Vec::new(),
-            ));
-        }
-    }
+    let invocation_script = if parameters.is_empty() {
+        Vec::new()
+    } else {
+        build_verification_invocation_script(&parameters)?
+    };
 
     let mut tx = Transaction::new();
     tx.set_version(0);
-    tx.set_nonce(neo_primitives::random::random_u32());
+    tx.set_nonce(0);
     tx.set_signers(signers);
     tx.set_attributes(Vec::<TransactionAttribute>::new());
     tx.set_witnesses(witnesses);
@@ -92,7 +86,7 @@ pub(super) fn invoke_contract_verify(
         Arc::clone(&snapshot_cache),
         None,
         system.settings_arc(),
-        server.settings().max_gas_invoke,
+        TEST_MODE_GAS,
         None,
         neo_execution::native::composition::default_native_services(),
     )
@@ -117,18 +111,20 @@ pub(super) fn invoke_contract_verify(
         Value::String(super::invocation::normalize_fault_message(message))
     });
 
-    let mut stack_items = Vec::new();
+    // Matches C# `InvokeResultJsonSerializer.ToJsonArray(engine.ResultStack, settings.MaxStackSize)`
+    // while preserving the local 2 MiB response-budget DoS ceiling across stack items.
+    let max_stack_size = server.settings().max_stack_size;
     let mut response_budget = DEFAULT_RESPONSE_BUDGET_BYTES;
+    let mut stack_items = Vec::with_capacity(engine.result_stack().len());
     for item in engine.result_stack() {
-        match stack_item_to_json_limited(
-            item,
-            None,
-            server.settings().max_stack_size,
-            &mut response_budget,
-        ) {
-            Ok(value) => stack_items.push(value),
+        let limit = max_stack_size.min(response_budget);
+        match render_invoke_stack_item(item, limit) {
+            Ok(rendered) => {
+                response_budget = response_budget.saturating_sub(rendered.bytes);
+                stack_items.push(rendered.value);
+            }
             Err(err) => {
-                stack_items.push(Value::String(format!("error: {}", err.error_message())));
+                stack_items.push(Value::String(format!("error: {err}")));
             }
         }
     }

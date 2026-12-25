@@ -445,6 +445,9 @@ const ICONS = {
 function lockNow() {
   sessionStorage.removeItem(TOKEN_KEY);
   S.token = '';
+  appliedPoll = latestPoll + 1;
+  S.overview = null;
+  resetOverview();
   stopPoll();
   $('#app').classList.add('hidden');
   $('#lock').classList.remove('hidden');
@@ -566,6 +569,7 @@ function buildNav() {
   });
 }
 function switchTab(id) {
+  if (id !== S.tab) pendingDetails = null;
   S.tab = id;
   location.hash = id;
   $$('.nav a').forEach((a) => a.classList.toggle('active', a.id === 'nav-' + id));
@@ -575,6 +579,38 @@ function switchTab(id) {
 }
 
 /* ============================ polling ============================ */
+let latestPoll = 0, appliedPoll = 0;
+let pendingDetails = null;
+function resetOverview() {
+  pendingDetails = null;
+  S.samples = [];
+  S.roles = S.backup = S.storage = null;
+}
+async function refreshOverviewDetails() {
+  // A slow backup or storage report may span several overview polls.
+  if (pendingDetails) return;
+  const before = { token: S.token, roles: S.roles, backup: S.backup, storage: S.storage };
+  pendingDetails = before;
+  try {
+    const [roles, backup, storage] = await Promise.all([
+      before.roles || api('/api/roles').catch(() => null),
+      api('/api/backup').catch(() => null),
+      // The report includes every table. Only poll until ready or while running.
+      !before.storage || before.storage.state === 'running' ? api('/api/storage').catch(() => null) : before.storage,
+    ]);
+    if (pendingDetails !== before || S.token !== before.token || S.tab !== 'overview') return;
+    // Keep newer action results and avoid rebuilding all charts for an unchanged backup.
+    const oldRow = backupRow();
+    if (S.backup === before.backup) S.backup = backup;
+    const newRoles = S.roles === before.roles && roles !== before.roles;
+    const newStorage = S.storage === before.storage && storage !== before.storage;
+    if (newRoles) S.roles = roles;
+    if (newStorage) S.storage = storage;
+    if (newRoles || newStorage || oldRow !== backupRow()) renderOverview();
+  } finally {
+    if (pendingDetails === before) pendingDetails = null;
+  }
+}
 function stopPoll() { if (S.timer) { clearInterval(S.timer); S.timer = null; } }
 function schedulePoll() {
   stopPoll();
@@ -583,20 +619,30 @@ function schedulePoll() {
 }
 async function refresh() {
   if (!S.token) return;
+  const poll = ++latestPoll;
+  const token = S.token;
+  const superseded = () => poll < appliedPoll || S.token !== token;
   try {
     const ov = await api('/api/overview');
-    S.overview = ov;
+    if (superseded()) return;
+    if (!ov?.snapshot) throw new Error('missing overview');
+    appliedPoll = poll;
     const snap = ov.snapshot;
-    S.samples.push({ t: snap.updated_at_unix, h: snap.block_height, hh: snap.header_height, p: snap.peer_count, m: snap.mempool_total });
-    if (S.samples.length > 90) S.samples.shift();
+    const previous = S.overview?.snapshot;
+    if (previous && (previous.network_magic !== snap.network_magic || previous.started_at_unix !== snap.started_at_unix)) resetOverview();
+    S.overview = ov;
+    const last = S.samples.at(-1);
+    if (!syncView(ov).stale && (!last || snap.updated_at_unix > last.t)) {
+      // Accept a real rollback but start its rate calculation at the new tip.
+      if (last && snap.block_height < last.h) S.samples = [];
+      S.samples.push({ t: snap.updated_at_unix, h: snap.block_height, hh: snap.header_height, p: snap.peer_count, m: snap.mempool_total });
+      if (S.samples.length > 90) S.samples.shift();
+    }
     updateTopbar(ov);
     if (S.tab === 'overview') {
-      S.roles = S.roles || await api('/api/roles').catch(() => null);
-      S.backup = await api('/api/backup').catch(() => null);
-      // The report carries every table: it is fetched until the first result
-      // and while a measurement runs, not on every tick.
-      if (!S.storage || S.storage.state === 'running') S.storage = await api('/api/storage').catch(() => null);
       renderOverview();
+      await refreshOverviewDetails();
+      return;
     }
     if (S.tab === 'peers') await refreshPeers();
     if (S.tab === 'config' && !S.config) await refreshConfig(false);
@@ -610,26 +656,37 @@ async function refresh() {
     if (S.tab === 'logs') await refreshLogs();
     if (S.tab === 'metrics') { S.mCount = (S.mCount || 0) + 1; if (!S.metrics || S.mCount % 3 === 0) { S.metrics = await api('/api/metrics'); renderMetrics(); } }
   } catch (e) {
-    if (e.message !== 'unauthorized') {
-      $('#stale-pill').classList.remove('hidden');
+    if (e.message !== 'unauthorized' && !superseded()) {
+      appliedPoll = poll;
+      if (S.overview) S.overview = { ...S.overview, stale: true };
+      updateTopbar(S.overview);
+      if (S.tab === 'overview') renderOverview();
     }
   }
 }
-function updateTopbar(ov) {
-  const s = ov.snapshot;
-  const sync = $('#sync-pill');
-  if (s.is_syncing) {
-    sync.className = 'badge warn';
-    sync.innerHTML = s.fast_sync ? '⚡ fast sync' : 'syncing';
-  } else {
-    sync.className = 'badge ok'; sync.textContent = 'synced';
+function syncView(ov) {
+  const s = ov?.snapshot;
+  if (!s?.updated_at_unix || ov.stale || s.updated_at_unix > ov.server_time_unix) {
+    return { stale: true, label: 'unknown', detail: s?.updated_at_unix ? 'snapshot stale' : 'awaiting first sample' };
   }
+  if (s.fast_sync) return { label: '⚡ fast sync', detail: 'catching up (fast sync)' };
+  if (s.is_syncing || s.header_lag > 0 || s.peer_lag > 0) return { label: 'syncing', detail: 'catching up' };
+  if (!(s.peer_count > 0)) return { label: 'unknown', detail: 'no connected peers' };
+  return { ok: true, label: 'synced', detail: 'at tip' };
+}
+function updateTopbar(ov) {
+  const view = syncView(ov);
+  const sync = $('#sync-pill');
+  sync.className = 'badge ' + (view.ok ? 'ok' : 'warn');
+  sync.textContent = view.label;
   const stale = $('#stale-pill');
-  if (ov.stale) stale.classList.remove('hidden'); else stale.classList.add('hidden');
+  if (view.stale) stale.classList.remove('hidden'); else stale.classList.add('hidden');
+  $('#uptime-dot').className = 'dot ' + (view.ok ? 'ok' : 'warn');
+  if (!ov) return;
+  const s = ov.snapshot;
   $('#tb-uptime').textContent = fmtUptime(ov.uptime_secs);
-  $('#uptime-dot').className = 'dot ' + (s.is_syncing ? 'warn' : 'ok');
-  $('#tb-height').textContent = fmtInt(s.block_height);
-  $('#tb-peers').innerHTML = `<b>${fmtInt(s.peer_count)}</b><span class="dim">peers</span>`;
+  $('#tb-height').textContent = view.stale ? '—' : fmtInt(s.block_height);
+  $('#tb-peers').innerHTML = `<b>${view.stale ? '—' : fmtInt(s.peer_count)}</b><span class="dim">peers</span>`;
   $('#foot-version').textContent = 'v' + s.version;
   $('#foot-net').textContent = s.network_name + ' ' + s.network_magic;
 }
@@ -640,11 +697,13 @@ function tile(k, v, cls, d, spark) {
 }
 function renderOverview() {
   const ov = S.overview;
-  if (!ov) { $('#view').innerHTML = '<div class="empty">' + ICONS.gauge + '<p>waiting for the first snapshot…</p></div>'; return; }
+  if (!ov?.snapshot?.updated_at_unix) { $('#view').innerHTML = '<div class="empty">' + ICONS.gauge + '<p>waiting for the first snapshot…</p></div>'; return; }
   const s = ov.snapshot;
+  const view = syncView(ov);
+  const peerLag = !view.stale && s.peer_count > 0 ? s.peer_lag : null;
   const hs = S.samples.map((x) => x.h), ps = S.samples.map((x) => x.p), ms = S.samples.map((x) => x.m), hhs = S.samples.map((x) => x.hh);
   const rate = () => {
-    if (S.samples.length < 4) return null;
+    if (view.stale || S.samples.length < 4) return null;
     const a = S.samples[0], b = S.samples[S.samples.length - 1];
     const dt = Math.max(b.t - a.t, 1);
     return (b.h - a.h) / dt;
@@ -660,8 +719,8 @@ function renderOverview() {
     <div class="grid stats">
       ${tile('Block height', fmtInt(s.block_height), 'hl', r != null ? r.toFixed(2) + ' blocks/s' : '', sparkline(hs, '#41a5ee'))}
       ${tile('Header height', fmtInt(s.header_height), '', 'lag ' + fmtInt(s.header_lag), sparkline(hhs, '#b48ef0'))}
-      ${tile('Peer lag', fmtInt(s.peer_lag), s.peer_lag > 1000 ? 'err' : s.peer_lag > 0 ? 'warn' : 'ok', 'max peer height minus local')}
-      ${tile('Peers', fmtInt(s.peer_count), s.peer_count > 0 ? 'ok' : 'warn', sparkline(ps, '#3fcf8e'))}
+      ${tile('Peer lag', fmtInt(peerLag), peerLag == null ? '' : peerLag > 1000 ? 'err' : peerLag > 0 ? 'warn' : 'ok', 'max peer height minus local')}
+      ${tile('Peers', fmtInt(s.peer_count), view.stale ? '' : s.peer_count > 0 ? 'ok' : 'warn', sparkline(ps, '#3fcf8e'))}
       ${tile('Mempool', fmtInt(s.mempool_total), '', fmtInt(s.mempool_verified) + ' verified / ' + fmtInt(s.mempool_unverified) + ' unverified', sparkline(ms, '#e8b64c'))}
       ${tile('Uptime', fmtUptime(ov.uptime_secs), '', s.fast_sync ? 'fast-sync active' : s.execution_mode.toLowerCase())}
       ${disk ? tile('Storage volume', fmtGb(diskUsed), diskUsed / s.disk_total_gb > 0.9 ? 'err' : '', fmtGb(s.disk_free_gb) + ' free of ' + fmtGb(s.disk_total_gb)) : tile('Storage volume', '—', '', 'not sampled')}
@@ -670,7 +729,7 @@ function renderOverview() {
     <div class="grid charts">
       <div class="card chart-wrap"><h2>${ICONS.metrics} Block & header height</h2>
         ${lineChart([{ name: 'blocks', color: '#41a5ee', data: hs, fill: true }, { name: 'headers', color: '#b48ef0', data: hhs }])}
-        <div class="chart-hud"><span>live feed · last ${S.samples.length} samples</span><span class="now">${fmtInt(s.block_height)}</span></div>
+        <div class="chart-hud"><span>${view.stale ? 'last known' : 'live feed'} · last ${S.samples.length} samples</span><span class="now">${fmtInt(s.block_height)}</span></div>
       </div>
       <div class="card chart-wrap"><h2>${ICONS.peers} Peers</h2>
         ${lineChart([{ name: 'peers', color: '#3fcf8e', data: ps, fill: true }])}
@@ -690,8 +749,8 @@ function renderOverview() {
           <dt>Network</dt><dd>${esc(s.network_name)} <span class="muted mono">${esc(s.network_magic)}</span></dd>
           <dt>Version</dt><dd class="mono">${esc(s.version)}</dd>
           <dt>Storage</dt><dd class="mono">${esc(s.storage_path || 'in-memory')} <span class="muted">(${esc(s.storage_backend)})</span></dd>
-          <dt>Sync state</dt><dd>${s.is_syncing ? (s.fast_sync ? 'catching up (fast sync)' : 'catching up') : 'at tip'}</dd>
-          <dt>Snapshot age</dt><dd>${ago(s.updated_at_unix, ov.server_time_unix)}${ov.stale ? ' <span class="badge err">stale</span>' : ''}</dd>
+          <dt>Sync state</dt><dd>${view.detail}</dd>
+          <dt>Snapshot age</dt><dd>${s.updated_at_unix > ov.server_time_unix ? '—' : ago(s.updated_at_unix, ov.server_time_unix)}${view.stale ? ' <span class="badge err">stale</span>' : ''}</dd>
           ${backupRow()}
           ${roleChipsRow()}
         </dl>
@@ -1719,9 +1778,18 @@ function diagnosisHtml(d) {
     verdict = '<span class="badge dim">no verdict</span>';
   }
   const obs = d.observation || {};
+  const sync = d.sync;
+  const peers = sync?.reason === 'peer_sample_unavailable' ? '—' : fmtInt(obs.connected_peers);
+  const validators = obs.expected_validators ? fmtInt(obs.active_validators) + '/' + fmtInt(obs.expected_validators) : '—';
+  const syncRows = sync ? `
+    <dt>Local sync</dt><dd>${esc(String(sync.reason || 'unknown').replace(/_/g, ' '))}
+      · peer gap ${sync.peer_gap_blocks == null ? '—' : fmtInt(sync.peer_gap_blocks) + ' blocks'}
+      · time since progress ${sync.no_progress_ms == null ? '—' : (sync.no_progress_ms / 1000).toFixed(1) + 's'}</dd>
+    <dt>Next check</dt><dd>${esc(String(sync.next_check || '—').replace(/_/g, ' '))}</dd>` : '';
   return `<div class="kv" style="font-size:12.5px">
     <dt>Verdict</dt><dd>${verdict}</dd>
-    <dt>Observation</dt><dd class="mono">view ${fmtInt(obs.view_number)} · validators ${fmtInt(obs.active_validators)}/${fmtInt(obs.expected_validators)} · peers ${fmtInt(obs.connected_peers)} · local ${fmtInt(obs.local_height)} · network ${obs.network_height == null ? '—' : fmtInt(obs.network_height)}</dd>
+    ${syncRows}
+    <dt>Observation</dt><dd class="mono">view ${obs.expected_validators ? fmtInt(obs.view_number) : '—'} · validators ${validators} · peers ${peers} · local ${fmtInt(obs.local_height)} · network ${obs.network_height == null ? '—' : fmtInt(obs.network_height)}</dd>
     <dt>Evidence export</dt><dd class="mono">${esc(d.evidence_export || '—')}</dd>
   </div>`;
 }

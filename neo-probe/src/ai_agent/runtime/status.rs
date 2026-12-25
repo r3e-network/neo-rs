@@ -48,7 +48,7 @@ pub struct AiAgentStatusSnapshot {
     pub sampling_ticks: u64,
     /// Counters for the bounded non-blocking evidence ingress queue.
     pub evidence_queue: EvidenceQueueStats,
-    /// Whether at least one peer observation has been recorded.
+    /// Whether the latest scheduled peer observation is usable and fresh.
     pub peer_observation_available: bool,
     /// Most recently observed connected peer count.
     pub observed_peer_count: u64,
@@ -79,6 +79,51 @@ pub struct EvidenceQueueStats {
     pub dropped_closed: u64,
 }
 
+/// Read-only sync evidence from the current peer sample. Advertised heights
+/// are hints, not an independent measurement of the canonical chain tip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct SyncAssessment {
+    /// Maximum peer height minus the local height, floored at zero.
+    /// Missing when there is no usable peer sample.
+    pub peer_gap_blocks: Option<u32>,
+    /// Time since observed local progress. Missing on clock regression.
+    pub no_progress_ms: Option<u64>,
+    /// Machine-readable description of this sample, independent of validator coverage.
+    pub reason: &'static str,
+    /// Suggested read-only observation to repeat. Never dispatched as an action.
+    pub next_check: &'static str,
+}
+
+impl SyncAssessment {
+    fn from_sample(obs: &ConsensusObservation, peers_available: bool, policy: StallPolicy) -> Self {
+        let peer_gap_blocks = obs
+            .max_peer_height
+            .map(|h| h.saturating_sub(obs.local_height));
+        let no_progress_ms = obs
+            .observed_at_unix_ms
+            .checked_sub(obs.last_progress_unix_ms);
+        let (reason, next_check) = match (peer_gap_blocks, no_progress_ms) {
+            (_, None) => ("clock_regression", "check_node_clock"),
+            (None, _) if !peers_available => ("peer_sample_unavailable", "retry_peer_sample"),
+            (None, _) => ("no_connected_peers", "check_peer_connectivity"),
+            (Some(0), Some(ms)) if ms >= policy.level1_after_ms => {
+                ("no_progress_at_peer_tip", "compare_independent_chain_tip")
+            }
+            (Some(_), Some(ms)) if ms >= policy.level1_after_ms => {
+                ("no_progress_behind_peers", "check_header_and_block_heights")
+            }
+            (Some(0), _) => ("at_or_above_peer_tip", "observe_next_block"),
+            _ => ("behind_peers", "resample_peer_gap"),
+        };
+        Self {
+            peer_gap_blocks,
+            no_progress_ms,
+            reason,
+            next_check,
+        }
+    }
+}
+
 /// Output of an on-demand deterministic diagnosis via [`AiAgentRuntime::diagnose_now`].
 #[derive(Debug, Clone, Serialize)]
 pub struct DiagnoseNowReport {
@@ -88,18 +133,43 @@ pub struct DiagnoseNowReport {
     pub observation: ConsensusObservation,
     /// Deterministic stall classification computed by [`StallDetector`].
     pub detection: DetectionResult,
+    /// Independent sync evidence, available even on nodes without validator context.
+    pub sync: SyncAssessment,
     /// Queue outcome for the exported consensus snapshot ("enqueued",
     /// "dropped_full", "dropped_closed", "invalid", "disabled").
     pub evidence_export: &'static str,
 }
 
 impl AiAgentRuntime {
+    /// Returns a current perception without consuming the sampler's telemetry
+    /// deltas. A snapshot from an earlier tip or clock epoch is not live data.
+    #[must_use]
+    pub fn fresh_perception(&self) -> Option<crate::ai_agent::NodePerceptionSnapshot> {
+        let height = self.inner.host.chain.current_block_index();
+        let now = unix_time_ms();
+        self.inner
+            .latest_perception
+            .lock()
+            .as_ref()
+            .filter(|snapshot| {
+                snapshot.chain.local_height == height
+                    && is_fresh(
+                        snapshot.captured_at_unix_ms,
+                        now,
+                        self.inner.config.event_freshness_ms,
+                    )
+            })
+            .cloned()
+    }
+
     /// Serializable runtime snapshot for operator reporting.
     pub fn status(&self) -> AiAgentStatusSnapshot {
+        let now = unix_time_ms();
+        let peers = self.cached_peers_at(now);
         let worker = self.inner.worker.lock();
         let export_stats = self.inner.evidence_ingress.stats();
         AiAgentStatusSnapshot {
-            reported_at_unix_ms: unix_time_ms(),
+            reported_at_unix_ms: now,
             enabled: self.inner.config.enabled,
             observe_only: self.inner.config.policy.observe_only,
             kill_switch: self.inner.config.policy.kill_switch,
@@ -126,13 +196,10 @@ impl AiAgentRuntime {
                 dropped_full: export_stats.dropped_full,
                 dropped_closed: export_stats.dropped_closed,
             },
-            peer_observation_available: self
-                .inner
-                .peer_observation_available
-                .load(Ordering::Acquire),
-            observed_peer_count: self.inner.observed_peer_count.load(Ordering::Acquire),
-            observed_peer_height: self.inner.observed_peer_height.load(Ordering::Acquire),
-            peer_observed_at_unix_ms: self.inner.peer_observed_at_unix_ms.load(Ordering::Acquire),
+            peer_observation_available: peers.is_some(),
+            observed_peer_count: peers.map_or(0, |p| u64::from(p.connected_peers)),
+            observed_peer_height: peers.and_then(|p| p.max_peer_height).map_or(0, u64::from),
+            peer_observed_at_unix_ms: peers.map_or(0, |p| p.observed_at_unix_ms),
             audit_append_failures: self.inner.audit_append_failures.load(Ordering::Acquire),
             admission_failures_observed: self
                 .inner
@@ -154,59 +221,60 @@ impl AiAgentRuntime {
         if !self.inner.config.enabled {
             anyhow::bail!("on-demand diagnosis requires an enabled diagnostics runtime");
         }
-        let observed_at = unix_time_ms();
+        // Sample once. A failed read must never silently reuse the sampler's
+        // last connected peers, or mix a count and height from different ticks.
+        let peers = self.inner.host.chain.peer_observation().await;
         let local_height = self.inner.host.chain.current_block_index();
+        let observed_at = unix_time_ms();
+        let peers = peers.and_then(|p| PeerSample::checked(p, observed_at));
         let previous_height = self
             .inner
             .last_observed_local_height
-            .swap(u64::from(local_height), Ordering::AcqRel);
+            .load(Ordering::Acquire);
+        let mut last_progress = self.inner.last_progress_unix_ms.load(Ordering::Acquire);
         if u64::from(local_height) > previous_height {
-            advance_last_progress(&self.inner.last_progress_unix_ms, observed_at);
+            // The scheduled sampler owns its progress clock. A manual check
+            // can observe an advance without resetting that clock.
+            last_progress = last_progress.max(observed_at);
         }
-        if let Some(peers) = self.inner.host.chain.peer_observation().await {
-            self.inner
-                .observed_peer_count
-                .store(peers.connected_peers, Ordering::Release);
-            self.inner
-                .observed_peer_height
-                .store(peers.max_peer_height, Ordering::Release);
-            self.inner
-                .peer_observed_at_unix_ms
-                .store(observed_at, Ordering::Release);
-            self.inner
-                .peer_observation_available
-                .store(true, Ordering::Release);
-        }
-        let (view_number, active_validators, expected_validators) =
-            self.latest_consensus_context().unwrap_or((0, 0, 0));
-        let max_peer_height = self.max_peer_height_u32();
+        let (view_number, active_validators, expected_validators) = self
+            .fresh_consensus_context(local_height, observed_at)
+            .unwrap_or((0, 0, 0));
+        let connected_peers = peers.map_or(0, |p| p.connected_peers);
+        let max_peer_height = peers.and_then(|p| p.max_peer_height);
         let network_height = max_peer_height.map(|peer| local_height.max(peer));
-        let connected_peers = u32::try_from(self.inner.observed_peer_count.load(Ordering::Acquire))
-            .unwrap_or(u32::MAX);
         let observation = ConsensusObservation {
             local_height,
             network_height,
             max_peer_height,
-            last_progress_unix_ms: self.inner.last_progress_unix_ms.load(Ordering::Acquire),
+            last_progress_unix_ms: last_progress,
             observed_at_unix_ms: observed_at,
             view_number,
             connected_peers,
             active_validators,
             expected_validators,
         };
-        let detector = StallDetector::new(StallPolicy::default())
+        let policy = StallPolicy::default();
+        let detector = StallDetector::new(policy)
             .map_err(|error| anyhow::anyhow!("invalid stall policy: {error}"))?;
         let detection = detector.detect(&observation);
-        let fields = BTreeMap::from([
+        let sync = SyncAssessment::from_sample(&observation, peers.is_some(), policy);
+        // Export exactly the inputs used for this report. The live consensus
+        // exporter reads shared sampler state and would lose this binding.
+        let mut fields = BTreeMap::from([
             ("view".to_string(), json!(view_number)),
             ("active_validators".to_string(), json!(active_validators)),
             (
                 "expected_validators".to_string(),
                 json!(expected_validators),
             ),
+            ("local_height".to_string(), json!(local_height)),
+            ("last_progress_unix_ms".to_string(), json!(last_progress)),
             ("on_demand".to_string(), json!(true)),
         ]);
-        let evidence_export = match self.try_export_consensus_snapshot(fields) {
+        add_peer_evidence(&mut fields, peers, Some(local_height));
+        let exported = self.export_consensus_at(local_height, observed_at, fields);
+        let evidence_export = match exported {
             EvidenceSubmitResult::Enqueued => "enqueued",
             EvidenceSubmitResult::DroppedFull => "dropped_full",
             EvidenceSubmitResult::DroppedClosed => "dropped_closed",
@@ -217,27 +285,14 @@ impl AiAgentRuntime {
             observed_at_unix_ms: observed_at,
             observation,
             detection,
+            sync,
             evidence_export,
         })
     }
 
-    fn max_peer_height_u32(&self) -> Option<u32> {
-        if !self
-            .inner
-            .peer_observation_available
-            .load(Ordering::Acquire)
-        {
-            return None;
-        }
-        Some(
-            u32::try_from(self.inner.observed_peer_height.load(Ordering::Acquire))
-                .unwrap_or(u32::MAX),
-        )
-    }
-
-    /// Latest (view, active, expected validator) triple carried by an
-    /// accepted `ConsensusState` evidence record, when one exists.
-    pub(crate) fn latest_consensus_context(&self) -> Option<(u32, u16, u16)> {
+    /// Only live evidence for this tip may supply a validator view. A manual
+    /// report cannot grant its own observation another freshness window.
+    pub(crate) fn fresh_consensus_context(&self, height: u32, now: u64) -> Option<(u32, u16, u16)> {
         let registry = self.inner.registry.lock();
         let field_u16 = |fields: &BTreeMap<String, Value>, name: &str| {
             u16::try_from(fields.get(name).and_then(Value::as_u64)?).ok()
@@ -245,7 +300,18 @@ impl AiAgentRuntime {
         registry
             .records
             .values()
-            .filter(|record| record.kind == EvidenceKind::ConsensusState)
+            .filter(|record| {
+                record.kind == EvidenceKind::ConsensusState
+                    && record.authority == EvidenceAuthority::Observation
+                    && record.source == EvidenceSource::ConsensusSnapshot
+                    && !is_on_demand(&record.item)
+                    && record.observed_height == height
+                    && is_fresh(
+                        record.observed_at_unix_ms,
+                        now,
+                        self.inner.config.event_freshness_ms,
+                    )
+            })
             .max_by_key(|record| (record.observed_at_unix_ms, record.observed_height))
             .and_then(|record| {
                 let fields = record.item.fields();
@@ -309,6 +375,241 @@ mod tests {
         assert!(runtime.diagnose_now().await.is_err());
     }
 
+    fn cache_peers(runtime: &AiAgentRuntime, count: u64, height: u64, at: u64) {
+        *runtime.inner.peer_sample.lock() = Some((
+            PeerObservation {
+                connected_peers: count,
+                max_peer_height: height,
+            },
+            at,
+        ));
+    }
+
+    #[tokio::test]
+    async fn live_snapshot_requires_fresh_connected_peers() {
+        let now = unix_time_ms();
+        let ttl = enabled_section().event_freshness_ms;
+        let cached = runtime(&enabled_section(), host(10, None));
+        cache_peers(&cached, 1, u64::from(u32::MAX), now);
+        assert_eq!(
+            cached.cached_peers_at(now + ttl).unwrap().max_peer_height,
+            Some(u32::MAX)
+        );
+        assert!(cached.cached_peers_at(now + ttl + 1).is_none());
+        assert!(cached.cached_peers_at(now - 1).is_none());
+        for (count, height, at, available) in [
+            (2, 14, now - ttl - 1, false),
+            (2, 14, now + ttl, false),
+            (0, 14, now, true),
+            (1, u64::MAX, now, false),
+        ] {
+            let runtime = runtime(&enabled_section(), host(10, None));
+            cache_peers(&runtime, count, height, at);
+            let fields = BTreeMap::from([
+                ("active_validators".to_string(), json!(7)),
+                ("expected_validators".to_string(), json!(7)),
+                ("connected_peers".to_string(), json!(100)),
+                ("network_height".to_string(), json!(99)),
+                ("max_peer_height".to_string(), json!(99)),
+            ]);
+            assert_eq!(
+                runtime.try_export_consensus_snapshot(fields),
+                EvidenceSubmitResult::Enqueued
+            );
+            wait_for_consensus_record(&runtime).await;
+            let registry = runtime.inner.registry.lock();
+            let record = registry
+                .records
+                .values()
+                .find(|r| r.kind == EvidenceKind::ConsensusState)
+                .unwrap();
+            let fields = record.item.fields();
+            assert_eq!(
+                fields["peer_observation_available"], available,
+                "{fields:?}"
+            );
+            assert!(!fields.contains_key("network_height"), "{fields:?}");
+            assert!(!fields.contains_key("max_peer_height"), "{fields:?}");
+            assert_eq!(
+                fields.get("connected_peers"),
+                available.then_some(json!(0)).as_ref()
+            );
+            let observation =
+                consensus_observation(&record.item, record.observed_at_unix_ms).unwrap();
+            assert!(matches!(
+                StallDetector::new(StallPolicy::default())
+                    .unwrap()
+                    .detect(&observation),
+                DetectionResult::Unknown { .. }
+            ));
+            assert_eq!(runtime.status().peer_observation_available, available);
+        }
+    }
+
+    #[tokio::test]
+    async fn perception_measures_queued_evidence_instead_of_lifetime_exports() {
+        let mut config = enabled_section();
+        config.evidence_queue_capacity = 2;
+        let runtime = runtime(&config, host(10, None));
+        assert_eq!(
+            runtime.try_export(
+                EvidenceKind::ChainProgress,
+                EvidenceSource::NodeMetrics,
+                10,
+                BTreeMap::new(),
+            ),
+            EvidenceSubmitResult::Enqueued
+        );
+        assert_eq!(
+            runtime
+                .sample_perception()
+                .await
+                .resources
+                .evidence_queue_fill_bps,
+            5_000
+        );
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while runtime.status().received_events == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("worker consumed non-consensus evidence");
+        assert_eq!(
+            runtime
+                .sample_perception()
+                .await
+                .resources
+                .evidence_queue_fill_bps,
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_sample_cannot_supply_perception_or_progress_evidence() {
+        let mut config = enabled_section();
+        config.sampling_interval_ms = 20;
+        let runtime = runtime(&config, host(10, None));
+        cache_peers(&runtime, 2, 100, unix_time_ms());
+        let perception = runtime.sample_perception().await;
+        assert_eq!(perception.chain.header_lag_blocks, 0);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if runtime
+                    .inner
+                    .registry
+                    .lock()
+                    .records
+                    .values()
+                    .any(|r| r.kind == EvidenceKind::ChainProgress)
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("sampler exported progress");
+        let registry = runtime.inner.registry.lock();
+        let record = registry
+            .records
+            .values()
+            .find(|r| r.kind == EvidenceKind::ChainProgress)
+            .unwrap();
+        assert!(!record.item.fields().contains_key("max_peer_height"));
+        assert!(!runtime.status().peer_observation_available);
+    }
+
+    #[tokio::test]
+    async fn diagnose_now_does_not_substitute_cached_peers_for_a_failed_sample() {
+        let runtime = runtime(&enabled_section(), host(10, None));
+        cache_peers(&runtime, 2, 20, unix_time_ms());
+
+        let report = runtime.diagnose_now().await.unwrap();
+        assert_eq!(report.observation.network_height, None);
+        assert_eq!(report.observation.max_peer_height, None);
+        assert_eq!(report.sync.peer_gap_blocks, None);
+        assert_eq!(report.sync.reason, "peer_sample_unavailable");
+        assert_eq!(report.sync.next_check, "retry_peer_sample");
+        assert_eq!(runtime.status().observed_peer_height, 20);
+        assert_eq!(
+            report.detection,
+            DetectionResult::Unknown {
+                reason: UnknownReason::MissingNetworkHeight
+            }
+        );
+        wait_for_consensus_record(&runtime).await;
+        let registry = runtime.inner.registry.lock();
+        let fields = registry
+            .records
+            .values()
+            .find(|record| record.kind == EvidenceKind::ConsensusState)
+            .unwrap()
+            .item
+            .fields();
+        assert_eq!(fields["peer_observation_available"], false);
+        assert!(!fields.contains_key("network_height"));
+    }
+
+    #[tokio::test]
+    async fn diagnose_now_distinguishes_disconnected_from_unusable_samples() {
+        for (connected_peers, max_peer_height, reason) in [
+            (0, 0, "no_connected_peers"),
+            (1, u64::MAX, "peer_sample_unavailable"),
+            (u64::MAX, 3, "peer_sample_unavailable"),
+        ] {
+            let runtime = runtime(
+                &enabled_section(),
+                host(
+                    10,
+                    Some(PeerObservation {
+                        connected_peers,
+                        max_peer_height,
+                    }),
+                ),
+            );
+            let report = runtime.diagnose_now().await.unwrap();
+            assert_eq!(report.sync.reason, reason);
+            assert_eq!(report.sync.peer_gap_blocks, None);
+            assert_eq!(report.observation.network_height, None);
+            assert!(matches!(report.detection, DetectionResult::Unknown { .. }));
+        }
+    }
+
+    #[tokio::test]
+    async fn sync_evidence_separates_peer_gap_from_stall_and_validator_context() {
+        let runtime = runtime(
+            &enabled_section(),
+            host(
+                10,
+                Some(PeerObservation {
+                    connected_peers: 1,
+                    max_peer_height: 15,
+                }),
+            ),
+        );
+        let mut obs = runtime.diagnose_now().await.unwrap().observation;
+        let policy = StallPolicy::default();
+        obs.last_progress_unix_ms = 1;
+        obs.observed_at_unix_ms = policy.level1_after_ms;
+        let sync = SyncAssessment::from_sample(&obs, true, policy);
+        assert_eq!(sync.peer_gap_blocks, Some(5));
+        assert_eq!(sync.reason, "behind_peers");
+        obs.observed_at_unix_ms += 1;
+        let sync = SyncAssessment::from_sample(&obs, true, policy);
+        assert_eq!(sync.reason, "no_progress_behind_peers");
+        assert_eq!(sync.next_check, "check_header_and_block_heights");
+        obs.max_peer_height = Some(8);
+        obs.observed_at_unix_ms += 1;
+        let sync = SyncAssessment::from_sample(&obs, true, policy);
+        assert_eq!(sync.peer_gap_blocks, Some(0));
+        assert_eq!(sync.reason, "no_progress_at_peer_tip");
+        obs.observed_at_unix_ms = 0;
+        let sync = SyncAssessment::from_sample(&obs, true, policy);
+        assert_eq!(sync.no_progress_ms, None);
+        assert_eq!(sync.reason, "clock_regression");
+    }
+
     #[tokio::test]
     async fn diagnose_now_is_unknown_without_validator_context() {
         let runtime = runtime(
@@ -330,6 +631,12 @@ mod tests {
         );
         assert_eq!(report.observation.connected_peers, 3);
         assert_eq!(report.observation.max_peer_height, Some(11));
+        assert_eq!(report.sync.peer_gap_blocks, Some(1));
+        assert_eq!(report.sync.reason, "behind_peers");
+        assert_eq!(
+            serde_json::to_value(&report).unwrap()["sync"]["next_check"],
+            "resample_peer_gap"
+        );
         assert_eq!(report.evidence_export, "enqueued");
     }
 
@@ -348,6 +655,59 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         panic!("worker never accepted the consensus snapshot");
+    }
+
+    #[tokio::test]
+    async fn validator_context_expires_and_cannot_be_refreshed_by_manual_reports() {
+        let runtime = runtime(&enabled_section(), host(10, None));
+        let at = unix_time_ms();
+        let ttl = runtime.inner.config.event_freshness_ms;
+        for (manual, view, timestamp) in [(false, 2, at), (true, 9, at + 1)] {
+            let fields = BTreeMap::from([
+                ("view".to_string(), json!(view)),
+                ("active_validators".to_string(), json!(7)),
+                ("expected_validators".to_string(), json!(7)),
+                ("on_demand".to_string(), json!(manual)),
+            ]);
+            let record = runtime
+                .observation_record(
+                    EvidenceKind::ConsensusState,
+                    EvidenceSource::ConsensusSnapshot,
+                    10,
+                    timestamp,
+                    fields,
+                )
+                .unwrap();
+            runtime.inner.registry.lock().insert(record);
+        }
+        assert_eq!(
+            runtime.fresh_consensus_context(10, at + ttl),
+            Some((2, 7, 7))
+        );
+        assert_eq!(runtime.fresh_consensus_context(10, at + ttl + 1), None);
+        assert_eq!(runtime.fresh_consensus_context(11, at), None);
+        assert_eq!(runtime.fresh_consensus_context(10, at - 1), None);
+        assert_eq!(
+            runtime
+                .perception_from_sample(10, at + ttl, None)
+                .chain
+                .view_number,
+            2
+        );
+        assert_eq!(
+            runtime
+                .perception_from_sample(10, at + ttl + 1, None)
+                .chain
+                .view_number,
+            0
+        );
+        assert_eq!(
+            runtime
+                .perception_from_sample(11, at, None)
+                .chain
+                .view_number,
+            0
+        );
     }
 
     #[tokio::test]
@@ -426,6 +786,23 @@ mod tests {
             other => panic!("expected a level-2 stall, got {other:?}"),
         }
         assert!(serde_json::to_string(&report).is_ok());
+        // The exported manual diagnosis must remain audit-only even when
+        // the worker encounters a stall and a provider is unavailable.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while runtime.inner.audit.snapshot().await.unwrap().len() < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("worker audited both observations");
+        let events = runtime.inner.audit.snapshot().await.unwrap();
+        assert_eq!(
+            events.iter().map(|e| e.kind).collect::<Vec<_>>(),
+            vec![
+                AuditEventKind::DetectionCompleted,
+                AuditEventKind::DetectionCompleted,
+            ]
+        );
     }
 
     #[tokio::test]

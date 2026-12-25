@@ -6,11 +6,13 @@
 //! against a header's state root. `getunclaimedgas` lives in smart-contract RPCs.
 
 use neo_cryptography::Base64;
-use neo_primitives::{UInt160, UInt256};
+use neo_primitives::UInt256;
 use neo_system::state_service::{
     DEFAULT_MAX_HISTORY_REPLAY_BLOCKS, FlatHistoryFallback, FlatHistoryStore, StateProofError,
     StateRoot,
-    commit_handlers::{read_state_root_record, read_validated_state_root_record},
+    commit_handlers::{
+        read_state_root_from_snapshot, read_state_root_record, read_validated_state_root_record,
+    },
     proofs::{
         MAX_FIND_STATES_RESULTS, find_states_with_history as scan_state_values,
         get_proof_with_history as build_state_proof, get_state_with_history as read_state_value,
@@ -18,11 +20,23 @@ use neo_system::state_service::{
     },
 };
 use serde_json::{Map, Value, json};
-use std::str::FromStr;
+use std::collections::HashMap;
+use std::io::Write;
 use std::sync::Arc;
 
+const MAX_VIEW_CACHED_STATE_ROOTS: usize = 64;
+
+pub(crate) struct CachedStateRoots {
+    view: (usize, u64),
+    entries: HashMap<u32, Arc<[u8]>>,
+}
+
 use super::rpc_error::RpcError;
-use super::rpc_helpers::{decode_trimmed_base64_text, internal_error, invalid_params};
+use super::rpc_helpers::{
+    decode_read_base64, decode_read_bytes, internal_error, invalid_params, invalid_read_text,
+    invalid_read_value, read_integer, required_read_hash, required_read_param, required_read_u32,
+    required_read_uint160,
+};
 use super::rpc_server::{RpcHandler, RpcServer};
 
 /// State Service RPC implementation.
@@ -44,14 +58,21 @@ impl RpcServerState {
         ]
         .into_iter()
         .map(|h| {
-            if matches!(
-                h.descriptor().name.as_str(),
-                "getstateheight" | "getstateroot"
-            ) {
-                h.with_inline_safe()
-            } else {
-                h
+            let name = h.descriptor().name.as_str();
+            let raw: Option<Arc<crate::rpc_server::RpcRawCallback>> = match name {
+                "getstateheight" => Some(Arc::new(Self::get_state_height_raw)),
+                "getstateroot" => Some(Arc::new(Self::get_state_root_raw)),
+                _ => None,
+            };
+            let inline_safe = matches!(name, "getstateheight" | "getstateroot");
+            let mut h = h;
+            if let Some(raw_cb) = raw {
+                h = h.with_raw_callback(raw_cb);
             }
+            if inline_safe {
+                h = h.with_inline_safe();
+            }
+            h
         })
         .collect()
     }
@@ -91,18 +112,11 @@ impl RpcServerState {
     /// Parameters: root hash (`UInt256`), script hash (`UInt160`), key (base64).
     pub fn get_proof(server: &RpcServer, params: &[Value]) -> Result<Value, RpcError> {
         Self::ensure_state_service(server)?;
-        if params.len() != 3 {
-            return Err(invalid_params(
-                "getproof expects root hash, script hash and key",
-            ));
-        }
-        let root_hash = Self::parse_root_hash(params, 0)?;
-        let script_hash = Self::parse_script_hash(params, 1)?;
-        let key = Self::parse_base64(params, 2, "Invalid key")?;
-        let store = neo_storage::persistence::StoreCache::new_from_snapshot(
-            server.system().store().snapshot(),
-        );
+        let root_hash = required_read_hash(params, 0, "rootHash")?;
+        let script_hash = required_read_uint160(params, 1, "scriptHash")?;
+        let key = Self::parse_string_base64(params, 2, "key", "Invalid key")?;
         let system = server.system();
+        let store = system.try_read_snapshot().map_err(internal_error)?;
         let (tip_root, tip_height, undo_ring, history) = Self::history_args(&system);
         let fallback = Self::flat_history_fallback(tip_height, &history);
         let proof = build_state_proof(
@@ -115,6 +129,7 @@ impl RpcServerState {
             fallback,
         )
         .map_err(Self::proof_error)?;
+        drop(store);
         Ok(Value::String(Base64::encode(proof)))
     }
 
@@ -124,11 +139,8 @@ impl RpcServerState {
     /// Parameters: root hash (`UInt256`), proof (base64). Needs no store: the
     /// proof carries every node it relies on.
     pub fn verify_proof(_server: &RpcServer, params: &[Value]) -> Result<Value, RpcError> {
-        if params.len() != 2 {
-            return Err(invalid_params("verifyproof expects root hash and proof"));
-        }
-        let root_hash = Self::parse_root_hash(params, 0)?;
-        let proof = Self::parse_base64(params, 1, "Invalid proof")?;
+        let root_hash = required_read_hash(params, 0, "rootHash")?;
+        let proof = Self::parse_string_base64(params, 1, "proof", "Invalid proof")?;
         let value = check_state_proof(root_hash, &proof).map_err(|err| match err {
             StateProofError::MalformedProof => invalid_params("Invalid proof"),
             other => Self::proof_error(other),
@@ -141,18 +153,11 @@ impl RpcServerState {
     /// Parameters: root hash (`UInt256`), script hash (`UInt160`), key (base64).
     pub fn get_state(server: &RpcServer, params: &[Value]) -> Result<Value, RpcError> {
         Self::ensure_state_service(server)?;
-        if params.len() != 3 {
-            return Err(invalid_params(
-                "getstate expects root hash, script hash and key",
-            ));
-        }
-        let root_hash = Self::parse_root_hash(params, 0)?;
-        let script_hash = Self::parse_script_hash(params, 1)?;
-        let key = Self::parse_base64(params, 2, "Invalid key")?;
-        let store = neo_storage::persistence::StoreCache::new_from_snapshot(
-            server.system().store().snapshot(),
-        );
+        let root_hash = required_read_hash(params, 0, "rootHash")?;
+        let script_hash = required_read_uint160(params, 1, "scriptHash")?;
+        let key = decode_read_bytes(required_read_param(params, 2, "key")?)?;
         let system = server.system();
+        let store = system.try_read_snapshot().map_err(internal_error)?;
         let (tip_root, tip_height, undo_ring, history) = Self::history_args(&system);
         let fallback = Self::flat_history_fallback(tip_height, &history);
         let value = read_state_value(
@@ -168,6 +173,7 @@ impl RpcServerState {
             StateProofError::UnknownStorageItem => invalid_params("Unknown storage key"),
             other => Self::proof_error(other),
         })?;
+        drop(store);
         Ok(Value::String(Base64::encode(value)))
     }
 
@@ -179,41 +185,32 @@ impl RpcServerState {
     /// default [`MAX_FIND_STATES_RESULTS`]).
     pub fn find_states(server: &RpcServer, params: &[Value]) -> Result<Value, RpcError> {
         Self::ensure_state_service(server)?;
-        if !(3..=5).contains(&params.len()) {
-            return Err(invalid_params(
-                "findstates expects root hash, script hash, prefix, and optional from/count",
-            ));
-        }
-        let root_hash = Self::parse_root_hash(params, 0)?;
-        let script_hash = Self::parse_script_hash(params, 1)?;
-        let prefix = Self::parse_base64(params, 2, "Invalid prefix")?;
+        let root_hash = required_read_hash(params, 0, "rootHash")?;
+        let script_hash = required_read_uint160(params, 1, "scriptHash")?;
+        let prefix = decode_read_bytes(required_read_param(params, 2, "prefix")?)?;
         let from = match params.get(3) {
             None | Some(Value::Null) => Vec::new(),
-            Some(_) => Self::parse_base64(params, 3, "Invalid from key")?,
+            Some(value) => decode_read_bytes(value)?,
+        };
+        let count = match params.get(4) {
+            None | Some(Value::Null) => MAX_FIND_STATES_RESULTS,
+            Some(value) => {
+                let raw = read_integer(value, f64::from(i32::MIN)..=f64::from(i32::MAX))
+                    .ok_or_else(|| invalid_read_value("Invalid System.Int32 value", value))?
+                    as i32;
+                if raw <= 0 {
+                    MAX_FIND_STATES_RESULTS
+                } else {
+                    (raw as usize).min(MAX_FIND_STATES_RESULTS)
+                }
+            }
         };
         if !from.is_empty() && !from.starts_with(&prefix) {
             return Err(invalid_params("Invalid start key"));
         }
-        let count = match params.get(4) {
-            None | Some(Value::Null) => MAX_FIND_STATES_RESULTS,
-            Some(value) => {
-                let raw = value
-                    .as_i64()
-                    .ok_or_else(|| invalid_params("Invalid count parameter"))?;
-                if raw <= 0 {
-                    MAX_FIND_STATES_RESULTS
-                } else {
-                    usize::try_from(raw)
-                        .unwrap_or(MAX_FIND_STATES_RESULTS)
-                        .min(MAX_FIND_STATES_RESULTS)
-                }
-            }
-        };
 
-        let store = neo_storage::persistence::StoreCache::new_from_snapshot(
-            server.system().store().snapshot(),
-        );
         let system = server.system();
+        let store = system.try_read_snapshot().map_err(internal_error)?;
         let (tip_root, tip_height, undo_ring, history) = Self::history_args(&system);
         let fallback = Self::flat_history_fallback(tip_height, &history);
         let found = scan_state_values(
@@ -228,6 +225,7 @@ impl RpcServerState {
             fallback,
         )
         .map_err(Self::proof_error)?;
+        drop(store);
 
         let results: Vec<Value> = found
             .results
@@ -268,8 +266,8 @@ impl RpcServerState {
                 "experimental_getstoragewithproof expects script hash, key, and optional root index",
             ));
         }
-        let script_hash = Self::parse_script_hash(params, 0)?;
-        let key = Self::parse_base64(params, 1, "Invalid key")?;
+        let script_hash = required_read_uint160(params, 0, "scriptHash")?;
+        let key = Self::parse_string_base64(params, 1, "key", "Invalid key")?;
         let requested_index = match params.get(2) {
             None | Some(Value::Null) => None,
             Some(v) => Some(
@@ -282,7 +280,8 @@ impl RpcServerState {
             .or_else(|| state_store.validated_root_index_opt())
             .or_else(|| state_store.local_root_index_opt())
             .ok_or_else(RpcError::unknown_state_root)?;
-        let cache = server.system().store_cache();
+        let system = server.system();
+        let cache = system.try_read_snapshot().map_err(internal_error)?;
         let (state_root, validated) =
             match read_validated_state_root_record(&cache, target_index).map_err(internal_error)? {
                 Some(root) => (root, true),
@@ -293,7 +292,6 @@ impl RpcServerState {
                     false,
                 ),
             };
-        let system = server.system();
         let (tip_root, tip_height, undo_ring, history) = Self::history_args(&system);
         let fallback = Self::flat_history_fallback(tip_height, &history);
         let value = read_state_value(
@@ -316,6 +314,7 @@ impl RpcServerState {
             fallback,
         )
         .map_err(Self::proof_error)?;
+        drop(cache);
         Ok(json!({
             "rootIndex": state_root.index,
             "rootHash": state_root.root_hash.to_string(),
@@ -325,31 +324,25 @@ impl RpcServerState {
         }))
     }
 
-    /// Reads the string at `index`, reporting it with the C# StateService
-    /// message when it is missing or not a string.
-    fn param_text(params: &[Value], index: usize, label: &str) -> Result<String, RpcError> {
-        let value = params.get(index).unwrap_or(&Value::Null);
-        match value.as_str() {
-            Some(text) => Ok(text.to_string()),
-            None => Err(invalid_params(format!("{label}: {value}"))),
-        }
-    }
-
-    fn parse_root_hash(params: &[Value], index: usize) -> Result<UInt256, RpcError> {
-        let text = Self::param_text(params, index, "Invalid root hash")?;
-        UInt256::from_str(text.trim())
-            .map_err(|_| invalid_params(format!("Invalid root hash: {text}")))
-    }
-
-    fn parse_script_hash(params: &[Value], index: usize) -> Result<UInt160, RpcError> {
-        let text = Self::param_text(params, index, "Invalid script hash")?;
-        UInt160::from_str(text.trim())
-            .map_err(|_| invalid_params(format!("Invalid script hash: {text}")))
-    }
-
-    fn parse_base64(params: &[Value], index: usize, label: &str) -> Result<Vec<u8>, RpcError> {
-        let text = Self::param_text(params, index, label)?;
-        decode_trimmed_base64_text(&text, format!("{label}: {text}"))
+    /// Binds a C# `string` parameter decoded with `Convert.FromBase64String`,
+    /// keeping error details bounded by `MAX_ERROR_INPUT`.
+    fn parse_string_base64(
+        params: &[Value],
+        index: usize,
+        name: &str,
+        label: &str,
+    ) -> Result<Vec<u8>, RpcError> {
+        let value = required_read_param(params, index, name)?;
+        let owned;
+        let text = match value {
+            Value::String(s) => s.as_str(),
+            other => {
+                owned = neo_primitives::codec::json::to_csharp_json_string(other, false)
+                    .map_err(|_| invalid_read_value(label, other))?;
+                owned.as_str()
+            }
+        };
+        decode_read_base64(text).ok_or_else(|| invalid_read_text(label, text))
     }
 
     /// Maps a proof failure to the StateService RPC error with the same meaning.
@@ -372,36 +365,108 @@ impl RpcServerState {
     /// height (what light clients check), otherwise the root this node computed,
     /// without a witness.
     pub fn get_state_root(server: &RpcServer, params: &[Value]) -> Result<Value, RpcError> {
-        Self::ensure_state_service(server)?;
-        if params.len() != 1 {
-            return Err(invalid_params("getstateroot expects exactly one index"));
-        }
-        let index = params[0]
-            .as_u64()
-            .or_else(|| params[0].as_str().and_then(|text| text.parse::<u64>().ok()))
-            .and_then(|value| u32::try_from(value).ok())
-            .ok_or_else(|| invalid_params("index parameter required (block height)"))?;
+        let raw = Self::get_state_root_raw_arc(server, params)?;
+        serde_json::from_slice(&raw).map_err(internal_error)
+    }
 
-        let cache = server.system().store_cache();
-        let state_root =
-            match read_validated_state_root_record(&cache, index).map_err(internal_error)? {
-                Some(root) => Some(root),
-                None => read_state_root_record(&cache, index).map_err(internal_error)?,
-            }
+    fn get_state_root_raw(server: &RpcServer, params: &[Value]) -> Result<Vec<u8>, RpcError> {
+        Ok(Self::get_state_root_raw_arc(server, params)?.to_vec())
+    }
+
+    fn get_state_root_raw_arc(server: &RpcServer, params: &[Value]) -> Result<Arc<[u8]>, RpcError> {
+        Self::ensure_state_service(server)?;
+        let index = required_read_u32(params, 0, "index")?;
+
+        let snapshot = server
+            .system()
+            .store()
+            .try_snapshot()
+            .map_err(internal_error)?;
+        let view = snapshot.pinned_rpc_view();
+        if let Some(view) = view
+            && let Some(hit) = server.state_roots.try_read().and_then(|guard| {
+                guard
+                    .as_ref()
+                    .filter(|cached| cached.view == view)
+                    .and_then(|cached| cached.entries.get(&index).cloned())
+            })
+        {
+            drop(snapshot);
+            return Ok(hit);
+        }
+        let state_root = read_state_root_from_snapshot(snapshot.as_ref(), index)
+            .map_err(internal_error)?
             .ok_or_else(RpcError::unknown_state_root)?;
-        Ok(Self::state_root_to_json(&state_root))
+        drop(snapshot);
+        let raw: Arc<[u8]> = Self::state_root_to_raw_json(&state_root).into();
+        if let Some(view) = view
+            && let Some(mut guard) = server.state_roots.try_write()
+        {
+            let cache = if guard.as_ref().is_some_and(|existing| existing.view == view) {
+                guard.as_mut().expect("verified Some")
+            } else {
+                guard.insert(CachedStateRoots {
+                    view,
+                    entries: HashMap::new(),
+                })
+            };
+            if cache.entries.len() < MAX_VIEW_CACHED_STATE_ROOTS
+                || cache.entries.contains_key(&index)
+            {
+                cache.entries.insert(index, Arc::clone(&raw));
+            }
+        }
+        Ok(raw)
     }
 
     /// Returns independent local and quorum-validated state-root heights.
-    pub fn get_state_height(server: &RpcServer, params: &[Value]) -> Result<Value, RpcError> {
-        if !params.is_empty() {
-            return Err(invalid_params("getstateheight expects no parameters"));
-        }
+    pub fn get_state_height(server: &RpcServer, _params: &[Value]) -> Result<Value, RpcError> {
         let state_store = Self::ensure_state_service(server)?;
+        let (local, validated) = state_store.root_indices();
         Ok(json!({
-            "localrootindex": state_store.local_root_index_opt(),
-            "validatedrootindex": state_store.validated_root_index_opt(),
+            "localrootindex": local,
+            "validatedrootindex": validated,
         }))
+    }
+
+    fn get_state_height_raw(server: &RpcServer, _params: &[Value]) -> Result<Vec<u8>, RpcError> {
+        let state_store = Self::ensure_state_service(server)?;
+        let (local, validated) = state_store.root_indices();
+        let mut out = Vec::with_capacity(64);
+        out.extend_from_slice(b"{\"localrootindex\":");
+        match local {
+            Some(v) => {
+                let _ = write!(out, "{v}");
+            }
+            None => out.extend_from_slice(b"null"),
+        }
+        out.extend_from_slice(b",\"validatedrootindex\":");
+        match validated {
+            Some(v) => {
+                let _ = write!(out, "{v}");
+            }
+            None => out.extend_from_slice(b"null"),
+        }
+        out.push(b'}');
+        Ok(out)
+    }
+
+    fn state_root_to_raw_json(state_root: &StateRoot) -> Vec<u8> {
+        let mut out = Vec::with_capacity(140);
+        let _ = write!(
+            out,
+            "{{\"version\":{},\"index\":{},\"roothash\":\"{}\",\"witnesses\":[",
+            state_root.version, state_root.index, state_root.root_hash
+        );
+        if let Some(witness) = &state_root.witness {
+            out.extend_from_slice(b"{\"invocation\":\"");
+            out.extend_from_slice(Base64::encode(witness.invocation_script()).as_bytes());
+            out.extend_from_slice(b"\",\"verification\":\"");
+            out.extend_from_slice(Base64::encode(witness.verification_script()).as_bytes());
+            out.extend_from_slice(b"\"}");
+        }
+        out.extend_from_slice(b"]}");
+        out
     }
 
     fn ensure_state_service(
@@ -412,27 +477,6 @@ impl RpcServerState {
             .state_store_typed()
             .map_err(internal_error)?
             .ok_or_else(|| RpcError::method_not_found().with_data("State service not available"))
-    }
-
-    fn state_root_to_json(state_root: &StateRoot) -> Value {
-        let mut object = Map::new();
-        object.insert("version".to_string(), json!(state_root.version));
-        object.insert("index".to_string(), json!(state_root.index));
-        object.insert(
-            "roothash".to_string(),
-            json!(state_root.root_hash.to_string()),
-        );
-        let witnesses = state_root.witness.as_ref().map_or_else(
-            || json!([]),
-            |witness| {
-                json!([{
-                    "invocation": Base64::encode(witness.invocation_script()),
-                    "verification": Base64::encode(witness.verification_script()),
-                }])
-            },
-        );
-        object.insert("witnesses".to_string(), witnesses);
-        Value::Object(object)
     }
 }
 

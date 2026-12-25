@@ -221,6 +221,143 @@ impl Store for DurableMemoryStore {
     }
 }
 
+/// Memory-backed store whose snapshots can be armed to reject `0x43` cursor puts.
+///
+/// Used to prove import accepted writes and durable-flush cursor persist fail
+/// closed instead of leaving logs without a watermark.
+struct CursorGateStore {
+    inner: neo_storage::persistence::providers::MemoryStore,
+    fail_cursor_puts: AtomicBool,
+}
+
+impl CursorGateStore {
+    fn new() -> Self {
+        Self {
+            inner: neo_storage::persistence::providers::MemoryStore::new(),
+            fail_cursor_puts: AtomicBool::new(false),
+        }
+    }
+
+    fn fail_cursor_puts(&self) {
+        self.fail_cursor_puts.store(true, Ordering::SeqCst);
+    }
+}
+
+impl ReadOnlyStoreGeneric<Vec<u8>, Vec<u8>> for CursorGateStore {
+    fn try_get(&self, key: &Vec<u8>) -> Option<Vec<u8>> {
+        self.inner.try_get(key)
+    }
+
+    fn find(
+        &self,
+        key_prefix: Option<&Vec<u8>>,
+        direction: SeekDirection,
+    ) -> Box<dyn Iterator<Item = (Vec<u8>, Vec<u8>)> + '_> {
+        self.inner.find(key_prefix, direction)
+    }
+}
+
+impl ReadOnlyStoreGeneric<StorageKey, StorageItem> for CursorGateStore {
+    fn try_get(&self, key: &StorageKey) -> Option<StorageItem> {
+        self.inner.try_get(key)
+    }
+
+    fn find(
+        &self,
+        key_prefix: Option<&StorageKey>,
+        direction: SeekDirection,
+    ) -> Box<dyn Iterator<Item = (StorageKey, StorageItem)> + '_> {
+        self.inner.find(key_prefix, direction)
+    }
+}
+
+impl ReadOnlyStore for CursorGateStore {}
+
+impl WriteStore<Vec<u8>, Vec<u8>> for CursorGateStore {
+    fn delete(&mut self, key: Vec<u8>) -> Result<(), StorageError> {
+        self.inner.delete(key)
+    }
+
+    fn put(&mut self, key: Vec<u8>, value: Vec<u8>) -> Result<(), StorageError> {
+        self.inner.put(key, value)
+    }
+}
+
+impl Store for CursorGateStore {
+    fn snapshot(&self) -> Arc<dyn StoreSnapshot> {
+        Arc::new(CursorGateSnapshot {
+            inner: self.inner.snapshot(),
+            store: Arc::new(self.inner.clone()) as Arc<dyn Store>,
+            fail_cursor_puts: self.fail_cursor_puts.load(Ordering::SeqCst),
+        })
+    }
+
+    fn on_new_snapshot(&self, handler: OnNewSnapshotDelegate) {
+        self.inner.on_new_snapshot(handler);
+    }
+
+    fn try_flush_durable(&self) -> neo_storage::StorageResult<()> {
+        Ok(())
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+struct CursorGateSnapshot {
+    inner: Arc<dyn StoreSnapshot>,
+    store: Arc<dyn Store>,
+    fail_cursor_puts: bool,
+}
+
+impl CursorGateSnapshot {
+    fn inner_mut(&mut self) -> &mut dyn StoreSnapshot {
+        Arc::get_mut(&mut self.inner).expect("cursor-gate snapshot must be exclusive")
+    }
+}
+
+impl ReadOnlyStoreGeneric<Vec<u8>, Vec<u8>> for CursorGateSnapshot {
+    fn try_get(&self, key: &Vec<u8>) -> Option<Vec<u8>> {
+        self.inner.try_get(key)
+    }
+
+    fn find(
+        &self,
+        key_prefix: Option<&Vec<u8>>,
+        direction: SeekDirection,
+    ) -> Box<dyn Iterator<Item = (Vec<u8>, Vec<u8>)> + '_> {
+        self.inner.find(key_prefix, direction)
+    }
+}
+
+impl WriteStore<Vec<u8>, Vec<u8>> for CursorGateSnapshot {
+    fn delete(&mut self, key: Vec<u8>) -> Result<(), StorageError> {
+        self.inner_mut().delete(key)
+    }
+
+    fn put(&mut self, key: Vec<u8>, value: Vec<u8>) -> Result<(), StorageError> {
+        if self.fail_cursor_puts
+            && key.as_slice() == [ApplicationLogsService::PREFIX_DURABLE_CURSOR]
+        {
+            return Err(StorageError::invalid_operation(
+                "injected application logs cursor write failure",
+            ));
+        }
+        self.inner_mut().put(key, value)
+    }
+}
+
+impl StoreSnapshot for CursorGateSnapshot {
+    fn store(&self) -> Arc<dyn Store> {
+        Arc::clone(&self.store)
+    }
+
+    fn try_commit(&mut self) -> neo_storage::persistence::store_snapshot::SnapshotCommitResult {
+        self.inner_mut().try_commit()
+    }
+}
+
 /// A logs service over a store that supports the fallible durable flush.
 fn durable_service() -> (
     ApplicationLogsService,
@@ -248,6 +385,13 @@ fn stored_block_log(
     key.extend_from_slice(&hash.to_bytes());
     let raw = store.try_get(&key)?;
     ApplicationLogsService::decode_log_payload(&raw)
+}
+
+fn stored_durable_cursor(
+    store: &neo_storage::persistence::providers::MemoryStore,
+) -> Option<(u32, UInt256)> {
+    let raw = store.try_get(&ApplicationLogsService::durable_cursor_key())?;
+    ApplicationLogsService::decode_durable_cursor(&raw)
 }
 
 /// Writes one block's records the way the committing callback does,
@@ -406,8 +550,8 @@ fn online_mode_keeps_per_block_snapshot_commit() {
 
     // No unit is opened in online mode: the committing callback installs a
     // snapshot and the committed callback commits it, exactly as before.
-    service.note_block_boundary(1, hash);
     service.start_batch();
+    service.note_block_boundary(1, hash);
     service
         .write_log(
             ApplicationLogsService::PREFIX_BLOCK,
@@ -430,10 +574,47 @@ fn online_mode_keeps_per_block_snapshot_commit() {
     );
     assert_eq!(
         service.watermark(),
-        None,
-        "nothing is tracked for the online per-block path"
+        Some((1, hash)),
+        "online commits persist a durable height cursor for startup reconcile"
     );
     assert_eq!(service.flush_telemetry(), LogsFlushTelemetry::default());
+}
+
+#[test]
+fn online_mode_watermark_survives_service_reopen() {
+    let store = Arc::new(neo_storage::persistence::providers::MemoryStore::new());
+    let hash = block_log_hash(0x67);
+    {
+        let service = ApplicationLogsService::new(
+            settings(UnhandledExceptionPolicy::Ignore),
+            Arc::clone(&store) as Arc<dyn Store>,
+        );
+        service.start_batch();
+        service.note_block_boundary(3, hash);
+        service
+            .write_log(
+                ApplicationLogsService::PREFIX_BLOCK,
+                &hash,
+                serde_json::json!({ "blockhash": hash.to_string() }),
+            )
+            .expect("write application log");
+        service.commit_batch().expect("commit application log");
+        assert_eq!(service.watermark(), Some((3, hash)));
+    }
+
+    let reopened = ApplicationLogsService::new(
+        settings(UnhandledExceptionPolicy::Ignore),
+        Arc::clone(&store) as Arc<dyn Store>,
+    );
+    assert_eq!(
+        reopened.watermark(),
+        Some((3, hash)),
+        "restart must observe the persisted online ApplicationLogs cursor"
+    );
+    assert!(
+        !reopened.import_session_active(),
+        "reopen must not invent an import session"
+    );
 }
 
 #[test]
@@ -528,11 +709,20 @@ fn coalesced_commit_stores_the_same_json_as_per_block_commits() {
     );
 
     let per_block_records = dump_logs(&per_block_store);
-    assert_eq!(per_block_records.len(), hashes.len());
+    assert_eq!(
+        per_block_records.len(),
+        hashes.len() + 1,
+        "each run stores the block logs plus the durable 0x43 cursor"
+    );
     assert_eq!(
         per_block_records,
         dump_logs(&coalesced_store),
         "coalescing must not change the stored bytes"
+    );
+    let last = *hashes.last().expect("at least one imported block");
+    assert_eq!(
+        stored_durable_cursor(&per_block_store),
+        Some((u32::try_from(hashes.len()).expect("height"), last))
     );
 }
 
@@ -666,12 +856,15 @@ fn durable_flush_advances_the_watermark_only_after_the_store_flush() {
     assert_eq!(service.watermark(), Some((4, hash)));
     assert_eq!(service.flush_telemetry().watermark, Some((4, hash)));
 
-    // The record was already in the store when the flush ran, so the commit
-    // preceded it, and the watermark was still unset right before the call, so
-    // its promotion can only have happened inside it.
+    // The log record and the 0x43 cursor were already in the store when the
+    // flush ran, so the commit preceded it, and the watermark was still unset
+    // right before the call, so its promotion can only have happened inside it.
     let observed = flushes.lock();
     assert_eq!(observed.len(), 1, "one commit must cost one durable flush");
-    assert_eq!(observed[0], 1, "the record was committed before the flush");
+    assert_eq!(
+        observed[0], 2,
+        "the log record and durable cursor were committed before the flush"
+    );
 }
 
 #[test]
@@ -709,7 +902,129 @@ fn durable_flush_failure_keeps_the_watermark_unadvanced() {
         stored_block_log(&store.inner, &hash).is_some(),
         "a failed flush must not undo the records the commit wrote"
     );
-    assert_eq!(*flushes.lock(), vec![1], "the failing flush still ran");
+    assert_eq!(
+        *flushes.lock(),
+        vec![2],
+        "the failing flush still ran after the log and cursor were committed"
+    );
+}
+
+#[test]
+fn import_accepted_write_persists_cursor_with_logs() {
+    let (service, store) = memory_service();
+    service.begin_import_session();
+
+    let hash = block_log_hash(0xB1);
+    finish_one_unit(&service, &hash, 7);
+    assert!(
+        stored_durable_cursor(&store).is_none(),
+        "the cursor must not appear before the accepted commit"
+    );
+
+    assert_eq!(service.flush_accepted().expect("flush").records, 1);
+    assert_eq!(
+        stored_durable_cursor(&store),
+        Some((7, hash)),
+        "import accepted writes must persist the 0x43 cursor with the logs"
+    );
+    assert_eq!(
+        service.watermark(),
+        None,
+        "the in-session watermark still waits for the durable flush"
+    );
+}
+
+#[test]
+fn import_cursor_survives_service_reopen_after_accepted_commit() {
+    let store = Arc::new(neo_storage::persistence::providers::MemoryStore::new());
+    let hash = block_log_hash(0xB2);
+    {
+        let service = ApplicationLogsService::new(
+            settings(UnhandledExceptionPolicy::Ignore),
+            Arc::clone(&store) as Arc<dyn Store>,
+        );
+        service.begin_import_session();
+        finish_one_unit(&service, &hash, 8);
+        service.flush_accepted().expect("flush");
+        assert_eq!(stored_durable_cursor(&store), Some((8, hash)));
+    }
+
+    let reopened = ApplicationLogsService::new(
+        settings(UnhandledExceptionPolicy::Ignore),
+        Arc::clone(&store) as Arc<dyn Store>,
+    );
+    assert_eq!(
+        reopened.watermark(),
+        Some((8, hash)),
+        "restart must observe the cursor written with the import accepted commit"
+    );
+}
+
+#[test]
+fn accepted_flush_fails_closed_when_cursor_write_fails() {
+    let store = Arc::new(CursorGateStore::new());
+    store.fail_cursor_puts();
+    let service = ApplicationLogsService::new(
+        settings(UnhandledExceptionPolicy::Ignore),
+        Arc::clone(&store) as Arc<dyn Store>,
+    );
+    service.begin_import_session();
+    finish_one_unit(&service, &block_log_hash(0xB3), 3);
+
+    let error = service
+        .flush_accepted()
+        .expect_err("a cursor write failure must fail the accepted commit");
+    assert!(
+        error
+            .error_message()
+            .contains("injected application logs cursor write failure"),
+        "unexpected error: {error}"
+    );
+    assert_eq!(
+        service.flush_telemetry().pending_records,
+        1,
+        "a failed cursor write must keep the records pending"
+    );
+    assert!(
+        stored_durable_cursor(&store.inner).is_none(),
+        "a failed accepted commit must not publish a cursor"
+    );
+    assert!(
+        stored_block_log(&store.inner, &block_log_hash(0xB3)).is_none(),
+        "a failed accepted commit must not publish the log records either"
+    );
+}
+
+#[test]
+fn durable_flush_fails_closed_when_cursor_persist_fails() {
+    let store = Arc::new(CursorGateStore::new());
+    let service = ApplicationLogsService::new(
+        settings(UnhandledExceptionPolicy::Ignore),
+        Arc::clone(&store) as Arc<dyn Store>,
+    );
+    service.begin_import_session();
+    let hash = block_log_hash(0xB4);
+    finish_one_unit(&service, &hash, 11);
+    assert_eq!(service.flush_accepted().expect("commit").records, 1);
+    assert_eq!(stored_durable_cursor(&store.inner), Some((11, hash)));
+    assert_eq!(service.watermark(), None);
+
+    store.fail_cursor_puts();
+    let error = service
+        .try_flush_durable()
+        .expect_err("a cursor persist failure must fail the durable flush");
+    assert!(
+        error
+            .error_message()
+            .contains("injected application logs cursor write failure"),
+        "unexpected error: {error}"
+    );
+    assert_eq!(
+        service.watermark(),
+        None,
+        "a failed cursor persist must not advance the durable watermark"
+    );
+    assert_eq!(service.flush_telemetry().watermark, None);
 }
 
 #[test]

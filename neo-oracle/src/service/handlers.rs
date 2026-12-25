@@ -66,7 +66,10 @@ where
                 &owned_snapshot
             }
         };
-        let height = active_snapshot.ledger_height();
+        let Ok(height) = active_snapshot.ledger_height() else {
+            self.stop();
+            return;
+        };
         let oracles = active_snapshot
             .designated_oracles(height)
             .unwrap_or_default();

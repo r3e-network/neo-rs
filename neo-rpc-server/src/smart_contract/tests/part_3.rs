@@ -263,3 +263,318 @@ async fn invokefunction_reports_unserializable_notification_in_place() {
         .expect("unserializable notification replaced in place with error string");
     assert!(err_str.starts_with("error: "), "got: {err_str}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn invoke_contract_verify_matches_csharp_v3116_semantics() {
+    use neo_primitives::CallFlags;
+    use neo_primitives::codec::{BinaryWriter, Serializable};
+
+    let mut settings = ProtocolSettings::mainnet();
+    settings.seed_list.clear();
+    let system = NeoSystem::new(settings, None, None).expect("mainnet test system");
+    let sender = UInt160::from([0x11u8; 20]);
+
+    let deploy = |store: &mut neo_storage::persistence::StoreCache,
+                  id: i32,
+                  name: &str,
+                  script: Vec<u8>,
+                  methods: Vec<ContractMethodDescriptor>|
+     -> ContractState {
+        let nef = NefFile::new("r102-test".to_string(), script);
+        let hash = ContractHelper::get_contract_hash(&sender, nef.checksum, name);
+        let mut manifest = ContractManifest::new(name.to_string());
+        manifest.abi = ContractAbi::new(methods, Vec::new());
+        let cs = ContractState::new(id, hash, nef, manifest);
+        let mut w = BinaryWriter::new();
+        cs.serialize(&mut w).expect("serialize contract");
+        let mut key_hash = vec![8u8];
+        key_hash.extend_from_slice(&cs.hash.to_bytes());
+        store.add(
+            StorageKey::new(ContractManagement::ID, key_hash),
+            StorageItem::from_bytes(w.into_bytes()),
+        );
+        let mut key_id = vec![12u8];
+        key_id.extend_from_slice(&cs.id.to_be_bytes());
+        store.add(
+            StorageKey::new(ContractManagement::ID, key_id),
+            StorageItem::from_bytes(cs.hash.to_bytes()),
+        );
+        cs
+    };
+
+    let build_sha_loop = |iters: i64| -> Vec<u8> {
+        let mut sb = ScriptBuilder::new();
+        sb.emit_push_int(iters);
+        let head = sb.len();
+        sb.emit_opcode(OpCode::DEC);
+        sb.emit_push(&[0u8; 32]);
+        sb.emit_push_int(1);
+        sb.emit_opcode(OpCode::PACK);
+        sb.emit_push_int(CallFlags::READ_ONLY.bits() as i64);
+        sb.emit_push(b"sha256");
+        sb.emit_push(&CryptoLib::new().hash().to_bytes());
+        sb.emit_syscall("System.Contract.Call").expect("call");
+        sb.emit_opcode(OpCode::DROP);
+        sb.emit_opcode(OpCode::DUP);
+        let offset = (head as isize - sb.len() as isize) as i32;
+        sb.emit_opcode(OpCode::JMPIF_L);
+        sb.emit_raw(&offset.to_le_bytes());
+        sb.emit_opcode(OpCode::DROP);
+        sb.emit_push_bool(true);
+        sb.emit_opcode(OpCode::RET);
+        sb.into_array()
+    };
+
+    let (no_verify, int_verify, nonce_verify, mid_gas, over_20_gas, big_stack, circ_stack) = {
+        let mut store = system.store_cache();
+        let no_verify = deploy(
+            &mut store,
+            301,
+            "NoVerify",
+            vec![OpCode::RET.byte()],
+            vec![
+                ContractMethodDescriptor::new(
+                    "dummy".into(),
+                    vec![],
+                    ContractParameterType::Void,
+                    0,
+                    true,
+                )
+                .unwrap(),
+            ],
+        );
+        let int_verify = deploy(
+            &mut store,
+            302,
+            "IntVerify",
+            vec![OpCode::PUSH1.byte(), OpCode::RET.byte()],
+            vec![
+                ContractMethodDescriptor::new(
+                    "verify".into(),
+                    vec![],
+                    ContractParameterType::Integer,
+                    0,
+                    true,
+                )
+                .unwrap(),
+            ],
+        );
+        let nonce_verify = {
+            let mut sb = ScriptBuilder::new();
+            sb.emit_push_int(7);
+            sb.emit_opcode(OpCode::EQUAL);
+            sb.emit_syscall("System.Runtime.GetScriptContainer")
+                .unwrap();
+            sb.emit_push_int(2);
+            sb.emit_opcode(OpCode::PICKITEM);
+            sb.emit_push_int(0);
+            sb.emit_opcode(OpCode::EQUAL);
+            sb.emit_opcode(OpCode::BOOLAND);
+            sb.emit_opcode(OpCode::RET);
+            deploy(
+                &mut store,
+                303,
+                "NonceVerify",
+                sb.into_array(),
+                vec![
+                    ContractMethodDescriptor::new(
+                        "verify".into(),
+                        vec![
+                            ContractParameterDefinition::new(
+                                "x".into(),
+                                ContractParameterType::Integer,
+                            )
+                            .unwrap(),
+                        ],
+                        ContractParameterType::Boolean,
+                        0,
+                        true,
+                    )
+                    .unwrap(),
+                ],
+            )
+        };
+        let mid_gas = deploy(
+            &mut store,
+            304,
+            "MidGas",
+            build_sha_loop(20),
+            vec![
+                ContractMethodDescriptor::new(
+                    "verify".into(),
+                    vec![],
+                    ContractParameterType::Boolean,
+                    0,
+                    true,
+                )
+                .unwrap(),
+            ],
+        );
+        let over_20_gas = deploy(
+            &mut store,
+            305,
+            "Over20Gas",
+            build_sha_loop(1050),
+            vec![
+                ContractMethodDescriptor::new(
+                    "verify".into(),
+                    vec![],
+                    ContractParameterType::Boolean,
+                    0,
+                    true,
+                )
+                .unwrap(),
+            ],
+        );
+        let big_stack = {
+            let mut sb = ScriptBuilder::new();
+            sb.emit_push(&[0u8; 300]);
+            sb.emit_opcode(OpCode::RET);
+            deploy(
+                &mut store,
+                306,
+                "BigStack",
+                sb.into_array(),
+                vec![
+                    ContractMethodDescriptor::new(
+                        "verify".into(),
+                        vec![],
+                        ContractParameterType::Boolean,
+                        0,
+                        true,
+                    )
+                    .unwrap(),
+                ],
+            )
+        };
+        let circ_stack = {
+            let mut sb = ScriptBuilder::new();
+            sb.emit_opcode(OpCode::NEWARRAY0);
+            sb.emit_opcode(OpCode::DUP);
+            sb.emit_opcode(OpCode::DUP);
+            sb.emit_opcode(OpCode::APPEND);
+            sb.emit_opcode(OpCode::RET);
+            deploy(
+                &mut store,
+                307,
+                "CircStack",
+                sb.into_array(),
+                vec![
+                    ContractMethodDescriptor::new(
+                        "verify".into(),
+                        vec![],
+                        ContractParameterType::Boolean,
+                        0,
+                        true,
+                    )
+                    .unwrap(),
+                ],
+            )
+        };
+        store.commit();
+        (
+            no_verify,
+            int_verify,
+            nonce_verify,
+            mid_gas,
+            over_20_gas,
+            big_stack,
+            circ_stack,
+        )
+    };
+
+    let server = crate::rpc_server::RpcServer::new(
+        Arc::clone(&system),
+        RpcServerConfig {
+            max_gas_invoke: 5_000_000,
+            max_stack_size: 256,
+            ..RpcServerConfig::default()
+        },
+    );
+    let handlers = RpcServerSmartContract::register_handlers();
+    let verify = find_handler(&handlers, "invokecontractverify");
+
+    // Parameter binding matches C# ParameterConverter.ToUInt160 / ToContractParameters / ToSignersAndWitnesses.
+    let err = (verify.callback())(&server, &[]).unwrap_err();
+    assert_eq!(err.code(), -32602);
+    assert_eq!(
+        err.data(),
+        Some("Required parameter 'scriptHash' is missing")
+    );
+
+    let err = (verify.callback())(&server, &[json!(123)]).unwrap_err();
+    assert_eq!(err.code(), -32602);
+    assert_eq!(err.data(), Some("Invalid UInt160: 123"));
+
+    let err = (verify.callback())(&server, &[json!(no_verify.hash.to_string()), json!("bad")])
+        .unwrap_err();
+    assert_eq!(err.code(), -32602);
+    assert_eq!(err.data(), Some("Invalid Addresses: \"bad\""));
+
+    let err = (verify.callback())(&server, &[json!(no_verify.hash.to_string()), json!([null])])
+        .unwrap_err();
+    assert_eq!(err.code(), -32602);
+    assert_eq!(err.data(), Some("Invalid ContractParameter at [0]"));
+
+    let err = (verify.callback())(
+        &server,
+        &[json!(no_verify.hash.to_string()), json!([]), json!("bad")],
+    )
+    .unwrap_err();
+    assert_eq!(err.code(), -32602);
+    assert_eq!(err.data(), Some("Invalid SignersAndWitnesses: \"bad\""));
+
+    // InvalidContractVerification includes arity and boolean return check.
+    let err = (verify.callback())(&server, &[json!(no_verify.hash.to_string())]).unwrap_err();
+    assert_eq!(err.code(), -512);
+    assert_eq!(
+        err.data(),
+        Some(
+            format!(
+                "The smart contract {} haven't got verify method with 0 input parameters.",
+                no_verify.hash
+            )
+            .as_str()
+        )
+    );
+
+    let err = (verify.callback())(&server, &[json!(int_verify.hash.to_string())]).unwrap_err();
+    assert_eq!(err.code(), -512);
+    assert_eq!(
+        err.data(),
+        Some("The verify method doesn't return boolean value.")
+    );
+
+    // Deterministic tx.Nonce == 0.
+    let ok = (verify.callback())(
+        &server,
+        &[
+            json!(nonce_verify.hash.to_string()),
+            json!([{"type": "Integer", "value": "7"}]),
+        ],
+    )
+    .expect("nonce verify");
+    assert_eq!(ok["state"], "HALT");
+    assert_eq!(ok["stack"], json!([{"type": "Boolean", "value": true}]));
+
+    // Uses 20 GAS TestModeGas (succeeds above 0.05 GAS max_gas_invoke, faults above 20 GAS).
+    let mid = (verify.callback())(&server, &[json!(mid_gas.hash.to_string())]).expect("mid gas");
+    assert_eq!(mid["state"], "HALT");
+    assert_eq!(mid["stack"], json!([{"type": "Boolean", "value": true}]));
+
+    let over =
+        (verify.callback())(&server, &[json!(over_20_gas.hash.to_string())]).expect("over 20 gas");
+    assert_eq!(over["state"], "FAULT");
+    assert_eq!(over["exception"], "Insufficient GAS.");
+
+    // Stack item serialization errors match C# InvokeResultJsonSerializer.ToJsonArray.
+    let big =
+        (verify.callback())(&server, &[json!(big_stack.hash.to_string())]).expect("big stack");
+    assert_eq!(big["state"], "HALT");
+    assert_eq!(big["stack"], json!(["error: Max size reached."]));
+
+    let circ =
+        (verify.callback())(&server, &[json!(circ_stack.hash.to_string())]).expect("circ stack");
+    assert_eq!(circ["state"], "HALT");
+    assert_eq!(circ["stack"], json!(["error: Circular reference."]));
+}

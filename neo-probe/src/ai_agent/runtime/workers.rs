@@ -211,6 +211,11 @@ impl AiAgentRuntime {
                             if let Ok((detection, evidence_refs, evidence_hashes)) =
                                 agent.detect(&observation, &bundle).await
                             {
+                                // On-demand checks end at the audit entry. They must
+                                // neither trigger a model nor change sampler cadence.
+                                if is_on_demand(&item) {
+                                    return;
+                                }
                                 if detection.stall_level().is_some() {
                                     runtime
                                         .apply_stall_detection(
@@ -541,6 +546,51 @@ impl AiAgentRuntime {
             })
     }
 
+    async fn sample_tick(&self, interval: u64) {
+        let inner = &self.inner;
+        inner.sampling_ticks.fetch_add(1, Ordering::Relaxed);
+        let read = inner.host.chain.peer_observation().await;
+        let height = inner.host.chain.current_block_index();
+        let observed_at = unix_time_ms();
+        let previous_height = inner
+            .last_observed_local_height
+            .swap(u64::from(height), Ordering::AcqRel);
+        if u64::from(height) > previous_height {
+            advance_last_progress(&inner.last_progress_unix_ms, observed_at);
+        }
+        // A failed read invalidates the previous sample. No host callback or
+        // serialization runs with the cache lock held.
+        *inner.peer_sample.lock() = read.map(|peers| (peers, observed_at));
+        let peers = read.and_then(|p| PeerSample::checked(p, observed_at));
+        let mut fields = BTreeMap::from([
+            ("local_height".to_string(), json!(height)),
+            ("sample_interval_ms".to_string(), json!(interval)),
+            (
+                "last_progress_unix_ms".to_string(),
+                json!(inner.last_progress_unix_ms.load(Ordering::Acquire)),
+            ),
+        ]);
+        add_peer_evidence(&mut fields, peers, None);
+        let _ = self.try_export(
+            EvidenceKind::ChainProgress,
+            EvidenceSource::NodeMetrics,
+            height,
+            fields,
+        );
+        self.drain_quarantine_expiry_reviews().await;
+        // Reuse this tick's peer scan only if it is still fresh after the audit.
+        let now = unix_time_ms();
+        let peers =
+            peers.filter(|p| is_fresh(p.observed_at_unix_ms, now, inner.config.event_freshness_ms));
+        let snapshot =
+            self.perception_from_sample(inner.host.chain.current_block_index(), now, peers);
+        if self.is_enabled() {
+            let _ = self.process_perception_snapshot(snapshot).await;
+        } else {
+            *inner.latest_perception.lock() = Some(snapshot.with_computed_sli());
+        }
+    }
+
     pub(super) fn start_sampler(&self) {
         let weak: Weak<RuntimeInner> = Arc::downgrade(&self.inner);
         let task = tokio::spawn(async move {
@@ -554,67 +604,8 @@ impl AiAgentRuntime {
                         let inner_tick = Arc::clone(&inner);
                         let tick_step = CatchUnwindStep {
                             inner: Box::pin(async move {
-                        let inner = inner_tick;
-                        inner.sampling_ticks.fetch_add(1, Ordering::Relaxed);
-                        let runtime = AiAgentRuntime { inner: Arc::clone(&inner) };
-                        let observed_at = unix_time_ms();
-                        let height = inner.host.chain.current_block_index();
-                        let previous_height = inner
-                            .last_observed_local_height
-                            .swap(u64::from(height), Ordering::AcqRel);
-                        if u64::from(height) > previous_height {
-                            advance_last_progress(&inner.last_progress_unix_ms, observed_at);
-                        }
-                        if let Some(peers) = inner.host.chain.peer_observation().await {
-                            inner
-                                .observed_peer_count
-                                .store(peers.connected_peers, Ordering::Release);
-                            inner
-                                .observed_peer_height
-                                .store(peers.max_peer_height, Ordering::Release);
-                            inner
-                                .peer_observed_at_unix_ms
-                                .store(observed_at, Ordering::Release);
-                            inner
-                                .peer_observation_available
-                                .store(true, Ordering::Release);
-                        }
-                        let mut fields = BTreeMap::from([
-                            ("local_height".to_string(), json!(height)),
-                            ("sample_interval_ms".to_string(), json!(interval)),
-                            (
-                                "last_progress_unix_ms".to_string(),
-                                json!(inner.last_progress_unix_ms.load(Ordering::Acquire)),
-                            ),
-                        ]);
-                        if inner.peer_observation_available.load(Ordering::Acquire) {
-                            fields.insert(
-                                "connected_peers".to_string(),
-                                json!(inner.observed_peer_count.load(Ordering::Acquire)),
-                            );
-                            fields.insert(
-                                "max_peer_height".to_string(),
-                                json!(inner.observed_peer_height.load(Ordering::Acquire)),
-                            );
-                            fields.insert(
-                                "peer_observed_at_unix_ms".to_string(),
-                                json!(inner.peer_observed_at_unix_ms.load(Ordering::Acquire)),
-                            );
-                        }
-                        let _ = runtime.try_export(
-                            EvidenceKind::ChainProgress,
-                            EvidenceSource::NodeMetrics,
-                            height,
-                            fields,
-                        );
-                        // Containment that ended by expiry is as much a part
-                        // of the audit trail as containment that began.
-                        runtime.drain_quarantine_expiry_reviews().await;
-                        if runtime.is_enabled() {
-                            let _ = runtime.run_perception_and_defense_tick().await;
-                        } else {
-                            let _ = runtime.sample_perception().await;
-                        }
+                                let runtime = AiAgentRuntime { inner: inner_tick };
+                                runtime.sample_tick(interval).await;
                             }),
                         };
                         if let Err(err) = tick_step.await {

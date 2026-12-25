@@ -2,12 +2,16 @@
 //!
 //! Tracks NEP-17 (fungible token) balances and transfer history.
 
-use super::super::tracker_base::{ContractCall, Tracker, TrackerBase, TransferRecord};
+use super::super::tracker_base::{
+    BalanceContext, ContractCall, Tracker, TrackerBase, TransferRecord,
+};
 use super::nep17_balance_key::Nep17BalanceKey;
 use super::nep17_transfer_key::Nep17TransferKey;
-use neo_execution::NativeContract;
+use crate::tokens_tracker::service::native_balance;
 use neo_execution::ledger::ApplicationExecuted;
+use neo_execution::native::{GasToken, NeoToken, fungible_token::PREFIX_ACCOUNT};
 use neo_primitives::UInt160;
+use neo_storage::StorageKey;
 use neo_storage::persistence::PersistenceDataCache;
 use neo_system::NeoSystem;
 use neo_vm::VmState;
@@ -54,9 +58,30 @@ impl Nep17Tracker {
         retention_blocks: Option<u32>,
         neo_system: Arc<NeoSystem>,
     ) -> Self {
+        Self::with_limits(
+            db,
+            max_results,
+            should_track_history,
+            retention_blocks,
+            None,
+            neo_system,
+        )
+    }
+
+    /// Creates a new NEP-17 tracker with optional block-window and per-account
+    /// transfer history limits.
+    pub fn with_limits(
+        db: Arc<dyn neo_storage::persistence::Store>,
+        max_results: u32,
+        should_track_history: bool,
+        retention_blocks: Option<u32>,
+        max_transfers_per_account: Option<u32>,
+        neo_system: Arc<NeoSystem>,
+    ) -> Self {
         Self {
             base: TrackerBase::new(db, max_results, should_track_history, neo_system)
-                .with_retention_blocks(retention_blocks, NEP17_TRANSFER_SENT_PREFIX),
+                .with_retention_blocks(retention_blocks, NEP17_TRANSFER_SENT_PREFIX)
+                .with_max_transfers_per_account(max_transfers_per_account),
         }
     }
 
@@ -91,29 +116,36 @@ impl Nep17Tracker {
     fn save_balance(
         &mut self,
         record: &BalanceChangeRecord,
-        block: Option<&neo_protocol::payloads::Block>,
-        snapshot: &PersistenceDataCache,
+        balances: &BalanceContext<'_>,
+        [gas_ready, neo_ready]: &mut [Option<bool>; 2],
     ) {
         let key = Nep17BalanceKey::new(record.user, record.asset);
 
-        // Read native GAS/NEO balances directly from the state snapshot without
-        // booting an ApplicationEngine VM.
-        let native_balance = if record.asset == neo_execution::native::GasToken::new().hash() {
-            Some(neo_execution::native::GasToken::new().balance_of_snapshot(snapshot, &record.user))
-        } else if record.asset == neo_execution::native::NeoToken::new().hash() {
-            neo_execution::native::NeoToken::new()
-                .balance_of_snapshot(snapshot, &record.user)
-                .ok()
+        // The native fast path must preserve the same failures as balanceOf:
+        // an absent account is zero, a malformed account keeps its last good row.
+        let native = if record.asset == GasToken::contract_hash() {
+            Some((GasToken::ID, gas_ready))
+        } else if record.asset == NeoToken::contract_hash() {
+            Some((NeoToken::ID, neo_ready))
         } else {
             None
         };
-
-        let balance = if let Some(balance) = native_balance {
-            balance
+        let balance = if let Some((id, ready)) = native {
+            if !*ready.get_or_insert_with(|| balances.can_call_native(&self.base, &record.asset)) {
+                return;
+            }
+            let account = StorageKey::create_with_uint160(id, PREFIX_ACCOUNT, &record.user);
+            if let Some(item) = balances.snapshot.get(&account) {
+                let Some(amount) = native_balance(&item.value_bytes(), id == GasToken::ID) else {
+                    return;
+                };
+                amount
+            } else {
+                num_bigint::BigInt::zero()
+            }
         } else {
-            let Some(engine) = self.base.call_contract(
-                snapshot,
-                block,
+            let Some(engine) = balances.call(
+                &self.base,
                 record.asset,
                 NEP17_BALANCE_OF_GAS,
                 &[ContractCall {
@@ -175,12 +207,17 @@ impl Tracker for Nep17Tracker {
         &mut self.base
     }
 
+    fn try_reset_batch(&mut self) -> Result<(), String> {
+        self.base.try_reset_batch()
+    }
+
     fn index_block(
         &mut self,
-        block: Option<&neo_protocol::payloads::Block>,
+        _block: Option<&neo_protocol::payloads::Block>,
         snapshot: &PersistenceDataCache,
         executed_list: &[ApplicationExecuted],
     ) {
+        let balances = BalanceContext::new(snapshot);
         let mut balance_records: HashSet<BalanceChangeRecord> = HashSet::new();
         TrackerBase::for_each_transfer(
             snapshot,
@@ -192,8 +229,9 @@ impl Tracker for Nep17Tracker {
             },
         );
 
+        let mut native_ready = [None; 2];
         for record in balance_records {
-            self.save_balance(&record, block, snapshot);
+            self.save_balance(&record, &balances, &mut native_ready);
         }
     }
 }

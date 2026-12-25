@@ -3,7 +3,7 @@ use serde_json::{Value, json};
 use neo_wallets::Helper as WalletHelper;
 
 use super::rpc_error::RpcError;
-use super::rpc_helpers::invalid_params;
+use super::rpc_helpers::{internal_error, required_read_param};
 use super::rpc_server::{RpcHandler, RpcServer};
 use crate::application_logs::ApplicationLogsService;
 use crate::tokens_tracker::TokensTrackerService;
@@ -29,10 +29,16 @@ impl RpcServerUtilities {
     }
 
     fn validate_address_handler(server: &RpcServer, params: &[Value]) -> Result<Value, RpcError> {
-        let address = params
-            .first()
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| invalid_params("address parameter required"))?;
+        let value = required_read_param(params, 0, "address")?;
+        let owned;
+        let address = match value {
+            Value::String(s) => s.as_str(),
+            other => {
+                owned = neo_primitives::codec::json::to_csharp_json_string(other, false)
+                    .map_err(internal_error)?;
+                owned.as_str()
+            }
+        };
         Ok(server.validate_address(address))
     }
 }
@@ -110,7 +116,13 @@ impl RpcServer {
     #[must_use]
     pub fn validate_address(&self, address: &str) -> Value {
         let address_version = self.system().settings().address_version;
-        let is_valid = WalletHelper::to_script_hash(address, address_version).is_ok();
+        // Every valid 25-byte Base58Check Neo address (1 version + 20 hash + 4 checksum)
+        // is strictly 25..=35 ASCII characters (`ceil(25 * log_58(256)) = 35`). Guard
+        // before `bs58::decode` so oversized inputs cannot burn O(N^2) CPU on the
+        // inline-safe async worker thread.
+        let is_valid = (25..=35).contains(&address.len())
+            && address.is_ascii()
+            && WalletHelper::to_script_hash(address, address_version).is_ok();
 
         json!({
             "address": address,
@@ -243,14 +255,33 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn validate_address_requires_param() {
+    async fn validate_address_requires_param_and_matches_csharp_binding() {
         let system = test_system();
         let server = RpcServer::new(system, RpcServerConfig::default());
         let handlers = RpcServerUtilities::register_handlers();
         let handler = find_handler(&handlers, "validateaddress");
 
-        let err = (handler.callback())(&server, &[]).expect_err("missing param");
-        let rpc_error: RpcError = err;
-        assert_eq!(rpc_error.code(), RpcError::invalid_params().code());
+        for missing in [&[][..], &[Value::Null]] {
+            let err = (handler.callback())(&server, missing).expect_err("missing param");
+            assert_eq!(err.code(), RpcError::invalid_params().code());
+            assert_eq!(err.data(), Some("Required parameter 'address' is missing"));
+        }
+
+        for (input, expected) in [
+            (json!(123), "123"),
+            (json!(true), "true"),
+            (json!({}), "{}"),
+            (json!([]), "[]"),
+        ] {
+            let res = (handler.callback())(&server, &[input]).expect("coerced scalar");
+            assert_eq!(res["address"], expected);
+            assert_eq!(res["isvalid"], false);
+        }
+
+        // Oversized input must short-circuit in O(1) without quadratic Base58 decode.
+        let huge = "N".repeat(20_000);
+        let res = (handler.callback())(&server, &[json!(huge), json!("extra")]).expect("huge");
+        assert_eq!(res["isvalid"], false);
+        assert_eq!(res["address"].as_str().map(str::len), Some(20_000));
     }
 }

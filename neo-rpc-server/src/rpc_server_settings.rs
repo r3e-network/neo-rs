@@ -10,6 +10,7 @@ use serde::de::{self, Deserializer};
 use serde_json::Value;
 use std::net::{IpAddr, Ipv4Addr};
 use std::time::Duration;
+use zeroize::Zeroizing;
 
 /// Policy for handling unhandled exceptions in the RPC server.
 ///
@@ -52,7 +53,7 @@ pub struct RpcServerConfig {
     pub ssl_cert: String,
     /// Password for the configured TLS certificate archive.
     #[serde(default, alias = "SslCertPassword")]
-    pub ssl_cert_password: String,
+    pub ssl_cert_password: Zeroizing<String>,
     /// Paths to trusted client CA certificates for mutual TLS.
     #[serde(default, alias = "TrustedAuthorities")]
     pub trusted_authorities: Vec<String>,
@@ -99,7 +100,7 @@ pub struct RpcServerConfig {
     pub rpc_user: String,
     /// Password required for HTTP Basic authentication.
     #[serde(default, alias = "RpcPass")]
-    pub rpc_pass: String,
+    pub rpc_pass: Zeroizing<String>,
     /// Whether CORS response headers are enabled.
     #[serde(default = "RpcServerConfig::default_enable_cors", alias = "EnableCors")]
     pub enable_cors: bool,
@@ -153,7 +154,28 @@ pub struct RpcServerConfig {
         alias = "MaxIteratorResultItems"
     )]
     pub max_iterator_result_items: usize,
-    /// Maximum VM evaluation stack size allowed for read-only invocations.
+    /// Maximum bytes for one invoke stack item or one notification state array.
+    #[serde(
+        default = "RpcServerConfig::default_max_item_response_size",
+        deserialize_with = "deserialize_item_limit",
+        alias = "MaxItemResponseSize"
+    )]
+    pub max_item_response_size: usize,
+    /// Total bytes for successful invoke stack items, subject to the local 2 MiB cap.
+    #[serde(
+        default = "RpcServerConfig::default_invoke_aggregate_size",
+        deserialize_with = "deserialize_aggregate_limit",
+        alias = "MaxResultStackSize"
+    )]
+    pub max_result_stack_size: usize,
+    /// Total bytes for successful notification states, separately capped at 2 MiB.
+    #[serde(
+        default = "RpcServerConfig::default_invoke_aggregate_size",
+        deserialize_with = "deserialize_aggregate_limit",
+        alias = "MaxNotificationsSize"
+    )]
+    pub max_notifications_size: usize,
+    /// Existing per-item bound for verification and diagnostics.
     #[serde(
         default = "RpcServerConfig::default_max_stack_size",
         alias = "MaxStackSize"
@@ -179,21 +201,25 @@ pub struct RpcServerConfig {
     pub find_storage_page_size: usize,
     /// Maximum number of JSON-RPC calls allowed in a single batch request.
     /// Prevents amplification attacks where a single HTTP request bypasses
-    /// per-IP rate limiting. Matches C# `MaxBatchSize` (default 1024).
+    /// per-IP rate limiting. Matches Neo v3.11.6 `MaxBatchSize` (default 10).
     #[serde(
         default = "RpcServerConfig::default_max_batch_size",
         alias = "MaxBatchSize"
     )]
     pub max_batch_size: usize,
-    /// Directory that `openwallet` paths must resolve under (empty = process CWD).
+    /// Directory that `openwallet` paths must resolve under.
+    ///
+    /// Empty refuses `openwallet` outside unit tests (which fall back to CWD).
+    /// Neo-node defaults this to `{storage.path}/wallets` when unset in TOML.
     #[serde(
         default = "RpcServerConfig::default_wallet_directory",
         alias = "WalletDirectory"
     )]
     pub wallet_directory: String,
-    /// Maximum concurrent invoke iterator sessions when `SessionEnabled` is true.
+    /// Maximum concurrent invoke iterator sessions. Must be positive even when disabled.
     #[serde(
         default = "RpcServerConfig::default_max_sessions",
+        deserialize_with = "deserialize_max_sessions",
         alias = "MaxSessions"
     )]
     pub max_sessions: usize,
@@ -242,7 +268,7 @@ impl std::fmt::Debug for RpcServerConfig {
             .field("ssl_cert", &self.ssl_cert)
             .field(
                 "ssl_cert_password",
-                &if self.ssl_cert_password.is_empty() {
+                &if self.ssl_cert_password.as_str().is_empty() {
                     ""
                 } else {
                     "[REDACTED]"
@@ -258,7 +284,7 @@ impl std::fmt::Debug for RpcServerConfig {
             )
             .field(
                 "rpc_pass",
-                &if self.rpc_pass.is_empty() {
+                &if self.rpc_pass.as_str().is_empty() {
                     ""
                 } else {
                     "[REDACTED]"
@@ -309,7 +335,7 @@ impl RpcServerConfig {
     }
 
     const fn default_max_sessions() -> usize {
-        32
+        100
     }
 
     const fn default_max_sessions_per_client() -> usize {
@@ -359,6 +385,14 @@ impl RpcServerConfig {
         100
     }
 
+    const fn default_max_item_response_size() -> usize {
+        neo_protocol::payloads::transaction::MAX_TRANSACTION_SIZE
+    }
+
+    const fn default_invoke_aggregate_size() -> usize {
+        i32::MAX as usize
+    }
+
     const fn default_max_stack_size() -> usize {
         u16::MAX as usize
     }
@@ -372,7 +406,7 @@ impl RpcServerConfig {
     }
 
     const fn default_max_batch_size() -> usize {
-        1024
+        10
     }
 
     /// Headroom of the derived admission budget over the per-method limiter.
@@ -453,6 +487,67 @@ impl RpcServerConfig {
             Some(Duration::from_secs(self.keep_alive_timeout as u64))
         }
     }
+}
+
+fn deserialize_item_limit<'de, D: Deserializer<'de>>(input: D) -> Result<usize, D::Error> {
+    deserialize_rpc_limit(
+        input,
+        RpcServerConfig::default_max_item_response_size(),
+        "invoke size limit",
+    )
+}
+
+fn deserialize_aggregate_limit<'de, D: Deserializer<'de>>(input: D) -> Result<usize, D::Error> {
+    deserialize_rpc_limit(
+        input,
+        RpcServerConfig::default_invoke_aggregate_size(),
+        "invoke size limit",
+    )
+}
+
+fn deserialize_max_sessions<'de, D: Deserializer<'de>>(input: D) -> Result<usize, D::Error> {
+    deserialize_rpc_limit(
+        input,
+        RpcServerConfig::default_max_sessions(),
+        "MaxSessions",
+    )
+}
+
+// Neo v3.11.6 loads these settings with IConfiguration.GetValue<int>.
+// A negative size allows no output. A non-positive session limit is rejected
+// only after selecting the network, so an inactive server can still be parsed.
+fn deserialize_rpc_limit<'de, D: Deserializer<'de>>(
+    input: D,
+    default: usize,
+    label: &str,
+) -> Result<usize, D::Error> {
+    let limit = match Value::deserialize(input)? {
+        Value::Number(n) => n.as_i64().and_then(|n| i32::try_from(n).ok()),
+        Value::String(s) => parse_rpc_limit(s.trim()),
+        // JSON configuration sections with no scalar value use the default.
+        // The .NET provider represents an empty array as an empty string.
+        Value::Null | Value::Object(_) => return Ok(default),
+        Value::Array(items) if !items.is_empty() => return Ok(default),
+        _ => None,
+    }
+    .ok_or_else(|| de::Error::custom(format_args!("{label} must be a signed 32-bit integer")))?;
+    Ok(limit.max(0) as usize)
+}
+
+fn parse_rpc_limit(text: &str) -> Option<i32> {
+    // Int32Converter also accepts prefixed hexadecimal two's-complement values.
+    fn strip_hex(s: &str) -> Option<&str> {
+        s.strip_prefix("0x").or_else(|| s.strip_prefix("0X"))
+    }
+    let hex = strip_hex(text)
+        .or_else(|| text.strip_prefix('#'))
+        .or_else(|| text.strip_prefix("&h"))
+        .or_else(|| text.strip_prefix("&H"));
+    if let Some(digits) = hex {
+        let digits = strip_hex(digits).unwrap_or(digits);
+        return u32::from_str_radix(digits, 16).ok().map(|n| n as i32);
+    }
+    text.trim_end_matches('\0').trim_end().parse().ok()
 }
 
 const GAS_UNIT_THRESHOLD: i64 = 1_000;
@@ -541,7 +636,7 @@ impl Default for RpcServerConfig {
             bind_address: Self::default_bind_address(),
             port: Self::default_port(),
             ssl_cert: String::new(),
-            ssl_cert_password: String::new(),
+            ssl_cert_password: Zeroizing::new(String::new()),
             trusted_authorities: Vec::new(),
             max_concurrent_connections: Self::default_max_concurrent_connections(),
             max_requests_per_second: Self::default_max_requests_per_second(),
@@ -550,7 +645,7 @@ impl Default for RpcServerConfig {
             admission_burst: None,
             max_request_body_size: Self::default_max_request_body_size(),
             rpc_user: String::new(),
-            rpc_pass: String::new(),
+            rpc_pass: Zeroizing::new(String::new()),
             enable_cors: Self::default_enable_cors(),
             allow_origins: Vec::new(),
             keep_alive_timeout: Self::default_keep_alive_timeout(),
@@ -560,6 +655,9 @@ impl Default for RpcServerConfig {
             max_gas_invoke: Self::default_max_gas_invocation(),
             max_fee: Self::default_max_fee(),
             max_iterator_result_items: Self::default_max_iterator_result_items(),
+            max_item_response_size: Self::default_max_item_response_size(),
+            max_result_stack_size: Self::default_invoke_aggregate_size(),
+            max_notifications_size: Self::default_invoke_aggregate_size(),
             max_stack_size: Self::default_max_stack_size(),
             disabled_methods: Vec::new(),
             session_enabled: false,

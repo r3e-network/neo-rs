@@ -10,7 +10,7 @@ use std::{
     collections::HashMap,
     net::IpAddr,
     num::NonZeroU32,
-    sync::atomic::{AtomicU32, AtomicU64, Ordering},
+    sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -75,8 +75,7 @@ impl RateLimitTier {
     /// Get the rate limit tier for a given RPC method
     #[must_use]
     pub fn from_method(method: &str) -> Self {
-        let method_lower = method.to_ascii_lowercase();
-        match method_lower.as_str() {
+        match crate::rpc_helpers::rpc_method_key(method).as_ref() {
             // Cheap operations - simple state lookups
             "getblockcount" | "getconnectioncount" | "getrawmempool" | "getversion"
             | "getcommittee" | "getvalidators" | "ping" => Self::Cheap,
@@ -246,12 +245,15 @@ struct Housekeeping {
 pub struct GovernorRateLimiter {
     tier_configs: HashMap<RateLimitTier, RateLimitConfig>,
     tier_limiters: HashMap<RateLimitTier, TierLimiter>,
+    created_at: Instant,
     last_access: DashMap<IpAddr, Instant>,
+    next_housekeeping_probe_ms: AtomicU64,
     housekeeping: parking_lot::Mutex<Housekeeping>,
     /// Dynamic cost multiplier (`1..=10`) applied to non-`Cheap` tiers during DoS pressure.
     cost_multiplier: AtomicU32,
     /// Temporarily throttled client IPs (`ip -> expires_at_unix_ms`).
     throttled_ips: DashMap<IpAddr, u64>,
+    throttled_ip_count: AtomicUsize,
     /// Rolling 30-second blocked-request strikes per IP (`ip -> (count, window_start_unix_ms)`).
     ip_blocked_strikes: DashMap<IpAddr, (u32, u64)>,
     /// Cumulative number of requests blocked by this limiter.
@@ -310,10 +312,13 @@ impl GovernorRateLimiter {
         Self {
             tier_configs,
             tier_limiters,
+            created_at: Instant::now(),
             last_access: DashMap::new(),
+            next_housekeeping_probe_ms: AtomicU64::new(0),
             housekeeping: parking_lot::Mutex::new(Housekeeping::default()),
             cost_multiplier: AtomicU32::new(1),
             throttled_ips: DashMap::new(),
+            throttled_ip_count: AtomicUsize::new(0),
             ip_blocked_strikes: DashMap::new(),
             blocked_total: AtomicU64::new(0),
             enabled,
@@ -356,15 +361,32 @@ impl GovernorRateLimiter {
             return RateLimitCheckResult::Disabled;
         }
 
-        // Keep the address tables within bounds.
-        self.run_housekeeping();
-
         let Some(tier_limiter) = self.tier_limiters.get(&tier) else {
             self.record_blocked_hit(ip);
             return RateLimitCheckResult::Blocked;
         };
 
-        self.last_access.insert(ip, Instant::now());
+        // Avoid exclusive shard write-lock contention for hot IPs (reverse
+        // proxies / explorers / batch entries): refresh timestamps at 10s
+        // granularity (60x finer than the 10-minute stale window).
+        const LAST_ACCESS_REFRESH_INTERVAL: Duration = Duration::from_secs(10);
+        let now = Instant::now();
+        let (is_new_ip, needs_write) = match self.last_access.get(&ip) {
+            Some(entry) => (
+                false,
+                now.saturating_duration_since(*entry.value()) >= LAST_ACCESS_REFRESH_INTERVAL,
+            ),
+            None => (true, true),
+        };
+        if is_new_ip {
+            // Keep the address tables within bounds before admitting a new IP.
+            self.run_housekeeping(now, true);
+        } else {
+            self.run_housekeeping(now, false);
+        }
+        if needs_write {
+            self.last_access.insert(ip, now);
+        }
         let multiplier = self.cost_multiplier();
         let allowed = if multiplier > 1 && tier != RateLimitTier::Cheap {
             let max_burst = self.tier_configs.get(&tier).map_or(1, |c| c.burst.max(1));
@@ -413,18 +435,32 @@ impl GovernorRateLimiter {
                 self.throttled_ips.remove(&oldest);
             }
         }
-        self.throttled_ips.insert(ip, expires_at);
+        if self.throttled_ips.insert(ip, expires_at).is_none() {
+            self.throttled_ip_count.fetch_add(1, Ordering::Release);
+        } else {
+            self.throttled_ip_count
+                .store(self.throttled_ips.len(), Ordering::Release);
+        }
         expires_at
     }
 
     /// Releases an explicit throttle on `ip`, returning `true` if one was active.
     pub fn release_ip(&self, ip: &IpAddr) -> bool {
-        self.throttled_ips.remove(ip).is_some()
+        if self.throttled_ips.remove(ip).is_some() {
+            self.throttled_ip_count
+                .store(self.throttled_ips.len(), Ordering::Release);
+            true
+        } else {
+            false
+        }
     }
 
     /// Returns `true` if `ip` is currently explicitly throttled.
     #[must_use]
     pub fn is_ip_throttled(&self, ip: &IpAddr) -> bool {
+        if self.throttled_ip_count.load(Ordering::Acquire) == 0 {
+            return false;
+        }
         let Some(entry) = self.throttled_ips.get(ip) else {
             return false;
         };
@@ -433,7 +469,10 @@ impl GovernorRateLimiter {
         if expires_at > now_unix_ms() {
             true
         } else {
-            self.throttled_ips.remove(ip);
+            if self.throttled_ips.remove(ip).is_some() {
+                self.throttled_ip_count
+                    .store(self.throttled_ips.len(), Ordering::Release);
+            }
             false
         }
     }
@@ -441,12 +480,14 @@ impl GovernorRateLimiter {
     /// Returns the count of currently active throttled IPs (pruning expired entries).
     #[must_use]
     pub fn active_throttled_ip_count(&self) -> usize {
-        if self.throttled_ips.is_empty() {
+        if self.throttled_ip_count.load(Ordering::Acquire) == 0 {
             return 0;
         }
         let now = now_unix_ms();
         self.throttled_ips.retain(|_, exp| *exp > now);
-        self.throttled_ips.len()
+        let len = self.throttled_ips.len();
+        self.throttled_ip_count.store(len, Ordering::Release);
+        len
     }
 
     /// Records a blocked request hit for `ip` in the rolling 30-second strike window.
@@ -513,11 +554,16 @@ impl GovernorRateLimiter {
         }
     }
 
+    fn elapsed_ms(&self, now: Instant) -> u64 {
+        u64::try_from(now.saturating_duration_since(self.created_at).as_millis())
+            .unwrap_or(u64::MAX)
+    }
+
     /// Drops addresses nobody used for ten minutes, and, when a client keeps
     /// arriving from new addresses faster than that, the ones used least
     /// recently. Nothing runs while few addresses are tracked, and each pass
     /// runs on one thread at a time.
-    fn run_housekeeping(&self) {
+    fn run_housekeeping(&self, now: Instant, force_probe: bool) {
         const STALE_AFTER: Duration = Duration::from_secs(10 * 60);
         const CLEANUP_INTERVAL: Duration = Duration::from_secs(60);
         /// Up to this many addresses are all kept, however long they were unused.
@@ -528,23 +574,32 @@ impl GovernorRateLimiter {
         /// The least often the overflow of `HARD_CAP` is trimmed. Between two
         /// trims the count can grow past the cap by what one second brings.
         const EVICTION_INTERVAL: Duration = Duration::from_secs(1);
+        const PROBE_INTERVAL_MS: u64 = 1_000;
 
-        if self.last_access.len() <= MAX_ENTRIES {
+        let now_ms = self.elapsed_ms(now);
+        if !force_probe && now_ms < self.next_housekeeping_probe_ms.load(Ordering::Relaxed) {
+            return;
+        }
+        let tracked = self.last_access.len();
+        if tracked <= MAX_ENTRIES {
+            self.next_housekeeping_probe_ms
+                .store(now_ms.saturating_add(PROBE_INTERVAL_MS), Ordering::Relaxed);
             return;
         }
 
-        let now = Instant::now();
         let Some(mut housekeeping) = self.housekeeping.try_lock() else {
             return;
         };
         let sweep = housekeeping
             .stale_sweep
             .is_none_or(|at| now.duration_since(at) >= CLEANUP_INTERVAL);
-        let evict = self.last_access.len() > HARD_CAP
+        let evict = tracked > HARD_CAP
             && housekeeping
                 .eviction
                 .is_none_or(|at| now.duration_since(at) >= EVICTION_INTERVAL);
         if !sweep && !evict {
+            self.next_housekeeping_probe_ms
+                .store(now_ms.saturating_add(PROBE_INTERVAL_MS), Ordering::Relaxed);
             return;
         }
         if sweep {
@@ -562,6 +617,8 @@ impl GovernorRateLimiter {
         if evict {
             self.evict_least_recently_used(MAX_ENTRIES);
         }
+        self.next_housekeeping_probe_ms
+            .store(now_ms.saturating_add(PROBE_INTERVAL_MS), Ordering::Relaxed);
         for tier_limiter in self.tier_limiters.values() {
             tier_limiter.limiter.retain_recent();
             if sweep {

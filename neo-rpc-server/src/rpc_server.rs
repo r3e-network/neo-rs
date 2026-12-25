@@ -15,7 +15,7 @@ use neo_wallets::Wallet;
 use parking_lot::{Mutex, RwLock, RwLockReadGuard};
 use prometheus::Counter;
 use rustls::ServerConfig;
-use std::sync::LazyLock;
+use std::sync::{LazyLock, OnceLock};
 use tokio::{
     sync::{Semaphore, oneshot, watch},
     task::{JoinHandle, JoinSet},
@@ -169,6 +169,21 @@ where
 /// JSON-RPC and WebSocket server hosting Neo node endpoints.
 pub struct RpcServer {
     system: Arc<NeoSystem>,
+    pub(crate) version_lists: OnceLock<super::rpc_server_node::VersionLists>,
+    pub(crate) storage_contract_id: RwLock<Option<super::rpc_server_blockchain::CachedContractId>>,
+    pub(crate) storage_contract_ids:
+        RwLock<Option<super::rpc_server_blockchain::CachedStorageContractIds>>,
+    pub(crate) contract_states: RwLock<Option<super::rpc_server_blockchain::CachedContractStates>>,
+    pub(crate) candidates: RwLock<Option<Arc<super::rpc_server_blockchain::CachedCandidates>>>,
+    pub(crate) next_block_validators:
+        RwLock<Option<Arc<super::rpc_server_blockchain::CachedNextBlockValidators>>>,
+    pub(crate) native_contracts:
+        RwLock<Option<Arc<super::rpc_server_blockchain::CachedNativeContracts>>>,
+    pub(crate) committee: RwLock<Option<Arc<super::rpc_server_blockchain::CachedCommitteeJson>>>,
+    pub(crate) state_roots: RwLock<Option<super::rpc_server_state::CachedStateRoots>>,
+    pub(crate) native_token_deployments:
+        super::rpc_server_tokens_tracker::NativeTokenDeploymentCache,
+    pub(crate) asset_metadata_cache: super::rpc_server_tokens_tracker::AssetMetadataCache,
     settings: RpcServerConfig,
     handler_lookup: Arc<RwLock<HashMap<String, Arc<RpcHandler>>>>,
     started: bool,
@@ -234,6 +249,17 @@ impl RpcServer {
         let rate_limiter = build_rate_limiter(&settings);
         Self {
             system,
+            version_lists: OnceLock::new(),
+            storage_contract_id: RwLock::new(None),
+            storage_contract_ids: RwLock::new(None),
+            contract_states: RwLock::new(None),
+            candidates: RwLock::new(None),
+            next_block_validators: RwLock::new(None),
+            native_contracts: RwLock::new(None),
+            committee: RwLock::new(None),
+            state_roots: RwLock::new(None),
+            native_token_deployments: Default::default(),
+            asset_metadata_cache: Default::default(),
             settings,
             handler_lookup: Arc::new(RwLock::new(HashMap::new())),
             started: false,
@@ -509,6 +535,7 @@ impl RpcServer {
         let rate_limiter = self.rate_limiter.clone();
         let rpc_routes = build_rpc_routes(
             handle.clone(),
+            Arc::downgrade(&self.system),
             Arc::clone(&disabled_methods),
             Arc::clone(&auth),
             self.settings.clone(),
@@ -887,31 +914,38 @@ impl RpcServer {
         method: &str,
         params: &[serde_json::Value],
     ) -> serde_json::Value {
-        let method_key = method.to_ascii_lowercase();
+        match self.dispatch_registered_call(method, params) {
+            Ok(result) => super::routes::success_response(id, result),
+            Err(err) => super::routes::error_response(id, err),
+        }
+    }
+
+    /// Internal callers can consume the typed result without building and
+    /// immediately unpacking a JSON-RPC envelope or duplicating error data.
+    pub(crate) fn dispatch_registered_call(
+        &self,
+        method: &str,
+        params: &[serde_json::Value],
+    ) -> Result<serde_json::Value, RpcError> {
+        let method_key = crate::rpc_helpers::rpc_method_key(method);
         if self
             .settings
             .disabled_methods
             .iter()
             .any(|disabled| disabled.eq_ignore_ascii_case(&method_key))
         {
-            return super::routes::error_response(id, RpcError::access_denied());
+            return Err(RpcError::access_denied());
         }
 
-        let handler = self.handler_lookup.read().get(&method_key).cloned();
+        let handler = self.handler_lookup.read().get(method_key.as_ref()).cloned();
         let Some(handler) = handler else {
-            return super::routes::error_response(
-                id,
-                RpcError::method_not_found().with_data(method.to_string()),
-            );
+            return Err(RpcError::method_not_found().with_data(method.to_string()));
         };
         if handler.descriptor().requires_auth {
-            return super::routes::error_response(id, RpcError::access_denied());
+            return Err(RpcError::access_denied());
         }
 
-        match handler.callback()(self, params) {
-            Ok(result) => super::routes::success_response(id, result),
-            Err(err) => super::routes::error_response(id, err),
-        }
+        handler.callback()(self, params)
     }
 
     /// Whether a method with this exact name (case-insensitive) is currently

@@ -772,3 +772,82 @@ async fn get_wallet_unclaimed_gas_returns_string() {
 
     fs::remove_file(path).ok();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn open_wallet_jails_under_configured_wallet_directory() {
+    let password = test_passphrase();
+    let (path, _keypair, _address) = create_wallet_file(password).await;
+    let wallet_name = Path::new(&path)
+        .file_name()
+        .expect("wallet file name")
+        .to_string_lossy()
+        .into_owned();
+    let jail = Path::new(&path)
+        .parent()
+        .expect("wallet parent")
+        .to_path_buf();
+
+    let system = test_system();
+    let server = RpcServer::new(
+        system,
+        RpcServerConfig {
+            wallet_directory: jail.to_string_lossy().into_owned(),
+            ..authenticated_config()
+        },
+    );
+    let handlers = RpcServerWallet::register_handlers();
+    let open_handler = find_handler(&handlers, "openwallet");
+
+    let ok = (open_handler.callback())(
+        &server,
+        &[
+            Value::String(wallet_name),
+            Value::String(password.to_string()),
+        ],
+    )
+    .expect("relative path inside jail");
+    assert_eq!(ok.as_bool(), Some(true));
+    server.set_wallet(None);
+
+    let err = (open_handler.callback())(
+        &server,
+        &[
+            Value::String("../outside.json".into()),
+            Value::String(password.to_string()),
+        ],
+    )
+    .expect_err("parent traversal must be refused");
+    assert_eq!(err.code(), RpcError::wallet_not_found().code());
+
+    fs::remove_file(path).ok();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn open_wallet_fails_closed_when_jail_root_cannot_canonicalize() {
+    let system = test_system();
+    let missing_jail = std::env::temp_dir().join(format!(
+        "neo-rs-missing-wallet-jail-{}",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos()
+    ));
+    let server = RpcServer::new(
+        system,
+        RpcServerConfig {
+            wallet_directory: missing_jail.to_string_lossy().into_owned(),
+            ..authenticated_config()
+        },
+    );
+    let handlers = RpcServerWallet::register_handlers();
+    let open_handler = find_handler(&handlers, "openwallet");
+    let err = (open_handler.callback())(
+        &server,
+        &[
+            Value::String("wallet.json".into()),
+            Value::String("pw".into()),
+        ],
+    )
+    .expect_err("missing jail root must fail closed");
+    assert_eq!(err.code(), RpcError::wallet_not_found().code());
+}

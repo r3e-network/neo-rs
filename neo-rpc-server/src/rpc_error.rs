@@ -10,8 +10,8 @@ use std::fmt;
 /// Represents a JSON-RPC error returned by the RPC server (matches the C#
 /// `RpcError` class semantics).
 ///
-/// Owns the `code`/`message`/`data` triple directly, trimming empty or
-/// whitespace-only `data` payloads in [`RpcError::from_parts`].
+/// As in Neo v3.11.6, only null and empty data are omitted. All other
+/// detail, including leading and trailing whitespace, is preserved.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RpcError {
     code: i32,
@@ -71,19 +71,12 @@ impl RpcError {
         }
     }
 
-    /// Creates a new `RpcError` from explicit parts, trimming empty data payloads.
+    /// Creates an error from owned parts without copying its optional data.
     pub fn from_parts(code: i32, message: impl Into<String>, data: Option<String>) -> Self {
         Self {
             code,
             message: message.into(),
-            data: data.and_then(|value| {
-                let trimmed = value.trim().to_string();
-                if trimmed.is_empty() {
-                    None
-                } else {
-                    Some(trimmed)
-                }
-            }),
+            data: data.filter(|value| !value.is_empty()),
         }
     }
 
@@ -384,14 +377,26 @@ mod tests {
     }
 
     #[test]
-    fn rpc_error_from_parts_trims_whitespace_data() {
-        assert_eq!(
-            RpcError::from_parts(-32700, "Parse error", Some("  \n  ".to_string())).data(),
-            None
-        );
-        assert_eq!(
-            RpcError::from_parts(-32700, "Parse error", Some("  detail  ".to_string())).data(),
-            Some("detail")
-        );
+    fn rpc_error_omits_only_absent_and_empty_data() {
+        for data in [None, Some(String::new())] {
+            let error = RpcError::new(-32700, "Parse error", data);
+            assert_eq!(error.data(), None);
+            assert_eq!(error.error_message(), "Parse error");
+            assert!(error.to_json().get("data").is_none());
+        }
+        for detail in ["  \n  ", "  detail  ", "Invalid Address: ", "\u{3000}λ\t中"] {
+            let data = detail.to_owned();
+            let original = data.as_ptr();
+            let error = RpcError::invalid_params().with_data(data);
+            assert_eq!(error.data(), Some(detail));
+            assert_eq!(error.data().unwrap().as_ptr(), original);
+            assert_eq!(
+                error.to_string(),
+                format!("Invalid params (-32602) - {detail}")
+            );
+            let json = error.to_json();
+            assert_eq!(json["data"], detail);
+            assert_eq!(json["message"], format!("Invalid params - {detail}"));
+        }
     }
 }

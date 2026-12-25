@@ -1,4 +1,5 @@
 use super::*;
+use crate::rpc_helpers::{required_read_address, required_read_param};
 impl RpcServerWallet {
     pub(super) fn close_wallet(server: &RpcServer, _params: &[Value]) -> Result<Value, RpcError> {
         server.set_wallet(None);
@@ -6,16 +7,18 @@ impl RpcServerWallet {
     }
 
     pub(super) fn dump_priv_key(server: &RpcServer, params: &[Value]) -> Result<Value, RpcError> {
-        let address = expect_string_param(params, 0, "dumpprivkey")?;
-        let script_hash = Self::parse_script_hash(server, &address)?;
+        let script_hash = required_read_address(
+            params,
+            0,
+            "address",
+            server.system().settings().address_version,
+        )?;
         let wallet = Self::require_wallet(server)?;
         let account = wallet
             .get_account(&script_hash)
             .ok_or_else(|| RpcError::unknown_account().with_data(script_hash.to_string()))?;
         if !account.has_key() {
-            return Err(
-                RpcError::unknown_account().with_data(format!("{script_hash} is watch-only"))
-            );
+            return Err(RpcError::unknown_account().with_data(script_hash.to_string()));
         }
         let wif = account
             .export_wif()
@@ -40,9 +43,12 @@ impl RpcServerWallet {
     }
 
     pub(super) fn import_priv_key(server: &RpcServer, params: &[Value]) -> Result<Value, RpcError> {
-        let privkey = expect_string_param(params, 0, "importprivkey")?;
-        KeyPair::from_wif(&privkey).map_err(|err| invalid_params(format!("invalid WIF: {err}")))?;
+        let privkey = required_read_param(params, 0, "privkey")?
+            .as_str()
+            .ok_or_else(|| invalid_params("importprivkey expects string parameter 1"))?
+            .to_string();
         let wallet = Self::require_wallet(server)?;
+        KeyPair::from_wif(&privkey).map_err(|err| invalid_params(format!("invalid WIF: {err}")))?;
         let wallet_clone = Arc::clone(&wallet);
         let privkey_value = privkey;
         let account =
@@ -85,7 +91,11 @@ impl RpcServerWallet {
         Ok(Value::Bool(true))
     }
 
-    /// Resolves `openwallet` paths under `WalletDirectory` (or CWD when empty).
+    /// Resolves `openwallet` paths under `WalletDirectory`.
+    ///
+    /// An empty `wallet_directory` refuses the call outside unit tests
+    /// (`cfg(test)` still jails under process CWD). Jail root canonicalize
+    /// failures are fail-closed (same not-found surface).
     fn resolve_jailed_wallet_path(server: &RpcServer, path: &str) -> Result<PathBuf, RpcError> {
         let not_found = || RpcError::wallet_not_found();
         let requested = Path::new(path);
@@ -96,17 +106,21 @@ impl RpcServerWallet {
             return Err(not_found());
         }
 
-        let jail_root = {
-            let configured = server.settings().wallet_directory.trim();
-            if configured.is_empty() {
+        let configured = server.settings().wallet_directory.trim();
+        let jail_root = if configured.is_empty() {
+            #[cfg(test)]
+            {
                 std::env::current_dir().map_err(|_| not_found())?
-            } else {
-                PathBuf::from(configured)
             }
+            #[cfg(not(test))]
+            {
+                return Err(not_found());
+            }
+        } else {
+            PathBuf::from(configured)
         };
-        let jail = jail_root
-            .canonicalize()
-            .unwrap_or_else(|_| jail_root.clone());
+        // Fail closed: never jail against a non-canonical / non-existent root.
+        let jail = jail_root.canonicalize().map_err(|_| not_found())?;
 
         let candidate = if requested.is_absolute() {
             requested.to_path_buf()

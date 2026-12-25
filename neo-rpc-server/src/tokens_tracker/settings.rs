@@ -26,18 +26,23 @@ pub struct TokensTrackerSettings {
     /// Optional sliding window of recent blocks for transfer history (`None`
     /// retains all transfer history). Account balances are always kept.
     pub retention_blocks: Option<u32>,
+    /// Optional per-account cap on retained transfer history per direction
+    /// (`sent` and `received` capped independently; `None` retains all).
+    /// Account balances are always kept.
+    pub max_transfers_per_account: Option<u32>,
 }
 
 impl Default for TokensTrackerSettings {
     fn default() -> Self {
         Self {
-            db_path: "TokenBalanceData".to_string(),
+            db_path: "TokensBalanceData".to_string(),
             track_history: true,
             max_results: 1000,
             network: 860_833_102,
             enabled_trackers: Vec::new(),
             exception_policy: UnhandledExceptionPolicy::StopNode,
             retention_blocks: None,
+            max_transfers_per_account: None,
         }
     }
 }
@@ -50,15 +55,21 @@ impl TokensTrackerSettings {
         self
     }
 
+    /// Configures an optional per-account transfer history cap (per direction:
+    /// sent and received independently). `Some(0)` disables the cap.
+    #[must_use]
+    pub fn with_max_transfers_per_account(mut self, limit: Option<u32>) -> Self {
+        self.max_transfers_per_account = limit.filter(|&n| n > 0);
+        self
+    }
+
     /// Creates settings from a JSON configuration value.
     pub fn from_config(value: &Value) -> Self {
         let section = value.get("PluginConfiguration").unwrap_or(value);
         let mut settings = TokensTrackerSettings::default();
 
-        if let Some(db_path) = section.get("DBPath").and_then(|v| v.as_str())
-            && !db_path.trim().is_empty()
-        {
-            settings.db_path = db_path.trim().to_string();
+        if let Some(db_path) = section.get("DBPath").and_then(Value::as_str) {
+            settings.db_path = db_path.to_string();
         }
 
         if let Some(track_history) = section
@@ -108,6 +119,14 @@ impl TokensTrackerSettings {
             .and_then(serde_json::Value::as_u64)
         {
             settings.retention_blocks = u32::try_from(retention).ok().filter(|&w| w > 0);
+        }
+
+        if let Some(limit) = section
+            .get("MaxTransfersPerAccount")
+            .or_else(|| section.get("max_transfers_per_account"))
+            .and_then(serde_json::Value::as_u64)
+        {
+            settings.max_transfers_per_account = u32::try_from(limit).ok().filter(|&n| n > 0);
         }
 
         settings

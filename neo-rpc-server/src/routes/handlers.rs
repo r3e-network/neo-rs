@@ -1,10 +1,11 @@
 use super::cors::{BasicAuth, apply_cors, verify_basic_auth};
 use super::{
     MAX_PARAMS_DEPTH, RequestOutcome, RpcFilters, RpcQueryParams, RpcResponseBody,
-    build_http_response_body, error_response, exceeds_max_depth, success_raw_response,
-    success_response,
+    build_http_response_body, error_response, exceeds_max_depth, run_blocking_job,
+    success_raw_response, success_response,
 };
 use crate::rpc_error::RpcError;
+use crate::rpc_helpers::rpc_method_key;
 use crate::rpc_server::{RPC_ERR_TOTAL, RPC_REQ_TOTAL, RpcHandler, RpcServer};
 use crate::rpc_server_settings::UnhandledExceptionPolicy;
 use axum::http::header::HeaderValue;
@@ -22,44 +23,94 @@ use tracing::error;
 
 /// Maximum wall-clock duration allowed for one JSON-RPC batch request.
 const BATCH_MAX_WALL_CLOCK: Duration = Duration::from_secs(10);
-/// Maximum number of CPU/I/O-heavy VM or state-proof calls allowed in one batch.
-/// Keeping this bounded prevents a single permit-holding batch from starving the
-/// blocking pool for `N * DEFAULT_RPC_VM_TIMEOUT`.
-const BATCH_MAX_HEAVY_CALLS: usize = 8;
+/// Additional count limit for proofs, scans, tracing and experimental calls.
+/// Standard invokes use the configured batch size, elapsed time and total GAS.
+const BATCH_MAX_OTHER_HEAVY_CALLS: usize = 8;
 /// Maximum cumulative `gasconsumed` (in datoshi, 200 GAS) across VM calls in one batch.
 const BATCH_MAX_CUMULATIVE_GAS: i64 = 20_000_000_000;
 
-/// Returns whether `method_key` (lowercased) invokes heavy VM execution or
-/// multi-entry state/proof scans guarded by [`crate::rpc_transport::HeavyCallLimiter`].
+enum HeavyRpc {
+    Invoke,
+    Other,
+}
+
+fn heavy_rpc_kind(method_key: &str) -> Option<HeavyRpc> {
+    match method_key {
+        "invokescript" | "invokefunction" | "invokecontractverify" => Some(HeavyRpc::Invoke),
+        "experimental_agentsimulatetransaction" | "getproof" | "findstates" => {
+            Some(HeavyRpc::Other)
+        }
+        key if key.starts_with("debugtrace") => Some(HeavyRpc::Other),
+        _ => None,
+    }
+}
+
+/// Both kinds still require a [`crate::rpc_transport::HeavyCallLimiter`] permit.
 pub(super) fn is_heavy_rpc_method(method_key: &str) -> bool {
+    heavy_rpc_kind(method_key).is_some()
+}
+
+/// Only these native read contracts may be skipped when the caller goes away.
+/// In particular, a plugin name starting with "get" is not sufficient.
+fn is_cancellable_read(method_key: &str) -> bool {
     matches!(
         method_key,
-        "invokescript"
-            | "invokefunction"
-            | "invokecontractverify"
-            | "experimental_agentsimulatetransaction"
+        "getblock"
+            | "getblockcount"
+            | "getblockheadercount"
+            | "getbestblockhash"
+            | "getblockheader"
+            | "getblockhash"
+            | "getversion"
+            | "getrawtransaction"
+            | "gettransactionheight"
+            | "getrawmempool"
+            | "getapplicationlog"
+            | "getcontractstate"
+            | "getstorage"
+            | "findstorage"
+            | "getnativecontracts"
+            | "getnextblockvalidators"
+            | "getcandidates"
+            | "getcommittee"
+            | "getunclaimedgas"
+            | "getstateroot"
+            | "getstate"
+            | "experimental_getstoragewithproof"
             | "getproof"
             | "findstates"
-    ) || method_key.starts_with("debugtrace")
+    )
+}
+
+fn is_read_request(obj: &Map<String, Value>) -> bool {
+    obj.contains_key("id")
+        && obj
+            .get("method")
+            .and_then(Value::as_str)
+            .is_some_and(|m| is_cancellable_read(&rpc_method_key(m)))
 }
 
 #[derive(Clone, Copy)]
 struct BatchBudget {
     started: Instant,
     max_wall_clock: Duration,
-    heavy_calls: usize,
-    max_heavy_calls: usize,
+    other_heavy_calls: usize,
+    max_other_heavy_calls: usize,
     cumulative_gas: i64,
     max_cumulative_gas: i64,
 }
 
 impl BatchBudget {
-    fn new(max_wall_clock: Duration, max_heavy_calls: usize, max_cumulative_gas: i64) -> Self {
+    fn new(
+        max_wall_clock: Duration,
+        max_other_heavy_calls: usize,
+        max_cumulative_gas: i64,
+    ) -> Self {
         Self {
             started: Instant::now(),
             max_wall_clock,
-            heavy_calls: 0,
-            max_heavy_calls,
+            other_heavy_calls: 0,
+            max_other_heavy_calls,
             cumulative_gas: 0,
             max_cumulative_gas,
         }
@@ -67,15 +118,14 @@ impl BatchBudget {
 
     fn is_exhausted(&self) -> bool {
         self.started.elapsed() >= self.max_wall_clock
-            || self.heavy_calls >= self.max_heavy_calls
+            || self.other_heavy_calls >= self.max_other_heavy_calls
             || self.cumulative_gas >= self.max_cumulative_gas
     }
 
-    fn record_response(&mut self, is_heavy: bool, response: &RpcResponseBody) {
-        if !is_heavy {
-            return;
+    fn record_response(&mut self, kind: HeavyRpc, response: &RpcResponseBody) {
+        if matches!(kind, HeavyRpc::Other) {
+            self.other_heavy_calls += 1;
         }
-        self.heavy_calls = self.heavy_calls.saturating_add(1);
         if let Some(gas) = extract_gas_consumed(response) {
             self.cumulative_gas = self.cumulative_gas.saturating_add(gas);
         }
@@ -238,6 +288,59 @@ fn heavy_rpc_busy_error() -> RpcError {
     )
 }
 
+fn server_busy_error() -> RpcError {
+    RpcError::new(-32000, "RPC server busy; retry", None)
+}
+
+async fn acquire_heavy_permit(
+    filters: &RpcFilters,
+    heavy: bool,
+) -> Result<Option<crate::rpc_transport::OwnedHeavyCallPermit>, RpcError> {
+    if !heavy {
+        return Ok(None);
+    }
+    let Some(server) = filters.server.upgrade() else {
+        return Ok(None);
+    };
+    let limiter = server
+        .try_read()
+        .ok_or_else(server_busy_error)?
+        .heavy_rpc_limiter();
+    drop(server);
+    limiter
+        .acquire_timeout(crate::rpc_transport::HEAVY_RPC_WAIT_TIMEOUT)
+        .await
+        .map(Some)
+        .ok_or_else(heavy_rpc_busy_error)
+}
+
+// A rejected single call still goes through method-tier charging and authentication.
+// Preserve its ID, notification semantics, challenge and CORS headers.
+fn busy_response(
+    request: Option<Value>,
+    filters: &RpcFilters,
+    auth: Option<&str>,
+    client_ip: IpAddr,
+    origin: Option<&HeaderValue>,
+    error: RpcError,
+) -> HttpResponse {
+    let (response, unauthorized) = match request {
+        Some(value) if exceeds_max_depth(&value, MAX_PARAMS_DEPTH) => {
+            rejected_request_raw(filters, Some(client_ip), RpcError::bad_request())
+        }
+        Some(Value::Object(obj)) => {
+            let has_id = obj.contains_key("id");
+            let outcome = process_request(obj, filters, auth, Some(client_ip), Some(error));
+            (outcome.response.filter(|_| has_id), outcome.unauthorized)
+        }
+        _ => rejected_request_raw(filters, Some(client_ip), error),
+    };
+    let challenge = unauthorized && should_challenge(filters, auth);
+    let mut response = build_http_response_body(response, unauthorized, challenge);
+    apply_cors(&mut response, filters.cors.as_ref(), origin);
+    response
+}
+
 #[inline]
 fn starts_with_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
     haystack
@@ -277,48 +380,55 @@ pub(super) fn body_contains_heavy_method_hint(body: &[u8]) -> bool {
 /// Zero-`Value` JSON scanner that counts heavy RPC invocations in a POST body
 /// (single object or batch array), handling JSON escapes and tolerating
 /// non-string `"method"` fields without aborting the scan of later entries.
-pub(super) fn count_heavy_rpc_invocations(body: &[u8]) -> usize {
+/// Also identify pure read requests in this same pass, to allow a queued
+/// request to release a heavy permit on disconnect. Light bodies skip the scan.
+pub(super) fn scan_post_methods(body: &[u8], max_batch_size: usize) -> (usize, bool) {
     if !body_contains_heavy_method_hint(body) {
-        return 0;
+        return (0, false);
     }
-    struct MethodString(Option<String>);
+    // Consume the borrowed name now, while escaped strings are still valid.
+    #[derive(Default)]
+    struct MethodFlags {
+        heavy: bool,
+        cancellable: bool,
+    }
 
-    impl<'de> serde::Deserialize<'de> for MethodString {
+    impl<'de> serde::Deserialize<'de> for MethodFlags {
         fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-            struct MethodStringVisitor;
-            impl<'de> serde::de::Visitor<'de> for MethodStringVisitor {
-                type Value = MethodString;
+            struct MethodVisitor;
+            impl<'de> serde::de::Visitor<'de> for MethodVisitor {
+                type Value = MethodFlags;
 
                 fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
                     f.write_str("method name string or ignored JSON value")
                 }
 
                 fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
-                    Ok(MethodString(Some(v.to_owned())))
-                }
-
-                fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
-                    Ok(MethodString(Some(v)))
+                    let key = rpc_method_key(v);
+                    Ok(MethodFlags {
+                        heavy: is_heavy_rpc_method(&key),
+                        cancellable: is_cancellable_read(&key),
+                    })
                 }
 
                 fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-                    Ok(MethodString(None))
+                    Ok(MethodFlags::default())
                 }
 
                 fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
-                    Ok(MethodString(None))
+                    Ok(MethodFlags::default())
                 }
 
                 fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
-                    Ok(MethodString(None))
+                    Ok(MethodFlags::default())
                 }
 
                 fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
-                    Ok(MethodString(None))
+                    Ok(MethodFlags::default())
                 }
 
                 fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
-                    Ok(MethodString(None))
+                    Ok(MethodFlags::default())
                 }
 
                 fn visit_seq<A: serde::de::SeqAccess<'de>>(
@@ -326,7 +436,7 @@ pub(super) fn count_heavy_rpc_invocations(body: &[u8]) -> usize {
                     mut seq: A,
                 ) -> Result<Self::Value, A::Error> {
                     while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
-                    Ok(MethodString(None))
+                    Ok(MethodFlags::default())
                 }
 
                 fn visit_map<A: serde::de::MapAccess<'de>>(
@@ -337,14 +447,29 @@ pub(super) fn count_heavy_rpc_invocations(body: &[u8]) -> usize {
                         .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
                         .is_some()
                     {}
-                    Ok(MethodString(None))
+                    Ok(MethodFlags::default())
                 }
             }
-            deserializer.deserialize_any(MethodStringVisitor)
+            deserializer.deserialize_any(MethodVisitor)
         }
     }
 
-    struct MethodPeek(usize);
+    // Match decoded field names directly, without owning every key in a batch.
+    #[derive(serde::Deserialize)]
+    #[serde(field_identifier, rename_all = "lowercase")]
+    enum Key {
+        Method,
+        Id,
+        #[serde(other)]
+        Other,
+    }
+
+    #[derive(Default)]
+    struct MethodPeek {
+        heavy: usize,
+        reads_only: bool,
+        batch_len: usize,
+    }
 
     impl<'de> serde::Deserialize<'de> for MethodPeek {
         fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -361,63 +486,95 @@ pub(super) fn count_heavy_rpc_invocations(body: &[u8]) -> usize {
                     mut map: A,
                 ) -> Result<Self::Value, A::Error> {
                     let mut count = 0usize;
-                    while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
-                        if key == "method" {
-                            let method = map.next_value::<MethodString>()?;
-                            if let Some(name) = method.0
-                                && is_heavy_rpc_method(&name.to_ascii_lowercase())
-                            {
+                    let mut read = None;
+                    let mut has_id = false;
+                    while let Some(key) = map.next_key::<Key>()? {
+                        if matches!(key, Key::Method) {
+                            let method = map.next_value::<MethodFlags>()?;
+                            if method.heavy {
                                 count = count.saturating_add(1);
                             }
+                            // Ambiguous duplicate keys must never opt in.
+                            read = Some(read.is_none() && method.cancellable);
                         } else {
+                            has_id |= matches!(key, Key::Id);
                             let _ = map.next_value::<serde::de::IgnoredAny>()?;
                         }
                     }
-                    Ok(MethodPeek(count))
+                    // Notifications never execute, so they need no heavy permit.
+                    if !has_id {
+                        return Ok(MethodPeek::default());
+                    }
+                    Ok(MethodPeek {
+                        heavy: count,
+                        reads_only: read == Some(true),
+                        batch_len: 0,
+                    })
                 }
 
                 fn visit_seq<A: serde::de::SeqAccess<'de>>(
                     self,
                     mut seq: A,
                 ) -> Result<Self::Value, A::Error> {
-                    let mut count = 0usize;
+                    let mut batch = MethodPeek {
+                        reads_only: true,
+                        ..Default::default()
+                    };
                     while let Some(entry) = seq.next_element::<MethodPeek>()? {
-                        count = count.saturating_add(entry.0);
+                        // A nested array is one invalid entry, never a sub-batch.
+                        batch.batch_len += 1;
+                        if entry.batch_len == 0 {
+                            batch.heavy = batch.heavy.saturating_add(entry.heavy);
+                        }
+                        batch.reads_only &= entry.batch_len == 0 && entry.reads_only;
                     }
-                    Ok(MethodPeek(count))
+                    batch.reads_only &= batch.batch_len > 0;
+                    Ok(batch)
                 }
 
                 fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-                    Ok(MethodPeek(0))
+                    Ok(MethodPeek::default())
                 }
 
                 fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
-                    Ok(MethodPeek(0))
+                    Ok(MethodPeek::default())
                 }
 
                 fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
-                    Ok(MethodPeek(0))
+                    Ok(MethodPeek::default())
                 }
 
                 fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
-                    Ok(MethodPeek(0))
+                    Ok(MethodPeek::default())
                 }
 
                 fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
-                    Ok(MethodPeek(0))
+                    Ok(MethodPeek::default())
                 }
 
                 fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
-                    Ok(MethodPeek(0))
+                    Ok(MethodPeek::default())
                 }
             }
             deserializer.deserialize_any(PeekVisitor)
         }
     }
 
-    serde_json::from_slice::<MethodPeek>(body).map_or(0, |peek| peek.0)
+    let peek = serde_json::from_slice::<MethodPeek>(body).unwrap_or_default();
+    // Only skip the permit. Normal parsing, depth checks, charging and the
+    // batch-size error still happen together in the worker.
+    if peek.batch_len > max_batch_size {
+        return (0, false);
+    }
+    (peek.heavy, peek.reads_only)
 }
 
+#[cfg(test)]
+pub(super) fn count_heavy_rpc_invocations(body: &[u8]) -> usize {
+    scan_post_methods(body, usize::MAX).0
+}
+
+#[cfg(test)]
 pub(super) fn body_may_invoke_heavy_rpc(body: &[u8]) -> bool {
     count_heavy_rpc_invocations(body) > 0
 }
@@ -432,24 +589,37 @@ fn can_execute_object_inline(obj: &Map<String, Value>, filters: &RpcFilters) -> 
     let Some(Value::String(method)) = obj.get("method") else {
         return true;
     };
-    let method_key = method.to_ascii_lowercase();
-    if filters.disabled.contains(&method_key) {
+    let method_key = rpc_method_key(method);
+    if filters.disabled.contains(method_key.as_ref()) {
         return true;
     }
     let Some(server_arc) = filters.server.upgrade() else {
         return true;
     };
-    let Some(handler) = lookup_rpc_handler(&server_arc, &method_key) else {
+    let Some(server) = server_arc.try_read() else {
+        return false;
+    };
+    let Some(handler) = server.handlers_guard().get(method_key.as_ref()).cloned() else {
         return true;
     };
     if !handler.is_inline_safe() {
         return false;
     }
-    // `getconnectioncount` and `getversion` only stay non-blocking when the
+    // MDBX may wait for a free reader slot. Keep the in-memory reads inline.
+    if matches!(
+        method_key.as_ref(),
+        "getblockcount"
+            | "getblockheadercount"
+            | "getbestblockhash"
+            | "getstateroot"
+            | "getstateheight"
+    ) {
+        return !server.system().store().is_memory_mapped();
+    }
+    // `getconnectioncount` only stays non-blocking when the
     // cached `LocalNode` handle is already attached (fallback calls `block_on_rpc`).
-    if matches!(method_key.as_str(), "getconnectioncount" | "getversion") {
-        return server_arc
-            .read()
+    if method_key == "getconnectioncount" {
+        return server
             .system()
             .context()
             .local_node_service()
@@ -479,38 +649,23 @@ pub(super) async fn dispatch_direct_rpc_call(
         let outcome = process_object(obj, &filters, auth_header.as_deref(), Some(client_ip));
         (outcome.response, outcome.unauthorized)
     } else {
-        let heavy_permit = if is_heavy_rpc_method(method) {
-            if let Some(srv) = filters.server.upgrade() {
-                let limiter = srv.read().heavy_rpc_limiter();
-                drop(srv);
-                match limiter
-                    .acquire_timeout(crate::rpc_transport::HEAVY_RPC_WAIT_TIMEOUT)
-                    .await
-                {
-                    Some(permit) => Some(permit),
-                    None => {
-                        let mut http_response = build_http_response_body(
-                            Some(RpcResponseBody::Value(error_response(
-                                None,
-                                heavy_rpc_busy_error(),
-                            ))),
-                            false,
-                            false,
-                        );
-                        apply_cors(&mut http_response, filters.cors.as_ref(), origin.as_ref());
-                        return http_response;
-                    }
-                }
-            } else {
-                None
+        let heavy_permit = match acquire_heavy_permit(&filters, is_heavy_rpc_method(method)).await {
+            Ok(permit) => permit,
+            Err(error) => {
+                return busy_response(
+                    Some(Value::Object(obj)),
+                    &filters,
+                    auth_header.as_deref(),
+                    client_ip,
+                    origin.as_ref(),
+                    error,
+                );
             }
-        } else {
-            None
         };
         let blocking_filters = filters.clone();
         let blocking_auth = auth_header.clone();
         let client_key = crate::client_identity::current_client_key();
-        tokio::task::spawn_blocking(move || {
+        run_blocking_job(is_cancellable_read(method), move || {
             let _client_key_guard = crate::client_identity::enter_blocking_client_key(client_key);
             let _heavy_scope = heavy_permit
                 .as_ref()
@@ -553,39 +708,54 @@ pub(super) async fn handle_post_request(
 
     // Acquire heavy-RPC semaphore asynchronously BEFORE entering `spawn_blocking`
     // so saturated callers wait with zero OS blocking thread occupancy.
-    let heavy_permit = if body_may_invoke_heavy_rpc(body.as_ref()) {
-        if let Some(srv) = filters.server.upgrade() {
-            let limiter = srv.read().heavy_rpc_limiter();
-            drop(srv);
-            match limiter
-                .acquire_timeout(crate::rpc_transport::HEAVY_RPC_WAIT_TIMEOUT)
+    let trimmed_first = body.iter().copied().find(|b| !b.is_ascii_whitespace());
+    let (heavy_calls, reads_only) = scan_post_methods(&body, filters.max_batch_size);
+    let heavy_permit = match acquire_heavy_permit(&filters, heavy_calls > 0).await {
+        Ok(permit) => permit,
+        Err(error) => {
+            // A refused batch stays a single rejection. Only single RPCs need an ID.
+            if trimmed_first != Some(b'{') {
+                return busy_response(
+                    None,
+                    &filters,
+                    auth_header.as_deref(),
+                    client_ip,
+                    origin.as_ref(),
+                    error,
+                );
+            }
+            let large = body.len() > INLINE_POST_MAX_BYTES;
+            let reject = move || {
+                busy_response(
+                    serde_json::from_slice(body.as_ref()).ok(),
+                    &filters,
+                    auth_header.as_deref(),
+                    client_ip,
+                    origin.as_ref(),
+                    error,
+                )
+            };
+            if !large {
+                return reject();
+            }
+            return tokio::task::spawn_blocking(reject)
                 .await
-            {
-                Some(permit) => Some(permit),
-                None => {
-                    let mut http_response = build_http_response_body(
+                .unwrap_or_else(|_| {
+                    build_http_response_body(
                         Some(RpcResponseBody::Value(error_response(
                             None,
-                            heavy_rpc_busy_error(),
+                            RpcError::internal_server_error(),
                         ))),
                         false,
                         false,
-                    );
-                    apply_cors(&mut http_response, filters.cors.as_ref(), origin.as_ref());
-                    return http_response;
-                }
-            }
-        } else {
-            None
+                    )
+                });
         }
-    } else {
-        None
     };
 
     // Fast path for small non-batch light RPCs: parse once and run inline on the
     // async worker thread when the handler is verified `inline_safe`. Non-inline
     // parsed objects move straight into `spawn_blocking` without re-parsing.
-    let trimmed_first = body.iter().copied().find(|b| !b.is_ascii_whitespace());
     let (response, unauthorized) = if heavy_permit.is_none()
         && body.len() <= INLINE_POST_MAX_BYTES
         && trimmed_first != Some(b'[')
@@ -603,7 +773,7 @@ pub(super) async fn handle_post_request(
                     let blocking_filters = filters.clone();
                     let blocking_auth = auth_header.clone();
                     let client_key = crate::client_identity::current_client_key();
-                    tokio::task::spawn_blocking(move || {
+                    run_blocking_job(is_read_request(&obj), move || {
                         let _client_key_guard =
                             crate::client_identity::enter_blocking_client_key(client_key);
                         let outcome = process_object(
@@ -637,7 +807,13 @@ pub(super) async fn handle_post_request(
         let blocking_filters = filters.clone();
         let blocking_auth = auth_header.clone();
         let client_key = crate::client_identity::current_client_key();
-        tokio::task::spawn_blocking(move || {
+        // The heavy pre-check skips ordinary light batches and large bodies.
+        // For those jobs, sample liveness at dequeue and use the worker's normal
+        // JSON parse to decide whether it is safe to skip dispatch.
+        let caller = (!reads_only && heavy_calls == 0).then(|| Arc::new(()));
+        let waiting = caller.as_ref().map(Arc::downgrade);
+        run_blocking_job(reads_only, move || {
+            let abandoned = waiting.is_some_and(|weak| weak.strong_count() == 0);
             let _client_key_guard = crate::client_identity::enter_blocking_client_key(client_key);
             let _heavy_scope = heavy_permit
                 .as_ref()
@@ -647,6 +823,7 @@ pub(super) async fn handle_post_request(
                 blocking_auth.as_deref(),
                 body.as_ref(),
                 Some(client_ip),
+                abandoned,
             )
         })
         .await
@@ -696,38 +873,26 @@ pub(super) async fn handle_get_request(
         rejected_request_raw(&filters, Some(client_ip), RpcError::bad_request())
     } else {
         let parsed_query = query_to_request_value(&raw_query);
-        let query_is_heavy = parsed_query
+        let method = parsed_query
             .as_ref()
             .and_then(|v| v.get("method"))
             .and_then(Value::as_str)
-            .is_some_and(|m| is_heavy_rpc_method(&m.to_ascii_lowercase()));
-        let heavy_permit = if query_is_heavy {
-            if let Some(srv) = filters.server.upgrade() {
-                let limiter = srv.read().heavy_rpc_limiter();
-                drop(srv);
-                match limiter
-                    .acquire_timeout(crate::rpc_transport::HEAVY_RPC_WAIT_TIMEOUT)
-                    .await
-                {
-                    Some(permit) => Some(permit),
-                    None => {
-                        let mut http_response = build_http_response_body(
-                            Some(RpcResponseBody::Value(error_response(
-                                None,
-                                heavy_rpc_busy_error(),
-                            ))),
-                            false,
-                            false,
-                        );
-                        apply_cors(&mut http_response, filters.cors.as_ref(), origin.as_ref());
-                        return http_response;
-                    }
-                }
-            } else {
-                None
+            .map(rpc_method_key);
+        let query_is_heavy = method.as_deref().is_some_and(is_heavy_rpc_method);
+        // query_to_request_value requires an id.
+        let cancel_queued = method.as_deref().is_some_and(is_cancellable_read);
+        let heavy_permit = match acquire_heavy_permit(&filters, query_is_heavy).await {
+            Ok(permit) => permit,
+            Err(error) => {
+                return busy_response(
+                    parsed_query,
+                    &filters,
+                    auth_header.as_deref(),
+                    client_ip,
+                    origin.as_ref(),
+                    error,
+                );
             }
-        } else {
-            None
         };
         let (response, unauthorized) = if !query_is_heavy {
             match parsed_query {
@@ -735,17 +900,29 @@ pub(super) async fn handle_get_request(
                     rejected_request_raw(&filters, Some(client_ip), RpcError::bad_request())
                 }
                 Some(Value::Object(obj)) => {
-                    let requires_auth = obj
-                        .get("method")
-                        .and_then(Value::as_str)
-                        .and_then(|m| {
-                            let key = m.to_ascii_lowercase();
-                            filters
-                                .server
-                                .upgrade()
-                                .and_then(|s| s.read().handlers_guard().get(&key).cloned())
-                        })
-                        .is_some_and(|h| h.descriptor().requires_auth);
+                    let requires_auth = match (
+                        obj.get("method").and_then(Value::as_str),
+                        filters.server.upgrade(),
+                    ) {
+                        (Some(method), Some(server)) => {
+                            match lookup_rpc_handler(&server, &rpc_method_key(method)) {
+                                Ok(handler) => {
+                                    handler.is_some_and(|h| h.descriptor().requires_auth)
+                                }
+                                Err(error) => {
+                                    return busy_response(
+                                        Some(Value::Object(obj)),
+                                        &filters,
+                                        auth_header.as_deref(),
+                                        client_ip,
+                                        origin.as_ref(),
+                                        error,
+                                    );
+                                }
+                            }
+                        }
+                        _ => false,
+                    };
                     if requires_auth {
                         (
                             Some(RpcResponseBody::Value(error_response(
@@ -764,7 +941,7 @@ pub(super) async fn handle_get_request(
                         let blocking_filters = filters.clone();
                         let blocking_auth = auth_header.clone();
                         let client_key = crate::client_identity::current_client_key();
-                        tokio::task::spawn_blocking(move || {
+                        run_blocking_job(cancel_queued, move || {
                             let _client_key_guard =
                                 crate::client_identity::enter_blocking_client_key(client_key);
                             let outcome = process_object(
@@ -796,7 +973,7 @@ pub(super) async fn handle_get_request(
             let blocking_filters = filters.clone();
             let blocking_auth = auth_header.clone();
             let client_key = crate::client_identity::current_client_key();
-            tokio::task::spawn_blocking(move || {
+            run_blocking_job(cancel_queued, move || {
                 let _client_key_guard =
                     crate::client_identity::enter_blocking_client_key(client_key);
                 let _heavy_scope = heavy_permit
@@ -891,15 +1068,16 @@ pub(super) fn process_body(
     body: &[u8],
     client_ip: Option<IpAddr>,
 ) -> (Option<Value>, bool) {
-    let (resp, unauth) = process_body_raw(filters, auth_header, body, client_ip);
+    let (resp, unauth) = process_body_raw(filters, auth_header, body, client_ip, false);
     (resp.map(RpcResponseBody::into_value), unauth)
 }
 
-pub(super) fn process_body_raw(
+fn process_body_raw(
     filters: &RpcFilters,
     auth_header: Option<&str>,
     body: &[u8],
     client_ip: Option<IpAddr>,
+    abandoned: bool,
 ) -> (Option<RpcResponseBody>, bool) {
     let parsed: Value = match serde_json::from_slice(body) {
         Ok(value) => value,
@@ -909,6 +1087,21 @@ pub(super) fn process_body_raw(
         return rejected_request_raw(filters, client_ip, RpcError::bad_request());
     }
 
+    if abandoned {
+        let reads_only = match &parsed {
+            Value::Object(obj) => is_read_request(obj),
+            Value::Array(batch) => {
+                !batch.is_empty()
+                    && batch
+                        .iter()
+                        .all(|v| v.as_object().is_some_and(is_read_request))
+            }
+            _ => false,
+        };
+        if reads_only {
+            return (None, false);
+        }
+    }
     match parsed {
         Value::Array(entries) => process_array(entries, filters, auth_header, client_ip),
         Value::Object(obj) => {
@@ -931,7 +1124,7 @@ fn process_array(
         auth_header,
         client_ip,
         BATCH_MAX_WALL_CLOCK,
-        BATCH_MAX_HEAVY_CALLS,
+        BATCH_MAX_OTHER_HEAVY_CALLS,
         BATCH_MAX_CUMULATIVE_GAS,
     )
 }
@@ -942,7 +1135,7 @@ pub(super) fn process_array_with_budget(
     auth_header: Option<&str>,
     client_ip: Option<IpAddr>,
     max_wall_clock: Duration,
-    max_heavy_calls: usize,
+    max_other_heavy_calls: usize,
     max_cumulative_gas: i64,
 ) -> (Option<RpcResponseBody>, bool) {
     // Refused whole, so each is charged once at the Standard tier.
@@ -954,47 +1147,42 @@ pub(super) fn process_array_with_budget(
         return rejected_request_raw(
             filters,
             client_ip,
-            RpcError::new(
-                -32600,
-                format!(
-                    "Batch too large: {} entries exceeds maximum of {}",
-                    entries.len(),
-                    filters.max_batch_size
-                ),
-                None,
-            ),
+            RpcError::invalid_request().with_data(format!(
+                "Batch size exceeds the maximum of {}.",
+                filters.max_batch_size
+            )),
         );
     }
 
-    let mut budget = BatchBudget::new(max_wall_clock, max_heavy_calls, max_cumulative_gas);
+    let mut budget = BatchBudget::new(max_wall_clock, max_other_heavy_calls, max_cumulative_gas);
     let mut responses: Vec<RpcResponseBody> = Vec::with_capacity(entries.len());
     let mut unauthorized = false;
     let mut has_raw = false;
     for entry in entries {
         match entry {
-            Value::Object(obj) => {
-                if budget.is_exhausted() {
-                    if let Some(id) = obj.get("id").cloned() {
-                        RPC_ERR_TOTAL.inc();
-                        responses.push(RpcResponseBody::Value(error_response(
-                            Some(id),
-                            RpcError::new(-32000, "Batch execution budget exceeded", None),
-                        )));
-                    }
+            Value::Object(mut obj) => {
+                if budget.is_exhausted()
+                    && let Some(id) = obj.remove("id")
+                {
+                    RPC_ERR_TOTAL.inc();
+                    responses.push(RpcResponseBody::Value(error_response(
+                        Some(id),
+                        RpcError::new(-32000, "Batch execution budget exceeded", None),
+                    )));
                     continue;
                 }
-                let is_heavy = obj
+                let heavy = obj
                     .get("method")
                     .and_then(Value::as_str)
-                    .is_some_and(|m| is_heavy_rpc_method(&m.to_ascii_lowercase()));
+                    .and_then(|m| heavy_rpc_kind(&rpc_method_key(m)));
                 let outcome = process_object(obj, filters, auth_header, client_ip);
                 unauthorized |= outcome.unauthorized;
                 if let Some(response) = outcome.response {
-                    budget.record_response(is_heavy, &response);
+                    if let Some(kind) = heavy {
+                        budget.record_response(kind, &response);
+                    }
                     has_raw |= matches!(response, RpcResponseBody::Raw(_));
                     responses.push(response);
-                } else if is_heavy {
-                    budget.heavy_calls = budget.heavy_calls.saturating_add(1);
                 }
             }
             // Not a request: charged at the Standard tier, as an unparsable
@@ -1016,9 +1204,17 @@ pub(super) fn process_array_with_budget(
     if responses.is_empty() {
         (None, unauthorized)
     } else if has_raw {
-        let mut out = Vec::with_capacity(responses.len() * 64 + 2);
+        // Brackets and n - 1 commas cost n + 1 bytes. Mixed batches keep the
+        // existing estimate so no Value needs serializing just to find its size.
+        let exact_len = responses
+            .iter()
+            .try_fold(responses.len() + 1, |len, body| match body {
+                RpcResponseBody::Raw(bytes) => len.checked_add(bytes.len()),
+                RpcResponseBody::Value(_) => None,
+            });
+        let mut out = Vec::with_capacity(exact_len.unwrap_or(responses.len() * 64 + 2));
         out.push(b'[');
-        for (i, entry) in responses.iter().enumerate() {
+        for (i, entry) in responses.into_iter().enumerate() {
             if i > 0 {
                 out.push(b',');
             }
@@ -1048,7 +1244,7 @@ fn process_object(
     client_ip: Option<IpAddr>,
 ) -> RequestOutcome {
     let has_id = obj.contains_key("id");
-    let outcome = process_request(obj, filters, auth_header, client_ip);
+    let outcome = process_request(obj, filters, auth_header, client_ip, None);
     if has_id {
         outcome
     } else {
@@ -1061,6 +1257,7 @@ fn process_request(
     filters: &RpcFilters,
     auth_header: Option<&str>,
     client_ip: Option<IpAddr>,
+    preflight_error: Option<RpcError>,
 ) -> RequestOutcome {
     RPC_REQ_TOTAL.inc();
     let id = obj.remove("id");
@@ -1106,6 +1303,10 @@ fn process_request(
         None => None,
     };
 
+    if let Some(err) = preflight_error {
+        RPC_ERR_TOTAL.inc();
+        return RequestOutcome::error(error_response(id, err), false);
+    }
     let (server_arc, handler) =
         match resolve_rpc_handler(&filters.server, filters.disabled.as_ref(), &method) {
             Ok(resolved) => resolved,
@@ -1124,6 +1325,15 @@ fn process_request(
     {
         RPC_ERR_TOTAL.inc();
         return RequestOutcome::error(error_response(id, RpcError::access_denied()), true);
+    }
+
+    // Neo v3.11.6 ignores POST objects without an id. Keep admission, method
+    // charging and authentication above. An explicit null id is a real call.
+    if id.is_none() {
+        return RequestOutcome {
+            response: None,
+            unauthorized: false,
+        };
     }
 
     if let Some(raw_callback) = handler.raw_callback() {
@@ -1153,8 +1363,8 @@ pub(crate) fn resolve_rpc_handler(
     disabled: &HashSet<String>,
     method: &str,
 ) -> Result<(Arc<RwLock<RpcServer>>, Arc<RpcHandler>), RpcError> {
-    let method_key = method.to_ascii_lowercase();
-    if disabled.contains(&method_key) {
+    let method_key = rpc_method_key(method);
+    if disabled.contains(method_key.as_ref()) {
         return Err(RpcError::access_denied());
     }
 
@@ -1162,20 +1372,20 @@ pub(crate) fn resolve_rpc_handler(
         return Err(RpcError::internal_server_error());
     };
 
-    let Some(handler) = lookup_rpc_handler(&server_arc, &method_key) else {
+    let Some(handler) = lookup_rpc_handler(&server_arc, &method_key)? else {
         return Err(RpcError::method_not_found().with_data(method.to_string()));
     };
 
     Ok((server_arc, handler))
 }
 
-pub(crate) fn lookup_rpc_handler(
+fn lookup_rpc_handler(
     server_arc: &Arc<RwLock<RpcServer>>,
     method_key: &str,
-) -> Option<Arc<RpcHandler>> {
-    let server_guard = server_arc.read();
+) -> Result<Option<Arc<RpcHandler>>, RpcError> {
+    let server_guard = server_arc.try_read().ok_or_else(server_busy_error)?;
     let guard = server_guard.handlers_guard();
-    guard.get(method_key).cloned()
+    Ok(guard.get(method_key).cloned())
 }
 
 pub(crate) fn invoke_rpc_handler(
@@ -1185,10 +1395,7 @@ pub(crate) fn invoke_rpc_handler(
     params: &[Value],
 ) -> Result<Value, RpcError> {
     let callback = handler.callback();
-    invoke_rpc_fn(server_arc, method, || {
-        let server_guard = server_arc.read();
-        (callback)(&server_guard, params)
-    })
+    invoke_rpc_fn(server_arc, method, |server| (callback)(server, params))
 }
 
 fn invoke_rpc_raw_callback(
@@ -1197,21 +1404,19 @@ fn invoke_rpc_raw_callback(
     method: &str,
     params: &[Value],
 ) -> Result<Vec<u8>, RpcError> {
-    invoke_rpc_fn(server_arc, method, || {
-        let server_guard = server_arc.read();
-        (callback)(&server_guard, params)
-    })
+    invoke_rpc_fn(server_arc, method, |server| (callback)(server, params))
 }
 
 fn invoke_rpc_fn<T>(
     server_arc: &Arc<RwLock<RpcServer>>,
     method: &str,
-    call: impl FnOnce() -> Result<T, crate::rpc_error::RpcError>,
+    call: impl FnOnce(&RpcServer) -> Result<T, crate::rpc_error::RpcError>,
 ) -> Result<T, RpcError> {
-    let method_key = method.to_ascii_lowercase();
-    if (matches!(method_key.as_str(), "findstates" | "traverseiterator")
+    let server = server_arc.try_read().ok_or_else(server_busy_error)?;
+    let method_key = rpc_method_key(method);
+    if (matches!(method_key.as_ref(), "findstates" | "traverseiterator")
         || method_key.starts_with("debugtrace"))
-        && server_arc.read().is_emergency_shed_expensive()
+        && server.is_emergency_shed_expensive()
     {
         return Err(RpcError::with_code(
             -32000,
@@ -1220,13 +1425,14 @@ fn invoke_rpc_fn<T>(
     }
     let _heavy_guard =
         if is_heavy_rpc_method(&method_key) && !crate::rpc_transport::heavy_permit_held() {
-            let limiter = server_arc.read().heavy_rpc_limiter();
+            let limiter = server.heavy_rpc_limiter();
             Some(limiter.try_acquire().ok_or_else(heavy_rpc_busy_error)?)
         } else {
             None
         };
-    let policy = server_arc.read().settings().exception_policy;
-    let call_result = panic::catch_unwind(AssertUnwindSafe(call));
+    let policy = server.settings().exception_policy;
+    let call_result = panic::catch_unwind(AssertUnwindSafe(|| call(&server)));
+    drop(server); // StopPlugin may need the write lock after a panic.
 
     match call_result {
         Ok(Ok(result)) => Ok(result),

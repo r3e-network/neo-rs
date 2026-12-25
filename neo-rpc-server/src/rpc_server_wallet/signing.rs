@@ -29,8 +29,12 @@ impl RpcServerWallet {
             WalletAuthorization::Pending(context) => return Ok(context),
         };
         after_authorize();
-        let current_snapshot = server.system().store_cache();
+        let current_snapshot = server
+            .system()
+            .try_read_snapshot()
+            .map_err(internal_error)?;
         Self::validate_transaction_before_signing(server, &tx, current_snapshot.data_cache())?;
+        drop(current_snapshot);
         before_relay();
 
         match rpc_relay::with_relay_responder(server, |reply| {

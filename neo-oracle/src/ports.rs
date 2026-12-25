@@ -25,11 +25,17 @@ use neo_protocol::protocol_settings::ProtocolSettings;
 /// snapshot type via trait upcasting.
 pub trait OracleSnapshot: Send + Sync + std::any::Any {
     /// Returns the current ledger height (block index + 1).
-    fn ledger_height(&self) -> u32;
+    ///
+    /// A missing or corrupt current-block pointer fails closed instead of
+    /// treating the tip as genesis.
+    fn ledger_height(&self) -> Result<u32, OracleServiceError>;
 
     /// Returns the current persisted block index (`Ledger.CurrentIndex`).
-    fn current_index(&self) -> u32 {
-        self.ledger_height().saturating_sub(1)
+    ///
+    /// A missing or corrupt current-block pointer fails closed instead of
+    /// treating the tip as height `0`.
+    fn current_index(&self) -> Result<u32, OracleServiceError> {
+        Ok(self.ledger_height()?.saturating_sub(1))
     }
 
     /// Returns the designated oracle nodes at the given height.
@@ -68,7 +74,10 @@ pub trait OracleSnapshot: Send + Sync + std::any::Any {
 
     /// Returns the execution fee factor with the full decimals applied
     /// (C# `Policy.GetExecFeeFactorWithDecimals`).
-    fn exec_fee_factor_with_decimals(&self) -> i64;
+    ///
+    /// A missing or corrupt current-block pointer fails closed instead of
+    /// pricing the response at genesis height.
+    fn exec_fee_factor_with_decimals(&self) -> Result<i64, OracleServiceError>;
 
     /// Returns the fee per byte from policy.
     fn fee_per_byte(&self) -> i64;

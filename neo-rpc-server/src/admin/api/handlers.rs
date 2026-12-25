@@ -2,10 +2,17 @@
 
 use super::*;
 
+fn snapshot_is_stale(sampled: u64, now: u64) -> bool {
+    sampled == 0
+        || now
+            .checked_sub(sampled)
+            .is_none_or(|age| age > SNAPSHOT_STALE_AFTER_SECS)
+}
+
 pub(super) async fn get_overview(state: Arc<AdminState>) -> Response {
     let snapshot = state.sources.snapshot.read().await;
     let now = unix_now();
-    let stale = now.saturating_sub(snapshot.updated_at_unix) > SNAPSHOT_STALE_AFTER_SECS;
+    let stale = snapshot_is_stale(snapshot.updated_at_unix, now);
     let uptime_secs = now.saturating_sub(snapshot.started_at_unix);
     json_ok(json!({
         "snapshot": snapshot,
@@ -69,7 +76,9 @@ pub(super) fn compute_security_scorecard(
     snapshot: &crate::admin::state::NodeSnapshot,
     signers: &crate::admin::state::SignersReport,
     tee: &crate::admin::state::TeeReport,
+    now: u64,
 ) -> serde_json::Value {
+    let stale = snapshot_is_stale(snapshot.updated_at_unix, now);
     let mut checks = Vec::with_capacity(5);
     let mut total: u32 = 0;
 
@@ -173,23 +182,50 @@ pub(super) fn compute_security_scorecard(
     }));
 
     // 4) Chain sync & StateRoot lag (20 pts).
-    let state_lag = snapshot.state_lag.unwrap_or(0);
-    let (sync_pts, sync_status, sync_hint) =
-        if !snapshot.is_syncing && snapshot.header_lag <= 2 && state_lag <= 4 {
-            (20u32, "ok", None)
-        } else if snapshot.header_lag <= 50 && state_lag <= 50 {
-            (
-                10,
-                "warn",
-                Some("node is still catching up to tip/state root"),
-            )
-        } else {
-            (
-                0,
-                "fail",
-                Some("chain or StateRoot lag exceeds 50 blocks; check peers and disk I/O"),
-            )
-        };
+    // Local and validated roots can agree while both trail the persisted tip.
+    let tip_lag = snapshot
+        .state_local_root_index
+        .filter(|_| snapshot.state_service_enabled)
+        .and_then(|index| snapshot.block_height.checked_sub(index));
+    let state_lag = snapshot.state_lag.max(tip_lag);
+    let state_unknown = snapshot.state_service_enabled
+        && (tip_lag.is_none()
+            || snapshot.state_lag.is_none()
+            || snapshot.state_validated_root_index.is_none());
+    let (sync_pts, sync_status, sync_hint) = if stale {
+        (0u32, "warn", Some("waiting for a fresh sync sample"))
+    } else if snapshot.header_lag > 50 || state_lag.is_some_and(|lag| lag > 50) {
+        (
+            0,
+            "fail",
+            Some("chain or StateRoot lag exceeds 50 blocks; check peers and disk I/O"),
+        )
+    } else if state_unknown {
+        (
+            10,
+            "warn",
+            Some("waiting for consistent local and validated StateService roots"),
+        )
+    } else if snapshot.peer_count == 0 {
+        (
+            10,
+            "warn",
+            Some("no peers available to confirm chain progress"),
+        )
+    } else if !snapshot.is_syncing
+        && !snapshot.fast_sync
+        && snapshot.peer_lag == 0
+        && snapshot.header_lag <= 2
+        && state_lag.is_none_or(|lag| lag <= 4)
+    {
+        (20, "ok", None)
+    } else {
+        (
+            10,
+            "warn",
+            Some("node is still catching up to tip/state root"),
+        )
+    };
     total += sync_pts;
     checks.push(json!({
         "name": "chain_sync_and_state",
@@ -197,14 +233,16 @@ pub(super) fn compute_security_scorecard(
         "max_score": 20,
         "status": sync_status,
         "detail": format!(
-            "syncing={} header_lag={} state_lag={:?}",
+            "syncing={} header_lag={} state_lag={:?} state_tip_lag={tip_lag:?}",
             snapshot.is_syncing, snapshot.header_lag, snapshot.state_lag
         ),
         "hint": sync_hint,
     }));
 
     // 5) P2P peer diversity (20 pts).
-    let (peer_pts, peer_status, peer_hint) = if snapshot.peer_count >= 5 {
+    let (peer_pts, peer_status, peer_hint) = if stale {
+        (0u32, "warn", Some("waiting for a fresh peer sample"))
+    } else if snapshot.peer_count >= 5 {
         (20u32, "ok", None)
     } else if snapshot.peer_count >= 1 {
         (
@@ -246,7 +284,12 @@ pub(super) fn compute_security_scorecard(
 
 pub(super) async fn get_security_scorecard(state: Arc<AdminState>) -> Response {
     let snapshot = state.sources.snapshot.read().await;
-    let body = compute_security_scorecard(&snapshot, &state.sources.signers, &state.sources.tee);
+    let body = compute_security_scorecard(
+        &snapshot,
+        &state.sources.signers,
+        &state.sources.tee,
+        unix_now(),
+    );
     json_ok(body)
 }
 
@@ -453,6 +496,96 @@ mod scorecard_tests {
         }
     }
 
+    #[tokio::test]
+    async fn snapshot_keeps_inverted_indices_but_has_no_lag() {
+        use crate::admin::state::{DynamicStatus, NodeSnapshotStore};
+        let store = NodeSnapshotStore::new(base_snapshot());
+        for (local, validated, lag) in [(97, 99, None), (100, 100, Some(0)), (100, 98, Some(2))] {
+            store
+                .update_dynamic(DynamicStatus {
+                    block_height: 100,
+                    header_height: 100,
+                    state_local_root_index: Some(local),
+                    state_validated_root_index: Some(validated),
+                    ..Default::default()
+                })
+                .await;
+            let sample = store.read().await;
+            assert_eq!(sample.state_local_root_index, Some(local));
+            assert_eq!(sample.state_validated_root_index, Some(validated));
+            assert_eq!(sample.state_lag, lag);
+        }
+    }
+
+    #[test]
+    fn scorecard_does_not_credit_stale_or_missing_sync_evidence() {
+        let mut snapshot = base_snapshot();
+        let score = |sample: &NodeSnapshot| {
+            compute_security_scorecard(
+                sample,
+                &SignersReport::default(),
+                &TeeReport::default(),
+                100,
+            )
+        };
+        let expired = score(&snapshot);
+        snapshot.updated_at_unix = 100;
+        snapshot.state_lag = None;
+        snapshot.state_validated_root_index = None;
+        let missing = score(&snapshot);
+        assert_ne!(expired["checks"][3]["status"], "ok");
+        assert_ne!(expired["checks"][4]["status"], "ok");
+        assert_ne!(missing["checks"][3]["status"], "ok");
+        snapshot.state_service_enabled = false;
+        assert_eq!(score(&snapshot)["checks"][3]["score"], 20);
+    }
+
+    #[tokio::test]
+    async fn scorecard_uses_sample_start_and_both_state_root_gaps() {
+        use crate::admin::state::{DynamicStatus, NodeSnapshotStore};
+        let store = NodeSnapshotStore::new(base_snapshot());
+        let score = |snapshot: &NodeSnapshot| {
+            compute_security_scorecard(
+                snapshot,
+                &SignersReport::default(),
+                &TeeReport::default(),
+                100,
+            )
+        };
+        for (sampled, stale) in [
+            (0, true),
+            (89, true),
+            (90, false),
+            (100, false),
+            (101, true),
+        ] {
+            let mut snapshot = base_snapshot();
+            snapshot.updated_at_unix = sampled;
+            assert_eq!(snapshot_is_stale(sampled, 100), stale);
+            assert_eq!(score(&snapshot)["checks"][3]["status"] == "ok", !stale);
+        }
+        for (gap, expected) in [(0, 20), (4, 20), (5, 10), (50, 10), (51, 0), (1000, 0)] {
+            for local in [1000, 1000 - gap] {
+                store
+                    .update_dynamic_at(
+                        DynamicStatus {
+                            block_height: 1000,
+                            header_height: 1000,
+                            peer_count: 8,
+                            state_local_root_index: Some(local),
+                            state_validated_root_index: Some(1000 - gap),
+                            ..Default::default()
+                        },
+                        90,
+                    )
+                    .await;
+                let snapshot = store.read().await;
+                assert_eq!(snapshot.updated_at_unix, 90);
+                assert_eq!(score(&snapshot)["checks"][3]["score"], expected);
+            }
+        }
+    }
+
     #[test]
     fn scorecard_grades_hardened_and_degraded_validators_accurately() {
         let strong_signers = SignersReport {
@@ -466,7 +599,7 @@ mod scorecard_tests {
             attestation_verified: true,
             ..Default::default()
         };
-        let a = compute_security_scorecard(&base_snapshot(), &strong_signers, &strong_tee);
+        let a = compute_security_scorecard(&base_snapshot(), &strong_signers, &strong_tee, 2);
         assert_eq!(a["score"], 100);
         assert_eq!(a["grade"], "A");
 
@@ -478,7 +611,7 @@ mod scorecard_tests {
             allow_simulation: true,
             ..Default::default()
         };
-        let f = compute_security_scorecard(&weak_snap, &SignersReport::default(), &weak_tee);
+        let f = compute_security_scorecard(&weak_snap, &SignersReport::default(), &weak_tee, 2);
         assert_eq!(f["score"], 0);
         assert_eq!(f["grade"], "F");
         assert_eq!(f["checks"].as_array().unwrap().len(), 5);

@@ -90,21 +90,20 @@ fn message_sign_data(payload: &[u8], network: u32, avoid_signature_replay: bool)
     sign_data
 }
 
-fn parse_message_arg(params: &[Value]) -> Result<&str, RpcError> {
-    match params.first() {
-        None | Some(Value::Null) => Err(invalid_params("Null message")),
-        Some(Value::String(s)) => Ok(s.as_str()),
-        Some(_) => Err(invalid_params("Invalid message format")),
-    }
+fn required_csharp_string_arg(
+    params: &[Value],
+    index: usize,
+    name: &str,
+) -> Result<String, RpcError> {
+    let val = crate::rpc_helpers::required_read_param(params, index, name)?;
+    neo_primitives::codec::json::as_csharp_string(val)
+        .ok_or_else(|| invalid_params(format!("Invalid System.String value: {val}")))
 }
 
 fn parse_avoid_replay_arg(params: &[Value], index: usize) -> Result<bool, RpcError> {
     match params.get(index) {
         None | Some(Value::Null) => Ok(false),
-        Some(Value::Bool(b)) => Ok(*b),
-        Some(_) => Err(invalid_params(
-            "Invalid 'avoidSignatureReplay' boolean parameter",
-        )),
+        Some(value) => Ok(neo_primitives::codec::json::as_csharp_boolean(value)),
     }
 }
 
@@ -119,7 +118,10 @@ impl RpcServerWallet {
             ));
         };
 
-        let store = server.system().store_cache();
+        let store = server
+            .system()
+            .try_read_snapshot()
+            .map_err(internal_error)?;
         let snapshot = store.data_cache();
         let mut context = ParsedContractContext::from_json(context_obj, snapshot)
             .map_err(|err| invalid_params(format!("Invalid signature context: {err}")))?;
@@ -203,15 +205,15 @@ impl RpcServerWallet {
     /// Signs a salted message payload with all unlocked non-multisig accounts in the open wallet
     /// (mirrors C# `RpcServer.Wallet.cs` `SignMsg`).
     pub(super) fn sign_msg(server: &RpcServer, params: &[Value]) -> Result<Value, RpcError> {
-        let wallet = Self::require_wallet(server)?;
-        let message = parse_message_arg(params)?;
+        let message = required_csharp_string_arg(params, 0, "message")?;
         let avoid_signature_replay = parse_avoid_replay_arg(params, 1)?;
+        let wallet = Self::require_wallet(server)?;
 
         let mut salt_bytes = [0u8; 16];
         OsRng.fill_bytes(&mut salt_bytes);
         let salt_hex = Hex::encode(salt_bytes);
 
-        let payload = build_message_payload(&salt_hex, message)?;
+        let payload = build_message_payload(&salt_hex, &message)?;
         let network = server.system().settings().network;
         let sign_data = message_sign_data(&payload, network, avoid_signature_replay);
 
@@ -257,25 +259,13 @@ impl RpcServerWallet {
 
     /// Verifies a message signature created by `signmsg` (mirrors C# `RpcServer.Wallet.cs` `VerifyMsg`).
     pub(super) fn verify_msg(server: &RpcServer, params: &[Value]) -> Result<Value, RpcError> {
-        let message = parse_message_arg(params)?;
-        let signature_hex = params
-            .get(1)
-            .and_then(Value::as_str)
-            .ok_or_else(|| invalid_params("Invalid signature format (must be hex string)"))?;
-        let public_key_hex = params
-            .get(2)
-            .and_then(Value::as_str)
-            .ok_or_else(|| invalid_params("Invalid public key format"))?;
-        let salt = params
-            .get(3)
-            .and_then(Value::as_str)
-            .ok_or_else(|| invalid_params("Salt cannot be empty"))?;
-        if salt.is_empty() {
-            return Err(invalid_params("Salt cannot be empty"));
-        }
+        let message = required_csharp_string_arg(params, 0, "message")?;
+        let signature_hex = required_csharp_string_arg(params, 1, "signature")?;
+        let public_key_hex = required_csharp_string_arg(params, 2, "publicKey")?;
+        let salt = required_csharp_string_arg(params, 3, "salt")?;
         let avoid_signature_replay = parse_avoid_replay_arg(params, 4)?;
 
-        let pubkey_raw = Hex::try_decode(public_key_hex)
+        let pubkey_raw = Hex::try_decode(&public_key_hex)
             .map_err(|_| invalid_params("Invalid public key format"))?;
         let pub_key = ECPoint::from_bytes_with_curve(ECCurve::Secp256r1, &pubkey_raw)
             .map_err(|_| invalid_params("Invalid public key format"))?;
@@ -283,11 +273,15 @@ impl RpcServerWallet {
             .encode_point(true)
             .map_err(|_| invalid_params("Invalid public key format"))?;
 
-        let signature_bytes = Hex::try_decode(signature_hex)
+        let signature_bytes = Hex::try_decode(&signature_hex)
             .map_err(|_| invalid_params("Invalid signature format (must be hex string)"))?;
 
+        if salt.is_empty() {
+            return Err(invalid_params("Salt cannot be empty"));
+        }
+
         let salt_hex = salt.to_ascii_lowercase();
-        let payload = build_message_payload(&salt_hex, message)?;
+        let payload = build_message_payload(&salt_hex, &message)?;
         let network = server.system().settings().network;
         let sign_data = message_sign_data(&payload, network, avoid_signature_replay);
 

@@ -3,6 +3,7 @@
 use super::auth::strip_bearer_prefix;
 use super::json::{build_neofs_header_payload, normalize_neofs_hex_header};
 use super::{NeoFsAuth, NeoFsCommand, NeoFsRange, NeoFsRequest, OracleNeoFsProtocol};
+use crate::security::is_ssrf_blocked_error;
 use futures::StreamExt;
 use neo_cryptography::Sha256Hasher;
 use neo_primitives::{OracleResponseCode, UInt256};
@@ -104,8 +105,17 @@ async fn hash_response_body(response: reqwest::Response) -> Result<UInt256, Orac
 }
 
 async fn finish_get(builder: reqwest::RequestBuilder) -> (OracleResponseCode, String) {
-    let Ok(response) = builder.send().await else {
-        return (OracleResponseCode::Error, String::new());
+    let response = match builder.send().await {
+        Ok(response) => response,
+        Err(err) if is_ssrf_blocked_error(&err) => {
+            tracing::warn!(
+                target: "neo::oracle",
+                error = %err,
+                "NeoFS request blocked by DNS SSRF guard"
+            );
+            return (OracleResponseCode::Forbidden, String::new());
+        }
+        Err(_) => return (OracleResponseCode::Error, String::new()),
     };
 
     if let Some(code) = map_neofs_status(response.status()) {
@@ -122,9 +132,22 @@ async fn finish_get(builder: reqwest::RequestBuilder) -> (OracleResponseCode, St
     }
 }
 
+fn map_send_error(err: &reqwest::Error) -> OracleResponseCode {
+    if is_ssrf_blocked_error(err) {
+        tracing::warn!(
+            target: "neo::oracle",
+            error = %err,
+            "NeoFS request blocked by DNS SSRF guard"
+        );
+        OracleResponseCode::Forbidden
+    } else {
+        OracleResponseCode::Timeout
+    }
+}
+
 impl OracleNeoFsProtocol {
     fn request_builder(
-        &self,
+        client: &reqwest::Client,
         method: reqwest::Method,
         object_url: &str,
         auth: &NeoFsAuth,
@@ -134,7 +157,7 @@ impl OracleNeoFsProtocol {
             url.query_pairs_mut().append_pair("walletConnect", "true");
         }
 
-        let mut builder = self.client.request(method, url);
+        let mut builder = client.request(method, url);
         if let Some(token) = auth
             .token
             .as_ref()
@@ -172,6 +195,7 @@ impl OracleNeoFsProtocol {
 
     pub(super) async fn execute_request(
         &self,
+        client: &reqwest::Client,
         endpoint: &str,
         request: NeoFsRequest,
         auth: &NeoFsAuth,
@@ -183,39 +207,42 @@ impl OracleNeoFsProtocol {
         );
 
         match request.command {
-            NeoFsCommand::Payload => self.fetch_payload(auth, &object_url).await,
-            NeoFsCommand::Header => self.fetch_header(auth, &object_url).await,
+            NeoFsCommand::Payload => Self::fetch_payload(client, auth, &object_url).await,
+            NeoFsCommand::Header => Self::fetch_header(client, auth, &object_url).await,
             NeoFsCommand::Range(range) => {
                 if range.length > MAX_RESULT_SIZE as u64 {
                     return (OracleResponseCode::ResponseTooLarge, String::new());
                 }
-                self.fetch_range(auth, &object_url, range).await
+                Self::fetch_range(client, auth, &object_url, range).await
             }
-            NeoFsCommand::Hash(range) => self.fetch_hash(auth, &object_url, range).await,
+            NeoFsCommand::Hash(range) => Self::fetch_hash(client, auth, &object_url, range).await,
         }
     }
 
     async fn fetch_payload(
-        &self,
+        client: &reqwest::Client,
         auth: &NeoFsAuth,
         object_url: &str,
     ) -> (OracleResponseCode, String) {
-        let Ok(builder) = self.request_builder(reqwest::Method::GET, object_url, auth) else {
+        let Ok(builder) = Self::request_builder(client, reqwest::Method::GET, object_url, auth)
+        else {
             return (OracleResponseCode::Error, String::new());
         };
         finish_get(builder).await
     }
 
     async fn fetch_header(
-        &self,
+        client: &reqwest::Client,
         auth: &NeoFsAuth,
         object_url: &str,
     ) -> (OracleResponseCode, String) {
-        let Ok(builder) = self.request_builder(reqwest::Method::HEAD, object_url, auth) else {
+        let Ok(builder) = Self::request_builder(client, reqwest::Method::HEAD, object_url, auth)
+        else {
             return (OracleResponseCode::Error, String::new());
         };
-        let Ok(response) = builder.send().await else {
-            return (OracleResponseCode::Timeout, String::new());
+        let response = match builder.send().await {
+            Ok(response) => response,
+            Err(err) => return (map_send_error(&err), String::new()),
         };
 
         if let Some(code) = map_neofs_status(response.status()) {
@@ -227,7 +254,7 @@ impl OracleNeoFsProtocol {
     }
 
     async fn fetch_range(
-        &self,
+        client: &reqwest::Client,
         auth: &NeoFsAuth,
         object_url: &str,
         range: NeoFsRange,
@@ -236,19 +263,21 @@ impl OracleNeoFsProtocol {
             Ok(header) => header,
             Err((code, message)) => return (code, message),
         };
-        let Ok(builder) = self.request_builder(reqwest::Method::GET, object_url, auth) else {
+        let Ok(builder) = Self::request_builder(client, reqwest::Method::GET, object_url, auth)
+        else {
             return (OracleResponseCode::Error, String::new());
         };
         finish_get(builder.header(reqwest::header::RANGE, header)).await
     }
 
     async fn fetch_hash(
-        &self,
+        client: &reqwest::Client,
         auth: &NeoFsAuth,
         object_url: &str,
         range: Option<NeoFsRange>,
     ) -> (OracleResponseCode, String) {
-        let Ok(mut builder) = self.request_builder(reqwest::Method::GET, object_url, auth) else {
+        let Ok(mut builder) = Self::request_builder(client, reqwest::Method::GET, object_url, auth)
+        else {
             return (OracleResponseCode::Error, String::new());
         };
         if let Some(range) = range {
@@ -259,8 +288,9 @@ impl OracleNeoFsProtocol {
             builder = builder.header(reqwest::header::RANGE, header);
         }
 
-        let Ok(response) = builder.send().await else {
-            return (OracleResponseCode::Timeout, String::new());
+        let response = match builder.send().await {
+            Ok(response) => response,
+            Err(err) => return (map_send_error(&err), String::new()),
         };
 
         if let Some(code) = map_neofs_status(response.status()) {

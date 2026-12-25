@@ -119,9 +119,9 @@ fn calculate_network_fee_impl(
             && let Some(witness) = tx.witnesses().get(index)
         {
             if witness.verification_script().is_empty() {
-                if !witness.invocation_script().is_empty() {
-                    invocation_script = Some(witness.invocation_script().to_vec());
-                }
+                // C# `witness?.InvocationScript.ToArray()` is always non-null (even when empty),
+                // so a present empty witness does not synthesize placeholder verify arguments.
+                invocation_script = Some(witness.invocation_script().to_vec());
             } else {
                 witness_script = Some(witness.verification_script().to_vec());
             }
@@ -152,8 +152,7 @@ fn calculate_network_fee_impl(
 
             let contract_hash = contract.hash;
 
-            if !method.parameters.is_empty() && invocation_script.as_ref().is_none_or(Vec::is_empty)
-            {
+            if !method.parameters.is_empty() && invocation_script.is_none() {
                 invocation_script = Some(build_placeholder_verify_invocation(
                     method.parameters.iter().map(|param| param.param_type),
                 ));

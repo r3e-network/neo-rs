@@ -6,6 +6,7 @@ use super::grpc::{
 };
 use super::json::build_neofs_grpc_header_json;
 use super::{NeoFsAuth, NeoFsCommand, NeoFsRange, NeoFsRequest, OracleNeoFsProtocol, neofs_v2};
+use crate::security::SsrfHostPolicy;
 use neo_cryptography::Crypto;
 use neo_primitives::{OracleResponseCode, UInt256};
 use neo_protocol::payloads::oracle_response::MAX_RESULT_SIZE;
@@ -225,9 +226,10 @@ impl OracleNeoFsProtocol {
         request: NeoFsRequest,
         auth: &NeoFsAuth,
         oracle_key: &KeyPair,
+        ssrf_policy: SsrfHostPolicy,
     ) -> (OracleResponseCode, String) {
         let address = build_neofs_grpc_address(&request);
-        let Ok(mut client) = neofs_grpc_client(endpoint).await else {
+        let Ok(mut client) = neofs_grpc_client(endpoint, ssrf_policy).await else {
             return (OracleResponseCode::Error, String::new());
         };
 

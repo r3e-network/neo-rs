@@ -8,24 +8,28 @@ use std::time::{Duration, Instant};
 use neo_execution::application_engine::ApplicationEngine;
 use neo_execution::iterators::iterator::StorageIterator as _;
 use neo_execution::iterators::{IteratorInterop, StorageIterator};
-use neo_execution::native::ledger_contract::LedgerContract;
+use neo_execution::native::PolicyContract;
+use neo_execution::native::ledger_contract::{LedgerContract, PREFIX_BLOCK, PREFIX_CURRENT_BLOCK};
 use neo_primitives::CallFlags;
 use neo_primitives::TriggerType;
 use neo_primitives::UInt160;
+use neo_primitives::UInt256;
 use neo_primitives::Verifiable;
-use neo_protocol::payloads::Signer;
 use neo_protocol::payloads::block::Block;
-use neo_protocol::payloads::header::Header;
 use neo_protocol::payloads::transaction::Transaction;
 use neo_protocol::payloads::transaction_attribute::TransactionAttribute;
+use neo_protocol::payloads::{Header, Signer};
 use neo_protocol::witness::Witness;
-use neo_storage::persistence::StoreCache;
+use neo_storage::StorageKey;
+use neo_storage::persistence::{StoreCache, data_cache::DataCacheConfig};
 use neo_system::NeoSystem;
 use neo_vm::StackItem;
 use neo_vm::stack_item::InteropInterface as VmInteropInterface;
 use uuid::Uuid;
 
 use crate::diagnostic::Diagnostic;
+use crate::rpc_helpers::internal_error;
+use crate::rpc_server_blockchain::RpcServerBlockchain;
 
 /// Default wall-clock budget for non-replay RPC VM trial execution (`invoke*`, `/mcp`, `debugtrace`).
 pub(crate) const DEFAULT_RPC_VM_TIMEOUT: Duration = Duration::from_millis(200);
@@ -70,6 +74,9 @@ pub struct Session {
     diagnostic: Mutex<Option<Diagnostic>>,
     iterators: Mutex<HashMap<Uuid, IteratorEntry>>,
     iterator_lookup: Mutex<HashMap<u32, Uuid>>,
+    // Only repeated top-level invoke results need an alias. The map is
+    // populated before publication, and traversal shares the original cursor.
+    iterator_aliases: HashMap<Uuid, Uuid>,
     drained_iterators: Mutex<HashSet<u32>>,
     /// Last activity instant used for the idle timeout.
     idle_since: Mutex<Instant>,
@@ -116,6 +123,19 @@ impl SessionIterator for StorageSessionIterator {
     }
 }
 
+/// Local projection used by RPC simulations and tracker balance queries.
+pub(crate) fn dummy_persisting_block(previous: &Header, hash: UInt256, interval: u32) -> Block {
+    let mut block = Block::new();
+    block.header.set_index(previous.index().wrapping_add(1));
+    block.header.set_prev_hash(hash);
+    block
+        .header
+        .set_timestamp(previous.timestamp().wrapping_add(u64::from(interval)));
+    block.header.set_next_consensus(*previous.next_consensus());
+    block.header.witness = Witness::empty();
+    block
+}
+
 impl Session {
     /// Executes `script` inside a stateful VM session and retains any resulting iterators.
     pub fn new(
@@ -126,26 +146,51 @@ impl Session {
         gas_limit: i64,
         diagnostic: Option<Diagnostic>,
     ) -> Result<Self, crate::rpc_error::RpcError> {
-        let store_cache = system.store_cache();
-        let ledger = LedgerContract::new();
-        let settings = system.settings();
-        let current_index = ledger.current_index(&store_cache).unwrap_or(0);
+        // Read the clock and transaction validity from the very same view the VM
+        // executes against. Missing or invalid chain metadata cannot be simulated.
+        let snapshot = system.store().try_snapshot().map_err(internal_error)?;
+        let tip = StorageKey::create(LedgerContract::ID, PREFIX_CURRENT_BLOCK)
+            .with_serialized_bytes(|key| {
+                snapshot.with_raw_value(key, LedgerContract::decode_current_block_state)
+            })
+            .transpose()
+            .map_err(internal_error)?
+            .ok_or_else(|| internal_error("Ledger current-block pointer is missing"))?;
+        let (increment, interval) = PolicyContract::rpc_invocation_parameters_snapshot(
+            snapshot.as_ref(),
+            system.settings(),
+        )
+        .map_err(internal_error)?;
+        let previous = StorageKey::create_with_uint256(LedgerContract::ID, PREFIX_BLOCK, &tip.hash)
+            .with_serialized_bytes(|key| {
+                snapshot.with_raw_value(key, RpcServerBlockchain::decode_stored_header)
+            })
+            .transpose()?
+            .ok_or_else(|| internal_error("Ledger current header is missing"))?;
+        let store_cache = StoreCache::new_from_snapshot_with_config(
+            snapshot,
+            DataCacheConfig {
+                enable_hot_key_cache: false,
+                ..DataCacheConfig::default()
+            },
+        );
 
         // C# RpcServer.GetApplicationEngine always supplies a Transaction container
         // (even without explicit signers) and a dummy persisting block.
         let mut tx = Transaction::new();
         tx.set_version(0);
         tx.set_nonce(neo_primitives::random::random_u32());
-        let valid_until = current_index.saturating_add(system.max_valid_until_block_increment());
-        tx.set_valid_until_block(valid_until);
+        // Match v3.11.6 unchecked arithmetic only on these synthetic RPC objects.
+        tx.set_valid_until_block(tip.index.wrapping_add(increment));
         tx.set_attributes(Vec::<TransactionAttribute>::new());
         tx.set_script(script.clone());
-        if let Some(signer_list) = &signers {
-            tx.set_signers(signer_list.clone());
-            if let Some(ws) = &witnesses {
-                tx.set_witnesses(ws.clone());
+        if let Some(signer_list) = signers {
+            let signer_count = signer_list.len();
+            tx.set_signers(signer_list);
+            if let Some(ws) = witnesses {
+                tx.set_witnesses(ws);
             } else {
-                tx.set_witnesses(vec![Witness::new(); signer_list.len()]);
+                tx.set_witnesses(vec![Witness::new(); signer_count]);
             }
         } else {
             tx.set_signers(vec![Signer::new(
@@ -156,38 +201,14 @@ impl Session {
         }
         let tx_container = Some(Arc::new(tx) as Arc<dyn Verifiable>);
 
-        let dummy_block = {
-            let mut header = Header::new();
-            header.set_nonce(0);
-            header.set_next_consensus(UInt160::zero());
-            header.set_primary_index(0);
-            header.witness = Witness::empty();
-            if let Ok(prev_hash) = ledger.current_hash(store_cache.data_cache())
-                && let Ok(Some(prev_block)) =
-                    ledger.get_trimmed_block(store_cache.data_cache(), &prev_hash)
-            {
-                header.set_index(prev_block.header.index().saturating_add(1));
-                header.set_prev_hash(prev_hash);
-                header.set_timestamp(
-                    prev_block
-                        .header
-                        .timestamp()
-                        .saturating_add(u64::from(settings.milliseconds_per_block)),
-                );
-            } else {
-                header.set_index(current_index.saturating_add(1));
-            }
-            let mut block = Block::new();
-            block.header = header;
-            Some(block)
-        };
+        let block = dummy_persisting_block(&previous, tip.hash, interval);
 
         Self::new_inner(
             system,
             store_cache,
             script,
             tx_container,
-            dummy_block,
+            Some(block),
             gas_limit,
             diagnostic,
         )
@@ -225,7 +246,7 @@ impl Session {
         gas_limit: i64,
         diagnostic: Option<Diagnostic>,
     ) -> Result<Self, crate::rpc_error::RpcError> {
-        let snapshot_cache = Arc::new(store_cache.data_cache().clone());
+        let snapshot_cache = store_cache.data_cache_arc();
         let diagnostic_box = diagnostic
             .clone()
             .map(|diag| Box::new(diag) as Box<dyn neo_execution::diagnostic::Diagnostic>);
@@ -260,6 +281,7 @@ impl Session {
             diagnostic: Mutex::new(diagnostic),
             iterators: Mutex::new(HashMap::new()),
             iterator_lookup: Mutex::new(HashMap::new()),
+            iterator_aliases: HashMap::new(),
             drained_iterators: Mutex::new(HashSet::new()),
             idle_since: Mutex::new(Instant::now()),
             created_at: Instant::now(),
@@ -315,6 +337,20 @@ impl Session {
             return Some(existing);
         }
 
+        self.register_new_iterator(iterator_id)
+    }
+
+    /// Neo issues a fresh handle for each top-level occurrence of a cursor.
+    pub(crate) fn register_result_iterator(&mut self, iterator_id: u32) -> Option<Uuid> {
+        if let Some(&canonical) = self.iterator_lookup.get_mut().get(&iterator_id) {
+            let id = Uuid::new_v4();
+            self.iterator_aliases.insert(id, canonical);
+            return Some(id);
+        }
+        self.register_new_iterator(iterator_id)
+    }
+
+    fn register_new_iterator(&self, iterator_id: u32) -> Option<Uuid> {
         let iterator = {
             let mut engine_guard = self.engine.lock();
             engine_guard.take_storage_iterator(iterator_id)?
@@ -376,6 +412,10 @@ impl Session {
         iterator_id: &Uuid,
         count: usize,
     ) -> Result<Vec<StackItem>, crate::rpc_error::RpcError> {
+        let iterator_id = self
+            .iterator_aliases
+            .get(iterator_id)
+            .unwrap_or(iterator_id);
         let mut iterators = self.iterators.lock();
         let Some(entry) = iterators.get_mut(iterator_id) else {
             return Err(crate::rpc_error::RpcError::unknown_iterator());
@@ -438,14 +478,14 @@ mod tests {
     use super::*;
     use crate::test_support::test_system;
     use neo_primitives::FindOptions;
-    use neo_storage::{StorageItem, StorageKey};
+    use neo_storage::StorageItem;
     use neo_vm::OpCode;
 
     #[tokio::test(flavor = "multi_thread")]
     async fn session_registers_and_traverses_storage_iterator() {
         let system = test_system();
-        let session = Session::new(
-            system,
+        let mut session = Session::new(
+            system.clone(),
             vec![OpCode::RET.byte()],
             None,
             None,
@@ -482,16 +522,53 @@ mod tests {
         assert_eq!(uuid_first, uuid_second);
         assert!(session.has_iterators());
 
-        let values = session
-            .traverse_iterator(&uuid_first, 10)
-            .expect("traverse iterator");
-        assert_eq!(values.len(), 2);
+        let alias = session.register_result_iterator(iterator_id).unwrap();
+        assert_ne!(uuid_first, alias);
+        assert_eq!(
+            session.register_iterator_interface(&interop),
+            Some(uuid_first)
+        );
+
+        let values = session.traverse_iterator(&uuid_first, 1).unwrap();
+        assert_eq!(values.len(), 1);
         assert!(matches!(values[0], StackItem::Struct(_)));
+        let next = session.traverse_iterator(&alias, 10).unwrap();
+        assert_eq!(next.len(), 1);
+        assert_ne!(values[0], next[0]);
 
         let tail = session
             .traverse_iterator(&uuid_first, 10)
             .expect("traverse iterator exhausted");
         assert!(tail.is_empty());
+
+        // Neither an empty request nor a depleted iterator may act as a keepalive.
+        let server = crate::rpc_server::RpcServer::new(
+            system,
+            crate::RpcServerConfig {
+                session_enabled: true,
+                ..Default::default()
+            },
+        );
+        let handlers = crate::RpcServerSmartContract::register_handlers();
+        let traverse = crate::test_support::find_handler(&handlers, "traverseiterator");
+        let before = Instant::now() - Duration::from_secs(1);
+        *session.idle_since.lock() = before;
+        let id = server.store_session(session).unwrap();
+        for count in [-1, 0, 1] {
+            let args = [
+                id.to_string().into(),
+                alias.to_string().into(),
+                count.into(),
+            ];
+            assert_eq!(
+                (traverse.callback())(&server, &args).unwrap(),
+                serde_json::json!([])
+            );
+            assert_eq!(
+                server.with_session_mut(&id, |s| *s.idle_since.lock()),
+                Some(before)
+            );
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -522,6 +599,120 @@ mod tests {
             session.is_expired(idle, max_lifetime),
             "idle refresh must not extend the absolute lifetime"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn invocation_clock_and_vm_share_one_policy_view() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+        let system = test_system();
+        let tip = system.context().genesis_block();
+        let policy = |prefix| StorageKey::create(PolicyContract::ID, prefix);
+        let stage = |ms: u32, increment: u32| {
+            let mut state = system.context().store_snapshot_cache();
+            for (prefix, value) in [
+                (21, ms.to_le_bytes().to_vec()),
+                (22, increment.to_le_bytes().to_vec()),
+                (23, vec![0xff]), // An unrelated, damaged traceability setting.
+            ] {
+                let key = policy(prefix);
+                let item = StorageItem::from_bytes(value);
+                if state.get(&key).is_some() {
+                    state.try_update(key, item).unwrap();
+                } else {
+                    state.try_add(key, item).unwrap();
+                }
+            }
+            state
+        };
+        stage(7_000, 400).commit();
+        let next = Mutex::new(Some(stage(8_000, 500)));
+        let count = Arc::new(AtomicUsize::new(0));
+        let observed = count.clone();
+        system.store().on_new_snapshot(Box::new(move |_, _| {
+            observed.fetch_add(1, SeqCst);
+            if let Some(mut state) = next.lock().take() {
+                state.commit();
+            }
+        }));
+
+        let mut script = neo_vm::ScriptBuilder::new();
+        script.emit_syscall("System.Runtime.GetTime").unwrap();
+        script.emit_opcode(OpCode::RET);
+        for (ms, increment) in [(7_000_u32, 400), (8_000, 500)] {
+            let session = Session::new(
+                system.clone(),
+                script.to_array(),
+                None,
+                None,
+                100_000_000,
+                None,
+            )
+            .unwrap();
+            assert_eq!(count.swap(0, SeqCst), 1);
+            let engine = session.engine();
+            let block = engine.persisting_block().unwrap();
+            let time = tip.header.timestamp() + u64::from(ms);
+            assert_eq!(block.header.timestamp(), time);
+            assert_eq!(block.header.next_consensus(), tip.header.next_consensus());
+            assert_eq!(
+                engine.result_stack().peek(0).unwrap().as_int().unwrap(),
+                num_bigint::BigInt::from(time)
+            );
+            let tx = engine
+                .script_container()
+                .unwrap()
+                .as_any()
+                .downcast_ref::<Transaction>()
+                .unwrap();
+            assert_eq!(tx.valid_until_block(), increment);
+            assert_eq!(
+                session.snapshot().get(&policy(21)).unwrap().value(),
+                ms.to_le_bytes()
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn invocation_rejects_bad_policy_or_missing_header_and_recovers() {
+        let system = test_system();
+        let invoke = || {
+            Session::new(
+                system.clone(),
+                vec![OpCode::RET.byte()],
+                None,
+                None,
+                100_000_000,
+                None,
+            )
+        };
+        let tip = system.context().genesis_block();
+        let key = StorageKey::create_with_uint256(LedgerContract::ID, PREFIX_BLOCK, &tip.hash());
+        let mut state = system.context().store_snapshot_cache();
+        let header = state.get(&key).unwrap();
+        state.try_delete(key.clone()).unwrap();
+        state.commit();
+        assert_eq!(invoke().err().unwrap().code(), -32603);
+        let mut state = system.context().store_snapshot_cache();
+        state.try_add(key, header).unwrap();
+        state.commit();
+        assert!(invoke().is_ok());
+        for prefix in [21, 22] {
+            let key = StorageKey::create(PolicyContract::ID, prefix);
+            let mut state = system.context().store_snapshot_cache();
+            let bad = StorageItem::from_bytes(vec![0xff]);
+            if state.get(&key).is_some() {
+                state.try_update(key.clone(), bad).unwrap();
+            } else {
+                state.try_add(key.clone(), bad).unwrap();
+            }
+            state.commit();
+            assert_eq!(invoke().err().unwrap().code(), -32603);
+            let mut state = system.context().store_snapshot_cache();
+            state.try_delete(key).unwrap();
+            state.commit();
+            assert!(invoke().is_ok());
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

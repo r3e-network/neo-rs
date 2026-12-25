@@ -592,9 +592,30 @@ async fn invokescript_rejects_invalid_base64() {
     let handlers = RpcServerSmartContract::register_handlers();
     let invokescript = find_handler(&handlers, "invokescript");
 
-    let params = [Value::String("not-base64".to_string())];
-    let err = (invokescript.callback())(&server, &params).expect_err("invalid base64");
-    assert_eq!(err.code(), -32602);
+    for (params, detail) in [
+        (json!([]), "Required parameter 'script' is missing"),
+        (json!([null]), "Required parameter 'script' is missing"),
+        (
+            json!(["not-base64"]),
+            "Invalid Base64-encoded bytes: \"not-base64\"",
+        ),
+        (
+            json!(["\u{a0}"]),
+            "Invalid Base64-encoded bytes: \"\\u00A0\"",
+        ),
+        (json!([false]), "Invalid base64-encoded bytes: false"),
+        (
+            json!([{"nested":true}]),
+            r#"Invalid base64-encoded bytes: {"nested":true}"#,
+        ),
+        (json!(["?".repeat(16_384)]), "Invalid Base64-encoded bytes"),
+    ] {
+        let err = (invokescript.callback())(&server, params.as_array().unwrap()).unwrap_err();
+        assert_eq!(err.code(), -32602);
+        assert_eq!(err.data(), Some(detail));
+    }
+    let run = |script| (invokescript.callback())(&server, &[json!(script)]).unwrap();
+    assert_eq!(run("EQ=="), run("E R\t==\r\n"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -808,7 +829,16 @@ async fn traverse_iterator_rejects_sessions_disabled() {
     let handlers = RpcServerSmartContract::register_handlers();
     let traverse = find_handler(&handlers, "traverseiterator");
 
-    let err = (traverse.callback())(&server, &[]).expect_err("sessions disabled");
+    // R70b: C# binds required parameters before checking SessionEnabled.
+    let missing_err = (traverse.callback())(&server, &[]).expect_err("missing params");
+    assert_eq!(missing_err.code(), -32602);
+
+    let params = [
+        Value::String(uuid::Uuid::new_v4().to_string()),
+        Value::String(uuid::Uuid::new_v4().to_string()),
+        Value::Number(serde_json::Number::from(1)),
+    ];
+    let err = (traverse.callback())(&server, &params).expect_err("sessions disabled");
     assert_eq!(err.code(), -601);
 }
 
@@ -818,7 +848,12 @@ async fn terminate_session_rejects_sessions_disabled() {
     let handlers = RpcServerSmartContract::register_handlers();
     let terminate = find_handler(&handlers, "terminatesession");
 
-    let err = (terminate.callback())(&server, &[]).expect_err("sessions disabled");
+    // R70b: C# binds required sessionId before checking SessionEnabled.
+    let missing_err = (terminate.callback())(&server, &[]).expect_err("missing sessionId");
+    assert_eq!(missing_err.code(), -32602);
+
+    let params = [Value::String(uuid::Uuid::new_v4().to_string())];
+    let err = (terminate.callback())(&server, &params).expect_err("sessions disabled");
     assert_eq!(err.code(), -601);
 }
 

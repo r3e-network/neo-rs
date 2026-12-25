@@ -118,3 +118,60 @@ fn create_response_tx_matches_csharp_fee_math() {
     assert_eq!(2_197_650, tx.network_fee());
     assert_eq!(7_802_350, tx.system_fee());
 }
+
+#[test]
+fn build_response_tx_refuses_corrupt_ledger_current_index() {
+    let settings = ProtocolSettings::mainnet();
+    let request = OracleRequest::new(
+        UInt256::zero(),
+        100_000_000,
+        "https://127.0.0.1/test".to_string(),
+        Some(String::new()),
+        UInt160::zero(),
+        "callback".to_string(),
+        Vec::new(),
+    );
+
+    let mut origin_tx = Transaction::new();
+    origin_tx.set_signers(vec![Signer::new(UInt160::zero(), WitnessScope::NONE)]);
+    origin_tx.set_attributes(Vec::new());
+    origin_tx.set_valid_until_block(1);
+    origin_tx.set_script(vec![neo_vm::OpCode::RET.byte()]);
+    origin_tx.set_witnesses(vec![Witness::empty()]);
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    let _guard = runtime.enter();
+    let system = neo_system::NeoSystem::new(settings.clone(), None, None).expect("neo system");
+
+    let data_cache = neo_storage::persistence::PersistenceDataCache::new(false);
+    // PREFIX_BLOCK_HASH (9) + big-endian genesis index, matching Ledger storage keys.
+    let mut genesis_key = vec![9u8];
+    genesis_key.extend_from_slice(&0u32.to_be_bytes());
+    data_cache.add(
+        StorageKey::new(LedgerContract::ID, genesis_key),
+        StorageItem::from_bytes(UInt256::zero().to_bytes()),
+    );
+    seed_transaction_state(&data_cache, &request.original_tx_id, &origin_tx, 1);
+    let snapshot = CoreSnapshot::new(data_cache, settings.clone());
+
+    let builder = CoreResponseTxBuilder::new(system);
+    let err = builder
+        .build_response_tx(
+            &snapshot,
+            &request,
+            1,
+            OracleResponseCode::Success,
+            vec![0x00],
+            &[sample_point(0x01)],
+            settings.network,
+            false,
+        )
+        .expect_err("corrupt current_index must refuse response tx construction");
+    assert!(
+        err.to_string().contains("current-block pointer"),
+        "unexpected error: {err}"
+    );
+}

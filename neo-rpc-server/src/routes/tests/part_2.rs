@@ -238,7 +238,7 @@ async fn empty_password_authenticates_public_methods_but_not_protected_ones() {
     );
     let auth = BasicAuth::from_settings(&RpcServerConfig {
         rpc_user: "testuser".to_string(),
-        rpc_pass: String::new(),
+        rpc_pass: String::new().into(),
         ..Default::default()
     })
     .expect("a non-blank username still enables global authentication");

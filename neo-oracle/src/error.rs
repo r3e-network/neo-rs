@@ -36,4 +36,7 @@ pub enum OracleServiceError {
     /// The request URL was rejected by the SSRF/whitelist policy.
     #[error("URL blocked by security policy")]
     UrlBlocked,
+    /// Oracle settings violate a hard security policy (e.g. MainNet private hosts).
+    #[error("invalid oracle settings: {0}")]
+    InvalidSettings(String),
 }

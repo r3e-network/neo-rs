@@ -14,7 +14,7 @@ use crate::ai_agent::perception::{
     MempoolExecutionPlane, NodePerceptionSnapshot, NodeSliScore, P2pThreatPlane,
     ResourceHealthPlane, RpcPressurePlane,
 };
-use crate::ai_agent::runtime::AiAgentRuntime;
+use crate::ai_agent::runtime::{AiAgentRuntime, PeerSample};
 use crate::ai_agent::store_files::unix_time_ms;
 use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
@@ -360,15 +360,31 @@ fn select_action_for_anomaly(
 impl AiAgentRuntime {
     /// Captures a five-plane [`NodePerceptionSnapshot`] from the injected host ports.
     pub async fn sample_perception(&self) -> NodePerceptionSnapshot {
-        let now = unix_time_ms();
+        let peers = self.inner.host.chain.peer_observation().await;
         let local_height = self.inner.host.chain.current_block_index();
+        let now = unix_time_ms();
+        let snapshot = self
+            .perception_from_sample(
+                local_height,
+                now,
+                peers.and_then(|p| PeerSample::checked(p, now)),
+            )
+            .with_computed_sli();
+        *self.inner.latest_perception.lock() = Some(snapshot.clone());
+        snapshot
+    }
+
+    pub(crate) fn perception_from_sample(
+        &self,
+        local_height: u32,
+        now: u64,
+        peers: Option<PeerSample>,
+    ) -> NodePerceptionSnapshot {
         let last_progress = self.inner.last_progress_unix_ms.load(Ordering::Acquire);
-        let peer_obs = self.inner.host.chain.peer_observation().await;
-        let max_peer_height = peer_obs.map_or_else(
-            || u32::try_from(self.inner.observed_peer_height.load(Ordering::Acquire)).unwrap_or(0),
-            |p| u32::try_from(p.max_peer_height).unwrap_or(u32::MAX),
-        );
-        let (view_number, _, _) = self.latest_consensus_context().unwrap_or((0, 0, 0));
+        let max_peer_height = peers.and_then(|p| p.max_peer_height).unwrap_or(0);
+        let (view_number, _, _) = self
+            .fresh_consensus_context(local_height, now)
+            .unwrap_or((0, 0, 0));
 
         let mut p2p = self.inner.host.network_defense.peer_threat_snapshot(
             self.inner
@@ -376,10 +392,10 @@ impl AiAgentRuntime {
                 .lock()
                 .peer_misbehavior_score_threshold,
         );
-        if let Some(obs) = peer_obs
+        if let Some(obs) = peers
             && p2p.connected_peers == 0
         {
-            p2p.connected_peers = u32::try_from(obs.connected_peers).unwrap_or(u32::MAX);
+            p2p.connected_peers = obs.connected_peers;
         }
 
         let rpc = self.inner.host.rpc_shield.rpc_pressure_snapshot();
@@ -420,16 +436,11 @@ impl AiAgentRuntime {
         let micro_bump_events_delta = micro_bump_total.saturating_sub(prev_micro);
         let conflict_replacements_delta = rbf_total.saturating_sub(prev_rbf);
 
-        let stats = self.inner.evidence_ingress.stats();
-        let analyzed = self.inner.analyzed_events.load(Ordering::Acquire);
-        let queue_cap = self.inner.config.evidence_queue_capacity.max(1);
-        let in_queue = stats.enqueued.saturating_sub(analyzed) as usize;
-        let queue_fill_bps =
-            (in_queue.min(queue_cap).saturating_mul(10_000) / queue_cap).min(10_000) as u16;
+        let queue_fill_bps = self.inner.evidence_ingress.fill_bps();
         let resources = self.inner.host.resource_health.resource_health_snapshot();
         let state_root_lag_blocks = self.inner.host.chain.state_root_lag_blocks();
 
-        let snapshot = NodePerceptionSnapshot {
+        NodePerceptionSnapshot {
             captured_at_unix_ms: now,
             chain: ChainConsensusPlane {
                 local_height,
@@ -488,10 +499,6 @@ impl AiAgentRuntime {
             },
             sli: NodeSliScore::default(),
         }
-        .with_computed_sli();
-
-        *self.inner.latest_perception.lock() = Some(snapshot.clone());
-        snapshot
     }
 
     /// Executes one full autonomous Observe-Orient-Decide-Act tick.
@@ -1450,7 +1457,21 @@ impl AiAgentRuntime {
     /// Reads the markdown content of a distilled Hermes skill by validated slug.
     #[must_use]
     pub fn read_learned_skill(&self, slug: &str) -> Option<String> {
-        self.inner.skill_distiller.lock().read_skill(slug)
+        self.read_learned_skill_bounded(slug, usize::MAX).ok()
+    }
+
+    /// Reads an owned snapshot of a cached skill or a size-bounded file.
+    pub fn read_learned_skill_bounded(
+        &self,
+        slug: &str,
+        max_bytes: usize,
+    ) -> std::io::Result<String> {
+        let source = self
+            .inner
+            .skill_distiller
+            .lock()
+            .prepare_skill_read(slug, max_bytes)?;
+        source.read()
     }
 
     /// Records a completed defense lease outcome into episodic memory, updates

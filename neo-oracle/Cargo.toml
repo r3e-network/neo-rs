@@ -16,7 +16,13 @@ description = "Host-agnostic Oracle service engine, HTTPS/NeoFS protocol clients
 [features]
 default = []
 # NeoFS gRPC transport for OracleNeoFsProtocol.
-neofs-grpc = ["neo-neofs/neofs-grpc", "dep:tonic", "dep:prost"]
+neofs-grpc = [
+    "neo-neofs/neofs-grpc",
+    "dep:tonic",
+    "dep:prost",
+    "dep:hyper-util",
+    "dep:tower-service",
+]
 
 [dependencies]
 neo-primitives = { workspace = true, features = ["std", "time", "random"] }
@@ -45,6 +51,9 @@ url = { workspace = true }
 zeroize = { workspace = true }
 tonic = { workspace = true, optional = true }
 prost = { workspace = true, optional = true }
+# TokioIo + Service trait for the NeoFS gRPC DNS-pin connector.
+hyper-util = { workspace = true, optional = true }
+tower-service = { workspace = true, optional = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

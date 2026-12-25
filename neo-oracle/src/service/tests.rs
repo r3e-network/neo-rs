@@ -68,8 +68,8 @@ struct TestSnapshot {
 }
 
 impl OracleSnapshot for TestSnapshot {
-    fn ledger_height(&self) -> u32 {
-        self.height
+    fn ledger_height(&self) -> Result<u32, OracleServiceError> {
+        Ok(self.height)
     }
 
     fn designated_oracles(&self, _height: u32) -> Result<Vec<ECPoint>, OracleServiceError> {
@@ -111,10 +111,10 @@ impl OracleSnapshot for TestSnapshot {
         &self.settings
     }
 
-    fn exec_fee_factor_with_decimals(&self) -> i64 {
+    fn exec_fee_factor_with_decimals(&self) -> Result<i64, OracleServiceError> {
         // Raw factor 30 with the full decimals applied
         // (C# `Policy.GetExecFeeFactorWithDecimals`).
-        30 * neo_execution::application_engine::FEE_FACTOR
+        Ok(30 * neo_execution::application_engine::FEE_FACTOR)
     }
 
     fn fee_per_byte(&self) -> i64 {

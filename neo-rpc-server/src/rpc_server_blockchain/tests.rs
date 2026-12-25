@@ -33,6 +33,7 @@ use neo_wallets::KeyPair;
 use num_bigint::BigInt;
 use std::collections::{HashMap, HashSet};
 
+mod boundary;
 mod part_1;
 mod part_2;
 mod part_3;
@@ -200,8 +201,13 @@ pub(super) fn store_candidate_state_raw(
     key_bytes.push(PREFIX_CANDIDATE);
     key_bytes.extend_from_slice(candidate.as_bytes());
     let key = StorageKey::new(neo_token_id, key_bytes);
-    store.add(key, StorageItem::from_bytes(bytes));
-    store.commit();
+    let item = StorageItem::from_bytes(bytes);
+    if store.get(&key).is_some() {
+        store.try_update(key, item).expect("update candidate");
+    } else {
+        store.try_add(key, item).expect("add candidate");
+    }
+    store.try_commit().expect("commit candidate");
 }
 
 pub(super) fn store_blocked_account(

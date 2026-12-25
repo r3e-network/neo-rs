@@ -2,12 +2,10 @@
 
 use crate::serialization::stack_item_json::stack_item_rpc_json;
 use neo_execution::ledger::ApplicationExecuted;
-use neo_primitives::TriggerType;
-use neo_primitives::UInt256;
-use neo_primitives::panic_message;
+use neo_primitives::{TriggerType, UINT256_SIZE, UInt256, panic_message};
 use neo_protocol::payloads::Block as ExecutionBlock;
 use neo_storage::persistence::{
-    PersistenceDataCache, Store, StoreSnapshot, commit_snapshot, with_exclusive_snapshot,
+    PersistenceDataCache, Store, StoreSnapshot, with_exclusive_snapshot,
 };
 use neo_system::NeoSystem;
 use neo_system::events::handlers::{CommittedHandler, CommittingHandler};
@@ -43,9 +41,10 @@ use types::{AcceptedLogs, OpenUnit, StagedLog};
 pub struct ApplicationLogsService {
     settings: ApplicationLogsSettings,
     store: Arc<dyn Store>,
-    /// Active online-mode write snapshot together with the block height being
-    /// committed (used for sliding-window pruning when `retention_blocks` is set).
-    snapshot: Mutex<Option<(Arc<dyn StoreSnapshot>, Option<u32>)>>,
+    /// Active online-mode write snapshot together with the block watermark
+    /// `(height, hash)` being committed (used for the durable online cursor and
+    /// for sliding-window pruning when `retention_blocks` is set).
+    snapshot: Mutex<Option<(Arc<dyn StoreSnapshot>, Option<(u32, UInt256)>)>>,
     disabled: AtomicBool,
     /// Records promoted by finished units plus the import session state.
     accepted: Mutex<AcceptedLogs>,
@@ -69,6 +68,11 @@ impl ApplicationLogsService {
     /// written only when `retention_blocks` is enabled so sliding-window pruning
     /// deletes expired block & transaction logs in O(expired blocks).
     const PREFIX_HEIGHT_INDEX: u8 = 0x42;
+    /// Durable height cursor (`0x43 -> height_be(4) || block_hash(32)`).
+    /// Written in the same store commit as the log records it covers — online
+    /// `commit_batch`, import `write_accepted`, and `commit_external_batch` —
+    /// so a crash cannot leave durable logs without a persisted tip.
+    const PREFIX_DURABLE_CURSOR: u8 = 0x43;
     /// Standard Zstd frame magic; unambiguous against UTF-8 JSON objects (`{`).
     const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
     const ZSTD_MIN_BYTES: usize = 128;
@@ -110,7 +114,7 @@ impl ApplicationLogsService {
         json_bytes
     }
 
-    pub(super) fn decode_log_payload(raw: &[u8]) -> Option<Value> {
+    pub(super) fn decompress_log_bytes(raw: &[u8]) -> Option<std::borrow::Cow<'_, [u8]>> {
         if raw.starts_with(&Self::ZSTD_MAGIC) {
             let decoded = neo_primitives::codec::compression::decompress(
                 raw,
@@ -118,10 +122,15 @@ impl ApplicationLogsService {
                 Self::MAX_APPLICATION_LOG_DECOMPRESSED_BYTES,
             )
             .ok()?;
-            serde_json::from_slice(&decoded).ok()
+            Some(std::borrow::Cow::Owned(decoded))
         } else {
-            serde_json::from_slice(raw).ok()
+            Some(std::borrow::Cow::Borrowed(raw))
         }
+    }
+
+    pub(super) fn decode_log_payload(raw: &[u8]) -> Option<Value> {
+        let bytes = Self::decompress_log_bytes(raw)?;
+        serde_json::from_slice(&bytes).ok()
     }
 
     fn height_index_key(height: u32) -> Vec<u8> {
@@ -129,6 +138,73 @@ impl ApplicationLogsService {
         key.push(Self::PREFIX_HEIGHT_INDEX);
         key.extend_from_slice(&height.to_be_bytes());
         key
+    }
+
+    fn durable_cursor_key() -> Vec<u8> {
+        vec![Self::PREFIX_DURABLE_CURSOR]
+    }
+
+    fn encode_durable_cursor(height: u32, block_hash: &UInt256) -> Vec<u8> {
+        let mut out = Vec::with_capacity(36);
+        out.extend_from_slice(&height.to_be_bytes());
+        out.extend_from_slice(block_hash.as_byte_slice());
+        out
+    }
+
+    fn decode_durable_cursor(raw: &[u8]) -> Option<(u32, UInt256)> {
+        if raw.len() != 36 {
+            return None;
+        }
+        let height = u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]);
+        let block_hash = UInt256::from_bytes(&raw[4..36]).ok()?;
+        Some((height, block_hash))
+    }
+
+    /// Loads the durable ApplicationLogs height cursor from the store.
+    ///
+    /// Prefers the explicit online cursor key; falls back to the highest
+    /// `PREFIX_HEIGHT_INDEX` entry when only retention indexing is present
+    /// (e.g. nodes that wrote height indices before the cursor key existed).
+    fn load_store_watermark(&self) -> Option<(u32, UInt256)> {
+        let snapshot = self.store.snapshot();
+        if let Some(raw) = snapshot.try_get(&Self::durable_cursor_key())
+            && let Some(cursor) = Self::decode_durable_cursor(&raw)
+        {
+            return Some(cursor);
+        }
+        Self::scan_highest_height_index(&*snapshot)
+    }
+
+    fn scan_highest_height_index(snapshot: &dyn StoreSnapshot) -> Option<(u32, UInt256)> {
+        use neo_storage::types::SeekDirection;
+
+        let prefix = vec![Self::PREFIX_HEIGHT_INDEX];
+        let mut best: Option<(u32, UInt256)> = None;
+        for (key, value) in snapshot.find(Some(&prefix), SeekDirection::Forward) {
+            if key.len() != 5 || key[0] != Self::PREFIX_HEIGHT_INDEX {
+                break;
+            }
+            let height = u32::from_be_bytes([key[1], key[2], key[3], key[4]]);
+            let Some((block_hash, _)) = Self::decode_height_index(&value) else {
+                continue;
+            };
+            // Keys are big-endian height, so a forward scan's last hit is max.
+            best = Some((height, block_hash));
+        }
+        best
+    }
+
+    fn write_durable_cursor_in_snapshot(
+        snapshot: &mut dyn StoreSnapshot,
+        height: u32,
+        block_hash: &UInt256,
+    ) -> Result<(), String> {
+        snapshot
+            .put(
+                Self::durable_cursor_key(),
+                Self::encode_durable_cursor(height, block_hash),
+            )
+            .map_err(|err| format!("failed to write application logs durable cursor: {err}"))
     }
 
     fn encode_height_index(block_hash: &UInt256, tx_hashes: &[UInt256]) -> Vec<u8> {
@@ -241,6 +317,243 @@ impl ApplicationLogsService {
         self.read_log(Self::PREFIX_TX, hash)
     }
 
+    fn block_log_key(hash: &UInt256) -> [u8; 1 + UINT256_SIZE] {
+        let mut key = [0; 1 + UINT256_SIZE];
+        key[0] = Self::PREFIX_BLOCK;
+        key[1..].copy_from_slice(hash.as_byte_slice());
+        key
+    }
+
+    /// Only for invalid RPC filters: distinguish a missing container without
+    /// loading large log payloads. Valid requests still decode and verify IDs.
+    pub(crate) fn has_application_log(&self, hash: &UInt256) -> neo_storage::StorageResult<bool> {
+        let snapshot = self.store.try_snapshot()?;
+        let mut key = Self::block_log_key(hash);
+        if snapshot.has_record_bytes(&key) {
+            return Ok(true);
+        }
+        key[0] = Self::PREFIX_TX;
+        Ok(snapshot.has_record_bytes(&key))
+    }
+
+    /// Resolve the RPC's block-first lookup against one committed view. A
+    /// missing or undecodable block log still falls back to the transaction.
+    pub(crate) fn get_application_log(
+        &self,
+        hash: &UInt256,
+    ) -> neo_storage::StorageResult<Option<Value>> {
+        let mut key = Self::block_log_key(hash);
+        let snapshot = self.store.try_snapshot()?;
+        let (log, identity, other) = if let Some(raw) = snapshot.try_get_bytes(&key)
+            && let Some(log) = Self::decode_log_payload(&raw)
+        {
+            drop(snapshot);
+            (log, "blockhash", "txid")
+        } else {
+            key[0] = Self::PREFIX_TX;
+            let raw = snapshot.try_get_bytes(&key);
+            drop(snapshot);
+            let Some(log) = raw.as_deref().and_then(Self::decode_log_payload) else {
+                return Ok(None);
+            };
+            (log, "txid", "blockhash")
+        };
+
+        // Legacy records may omit both IDs. If the expected ID is present it
+        // takes precedence over metadata such as a transaction's block hash.
+        let matches = match log.get(identity) {
+            Some(Value::String(id)) => UInt256::parse(id).is_ok_and(|stored| stored == *hash),
+            None | Some(Value::Null) => log.get(other).is_none_or(Value::is_null),
+            _ => false,
+        };
+        if !matches {
+            return Err(neo_storage::StorageError::serialization(
+                "application log identity conflicts with its storage key",
+            ));
+        }
+        Ok(Some(log))
+    }
+
+    /// Zero-DOM raw JSON variant of [`Self::get_application_log`] for unfiltered
+    /// RPC reads. Decompresses (when Zstd-framed), verifies strict JSON syntax
+    /// and container identity without constructing a `serde_json::Value` tree,
+    /// and returns the JSON bytes directly.
+    pub(crate) fn get_application_log_raw(
+        &self,
+        hash: &UInt256,
+    ) -> neo_storage::StorageResult<Option<Vec<u8>>> {
+        let mut key = Self::block_log_key(hash);
+        let snapshot = self.store.try_snapshot()?;
+        let (bytes, identity_match) = if let Some(raw) = snapshot.try_get_bytes(&key)
+            && let Some(decompressed) = Self::decompress_log_bytes(&raw)
+            && let Some(matched) =
+                Self::validate_log_identity(&decompressed, "blockhash", "txid", hash)
+        {
+            drop(snapshot);
+            (decompressed.into_owned(), matched)
+        } else {
+            key[0] = Self::PREFIX_TX;
+            let raw = snapshot.try_get_bytes(&key);
+            drop(snapshot);
+            let Some(raw) = raw else {
+                return Ok(None);
+            };
+            let Some(decompressed) = Self::decompress_log_bytes(&raw) else {
+                return Ok(None);
+            };
+            let Some(matched) =
+                Self::validate_log_identity(&decompressed, "txid", "blockhash", hash)
+            else {
+                return Ok(None);
+            };
+            (decompressed.into_owned(), matched)
+        };
+        if !identity_match {
+            return Err(neo_storage::StorageError::serialization(
+                "application log identity conflicts with its storage key",
+            ));
+        }
+        Ok(Some(bytes))
+    }
+
+    /// Validates that `json_bytes` is syntactically valid JSON and checks the
+    /// top-level `identity`/`other` container fields without allocating a DOM
+    /// for `executions`, `notifications`, or `stack`. Returns `None` on invalid
+    /// JSON, `Some(true)` on matching identity, and `Some(false)` on conflict.
+    fn validate_log_identity(
+        json_bytes: &[u8],
+        identity: &'static str,
+        other: &'static str,
+        expected: &UInt256,
+    ) -> Option<bool> {
+        use serde::de::{
+            self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor,
+        };
+
+        enum FieldVal {
+            Null,
+            Str(String),
+            Other,
+        }
+
+        struct FieldValSeed;
+        impl<'de> DeserializeSeed<'de> for FieldValSeed {
+            type Value = FieldVal;
+            fn deserialize<D: Deserializer<'de>>(
+                self,
+                deserializer: D,
+            ) -> Result<FieldVal, D::Error> {
+                struct V;
+                impl<'de> Visitor<'de> for V {
+                    type Value = FieldVal;
+                    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        f.write_str("any JSON value")
+                    }
+                    fn visit_unit<E: de::Error>(self) -> Result<FieldVal, E> {
+                        Ok(FieldVal::Null)
+                    }
+                    fn visit_none<E: de::Error>(self) -> Result<FieldVal, E> {
+                        Ok(FieldVal::Null)
+                    }
+                    fn visit_str<E: de::Error>(self, v: &str) -> Result<FieldVal, E> {
+                        Ok(FieldVal::Str(v.to_owned()))
+                    }
+                    fn visit_string<E: de::Error>(self, v: String) -> Result<FieldVal, E> {
+                        Ok(FieldVal::Str(v))
+                    }
+                    fn visit_bool<E: de::Error>(self, _: bool) -> Result<FieldVal, E> {
+                        Ok(FieldVal::Other)
+                    }
+                    fn visit_i64<E: de::Error>(self, _: i64) -> Result<FieldVal, E> {
+                        Ok(FieldVal::Other)
+                    }
+                    fn visit_u64<E: de::Error>(self, _: u64) -> Result<FieldVal, E> {
+                        Ok(FieldVal::Other)
+                    }
+                    fn visit_f64<E: de::Error>(self, _: f64) -> Result<FieldVal, E> {
+                        Ok(FieldVal::Other)
+                    }
+                    fn visit_seq<A: SeqAccess<'de>>(
+                        self,
+                        mut seq: A,
+                    ) -> Result<FieldVal, A::Error> {
+                        while seq.next_element::<IgnoredAny>()?.is_some() {}
+                        Ok(FieldVal::Other)
+                    }
+                    fn visit_map<A: MapAccess<'de>>(
+                        self,
+                        mut map: A,
+                    ) -> Result<FieldVal, A::Error> {
+                        while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                        Ok(FieldVal::Other)
+                    }
+                }
+                deserializer.deserialize_any(V)
+            }
+        }
+
+        struct TopVisitor {
+            identity: &'static str,
+            other: &'static str,
+        }
+        impl<'de> Visitor<'de> for TopVisitor {
+            type Value = (Option<FieldVal>, Option<FieldVal>);
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut id_val = None;
+                let mut other_val = None;
+                while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                    if key.as_ref() == self.identity {
+                        id_val = Some(map.next_value_seed(FieldValSeed)?);
+                    } else if key.as_ref() == self.other {
+                        other_val = Some(map.next_value_seed(FieldValSeed)?);
+                    } else {
+                        let _ = map.next_value::<IgnoredAny>()?;
+                    }
+                }
+                Ok((id_val, other_val))
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok((None, None))
+            }
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok((None, None))
+            }
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok((None, None))
+            }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok((None, None))
+            }
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok((None, None))
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok((None, None))
+            }
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok((None, None))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok((None, None))
+            }
+        }
+
+        let mut de = serde_json::Deserializer::from_slice(json_bytes);
+        let (id_val, other_val) = de.deserialize_any(TopVisitor { identity, other }).ok()?;
+        de.end().ok()?;
+
+        let matches = match id_val {
+            Some(FieldVal::Str(id)) => UInt256::parse(&id).is_ok_and(|stored| stored == *expected),
+            None | Some(FieldVal::Null) => matches!(other_val, None | Some(FieldVal::Null)),
+            Some(FieldVal::Other) => false,
+        };
+        Some(matches)
+    }
+
     fn start_batch(&self) {
         if self.unit.lock().is_some() {
             // A persistence unit stages its own records. Installing a snapshot
@@ -339,7 +652,8 @@ impl ApplicationLogsService {
     /// a coalesced session gets one write for the whole checkpoint interval.
     ///
     /// Durability is completed by the caller: an import checkpoint calls
-    /// [`Self::try_flush_durable`] right after this commit. The watermark moves
+    /// [`Self::try_flush_durable`] right after this commit. The `0x43` cursor is
+    /// written in the same store commit as the log records. The watermark moves
     /// in two stages — this commit parks it as *committed*, and only a successful
     /// durable flush promotes it to *durable*, which is the value
     /// [`Self::watermark`] reports. This method never forces a memtable flush,
@@ -466,6 +780,7 @@ impl ApplicationLogsService {
             if let Some(cutoff) = prune_cutoff {
                 Self::prune_entries_through_in_snapshot(snapshot, cutoff)?;
             }
+            Self::write_durable_cursor_in_snapshot(snapshot, watermark.0, &watermark.1)?;
             snapshot
                 .try_commit()
                 .map_err(|err| format!("application logs external batch commit failed: {err}"))
@@ -481,6 +796,10 @@ impl ApplicationLogsService {
     }
 
     /// Writes one batch of accepted records through a single store commit.
+    ///
+    /// When `watermark` is present the `0x43` cursor is written in that same
+    /// commit, matching the online [`Self::commit_batch`] path, so logs and
+    /// cursor share fate if the process crashes before the later durable flush.
     fn write_accepted(
         &self,
         records: &[StagedLog],
@@ -500,6 +819,9 @@ impl ApplicationLogsService {
             }
             if let Some(cutoff) = prune_cutoff {
                 Self::prune_entries_through_in_snapshot(snapshot, cutoff)?;
+            }
+            if let Some((height, hash)) = watermark {
+                Self::write_durable_cursor_in_snapshot(snapshot, height, &hash)?;
             }
             snapshot
                 .try_commit()
@@ -579,11 +901,28 @@ impl ApplicationLogsService {
 
     /// Returns the highest block whose records are durable in the logs database.
     ///
-    /// `None` means nothing was committed in this import session. Import resume
-    /// validation compares this against the chain height: a logs watermark
-    /// behind the chain is what a crash between the two store flushes leaves.
+    /// During an import session this is the in-memory `durable_watermark` only
+    /// (`None` until a durable flush advances it). Import resume validation
+    /// compares that against the chain height: a logs watermark behind the chain
+    /// is what a crash between the two store flushes leaves.
+    ///
+    /// Outside an import session, falls back to the persisted online cursor (or
+    /// the highest height-index entry) so startup reconcile can observe online
+    /// commits after a restart.
     pub fn watermark(&self) -> Option<(u32, UInt256)> {
-        self.accepted.lock().durable_watermark
+        let accepted = self.accepted.lock();
+        if accepted.session_active {
+            return accepted.durable_watermark;
+        }
+        // After an import session, keep reporting the in-memory durable claim
+        // (including `None` when records were committed but never durably
+        // flushed). Only cold / online paths with no session watermarks fall
+        // back to the persisted store cursor.
+        if accepted.durable_watermark.is_some() || accepted.committed_watermark.is_some() {
+            return accepted.durable_watermark;
+        }
+        drop(accepted);
+        self.load_store_watermark()
     }
 
     /// Returns the logs persistence telemetry of this import session.
@@ -607,19 +946,39 @@ impl ApplicationLogsService {
     /// returns, which cannot back a success report, so this method surfaces the
     /// error instead.
     ///
-    /// The watermark is promoted only after the backend confirms the flush. A
-    /// failure therefore leaves the logs certified only up to their last durable
-    /// commit, and the caller fails its checkpoint instead of reporting one.
+    /// The `0x43` cursor is written with the log records in [`Self::write_accepted`]
+    /// / [`Self::commit_external_batch`]. This method rewrites that cursor before
+    /// the durable flush so the flush covers logs and cursor together, then
+    /// promotes the in-memory watermark only after the backend confirms the
+    /// flush. A cursor persist or flush failure fails closed: the watermark stays
+    /// put and the caller fails its checkpoint instead of reporting one.
     pub fn try_flush_durable(&self) -> Result<(), crate::rpc_error::RpcError> {
+        let committed_watermark = self.accepted.lock().committed_watermark;
+        if let Some(watermark) = committed_watermark {
+            self.persist_durable_cursor(watermark.0, &watermark.1)
+                .map_err(|err| {
+                    crate::rpc_error::RpcError::internal_server_error().with_data(err)
+                })?;
+        }
         self.store.try_flush_durable().map_err(|err| {
             crate::rpc_error::RpcError::internal_server_error()
                 .with_data(format!("application logs durable flush failed: {err}"))
         })?;
         let mut accepted = self.accepted.lock();
-        if accepted.committed_watermark.is_some() {
-            accepted.durable_watermark = accepted.committed_watermark;
+        if let Some(watermark) = accepted.committed_watermark {
+            accepted.durable_watermark = Some(watermark);
         }
         Ok(())
+    }
+
+    fn persist_durable_cursor(&self, height: u32, block_hash: &UInt256) -> Result<(), String> {
+        let mut write = self.store.snapshot();
+        with_exclusive_snapshot(&mut write, "application logs durable cursor", |snapshot| {
+            Self::write_durable_cursor_in_snapshot(snapshot, height, block_hash)?;
+            snapshot
+                .try_commit()
+                .map_err(|err| format!("application logs durable cursor commit failed: {err}"))
+        })
     }
 
     /// Flushes the logs to durable storage, best effort.
@@ -717,19 +1076,21 @@ impl ApplicationLogsService {
         }
         let mut guard = self.snapshot.lock();
         match guard.as_mut() {
-            Some((snapshot, online_height)) => {
+            Some((snapshot, online_watermark)) => {
+                let watermark = online_watermark.take();
                 let prune_cutoff = self
                     .retention_blocks()
-                    .and_then(|window| online_height.take().and_then(|h| h.checked_sub(window)));
-                if let Some(cutoff) = prune_cutoff {
-                    with_exclusive_snapshot(snapshot, "application logs commit", |snap| {
+                    .and_then(|window| watermark.and_then(|(h, _)| h.checked_sub(window)));
+                with_exclusive_snapshot(snapshot, "application logs commit", |snap| {
+                    if let Some((height, hash)) = watermark {
+                        Self::write_durable_cursor_in_snapshot(snap, height, &hash)?;
+                    }
+                    if let Some(cutoff) = prune_cutoff {
                         Self::prune_entries_through_in_snapshot(snap, cutoff)?;
-                        snap.try_commit()
-                            .map_err(|err| format!("application logs commit failed: {err}"))
-                    })
-                } else {
-                    commit_snapshot(snapshot, "application logs commit")
-                }
+                    }
+                    snap.try_commit()
+                        .map_err(|err| format!("application logs commit failed: {err}"))
+                })
             }
             None => Ok(()),
         }
@@ -759,11 +1120,11 @@ impl ApplicationLogsService {
             .apply(|| self.disabled.store(true, Ordering::SeqCst));
     }
 
-    /// Records which block the open unit is about to write records for.
+    /// Records which block the open unit (or online snapshot) is about to write
+    /// records for.
     ///
-    /// The boundary is what makes a commit report a durable height. Outside a
-    /// unit (online mode) nothing is tracked, because that path commits inside
-    /// the committed callback and has no interval to describe.
+    /// The boundary is what makes a commit report a durable height. In online
+    /// mode it also seeds the durable cursor written on the matching commit.
     fn note_block_boundary(&self, height: u32, hash: UInt256) {
         let mut unit = self.unit.lock();
         if let Some(open) = unit.as_mut() {
@@ -771,8 +1132,8 @@ impl ApplicationLogsService {
             return;
         }
         drop(unit);
-        if let Some((_, online_height)) = self.snapshot.lock().as_mut() {
-            *online_height = Some(height);
+        if let Some((_, online_watermark)) = self.snapshot.lock().as_mut() {
+            *online_watermark = Some((height, hash));
         }
     }
 

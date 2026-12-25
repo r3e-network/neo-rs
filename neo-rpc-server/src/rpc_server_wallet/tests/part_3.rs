@@ -555,7 +555,189 @@ async fn calculate_network_fee_succeeds_without_auth_or_wallet() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn get_wallet_balance_skips_locked_and_watch_only_while_unclaimed_gas_includes_all() {
+async fn calculate_network_fee_matches_csharp_v3116_errors_budget_and_empty_witness() {
+    use neo_execution::contract_state::{ContractState, NefFile};
+    use neo_execution::helper::Helper as ContractHelper;
+    use neo_execution::manifest::{
+        ContractAbi, ContractManifest, ContractMethodDescriptor, ContractParameterDefinition,
+    };
+    use neo_execution::native::{ContractManagement, CryptoLib, NativeContract};
+    use neo_primitives::codec::{BinaryWriter, Serializable};
+    use neo_primitives::{CallFlags, ContractParameterType};
+    use neo_storage::{StorageItem, StorageKey};
+    use neo_vm::ScriptBuilder;
+
+    let mut settings = ProtocolSettings::mainnet();
+    settings.seed_list.clear();
+    let system = neo_system::NeoSystem::new(settings, None, None).expect("mainnet test system");
+    let sender = UInt160::from([0x22u8; 20]);
+
+    let deploy = |store: &mut neo_storage::persistence::StoreCache,
+                  id: i32,
+                  name: &str,
+                  script: Vec<u8>,
+                  methods: Vec<ContractMethodDescriptor>|
+     -> ContractState {
+        let nef = NefFile::new("r104-test".to_string(), script);
+        let hash = ContractHelper::get_contract_hash(&sender, nef.checksum, name);
+        let mut manifest = ContractManifest::new(name.to_string());
+        manifest.abi = ContractAbi::new(methods, Vec::new());
+        let cs = ContractState::new(id, hash, nef, manifest);
+        let mut w = BinaryWriter::new();
+        cs.serialize(&mut w).expect("serialize");
+        let mut key_hash = vec![8u8];
+        key_hash.extend_from_slice(&cs.hash.to_bytes());
+        store.add(
+            StorageKey::new(ContractManagement::ID, key_hash),
+            StorageItem::from_bytes(w.into_bytes()),
+        );
+        cs
+    };
+
+    let build_sha_loop = |iters: i64| -> Vec<u8> {
+        let mut sb = ScriptBuilder::new();
+        sb.emit_push_int(iters);
+        let head = sb.len();
+        sb.emit_opcode(OpCode::DEC);
+        sb.emit_push(&[0u8; 32]);
+        sb.emit_push_int(1);
+        sb.emit_opcode(OpCode::PACK);
+        sb.emit_push_int(CallFlags::READ_ONLY.bits() as i64);
+        sb.emit_push(b"sha256");
+        sb.emit_push(&CryptoLib::new().hash().to_bytes());
+        sb.emit_syscall("System.Contract.Call").expect("call");
+        sb.emit_opcode(OpCode::DROP);
+        sb.emit_opcode(OpCode::DUP);
+        let offset = (head as isize - sb.len() as isize) as i32;
+        sb.emit_opcode(OpCode::JMPIF_L);
+        sb.emit_raw(&offset.to_le_bytes());
+        sb.emit_opcode(OpCode::DROP);
+        sb.emit_push_bool(true);
+        sb.emit_opcode(OpCode::RET);
+        sb.into_array()
+    };
+
+    let (arg_contract, mid_gas_contract, over20_contract) = {
+        let mut store = system.store_cache();
+        let arg_contract = deploy(
+            &mut store,
+            401,
+            "ArgVerify1",
+            vec![OpCode::RET.byte()],
+            vec![
+                ContractMethodDescriptor::new(
+                    "verify".into(),
+                    vec![
+                        ContractParameterDefinition::new(
+                            "flag".into(),
+                            ContractParameterType::Boolean,
+                        )
+                        .unwrap(),
+                    ],
+                    ContractParameterType::Boolean,
+                    0,
+                    true,
+                )
+                .unwrap(),
+            ],
+        );
+        let mid_gas_contract = deploy(
+            &mut store,
+            402,
+            "MidGas",
+            build_sha_loop(20),
+            vec![
+                ContractMethodDescriptor::new(
+                    "verify".into(),
+                    vec![],
+                    ContractParameterType::Boolean,
+                    0,
+                    true,
+                )
+                .unwrap(),
+            ],
+        );
+        let over20_contract = deploy(
+            &mut store,
+            403,
+            "Over20Gas",
+            build_sha_loop(1050),
+            vec![
+                ContractMethodDescriptor::new(
+                    "verify".into(),
+                    vec![],
+                    ContractParameterType::Boolean,
+                    0,
+                    true,
+                )
+                .unwrap(),
+            ],
+        );
+        store.commit();
+        (arg_contract, mid_gas_contract, over20_contract)
+    };
+
+    let server = RpcServer::new(
+        Arc::clone(&system),
+        RpcServerConfig {
+            max_gas_invoke: 5_000_000,
+            ..RpcServerConfig::default()
+        },
+    );
+    let handlers = RpcServerWallet::register_handlers();
+    let handler = find_handler(&handlers, "calculatenetworkfee");
+
+    // Parameter binding matches C# ParameterConverter.ToBytes + "Invalid tx.".
+    let err = (handler.callback())(&server, &[]).unwrap_err();
+    assert_eq!(err.code(), -32602);
+    assert_eq!(err.data(), Some("Required parameter 'tx' is missing"));
+
+    let err = (handler.callback())(&server, &[json!(123)]).unwrap_err();
+    assert_eq!(err.code(), -32602);
+    assert_eq!(err.data(), Some("Invalid base64-encoded bytes: 123"));
+
+    let err = (handler.callback())(&server, &[json!("!!!")]).unwrap_err();
+    assert_eq!(err.code(), -32602);
+    assert_eq!(err.data(), Some("Invalid Base64-encoded bytes: \"!!!\""));
+
+    let err = (handler.callback())(&server, &[json!(Base64::encode([0u8, 1, 2]))]).unwrap_err();
+    assert_eq!(err.code(), -32602);
+    assert_eq!(err.data(), Some("Invalid tx."));
+
+    let make_contract_tx = |account: UInt160| -> String {
+        let mut tx = Transaction::new();
+        tx.set_nonce(42);
+        tx.set_valid_until_block(100);
+        tx.set_script(vec![OpCode::RET.byte()]);
+        tx.set_signers(vec![Signer::new(account, WitnessScope::CALLED_BY_ENTRY)]);
+        tx.set_witnesses(vec![Witness::empty()]);
+        Base64::encode(tx.to_bytes())
+    };
+
+    // Present empty witness on deserialized tx does not synthesize placeholder args (53,000 datoshi).
+    let arg_res =
+        (handler.callback())(&server, &[json!(make_contract_tx(arg_contract.hash))]).unwrap();
+    assert_eq!(arg_res["networkfee"], "53000");
+
+    // Uses 20 GAS TestModeGas (succeeds above 0.05 GAS max_gas_invoke).
+    let mid_res =
+        (handler.callback())(&server, &[json!(make_contract_tx(mid_gas_contract.hash))]).unwrap();
+    assert_eq!(mid_res["networkfee"], "40625720");
+
+    // Exceeding 20 GAS or missing contract returns C# -32603 InternalServerError.
+    let over_err = (handler.callback())(&server, &[json!(make_contract_tx(over20_contract.hash))])
+        .unwrap_err();
+    assert_eq!(over_err.code(), -32603);
+    assert_eq!(over_err.data(), Some("Insufficient GAS."));
+
+    let missing_err =
+        (handler.callback())(&server, &[json!(make_contract_tx(sender))]).unwrap_err();
+    assert_eq!(missing_err.code(), -32603);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn get_wallet_balance_includes_locked_and_skips_watch_only_while_unclaimed_gas_includes_all()
+{
     let password = test_passphrase();
     let (path, keypair, _address) = create_wallet_file(password).await;
 
@@ -624,7 +806,7 @@ async fn get_wallet_balance_skips_locked_and_watch_only_while_unclaimed_gas_incl
     let gas_hash = GasToken::new().hash().to_string();
     let neo_hash = NeoToken::new().hash().to_string();
 
-    // Unlocked keyed account is counted; watch-only account is excluded.
+    // Non-watch-only account is counted; watch-only account is excluded.
     let gas_unlocked = (balance_handler.callback())(&server, &[Value::String(gas_hash.clone())])
         .expect("gas balance");
     assert_eq!(
@@ -638,8 +820,7 @@ async fn get_wallet_balance_skips_locked_and_watch_only_while_unclaimed_gas_incl
         Some("1000000")
     );
     // C# `RpcServer.Wallet.GetWalletUnclaimedGas`: sums all wallet accounts
-    // (including watch-only and locked accounts), whereas `getwalletbalance`
-    // only sums spendable (unlocked, keyed) accounts.
+    // (including watch-only and locked accounts).
     let unclaimed_all = (unclaimed_handler.callback())(&server, &[]).expect("unclaimed gas");
     let unclaimed_all_num = unclaimed_all
         .as_str()
@@ -650,17 +831,239 @@ async fn get_wallet_balance_skips_locked_and_watch_only_while_unclaimed_gas_incl
         "NEO holders should report positive unclaimed GAS, got {unclaimed_all:?}"
     );
 
-    // Locking the wallet excludes locked accounts from balance, NOT from unclaimed GAS.
+    // C# `Wallet.GetAvailable` (`Wallet.cs:327`) filters `!p.WatchOnly`
+    // (`Contract != null`), so locking the wallet still includes non-watch-only
+    // accounts in `getwalletbalance` as well as `getwalletunclaimedgas`.
     server.wallet().expect("opened wallet").lock();
 
     let gas_locked =
         (balance_handler.callback())(&server, &[Value::String(gas_hash)]).expect("locked gas");
-    assert_eq!(gas_locked.get("balance").and_then(Value::as_str), Some("0"));
+    assert_eq!(
+        gas_locked.get("balance").and_then(Value::as_str),
+        Some("12300000000")
+    );
     let neo_locked =
         (balance_handler.callback())(&server, &[Value::String(neo_hash)]).expect("locked neo");
-    assert_eq!(neo_locked.get("balance").and_then(Value::as_str), Some("0"));
+    assert_eq!(
+        neo_locked.get("balance").and_then(Value::as_str),
+        Some("1000000")
+    );
     let unclaimed_locked = (unclaimed_handler.callback())(&server, &[]).expect("locked unclaimed");
     assert_eq!(unclaimed_locked.as_str(), unclaimed_all.as_str());
+
+    fs::remove_file(path).ok();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn get_wallet_balance_custom_nep17_decimals_corrupt_and_tip_edges() {
+    use neo_execution::contract_state::{ContractState, NefFile};
+    use neo_execution::helper::Helper as ContractHelper;
+    use neo_execution::manifest::{
+        ContractAbi, ContractManifest, ContractMethodDescriptor, ContractParameterDefinition,
+    };
+    use neo_execution::native::{ContractManagement, LedgerContract};
+    use neo_primitives::ContractParameterType;
+    use neo_primitives::codec::{BinaryWriter, Serializable};
+    use neo_vm::{BinarySerializer, ExecutionEngineLimits, StackValue};
+
+    let password = test_passphrase();
+    let (path, keypair, _address) = create_wallet_file(password).await;
+    let system = test_system();
+    let server = RpcServer::new(system, authenticated_config());
+    let handlers = RpcServerWallet::register_handlers();
+    let open_handler = find_handler(&handlers, "openwallet");
+    let balance_handler = find_handler(&handlers, "getwalletbalance");
+    let unclaimed_handler = find_handler(&handlers, "getwalletunclaimedgas");
+
+    // Parameter binding happens before wallet-open check.
+    let err = (balance_handler.callback())(&server, &[]).expect_err("missing assetId");
+    assert_eq!(err.code(), RpcError::invalid_params().code());
+    assert_eq!(err.data(), Some("Required parameter 'assetId' is missing"));
+    let err = (balance_handler.callback())(&server, &[json!(123)]).expect_err("numeric assetId");
+    assert_eq!(err.code(), RpcError::invalid_params().code());
+    assert_eq!(err.data(), Some("Invalid UInt160: 123"));
+
+    (open_handler.callback())(
+        &server,
+        &[
+            Value::String(path.clone()),
+            Value::String(password.to_string()),
+        ],
+    )
+    .expect("open wallet");
+
+    let deploy = |store: &mut neo_storage::persistence::StoreCache,
+                  id: i32,
+                  name: &str,
+                  script: Vec<u8>,
+                  bal_off: i32,
+                  dec_off: i32| {
+        let nef = NefFile::new("test".to_string(), script);
+        let hash =
+            ContractHelper::get_contract_hash(&keypair.get_script_hash(), nef.checksum, name);
+        let mut manifest = ContractManifest::new(name.to_string());
+        manifest.abi = ContractAbi::new(
+            vec![
+                ContractMethodDescriptor::new(
+                    "balanceOf".to_string(),
+                    vec![
+                        ContractParameterDefinition::new(
+                            "account".to_string(),
+                            ContractParameterType::Hash160,
+                        )
+                        .unwrap(),
+                    ],
+                    ContractParameterType::Integer,
+                    bal_off,
+                    true,
+                )
+                .unwrap(),
+                ContractMethodDescriptor::new(
+                    "decimals".to_string(),
+                    vec![],
+                    ContractParameterType::Integer,
+                    dec_off,
+                    true,
+                )
+                .unwrap(),
+            ],
+            vec![],
+        );
+        manifest.supported_standards = vec!["NEP-17".to_string()];
+        let cs = ContractState::new(id, hash, nef, manifest);
+        let mut w = BinaryWriter::new();
+        cs.serialize(&mut w).unwrap();
+        let mut key = vec![8u8];
+        key.extend_from_slice(&hash.to_bytes());
+        store.add(
+            StorageKey::new(ContractManagement::ID, key),
+            StorageItem::from_bytes(w.into_bytes()),
+        );
+        hash
+    };
+
+    // Custom NEP-17 returning 125 and decimals=8
+    let mut sb_ok = neo_vm::ScriptBuilder::new();
+    let bal_ok = sb_ok.len() as i32;
+    sb_ok.emit_opcode(OpCode::DROP);
+    sb_ok.emit_push_int(125);
+    sb_ok.emit_opcode(OpCode::RET);
+    let dec_ok = sb_ok.len() as i32;
+    sb_ok.emit_push_int(8);
+    sb_ok.emit_opcode(OpCode::RET);
+
+    // Custom NEP-17 reading persisting block timestamp
+    let mut sb_time = neo_vm::ScriptBuilder::new();
+    let bal_time = sb_time.len() as i32;
+    sb_time.emit_opcode(OpCode::DROP);
+    sb_time.emit_syscall("System.Runtime.GetTime").unwrap();
+    sb_time.emit_push_int(1000);
+    sb_time.emit_opcode(OpCode::MOD);
+    sb_time.emit_push_int(1);
+    sb_time.emit_opcode(OpCode::ADD);
+    sb_time.emit_opcode(OpCode::RET);
+    let dec_time = sb_time.len() as i32;
+    sb_time.emit_push_int(8);
+    sb_time.emit_opcode(OpCode::RET);
+
+    // Custom NEP-17 returning decimals=256 (overflows C# `(byte)decimals`)
+    let mut sb_ovf = neo_vm::ScriptBuilder::new();
+    let bal_ovf = sb_ovf.len() as i32;
+    sb_ovf.emit_opcode(OpCode::DROP);
+    sb_ovf.emit_push_int(10);
+    sb_ovf.emit_opcode(OpCode::RET);
+    let dec_ovf = sb_ovf.len() as i32;
+    sb_ovf.emit_push_int(256);
+    sb_ovf.emit_opcode(OpCode::RET);
+
+    let (ok_hash, time_hash, ovf_hash) = {
+        let mut store = server.system().context().store_snapshot_cache();
+        let h1 = deploy(&mut store, 201, "OkTok", sb_ok.into_array(), bal_ok, dec_ok);
+        let h2 = deploy(
+            &mut store,
+            202,
+            "TimeTok",
+            sb_time.into_array(),
+            bal_time,
+            dec_time,
+        );
+        let h3 = deploy(
+            &mut store,
+            203,
+            "OvfTok",
+            sb_ovf.into_array(),
+            bal_ovf,
+            dec_ovf,
+        );
+        // Corrupt GAS account state for wallet account: VM faults -> {"balance": "0"}
+        store.update(
+            StorageKey::create_with_uint160(
+                GasToken::ID,
+                neo_execution::native::PREFIX_ACCOUNT,
+                &keypair.get_script_hash(),
+            ),
+            StorageItem::from_bytes(vec![0x41, 0x01, 0xFF]),
+        );
+        store.commit();
+        (h1, h2, h3)
+    };
+
+    let res_ok = (balance_handler.callback())(&server, &[json!(ok_hash.to_string())])
+        .expect("custom NEP-17 balance");
+    assert_eq!(res_ok["balance"], "125");
+
+    let res_time = (balance_handler.callback())(&server, &[json!(time_hash.to_string())])
+        .expect("time-dependent NEP-17 balance");
+    assert_ne!(res_time["balance"], "0");
+
+    let err_ovf = (balance_handler.callback())(&server, &[json!(ovf_hash.to_string())])
+        .expect_err("decimals=256 overflows byte cast");
+    assert_eq!(err_ovf.code(), -32603);
+
+    let res_corrupt =
+        (balance_handler.callback())(&server, &[json!(GasToken::contract_hash().to_string())])
+            .expect("corrupt native GAS falls back to VM fault -> 0");
+    assert_eq!(res_corrupt["balance"], "0");
+
+    // Tip = u32::MAX wraps end height to 0 -> unclaimed GAS is "0".
+    {
+        let mut store = server.system().context().store_snapshot_cache();
+        let gen_hash = LedgerContract::new().current_hash(&store).unwrap();
+        let val = BinarySerializer::serialize_stack_value(
+            &StackValue::Struct(vec![
+                StackValue::ByteString(gen_hash.to_bytes()),
+                StackValue::Integer(i64::from(u32::MAX)),
+            ]),
+            &ExecutionEngineLimits::default(),
+        )
+        .unwrap();
+        store.update(
+            StorageKey::create(LedgerContract::ID, 12),
+            StorageItem::from_bytes(val),
+        );
+        store.commit();
+    }
+    let wug_umax = (unclaimed_handler.callback())(&server, &[]).expect("umax unclaimed");
+    assert_eq!(wug_umax, Value::String("0".to_string()));
+
+    // Missing PREFIX_CURRENT_BLOCK -> -32603 on both wallet balance and unclaimed gas.
+    {
+        let mut store = server.system().context().store_snapshot_cache();
+        store.delete(StorageKey::create(LedgerContract::ID, 12));
+        store.commit();
+    }
+    assert_eq!(
+        (balance_handler.callback())(&server, &[json!(NeoToken::contract_hash().to_string())])
+            .unwrap_err()
+            .code(),
+        -32603
+    );
+    assert_eq!(
+        (unclaimed_handler.callback())(&server, &[])
+            .unwrap_err()
+            .code(),
+        -32603
+    );
 
     fs::remove_file(path).ok();
 }

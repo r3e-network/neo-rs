@@ -35,8 +35,6 @@ pub(crate) use crate::settings::OracleServiceSettings;
 use crate::dedup::OracleDedupState;
 use crate::https::OracleHttpsProtocol;
 use crate::neofs::OracleNeoFsProtocol;
-use crate::security::validate_url_for_ssrf;
-
 use neo_cryptography::ECPoint;
 use neo_protocol::payloads::Transaction;
 use parking_lot::{Mutex, RwLock};
@@ -237,8 +235,11 @@ where
             return Err(OracleServiceError::UrlBlocked);
         }
 
-        // Additional SSRF validation (sync version for pre-check)
-        if let Err(reason) = validate_url_for_ssrf(url) {
+        // Additional SSRF validation (sync version for pre-check). Always runs;
+        // AllowPrivate only relaxes loopback/RFC1918/ULA, not metadata/link-local.
+        let policy =
+            crate::security::SsrfHostPolicy::from_allow_private(self.settings.allow_private_host);
+        if let Err(reason) = crate::security::validate_url_for_ssrf_with_policy(url, policy) {
             tracing::warn!(
                 target: "neo::oracle",
                 url = %url,

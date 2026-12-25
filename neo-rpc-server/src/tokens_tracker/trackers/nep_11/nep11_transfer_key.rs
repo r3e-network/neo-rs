@@ -3,15 +3,12 @@
 //! Storage key for NEP-11 (NFT) transfer records.
 
 use super::super::token_transfer_key::TokenTransferKey;
-use super::token_id_integer;
 use neo_primitives::UInt160;
 use neo_primitives::codec::impl_serializable;
-use num_bigint::BigInt;
 use serde::{Deserialize, Serialize};
-use std::cmp::Ordering;
 
 /// Storage key for NEP-11 transfers.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default)]
 pub struct Nep11TransferKey {
     /// Base transfer key.
     pub base: TokenTransferKey,
@@ -37,26 +34,6 @@ impl Nep11TransferKey {
             ),
             token: token_id,
         }
-    }
-
-    fn token_integer(&self) -> BigInt {
-        token_id_integer(&self.token)
-    }
-}
-
-impl PartialOrd for Nep11TransferKey {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for Nep11TransferKey {
-    fn cmp(&self, other: &Self) -> Ordering {
-        let base_cmp = self.base.cmp(&other.base);
-        if base_cmp != Ordering::Equal {
-            return base_cmp;
-        }
-        self.token_integer().cmp(&other.token_integer())
     }
 }
 

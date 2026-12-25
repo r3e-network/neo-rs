@@ -44,7 +44,8 @@ pub const HEADER_SIZE: usize = 25;
 /// original transaction is not in the snapshot, [`OracleServiceError::BuildFailed`]
 /// when no oracles are designated, the oracle contract is missing, its `verify`
 /// method is absent, or verification does not halt, and
-/// [`OracleServiceError::Processing`] for host/port failures.
+/// [`OracleServiceError::Processing`] for host/port failures, including a
+/// missing or corrupt ledger current-block pointer.
 pub fn create_response_tx(
     host: &dyn ResponseTxHost,
     snapshot: &dyn OracleSnapshot,
@@ -69,7 +70,7 @@ pub fn create_response_tx(
 
     let valid_until_block = try_compute_response_vub(
         block_index,
-        snapshot.current_index(),
+        snapshot.current_index()?,
         snapshot.max_valid_until_block_increment(),
         use_current_height,
     )?;
@@ -154,8 +155,8 @@ pub fn create_response_tx(
         })?;
     let multi_sig_cost = Helper::multi_signature_contract_cost(
         snapshot.protocol_settings(),
-        snapshot.ledger_height(),
-        snapshot.exec_fee_factor_with_decimals(),
+        snapshot.ledger_height()?,
+        snapshot.exec_fee_factor_with_decimals()?,
         &parameters,
     );
     tx.set_network_fee(tx.network_fee().saturating_add(multi_sig_cost));
@@ -265,8 +266,8 @@ mod tests {
     }
 
     impl OracleSnapshot for BudgetSnapshot {
-        fn ledger_height(&self) -> u32 {
-            10
+        fn ledger_height(&self) -> Result<u32, OracleServiceError> {
+            Ok(10)
         }
         fn designated_oracles(&self, _height: u32) -> Result<Vec<ECPoint>, OracleServiceError> {
             Ok(Vec::new())
@@ -295,8 +296,8 @@ mod tests {
         fn protocol_settings(&self) -> &ProtocolSettings {
             &self.settings
         }
-        fn exec_fee_factor_with_decimals(&self) -> i64 {
-            30
+        fn exec_fee_factor_with_decimals(&self) -> Result<i64, OracleServiceError> {
+            Ok(30)
         }
         fn fee_per_byte(&self) -> i64 {
             1000
@@ -380,5 +381,102 @@ mod tests {
         )
         .expect_err("must reject when final_network_fee > gas_for_response");
         assert!(matches!(err, OracleServiceError::BuildFailed(_)));
+    }
+
+    struct CorruptTipSnapshot {
+        settings: ProtocolSettings,
+    }
+
+    impl OracleSnapshot for CorruptTipSnapshot {
+        fn ledger_height(&self) -> Result<u32, OracleServiceError> {
+            Err(OracleServiceError::Processing(
+                "Ledger current-block pointer is missing from a store that already contains genesis"
+                    .to_string(),
+            ))
+        }
+        fn current_index(&self) -> Result<u32, OracleServiceError> {
+            Err(OracleServiceError::Processing(
+                "Ledger current-block pointer is missing from a store that already contains genesis"
+                    .to_string(),
+            ))
+        }
+        fn designated_oracles(&self, _height: u32) -> Result<Vec<ECPoint>, OracleServiceError> {
+            Ok(Vec::new())
+        }
+        fn get_request(&self, _id: u64) -> Result<Option<OracleRequest>, OracleServiceError> {
+            Ok(None)
+        }
+        fn get_requests(&self) -> Result<Vec<(u64, OracleRequest)>, OracleServiceError> {
+            Ok(Vec::new())
+        }
+        fn get_requests_by_url(
+            &self,
+            _url: &str,
+        ) -> Result<Vec<(u64, OracleRequest)>, OracleServiceError> {
+            Ok(Vec::new())
+        }
+        fn transaction_block_index(
+            &self,
+            _tx_hash: &UInt256,
+        ) -> Result<Option<u32>, OracleServiceError> {
+            Ok(Some(5))
+        }
+        fn max_valid_until_block_increment(&self) -> u32 {
+            100
+        }
+        fn protocol_settings(&self) -> &ProtocolSettings {
+            &self.settings
+        }
+        fn exec_fee_factor_with_decimals(&self) -> Result<i64, OracleServiceError> {
+            Err(OracleServiceError::Processing(
+                "Ledger current-block pointer is missing from a store that already contains genesis"
+                    .to_string(),
+            ))
+        }
+        fn fee_per_byte(&self) -> i64 {
+            1000
+        }
+    }
+
+    #[test]
+    fn create_response_tx_refuses_corrupt_ledger_current_index() {
+        let settings = ProtocolSettings::mainnet();
+        let oracle_nodes = vec![settings.standby_committee[0].clone()];
+        let snapshot = CorruptTipSnapshot { settings };
+        let oracle_hash = UInt160::from_bytes(&[0x11; 20]).expect("oracle hash");
+        let manifest = ContractManifest::parse_bytes(
+            br#"{"name":"Oracle","groups":[],"features":{},"supportedstandards":[],"abi":{"methods":[{"name":"verify","parameters":[],"returntype":"Boolean","offset":0,"safe":true}],"events":[]},"permissions":[],"trusts":"*","extra":null}"#,
+        )
+        .expect("oracle manifest");
+        let host = StubHost {
+            oracle_hash,
+            contract: ContractState::new(-9, oracle_hash, NefFile::default(), manifest),
+        };
+        let request = OracleRequest::new(
+            UInt256::from([0x22; 32]),
+            100_000_000,
+            "https://example.com".to_string(),
+            None,
+            UInt160::zero(),
+            "cb".to_string(),
+            Vec::new(),
+        );
+        let mut response = OracleResponse::new(1, OracleResponseCode::Success, b"ok".to_vec());
+
+        let err = create_response_tx(
+            &host,
+            &snapshot,
+            &request,
+            &mut response,
+            &oracle_nodes,
+            true,
+        )
+        .expect_err("corrupt current_index must refuse response tx construction");
+        assert!(
+            matches!(&err, OracleServiceError::Processing(message) if message.contains("current-block pointer")),
+            "unexpected error: {err}"
+        );
+        assert_eq!(response.code, OracleResponseCode::Success);
+        assert_eq!(response.result, b"ok");
     }
 }

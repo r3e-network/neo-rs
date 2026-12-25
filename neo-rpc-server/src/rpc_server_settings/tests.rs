@@ -67,10 +67,10 @@ fn rpc_server_config_loads_csharp_settings() {
     assert_eq!(config.port, 10332);
     assert_eq!(config.bind_address, IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)));
     assert_eq!(config.ssl_cert, "");
-    assert_eq!(config.ssl_cert_password, "");
+    assert_eq!(config.ssl_cert_password.as_str(), "");
     assert!(config.trusted_authorities.is_empty());
     assert_eq!(config.rpc_user, "");
-    assert_eq!(config.rpc_pass, "");
+    assert_eq!(config.rpc_pass.as_str(), "");
     // The C# fixture sets EnableCors explicitly to true — the loaded value
     // must reflect the file, not the (deliberately closed) Rust default.
     assert!(config.enable_cors);
@@ -85,6 +85,9 @@ fn rpc_server_config_loads_csharp_settings() {
     assert_eq!(config.max_concurrent_connections, 40);
     assert_eq!(config.max_request_body_size, 1_048_576);
     assert_eq!(config.max_batch_size, 10);
+    assert_eq!(config.max_item_response_size, 102_400);
+    assert_eq!(config.max_result_stack_size, 2_147_483_647);
+    assert_eq!(config.max_notifications_size, 2_147_483_647);
     assert_eq!(config.max_iterator_result_items, 100);
     assert_eq!(config.max_stack_size, 65_535);
     assert_eq!(config.disabled_methods, vec!["openwallet"]);
@@ -93,6 +96,113 @@ fn rpc_server_config_loads_csharp_settings() {
     assert_eq!(config.session_expiration_time, 60);
     assert_eq!(config.find_storage_page_size, 50);
     assert!(!config.enable_experimental_methods);
+}
+
+#[test]
+fn invoke_response_limits_are_independent_of_max_stack_size() {
+    let defaults = RpcServerConfig::default();
+    assert_eq!(defaults.max_item_response_size, 102_400);
+    assert_eq!(defaults.max_result_stack_size, 2_147_483_647);
+    assert_eq!(defaults.max_notifications_size, 2_147_483_647);
+    for input in [
+        serde_json::json!({"MaxStackSize":1,"MaxItemResponseSize":58,"MaxResultStackSize":0,"MaxNotificationsSize":85}),
+        serde_json::json!({"max_stack_size":1,"max_item_response_size":58,"max_result_stack_size":0,"max_notifications_size":85}),
+    ] {
+        let settings =
+            RpcServerSettings::parse(Some(&serde_json::json!({"Servers":[input]}))).unwrap();
+        let config = &settings.servers()[0];
+        assert_eq!(config.max_stack_size, 1);
+        assert_eq!(config.max_item_response_size, 58);
+        assert_eq!(config.max_result_stack_size, 0);
+        assert_eq!(config.max_notifications_size, 85);
+    }
+}
+
+#[test]
+fn session_pool_default_preserves_per_client_limit() {
+    let defaults = RpcServerConfig::default();
+    assert!(!defaults.session_enabled);
+    assert_eq!(defaults.max_sessions, 100);
+    assert_eq!(defaults.max_sessions_per_client, 8);
+    let value = serde_json::json!({"Servers":[{"MaxSessions":"32","MaxSessionsPerClient":2}]});
+    let settings = RpcServerSettings::parse(Some(&value)).unwrap();
+    assert_eq!(settings.servers()[0].max_sessions, 32);
+    assert_eq!(settings.servers()[0].max_sessions_per_client, 2);
+}
+
+#[test]
+fn invoke_limits_follow_csharp_json_int32_conversion() {
+    for (index, names) in [
+        ["MaxItemResponseSize", "max_item_response_size"],
+        ["MaxResultStackSize", "max_result_stack_size"],
+        ["MaxNotificationsSize", "max_notifications_size"],
+        ["MaxSessions", "max_sessions"],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for name in names {
+            let parse = |value: Value| {
+                let input = serde_json::json!({"Servers":[{(name):value}]});
+                RpcServerSettings::parse(Some(&input)).map(|s| {
+                    let c = &s.servers()[0];
+                    [
+                        c.max_item_response_size,
+                        c.max_result_stack_size,
+                        c.max_notifications_size,
+                        c.max_sessions,
+                    ][index]
+                })
+            };
+            for (input, expected) in [
+                (Value::from(i32::MIN), 0),
+                (Value::from(-1), 0),
+                (Value::from(i32::MAX), i32::MAX as usize),
+                (Value::from("  +32 "), 32),
+                (Value::from("-01"), 0),
+                (Value::from("0X20"), 32),
+                (Value::from("&h20"), 32),
+                (Value::from("#FFFFFFFF"), 0),
+                (Value::from("32\0"), 32),
+            ] {
+                assert_eq!(parse(input).unwrap(), expected);
+            }
+            for input in [Value::Null, serde_json::json!({}), serde_json::json!([1])] {
+                assert_eq!(
+                    parse(input).unwrap(),
+                    [102_400, 2_147_483_647, 2_147_483_647, 100][index]
+                );
+            }
+            for input in [
+                Value::from(i32::MAX as i64 + 1),
+                Value::from(i32::MIN as i64 - 1),
+                Value::from("2147483648"),
+                Value::from("0x100000000"),
+                Value::from(""),
+                Value::from(0.5),
+                Value::from(false),
+                serde_json::json!([]),
+            ] {
+                assert!(parse(input).is_err());
+            }
+        }
+    }
+}
+
+#[test]
+fn max_batch_size_matches_neo_defaults_and_respects_explicit_limits() {
+    assert_eq!(RpcServerConfig::default().max_batch_size, 10);
+    let config: RpcServerConfig =
+        serde_json::from_value(serde_json::json!({ "Port": 10332 })).expect("deserialize");
+    assert_eq!(config.max_batch_size, 10);
+    for key in ["MaxBatchSize", "max_batch_size"] {
+        for limit in [0, 1, 8, 10, 11, 32] {
+            let config: RpcServerConfig =
+                serde_json::from_value(serde_json::json!({ "Port": 10332, (key): limit }))
+                    .expect("deserialize explicit batch size");
+            assert_eq!(config.max_batch_size, limit);
+        }
+    }
 }
 
 #[test]

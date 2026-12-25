@@ -92,6 +92,13 @@ impl EvidenceExporter {
             dropped_closed: self.stats.dropped_closed.load(Ordering::Relaxed),
         }
     }
+
+    /// A consumed record frees a slot even when no consensus detector runs.
+    pub(crate) fn fill_bps(&self) -> u16 {
+        let capacity = self.sender.max_capacity();
+        let used = capacity - self.sender.capacity();
+        (used as u128 * 10_000 / capacity as u128) as u16
+    }
 }
 
 impl EvidenceReceiver {

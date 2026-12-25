@@ -605,8 +605,9 @@ async fn get_candidates_skips_blocked_and_unregistered() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn get_candidates_reports_internal_error_on_invalid_state() {
-    let settings = settings_with_standby_committee(1);
+async fn get_candidates_empty_vm_stack_precedes_validator_lookup() {
+    let mut settings = ProtocolSettings::mainnet();
+    settings.seed_list.clear();
     let system = test_system_with(settings.clone());
     let server = RpcServer::new(system.clone(), RpcServerConfig::default());
     let handlers = RpcServerBlockchain::register_handlers();
@@ -621,10 +622,125 @@ async fn get_candidates_reports_internal_error_on_invalid_state() {
     let mut store = system.context().store_snapshot_cache();
     store_candidate_state_raw(&mut store, &candidate, bytes);
 
-    let err = (handler.callback())(&server, &[]).expect_err("invalid state");
-    let rpc_error: RpcError = err;
-    assert_eq!(rpc_error.code(), RpcError::internal_server_error().code());
-    assert_eq!(rpc_error.data(), Some("Can't get candidates."));
+    // C# v3.11.6 returns [] for a FAULT without a result, even if the
+    // committee is also unavailable.
+    assert_eq!((handler.callback())(&server, &[]).unwrap(), json!([]));
+    assert!(server.candidates.read().is_none());
+    store
+        .try_delete(StorageKey::create(NeoToken::ID, 0x0e))
+        .unwrap();
+    store.try_commit().unwrap();
+    assert_eq!((handler.callback())(&server, &[]).unwrap(), json!([]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn get_candidates_empty_array_requires_validators() {
+    let mut settings = ProtocolSettings::testnet();
+    settings.seed_list.clear();
+    let system = test_system_with(settings);
+    let server = RpcServer::new(system.clone(), RpcServerConfig::default());
+    let handlers = RpcServerBlockchain::register_handlers();
+    let handler = find_handler(&handlers, "getcandidates");
+    assert_eq!((handler.callback())(&server, &[]).unwrap(), json!([]));
+
+    let mut store = system.context().store_snapshot_cache();
+    store
+        .try_delete(StorageKey::create(NeoToken::ID, 0x0e))
+        .unwrap();
+    store.try_commit().unwrap();
+    let err = (handler.callback())(&server, &[]).expect_err("missing committee");
+    assert_eq!(err.code(), RpcError::internal_server_error().code());
+    assert_eq!(err.data(), Some("Can't get next block validators"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn get_candidates_observes_invoke_budget_and_same_height_updates() {
+    // Measured with v3.11.6 ApplicationEngine.Run at genesis on both networks.
+    const COST: i64 = 126_813_180;
+    for mut settings in [ProtocolSettings::mainnet(), ProtocolSettings::testnet()] {
+        settings.seed_list.clear();
+        let candidate = settings.standby_committee[0].clone();
+        let system = test_system_with(settings);
+        let mut server = RpcServer::new(system.clone(), RpcServerConfig::default());
+        let handlers = RpcServerBlockchain::register_handlers();
+        let handler = find_handler(&handlers, "getcandidates");
+        let mut store = system.context().store_snapshot_cache();
+        store_candidate_state(&mut store, &candidate, true, BigInt::from(7));
+        for gas in [COST, COST - 1, COST + 1, 0, COST] {
+            server.update_settings(RpcServerConfig {
+                max_gas_invoke: gas,
+                ..Default::default()
+            });
+            let result = (handler.callback())(&server, &[]).unwrap();
+            if gas < COST {
+                assert_eq!(result, json!([]), "gas {gas}");
+            } else {
+                assert_eq!(result[0]["votes"], "7", "gas {gas}");
+            }
+        }
+        store_candidate_state(&mut store, &candidate, true, BigInt::from(9));
+        assert_eq!((handler.callback())(&server, &[]).unwrap()[0]["votes"], "9");
+        let cached = server.candidates.read().clone().unwrap();
+        assert_eq!((handler.callback())(&server, &[]).unwrap()[0]["votes"], "9");
+        assert!(Arc::ptr_eq(
+            &cached,
+            server.candidates.read().as_ref().unwrap()
+        ));
+
+        store_blocked_account(&mut store, &NeoToken::contract_hash());
+        assert_eq!((handler.callback())(&server, &[]).unwrap(), json!([]));
+        assert!(Arc::ptr_eq(
+            &cached,
+            server.candidates.read().as_ref().unwrap()
+        ));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn get_candidates_raw_matches_value_json_and_shares_cache() {
+    for mut settings in [ProtocolSettings::mainnet(), ProtocolSettings::testnet()] {
+        settings.seed_list.clear();
+        let candidate = settings.standby_committee[0].clone();
+        let system = test_system_with(settings);
+        let server = RpcServer::new(system.clone(), RpcServerConfig::default());
+        let handlers = RpcServerBlockchain::register_handlers();
+        let handler = find_handler(&handlers, "getcandidates");
+        let raw_cb = handler
+            .raw_callback()
+            .expect("getcandidates should expose a raw JSON callback");
+
+        let mut store = system.context().store_snapshot_cache();
+        store_candidate_state(&mut store, &candidate, true, BigInt::from(42));
+
+        let raw_cold = raw_cb(&server, &[]).expect("raw cold");
+        let cached = server.candidates.read().clone().expect("cached entry");
+        let raw_warm = raw_cb(&server, &[]).expect("raw warm");
+        assert_eq!(raw_cold, raw_warm);
+        assert!(Arc::ptr_eq(
+            &cached,
+            server.candidates.read().as_ref().unwrap()
+        ));
+
+        let val_warm = (handler.callback())(&server, &[]).expect("value warm");
+        assert_eq!(raw_cold, serde_json::to_vec(&val_warm).unwrap());
+        assert_eq!(val_warm[0]["votes"], "42");
+        assert_eq!(val_warm[0]["active"], Value::Bool(true));
+        assert!(Arc::ptr_eq(
+            &cached,
+            server.candidates.read().as_ref().unwrap()
+        ));
+
+        // Update candidate at same height -> new pinned view invalidates candidates
+        // while keeping the byte-verified NeoToken deployment cached.
+        store_candidate_state(&mut store, &candidate, true, BigInt::from(99));
+        let raw_updated = raw_cb(&server, &[]).expect("raw updated");
+        let parsed: Value = serde_json::from_slice(&raw_updated).unwrap();
+        assert_eq!(parsed[0]["votes"], "99");
+        assert!(!Arc::ptr_eq(
+            &cached,
+            server.candidates.read().as_ref().unwrap()
+        ));
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -801,4 +917,55 @@ async fn get_native_contracts_omits_inactive_hardfork_contracts() {
         }),
         "Treasury not yet persisted before HF_Faun must be omitted from getnativecontracts"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn get_native_contracts_raw_matches_value_and_invalidates_on_commit() {
+    use neo_execution::native::{ContractManagement, NativeContract, NeoToken};
+    use neo_primitives::codec::{BinaryWriter, Serializable};
+
+    let system = test_system();
+    let server = RpcServer::new(Arc::clone(&system), RpcServerConfig::default());
+    let handlers = RpcServerBlockchain::register_handlers();
+    let handler = find_handler(&handlers, "getnativecontracts");
+    let raw_cb = handler
+        .raw_callback()
+        .expect("getnativecontracts registers raw callback");
+
+    let raw_first = raw_cb(&server, &[]).expect("cold raw");
+    let val_warm = (handler.callback())(&server, &[]).expect("warm value");
+    assert_eq!(raw_first, serde_json::to_vec(&val_warm).unwrap());
+    let raw_warm = raw_cb(&server, &[]).expect("warm raw");
+    assert_eq!(raw_warm, raw_first);
+
+    // Mutate NeoToken update_counter in storage and verify the pinned-view cache invalidates.
+    let neo_hash = NeoToken::contract_hash();
+    {
+        let mut store = system.context().store_snapshot_cache();
+        let mut state = ContractManagement::get_contract_from_store_cache(&store, &neo_hash)
+            .expect("read neo")
+            .expect("neo deployed");
+        state.update_counter += 1;
+        let mut w = BinaryWriter::new();
+        state.serialize(&mut w).expect("serialize");
+        let mut key = vec![8u8];
+        key.extend_from_slice(&neo_hash.to_bytes());
+        store.update(
+            StorageKey::new(ContractManagement::ID, key),
+            StorageItem::from_bytes(w.into_bytes()),
+        );
+        store.commit();
+    }
+
+    let raw_after = raw_cb(&server, &[]).expect("raw after commit");
+    assert_ne!(raw_after, raw_first);
+    let val_after = (handler.callback())(&server, &[]).expect("val after commit");
+    assert_eq!(raw_after, serde_json::to_vec(&val_after).unwrap());
+    let neo_entry = val_after
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["manifest"]["name"] == "NeoToken")
+        .expect("NeoToken entry");
+    assert_eq!(neo_entry["updatecounter"].as_u64(), Some(1));
 }

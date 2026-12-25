@@ -128,6 +128,235 @@ async fn get_peers_roundtrips_into_client_model() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn get_version_policy_uses_one_view_across_echidna() {
+    use neo_storage::persistence::ReadOnlyStoreGeneric;
+    use parking_lot::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+    for mut settings in [ProtocolSettings::mainnet(), ProtocolSettings::testnet()] {
+        settings.seed_list.clear();
+        let activation = settings.hardforks[&Hardfork::HfEchidna];
+        let defaults = [
+            settings.time_per_block().as_millis() as u64,
+            u64::from(settings.max_traceable_blocks),
+            u64::from(settings.max_valid_until_block_increment),
+        ];
+        let system = test_system_with(settings.clone());
+        let server = RpcServer::new(system.clone(), RpcServerConfig::default());
+        let stage = |height| {
+            let store = system.context().store_snapshot_cache();
+            LedgerContract::new()
+                .set_current_block_state(store.data_cache(), &UInt256::zero(), height)
+                .unwrap();
+            store
+        };
+        let mut state = stage(activation - 1);
+        // Populate only this isolated store's PolicyContract rows (prefixes 21–23).
+        for (prefix, value) in [(21, 13_000u32), (22, 5_800), (23, 2_101_000)] {
+            let key = StorageKey::create(PolicyContract::ID, prefix);
+            let item = StorageItem::from_bytes(value.to_le_bytes().to_vec());
+            if state.try_get(&key).is_some() {
+                state.try_update(key, item).unwrap();
+            } else {
+                state.try_add(key, item).unwrap();
+            }
+        }
+        state.commit();
+        let snapshots = Arc::new(AtomicUsize::new(0));
+        let pending = Arc::new(Mutex::new(None::<StoreCache>));
+        let count = snapshots.clone();
+        let change = pending.clone();
+        system.store().on_new_snapshot(Box::new(move |_, _| {
+            count.fetch_add(1, SeqCst);
+            let next = change.lock().take();
+            if let Some(mut next) = next {
+                next.commit();
+            }
+        }));
+        let read = || {
+            snapshots.store(0, SeqCst);
+            let value = RpcServerNode::get_version(&server, &[]).unwrap();
+            let p = &value["protocol"];
+            assert_eq!(p["network"], settings.network);
+            let fields = [
+                "msperblock",
+                "maxtraceableblocks",
+                "maxvaliduntilblockincrement",
+            ]
+            .map(|name| p[name].as_u64().unwrap());
+            (fields, snapshots.load(SeqCst))
+        };
+        let before = read();
+        assert_eq!(before.0, [13_000, 2_101_000, 5_800]);
+        // Runtime accessors retain the activation gate even when Policy rows
+        // already exist. The v3.11.6 getversion projection ignores that gate.
+        let individual = || {
+            [
+                system.time_per_block().unwrap().as_millis() as u64,
+                u64::from(system.max_traceable_blocks().unwrap()),
+                u64::from(system.max_valid_until_block_increment().unwrap()),
+            ]
+        };
+        assert_eq!(individual(), defaults);
+        stage(activation).commit();
+        let at = read();
+        assert_eq!(at.0, before.0);
+        assert_eq!(individual(), at.0);
+        stage(activation + 1).commit();
+        let after = read();
+        assert_eq!(after.0, at.0);
+
+        // Commit a different read view just after snapshot acquisition. A
+        // single version response must not mix the two sets of fields.
+        stage(activation - 1).commit();
+        let mut changed = stage(activation);
+        for (prefix, value) in [(21, 12_000u32), (22, 5_900), (23, 2_102_000)] {
+            changed
+                .try_update(
+                    StorageKey::create(PolicyContract::ID, prefix),
+                    StorageItem::from_bytes(value.to_le_bytes().to_vec()),
+                )
+                .unwrap();
+        }
+        *pending.lock() = Some(changed);
+        let overlap = read();
+        assert!(pending.lock().is_none());
+        let next = read();
+        assert_eq!(overlap.0, before.0);
+        assert_eq!(next.0, [12_000, 2_102_000, 5_900]);
+        assert_eq!([before.1, at.1, after.1, overlap.1, next.1], [1; 5]);
+
+        // Corrupt rows fail the RPC. The individual accessors keep their
+        // historical fallback for the affected field.
+        let mut expected = next.0;
+        for (i, prefix) in [21, 23, 22].into_iter().enumerate() {
+            let key = StorageKey::create(PolicyContract::ID, prefix);
+            expected[i] = defaults[i];
+            for bytes in [vec![0xff], vec![0, 0, 0, 0, 1]] {
+                let mut state = system.context().store_snapshot_cache();
+                state
+                    .try_update(key.clone(), StorageItem::from_bytes(bytes))
+                    .unwrap();
+                state.commit();
+                assert_eq!(
+                    RpcServerNode::get_version(&server, &[]).unwrap_err().code(),
+                    -32603
+                );
+                assert_eq!(individual(), expected);
+            }
+            for (bytes, value) in [
+                (vec![], 0),
+                (vec![0xff, 0xff, 0xff, 0xff, 0], u64::from(u32::MAX)),
+            ] {
+                let mut state = system.context().store_snapshot_cache();
+                state
+                    .try_update(key.clone(), StorageItem::from_bytes(bytes))
+                    .unwrap();
+                state.commit();
+                let mut with_value = expected;
+                with_value[i] = value;
+                assert_eq!(read(), (with_value, 1));
+            }
+            let mut state = system.context().store_snapshot_cache();
+            state.try_delete(key).unwrap();
+            state.commit();
+            assert_eq!(read(), (expected, 1));
+            assert_eq!(individual(), expected);
+        }
+        assert_eq!(expected, defaults);
+
+        let current = StorageKey::create(
+            LedgerContract::ID,
+            neo_execution::native::ledger_contract::PREFIX_CURRENT_BLOCK,
+        );
+        let blockchain = crate::RpcServerBlockchain::register_handlers();
+        let count = find_handler(&blockchain, "getblockcount").callback();
+        for delete in [false, true] {
+            let mut state = system.context().store_snapshot_cache();
+            if delete {
+                state.try_delete(current.clone()).unwrap();
+            } else {
+                state
+                    .try_update(current.clone(), StorageItem::from_bytes(vec![0xff]))
+                    .unwrap();
+            }
+            state.commit();
+            assert_eq!(read(), (defaults, 1));
+            assert_eq!(count(&server, &[]).unwrap_err().code(), -32603);
+            assert!(system.time_per_block().is_err());
+            assert!(system.max_traceable_blocks().is_err());
+            assert!(system.max_valid_until_block_increment().is_err());
+        }
+        drop(server);
+        system.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn get_version_raw_preserves_wire_shape_and_dynamic_fields() {
+    let handlers = RpcServerNode::register_handlers();
+    let handler = find_handler(&handlers, "getversion");
+    assert!(!handler.is_inline_safe());
+    let raw = handler.raw_callback().expect("direct version writer");
+    for mut settings in [ProtocolSettings::mainnet(), ProtocolSettings::testnet()] {
+        settings.seed_list = vec!["synthetic-λ-\"\\\n".repeat(300)];
+        let expected_committee: Vec<_> = settings
+            .standby_committee
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        let expected_forks: Vec<_> = Hardfork::all()
+            .iter()
+            .filter_map(|fork| {
+                settings.hardforks.get(fork).map(|height| {
+                    json!({
+                        "name": format!("{fork:?}").trim_start_matches("Hf"),
+                        "blockheight": height,
+                    })
+                })
+            })
+            .collect();
+        let system = test_system_with(settings.clone());
+        let mut server = RpcServer::new(system.clone(), RpcServerConfig::default());
+        let local = RpcServerNode::fetch_local_node(&server).unwrap();
+        for (port, limit, enabled) in [(0, 1, false), (u16::MAX, 42, true)] {
+            local.set_port(port);
+            server.update_settings(RpcServerConfig {
+                max_iterator_result_items: limit,
+                session_enabled: enabled,
+                ..Default::default()
+            });
+            let expected = json!({
+                "tcpport": port,
+                "nonce": local.nonce,
+                "useragent": local.user_agent,
+                "rpc": {"maxiteratorresultitems":limit,"sessionenabled":enabled},
+                "protocol": {
+                    "addressversion": settings.address_version,
+                    "network": settings.network,
+                    "validatorscount": settings.validators_count,
+                    "msperblock": settings.time_per_block().as_millis() as u64,
+                    "maxtraceableblocks": settings.max_traceable_blocks,
+                    "maxvaliduntilblockincrement": settings.max_valid_until_block_increment,
+                    "maxtransactionsperblock": settings.max_transactions_per_block,
+                    "memorypoolmaxtransactions": settings.memory_pool_max_transactions,
+                    "initialgasdistribution": settings.initial_gas_distribution,
+                    "hardforks": expected_forks,
+                    "standbycommittee": expected_committee,
+                    "seedlist": settings.seed_list,
+                }
+            });
+            let expected_bytes = serde_json::to_vec(&expected).unwrap();
+            assert_eq!(raw(&server, &[]).unwrap(), expected_bytes);
+            let value = handler.callback()(&server, &[]).unwrap();
+            assert_eq!(serde_json::to_vec(&value).unwrap(), expected_bytes);
+        }
+        drop(server);
+        system.shutdown().await.unwrap();
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn get_version_contains_expected_fields() {
     let system = test_system();
@@ -329,7 +558,7 @@ async fn send_raw_transaction_rejects_invalid_transaction_bytes() {
         rpc_error
             .data()
             .unwrap_or_default()
-            .contains("Invalid transaction")
+            .contains("Invalid Transaction Format")
     );
 }
 
@@ -704,6 +933,6 @@ async fn submit_block_rejects_invalid_block_bytes() {
         rpc_error
             .data()
             .unwrap_or_default()
-            .contains("Invalid block")
+            .contains("Invalid Block Format:")
     );
 }

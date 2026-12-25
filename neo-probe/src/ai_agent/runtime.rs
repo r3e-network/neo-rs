@@ -19,7 +19,7 @@ use async_trait::async_trait;
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 use tokio::sync::{Notify, mpsc};
@@ -47,6 +47,64 @@ pub struct PeerObservation {
     pub connected_peers: u64,
     /// Maximum block height advertised across connected peers.
     pub max_peer_height: u64,
+}
+
+/// Counts and heights must come from a single successful read. A disconnected
+/// sample has a known count, but no advertised chain height.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PeerSample {
+    pub(crate) connected_peers: u32,
+    pub(crate) max_peer_height: Option<u32>,
+    observed_at_unix_ms: u64,
+}
+
+impl PeerSample {
+    pub(crate) fn checked(peers: PeerObservation, at: u64) -> Option<Self> {
+        let connected_peers = u32::try_from(peers.connected_peers).ok()?;
+        let height = u32::try_from(peers.max_peer_height).ok()?;
+        Some(Self {
+            connected_peers,
+            max_peer_height: (connected_peers > 0).then_some(height),
+            observed_at_unix_ms: at,
+        })
+    }
+}
+
+fn add_peer_evidence(
+    fields: &mut BTreeMap<String, Value>,
+    peers: Option<PeerSample>,
+    local_height: Option<u32>,
+) {
+    // Discard any caller-provided values for fields owned by the sampler.
+    for name in [
+        "connected_peers",
+        "peer_observed_at_unix_ms",
+        "max_peer_height",
+        "network_height",
+    ] {
+        fields.remove(name);
+    }
+    fields.insert(
+        "peer_observation_available".to_string(),
+        json!(peers.is_some()),
+    );
+    if let Some(peers) = peers {
+        fields.insert("connected_peers".to_string(), json!(peers.connected_peers));
+        fields.insert(
+            "peer_observed_at_unix_ms".to_string(),
+            json!(peers.observed_at_unix_ms),
+        );
+        if let Some(height) = peers.max_peer_height {
+            fields.insert("max_peer_height".to_string(), json!(height));
+            if let Some(local) = local_height {
+                fields.insert("network_height".to_string(), json!(local.max(height)));
+            }
+        }
+    }
+}
+
+fn is_fresh(observed: u64, now: u64, ttl: u64) -> bool {
+    now.checked_sub(observed).is_some_and(|age| age <= ttl)
 }
 
 /// Raw unsigned transaction bytes paired with their canonical hex hash.
@@ -294,6 +352,10 @@ pub fn action_request(
     }
 }
 
+fn is_on_demand(item: &EvidenceItem) -> bool {
+    item.fields().get("on_demand").and_then(Value::as_bool) == Some(true)
+}
+
 fn consensus_observation(
     item: &EvidenceItem,
     now: u64,
@@ -385,7 +447,7 @@ pub use hosts::{
     NoopConsensusHost, NoopNetworkDefenseHost, NoopResourceHealthHost, NoopRpcShieldHost,
     ProbeHost, ResourceHealthHost, RpcShieldHost, RuntimeConfig, RuntimeHost,
 };
-pub use status::{AiAgentStatusSnapshot, DiagnoseNowReport, EvidenceQueueStats};
+pub use status::{AiAgentStatusSnapshot, DiagnoseNowReport, EvidenceQueueStats, SyncAssessment};
 pub(crate) use worker::SharedModelProvider;
 pub use worker::{
     NodeModelProvider, RuntimeInner, WorkerEvent, WorkerInput, WorkerState, build_model_provider,

@@ -421,12 +421,12 @@ impl EpisodicMemoryLedger {
         if cap == 0 || self.window.is_empty() {
             return Vec::new();
         }
-        let terms: Vec<String> = query
+        let mut terms = query
             .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
             .filter(|t| !t.is_empty())
             .map(str::to_ascii_lowercase)
-            .collect();
-        if terms.is_empty() {
+            .peekable();
+        if terms.peek().is_none() {
             return self.window.iter().rev().take(cap).cloned().collect();
         }
 
@@ -446,24 +446,35 @@ impl EpisodicMemoryLedger {
         let k1 = 1.2_f64;
         let b = 0.75_f64;
 
-        let mut scored: Vec<(f64, u64, &EpisodicRecord)> = self
-            .window
-            .iter()
-            .zip(docs.iter())
-            .filter_map(|(rec, doc)| {
-                let mut score = 0.0_f64;
-                let dl = doc.len() as f64;
-                for term in &terms {
-                    let tf = doc.matches(term.as_str()).count() as f64;
-                    if tf == 0.0 {
-                        continue;
-                    }
-                    let df = docs.iter().filter(|d| d.contains(term.as_str())).count() as f64;
-                    let idf = ((n - df + 0.5) / (df + 0.5) + 1.0).ln();
-                    score += idf * (tf * (k1 + 1.0)) / (tf + k1 * (1.0 - b + b * dl / avg_dl));
+        // Each document contributes its term frequency once per query term.
+        // Count documents with matches in the same pass instead of scanning
+        // the entire window again for every hit. Keep the original term order,
+        // including duplicates, so floating-point scoring and ties are stable.
+        let mut scores = vec![0.0; docs.len()];
+        let mut frequencies = vec![0; docs.len()];
+        for term in terms {
+            let mut matching = 0;
+            for (doc, tf) in docs.iter().zip(&mut frequencies) {
+                *tf = doc.matches(term.as_str()).count();
+                matching += usize::from(*tf > 0);
+            }
+            if matching == 0 {
+                continue;
+            }
+            let df = matching as f64;
+            let idf = ((n - df + 0.5) / (df + 0.5) + 1.0).ln();
+            for ((score, doc), &count) in scores.iter_mut().zip(&docs).zip(&frequencies) {
+                if count != 0 {
+                    let tf = count as f64;
+                    let dl = doc.len() as f64;
+                    *score += idf * (tf * (k1 + 1.0)) / (tf + k1 * (1.0 - b + b * dl / avg_dl));
                 }
-                (score > 0.0).then_some((score, rec.sequence, rec))
-            })
+            }
+        }
+        let mut scored: Vec<_> = scores
+            .into_iter()
+            .zip(&self.window)
+            .filter_map(|(score, rec)| (score > 0.0).then_some((score, rec.sequence, rec)))
             .collect();
 
         scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
@@ -638,6 +649,88 @@ impl AdaptivePolicyTuner {
 mod tests {
     use super::*;
     use crate::ai_agent::constitution::AiConstitution;
+
+    fn episodes(summaries: impl IntoIterator<Item = String>) -> EpisodicMemoryLedger {
+        let mut ledger = EpisodicMemoryLedger::in_memory();
+        for summary in summaries {
+            ledger
+                .append_outcome(EpisodeInput {
+                    timestamp_unix_ms: 1_000,
+                    observed_height: 100,
+                    anomaly: AnomalyKind::P2pPeerMisbehavior,
+                    action: OperationalAction::QuarantinePeerIp,
+                    origin: DecisionOrigin::DeterministicDetector,
+                    lease_duration_ms: 60_000,
+                    pre_sli_bps: 7_200,
+                    post_sli_bps: 9_100,
+                    verdict: EpisodeVerdict::Improved,
+                    summary,
+                })
+                .unwrap();
+        }
+        ledger
+    }
+
+    #[test]
+    fn episodic_query_preserves_term_weight_substrings_recency_and_window() {
+        let ledger = episodes(["cat", "dog", "cat", "dog"].map(str::to_owned));
+        let before = ledger.stats();
+        let rank = |q, k| {
+            ledger
+                .query_episodes(q, k)
+                .into_iter()
+                .map(|r| r.sequence)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(rank("CAT dog", 4), [3, 2, 1, 0]);
+        assert_eq!(rank("cat dog cat", 4), [2, 0, 3, 1]);
+        assert_eq!(rank("og", 4), [3, 1]);
+        assert_eq!(rank("!!!", 2), [3, 2]);
+        assert_eq!(rank("", usize::MAX), [3, 2, 1, 0]);
+        assert!(rank("peers_unmatched", 4).is_empty());
+        assert!(rank("peer", 0).is_empty());
+        assert_eq!(ledger.stats(), before);
+
+        let full = episodes((0..=MAX_MEMORY_EPISODES).map(|_| "common".to_string()));
+        let all = full.query_episodes("common peer", usize::MAX);
+        assert_eq!(all.len(), MAX_MEMORY_EPISODES);
+        assert_eq!(all[0].sequence, MAX_MEMORY_EPISODES as u64);
+        assert_eq!(all.last().unwrap().sequence, 1);
+    }
+
+    #[test]
+    #[ignore = "offline synthetic episodic recall timings"]
+    fn episodic_query_timing() {
+        let ledger = episodes(
+            (0..MAX_MEMORY_EPISODES).map(|i| format!("common flooding peer bucket_{}", i % 8)),
+        );
+        for query in [
+            "",
+            "peer",
+            "bucket_3",
+            "common PEER common bucket_2",
+            "peer ".repeat(32).as_str(),
+        ] {
+            let mut timings = Vec::new();
+            let mut seq_sum = 0;
+            for _ in 0..7 {
+                let start = std::time::Instant::now();
+                let results = ledger.query_episodes(std::hint::black_box(query), 50);
+                timings.push(start.elapsed().as_micros());
+                seq_sum = results
+                    .iter()
+                    .enumerate()
+                    .map(|(i, r)| (i as u64 + 1) * r.sequence)
+                    .sum::<u64>();
+            }
+            timings.sort_unstable();
+            eprintln!(
+                "query_bytes={} median_us={} seq_sum={seq_sum}",
+                query.len(),
+                timings[3]
+            );
+        }
+    }
 
     #[test]
     fn episodic_ledger_persists_hash_chain_redacts_secrets_and_ranks_queries() {

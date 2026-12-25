@@ -2,7 +2,10 @@
 
 use crate::application_logs::ApplicationLogsService;
 use crate::rpc_error::RpcError;
-use crate::rpc_helpers::{expect_hex_hash_param, internal_error, invalid_params};
+use crate::rpc_helpers::{
+    expect_hex_hash_param, internal_error, invalid_params, invalid_read_text, invalid_read_value,
+    required_read_hash,
+};
 use crate::rpc_server::{RpcHandler, RpcServer};
 use neo_execution::native::ledger_contract::{HashOrIndex, LedgerContract};
 use neo_primitives::TriggerType;
@@ -23,11 +26,22 @@ pub struct RpcServerApplicationLogs;
 impl RpcServerApplicationLogs {
     /// Registers the `ApplicationLogs` RPC handlers.
     pub fn register_handlers() -> Vec<RpcHandler> {
-        super::rpc_handlers![
+        let mut handlers = super::rpc_handlers![
             "getapplicationlog" => Self::get_application_log,
             "experimental_debugtracetransaction" => Self::debug_trace_transaction,
             "experimental_debugtraceblock" => Self::debug_trace_block,
-        ]
+        ];
+        for handler in &mut handlers {
+            if handler.descriptor().name == "getapplicationlog" {
+                let current = std::mem::replace(
+                    handler,
+                    RpcHandler::new(handler.descriptor().clone(), handler.callback()),
+                );
+                *handler =
+                    current.with_raw_callback(std::sync::Arc::new(Self::get_application_log_raw));
+            }
+        }
+        handlers
     }
 
     fn parse_trace_format(params: &[Value]) -> Result<bool, RpcError> {
@@ -292,34 +306,67 @@ impl RpcServerApplicationLogs {
         })
     }
 
-    fn get_application_log(server: &RpcServer, params: &[Value]) -> Result<Value, RpcError> {
-        let hash = expect_hex_hash_param(params, 0, "getapplicationlog")?;
-        let trigger_filter = match params.get(1) {
-            None | Some(Value::Null) => None,
-            Some(Value::String(v)) if v.is_empty() => None,
-            Some(Value::String(v)) => {
-                let parsed = TriggerType::from_str(v)
-                    .map_err(|_| invalid_params(format!("Invalid trigger type: {v}")))?;
-                Some(parsed)
-            }
-            _ => {
-                return Err(invalid_params(
-                    "getapplicationlog expects string parameter 2",
-                ));
-            }
-        };
-
+    fn parse_application_log_request(
+        server: &RpcServer,
+        params: &[Value],
+    ) -> Result<
+        (
+            neo_primitives::UInt256,
+            std::sync::Arc<ApplicationLogsService>,
+            Option<TriggerType>,
+        ),
+        RpcError,
+    > {
+        let hash = required_read_hash(params, 0, "hash")?;
         let service = server
             .system()
             .get_service::<ApplicationLogsService>()
-            .map_err(|e| internal_error(e.to_string()))?
-            .ok_or_else(|| {
-                RpcError::method_not_found().with_data("ApplicationLogs service not available")
-            })?;
+            .map_err(internal_error)?;
+        let trigger_filter = match params.get(1) {
+            None | Some(Value::Null) => None,
+            Some(Value::String(text)) if text.is_empty() => None,
+            Some(value) => {
+                let Some(trigger) = value
+                    .as_str()
+                    // The longest trigger name is Verification. Avoid copying a
+                    // potentially large input into the parser's error message.
+                    .filter(|text| text.len() <= "Verification".len())
+                    .and_then(|text| TriggerType::from_str(text).ok())
+                else {
+                    // C# LogReader resolves the container first. Only bad filters
+                    // need a separate presence check; never read a valid log twice.
+                    if let Some(service) = &service
+                        && !service.has_application_log(&hash).map_err(internal_error)?
+                    {
+                        return Err(RpcError::unknown_script_container());
+                    }
+                    return Err(match value {
+                        Value::String(text) => invalid_read_text("Invalid trigger type", text),
+                        _ => invalid_read_value("Invalid trigger type", value),
+                    });
+                };
+                Some(trigger)
+            }
+        };
+        let service = service.ok_or_else(|| {
+            RpcError::method_not_found().with_data("ApplicationLogs service not available")
+        })?;
+        Ok((hash, service, trigger_filter))
+    }
 
+    fn get_application_log(server: &RpcServer, params: &[Value]) -> Result<Value, RpcError> {
+        let (hash, service, trigger_filter) = Self::parse_application_log_request(server, params)?;
+        Self::get_application_log_parsed(&hash, &service, trigger_filter)
+    }
+
+    fn get_application_log_parsed(
+        hash: &neo_primitives::UInt256,
+        service: &ApplicationLogsService,
+        trigger_filter: Option<TriggerType>,
+    ) -> Result<Value, RpcError> {
         let mut raw = service
-            .get_block_log(&hash)
-            .or_else(|| service.get_transaction_log(&hash))
+            .get_application_log(hash)
+            .map_err(internal_error)?
             .ok_or_else(RpcError::unknown_script_container)?;
 
         if let Some(filter) = trigger_filter
@@ -335,6 +382,18 @@ impl RpcServerApplicationLogs {
         }
         Ok(raw)
     }
+
+    fn get_application_log_raw(server: &RpcServer, params: &[Value]) -> Result<Vec<u8>, RpcError> {
+        let (hash, service, trigger_filter) = Self::parse_application_log_request(server, params)?;
+        if trigger_filter.is_some() {
+            let value = Self::get_application_log_parsed(&hash, &service, trigger_filter)?;
+            return serde_json::to_vec(&value).map_err(internal_error);
+        }
+        service
+            .get_application_log_raw(&hash)
+            .map_err(internal_error)?
+            .ok_or_else(RpcError::unknown_script_container)
+    }
 }
 
 #[cfg(test)]
@@ -342,6 +401,18 @@ mod tests {
     use super::*;
     use crate::test_support::{find_handler, test_system};
     use neo_primitives::UInt256;
+    use neo_storage::persistence::{Store, providers::MemoryStore};
+    use std::sync::Arc;
+
+    fn log_server() -> (RpcServer, Arc<MemoryStore>) {
+        let node = test_system();
+        let store = Arc::new(MemoryStore::new());
+        let service = ApplicationLogsService::new(Default::default(), store.clone());
+        node.add_service::<ApplicationLogsService, _>(service)
+            .unwrap();
+        let server = RpcServer::new(node, Default::default());
+        (server, store)
+    }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn get_application_log_rejects_invalid_trigger_type() {
@@ -367,6 +438,97 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn get_application_log_parameters_are_typed_and_bounded() {
+        let (server, store) = log_server();
+        let call =
+            |params: &[Value]| RpcServerApplicationLogs::get_application_log(&server, params);
+        let hash = UInt256::zero();
+        let id = json!(hash.to_string());
+        let mut batch = store.snapshot();
+        let writer = Arc::get_mut(&mut batch).unwrap();
+        writer
+            .put(
+                [[0x41].as_slice(), hash.as_byte_slice()].concat(),
+                br#"{"executions":[{"trigger":"Application"},{"trigger":"Verification"}]}"#
+                    .to_vec(),
+            )
+            .unwrap();
+        writer.try_commit().unwrap();
+        drop(batch);
+
+        for (params, detail) in [
+            (json!([]), "Required parameter 'hash' is missing"),
+            (json!([null, "?"]), "Required parameter 'hash' is missing"),
+            (json!(["bad", "?"]), "Invalid UInt256: \"bad\""),
+            (json!([true]), "Invalid UInt256: true"),
+            (json!([{"x":1}]), r#"Invalid UInt256: {"x":1}"#),
+            (json!(["?".repeat(16_384)]), "Invalid UInt256"),
+            (json!([id, 0]), "Invalid trigger type: 0"),
+            (json!([id, true]), "Invalid trigger type: true"),
+            (
+                json!([id, " Application "]),
+                "Invalid trigger type:  Application ",
+            ),
+            (json!([id, {}]), "Invalid trigger type: {}"),
+            (
+                json!([id, ["Application"]]),
+                r#"Invalid trigger type: ["Application"]"#,
+            ),
+            (json!([id, "?".repeat(16_384)]), "Invalid trigger type"),
+        ] {
+            let err = call(params.as_array().unwrap()).unwrap_err();
+            assert_eq!(err.code(), -32602);
+            assert_eq!(err.data(), Some(detail));
+        }
+        let filtered = call(&[id.clone(), json!("application")]).unwrap();
+        assert_eq!(filtered["executions"], json!([{"trigger":"Application"}]));
+        assert_eq!(
+            call(&[id, Value::Null]).unwrap()["executions"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn get_application_log_checks_presence_only_for_invalid_filters() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+        let (server, store) = log_server();
+        let hash = UInt256::zero();
+        let id = json!(hash.to_string());
+        let snapshots = Arc::new(AtomicUsize::new(0));
+        let seen = snapshots.clone();
+        store.on_new_snapshot(Box::new(move |_, _| {
+            seen.fetch_add(1, SeqCst);
+        }));
+        let error = |filter| {
+            snapshots.store(0, SeqCst);
+            let err = RpcServerApplicationLogs::get_application_log(&server, &[id.clone(), filter])
+                .unwrap_err();
+            assert_eq!(snapshots.load(SeqCst), 1);
+            err.code()
+        };
+        assert_eq!(error(json!("bad")), -105);
+        assert_eq!(error(json!(false)), -105);
+        // An indexed but unreadable block is still present. Its payload
+        // must not be accepted as log data by the normal read path.
+        let mut batch = store.snapshot();
+        let writer = Arc::get_mut(&mut batch).unwrap();
+        writer
+            .put(
+                [[0x40].as_slice(), hash.as_byte_slice()].concat(),
+                b"{bad".to_vec(),
+            )
+            .unwrap();
+        writer.try_commit().unwrap();
+        drop(batch);
+        assert_eq!(error(json!("bad")), -32602);
+        assert_eq!(error(json!("Application")), -105);
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn get_application_log_without_service_returns_method_not_found() {
         let server = RpcServer::new(test_system(), Default::default());
@@ -376,6 +538,90 @@ mod tests {
         let params = [Value::String(UInt256::zero().to_string())];
         let err = (handler.callback())(&server, &params).expect_err("service unavailable");
         assert_eq!(err.code(), -32601);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn get_application_log_falls_back_in_the_original_snapshot() {
+        use parking_lot::Mutex;
+
+        let (server, store) = log_server();
+        let hash = UInt256::zero();
+        let params = [json!(hash.to_string())];
+        let key = |prefix| [[prefix].as_slice(), hash.as_byte_slice()].concat();
+        let read = || RpcServerApplicationLogs::get_application_log(&server, &params);
+        assert_eq!(read().unwrap_err().code(), -105);
+
+        let mut first = store.snapshot();
+        let writer = Arc::get_mut(&mut first).unwrap();
+        writer.put(key(0x40), b"{bad".to_vec()).unwrap();
+        writer.put(key(0x41), br#"{"tx":1}"#.to_vec()).unwrap();
+        writer.try_commit().unwrap();
+        drop(first);
+
+        // Publish the replacement just after the reader pins its first view.
+        // The newer transaction must never win over the newer block.
+        let mut next = store.snapshot();
+        let writer = Arc::get_mut(&mut next).unwrap();
+        writer.put(key(0x40), br#"{"block":2}"#.to_vec()).unwrap();
+        writer.put(key(0x41), br#"{"tx":2}"#.to_vec()).unwrap();
+        let pending = Mutex::new(Some(next));
+        store.on_new_snapshot(Box::new(move |_, _| {
+            if let Some(mut next) = pending.lock().take() {
+                Arc::get_mut(&mut next).unwrap().try_commit().unwrap();
+            }
+        }));
+        assert_eq!(read().unwrap(), json!({"tx":1}));
+        assert_eq!(read().unwrap(), json!({"block":2}));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn get_application_log_checks_only_the_resolved_container_identity() {
+        let (server, store) = log_server();
+        let hash = UInt256::from([0xab; 32]);
+        let id = hash.to_string();
+        let other = UInt256::zero().to_string();
+        let read = |block: Option<Value>, tx: Value| {
+            let mut batch = store.snapshot();
+            let writer = Arc::get_mut(&mut batch).unwrap();
+            let key = |prefix| [[prefix].as_slice(), hash.as_byte_slice()].concat();
+            if let Some(log) = block {
+                writer
+                    .put(key(0x40), serde_json::to_vec(&log).unwrap())
+                    .unwrap();
+            } else {
+                writer.delete(key(0x40)).unwrap();
+            }
+            writer
+                .put(key(0x41), serde_json::to_vec(&tx).unwrap())
+                .unwrap();
+            writer.try_commit().unwrap();
+            RpcServerApplicationLogs::get_application_log(&server, &[json!(id)])
+        };
+
+        let tx = json!({"txid": id[2..].to_ascii_uppercase(), "blockhash": other});
+        let block = json!({"blockhash": id.to_ascii_uppercase(), "txid": other});
+        assert_eq!(read(None, tx.clone()).unwrap(), tx);
+        assert_eq!(read(Some(block.clone()), tx.clone()).unwrap(), block);
+        for bad in [
+            json!({"blockhash": other}),
+            json!({"blockhash": false}),
+            json!({"txid": id}),
+        ] {
+            // A decoded but conflicting block must not fall back to the valid tx.
+            let err = read(Some(bad), tx.clone()).unwrap_err();
+            assert_eq!(err.code(), -32603);
+            assert!(!err.to_string().contains(&other));
+        }
+        for bad in [
+            json!({"txid": other, "blockhash": id}),
+            json!({"txid": format!("{id}00")}),
+            json!({"txid": null, "blockhash": id}),
+        ] {
+            assert_eq!(read(None, bad).unwrap_err().code(), -32603);
+        }
+        let legacy = json!({"txid": null, "executions": []});
+        assert_eq!(read(None, legacy.clone()).unwrap(), legacy);
+        assert_eq!(read(None, tx.clone()).unwrap(), tx);
     }
 
     #[test]
@@ -527,5 +773,75 @@ mod tests {
                 .iter()
                 .any(|e| e["syscall"] == "System.Runtime.Platform" && e["count"] == 1)
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn get_application_log_raw_matches_dom_path_and_checks_identity() {
+        let (server, store) = log_server();
+        let handlers = RpcServerApplicationLogs::register_handlers();
+        let handler = find_handler(&handlers, "getapplicationlog");
+        let raw_cb = handler
+            .raw_callback()
+            .expect("getapplicationlog raw callback");
+
+        let tx_hash = UInt256::from([0x11; 32]);
+        let payload = json!({
+            "txid": tx_hash.to_string(),
+            "executions": [
+                { "trigger": "Application", "vmstate": "HALT", "gasconsumed": "1000", "stack": [], "notifications": [] },
+                { "trigger": "OnPersist", "vmstate": "HALT", "gasconsumed": "0", "stack": [], "notifications": [] }
+            ]
+        });
+        let raw_bytes = serde_json::to_vec(&payload).unwrap();
+        let compressed =
+            neo_primitives::codec::compression::compress_zstd_level(&raw_bytes, 3).unwrap();
+        let mut tx_key = vec![0x41];
+        tx_key.extend_from_slice(tx_hash.as_byte_slice());
+        // Write a malformed block log at the same hash to verify raw path falls back to tx log identically.
+        let mut blk_key = vec![0x40];
+        blk_key.extend_from_slice(tx_hash.as_byte_slice());
+        {
+            let mut snap = store.snapshot();
+            let s = Arc::get_mut(&mut snap).unwrap();
+            s.put(blk_key, b"{corrupt".to_vec()).unwrap();
+            s.put(tx_key, compressed).unwrap();
+            s.commit();
+        }
+
+        let params = [Value::String(tx_hash.to_string())];
+        let dom = (handler.callback())(&server, &params).expect("dom log");
+        let raw = raw_cb(&server, &params).expect("raw log");
+        assert_eq!(serde_json::from_slice::<Value>(&raw).unwrap(), dom);
+
+        // Filtered read falls back cleanly and matches DOM result.
+        let filtered_params = [
+            Value::String(tx_hash.to_string()),
+            Value::String("Application".into()),
+        ];
+        let dom_filtered = (handler.callback())(&server, &filtered_params).expect("dom filtered");
+        let raw_filtered = raw_cb(&server, &filtered_params).expect("raw filtered");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&raw_filtered).unwrap(),
+            dom_filtered
+        );
+
+        // Identity conflict must fail on both paths.
+        let bad_hash = UInt256::from([0x22; 32]);
+        let mut bad_key = vec![0x41];
+        bad_key.extend_from_slice(bad_hash.as_byte_slice());
+        {
+            let mut snap = store.snapshot();
+            let s = Arc::get_mut(&mut snap).unwrap();
+            s.put(
+                bad_key,
+                serde_json::to_vec(&json!({ "txid": tx_hash.to_string(), "executions": [] }))
+                    .unwrap(),
+            )
+            .unwrap();
+            s.commit();
+        }
+        let bad_params = [Value::String(bad_hash.to_string())];
+        assert!((handler.callback())(&server, &bad_params).is_err());
+        assert!(raw_cb(&server, &bad_params).is_err());
     }
 }

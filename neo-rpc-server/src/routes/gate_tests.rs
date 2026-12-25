@@ -39,7 +39,7 @@ fn peer() -> SocketAddr {
 fn secured(settings: RpcServerConfig) -> RpcServerConfig {
     RpcServerConfig {
         rpc_user: USER.to_string(),
-        rpc_pass: PASS.to_string(),
+        rpc_pass: PASS.to_string().into(),
         ..settings
     }
 }
@@ -174,6 +174,7 @@ impl Harness {
         let handler_calls = Arc::new(AtomicUsize::new(0));
         let calls = Arc::clone(&handler_calls);
         let system = test_system();
+        let health_system = Arc::downgrade(&system);
         let mut server = RpcServer::new(system, settings.clone());
         server.register_handlers(vec![RpcHandler::new(
             RpcMethodDescriptor::new("echo"),
@@ -188,6 +189,7 @@ impl Harness {
         let rate_limiter = build_rate_limiter(&settings);
         let routes = build_rpc_routes(
             Arc::downgrade(&server),
+            health_system,
             Arc::new(HashSet::new()),
             Arc::clone(&auth),
             settings.clone(),

@@ -6,7 +6,8 @@ use super::*;
 /// `Invalid operation`, and `UInt160`'s debug text adds a type name.
 pub(crate) fn csharp_fault_exception_message(message: &str) -> String {
     let stripped = strip_vm_diagnostic_suffix(message);
-    if is_engine_gas_fault(stripped) {
+    if is_engine_gas_fault(stripped) || is_engine_gas_fault(unwrap_interop_service_error(stripped))
+    {
         "Insufficient GAS.".to_string()
     } else if stripped == "ASSERT is executed with false result" {
         "ASSERT is executed with false result.".to_string()
@@ -212,6 +213,22 @@ mod tests {
                 "Method \"x\" with 0 parameter(s) doesn't exist in the contract 0x1234"
             ),
             "Method \"x\" with 0 parameter(s) doesn't exist in the contract 0x1234"
+        );
+    }
+
+    #[test]
+    fn interop_wrapped_gas_fault_normalizes_to_insufficient_gas() {
+        assert_eq!(
+            csharp_fault_exception_message(
+                "Interop service error: service System.Contract.Call, error: Insufficient gas: required 1000114440, available 1000000000 [ip=14 opcode=SYSCALL eval_depth=1]"
+            ),
+            "Insufficient GAS."
+        );
+        assert_eq!(
+            csharp_fault_exception_message(
+                "Interop service error: service System.Storage.Put, error: Gas exhausted: used 300, limit 100"
+            ),
+            "Insufficient GAS."
         );
     }
 }

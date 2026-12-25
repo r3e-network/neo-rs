@@ -33,6 +33,11 @@ where
         verifier: Arc<V>,
     ) -> Result<Self, OracleServiceError> {
         let mut settings = settings;
+        // Refuse MainNet + AllowPrivateHost before normalize mutates the flag.
+        settings
+            .validate_security_policy()
+            .map_err(OracleServiceError::InvalidSettings)?;
+        // Defense in depth: normalize also force-disables if override is absent.
         settings.normalize();
         Ok(Self {
             settings,
@@ -167,7 +172,13 @@ where
         }
 
         let snapshot = self.snapshots.snapshot();
-        let height = snapshot.ledger_height();
+        let height = match snapshot.ledger_height() {
+            Ok(height) => height,
+            Err(err) => {
+                tracing::warn!(target: "neo::oracle", %err, "failed to read ledger height");
+                return;
+            }
+        };
         let oracles = match snapshot.designated_oracles(height) {
             Ok(oracles) => oracles,
             Err(err) => {

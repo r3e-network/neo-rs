@@ -3,7 +3,9 @@
 //! Handles fetching URLs with SSRF protection, redirect validation,
 //! content-type checking, and response size limits.
 
-use crate::security::{SsrfGuardDnsResolver, is_ssrf_blocked_error, validate_url_for_ssrf};
+use crate::security::{
+    SsrfGuardDnsResolver, SsrfHostPolicy, is_ssrf_blocked_error, validate_url_for_ssrf_with_policy,
+};
 use crate::settings::OracleServiceSettings;
 use futures::StreamExt;
 use neo_primitives::OracleResponseCode;
@@ -13,18 +15,17 @@ use std::sync::{Arc, OnceLock};
 /// instances across requests and redirects while enforcing DNS-level SSRF checks.
 #[derive(Debug, Clone)]
 pub struct OracleHttpsProtocol {
-    /// Production client with [`SsrfGuardDnsResolver`] baked in.
+    /// Production client with strict [`SsrfGuardDnsResolver`] baked in.
     client: reqwest::Client,
-    /// Lazily initialized client used only when `allow_private_host == true`.
+    /// Lazily initialized client used when `allow_private_host == true`.
+    /// Still installs [`SsrfGuardDnsResolver`] under [`SsrfHostPolicy::AllowPrivate`].
     private_client: Arc<OnceLock<reqwest::Client>>,
 }
 
 impl OracleHttpsProtocol {
     /// Fallibly creates a new HTTPS protocol handler.
     pub fn try_new() -> Result<Self, String> {
-        let client = Self::base_client_builder()
-            .dns_resolver(Arc::new(SsrfGuardDnsResolver))
-            .build()
+        let client = Self::build_client(SsrfGuardDnsResolver::STRICT)
             .map_err(|err| format!("failed to build oracle http client: {err}"))?;
         Ok(Self {
             client,
@@ -48,7 +49,13 @@ impl OracleHttpsProtocol {
             .user_agent(format!("NeoOracleService/{version}"))
     }
 
-    /// Returns a reference to the underlying SSRF-guarded HTTP client.
+    fn build_client(resolver: SsrfGuardDnsResolver) -> Result<reqwest::Client, reqwest::Error> {
+        Self::base_client_builder()
+            .dns_resolver(Arc::new(resolver))
+            .build()
+    }
+
+    /// Returns a reference to the underlying strict SSRF-guarded HTTP client.
     pub fn client(&self) -> &reqwest::Client {
         &self.client
     }
@@ -57,8 +64,7 @@ impl OracleHttpsProtocol {
         if let Some(client) = self.private_client.get() {
             return Ok(client);
         }
-        let built = Self::base_client_builder()
-            .build()
+        let built = Self::build_client(SsrfGuardDnsResolver::ALLOW_PRIVATE)
             .map_err(|err| format!("failed to build private oracle http client: {err}"))?;
         Ok(self.private_client.get_or_init(|| built))
     }
@@ -73,9 +79,12 @@ impl OracleHttpsProtocol {
             return (OracleResponseCode::ProtocolNotSupported, String::new());
         }
 
+        let ssrf_policy = SsrfHostPolicy::from_allow_private(settings.allow_private_host);
+
         // Check URL against whitelist/blacklist and SSRF policy (including literal IPs).
+        // SSRF validation always runs — AllowPrivate only relaxes loopback/RFC1918/ULA.
         if !settings.is_url_allowed(uri.as_str())
-            || (!settings.allow_private_host && validate_url_for_ssrf(uri.as_str()).is_err())
+            || validate_url_for_ssrf_with_policy(uri.as_str(), ssrf_policy).is_err()
         {
             tracing::warn!(
                 target: "neo::oracle",
@@ -150,11 +159,10 @@ impl OracleHttpsProtocol {
                             return (OracleResponseCode::ProtocolNotSupported, String::new());
                         }
 
-                        // Check redirect URL against whitelist/blacklist and SSRF policy
+                        // Redirect targets always re-validate scheme/host SSRF policy.
                         if !settings.is_url_allowed(next_uri.as_str())
-                            || (!settings.allow_private_host
-                                && crate::security::validate_url_for_ssrf(next_uri.as_str())
-                                    .is_err())
+                            || validate_url_for_ssrf_with_policy(next_uri.as_str(), ssrf_policy)
+                                .is_err()
                         {
                             tracing::warn!(
                                 target: "neo::oracle",
@@ -389,6 +397,7 @@ mod tests {
 
         let mut settings = OracleServiceSettings {
             allow_private_host: true,
+            network: 0x3554_334E, // TestNet
             max_response_size: 96 * 1024,
             ..Default::default()
         };
@@ -428,6 +437,7 @@ mod tests {
 
         let mut settings = OracleServiceSettings {
             allow_private_host: true,
+            network: 0x3554_334E, // TestNet
             ..Default::default()
         };
         settings.url_blacklist.clear();
@@ -470,6 +480,7 @@ mod tests {
 
         let settings = OracleServiceSettings {
             allow_private_host: true,
+            network: 0x3554_334E, // TestNet
             ..Default::default()
         };
 
@@ -615,5 +626,68 @@ mod tests {
             assert_eq!(code, OracleResponseCode::ProtocolNotSupported, "url={raw}");
             assert!(body.is_empty());
         }
+    }
+
+    #[tokio::test]
+    async fn allow_private_still_blocks_metadata_and_validates_redirects() {
+        use super::{OracleHttpsProtocol, OracleResponseCode, OracleServiceSettings};
+        use crate::security::{SsrfHostPolicy, validate_url_for_ssrf_with_policy};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let allow = SsrfHostPolicy::AllowPrivate;
+        assert!(
+            validate_url_for_ssrf_with_policy("https://169.254.169.254/latest", allow).is_err()
+        );
+        assert!(
+            validate_url_for_ssrf_with_policy("https://metadata.google.internal/", allow).is_err()
+        );
+
+        // Private client must still be DNS-guarded: metadata IP literal is refused
+        // before the request is sent.
+        let mut settings = OracleServiceSettings {
+            allow_private_host: true,
+            network: 0x3554_334E, // TestNet — MainNet refuses AllowPrivateHost
+            ..Default::default()
+        };
+        settings.url_blacklist.clear();
+        let (code, _) = OracleHttpsProtocol::new()
+            .process(
+                &settings,
+                url::Url::parse("https://169.254.169.254/latest").unwrap(),
+            )
+            .await;
+        assert_eq!(code, OracleResponseCode::Forbidden);
+
+        // Redirect target is re-validated even when allow_private_host is enabled.
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let mut req_buf = [0u8; 1024];
+            let _ = socket.read(&mut req_buf).await;
+            let resp = "HTTP/1.1 302 Found\r\nLocation: https://169.254.169.254/latest\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            socket.write_all(resp.as_bytes()).await.expect("write");
+            let _ = socket.shutdown().await;
+        });
+
+        let (redir_code, _) = OracleHttpsProtocol::new()
+            .process(
+                &settings,
+                url::Url::parse(&format!("http://{addr}/start")).unwrap(),
+            )
+            .await;
+        server.await.expect("server");
+        assert_eq!(redir_code, OracleResponseCode::Forbidden);
+    }
+
+    #[test]
+    fn private_client_installs_ssrf_dns_guard() {
+        let protocol = super::OracleHttpsProtocol::new();
+        let client = protocol
+            .private_client()
+            .expect("private client builds with SSRF DNS guard");
+        // Smoke: client exists and is distinct from the strict client handle.
+        assert!(!std::ptr::eq(client, protocol.client()));
     }
 }

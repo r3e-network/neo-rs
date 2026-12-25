@@ -3,20 +3,128 @@
 use super::auth::{sign_neofs_sha512, strip_bearer_prefix};
 use super::json::normalize_neofs_hex_header;
 use super::{NeoFsAuth, NeoFsRequest, neofs_v2};
+use crate::security::{
+    SsrfHostPolicy, ValidatedHostAddresses, validated_external_addresses_with_policy,
+};
+use hyper_util::rt::TokioIo;
 use neo_cryptography::{Base64, Hex, NEOFS_ECDSA_SHA512_SIGNATURE_LEN, Secp256r1Crypto};
 use neo_wallets::KeyPair;
 use prost::Message;
+use std::future::Future;
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
+use tokio::net::TcpStream;
+use tonic::codegen::http::Uri;
 use tonic::transport::{Channel, ClientTlsConfig, Endpoint};
+use tower_service::Service;
 
 const NEOFS_GRPC_CONNECT_TIMEOUT: Duration = Duration::from_millis(120_000);
 const NEOFS_SDK_VERSION_MAJOR: u32 = 2;
 const NEOFS_SDK_VERSION_MINOR: u32 = 11;
 const MAX_MATRYOSHKA_DEPTH: usize = 8;
 
+/// Connector that dials only pre-validated socket addresses.
+///
+/// Keeps the original Endpoint URI (Host / TLS SNI) while preventing tonic's
+/// default DNS resolver from rebinding to an unchecked address after the SSRF
+/// check — the same pin model [`crate::security::SsrfGuardDnsResolver`] gives
+/// reqwest on the NeoFS HTTP path.
+#[derive(Clone, Debug)]
+struct PinnedTcpConnector {
+    addrs: Arc<[SocketAddr]>,
+}
+
+impl PinnedTcpConnector {
+    fn new(addrs: Vec<SocketAddr>) -> Self {
+        Self {
+            addrs: Arc::from(addrs),
+        }
+    }
+}
+
+impl Service<Uri> for PinnedTcpConnector {
+    type Response = TokioIo<TcpStream>;
+    type Error = std::io::Error;
+    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, _dst: Uri) -> Self::Future {
+        let addrs = Arc::clone(&self.addrs);
+        Box::pin(async move {
+            let mut last_err = std::io::Error::new(
+                std::io::ErrorKind::AddrNotAvailable,
+                "no pinned addresses to dial",
+            );
+            for addr in addrs.iter() {
+                match TcpStream::connect(addr).await {
+                    Ok(stream) => return Ok(TokioIo::new(stream)),
+                    Err(err) => last_err = err,
+                }
+            }
+            Err(last_err)
+        })
+    }
+}
+
+/// Resolves `endpoint` under `policy` and returns socket addresses suitable for
+/// a DNS-pinned tonic connector.
+///
+/// - IP literals that pass policy → single-element pin list (no DNS).
+/// - Hostnames → every A/AAAA is validated; all survivors are returned with the
+///   endpoint port applied (lookup uses port 0).
+/// - Any blocked answer → `Err`.
+pub(super) async fn resolve_neofs_grpc_pins(
+    endpoint: &str,
+    policy: SsrfHostPolicy,
+) -> Result<Vec<SocketAddr>, String> {
+    let uri = url::Url::parse(endpoint).map_err(|err| format!("invalid neofs endpoint: {err}"))?;
+    let port = uri
+        .port_or_known_default()
+        .ok_or_else(|| "neofs endpoint missing port".to_string())?;
+
+    match validated_external_addresses_with_policy(&uri, policy)
+        .await
+        .map_err(|err| format!("neofs grpc dns resolve failed: {err}"))?
+    {
+        ValidatedHostAddresses::Blocked => Err("neofs endpoint blocked by SSRF policy".to_string()),
+        ValidatedHostAddresses::Literal => {
+            let host = uri
+                .host_str()
+                .ok_or_else(|| "neofs endpoint missing host".to_string())?;
+            let literal = host.trim_start_matches('[').trim_end_matches(']');
+            let ip: std::net::IpAddr = literal
+                .parse()
+                .map_err(|err| format!("invalid neofs endpoint literal: {err}"))?;
+            Ok(vec![SocketAddr::new(ip, port)])
+        }
+        ValidatedHostAddresses::Resolved(addrs) => {
+            let pinned: Vec<SocketAddr> = addrs
+                .into_iter()
+                .map(|addr| SocketAddr::new(addr.ip(), port))
+                .collect();
+            if pinned.is_empty() {
+                return Err("neofs grpc dns lookup returned no addresses".to_string());
+            }
+            Ok(pinned)
+        }
+    }
+}
+
 pub(super) async fn neofs_grpc_client(
     endpoint: &str,
+    policy: SsrfHostPolicy,
 ) -> Result<neofs_v2::object::object_service_client::ObjectServiceClient<Channel>, String> {
+    // Resolve + validate ALL answers under the same host policy as HTTPS / NeoFS
+    // HTTP, then pin those IPs into the connector so a later DNS rebind cannot
+    // open private/metadata hosts after the check.
+    let pinned = resolve_neofs_grpc_pins(endpoint, policy).await?;
+
     let mut builder = Endpoint::from_shared(endpoint.to_string())
         .map_err(|err| format!("invalid neofs endpoint: {err}"))?
         .connect_timeout(NEOFS_GRPC_CONNECT_TIMEOUT)
@@ -27,7 +135,7 @@ pub(super) async fn neofs_grpc_client(
             .map_err(|err| format!("invalid neofs tls config: {err}"))?;
     }
     let channel = builder
-        .connect()
+        .connect_with_connector(PinnedTcpConnector::new(pinned))
         .await
         .map_err(|err| format!("neofs grpc connect failed: {err}"))?;
     Ok(neofs_v2::object::object_service_client::ObjectServiceClient::new(channel))
@@ -254,6 +362,54 @@ fn is_neofs_status_success(status: &neofs_v2::status::Status) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::security::SsrfHostPolicy;
+
+    #[tokio::test]
+    async fn resolve_neofs_grpc_pins_literals_and_blocks_metadata() {
+        let public = resolve_neofs_grpc_pins("http://8.8.8.8:8080", SsrfHostPolicy::Strict)
+            .await
+            .expect("public literal");
+        assert_eq!(public, vec!["8.8.8.8:8080".parse().expect("addr")]);
+
+        let loopback =
+            resolve_neofs_grpc_pins("http://127.0.0.1:8080", SsrfHostPolicy::AllowPrivate)
+                .await
+                .expect("loopback under AllowPrivate");
+        assert_eq!(loopback, vec!["127.0.0.1:8080".parse().expect("addr")]);
+
+        assert!(
+            resolve_neofs_grpc_pins("http://127.0.0.1:8080", SsrfHostPolicy::Strict)
+                .await
+                .is_err(),
+            "strict policy must refuse loopback literals"
+        );
+        assert!(
+            resolve_neofs_grpc_pins("http://169.254.169.254/", SsrfHostPolicy::AllowPrivate)
+                .await
+                .is_err(),
+            "link-local metadata must stay blocked"
+        );
+        assert!(
+            resolve_neofs_grpc_pins(
+                "http://metadata.google.internal/",
+                SsrfHostPolicy::AllowPrivate
+            )
+            .await
+            .is_err(),
+            "cloud metadata hostnames must stay blocked"
+        );
+    }
+
+    #[tokio::test]
+    async fn neofs_grpc_client_refuses_unpinned_metadata_before_connect() {
+        let err = neofs_grpc_client("http://169.254.169.254:80", SsrfHostPolicy::AllowPrivate)
+            .await
+            .expect_err("metadata must not dial");
+        assert!(
+            err.contains("SSRF") || err.contains("blocked"),
+            "unexpected error: {err}"
+        );
+    }
 
     #[test]
     fn verifies_neofs_signature_from_core_signing_path() {

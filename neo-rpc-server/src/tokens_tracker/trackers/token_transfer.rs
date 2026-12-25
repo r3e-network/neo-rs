@@ -3,6 +3,7 @@
 //! Represents a single token transfer event.
 
 use super::super::extensions::bigint_var_size;
+use super::token_balance::MAX_AMOUNT_BYTES;
 use neo_primitives::codec::{BinaryWriter, IoResult, MemoryReader, Serializable};
 use neo_primitives::{UInt160, UInt256};
 use num_bigint::BigInt;
@@ -39,8 +40,7 @@ impl Serializable for TokenTransfer {
         let user_script_hash = <UInt160 as Serializable>::deserialize(reader)?;
         let block_index = reader.read_u32()?;
         let tx_hash = <UInt256 as Serializable>::deserialize(reader)?;
-        let amount_bytes = reader.read_var_bytes(32)?;
-        let amount = BigInt::from_signed_bytes_le(&amount_bytes);
+        let amount = BigInt::from_signed_bytes_le(reader.read_var_memory(MAX_AMOUNT_BYTES)?);
         Ok(Self {
             user_script_hash,
             block_index,

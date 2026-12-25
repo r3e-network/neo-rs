@@ -2,7 +2,9 @@
 //!
 //! Tracks NEP-11 (non-fungible token) ownership and transfer history.
 
-use super::super::tracker_base::{ContractCall, Tracker, TrackerBase, TransferRecord};
+use super::super::tracker_base::{
+    BalanceContext, ContractCall, Tracker, TrackerBase, TransferRecord,
+};
 use super::nep11_balance_key::Nep11BalanceKey;
 use super::nep11_transfer_key::Nep11TransferKey;
 use neo_execution::ledger::ApplicationExecuted;
@@ -50,9 +52,30 @@ impl Nep11Tracker {
         retention_blocks: Option<u32>,
         neo_system: Arc<NeoSystem>,
     ) -> Self {
+        Self::with_limits(
+            db,
+            max_results,
+            should_track_history,
+            retention_blocks,
+            None,
+            neo_system,
+        )
+    }
+
+    /// Creates a new NEP-11 tracker with optional block-window and per-account
+    /// transfer history limits.
+    pub fn with_limits(
+        db: Arc<dyn neo_storage::persistence::Store>,
+        max_results: u32,
+        should_track_history: bool,
+        retention_blocks: Option<u32>,
+        max_transfers_per_account: Option<u32>,
+        neo_system: Arc<NeoSystem>,
+    ) -> Self {
         Self {
             base: TrackerBase::new(db, max_results, should_track_history, neo_system)
-                .with_retention_blocks(retention_blocks, NEP11_TRANSFER_SENT_PREFIX),
+                .with_retention_blocks(retention_blocks, NEP11_TRANSFER_SENT_PREFIX)
+                .with_max_transfers_per_account(max_transfers_per_account),
         }
     }
 
@@ -73,12 +96,11 @@ impl Nep11Tracker {
         &mut self,
         record: &TransferRecord,
         container: Option<&Arc<dyn neo_primitives::Verifiable>>,
-        block: Option<&neo_protocol::payloads::Block>,
-        snapshot: &PersistenceDataCache,
+        balances: &BalanceContext<'_>,
         divisibility: &mut HashMap<UInt160, bool>,
         transfer_index: &mut u32,
     ) {
-        let Some(token_id) = record.token_id.clone() else {
+        let Some(token_id) = record.token_id.as_ref() else {
             return;
         };
 
@@ -102,7 +124,7 @@ impl Nep11Tracker {
         let divisible = match divisibility.entry(record.asset) {
             Entry::Occupied(entry) => *entry.get(),
             Entry::Vacant(entry) => {
-                let Some(divisible) = Self::is_divisible(&record.asset, snapshot) else {
+                let Some(divisible) = Self::is_divisible(&record.asset, balances.snapshot) else {
                     warn!(
                         target: "neo::tokens_tracker",
                         track = self.track_name(),
@@ -115,9 +137,9 @@ impl Nep11Tracker {
         };
 
         if divisible {
-            self.save_divisible_nft_balance(record, &token_id, block, snapshot);
+            self.save_divisible_nft_balance(record, token_id, balances);
         } else {
-            self.save_nft_balance(record, &token_id);
+            self.save_nft_balance(record, token_id);
         }
     }
 
@@ -125,50 +147,34 @@ impl Nep11Tracker {
         &mut self,
         record: &TransferRecord,
         token_id: &[u8],
-        block: Option<&neo_protocol::payloads::Block>,
-        snapshot: &PersistenceDataCache,
+        balances: &BalanceContext<'_>,
     ) {
-        let mut calls: Vec<(UInt160, ContractCall<'_>)> = Vec::with_capacity(2);
-        if record.from != UInt160::zero() {
-            calls.push((
-                record.from,
-                ContractCall {
-                    method: "balanceOf",
-                    args: vec![record.from.to_bytes(), token_id.to_vec()],
-                },
-            ));
-        }
-        if record.to != UInt160::zero() && record.to != record.from {
-            calls.push((
-                record.to,
-                ContractCall {
-                    method: "balanceOf",
-                    args: vec![record.to.to_bytes(), token_id.to_vec()],
-                },
-            ));
-        }
-        if calls.is_empty() {
-            return;
-        }
-
-        let contract_calls: Vec<ContractCall<'_>> = calls
+        // Mint and burn use a zero sentinel, not a holder. Calling balanceOf
+        // on it can fault the entire script and hide the actual user's balance.
+        let users = [record.from, record.to];
+        let holders = if record.from == UInt160::zero() {
+            if record.to == UInt160::zero() {
+                return;
+            }
+            &users[1..]
+        } else if record.to == UInt160::zero() || record.to == record.from {
+            &users[..1]
+        } else {
+            &users[..]
+        };
+        let calls: Vec<_> = holders
             .iter()
-            .map(|(_, call)| ContractCall {
-                method: call.method,
-                args: call.args.clone(),
+            .map(|owner| ContractCall {
+                method: "balanceOf",
+                args: vec![owner.to_bytes(), token_id.to_vec()],
             })
             .collect();
 
         // Both balances come from a single script when two accounts are
         // affected, so the transfer costs one engine setup: the earlier call's
         // answer sits deeper on the result stack.
-        let Some(engine) = self.base.call_contract(
-            snapshot,
-            block,
-            record.asset,
-            NEP11_BALANCE_OF_GAS,
-            &contract_calls,
-        ) else {
+        let Some(engine) = balances.call(&self.base, record.asset, NEP11_BALANCE_OF_GAS, &calls)
+        else {
             warn!(
                 target: "neo::tokens_tracker",
                 track = self.track_name(),
@@ -188,7 +194,7 @@ impl Nep11Tracker {
         }
 
         let mut updates = Vec::with_capacity(expected);
-        for (idx, (account, _)) in calls.iter().enumerate() {
+        for (idx, account) in holders.iter().enumerate() {
             let stack_depth = expected - 1 - idx;
             let Ok(item) = engine.result_stack().peek(stack_depth) else {
                 return;
@@ -242,12 +248,17 @@ impl Tracker for Nep11Tracker {
         &mut self.base
     }
 
+    fn try_reset_batch(&mut self) -> Result<(), String> {
+        self.base.try_reset_batch()
+    }
+
     fn index_block(
         &mut self,
-        block: Option<&neo_protocol::payloads::Block>,
+        _block: Option<&neo_protocol::payloads::Block>,
         snapshot: &PersistenceDataCache,
         executed_list: &[ApplicationExecuted],
     ) {
+        let balances = BalanceContext::new(snapshot);
         let mut divisibility: HashMap<UInt160, bool> = HashMap::new();
         TrackerBase::for_each_transfer(
             snapshot,
@@ -258,8 +269,7 @@ impl Tracker for Nep11Tracker {
                 self.index_transfer(
                     record,
                     container,
-                    block,
-                    snapshot,
+                    &balances,
                     &mut divisibility,
                     transfer_index,
                 );
@@ -378,8 +388,7 @@ mod tests {
                 amount: BigInt::from(5),
             },
             &token_id,
-            None,
-            &snapshot,
+            &BalanceContext::new(&snapshot),
         );
         tracker.base_mut().commit().expect("commit");
         assert_eq!(
@@ -416,8 +425,7 @@ mod tests {
                 amount: BigInt::from(2),
             },
             &token_id,
-            None,
-            &snapshot,
+            &BalanceContext::new(&snapshot),
         );
         tracker.base_mut().commit().expect("commit transfer");
         assert_eq!(read_balance(&store, alice, asset, &token_id), None);
@@ -445,8 +453,7 @@ mod tests {
                 amount: BigInt::from(1),
             },
             &token_id,
-            None,
-            &snapshot,
+            &BalanceContext::new(&snapshot),
         );
         tracker.base_mut().commit().expect("commit burn");
         assert_eq!(read_balance(&store, alice, asset, &token_id), None);

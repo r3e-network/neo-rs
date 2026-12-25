@@ -268,6 +268,12 @@ impl NodeSnapshotStore {
     /// cadence than the one-second sync fields and carries the last known
     /// values forward between samples.
     pub async fn update_dynamic(&self, dynamic: DynamicStatus) {
+        self.update_dynamic_at(dynamic, unix_now()).await;
+    }
+
+    /// Publishes a sample with the time collection began, before any waits for
+    /// node services, slow disks or the snapshot lock.
+    pub async fn update_dynamic_at(&self, dynamic: DynamicStatus, sampled_at_unix: u64) {
         let mut snapshot = self.0.write().await;
         snapshot.block_height = dynamic.block_height;
         snapshot.header_height = dynamic.header_height;
@@ -283,13 +289,10 @@ impl NodeSnapshotStore {
         snapshot.peer_lag = dynamic.peer_lag;
         snapshot.state_local_root_index = dynamic.state_local_root_index;
         snapshot.state_validated_root_index = dynamic.state_validated_root_index;
-        snapshot.state_lag = match (
-            dynamic.state_local_root_index,
-            dynamic.state_validated_root_index,
-        ) {
-            (Some(local), Some(validated)) => Some(local.saturating_sub(validated)),
-            _ => None,
-        };
+        snapshot.state_lag = dynamic
+            .state_local_root_index
+            .zip(dynamic.state_validated_root_index)
+            .and_then(|(local, validated)| local.checked_sub(validated));
         snapshot.deferred_relay_count = dynamic.deferred_relay_count;
         if let Some(free) = dynamic.disk_free_gb {
             snapshot.disk_free_gb = Some(free);
@@ -297,7 +300,7 @@ impl NodeSnapshotStore {
         if let Some(total) = dynamic.disk_total_gb {
             snapshot.disk_total_gb = Some(total);
         }
-        snapshot.updated_at_unix = unix_now();
+        snapshot.updated_at_unix = sampled_at_unix;
     }
 
     /// Clones the current snapshot.
@@ -384,7 +387,7 @@ pub struct NodeSnapshot {
     pub network_magic: String,
     /// Unix second the node booted.
     pub started_at_unix: u64,
-    /// Unix second the dynamic fields were last refreshed.
+    /// Unix second collection of the dynamic fields began, or zero before the first sample.
     pub updated_at_unix: u64,
     /// Persisted block index.
     pub block_height: u32,
@@ -426,7 +429,7 @@ pub struct NodeSnapshot {
     pub state_local_root_index: Option<u32>,
     /// Quorum-validated StateService root index, when enabled.
     pub state_validated_root_index: Option<u32>,
-    /// Lag between local and quorum-validated StateService root indices.
+    /// Local minus validated root index when both are present and in order.
     pub state_lag: Option<u32>,
     /// Escrowed future-dated transactions awaiting maturity, when DeferredRelay is enabled.
     pub deferred_relay_count: Option<u64>,

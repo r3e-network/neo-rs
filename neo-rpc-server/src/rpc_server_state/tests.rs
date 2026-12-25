@@ -152,6 +152,59 @@ async fn reports_real_local_and_validated_heights() {
     let height = RpcServerState::get_state_height(&server, &[]).expect("state height");
     assert_eq!(height["localrootindex"], 0);
     assert_eq!(height["validatedrootindex"], Value::Null);
+    assert_eq!(
+        RpcServerState::get_state_height(&server, &[Value::Null, json!(false)]).unwrap(),
+        height
+    );
+    system.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn state_root_binds_the_first_uint32_like_state_service() {
+    let (system, server, _temp) = make_server();
+    seed_state(&system);
+    for (height, inputs) in [
+        (0, [json!(false), json!(""), json!("-0"), json!("5e-324")]),
+        (1, [json!(true), json!(1.0), json!(" +01 "), json!("1e0\0")]),
+    ] {
+        let expected = RpcServerState::get_state_root(&server, &[json!(height)]).unwrap();
+        assert_eq!(expected["index"], height);
+        for input in inputs {
+            let actual = RpcServerState::get_state_root(&server, &[input, Value::Null]).unwrap();
+            assert_eq!(actual, expected);
+        }
+    }
+    expect_code(
+        RpcServerState::get_state_root(&server, &[json!("4294967295.0")]),
+        RpcError::unknown_state_root(),
+    );
+    system.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn state_root_rejects_missing_and_invalid_indices_before_lookup() {
+    let (system, server, _temp) = make_server();
+    for params in [&[][..], &[Value::Null, json!(1)]] {
+        let error = RpcServerState::get_state_root(&server, params).unwrap_err();
+        assert_eq!(error.code(), RpcError::invalid_params().code());
+        assert_eq!(error.data(), Some("Required parameter 'index' is missing"));
+    }
+    for input in [
+        json!(-1),
+        json!(4294967296_u64),
+        json!(0.5),
+        json!("1e-323"),
+        json!(" "),
+        json!([1]),
+        json!({"index": 1}),
+    ] {
+        expect_code(
+            RpcServerState::get_state_root(&server, &[input, json!(0)]),
+            RpcError::invalid_params(),
+        );
+    }
+    let error = RpcServerState::get_state_root(&server, &[json!("9".repeat(4096))]).unwrap_err();
+    assert_eq!(error.data(), Some("Invalid System.UInt32 value"));
     system.shutdown().await.expect("shutdown");
 }
 
@@ -390,6 +443,14 @@ async fn verifyproof_needs_no_state_service() {
 async fn proof_methods_require_the_state_service() {
     let bare = test_system();
     let server = RpcServer::new(bare.clone(), Default::default());
+    expect_code(
+        RpcServerState::get_state_root(&server, &[]),
+        RpcError::method_not_found(),
+    );
+    expect_code(
+        RpcServerState::get_state_height(&server, &[json!(1)]),
+        RpcError::method_not_found(),
+    );
     let params = [
         json!(UInt256::zero().to_string()),
         json!(token_hash().to_string()),
@@ -543,5 +604,104 @@ async fn experimental_getstoragewithproof_returns_self_verifiable_proof() {
         RpcServerState::verify_proof(&server, &[resp["rootHash"].clone(), resp["proof"].clone()])
             .expect("verify returned proof");
     assert_eq!(verified, resp["value"]);
+    system.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn state_proof_methods_match_csharp_parameter_binding_and_bound_error_details() {
+    let (system, server, _temp) = make_server();
+    let root = seed_state(&system);
+    let root_text = root.to_string();
+    let token_text = token_hash().to_string();
+    let key_b64 = STANDARD.encode(balance_key());
+    let key_ws = format!("{} {}", &key_b64[..4], &key_b64[4..]);
+
+    // Missing / null params produce C# Required parameter diagnostics.
+    let err = RpcServerState::get_proof(&server, &[]).unwrap_err();
+    assert_eq!(err.data(), Some("Required parameter 'rootHash' is missing"));
+    let err =
+        RpcServerState::get_proof(&server, &[json!(root_text), json!(token_text), Value::Null])
+            .unwrap_err();
+    assert_eq!(err.data(), Some("Required parameter 'key' is missing"));
+    let err = RpcServerState::verify_proof(&server, &[]).unwrap_err();
+    assert_eq!(err.data(), Some("Required parameter 'rootHash' is missing"));
+
+    // Oversized invalid params are bounded (no unbounded error reflection).
+    let huge = "!".repeat(4096);
+    let err = RpcServerState::get_proof(
+        &server,
+        &[json!(huge.clone()), json!(token_text), json!(key_b64)],
+    )
+    .unwrap_err();
+    assert_eq!(err.data(), Some("Invalid UInt256"));
+    let err = RpcServerState::get_proof(
+        &server,
+        &[json!(root_text), json!(token_text), json!(huge.clone())],
+    )
+    .unwrap_err();
+    assert_eq!(err.data(), Some("Invalid key"));
+    let err =
+        RpcServerState::get_state(&server, &[json!(root_text), json!(token_text), json!(huge)])
+            .unwrap_err();
+    assert_eq!(err.data(), Some("Invalid Base64-encoded bytes"));
+
+    // .NET Convert.FromBase64String internal whitespace + extra trailing params accepted.
+    let proof = RpcServerState::get_proof(
+        &server,
+        &[
+            json!(root_text),
+            json!(token_text),
+            json!(key_ws.clone()),
+            json!("extra"),
+        ],
+    )
+    .expect("getproof with internal whitespace and extra param");
+    let verified =
+        RpcServerState::verify_proof(&server, &[json!(root_text), proof, json!("extra")])
+            .expect("verifyproof with extra param");
+    assert_eq!(verified, json!(STANDARD.encode(BALANCE)));
+    let state = RpcServerState::get_state(
+        &server,
+        &[
+            json!(root_text),
+            json!(token_text),
+            json!(key_ws),
+            json!("extra"),
+        ],
+    )
+    .expect("getstate with internal whitespace and extra param");
+    assert_eq!(state, json!(STANDARD.encode(BALANCE)));
+
+    // getstate rejects non-string byte[] with C# error message; findstates accepts string/float int count.
+    let err =
+        RpcServerState::get_state(&server, &[json!(root_text), json!(token_text), json!(123)])
+            .unwrap_err();
+    assert_eq!(err.data(), Some("Invalid base64-encoded bytes: 123"));
+    let found = RpcServerState::find_states(
+        &server,
+        &[
+            json!(root_text),
+            json!(token_text),
+            json!(STANDARD.encode([20u8])),
+            Value::Null,
+            json!("10"),
+            json!("extra"),
+        ],
+    )
+    .expect("findstates with string count and extra param");
+    assert_eq!(found["results"].as_array().unwrap().len(), 1);
+    let err = RpcServerState::find_states(
+        &server,
+        &[
+            json!(root_text),
+            json!(token_text),
+            json!(STANDARD.encode([20u8])),
+            Value::Null,
+            json!(10.5),
+        ],
+    )
+    .unwrap_err();
+    assert_eq!(err.data(), Some("Invalid System.Int32 value: 10.5"));
+
     system.shutdown().await.expect("shutdown");
 }

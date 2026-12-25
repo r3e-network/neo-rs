@@ -1,22 +1,19 @@
 use super::*;
 
 use super::prepared::AssetDescriptor;
+use crate::rpc_helpers::{decode_read_bytes, required_read_param};
+use neo_execution::application_engine::TEST_MODE_GAS;
 
 impl RpcServerWallet {
     pub(super) fn calculate_network_fee(
         server: &RpcServer,
         params: &[Value],
     ) -> Result<Value, RpcError> {
-        let raw = expect_base64_param_with_decode_message(
-            params,
-            0,
-            "calculatenetworkfee",
-            "Invalid transaction payload",
-        )?;
-        let transaction = Transaction::from_bytes(&raw)
-            .map_err(|err| invalid_params(format!("Invalid transaction: {err}")))?;
+        let raw = decode_read_bytes(required_read_param(params, 0, "tx")?)?;
+        let transaction =
+            Transaction::from_bytes(&raw).map_err(|_| invalid_params("Invalid tx."))?;
         let system = server.system();
-        let store = system.store_cache();
+        let store = system.try_read_snapshot().map_err(internal_error)?;
         // Keep fee estimation stateless so an unauthenticated `calculatenetworkfee`
         // caller cannot probe keys held by the node's open wallet.
         let fee = tx_builder::calculate_network_fee_with_wallet(
@@ -24,9 +21,9 @@ impl RpcServerWallet {
             store.data_cache(),
             system.settings(),
             None,
-            server.settings().max_gas_invoke,
+            TEST_MODE_GAS,
         )
-        .map_err(invalid_params)?;
+        .map_err(|err| RpcError::internal_server_error().with_data(err))?;
         Ok(json!({ "networkfee": fee.to_string() }))
     }
 
@@ -93,7 +90,10 @@ impl RpcServerWallet {
 
         let signers = Self::parse_optional_signers(server, params, index + 1)?;
 
-        let store = server.system().store_cache();
+        let store = server
+            .system()
+            .try_read_snapshot()
+            .map_err(internal_error)?;
         let settings = Arc::new(server.system().settings().clone());
         let descriptor_cache =
             |asset: &UInt160| AssetDescriptor::new(store.data_cache(), &settings, *asset);
@@ -103,6 +103,7 @@ impl RpcServerWallet {
             .enumerate()
             .map(|(i, entry)| Self::parse_send_many_output(server, &descriptor_cache, i, entry))
             .collect::<Result<Vec<_>, _>>()?;
+        drop(store);
 
         Self::build_and_relay(server, &wallet, &transfers, from, signers.as_deref())
             .map_err(Self::invalid_operation_transfer_error)
@@ -133,7 +134,10 @@ impl RpcServerWallet {
         }
 
         let wallet = Self::require_wallet(server)?;
-        let store = server.system().store_cache();
+        let store = server
+            .system()
+            .try_read_snapshot()
+            .map_err(internal_error)?;
         let ledger = LedgerContract::new();
         let snapshot = store.data_cache();
         if ledger
@@ -261,10 +265,14 @@ impl RpcServerWallet {
         signers: Option<&[Signer]>,
     ) -> Result<Value, RpcError> {
         let wallet = Self::require_wallet(server)?;
-        let store = server.system().store_cache();
+        let store = server
+            .system()
+            .try_read_snapshot()
+            .map_err(internal_error)?;
         let settings = Arc::new(server.system().settings().clone());
         let descriptor =
             AssetDescriptor::new(store.data_cache(), &settings, asset).map_err(invalid_params)?;
+        drop(store);
         let amount_int =
             parse_strict_bigint(&amount).ok_or_else(|| invalid_params("Invalid amount."))?;
         let value = BigDecimal::new(amount_int, descriptor.decimals);
@@ -290,8 +298,12 @@ impl RpcServerWallet {
         from: Option<UInt160>,
         signers: Option<&[Signer]>,
     ) -> Result<Value, RpcError> {
-        let store = server.system().store_cache();
+        let store = server
+            .system()
+            .try_read_snapshot()
+            .map_err(internal_error)?;
         let snapshot_arc = Arc::new(store.data_cache().clone());
+        drop(store);
         let tx = tx_builder::make_transfer_transaction(
             wallet.as_ref(),
             snapshot_arc.as_ref(),

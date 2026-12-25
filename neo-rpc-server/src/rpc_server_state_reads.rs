@@ -4,7 +4,7 @@ use crate::rpc_error::RpcError;
 use crate::rpc_helpers::invalid_params;
 use crate::rpc_server::{RpcHandler, RpcServer};
 use neo_cryptography::Base64;
-use serde_json::{Value, json};
+use serde_json::{Map, Value};
 
 /// RPC handler provider for block state-read capture (`getblockstatereads`).
 #[derive(Debug)]
@@ -39,7 +39,7 @@ impl RpcServerStateReads {
             return Err(RpcError::internal_server_error()
                 .with_data("state-reads collection is disabled".to_string()));
         }
-        let Some(entry) = service.get_block(height) else {
+        let Some(entry) = service.try_get_block(height) else {
             // Never fabricate an empty read-set for an unknown or evicted height:
             // Fura advances a GREATEST checkpoint and would permanently skip it.
             return Err(RpcError::internal_server_error()
@@ -50,22 +50,50 @@ impl RpcServerStateReads {
             .reads
             .iter()
             .map(|(key, value)| {
-                json!({
-                    "key": Base64::encode(key),
-                    "value": Base64::encode(value),
-                })
+                Value::Object(Map::from_iter([
+                    ("key".into(), Value::String(Base64::encode(key))),
+                    ("value".into(), Value::String(Base64::encode(value))),
+                ]))
             })
             .collect();
-        Ok(json!({
-            "block_index": height,
-            "reads": reads,
-        }))
+        Ok(Value::Object(Map::from_iter([
+            ("block_index".into(), Value::from(height)),
+            ("reads".into(), Value::Array(reads)),
+        ])))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn state_read_responses_preserve_order_and_unavailable_heights() {
+        let node = crate::test_support::test_system();
+        let service = node.state_reads();
+        let server = RpcServer::new(node, Default::default());
+        let read = |height| RpcServerStateReads::get_block_state_reads(&server, &[json!(height)]);
+        service.set_enabled(true);
+        service
+            .commit_range_batch(
+                0,
+                1,
+                vec![(1, vec![(vec![0, 255], vec![]), (vec![1], vec![2, 3])])],
+            )
+            .unwrap();
+        assert_eq!(read(0).unwrap(), json!({"block_index": 0, "reads": []}));
+        assert_eq!(
+            read(1).unwrap(),
+            json!({"block_index": 1, "reads": [
+                {"key": "AP8=", "value": ""},
+                {"key": "AQ==", "value": "AgM="}
+            ]})
+        );
+        assert_eq!(read(2).unwrap_err().code(), -32603);
+        service.set_enabled(false);
+        assert_eq!(read(1).unwrap_err().code(), -32603);
+    }
 
     #[test]
     fn parse_height_rejects_bad_inputs() {

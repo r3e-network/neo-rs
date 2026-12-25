@@ -25,6 +25,8 @@ mod gate;
 #[path = "gate_tests.rs"]
 mod gate_tests;
 mod handlers;
+#[cfg(all(test, feature = "mcp"))]
+mod mcp_tests;
 #[cfg(test)]
 mod tests;
 
@@ -70,6 +72,7 @@ pub(crate) fn build_rate_limiter(settings: &RpcServerConfig) -> Option<Arc<Gover
 
 pub(crate) fn build_rpc_routes(
     handle: Weak<RwLock<RpcServer>>,
+    health_system: Weak<neo_system::NeoSystem>,
     disabled: Arc<HashSet<String>>,
     auth: Arc<Option<BasicAuth>>,
     settings: RpcServerConfig,
@@ -163,80 +166,48 @@ pub(crate) fn build_rpc_routes(
         }),
     );
 
-    let livez_server = rest_filters.server.clone();
-    let livez_auth = Arc::clone(&rest_filters.auth);
-    let livez_limiter = rest_filters.rate_limiter.clone();
-    let readyz_server = rest_filters.server.clone();
-    let readyz_auth = Arc::clone(&rest_filters.auth);
-    let readyz_limiter = rest_filters.rate_limiter.clone();
+    // The server builds its router while holding its write lock. Use the system
+    // supplied by the constructor, without reentering the lock at startup or
+    // during probes. Both weak handles must still belong to a live RPC service.
+    let probe = |field: &'static str| {
+        let server = rest_filters.server.clone();
+        let system = health_system.clone();
+        let auth = Arc::clone(&rest_filters.auth);
+        let limiter = rest_filters.rate_limiter.clone();
+        routing::get(move |req: Request| {
+            let response =
+                check_discovery_auth_and_rate_limit(&req, auth.as_ref(), limiter.as_deref())
+                    .unwrap_or_else(|| {
+                        let poisoned = server
+                            .upgrade()
+                            .zip(system.upgrade())
+                            .map(|(_server, system)| system.is_persistence_poisoned());
+                        rpc_probe_response(field, poisoned)
+                    });
+            std::future::ready(response)
+        })
+    };
+    let live = probe("live");
+    let ready = probe("ready");
     attach_rest_v1_routes(router, rest_filters)
-        .route(
-            "/livez",
-            routing::get(move |req: Request| {
-                let server = livez_server.clone();
-                let auth = Arc::clone(&livez_auth);
-                let limiter = livez_limiter.clone();
-                async move {
-                    if let Some(rejected) =
-                        check_discovery_auth_and_rate_limit(&req, auth.as_ref(), limiter.as_deref())
-                    {
-                        return rejected;
-                    }
-                    let poisoned = server
-                        .upgrade()
-                        .is_some_and(|s| s.read().system().is_persistence_poisoned());
-                    let status = if poisoned {
-                        StatusCode::SERVICE_UNAVAILABLE
-                    } else {
-                        StatusCode::OK
-                    };
-                    let body = if poisoned {
-                        r#"{"live":false,"reason":"persistence_poisoned"}"#
-                    } else {
-                        r#"{"live":true}"#
-                    };
-                    let mut resp = HttpResponse::new(axum::body::Body::from(body));
-                    *resp.status_mut() = status;
-                    resp.headers_mut()
-                        .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-                    resp
-                }
-            }),
-        )
-        .route(
-            "/readyz",
-            routing::get(move |req: Request| {
-                let server = readyz_server.clone();
-                let auth = Arc::clone(&readyz_auth);
-                let limiter = readyz_limiter.clone();
-                async move {
-                    if let Some(rejected) =
-                        check_discovery_auth_and_rate_limit(&req, auth.as_ref(), limiter.as_deref())
-                    {
-                        return rejected;
-                    }
-                    let poisoned = server
-                        .upgrade()
-                        .is_some_and(|s| s.read().system().is_persistence_poisoned());
-                    let status = if poisoned {
-                        StatusCode::SERVICE_UNAVAILABLE
-                    } else {
-                        StatusCode::OK
-                    };
-                    let body = if poisoned {
-                        r#"{"ready":false,"reason":"persistence_poisoned"}"#
-                    } else {
-                        r#"{"ready":true}"#
-                    };
-                    let mut resp = HttpResponse::new(axum::body::Body::from(body));
-                    *resp.status_mut() = status;
-                    resp.headers_mut()
-                        .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-                    resp
-                }
-            }),
-        )
+        .route("/livez", live)
+        .route("/readyz", ready)
         .layer(axum::middleware::from_fn(request_id_middleware))
+}
+
+fn rpc_probe_response(field: &'static str, poisoned: Option<bool>) -> HttpResponse {
+    let (status, body) = match poisoned {
+        Some(false) => (StatusCode::OK, json!({(field):true})),
+        Some(true) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({(field):false,"reason":"persistence_poisoned"}),
+        ),
+        None => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({(field):false,"reason":"rpc_server_unavailable"}),
+        ),
+    };
+    (status, axum::Json(body)).into_response()
 }
 
 fn resolve_request_id(headers: &axum::http::HeaderMap) -> String {
@@ -532,34 +503,62 @@ pub(crate) fn build_discovery_and_mcp_routes(
             }),
         );
         struct LiveMcpReader {
-            block_count: u32,
+            system: Option<Arc<neo_system::NeoSystem>>,
             node_version: &'static str,
-            mempool_counts: Option<(usize, usize)>,
-            peer_count: Option<usize>,
-            state_heights: Option<(Option<u32>, Option<u32>)>,
             handle: Weak<RwLock<RpcServer>>,
             disabled: Arc<HashSet<String>>,
-            rate_limiter: Option<Arc<GovernorRateLimiter>>,
-            client_ip: Option<std::net::IpAddr>,
+            standard_admission: Option<(Arc<GovernorRateLimiter>, std::net::IpAddr)>,
         }
         impl LiveMcpReader {
+            fn chain_error(err: RpcError) -> String {
+                // Never format large error data into the MCP wire message. The
+                // native RPC retains its original data and correlation details.
+                const MAX_DETAIL_BYTES: usize = 4096;
+                let code = err.code();
+                match code {
+                    -32603 => "-32603: Internal RPC error".to_string(),
+                    -32001 => "-32001: Too many requests".to_string(),
+                    _ if err
+                        .message()
+                        .len()
+                        .saturating_add(err.data().map_or(0, str::len))
+                        > MAX_DETAIL_BYTES =>
+                    {
+                        format!("{code}: RPC error details omitted")
+                    }
+                    _ => format!("{code}: {}", err.error_message()),
+                }
+            }
+
             fn call_rpc(&self, method: &str, params: &[Value]) -> Result<Value, RpcError> {
-                let method_key = method.to_ascii_lowercase();
-                if self.disabled.contains(&method_key) {
+                use crate::middleware::RateLimitTier;
+                let method_key = crate::rpc_helpers::rpc_method_key(method);
+                if self.disabled.contains(method_key.as_ref()) {
                     return Err(RpcError::access_denied());
                 }
-                if let (Some(limiter), Some(ip)) = (self.rate_limiter.as_ref(), self.client_ip)
-                    && limiter.check_for_method(ip, method).is_blocked()
-                {
-                    return Err(RpcError::too_many_requests());
+                if let Some((limiter, ip)) = &self.standard_admission {
+                    let tier = RateLimitTier::from_method(method);
+                    if tier == RateLimitTier::Standard {
+                        // A throttle may have started while the admitted call
+                        // waited for a worker. Do not charge Standard twice.
+                        if limiter.is_ip_throttled(ip) {
+                            limiter.record_blocked_hit(*ip);
+                            return Err(RpcError::too_many_requests());
+                        }
+                    } else if limiter.check_with_tier(*ip, tier).is_blocked() {
+                        return Err(RpcError::too_many_requests());
+                    }
                 }
                 let Some(srv) = self.handle.upgrade() else {
                     return Err(RpcError::internal_server_error());
                 };
+                let guard = srv
+                    .try_read()
+                    .ok_or_else(|| RpcError::new(-32000, "RPC server busy; retry", None))?;
                 let _heavy_guard = if handlers::is_heavy_rpc_method(&method_key)
                     && !super::rpc_transport::heavy_permit_held()
                 {
-                    let limiter = srv.read().heavy_rpc_limiter();
+                    let limiter = guard.heavy_rpc_limiter();
                     Some(limiter.try_acquire().ok_or_else(|| {
                         RpcError::new(
                             -32000,
@@ -570,40 +569,47 @@ pub(crate) fn build_discovery_and_mcp_routes(
                 } else {
                     None
                 };
-                let guard = srv
-                    .try_read()
-                    .ok_or_else(|| RpcError::new(-32000, "RPC server busy; retry", None))?;
-                let resp = guard.dispatch_jsonrpc_call(Some(json!(1)), method, params);
-                if let Some(err) = resp.get("error") {
-                    let code = err.get("code").and_then(Value::as_i64).unwrap_or(-32603) as i32;
-                    let message = err
-                        .get("message")
-                        .and_then(Value::as_str)
-                        .unwrap_or("RPC error")
-                        .to_string();
-                    let data = err.get("data").and_then(Value::as_str).map(str::to_owned);
-                    return Err(RpcError::new(code, message, data));
-                }
-                resp.get("result")
-                    .cloned()
-                    .ok_or_else(RpcError::internal_server_error)
+                guard.dispatch_registered_call(method, params)
             }
         }
         impl crate::mcp::McpChainReader for LiveMcpReader {
             fn block_count(&self) -> u32 {
-                self.block_count
+                self.system
+                    .as_deref()
+                    .and_then(|system| {
+                        crate::rpc_server_blockchain::RpcServerBlockchain::block_count_val(system)
+                            .ok()
+                    })
+                    .unwrap_or(0)
             }
             fn node_version(&self) -> &str {
                 self.node_version
             }
+            fn network_magic(&self) -> Option<u32> {
+                self.system.as_ref().map(|system| system.settings().network)
+            }
             fn mempool_counts(&self) -> Option<(usize, usize)> {
-                self.mempool_counts
+                self.system
+                    .as_ref()?
+                    .context()
+                    .memory_pool_handle()
+                    .try_lock()
+                    .map(|pool| (pool.verified_count(), pool.unverified_count()))
             }
             fn peer_count(&self) -> Option<usize> {
-                self.peer_count
+                self.system
+                    .as_ref()?
+                    .context()
+                    .local_node_service()
+                    .ok()?
+                    .map(|node| node.connected_peers_count())
             }
             fn state_heights(&self) -> Option<(Option<u32>, Option<u32>)> {
-                self.state_heights
+                self.system
+                    .as_ref()?
+                    .state_store_typed()
+                    .ok()?
+                    .map(|store| store.root_indices())
             }
             fn get_account_portfolio(&self, address_or_hash: &str) -> Result<Value, String> {
                 match self.call_rpc("getnep17balances", &[json!(address_or_hash)]) {
@@ -611,24 +617,29 @@ pub(crate) fn build_discovery_and_mcp_routes(
                     // Only fall back when TokensTracker is unavailable (-32601 MethodNotFound);
                     // never bypass disabled_methods, rate limiting, or server-busy rejections.
                     Err(err) if err.code() == RpcError::method_not_found().code() => {}
-                    Err(err) => return Err(format!("{}: {}", err.code(), err.error_message())),
+                    Err(err) => return Err(Self::chain_error(err)),
                 }
                 // Fallback when TokensTracker is disabled: read native NEO + GAS directly.
-                let Some(srv) = self.handle.upgrade() else {
-                    return Err("RPC server unavailable".to_string());
-                };
-                let guard = srv
-                    .try_read()
-                    .ok_or_else(|| "RPC server busy; retry".to_string())?;
-                let addr_ver = guard.system().settings().address_version;
-                let account = crate::mcp::parse_account_hash(address_or_hash, addr_ver)?;
-                let cache = guard.system().store_cache();
+                // The worker already captured the system outside the server lock.
+                // A missing native row is zero, but a decoding error is not evidence of zero.
+                let system = self
+                    .system
+                    .as_ref()
+                    .ok_or_else(|| "-32000: RPC server unavailable".to_string())?;
+                let account = crate::mcp::parse_account_hash(
+                    address_or_hash,
+                    system.settings().address_version,
+                )?;
+                let cache = system
+                    .try_read_snapshot()
+                    .map_err(|_| "-32000: Account balances unavailable".to_string())?;
                 let neo_bal = neo_execution::NeoToken::new()
                     .balance_of_snapshot(cache.data_cache(), &account)
-                    .unwrap_or_default();
+                    .map_err(|_| "-32000: NEO balance unavailable".to_string())?;
                 let gas_bal = neo_execution::GasToken::new()
                     .balance_of_i128_snapshot(cache.data_cache(), &account)
-                    .unwrap_or(0);
+                    .ok_or_else(|| "-32000: GAS balance unavailable".to_string())?;
+                drop(cache);
                 Ok(json!({
                     "address": address_or_hash,
                     "trackerFallback": true,
@@ -650,11 +661,11 @@ pub(crate) fn build_discovery_and_mcp_routes(
             }
             fn get_contract_manifest(&self, contract: &str) -> Result<Value, String> {
                 self.call_rpc("getcontractstate", &[json!(contract)])
-                    .map_err(|err| format!("{}: {}", err.code(), err.error_message()))
+                    .map_err(Self::chain_error)
             }
             fn get_application_log(&self, tx_hash: &str) -> Result<Value, String> {
                 self.call_rpc("getapplicationlog", &[json!(tx_hash)])
-                    .map_err(|err| format!("{}: {}", err.code(), err.error_message()))
+                    .map_err(Self::chain_error)
             }
             fn simulate_transaction(
                 &self,
@@ -663,10 +674,10 @@ pub(crate) fn build_discovery_and_mcp_routes(
             ) -> Result<Value, String> {
                 let mut params = vec![json!(script_b64), json!([])];
                 if let Some(limit) = max_fee_datoshi {
-                    params.push(json!(limit));
+                    params.push(json!({ "maxFeeDatoshi": limit }));
                 }
                 self.call_rpc("experimental_agentsimulatetransaction", &params)
-                    .map_err(|err| format!("{}: {}", err.code(), err.error_message()))
+                    .map_err(Self::chain_error)
             }
         }
 
@@ -714,10 +725,27 @@ pub(crate) fn build_discovery_and_mcp_routes(
                     let parsed = serde_json::from_slice::<crate::mcp::McpRequest>(&body);
                     let response_json = match parsed {
                         Ok(req) => {
-                            let heavy_permit = if req.method == "tools/call" {
+                            // Transport acknowledgements require no node handle, worker
+                            // or heavy permit. Notifications never trigger an operation.
+                            if req.is_http_notification() {
+                                return StatusCode::ACCEPTED.into_response();
+                            }
+                            if let Some(reply) = req.ping_response() {
+                                return axum::Json(reply).into_response();
+                            }
+                            // The SRE resource reads the same potentially large status
+                            // as neo_ai_self_heal_status. Discovery and cached resources
+                            // do not need this permit.
+                            let sre_status = req.method == "resources/read"
+                                && req.params["uri"] == crate::mcp::SRE_STATUS_URI;
+                            let heavy_permit = if req.method == "tools/call" || sre_status {
                                 if let Some(srv) = handle.upgrade() {
-                                    let limiter = srv.read().heavy_rpc_limiter();
-                                    drop(srv);
+                                    let Some(limiter) = srv.try_read().map(|g| g.heavy_rpc_limiter()) else {
+                                        return axum::Json(error_response(
+                                            req.id.clone(),
+                                            RpcError::new(-32000, "RPC server busy; retry", None),
+                                        )).into_response();
+                                    };
                                     match limiter
                                         .acquire_timeout(
                                             super::rpc_transport::HEAVY_RPC_WAIT_TIMEOUT,
@@ -727,7 +755,7 @@ pub(crate) fn build_discovery_and_mcp_routes(
                                         Some(permit) => Some(permit),
                                         None => {
                                             let err_body = error_response(
-                                                None,
+                                                req.id.clone(),
                                                 RpcError::new(
                                                     -32000,
                                                     "Server busy: heavy RPC concurrency limit reached",
@@ -753,80 +781,35 @@ pub(crate) fn build_discovery_and_mcp_routes(
                             let client_key = crate::client_identity::current_client_key();
                             let blocking_handle = handle.clone();
                             let blocking_disabled = Arc::clone(&disabled);
-                            let blocking_limiter = rate_limiter.clone();
-                            let client_ip = remote.as_ref().map(SocketAddr::ip);
-                            tokio::task::spawn_blocking(move || {
+                            // This exact limiter and peer passed the Standard
+                            // admission check before the request body was read.
+                            let standard_admission = rate_limiter.zip(remote.map(|addr| addr.ip()));
+                            run_blocking_job(req.is_cancellable_read(), move || {
                                 let _client_key_guard =
                                     crate::client_identity::enter_blocking_client_key(client_key);
                                 let _heavy_scope = heavy_permit
                                     .as_ref()
                                     .map(|_| super::rpc_transport::enter_heavy_permit_held());
-                                let (
-                                    block_count,
-                                    mempool_counts,
-                                    peer_count,
-                                    state_heights,
-                                    ai_bridge,
-                                    defender_authorized,
-                                ) = blocking_handle
-                                        .upgrade()
-                                        .and_then(|srv| {
-                                            srv.try_read().map(|g| {
-                                                let system = g.system();
-                                                let block_count =
-                                                    system.current_block_index().saturating_add(1);
-                                                let mempool_counts = system
-                                                    .context()
-                                                    .memory_pool_handle()
-                                                    .try_lock()
-                                                    .map(|pool| {
-                                                        (
-                                                            pool.verified_count(),
-                                                            pool.unverified_count(),
-                                                        )
-                                                    });
-                                                let peer_count = system
-                                                    .context()
-                                                    .local_node_service()
-                                                    .ok()
-                                                    .flatten()
-                                                    .map(|node| node.connected_peers_count());
-                                                let state_heights = system
-                                                    .state_store_typed()
-                                                    .ok()
-                                                    .flatten()
-                                                    .map(|s| {
-                                                        (
-                                                            s.local_root_index_opt(),
-                                                            s.validated_root_index_opt(),
-                                                        )
-                                                    });
-                                                let ai_bridge = g.mcp_ai_bridge();
-                                                let defender_authorized = g
-                                                    .verify_mcp_capability_token(
-                                                        agent_capability.as_deref(),
-                                                    );
-                                                (
-                                                    block_count,
-                                                    mempool_counts,
-                                                    peer_count,
-                                                    state_heights,
-                                                    ai_bridge,
-                                                    defender_authorized,
-                                                )
-                                            })
+                                // Copy handles under the server lock. Only the requested tool
+                                // reads node state, after the guard has been dropped.
+                                let (system, ai_bridge, defender_authorized) = blocking_handle
+                                    .upgrade()
+                                    .and_then(|srv| {
+                                        srv.try_read().map(|g| {
+                                            (
+                                                Some(g.system()),
+                                                g.mcp_ai_bridge(),
+                                                g.verify_mcp_capability_token(agent_capability.as_deref()),
+                                            )
                                         })
-                                        .unwrap_or((0, None, None, None, None, false));
+                                    })
+                                    .unwrap_or_default();
                                 let reader = LiveMcpReader {
-                                    block_count,
+                                    system,
                                     node_version,
-                                    mempool_counts,
-                                    peer_count,
-                                    state_heights,
                                     handle: blocking_handle,
                                     disabled: blocking_disabled,
-                                    rate_limiter: blocking_limiter,
-                                    client_ip,
+                                    standard_admission,
                                 };
                                 let mcp_resp = crate::mcp::handle_mcp_request_with_ai(
                                     &req,
@@ -863,6 +846,27 @@ pub(crate) fn build_discovery_and_mcp_routes(
             }),
         )
     }
+}
+
+/// A queued read owns only a weak reference, so disconnect drops the payload
+/// and permit. Once started the job owns both until it returns. Writes, plugins
+/// and notifications keep Tokio's normal detached-on-drop behavior.
+async fn run_blocking_job<T: Default + Send + 'static>(
+    cancel_queued: bool,
+    job: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, tokio::task::JoinError> {
+    if !cancel_queued {
+        return tokio::task::spawn_blocking(job).await;
+    }
+    let pending = Arc::new(parking_lot::Mutex::new(Some(job)));
+    let worker = Arc::downgrade(&pending);
+    let result = tokio::task::spawn_blocking(move || {
+        let job = worker.upgrade().and_then(|slot| slot.lock().take());
+        job.map_or_else(T::default, |run| run())
+    })
+    .await;
+    drop(pending);
+    result
 }
 
 pub(crate) fn build_ws_route(

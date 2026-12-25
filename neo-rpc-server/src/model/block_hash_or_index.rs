@@ -1,6 +1,7 @@
 use neo_primitives::UInt256;
 
 use crate::rpc_error::RpcError;
+use crate::rpc_helpers::trim_number_text;
 
 /// Identifier referencing a block either by numeric height or by block hash.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -33,8 +34,17 @@ impl BlockHashOrIndex {
     /// Parses a string as either a `u32` block index or a hex [`UInt256`] hash.
     #[must_use]
     pub fn try_parse(value: &str) -> Option<Self> {
-        if let Ok(index) = value.parse::<u32>() {
+        // uint.TryParse accepts a negative sign only for zero. Keep the original
+        // input for UInt256.TryParse, which does not trim numeric whitespace.
+        let numeric = trim_number_text(value);
+        if let Ok(index) = numeric.parse::<u32>() {
             return Some(Self::Index(index));
+        }
+        if let Some(digits) = numeric.strip_prefix('-')
+            && !digits.is_empty()
+            && digits.bytes().all(|digit| digit == b'0')
+        {
+            return Some(Self::Index(0));
         }
 
         let mut result = None;

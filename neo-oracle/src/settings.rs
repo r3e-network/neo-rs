@@ -1,7 +1,14 @@
 //! Oracle service configuration settings (matches Neo.Plugins.OracleService).
 
 use neo_primitives::UnhandledExceptionPolicy;
+use neo_primitives::constants::MAINNET_MAGIC;
 use std::time::Duration;
+
+/// Explicit override that permits `AllowPrivateHost` on MainNet.
+///
+/// Without this environment variable, `allow_private_host` is refused on
+/// MainNet (fail closed) because it relaxes Oracle SSRF destination policy.
+pub const ORACLE_ALLOW_PRIVATE_ON_MAINNET_ENV: &str = "NEO_ORACLE_ALLOW_PRIVATE_ON_MAINNET";
 
 /// Maximum response size for oracle requests (65,535 bytes, matching C# `OracleResponse.MaxResultSize`).
 pub const MAX_ORACLE_RESPONSE_SIZE: usize =
@@ -23,7 +30,9 @@ pub struct OracleServiceSettings {
     pub max_task_timeout: Duration,
     /// Upper bound the reference implementation allows per oracle request.
     pub max_oracle_timeout: Duration,
-    /// Allow requests to private/internal hosts (breaks SSRF protection).
+    /// Allow requests to private/loopback hosts under the AllowPrivate SSRF
+    /// policy (still blocks link-local / cloud-metadata). Refused on MainNet
+    /// unless [`ORACLE_ALLOW_PRIVATE_ON_MAINNET_ENV`] is set.
     pub allow_private_host: bool,
     /// Content types accepted in oracle responses.
     pub allowed_content_types: Vec<String>,
@@ -129,7 +138,20 @@ impl OracleServiceSettings {
         true
     }
 
-    /// Ensures allowed content types are initialized with defaults.
+    /// Returns `true` when `network` is the Neo N3 MainNet magic.
+    #[must_use]
+    pub const fn is_mainnet_network(network: u32) -> bool {
+        network == MAINNET_MAGIC
+    }
+
+    /// Returns `true` when the MainNet private-host override env is present.
+    #[must_use]
+    pub fn allow_private_on_mainnet_override() -> bool {
+        std::env::var_os(ORACLE_ALLOW_PRIVATE_ON_MAINNET_ENV).is_some()
+    }
+
+    /// Ensures allowed content types are initialized with defaults and that
+    /// MainNet refuses `allow_private_host` unless an explicit override exists.
     pub fn normalize(&mut self) {
         if self.allowed_content_types.is_empty() {
             self.allowed_content_types
@@ -154,6 +176,32 @@ impl OracleServiceSettings {
         if self.https_timeout < Duration::from_secs(1) {
             self.https_timeout = DEFAULT_ORACLE_REQUEST_TIMEOUT;
         }
+        // Fail closed on MainNet: force-disable private hosts without override.
+        if self.allow_private_host
+            && Self::is_mainnet_network(self.network)
+            && !Self::allow_private_on_mainnet_override()
+        {
+            tracing::error!(
+                target: "neo::oracle",
+                network = self.network,
+                "AllowPrivateHost refused on MainNet without {ORACLE_ALLOW_PRIVATE_ON_MAINNET_ENV}; disabling"
+            );
+            self.allow_private_host = false;
+        }
+    }
+
+    /// Validates security-sensitive settings, failing closed when MainNet would
+    /// otherwise run with `allow_private_host` enabled without an override.
+    pub fn validate_security_policy(&self) -> Result<(), String> {
+        if self.allow_private_host
+            && Self::is_mainnet_network(self.network)
+            && !Self::allow_private_on_mainnet_override()
+        {
+            return Err(format!(
+                "AllowPrivateHost is refused on MainNet unless {ORACLE_ALLOW_PRIVATE_ON_MAINNET_ENV} is set"
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -280,5 +328,37 @@ mod tests {
         settings.url_blacklist.clear();
         settings.url_whitelist = vec!["allowed.example.com".to_string()];
         assert!(settings.is_url_allowed("https://allowed.example.com./ok"));
+    }
+
+    #[test]
+    fn mainnet_refuses_allow_private_host_without_override() {
+        assert!(OracleServiceSettings::is_mainnet_network(MAINNET_MAGIC));
+        assert_eq!(OracleServiceSettings::default().network, MAINNET_MAGIC);
+
+        let mut settings = OracleServiceSettings {
+            allow_private_host: true,
+            network: MAINNET_MAGIC,
+            ..Default::default()
+        };
+        // No override env in this process: normalize fails closed.
+        settings.normalize();
+        assert!(
+            !settings.allow_private_host,
+            "MainNet must force-disable AllowPrivateHost without override"
+        );
+
+        let rejected = OracleServiceSettings {
+            allow_private_host: true,
+            network: MAINNET_MAGIC,
+            ..Default::default()
+        };
+        assert!(rejected.validate_security_policy().is_err());
+
+        let testnet = OracleServiceSettings {
+            allow_private_host: true,
+            network: 0x3554_334E,
+            ..Default::default()
+        };
+        assert!(testnet.validate_security_policy().is_ok());
     }
 }

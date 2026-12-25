@@ -23,9 +23,19 @@ struct RenderBudget {
     size_check: SizeCheck,
 }
 
+pub(crate) struct RenderedStackItem {
+    pub(crate) value: Value,
+    pub(crate) bytes: usize,
+}
+
+const STACK_SIZE_ERROR: &str = "Max size reached";
+const STACK_CYCLE_ERROR: &str = "Circular reference in stack item";
+const STACK_DEPTH_ERROR: &str = "Stack item JSON nesting exceeds the supported depth.";
+
 /// Renders a single stack item as the Neo JSON-RPC stack envelope.
 pub fn stack_item_rpc_json(item: &StackItem, max_size: Option<usize>) -> Result<Value, VmError> {
     render_stack_item_with_size_check(item, max_size, SizeCheck::Immediate)
+        .map(|rendered| rendered.value)
 }
 
 /// Renders with the legacy RPC budget timing.
@@ -38,6 +48,29 @@ pub fn stack_item_rpc_json_deferred_size_check(
     max_size: Option<usize>,
 ) -> Result<Value, VmError> {
     render_stack_item_with_size_check(item, max_size, SizeCheck::Deferred)
+        .map(|rendered| rendered.value)
+}
+
+/// Retain the exact size charged by the C#-compatible traversal for invoke results.
+pub(crate) fn render_invoke_stack_item(
+    item: &StackItem,
+    max_size: usize,
+) -> Result<RenderedStackItem, String> {
+    render_stack_item_with_size_check(item, Some(max_size), SizeCheck::Deferred).map_err(|err| {
+        // Expose only the three matching C# serialization failures without
+        // the Rust VM's operation/reason wrapper. Preserve other diagnostics.
+        if let VmError::InvalidOperation { operation, reason } = &err
+            && operation == reason
+        {
+            match reason.as_str() {
+                STACK_SIZE_ERROR => return "Max size reached.".into(),
+                STACK_CYCLE_ERROR => return "Circular reference.".into(),
+                STACK_DEPTH_ERROR => return reason.clone(),
+                _ => {}
+            }
+        }
+        err.to_string()
+    })
 }
 
 /// Renders top-level stack items with an independent size budget for each item.
@@ -55,15 +88,19 @@ fn render_stack_item_with_size_check(
     item: &StackItem,
     max_size: Option<usize>,
     size_check: SizeCheck,
-) -> Result<Value, VmError> {
-    let mut context = HashSet::new();
+) -> Result<RenderedStackItem, VmError> {
+    let limit = max_size
+        .and_then(|value| isize::try_from(value).ok())
+        .unwrap_or(isize::MAX);
     let mut budget = RenderBudget {
-        remaining: max_size
-            .and_then(|value| isize::try_from(value).ok())
-            .unwrap_or(isize::MAX),
+        remaining: limit,
         size_check,
     };
-    render_stack_item(item, &mut context, &mut budget)
+    let value = render_stack_item(item, &mut HashSet::new(), &mut budget)?;
+    Ok(RenderedStackItem {
+        value,
+        bytes: (limit - budget.remaining) as usize,
+    })
 }
 
 /// Renders one stack item iteratively so that a chain nested as deep as the
@@ -141,9 +178,7 @@ fn render_stack_item(
         rendered: &mut Vec<Value>,
     ) -> Result<(), VmError> {
         if !context.insert(identity) {
-            return Err(VmError::invalid_operation_msg(
-                "Circular reference in stack item",
-            ));
+            return Err(VmError::invalid_operation_msg(STACK_CYCLE_ERROR));
         }
         budget.subtract(2 + len.saturating_sub(1) as isize)?;
         match source.next() {
@@ -180,9 +215,7 @@ fn render_stack_item(
                         StackItem::Array(_) | StackItem::Struct(_) | StackItem::Map(_)
                     ) && json_depth == MAX_TO_JSON_DEPTH)
                 {
-                    return Err(VmError::invalid_operation_msg(
-                        "Stack item JSON nesting exceeds the supported depth.",
-                    ));
+                    return Err(VmError::invalid_operation_msg(STACK_DEPTH_ERROR));
                 }
                 let type_name = stack_item_type_name(&item);
                 let mut obj = Map::new();
@@ -202,14 +235,10 @@ fn render_stack_item(
                         value = Some(Value::String(text));
                     }
                     StackItem::ByteString(bytes) => {
-                        let encoded = Base64::encode(bytes.as_slice());
-                        budget.subtract(2 + encoded.len() as isize)?;
-                        value = Some(Value::String(encoded));
+                        value = Some(budget.binary(bytes.as_slice())?);
                     }
                     StackItem::Buffer(buffer) => {
-                        let encoded = buffer.with_data(|data| Base64::encode(data));
-                        budget.subtract(2 + encoded.len() as isize)?;
-                        value = Some(Value::String(encoded));
+                        value = Some(buffer.with_data(|data| budget.binary(data))?);
                     }
                     StackItem::Pointer(pointer) => {
                         let pos = pointer.position();
@@ -247,9 +276,7 @@ fn render_stack_item(
                     StackItem::Map(map) => {
                         let identity = (map.id(), StackItemType::Map);
                         if !context.insert(identity) {
-                            return Err(VmError::invalid_operation_msg(
-                                "Circular reference in stack item",
-                            ));
+                            return Err(VmError::invalid_operation_msg(STACK_CYCLE_ERROR));
                         }
                         budget.subtract(2 + map.len().saturating_sub(1) as isize)?;
                         let child_depth = json_depth + 3;
@@ -291,6 +318,11 @@ fn render_stack_item(
                     mut source,
                     mut values,
                 } => {
+                    // Reserve only after the first child rendered successfully.
+                    // Tiny arrays otherwise retain four slots per notification.
+                    if values.is_empty() && source.len() < 3 {
+                        values.reserve_exact(1 + source.len());
+                    }
                     values.push(pop_child(&mut rendered)?);
                     match source.next() {
                         None => {
@@ -376,6 +408,18 @@ const fn stack_item_type_name(item: &StackItem) -> &'static str {
 }
 
 impl RenderBudget {
+    fn binary(&mut self, data: &[u8]) -> Result<Value, VmError> {
+        // Each group emits four padded Base64 bytes. The quotes and the
+        // trailing value field cost 2 + 9 more. A leaf has no children
+        // whose errors could take precedence over the deferred size check.
+        let groups = data.len().div_ceil(3);
+        if self.remaining < 11 || groups > (self.remaining - 11) as usize / 4 {
+            return Err(VmError::invalid_operation_msg(STACK_SIZE_ERROR));
+        }
+        self.remaining -= 2 + (4 * groups) as isize;
+        Ok(Value::String(Base64::encode(data)))
+    }
+
     fn subtract(&mut self, amount: isize) -> Result<(), VmError> {
         self.remaining = self.remaining.checked_sub(amount).unwrap_or(-1);
         if self.size_check == SizeCheck::Immediate {
@@ -386,7 +430,7 @@ impl RenderBudget {
 
     fn check(&self) -> Result<(), VmError> {
         if self.remaining < 0 {
-            return Err(VmError::invalid_operation_msg("Max size reached"));
+            return Err(VmError::invalid_operation_msg(STACK_SIZE_ERROR));
         }
         Ok(())
     }
@@ -468,6 +512,10 @@ mod tests {
 
         for (item, expected) in cases {
             assert_eq!(stack_item_rpc_json(&item, None).unwrap(), expected);
+            let size = serde_json::to_vec(&expected).unwrap().len();
+            let rendered = super::render_invoke_stack_item(&item, size).unwrap();
+            assert_eq!(rendered.bytes, size);
+            assert_eq!(rendered.value, expected);
         }
     }
 
@@ -477,6 +525,55 @@ mod tests {
         let values = stack_items_rpc_json_per_item(&items, 14).unwrap();
 
         assert_eq!(values, vec![json!({"type": "Any"}), json!({"type": "Any"})]);
+    }
+
+    #[test]
+    fn binary_envelopes_check_padded_lengths_in_both_modes() {
+        for n in [0, 1, 2, 3, 4, 49125, 49126, 49128, 49129] {
+            for binary in [
+                StackItem::from_byte_string(vec![0x81; n]),
+                StackItem::from_buffer(vec![0x81; n]),
+            ] {
+                for item in [binary.clone(), StackItem::from_array(vec![binary])] {
+                    let expected = stack_item_rpc_json(&item, None).unwrap();
+                    let bytes = serde_json::to_vec(&expected).unwrap().len();
+                    for render in [stack_item_rpc_json, stack_item_rpc_json_deferred_size_check] {
+                        assert!(render(&item, Some(bytes - 1)).is_err());
+                        assert_eq!(render(&item, Some(bytes)).unwrap(), expected);
+                        assert_eq!(render(&item, Some(bytes + 1)).unwrap(), expected);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn deferred_binary_checks_preserve_error_order() {
+        let array = neo_vm::stack_item::Array::new(vec![StackItem::Null]);
+        let cycle = StackItem::Array(array.clone());
+        array.set(0, cycle.clone()).unwrap();
+        let data = StackItem::from_buffer(vec![1; 512]);
+        let first_cycle = StackItem::from_array(vec![cycle.clone(), data.clone()]);
+        let first_binary = StackItem::from_array(vec![data, cycle]);
+        assert!(
+            stack_item_rpc_json(&first_cycle, Some(1))
+                .unwrap_err()
+                .to_string()
+                .contains("Max size reached")
+        );
+        assert_eq!(
+            super::render_invoke_stack_item(&first_cycle, 1)
+                .err()
+                .as_deref(),
+            Some("Circular reference.")
+        );
+        assert_eq!(
+            super::render_invoke_stack_item(&first_binary, 1)
+                .err()
+                .as_deref(),
+            Some("Max size reached.")
+        );
+        array.set(0, StackItem::Null).unwrap();
     }
 
     #[test]
@@ -530,7 +627,14 @@ mod tests {
         }
         assert!(stack_item_rpc_json(&StackItem::Array(root.clone()), None).is_ok());
         current.push(StackItem::from_i64(1)).unwrap();
-        let err = stack_item_rpc_json(&StackItem::Array(root), None).unwrap_err();
+        let item = StackItem::Array(root);
+        let err = stack_item_rpc_json(&item, None).unwrap_err();
+        assert_eq!(
+            super::render_invoke_stack_item(&item, 65535)
+                .err()
+                .as_deref(),
+            Some("Stack item JSON nesting exceeds the supported depth.")
+        );
         assert!(err.to_string().contains("depth"), "got: {err}");
 
         let shallower = neo_vm::stack_item::Array::new(Vec::new());

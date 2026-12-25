@@ -245,12 +245,7 @@ async fn process_body_charges_the_standard_tier_for_batches_no_entry_of_which_ru
     assert_eq!(code(b"[]"), RpcError::invalid_request().code() as i64);
     assert_eq!(
         code(b"[1, 2, 3]"),
-        RpcError::new(
-            -32600,
-            "Batch too large: 3 entries exceeds maximum of 2",
-            None
-        )
-        .code() as i64
+        RpcError::invalid_request().code() as i64
     );
     // The burst is spent: the third charge is refused.
     assert_eq!(code(b"[]"), RpcError::too_many_requests().code() as i64);
@@ -323,7 +318,7 @@ async fn process_body_mixed_batch() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn process_body_executes_notifications_without_response() {
+async fn process_body_skips_notifications_but_executes_explicit_ids() {
     let invocations = Arc::new(AtomicUsize::new(0));
     let (_server, filters) = build_filters_with_counting_handler(Arc::clone(&invocations));
     let body = br#"{"jsonrpc": "2.0", "method": "ping", "params": []}"#;
@@ -332,7 +327,26 @@ async fn process_body_executes_notifications_without_response() {
 
     assert!(!unauthorized);
     assert!(response.is_none());
-    assert_eq!(invocations.load(Ordering::SeqCst), 1);
+    assert_eq!(invocations.load(Ordering::SeqCst), 0);
+
+    let batch = br#"[
+        {"method":"ping"},
+        {"method":"ping","id":null},
+        {"method":"ping","id":0},
+        {"method":"ping","id":false},
+        {"method":"ping","id":""}
+    ]"#;
+    let (response, unauthorized) = process_body(&filters, None, batch, None);
+    assert!(!unauthorized);
+    let response = response.unwrap();
+    let ids: Vec<_> = response
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r.get("id").unwrap())
+        .collect();
+    assert_eq!(json!(ids), json!([null, 0, false, ""]));
+    assert_eq!(invocations.load(Ordering::SeqCst), 4);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -354,7 +368,7 @@ async fn process_body_authenticates_notifications_without_json_response() {
     let (response, unauthorized) = process_body(&filters, Some(&header), body, None);
     assert!(!unauthorized);
     assert!(response.is_none());
-    assert_eq!(invocations.load(Ordering::SeqCst), 1);
+    assert_eq!(invocations.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -368,17 +382,21 @@ async fn process_body_applies_method_rate_limit_to_notifications() {
     let client_ip = "127.0.0.1".parse().expect("client IP");
     let body = br#"{"jsonrpc": "2.0", "method": "ping", "params": []}"#;
 
-    for expected in 1..=2 {
+    for _ in 0..2 {
         let (response, unauthorized) = process_body(&filters, None, body, Some(client_ip));
         assert!(!unauthorized);
         assert!(response.is_none());
-        assert_eq!(invocations.load(Ordering::SeqCst), expected);
     }
 
+    // Both cheap-tier tokens were charged even though neither callback ran.
+    let body = br#"{"jsonrpc":"2.0","method":"ping","id":null}"#;
     let (response, unauthorized) = process_body(&filters, None, body, Some(client_ip));
     assert!(!unauthorized);
-    assert!(response.is_none());
-    assert_eq!(invocations.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        response.unwrap()["error"]["code"],
+        RpcError::too_many_requests().code()
+    );
+    assert_eq!(invocations.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test(flavor = "multi_thread")]

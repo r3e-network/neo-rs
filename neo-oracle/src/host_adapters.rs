@@ -71,20 +71,22 @@ impl CoreSnapshot {
     pub(crate) fn data_cache(&self) -> &PersistenceDataCache {
         &self.data_cache
     }
+
+    /// Reads `Ledger.CurrentIndex` and fails closed on a missing or corrupt tip.
+    fn ledger_current_index(&self) -> Result<u32, OracleServiceError> {
+        LedgerContract::new()
+            .current_index(&self.data_cache)
+            .map_err(|err| OracleServiceError::Processing(err.to_string()))
+    }
 }
 
 impl OracleSnapshot for CoreSnapshot {
-    fn ledger_height(&self) -> u32 {
-        LedgerContract::new()
-            .current_index(&self.data_cache)
-            .unwrap_or(0)
-            .saturating_add(1)
+    fn ledger_height(&self) -> Result<u32, OracleServiceError> {
+        Ok(self.ledger_current_index()?.saturating_add(1))
     }
 
-    fn current_index(&self) -> u32 {
-        LedgerContract::new()
-            .current_index(&self.data_cache)
-            .unwrap_or(0)
+    fn current_index(&self) -> Result<u32, OracleServiceError> {
+        self.ledger_current_index()
     }
 
     fn designated_oracles(&self, height: u32) -> Result<Vec<ECPoint>, OracleServiceError> {
@@ -134,16 +136,14 @@ impl OracleSnapshot for CoreSnapshot {
         &self.settings
     }
 
-    fn exec_fee_factor_with_decimals(&self) -> i64 {
-        let height = LedgerContract::new()
-            .current_index(&self.data_cache)
-            .unwrap_or(0);
-        PolicyContract::new()
+    fn exec_fee_factor_with_decimals(&self) -> Result<i64, OracleServiceError> {
+        let height = self.ledger_current_index()?;
+        Ok(PolicyContract::new()
             .get_exec_fee_factor_with_decimals_snapshot(&self.data_cache, &self.settings, height)
             .unwrap_or(
                 (PolicyContract::DEFAULT_EXEC_FEE_FACTOR
                     * neo_execution::application_engine::FEE_FACTOR as u32) as i64,
-            )
+            ))
     }
 
     fn fee_per_byte(&self) -> i64 {
@@ -416,5 +416,63 @@ impl SignatureVerifier for CoreSignatureVerifier {
         public_key
             .verify_signature(message, signature)
             .unwrap_or(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CoreSnapshot;
+    use crate::ports::OracleSnapshot;
+    use neo_execution::LedgerContract;
+    use neo_primitives::UInt256;
+    use neo_protocol::protocol_settings::ProtocolSettings;
+    use neo_storage::persistence::PersistenceDataCache;
+    use neo_storage::{StorageItem, StorageKey};
+
+    fn seed_genesis_without_current_pointer(snapshot: &PersistenceDataCache) {
+        // PREFIX_BLOCK_HASH (9) + big-endian genesis index, matching Ledger storage keys.
+        let mut key = vec![9u8];
+        key.extend_from_slice(&0u32.to_be_bytes());
+        snapshot.add(
+            StorageKey::new(LedgerContract::ID, key),
+            StorageItem::from_bytes(UInt256::zero().to_bytes()),
+        );
+    }
+
+    #[test]
+    fn core_snapshot_reads_empty_store_as_pre_genesis_height() {
+        let snapshot = CoreSnapshot::new(
+            PersistenceDataCache::new(false),
+            ProtocolSettings::mainnet(),
+        );
+        assert_eq!(snapshot.current_index().expect("empty store"), 0);
+        assert_eq!(snapshot.ledger_height().expect("empty store"), 1);
+        snapshot
+            .exec_fee_factor_with_decimals()
+            .expect("empty store fee factor");
+    }
+
+    #[test]
+    fn core_snapshot_fails_closed_when_genesis_exists_without_pointer() {
+        let cache = PersistenceDataCache::new(false);
+        seed_genesis_without_current_pointer(&cache);
+        let snapshot = CoreSnapshot::new(cache, ProtocolSettings::mainnet());
+
+        let index_err = snapshot
+            .current_index()
+            .expect_err("missing pointer after genesis must fail closed");
+        let height_err = snapshot
+            .ledger_height()
+            .expect_err("missing pointer after genesis must fail closed");
+        let fee_err = snapshot
+            .exec_fee_factor_with_decimals()
+            .expect_err("missing pointer after genesis must fail closed");
+
+        for err in [index_err, height_err, fee_err] {
+            assert!(
+                err.to_string().contains("current-block pointer"),
+                "unexpected error: {err}"
+            );
+        }
     }
 }

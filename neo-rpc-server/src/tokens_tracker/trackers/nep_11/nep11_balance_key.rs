@@ -2,15 +2,12 @@
 //!
 //! Storage key for NEP-11 (NFT) balances.
 
-use super::token_id_integer;
 use neo_primitives::UInt160;
 use neo_primitives::codec::impl_serializable;
-use num_bigint::BigInt;
 use serde::{Deserialize, Serialize};
-use std::cmp::Ordering;
 
 /// Storage key for NEP-11 balances: `[UserScriptHash, AssetScriptHash, TokenId]`.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default)]
 pub struct Nep11BalanceKey {
     /// User's script hash.
     pub user_script_hash: UInt160,
@@ -28,30 +25,6 @@ impl Nep11BalanceKey {
             asset_script_hash,
             token: token_id,
         }
-    }
-
-    fn token_integer(&self) -> BigInt {
-        token_id_integer(&self.token)
-    }
-}
-
-impl PartialOrd for Nep11BalanceKey {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for Nep11BalanceKey {
-    fn cmp(&self, other: &Self) -> Ordering {
-        let user_cmp = self.user_script_hash.cmp(&other.user_script_hash);
-        if user_cmp != Ordering::Equal {
-            return user_cmp;
-        }
-        let asset_cmp = self.asset_script_hash.cmp(&other.asset_script_hash);
-        if asset_cmp != Ordering::Equal {
-            return asset_cmp;
-        }
-        self.token_integer().cmp(&other.token_integer())
     }
 }
 

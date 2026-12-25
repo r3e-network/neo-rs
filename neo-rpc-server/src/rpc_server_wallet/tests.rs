@@ -224,7 +224,7 @@ pub(super) fn make_authenticated_server() -> RpcServer {
 pub(super) fn authenticated_config() -> RpcServerConfig {
     RpcServerConfig {
         rpc_user: "user".to_string(),
-        rpc_pass: "pass".to_string(),
+        rpc_pass: "pass".to_string().into(),
         ..Default::default()
     }
 }
@@ -264,7 +264,12 @@ pub(super) fn unsigned_wallet_transaction(
     tx.set_system_fee(0);
     tx.set_network_fee(network_fee);
     tx.set_valid_until_block(
-        current_height.saturating_add(server.system().max_valid_until_block_increment()),
+        current_height.saturating_add(
+            server
+                .system()
+                .max_valid_until_block_increment()
+                .expect("max valid until"),
+        ),
     );
     tx.set_signers(vec![Signer::new(signer, WitnessScope::GLOBAL)]);
     tx.set_script(script);

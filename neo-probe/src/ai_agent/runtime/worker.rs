@@ -45,10 +45,8 @@ pub struct RuntimeInner {
     pub sampling_ticks: AtomicU64,
     pub last_progress_unix_ms: Arc<AtomicU64>,
     pub last_observed_local_height: AtomicU64,
-    pub peer_observation_available: AtomicBool,
-    pub observed_peer_count: AtomicU64,
-    pub observed_peer_height: AtomicU64,
-    pub peer_observed_at_unix_ms: AtomicU64,
+    /// Latest scheduled peer read and its timestamp, replaced together.
+    pub peer_sample: Mutex<Option<(PeerObservation, u64)>>,
     pub sampling_interval_ms: AtomicU64,
     /// Configured base interval `IncreaseSampling` departs from.
     pub base_sampling_interval_ms: u64,
@@ -325,10 +323,7 @@ impl AiAgentRuntime {
                 sampling_ticks: AtomicU64::new(0),
                 last_progress_unix_ms: Arc::new(AtomicU64::new(initialized_at)),
                 last_observed_local_height: AtomicU64::new(initial_height),
-                peer_observation_available: AtomicBool::new(false),
-                observed_peer_count: AtomicU64::new(0),
-                observed_peer_height: AtomicU64::new(0),
-                peer_observed_at_unix_ms: AtomicU64::new(0),
+                peer_sample: Mutex::new(None),
                 sampling_changed: Notify::new(),
             }),
         };
@@ -376,32 +371,36 @@ impl AiAgentRuntime {
             "last_progress_unix_ms".to_string(),
             json!(self.inner.last_progress_unix_ms.load(Ordering::Acquire)),
         );
-        let peer_observation_available = self
-            .inner
-            .peer_observation_available
-            .load(Ordering::Acquire);
-        fields.insert(
-            "peer_observation_available".to_string(),
-            json!(peer_observation_available),
-        );
-        if peer_observation_available {
-            let connected_peers = self.inner.observed_peer_count.load(Ordering::Acquire);
-            let max_peer_height = self.inner.observed_peer_height.load(Ordering::Acquire);
-            let network_height = u64::from(local_height).max(max_peer_height);
-            fields.insert("connected_peers".to_string(), json!(connected_peers));
-            fields.insert("max_peer_height".to_string(), json!(max_peer_height));
-            fields.insert("network_height".to_string(), json!(network_height));
-            fields.insert(
-                "peer_observed_at_unix_ms".to_string(),
-                json!(self.inner.peer_observed_at_unix_ms.load(Ordering::Acquire)),
-            );
+        let observed_at = unix_time_ms();
+        let peers = self.cached_peers_at(observed_at);
+        add_peer_evidence(&mut fields, peers, Some(local_height));
+        self.export_consensus_at(local_height, observed_at, fields)
+    }
+
+    pub(super) fn cached_peers_at(&self, now: u64) -> Option<PeerSample> {
+        let (peers, at) = (*self.inner.peer_sample.lock())?;
+        if !is_fresh(at, now, self.inner.config.event_freshness_ms) {
+            return None;
         }
-        self.try_export(
+        PeerSample::checked(peers, at)
+    }
+
+    pub(super) fn export_consensus_at(
+        &self,
+        local_height: u32,
+        observed_at: u64,
+        fields: BTreeMap<String, Value>,
+    ) -> EvidenceSubmitResult {
+        self.observation_record(
             EvidenceKind::ConsensusState,
             EvidenceSource::ConsensusSnapshot,
             local_height,
+            observed_at,
             fields,
         )
+        .map_or(EvidenceSubmitResult::Invalid, |record| {
+            self.try_submit_record(record)
+        })
     }
 
     /// Configures bounded mempool quarantine policy parameters on the attached [`MempoolHost`].
