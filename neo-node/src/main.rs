@@ -186,7 +186,7 @@ mod tests {
 
     #[cfg(feature = "tee")]
     #[tokio::test(flavor = "multi_thread")]
-    async fn tee_auto_falls_back_when_tee_startup_fails() {
+    async fn tee_auto_fails_closed_when_tee_startup_fails() {
         let marker = NamedTempFile::new().expect("marker file");
         let tee_path = marker.path().to_string_lossy().to_string();
         let args = vec![
@@ -200,14 +200,55 @@ mod tests {
         let protocol_settings = node_config.protocol_settings();
         let system = NeoSystem::new(protocol_settings.clone(), None, None).expect("neo system");
 
+        let err = crate::startup::services::maybe_enable_tee_runtime(
+            &cli,
+            &node_config,
+            &protocol_settings,
+            &system,
+        )
+        .expect_err("tee-auto without explicit software backend must fail closed");
+        assert!(
+            err.to_string().contains("TEE was requested")
+                || format!("{err:#}").contains("TEE was requested"),
+            "unexpected error: {err:#}"
+        );
+
+        system.shutdown().await.expect("shutdown");
+    }
+
+    #[cfg(feature = "tee")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn tee_auto_software_backend_may_warn_and_continue() {
+        let marker = NamedTempFile::new().expect("marker file");
+        let tee_path = marker.path().to_string_lossy().to_string();
+        let args = vec![
+            "neo-node".to_string(),
+            "--tee-auto".to_string(),
+            "--tee-data-path".to_string(),
+            tee_path,
+        ];
+        let cli = NodeCli::parse_from(args);
+        let node_config = crate::config::NodeConfig {
+            tee: Some(crate::config::TeeSection {
+                backend: Some("software".to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let protocol_settings = node_config.protocol_settings();
+        let system = NeoSystem::new(protocol_settings.clone(), None, None).expect("neo system");
+
         let runtime = crate::startup::services::maybe_enable_tee_runtime(
             &cli,
             &node_config,
             &protocol_settings,
             &system,
         )
-        .expect("tee-auto should fall back to non-TEE mode");
-        assert!(runtime.is_none(), "tee-auto should continue without TEE");
+        .expect("explicit software backend may still warn-and-continue under tee-auto");
+        assert!(
+            runtime.is_none(),
+            "invalid tee-data-path should leave software tee-auto without a runtime"
+        );
 
         system.shutdown().await.expect("shutdown");
     }

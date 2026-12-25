@@ -561,22 +561,13 @@ pub(super) fn stalled_since_level1(runtime: &AiAgentRuntime, system: &NeoSystem)
         unix_time_ms().saturating_sub(StallPolicy::default().level1_after_ms + 1),
         Ordering::Release,
     );
-    runtime
-        .inner
-        .observed_peer_height
-        .store(u64::from(system.current_block_index()), Ordering::Release);
-    runtime
-        .inner
-        .observed_peer_count
-        .store(1, Ordering::Release);
-    runtime
-        .inner
-        .peer_observed_at_unix_ms
-        .store(unix_time_ms(), Ordering::Release);
-    runtime
-        .inner
-        .peer_observation_available
-        .store(true, Ordering::Release);
+    *runtime.inner.peer_sample.lock() = Some((
+        neo_probe::ai_agent::PeerObservation {
+            connected_peers: 1,
+            max_peer_height: u64::from(system.current_block_index()),
+        },
+        unix_time_ms(),
+    ));
 }
 
 pub(super) fn consensus_snapshot() -> BTreeMap<String, Value> {
@@ -683,6 +674,62 @@ async fn autonomous_ooda_defense_lease_and_self_iteration_closed_loop() {
             .with_file_name("diagnostics.jsonl.episodes")
             .exists()
     );
+}
+
+#[cfg(feature = "mcp")]
+#[tokio::test]
+async fn mcp_perception_reads_only_fresh_snapshots_without_draining_counters() {
+    use neo_rpc_server::mcp::McpAiOpsBridge;
+    let mut config = section("mcp-read");
+    config.sampling_interval_ms = 60_000;
+    let system = NeoSystem::new(ProtocolSettings::default(), None, None).expect("system");
+    let runtime = Arc::new(
+        AiAgentRuntime::with_audit(&config, system.clone(), Arc::new(MemoryAuditLog::default()))
+            .expect("runtime"),
+    );
+    let bridge = crate::ai_agent_host::NodeMcpAiOpsBridge::new(runtime.clone());
+    runtime
+        .inner
+        .admission_failures_observed
+        .store(9, Ordering::Release);
+    let cold = bridge.perceive_node();
+    assert_eq!(
+        runtime
+            .inner
+            .last_admission_failures_sample
+            .load(Ordering::Acquire),
+        0
+    );
+    assert_eq!(cold["available"], false);
+    assert!(runtime.latest_perception().is_none());
+
+    let now = unix_time_ms();
+    let height = system.current_block_index();
+    for (at, tip, available) in [
+        (now - config.event_freshness_ms - 1, height, false),
+        (now + config.event_freshness_ms, height, false),
+        (now, height + 1, false),
+        (now, height, true),
+    ] {
+        let snapshot = neo_probe::ai_agent::NodePerceptionSnapshot {
+            captured_at_unix_ms: at,
+            chain: neo_probe::ai_agent::ChainConsensusPlane {
+                local_height: tip,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        *runtime.inner.latest_perception.lock() = Some(snapshot);
+        let result = bridge.perceive_node();
+        if available {
+            assert_eq!(result["captured_at_unix_ms"], at);
+            assert_eq!(result["chain"]["local_height"], tip);
+        } else {
+            assert_eq!(result["available"], false);
+            assert!(result.get("chain").is_none());
+        }
+    }
+    system.shutdown().await.expect("shutdown");
 }
 
 #[cfg(feature = "mcp")]

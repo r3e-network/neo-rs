@@ -259,13 +259,15 @@ pub(crate) struct ExecutionSection {
     /// execution results.
     #[serde(alias = "Profiling")]
     pub profiling: bool,
-    /// Enables speculative parallel transaction execution.
+    /// Enables speculative parallel transaction execution (Block-STM).
     ///
     /// The scheduler executes a block's transactions on the Rayon pool against
     /// isolated overlays and then commits them in block order, re-executing any
     /// transaction whose read set a predecessor invalidated. Results, receipts,
     /// notifications and faults are identical to the serial loop by
-    /// construction; only the wall-clock work moves. Enabled by default.
+    /// construction; only the wall-clock work moves. Disabled by default so
+    /// NeoSystem embedders, neo-node defaults, and `config.example.toml` agree
+    /// (MainNet-sparse blocks often do not benefit from STM).
     #[serde(alias = "ParallelEnabled")]
     pub parallel_enabled: bool,
 }
@@ -275,7 +277,7 @@ impl Default for ExecutionSection {
         Self {
             mode: "auto".to_string(),
             profiling: false,
-            parallel_enabled: true,
+            parallel_enabled: false,
         }
     }
 }
@@ -318,6 +320,12 @@ pub(crate) struct RpcSection {
     pub max_fee: Option<f64>,
     #[serde(alias = "MaxIteratorResultItems", alias = "max_iterator_results")]
     pub max_iterator_result_items: Option<usize>,
+    #[serde(alias = "MaxItemResponseSize")]
+    pub max_item_response_size: Option<usize>,
+    #[serde(alias = "MaxResultStackSize")]
+    pub max_result_stack_size: Option<usize>,
+    #[serde(alias = "MaxNotificationsSize")]
+    pub max_notifications_size: Option<usize>,
     #[serde(alias = "MaxStackSize")]
     pub max_stack_size: Option<usize>,
     #[serde(alias = "KeepAliveTimeout")]
@@ -328,6 +336,8 @@ pub(crate) struct RpcSection {
     pub auth_enabled: bool,
     #[serde(alias = "SessionEnabled")]
     pub session_enabled: Option<bool>,
+    #[serde(alias = "MaxSessions")]
+    pub max_sessions: Option<i32>,
     #[serde(alias = "SessionExpirationTime")]
     pub session_expiration_time: Option<u64>,
     #[serde(alias = "FindStoragePageSize")]
@@ -358,6 +368,13 @@ pub(crate) struct RpcSection {
     /// Explicitly opt in to `DeferredRelayService` and `*deferredtransaction*` RPCs (off by default).
     #[serde(alias = "EnableDeferredRelay")]
     pub enable_deferred_relay: Option<bool>,
+    /// Jail root for `openwallet` paths. Unset defaults to `{storage.path}/wallets`
+    /// (created at config build time). An empty string refuses openwallet outside tests.
+    #[serde(alias = "WalletDirectory")]
+    pub wallet_directory: Option<String>,
+    /// Maximum JSON-RPC batch size. Unset keeps the RPC server default (10).
+    #[serde(alias = "MaxBatchSize")]
+    pub max_batch_size: Option<usize>,
 }
 
 impl fmt::Debug for RpcSection {
@@ -465,6 +482,9 @@ pub(crate) struct TokensTrackerSection {
     /// Optional sliding window of recent blocks for transfer history (`None` keeps all history).
     #[serde(alias = "RetentionBlocks")]
     pub retention_blocks: Option<u32>,
+    /// Optional per-account cap on retained recent transfers per direction (`None` keeps all).
+    #[serde(alias = "MaxTransfersPerAccount")]
+    pub max_transfers_per_account: Option<u32>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]

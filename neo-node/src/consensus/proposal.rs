@@ -202,7 +202,13 @@ impl ProposalCandidateSource for MempoolCandidateSource {
         let now_unix_ms = ConsensusActor::current_time_ms();
 
         let ledger = LedgerContract::new();
-        let max_traceable_blocks = self.system.max_traceable_blocks();
+        let Ok(max_traceable_blocks) = self.system.max_traceable_blocks() else {
+            warn!(
+                target: "neo::consensus",
+                "ledger current-block pointer unreadable; refusing proposal candidates"
+            );
+            return Vec::new();
+        };
         let mut verification_context = TransactionVerificationContext::new();
         let mut accepted_conflicts: HashSet<UInt256> = HashSet::new();
         let total = transactions.len();
@@ -232,17 +238,37 @@ impl ProposalCandidateSource for MempoolCandidateSource {
             // Reject already-persisted, ledger-conflicting, or intra-proposal
             // conflicting transactions before proposing them (essential for
             // sealed TEE privacy candidates that bypassed public mempool admission).
-            let already_on_chain = ledger
-                .contains_transaction(snapshot, &tx_hash)
-                .unwrap_or(false);
-            let conflicts_with_ledger = ledger
-                .contains_conflict_hash(
-                    snapshot,
-                    &tx_hash,
-                    &signer_accounts(tx.as_ref()),
-                    max_traceable_blocks,
-                )
-                .unwrap_or(false);
+            let already_on_chain = match ledger.contains_transaction(snapshot, &tx_hash) {
+                Ok(value) => value,
+                Err(error) => {
+                    warn!(
+                        target: "neo::consensus",
+                        %error,
+                        %tx_hash,
+                        "ledger contains_transaction failed; dropping proposal candidate"
+                    );
+                    dropped_slow += 1;
+                    continue;
+                }
+            };
+            let conflicts_with_ledger = match ledger.contains_conflict_hash(
+                snapshot,
+                &tx_hash,
+                &signer_accounts(tx.as_ref()),
+                max_traceable_blocks,
+            ) {
+                Ok(value) => value,
+                Err(error) => {
+                    warn!(
+                        target: "neo::consensus",
+                        %error,
+                        %tx_hash,
+                        "ledger contains_conflict_hash failed; dropping proposal candidate"
+                    );
+                    dropped_slow += 1;
+                    continue;
+                }
+            };
             let conflicts_with_accepted = accepted_conflicts.contains(&tx_hash)
                 || tx
                     .attributes()
@@ -597,11 +623,31 @@ impl ConsensusActor {
         let mut missing = HashSet::new();
 
         let ledger = LedgerContract::new();
-        let max_traceable_blocks = self.system.max_traceable_blocks();
+        let Ok(max_traceable_blocks) = self.system.max_traceable_blocks() else {
+            warn!(
+                target: "neo",
+                "ledger current-block pointer unreadable; refusing prepare-response transactions"
+            );
+            let _ = service.request_change_view(ChangeViewReason::BlockRejectedByPolicy, now);
+            self.proposal_rejected = true;
+            return;
+        };
         for (hash, entry) in resolved {
-            let already_on_chain = ledger
-                .contains_transaction(snapshot, &hash)
-                .unwrap_or(false);
+            let already_on_chain = match ledger.contains_transaction(snapshot, &hash) {
+                Ok(value) => value,
+                Err(error) => {
+                    warn!(
+                        target: "neo::consensus",
+                        %error,
+                        %hash,
+                        "ledger contains_transaction failed; rejecting prepare-response"
+                    );
+                    let _ =
+                        service.request_change_view(ChangeViewReason::BlockRejectedByPolicy, now);
+                    self.proposal_rejected = true;
+                    return;
+                }
+            };
 
             let Some((tx_arc, already_verified)) = entry else {
                 if already_on_chain {
@@ -622,16 +668,29 @@ impl ConsensusActor {
             };
             let tx = tx_arc.as_ref();
 
+            let conflicts_with_ledger = match ledger.contains_conflict_hash(
+                snapshot,
+                &hash,
+                &signer_accounts(tx),
+                max_traceable_blocks,
+            ) {
+                Ok(value) => value,
+                Err(error) => {
+                    warn!(
+                        target: "neo::consensus",
+                        %error,
+                        %hash,
+                        "ledger contains_conflict_hash failed; rejecting prepare-response"
+                    );
+                    let _ =
+                        service.request_change_view(ChangeViewReason::BlockRejectedByPolicy, now);
+                    self.proposal_rejected = true;
+                    return;
+                }
+            };
             let mut check = ProposalTransactionCheck {
                 already_on_chain,
-                conflicts_with_ledger: ledger
-                    .contains_conflict_hash(
-                        snapshot,
-                        &hash,
-                        &signer_accounts(tx),
-                        max_traceable_blocks,
-                    )
-                    .unwrap_or(false),
+                conflicts_with_ledger,
                 conflicts_with_proposal: conflicts_with_context_indexed(
                     tx,
                     &proposed_hash_set,

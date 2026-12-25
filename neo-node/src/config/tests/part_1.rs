@@ -69,27 +69,27 @@ fn execution_profiling_is_opt_in_and_matches_the_legacy_alias() {
 }
 
 #[test]
-fn parallel_execution_is_on_by_default_and_matches_the_legacy_alias() {
+fn parallel_execution_is_off_by_default_and_matches_the_legacy_alias() {
     let default = NodeConfig::default();
-    assert!(default.execution.parallel_enabled);
+    assert!(!default.execution.parallel_enabled);
 
     let alias = toml::from_str::<NodeConfig>(
         r#"
         [execution]
-        ParallelEnabled = false
+        ParallelEnabled = true
     "#,
     )
     .expect("parallel alias parses");
-    assert!(!alias.execution.parallel_enabled);
+    assert!(alias.execution.parallel_enabled);
 
     let canonical = toml::from_str::<NodeConfig>(
         r#"
         [execution]
-        parallel_enabled = false
+        parallel_enabled = true
     "#,
     )
     .expect("lowercase key parses");
-    assert!(!canonical.execution.parallel_enabled);
+    assert!(canonical.execution.parallel_enabled);
     assert!(!canonical.execution.profiling);
 }
 
@@ -161,6 +161,43 @@ fn builds_rpc_config_in_memory_without_writing_secrets_to_disk() {
     assert!(debug_out.contains("[REDACTED]"), "{debug_out}");
 
     remove_env_var("NEO_PLUGINS_DIR");
+}
+
+#[test]
+fn rpc_wallet_directory_defaults_under_storage_path() {
+    let tmp = TempDir::new().expect("temp dir");
+    let storage = tmp.path().join("chain-data");
+    std::fs::create_dir_all(&storage).expect("mkdir storage");
+
+    let mut config = NodeConfig::default();
+    config.rpc.enabled = true;
+    config.storage.path = Some(storage.to_string_lossy().into_owned());
+
+    let value = config
+        .build_rpc_server_plugin_config_value(&ProtocolSettings::mainnet())
+        .expect("build rpc config")
+        .expect("value returned");
+    let wallet_dir = value
+        .pointer("/PluginConfiguration/Servers/0/wallet_directory")
+        .and_then(|v| v.as_str())
+        .expect("wallet_directory forwarded");
+    let expected = storage.join("wallets");
+    assert_eq!(wallet_dir, expected.to_string_lossy());
+    assert!(
+        expected.is_dir(),
+        "default wallet jail directory must be created for canonicalize"
+    );
+
+    config.rpc.wallet_directory = Some(tmp.path().join("custom-wallets").display().to_string());
+    let value = config
+        .build_rpc_server_plugin_config_value(&ProtocolSettings::mainnet())
+        .expect("build rpc config")
+        .expect("value returned");
+    let wallet_dir = value
+        .pointer("/PluginConfiguration/Servers/0/wallet_directory")
+        .and_then(|v| v.as_str())
+        .expect("explicit wallet_directory");
+    assert!(wallet_dir.ends_with("custom-wallets"));
 }
 
 /// The canonical shipped example configuration and built-in zero-config
@@ -312,16 +349,60 @@ fn rpc_auth_rejects_blank_and_template_credentials() {
         assert!(format!("{err:#}").contains(expected));
     }
 
-    // A real credential, and auth switched off with the placeholder still in
-    // the file, are both fine.
-    config("neo", "s3cret")
+    // Real credentials are accepted whether or not auth_enabled was flipped.
+    let accepted = config("neo", "s3cret")
         .build_rpc_server_plugin_config_value(&settings)
         .expect("real credentials are accepted")
         .expect("value returned");
+    assert_eq!(
+        accepted["PluginConfiguration"]["Servers"][0]["rpc_user"],
+        "neo"
+    );
+
+    // Credentials alone enable auth: a leftover CHANGE_ME is never harmless.
     let mut disabled = config("neo", "CHANGE_ME");
     disabled.rpc.auth_enabled = false;
-    crate::startup::validate_node_config(&disabled, None, None, &settings, false)
-        .expect("auth off makes the placeholder harmless");
+    let err = crate::startup::validate_node_config(&disabled, None, None, &settings, false)
+        .expect_err("credentials alone enable auth, so CHANGE_ME must still be refused");
+    assert!(format!("{err:#}").contains("placeholder CHANGE_ME"));
+
+    // Partial credentials fail closed even with auth_enabled left false.
+    for toml in [
+        r#"[rpc]
+        enabled = true
+        auth_enabled = false
+        rpc_user = "neo"
+        "#,
+        r#"[rpc]
+        enabled = true
+        auth_enabled = false
+        rpc_pass = "s3cret"
+        "#,
+    ] {
+        let partial: NodeConfig = toml::from_str(toml).expect("partial config should parse");
+        let err = crate::startup::validate_node_config(&partial, None, None, &settings, false)
+            .expect_err("one of rpc_user/rpc_pass alone must fail");
+        assert!(
+            format!("{err:#}").contains("both"),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    // auth_enabled = false with both credentials set still forwards them.
+    let mut auto = config("neo", "s3cret");
+    auto.rpc.auth_enabled = false;
+    let entry = auto
+        .build_rpc_server_plugin_config_value(&settings)
+        .expect("credentials alone enable auth")
+        .expect("value returned");
+    assert_eq!(
+        entry["PluginConfiguration"]["Servers"][0]["rpc_user"],
+        "neo"
+    );
+    assert_eq!(
+        entry["PluginConfiguration"]["Servers"][0]["rpc_pass"],
+        "s3cret"
+    );
 
     remove_env_var("NEO_PLUGINS_DIR");
 }
@@ -356,6 +437,41 @@ fn rpc_fractional_gas_settings_preserve_datoshi_precision() {
     assert_eq!(server.max_fee, 5_000_000);
 
     remove_env_var("NEO_PLUGINS_DIR");
+}
+
+#[test]
+fn rpc_invoke_limits_reach_server_config() {
+    let server = |input: &str| {
+        let config: NodeConfig =
+            toml::from_str(&format!("[rpc]\nenabled = true\n{input}")).unwrap();
+        let value = config
+            .build_rpc_server_plugin_config_value(&ProtocolSettings::mainnet())
+            .unwrap()
+            .unwrap();
+        value["PluginConfiguration"]["Servers"][0].clone()
+    };
+    let defaults = server("");
+    for key in [
+        "max_item_response_size",
+        "max_result_stack_size",
+        "max_notifications_size",
+        "max_sessions",
+    ] {
+        assert!(defaults.get(key).is_none());
+    }
+    for input in [
+        "max_stack_size=1\nmax_item_response_size=58\nmax_result_stack_size=0\nmax_notifications_size=85\nmax_sessions=32",
+        "MaxStackSize=1\nMaxItemResponseSize=58\nMaxResultStackSize=0\nMaxNotificationsSize=85\nMaxSessions=32",
+    ] {
+        let entry = server(input);
+        assert_eq!(entry["max_stack_size"], 1);
+        assert_eq!(entry["max_item_response_size"], 58);
+        assert_eq!(entry["max_result_stack_size"], 0);
+        assert_eq!(entry["max_notifications_size"], 85);
+        assert_eq!(entry["max_sessions"], 32);
+    }
+    assert_eq!(server("max_sessions=0")["max_sessions"], 0);
+    assert!(toml::from_str::<NodeConfig>("[rpc]\nmax_sessions=2147483648").is_err());
 }
 
 /// The `[rpc]` rate-limit keys are forwarded to the RPC server plugin config

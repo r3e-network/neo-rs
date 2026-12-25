@@ -315,6 +315,34 @@ impl NodeConfig {
         self.storage.path.clone()
     }
 
+    /// Resolves the `openwallet` jail directory for the RPC plugin JSON.
+    ///
+    /// Explicit `[rpc] wallet_directory` wins. Otherwise defaults to
+    /// `{storage.path}/wallets`, creating the directory when needed so the
+    /// RPC jail can canonicalize. Returns `None` only when neither is set
+    /// (RPC then refuses `openwallet` outside unit tests).
+    fn resolve_rpc_wallet_directory(&self) -> Option<String> {
+        if let Some(configured) = self
+            .rpc
+            .wallet_directory
+            .as_deref()
+            .map(str::trim)
+            .filter(|path| !path.is_empty())
+        {
+            let path = PathBuf::from(configured);
+            let _ = fs::create_dir_all(&path);
+            return Some(configured.to_string());
+        }
+
+        let storage = self.storage.path.as_deref()?.trim();
+        if storage.is_empty() {
+            return None;
+        }
+        let wallet_dir = PathBuf::from(storage).join("wallets");
+        let _ = fs::create_dir_all(&wallet_dir);
+        Some(wallet_dir.to_string_lossy().into_owned())
+    }
+
     /// Returns the configured backend identifier, if provided.
     pub(crate) fn storage_backend(&self) -> Option<&str> {
         self.storage.backend.as_deref()
@@ -485,22 +513,54 @@ impl NodeConfig {
         load_dbft_plugin_settings(protocol_settings.network)
     }
 
+    /// Trimmed RPC credential text, or empty when unset / whitespace-only.
+    fn rpc_credential(value: &Option<zeroize::Zeroizing<String>>) -> String {
+        value
+            .as_deref()
+            .map_or_else(String::new, |secret| secret.trim().to_string())
+    }
+
+    /// Whether RPC basic auth will be enforced for this profile.
+    ///
+    /// Auth is on when `auth_enabled` is set, or when both `rpc_user` and
+    /// `rpc_pass` are non-blank — operators who set credentials alone expect
+    /// them to apply even if they left `auth_enabled = false`.
+    pub(crate) fn rpc_auth_effectively_enabled(&self) -> bool {
+        if self.rpc.auth_enabled {
+            return true;
+        }
+        let user = Self::rpc_credential(&self.rpc.rpc_user);
+        let password = Self::rpc_credential(&self.rpc.rpc_pass);
+        !user.is_empty() && !password.is_empty()
+    }
+
     /// Why an authenticated RPC server cannot be started with the configured
     /// credentials, or `None` when they are usable. Startup and `--check-config`
     /// both report it, so a template is rejected before any port is opened.
     pub(crate) fn rpc_auth_problem(&self) -> Option<String> {
-        if !self.rpc.auth_enabled {
+        let user = Self::rpc_credential(&self.rpc.rpc_user);
+        let password = Self::rpc_credential(&self.rpc.rpc_pass);
+        let has_user = !user.is_empty();
+        let has_pass = !password.is_empty();
+
+        // Fail closed: a lone user or password is never intentional.
+        if has_user != has_pass {
+            return Some(
+                "rpc.rpc_user and rpc.rpc_pass must both be set (non-blank), or both omitted"
+                    .into(),
+            );
+        }
+
+        if !self.rpc_auth_effectively_enabled() {
             return None;
         }
-        let credential = |value: &Option<zeroize::Zeroizing<String>>| -> String {
-            value
-                .as_deref()
-                .map_or_else(String::new, |secret| secret.trim().to_string())
-        };
-        let user = credential(&self.rpc.rpc_user);
-        let password = credential(&self.rpc.rpc_pass);
-        if user.is_empty() || password.is_empty() {
-            return Some("rpc.auth_enabled requires non-blank rpc_user and rpc_pass".into());
+
+        if !has_user || !has_pass {
+            return Some(
+                "RPC authentication requires non-blank rpc_user and rpc_pass \
+                 (set both, or clear them and leave auth_enabled = false)"
+                    .into(),
+            );
         }
         // The deployment templates ship this placeholder; starting with it would
         // expose an authenticated endpoint under a publicly known login.
@@ -513,7 +573,7 @@ impl NodeConfig {
         }
         if self.rpc.cors_enabled.unwrap_or(false) && self.rpc.allow_origins.is_empty() {
             return Some(
-                "rpc.cors_enabled with empty allow_origins ('*') is forbidden when rpc.auth_enabled is true; specify explicit origins or disable CORS"
+                "rpc.cors_enabled with empty allow_origins ('*') is forbidden when RPC authentication is enabled; specify explicit origins or disable CORS"
                     .into(),
             );
         }
@@ -599,8 +659,15 @@ impl NodeConfig {
         if let Some(max_iter) = self.rpc.max_iterator_result_items {
             server.insert("max_iterator_result_items".into(), json!(max_iter));
         }
-        if let Some(max_stack) = self.rpc.max_stack_size {
-            server.insert("max_stack_size".into(), json!(max_stack));
+        for (key, value) in [
+            ("max_stack_size", self.rpc.max_stack_size),
+            ("max_item_response_size", self.rpc.max_item_response_size),
+            ("max_result_stack_size", self.rpc.max_result_stack_size),
+            ("max_notifications_size", self.rpc.max_notifications_size),
+        ] {
+            if let Some(value) = value {
+                server.insert(key.into(), json!(value));
+            }
         }
         server.insert(
             "keep_alive_timeout".into(),
@@ -613,6 +680,9 @@ impl NodeConfig {
         if let Some(session_enabled) = self.rpc.session_enabled {
             server.insert("session_enabled".into(), json!(session_enabled));
         }
+        if let Some(max_sessions) = self.rpc.max_sessions {
+            server.insert("max_sessions".into(), json!(max_sessions));
+        }
         if let Some(expiration) = self.rpc.session_expiration_time {
             server.insert("session_expiration_time".into(), json!(expiration));
         }
@@ -622,7 +692,15 @@ impl NodeConfig {
         if let Some(allow_diagnostic) = self.rpc.allow_diagnostic {
             server.insert("allow_diagnostic".into(), json!(allow_diagnostic));
         }
-        if self.rpc.auth_enabled {
+        if let Some(max_batch) = self.rpc.max_batch_size {
+            server.insert("max_batch_size".into(), json!(max_batch));
+        }
+        if let Some(wallet_directory) = self.resolve_rpc_wallet_directory() {
+            server.insert("wallet_directory".into(), json!(wallet_directory));
+        }
+        // Credentials alone turn auth on (`rpc_auth_effectively_enabled`); do
+        // not drop them just because `auth_enabled` was left false in TOML.
+        if self.rpc_auth_effectively_enabled() {
             if let Some(user) = &self.rpc.rpc_user {
                 server.insert("rpc_user".into(), json!(user));
             }

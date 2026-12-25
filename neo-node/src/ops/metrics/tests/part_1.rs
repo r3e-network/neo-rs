@@ -21,13 +21,44 @@ fn telemetry_is_accessible() {
 
 #[test]
 fn update_metrics_exports_prometheus_format() {
-    update_node_metrics(100, 100, 100, 50, 10, 5);
+    let mut sample = NodeMetrics {
+        block_height: 100,
+        header_height: 100,
+        verified_height: 100,
+        mempool_counts: Some((50, 10)),
+        connection_count: 5,
+        local_root_index: Some(99),
+        validated_root_index: Some(98),
+        deferred_pending: Some(9),
+    };
+    update_node_metrics(sample);
     let exported = gather_prometheus();
     let text = String::from_utf8(exported).unwrap();
 
     assert!(text.contains("neo_block_height"));
     assert!(text.contains("neo_mempool_verified"));
     assert!(text.contains("100"));
+    sample.block_height = 101;
+    sample.header_height = 102;
+    sample.mempool_counts = None;
+    sample.connection_count = 6;
+    sample.local_root_index = None;
+    sample.validated_root_index = None;
+    sample.deferred_pending = None;
+    update_node_metrics(sample);
+    let busy = String::from_utf8(gather_prometheus()).unwrap();
+    assert!(busy.contains("\nneo_block_height 101\n"));
+    assert!(busy.contains("\nneo_header_height 102\n"));
+    assert!(busy.contains("\nneo_connections 6\n"));
+    assert!(!busy.contains("\nneo_state_local_root_index "));
+    assert!(!busy.contains("\nneo_deferred_relay_pending "));
+    assert!(busy.contains("\nneo_mempool_verified 50\n"));
+    assert!(busy.contains("\nneo_mempool_unverified 10\n"));
+    sample.mempool_counts = Some((0, 0));
+    update_node_metrics(sample);
+    let recovered = String::from_utf8(gather_prometheus()).unwrap();
+    assert!(recovered.contains("\nneo_mempool_verified 0\n"));
+    assert!(recovered.contains("\nneo_mempool_unverified 0\n"));
 }
 
 #[test]

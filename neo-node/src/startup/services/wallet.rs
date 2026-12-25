@@ -106,6 +106,10 @@ const SYSTEMD_WALLET_CREDENTIAL_NAME: &str = "neo_wallet_password";
 
 /// Reads a single-line secret from `path` (bounded to 4 KiB) without leaking
 /// secret bytes in error messages.
+///
+/// On Unix, refuses group/world-readable credential files (`mode & 0o077 != 0`).
+/// Windows ACL inspection is not performed here (best-effort skip); protect
+/// credential paths with OS ACLs separately.
 pub(crate) fn read_labeled_secret_file(
     path: &std::path::Path,
     label: &str,
@@ -119,6 +123,7 @@ pub(crate) fn read_labeled_secret_file(
             path.display()
         );
     }
+    refuse_insecure_secret_file_permissions(path, &meta, label)?;
     let raw = Zeroizing::new(
         std::fs::read_to_string(path)
             .with_context(|| format!("failed to read {label} {}", path.display()))?,
@@ -131,6 +136,32 @@ pub(crate) fn read_labeled_secret_file(
         anyhow::bail!("{label} {} is empty", path.display());
     }
     Ok(Zeroizing::new(trimmed.to_string()))
+}
+
+/// Rejects Unix credential files that are group- or world-accessible.
+fn refuse_insecure_secret_file_permissions(
+    path: &std::path::Path,
+    meta: &std::fs::Metadata,
+    label: &str,
+) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = meta.permissions().mode();
+        if mode & 0o077 != 0 {
+            anyhow::bail!(
+                "{label} {} has insecure permissions {:o}; expected owner-only \
+                 (mode & 0o077 == 0, e.g. 0600)",
+                path.display(),
+                mode & 0o777
+            );
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, meta, label);
+    }
+    Ok(())
 }
 
 fn read_secret_file(path: &std::path::Path) -> Result<zeroize::Zeroizing<String>> {
@@ -315,10 +346,20 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let lf = dir.path().join("pw_lf");
         std::fs::write(&lf, "s3cr3t\n").expect("write");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&lf, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+        }
         assert_eq!(read_secret_file(&lf).expect("read lf").as_str(), "s3cr3t");
 
         let crlf = dir.path().join("pw_crlf");
         std::fs::write(&crlf, "s3cr3t!\r\n").expect("write");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&crlf, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+        }
         assert_eq!(
             read_secret_file(&crlf).expect("read crlf").as_str(),
             "s3cr3t!"
@@ -326,10 +367,45 @@ mod tests {
 
         let empty = dir.path().join("pw_empty");
         std::fs::write(&empty, "\n").expect("write");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&empty, std::fs::Permissions::from_mode(0o600))
+                .expect("chmod");
+        }
         assert!(read_secret_file(&empty).is_err());
 
         let big = dir.path().join("pw_big");
         std::fs::write(&big, vec![b'a'; (MAX_CREDENTIAL_FILE_BYTES + 1) as usize]).expect("write");
         assert!(read_secret_file(&big).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_secret_file_refuses_group_or_world_readable() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("pw_open");
+        std::fs::write(&path, "s3cr3t\n").expect("write");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).expect("chmod");
+        let err = read_secret_file(&path).expect_err("group-readable must fail");
+        assert!(
+            err.to_string().contains("insecure permissions"),
+            "unexpected error: {err}"
+        );
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o604)).expect("chmod");
+        let err = read_secret_file(&path).expect_err("world-readable must fail");
+        assert!(
+            err.to_string().contains("insecure permissions"),
+            "unexpected error: {err}"
+        );
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+        assert_eq!(
+            read_secret_file(&path).expect("owner-only").as_str(),
+            "s3cr3t"
+        );
     }
 }

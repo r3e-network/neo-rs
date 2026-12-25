@@ -1,5 +1,6 @@
 use crate::config::{
-    DbftSettings, NodeConfig, resolve_application_logs_store_path, resolve_state_reads_store_path,
+    DbftSettings, NodeConfig, legacy_tokens_tracker_store_path,
+    resolve_application_logs_store_path, resolve_state_reads_store_path,
     resolve_tokens_tracker_store_path,
 };
 use crate::consensus::{DbftConsensusController, build_consensus_signer};
@@ -260,7 +261,19 @@ pub(crate) fn maybe_enable_tokens_tracker(
         return Ok(None);
     }
 
-    let store_path = resolve_tokens_tracker_store_path(&settings);
+    let store_path = resolve_tokens_tracker_store_path(&settings)?;
+    if system.store_provider().name() == "MdbxStore"
+        && let Some(legacy) = legacy_tokens_tracker_store_path(&settings, &store_path)?
+    {
+        warn!(
+            target: "neo",
+            legacy = %legacy.display(),
+            expected = %store_path.display(),
+            network = format_args!("{:08X}", settings.network),
+            "TokensTracker disabled because an older index has no network ID. Verify its network offline before migrating or rebuilding the index"
+        );
+        return Ok(None);
+    }
     let store = open_feature_store(system, &store_path, "TokensTracker")?;
 
     let tracker = Arc::new(TokensTracker::new(

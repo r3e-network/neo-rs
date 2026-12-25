@@ -307,7 +307,7 @@ pub(crate) fn start_ws_and_webhooks_if_enabled(
             .timeout(config.request_timeout);
         if !allow_private {
             client_builder =
-                client_builder.dns_resolver(Arc::new(neo_oracle::SsrfGuardDnsResolver));
+                client_builder.dns_resolver(Arc::new(neo_oracle::SsrfGuardDnsResolver::STRICT));
         }
         let client = client_builder
             .build()
@@ -372,6 +372,12 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let secret_path = dir.path().join("hook.secret");
         std::fs::write(&secret_path, "top-secret-key\n").expect("write secret");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&secret_path, std::fs::Permissions::from_mode(0o600))
+                .expect("chmod secret");
+        }
         let cfg = parse_webhook_config_from(
             Some("https://example.test/hook"),
             Some(&secret_path),
@@ -388,11 +394,14 @@ mod tests {
 
         let cred_dir = dir.path().join("creds");
         std::fs::create_dir(&cred_dir).expect("mkdir");
-        std::fs::write(
-            cred_dir.join(SYSTEMD_WEBHOOK_CREDENTIAL_NAME),
-            "cred-secret\r\n",
-        )
-        .expect("write cred");
+        let cred_path = cred_dir.join(SYSTEMD_WEBHOOK_CREDENTIAL_NAME);
+        std::fs::write(&cred_path, "cred-secret\r\n").expect("write cred");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&cred_path, std::fs::Permissions::from_mode(0o600))
+                .expect("chmod cred");
+        }
         assert!(
             parse_webhook_config_from(
                 Some("http://127.0.0.1:9999/hook"),

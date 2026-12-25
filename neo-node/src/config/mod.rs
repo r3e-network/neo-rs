@@ -8,8 +8,8 @@ mod sections;
 pub(crate) use sections::DbftRemoteSignerSection;
 
 pub(crate) use plugin_settings::{
-    resolve_application_logs_store_path, resolve_state_reads_store_path,
-    resolve_tokens_tracker_store_path,
+    legacy_tokens_tracker_store_path, resolve_application_logs_store_path,
+    resolve_state_reads_store_path, resolve_tokens_tracker_store_path,
 };
 pub(crate) use sections::*;
 // Phase 3 S6a: signer-service config sections sank into neo-wallets::signing;

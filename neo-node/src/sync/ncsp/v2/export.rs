@@ -14,14 +14,16 @@ use neo_execution::LedgerContract;
 use neo_execution::native::ledger_contract::HashOrIndex;
 use neo_protocol::ProtocolSettings;
 use neo_storage::persistence::{StoreCache, store::Store};
-use neo_system::state_service::commit_handlers::read_state_root_record;
+use neo_system::state_service::commit_handlers::{
+    read_state_root_record, read_validated_state_root_record,
+};
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::time::Instant;
 use tracing::info;
 
-pub(super) fn anchor_window_start(
+pub(in crate::sync::ncsp) fn anchor_window_start(
     tip: u32,
     max_traceable: u32,
     requested: Option<u32>,
@@ -79,7 +81,11 @@ pub(crate) fn export_ncsp_v2(
 
     let state_entries = collect_state_entries(&cache);
     let computed_root = compute_state_root(&state_entries, tip)?;
-    let stored = read_state_root_record(&cache, tip).ok().flatten();
+    // Prefer the committee-signed record stored under `PREFIX_VALIDATED_STATE_ROOT`
+    // because `PREFIX_STATE_ROOT` intentionally keeps the unsigned local record.
+    let validated = read_validated_state_root_record(&cache, tip).ok().flatten();
+    let local = read_state_root_record(&cache, tip).ok().flatten();
+    let stored = validated.or(local);
     if let Some(record) = &stored
         && record.root_hash != computed_root
     {

@@ -469,6 +469,54 @@ pub(super) fn handle_early_cli_checks(
                     .map_err(|e| anyhow::anyhow!("read tip height for export-ncsp: {e}"))?;
                 (0, tip)
             };
+            if let Some(cutoff_path) = cli.export_ncsp_cutoff_storage.as_deref() {
+                if start != 0 {
+                    anyhow::bail!(
+                        "--export-ncsp-cutoff-storage exports a stateful NCSP v3 package from genesis; start must be 0"
+                    );
+                }
+                let cutoff_store = open_read_only_store(cutoff_path)?;
+                let cutoff_cache = neo_storage::persistence::StoreCache::new_from_snapshot(
+                    cutoff_store.snapshot(),
+                );
+                let cutoff_height = neo_execution::LedgerContract::new()
+                    .current_index(&cutoff_cache)
+                    .map_err(|e| anyhow::anyhow!("read cutoff height for export-ncsp v3: {e}"))?;
+                let tokens_store = cli
+                    .export_ncsp_tokens_storage
+                    .as_deref()
+                    .map(open_read_only_store)
+                    .transpose()?;
+                let report = crate::sync::ncsp::export_ncsp_v3(
+                    cutoff_store.as_ref(),
+                    store.as_ref(),
+                    tokens_store.as_deref(),
+                    protocol_settings,
+                    crate::sync::ncsp::ExportNcspV3Options {
+                        cutoff_height,
+                        tip_height: end,
+                        traceable_window: cli.export_ncsp_traceable_window,
+                        zstd_level: cli.export_ncsp_zstd_level,
+                        token_holder_hints: Vec::new(),
+                    },
+                    out_path,
+                )?;
+                println!(
+                    "Exported NCSP v3 cutoff={} tip={} (anchor_start={}, cutoff_state_entries={}, cutoff_ledger_records={}, token_holder_hints={}, tail_blocks={}, bytes={} [{:.2} MiB], elapsed={:.2}s) to {}.",
+                    report.cutoff_height,
+                    report.tip_height,
+                    report.anchor_window_start,
+                    report.cutoff_state_entries,
+                    report.cutoff_ledger_records,
+                    report.token_holder_hints,
+                    report.tail_blocks,
+                    report.bytes_written,
+                    report.bytes_written as f64 / (1024.0 * 1024.0),
+                    report.elapsed_secs,
+                    out_path.display()
+                );
+                return Ok(true);
+            }
             if cli.export_ncsp_state {
                 if start != 0 {
                     anyhow::bail!(

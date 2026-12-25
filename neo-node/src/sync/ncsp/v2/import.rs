@@ -29,7 +29,10 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
-pub(super) fn verify_window(manifest: &NcspV2Manifest, blocks: &[(Block, Vec<u8>)]) -> Result<()> {
+pub(in crate::sync::ncsp) fn verify_window(
+    manifest: &NcspV2Manifest,
+    blocks: &[(Block, Vec<u8>)],
+) -> Result<()> {
     let Some((genesis, _)) = blocks.first() else {
         bail!("NCSP v2 package contains no genesis block");
     };
@@ -300,7 +303,10 @@ pub(crate) fn import_ncsp_v2(system: &Arc<NeoSystem>, path: &Path) -> Result<Imp
     )
 }
 
-pub(super) fn read_frame_after_tag(reader: &mut impl Read, tag: u8) -> Result<(u8, Vec<u8>)> {
+pub(in crate::sync::ncsp) fn read_frame_after_tag(
+    reader: &mut impl Read,
+    tag: u8,
+) -> Result<(u8, Vec<u8>)> {
     let mut kind = [0u8; 1];
     reader.read_exact(&mut kind)?;
     let mut lens = [0u8; 8];
@@ -497,7 +503,7 @@ fn preflight_validate_before_wipe(
     Ok(())
 }
 
-pub(super) fn apply_import(
+pub(in crate::sync::ncsp) fn apply_import(
     system: &Arc<NeoSystem>,
     settings: &ProtocolSettings,
     manifest: &NcspV2Manifest,
@@ -531,10 +537,11 @@ pub(super) fn apply_import(
     let full_state = system
         .state_commit_handlers()
         .is_some_and(|handlers| handlers.is_full_state());
-    let (rebuilt, _) = neo_system::state_service::snap_sync::rebuild_mpt_from_plain_state(
+    let (rebuilt, _) = neo_system::state_service::snap_sync::rebuild_mpt_from_sorted_entries(
         &store,
         manifest.tip_height,
         full_state,
+        state_entries,
     )
     .map_err(|e| anyhow::anyhow!("rebuild MPT from imported state: {e}"))?;
     if rebuilt.root_hash != manifest.state_root.root_hash {
@@ -590,6 +597,22 @@ pub(super) fn apply_import(
     ledger
         .set_current_block_state(snapshot.as_ref(), &tip_hash, manifest.tip_height)
         .map_err(|e| anyhow::anyhow!("write current block pointer: {e}"))?;
+    let verified_witness = manifest.state_root.witness.clone().or_else(|| {
+        external_anchors
+            .iter()
+            .find_map(|anchor| anchor.witness.clone())
+    });
+    if let Some(witness) = verified_witness {
+        let mut validated = neo_system::state_service::StateRoot::new_current(
+            manifest.tip_height,
+            manifest.state_root.root_hash,
+        );
+        validated.witness = Some(witness);
+        neo_system::state_service::commit_handlers::stage_validated_state_root_record(
+            &cache, &validated,
+        )
+        .map_err(|e| anyhow::anyhow!("stage validated tip state root: {e}"))?;
+    }
     let floor_key = StorageKey::create(
         STATE_SERVICE_ID,
         neo_execution::ledger::PREFIX_TRACEABLE_LEDGER_FLOOR,
@@ -615,9 +638,16 @@ pub(super) fn apply_import(
     if let Ok(Some(tracker)) =
         system.get_service::<neo_rpc_server::tokens_tracker::TokensTrackerService>()
     {
-        let store_cache = system.store_cache();
+        // The tracker may already exist even when the chain database was empty.
+        // decode_kv_records checked strict ordering across frames. Only visit
+        // the two account ranges, without scanning the chain store a second time.
         let bootstrapped = tracker
-            .bootstrap_native_balances_from_snapshot(store_cache.data_cache(), manifest.tip_height)
+            .bootstrap_native_balances_from_import(manifest.tip_height, |prefix| {
+                let start = state_entries.partition_point(|(key, _)| key.as_slice() < prefix);
+                let tail = &state_entries[start..];
+                let len = tail.partition_point(|(key, _)| key.starts_with(prefix));
+                &tail[..len]
+            })
             .map_err(|e| anyhow::anyhow!("bootstrap TokensTracker native balances: {e}"))?;
         tracing::info!(
             target: "neo",

@@ -79,6 +79,8 @@ const MAX_ACC_EXTRACT_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 const MAX_CATALOG_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum concurrent HTTP `Range` connections allowed.
 const MAX_FAST_SYNC_CONNECTIONS: usize = 64;
+/// Cap on catalog/package HTTP redirects; each hop is re-checked against SSRF policy.
+const FAST_SYNC_MAX_REDIRECTS: usize = 10;
 /// Default segment size for concurrent HTTP `Range` downloads (8 MiB).
 const DEFAULT_SEGMENT_BYTES: u64 = 8 * 1024 * 1024;
 /// Files smaller than this threshold stay on the single-stream path (16 MiB).
@@ -205,7 +207,23 @@ fn catalog_package_file_name(package: &NgdPackage) -> String {
     format!("{}.{ext}", package.preferred_checksum())
 }
 
-fn validate_http_url(raw: &str, label: &str) -> Result<reqwest::Url> {
+/// Production fast-sync HTTP uses the strict SSRF host policy (no loopback /
+/// RFC1918). Unit tests bind `127.0.0.1` download servers, so the test harness
+/// relaxes to [`neo_oracle::SsrfHostPolicy::AllowPrivate`] while still blocking
+/// link-local and cloud-metadata destinations.
+fn fast_sync_ssrf_policy() -> neo_oracle::SsrfHostPolicy {
+    if cfg!(test) {
+        neo_oracle::SsrfHostPolicy::AllowPrivate
+    } else {
+        neo_oracle::SsrfHostPolicy::Strict
+    }
+}
+
+fn validate_http_url_with_policy(
+    raw: &str,
+    label: &str,
+    policy: neo_oracle::SsrfHostPolicy,
+) -> Result<reqwest::Url> {
     let parsed =
         reqwest::Url::parse(raw).with_context(|| format!("{label}: invalid URL '{raw}'"))?;
     match parsed.scheme() {
@@ -215,7 +233,40 @@ fn validate_http_url(raw: &str, label: &str) -> Result<reqwest::Url> {
     if parsed.host_str().is_none_or(str::is_empty) {
         bail!("{label}: URL must include a host");
     }
+    neo_oracle::validate_url_for_ssrf_with_policy(raw, policy)
+        .map_err(|reason| anyhow::anyhow!("{label}: URL blocked by SSRF policy: {reason}"))?;
     Ok(parsed)
+}
+
+fn validate_http_url(raw: &str, label: &str) -> Result<reqwest::Url> {
+    validate_http_url_with_policy(raw, label, fast_sync_ssrf_policy())
+}
+
+/// HTTP client for catalog, signature, and package fetches.
+///
+/// Installs [`neo_oracle::SsrfGuardDnsResolver`] so DNS rebinding cannot dial a
+/// blocked address, and re-validates every redirect hop against the same host
+/// policy (IP literals skip the DNS resolver).
+fn fast_sync_http_client_builder() -> reqwest::ClientBuilder {
+    fast_sync_http_client_builder_with_policy(fast_sync_ssrf_policy())
+}
+
+fn fast_sync_http_client_builder_with_policy(
+    policy: neo_oracle::SsrfHostPolicy,
+) -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .dns_resolver(Arc::new(neo_oracle::SsrfGuardDnsResolver::new(policy)))
+        .redirect(reqwest::redirect::Policy::custom(move |attempt| {
+            if attempt.previous().len() >= FAST_SYNC_MAX_REDIRECTS {
+                return attempt.error("too many redirects");
+            }
+            match neo_oracle::validate_url_for_ssrf_with_policy(attempt.url().as_str(), policy) {
+                Ok(()) => attempt.follow(),
+                Err(reason) => attempt.error(format!(
+                    "fast sync redirect blocked by SSRF policy: {reason}"
+                )),
+            }
+        }))
 }
 
 fn url_is_json_catalog(parsed: &reqwest::Url) -> bool {
@@ -339,7 +390,8 @@ fn fast_sync_requires_ncsp_pqc_sig(
     env_pqc_pin: bool,
     is_test: bool,
 ) -> bool {
-    env_pqc_pin || (!is_test && (version == 2 || (version == 1 && network == MAINNET_MAGIC)))
+    env_pqc_pin
+        || (!is_test && (matches!(version, 2 | 3) || (version == 1 && network == MAINNET_MAGIC)))
 }
 
 /// Rejects fast-sync bootstrap of a full-chain `.ncsp` package (`start == 0`)
@@ -463,9 +515,9 @@ pub(crate) async fn run_ngd_fast_sync(
             .ok()
             .flatten()
             .unwrap_or(0);
-        if version == 2 && system.current_block_index() > 0 {
+        if matches!(version, 2 | 3) && system.current_block_index() > 0 {
             bail!(
-                "fast sync: refusing to wipe existing chain at height {} for NCSP v2 import; \
+                "fast sync: refusing to wipe existing chain at height {} for NCSP v{version} import; \
                  use a fresh --storage directory or remove existing chain data first",
                 system.current_block_index()
             );
@@ -482,7 +534,8 @@ pub(crate) async fn run_ngd_fast_sync(
         }
         if require_pqc_sig {
             let sig_url = format!("{download_url}.sig");
-            let client = reqwest::Client::builder()
+            validate_http_url(&sig_url, "fast sync NCSP package signature")?;
+            let client = fast_sync_http_client_builder()
                 .connect_timeout(Duration::from_secs(30))
                 .timeout(CATALOG_TIMEOUT)
                 .build()?;
@@ -599,7 +652,8 @@ async fn read_bounded_bytes(
 }
 
 async fn fetch_catalog(source_url: &str) -> Result<NgdCatalog> {
-    let client = reqwest::Client::builder()
+    validate_http_url(source_url, "fast sync catalog")?;
+    let client = fast_sync_http_client_builder()
         .connect_timeout(Duration::from_secs(30))
         .timeout(CATALOG_TIMEOUT)
         .build()?;
@@ -615,6 +669,7 @@ async fn fetch_catalog(source_url: &str) -> Result<NgdCatalog> {
     };
     if let Some(pinned_pk) = verify_pk {
         let sig_url = format!("{source_url}.sig");
+        validate_http_url(&sig_url, "fast sync catalog signature")?;
         let sig_resp = client.get(&sig_url).send().await?.error_for_status()?;
         let sig_bytes = read_bounded_bytes(
             sig_resp,
@@ -1101,7 +1156,8 @@ async fn download_package_with_options(
         }
     }
 
-    let client = reqwest::Client::builder()
+    validate_http_url(url, "fast sync package")?;
+    let client = fast_sync_http_client_builder()
         .connect_timeout(Duration::from_secs(30))
         .pool_max_idle_per_host(opts.connections)
         .build()?;

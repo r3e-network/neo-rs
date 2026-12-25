@@ -172,7 +172,7 @@ fn persisted_checkpoint_matching_height_and_hash_is_accepted() {
 #[tokio::test]
 async fn checkpoint_success_requires_a_durable_flush() {
     let system = memory_system();
-    let expected = read_local_checkpoint(&system);
+    let expected = read_local_checkpoint(&system).expect("local checkpoint");
 
     // A best-effort `flush()` would silently succeed here; only the
     // fallible durable flush rejects a backend without durable writes.
@@ -198,7 +198,7 @@ async fn checkpoint_success_requires_a_durable_flush() {
 #[tokio::test]
 async fn local_checkpoint_tracks_the_persisted_genesis_tip() {
     let system = memory_system();
-    let checkpoint = read_local_checkpoint(&system);
+    let checkpoint = read_local_checkpoint(&system).expect("local checkpoint");
     assert_eq!(checkpoint.height, system.current_block_index());
 
     let mut genesis = neo_execution::ledger::create_genesis_block(system.settings());
@@ -485,4 +485,307 @@ async fn a_block_without_a_validator_signature_is_rejected_before_persistence() 
         height, 0,
         "the genuine blocks before the foreign one must not be persisted either"
     );
+}
+
+/// Header preverify on a batched chunk only proves the header witness. An
+/// unsigned transaction in a later block of that chunk must still fail import
+/// and leave the chain height unchanged, on both the batched and serial paths.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batched_chunk_with_an_unsigned_transaction_is_rejected_before_persistence() {
+    async fn reject_unsigned_tx_in_block_two(policy: ImportDrainPolicy, expected_height: u32) {
+        let root = tempfile::tempdir().expect("temporary directory");
+        let node = TestNode::open(root.path());
+        let mut blocks = signed_empty_chain(
+            &node.validator,
+            node.network,
+            node.consensus,
+            3,
+            node.tip_hash(),
+        );
+        blocks[1] = signed_block_with_unsigned_tx(
+            &node.validator,
+            node.network,
+            node.consensus,
+            2,
+            blocks[0].hash(),
+        );
+        blocks[2] = signed_empty_block(
+            &node.validator,
+            node.network,
+            node.consensus,
+            3,
+            blocks[1].hash(),
+        );
+        let acc = root.path().join("chain.0.acc");
+        write_archive(&acc, 1, &blocks);
+        let error = node
+            .import(&acc, None, policy)
+            .expect_err("an unsigned transaction in a signed block must be rejected");
+        let height = node.system.current_block_index();
+        let poisoned = node.system.is_persistence_poisoned();
+        node.close().await;
+
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("imported block 2 failed transaction verification"),
+            "unexpected error: {message}"
+        );
+        assert_eq!(
+            height, expected_height,
+            "the unsigned transaction must not advance the chain past the last accepted block"
+        );
+        assert!(
+            !poisoned,
+            "a rejected archive record must not poison the system"
+        );
+    }
+
+    // A batched write-back verifies the whole run before persist, so height
+    // stays at genesis. The serial path may already have accepted block 1.
+    reject_unsigned_tx_in_block_two(test_policy(4, 10_000), 0).await;
+    reject_unsigned_tx_in_block_two(test_policy(0, 10_000), 1).await;
+}
+
+/// Signs a funded transaction the archive importer will accept at `valid_until`.
+fn signed_consensus_tx(
+    signer: &KeyPair,
+    network: u32,
+    consensus: UInt160,
+    nonce: u32,
+    valid_until: u32,
+) -> neo_protocol::payloads::Transaction {
+    use neo_primitives::WitnessScope;
+    use neo_protocol::payloads::{Signer, Transaction};
+
+    let mut tx = Transaction::new();
+    tx.set_nonce(nonce);
+    tx.set_valid_until_block(valid_until);
+    tx.set_system_fee(1_000_000);
+    tx.set_network_fee(50_000_000);
+    tx.set_script(vec![OpCode::NOP.byte()]);
+    tx.set_signers(vec![Signer::new(consensus, WitnessScope::CALLED_BY_ENTRY)]);
+    let mut sign_data = Vec::with_capacity(36);
+    sign_data.extend_from_slice(&network.to_le_bytes());
+    sign_data.extend_from_slice(&tx.hash().to_bytes());
+    let sig = signer.sign(&sign_data).expect("sign tx");
+    let mut invocation = vec![OpCode::PUSHDATA1.byte(), sig.len() as u8];
+    invocation.extend_from_slice(&sig);
+    let pubkey = signer.get_public_key_point().expect("validator pubkey");
+    tx.set_witnesses(vec![Witness::new_with_scripts(
+        invocation,
+        Contract::create_multi_sig_redeem_script(1, std::slice::from_ref(&pubkey)),
+    )]);
+    tx
+}
+
+fn signed_block_with_txs(
+    signer: &KeyPair,
+    network: u32,
+    consensus: UInt160,
+    index: u32,
+    prev_hash: UInt256,
+    txs: Vec<neo_protocol::payloads::Transaction>,
+) -> Block {
+    use neo_cryptography::MerkleTree;
+
+    let mut block = empty_block(index, prev_hash);
+    block
+        .header
+        .set_timestamp(GENESIS_TIMESTAMP_MS + u64::from(index) * 15_000);
+    block.header.set_next_consensus(consensus);
+    if !txs.is_empty() {
+        let hashes: Vec<UInt256> = txs
+            .iter()
+            .map(neo_protocol::payloads::Transaction::hash)
+            .collect();
+        let root = MerkleTree::compute_root(&hashes).expect("merkle root");
+        block.header.set_merkle_root(root);
+    }
+    let mut sign_data = Vec::with_capacity(36);
+    sign_data.extend_from_slice(&network.to_le_bytes());
+    sign_data.extend_from_slice(&block.header.hash().to_bytes());
+    let signature = signer.sign(&sign_data).expect("sign header");
+    let mut invocation = vec![OpCode::PUSHDATA1.byte(), signature.len() as u8];
+    invocation.extend_from_slice(&signature);
+    let signer_key = signer.get_public_key_point().expect("signer public key");
+    block.header.witness = Witness::new_with_scripts(
+        invocation,
+        Contract::create_multi_sig_redeem_script(1, std::slice::from_ref(&signer_key)),
+    );
+    block.transactions = txs;
+    block
+}
+
+/// A batched run must reject a later-block transaction that expires at the
+/// height reached by an earlier block of the same run. Verifying every block
+/// against the pre-batch tip would accept it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batched_chunk_rejects_a_transaction_that_expires_at_the_later_height() {
+    let root = tempfile::tempdir().expect("temporary directory");
+    let node = TestNode::open(root.path());
+    let block1 = signed_empty_block(
+        &node.validator,
+        node.network,
+        node.consensus,
+        1,
+        node.tip_hash(),
+    );
+    let expired = signed_consensus_tx(&node.validator, node.network, node.consensus, 2, 1);
+    let block2 = signed_block_with_txs(
+        &node.validator,
+        node.network,
+        node.consensus,
+        2,
+        block1.hash(),
+        vec![expired],
+    );
+    let acc = root.path().join("chain.0.acc");
+    write_archive(&acc, 1, &[block1, block2]);
+    let error = node
+        .import(&acc, None, test_policy(4, 10_000))
+        .expect_err("a transaction that expires at height 2 must fail batched import");
+    let height = node.system.current_block_index();
+    let poisoned = node.system.is_persistence_poisoned();
+    node.close().await;
+
+    let message = format!("{error:#}");
+    assert!(
+        message.contains("imported block 2 failed transaction verification"),
+        "unexpected error: {message}"
+    );
+    assert_eq!(
+        height, 0,
+        "the expired later-block transaction must leave the batched import at genesis"
+    );
+    assert!(
+        !poisoned,
+        "a rejected archive record must not poison the system"
+    );
+}
+
+/// The same transaction hash in two consecutive blocks of one batched run must
+/// fail: after the first block the hash is already on chain.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batched_chunk_rejects_the_same_transaction_in_two_consecutive_blocks() {
+    let root = tempfile::tempdir().expect("temporary directory");
+    let node = TestNode::open(root.path());
+    let tx = signed_consensus_tx(&node.validator, node.network, node.consensus, 1, 100);
+    let block1 = signed_block_with_txs(
+        &node.validator,
+        node.network,
+        node.consensus,
+        1,
+        node.tip_hash(),
+        vec![tx.clone()],
+    );
+    let block2 = signed_block_with_txs(
+        &node.validator,
+        node.network,
+        node.consensus,
+        2,
+        block1.hash(),
+        vec![tx],
+    );
+    let acc = root.path().join("chain.0.acc");
+    write_archive(&acc, 1, &[block1, block2]);
+    let error = node
+        .import(&acc, None, test_policy(4, 10_000))
+        .expect_err("a duplicate transaction hash in the next block of the run must fail");
+    let height = node.system.current_block_index();
+    let poisoned = node.system.is_persistence_poisoned();
+    node.close().await;
+
+    let message = format!("{error:#}");
+    assert!(
+        message.contains("imported block 2 failed transaction verification"),
+        "unexpected error: {message}"
+    );
+    assert_eq!(
+        height, 0,
+        "the duplicate transaction must leave the batched import at genesis"
+    );
+    assert!(
+        !poisoned,
+        "a rejected archive record must not poison the system"
+    );
+}
+
+/// Version-1 batched ACC import must resolve `prev_prev` from earlier headers
+/// of the same unpersisted run. After a mid-run `NextConsensus` change the
+/// following header has to carry the new committee script; missing `prev_prev`
+/// from the committed store would reject that valid archive.
+#[tokio::test(flavor = "multi_thread")]
+async fn batched_v1_import_resolves_prev_prev_inside_unpersisted_run() {
+    let root = tempfile::tempdir().expect("temporary directory");
+    let node = TestNode::open(root.path());
+    let validator_b = KeyPair::generate().expect("second validator");
+    let validator_b_key = validator_b
+        .get_public_key_point()
+        .expect("second validator public key");
+    let consensus_b =
+        Contract::create_multi_sig_contract(1, std::slice::from_ref(&validator_b_key))
+            .script_hash();
+
+    // Genesis is v0 and names committee A. H1 is the first v1 header and must
+    // carry A's script. H2 keeps the same committee on the wire for H2's
+    // witness (A) but announces B, so H3 needs prev_prev = H1 to see the
+    // NextConsensus change and must carry B's script. H4 omits the script.
+    // H5 omits it too and has to walk back through scriptless H4 to H3.
+    let h1 = signed_v1_empty_block(
+        &node.validator,
+        node.network,
+        node.consensus,
+        node.consensus,
+        1,
+        node.tip_hash(),
+        true,
+    );
+    let h2 = signed_v1_empty_block(
+        &node.validator,
+        node.network,
+        node.consensus,
+        consensus_b,
+        2,
+        h1.hash(),
+        false,
+    );
+    let h3 = signed_v1_empty_block(
+        &validator_b,
+        node.network,
+        consensus_b,
+        consensus_b,
+        3,
+        h2.hash(),
+        true,
+    );
+    let h4 = signed_v1_empty_block(
+        &validator_b,
+        node.network,
+        consensus_b,
+        consensus_b,
+        4,
+        h3.hash(),
+        false,
+    );
+    let h5 = signed_v1_empty_block(
+        &validator_b,
+        node.network,
+        consensus_b,
+        consensus_b,
+        5,
+        h4.hash(),
+        false,
+    );
+
+    let acc = root.path().join("chain.0.acc");
+    write_archive(&acc, 1, &[h1, h2, h3, h4, h5]);
+    let summary = node
+        .import(&acc, None, test_policy(8, 10_000))
+        .expect("valid v1 archive with a mid-run NextConsensus change must import");
+    let height = node.system.current_block_index();
+    node.close().await;
+
+    assert_eq!(summary.imported, 5);
+    assert_eq!(height, 5);
+    assert_eq!(summary.counters.empty_block_batches, 1);
 }

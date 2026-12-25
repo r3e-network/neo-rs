@@ -20,6 +20,7 @@ pub(crate) mod published_trust;
 pub(crate) mod signing_command;
 pub(crate) mod signing_key;
 mod v2;
+mod v3;
 mod window_codec;
 mod zk_verifier;
 
@@ -37,3 +38,6 @@ pub(crate) use format::{
 pub(crate) use import::ImportNcspSummary;
 pub(crate) use import::import_ncsp_file;
 pub(crate) use v2::{ExportNcspV2Options, export_ncsp_v2, set_trusted_state_root};
+pub(crate) use v3::{ExportNcspV3Options, export_ncsp_v3};
+#[cfg(test)]
+pub(crate) use v3::{TokenHintStandard, TokenHolderHint};

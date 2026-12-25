@@ -92,22 +92,29 @@ pub(crate) async fn start_rpc_server_if_enabled(
     node_config: &NodeConfig,
     system: Arc<NeoSystem>,
     network: u32,
-    rpc_config_json: Option<&Value>,
+    mut rpc_config_json: Option<Value>,
     expose_state_service_rpc: bool,
 ) -> Result<Option<Arc<ParkingRwLock<RpcServer>>>> {
     if !node_config.rpc.enabled {
         return Ok(None);
     }
 
-    let parsed_settings = RpcServerSettings::parse(rpc_config_json)
+    let parsed_settings = RpcServerSettings::parse(rpc_config_json.as_ref())
         .map_err(|e| anyhow::anyhow!(e.to_string()))
         .context("failed to load rpc server settings")?;
 
     let settings = resolve_server_config_for_startup(
         &parsed_settings,
         network,
-        rpc_config_json.map(|_| "<in-memory>"),
-    )?;
+        rpc_config_json.as_ref().map(|_| "<in-memory>"),
+    );
+    // Wipe plaintext secrets from the transient JSON once settings own them
+    // (Zeroizing in RpcServerConfig). Avoids keeping a second live copy.
+    if let Some(value) = rpc_config_json.as_mut() {
+        scrub_rpc_plugin_json_secrets(value);
+    }
+    drop(rpc_config_json);
+    let settings = settings?;
 
     let has_application_logs = system
         .get_service::<ApplicationLogsService>()
@@ -259,10 +266,43 @@ pub(super) fn resolve_server_config_for_startup(
 ) -> Result<neo_rpc_server::RpcServerConfig> {
     let settings = parsed_settings.server_for_network(network);
     match (settings, explicit_path) {
+        (Some(server), _) if server.max_sessions == 0 => {
+            anyhow::bail!("MaxSessions must be positive for RPC network {network}")
+        }
         (Some(server), _) => Ok(server),
         (None, Some(path)) => anyhow::bail!(
             "RPC configuration file '{path}' does not define a server entry for network {network}"
         ),
         (None, None) => Ok(neo_rpc_server::RpcServerConfig::default()),
+    }
+}
+
+/// Zeroizes secret string fields in the in-memory RPC plugin JSON after parse.
+fn scrub_rpc_plugin_json_secrets(value: &mut Value) {
+    scrub_rpc_server_secret_fields(value.pointer_mut("/PluginConfiguration/Servers"));
+    scrub_rpc_server_secret_fields(value.get_mut("Servers"));
+}
+
+fn scrub_rpc_server_secret_fields(servers: Option<&mut Value>) {
+    use zeroize::Zeroize;
+
+    let Some(servers) = servers.and_then(|v| v.as_array_mut()) else {
+        return;
+    };
+    for server in servers {
+        let Some(obj) = server.as_object_mut() else {
+            continue;
+        };
+        for key in [
+            "rpc_pass",
+            "RpcPass",
+            "ssl_cert_password",
+            "SslCertPassword",
+        ] {
+            if let Some(Value::String(secret)) = obj.get_mut(key) {
+                secret.zeroize();
+                *secret = String::new();
+            }
+        }
     }
 }

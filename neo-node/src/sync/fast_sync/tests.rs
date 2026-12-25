@@ -724,3 +724,203 @@ fn ncsp_full_bootstrap_is_blocked_when_local_chain_is_non_empty() {
         .is_ok()
     );
 }
+
+#[test]
+fn fast_sync_ssrf_policy_allows_public_hosts_and_blocks_metadata() {
+    let strict = neo_oracle::SsrfHostPolicy::Strict;
+    for url in [
+        "https://sync.ngd.network/config.json",
+        "https://pub-7f54f8494e324512bd06c0d9fa3d86b8.r2.dev/config.json",
+        "https://mirror.example.com/chain.ncsp",
+        "http://example.com/package.zip",
+    ] {
+        super::validate_http_url_with_policy(url, "fast sync", strict)
+            .unwrap_or_else(|err| panic!("public URL {url} should be allowed: {err}"));
+    }
+
+    for url in [
+        "http://169.254.169.254/latest/meta-data",
+        "https://169.254.169.254/",
+        "http://[fe80::1]/latest",
+        "https://metadata.google.internal/",
+        "http://127.0.0.1/package.zip",
+        "http://10.0.0.5/catalog.json",
+        "http://localhost/config.json",
+    ] {
+        let err = super::validate_http_url_with_policy(url, "fast sync", strict)
+            .expect_err(&format!("strict policy must reject {url}"));
+        assert!(
+            err.to_string().contains("SSRF policy"),
+            "unexpected error for {url}: {err}"
+        );
+    }
+
+    // AllowPrivate still refuses link-local / metadata, matching Oracle HTTPS.
+    let allow_private = neo_oracle::SsrfHostPolicy::AllowPrivate;
+    super::validate_http_url_with_policy(
+        "http://127.0.0.1:9/package.zip",
+        "fast sync",
+        allow_private,
+    )
+    .expect("loopback is permitted under AllowPrivate");
+    for url in [
+        "http://169.254.169.254/latest/meta-data",
+        "http://[fe80::1]/",
+        "https://metadata.google.internal/computeMetadata/v1/",
+    ] {
+        assert!(
+            super::validate_http_url_with_policy(url, "fast sync", allow_private).is_err(),
+            "AllowPrivate must still reject {url}"
+        );
+    }
+}
+
+#[test]
+fn resolve_download_target_rejects_metadata_urls() {
+    let metadata = FastSyncSection {
+        url: Some("http://169.254.169.254/latest/meta-data".to_string()),
+        ..FastSyncSection::default()
+    };
+    let err = resolve_download_target(&metadata, MAINNET_MAGIC)
+        .expect_err("metadata package URL must fail closed");
+    assert!(err.to_string().contains("SSRF policy"), "{err}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fetch_catalog_rejects_metadata_url_before_dial() {
+    let err = super::fetch_catalog("http://169.254.169.254/config.json")
+        .await
+        .expect_err("metadata catalog URL must fail closed");
+    assert!(err.to_string().contains("SSRF policy"), "{err}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn download_package_rejects_link_local_url_before_dial() {
+    let dir = TempDir::new().expect("temp dir");
+    let dest = dir.path().join("package.zip");
+    let err = download_package_with_options(
+        "http://169.254.169.254/chain.acc.zip",
+        &dest,
+        None,
+        DownloadOptions::from_connections(1),
+    )
+    .await
+    .expect_err("link-local package URL must fail closed");
+    assert!(err.to_string().contains("SSRF policy"), "{err}");
+    assert!(!dest.exists());
+}
+
+/// Serves a single `302 Location` response so redirect SSRF checks can run
+/// against a loopback origin.
+fn serve_redirect(location: &str) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind redirect listener");
+    let port = listener.local_addr().expect("listener addr").port();
+    let location = location.to_string();
+    thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut raw = Vec::new();
+            let mut chunk = [0u8; 1024];
+            loop {
+                let read = stream.read(&mut chunk).unwrap_or(0);
+                if read == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&chunk[..read]);
+                if raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let response = format!(
+                "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = stream.write_all(response.as_bytes());
+        }
+    });
+    format!("http://127.0.0.1:{port}/start")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fast_sync_client_blocks_redirect_to_metadata() {
+    let start = serve_redirect("http://169.254.169.254/latest/meta-data");
+    let client = super::fast_sync_http_client_builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .expect("ssrf-guarded client");
+    let err = client
+        .get(&start)
+        .send()
+        .await
+        .expect_err("redirect to metadata must fail");
+    let message = format!("{err:#}");
+    assert!(
+        message.contains("SSRF") || message.contains("blocked") || message.contains("redirect"),
+        "unexpected redirect error: {message}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn strict_fast_sync_client_refuses_loopback_dial() {
+    let server = TestHttpServer::serve(Arc::new(b"secret".to_vec()), 1);
+    // IP literals skip the DNS resolver, so this probe uses the localhost
+    // hostname. Production fetches also reject loopback IP literals in
+    // `validate_http_url` before dialing.
+    let localhost_url = server.url.replacen("127.0.0.1", "localhost", 1);
+    let client =
+        super::fast_sync_http_client_builder_with_policy(neo_oracle::SsrfHostPolicy::Strict)
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .expect("strict client");
+    let err = client
+        .get(&localhost_url)
+        .send()
+        .await
+        .expect_err("strict policy must not dial loopback");
+    let mut message = format!("{err:#}");
+    let mut source = std::error::Error::source(&err);
+    while let Some(cause) = source {
+        message.push_str(" | ");
+        message.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    let lower = message.to_ascii_lowercase();
+    assert!(
+        lower.contains("ssrf") || lower.contains("blocked") || lower.contains("dns"),
+        "unexpected loopback error: {message}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn strict_ssrf_resolver_blocks_localhost_name() {
+    use reqwest::dns::Resolve;
+    let resolver = neo_oracle::SsrfGuardDnsResolver::STRICT;
+    let name: reqwest::dns::Name = "localhost".parse().expect("dns name");
+    match resolver.resolve(name).await {
+        Ok(_) => panic!("strict resolver must refuse localhost"),
+        Err(err) => {
+            let message = err.to_string().to_ascii_lowercase();
+            assert!(
+                message.contains("ssrf") || message.contains("blocked"),
+                "unexpected resolver error: {err}"
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fast_sync_client_follows_redirect_to_allowed_loopback_in_tests() {
+    let body = b"redirected-package".to_vec();
+    let origin = TestHttpServer::serve(Arc::new(body.clone()), 1);
+    let start = serve_redirect(&origin.url);
+    let client = super::fast_sync_http_client_builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .expect("ssrf-guarded client");
+    let response = client
+        .get(&start)
+        .send()
+        .await
+        .expect("allowed redirect should succeed under test policy");
+    assert!(response.status().is_success());
+    assert_eq!(response.bytes().await.expect("body"), body);
+}

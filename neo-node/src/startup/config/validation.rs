@@ -83,29 +83,37 @@ pub(crate) fn validate_node_config_with_wallet(
         info!("RPC server running in hardened mode (sensitive methods restricted)");
     }
     // Same rule the run path enforces, so `--check-config` reports unusable
-    // credentials before a restart takes the node down.
-    if config.rpc.enabled
-        && let Some(problem) = config.rpc_auth_problem()
-    {
+    // credentials before a restart takes the node down. Partial credentials are
+    // refused even when RPC is disabled so a bad profile cannot linger.
+    if let Some(problem) = config.rpc_auth_problem() {
         anyhow::bail!("{problem}");
     }
 
-    // Validate bind address
-    if let Some(ref bind_addr) = rpc_config.bind_address {
-        let trimmed = bind_addr.trim();
-        let inner = trimmed
-            .strip_prefix('[')
-            .and_then(|s| s.strip_suffix(']'))
-            .unwrap_or(trimmed);
-        let parsed: std::net::IpAddr = inner.parse().map_err(|_| {
-            anyhow::anyhow!(
-                "Invalid rpc.bind_address '{bind_addr}': must be a valid IPv4 or IPv6 address"
-            )
-        })?;
-        if !rpc_hardened && parsed.is_unspecified() {
-            warn!(
-                "RPC server binding to all interfaces ({bind_addr}). Consider using 127.0.0.1 \
-                 or enable --rpc-hardened for production."
+    // Validate bind address. Unset defaults to loopback (same as the RPC plugin
+    // config builder). Non-loopback without auth is refused; `--rpc-hardened`
+    // flips auth_enabled so it only passes once credentials are also set.
+    let bind_addr = rpc_config.bind_address.as_deref().unwrap_or("127.0.0.1");
+    let trimmed = bind_addr.trim();
+    let inner = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    let parsed: std::net::IpAddr = inner.parse().map_err(|_| {
+        anyhow::anyhow!(
+            "Invalid rpc.bind_address '{bind_addr}': must be a valid IPv4 or IPv6 address"
+        )
+    })?;
+    if rpc_config.enabled && !parsed.is_loopback() {
+        if !config.rpc_auth_effectively_enabled() {
+            anyhow::bail!(
+                "RPC bind_address '{bind_addr}' is not loopback; set non-blank rpc_user and \
+                 rpc_pass (or auth_enabled = true with both credentials) before exposing RPC"
+            );
+        }
+        if rpc_config.max_requests_per_second == Some(0) {
+            anyhow::bail!(
+                "rpc.max_requests_per_second = 0 disables rate limiting on non-loopback \
+                 bind '{bind_addr}'; set a positive limit or bind to loopback"
             );
         }
     }

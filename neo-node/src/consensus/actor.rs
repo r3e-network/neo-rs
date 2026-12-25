@@ -234,7 +234,19 @@ impl ConsensusActor {
             self.event_rx = None;
             return;
         };
-        let expected_block_time = self.system.time_per_block().as_millis() as u64;
+        let expected_block_time = match self.system.time_per_block() {
+            Ok(duration) => duration.as_millis() as u64,
+            Err(err) => {
+                warn!(
+                    target: "neo",
+                    error = %err,
+                    "ledger current-block pointer unreadable; consensus round refused"
+                );
+                self.service = None;
+                self.event_rx = None;
+                return;
+            }
+        };
         let max_transactions_per_block = self.system.settings().max_transactions_per_block as usize;
         let now = Self::current_time_ms();
         if !self.iara_enabled {

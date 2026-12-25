@@ -15,12 +15,17 @@ pub(super) struct PersistedCheckpoint {
     pub(super) hash: UInt256,
 }
 
-fn read_persisted_checkpoint(cache: &StoreCache) -> PersistedCheckpoint {
+fn read_persisted_checkpoint(cache: &StoreCache) -> Result<PersistedCheckpoint> {
     let ledger = LedgerContract::new();
-    PersistedCheckpoint {
-        height: ledger.current_index(cache).unwrap_or(0),
-        hash: ledger.current_hash(cache).unwrap_or_default(),
-    }
+    let height = ledger
+        .current_index(cache)
+        .map_err(|err| anyhow::anyhow!(err.to_string()))
+        .context("ledger current index unreadable for ACC checkpoint")?;
+    let hash = ledger
+        .current_hash(cache)
+        .map_err(|err| anyhow::anyhow!(err.to_string()))
+        .context("ledger current hash unreadable for ACC checkpoint")?;
+    Ok(PersistedCheckpoint { height, hash })
 }
 
 /// Reads the checkpoint from a fresh in-process MVCC snapshot.
@@ -30,7 +35,7 @@ fn read_persisted_checkpoint(cache: &StoreCache) -> PersistedCheckpoint {
 /// meta-page on disk without opening a second `MDBX` environment handle to
 /// the same directory in the same process (which triggers `MDBX_BUSY` on
 /// Windows and is unsupported by libmdbx on POSIX).
-pub(super) fn read_local_checkpoint(system: &Arc<NeoSystem>) -> PersistedCheckpoint {
+pub(super) fn read_local_checkpoint(system: &Arc<NeoSystem>) -> Result<PersistedCheckpoint> {
     let snapshot = system.store().snapshot();
     let cache = StoreCache::new_from_snapshot(snapshot);
     read_persisted_checkpoint(&cache)
@@ -303,7 +308,7 @@ pub(super) fn flush_and_verify_checkpoint_with_features(
     };
     let state_root_index = state_store.as_ref().map(|store| store.local_root_index());
 
-    let local_checkpoint = read_local_checkpoint(system);
+    let local_checkpoint = read_local_checkpoint(system)?;
     let verification_source = if storage_path.is_some() {
         "mdbx-synced-snapshot"
     } else {
@@ -349,4 +354,49 @@ pub(super) fn flush_and_verify_checkpoint_with_features(
     );
 
     Ok(persisted)
+}
+
+#[cfg(test)]
+mod checkpoint_read_tests {
+    use super::*;
+    use neo_storage::persistence::Store;
+    use neo_storage::persistence::providers::memory_store::MemoryStore;
+    use neo_storage::{StorageItem, StorageKey};
+
+    fn empty_cache() -> StoreCache {
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        StoreCache::new_from_store(store, false)
+    }
+
+    fn genesis_hash_key() -> StorageKey {
+        StorageKey::new(-4, {
+            let mut suffix = vec![9u8];
+            suffix.extend_from_slice(&0u32.to_be_bytes());
+            suffix
+        })
+    }
+
+    #[test]
+    fn checkpoint_read_allows_empty_pre_genesis_store() {
+        let cache = empty_cache();
+        let checkpoint = read_persisted_checkpoint(&cache).expect("empty store");
+        assert_eq!(checkpoint.height, 0);
+        assert_eq!(checkpoint.hash, UInt256::default());
+    }
+
+    #[test]
+    fn checkpoint_read_fails_closed_when_genesis_exists_without_pointer() {
+        let mut cache = empty_cache();
+        cache.add(
+            genesis_hash_key(),
+            StorageItem::from_bytes(UInt256::zero().to_bytes()),
+        );
+        let err = read_persisted_checkpoint(&cache)
+            .expect_err("missing pointer after genesis must fail closed");
+        let message = err.to_string();
+        assert!(
+            message.contains("current-block pointer") || message.contains("unreadable"),
+            "unexpected error: {message}"
+        );
+    }
 }

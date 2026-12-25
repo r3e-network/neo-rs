@@ -7,6 +7,9 @@
 //! and serves no more than a fixed number of connections at once.
 
 pub(crate) const DEFAULT_MAX_HEADER_LAG: u32 = 300;
+pub(crate) const HEIGHT_SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
+// A healthy sampler publishes every second. Allow five intervals for transient delays.
+const HEIGHT_SAMPLE_MAX_AGE: Duration = HEIGHT_SAMPLE_INTERVAL.saturating_mul(5);
 /// Default listener address: loopback only.
 pub(crate) const DEFAULT_BIND: std::net::IpAddr =
     std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
@@ -64,6 +67,7 @@ pub(crate) fn resolve_bind(address: &str, port: u16) -> Result<std::net::SocketA
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct HealthState {
+    pub height_sampled_at: Option<Instant>,
     pub current_height: u32,
     pub header_height: u32,
     pub block_height: u32,
@@ -76,7 +80,7 @@ pub(crate) struct HealthState {
 
 use std::future::Future;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::extract::State;
@@ -227,10 +231,29 @@ struct HealthRouteCtx {
     rpc_enabled: bool,
 }
 
+fn height_sample_age(sampled_at: Option<Instant>, now: Instant) -> (Option<u128>, bool) {
+    let age_ms = sampled_at
+        .and_then(|at| now.checked_duration_since(at))
+        .map(|age| age.as_millis());
+    (
+        age_ms,
+        age_ms.is_some_and(|age| age <= HEIGHT_SAMPLE_MAX_AGE.as_millis()),
+    )
+}
+
 async fn health_handler(State(ctx): State<HealthRouteCtx>) -> impl IntoResponse {
-    let state = ctx.state.read().await;
+    let state = ctx.state.read().await.clone();
     let lag = state.header_height.saturating_sub(state.current_height);
-    let healthy = !state.is_shutting_down && !state.fatal_error && lag <= ctx.max_header_lag;
+    let (age_ms, fresh) = height_sample_age(state.height_sampled_at, Instant::now());
+    let sample_status = if fresh {
+        "fresh"
+    } else if age_ms.is_some() {
+        "stale"
+    } else {
+        "unavailable"
+    };
+    let lag_ok = ctx.max_header_lag == u32::MAX || (fresh && lag <= ctx.max_header_lag);
+    let healthy = !state.is_shutting_down && !state.fatal_error && lag_ok;
 
     let status = if healthy {
         StatusCode::OK
@@ -242,6 +265,8 @@ async fn health_handler(State(ctx): State<HealthRouteCtx>) -> impl IntoResponse 
     // details on an unauthenticated endpoint.
     let response = serde_json::json!({
         "healthy": healthy,
+        "sample_status": sample_status,
+        "sample_age_ms": age_ms,
         "shutting_down": state.is_shutting_down,
         "fatal_error": state.fatal_error,
         "current_height": state.current_height,
@@ -376,7 +401,10 @@ mod tests {
         let address = listener.local_addr().expect("address");
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
         let routes = routes(
-            Arc::new(RwLock::new(HealthState::default())),
+            Arc::new(RwLock::new(HealthState {
+                height_sampled_at: Some(Instant::now()),
+                ..HealthState::default()
+            })),
             DEFAULT_MAX_HEADER_LAG,
             true,
         );
@@ -577,9 +605,64 @@ mod tests {
         (status, headers, bytes.to_vec())
     }
 
+    #[test]
+    fn height_sample_expiry_is_inclusive_and_rejects_future_samples() {
+        let at = Instant::now();
+        assert_eq!(height_sample_age(None, at), (None, false));
+        assert_eq!(
+            height_sample_age(Some(at + Duration::from_secs(1)), at),
+            (None, false)
+        );
+        for seconds in [0, 4, 5, 6] {
+            assert_eq!(
+                height_sample_age(Some(at), at + Duration::from_secs(seconds)),
+                (Some(u128::from(seconds) * 1_000), seconds <= 5)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn readiness_distinguishes_unsampled_from_genesis_without_affecting_liveness() {
+        let state = Arc::new(RwLock::new(HealthState::default()));
+        let router = routes(state.clone(), 20, true);
+        let (status, _, bytes) = send_router_request(&router, "GET", "/readyz").await;
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(status, 503, "{body}");
+        assert_eq!(body["sample_status"], "unavailable");
+        assert!(body["sample_age_ms"].is_null());
+        assert_eq!(send_router_request(&router, "GET", "/live").await.0, 200);
+        state.write().await.height_sampled_at = Some(Instant::now());
+        let (status, _, bytes) = send_router_request(&router, "GET", "/healthz").await;
+        let observed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(observed["sample_status"], "fresh");
+        assert_eq!(observed["current_height"], 0);
+        assert_eq!(observed["header_height"], 0);
+        state.write().await.height_sampled_at =
+            Some(Instant::now() - HEIGHT_SAMPLE_MAX_AGE - Duration::from_secs(1));
+        let (status, _, bytes) = send_router_request(&router, "GET", "/ready").await;
+        let stale: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(status, 503);
+        assert_eq!(stale["sample_status"], "stale");
+        assert!(stale["sample_age_ms"].as_u64().unwrap() >= 6_000);
+        assert_eq!(send_router_request(&router, "GET", "/livez").await.0, 200);
+        let disabled = routes(state.clone(), max_header_lag(Some(0)), true);
+        assert_eq!(
+            send_router_request(&disabled, "GET", "/healthz").await.0,
+            200
+        );
+        state.write().await.fatal_error = true;
+        assert_eq!(
+            send_router_request(&disabled, "GET", "/healthz").await.0,
+            503
+        );
+        assert_eq!(send_router_request(&disabled, "GET", "/live").await.0, 503);
+    }
+
     #[tokio::test]
     async fn health_routes_report_heights_but_no_host_paths() {
         let health_state = Arc::new(RwLock::new(HealthState {
+            height_sampled_at: Some(Instant::now()),
             current_height: 1_000,
             header_height: 1_010,
             ..HealthState::default()
@@ -642,7 +725,10 @@ mod tests {
     #[tokio::test]
     async fn health_server_listens_only_on_the_requested_address() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let health_state = Arc::new(RwLock::new(HealthState::default()));
+        let health_state = Arc::new(RwLock::new(HealthState {
+            height_sampled_at: Some(Instant::now()),
+            ..HealthState::default()
+        }));
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
 
         // Ask the OS for a free port, then dial exactly what the operator

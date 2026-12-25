@@ -27,7 +27,7 @@ pub(crate) fn set_trusted_state_root(value: &str) {
     }
 }
 
-pub(super) fn trusted_state_root_from_env() -> Result<Option<(u32, UInt256)>> {
+pub(in crate::sync::ncsp) fn trusted_state_root_from_env() -> Result<Option<(u32, UInt256)>> {
     if let Some(value) = TRUSTED_STATE_ROOT.get() {
         return Ok(Some(parse_trusted_state_root(value)?));
     }

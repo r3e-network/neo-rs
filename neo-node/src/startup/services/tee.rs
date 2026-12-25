@@ -109,24 +109,14 @@ pub(crate) fn maybe_enable_tee_runtime(
         )
     };
 
+    let software_backend = explicit_software_tee_backend(tee_env.backend.as_deref());
     let runtime = match runtime_result
         .map_err(|e| anyhow::anyhow!(e.to_string()))
         .context("failed to initialize TEE runtime")
     {
         Ok(runtime) => Arc::new(runtime),
         Err(err) if cli.tee_auto => {
-            if privacy_on {
-                return Err(err.context(
-                    "privacy mode is enabled; refusing to continue without the TEE runtime",
-                ));
-            }
-            crate::keystore::tee_integration::clear_active_runtime();
-            warn!(
-                target: "neo::tee",
-                error = %err,
-                "TEE auto mode: runtime initialization failed; continuing without TEE"
-            );
-            return Ok(None);
+            return resolve_tee_auto_init_failure(err, privacy_on, software_backend);
         }
         Err(err) => return Err(err),
     };
@@ -136,7 +126,14 @@ pub(crate) fn maybe_enable_tee_runtime(
         .map_err(|e| anyhow::anyhow!(e.to_string()))
         .context("TEE startup self-check failed")
     {
-        return resolve_tee_stage_failure(&runtime, err, cli, privacy_on, "startup self-check");
+        return resolve_tee_stage_failure(
+            &runtime,
+            err,
+            cli,
+            privacy_on,
+            software_backend,
+            "startup self-check",
+        );
     }
     info!(target: "neo::tee", "TEE startup self-checks passed");
 
@@ -152,6 +149,7 @@ pub(crate) fn maybe_enable_tee_runtime(
                 err,
                 cli,
                 privacy_on,
+                software_backend,
                 "attestation generation",
             );
         }
@@ -179,17 +177,59 @@ pub(crate) fn maybe_enable_tee_runtime(
     Ok(Some(runtime))
 }
 
+/// Whether the operator explicitly selected the software TEE backend.
+///
+/// Only an explicit software pin may still warn-and-continue under `--tee-auto`.
+/// Default / hardware backends fail closed once TEE was requested for isolation.
+#[cfg(feature = "tee")]
+fn explicit_software_tee_backend(backend: Option<&str>) -> bool {
+    backend.is_some_and(|raw| {
+        matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "software" | "sw" | "soft_tee" | "soft-tee"
+        )
+    })
+}
+
+/// `--tee-auto` init failure: fail closed unless software backend was explicit.
+#[cfg(feature = "tee")]
+fn resolve_tee_auto_init_failure(
+    err: anyhow::Error,
+    privacy_on: bool,
+    software_backend: bool,
+) -> Result<Option<Arc<crate::keystore::tee_integration::TeeRuntime>>> {
+    if privacy_on {
+        return Err(
+            err.context("privacy mode is enabled; refusing to continue without the TEE runtime")
+        );
+    }
+    if !software_backend {
+        return Err(err.context(
+            "TEE was requested (--tee-auto); refusing to continue without the TEE runtime \
+             (set [tee] backend = \"software\" explicitly if software-only isolation is intended)",
+        ));
+    }
+    crate::keystore::tee_integration::clear_active_runtime();
+    warn!(
+        target: "neo::tee",
+        error = %err,
+        "TEE auto mode: software backend initialization failed; continuing without TEE"
+    );
+    Ok(None)
+}
+
 /// Resolves a failure of the TEE startup `stage` under the requested TEE mode.
 ///
-/// Strict mode returns the error as is. Auto mode shuts the runtime down and
-/// continues without TEE, unless privacy mode is on — then it refuses, because
-/// privacy mode must never fall back to running without a TEE runtime.
+/// Strict mode returns the error as is. Auto mode fails closed once TEE was
+/// requested for isolation, unless the software backend was selected explicitly
+/// (warn-and-continue). Privacy mode never falls back.
 #[cfg(feature = "tee")]
 fn resolve_tee_stage_failure(
     runtime: &Arc<crate::keystore::tee_integration::TeeRuntime>,
     err: anyhow::Error,
     cli: &NodeCli,
     privacy_on: bool,
+    software_backend: bool,
     stage: &str,
 ) -> Result<Option<Arc<crate::keystore::tee_integration::TeeRuntime>>> {
     if !cli.tee_auto {
@@ -197,30 +237,29 @@ fn resolve_tee_stage_failure(
     }
 
     if let Err(shutdown_err) = runtime.shutdown() {
-        if privacy_on {
-            warn!(
-                target: "neo::tee",
-                error = %shutdown_err,
-                "failed to shut down privacy-mode runtime after {stage} failure"
-            );
-        } else {
-            warn!(
-                target: "neo::tee",
-                error = %shutdown_err,
-                "TEE auto mode: failed to shut down runtime after {stage} failure"
-            );
-        }
+        warn!(
+            target: "neo::tee",
+            error = %shutdown_err,
+            "TEE auto mode: failed to shut down runtime after {stage} failure"
+        );
     }
     if privacy_on {
         return Err(err.context(format!(
             "privacy mode is enabled; refusing to continue after the TEE {stage} failed"
         )));
     }
+    if !software_backend {
+        crate::keystore::tee_integration::clear_active_runtime();
+        return Err(err.context(format!(
+            "TEE was requested (--tee-auto); refusing to continue after the TEE {stage} failed \
+             (set [tee] backend = \"software\" explicitly if software-only isolation is intended)"
+        )));
+    }
 
     warn!(
         target: "neo::tee",
         error = %err,
-        "TEE auto mode: {stage} failed; continuing without TEE"
+        "TEE auto mode: software backend {stage} failed; continuing without TEE"
     );
     crate::keystore::tee_integration::clear_active_runtime();
     Ok(None)

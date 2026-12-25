@@ -26,11 +26,15 @@
         "max_fee": 10000000,
         "max_iterator_result_items": 100,
         "max_stack_size": 65535,
+        "max_item_response_size": 102400,
+        "max_result_stack_size": 2147483647,
+        "max_notifications_size": 2147483647,
         "disabled_methods": [
           "openwallet",
           "listplugins"
         ],
         "session_enabled": false,
+        "max_sessions": 100,
         "session_expiration_time": 60,
         "find_storage_page_size": 50
       }

@@ -399,7 +399,9 @@ impl TestNode {
 
     /// Hash of the tip an archive record must name as its predecessor.
     fn tip_hash(&self) -> UInt256 {
-        read_local_checkpoint(&self.system).hash
+        read_local_checkpoint(&self.system)
+            .expect("local checkpoint")
+            .hash
     }
 
     fn import(
@@ -492,6 +494,88 @@ fn signed_empty_block(
         invocation,
         Contract::create_multi_sig_redeem_script(1, std::slice::from_ref(&signer_key)),
     );
+    block
+}
+
+/// Signs a version-1 empty header.
+///
+/// `consensus` is the predecessor's `NextConsensus` (the address the witness is
+/// checked against). `next_consensus` is the committee this header announces.
+/// When `carry_script` is false the verification script is omitted, matching
+/// steady-state HF_Iara headers.
+fn signed_v1_empty_block(
+    signer: &KeyPair,
+    network: u32,
+    _consensus: UInt160,
+    next_consensus: UInt160,
+    index: u32,
+    prev_hash: UInt256,
+    carry_script: bool,
+) -> Block {
+    let mut block = empty_block(index, prev_hash);
+    block.header.set_version(1);
+    block
+        .header
+        .set_timestamp(GENESIS_TIMESTAMP_MS + u64::from(index) * 15_000);
+    block.header.set_next_consensus(next_consensus);
+    let mut sign_data = Vec::with_capacity(36);
+    sign_data.extend_from_slice(&network.to_le_bytes());
+    sign_data.extend_from_slice(&block.header.hash().to_bytes());
+    let signature = signer.sign(&sign_data).expect("sign header");
+    let mut invocation = vec![OpCode::PUSHDATA1.byte(), signature.len() as u8];
+    invocation.extend_from_slice(&signature);
+    let verification = if carry_script {
+        let signer_key = signer.get_public_key_point().expect("signer public key");
+        Contract::create_multi_sig_redeem_script(1, std::slice::from_ref(&signer_key))
+    } else {
+        Vec::new()
+    };
+    block.header.witness = Witness::new_with_scripts(invocation, verification);
+    block
+}
+
+/// Signs a block whose body is a serializable but unsigned transaction.
+///
+/// The header is a genuine validator signature and the merkle root matches the
+/// body, so only transaction verification can reject the record. The
+/// transaction has a signer and a non-empty script so it survives archive
+/// decode; its empty witness is what `verify_block_transactions` rejects.
+fn signed_block_with_unsigned_tx(
+    signer: &KeyPair,
+    network: u32,
+    consensus: UInt160,
+    index: u32,
+    prev_hash: UInt256,
+) -> Block {
+    use neo_cryptography::MerkleTree;
+    use neo_primitives::WitnessScope;
+    use neo_protocol::payloads::{Signer, Transaction};
+
+    let mut tx = Transaction::new();
+    tx.set_nonce(index);
+    tx.set_valid_until_block(index.saturating_add(100));
+    tx.set_script(vec![OpCode::NOP.byte()]);
+    tx.set_signers(vec![Signer::new(consensus, WitnessScope::NONE)]);
+    tx.set_witnesses(vec![Witness::new()]);
+    let mut block = empty_block(index, prev_hash);
+    block
+        .header
+        .set_timestamp(GENESIS_TIMESTAMP_MS + u64::from(index) * 15_000);
+    block.header.set_next_consensus(consensus);
+    let root = MerkleTree::compute_root(&[tx.hash()]).expect("merkle root");
+    block.header.set_merkle_root(root);
+    let mut sign_data = Vec::with_capacity(36);
+    sign_data.extend_from_slice(&network.to_le_bytes());
+    sign_data.extend_from_slice(&block.header.hash().to_bytes());
+    let signature = signer.sign(&sign_data).expect("sign header");
+    let mut invocation = vec![OpCode::PUSHDATA1.byte(), signature.len() as u8];
+    invocation.extend_from_slice(&signature);
+    let signer_key = signer.get_public_key_point().expect("signer public key");
+    block.header.witness = Witness::new_with_scripts(
+        invocation,
+        Contract::create_multi_sig_redeem_script(1, std::slice::from_ref(&signer_key)),
+    );
+    block.transactions = vec![tx];
     block
 }
 

@@ -29,9 +29,14 @@ const STATE_ROOT_WAIT_TIMEOUT: Duration = Duration::from_secs(300);
 use super::ImportNcspSummary;
 
 pub(crate) fn import_ncsp_file(system: &Arc<NeoSystem>, path: &Path) -> Result<ImportNcspSummary> {
-    if super::super::format::peek_ncsp_version(path)? == Some(super::super::format::NCSP_VERSION_V2)
-    {
-        return super::super::v2::import_ncsp_v2(system, path);
+    match super::super::format::peek_ncsp_version(path)? {
+        Some(super::super::format::NCSP_VERSION_V2) => {
+            return super::super::v2::import_ncsp_v2(system, path);
+        }
+        Some(super::super::format::NCSP_VERSION_V3) => {
+            return super::super::v3::import_ncsp_v3(system, path);
+        }
+        _ => {}
     }
     let started = Instant::now();
     let mut pqc_sig_verified = false;
@@ -870,6 +875,7 @@ pub(crate) fn import_ncsp_file(system: &Arc<NeoSystem>, path: &Path) -> Result<I
                 }
                 TAG_EOF => {
                     eof_seen = true;
+                    reject_trailing_bytes(&mut reader)?;
                     break;
                 }
                 other => bail!("unknown NCSP stream tag 0x{other:02x}"),
@@ -996,4 +1002,13 @@ pub(crate) fn import_ncsp_file(system: &Arc<NeoSystem>, path: &Path) -> Result<I
 
     summary.elapsed_secs = started.elapsed().as_secs_f64();
     Ok(summary)
+}
+
+fn reject_trailing_bytes(reader: &mut impl Read) -> Result<()> {
+    let mut extra = [0u8; 1];
+    match reader.read(&mut extra) {
+        Ok(0) => Ok(()),
+        Ok(_) => bail!("NCSP package has trailing bytes after TAG_EOF"),
+        Err(error) => Err(error).context("read NCSP trailing bytes"),
+    }
 }

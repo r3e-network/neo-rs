@@ -9,7 +9,7 @@ use neo_primitives::UInt256;
 use neo_protocol::payloads::{Block, Header};
 use std::collections::HashMap;
 
-pub(super) struct CompactPayload {
+pub(in crate::sync::ncsp) struct CompactPayload {
     pub(super) headers: Vec<(Header, Vec<UInt256>)>,
     pub(super) window_txs: Vec<crate::sync::ncsp::window_codec::WindowTx>,
     pub(super) historical: Vec<crate::sync::ncsp::window_codec::HistoricalHash>,
@@ -17,7 +17,7 @@ pub(super) struct CompactPayload {
 }
 
 impl CompactPayload {
-    pub(super) fn new() -> Self {
+    pub(in crate::sync::ncsp) fn new() -> Self {
         Self {
             headers: Vec::new(),
             window_txs: Vec::new(),
@@ -26,7 +26,12 @@ impl CompactPayload {
         }
     }
 
-    pub(super) fn ingest(&mut self, manifest: &NcspV2Manifest, kind: u8, raw: &[u8]) -> Result<()> {
+    pub(in crate::sync::ncsp) fn ingest(
+        &mut self,
+        manifest: &NcspV2Manifest,
+        kind: u8,
+        raw: &[u8],
+    ) -> Result<()> {
         match kind {
             ANCHOR_KIND_BLOCKS => {
                 if raw.len() < 4 {
@@ -75,11 +80,11 @@ impl CompactPayload {
         Ok(())
     }
 
-    pub(super) fn ledger_count(&self) -> usize {
+    pub(in crate::sync::ncsp) fn ledger_count(&self) -> usize {
         self.historical.len() + self.window_txs.len() + self.stubs.len()
     }
 
-    pub(super) fn assemble(self) -> Result<(Vec<(Block, Vec<u8>)>, CompactPayload)> {
+    pub(in crate::sync::ncsp) fn assemble(self) -> Result<(Vec<(Block, Vec<u8>)>, CompactPayload)> {
         let mut by_hash = HashMap::new();
         for tx in &self.window_txs {
             if by_hash.insert(tx.hash, tx.clone()).is_some() {

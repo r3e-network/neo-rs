@@ -118,6 +118,23 @@ async fn contract_management_integrity_validates_the_native_snapshot() {
 }
 
 #[test]
+fn rpc_session_limit_is_checked_only_for_the_selected_network() {
+    for enabled in [true, false] {
+        for limit in [serde_json::json!(0), serde_json::json!("-1")] {
+            let input = serde_json::json!({"Servers":[
+                {"Network":1,"SessionEnabled":enabled,"MaxSessions":limit},
+                {"Network":2,"SessionEnabled":enabled,"MaxSessions":32}
+            ]});
+            let settings = RpcServerSettings::parse(Some(&input)).unwrap();
+            let err = resolve_server_config_for_startup(&settings, 1, None).unwrap_err();
+            assert!(err.to_string().contains("MaxSessions"));
+            let selected = resolve_server_config_for_startup(&settings, 2, None).unwrap();
+            assert_eq!(selected.max_sessions, 32);
+        }
+    }
+}
+
+#[test]
 fn explicit_rpc_config_missing_network_fails_closed() {
     let json = serde_json::json!({
         "PluginConfiguration": {
@@ -135,6 +152,193 @@ fn explicit_rpc_config_missing_network_fails_closed() {
     let err = resolve_server_config_for_startup(&parsed, 999_999, Some("custom-rpc.json"))
         .expect_err("explicit rpc config without matching network must fail closed");
     assert!(err.to_string().contains("999999"));
+}
+
+#[cfg(feature = "mdbx")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mdbx_rpc_reads_fail_cleanly_and_recover_after_reader_exhaustion() {
+    use neo_execution::{NeoToken, native::LedgerContract};
+    use neo_primitives::{UInt160, UInt256, WitnessScope};
+    use neo_protocol::{
+        payloads::{Signer, Transaction},
+        witness::Witness,
+    };
+    use neo_rpc_server::{RpcHandler, RpcServerConfig};
+    use neo_storage::persistence::providers::{MdbxConfig, MdbxStoreProvider, TieringPolicy};
+    use neo_system::state_service::{StateServiceSettings, UnhandledExceptionPolicy};
+    use serde_json::json;
+
+    // A private, throwaway environment. No listeners or block processing.
+    let temp = tempfile::tempdir().unwrap();
+    let mut config = MdbxConfig::default();
+    config.storage.path = temp.path().to_owned();
+    config.max_map_size = 256 * 1024 * 1024;
+    config.growth_step = 16 * 1024 * 1024;
+    config.max_readers = 8;
+    config.tiering = TieringPolicy::InlineOnly;
+    let mut settings = ProtocolSettings::testnet();
+    settings.seed_list.clear();
+    let state_settings = StateServiceSettings {
+        full_state: true,
+        path: temp.path().join("state").to_string_lossy().into_owned(),
+        network: settings.network,
+        auto_verify: false,
+        max_find_result_items: 100,
+        exception_policy: UnhandledExceptionPolicy::StopPlugin,
+    };
+    let system = NeoSystem::new_with_state_service(
+        settings,
+        Some(Arc::new(MdbxStoreProvider::new(config))),
+        Some(temp.path().to_string_lossy().into_owned()),
+        Some(state_settings),
+    )
+    .unwrap();
+    let rpc = RpcServer::new(system.clone(), RpcServerConfig::default());
+    let mut handlers = RpcServerBlockchain::register_handlers();
+    handlers.extend(RpcServerSmartContract::register_handlers());
+    handlers.extend(RpcServerState::register_handlers());
+    let store = system.store();
+    let genesis = system.context().genesis_block().hash();
+    let absent = json!(UInt256::zero().to_string());
+    let mut tx = Transaction::new();
+    tx.set_nonce(12);
+    tx.set_script(vec![0x11]);
+    tx.set_valid_until_block(2);
+    tx.set_signers(vec![Signer::new(UInt160::zero(), WitnessScope::GLOBAL)]);
+    tx.set_witnesses(vec![Witness::empty()]);
+    let in_pool = json!(tx.hash().to_string());
+    assert!(system.mempool().lock().insert_unverified(tx));
+
+    let limit = store.mdbx_stats().unwrap().readers_max;
+    let mut holders = Vec::new();
+    for _ in 0..limit {
+        let Ok(view) = store.try_snapshot() else {
+            break;
+        };
+        holders.push(view);
+    }
+    let held = holders.len();
+    assert!(held > 0 && store.try_snapshot().is_err());
+    let high = store.mdbx_stats().unwrap().readers_used;
+    eprintln!("configured=8 actual={limit} held={held} high={high}");
+    let call = |name: &str, args: &[Value]| {
+        let handler = RpcHandler::find(&handlers, name).unwrap();
+        match handler.raw_callback() {
+            Some(raw) => raw(&rpc, args).map(|_| ()),
+            None => (handler.callback())(&rpc, args).map(|_| ()),
+        }
+        .map_err(|e| e.code())
+    };
+    let account = json!(UInt160::zero().to_string());
+    let state_args = vec![
+        json!(UInt256::from([0x77; 32]).to_string()),
+        account.clone(),
+        json!("DA=="),
+    ];
+    let cases = [
+        ("getunclaimedgas", vec![account.clone()], None),
+        ("getstateroot", vec![json!(9999)], Some(-106)),
+        ("getproof", state_args.clone(), Some(-106)),
+        ("getstate", state_args.clone(), Some(-106)),
+        ("findstates", state_args, Some(-106)),
+        (
+            "experimental_getstoragewithproof",
+            vec![account, json!("DA=="), json!(9999)],
+            Some(-106),
+        ),
+        (
+            "findstorage",
+            vec![json!(LedgerContract::ID), json!("DA==")],
+            None,
+        ),
+        (
+            "getstorage",
+            vec![json!(LedgerContract::ID), json!("DA==")],
+            None,
+        ),
+        (
+            "getstorage",
+            vec![json!(NeoToken::contract_hash().to_string()), json!("FA==")],
+            Some(-104),
+        ),
+        ("getcommittee", vec![], None),
+        ("getnextblockvalidators", vec![], None),
+        ("getcandidates", vec![], None),
+        ("getnativecontracts", vec![], None),
+        ("getblockcount", vec![], None),
+        ("getblockheadercount", vec![], None),
+        ("getbestblockhash", vec![], None),
+        ("getblockhash", vec![json!(0)], None),
+        (
+            "getblockheader",
+            vec![json!(genesis.to_string()), json!(false)],
+            None,
+        ),
+        (
+            "getrawtransaction",
+            vec![absent.clone(), json!(false)],
+            Some(-103),
+        ),
+        ("gettransactionheight", vec![absent], Some(-103)),
+        ("getrawmempool", vec![json!(true)], None),
+        ("getcontractstate", vec![json!(42)], Some(-102)),
+        (
+            "getcontractstate",
+            vec![json!(UInt160::zero().to_string())],
+            Some(-102),
+        ),
+    ];
+    // These reads require no database slot.
+    assert!(call("getstateheight", &[]).is_ok());
+    assert!(call("getrawmempool", &[]).is_ok());
+    assert!(call("getrawtransaction", &[in_pool, json!(false)]).is_ok());
+    assert_eq!(
+        call("getcontractstate", &[json!("InvalidContractName")]),
+        Err(-32602)
+    );
+    for name in [
+        "getunclaimedgas",
+        "getstateroot",
+        "getproof",
+        "getstate",
+        "findstates",
+        "experimental_getstoragewithproof",
+    ] {
+        assert_eq!(call(name, &[]), Err(-32602), "{name}");
+    }
+    for name in ["getstorage", "findstorage"] {
+        assert_eq!(
+            call(name, &[json!("InvalidContractName"), json!("DA==")]),
+            Err(-32602)
+        );
+        assert_eq!(
+            call(name, &[json!(LedgerContract::ID), json!("!")]),
+            Err(-32602)
+        );
+    }
+    assert_eq!(
+        call(
+            "findstorage",
+            &[json!(LedgerContract::ID), json!("DA=="), json!("FA==")]
+        ),
+        Err(-32602)
+    );
+    for (name, args, _) in &cases {
+        assert_eq!(call(name, args), Err(-32603), "{name}");
+    }
+    // One free slot must suffice even for multi-key reads and proof lookups.
+    drop(holders.pop());
+    for (name, args, expected) in &cases {
+        assert_eq!(call(name, args).err(), *expected, "recovered {name}");
+    }
+    holders.clear();
+    assert_eq!(store.mdbx_stats().unwrap().readers_used, high);
+    for _ in 0..held {
+        holders.push(store.try_snapshot().unwrap());
+    }
+    holders.clear();
+    drop(rpc);
+    system.shutdown().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]

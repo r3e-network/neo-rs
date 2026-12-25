@@ -33,9 +33,9 @@ impl NcspFileHeader {
             bail!("invalid NCSP magic bytes (expected 'NCSP')");
         }
         let version = buf[4];
-        if version != NCSP_VERSION && version != NCSP_VERSION_V2 {
+        if version != NCSP_VERSION && version != NCSP_VERSION_V2 && version != NCSP_VERSION_V3 {
             bail!(
-                "unsupported NCSP version {version} (expected {NCSP_VERSION} or {NCSP_VERSION_V2})"
+                "unsupported NCSP version {version} (expected {NCSP_VERSION}, {NCSP_VERSION_V2}, or {NCSP_VERSION_V3})"
             );
         }
         let flags = buf[5];

@@ -8,7 +8,7 @@ use neo_storage::persistence::{SeekDirection, StoreCache, store::Store};
 use neo_storage::{StorageItem, StorageKey};
 use std::sync::Arc;
 
-pub(super) fn collect_state_entries(cache: &StoreCache) -> Vec<(Vec<u8>, Vec<u8>)> {
+pub(in crate::sync::ncsp) fn collect_state_entries(cache: &StoreCache) -> Vec<(Vec<u8>, Vec<u8>)> {
     // Pre-collect keys first to avoid reallocations during iteration
     let key_items: Vec<(Vec<u8>, Vec<u8>)> = cache
         .find(None, SeekDirection::Forward)
@@ -23,7 +23,10 @@ pub(super) fn collect_state_entries(cache: &StoreCache) -> Vec<(Vec<u8>, Vec<u8>
     entries
 }
 
-pub(super) fn compute_state_root(entries: &[(Vec<u8>, Vec<u8>)], tip: u32) -> Result<UInt256> {
+pub(in crate::sync::ncsp) fn compute_state_root(
+    entries: &[(Vec<u8>, Vec<u8>)],
+    tip: u32,
+) -> Result<UInt256> {
     let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
     let mut cache = StoreCache::new_from_store(Arc::clone(&store), false);
     for (key, value) in entries {

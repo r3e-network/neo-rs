@@ -240,6 +240,7 @@ fn deployment_image_shares_the_root_build() {
 fn validate_config_rejects_invalid_rpc_bind_address_and_accepts_bracketed_ipv6() {
     let settings = neo_protocol::ProtocolSettings::default();
     let mut cfg = NodeConfig::default();
+    // RPC disabled: bracketed wildcard is a valid address literal (auth not required).
     cfg.rpc.bind_address = Some("[::]".to_string());
     crate::startup::validate_node_config(&cfg, None, None, &settings, false)
         .expect("bracketed wildcard IPv6 should normalize and validate");
@@ -248,6 +249,46 @@ fn validate_config_rejects_invalid_rpc_bind_address_and_accepts_bracketed_ipv6()
     let err = crate::startup::validate_node_config(&cfg, None, None, &settings, false)
         .expect_err("invalid rpc.bind_address must fail validation");
     assert!(err.to_string().contains("Invalid rpc.bind_address"));
+}
+
+#[test]
+fn validate_config_refuses_non_loopback_rpc_without_auth() {
+    let settings = neo_protocol::ProtocolSettings::default();
+    let mut cfg = NodeConfig::default();
+    cfg.rpc.enabled = true;
+    cfg.rpc.bind_address = Some("0.0.0.0".to_string());
+    let err = crate::startup::validate_node_config(&cfg, None, None, &settings, false)
+        .expect_err("non-loopback RPC without auth must fail closed");
+    assert!(
+        err.to_string().contains("not loopback"),
+        "unexpected error: {err}"
+    );
+
+    cfg.rpc.bind_address = Some("[::]".to_string());
+    let err = crate::startup::validate_node_config(&cfg, None, None, &settings, false)
+        .expect_err("IPv6 unspecified without auth must fail closed");
+    assert!(err.to_string().contains("not loopback"));
+
+    // Loopback remains fine without auth.
+    cfg.rpc.bind_address = Some("127.0.0.1".to_string());
+    crate::startup::validate_node_config(&cfg, None, None, &settings, false)
+        .expect("loopback RPC without auth is allowed");
+
+    // Non-loopback is allowed once both credentials are present (auth auto-enables).
+    cfg.rpc.bind_address = Some("0.0.0.0".to_string());
+    cfg.rpc.rpc_user = Some("neo".to_string().into());
+    cfg.rpc.rpc_pass = Some("s3cret-rpc-pass".to_string().into());
+    crate::startup::validate_node_config(&cfg, None, None, &settings, false)
+        .expect("non-loopback with credentials must validate");
+
+    // Rate limiting must stay on for non-loopback binds.
+    cfg.rpc.max_requests_per_second = Some(0);
+    let err = crate::startup::validate_node_config(&cfg, None, None, &settings, false)
+        .expect_err("max_requests_per_second = 0 on non-loopback must fail");
+    assert!(
+        err.to_string().contains("max_requests_per_second"),
+        "unexpected error: {err}"
+    );
 }
 
 #[test]

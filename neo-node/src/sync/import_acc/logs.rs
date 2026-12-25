@@ -149,6 +149,70 @@ fn preflight_link(parent: Option<UInt256>, meta: &BlockMeta) -> Result<()> {
     Ok(())
 }
 
+/// Accepts a decoded archive block before persistence.
+///
+/// Header preverify may skip a redundant header check, but transactions are
+/// always verified: the producer only proved body integrity and the header
+/// witness.
+///
+/// `snapshot` is the ledger view for this height: the committed tip for a
+/// single-block persist, or the batch overlay that already includes earlier
+/// blocks of the same run.
+///
+/// `run_headers` is the run-local header view used by version-1 witness checks
+/// (`prev_prev` and script-carrying ancestors) while earlier blocks of the same
+/// run are still unpersisted. `None` keeps the live `header_cache`.
+fn verify_decoded_for_persist(
+    system: &Arc<NeoSystem>,
+    parent: Option<&neo_protocol::payloads::Header>,
+    decoded: &DecodedBlock,
+    snapshot: Option<&neo_storage::persistence::PersistenceDataCache>,
+    run_headers: Option<&neo_execution::ledger::HeaderCache>,
+) -> Result<()> {
+    if decoded.header_preverified {
+        match snapshot {
+            Some(snapshot) => system
+                .verify_imported_block_transactions_against(&decoded.block, snapshot)
+                .map_err(anyhow::Error::msg),
+            None => system
+                .verify_imported_block_transactions(&decoded.block)
+                .map_err(anyhow::Error::msg),
+        }
+    } else {
+        match snapshot {
+            Some(snapshot) => system
+                .verify_imported_block_against(parent, &decoded.block, snapshot, run_headers)
+                .map_err(anyhow::Error::msg),
+            None => system
+                .verify_imported_block(parent, &decoded.block, run_headers)
+                .map_err(anyhow::Error::msg),
+        }
+    }
+}
+
+/// Builds the run-local header view for a batched ACC write-back.
+///
+/// Offline persist does not insert intra-run headers into the live
+/// `header_cache`. Seeding the committed predecessor and then appending each
+/// verified run header lets later version-1 blocks resolve `prev_prev` and
+/// omitted verification scripts without waiting for the store.
+fn open_run_header_cache(
+    system: &NeoSystem,
+    parent: Option<UInt256>,
+) -> neo_execution::ledger::HeaderCache {
+    let cache = neo_execution::ledger::HeaderCache::new();
+    let Some(parent_hash) = parent else {
+        return cache;
+    };
+    let store_cache = system.store_cache();
+    if let Ok(Some(trimmed)) =
+        neo_execution::LedgerContract::new().get_trimmed_block(&store_cache, &parent_hash)
+    {
+        let _ = cache.add(trimmed.header);
+    }
+    cache
+}
+
 /// Persists one decoded block through the single-block path inside a unit.
 pub(super) fn persist_single_block(
     system: &Arc<NeoSystem>,
@@ -160,11 +224,7 @@ pub(super) fn persist_single_block(
     preflight_link(parent, &meta)?;
     // Runs before the persistence unit opens: an archive record that is not a
     // signed block of this chain must leave nothing behind, not even a unit.
-    if !decoded.header_preverified {
-        system
-            .verify_imported_block(None, &decoded.block)
-            .map_err(anyhow::Error::msg)?;
-    }
+    verify_decoded_for_persist(system, None, &decoded, None, None)?;
     if retain_block_for_replay {
         let block = Arc::new(decoded.block);
         let retained = Arc::clone(&block);
@@ -243,17 +303,45 @@ pub(super) fn persist_empty_run(
         })?;
     let accepted = u64::try_from(metas.len()).unwrap_or(u64::MAX);
 
-    // Every header is checked before the persistence layer starts: the first
-    // against the store, each later one against the header before it in the run.
-    // Intra-batch blocks whose body integrity and BFT multisig witness were
-    // already verified in parallel on the Rayon producer threads skip re-checking.
+    // Every block is checked before the persistence layer starts: the first
+    // header against the store, each later header against the header before it
+    // in the run. Intra-batch blocks whose body integrity and BFT multisig
+    // witness were already verified on the Rayon producer threads skip that
+    // header re-check, but every block still has its transactions verified.
+    //
+    // Version-1 headers (post HF_Iara) resolve `prev_prev` and omitted
+    // verification scripts from a run-local header view. Offline persist does
+    // not insert these headers into the live `header_cache`, and empty runs
+    // skip the transaction overlay, so the committed store alone cannot see
+    // earlier blocks of the same unpersisted batch.
+    //
+    // Transaction checks read a speculative overlay of the committed tip.
+    // After each accepted block the overlay is advanced, so height H sees
+    // tip H-1 including earlier blocks of this run (C# `Block.Verify`).
+    let needs_overlay = run
+        .iter()
+        .any(|decoded| !decoded.block.transactions.is_empty());
+    let overlay = needs_overlay.then(|| system.open_verification_overlay());
+    let run_headers = open_run_header_cache(system, parent);
     let mut verified_parent = None;
-    for decoded in &run {
-        if !decoded.header_preverified {
+    for (offset, decoded) in run.iter().enumerate() {
+        verify_decoded_for_persist(
+            system,
+            verified_parent,
+            decoded,
+            overlay
+                .as_ref()
+                .map(neo_system::VerificationOverlay::snapshot),
+            Some(&run_headers),
+        )?;
+        if let Some(overlay) = overlay.as_ref()
+            && offset + 1 < run.len()
+        {
             system
-                .verify_imported_block(verified_parent, &decoded.block)
+                .apply_block_to_verification_overlay(overlay, &decoded.block)
                 .map_err(anyhow::Error::msg)?;
         }
+        let _ = run_headers.add(decoded.block.header.clone());
         verified_parent = Some(&decoded.block.header);
     }
     let blocks: Vec<Arc<neo_protocol::payloads::Block>> = run

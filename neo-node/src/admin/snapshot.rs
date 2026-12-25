@@ -37,7 +37,7 @@ pub(super) fn initial_snapshot(
         network_name: network_name(protocol_settings.network).to_string(),
         network_magic: format!("0x{:08x}", protocol_settings.network),
         started_at_unix: now,
-        updated_at_unix: now,
+        updated_at_unix: 0,
         block_height: 0,
         header_height: 0,
         header_lag: 0,
@@ -101,48 +101,51 @@ async fn status_pump_loop(
             () = shutdown.cancelled() => break,
         }
 
+        let sampled_at_unix = unix_secs();
+        // A failed read leaves the previous observation and its age intact.
+        let Some((mempool_verified, mempool_unverified)) = system
+            .mempool()
+            .try_lock()
+            .map(|pool| (pool.verified_count(), pool.unverified_count()))
+        else {
+            continue;
+        };
+        let local_node = tokio::select! {
+            result = system.local_node_state() => match result {
+                Ok(node) => node,
+                Err(_) => continue,
+            },
+            () = shutdown.cancelled() => break,
+        };
         let block_height = system.current_block_index();
         let header_height = system.ledger_context().highest_header_index();
-        let peer_count = system.peer_count().await.unwrap_or(0);
-        let (mempool_verified, mempool_unverified) = {
-            // Bind the Arc before locking: the guard must not outlive the
-            // temporary returned by `mempool()`.
-            let pool = system.mempool();
-            let pool = pool.lock();
-            (pool.verified_count(), pool.unverified_count())
-        };
         let fast_sync = system.context().is_fast_sync_mode();
-        let is_syncing = fast_sync || header_height.saturating_sub(block_height) > 0;
+        let is_syncing = fast_sync || header_height > block_height;
 
-        // The peer table doubles as the peer-height source: `peer_lag` is
-        // derived from the same snapshots the console renders.
-        let snapshots = system.remote_node_snapshots().await.unwrap_or_default();
-        let banned = system
-            .local_node_state()
-            .await
-            .map_or_default(|local_node| ban_infos(local_node.banned_entries()));
+        // Count, height and table must refer to the same set of peers.
+        let snapshots = local_node.remote_nodes();
+        let peer_count = snapshots.len();
+        let banned = ban_infos(local_node.banned_entries());
         let max_peer_height = snapshots
             .iter()
             .map(|snapshot| snapshot.last_block_index)
             .max()
             .unwrap_or(0);
         let peer_lag = max_peer_height.saturating_sub(block_height);
-        peers
-            .update(PeerTable {
-                peers: snapshots
-                    .into_iter()
-                    .map(|snapshot| PeerInfo {
-                        address: snapshot.remote_address.to_string(),
-                        listen_port: snapshot.listen_tcp_port,
-                        version: snapshot.version,
-                        services: snapshot.services,
-                        last_block_index: snapshot.last_block_index,
-                        last_seen_unix: snapshot.timestamp,
-                    })
-                    .collect(),
-                banned,
-            })
-            .await;
+        let table = PeerTable {
+            peers: snapshots
+                .into_iter()
+                .map(|snapshot| PeerInfo {
+                    address: snapshot.remote_address.to_string(),
+                    listen_port: snapshot.listen_tcp_port,
+                    version: snapshot.version,
+                    services: snapshot.services,
+                    last_block_index: snapshot.last_block_index,
+                    last_seen_unix: snapshot.timestamp,
+                })
+                .collect(),
+            banned,
+        };
 
         if tick.is_multiple_of(DISK_SAMPLE_EVERY_TICKS) {
             let path = storage_path.clone();
@@ -156,31 +159,33 @@ async fn status_pump_loop(
             .state_store_typed()
             .ok()
             .flatten()
-            .map_or((None, None), |s| {
-                (s.local_root_index_opt(), s.validated_root_index_opt())
-            });
+            .map_or((None, None), |s| s.root_indices());
         let deferred_relay_count = system
             .get_service::<crate::deferred_relay::DeferredRelayService>()
             .ok()
             .flatten()
             .map(|svc| svc.len() as u64);
 
+        peers.update(table).await;
         store
-            .update_dynamic(DynamicStatus {
-                block_height,
-                header_height,
-                peer_count: peer_count as u32,
-                mempool_verified: mempool_verified as u32,
-                mempool_unverified: mempool_unverified as u32,
-                is_syncing,
-                fast_sync,
-                peer_lag,
-                state_local_root_index,
-                state_validated_root_index,
-                deferred_relay_count,
-                disk_free_gb: disk.0,
-                disk_total_gb: disk.1,
-            })
+            .update_dynamic_at(
+                DynamicStatus {
+                    block_height,
+                    header_height,
+                    peer_count: peer_count as u32,
+                    mempool_verified: mempool_verified as u32,
+                    mempool_unverified: mempool_unverified as u32,
+                    is_syncing,
+                    fast_sync,
+                    peer_lag,
+                    state_local_root_index,
+                    state_validated_root_index,
+                    deferred_relay_count,
+                    disk_free_gb: disk.0,
+                    disk_total_gb: disk.1,
+                },
+                sampled_at_unix,
+            )
             .await;
     }
 }
@@ -211,4 +216,98 @@ fn sample_storage_disk(storage_path: Option<&str>) -> (Option<f64>, Option<f64>)
         Some(disk.available_space() as f64 / BYTES_PER_GB),
         Some(disk.total_space() as f64 / BYTES_PER_GB),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn admin_pump_skips_busy_pool_without_stalling_and_resumes() {
+        let mut settings = ProtocolSettings::testnet();
+        settings.seed_list.clear();
+        let system = NeoSystem::new(settings.clone(), None, None).unwrap();
+        let mut previous = initial_snapshot(
+            &NodeConfig::default(),
+            &settings,
+            &system,
+            None,
+            None,
+            &AdminNodeFacts::default(),
+        );
+        previous.updated_at_unix = 1;
+        previous.mempool_verified = 42;
+        let store = NodeSnapshotStore::new(previous);
+        let peers = PeerTableStore::new();
+        let shutdown = CancellationToken::new();
+
+        // A separate thread releases a contended lock even if the runtime stalls.
+        let pool = system.mempool();
+        let (ready, held) = tokio::sync::oneshot::channel();
+        let (release, unlock) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let _guard = pool.lock();
+            ready.send(()).unwrap();
+            unlock.recv_timeout(Duration::from_secs(2)).is_ok()
+        });
+        held.await.unwrap();
+        let started = std::time::Instant::now();
+        let pump = status_pump_loop(
+            system.clone(),
+            None,
+            store.clone(),
+            peers.clone(),
+            shutdown.clone(),
+        );
+        tokio::pin!(pump);
+        // The timer and the pump must be polled on the same worker.
+        tokio::select! {
+            () = &mut pump => panic!("pump stopped before the first poll"),
+            () = tokio::time::sleep(SNAPSHOT_POLL + Duration::from_millis(150)) => {}
+        }
+        let during = store.read().await;
+        let elapsed = started.elapsed();
+        let _ = release.send(());
+        let responsive = holder.join().unwrap();
+        let wait = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let current = store.read().await;
+                if current.updated_at_unix > 1 {
+                    break current;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+        let resumed = tokio::select! {
+            () = &mut pump => panic!("pump stopped before recovery"),
+            result = wait => result.unwrap(),
+        };
+        shutdown.cancel();
+        pump.await;
+        system.shutdown().await.unwrap();
+        eprintln!("admin first poll {elapsed:?}, responsive={responsive}");
+        assert!(responsive);
+        assert_eq!(during.updated_at_unix, 1);
+        assert_eq!(during.mempool_verified, 42);
+        assert_eq!(resumed.mempool_verified, 0);
+        assert_eq!(resumed.peer_count as usize, peers.read().await.peers.len());
+    }
+
+    #[tokio::test]
+    async fn cold_snapshot_has_no_dynamic_observation() {
+        let mut settings = ProtocolSettings::testnet();
+        settings.seed_list.clear();
+        let system = NeoSystem::new(settings.clone(), None, None).unwrap();
+        let snapshot = initial_snapshot(
+            &NodeConfig::default(),
+            &settings,
+            &system,
+            None,
+            None,
+            &AdminNodeFacts::default(),
+        );
+        assert!(snapshot.started_at_unix > 0);
+        assert_eq!(snapshot.updated_at_unix, 0);
+        system.shutdown().await.unwrap();
+    }
 }

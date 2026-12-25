@@ -3,7 +3,7 @@
 use super::tasks::BackgroundTasks;
 use crate::cli::NodeCli;
 use crate::config::NodeConfig;
-use crate::ops::metrics::AccelerationSnapshot;
+use crate::ops::metrics::{AccelerationSnapshot, NodeMetrics};
 use neo_system::{ExecutionProfileSnapshot, NeoSystem};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -138,6 +138,22 @@ pub(crate) fn start_health_endpoint_if_enabled(
     }
 }
 
+/// GetRemoteNodes and PeerCount read the same connected-peer table. Keep a
+/// failed observation distinct from a successful empty table so we can retry
+/// only the count at the original point in the metrics pump.
+async fn sample_peer_height_and_count(system: &NeoSystem) -> (u32, Option<usize>) {
+    let Ok(peers) = system.remote_node_snapshots().await else {
+        return (0, None);
+    };
+    let count = peers.len();
+    let height = peers
+        .into_iter()
+        .map(|peer| peer.last_block_index)
+        .max()
+        .unwrap_or(0);
+    (height, Some(count))
+}
+
 pub(crate) fn spawn_metrics_pump(
     tasks: &BackgroundTasks,
     system: Arc<NeoSystem>,
@@ -186,7 +202,7 @@ pub(crate) fn spawn_metrics_pump(
                         std::sync::atomic::Ordering::Relaxed,
                     );
                 }
-                let tick = std::time::Duration::from_secs(1);
+                let tick = crate::ops::health::HEIGHT_SAMPLE_INTERVAL;
                 const FAST_SYNC_ENABLE_LAG: u32 = 5_000;
                 const FAST_SYNC_DISABLE_LAG: u32 = 500;
                 let mut fast_sync_enabled = metrics_system.context().is_fast_sync_mode();
@@ -205,13 +221,24 @@ pub(crate) fn spawn_metrics_pump(
                     }
                     hb.beat();
 
+                    let sampled_at = Instant::now();
                     let block_height = metrics_system.current_block_index();
                     if let Some(ref crash_height) = pump_crash_height {
                         crash_height.store(block_height, std::sync::atomic::Ordering::Relaxed);
                     }
                     let header_height = metrics_system.ledger_context().highest_header_index();
                     let header_lag = header_height.saturating_sub(block_height);
-                    let max_peer_height = metrics_system.max_peer_block_height().await.unwrap_or(0);
+                    // Publish the height pair and its observation time together. Peer queries,
+                    // disk monitoring and mempool contention must not refresh an old sample.
+                    {
+                        let mut state = pump_health_state.write().await;
+                        state.current_height = block_height;
+                        state.block_height = block_height;
+                        state.header_height = header_height;
+                        state.height_sampled_at = Some(sampled_at);
+                    }
+                    let (max_peer_height, sampled_count) =
+                        sample_peer_height_and_count(&metrics_system).await;
                     let peer_lag = max_peer_height.saturating_sub(block_height);
                     let effective_sync_lag = header_lag.max(peer_lag);
                     let should_enable_fast_sync = if fast_sync_enabled {
@@ -269,15 +296,14 @@ pub(crate) fn spawn_metrics_pump(
                         fast_sync_enabled = should_enable_fast_sync;
                     }
 
-                    let peer_count = metrics_system.peer_count().await.unwrap_or(0);
-                    let (mempool_verified, mempool_unverified) = {
-                        // Bind the Arc before locking: the guard must not outlive the
-                        // temporary returned by `mempool()`.
-                        let pool = metrics_system.mempool();
-                        let pool = pool.lock();
-                        (pool.verified_count(), pool.unverified_count())
+                    let peer_count = match sampled_count {
+                        Some(count) => count,
+                        None => metrics_system.peer_count().await.unwrap_or(0),
                     };
-                    let mempool_size = (mempool_verified + mempool_unverified) as u32;
+                    let mempool_counts = metrics_system
+                        .mempool()
+                        .try_lock()
+                        .map(|pool| (pool.verified_count(), pool.unverified_count()));
 
                     // Ingest the real P2P timeout counters instead of dropping the
                     // snapshot that was previously computed and discarded.
@@ -376,45 +402,36 @@ pub(crate) fn spawn_metrics_pump(
                     // value instead of echoing `block_height`, which would fabricate
                     // full verification at the chain tip.
                     const VERIFIED_HEIGHT_NOT_COLLECTED: u32 = 0;
-                    crate::ops::metrics::update_node_metrics(
-                        block_height,
-                        header_height,
-                        VERIFIED_HEIGHT_NOT_COLLECTED,
-                        mempool_verified,
-                        mempool_unverified,
-                        peer_count,
-                    );
                     let (state_local_root_index, state_validated_root_index) = metrics_system
                         .state_store_typed()
                         .ok()
                         .flatten()
                         .map_or((None, None), |s| {
-                            (
-                                s.local_root_index_opt().map(u64::from),
-                                s.validated_root_index_opt().map(u64::from),
-                            )
+                            let (local, validated) = s.root_indices();
+                            (local.map(u64::from), validated.map(u64::from))
                         });
                     let deferred_relay_pending = metrics_system
                         .get_service::<crate::deferred_relay::DeferredRelayService>()
                         .ok()
                         .flatten()
                         .map(|svc| svc.len() as u64);
-                    crate::ops::metrics::update_state_and_deferred_metrics(
-                        state_local_root_index,
-                        state_validated_root_index,
-                        deferred_relay_pending,
-                    );
+                    crate::ops::metrics::update_node_metrics(NodeMetrics {
+                        block_height,
+                        header_height,
+                        verified_height: VERIFIED_HEIGHT_NOT_COLLECTED,
+                        mempool_counts,
+                        connection_count: peer_count,
+                        local_root_index: state_local_root_index,
+                        validated_root_index: state_validated_root_index,
+                        deferred_pending: deferred_relay_pending,
+                    });
 
                     {
                         let mut state = pump_health_state.write().await;
-                        // Readiness compares the header height with the persisted
-                        // height. Leaving `current_height` at its default reported a
-                        // fully synced node as lagging behind genesis forever.
-                        state.current_height = block_height;
-                        state.block_height = block_height;
-                        state.header_height = header_height;
                         state.peer_count = peer_count as u32;
-                        state.mempool_size = mempool_size;
+                        if let Some((verified, unverified)) = mempool_counts {
+                            state.mempool_size = (verified + unverified) as u32;
+                        }
                         state.is_syncing =
                             metrics_system.context().is_fast_sync_mode() || header_lag > 0;
                     }
@@ -581,6 +598,33 @@ mod tests {
         assert_eq!(interval, Duration::from_secs(5));
         assert_eq!(delta.blocks, 5);
         assert_eq!(delta.store_commit_ms, 125);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn peer_sample_reuses_the_height_table_and_distinguishes_actor_failure() {
+        use std::net::{Ipv4Addr, SocketAddr};
+
+        let mut settings = ProtocolSettings::default();
+        settings.seed_list.clear();
+        let system = NeoSystem::new(settings, None, None).unwrap();
+        let local = system.local_node_state().await.unwrap();
+        assert_eq!(sample_peer_height_and_count(&system).await, (0, Some(0)));
+        let mut peak = 0;
+        for (i, height) in [500, 501, 5000, 5001, 0, u32::MAX].into_iter().enumerate() {
+            peak = peak.max(height);
+            let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 12000 + i as u16));
+            local.add_peer(addr, None, 0, 0, height);
+            let expected = (
+                system.max_peer_block_height().await.unwrap(),
+                Some(system.peer_count().await.unwrap()),
+            );
+            assert_eq!(sample_peer_height_and_count(&system).await, expected);
+            assert_eq!(expected, (peak, Some(i + 1)));
+        }
+        drop(local);
+        system.clone().shutdown().await.unwrap();
+        assert_eq!(sample_peer_height_and_count(&system).await, (0, None));
+        assert!(system.peer_count().await.is_err());
     }
 
     #[tokio::test(flavor = "multi_thread")]

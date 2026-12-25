@@ -165,7 +165,7 @@ async fn a_failed_chain_flush_leaves_the_logs_watermark_unmoved() {
     logs.finish_persistence_unit().expect("finish unit");
     assert_eq!(logs.flush_telemetry().pending_records, 1);
 
-    let checkpoint = read_local_checkpoint(&system);
+    let checkpoint = read_local_checkpoint(&system).expect("local checkpoint");
     let error = flush_and_verify_checkpoint(
         &system,
         None,
@@ -507,7 +507,8 @@ async fn streaming_acc_zip_mixed_tx_and_empty_batches_match_canonical_single_blo
         tx.set_nonce(nonce);
         tx.set_valid_until_block(valid_until);
         tx.set_system_fee(10_000_000);
-        tx.set_network_fee(1_000_000);
+        // 1-of-1 CheckMultisig costs more than 0.01 GAS once import verifies txs.
+        tx.set_network_fee(50_000_000);
         tx.set_script(sb.to_array());
         tx.set_signers(vec![Signer::new(consensus, WitnessScope::CALLED_BY_ENTRY)]);
         let mut sign_data = Vec::with_capacity(36);
@@ -698,7 +699,8 @@ async fn dual_lane_parallel_replay_matches_canonical_across_all_five_fura_stores
         tx.set_nonce(nonce);
         tx.set_valid_until_block(valid_until);
         tx.set_system_fee(10_000_000);
-        tx.set_network_fee(1_000_000);
+        // 1-of-1 CheckMultisig costs more than 0.01 GAS once import verifies txs.
+        tx.set_network_fee(50_000_000);
         tx.set_script(sb.to_array());
         tx.set_signers(vec![Signer::new(consensus, WitnessScope::CALLED_BY_ENTRY)]);
         let mut sign_data = Vec::with_capacity(36);
@@ -1041,7 +1043,8 @@ async fn dual_lane_parallel_replay_sliding_window_retention_skips_ancient_logs_a
         tx.set_nonce(nonce);
         tx.set_valid_until_block(valid_until);
         tx.set_system_fee(10_000_000);
-        tx.set_network_fee(1_000_000);
+        // 1-of-1 CheckMultisig costs more than 0.01 GAS once import verifies txs.
+        tx.set_network_fee(50_000_000);
         tx.set_script(sb.to_array());
         tx.set_signers(vec![Signer::new(consensus, WitnessScope::CALLED_BY_ENTRY)]);
         let mut sign_data = Vec::with_capacity(36);

@@ -202,6 +202,12 @@ fn decode_raw_chunk(
                 &mut block_reader,
             )
             .with_context(|| format!("failed to deserialize block payload at item {item}"))?;
+            if block_reader.remaining() != 0 {
+                bail!(
+                    "block payload at item {item} has {} trailing bytes after Block",
+                    block_reader.remaining()
+                );
+            }
             let block_index = block.index();
             if block_index != declared_index {
                 bail!(
@@ -355,7 +361,7 @@ fn import_acc_stream_inner(
 
     // Run state. `imported` counts accepted blocks only, and `run` owns every
     // frontier so a failed unit can never advance the imported count.
-    let mut run = ImportRun::new(system, storage_path, started_at, policy, stop_height);
+    let mut run = ImportRun::new(system, storage_path, started_at, policy, stop_height)?;
 
     // ApplicationLogs batching session. Opening it switches the service from one
     // commit per block to one commit per checkpoint: every finished unit only

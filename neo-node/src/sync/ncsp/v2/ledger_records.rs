@@ -7,7 +7,7 @@ use neo_primitives::{UInt160, UInt256};
 use neo_storage::StorageKey;
 use neo_storage::persistence::{SeekDirection, StoreCache};
 
-pub(super) fn collect_compact_ledger(
+pub(in crate::sync::ncsp) fn collect_compact_ledger(
     cache: &StoreCache,
     window_start: u32,
 ) -> Result<(

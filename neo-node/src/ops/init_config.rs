@@ -126,6 +126,7 @@ pub(crate) fn render_role_config(role: InitRole) -> String {
              \n\
              [tokens_tracker]\n\
              enabled = true\n\
+             enabled_trackers = [\"NEP-11\", \"NEP-17\"]\n\
              \n\
              # Optional: pass --state-sync-sidecar-bind 0.0.0.0:10339 (or NEO_STATE_SYNC_SIDECAR_BIND)\n\
              # to serve authenticated StateRangeProof chunks to joining neo-rs snap-sync peers.\n"
@@ -176,6 +177,15 @@ pub(crate) fn write_role_config(role: InitRole, output_path: &Path) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn archive_template_enables_both_token_standards() {
+        let config: crate::config::NodeConfig =
+            toml::from_str(&render_role_config(InitRole::Archive)).expect("valid archive config");
+        let tracker = config.tokens_tracker.expect("archive token tracker");
+        assert!(tracker.enabled);
+        assert_eq!(tracker.enabled_trackers, ["NEP-11", "NEP-17"]);
+    }
 
     #[test]
     fn renders_valid_toml_for_every_role_and_refuses_overwrite() {

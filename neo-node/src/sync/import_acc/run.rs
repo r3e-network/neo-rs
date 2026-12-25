@@ -70,6 +70,7 @@ pub(super) struct DecodedBlock {
     pub(super) block: Block,
     /// `true` when the background Rayon decoder already verified body integrity
     /// and the BFT multisig header witness against the prior header in the batch.
+    /// Transaction verification still runs before persist.
     pub(super) header_preverified: bool,
 }
 
@@ -124,15 +125,17 @@ impl<'a> ImportRun<'a> {
         started_at: Instant,
         policy: ImportDrainPolicy,
         stop_height: Option<u32>,
-    ) -> Self {
+    ) -> Result<Self> {
         // The parent of the first decoded block is the tip this process starts
         // from. It is only unknown for a store that has no current block, in
         // which case the header validator stays responsible for that block
         // exactly as it is on the single-block path.
-        let accepted_hash = read_local_checkpoint(system).hash;
+        let accepted_hash = read_local_checkpoint(system)
+            .context("ACC import refused: persisted checkpoint unreadable")?
+            .hash;
         let chain_parent = (accepted_hash != UInt256::default()).then_some(accepted_hash);
         let current_height = system.current_block_index();
-        Self {
+        Ok(Self {
             system,
             storage_path,
             started_at,
@@ -154,7 +157,7 @@ impl<'a> ImportRun<'a> {
             progress_window_counters: ImportCounters::default(),
             progress_emissions: 0,
             parallel_replay: None,
-        }
+        })
     }
 
     /// Height of the newest decoded record, including pending read-ahead.
@@ -428,6 +431,12 @@ pub(super) fn read_decoded_block(
     let mut block_reader = MemoryReader::new(&payload[..block_size]);
     let block = <Block as Serializable>::deserialize(&mut block_reader)
         .with_context(|| format!("failed to deserialize block payload at item {item}"))?;
+    if block_reader.remaining() != 0 {
+        bail!(
+            "block payload at item {item} has {} trailing bytes after Block",
+            block_reader.remaining()
+        );
+    }
     let block_index = block.index();
 
     if block_index != declared_index {

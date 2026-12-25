@@ -299,7 +299,7 @@ fn apply_block_object(system: &Arc<NeoSystem>, index: u32, block: Block) -> Resu
     // Objects come from public storage nodes, so the block is only as
     // trustworthy as its validator signature.
     system
-        .verify_imported_block(None, &block)
+        .verify_imported_block(None, &block, None)
         .map_err(anyhow::Error::msg)?;
     system
         .persist_block_without_runtime_cache(block)

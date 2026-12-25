@@ -7,7 +7,11 @@ use neo_system::state_service::{
     StateServiceSettings, UnhandledExceptionPolicy as StateExceptionPolicy,
 };
 use serde::Deserialize;
-use std::{env, fs, path::PathBuf, time::Duration};
+use std::{
+    env, fs,
+    path::{Component, Path, PathBuf},
+    time::Duration,
+};
 use url::Url;
 
 use super::{
@@ -79,6 +83,8 @@ struct TokensTrackerPluginSection {
     unhandled_exception_policy: Option<String>,
     #[serde(rename = "RetentionBlocks")]
     retention_blocks: Option<u32>,
+    #[serde(rename = "MaxTransfersPerAccount")]
+    max_transfers_per_account: Option<u32>,
 }
 
 // `NeoFS` is not reachable through `rename_all = "PascalCase"`, so this
@@ -186,6 +192,7 @@ pub(super) fn tokens_tracker_section_settings(
         section.enabled_trackers.clone(),
         section.unhandled_exception_policy.clone(),
         section.retention_blocks,
+        section.max_transfers_per_account,
     )
 }
 
@@ -286,6 +293,7 @@ pub(super) fn load_tokens_tracker_plugin_settings(
         section.enabled_trackers,
         section.unhandled_exception_policy,
         section.retention_blocks,
+        section.max_transfers_per_account,
     )))
 }
 
@@ -351,8 +359,60 @@ pub(crate) fn resolve_application_logs_store_path(settings: &ApplicationLogsSett
     resolve_plugin_store_path(&settings.path, settings.network, "ApplicationLogs")
 }
 
-pub(crate) fn resolve_tokens_tracker_store_path(settings: &TokensTrackerSettings) -> PathBuf {
-    resolve_plugin_store_path(&settings.db_path, settings.network, "TokensTracker")
+pub(crate) fn resolve_tokens_tracker_store_path(
+    settings: &TokensTrackerSettings,
+) -> Result<PathBuf> {
+    // Neo v3.11.6 checks for the literal placeholder before formatting the network ID.
+    let mut template = settings.db_path.clone();
+    if !template.contains("{0}") {
+        template.push_str("_{0}");
+    }
+    if template.contains("{0:X8}") {
+        template = template.replace("{0:X8}", "{0}");
+    }
+    if template.split("{0}").any(|s| s.contains(['{', '}'])) {
+        bail!("unsupported TokensTracker DBPath template, use {{0}} for the network ID");
+    }
+
+    // A later `..` may remove the only network-specific component.
+    let mut parents = 0;
+    for part in Path::new(&template).components().rev() {
+        match part {
+            Component::ParentDir => parents += 1,
+            Component::Normal(_) if parents > 0 => parents -= 1,
+            Component::Normal(name) if name.to_string_lossy().contains("{0}") => {
+                return Ok(resolve_plugin_store_path(
+                    &template,
+                    settings.network,
+                    "TokensTracker",
+                ));
+            }
+            _ => {}
+        }
+    }
+    bail!("TokensTracker DBPath must retain the network ID after path normalization")
+}
+
+/// Check for an ambiguous pre-upgrade MDBX index without opening or creating either store.
+pub(crate) fn legacy_tokens_tracker_store_path(
+    settings: &TokensTrackerSettings,
+    current: &Path,
+) -> std::io::Result<Option<PathBuf>> {
+    if settings.db_path.contains('{') || current.join("mdbx.dat").try_exists()? {
+        return Ok(None);
+    }
+    let legacy = resolve_plugin_store_path(&settings.db_path, settings.network, "TokensTracker");
+    if legacy.join("mdbx.dat").try_exists()? {
+        return Ok(Some(legacy));
+    }
+    // Older Rust releases used the singular name when the path was omitted.
+    if settings.db_path == "TokensBalanceData" {
+        let previous_default = legacy.with_file_name("TokenBalanceData");
+        if previous_default.join("mdbx.dat").try_exists()? {
+            return Ok(Some(previous_default));
+        }
+    }
+    Ok(None)
 }
 
 pub(crate) fn resolve_state_reads_store_path(path: Option<&str>, network: u32) -> PathBuf {
@@ -421,16 +481,18 @@ fn build_tokens_tracker_settings(
     enabled_trackers: Vec<String>,
     unhandled_exception_policy: Option<String>,
     retention_blocks: Option<u32>,
+    max_transfers_per_account: Option<u32>,
 ) -> TokensTrackerSettings {
     let mut settings = TokensTrackerSettings::default();
-    settings.db_path = db_path.unwrap_or_else(|| settings.db_path.clone());
+    if let Some(path) = db_path {
+        settings.db_path = path;
+    }
     settings.track_history = track_history.unwrap_or(settings.track_history);
     settings.max_results = max_results.unwrap_or(settings.max_results);
     settings.network = network.unwrap_or(default_network);
     settings.retention_blocks = retention_blocks.filter(|&w| w > 0);
-    if !enabled_trackers.is_empty() {
-        settings.enabled_trackers = enabled_trackers;
-    }
+    settings.max_transfers_per_account = max_transfers_per_account.filter(|&n| n > 0);
+    settings.enabled_trackers = enabled_trackers;
     if let Some(policy) = unhandled_exception_policy {
         settings.exception_policy =
             parse_primitives_exception_policy(Some(policy.as_str()), settings.exception_policy);
@@ -604,4 +666,96 @@ pub(super) fn validate_oracle_nodes(nodes: &[String]) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tracker_paths_keep_the_network_component() {
+        for (template, expected) in [
+            ("TokensBalanceData", "TokensBalanceData_334F454E"),
+            (
+                "nested/TokenBalanceData",
+                "nested/TokenBalanceData_334F454E",
+            ),
+            ("{0}/index_{0}", "334F454E/index_334F454E"),
+            ("{0}/archive/../index", "334F454E/archive/../index"),
+            ("tracker_{0:X8}", "tracker_334F454E_334F454E"),
+            ("", "_334F454E"),
+        ] {
+            let mut settings = TokensTrackerSettings {
+                db_path: template.to_owned(),
+                ..TokensTrackerSettings::default()
+            };
+            let mainnet = resolve_tokens_tracker_store_path(&settings).unwrap();
+            assert!(mainnet.ends_with(expected), "{template}");
+            settings.network = 894_710_606;
+            let testnet = resolve_tokens_tracker_store_path(&settings).unwrap();
+            assert!(testnet.ends_with(expected.replace("334F454E", "3554334E")));
+        }
+        for template in [
+            "{{0}}",
+            "bad_{1}",
+            "bad_{",
+            "{0}/../shared",
+            "{0}/nested/../../shared",
+        ] {
+            let settings = TokensTrackerSettings {
+                db_path: template.to_owned(),
+                ..TokensTrackerSettings::default()
+            };
+            assert!(
+                resolve_tokens_tracker_store_path(&settings).is_err(),
+                "{template}"
+            );
+        }
+    }
+
+    #[test]
+    fn tracker_legacy_probe_never_opens_an_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy = dir.path().join("tracker");
+        let mut settings = TokensTrackerSettings {
+            db_path: legacy.to_str().unwrap().to_owned(),
+            ..TokensTrackerSettings::default()
+        };
+        let current = resolve_tokens_tracker_store_path(&settings).unwrap();
+        assert_eq!(current, dir.path().join("tracker_334F454E"));
+        let probe =
+            |s: &TokensTrackerSettings| legacy_tokens_tracker_store_path(s, &current).unwrap();
+        assert_eq!(probe(&settings), None);
+        fs::create_dir(&legacy).unwrap();
+        let marker = legacy.join("mdbx.dat");
+        fs::write(&marker, b"old").unwrap();
+        assert_eq!(probe(&settings), Some(legacy.clone()));
+        assert!(!current.exists());
+        fs::create_dir(&current).unwrap();
+        assert_eq!(probe(&settings), Some(legacy));
+        fs::write(current.join("mdbx.dat"), b"new").unwrap();
+        assert_eq!(probe(&settings), None);
+        settings.db_path.push_str("_{0}");
+        assert_eq!(
+            resolve_tokens_tracker_store_path(&settings).unwrap(),
+            current
+        );
+        assert_eq!(probe(&settings), None);
+        assert_eq!(fs::read(marker).unwrap(), b"old");
+    }
+
+    #[test]
+    fn tracker_configuration_preserves_explicit_paths_and_empty_standards() {
+        let settings = tokens_tracker_section_settings(&TokensTrackerSection::default(), 7);
+        assert_eq!(settings.network, 7);
+        assert_eq!(settings.db_path, "TokensBalanceData");
+        assert!(settings.enabled_trackers.is_empty());
+        for path in ["TokenBalanceData", "folder/{0}", "", " demo "] {
+            let json =
+                serde_json::json!({"PluginConfiguration":{"DBPath":path,"EnabledTrackers":[]}});
+            let settings = TokensTrackerSettings::from_config(&json);
+            assert_eq!(settings.db_path, path);
+            assert!(!settings.enabled_nep11() && !settings.enabled_nep17());
+        }
+    }
 }

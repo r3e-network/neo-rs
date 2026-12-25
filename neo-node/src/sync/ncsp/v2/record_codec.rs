@@ -39,7 +39,7 @@ pub(super) fn encode_kv_records(records: &[(Vec<u8>, Vec<u8>)]) -> Result<Vec<u8
     Ok(bw.into_bytes())
 }
 
-pub(super) fn decode_kv_records(
+pub(in crate::sync::ncsp) fn decode_kv_records(
     raw: &[u8],
     expect_ascending_after: Option<&[u8]>,
 ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
@@ -74,7 +74,7 @@ pub(super) fn decode_kv_records(
     Ok(out)
 }
 
-pub(super) fn write_frame(
+pub(in crate::sync::ncsp) fn write_frame(
     writer: &mut BufWriter<File>,
     tag: u8,
     kind: u8,
@@ -94,7 +94,7 @@ pub(super) fn write_frame(
     Ok((2 + 8 + 4 + compressed.len()) as u64)
 }
 
-pub(super) fn write_kv_frames(
+pub(in crate::sync::ncsp) fn write_kv_frames(
     writer: &mut BufWriter<File>,
     tag: u8,
     kind: u8,

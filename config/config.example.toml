@@ -56,6 +56,17 @@ max_requests_per_second = 100
 rate_limit_burst = 200
 max_gas_invoke = 50 # units: GAS (50 = 50 GAS)
 max_iterator_results = 100
+# Sessions default to disabled. Set max_sessions = 32 to retain the previous pool size.
+# max_sessions = 100
+# Invoke results use a per-item limit and two independent totals in bytes.
+# The node caps each total at 2 MiB, even with the Neo v3.11.6 defaults below.
+# max_item_response_size = 102400
+# max_result_stack_size = 2147483647
+# max_notifications_size = 2147483647
+# Neo v3.11.6 defaults to 10. Raise only for trusted batch clients.
+# max_batch_size = 10
+# openwallet jail root; unset defaults to {storage.path}/wallets
+# wallet_directory = "./data/mainnet/wallets"
 disabled_methods = ["openwallet", "closewallet", "sendfrom", "sendtoaddress", "sendmany"]
 
 # Optional credentials via systemd LoadCredential or file paths (never CLI plaintext flags):
@@ -93,7 +104,10 @@ auto_start = false
 #
 # [tokens_tracker]
 # enabled = false
+# enabled_trackers = ["NEP-11", "NEP-17"]
+# db_path = "TokensBalanceData" # Appends the network suffix unless the path includes {0}.
 # retention_blocks = 1000000
+# max_transfers_per_account = 0 # Optional per-account recent transfer cap per direction (0 = unlimited; live balances preserved)
 #
 # [state_reads]
 # enabled = false
@@ -105,9 +119,9 @@ auto_start = false
 # enabled = false
 # encryption_mode = "ml_kem_768"
 
-# Optional pre-P2P fast sync bootstrap. A fresh MainNet node downloads the
-# signed NCSP v2 catalog. A fresh TestNet node downloads the NGD catalog.
-# Set source_url or url to the NGD catalog to keep using NGD packages.
+# Optional pre-P2P fast sync bootstrap (`NCSP v1/v2/v3` and NGD `.acc` packages).
+# A fresh MainNet node downloads the signed NCSP v2 catalog; a fresh TestNet node
+# downloads the NGD catalog. Set source_url or url to keep using NGD packages.
 [fast_sync]
 enabled = false
 # A missing or empty storage directory starts fast sync automatically.

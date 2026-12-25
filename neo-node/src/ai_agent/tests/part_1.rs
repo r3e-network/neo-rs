@@ -122,11 +122,8 @@ async fn consensus_snapshot_uses_persisted_height_and_observed_peer_frontier() {
         .add_peer(peer_address, Some(30333), 0, 0, 7)
         .expect("peer observation");
     wait_until(|| {
-        runtime
-            .inner
-            .peer_observation_available
-            .load(Ordering::Acquire)
-            && runtime.inner.observed_peer_count.load(Ordering::Acquire) == 1
+        let status = runtime.status();
+        status.peer_observation_available && status.observed_peer_count == 1
     })
     .await;
 
@@ -551,27 +548,7 @@ async fn trusted_local_observation_can_trigger_controlled_stall_action() {
     let runtime =
         AiAgentRuntime::with_audit(&config, system.clone(), Arc::new(MemoryAuditLog::default()))
             .expect("runtime");
-    let local_height = u64::from(system.current_block_index());
-    runtime.inner.last_progress_unix_ms.store(
-        unix_time_ms().saturating_sub(StallPolicy::default().level1_after_ms + 1),
-        Ordering::Release,
-    );
-    runtime
-        .inner
-        .observed_peer_height
-        .store(local_height, Ordering::Release);
-    runtime
-        .inner
-        .observed_peer_count
-        .store(1, Ordering::Release);
-    runtime
-        .inner
-        .peer_observed_at_unix_ms
-        .store(unix_time_ms(), Ordering::Release);
-    runtime
-        .inner
-        .peer_observation_available
-        .store(true, Ordering::Release);
+    stalled_since_level1(&runtime, &system);
     assert_eq!(
         runtime.inner.sampling_interval_ms.load(Ordering::Acquire),
         200

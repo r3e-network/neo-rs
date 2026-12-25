@@ -1,13 +1,13 @@
 # MainNet deployment stack: the node, Prometheus and Grafana.
 #
-#   cp .env.example .env          # then set GRAFANA_ADMIN_PASSWORD
-#   cp ../../config/config.example.toml config/mainnet.local.toml
-#   # edit config/mainnet.local.toml: rpc.bind_address / rpc.rpc_user / rpc.rpc_pass
-#   # (the node refuses the CHANGE_ME placeholder), then mount it via --config
+#   cp .env.example .env          # set GRAFANA_ADMIN_PASSWORD, NEO_RPC_USER, NEO_RPC_PASS
+#   # (optional) cp ../../config/config.example.toml config/mainnet.local.toml
 #   docker compose up -d --build
 #
-# Published on 127.0.0.1 only: RPC 10332, node metrics 9090, Prometheus 9091,
-# Grafana 3000. Only P2P 10333 is reachable from other hosts.
+# RPC binds 0.0.0.0 inside the container so the host publish works; auth is
+# required (NEO_RPC_USER / NEO_RPC_PASS). Published on 127.0.0.1 only: RPC 10332,
+# node metrics 9090, Prometheus 9091, Grafana 3000. Only P2P 10333 is reachable
+# from other hosts.
 
 services:
   neo-node:
@@ -17,8 +17,9 @@ services:
     container_name: neo-mainnet-node
     restart: unless-stopped
 
-    # Bind RPC on 0.0.0.0 inside the container (published on host loopback only)
-    # and serve health/metrics on port 9090 for Prometheus scraping.
+    # Bind RPC on 0.0.0.0 inside the container (published on host loopback only).
+    # Auth is mandatory for that bind; supply NEO_RPC_USER / NEO_RPC_PASS in .env.
+    # Health/metrics listen on 9090 for Prometheus scraping.
     command: ["--network", "mainnet", "--storage", "/opt/neo-node/data/mainnet", "--rpc-bind", "0.0.0.0", "--health-bind", "0.0.0.0", "--health-port", "9090"]
 
     ports:
@@ -32,6 +33,8 @@ services:
     environment:
       - RUST_LOG=info
       - RUST_BACKTRACE=1
+      - NEO_RPC_USER=${NEO_RPC_USER:?set NEO_RPC_USER in deployment/mainnet/.env}
+      - NEO_RPC_PASS=${NEO_RPC_PASS:?set NEO_RPC_PASS in deployment/mainnet/.env}
 
     # The container profile logs to stdout; keep the Docker log bounded.
     logging:

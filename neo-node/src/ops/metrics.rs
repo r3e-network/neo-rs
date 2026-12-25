@@ -33,7 +33,7 @@ mod tests;
 
 pub(crate) use acceleration::{AccelerationSnapshot, update_acceleration_metrics};
 pub(crate) use prometheus::gather_prometheus;
-pub(crate) use telemetry::Telemetry;
+pub(crate) use telemetry::{NodeMetrics, Telemetry};
 
 /// Global telemetry instance for the node
 pub(crate) static TELEMETRY: LazyLock<Arc<Telemetry>> =
@@ -44,19 +44,9 @@ pub(crate) fn telemetry() -> &'static Arc<Telemetry> {
     &TELEMETRY
 }
 
-/// Updates all node metrics
-pub(crate) fn update_node_metrics(
-    block_height: u32,
-    header_height: u32,
-    verified_height: u32,
-    mempool_verified: usize,
-    mempool_unverified: usize,
-    connection_count: usize,
-) {
-    let tel = telemetry();
-    tel.update_heights(block_height, header_height, verified_height);
-    tel.update_mempool(mempool_verified, mempool_unverified);
-    tel.update_connections(connection_count);
+/// Publishes the gauges from one metrics pump iteration.
+pub(crate) fn update_node_metrics(sample: NodeMetrics) {
+    telemetry().publish(sample);
 }
 
 /// Updates timeout metrics
@@ -69,16 +59,7 @@ pub(crate) fn update_storage_metrics(free_bytes: u64, total_bytes: u64) {
     telemetry().update_storage(free_bytes, total_bytes);
 }
 
-/// Updates StateService root lag and DeferredRelay escrow gauges when enabled.
-pub(crate) fn update_state_and_deferred_metrics(
-    local_root_index: Option<u64>,
-    validated_root_index: Option<u64>,
-    deferred_pending: Option<u64>,
-) {
-    telemetry().update_state_and_deferred(local_root_index, validated_root_index, deferred_pending);
-}
-
-/// Updates MDBX geometry and reader-slot utilization gauges when available.
+/// Updates MDBX geometry, reader-slot capacity and high-water mark when available.
 pub(crate) fn update_mdbx_metrics(stats: &neo_storage::persistence::MdbxEnvStats) {
     telemetry().update_mdbx_stats(
         stats.map_max_bytes,

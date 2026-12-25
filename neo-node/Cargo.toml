@@ -142,6 +142,7 @@ thiserror.workspace = true
 
 # Utilities
 chrono.workspace = true
+num-bigint = { workspace = true }
 sysinfo.workspace = true
 url = { workspace = true }
 num_cpus = { workspace = true }
@@ -165,7 +166,6 @@ windows-sys = { version = "0.61", features = [
 # normal builds).
 neo-keystore = { workspace = true, features = ["tee", "tee-sgx-sim"] }
 tempfile.workspace = true
-num-bigint = { workspace = true }
 sha2 = { workspace = true }
 toml.workspace = true
 

@@ -499,25 +499,15 @@ impl neo_rpc_server::mcp::McpAiOpsBridge for NodeMcpAiOpsBridge {
     }
 
     fn perceive_node(&self) -> serde_json::Value {
-        if let Some(snapshot) = self.runtime.latest_perception() {
-            return serde_json::to_value(snapshot).unwrap_or(serde_json::Value::Null);
-        }
-        let rt = Arc::clone(&self.runtime);
-        let sampled = std::thread::scope(|s| {
-            s.spawn(move || {
-                tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .ok()
-                    .map(|tokio_rt| tokio_rt.block_on(rt.sample_perception()))
+        self.runtime
+            .fresh_perception()
+            .and_then(|snapshot| serde_json::to_value(snapshot).ok())
+            .unwrap_or_else(|| {
+                serde_json::json!({
+                    "available": false,
+                    "reason": "fresh_perception_unavailable"
+                })
             })
-            .join()
-            .ok()
-            .flatten()
-        });
-        sampled.map_or(serde_json::Value::Null, |snap| {
-            serde_json::to_value(snap).unwrap_or(serde_json::Value::Null)
-        })
     }
 
     fn active_defenses(&self) -> serde_json::Value {
@@ -534,6 +524,10 @@ impl neo_rpc_server::mcp::McpAiOpsBridge for NodeMcpAiOpsBridge {
 
     fn read_learned_skill(&self, slug: &str) -> Option<String> {
         self.runtime.read_learned_skill(slug)
+    }
+
+    fn read_learned_skill_bounded(&self, slug: &str, max_bytes: usize) -> std::io::Result<String> {
+        self.runtime.read_learned_skill_bounded(slug, max_bytes)
     }
 
     fn propose_defense(&self, proposal: serde_json::Value) -> Result<serde_json::Value, String> {

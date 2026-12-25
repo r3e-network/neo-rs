@@ -665,7 +665,7 @@ pub(crate) async fn run(cli: NodeCli) -> Result<()> {
         &node_config,
         system.clone(),
         protocol_settings.network,
-        rpc_plugin_config_json.as_ref(),
+        rpc_plugin_config_json,
         configured_state_service_settings.is_some(),
     )
     .await
@@ -850,8 +850,6 @@ use bootstrap::{
 };
 use early_checks::handle_early_cli_checks;
 use maintenance::{handle_post_genesis_maintenance, run_pre_p2p_bootstrap_syncs};
-#[cfg(feature = "ai-diagnostics")]
-use offline::verify_audit_log_file;
 #[cfg(test)]
 use offline::{
     decode_signed_le_u32, inspect_wallet_offline, prune_storage_history_with_static_cfg,

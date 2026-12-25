@@ -345,6 +345,14 @@ mod tests {
         let tls_pass_path = dir.path().join("neo_rpc_tls_cert_password");
         std::fs::write(&rpc_pass_path, "rpc-file-secret\n").expect("write rpc pass");
         std::fs::write(&tls_pass_path, "tls-file-secret\n").expect("write tls pass");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&rpc_pass_path, std::fs::Permissions::from_mode(0o600))
+                .expect("chmod rpc pass");
+            std::fs::set_permissions(&tls_pass_path, std::fs::Permissions::from_mode(0o600))
+                .expect("chmod tls pass");
+        }
 
         let cli = NodeCli::parse_from([
             "neo-node",

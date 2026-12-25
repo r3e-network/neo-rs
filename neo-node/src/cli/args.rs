@@ -398,7 +398,7 @@ pub(crate) struct NodeCli {
     )]
     pub import_acc: Option<PathBuf>,
 
-    /// Verify and import an `NCSP v1` compact verifiable sync package (`.ncsp`) before networking.
+    /// Verify and import an `NCSP v1/v2/v3` compact verifiable sync package (`.ncsp`) before networking.
     #[arg(
         long,
         value_name = "PATH",
@@ -408,7 +408,7 @@ pub(crate) struct NodeCli {
     )]
     pub import_ncsp: Option<PathBuf>,
 
-    /// Export an `NCSP v1` compact verifiable sync package (`.ncsp`), then exit.
+    /// Export an `NCSP` verifiable sync package (`.ncsp` v1 default, v2 with `--export-ncsp-state`, v3 with `--export-ncsp-cutoff-storage`), then exit.
     #[arg(
         long,
         value_name = "PATH",
@@ -459,7 +459,27 @@ pub(crate) struct NodeCli {
     #[arg(long, requires = "export_ncsp", help_heading = "Sync & Maintenance")]
     pub export_ncsp_state: bool,
 
-    /// Pinned state root accepted by `NCSP v2` import (`HEIGHT:ROOT`).
+    /// Storage directory at `cutoff_height` to export a verifiable stateful `NCSP v3` package
+    /// (verified cutoff state + Section 6 token holder hints + full tail blocks `cutoff+1..=tip`).
+    #[arg(
+        long,
+        value_name = "PATH",
+        requires = "export_ncsp",
+        help_heading = "Sync & Maintenance"
+    )]
+    pub export_ncsp_cutoff_storage: Option<String>,
+
+    /// Optional `TokensTracker` storage directory to extract Section 6 non-native
+    /// holder hints (amounts stripped) for `NCSP v3` export.
+    #[arg(
+        long,
+        value_name = "PATH",
+        requires = "export_ncsp_cutoff_storage",
+        help_heading = "Sync & Maintenance"
+    )]
+    pub export_ncsp_tokens_storage: Option<String>,
+
+    /// Pinned state root accepted by `NCSP v2/v3` import (`HEIGHT:ROOT`).
     #[arg(
         long,
         value_name = "HEIGHT:ROOT",

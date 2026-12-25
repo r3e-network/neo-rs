@@ -120,7 +120,7 @@ impl SharedChannel {
 
 /// Coordinates dual-lane parallel replay of `ApplicationLogs`, `TokensTracker`,
 /// and `StateReads` alongside Lane 0 chain + MPT import.
-pub(super) struct ParallelReplayCoordinator {
+pub(crate) struct ParallelReplayCoordinator {
     _suspend_guard: NonStateHandlersSuspendGuard,
     shared: Arc<SharedChannel>,
     workers: Vec<JoinHandle<()>>,
@@ -139,7 +139,7 @@ pub(super) struct ParallelReplayCoordinator {
 impl ParallelReplayCoordinator {
     /// Starts parallel feature replay if enabled and at least one non-MPT
     /// feature (`ApplicationLogs`, `TokensTracker`, `StateReads`) is active.
-    pub(super) fn try_start(
+    pub(crate) fn try_start(
         system: &Arc<NeoSystem>,
         batching_enabled: bool,
         min_log_height: u32,
@@ -262,7 +262,7 @@ impl ParallelReplayCoordinator {
     }
 
     /// Checks whether any background worker or the ordered committer has failed.
-    pub(super) fn check_error(&self) -> Result<()> {
+    pub(crate) fn check_error(&self) -> Result<()> {
         let st = self.shared.state.lock();
         if let Some(ref err) = st.first_error {
             bail!("parallel feature replay failed: {err}");
@@ -273,7 +273,7 @@ impl ParallelReplayCoordinator {
     /// Must be called immediately BEFORE Lane 0 persists a batch starting at
     /// `first_height`. Pins the store MVCC snapshot at `first_height - 1` when
     /// opening a new range chunk.
-    pub(super) fn ensure_range_started(
+    pub(crate) fn ensure_range_started(
         &mut self,
         system: &Arc<NeoSystem>,
         first_height: u32,
@@ -296,7 +296,7 @@ impl ParallelReplayCoordinator {
 
     /// Appends Lane 0 committed blocks to the active range chunk and dispatches
     /// it once either the block or transaction threshold is reached.
-    pub(super) fn push_committed_blocks(&mut self, blocks: Vec<Arc<Block>>) -> Result<()> {
+    pub(crate) fn push_committed_blocks(&mut self, blocks: Vec<Arc<Block>>) -> Result<()> {
         if blocks.is_empty() {
             return Ok(());
         }
@@ -371,7 +371,7 @@ impl ParallelReplayCoordinator {
 
     /// Flushes all remaining ranges, waits for completion, joins all threads,
     /// and restores suspended handlers on the [`NeoSystem`].
-    pub(super) fn finish(mut self, final_height: u32) -> Result<()> {
+    pub(crate) fn finish(mut self, final_height: u32) -> Result<()> {
         let wait_res = self.flush_and_wait_until(final_height);
         self.shutdown_threads(wait_res.is_err());
         self.finished = true;
@@ -381,7 +381,7 @@ impl ParallelReplayCoordinator {
 
     /// Aborts background work and joins all threads cleanly without blocking
     /// on remaining queued jobs.
-    pub(super) fn abort(mut self) {
+    pub(crate) fn abort(mut self) {
         self.pending = None;
         self.shutdown_threads(true);
         self.finished = true;
@@ -634,7 +634,8 @@ fn committer_loop(
                 return;
             }
             if let Some(tracker) = tracker_service.as_ref()
-                && let Err(err) = tracker.commit_external_deltas(res.tracker_deltas)
+                && let Err(err) =
+                    tracker.commit_external_deltas_at(res.tracker_deltas, res.end_height)
             {
                 shared.record_error(format!(
                     "tokens tracker commit failed for range {}..={}: {err}",

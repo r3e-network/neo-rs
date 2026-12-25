@@ -325,7 +325,22 @@ fn monitoring_stacks_are_wired_together() {
 #[test]
 fn metrics_documentation_matches_the_exposition() {
     let _guard = TEST_LOCK.lock();
-    let exposition = String::from_utf8(gather_prometheus()).expect("utf-8 exposition");
+    // Combine the unconditional global exposition with a local Telemetry
+    // instance that activates optional MDBX, StateService, and deferred-relay
+    // gauges so documentation is checked against every exportable family
+    // without mutating process-global state for sibling tests.
+    let mut exposition = String::from_utf8(gather_prometheus()).expect("utf-8 exposition");
+    let full_tel = Telemetry::new("neo-node", "1.0.0");
+    full_tel.update_mdbx_stats(4096, 1024, 112, 87);
+    let sample = NodeMetrics {
+        block_height: 100,
+        local_root_index: Some(100),
+        validated_root_index: Some(99),
+        deferred_pending: Some(0),
+        ..NodeMetrics::default()
+    };
+    full_tel.publish(sample);
+    exposition.push_str(&full_tel.export_prometheus());
     let families: std::collections::BTreeSet<String> = exposition
         .lines()
         .filter_map(|line| line.strip_prefix("# TYPE "))
