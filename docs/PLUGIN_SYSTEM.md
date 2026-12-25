@@ -54,15 +54,16 @@ tee = []
 
 | Functionality | C# Plugin | Rust Module/Crate | Feature Flag |
 |--------------|-------------|-------------------|--------------|
-| **RPC Server** | `Neo.Plugins.RpcServer` | `neo-rpc` (server module) | `rpc` |
-| **Consensus** | `Neo.Plugins.DBFTPlugin` | `neo-consensus` | `consensus` |
-| **Oracle Service** | `Neo.Plugins.OracleService` | `neo-core::oracle_service` | `oracle` |
-| **State Service** | `Neo.Plugins.StateService` | `neo-core::state_service` | `state-root` |
-| **Tokens Tracker** | `Neo.Plugins.TokensTracker` | `neo-core::tokens_tracker` | Built-in |
-| **Application Logs** | `Neo.Plugins.ApplicationLogs` | `neo-core::application_logs` | Built-in |
-| **HSM Support** | Neo.Plugins.SignClient | `neo-hsm` + integration | `hsm` |
-| **TEE Support** | (External) | `neo-tee` | `tee` |
-| **NeoFS** | `OracleService` protocol | `oracle_service/neofs` | `oracle` |
+| **RPC Server** | `Neo.Plugins.RpcServer` | `neo-rpc-server` | Built-in (`neo-node`) |
+| **Consensus** | `Neo.Plugins.DBFTPlugin` | `neo-consensus` | Built-in (`neo-node`) |
+| **Oracle Service** | `Neo.Plugins.OracleService` | `neo-oracle` + `neo-system::oracle_service` | Built-in (`neo-node`) |
+| **State Service** | `Neo.Plugins.StateService` | `neo-system::state_service` + `neo-mpt` | Built-in (`neo-node`) |
+| **Tokens Tracker** | `Neo.Plugins.TokensTracker` | `neo-rpc-server::tokens_tracker` | Built-in (`neo-node`) |
+| **Application Logs** | `Neo.Plugins.ApplicationLogs` | `neo-rpc-server::application_logs` | Built-in (`neo-node`) |
+| **State Reads** | (Neo-RS extension) | `neo-system::state_reads` | Built-in (`neo-node`) |
+| **HSM / SecureSign** | `Neo.Plugins.SignClient` | `neo-keystore` (`hsm`, `securesign-grpc`) | `hsm-*` / built-in gRPC |
+| **TEE Support** | (External) | `neo-keystore::tee_runtime` / `tee_mempool` | `tee` / `tee-sgx` |
+| **NeoFS** | `OracleService` protocol | `neo-neofs` | `neofs-grpc` / `full` |
 
 ## Configuration
 

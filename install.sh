@@ -4,7 +4,7 @@ set -euo pipefail
 # neo-rs one-line installer
 # Usage:
 #   curl -fsSL https://github.com/r3e-network/neo-rs/releases/latest/download/install.sh | bash
-#   curl -fsSL https://github.com/r3e-network/neo-rs/releases/latest/download/install.sh | bash -s -- --version v1.1.0
+#   curl -fsSL https://github.com/r3e-network/neo-rs/releases/latest/download/install.sh | bash -s -- --version v1.2.0
 #
 # Environment variables:
 #   NEO_RS_VERSION         Release tag to install (default: latest)
@@ -41,7 +41,7 @@ USAGE:
   install.sh [OPTIONS]
 
 OPTIONS:
-  --version <tag>       Release version/tag to install (default: latest, e.g. v1.1.0)
+  --version <tag>       Release version/tag to install (default: latest, e.g. v1.2.0)
   --install-dir <path>  Directory to install binaries into
   --no-modify-path      Do not append install directory to shell profile PATH
   --from-source         Force building from source using cargo

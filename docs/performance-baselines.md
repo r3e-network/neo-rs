@@ -1,6 +1,39 @@
 # Performance Baselines
 
-## Established: 2026-03-23
+## v1.2.0 Release ABBA Optimization Baselines (2026-12-25)
+
+Measured head-to-head in `--release` mode on identical inputs using interleaved ABBA runs (**468 runs across 4 subsystem sweeps, 100% checksum parity**) on Rust `1.100.0` (`MDBX + StaticFiles` default storage engine; RocksDB was retired in `v1.0.0`):
+
+| Subsystem | Benchmark | Speedup | Allocation / Memory Delta |
+| :--- | :--- | ---: | :--- |
+| **Primitives / Crypto** | Thread-local Zstd compress (`zstd_compress`) | **69.47x** | Thread-local compressor reuse |
+| **Primitives / Crypto** | Thread-local Zstd decompress (`zstd_decompress`) | **14.10x** | Thread-local decompressor reuse |
+| **Primitives / Crypto** | `UInt256` hex display (`uint256_display`) | **11.78x** | `0` heap allocs |
+| **Primitives / Crypto** | C#-compatible JSON writer (`json_write_csharp`) | **5.01x** | Fast-path ASCII chunk writes |
+| **Primitives / Crypto** | `.NET` Base64 clean (`base64_dotnet_clean`) | **2.75x** | Single-pass ASCII validation |
+| **Primitives / Crypto** | Inline `ECPoint` decode (`ecpoint_decode`) | **2.27x** | `0` heap allocs |
+| **Primitives / Crypto** | Stack `secp256k1` ecrecover (`secp256k1_ecrecover`) | **1.58x** | `668 → 1` alloc |
+| **MPT / Storage** | MPT `StateProof` verify (`mpt_state_proof_verify`) | **6.79x** | `128 → 1` alloc, `-99.76%` bytes |
+| **MPT / Storage** | 16-shard `HotKeyCache` | **2.65x** | Contention-free sharded lookups |
+| **MPT / Storage** | 64-shard `GlobalNodeCache` | **2.39x** | Contention-free sharded node cache |
+| **MPT / Storage** | Inline `KeyBuilder` | **1.89x** | `0` heap allocs |
+| **MPT / Storage** | Parallel pruned `PathTrie` rebuild | **1.70x** | Multi-core branch rebuild (`1.65x` incremental flush) |
+| **VM / Execution / Sync** | Parallel `Header v1` batch 64 (`v1_header_batch_64`) | **5.43x** | `-98.80%` allocs, `-90.87%` bytes |
+| **VM / Execution / Sync** | Zero-copy `JsonSerializer` (`json_ser_csharp`) | **1.91x** | Direct stack/buffer serialization |
+| **VM / Execution / Sync** | Zero-copy `BinarySerializer` & VM splice ops | **1.82x** | Stack `i128` + zero-copy buffer ops |
+| **VM / Execution / Sync** | Inline `HF_Huyao` dynamic `FastGasPlan` | **1.70x** | Bit-exact Huyao+ dynamic gas burst |
+| **VM / Execution / Sync** | `MultiSigScriptCache` lookup | **1.66x** | `0` heap allocs (`Arc<[[u8; 65]]>`) |
+| **VM / Execution / Sync** | Mixed 64-block replay (`replay_mixed_64_blocks`) | **1.53x** | Lock-free `WindowValidationIndex` |
+| **RPC / P2P** | `findstorage` raw JSON (50 items) | **3.46x** | `-82.1%` bytes |
+| **RPC / P2P** | `getstateroot` raw view cache | **3.19x** | `-86.9%` bytes |
+| **RPC / P2P** | `getstateheight` raw JSON | **2.96x** | `-87.8%` bytes |
+| **RPC / P2P** | `getnep17balances` raw JSON | **2.54x** | `-59.4%` bytes (plus `-1,297` allocs / `-84 KiB` on NEO+GAS native deploy reuse) |
+| **RPC / P2P** | `getcommittee` / `getstorage` raw JSON | **1.56x / 1.53x** | `-82.3%` / `-73.9%` bytes |
+| **RPC / P2P** | `getnativecontracts` warm raw view cache | **-99.9% latency** | `7,230+ → 3` allocs (`-97.5%..-98.8%` bytes) |
+| **RPC / P2P** | `getcandidates` cold / warm raw view cache | **-42.9%..-98.8% latency** | Cold `-58.5%..-74.5%` B; warm `4` allocs (`-85.9%..-86.7%` B) |
+| **RPC / P2P** | Lock-free `p2p_memory_pressure_check` & block decode | **1.27x / 1.03x** | `0` allocs pressure check; `-42.7%` inbound block decode heap bytes |
+
+## Historical Baselines (2026-03-23 & 2026-10-30, Pre-MDBX)
 
 ### Block Processing
 

@@ -7,7 +7,7 @@
 AI-driven Neo N3 blockchain full node and CLI tools, written in Rust.
 
 [![Build Status](https://github.com/r3e-network/neo-rs/workflows/CI/badge.svg)](https://github.com/r3e-network/neo-rs/actions)
-[![Release](https://img.shields.io/badge/release-v1.1.0-brightgreen.svg)](https://github.com/r3e-network/neo-rs/releases/tag/v1.1.0)
+[![Release](https://img.shields.io/badge/release-v1.2.0-brightgreen.svg)](https://github.com/r3e-network/neo-rs/releases/tag/v1.2.0)
 [![Neo N3 Parity](https://img.shields.io/badge/Neo%20N3-v3.11.6%20Iara-blue.svg)](https://github.com/neo-project/neo/releases/tag/v3.11.6)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Rust Version](https://img.shields.io/badge/rust-1.100+-blue.svg)](https://www.rust-lang.org)
@@ -26,7 +26,7 @@ curl -fsSL https://github.com/r3e-network/neo-rs/releases/latest/download/instal
 irm https://github.com/r3e-network/neo-rs/releases/latest/download/install.ps1 | iex
 ```
 
-Installs precompiled `neo-node` (`MDBX + StaticFiles`, `NCSP v2` fast sync, AI OODA defense, opt-in TEE), `neo-anvil` (local/fork sandbox), and `neo-validator` (online state-root safety gateway) with automatic SHA-256 verification. On platforms without a prebuilt archive, `install.sh` automatically falls back to building from source when `cargo` is installed.
+Installs precompiled `neo-node` (`MDBX + StaticFiles`, `NCSP v1/v2/v3` verifiable fast sync, AI OODA defense, opt-in TEE), `neo-anvil` (local/fork sandbox), and `neo-validator` (online state-root safety gateway) with automatic SHA-256 verification. On platforms without a prebuilt archive, `install.sh` automatically falls back to building from source when `cargo` is installed.
 
 ## Cross-Client Performance Benchmark (`neo-rs` vs `neo-go` vs `neo-cli`)
 
@@ -58,10 +58,21 @@ Head-to-head warmed-up incremental slope (`ΔWork / ΔT`) benchmark on the same 
 - **Cold vs. warm mempool separation**: `BM-7a` feeds 5 disjoint batches of never-seen P-256 signatures (0 cache hits), isolating pure verification + sorting cost (`25,766 tx/s`). `BM-7b` reflects repeated verification (e.g., mempool-to-block replay), where `neo-rs`'s `SignatureCache` reaches `213,015 tx/s`; neither `neo-cli` nor `neo-go` maintains an equivalent verified-signature cache.
 - **\* `exec_blocks` IPC overhead disclosure**: Extra modes marked `*` in `BM-5`/`BM-6` (`Canonical*`, `Batch Fast*`, `Batch MDBX*`, `Batch+Block-STM*`) run through the `exec_blocks` oracle op, which serializes every `final_storage` KV entry as hex JSON at the end of the call (`~4–6 µs/tx` extra overhead compared to the same-harness `state_rpc_batch` path with `calls: []`). Even including that JSON dump and real disk persistence, `neo-rs` `Batch MDBX*` (`62,933 TPS`) still runs **`4.15x` faster** than in-memory `neo-cli` C# (`15,179 TPS`).
 
+## v1.2.0 Highlights — Full-Stack Release Optimizations, `NCSP v3` Stateful Fast Sync & Deep C# `v3.11.6` Parity
+
+- **Verified Full-Stack Speedups (468 Release ABBA Runs, 100% Checksum Parity)**:
+  - **Primitives & Crypto (zero `unsafe`)**: Thread-local Zstd **`69.47x`** compress / **`14.10x`** decompress, zero-alloc `UInt256` hex format **`11.78x`**, C#-compatible JSON writer **`5.01x`**, `.NET` Base64 clean **`2.75x`**, inline `ECPoint` **`2.27x`**, stack `secp256k1_ecrecover` **`1.58x`** (`668 → 1` alloc).
+  - **MPT & Storage (zero `unsafe` MPT)**: `mpt_state_proof_verify` **`6.79x`** (`128 → 1` alloc, `-99.76%` heap bytes), 16-shard `HotKeyCache` **`2.65x`**, 64-shard `GlobalNodeCache` **`2.39x`**, zero-alloc `KeyBuilder` **`1.89x`**, parallel pruned `PathTrie` rebuild **`1.70x`**, MDBX `MDBX_APPEND`/`MDBX_RESERVE` batching.
+  - **NeoVM, Execution & Batch Sync (zero `unsafe` VM)**: Parallel `Header v1` batch verification **`5.43x`** (`-98.80%` allocs, `-90.87%` RAM), zero-copy `JsonSerializer` **`1.91x`** & `BinarySerializer` / VM splice ops **`1.82x`**, inline `HF_Huyao` dynamic `FastGasPlan` **`1.70x`**, zero-alloc `MultiSigScriptCache` **`1.66x`**, lock-free `WindowValidationIndex` replay **`1.53x`**.
+  - **P2P & Direct Raw-JSON RPC**: Zero-copy inbound P2P block decode (`-42.7%` heap bytes) & lock-free `MemoryPressureController` **`1.27x`**; fixed-snapshot raw-JSON RPC callbacks for `findstorage` **`3.46x`** (`-82.1%` B), `getstateroot` **`3.19x`** (`-86.9%` B), `getstateheight` **`2.96x`** (`-87.8%` B), `getnep17balances` **`2.54x`** (`-59.4%` B), `getnativecontracts` (`7,230+ → 3` allocs, `-99.9%` latency), and `getcandidates` (cold `-58.5%..-74.5%` B, warm `4` allocs). See [docs/performance-baselines.md](./docs/performance-baselines.md).
+- **Verifiable Stateful Fast Sync (`NCSP v3`, [docs/ncsp-v3.md](./docs/ncsp-v3.md))**: Four-phase zero-trust stateful bootstrap combining `ML-DSA-65`-signed cutoff MPT state, parallel NeoVM Section 6 non-native NEP-17/NEP-11 holder balance proofs (zero trusted amounts), dual-lane parallel Section 7 tail replay producing authentic `ApplicationLogs` / `TokensTracker` / `StateRoot`, and a final tip committee + BFT witness seal (`--export-ncsp-cutoff-storage`, `--export-ncsp-tokens-storage`).
+- **Bounded Stateful Indexing (`TokensTracker`)**: Added `[tokens_tracker] max_transfers_per_account` (JSON alias `MaxTransfersPerAccount`) alongside `retention_blocks` to cap retained sent/received transfers per account in exact C# descending order while keeping all live NEP-17/NEP-11 balances intact.
+- **Deep Neo C# `v3.11.6` RPC, Wallet & Reliability Alignment**: Aligned `getcandidates`, `getwalletbalance`, `getunclaimedgas`, `getwalletunclaimedgas`, `invokecontractverify`, `calculatenetworkfee`, `sendrawtransaction`, `submitblock`, `relay`, `dumpprivkey`/`importprivkey`/`signmsg`/`verifymsg`, `StateService`, and `TokensTracker` with live C# `v3.11.6`; eliminated production MDBX reader-exhaustion panics across `neo-rpc-server`; added O(1) `validateaddress` DoS guard, queued read cancellation, fail-closed `--tee-auto`, and hardened TUI/MCP/Admin concurrency and body budgets.
+
 ## v1.1.0 Highlights — Neo N3 v3.11.6 / `HF_Iara` Parity & Production Operations
 
 - **Full Neo N3 `v3.11.6` / `HF_Iara` & `NeoVM v3.11.5` Alignment**: Complete protocol parity across on-chain post-quantum `CryptoLib` verifiers (`Falcon-padded-1024`, `SQIsign-I`, `UOV-Is-PKC`), `Header v1` scriptless witnesses + `LedgerContract` script tracking, `PolicyContract` contract-fee whitelist removal & `AccountBlocked`/`AccountUnblocked` events, `CommitteeOnly` upfront authz, `MaxGas` cap, `MaxInvocationStackSize = 128`, `ExceptionMessageFormat::Release`, pending `finally` exception ref-counting, `MPTTrie` 162-nibble keys, and `RpcServer` / `ApplicationLogs` / `TokensTracker` / `OracleService` v3.11.6 fixes.
-- **Zero-Divergence C# `v3.11.6` Verification**: **`10,147 / 10,147`** differential parity oracle cases passed (`0` failures; `196/196` opcodes, `43/43` syscalls, `130/130` dynamic natives), **`131/131`** native methods (`155/155` hardfork windows) & **`43/43`** syscalls semantic parity, **`14,810`** 3-way triangulation checks (`RS_OUTLIER = 0`, `0` 6-way proof issues), and contiguous MainNet state-root verification through height **`15,950,967`** (`0` mismatches).
+- **Zero-Divergence C# `v3.11.6` Verification**: **`10,147 / 10,147`** differential parity oracle cases passed (`0` failures; `196/196` opcodes, `43/43` syscalls, `130/130` dynamic natives), **`131/131`** native methods (`155/155` hardfork windows) & **`43/43`** syscalls semantic parity, **`14,781`** recorded 3-way triangulation checks (`RS_OUTLIER = 10` rust-stricter Ping/Pong trailing bytes, `THREE_WAY_SPLIT = 3`, `0` 6-way proof issues; see `tools/parity-oracle/last_3way_report.json`), and contiguous MainNet state-root verification through height **`15,950,967`** (`0` mismatches).
 - **NIST Post-Quantum Cryptography & Security Hardening**: Pure-Rust zero-`unsafe` NIST FIPS 203 **`ML-KEM-768`** (default opt-in TEE encrypted mempool with Enclave-sealed restart persistence and standard-pool primary reveal) and NIST FIPS 204 **`ML-DSA-65`** (`NCSP v2` signed compact sync catalog & package verification), TLS 1.3-only control plane, bounded `serde_json` recursion, P2P pre-handshake 16 KiB frame cap, UPnP SSRF pinning, and `rusqlite 0.44` (`CVE-2026-119375` remediated).
 - **Production Validator & Indexer Engine**: Outbound **SecureSign** gRPC workload-HMAC consensus signer (`[dbft.remote_signer]`) with HTTP/2 keepalive and 12 dBFT/SecureSign Prometheus metrics, per-block **`StateReadsService` + `getblockstatereads` RPC**, handler-attached empty/simple-tx fast-path receipt & `state_reads` coexistence, dual-lane parallel `.acc` replay, sliding-window **`retention_blocks`** pruning for `ApplicationLogs` & `TokensTracker` (preserving balances), `NCSP v2` native balance bootstrap, and instant trailing-window crash recovery.
 
@@ -140,7 +151,7 @@ Criterion release medians (`lto = "fat"`, `codegen-units = 1`) measured head-to-
 curl -fsSL https://github.com/r3e-network/neo-rs/releases/latest/download/install.sh | bash
 
 # Pin a specific version or custom directory
-curl -fsSL https://github.com/r3e-network/neo-rs/releases/latest/download/install.sh | bash -s -- --version v1.1.0 --install-dir /usr/local/bin
+curl -fsSL https://github.com/r3e-network/neo-rs/releases/latest/download/install.sh | bash -s -- --version v1.2.0 --install-dir /usr/local/bin
 ```
 
 ```powershell
@@ -151,7 +162,7 @@ irm https://github.com/r3e-network/neo-rs/releases/latest/download/install.ps1 |
 You can also inspect the installer directly at [`install.sh`](./install.sh) or [`install.ps1`](./install.ps1), or run the attested container image:
 
 ```bash
-docker pull ghcr.io/r3e-network/neo-rs:v1.1.0
+docker pull ghcr.io/r3e-network/neo-rs:v1.2.0
 ```
 
 #### Option 2: Build from Source
@@ -237,7 +248,9 @@ what is trusted and how to embed the module.
 |----------|-------------|
 | [Architecture](./ARCHITECTURE.md) | Comprehensive 5-layer architecture guide, dependency rules, and crate boundaries |
 | [Three-Way Parity Audit](./docs/THREE_WAY_PARITY_AUDIT.md) | Differential parity verification against Neo C# v3.11.3 and NeoGo v0.124.0 |
-| [Fast Sync](./docs/fast-sync.md) | NCSP v1/v2 ML-DSA-65 signed compact state sync and NGD `.acc` bootstrap |
+| [Fast Sync](./docs/fast-sync.md) | NCSP v1/v2/v3 ML-DSA-65 signed compact/stateful sync and NGD `.acc` bootstrap |
+| [NCSP v3 Stateful Sync](./docs/ncsp-v3.md) | Zero-trust verifiable stateful fast sync for `ApplicationLogs` / `TokensTracker` / `StateService` nodes |
+| [Performance Baselines](./docs/performance-baselines.md) | Verified `v1.2.0` Release ABBA optimization benchmarks across all layers |
 | [Style Guide](./docs/STYLE.md) | Code organization, naming conventions, and standards |
 | [Toolchain Policy](./docs/TOOLCHAIN.md) | Pinned Rust version, MSRV, lint policy, compiler-level performance |
 | [Plugin System](./docs/PLUGIN_SYSTEM.md) | Plugin architecture and adding new services |
@@ -273,7 +286,8 @@ what is trusted and how to embed the module.
 
 | neo-rs Version | Neo N3 Version | C# Reference                                                                                      |
 | -------------- | -------------- | ------------------------------------------------------------------------------------------------- |
-| **1.1.0**      | **3.11.6**     | [v3.11.6](https://github.com/neo-project/neo/releases/tag/v3.11.6) with NeoVM [v3.11.5](https://github.com/neo-project/neo-vm/releases/tag/v3.11.5) (**Neo N3 v3.11.6 / HF_Iara parity**: on-chain PQ CryptoLib, Header v1, NIST `ML-KEM-768`/`ML-DSA-65`, SecureSign gRPC, `getblockstatereads`, fast-path receipts, dual-lane ACC replay, sliding-window retention) |
+| **1.2.0**      | **3.11.6**     | [v3.11.6](https://github.com/neo-project/neo/releases/tag/v3.11.6) with NeoVM [v3.11.5](https://github.com/neo-project/neo-vm/releases/tag/v3.11.5) (**Full-stack Release ABBA optimizations**, verifiable stateful **`NCSP v3`** fast sync, `TokensTracker` `max_transfers_per_account`, deep C# `v3.11.6` RPC/wallet/indexer parity, fail-closed `--tee-auto`, reader-exhaustion hardening) |
+| 1.1.0          | 3.11.6         | [v3.11.6](https://github.com/neo-project/neo/releases/tag/v3.11.6) with NeoVM [v3.11.5](https://github.com/neo-project/neo-vm/releases/tag/v3.11.5) (Neo N3 v3.11.6 / `HF_Iara` parity: on-chain PQ CryptoLib, Header v1, NIST `ML-KEM-768`/`ML-DSA-65`, SecureSign gRPC, `getblockstatereads`, fast-path receipts, dual-lane ACC replay, sliding-window retention) |
 | 1.0.0          | 3.11.3         | [v3.11.3](https://github.com/neo-project/neo/releases/tag/v3.11.3) with NeoVM [v3.11.3](https://github.com/neo-project/neo-vm/releases/tag/v3.11.3) (Production GA: 5-layer 18-crate architecture, `MDBX + StaticFiles` default, `NCSP v1/v2` compact fast sync, AI self-healing node, enterprise `neo-keystore`, 16-target 3-way parity) |
 | 0.26.0         | 3.11.3         | [v3.11.3](https://github.com/neo-project/neo/releases/tag/v3.11.3) with NeoVM [v3.11.3](https://github.com/neo-project/neo-vm/releases/tag/v3.11.3) (up to 359x persistence speedup, 129 security/DoS & parity fixes, 11,189-case differential oracle & 32,832-vector 3-way fuzzing) |
 | 0.25.0         | 3.11.3         | [v3.11.3](https://github.com/neo-project/neo/releases/tag/v3.11.3) with NeoVM [v3.11.3](https://github.com/neo-project/neo-vm/releases/tag/v3.11.3) (full 12-native-contract / 196-opcode / 43-syscall v3.11.3 alignment & modularization) |
@@ -288,7 +302,7 @@ what is trusted and how to embed the module.
 | 0.17.0         | 3.10.1         | [`v3.10.1`](https://github.com/neo-project/neo/releases/tag/v3.10.1) (presets & serialization validated) |
 | 0.4.x          | 3.8.2          | [`ede620e`](https://github.com/neo-project/neo/commit/ede620e5722c48e199a0f3f2ab482ae090c1b878) |
 
-`neo-rs v1.1.0` implements C# Neo [v3.11.6](https://github.com/neo-project/neo/releases/tag/v3.11.6) / `HF_Iara` with NeoVM [v3.11.5](https://github.com/neo-project/neo-vm/releases/tag/v3.11.5). Both CI surface-parity jobs (`131/131` native methods across `155/155` hardfork windows, `43/43` syscalls, `196/196` opcodes, `23/23` P2P commands) and the differential parity oracle (`10,147/10,147` cases + `14,810` 3-way checks, `RS_OUTLIER = 0`) run directly against official C# `v3.11.6`. This implementation maintains byte-for-byte serialization and state-root compatibility with the official C# Neo implementation for blocks, transactions, and P2P messages.
+`neo-rs v1.2.0` implements C# Neo [v3.11.6](https://github.com/neo-project/neo/releases/tag/v3.11.6) / `HF_Iara` with NeoVM [v3.11.5](https://github.com/neo-project/neo-vm/releases/tag/v3.11.5). CI surface-parity jobs (`131/131` native methods across `155/155` hardfork windows, `43/43` syscalls, `196/196` opcodes, `23/23` P2P commands) and the differential parity oracle (`10,147/10,147`) run against official C#. The checked-in 3-way report (`14,781` cases) still records `RS_OUTLIER = 10` (Ping/Pong trailing-byte rust-stricter) and `THREE_WAY_SPLIT = 3`; see `docs/THREE_WAY_PARITY_AUDIT.md`. Contiguous MainNet state roots match through height **`15,950,967`**.
 
 ### C# Feature Parity
 
@@ -334,15 +348,16 @@ All native contract hashes match the C# reference implementation:
 
 ### Test Coverage
 
-Last verified 2026-12-24 on `v1.1.0` (`cargo fmt --all --check`, `CARGO_BUILD_WARNINGS=deny cargo clippy --workspace --all-targets --profile test`, `cargo clippy -p neo-node --all-targets --features full,ai-first,tee,enterprise`, `cargo test --workspace`, `cargo test --workspace --doc`, `cargo deny check licenses bans sources advisories`, `scripts/verify-*-parity.py` & `verify-*-semantics.py`, `tools/parity-oracle/run_parity_suite.py`, and `tools/parity-oracle/run_3way_check.py`):
+Last verified 2026-12-25 on `v1.2.0` (`cargo fmt --all --check`, `CARGO_BUILD_WARNINGS=deny cargo clippy --workspace --all-targets --profile test`, `CARGO_BUILD_WARNINGS=deny cargo clippy --workspace --bins --lib`, `CARGO_BUILD_WARNINGS=deny cargo clippy -p neo-node --all-targets --features full,ai-first,tee,enterprise --profile test`, `cargo test --workspace`, `cargo test --workspace --doc`, `cargo test -p neo-node --features full,ai-first,tee,enterprise --bins`, `cargo deny check licenses bans sources advisories`, `scripts/verify-*-parity.py` & `verify-*-semantics.py`, and `tools/parity-oracle/run_parity_suite.py --suite all --release`):
 
 ```
 ✅ 5-layer acyclic workspace boundary gate: 37/37 passed · VM facade invariants: 92/92 passed
-✅ 0 Clippy warnings across entire workspace & full-feature neo-node (CARGO_BUILD_WARNINGS=deny)
+✅ 0 Clippy warnings across entire workspace & full-feature neo-node (test + non-test, CARGO_BUILD_WARNINGS=deny)
 ✅ 0 cargo-deny vulnerabilities, yanked crates, or license violations
 ✅ C# v3.11.6 / NeoVM v3.11.5 surface & semantic parity: 131/131 natives (155/155 windows), 43/43 syscalls, 196/196 opcodes, 23/23 P2P commands
 ✅ 10,147/10,147 C# v3.11.6 differential parity oracle cases passed (0 failed; 196/196 opcodes, 43/43 syscalls, 130/130 dynamic natives)
-✅ 14,810 3-way triangulation checks (neo-rs vs neo-csharp v3.11.6 vs neo-go v0.124.0): RS_OUTLIER = 0, 0 6-way proof issues
+✅ 468 Release ABBA optimization runs across crypto/MPT/storage/VM/P2P/RPC: 100% checksum parity
+✅ 14,781 recorded 3-way triangulation checks (neo-rs vs neo-csharp vs neo-go): RS_OUTLIER = 10 (rust-stricter Ping/Pong), THREE_WAY_SPLIT = 3, 0 6-way proof issues
 ✅ Contiguous MainNet persisted StateRoot sweep [0, 15,950,967]: 0 mismatches; live 230/230 C# goldens & MainNet/TestNet presets match
 ```
 

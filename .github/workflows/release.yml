@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: 'Target release tag to build and upload assets to (e.g. v1.1.0)'
+        description: 'Target release tag to build and upload assets to (e.g. v1.2.0)'
         required: false
         type: string
       skip_docker:

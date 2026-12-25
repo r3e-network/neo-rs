@@ -1,7 +1,7 @@
 # Neo-rs Architecture
 
-> **Version**: 1.1.0  
-> **Last Updated**: 2026-12-24  
+> **Version**: 1.2.0
+> **Last Updated**: 2026-12-25
 > **Target Compatibility**: Neo N3 v3.11.6 / HF_Iara (NeoVM v3.11.5). CI surface-parity jobs verify native methods (131/131), syscalls (43/43), P2P commands (23/23), and opcodes (196/196) against C# `v3.11.6` and NeoVM `v3.11.5`.
 
 This document describes the architecture of the `neo-rs` project, an AI-driven Rust implementation of the Neo N3 blockchain full node. The workspace follows an acyclic **5-layer architecture** across 19 production/runtime crates plus `tests`, `benches-package`, and 5 tooling crates (26 workspace members in root `Cargo.toml`, enforced by `tests/tests/layer_boundary_tests`):
@@ -38,76 +38,22 @@ Neo-rs follows a **strict layered architecture** with clear dependency boundarie
 
 ```
 ┌─────────────────────────────────────────────────────────────────────────────┐
-│                         APPLICATION LAYER (Layer 3)                         │
-│                                                                             │
-│   ┌─────────────────────┐         ┌─────────────────────┐                   │
-│   │     neo-node        │         │  neo-rpc (client)   │                   │
-│   │  (Node Daemon)      │         │  (RpcClient API)    │                   │
-│   │                     │         │                     │                   │
-│   │  • P2P networking   │         │  • JSON-RPC calls   │                   │
-│   │  • RPC server       │         │  • Wallet helpers   │                   │
-│   │  • Consensus        │         │  • Node queries     │                   │
-│   └─────────────────────┘         └─────────────────────┘                   │
-└─────────────────────────────────────────────────────────────────────────────┘
-                                       │
-                                       ▼
-┌─────────────────────────────────────────────────────────────────────────────┐
-│                         SERVICE LAYER (Layer 2)                             │
-│                                                                             │
-│   ┌──────────────┐  ┌──────────────┐  ┌──────────────┐  ┌──────────────┐    │
-│   │ neo-system   │  │ neo-config   │  │  neo-tee     │  │  neo-hsm     │    │
-│   │              │  │              │  │  (optional)  │  │  (optional)  │    │
-│   │ Node Runtime │  │ Configuration│  │              │  │              │    │
-│   │ Mempool/State│  │ Protocol     │  │              │  │              │    │
-│   │ /Oracle/Logs │  │              │  │              │  │              │    │
-│   └──────────────┘  └──────────────┘  └──────────────┘  └──────────────┘    │
-│   ┌──────────────┐                                                          │
-│   │neo-telemetry │                                                          │
-│   │  (optional)  │                                                          │
-│   └──────────────┘                                                          │
-└─────────────────────────────────────────────────────────────────────────────┘
-                                       │
-                                       ▼
-┌─────────────────────────────────────────────────────────────────────────────┐
-│                         CORE LAYER (Layer 1)                                │
-│                                                                             │
-│   ┌──────────────┐  ┌──────────────┐  ┌──────────────┐  ┌──────────────┐    │
-│   │neo-protocol  │  │   neo-vm     │  │   neo-p2p    │  │neo-consensus │   │
-│   │              │  │              │  │              │  │              │    │
-│   │ • Protocol   │  │ • Stack VM   │  │ • Messages   │  │ • dBFT 2.0   │    │
-│   │ • Network    │  │ • OpCodes    │  │ • Payload    │  │ • Consensus  │    │
-│   │ • Payload    │  │ • Debugging  │  │ • Peers      │  │   state      │    │
-│   │              │  │ • Interop    │  │              │  │              │    │
-│   └──────────────┘  └──────────────┘  └──────────────┘  └──────────────┘    │
-│   ┌──────────────┐  ┌──────────────┐  ┌──────────────┐  ┌──────────────┐    │
-│   │  neo-ledger  │  │neo-smart-    │  │ neo-wallets  │  │   neo-rpc    │    │
-│   │              │  │  contract    │  │              │  │              │    │
-│   │ • Block      │  │ • Contract   │  │ • KeyPair    │  │ • JSON-RPC   │    │
-│   │ • Transaction│  │ • Manifest   │  │ • Signing    │  │ • Client/    │    │
-│   │ • Witness    │  │ • Native     │  │ • NEP-6      │  │   Server     │    │
-│   └──────────────┘  └──────────────┘  └──────────────┘  └──────────────┘    │
-└─────────────────────────────────────────────────────────────────────────────┘
-                                       │
-                                       ▼
-┌─────────────────────────────────────────────────────────────────────────────┐
-│                      FOUNDATION LAYER (Layer 0)                             │
-│                                                                             │
-│   ┌──────────────┐  ┌──────────────┐  ┌──────────────┐  ┌──────────────┐    │
-│   │neo-primitives│  │  neo-crypto  │  │ neo-storage  │  │    neo-io    │    │
-│   │              │  │              │  │              │  │              │    │
-│   │ • UInt160    │  │ • SHA256     │  │ • IStore     │  │ • Binary RW  │    │
-│   │ • UInt256    │  │ • Hash160/256│  │ • Snapshot   │  │ • Serialize  │    │
-│   │ • BigDecimal │  │ • ECC types  │  │ • Cache      │  │ • Caching    │    │
-│   │ • Hardfork   │  │ • MPT Trie   │  │ • Seek       │  │              │    │
-│   └──────────────┘  └──────────────┘  └──────────────┘  └──────────────┘    │
-│                                                                             │
-│   ┌──────────────┐                                                          │
-│   │  neo-json    │                                                          │
-│   │              │                                                          │
-│   │ • JToken     │                                                          │
-│   │ • JObject    │                                                          │
-│   │ • JPath      │                                                          │
-│   └──────────────┘                                                          │
+│                   L4 DAEMON, AI RUNTIME & TOOLING                           │
+│  neo-node (default: mdbx) · neo-probe (opt-in) · tools/* · zkvm             │
+├─────────────────────────────────────────────────────────────────────────────┤
+│                  L3 SERVICES, NETWORKING & SECURITY                         │
+│  neo-rpc-server · neo-system · neo-consensus · neo-p2p · neo-oracle         │
+│  neo-neofs · neo-wallets · neo-keystore · neo-light-client · neo-web        │
+├─────────────────────────────────────────────────────────────────────────────┤
+│                   L2 DETERMINISTIC CORE KERNEL                              │
+│  neo-execution (12 natives + ledger) · neo-vm (32B StackItem, 0 unsafe)     │
+│  neo-storage (MDBX + StaticFiles) · neo-mpt (StateRoot & Proofs, 0 unsafe)  │
+├─────────────────────────────────────────────────────────────────────────────┤
+│                        L1 PROTOCOL LAYER                                    │
+│  neo-protocol (Block/Tx/Header/Witness/Hardfork/Scripts, zero neo-vm dep)   │
+├─────────────────────────────────────────────────────────────────────────────┤
+│                   L0 FOUNDATION (#![no_std] + alloc)                        │
+│  neo-primitives (UInt160/UInt256/Codec) · neo-cryptography (ECC/BLS/PQC)    │
 └─────────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -115,52 +61,51 @@ Neo-rs follows a **strict layered architecture** with clear dependency boundarie
 
 ## Layered Architecture
 
-### Layer 0: Foundation Layer
+The workspace dependency guard (`tests/tests/layer_boundary_tests.rs`) enforces an acyclic DAG across the 19 production/runtime crates with explicitly reviewed edges:
 
-The foundation layer contains **zero dependencies** on other neo-* crates. These are pure, reusable building blocks.
-
-| Crate | Purpose | Key Types |
-|-------|---------|-----------|
-| `neo-primitives` | Core types | `UInt160`, `UInt256`, `BigDecimal`, `Hardfork` |
-| `neo-crypto` | Cryptography | `Crypto`, `ECPoint`, `HashAlgorithm`, `MPT Trie` |
-| `neo-storage` | Storage traits | `IReadOnlyStore`, `IWriteStore`, `IStore`, `StorageKey` |
-| `neo-io` | Serialization | `BinaryReader`, `BinaryWriter`, `Serializable` |
-| `neo-json` | JSON handling | `JToken`, `JObject`, `JArray`, `JPath` |
-
-### Layer 1: Core Layer
-
-The core layer implements blockchain protocol logic. It depends only on the Foundation layer.
+### Layer 0: Foundation (`#![no_std] + alloc`)
 
 | Crate | Purpose | Key Types |
 |-------|---------|-----------|
-| `neo-protocol` | Protocol types and network payload | `ProtocolSettings`, `Payload`, `NetworkMessage` |
-| `neo-ledger` | Blockchain ledger | `Block`, `Transaction`, `Witness`, `Header` |
-| `neo-smart-contract` | Smart contract types | `Contract`, `ContractManifest`, `NativeContract` |
-| `neo-wallets` | Wallet and key management | `Wallet`, `KeyPair`, `Account`, `NEP6Wallet` |
-| `neo-vm` | Virtual machine (opcodes, interpreter, limits) | `OpCode`, `ExecutionEngine`, `StackItem`, `Script` |
-| `neo-p2p` | P2P networking | `MessageCommand`, `InventoryType`, `VerifyResult` |
-| `neo-consensus` | dBFT consensus | `ConsensusService`, `ConsensusContext`, `ConsensusMessage` |
-| `neo-rpc` | RPC communication | `RpcServer`, `RpcClient`, `RpcErrorCode` |
+| `neo-primitives` | Core primitives & binary codec | `UInt160`, `UInt256`, `BigDecimal`, `Hardfork`, `BinaryWriter`, `MemoryReader` |
+| `neo-cryptography` | Hashing, ECC, BLS12-381, NIST PQC (zero `unsafe`) | `ECPoint`, `MerkleTree`, `ML-KEM-768`, `ML-DSA-65`, `Falcon`/`SQIsign`/`UOV` |
 
-### Layer 2: Service Layer
-
-The service layer provides higher-level blockchain services and orchestration. Transaction pool, state service, oracle, and application-log services live inside `neo-system` which provides the node runtime.
+### Layer 1: Protocol
 
 | Crate | Purpose | Key Types |
 |-------|---------|-----------|
-| `neo-system` | Node runtime, blockchain orchestration, P2P networking | `NeoSystem`, `Blockchain`, `MemoryPool`, `LocalNode`, `RemoteNode` |
-| `neo-config` | Configuration | `ProtocolSettings`, `NodeConfig` |
-| `neo-telemetry` | Observability | `Metrics`, `HealthCheck`, `Tracing` |
-| `neo-tee` | TEE support | `EnclaveClient` (feature-gated) |
-| `neo-hsm` | HSM support | `HsmSigner` (feature-gated) |
+| `neo-protocol` | Network protocol payloads & settings (no `neo-vm` dep) | `ProtocolSettings`, `Block`, `Header`, `Transaction`, `Witness`, `Signer` |
 
-### Layer 3: Application Layer
-
-The application layer contains user-facing binaries.
+### Layer 2: Deterministic Core Kernel
 
 | Crate | Purpose | Key Types |
 |-------|---------|-----------|
-| `neo-node` | Full node daemon | `NeoNode`, `RpcServer` |
+| `neo-mpt` | Merkle Patricia Trie & proofs (zero `unsafe`) | `Trie`, `PathTrie`, `StateProof`, `GlobalNodeCache` |
+| `neo-storage` | Storage traits, `StoreCache`, `MDBX + StaticFiles` | `IStore`, `StoreCache`, `MdbxStore`, `StaticFileStore`, `RangeOverlayStore` |
+| `neo-vm` | NeoVM execution engine (zero `unsafe`) | `ExecutionEngine`, `StackItem`, `OpCode`, `Script`, `BinarySerializer`, `JsonSerializer` |
+| `neo-execution` | Smart contracts, 12 native contracts & ledger | `ApplicationEngine`, `LedgerContract`, `NeoToken`, `GasToken`, `PolicyContract` |
+
+### Layer 3: Services, Networking & Security
+
+| Crate | Purpose | Key Types |
+|-------|---------|-----------|
+| `neo-p2p` | P2P framing, peer management & UPnP | `LocalNode`, `RemoteNode`, `ProtocolMessage`, `MemoryPressureController` |
+| `neo-consensus` | Pure dBFT 2.0 consensus engine | `ConsensusService`, `ConsensusContext`, `ConsensusMessage` |
+| `neo-system` | Node runtime, mempool, Block-STM, state/log services | `NeoSystem`, `MemoryPool`, `StateService`, `StateReadsService` |
+| `neo-rpc-server` | JSON-RPC, REST/OpenAPI, WebSocket, MCP, indexers | `RpcServer`, `ApplicationLogsService`, `TokensTrackerService` |
+| `neo-wallets` | NEP-2/NEP-6/SQLite wallets & signing helpers | `Wallet`, `KeyPair`, `Nep6Wallet`, `SqliteWallet` |
+| `neo-keystore` | Unified HSM, multi-TEE, TPM 2.0, MPC-TSS & SecureSign | `KeystoreSigner`, `TeeRuntime`, `TeeMempool`, `SecureSignClient` |
+| `neo-oracle` | Host-agnostic Oracle HTTPS/NeoFS client & SSRF guards | `OracleService`, `SsrfGuardDnsResolver` |
+| `neo-neofs` | NeoFS URI, signer & bounded gRPC object client | `NeoFsUri`, `NeoFsClient` |
+| `neo-light-client` / `neo-web` | Browser-ready header/proof verifier & WASM shell | `HeaderChain`, `LightClient` |
+
+### Layer 4: Daemon, AI Runtime & Tooling
+
+| Crate | Purpose | Key Types |
+|-------|---------|-----------|
+| `neo-probe` | Opt-in isolated OODA diagnostics & constitutional guardrails | `AiConstitution`, `DecisionEngine`, `TxAnomalyFirewall` |
+| `neo-node` | Full-node daemon, CLI, admin console, `NCSP v1/v2/v3` sync, TUI | `NeoNode`, `NodeConfig`, `NcspV3Manifest` |
+| `tools/*` | `neo-anvil`, `neo-validator`, `state-root-diff`, `parity-oracle`, `parity-fuzz` | Local fork sandbox, online validator gateway & parity suites |
 
 ---
 
@@ -168,35 +113,32 @@ The application layer contains user-facing binaries.
 
 ### The Golden Rule
 
-> **Each layer may only depend on layers below it. Never depend upward.**
+> **Dependencies only point downward (or across explicitly reviewed same-layer edges in `tests/tests/layer_boundary_tests.rs`). Never introduce cycles or upward dependencies.**
 
 ### Allowed Dependencies
 
 ```
-Layer 3 (Application)  ───────────────────► Layer 2, Layer 1, Layer 0
-Layer 2 (Service)      ───────────────────► Layer 1, Layer 0
-Layer 1 (Core)         ───────────────────► Layer 0
-Layer 0 (Foundation)   ───────────────────► No neo-* dependencies
+L4 (Daemon & Tooling)  ───────────────────► L3, L2, L1, L0
+L3 (Services)          ───────────────────► L2, L1, L0
+L2 (Core Kernel)       ───────────────────► L1, L0
+L1 (Protocol)          ───────────────────► L0
+L0 (Foundation)        ───────────────────► No neo-* dependencies
 ```
 
 ### Forbidden Patterns
 
 ```rust
-// ❌ WRONG: Layer 0 depending on Layer 1
+// ❌ WRONG: Foundation depending on higher layers
 // neo-primitives/Cargo.toml:
 [dependencies]
-neo-ledger = { path = "../neo-ledger" }  // FORBIDDEN
+neo-execution = { path = "../neo-execution" }  // FORBIDDEN
 
 // ❌ WRONG: Circular dependencies
-// neo-ledger/Cargo.toml:
-neo-p2p = { path = "../neo-p2p" }
+// neo-p2p/Cargo.toml <-> neo-system/Cargo.toml  // FORBIDDEN - creates cycle
 
-// neo-p2p/Cargo.toml:
-neo-ledger = { path = "../neo-ledger" }  // FORBIDDEN - creates cycle
-
-// ❌ WRONG: Layer jumping
-// neo-node (Layer 3) directly using neo-primitives (Layer 0)
-// While technically allowed, prefer going through Layer 2 abstractions
+// ❌ WRONG: neo-probe depending on wallets or keystore
+// neo-probe/Cargo.toml:
+neo-keystore = { path = "../neo-keystore" }    // FORBIDDEN - key isolation invariant
 ```
 
 ### Correct Patterns

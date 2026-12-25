@@ -309,9 +309,16 @@ Security invariants for every action:
   (fail-closed).
 - **On-demand diagnosis is deterministic and side-effect free.** `POST
   /api/ai-agent/diagnose` runs one consensus snapshot export and the
-  deterministic stall classification — no model provider call, no node
-  mutation, no restart. The scheduled worker (and any configured model
-  provider) is untouched.
+  deterministic stall classification. The worker audits this observation
+  without requesting a model, changing sampling intervals or running a playbook.
+  The console and the MCP tool `neo_ai_diagnose_node` show the same `sync`
+  assessment. `peer_gap_blocks` is the positive difference between the highest
+  advertised peer height and the local tip, or zero when local is at least as
+  high. It is null when disconnected or a fresh peer sample is unavailable.
+  `no_progress_ms` is null if the clock moved backwards. `reason` describes
+  that sample and `next_check` suggests a read-only follow-up. An advertised
+  height cannot establish a network-wide outage. A validator verdict requires a
+  live consensus snapshot from the local height within `event_freshness_ms`.
 - **Peer bans are explicit and live.** `POST /api/peers/setban` changes the
   running node at once, unlike the profile actions above: one IP address,
   one term in seconds, no subnet form and no permanent ban. The action never

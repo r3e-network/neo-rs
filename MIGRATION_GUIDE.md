@@ -1,25 +1,30 @@
 # Neo Node Migration Guide
 
-This guide covers migrating an existing **neo-cli (C#)** or **neo-go** Neo N3 node deployment to **neo-rs** (`v1.1.0+`, aligned with Neo N3 `v3.11.6` / `HF_Iara`).
+This guide covers migrating an existing **neo-cli (C#)** or **neo-go** Neo N3 node deployment to **neo-rs** (`v1.2.0+`, aligned with Neo N3 `v3.11.6` / `HF_Iara`).
 
 ## Storage Engine Compatibility
 
 `neo-rs` uses **MDBX + StaticFiles** (`backend = "mdbx"`) as its persistent storage engine. Direct on-disk database copying from `neo-cli` (RocksDB/LevelDB) or `neo-go` (BoltDB/LevelDB) is **not** supported.
 
-Instead, bootstrap chain state cleanly via one of three verified paths:
+Instead, bootstrap chain state cleanly via one of four verified paths:
 
-1. **Signed NCSP v2 compact fast sync (recommended for MainNet)**:
+1. **Signed NCSP v2 compact fast sync (recommended for MainNet full/RPC/validator nodes)**:
    ```bash
    neo-node --network mainnet --storage /var/lib/neo/mainnet
    ```
    A fresh MainNet storage directory automatically downloads the signed `NCSP v2` catalog, verifies `ML-DSA-65` signatures and state-root anchors, imports the compact package, and catches up over P2P.
-2. **NGD `.acc.zip` / `.acc` bootstrap (MainNet / TestNet)**:
+2. **Signed NCSP v3 verifiable stateful fast sync (recommended for `ApplicationLogs` / `TokensTracker` indexers)**:
+   ```bash
+   neo-node --config /etc/neo/config.toml --storage /var/lib/neo/mainnet --import-ncsp /path/to/chain-v3.ncsp --import-only
+   ```
+   Combines a verified cutoff MPT snapshot with zero-trust NeoVM token holder verification and dual-lane parallel tail replay so recent `ApplicationLogs`, `TokensTracker` balances/transfers, and `StateRoot` are locally proven; see [docs/ncsp-v3.md](./docs/ncsp-v3.md).
+3. **NGD `.acc.zip` / `.acc` bootstrap (MainNet / TestNet)**:
    ```bash
    neo-node --network testnet --fast-sync --storage /var/lib/neo/testnet
    # Or import a pre-downloaded .acc / .acc.zip file:
    neo-node --network mainnet --storage /var/lib/neo/mainnet --import-acc /path/to/chain.0.acc.zip
    ```
-3. **Full P2P sync from genesis**:
+4. **Full P2P sync from genesis**:
    ```bash
    neo-node --network mainnet --no-fast-sync --storage /var/lib/neo/mainnet
    ```
@@ -49,5 +54,5 @@ Instead, bootstrap chain state cleanly via one of three verified paths:
    ```bash
    neo-node --config /etc/neo/config.toml --check-all
    ```
-3. Enable optional indexing plugins (`[state_service]`, `[application_logs]`, `[tokens_tracker]`, `[state_reads]`) as needed, using `retention_blocks` on `application_logs`/`tokens_tracker` to bound disk usage while preserving balances.
+3. Enable optional indexing plugins (`[state_service]`, `[application_logs]`, `[tokens_tracker]`, `[state_reads]`) as needed, using `retention_blocks` on `application_logs`/`tokens_tracker` and `max_transfers_per_account` on `tokens_tracker` to bound disk usage while preserving live balances.
 4. Before cutting over RPC traffic from `neo-cli` or `neo-go`, verify tip parity (`getblockcount`, `getstateroot`, `getapplicationlog`, `getnep17balances`).

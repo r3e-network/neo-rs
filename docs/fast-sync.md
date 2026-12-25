@@ -61,12 +61,22 @@ SHA-256 `a6d0262e7c3fd3a2915788015589b8cb00d9506c8b3e818033c2b9ffa674facf`.
 ## Manual export and import
 
 ```bash
+# NCSP v2 state-first package
 neo-node --storage ./data/mainnet --export-ncsp ./chain.ncsp --export-ncsp-state
+
+# NCSP v3 verifiable stateful package (cutoff state + Section 6 token hints + full tail blocks)
+neo-node --storage ./data/mainnet-tip \
+  --export-ncsp ./chain-v3.ncsp \
+  --export-ncsp-cutoff-storage ./data/mainnet-cutoff \
+  --export-ncsp-tokens-storage ./data/mainnet-cutoff/TokensBalanceData_334F454E
+
+# Auto-dispatches NCSP v1 / v2 / v3 from the file header
 neo-node --storage ./data/fresh --import-ncsp ./chain.ncsp --import-only
 ```
 
-`--export-ncsp` without `--export-ncsp-state` writes an `NCSP v1` replay
-package. `--import-ncsp` selects v1 or v2 from the file header.
+`--export-ncsp` without `--export-ncsp-state` or `--export-ncsp-cutoff-storage` writes an `NCSP v1` replay
+package. `--import-ncsp` and `--fast-sync` select `v1`, `v2`, or `v3` from the file header.
+See [ncsp-v2.md](ncsp-v2.md) and [ncsp-v3.md](ncsp-v3.md).
 
 ## Enabling it
 
@@ -148,6 +158,10 @@ then checks every `EpochRootAnchor` against a temporary pruned MPT
 `StateService` during streaming replay. An `NCSP v2` package carries the live
 contract state at the tip, columnar window headers, unsigned window
 transactions, and historical transaction hashes; see [ncsp-v2.md](ncsp-v2.md).
+An `NCSP v3` package combines a verified cutoff state snapshot with untrusted
+non-native token holder hints (re-verified locally via NeoVM) and full
+replayable tail blocks for authentic `ApplicationLogs`, `TokensTracker`, and
+`StateRoot` progression; see [ncsp-v3.md](ncsp-v3.md).
 `--import-ncsp` and `--fast-sync` select the importer from the package header
 version.
 
@@ -182,7 +196,7 @@ commits) is engaged automatically for package imports — the same path used by
 | `[fast_sync] auto` | Fresh-storage automatic bootstrap. Default `true`. |
 | `[fast_sync] source_url` | Catalog used when `url` is unset. Unset selects the MainNet `NCSP v2` catalog or the TestNet NGD catalog. |
 | `[fast_sync] url` / `--fast-sync-url` | Explicit package or catalog URL. An NGD URL selects the NGD package. |
-| `[fast_sync] trusted_state_root` / `--trusted-state-root` | Optional `HEIGHT:ROOT` pin for `NCSP v2`. |
+| `[fast_sync] trusted_state_root` / `--trusted-state-root` | Optional `HEIGHT:ROOT` pin for `NCSP v2` / `NCSP v3`. |
 | `NEO_NCSP_ML_DSA_PUBKEY` | Optional verifying-key override. The published MainNet catalog uses the built-in key when this is unset. |
 | `NEO_NCSP_STATE_ROOT_RPC` | Optional comma-separated RPC override for the external tip check. |
 

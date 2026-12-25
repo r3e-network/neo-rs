@@ -32,9 +32,7 @@ stack has its own environment file:
 
 ```bash
 cd deployment/mainnet
-cp .env.example .env                           # then set GRAFANA_ADMIN_PASSWORD
-cp ../../config/config.example.toml config/mainnet.local.toml
-$EDITOR config/mainnet.local.toml              # set rpc_user / rpc_pass or mount secret files
+cp .env.example .env                           # set GRAFANA_ADMIN_PASSWORD, NEO_RPC_USER, NEO_RPC_PASS
 docker compose up -d --build
 docker compose ps
 ```
@@ -42,7 +40,7 @@ docker compose ps
 | Endpoint | Address |
 |----------|---------|
 | P2P | `0.0.0.0:10333` |
-| RPC | `127.0.0.1:10332` (credentials required; the node refuses the shipped placeholder) |
+| RPC | `127.0.0.1:10332` (NEO_RPC_USER / NEO_RPC_PASS required; non-blank credentials enable auth even if `auth_enabled` is left false) |
 | Node metrics and health | `127.0.0.1:9090` (metrics), container port 8080 (health) |
 | Prometheus | `127.0.0.1:9091` |
 | Grafana | `127.0.0.1:3000`, folder `Neo-RS` |

@@ -1,7 +1,7 @@
 # Neo-rs Code Style Guide
 
-> **Version**: 1.1.0
-> **Last Updated**: 2026-10-29
+> **Version**: 1.2.0
+> **Last Updated**: 2026-12-25
 
 This document defines the coding standards and conventions for the neo-rs project.
 Language features and the compiler pin live in [TOOLCHAIN.md](TOOLCHAIN.md).
@@ -13,13 +13,12 @@ Dependencies point at the same layer or a lower one. `tests/tests/layer_boundary
 
 | Layer | Crates |
 |---|---|
-| 0 Foundation | `neo-primitives`, `neo-json`, `neo-storage`, `neo-io`, `neo-config` |
-| 1 Crypto | `neo-crypto` |
-| 2 VM and protocol | `neo-vm`, `neo-core`, `neo-p2p`, `neo-consensus` |
-| 3 Services | `neo-rpc`, `neo-telemetry`, `neo-tee`, `neo-hsm` |
-| 4 Application | `neo-node` |
+| 0 Foundation | `neo-primitives`, `neo-cryptography`, `neo-mpt`, `neo-storage` |
+| 1 Protocol & Execution | `neo-protocol`, `neo-vm`, `neo-execution` |
+| 2 Services | `neo-p2p`, `neo-consensus`, `neo-rpc-server`, `neo-neofs`, `neo-oracle`, `neo-wallets`, `neo-keystore`, `neo-probe`, `neo-system`, `neo-light-client`, `neo-web` |
+| 3 Assembly | `neo-node` |
 
-A wire layout that two types hash or encode has one writer. The unsigned Neo N3 block header is `neo-core/src/ledger/header_wire.rs` (`UnsignedHeader::WIRE_SIZE` is the byte length). Witness framing stays on the ledger `BlockHeader` and the P2P `Header`.
+A wire layout that two types hash or encode has one writer. Header and witness codecs live in `neo-protocol` and are reused across P2P, execution, and sync layers.
 
 On the Rust 1.100 pin, write new code with these forms:
 

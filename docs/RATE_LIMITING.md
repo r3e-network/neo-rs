@@ -151,9 +151,9 @@ bind_address = "127.0.0.1"        # Bind to localhost unless behind a TLS revers
 
 ### Security Validation
 
-On startup, the RPC server validates configuration:
-- **Warning**: `max_requests_per_second = 0` on non-localhost bind addresses
-- This catches accidental exposure of unprotected RPC servers
+On startup, `neo-node` refuses insecure RPC profiles:
+- `max_requests_per_second = 0` on a non-loopback bind address
+- Non-loopback RPC without authentication (`rpc_user` / `rpc_pass`)
 
 ## Monitoring
 

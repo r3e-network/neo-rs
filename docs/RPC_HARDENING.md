@@ -25,6 +25,28 @@ Recommendations and a sample `RpcServer.json` for running the RPC plugin securel
 - Keep the health/metrics listener on loopback (`--health-port`/`NEO_HEALTH_PORT`, bind `127.0.0.1` by default, override with `--health-bind`/`NEO_HEALTH_BIND`). It is unauthenticated: if you proxy `/healthz` or `/metrics`, ensure the proxy stays internal.
 - Consider setting `--health-max-header-lag` to fail health checks on large sync gaps.
 
+## Invoke result limits
+
+`invokescript` and `invokefunction` use the Neo v3.11.6 response limits in bytes. Set them in the node's `[rpc]` section or in an RPC server entry in the plugin configuration. Both snake_case and PascalCase names are accepted.
+
+| Setting | Neo v3.11.6 default | What counts |
+| --- | ---: | --- |
+| `max_item_response_size` (`MaxItemResponseSize`) | 102400 | One stack item or a notification's complete `state` array |
+| `max_result_stack_size` (`MaxResultStackSize`) | 2147483647 | Successfully rendered stack items |
+| `max_notifications_size` (`MaxNotificationsSize`) | 2147483647 | Successfully rendered notification states |
+
+Use unquoted integers between 0 and 2147483647 in TOML. The JSON plugin also accepts signed 32-bit integer strings. Negative JSON limits have the same effect as zero. Out-of-range values fail configuration loading.
+
+Neo-rs caps each total independently at **2 MiB** (2,097,152 bytes), including when configured above that value. A zero limit leaves no room for the affected items. An oversized item produces `error: Max size reached.` at its original position. A later smaller item can still fit. Event names, contract hashes and JSON-RPC envelope fields fall outside these totals, so the HTTP body can be larger. Verification and diagnostic traces retain their separate `max_stack_size` protection.
+
+## Iterator results
+
+Neo v3.11.6 returns an `IIterator` handle for each top-level iterator that fits the invoke response limits. The handle counts as a 27-byte `InteropInterface` value. Nested iterators expose only their type. Repeated occurrences of the same iterator have different IDs and share a cursor.
+
+Enable `session_enabled` to read values with `traverseiterator`. With sessions disabled, a top-level iterator still has an ID but there is no retained session. Clients that previously used the inline `iterator` and `truncated` fields must switch to explicit traversal.
+
+Sessions default to disabled. Neo v3.11.6 sets the global pool to 100 sessions. Rust still limits each client to 8 by default. If you enabled sessions and relied on the previous implicit pool of 32, set `max_sessions = 32` in `[rpc]` or `"MaxSessions": 32` in the RPC server JSON. The selected network requires a positive 32-bit signed integer even when sessions are disabled.
+
 ## Sample `Plugins/RpcServer/RpcServer.json`
 This example is for TestNet (magic `894710606`, port `20332`). Adjust `network`, `port`, and credentials for MainNet or your network.
 
@@ -57,8 +79,12 @@ This example is for TestNet (magic `894710606`, port `20332`). Adjust `network`,
         "max_fee": 10000000,
         "max_iterator_result_items": 100,
         "max_stack_size": 65535,
+        "max_item_response_size": 102400,
+        "max_result_stack_size": 2147483647,
+        "max_notifications_size": 2147483647,
         "disabled_methods": ["openwallet", "listplugins"],
         "session_enabled": false,
+        "max_sessions": 100,
         "session_expiration_time": 60,
         "find_storage_page_size": 50
       }

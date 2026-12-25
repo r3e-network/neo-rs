@@ -1,7 +1,7 @@
 # Neo-rs Deployment Guide
 
-> **Version**: 1.1.0
-> **Last Updated**: 2026-12-24
+> **Version**: 1.2.0
+> **Last Updated**: 2026-12-25
 > **Target Compatibility**: Neo N3 v3.11.6 / HF_Iara (NeoVM v3.11.5)
 
 Comprehensive deployment documentation for the Neo N3 Rust node implementation.
@@ -224,8 +224,8 @@ Notes:
 - Use `--block-progress-timeout <sec>` to control how long strict block-progress validation waits before failing.
 - Use `--listen-port` / `--rpc-port` when default local ports are occupied by another node/process.
 - Prefer an isolated `--storage` path for deterministic block-progress checks (avoids stale local chain state affecting timing).
-- `--tee` is strict (fail-closed on TEE errors). `--tee-auto` is optional (falls back to ordinary mode).
-- To validate opportunistic fallback, run `neo-node --tee-auto --tee-data-path <invalid-path>` and assert log line `TEE auto mode: runtime initialization failed; continuing without TEE`, plus healthy RPC/P2P progression.
+- `--tee` and `--tee-auto` are fail-closed on TEE init errors. Explicit `[tee] backend = "software"` may warn and continue without a hardware enclave.
+- To validate fail-closed auto mode, run `neo-node --tee-auto --tee-data-path <invalid-path>` and assert startup aborts (no cleartext fallback).
 - Node startup also validates persisted `ContractManagement` state integrity (malformed payloads/duplicate non-native IDs). If corruption is detected, startup fails and the operator should restore from backup or resync.
 
 ### Build Verification
@@ -286,8 +286,9 @@ enabled = true
 port = 10332
 bind_address = "127.0.0.1"
 cors_enabled = false
-# Basic auth needs rpc_user and rpc_pass (or NEO_RPC_USER / NEO_RPC_PASS);
-# the node refuses to start with auth on and no credential set.
+# Basic auth: set rpc_user and rpc_pass (or NEO_RPC_USER / NEO_RPC_PASS).
+# Non-blank credentials enable auth even when auth_enabled is left false;
+# auth_enabled = true without both credentials refuses to start.
 auth_enabled = false
 max_gas_invoke = 50         # units: GAS (values <= 1000 are GAS; > 1000 are datoshi)
 max_iterator_results = 100

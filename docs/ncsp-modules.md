@@ -11,10 +11,11 @@ The NCSP implementation is split by responsibility. Each module stays small enou
 | Path | Responsibility |
 | --- | --- |
 | `ncsp/mod.rs` | Crate-facing re-exports |
-| `ncsp/format/` | Wire constants, headers, manifests, ancient records, traceable frames, codecs |
+| `ncsp/format/` | Wire constants, headers, `v1`/`v2`/`v3` manifests (`manifest_v3.rs`), ancient records, traceable frames, codecs |
 | `ncsp/export.rs` | `NCSP v1` replay export |
-| `ncsp/import/` | Package dispatch, frame readers, tip header and state-root witness checks, and `NCSP v1` replay |
+| `ncsp/import/` | Package dispatch (`v1`/`v2`/`v3`), frame readers, tip header and state-root witness checks, and `NCSP v1` replay |
 | `ncsp/v2/` | `NCSP v2` state-first export and import |
+| `ncsp/v3/` | `NCSP v3` verifiable stateful export, Section 6 NeoVM hint verification, Section 7 tail replay, and 4-phase import |
 | `ncsp/window_codec.rs` | Columnar window headers, unsigned transactions, historical hashes, conflict stubs |
 | `ncsp/detached_signature.rs` | `NMS1` `ML-DSA-65` envelope sign and verify |
 | `ncsp/signing_key.rs` | Encrypted operator key files |
@@ -38,7 +39,10 @@ Operators still run:
 
 ```bash
 neo-node ncsp keygen --out ./keys/ncsp-signer.json --password-file ./keys/ncsp-signer.pass
+# NCSP v2 state-first export
 neo-node --storage ./data/mainnet --export-ncsp ./chain.ncsp --export-ncsp-state
+# NCSP v3 verifiable stateful export (cutoff state + Section 6 hints + full tail blocks)
+neo-node --storage ./data/mainnet-tip --export-ncsp ./chain-v3.ncsp --export-ncsp-cutoff-storage ./data/mainnet-cutoff
 neo-node ncsp sign --key ./keys/ncsp-signer.json --password-file ./keys/ncsp-signer.pass --package ./chain.ncsp
 ```
 

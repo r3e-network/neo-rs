@@ -1,15 +1,16 @@
 # Neo-rs Security Documentation
 
-> **Version**: 1.1.0
-> **Last Updated**: 2026-12-24
+> **Version**: 1.2.0
+> **Last Updated**: 2026-12-25
 > **Target Compatibility**: Neo N3 v3.11.6 / HF_Iara (NeoVM v3.11.5)
 
 This document provides comprehensive security information for the neo-rs project, a professional Rust implementation of the Neo N3 blockchain node.
 
-> **v1.1.0 Cryptographic & Signing Enhancements**:
-> - **Post-Quantum Cryptography (`neo-cryptography::pqc` & `post_quantum`)**: NIST FIPS 203 `ML-KEM-768` + AES-256-GCM for opt-in TEE encrypted mempool (`[privacy]`, `getprivacyinfo`, `sendrawtransactionencrypted`), NIST FIPS 204 `ML-DSA-65` detached package/catalog signatures for `NCSP v2` fast sync, plus Neo `v3.11.6` / `HF_Iara` on-chain `CryptoLib` post-quantum verification (`Falcon-padded-1024`, `SQIsign-I`, `UOV-Is-PKC`).
-> - **SecureSign Remote Consensus Signer (`[dbft.remote_signer]`)**: Workload-HMAC authenticated gRPC signing with HTTP/2 keepalive; plaintext workload tokens in TOML are rejected fail-closed (`deny_unknown_fields`), requiring `workload_token_file` or `SECURE_SIGN_WORKLOAD_TOKEN`.
-> - **TLS 1.3-Only Control Plane & Supply-Chain Hygiene**: Legacy TLS 1.2 retired, `serde_json` recursion depth bounded, P2P pre-handshake 16 KiB frame cap enforced, UPnP loopback SSRF blocked, and `rusqlite` upgraded to `0.44` (`libsqlite3-sys 0.41`, remediating `CVE-2026-119375` / `RUSTSEC-2026-0459`).
+> **v1.2.0 Security & Zero-Trust Verification Enhancements**:
+> - **Zero-Trust `NCSP v3` Verifiable Stateful Sync**: Imports verify detached `ML-DSA-65` package signatures, cutoff and tip committee `StateRoot` + BFT header witnesses, rebuilt MPT state roots, and local NeoVM `balanceOf`/`ownerOf` execution for Section 6 non-native token hints (zero trusted amounts) before dual-lane parallel tail replay.
+> - **Fail-Closed TEE Auto Mode & Zero-`unsafe` Core Crates**: `--tee-auto` now fails closed on enclave initialization failure (matching `--tee`) unless `[tee] backend = "software"` is explicitly configured; `neo-cryptography`, `neo-mpt`, and `neo-vm` contain zero `unsafe` code (`#![forbid(unsafe_code)]` on crypto and MPT).
+> - **RPC DoS, Error Echo & Reader-Exhaustion Hardening**: Added O(1) length guard on `validateaddress` (preventing quadratic Base58 CPU DoS on async worker threads), bounded 128 B RPC error echo across `StateService`/`submitblock`/`relay`, aligned Neo `v3.11.6` `max_batch_size = 10` & invoke response size caps (`2 MiB` ceiling), unified client-disconnect cancellation for queued read RPCs, enforced `NEO_RPC_USER`/`NEO_RPC_PASS` on non-loopback Docker binds, and eliminated production `.store_cache()` MDBX reader-exhaustion panics across `neo-rpc-server`.
+> - **v1.1.0 Post-Quantum & Signing Baseline**: NIST FIPS 203 `ML-KEM-768` + AES-256-GCM opt-in TEE mempool, FIPS 204 `ML-DSA-65` `NCSP` signatures, Neo `v3.11.6` on-chain `CryptoLib` PQC verifiers (`Falcon-padded-1024`, `SQIsign-I`, `UOV-Is-PKC`), SecureSign gRPC workload-HMAC signer, TLS 1.3-only control plane, bounded `serde_json` recursion, P2P pre-handshake 16 KiB frame cap, UPnP SSRF pinning, and `rusqlite 0.44` (`CVE-2026-119375` remediated).
 
 ## Table of Contents
 
@@ -308,12 +309,12 @@ Security properties:
 | Memory (Zeroizing) | Runtime operations | Auto-clear on drop |
 | Encrypted Wallet File | At-rest storage | AES-256-GCM + password |
 | HSM (optional) | High-security operations | Hardware isolation |
-| TEE (optional) | Secure enclaves | Enclave isolation (SGX/SEV); strict `--tee` fail-closed or optional `--tee-auto` fallback |
+| TEE (optional) | Secure enclaves | Enclave isolation (SGX/SEV); `--tee` / `--tee-auto` fail-closed (software backend may warn) |
 
 #### TEE Runtime Modes
 
 - `--tee`: strict fail-closed mode. If TEE initialization, startup self-checks, or attestation fails, node startup fails.
-- `--tee-auto`: opportunistic mode. The node attempts TEE first; if setup fails it logs a warning and continues in ordinary mode.
+- `--tee-auto`: attempts TEE first; init failure aborts startup (fail-closed). Explicit `[tee] backend = "software"` may warn and continue without a hardware enclave.
 - No TEE flags: ordinary node mode, with standard software wallet/mempool behavior.
 
 A `hardware_tee` signer provider binds only to the enclave wallet of a hardware-attested TEE: the node runs with `--tee` from a `tee-sgx` build and the enclave verified its SGX evidence during initialization (a simulated or debug enclave never qualifies). The provider must also declare the `hardware_tee` security level. Any other wallet (none, a host-sealed TEE, NEP-6) or a lower declared level fails startup with "refusing to substitute"; the node never swaps in an HSM or a software signer for it.

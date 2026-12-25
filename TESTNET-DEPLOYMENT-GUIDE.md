@@ -155,7 +155,7 @@ catching up.
 
 | Symptom | Cause and fix |
 |---------|---------------|
-| `placeholder RPC credentials are refused` at start | `[rpc]` still has `rpc_user`/`rpc_pass` set to `CHANGE_ME`. Set real values or disable authentication for a loopback-only node. |
+| `placeholder RPC credentials are refused` at start | `[rpc]` still has `rpc_user`/`rpc_pass` set to `CHANGE_ME`. Set real values, or remove both credentials (non-blank credentials enable auth even when `auth_enabled` is false). |
 | Startup fails with a `ContractManagement` integrity error | The data directory is damaged. Move it aside and restore a backup, or re-bootstrap. Do not keep restarting on the same directory. |
 | `/healthz` answers 503 | Normal while the header lag exceeds `--health-max-header-lag` (300 by default). Read `current_height` and `header_height` from the body to follow the catch-up. |
 | `connection refused` on 9090 | `[telemetry.metrics]` is disabled, or the node was started with a different profile. |

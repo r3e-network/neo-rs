@@ -62,7 +62,7 @@ Storage override note:
   --tee \
   --tee-data-path ./tee_data
 
-# Opportunistic TEE mode (fallback to ordinary mode)
+# Auto-detect TEE mode (fail-closed on init error unless [tee] backend = "software")
 ./target/release/neo-node \
   --network mainnet \
   --tee-auto \
@@ -74,7 +74,7 @@ Storage override note:
 
 Notes:
 - `--tee` is strict. TEE init/self-check/attestation failures stop startup.
-- `--tee-auto` attempts TEE first; on failure it logs a warning and continues without TEE.
+- `--tee-auto` attempts TEE first and **fails closed** on init failure (same as `--tee`), unless `[tee] backend = "software"` is explicitly selected (warns, then continues).
 - If `--tee*` flags are missing from `neo-node --help`, rebuild with `--features tee` or `--features tee-sgx`.
 - For full SGX runtime validation (peer connectivity, sync progression, repeated RPC checks, TEE wallet export denial), use:
   `scripts/validate-tee-sgx-runtime.sh --iterations 100 --require-block-progress`.
@@ -104,6 +104,13 @@ Subcommands:
 | `tui` / `attach` | Live terminal dashboard attached to a running node's RPC |
 | `mcp` | Stdio MCP 2.0 bridge to a running node |
 
+Each `tui` frame makes six concurrent read-only requests under one five-second
+deadline. Ctrl-C can interrupt a refresh. Completed fields remain visible if
+another request times out. `Mempool Size` counts verified hashes returned by
+`getrawmempool([])`. It excludes the unverified list. A missing or malformed
+list displays as `n/a`. The dashboard and stdio adapter accept pool replies up
+to 16 MiB and other status replies up to 1 MiB.
+
 Key options:
 
 | Category | Options |
@@ -114,7 +121,7 @@ Key options:
 | RPC | `--rpc-bind`, `--rpc-port`, `--rpc-disable-cors`, `--rpc-user`, `--rpc-pass`, `--rpc-pass-file`, `--rpc-tls-cert`, `--rpc-tls-cert-password`, `--rpc-allow-origins`, `--rpc-disabled-methods`, `--rpc-hardened` |
 | Logging | `--logging-path`, `--logging-level`, `--logging-format`, `--daemon` |
 | Health, admin & SRE | `--health-port`, `--health-bind` (default `127.0.0.1`), `--health-max-header-lag`, `--admin-port`, `--supervise`, `--autopilot` |
-| Import / Export | `--import-acc`, `--import-ncsp`, `--import-only`, `--fast-sync`, `--no-fast-sync`, `--export-ncsp`, `--export-ncsp-state`, `--trusted-state-root` |
+| Import / Export | `--import-acc`, `--import-ncsp`, `--import-only`, `--fast-sync`, `--no-fast-sync`, `--export-ncsp`, `--export-ncsp-state`, `--export-ncsp-cutoff-storage`, `--export-ncsp-tokens-storage`, `--trusted-state-root` |
 | Validation checks | `--check-config`, `--check-storage`, `--check-all` |
 | State root | `--state-root`, `--state-root-path`, `--state-root-full-state` |
 | Wallet & signing | `--wallet`, `--wallet-password`, `--wallet-password-file`, `--hsm*` |

@@ -32,12 +32,12 @@ container can keep its health check on a private port while a scraper reaches
 the profile's. Bind another address only for a trusted scraper that cannot
 reach the node over loopback.
 
-## Routes
+## Health and metrics listener routes
 
 | Route | Kind | Response |
 |-------|------|----------|
-| `GET /live` | Liveness | `200 {"live":true}` for as long as the process runs |
-| `GET /healthz`, `GET /readyz` | Readiness | JSON document; `503` while the header lag exceeds the limit |
+| `GET /live`, `GET /livez` | Liveness | `503` during shutdown or a fatal error, independent of header lag |
+| `GET /healthz`, `GET /readyz` | Readiness | Also returns `503` when the enabled lag check lacks a fresh sample or the lag exceeds the limit |
 | `GET /health`, `GET /ready` | Readiness aliases | Same document as `/healthz` |
 | `GET /metrics` | Metrics | Prometheus text format, `version=0.0.4` |
 
@@ -50,6 +50,10 @@ Readiness document:
 ```json
 {
   "healthy": true,
+  "sample_status": "fresh",
+  "sample_age_ms": 120,
+  "shutting_down": false,
+  "fatal_error": false,
   "current_height": 1234567,
   "header_height": 1234567,
   "lag": 0,
@@ -58,7 +62,17 @@ Readiness document:
 }
 ```
 
-`max_lag` is `null` when the lag check is disabled. Every route is GET only.
+The metrics pump records the persisted and header heights together every second.
+`sample_status` is `unavailable` before the first sample (`sample_age_ms: null`),
+`fresh` through 5,000 ms, and `stale` after that. Only fresh values establish
+the current lag. A sampled genesis height of zero is valid. With
+`--health-max-header-lag 0`, `max_lag` is `null` and the sample age and lag are
+informational. Shutdown and fatal errors still fail readiness. Every route is GET only.
+
+The RPC port has separate `/livez` and `/readyz` routes. They enforce RPC
+authentication and rate limits and return `503` when the RPC service is
+unavailable or persistence is poisoned. The height samples above belong to
+the health and metrics listener.
 
 ```bash
 curl -s http://127.0.0.1:9090/live
@@ -80,13 +94,33 @@ construction, so the exposition cannot grow with chain activity.
 | `neo_node_info` | gauge | Constant `1`; carries the node name and version as the labels `name` and `version` |
 | `neo_block_height` | gauge | Highest block persisted |
 | `neo_header_height` | gauge | Highest header seen |
-| `neo_verified_height` | gauge | Highest block verified by the header sync |
+| `neo_verified_height` | gauge | Reserved for a verified-height tracker. Remains zero when uncollected |
 | `neo_mempool_verified` | gauge | Verified transactions in the mempool |
 | `neo_mempool_unverified` | gauge | Unverified transactions in the mempool |
 | `neo_connections` | gauge | Active P2P connections |
 | `neo_timeouts_total` | counter | P2P timeouts since process start |
 | `neo_storage_free_bytes` | gauge | Free space on the volume holding the configured storage path |
 | `neo_storage_total_bytes` | gauge | Size of that volume |
+| `neo_mdbx_map_size_bytes` | gauge | Configured MDBX memory map ceiling in bytes (emitted when MDBX is active) |
+| `neo_mdbx_used_bytes` | gauge | Current MDBX allocated database bytes (emitted when MDBX is active) |
+| `neo_mdbx_max_readers` | gauge | Effective reader slot limit reported by the open MDBX environment |
+| `neo_mdbx_num_readers` | gauge | Reader slot high-water mark reported by MDBX |
+| `neo_deferred_relay_pending` | gauge | Pending deferred relay transactions (emitted when deferred relay is active) |
+| `neo_state_local_root_index` | gauge | Zero-based local StateService root index |
+| `neo_state_validated_root_index` | gauge | Quorum-validated root index when both indices are available |
+| `neo_state_tip_lag_blocks` | gauge | Persisted block height minus local root index |
+| `neo_state_lag` | gauge | Local root index minus validated root index |
+
+Each StateService lag gauge is omitted if either input is missing or the
+subtraction would be negative. Equal observed heights produce a real zero.
+Block and header heights, peer count, mempool counts, StateService roots
+and the deferred relay queue are published together once per poll. The
+sources are read sequentially. A busy pool retains both counts from the
+previous successful read until the next observation.
+
+The effective MDBX limit can exceed the configured reader count. The
+high-water mark can remain at that limit after every reader has closed.
+Use reader allocation errors and RPC recovery to diagnose current pressure.
 
 Free share of that volume:
 
@@ -137,7 +171,8 @@ Direct native NEP-17 dispatch (`[execution] mode = "auto"` or `"verify"`).
 
 ### Speculative parallel execution
 
-`[execution] parallel_enabled = true`.
+Opt-in via `[execution] parallel_enabled = true` (default is `false`, matching
+NeoSystem / Block-STM off-by-default).
 
 | Metric | Type | Labels | Meaning |
 |--------|------|--------|---------|

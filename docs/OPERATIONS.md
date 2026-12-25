@@ -52,7 +52,8 @@ Practical checks and routines for running the `neo-node` daemon in production.
 - Run storage-parity checks against a quiesced DB (for example after `--import-only` exits). The script now blocks when a live `neo-node` writer is detected on the same storage path; override only for debugging with `NEO_VERIFY_ALLOW_LIVE_DB=1`.
 - When exposing RPC, prefer `--rpc-hardened` with `NEO_RPC_USER/NEO_RPC_PASS` to enforce auth, disable CORS, and keep risky methods disabled.
 - Start with `--health-port` (or `NEO_HEALTH_PORT`) to open the loopback health and metrics listener; the bind is `127.0.0.1` unless `--health-bind`/`NEO_HEALTH_BIND` says otherwise (the node warns on a non-loopback bind — the routes are unauthenticated).
-- `GET /live` is the liveness probe (always `200` while the process runs). `GET /healthz` (aliases `/health`, `/ready`, `/readyz`) is the readiness probe: it returns 503 while the header lag is over `--health-max-header-lag` / `NEO_HEALTH_MAX_HEADER_LAG` (default 300; set 0 to disable). Never use `/healthz` as a restart probe, or a syncing node is recycled.
+- On the health listener, use `GET /live` (alias `/livez`) for restart checks. It returns 503 during shutdown or a fatal error. Use `GET /healthz` (aliases `/health`, `/ready`, `/readyz`) for readiness. With the lag check enabled, readiness also returns 503 before the first height sample, when the sample is older than five seconds or when header lag exceeds `--health-max-header-lag` / `NEO_HEALTH_MAX_HEADER_LAG` (default 300). Setting the limit to 0 disables the age and lag checks.
+- On the RPC listener, `/livez` and `/readyz` follow RPC authentication and rate limits. Both report 503 for `persistence_poisoned` or `rpc_server_unavailable`. Use the health listener to check the current header lag.
 - For offline verification, you can open storage in read-only mode with `NEO_STORAGE_READONLY=1` and `--check-storage/--check-all`; the node will not start normally in read-only mode.
 - For continuous state-root parity against official Neo RPC seeds, run:
   `python3 scripts/continuous-stateroot-validation.py --local-config neo_mainnet_node.toml`
@@ -72,7 +73,7 @@ Practical checks and routines for running the `neo-node` daemon in production.
 
 ## TEE operation modes
 - Strict TEE mode (fail-closed): `neo-node --config <path> --tee --tee-data-path <path>`.
-- Opportunistic mode (prefer TEE, fallback to ordinary node): `neo-node --config <path> --tee-auto --tee-data-path <path>`.
+- Prefer-TEE mode (fail-closed): `neo-node --config <path> --tee-auto --tee-data-path <path>`.
 - Ordinary mode (no TEE): start without `--tee`/`--tee-auto`.
 - A `hardware_tee` signer provider is accepted only when the node runs with
   `--tee` from a `tee-sgx` build and the enclave verified its SGX evidence at
@@ -103,20 +104,23 @@ Practical checks and routines for running the `neo-node` daemon in production.
   `scripts/validate-tee-sgx-runtime.sh --config neo_testnet_node.toml --rpc-url http://127.0.0.1:20332 --storage /tmp/neo-tee-validate-storage --iterations 100 --require-block-progress --allow-non-terminal-qv`.
 - If another local process already binds default P2P ports (for example `10333`/`20333`), run validation with alternate ports:
   `--listen-port 30333 --rpc-port 30332 --rpc-url http://127.0.0.1:30332`.
-- Opportunistic fallback check: run with an invalid evidence path and verify log line `TEE auto mode: runtime initialization failed; continuing without TEE`, then verify RPC/P2P still progresses.
+- Fail-closed auto check: run with an invalid evidence path and `--tee-auto` and verify startup aborts (no cleartext fallback) unless `[tee] backend = "software"`.
 - Ordinary-mode control check: run without `--tee`/`--tee-auto` on a clean storage path and verify `getconnectioncount > 0`, `getblockcount` increases, and `invokefunction ... totalSupply` returns `HALT`.
 - Useful log checks:
   - strict enable: `verified SGX quote and sealing key binding in strict mode`
-  - auto fallback: `TEE auto mode: runtime initialization failed; continuing without TEE`
+  - auto fail-closed: startup error when `--tee-auto` cannot initialize TEE (unless software backend)
   - auto success: `TEE auto mode: runtime initialized successfully`
 
 ## Monitoring hints
-- Start the node with `--health-port <port>` (loopback by default): `/live` is the liveness probe, `/healthz` (alias `/readyz`) answers 503 while the header lag is over `NEO_HEALTH_MAX_HEADER_LAG` (default 300), `/metrics` serves the Prometheus exposition.
+- Start the loopback listener with `--health-port <port>`. Read `sample_status` and `sample_age_ms` from `/healthz` before using the heights. Treat `unavailable` and `stale` as missing current evidence. See [the metrics guide](METRICS.md) for the readiness rules and the `/metrics` exposition.
+- The admin console uses a separate one-second status poll. On `/api/overview`, `updated_at_unix` records the start of collection. Zero means the first sample is pending. A missing, future-dated or more than ten-second-old sample sets `stale`. A busy pool or unavailable peer table leaves the previous timestamp intact. The scorecard withholds sync and peer points for stale observations.
+- With StateService enabled, the sync score considers both the local root's distance from the block tip and the validated root's distance from the local root. Either gap above 4 blocks prevents full credit. A gap above 50 fails the check. Missing or reversed indices cannot establish zero lag.
 - Track:
   - `neo_block_height` and `neo_header_height` (their difference is the sync lag)
   - `neo_connections` and `neo_timeouts_total` for peer churn
   - `neo_mempool_verified` / `neo_mempool_unverified`
   - `neo_storage_free_bytes` / `neo_storage_total_bytes` for the MDBX storage volume
+  - `neo_mdbx_max_readers` for the effective reader slot limit and `neo_mdbx_num_readers` for the high-water mark. Equal values can persist after recovery. Check for current `MDBX_READERS_FULL` errors and failed reads before acting.
   - `neo_consensus_*` and `neo_securesign_*` for dBFT consensus and SecureSign gRPC latency/keepalive (see `docs/METRICS.md`)
   - Process memory and FD count (`nofile` should allow >= 65535)
 - `make compose-monitor` (or `GRAFANA_ADMIN_PASSWORD=... docker compose -f monitoring/docker-compose.yml up -d`) starts the ready-made Prometheus/Alertmanager/Grafana stack in `monitoring/`; it scrapes `host.docker.internal:9090` and provisions five dashboards and the alert rules.
@@ -125,8 +129,17 @@ Practical checks and routines for running the `neo-node` daemon in production.
 ## Storage retention and state-reads indexing
 
 - `[application_logs] retention_blocks = <N>` and `[tokens_tracker] retention_blocks = <N>` enable sliding-window pruning of aged execution logs and transfer history while preserving current NEP-17/NEP-11 balances (default `0` = retain full history).
+- `[tokens_tracker] max_transfers_per_account = <N>` (JSON alias `MaxTransfersPerAccount`, default `0` = unlimited) independently caps retained sent and received transfers per account in exact C# `QueryTransfersDescending` order across live commits, dual-lane parallel replay, and offline compaction, without adding metadata keys or touching live `0xe8`/`0xf8` balances.
 - `[state_reads] enabled = true` records zstd-compressed per-block storage read sets served via `getblockstatereads` (set `retention_blocks > 0` for a bounded window).
 - `[dbft.remote_signer]` connects a validator to a SecureSign gRPC daemon over WireGuard using workload HMAC authentication (`workload_token_file` or `SECURE_SIGN_WORKLOAD_TOKEN`; plaintext tokens in TOML are rejected).
+
+### TokensTracker upgrades
+
+New archive templates select both NEP-11 and NEP-17. Existing configurations keep their selected standards. Set `enabled_trackers = ["NEP-11", "NEP-17"]` in `[tokens_tracker]` to select both. An empty list tracks neither.
+
+The default index is `TokensBalanceData_{0}`. The Neo v3.11.6 sample JSON explicitly uses the singular `TokenBalanceData`. Each `{0}` expands to the eight-digit uppercase network ID, such as `334F454E` for mainnet. Paths without a placeholder gain the network suffix automatically. Use separate physical directories for each network.
+
+With MDBX, the node prefers the network-specific index. If only an older unsuffixed index exists, including the previous Rust default `TokenBalanceData`, the node leaves it untouched, logs both paths and skips TokensTracker. Verify the network offline before migrating the index to the indicated path. If the network is uncertain, rebuild the index from the correct chain in a separate directory. An explicit `{0}` template selects its own index directly.
 
 ## AI agent (diagnostics) operations
 
